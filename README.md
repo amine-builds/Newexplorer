@@ -375,29 +375,31 @@ Agreed with Amine on 12 Dec 2026: bring the iPhone app's features to the Windows
 
 ## Version history
 
-### 1.0.56 (build 56) — development candidate
+Build 56 (1.0.56) was merged into `main` on 13 Dec 2026, bringing in builds 36 to 56. Each of those builds is kept as a git tag (`build36`, `build37`, `build39`, `build40` … `build56`).
+
+### 1.0.56 (build 56)
 
 - Windows Companion: checking the PIN shows "Checking the PIN…" and gives a clear answer within seconds, also when the iPhone doesn't answer over Wi-Fi. If the engine is stuck, the window stops it and starts a fresh one. The engine keeps a log in `%APPDATA%\NewExplorer\companion.log`.
 - Windows Companion: pictures in iPhone Files open in the viewer; the sidebar status shows a running transfer (name, %, time left) and opens Home when clicked; My Music, My Pictures and My Videos in Documents open the real folders.
 - iPhone: the PC Connection status stays steady while Wi-Fi connections are replaced; 3D thumbnails draw the whole model (detailed models are simplified evenly) and are kept after scrolling away.
 
-### 1.0.55 (build 55) — development candidate
+### 1.0.55 (build 55)
 
 - Windows Companion: a new window in the approved light design, with see-through Windows 11 glass (a solid light look when transparency is off or on Windows 10), rounded corners, animations and sounds. Home, This PC, Photos, iPhone Files and Settings keep their layout. Settings adds **Sounds** (a switch, voice, volume and preview for each of the 34 sounds) and **Appearance** (transparency, glass, tint, animations, reduce motion).
 - Windows: the setup file installs Microsoft Edge WebView2 first on a PC that doesn't have it (Windows 11 already does).
 - Wi-Fi: the PC connection no longer flickers to "Connecting" while photo thumbnails load over Wi-Fi.
 
-### 1.0.54 (build 54) — development candidate
+### 1.0.54 (build 54)
 
 - Windows Companion: new **This PC** page that browses every drive of the PC in two panes or tabs, with copy, cut, paste, rename, delete to the Recycle Bin, new folder, ZIP and extract, search with Subfolders, Info with checksums, Send to iPhone, and each pane reopening where you left it. This is the first of the steps that bring NewExplorer's features to the PC.
 
-### 1.0.53 (build 53) — development candidate
+### 1.0.53 (build 53)
 
 - The USB Cable Mode button shows a plug until the PC is connected, then a cable for USB or Wi-Fi for Wi-Fi. The icon at the top of USB Cable Mode does the same.
 - Opening USB Cable Mode starts nothing: USB starts with **Start USB Cable Mode**, Wi-Fi with **Let my PC browse over Wi-Fi**. That switch is off each time the app starts.
 - The USB Cable Mode screen is now called **PC Connection**, since it covers USB and Wi-Fi. The Companion's hints on the PC use the new name.
 
-### 1.0.52 (build 52) — development candidate
+### 1.0.52 (build 52)
 
 - USB Cable Mode: **Let my PC browse over Wi-Fi** no longer starts the USB part. The USB part starts only with **Start USB Cable Mode**, and the top line says whether the PC is connected over USB or Wi-Fi. The pairing PIN shows for Wi-Fi too.
 - Faster Wi-Fi: the iPhone keeps 8 connections ready for the PC, the PC waits a moment for a free one instead of failing, and the Companion's Photos page tries a missing thumbnail again.
@@ -407,7 +409,7 @@ Agreed with Amine on 12 Dec 2026: bring the iPhone app's features to the Windows
 - After scanning the PC's QR code, NewExplorer asks whether the PC may also see the iPhone's photos and files.
 - Wi-Fi icon in the PC transfer bar and on the USB Cable Mode button when only Wi-Fi is on.
 
-### 1.0.51 (build 51) — development candidate
+### 1.0.51 (build 51)
 
 - Pair by QR code: the Companion's Home page shows a QR code with the PC's address, pairing token and certificate fingerprint. In NewExplorer, **Connect to WebDAV / Companion → Scan QR code from PC** (or **Scan QR code on PC** in USB Cable Mode) adds the PC with nothing to type and no certificate question.
 - The pairing token is accepted in any case, with or without dashes, and the token field shows what you type.
@@ -415,27 +417,27 @@ Agreed with Amine on 12 Dec 2026: bring the iPhone app's features to the Windows
 - Windows: Home shows **Your iPhone is browsing this PC** while NewExplorer browses the PC over Wi-Fi.
 - Send: with several files ticked, **Send** in the long-press menu sends them all, and the bottom bar has a **Send** button.
 
-### 1.0.50 (build 50) — development candidate
+### 1.0.50 (build 50)
 
 - Windows: NewExplorer Companion has a native Windows window (WinUI 3, Mica, light and dark), in place of the web page. Home shows the iPhone and the PIN entry, then **Photos**, **iPhone Files** and **Settings**; transfers run in a queue at the bottom of the window.
 - Windows: one installer, `NewExplorer-Companion-Setup.exe`, with everything included (no WebView2 or .NET to install). It adds a Start menu entry and an uninstaller, and can start NewExplorer Companion with Windows. It installs for the current user only, so it needs no administrator rights. The file isn't signed yet, so Windows SmartScreen may warn the first time.
 - **Let my PC browse over Wi-Fi** (USB Cable Mode): the PC can browse the iPhone without the cable. The iPhone connects to NewExplorer Companion over HTTPS, only to the certificate saved when the PC was added, and the PC still needs the PIN. Nothing on the iPhone listens on Wi-Fi. NewExplorer has to stay open on the iPhone.
 
-### 1.0.49 (build 49) — development candidate
+### 1.0.49 (build 49)
 
 - Measure: picks stay on the model until you tap off the model. A point, an edge length or a circle diameter stays lit; for a centre-to-centre or face-to-face result both picks stay. Tapping the model again starts a new measurement. Holding a finger still on the model picks once when you lift it.
 - Measure: the camera button in the measure bar shares a picture of the model with the marks and the result written along the bottom.
 - Companion: Wi-Fi connections use HTTPS with a pinned certificate (see [WebDAV & Fast Companion](#webdav--fast-companion)). A PC saved over `http://` now stops with a certificate message: add it once more with **Connect to WebDAV / Companion**, trust the fingerprint, and the old `http://` entry is replaced by the `https://` one. The Companion also refuses new connections past 64 at once.
 - Faster SFTP downloads and uploads (several requests in flight), safer Photos export, one shared Keychain store for SMB, SFTP and WebDAV passwords (saved passwords are kept), and faster edge picking in Measure.
 
-### 1.0.48 (build 48) — development candidate
+### 1.0.48 (build 48)
 
 - Measure: Face, Circle and Edge read the model's triangles again. The 3D view draws models without an index list, and the measuring tool read none, so Circle and Edge failed on every tap and Face used only the spot under the finger.
 - Edge and Circle pick the edge line nearest your finger on screen, within about a fingertip (22 points), on the model or just beside it. Edges hidden behind the model are skipped.
 - While your finger rests on the model in Edge or Circle, the edge it would pick lights up in yellow before you lift.
 - A tap that finds no edge says how far away the nearest edge was.
 
-### 1.0.47 (build 47) — development candidate
+### 1.0.47 (build 47)
 
 - The X/Y/Z globe turns the model freely in any direction, like a trackball, and no longer stops when you drag over the top or bottom.
 - The dark outline is half as thick, and the sharp-edge lines are a lighter grey.
@@ -443,14 +445,14 @@ Agreed with Amine on 12 Dec 2026: bring the iPhone app's features to the Windows
 - Circle: tapping a round edge or the flat face next to it now follows the edge all the way round and gives the diameter and centre. Tapping the round wall works as before.
 - Edge: snaps to the nearest edge within a fingertip's reach, curved or straight, and lights up the whole edge. A full round edge also shows its diameter.
 
-### 1.0.46 (build 46) — development candidate
+### 1.0.46 (build 46)
 
 - 3D models: no more soft corner shadows, which left patches of different shade on flat faces. Sharp edges get thin dark lines, the model gets a dark outline whether or not its edge is sharp, and faces farther away are a little darker. A small disc on a bigger plate now stands out seen from the top.
 - Changing tabs slides the pages with a springy bounce and a light haptic tap.
 - Switching between tabs and two panes moves and resizes the panes in one layout, with the same bounce and haptic.
 - The X/Y/Z globe is 1.5 times bigger (108 points) and sits in from the screen edge; the tool bar moves left to make room.
 
-### 1.0.45 (build 45) — development candidate
+### 1.0.45 (build 45)
 
 - Switching between two panes and tabs is animated: pane A grows to fill the screen while pane B slides away, and back. Changing tabs slides the pages left or right with a spring.
 - 3D models are shaded by a main light, a softer second light and soft shadows in corners, so faces turned different ways look different. The lights turn with the camera.
@@ -459,7 +461,7 @@ Agreed with Amine on 12 Dec 2026: bring the iPhone app's features to the Windows
 - Face lights up the whole flat face, takes its direction from the whole face, and counts faces within 1° as parallel.
 - New Edge mode: tap two edges. Parallel edges give the distance between them; other edges give the closest distance and the angle, with ΔX, ΔY and ΔZ.
 
-### 1.0.44 (build 44) — development candidate
+### 1.0.44 (build 44)
 
 - 3D viewer: the Inspect menu is now a tool bar at the bottom (Measure, Section, Views, Parts, Hide and Show).
 - Measure has three modes: Point, Face (the gap between two parallel faces, or the angle between them) and Circle (the diameter of a hole or round edge, and the distance between two centres). Results show ΔX, ΔY and ΔZ.
@@ -467,7 +469,7 @@ Agreed with Amine on 12 Dec 2026: bring the iPhone app's features to the Windows
 - Pull down to close now works for videos, documents and text, not only photos. Pages that scroll close only when pulled down from the top.
 - In grid view, files open out of their thumbnail and shrink back into it when closed (needs iOS 18, now the minimum). List view keeps the fade, because the zoom broke the long-press menu on list rows.
 
-### 1.0.43 (build 43) — development candidate
+### 1.0.43 (build 43)
 
 - Photo and file viewer: pull a photo down to close it, tap to hide or show the bars, and the back swipe now follows your finger and springs back if you let go early. Send from the viewer copies the file it already loaded.
 - File lists: swipe a row to Send, Delete or see Info, pull down to refresh, and long-press for a preview. Delete waits 5 seconds with an Undo bar; Rename can be undone too.
@@ -476,7 +478,7 @@ Agreed with Amine on 12 Dec 2026: bring the iPhone app's features to the Windows
 - Smoother animations that follow Reduce Motion, larger thumbnails, and one surface style for the transfer and progress bars.
 - Windows Companion: the NewExplorer icon on the .exe, the tray and the window; Cancel on a PC upload shows as cancelled, not as an error.
 
-### 1.0.42 (build 42) — development candidate
+### 1.0.42 (build 42)
 
 - Native Windows WebView2 companion with compact teal workspace; the tray keeps the service running when the window is hidden.
 - Queue additional transfers while browsing, close previews during transfers and defer incoming-file cleanup until queued work finishes.
