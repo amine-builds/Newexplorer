@@ -111,7 +111,7 @@ jobs:
           xcrun xcresulttool get test-results summary --path SimulatorTests.xcresult | STATUS="$status" python3 -c '
           import json, os, sys
           result = json.load(sys.stdin)
-          # Timing-flaky on GitHub's Mac (Amine chose warnings, build 54).
+          # Timing-flaky on the GitHub Mac runner (Amine chose warnings, build 54).
           reported = {"LocationChoiceTests/testPhotoFoldersViewerSwipeInfoSendAndArchives()",
                       "LocationChoiceTests/testFolderPickerReturnsExternalDownloadsToPaneBAndReopensAfterRelaunch()",
                       "ActionLineTests/testWaitingActionsStartInOrder()"}
