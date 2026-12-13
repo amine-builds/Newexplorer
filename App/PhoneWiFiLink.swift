@@ -100,6 +100,13 @@ final class PhoneWiFiLink: @unchecked Sendable {
     private var nextID = 0
     private var failures = 0
     private var lastState: PhoneWiFiLinkState = .off
+    /// Pending switch away from `.ready` when every connection closed at once (build 56).
+    private var leaveReady: DispatchWorkItem?
+    private var pendingLeave: PhoneWiFiLinkState?
+    /// How long the state stays `.ready` with no connection open. The PC closes unused connections
+    /// after 50 seconds, all at about the same time, and the lanes replace them within a second, so
+    /// the status doesn't blink to "Connecting…" each time.
+    static let reconnectGrace: TimeInterval = 5
 
     init(target: PhoneWiFiLinkTarget, identity: PhoneWiFiLinkIdentity, localPort: UInt16,
          slots: Int = PhoneWiFiLink.defaultSlots,
@@ -123,6 +130,8 @@ final class PhoneWiFiLink: @unchecked Sendable {
     func stop() {
         queue.async {
             self.stopped = true
+            self.leaveReady?.cancel()
+            self.leaveReady = nil
             for list in self.connections.values { list.forEach { $0.cancel() } }
             self.connections.removeAll()
             self.waiting.removeAll()
@@ -344,7 +353,7 @@ final class PhoneWiFiLink: @unchecked Sendable {
         failures += 1
         queue.async {
             if self.openCount == 0 {
-                self.publish(reason.map { .failed($0) } ?? .connecting)
+                self.settle(reason.map { .failed($0) } ?? .connecting)
             }
         }
         let delay = slow ? 30 : min(15, 1.5 * Double(min(failures, 10)))
@@ -355,11 +364,42 @@ final class PhoneWiFiLink: @unchecked Sendable {
     private var openCount: Int { waiting.count + busy.count }
 
     private func publishReady() {
-        publish(openCount == 0 ? .connecting : .ready(openCount))
+        if openCount == 0 {
+            settle(.connecting)
+        } else {
+            leaveReady?.cancel()
+            leaveReady = nil
+            pendingLeave = nil
+            publish(.ready(openCount))
+        }
+    }
+
+    /// Leaves `.ready` only if no connection comes back within `reconnectGrace`; then shows `state`
+    /// (the real error, or "Connecting…"). From any other state it shows `state` at once.
+    private func settle(_ state: PhoneWiFiLinkState) {
+        guard case .ready = lastState else {
+            publish(state)
+            return
+        }
+        // The newest reason wins, but the wait isn't started over, so a real failure still shows.
+        if case .failed = state { pendingLeave = state } else if pendingLeave == nil { pendingLeave = state }
+        guard leaveReady == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.leaveReady = nil
+            let next = self.pendingLeave ?? .connecting
+            self.pendingLeave = nil
+            guard !self.stopped, self.openCount == 0 else { return }
+            self.publish(next)
+        }
+        leaveReady = work
+        queue.asyncAfter(deadline: .now() + Self.reconnectGrace, execute: work)
     }
 
     private func publish(_ state: PhoneWiFiLinkState) {
         guard !stopped, state != lastState else { return }
+        // Ready stays ready while the number of open connections changes, so the screen doesn't redraw.
+        if case .ready = lastState, case .ready = state { return }
         // A failure message stays until a connection succeeds.
         if case .failed = lastState, state == .connecting { return }
         lastState = state

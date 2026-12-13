@@ -362,6 +362,12 @@ Notes:
 
 ## Version history
 
+### 1.0.56 (build 56) — development candidate
+
+- Windows Companion: checking the PIN shows "Checking the PIN…" and gives a clear answer within seconds, also when the iPhone doesn't answer over Wi-Fi. If the engine is stuck, the window stops it and starts a fresh one. The engine keeps a log in `%APPDATA%\NewExplorer\companion.log`.
+- Windows Companion: pictures in iPhone Files open in the viewer; the sidebar status shows a running transfer (name, %, time left) and opens Home when clicked; My Music, My Pictures and My Videos in Documents open the real folders.
+- iPhone: the PC Connection status stays steady while Wi-Fi connections are replaced; 3D thumbnails draw the whole model (detailed models are simplified evenly) and are kept after scrolling away.
+
 ### 1.0.55 (build 55) — development candidate
 
 - Windows Companion: a new window in the approved light design, with see-through Windows 11 glass (a solid light look when transparency is off or on Windows 10), rounded corners, animations and sounds. Home, This PC, Photos, iPhone Files and Settings keep their layout. Settings adds **Sounds** (a switch, voice, volume and preview for each of the 34 sounds) and **Appearance** (transparency, glass, tint, animations, reduce motion).

@@ -396,9 +396,10 @@ struct FileThumbnail: View {
                     return Model3DThumbnail.image(url, side: side, dark: dark)
                 }.value
             }
-            guard let made, !Task.isCancelled else { return }
+            // Kept even when the row has scrolled away, so scrolling back never draws the model again.
+            guard let made else { return }
             ThumbnailCache.shared.store(made, key)
-            picture = made
+            if !Task.isCancelled { picture = made }
             return
         }
         let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: side, height: side), scale: scale,

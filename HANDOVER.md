@@ -17,6 +17,19 @@
 
 ## Current work
 
+### Build 56 (1.0.56) — fixes from Amine's build 55 test (`dev/build56`, based on `dev/build55`)
+
+Approved by Amine on 13 Dec 2026 ("Start build 56"). No PR and no merge until Amine decides. Build 57 is the iOS redesign in the Companion's style (background photo he picks); show a prototype first.
+
+- PIN over Wi-Fi: `open_iphone_get` waited 300 s for the iPhone's answer. Now 15 s for the answer (`IPHONE_ANSWER_WAIT`), then 120 s between pieces; the proxy waits 120 s. `PhoneTunnels::open_within` stops trying stale waiting connections 6 s past its wait. The UI shows "Checking the PIN…" and aborts after 35 s.
+- Log: `nxlog.rs` writes `companion.log` beside config.json (start, ports that couldn't be opened, including the Wi-Fi port falling back to a spare port, PIN checks, stale Wi-Fi connections, failed pictures). The window adds its own lines.
+- Window (`Windows/Desktop/src/main.rs`): when the engine doesn't answer, `taskkill /F /T /IM newexplorer-companion.exe`, then a fresh start; the splash says when another program holds the port.
+- `pc_files.rs`: hidden is judged by the entry itself (`symlink_metadata`), so Windows' hidden system link folders are hidden; Amine chose that My Music, My Pictures and My Videos stay listed when they point to his own folders. Link folders carry `open` (their target) and the UI opens that; rename and delete act on the link.
+- iPhone Files viewer: pictures come from `GET /_nx_ui/iphone-picture` (fetched like Save to PC, type by extension) as a blob; videos still use the proxy.
+- Sidebar pill: shows the first running transfer (name, %, time left, 3 px bar); click opens Home.
+- iOS `PhoneWiFiLink`: `.ready` stays while counts change and for 5 s (`reconnectGrace`) with no connection open, then shows the real error. The PC closes idle connections after 50 s, all at about once.
+- iOS `Model3DThumbnail`: draws every triangle up to 250,000 (was 6,000 with a stride, which broke Amine's box.stl); bigger models are simplified by vertex clustering (256, 160, 96 cells). Thumbnails are cached even when the row scrolled away. `Tests/Build56Tests.swift`.
+
 ### Build 55 (1.0.55) — Companion window rewritten in Tauri 2, Wi-Fi flicker fix (`dev/build55`, based on `dev/build54`)
 
 Approved by Amine on 13 Dec 2026 ("Start build 55"), after he approved the light design prototype and spec. He found the WinUI 3 window flat and classic. No PR and no merge until Amine decides. The icon change was dropped; the current icons stay.

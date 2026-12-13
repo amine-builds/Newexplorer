@@ -31,7 +31,11 @@ enum Model3DThumbnail {
     static let extensions: Set<String> = ["stl", "3mf", "obj", "scad"]
     private static let maxMeshBytes = 50 * 1024 * 1024
     private static let maxSCADBytes = 128 * 1024
-    private static let maxRenderTriangles = 6_000
+    /// Every triangle is drawn up to this many (build 56: skipping triangles broke thumbnails of
+    /// detailed models). Bigger models are simplified evenly first, see `simplified`.
+    static let maxRenderTriangles = 250_000
+    /// Grid cells along the longest side when a big model is simplified for its thumbnail.
+    static let simplifyCells = 256
 
     static func handles(_ name: String) -> Bool {
         extensions.contains((name as NSString).pathExtension.lowercased())
@@ -115,7 +119,79 @@ enum Model3DThumbnail {
         let r, g, b: Float
     }
 
-    static func render(surfaces: [Model3D.Surface], zUp: Bool, side: CGFloat, dark: Bool) -> UIImage? {
+    /// Simplifies a big model evenly for a thumbnail: corners that fall in the same small cell of a
+    /// grid around the model merge into one, and triangles that collapse are dropped. The shape
+    /// stays whole, unlike drawing only every n-th triangle.
+    static func simplified(_ surfaces: [Model3D.Surface], cells: Int = simplifyCells) -> [Model3D.Surface] {
+        var lo = SIMD3<Float>(repeating: .infinity), hi = SIMD3<Float>(repeating: -.infinity)
+        for surface in surfaces {
+            let count = surface.positions.count / 3
+            surface.positions.withFloats { buf in
+                for i in 0..<count {
+                    let v = SIMD3<Float>(buf[i * 3], buf[i * 3 + 1], buf[i * 3 + 2])
+                    guard v.x.isFinite, v.y.isFinite, v.z.isFinite else { continue }
+                    lo = pointwiseMin(lo, v)
+                    hi = pointwiseMax(hi, v)
+                }
+            }
+        }
+        let span = max(hi.x - lo.x, hi.y - lo.y, hi.z - lo.z)
+        guard span.isFinite, span > 0 else { return surfaces }
+        let n = Float(max(2, cells) - 1)
+        var index: [Int64: Int32] = [:]
+        var sums: [SIMD3<Float>] = []
+        var counts: [Float] = []
+        var out: [(ink: DXFInk?, tris: [Int32])] = []
+        for surface in surfaces {
+            var tris: [Int32] = []
+            let triCount = surface.positions.count / 9
+            surface.positions.withFloats { buf in
+                var corner: [Int32] = [0, 0, 0]
+                for t in 0..<triCount {
+                    var ok = true
+                    for k in 0..<3 {
+                        let o = t * 9 + k * 3
+                        let v = SIMD3<Float>(buf[o], buf[o + 1], buf[o + 2])
+                        guard v.x.isFinite, v.y.isFinite, v.z.isFinite else { ok = false; break }
+                        let q = ((v - lo) / span * n).rounded(.toNearestOrAwayFromZero)
+                        let key = (Int64(q.x) * 4096 + Int64(q.y)) * 4096 + Int64(q.z)
+                        if let found = index[key] {
+                            corner[k] = found
+                            sums[Int(found)] += v
+                            counts[Int(found)] += 1
+                        } else {
+                            let id = Int32(sums.count)
+                            index[key] = id
+                            sums.append(v)
+                            counts.append(1)
+                            corner[k] = id
+                        }
+                    }
+                    guard ok, corner[0] != corner[1], corner[1] != corner[2], corner[0] != corner[2] else { continue }
+                    tris.append(contentsOf: corner)
+                }
+            }
+            out.append((surface.ink, tris))
+        }
+        let points = zip(sums, counts).map { $0 / $1 }
+        return out.compactMap { part -> Model3D.Surface? in
+            guard !part.tris.isEmpty else { return nil }
+            var floats: [Float] = []
+            floats.reserveCapacity(part.tris.count * 3)
+            for id in part.tris {
+                let p = points[Int(id)]
+                floats.append(contentsOf: [p.x, p.y, p.z])
+            }
+            return Model3D.Surface(positions: floats, ink: part.ink)
+        }
+    }
+
+    static func render(surfaces given: [Model3D.Surface], zUp: Bool, side: CGFloat, dark: Bool) -> UIImage? {
+        var surfaces = given
+        // Coarser grids only for models that are still too detailed after the first pass.
+        for cells in [simplifyCells, 160, 96] where surfaces.reduce(0, { $0 + $1.positions.count / 9 }) > maxRenderTriangles {
+            surfaces = simplified(given, cells: cells)
+        }
         let totalTris = surfaces.reduce(0) { $0 + $1.positions.count / 9 }
         guard totalTris > 0 else { return nil }
         let stride = max(1, totalTris / maxRenderTriangles)
