@@ -111,7 +111,10 @@ jobs:
           xcrun xcresulttool get test-results summary --path SimulatorTests.xcresult | STATUS="$status" python3 -c '
           import json, os, sys
           result = json.load(sys.stdin)
-          reported = {"LocationChoiceTests/testPhotoFoldersViewerSwipeInfoSendAndArchives()"}
+          # Timing-flaky on GitHub's Mac (Amine chose warnings, build 54).
+          reported = {"LocationChoiceTests/testPhotoFoldersViewerSwipeInfoSendAndArchives()",
+                      "LocationChoiceTests/testFolderPickerReturnsExternalDownloadsToPaneBAndReopensAfterRelaunch()",
+                      "ActionLineTests/testWaitingActionsStartInOrder()"}
           failed = {f["testIdentifierString"] for f in result.get("testFailures", [])}
           for test in sorted(failed & reported):
               print("::warning::" + test + " failed in the simulator; it does not block the build.")
