@@ -7,7 +7,7 @@
     <title>NewExplorer | Dual-pane file managers for iPhone and Windows</title>
     <meta
       name="description"
-      content="Explore ZIP, RAR, DXF and 3D files on iPhone. Manage PC drives with standalone Windows Companion. See supported formats, limits and Wi-Fi or USB transfers."
+      content="View SCAD, STEP, STP, STL, 3MF and DXF on iPhone. Browse ZIP, RAR and 7Z. Manage drives in Windows Companion. Transfer files over Wi-Fi or USB."
     />
     <link rel="canonical" href="https://aminmigo88.github.io/Newexplorer/" />
     <link rel="icon" href="media/icon.png" />
@@ -16,7 +16,7 @@
     <meta property="og:title" content="NewExplorer for iPhone and Windows" />
     <meta
       property="og:description"
-      content="Explore ZIP, RAR, DXF and 3D files on iPhone. Manage PC drives with standalone Windows Companion. See supported formats, limits and Wi-Fi or USB transfers."
+      content="View SCAD, STEP, STP, STL, 3MF and DXF on iPhone. Browse ZIP, RAR and 7Z. Manage drives in Windows Companion. Transfer files over Wi-Fi or USB."
     />
     <meta property="og:url" content="https://aminmigo88.github.io/Newexplorer/" />
     <meta property="og:type" content="website" />
@@ -37,7 +37,7 @@
             "@type": "WebPage",
             "@id": "https://aminmigo88.github.io/Newexplorer/",
             "name": "NewExplorer | Dual-pane file managers for iPhone and Windows",
-            "description": "Explore ZIP, RAR, DXF and 3D files on iPhone. Manage PC drives with standalone Windows Companion. See supported formats, limits and Wi-Fi or USB transfers.",
+            "description": "View SCAD, STEP, STP, STL, 3MF and DXF on iPhone. Browse ZIP, RAR and 7Z. Manage drives in Windows Companion. Transfer files over Wi-Fi or USB.",
             "image": "https://aminmigo88.github.io/Newexplorer/media/social.png",
             "url": "https://aminmigo88.github.io/Newexplorer/",
             "mainEntity": [
@@ -59,7 +59,7 @@
             "releaseNotes": "https://github.com/aminmigo88/Newexplorer/releases/tag/build56",
             "downloadUrl": "https://github.com/aminmigo88/Newexplorer/releases/download/build56/NewExplorer-v1.0.56-unsigned.ipa",
             "screenshot": "https://aminmigo88.github.io/Newexplorer/media/iphone.webp",
-            "description": "Prerelease dual-pane file manager for iPhone. The IPA requires signing."
+            "description": "Dual-pane iPhone file manager for SCAD, STEP, STP, IGES, IGS, STL, OBJ, 3MF, DXF, G-code, ZIP, RAR, 7Z, TAR, TGZ, TAR.GZ and ISO. The prerelease IPA requires signing."
           },
           {
             "@type": "SoftwareApplication",
@@ -96,10 +96,12 @@
             transform="translate(-2 -2) scale(1.16)"
           />
         </symbol>
-        <symbol id="windows" viewBox="0 0 24 24">
+        <symbol id="windows-icon" viewBox="0 0 24 24">
           <path d="M2 2h9.2v9.2H2zm10.8 0H22v9.2h-9.2zM2 12.8h9.2V22H2zm10.8 0H22V22h-9.2z" />
         </symbol>
-        <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5" /></symbol>
+        <symbol id="download" viewBox="0 0 24 24">
+          <path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5" />
+        </symbol>
         <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7" /></symbol>
       </defs>
     </svg>
@@ -145,8 +147,8 @@
               >
             </h1>
             <p class="lead">
-              Manage files on iPhone or Windows. Each app works on its own. Pair them to move files and
-              photos over Wi-Fi or USB.
+              Explore SCAD, STEP, STP, DXF, ZIP and RAR files on iPhone. Manage drives in Windows Companion.
+              Pair the apps for Wi-Fi or USB transfers.
             </p>
             <div class="buttons">
               <a
@@ -161,7 +163,7 @@
                 class="download"
                 href="https://github.com/aminmigo88/Newexplorer/releases/download/build56/NewExplorer-Companion-v1.0.56-Setup.exe"
                 aria-label="Download Windows Companion 1.0.56 setup EXE"
-                ><svg class="solid"><use href="#windows" /></svg
+                ><svg class="solid"><use href="#windows-icon" /></svg
                 ><span>Windows<small>1.0.56 · Setup EXE</small></span
                 ><svg><use href="#download" /></svg
               ></a>
@@ -220,8 +222,8 @@
           </article>
         </div>
         <div class="release">
-          <a href="https://github.com/aminmigo88/Newexplorer/releases/tag/build56">Build 56 prerelease</a> ·
-          <time datetime="2026-12-13">December 13, 2026</time> ·
+          <a href="https://github.com/aminmigo88/Newexplorer/releases/tag/build56">Build 56 prerelease</a>
+          · <time datetime="2026-12-13">December 13, 2026</time> ·
           <a href="https://github.com/aminmigo88/Newexplorer/releases/download/build56/SHA256SUMS.txt"
             >SHA-256 checksums</a
           >
@@ -298,15 +300,15 @@
           <article>
             <h3>Archives and 3D previews</h3>
             <p>
-              On iPhone, browse ZIP, 7z and RAR archives or inspect DXF drawings, STEP assemblies, STL
-              meshes and OpenSCAD models.
+              On iPhone, browse ZIP, RAR, 7Z, TAR, TGZ, TAR.GZ and ISO. Inspect SCAD, STEP, STP, IGES, IGS,
+              STL, OBJ, 3MF and DXF files.
             </p>
           </article>
           <article>
-            <h3>Windows Companion works on its own</h3>
+            <h3>Standalone Windows Companion</h3>
             <p>
               Browse two drives side by side, search subfolders, copy or move files, create and extract ZIP
-              archives, and check file hashes. No iPhone or pairing is required.
+              archives, and check file hashes.
             </p>
           </article>
         </div>
@@ -334,19 +336,19 @@
                 </dd>
                 <dt>Drawings and 3D models</dt>
                 <dd>
-                  View DXF, STL, OBJ, 3MF, STEP/STP and IGES/IGS. The input limit is 500 MB for STL, OBJ and
-                  3MF, and 200 MB for STEP and IGES. DWG and DXF 3D solids aren’t supported.
+                  View DXF, STL, OBJ, 3MF, STEP, STP, IGES and IGS. The input limit is 500 MB for STL, OBJ
+                  and 3MF, and 200 MB for STEP and IGES. DWG and DXF 3D solids aren’t supported.
                 </dd>
                 <dt>OpenSCAD and 3D printing</dt>
                 <dd>
-                  Preview SCAD and export STL, STEP or STP. Inspect GCODE, GCO, G, NC, CNC, TAP, MPF and
-                  supported sliced .gcode.3mf files. For G-code over 10 MiB, the Code tab shows the first 2
-                  MiB.
+                  Edit .scad files, adjust parameters and export .stl, .step or .stp. Inspect GCODE, GCO, G,
+                  NC, CNC, TAP, MPF and supported sliced .gcode.3mf files. For G-code over 10 MiB, the Code
+                  tab shows the first 2 MiB.
                 </dd>
                 <dt>Text, code and Markdown</dt>
                 <dd>
-                  Read Markdown, TXT, CSV, JSON, XML, YAML, scripts and source files. Edit supported text up
-                  to 10 MiB when writable.
+                  Read MD, MARKDOWN, MDOWN, MKD and MKDN. Edit TXT, CSV, TSV, JSON, XML, YAML, TOML, scripts
+                  and source files up to 10 MiB when writable.
                 </dd>
                 <dt>Documents, photos and media</dt>
                 <dd>
@@ -358,10 +360,16 @@
             <div>
               <h3>Windows Companion</h3>
               <dl>
-                <dt>This PC · No phone required</dt>
+                <dt>This PC · Local files</dt>
                 <dd>
-                  Browse local drives, search, copy or move files, check hashes, and create or extract ZIP
-                  archives. Double-click a file to open it in the default Windows app for its extension.
+                  Browse drives, search, copy or move files and check hashes. Double-click a file such as
+                  .scad, .step, .stp or .rar to open it in the associated Windows app if installed.
+                </dd>
+                <dt>This PC · ZIP archives</dt>
+                <dd>
+                  Double-click a .zip to view its contents in the default Windows app. Right-click to use
+                  <strong>Compress to ZIP</strong> or <strong>Extract here</strong> directly in Companion.
+                  Extraction supports unencrypted Store and Deflate entries. ZIP64 is unsupported.
                 </dd>
                 <dt>iPhone Files · Paired</dt>
                 <dd>
@@ -376,8 +384,8 @@
                 <dt>Planned for the next milestone</dt>
                 <dd>
                   I plan to bring the iPhone app’s file viewer and archive browser to Windows so you can
-                  open supported files directly in Companion. Specialized 3D, DXF and G-code viewers are
-                  planned for
+                  open supported files directly in Companion. Specialized 3D, OpenSCAD, DXF and G-code
+                  viewers are planned for
                   <a class="textlink" href="https://github.com/aminmigo88/Newexplorer#companion-roadmap"
                     >later milestones</a
                   >.

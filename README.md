@@ -1,6 +1,6 @@
 # <img src="docs/media/icon.png" width="44" alt=""> NewExplorer
 
-**NewExplorer for iPhone** and **NewExplorer Companion for Windows** are independent dual-pane file managers. Browse archives, code and 3D models on iPhone. Use Companion to manage PC drives without a phone. Pair the apps to transfer files and photos over Wi-Fi or USB.
+**NewExplorer for iPhone** and **NewExplorer Companion for Windows** are independent dual-pane file managers. On iPhone, view SCAD, STEP, STP, IGES, IGS, STL, OBJ, 3MF, DXF and G-code, and browse ZIP, RAR, 7Z, TAR, TGZ, TAR.GZ and ISO archives. On Windows, work across drives in two panes or tabs. Pair the apps for Wi-Fi or USB transfers.
 
 [Website](https://aminmigo88.github.io/Newexplorer/) · [Supported files and limits](#supported-files-and-limits) · [Installation](#installation) · [User guide](#usage) · [Technical documentation](#technical-documentation)
 
@@ -45,8 +45,8 @@
 - **Two independent panes or tabs** for local files, iCloud Drive, Photos and shared folders.
 - **Network access** over SMB, SFTP and WebDAV, plus Wi-Fi and USB transfers with Windows Companion.
 - **File tools** for searching, renaming, comparing folders, checking hashes and finding duplicates.
-- **Archives and viewers** for ZIP, 7z, RAR, DXF drawings, 3D models and more. See [supported operations](#locations).
-- **Windows Companion** works without an iPhone. Open **This PC** to browse drives in two panes or tabs, search subfolders, copy or move files, create and extract ZIP archives, and check file hashes.
+- **iPhone viewers** for archives, CAD drawings, 3D models, toolpaths, Markdown and code. See [supported operations](#locations).
+- **Windows Companion** — Open **This PC** to browse drives in two panes or tabs, search subfolders, copy or move files, create and extract ZIP archives, and check file hashes.
 
 ### Supported files and limits
 
@@ -83,13 +83,15 @@ NewExplorer also checks the file type reported by iOS. A recognized extension al
 
 | Location | Supported operations and limits |
 | --- | --- |
-| **This PC** without an iPhone | Manage local files across drives, search, calculate hashes and create or extract ZIP files. Local files open in the default Windows app for that extension. |
+| **This PC · Local files** | Manage files across drives, search and calculate hashes. Double-click any file, including .rar, .scad, .step or .stp, to launch the associated Windows app if installed. |
+| **This PC · ZIP archives** | Double-click a .zip to view its contents in the default Windows app. Right-click files or folders and choose **Compress to ZIP**, or right-click a ZIP and choose **Extract here**. Both commands run locally in Companion. |
+| **ZIP limits in Companion** | Extraction supports Store and Deflate. No encrypted ZIP extraction or ZIP64. To create and extract a ZIP in Companion, keep it under 4 GiB with fewer than 65,535 entries. |
 | **iPhone Files** when paired | The built-in viewer recognizes JPG, JPEG, PNG, GIF, WebP, BMP, MP4, M4V, MOV and WebM. Actual playback depends on WebView2 and available codecs. Save other files to the PC to open them. |
 | **Photos** when paired | Companion requests JPEG previews for photos and streams original videos. A video that cannot play in the window can still be saved to the PC. |
 
 ### Opening files on Windows
 
-In build 56, double-clicking a local file opens it in the default Windows app. For the [next Companion milestone](#companion-roadmap), I plan to bring the iPhone app’s file viewer and archive browser to Windows so you can open supported formats directly in Companion. Specialized viewers for 3D models, DXF and G-code are planned for later milestones.
+For the [next Companion milestone](#companion-roadmap), I plan to bring the iPhone app’s file viewer and archive browser to Windows so you can open supported formats directly in Companion. Specialized viewers for 3D models, OpenSCAD, DXF and G-code are planned for later milestones.
 
 ## Installation
 
@@ -489,8 +491,8 @@ I’m bringing the iPhone app’s features to Windows Companion in six milestone
 | --- | --- | --- |
 | 1 | PC explorer (This PC) | Done in build 54, rebuilt in the new window in build 55 |
 | 2 | Built-in viewer for file formats supported on iPhone, archive browsing and file tools | Next milestone |
-| 3 | 3D view | Not started |
-| 4 | 3D tools, OpenSCAD and export | Not started |
+| 3 | 3D view for STEP, STP, IGES, IGS, STL, 3MF and OBJ | Not started |
+| 4 | 3D tools, OpenSCAD (.scad) and export to STL, STEP and STP | Not started |
 | 5 | DXF and G-code | Not started |
 | 6 | Content search | Scope undecided |
 
