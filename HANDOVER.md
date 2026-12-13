@@ -15,11 +15,50 @@
 | 0.20.0 | Build 37 (`0.20.37`, `dev/build37`): Milestone 3 (Option C Hybrid) — first-class standard RFC 4918 WebDAV client in NewExplorer with automatic capability detection unlocking 4-stream parallel transfers, instant server-side search/measure/SHA-256 against the tiny portable zero-dependency Rust Windows companion (`Companion/` → `newexplorer-companion.exe`). |
 | 1.0.0 | Build 38 (`1.0.38`) → Build 39 (`1.0.39`, `dev/build38`): Milestone 4 — Bidirectional Wired USB-C Mode over Apple `usbmuxd` (Direction 1: browse/search/preview/save/ZIP iPhone Photos by real albums & iPhone Files from a zero-CLI Windows browser dashboard & WebDAV endpoint; Direction 2: browse Windows shared folder inside NewExplorer panes over a 6-stream pooled Reverse USB Tunnel with Wi-Fi off) + Zero-CLI Windows Companion System Tray app with one-click startup auto-launch (`HKCU\...\Run`) and visual PC folder picker; Build 39 fixes the >2 GB upload stall with constant-memory POSIX chunked streaming, idempotent per-chunk retries, single-handle Windows staged uploads, and periodic HTTP/1.1 keep-alive rotation. |
 
+## Companion roadmap (milestones 1 to 6)
+
+Agreed with Amine on 12 Dec 2026: bring the iPhone app's features to the Windows Companion (the PC window), milestone by milestone. These milestones are separate from the older SMB milestones 1 to 4 (Options A to C and USB-C, builds 31 to 39) in the table above.
+
+| Milestone | Scope | Status |
+| --- | --- | --- |
+| 1 | PC explorer: browse all PC drives in the Companion (two panes or tabs, search, copy and move with progress, ZIP and unzip, rename, delete, checksums, thumbnails) | Done in build 54 (C# WinUI 3), rebuilt as the **This PC** page of the Tauri window in build 55 (`Companion/src/pc_files.rs`, `jobs.rs`, `Companion/ui/`) |
+| 2 | Viewer, archives and tools: open files in the Companion like the iPhone viewer, browse archives, file tools | Next. Not started |
+| 3 | 3D view: STEP, IGES, STL, 3MF and OBJ in the Companion. Plan: reuse the iPhone's Open CASCADE (OCCT) C++ code | Not started |
+| 4 | 3D tools, OpenSCAD and export: measure and inspect, `.scad` with Customizer, export to STL, STEP and STP, as on the iPhone | Not started |
+| 5 | DXF and G-code viewers, as on the iPhone | Not started |
+| 6 | Content search on the PC | Waiting on Amine's answer. Proposed for the iPhone on 12 Dec: text in pictures (Vision OCR) and labels, plus an optional smart search model. His pick (both, labels only, or not now) is still open. Don't build it before he answers |
+
+Builds outside the plan, approved by Amine one at a time:
+- Build 55: the Companion window rewritten in Tauri 2 in his approved light design (he found WinUI 3 flat). Every later milestone builds on `Windows/Desktop/` and `Companion/ui/`, not the removed C# app.
+- Build 56: fixes from his build 55 test.
+- Build 57 (planned, not started): the iOS app redesigned in the Companion's style, with a background photo he picks. Show him a prototype first.
+
+Decisions:
+- The iPhone still sees only the shared folder; the PC explorer is for the person at the PC.
+- Ideas from rustyfiles (MIT) only; no code copied.
+- UI parts are built into the engine (`include_bytes`), so rebuild the engine after a UI change.
+
+Rules for every agent (Amine's rules and how we have worked):
+- Milestones 2 to 6 have only the scope above. Agree the details with Amine before starting each one.
+- Describe the plan and wait for his OK before building anything. Do only what he asks; no extra redesigns or changes.
+- One build at a time, on its own `dev/buildNN` branch based on the previous build. No PR and no merge to `main` until he says so.
+- Keep signing material, his bundle ID and tokens out of git (`BUNDLE_ID` is a GitHub secret only).
+- For each build, record in this file the problem he reported, its cause and the fix, and add a README version entry.
+
 ## Current work
 
 ### Build 56 (1.0.56) — fixes from Amine's build 55 test (`dev/build56`, based on `dev/build55`)
 
 Approved by Amine on 13 Dec 2026 ("Start build 56"). No PR and no merge until Amine decides. Build 57 is the iOS redesign in the Companion's style (background photo he picks); show a prototype first.
+
+Problem / cause (Amine's build 55 test, 13 Dec):
+1. Pictures outside Photos didn't show in the PC's iPhone Files viewer. Fix: the engine now fetches them the way Save to PC does.
+2. Transfer progress showed only on Home. Fix: the sidebar pill shows it on every page.
+3. My Music, My Pictures and My Videos wouldn't open. Cause: they are old Windows link folders that Windows blocks on purpose. He chose to keep them listed and open the real folders.
+4. The PIN over Wi-Fi got no answer, even after reinstalling and making a new PIN. Cause not proven: either the engine waited up to 300 s on a quiet Wi-Fi connection, or an old engine held port 8088 so the new one silently used another port. Both are now logged in `companion.log`; ask him for it if it happens again.
+5. The iPhone's PC Connection status glitched. Cause: the PC closes idle Wi-Fi connections after 50 s, all at about once, and the status dropped while new ones opened.
+6. 3D thumbnails were missing or wrong. Cause: models over 6,000 triangles were drawn with only every n-th triangle (broke his box.stl), and a thumbnail was dropped if its row scrolled away before it finished.
+7. Scrolling stuttered. Likely cause (unconfirmed): 3D thumbnails being drawn again after scrolling; they are now kept once made.
 
 - PIN over Wi-Fi: `open_iphone_get` waited 300 s for the iPhone's answer. Now 15 s for the answer (`IPHONE_ANSWER_WAIT`), then 120 s between pieces; the proxy waits 120 s. `PhoneTunnels::open_within` stops trying stale waiting connections 6 s past its wait. The UI shows "Checking the PIN…" and aborts after 35 s.
 - Log: `nxlog.rs` writes `companion.log` beside config.json (start, ports that couldn't be opened, including the Wi-Fi port falling back to a spare port, PIN checks, stale Wi-Fi connections, failed pictures). The window adds its own lines.
@@ -33,6 +72,10 @@ Approved by Amine on 13 Dec 2026 ("Start build 56"). No PR and no merge until Am
 ### Build 55 (1.0.55) — Companion window rewritten in Tauri 2, Wi-Fi flicker fix (`dev/build55`, based on `dev/build54`)
 
 Approved by Amine on 13 Dec 2026 ("Start build 55"), after he approved the light design prototype and spec. He found the WinUI 3 window flat and classic. No PR and no merge until Amine decides. The icon change was dropped; the current icons stay.
+
+Problem / cause:
+- Amine found the WinUI 3 window flat and classic, so he chose Tauri and approved a light design.
+- His video: the iPhone's PC Connection status flipped from Connected to "Connecting…" for a moment while the PC loaded many thumbnails over Wi-Fi. Cause: `PhoneWiFiLink.publishReady()` showed `.connecting` when no waiting connection was left, even though busy connections were still working.
 
 - `Windows/Desktop/`: Tauri 2 window (`NewExplorerCompanion.exe`, Rust + WebView2), replacing the C# WinUI 3 app (removed with `Windows/global.json`). It starts the engine when needed, shows a local splash, then loads the engine's `/app/` page. Desktop Acrylic only on Windows 11 with transparency on (registry checked every 2 s, the page told through `window.nxNative`); DWM round corners; native resize, snap and shadow; one instance (`--page` on a second start switches page through `window.nxGo`). Cross-check here with `cargo check --target x86_64-pc-windows-gnu`.
 - `Companion/ui/` (`index.html`, `app.css`, `app.js`, Inter): the approved screens, served by the engine at `/app/` (built in with `include_bytes`, so rebuild the engine after a UI change). Sounds play only after the engine reports the event. Settings: Sounds and Appearance, saved in `%APPDATA%\NewExplorer\ui-settings.json` (`/_nx_ui/ui-settings`).
@@ -49,6 +92,10 @@ Open:
 
 Approved by Amine on 12 Dec 2026 ("Start build 54"), milestone 1 of 6 for bringing iPhone features to the Companion (2 viewer/archives/tools, 3 3D view, 4 3D tools/SCAD/export, 5 DXF and G-code, 6 content search). No PR and no merge until Amine decides.
 
+Problem / cause:
+- No reported problem: milestone 1 is a new feature.
+- Also on this branch (13 Dec): `LocationChoiceTests` photo-folders test, folder-picker test and `ActionLineTests/testWaitingActionsStartInOrder` sometimes fail on the GitHub Mac runner (Apple's Files picker drops the pick; timing on a busy runner). Amine chose "Make them warnings": `.github/workflows/simulator.yml` reports them as warnings and fails on any other test.
+
 - `Windows/NewExplorerCompanion/PcFiles.cs`: `PcFs` (drives and places, listing, sorted like Explorer via `StrCmpLogicalW`, subfolder search capped at 500, unique names, ZIP/unzip with temp names, Recycle Bin via `SHFileOperation`, SHA-256/MD5) and `PcSettings` (`%APPDATA%\NewExplorer\pc-explorer.json`: tabs, tab, hidden, each pane's path and sort).
 - `PcPage.cs`: `PcRow` (Windows thumbnails via `StorageFile.GetThumbnailAsync`, 4 at a time, only for rows in view), `PcPane` (Back, Up, breadcrumb, Go to, ⋯ menu, search, keys) and `PcPage` (two panes or tabs, page clipboard, copy/move engine with `.NX-` temp names, Replace keeps the old item as `.NX-old-` until the new one is named, 4 MB chunks, progress with speed and time left, Cancel).
 - `MainWindow.cs`: **This PC** in the menu (`--page pc`). `FilesPage.cs`: `CanReceive`, `Destination`, `Receive` for Send to iPhone (files only, like drag and drop).
@@ -59,6 +106,11 @@ Approved by Amine on 12 Dec 2026 ("Start build 54"), milestone 1 of 6 for bringi
 ### Build 53 (1.0.53) — plug icon until connected, nothing starts by itself (`dev/build53`, based on `dev/build52`)
 
 Approved by Amine on 12 Dec 2026 after testing build 52 ("Start build 53"). No PR and no merge until Amine decides.
+
+Problem / cause (Amine's build 52 test):
+- He wanted a plug icon until something is connected.
+- Opening the USB Cable Mode screen turned Wi-Fi on by itself. Cause: `USBModeSheet` called `refreshWiFiLink()` on appear, and the Wi-Fi switch was saved between launches.
+- Wi-Fi didn't connect that day, which was expected: he was outside, on another network than the PC.
 
 What changed:
 - `USBBridgeStatusText.icon`: `powerplug` until connected, `cable.connector.horizontal` for USB, `wifi` when the Wi-Fi link is ready. Used by the Browser top button and the `USBModeSheet` status row; grey until connected, green after.
@@ -72,6 +124,11 @@ Open:
 ### Build 52 (1.0.52) — Wi-Fi switch without USB, faster Wi-Fi thumbnails, steady "browsing" pill (`dev/build52`, based on `dev/build51`)
 
 Approved by Amine on 12 Dec 2026 after testing build 51 ("Start build 52"). No PR and no merge until Amine decides.
+
+Problem / cause (Amine's build 51 test, 7 fixes; his exact words aren't recorded, so this list is taken from the changes and is unconfirmed):
+- Wi-Fi browsing only worked after Start USB Cable Mode. Cause: the iPhone's HTTP server started only with the USB part.
+- Thumbnails over Wi-Fi were slow. Cause: the Companion didn't wait for a fresh iPhone connection, and Photos thumbnails asked iCloud first.
+- The "browsing this PC" pill came and went. Cause: the Companion forgot a Wi-Fi visitor between pings.
 
 What changed:
 - `USBBridgeService`: the local HTTP server is shared (`ensureHTTPServer`, `stopHTTPServerIfUnused`); `start()`/`stop()` are only the USB part (reverse tunnel); `refreshWiFiLink()` starts the server and `PhoneWiFiLink` by itself when the switch is on; `stopAll()`. Screen wake lock follows the server. `USBModeSheet` no longer auto-starts on appear; PIN section shows when `isServing`; `USBBridgeStatusText` top line.
@@ -89,6 +146,12 @@ Open:
 
 Approved by Amine on 12 Dec 2026 after testing build 50 ("QR code is even better we go for it", "Yes for send button"). No PR and no merge until Amine decides.
 
+Problem / cause (Amine's build 50 test):
+- The PC stayed "Waiting for iPhone" over Wi-Fi. Causes found: the iPhone's Wi-Fi switch showed only after Start USB Cable Mode (`if bridge.isRunning`), and the link needs a saved Companion over https with its certificate pinned. Which step failed for him wasn't confirmed.
+- The pairing token was hard to type. Cause: upper case with dashes, typed into a hidden password field, matched exactly. He chose QR pairing ("QR code is even better").
+- Long-press Send sent only the pressed file, not all ticked files. He also chose a Send button in the selection bar.
+- The Connect sheet's help text was out of date.
+
 What changed:
 - Companion `server.rs` `token_matches`: ignores dashes, spaces and case (Bearer, Basic password, `x-newexplorer-token`). `phone_tunnel.rs` keeps recent Wi-Fi visitors (45 s); status adds `wifi_visitors`.
 - Windows `Qr.cs` (QRCoder 1.6.0, MIT): `nxcompanion://pair?v=1&url=…&token=…&fp=<64 hex>&name=…`; `HomePage` Wi-Fi card shows the QR and a "browsing this PC" pill.
@@ -102,6 +165,8 @@ Open:
 ### Build 50 (1.0.50) — native Windows Companion window, one setup file, Wi-Fi browsing of the iPhone (`dev/build50`, based on `dev/build49`)
 
 Approved by Amine on 11 Dec 2026 ("Start build 50"). Build 49 is still being tested on his iPhone; no PR and no merge until Amine decides.
+
+Problem / cause: no reported problem. New features Amine approved ("Start build 50"); his exact request isn't recorded here.
 
 What changed:
 - `Windows/NewExplorerCompanion/` (replaced in build 55 by `Windows/Desktop/`): C# .NET 8 WinUI 3 app (Windows App SDK 1.7, unpackaged, self-contained), UI built in code (`HomePage`, `PhotosPage`, `FilesPage`, `SettingsPage`, `TransferQueue`). It talks to the Rust engine's dashboard API on `127.0.0.1:<ui_port>` with the dashboard cookie, and starts the engine (`--background`) when it isn't running. The engine's tray **Open** starts `NewExplorerCompanion.exe --ui-url …` when it sits beside the engine, else the old webview window.
@@ -118,6 +183,10 @@ Open:
 ### Build 49 (1.0.49) — review fixes, lasting measure picks, measure picture, Companion HTTPS (`dev/build49`, based on `dev/build48`)
 
 Approved by Amine on 11 Dec 2026 after the code review: all fixes except 9 and 10 (left for later), feature 4 (measure picture) and lasting measure picks; features 2 (Compare & Sync) and 5 (circle centre distance) were already in the app. No PR and no merge until Amine decides.
+
+Problem / cause:
+- Amine on build 48: measure picks lit up briefly and didn't stay. Likely causes: a long press wasn't treated as a tap, so nothing was picked on release; Circle drew its marks on a node that `clearMeasurement` had detached. He asked that picks stay until a tap off the model.
+- The code review (11 Dec, read only) found: the Companion over Wi-Fi was plain http (token and files readable on the network), SFTP sent one request at a time, Photos export state read across threads, Swift 6 warnings, three Keychain helpers, slow `screenEdges` on big models, no cap on Companion connections. He left fixes 9 (split big files) and 10 (rename per-build tests) for later.
 
 What changed:
 - Review fixes: `SFTPPipeline` (several requests in flight), Photos export state, `DeviceFinder` and `LANBenchmark` timeouts, SMB test mock lock, `KeychainStore` replaces the three Keychain helpers (service names unchanged), `ActionLine`, faster `MeshMeasure.screenEdges`, Companion connection cap (64, then 503).
@@ -387,6 +456,8 @@ Owner approved both USB directions with zero-CLI Windows UX initially as `1.0.38
 
 ### Build 37 (0.20.37) · Hybrid WebDAV + Portable Fast Companion (Milestone 3 / Option C, `dev/build37`)
 
+Amine's results on his iPhone and PC for this build aren't recorded here; only CI results are.
+
 Owner requested starting Milestone 3 (`"Start milestone 3"`), implemented as **`0.20.37` (build `37`)** on `dev/build37` stacked cleanly on `dev/build36` (so the build includes both Milestone 2 pure-Rust SMB2/3 and Milestone 3 Hybrid WebDAV + Fast Companion while keeping PR #34 untouched in draft).
 
 - **Portable zero-dependency Rust Companion (`Companion/Cargo.toml`, `Companion/src/{crypto,protocol,fs_ops,server,main}.rs`)**:
@@ -422,6 +493,8 @@ Owner requested starting Milestone 3 (`"Start milestone 3"`), implemented as **`
 
 ### Build 36 (0.19.36) · Pure-Rust `vdavid/smb2` SMB2/3 engine (Milestone 2 / Option B, `dev/build36`)
 
+Amine's results on his iPhone and PC for this build aren't recorded here; only CI results are.
+
 Owner approved merging Build 35 (`0.18.35`) to `main` and implementing Milestone 2 (Option B) as **`0.19.36` (build `36`)** on `dev/build36`.
 
 - **Pure-Rust SMB2/3 static library (`RustSMB/Cargo.toml`, `RustSMB/include/nx_smb_rust.h`, `RustSMB/src/lib.rs`, `Scripts/build_rust_smb.sh`)**:
@@ -450,6 +523,8 @@ Owner approved merging Build 35 (`0.18.35`) to `main` and implementing Milestone
   - Also test normal browsing, large file copy (both directions), folder creation, rename, delete, and mid-transfer Cancel + recovery under **Rust (smb2)**. Keep PR #34 in draft until owner approval; revert `.github/workflows/simulator.yml` IPA branch gate back to `main` only before merging.
 
 ### Build 35 (0.18.35) · Power features across Dual-Pane, Archives, Editor, CAD/3D/DXF/G-code, SFTP, SMB & Media (merged to `main`)
+
+Amine's results on his iPhone and PC for this build aren't recorded here; only CI results are.
 
 Owner approved merging `0.18.35` (build `35`) into `main` via [PR #33](https://github.com/aminmigo88/Newexplorer/pull/33) and starting `0.19.36` (build `36`, Milestone 2 / Option B pure-Rust `vdavid/smb2` engine).
 
@@ -483,6 +558,8 @@ Owner approved merging `0.18.35` (build `35`) into `main` via [PR #33](https://g
   - Owner approved merging `0.18.35` to `main` and requested starting `0.19.36` (build `36`).
 
 ### Build 34 (0.18.34) · Navigation state preservation, file-type icons & preview badges, persistent sorting, and quick wins (merged to `main`)
+
+Amine's results on his iPhone and PC for this build aren't recorded here; only CI results are.
 
 Owner approved merging `0.18.34` (build `34`) into `main` via [PR #32](https://github.com/aminmigo88/Newexplorer/pull/32) after device verification on iPhone 17 Pro Max (iOS 27.2.1, KravaSigner).
 
@@ -740,6 +817,8 @@ Amine approved merging stacked PRs [#18](https://github.com/aminmigo88/Newexplor
 - **Physical device results**: Amine confirmed on iPhone 17 Pro Max (iOS 27.2.1) that incoming preview/archive browsing, text editor, checksums, local case-only rename, and multi-selection delete worked; Windows share was not tested yet; Storage review needed Place-root support and multi-select batch deletion (addressed in build 22).
 
 ## Prior milestones
+
+Builds 1 to 18 are recorded only as short README entries. The problems Amine found and their causes weren't written down then and can't be confirmed now.
 
 ### v0.14.0 (merged to `main` at `d468d68`, build 20)
 

@@ -360,6 +360,19 @@ Notes:
 - Undo after Delete covers deletes and renames only, not moves.
 - In 3D, lines are thin and solid: dashes and line widths show only in 2D, and a DXF drawing shows only its first 2,000 fills and 1,000 texts. DXF 3D solids, multileaders and DWG files can't be shown, and IGES colors aren't used.
 
+## Companion roadmap
+
+Agreed with Amine on 12 Dec 2026: bring the iPhone app's features to the Windows Companion in 6 milestones. The full plan, status and decisions are in [HANDOVER.md](HANDOVER.md#companion-roadmap-milestones-1-to-6).
+
+| Milestone | Scope | Status |
+| --- | --- | --- |
+| 1 | PC explorer (This PC) | Done in build 54, rebuilt in the new window in build 55 |
+| 2 | Viewer, archives and tools | Next, not started |
+| 3 | 3D view | Not started |
+| 4 | 3D tools, OpenSCAD and export | Not started |
+| 5 | DXF and G-code | Not started |
+| 6 | Content search | Waiting on Amine's answer |
+
 ## Version history
 
 ### 1.0.56 (build 56) — development candidate
@@ -629,6 +642,12 @@ Includes build 24’s OpenSCAD viewer and exports. Editor and Customizer saves c
   - Long-pressing a row and choosing **Delete…** targets only that row without overwriting existing multi-selection ticks.
   - Subfolder search (**Subfolders**) groups swipeable viewer neighbours by actual folder identity instead of display note text, **Send to** skips the same SMB folder when open in both panes, and archive/Photos → SMB copies count transfer progress bytes once instead of twice.
 
+### 0.15.0 (build 21, superseded by build 22)
+
+- **Preview now & Browse archive** for files opened from other apps, a plain-text, config and G-code viewer and editor, a Storage review you can act on (largest files, tap to preview, delete), and SHA-256 / MD5 checksums in ⓘ Info.
+- Fixed: case-only renames on APFS and Windows shares, row **Delete…** no longer clears ticked rows, subfolder search viewer grouping, **Send to** the same Windows folder, and double-counted progress when copying from archives or Photos to a share.
+- Amine's iPhone test: all of the above worked; Storage review still needed the On My iPhone and iCloud Drive roots and deleting many items at once, which build 22 added.
+
 ### 0.14.0 (build 20)
 
 - Fixed: opening, copying from or extracting RAR and other browsable archives containing non-ASCII UTF-8 entry names (such as `™` or `—`) failed on iPhone with `LibArchive.ArchiveError error 11`. Archive browsing, selective unpacking and extraction now read UTF-8 headers directly through `CArchive` in a single pass and check purgeable-aware APFS capacity for large archives.
@@ -636,6 +655,11 @@ Includes build 24’s OpenSCAD viewer and exports. Editor and Customizer saves c
 - Paste or Send while another transfer runs to queue work in order. Tap Queued to remove a waiting transfer. The active transfer has its own Cancel button. Waiting jobs are kept for this app session.
 - Long-press a local 7z file and choose Extract here. Use Extract with password for encrypted 7z and ZIP files. Extraction publishes a new folder after the complete archive succeeds.
 - Open Settings → SFTP connection to browse a server, download into App files or upload a file. Use password authentication and paste the server’s OpenSSH host public key from a trusted source.
+
+### 0.14.0 (build 19, superseded by build 20)
+
+- Favorites, extra tabs, a transfer queue for this app session, plain and encrypted 7z and ZIP extraction, and an SFTP browser.
+- Amine's iPhone test: a RAR file with non-ASCII names (such as `™`) failed to open with `LibArchive.ArchiveError error 11`, which build 20 fixed.
 
 ### 0.13.0 (build 18)
 
