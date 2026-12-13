@@ -375,7 +375,7 @@ Agreed with Amine on 12 Dec 2026: bring the iPhone app's features to the Windows
 
 ## Version history
 
-Build 56 (1.0.56) was merged into `main` on 13 Dec 2026, bringing in builds 36 to 56. Each of those builds is kept as a git tag (`build36`, `build37`, `build39`, `build40` … `build56`).
+Build 56 (1.0.56) was merged into `main` on 13 Dec 2026, bringing in builds 36 to 56.
 
 ### 1.0.56 (build 56)
 

@@ -41,13 +41,13 @@ Decisions:
 Rules for every agent (Amine's rules and how we have worked):
 - Milestones 2 to 6 have only the scope above. Agree the details with Amine before starting each one.
 - Describe the plan and wait for his OK before building anything. Do only what he asks; no extra redesigns or changes.
-- One build at a time, on its own `dev/buildNN` branch made from `main` (next: `dev/build57`). No PR and no merge to `main` until he says so. After he says to merge, fast-forward `main`, tag the build (`buildNN`) and delete its branch.
+- One build at a time, on its own `dev/buildNN` branch made from `main` (next: `dev/build57`). No PR and no merge to `main` until he says so. After he says to merge, fast-forward `main`.
 - Keep signing material, his bundle ID and tokens out of git (`BUNDLE_ID` is a GitHub secret only).
 - For each build, record in this file the problem he reported, its cause and the fix, and add a README version entry.
 
 ## Current work
 
-Repository layout since 13 Dec 2026: `main` is build 56 (1.0.56), merged on Amine's word ("Merge 56 to main and clean the mess"). It is the only branch. Every earlier build is a tag: `build36`, `build37`, `build39` (was branch `dev/build38`), `build40` (`dev/build40-ui`), `build41`, `build42` (`dev/build42-companion`), `build43` (`dev/build43-premium`), `build44` … `build56`. The branch names in the build notes below are those tags now. Draft PRs #34 to #39 were closed (their work is in `main`). CI builds the IPA and setup file on `main` and on any `dev/build*` branch; the artifact names still carry the version, so bump it with every build. Build 56 had not yet been tested on Amine's PC and iPhone when it was merged.
+Repository layout since 13 Dec 2026: `main` is build 56 (1.0.56), merged on Amine's word ("Merge 56 to main and clean the mess"). Every commit of the old build branches (`dev/build36` … `dev/build56`) is in `main`, so those branches hold nothing extra; Amine may delete them. `tmp/b41-picker-check` holds only 3 throwaway picker experiments and can go. Draft PRs #34 to #39 were closed (their work is in `main`). CI builds the IPA and setup file on `main` and on any `dev/build*` branch; the artifact names still carry the version, so bump it with every build. Build 56 had not yet been tested on Amine's PC and iPhone when it was merged.
 
 ### Build 56 (1.0.56) — fixes from Amine's build 55 test (`dev/build56`, based on `dev/build55`)
 
