@@ -94,6 +94,7 @@ struct UiSession {
     port: u16,
     pin: RwLock<Option<String>>,
     save: Mutex<Option<Arc<Mutex<SaveProgress>>>>,
+    jobs: crate::jobs::SharedJobs,
 }
 
 // Only explicit Save to PC jobs enter this meter; preview/range reads do not.
@@ -181,6 +182,7 @@ impl UsbBridge {
             port: ui_addr.port(),
             pin: RwLock::new(None),
             save: Mutex::new(None),
+            jobs: crate::pc_files::new_jobs(),
         });
         let shutdown = Arc::new(AtomicBool::new(false));
         let status = Arc::new(RwLock::new(UsbStatusSnapshot::default()));
@@ -616,7 +618,8 @@ fn ui_request_allowed(head: &HttpRequestHead, ui: &UiSession) -> Result<(), &'st
             return Err("Requests from other websites are not allowed.");
         }
     }
-    let page = head.method == "GET" && (head.path == "/" || head.path == "/index.html");
+    let page = head.method == "GET"
+        && (head.path == "/" || head.path == "/index.html" || head.path == "/app" || head.path.starts_with("/app/"));
     let cross_site = head
         .header("sec-fetch-site")
         .map(|v| v.trim().eq_ignore_ascii_case("cross-site"))
@@ -679,7 +682,52 @@ fn handle_ui_connection(
         return proxy_to_iphone(&head, suffix, &mut reader, &mut writer, &cfg, &status, true, None);
     }
 
-    // 2. Local Companion Dashboard & Control Endpoints.
+    // 2. The Companion window (Tauri) and its engine routes.
+    if head.method == "GET" && (head.path == "/app" || head.path.starts_with("/app/")) {
+        let _ = read_small_body(&mut reader, &head);
+        return serve_app_asset(&mut writer, &head.path, &ui);
+    }
+    if head.method == "PUT" && head.path == "/_nx_ui/pc/write" {
+        let r = crate::pc_files::receive_upload(&head, &mut reader);
+        return write_reply(&mut writer, r);
+    }
+    if head.path.starts_with("/_nx_ui/pc/") {
+        let body = read_small_body(&mut reader, &head)?;
+        let r = crate::pc_files::route(&head, &body, &ui.jobs);
+        return write_reply(&mut writer, r);
+    }
+    if head.path == "/_nx_ui/jobs" || head.path.starts_with("/_nx_ui/jobs/") {
+        let body = read_small_body(&mut reader, &head)?;
+        let r = crate::pc_files::jobs_route(&head, &body, &ui.jobs);
+        return write_reply(&mut writer, r);
+    }
+    if head.path == "/_nx_ui/ui-settings" {
+        let body = read_small_body(&mut reader, &head)?;
+        let file = crate::config::AppConfig::default_config_path().with_file_name("ui-settings.json");
+        let r = crate::pc_files::ui_settings_route(&head, &body, Some(&file));
+        return write_reply(&mut writer, r);
+    }
+    if head.method == "GET" && head.path == "/_nx_ui/pair-qr" {
+        let _ = read_small_body(&mut reader, &head);
+        return match pairing_qr_svg(&cfg) {
+            Some(svg) => write_resp(&mut writer, 200, "OK", "image/svg+xml", svg.as_bytes(), &[("Cache-Control", "no-store")]),
+            None => write_resp(&mut writer, 404, "Not Found", "text/plain; charset=utf-8", b"Wi-Fi pairing isn't ready yet.", &[]),
+        };
+    }
+    if head.method == "POST" && head.path == "/_nx_ui/send-to-iphone" {
+        let body = read_small_body(&mut reader, &head)?;
+        let pin = session_pin(&ui, &head);
+        let r = start_send_to_iphone(&body, &cfg, &status, pin, &ui.jobs);
+        return write_reply(&mut writer, r);
+    }
+    if head.method == "POST" && head.path == "/_nx_ui/zip-from-iphone" {
+        let body = read_small_body(&mut reader, &head)?;
+        let pin = session_pin(&ui, &head);
+        let r = start_zip_from_iphone(&body, &cfg, &status, pin, &ui.jobs);
+        return write_reply(&mut writer, r);
+    }
+
+    // 3. Local Companion Dashboard & Control Endpoints (the build 54 page, kept as the fallback window).
     match (head.method.as_str(), head.path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => {
             let _ = read_small_body(&mut reader, &head);
@@ -1722,6 +1770,313 @@ fn encode_query_component(raw: &str) -> String {
     out
 }
 
+
+// MARK: - Companion window (build 55)
+
+const APP_INDEX: &[u8] = include_bytes!("../ui/index.html");
+const APP_CSS: &[u8] = include_bytes!("../ui/app.css");
+const APP_JS: &[u8] = include_bytes!("../ui/app.js");
+const APP_FONT: &[u8] = include_bytes!("../ui/Inter.woff2");
+
+fn serve_app_asset(writer: &mut TcpStream, path: &str, ui: &UiSession) -> io::Result<()> {
+    let (ctype, body): (&str, &[u8]) = match path {
+        "/app" | "/app/" | "/app/index.html" => ("text/html; charset=utf-8", APP_INDEX),
+        "/app/app.css" => ("text/css; charset=utf-8", APP_CSS),
+        "/app/app.js" => ("text/javascript; charset=utf-8", APP_JS),
+        "/app/Inter.woff2" => ("font/woff2", APP_FONT),
+        _ => return write_resp(writer, 404, "Not Found", "text/plain; charset=utf-8", b"Not Found", &[]),
+    };
+    if path == "/app" {
+        return write_resp(writer, 301, "Moved Permanently", "text/plain; charset=utf-8", b"", &[("Location", "/app/")]);
+    }
+    let cookie = format!("{UI_COOKIE}={}; Path=/; HttpOnly; SameSite=Strict", ui.secret);
+    let mut extra: Vec<(&str, &str)> = vec![("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff")];
+    if ctype.starts_with("text/html") {
+        extra.push(("Set-Cookie", cookie.as_str()));
+        extra.push(("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost; frame-ancestors 'none'"));
+    }
+    write_resp(writer, 200, "OK", ctype, body, &extra)
+}
+
+fn write_reply(writer: &mut TcpStream, r: crate::pc_files::Reply) -> io::Result<()> {
+    write_resp(writer, r.code, r.reason(), r.content_type, &r.body, &[("Cache-Control", "no-store")])
+}
+
+/// nxcompanion://pair?v=1&url=…&token=…&fp=…&name=…, the link NewExplorer on the iPhone scans.
+fn pairing_link(cfg: &UsbBridgeConfig) -> Option<String> {
+    if !cfg.lan_url.to_ascii_lowercase().starts_with("https://") || cfg.lan_token.is_empty() {
+        return None;
+    }
+    let fp: String = cfg.lan_fingerprint.chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_ascii_uppercase();
+    Some(format!(
+        "nxcompanion://pair?v=1&url={}&token={}&fp={}&name={}",
+        encode_query_component(&cfg.lan_url),
+        encode_query_component(&cfg.lan_token),
+        fp,
+        encode_query_component(&cfg.hostname)
+    ))
+}
+
+fn pairing_qr_svg(cfg: &UsbBridgeConfig) -> Option<String> {
+    let link = pairing_link(cfg)?;
+    let code = qrcode::QrCode::with_error_correction_level(link.as_bytes(), qrcode::EcLevel::M).ok()?;
+    Some(
+        code.render::<qrcode::render::svg::Color>()
+            .min_dimensions(232, 232)
+            .quiet_zone(true)
+            .dark_color(qrcode::render::svg::Color("#1d1d1f"))
+            .light_color(qrcode::render::svg::Color("#ffffff"))
+            .build(),
+    )
+}
+
+/// One small request to NewExplorer on the iPhone; returns the status code and the body.
+fn iphone_call(cfg: &UsbBridgeConfig, link: IphoneLink, pin: &str, method: &str, target: &str) -> Result<(u16, Vec<u8>), String> {
+    let mut s = connect_iphone(cfg, link)?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(60)));
+    let req = format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-NX-Pin: {pin}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    read_iphone_answer(BufReader::new(s))
+}
+
+fn read_iphone_answer<R: Read>(mut reader: BufReader<R>) -> Result<(u16, Vec<u8>), String> {
+    let mut line = String::new();
+    reader.read_line(&mut line).map_err(|e| e.to_string())?;
+    let code = line.split_whitespace().nth(1).and_then(|c| c.parse::<u16>().ok()).unwrap_or(502);
+    let mut len: Option<usize> = None;
+    loop {
+        let mut h = String::new();
+        let n = reader.read_line(&mut h).map_err(|e| e.to_string())?;
+        if n == 0 || h == "\r\n" || h == "\n" {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                len = v.trim().parse().ok();
+            }
+        }
+    }
+    let mut body = Vec::new();
+    match len {
+        Some(n) => {
+            body.resize(n.min(1 << 20), 0);
+            reader.read_exact(&mut body).map_err(|e| e.to_string())?;
+        }
+        None => {
+            let _ = reader.take(1 << 20).read_to_end(&mut body);
+        }
+    }
+    Ok((code, body))
+}
+
+fn iphone_join(folder: &str, name: &str) -> String {
+    let f = folder.trim_end_matches('/');
+    if f.is_empty() { format!("/{name}") } else { format!("{f}/{name}") }
+}
+
+fn not_connected() -> crate::pc_files::Reply {
+    crate::pc_files::Reply { code: 503, content_type: "text/plain; charset=utf-8", body: b"NewExplorer on the iPhone is not connected.".to_vec() }
+}
+
+fn bad(msg: &str) -> crate::pc_files::Reply {
+    crate::pc_files::Reply { code: 400, content_type: "text/plain; charset=utf-8", body: msg.as_bytes().to_vec() }
+}
+
+fn started(id: &str) -> crate::pc_files::Reply {
+    crate::pc_files::Reply { code: 200, content_type: "application/json; charset=utf-8", body: format!("{{\"id\":{}}}", json_escape(id)).into_bytes() }
+}
+
+/// Copies files and folders from this PC into a folder on the iPhone, one file at a time.
+fn start_send_to_iphone(
+    body: &[u8],
+    cfg: &Arc<UsbBridgeConfig>,
+    status: &Arc<RwLock<UsbStatusSnapshot>>,
+    pin: String,
+    jobs: &crate::jobs::SharedJobs,
+) -> crate::pc_files::Reply {
+    let Some(link) = current_connected_device(status) else { return not_connected() };
+    let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let root = v["root"].as_str().unwrap_or("").to_string();
+    let folder = v["folder"].as_str().unwrap_or("/").to_string();
+    let files: Vec<PathBuf> = v["files"].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(PathBuf::from)).collect()).unwrap_or_default();
+    if root.is_empty() || files.is_empty() {
+        return bad("Nothing was selected.");
+    }
+    let what = if files.len() == 1 {
+        format!("“{}”", files[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+    } else {
+        format!("{} items", files.len())
+    };
+    let job = jobs.start("upload", &format!("Sending {what} to your iPhone"));
+    let id = job.id.clone();
+    let cfg = cfg.clone();
+    thread::spawn(move || {
+        // Flatten into (pc file, iPhone folder) pairs, creating folders first.
+        let mut plan: Vec<(PathBuf, String, u64)> = Vec::new();
+        let mut folders: Vec<String> = Vec::new();
+        fn walk(p: &Path, dest: &str, plan: &mut Vec<(PathBuf, String, u64)>, folders: &mut Vec<String>) {
+            let Ok(meta) = fs::metadata(p) else { return };
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if meta.is_dir() {
+                let sub = iphone_join(dest, &name);
+                folders.push(sub.clone());
+                if let Ok(rd) = fs::read_dir(p) {
+                    let mut kids: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                    kids.sort();
+                    for k in kids {
+                        walk(&k, &sub, plan, folders);
+                    }
+                }
+            } else {
+                plan.push((p.to_path_buf(), dest.to_string(), meta.len()));
+            }
+        }
+        for f in &files {
+            walk(f, &folder, &mut plan, &mut folders);
+        }
+        job.set_totals(plan.len(), plan.iter().map(|p| p.2).sum());
+        let res = (|| -> Result<usize, String> {
+            for f in &folders {
+                job.checkpoint().map_err(|_| "Cancelled".to_string())?;
+                let target = format!("/_nx_usb/files/mkdir?root={}&path={}", encode_query_component(&root), encode_query_component(f));
+                let (code, body) = iphone_call(&cfg, link, &pin, "POST", &target)?;
+                if !(200..300).contains(&code) && code != 409 {
+                    return Err(String::from_utf8_lossy(&body).trim().to_string());
+                }
+            }
+            let count = plan.len();
+            for (i, (path, dest, size)) in plan.iter().enumerate() {
+                job.checkpoint().map_err(|_| "Cancelled".to_string())?;
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                job.set_item(&name, i + 1);
+                let upload_job = generate_hex_id().unwrap_or_default();
+                let target = format!(
+                    "/_nx_usb/files/upload?root={}&path={}&overwrite=1&job={}&index={}&count={}",
+                    encode_query_component(&root),
+                    encode_query_component(&iphone_join(dest, &name)),
+                    upload_job,
+                    i + 1,
+                    count
+                );
+                let mut s = connect_iphone(&cfg, link)?;
+                let _ = s.set_read_timeout(Some(Duration::from_secs(300)));
+                let _ = s.set_write_timeout(Some(Duration::from_secs(120)));
+                let req = format!("PUT {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-NX-Pin: {pin}\r\nContent-Type: application/octet-stream\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n");
+                s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+                let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
+                let mut buf = vec![0u8; 1 << 20];
+                let mut sent = 0u64;
+                while sent < *size {
+                    if job.checkpoint().is_err() {
+                        drop(s);
+                        let _ = iphone_call(&cfg, link, &pin, "POST", &format!("/_nx_usb/upload-cancel?job={upload_job}"));
+                        return Err("Cancelled".into());
+                    }
+                    let want = ((*size - sent) as usize).min(buf.len());
+                    let n = f.read(&mut buf[..want]).map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        return Err(format!("“{name}” got shorter while it was being sent."));
+                    }
+                    s.write_all(&buf[..n]).map_err(|_| "The iPhone stopped answering.".to_string())?;
+                    sent += n as u64;
+                    job.add_bytes(n as u64);
+                }
+                let _ = s.flush();
+                let (code, body) = read_iphone_answer(BufReader::new(s))?;
+                if !(200..300).contains(&code) {
+                    let msg = String::from_utf8_lossy(&body).trim().to_string();
+                    return Err(if msg.is_empty() { format!("The iPhone refused “{name}” (HTTP {code}).") } else { msg });
+                }
+            }
+            Ok(count)
+        })();
+        match res {
+            Ok(n) => job.finish_ok(format!("{{\"files\":{n},\"root\":{},\"folder\":{}}}", json_escape(&root), json_escape(&folder))),
+            Err(_) if job.cancelled() => job.finish_cancelled(),
+            Err(e) => job.finish_err(&e),
+        }
+    });
+    started(&id)
+}
+
+/// Saves photos and files from the iPhone into one ZIP file on this PC.
+fn start_zip_from_iphone(
+    body: &[u8],
+    cfg: &Arc<UsbBridgeConfig>,
+    status: &Arc<RwLock<UsbStatusSnapshot>>,
+    pin: String,
+    jobs: &crate::jobs::SharedJobs,
+) -> crate::pc_files::Reply {
+    let Some(link) = current_connected_device(status) else { return not_connected() };
+    let text = String::from_utf8_lossy(body).into_owned();
+    let items = match parse_pull_items(&text) {
+        Ok(list) if !list.is_empty() => list,
+        _ => return bad("No items selected."),
+    };
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    let dest = PathBuf::from(v["dest"].as_str().unwrap_or(""));
+    let Some(dir) = dest.parent().filter(|d| d.is_dir()).map(Path::to_path_buf) else {
+        return bad("Choose a folder on this PC for the ZIP.");
+    };
+    let fname = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let Some(fname) = crate::pc_files::clean_name(&fname) else { return bad("That ZIP name can't be used on Windows.") };
+    let dest = crate::pc_files::unique_in(&dir, &fname, false);
+    let job = jobs.start("zip", &format!("Saving {} from your iPhone as {}", if items.len() == 1 { "1 item".to_string() } else { format!("{} items", items.len()) }, fname));
+    let id = job.id.clone();
+    let cfg = cfg.clone();
+    thread::spawn(move || {
+        job.set_totals(items.len(), 0);
+        let stage = dir.join(format!(".NX-{}.part", generate_hex_id().unwrap_or_default()));
+        let res = (|| -> io::Result<usize> {
+            let file = io::BufWriter::with_capacity(1 << 20, fs::File::create(&stage)?);
+            let mut zip = crate::pc_files::ZipWriter::new(file);
+            let mut used: HashMap<String, usize> = HashMap::new();
+            let mut done = 0;
+            for (i, item) in items.iter().enumerate() {
+                job.checkpoint().map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "Cancelled"))?;
+                let mut name = item.safe_filename();
+                let n = used.entry(name.to_lowercase()).or_insert(0);
+                *n += 1;
+                if *n > 1 {
+                    name = match name.rsplit_once('.') {
+                        Some((s, e)) => format!("{s} ({n}).{e}"),
+                        None => format!("{name} ({n})"),
+                    };
+                }
+                job.set_item(&name, i + 1);
+                let (upstream, len) = open_iphone_get(&cfg, link, &pin, &item.iphone_download_target()).map_err(io::Error::other)?;
+                if let Some(l) = len {
+                    job.add_total(l);
+                }
+                let src: Box<dyn Read> = match len {
+                    Some(l) => Box::new(upstream.take(l)),
+                    None => Box::new(upstream),
+                };
+                let deflate = crate::pc_files::worth_deflating(&name);
+                zip.add_file(&name, Ok(SystemTime::now()), src, deflate, |k| {
+                    job.checkpoint().map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "Cancelled"))?;
+                    job.add_bytes(k as u64);
+                    Ok(())
+                })?;
+                done += 1;
+            }
+            let file = zip.finish()?;
+            file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+            fs::rename(&stage, &dest)?;
+            Ok(done)
+        })();
+        match res {
+            Ok(n) => job.finish_ok(format!("{{\"files\":{n},\"path\":{}}}", json_escape(&strip_verbatim_prefix(&dest)))),
+            Err(e) => {
+                let _ = fs::remove_file(&stage);
+                if job.cancelled() { job.finish_cancelled() } else { job.finish_err(&format!("Couldn't save the ZIP: {e}")) }
+            }
+        }
+    });
+    started(&id)
+}
+
 fn write_resp(
     writer: &mut TcpStream,
     code: u16,
@@ -2025,6 +2380,17 @@ mod tests {
         let session = ("Cookie", cookie.as_str());
         let (code, _) = http_call(ui_addr, "GET", "/_nx_ui/status", &[], b"");
         assert_eq!(code, 403, "status (which holds the LAN token) needs the dashboard cookie");
+        // The build 55 window: its page sets the same cookie, and This PC, jobs and settings need it.
+        let app = raw_ui_get(ui_addr, &format!("127.0.0.1:{}", ui_addr.port()), "/app/");
+        assert!(app.starts_with("HTTP/1.1 200") && app.contains("Set-Cookie: ") && app.contains("Content-Security-Policy"));
+        for target in ["/_nx_ui/pc/roots", "/_nx_ui/jobs", "/_nx_ui/ui-settings"] {
+            let (code, _) = http_call(ui_addr, "GET", target, &[], b"");
+            assert_eq!(code, 403, "{target} needs the cookie");
+            let (code, _) = http_call(ui_addr, "GET", target, &[session], b"");
+            assert_eq!(code, 200, "{target} works with the cookie");
+        }
+        let (code, _) = http_call(ui_addr, "GET", "/_nx_ui/pc/roots", &[session, ("Origin", "https://evil.example")], b"");
+        assert_eq!(code, 403);
         // The WebDAV server stores the canonical root (/private/var on macOS, \\?\C:\ on Windows), so compare
         // with what it holds before the attempt.
         let root_before = bridge_root.read().unwrap().clone();

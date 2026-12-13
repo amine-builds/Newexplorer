@@ -1,8 +1,9 @@
-; NewExplorer Companion for Windows: one setup file with the native window (WinUI 3, self-contained,
-; no .NET or WebView2 to install) and the engine, newexplorer-companion.exe. Installs for the current
-; user, so it needs no administrator rights. Built by CI with Inno Setup 6.
+; NewExplorer Companion for Windows: one setup file with the window (NewExplorerCompanion.exe, Tauri 2 on
+; WebView2) and the engine, newexplorer-companion.exe. Installs for the current user, so it needs no
+; administrator rights. Windows 11 already has WebView2; on a PC without it, setup installs it first with
+; Microsoft's WebView2 installer. Built by CI with Inno Setup 6.
 
-#define AppVersion "1.0.54"
+#define AppVersion "1.0.55"
 #define Root "..\.."
 
 [Setup]
@@ -36,7 +37,8 @@ Name: "startup"; Description: "Start with Windows (runs quietly in the tray, so 
 Name: "desktopicon"; Description: "Add a desktop shortcut"; GroupDescription: "Options:"; Flags: unchecked
 
 [Files]
-Source: "{#Root}\build\windows-app\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#Root}\build\windows-app\NewExplorerCompanion.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Root}\build\windows-app\MicrosoftEdgeWebview2Setup.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall; Check: NeedsWebView2
 Source: "{#Root}\output-companion\newexplorer-companion.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
@@ -47,6 +49,7 @@ Name: "{autodesktop}\NewExplorer Companion"; Filename: "{app}\NewExplorerCompani
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "NewExplorerCompanion"; ValueData: """{app}\newexplorer-companion.exe"" --background"; Tasks: startup
 
 [Run]
+Filename: "{tmp}\MicrosoftEdgeWebview2Setup.exe"; Parameters: "/silent /install"; StatusMsg: "Installing Microsoft Edge WebView2…"; Flags: waituntilterminated; Check: NeedsWebView2
 Filename: "{app}\NewExplorerCompanion.exe"; Description: "Open NewExplorer Companion"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
@@ -54,6 +57,22 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM NewExplorerCompanion.exe"; F
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM newexplorer-companion.exe"; Flags: runhidden; RunOnceId: "StopEngine"
 
 [Code]
+// WebView2 counts as installed when its version is registered for the machine or for this user.
+function WebView2Version(Root: Integer; Key: String): String;
+begin
+  if not RegQueryStringValue(Root, Key, 'pv', Result) then Result := '';
+end;
+
+function NeedsWebView2: Boolean;
+var
+  V: String;
+begin
+  V := WebView2Version(HKLM, 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}');
+  if (V = '') or (V = '0.0.0.0') then
+    V := WebView2Version(HKCU, 'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}');
+  Result := (V = '') or (V = '0.0.0.0');
+end;
+
 // An older Companion (installed or the portable .exe) may be running in the tray; stop it so its files
 // can be replaced and the new one owns the USB connection.
 function PrepareToInstall(var NeedsRestart: Boolean): String;

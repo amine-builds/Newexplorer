@@ -74,7 +74,7 @@ struct PhoneWiFiLinkIdentity: Sendable, Equatable {
 enum PhoneWiFiLinkState: Sendable, Equatable {
     case off
     case connecting
-    /// Connections waiting at the PC right now.
+    /// Connections open to the PC right now: waiting ones plus ones serving a request.
     case ready(Int)
     case failed(String)
 }
@@ -94,6 +94,8 @@ final class PhoneWiFiLink: @unchecked Sendable {
     // Touched only on `queue`.
     private var stopped = false
     private var waiting = Set<Int>()
+    /// Connections the PC is using for a request right now.
+    private var busy = Set<Int>()
     private var connections: [Int: [NWConnection]] = [:]
     private var nextID = 0
     private var failures = 0
@@ -124,6 +126,7 @@ final class PhoneWiFiLink: @unchecked Sendable {
             for list in self.connections.values { list.forEach { $0.cancel() } }
             self.connections.removeAll()
             self.waiting.removeAll()
+            self.busy.removeAll()
             self.lastState = .off
             self.onState(.off)
         }
@@ -260,6 +263,9 @@ final class PhoneWiFiLink: @unchecked Sendable {
 
     private func serve(lane: Int, id: Int, tunnel: NWConnection, go: UInt8) {
         waiting.remove(id)
+        // A connection serving the PC still counts as connected, so the state doesn't flicker
+        // to .connecting while every waiting connection is busy (build 55).
+        busy.insert(id)
         publishReady()
         // The PC always gets a fresh waiting connection.
         open(lane: lane, after: 0)
@@ -322,9 +328,11 @@ final class PhoneWiFiLink: @unchecked Sendable {
     /// Closes a connection (and its exchange) without opening another.
     private func drop(id: Int) {
         queue.async {
-            if self.waiting.remove(id) != nil { self.publishReady() }
+            let wasWaiting = self.waiting.remove(id) != nil
+            let wasBusy = self.busy.remove(id) != nil
             self.connections[id]?.forEach { $0.stateUpdateHandler = nil; $0.cancel() }
             self.connections[id] = nil
+            if wasWaiting || wasBusy { self.publishReady() }
         }
     }
 
@@ -335,7 +343,7 @@ final class PhoneWiFiLink: @unchecked Sendable {
         drop(id: id)
         failures += 1
         queue.async {
-            if self.waiting.isEmpty {
+            if self.openCount == 0 {
                 self.publish(reason.map { .failed($0) } ?? .connecting)
             }
         }
@@ -343,8 +351,11 @@ final class PhoneWiFiLink: @unchecked Sendable {
         open(lane: lane, after: delay)
     }
 
+    /// Waiting connections plus connections serving a request.
+    private var openCount: Int { waiting.count + busy.count }
+
     private func publishReady() {
-        publish(waiting.isEmpty ? .connecting : .ready(waiting.count))
+        publish(openCount == 0 ? .connecting : .ready(openCount))
     }
 
     private func publish(_ state: PhoneWiFiLinkState) {

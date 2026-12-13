@@ -1,0 +1,1505 @@
+/* NewExplorer Companion window. Built from the approved NewExplorer Light design. */
+(() => {
+"use strict";
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const EASE = "cubic-bezier(.22,1,.36,1)", SPRING = "cubic-bezier(.34,1.35,.64,1)";
+const H = document.documentElement;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function anim(el, kf, dur, o = {}) {
+  if (!el || !el.animate || H.classList.contains("noanim")) return { finished: Promise.resolve(), cancel() {} };
+  if (H.classList.contains("rm")) { kf = kf.map(k => { const c = { ...k }; delete c.transform; return c; }); dur = Math.min(dur, 140); }
+  return el.animate(kf, { duration: dur, easing: o.easing || EASE, delay: o.delay || 0, fill: o.fill || "none" });
+}
+const SVG = {
+  pause: '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1.2"></rect><rect x="14" y="5" width="4" height="14" rx="1.2"></rect></svg>',
+  play: '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.4-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z"></path></svg>',
+  x: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>',
+  retry: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"></path><path d="M20 4v7h-7"></path></svg>',
+  chk: '<svg class="chk" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="8"></circle><path d="M4.6 8.3l2.2 2.2 4.6-4.8"></path></svg>',
+  chev: '<svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"></path></svg>',
+  folder: '<svg width="20" height="20" viewBox="0 0 24 24" fill="#007AFF" fill-opacity=".9" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path></svg>',
+  speaker: '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.4-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z"></path></svg>'
+};
+
+
+/* ================= ENGINE ================= */
+// The window is served by the Companion engine on 127.0.0.1; every call goes back to it with the session cookie.
+const TAURI = window.__TAURI__ || null;
+let NATIVE = window.__NX_NATIVE__ || { acrylic: false, build: "" };
+if (!TAURI) H.classList.add("web");
+class ApiError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
+async function api(path, opt = {}) {
+  const init = { method: opt.method || "GET", credentials: "same-origin", headers: {} };
+  if (opt.json !== undefined) { init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(opt.json); }
+  else if (opt.body !== undefined) { init.body = opt.body; if (opt.type) init.headers["Content-Type"] = opt.type; }
+  if (opt.signal) init.signal = opt.signal;
+  let r;
+  try { r = await fetch(path, init); } catch (e) { if (e.name === "AbortError") throw e; throw new ApiError(0, "The Companion engine isn't answering."); }
+  if (!r.ok) { let t = ""; try { t = (await r.text()).trim(); } catch (e) {} if (t.startsWith("{")) { try { t = JSON.parse(t).error || t; } catch (e) {} } throw new ApiError(r.status, t || "Something went wrong (" + r.status + ")."); }
+  if (opt.raw) return r;
+  const ct = r.headers.get("content-type") || "";
+  return ct.includes("json") ? r.json() : r.text();
+}
+const q = encodeURIComponent;
+const phone = p => "/api/iphone" + p;
+
+/* ================= SETTINGS STORE (kept by the engine) ================= */
+let UIS = {};
+let uisT = 0;
+function persist() { clearTimeout(uisT); uisT = setTimeout(() => api("/_nx_ui/ui-settings", { method: "PUT", json: UIS }).catch(() => {}), 250); }
+
+/* ================= SOUND MANAGER ================= */
+let AC = null, OUT = null, NB = null;
+function ac() {
+  if (!AC) {
+    const C = window.AudioContext || window.webkitAudioContext; if (!C) return null;
+    AC = new C(); const lp = AC.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = 9000;
+    OUT = AC.createGain(); OUT.connect(lp); lp.connect(AC.destination);
+  }
+  if (AC.state === "suspended") AC.resume();
+  return AC;
+}
+function env(g, t, a, peak, d) { g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(Math.max(peak, 0.0002), t + a); g.gain.exponentialRampToValueAtTime(0.0001, t + a + d); }
+function tone(out, t, { f = 800, f2, type = "sine", a = 0.004, d = 0.12, v = 0.3, det = 0 }) {
+  const o = AC.createOscillator(), g = AC.createGain(); o.type = type; o.frequency.setValueAtTime(f, t);
+  if (f2) o.frequency.exponentialRampToValueAtTime(f2, t + a + d); o.detune.value = det;
+  env(g, t, a, v, d); o.connect(g); g.connect(out); o.start(t); o.stop(t + a + d + 0.05);
+}
+function noise(out, t, { f = 3000, f2, q = 1, type = "bandpass", a = 0.002, d = 0.05, v = 0.2 }) {
+  if (!NB) { NB = AC.createBuffer(1, AC.sampleRate * 0.5, AC.sampleRate); const c = NB.getChannelData(0); for (let i = 0; i < c.length; i++) c[i] = Math.random() * 2 - 1; }
+  const s = AC.createBufferSource(); s.buffer = NB; const b = AC.createBiquadFilter(); b.type = type; b.frequency.setValueAtTime(f, t);
+  if (f2) b.frequency.exponentialRampToValueAtTime(f2, t + a + d); b.Q.value = q;
+  const g = AC.createGain(); env(g, t, a, v, d); s.connect(b); b.connect(g); g.connect(out); s.start(t); s.stop(t + a + d + 0.05);
+}
+const VOICES = {
+  glassTap: ["Glass tap", (o, t) => { tone(o, t, { f: 2400, d: 0.09, v: 0.16 }); tone(o, t, { f: 3610, d: 0.06, v: 0.06 }); noise(o, t, { f: 6500, q: 2, d: 0.012, v: 0.05 }); }],
+  softTick: ["Soft tick", (o, t) => { noise(o, t, { f: 4200, q: 3, d: 0.022, v: 0.22 }); tone(o, t, { f: 1900, d: 0.02, v: 0.04 }); }],
+  mutedClick: ["Muted click", (o, t) => { noise(o, t, { f: 1500, q: 1.2, d: 0.03, v: 0.28 }); tone(o, t, { f: 230, f2: 150, d: 0.035, v: 0.12 }); }],
+  softPop: ["Soft pop", (o, t) => tone(o, t, { f: 480, f2: 900, d: 0.09, v: 0.22 })],
+  popDown: ["Pop down", (o, t) => tone(o, t, { f: 860, f2: 430, d: 0.1, v: 0.2 })],
+  bubble: ["Bubble", (o, t) => { tone(o, t, { f: 380, f2: 980, d: 0.07, v: 0.18 }); tone(o, t + 0.05, { f: 760, f2: 1300, d: 0.06, v: 0.09 }); }],
+  swish: ["Airy swish", (o, t) => noise(o, t, { f: 900, f2: 3400, q: 0.8, a: 0.04, d: 0.15, v: 0.14 })],
+  chime: ["Soft chime", (o, t) => { tone(o, t, { f: 1046.5, d: 0.34, v: 0.12 }); tone(o, t + 0.07, { f: 1568, d: 0.42, v: 0.09 }); }],
+  bloom: ["Glass bloom", (o, t) => { tone(o, t, { f: 1318.5, a: 0.01, d: 0.5, v: 0.11 }); tone(o, t, { f: 1975.5, a: 0.01, d: 0.42, v: 0.05, det: 5 }); tone(o, t, { f: 2637, d: 0.28, v: 0.025 }); }],
+  rise: ["Rise", (o, t) => { tone(o, t, { f: 659, d: 0.12, v: 0.14 }); tone(o, t + 0.07, { f: 988, d: 0.2, v: 0.12 }); }],
+  fall: ["Fall", (o, t) => { tone(o, t, { f: 988, d: 0.12, v: 0.13 }); tone(o, t + 0.08, { f: 659, d: 0.22, v: 0.12 }); }],
+  thud: ["Low thud", (o, t) => { tone(o, t, { f: 150, f2: 70, d: 0.14, v: 0.32 }); noise(o, t, { type: "lowpass", f: 700, d: 0.05, v: 0.1 }); }],
+  knock: ["Soft knock", (o, t) => { [0, 0.09].forEach(k => { tone(o, t + k, { f: 310, f2: 180, d: 0.06, v: 0.22 }); noise(o, t + k, { f: 1200, q: 2, d: 0.02, v: 0.08 }); }); }],
+  buzz: ["Muted buzz", (o, t) => { tone(o, t, { type: "triangle", f: 180, d: 0.17, v: 0.1 }); tone(o, t, { type: "triangle", f: 187, d: 0.17, v: 0.08 }); }],
+  alert: ["Gentle alert", (o, t) => { tone(o, t, { f: 880, d: 0.13, v: 0.12 }); tone(o, t + 0.12, { f: 740, d: 0.2, v: 0.11 }); }],
+  confirm: ["Confirm", (o, t) => { tone(o, t, { f: 784, d: 0.08, v: 0.12 }); tone(o, t + 0.06, { f: 1175, d: 0.17, v: 0.11 }); }],
+  doubleTap: ["Double tap", (o, t) => { VOICES.glassTap[1](o, t); VOICES.glassTap[1](o, t + 0.075); }]
+};
+const GROUPS = [["dev", "Device connections"], ["tr", "Transfers"], ["file", "File operations"], ["ui", "Interface interactions"], ["sys", "System feedback"]];
+const EV = {};
+[
+  ["dev", "connected", "iPhone connected", 1, "bloom chime rise"],
+  ["dev", "disconnected", "iPhone disconnected", 1, "fall popDown thud"],
+  ["dev", "wifi", "Wi-Fi connection established", 1, "rise bubble glassTap"],
+  ["dev", "usb", "USB connection established", 1, "knock mutedClick rise"],
+  ["dev", "method", "Connection method changed", 1, "swish doubleTap softPop"],
+  ["dev", "lost", "Connection lost", 1, "buzz fall alert"],
+  ["tr", "tStart", "Transfer started", 0, "swish softPop softTick"],
+  ["tr", "tDone", "Transfer completed", 1, "chime confirm bloom"],
+  ["tr", "tPause", "Transfer paused", 0, "softTick mutedClick popDown"],
+  ["tr", "tResume", "Transfer resumed", 0, "softPop softTick bubble"],
+  ["tr", "tCancel", "Transfer cancelled", 1, "popDown fall knock"],
+  ["tr", "tFail", "Transfer failed", 1, "buzz thud alert"],
+  ["tr", "tAll", "All queued transfers completed", 1, "bloom chime rise"],
+  ["file", "fCopy", "File copied", 1, "softPop glassTap bubble"],
+  ["file", "fMove", "File moved", 1, "swish softPop doubleTap"],
+  ["file", "fDelete", "File deleted", 1, "popDown swish thud"],
+  ["file", "fRename", "File renamed", 0, "softTick glassTap mutedClick"],
+  ["file", "fFolder", "Folder created", 0, "bubble softPop glassTap"],
+  ["file", "fDone", "Operation completed", 1, "confirm chime bloom"],
+  ["file", "fCancel", "Operation cancelled", 1, "popDown knock fall"],
+  ["file", "fFail", "Operation failed", 1, "thud buzz alert"],
+  ["ui", "swOn", "Switch enabled", 1, "softTick glassTap softPop"],
+  ["ui", "swOff", "Switch disabled", 1, "mutedClick softTick popDown"],
+  ["ui", "btn", "Button pressed", 0, "mutedClick softTick glassTap"],
+  ["ui", "nav", "Navigation section changed", 0, "softTick swish glassTap"],
+  ["ui", "tabOpen", "Tab opened", 0, "softPop bubble softTick"],
+  ["ui", "tabClose", "Tab closed", 0, "popDown mutedClick softTick"],
+  ["ui", "tabSwitch", "Tab switched", 0, "softTick glassTap mutedClick"],
+  ["ui", "pane", "Pane layout changed", 0, "swish softPop softTick"],
+  ["ui", "sel", "Selection changed", 0, "softTick glassTap mutedClick"],
+  ["sys", "saved", "Settings saved", 0, "glassTap confirm softTick"],
+  ["sys", "warn", "Warning", 1, "alert knock buzz"],
+  ["sys", "error", "Error", 1, "buzz thud alert"],
+  ["sys", "confirm", "Confirmation", 1, "confirm chime softPop"]
+].forEach(([g, id, name, on, v]) => { EV[id] = { g, id, name, on: !!on, voices: v.split(" ") }; });
+
+
+
+function defSound() { const ev = {}; for (const id in EV) ev[id] = { on: EV[id].on, v: 0.8, voice: 0 }; return { master: true, vol: 0.5, ev }; }
+function loadSound(s) { const d = defSound(); if (!s || !s.ev) return d; for (const id in d.ev) if (s.ev[id]) d.ev[id] = { ...d.ev[id], ...s.ev[id] }; d.master = s.master !== false; d.vol = typeof s.vol === "number" ? s.vol : d.vol; return d; }
+let S = defSound();
+
+function playNow(id, preview) {
+  if (!ac()) return; const e = EV[id], cfg = S.ev[id]; const g = AC.createGain();
+  g.gain.value = Math.pow(S.vol, 1.6) * cfg.v * 1.6; g.connect(OUT);
+  VOICES[e.voices[cfg.voice] || e.voices[0]][1](g, AC.currentTime + 0.005);
+  setTimeout(() => g.disconnect(), 1500);
+}
+const lastAt = {}; let queue = [], qt = 0, lastUi = 0;
+function sfx(...ids) {
+  if (!S.master) return;
+  const id = ids.find(i => EV[i] && S.ev[i].on); if (!id) return;
+  const now = performance.now(); if (lastAt[id] && now - lastAt[id] < 180) return; // duplicate-event suppression
+  lastAt[id] = now; ac(); queue.push(id); if (!qt) qt = setTimeout(flush, 30);
+}
+function flush() {
+  qt = 0; let q = queue; queue = [];
+  const important = q.filter(i => EV[i].g !== "ui"); if (important.length) q = important; // a real event wins over the click that caused it
+  const id = q[0]; if (!id) return;
+  if (EV[id].g === "ui") { const n = performance.now(); if (n - lastUi < 70) return; lastUi = n; }
+  playNow(id);
+}
+document.addEventListener("pointerdown", () => { if (AC && AC.state === "suspended") AC.resume(); }, true);
+
+
+/* ================= APPEARANCE ================= */
+const DEF_A = { transp: true, glass: 1, tint: 0.56, anim: true, reduce: false };
+let A = { ...DEF_A };
+const sysReduce = matchMedia("(prefers-reduced-motion: reduce)");
+function applyA() {
+  // Solid light window when the user turns transparency off, or Windows can't draw acrylic (turned off in Windows, Windows 10).
+  H.classList.toggle("opaque", !A.transp || !NATIVE.acrylic);
+  H.style.setProperty("--g", A.glass); H.style.setProperty("--tint", A.tint);
+  H.classList.toggle("noanim", !A.anim);
+  H.classList.toggle("rm", A.anim && (A.reduce || sysReduce.matches));
+}
+applyA();
+let saveT = 0;
+function saved() { UIS.sound = S; UIS.appear = A; persist(); clearTimeout(saveT); saveT = setTimeout(() => sfx("saved"), 600); }
+// The app calls this when Windows turns transparency on or off.
+window.nxNative = n => { NATIVE = { ...NATIVE, ...(n || {}) }; applyA(); if (typeof appearUI === "function") appearUI(); };
+
+/* ================= REFS ================= */
+const ws = $(".workspace");
+const aside = $("aside", ws), navind = $("#navind");
+const pages = {}; $$(".pg", ws).forEach(p => pages[p.dataset.pg] = p);
+const ORDER = ["home", "thispc", "photos", "files", "settings"];
+let cur = "home";
+
+/* ================= WINDOW (the native Windows frame: snap, resize, shadow, 8px corners) ================= */
+(() => {
+  const cMax = $("#cMax", ws);
+  const MAXI = '<svg width="10" height="10" viewBox="0 0 10 10"><rect x=".5" y=".5" width="9" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1"/></svg>';
+  const REST = '<svg width="10" height="10" viewBox="0 0 10 10"><rect x=".5" y="2.5" width="7" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1"/><path d="M2.5 2.5V2a1.5 1.5 0 0 1 1.5-1.5h4A1.5 1.5 0 0 1 9.5 2v4A1.5 1.5 0 0 1 8 7.5h-.5" fill="none" stroke="currentColor" stroke-width="1"/></svg>';
+  if (!TAURI) return;
+  const w = TAURI.window.getCurrentWindow();
+  $("#cMin", ws).onclick = () => w.minimize();
+  cMax.onclick = () => w.toggleMaximize();
+  $("#cClose", ws).onclick = () => w.close();
+  const sync = async () => { try { const m = await w.isMaximized(); cMax.innerHTML = m ? REST : MAXI; cMax.setAttribute("aria-label", m ? "Restore" : "Maximize"); } catch (e) {} };
+  w.onResized(sync); sync();
+})();
+addEventListener("resize", () => requestAnimationFrame(() => { layoutPanes(false); placeNav(false); placeTabInd(false); }));
+
+
+/* ================= TOAST & DIALOG ================= */
+const toastEl = $("#toast", ws); let toastT = 0;
+function toast(kind, text) {
+  const c = { warn: ["#ff9f0a", "!"], error: ["#ff3b30", "×"], ok: ["#34c759", "✓"] }[kind];
+  const i = toastEl.querySelector("i"); i.style.background = c[0]; i.textContent = c[1]; toastEl.querySelector("span").textContent = text;
+  toastEl.classList.add("on"); clearTimeout(toastT); toastT = setTimeout(() => toastEl.classList.remove("on"), 2600);
+}
+const scrim = $("#scrim", ws);
+const dlgNo = $("#dlgNo", ws), NO_LABEL = dlgNo.textContent;
+// no: the second button's words, or null for a single-button notice.
+function confirmDlg(title, text, yes, no) {
+  return new Promise(res => {
+    $("#dlgT", ws).textContent = title; $("#dlgP", ws).textContent = text; $("#dlgP", ws).style.whiteSpace = "pre-line"; $("#dlgYes", ws).textContent = yes;
+    dlgNo.hidden = no === null; dlgNo.textContent = no || NO_LABEL;
+    scrim.hidden = false; requestAnimationFrame(() => scrim.classList.add("on")); $("#dlgYes", ws).focus();
+    const done = v => { scrim.classList.remove("on"); setTimeout(() => scrim.hidden = true, 220); $("#dlgYes", ws).onclick = $("#dlgNo", ws).onclick = null; document.removeEventListener("keydown", k); res(v); };
+    const k = e => { if (e.key === "Escape") done(false); };
+    $("#dlgYes", ws).onclick = () => done(true); $("#dlgNo", ws).onclick = () => done(false); document.addEventListener("keydown", k);
+  });
+}
+
+function fail(e, what) { if (e && e.name === "AbortError") return; const m = (e && e.message) || String(e); toast("error", what ? `${what}: ${m}` : m); sfx("error"); }
+
+/* ================= SIDEBAR & SECTIONS ================= */
+const navs = $$(".nav", aside); navs.forEach((a, i) => { a.dataset.nav = ORDER[i]; a.setAttribute("href", "#"); });
+function placeNav(animate = true) {
+  const a = navs.find(n => n.dataset.nav === cur); if (!a) return;
+  if (!animate) navind.style.transition = "none";
+  navind.style.transform = `translateY(${a.offsetTop}px)`;
+  if (!animate) { navind.offsetWidth; navind.style.transition = ""; }
+}
+const firstShow = {}, onShow = {};
+function go(name, quiet) {
+  if (name === cur || !pages[name]) return;
+  const a = pages[cur], b = pages[name], dir = ORDER.indexOf(name) > ORDER.indexOf(cur) ? 1 : -1; const was = cur; cur = name;
+  navs.forEach(n => { n.classList.toggle("navon", n.dataset.nav === name); n.toggleAttribute("aria-current", n.dataset.nav === name); });
+  placeNav(true); if (!quiet) sfx("nav");
+  b.classList.add("cur"); b.style.zIndex = 2; a.style.zIndex = 1;
+  anim(b, [{ opacity: 0, transform: `translateY(${10 * dir}px)` }, { opacity: 1, transform: "none" }], 280);
+  const out = anim(a, [{ opacity: 1 }, { opacity: 0, transform: `translateY(${-6 * dir}px)` }], 190, { fill: "forwards" });
+  out.finished.then(() => { if (cur !== was) a.classList.remove("cur"); out.cancel && out.cancel(); });
+  const first = !firstShow[name]; firstShow[name] = 1;
+  onShow[name] && onShow[name](first);
+  if (name === "thispc") requestAnimationFrame(() => { layoutPanes(false); placeTabInd(false); });
+}
+navs.forEach(n => n.addEventListener("click", e => { e.preventDefault(); go(n.dataset.nav); }));
+$$(".tile", pages.home).forEach((t, i) => t.addEventListener("click", e => { e.preventDefault(); go(["photos", "files", "thispc"][i]); }));
+$$("a[href]", ws).forEach(a => { if (!a.dataset.nav && !a.classList.contains("tile")) a.addEventListener("click", e => e.preventDefault()); });
+pages.home.classList.add("cur"); firstShow.home = 1;
+// Links and pictures never start a browser drag or open as a page.
+ws.addEventListener("dragstart", e => { if (e.target.closest && e.target.closest("a,img")) e.preventDefault(); });
+document.addEventListener("contextmenu", e => { if (!e.target.closest("input,textarea")) e.preventDefault(); });
+
+/* ================= GENERIC FEEDBACK SOUNDS ================= */
+ws.addEventListener("change", e => { const t = e.target; if (t.matches(".sw input")) { sfx(t.checked ? "swOn" : "swOff"); } });
+ws.addEventListener("click", e => { if (e.target.closest(".btn, .ib")) sfx("btn"); });
+
+
+/* ================= CONNECTION ================= */
+const homeMain = pages.home;
+const devCard = $(".device", homeMain).closest("section");
+const chip = $("h2 + span", devCard); chip.classList.add("swap");
+const [btnUsb, btnDisc] = $$(".btn", devCard).filter(b => b.id !== "pinGo");
+[btnUsb, btnDisc].forEach(b => { const t = [...b.childNodes].find(n => n.nodeType === 3 && n.textContent.trim()); const s = document.createElement("span"); s.className = "swap"; s.textContent = t.textContent.trim(); t.replaceWith(s); });
+const pill = aside.lastElementChild; const pillTxt = (() => { const t = [...pill.childNodes].find(n => n.nodeType === 3 && n.textContent.trim()); const s = document.createElement("span"); s.className = "swap"; s.textContent = t.textContent.trim(); t.replaceWith(s); return s; })();
+const devNote = $("#devNote"), DEV_NOTE = devNote.textContent;
+const pinRow = $("#pinRow"), pinIn = $("#pinIn"), pinMsg = $("#pinMsg"), PIN_MSG = pinMsg.textContent;
+let conn = null, ST = null, lostT = 0, everConnected = false;
+function swapText(el, txt) { if (!el || el.textContent === txt) return; el.classList.add("out"); setTimeout(() => { el.textContent = txt; el.classList.remove("out"); }, 160); }
+const CONN_T = { wifi: ["Connected · Wi-Fi", "Connected over Wi-Fi"], usb: ["Connected · USB", "Connected over USB"], off: ["Not connected", "Not connected"], warn: ["Reconnecting…", "Reconnecting…"], lock: ["Waiting for PIN", "Enter the PIN"] };
+function setConn(state, sound) {
+  const was = conn; conn = state; clearTimeout(lostT);
+  const T = CONN_T[state];
+  swapText(chip, T[0]); swapText(pillTxt, T[1]); const dm = $("#drives .drive.iphone .meta"); if (dm) swapText(dm, T[1]);
+  const warn = state === "warn" || state === "lock";
+  chip.classList.toggle("chip-off", state === "off"); chip.classList.toggle("chip-warn", warn);
+  pill.classList.toggle("pill-off", state === "off"); pill.classList.toggle("pill-warn", warn);
+  ws.classList.toggle("conn-off", state === "off"); ws.classList.toggle("conn-warn", warn);
+  swapText(btnUsb.firstElementChild, state === "usb" ? "Switch to Wi-Fi" : "Switch to USB");
+  swapText(btnDisc.firstElementChild, state === "off" || state === "lock" ? "Connect" : "Disconnect");
+  btnUsb.disabled = !(state === "wifi" || state === "usb");
+  btnDisc.disabled = state === "off" || state === "warn";
+  devNote.textContent = state === "off" ? "Open NewExplorer on your iPhone, then connect it with a cable or over Wi-Fi." : state === "lock" ? "Enter the PIN to see your photos and files here." : state === "warn" ? "The iPhone stopped answering. Waiting for it to come back." : DEV_NOTE;
+  const showPin = state === "lock";
+  if (showPin && pinRow.hidden) { pinRow.hidden = false; anim(pinRow, [{ opacity: 0, transform: "translateY(-6px)" }, { opacity: 1, transform: "none" }], 260); }
+  if (!showPin) pinRow.hidden = true;
+  const dev = $(".device", devCard);
+  if ((state === "wifi" || state === "usb") && was !== state) { dev.classList.remove("bounce", "ring"); dev.offsetWidth; dev.classList.add("bounce", "ring"); }
+  if (sound) sfx(...sound);
+  phoneStateChanged(was, state);
+}
+btnUsb.addEventListener("click", () => {
+  toast("warn", conn === "usb" ? "To use Wi-Fi, unplug the cable and choose Wi-Fi in NewExplorer on your iPhone." : "To use USB, plug the iPhone into this PC and choose USB in NewExplorer on your iPhone.");
+});
+btnDisc.addEventListener("click", async () => {
+  if (conn === "lock") { pinIn.focus(); return; }
+  if (conn !== "wifi" && conn !== "usb") return;
+  try { await api("/_nx_ui/pin", { method: "DELETE" }); ST.pin_set = false; setConn("lock", ["disconnected"]); } catch (e) { fail(e, "Couldn't disconnect"); }
+});
+async function unlock(input, msgEl) {
+  const pin = input.value.replace(/\s+/g, "");
+  if (!pin) { input.focus(); return; }
+  try {
+    await api("/_nx_ui/pin", { method: "POST", json: { pin } });
+    input.value = ""; if (msgEl) msgEl.textContent = PIN_MSG;
+    ST.pin_set = true; setConn(ST.link === "usb" ? "usb" : "wifi", ["connected", ST.link === "usb" ? "usb" : "wifi"]);
+  } catch (e) {
+    const t = e.status === 401 ? "That PIN didn't work. Check the PIN in NewExplorer on your iPhone." : e.message;
+    if (msgEl) msgEl.textContent = t; else toast("error", t);
+    sfx("error"); anim(input, [{ transform: "translateX(-5px)" }, { transform: "translateX(5px)" }, { transform: "translateX(-3px)" }, { transform: "none" }], 300); input.select();
+  }
+}
+$("#pinGo").onclick = () => unlock(pinIn, pinMsg);
+pinIn.addEventListener("keydown", e => { if (e.key === "Enter") unlock(pinIn, pinMsg); });
+// Lock panels on Photos and iPhone Files
+$$("[data-lock]").forEach(l => { const inp = $("input", l), b = $("button", l); b.onclick = () => unlock(inp, $("[data-lock-p]", l)); inp.addEventListener("keydown", e => { if (e.key === "Enter") unlock(inp, $("[data-lock-p]", l)); }); });
+function lockPanels() {
+  const ok = conn === "wifi" || conn === "usb";
+  $$("[data-lock]").forEach(l => {
+    l.hidden = ok;
+    $("[data-lock-pin]", l).hidden = conn !== "lock";
+    $("[data-lock-t]", l).textContent = conn === "lock" ? "Enter the PIN from your iPhone" : "Connect your iPhone";
+    $("[data-lock-p]", l).textContent = conn === "lock" ? "NewExplorer on your iPhone shows the PIN in PC Connection." : conn === "warn" ? "The iPhone stopped answering. Waiting for it to come back." : "Open NewExplorer on your iPhone and connect it by cable or over Wi-Fi.";
+  });
+  $("#phTools").classList.toggle("dis", !ok); $("#fiTools").classList.toggle("dis", !ok);
+  $("#phScroll").hidden = !ok; $("[data-files]").hidden = !ok;
+}
+function phoneStateChanged(was, now) {
+  lockPanels();
+  const ok = s => s === "wifi" || s === "usb";
+  if (ok(now) && !ok(was)) { phoneReady(); }
+}
+function linkOf(st) { return st.link === "usb" ? "usb" : "wifi"; }
+async function pollStatus() {
+  let st;
+  try { st = await api("/_nx_ui/status"); } catch (e) { return; }
+  const first = !ST; const prev = ST; ST = st;
+  const present = st.usb_state === "connected";
+  if (first) {
+    swLan.checked = !!st.lan_enabled; swAuto.checked = !!st.autostart;
+    setConn(!present ? "off" : !st.pin_set ? "lock" : linkOf(st));
+    everConnected = present; connInfo(); return;
+  }
+  if (prev.lan_enabled !== st.lan_enabled) swLan.checked = !!st.lan_enabled;
+  if (prev.autostart !== st.autostart) swAuto.checked = !!st.autostart;
+  if (prev.shared_root !== st.shared_root || prev.lan_url !== st.lan_url) connInfo();
+  if (present) {
+    everConnected = true;
+    const want = !st.pin_set ? "lock" : linkOf(st);
+    if (want === conn) return;
+    if (conn === "off" || conn === "warn") setConn(want, want === "lock" ? ["connected"] : ["connected", want]);
+    else if (want === "lock") setConn("lock");
+    else if (conn === "lock") setConn(want, ["connected", want]);
+    else setConn(want, ["method", want]);
+  } else if (conn !== "off" && conn !== "warn") {
+    // a short drop is shown as Reconnecting; after a while it counts as disconnected
+    setConn("warn", ["lost"]);
+    lostT = setTimeout(() => { if (conn === "warn") setConn("off", ["disconnected"]); }, 8000);
+  }
+}
+const swLan = $("#swLan"), swAuto = $("#swAuto");
+async function setCfg(sw, key) {
+  try { await api("/_nx_ui/config", { method: "POST", json: { [key]: sw.checked } }); if (ST) ST[key] = sw.checked; }
+  catch (e) { sw.checked = !sw.checked; fail(e, "Couldn't change that setting"); }
+}
+swLan.addEventListener("change", () => setCfg(swLan, "lan_enabled"));
+swAuto.addEventListener("change", () => setCfg(swAuto, "autostart"));
+
+
+/* ================= FORMATTING ================= */
+function fmtSize(n) { n = +n || 0; if (n < 1024) return n + (n === 1 ? " byte" : " bytes"); const u = ["KB", "MB", "GB", "TB"]; let i = -1; do { n /= 1024; i++; } while (n >= 1024 && i < u.length - 1); return (n >= 100 || i === 0 ? Math.round(n) : n.toFixed(1)) + " " + u[i]; }
+function fmtSpeed(b) { return b > 0 ? fmtSize(b).replace(/ bytes?$/, " B") + "/s" : ""; }
+function fmtDate(sec) {
+  if (!sec) return ""; const d = new Date(sec * 1000), now = new Date();
+  const t = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const day = new Date(now.getFullYear(), now.getMonth(), now.getDate()), dd = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const diff = Math.round((day - dd) / 864e5);
+  if (diff === 0) return "Today " + t; if (diff === 1) return "Yesterday";
+  if (diff > 1 && diff < 7) return d.toLocaleDateString([], { weekday: "short" });
+  return d.toLocaleDateString([], d.getFullYear() === now.getFullYear() ? { month: "short", day: "numeric" } : { month: "short", day: "numeric", year: "numeric" });
+}
+const baseName = p => String(p || "").replace(/[\\/]+$/, "").split(/[\\/]/).pop() || p;
+
+/* ================= TRANSFERS (Home) and the operation bar (This PC) ================= */
+const trSec = $$("section", homeMain).find(s => /Transfers/.test(s.querySelector("h2")?.textContent || ""));
+const trCount = trSec.querySelector("h2 + span");
+const trTpl = [...trSec.children].slice(1).map(r => r.outerHTML);
+[...trSec.children].slice(1).forEach(r => r.remove());
+const TRM = new Map(); // key -> row
+const FILE_KINDS = new Set(["copy", "move", "extract"]);
+function groupOf(t) { if (t.src === "job" && (FILE_KINDS.has(t.kind) || (t.kind === "zip" && !/iPhone/.test(t.label)))) return "file"; return "tr"; }
+function normState(s) { return s === "preparing" || s === "copying" ? "running" : s; }
+const ACTIVE = new Set(["running", "paused", "conflict"]);
+function trTitle(t) {
+  if (t.src === "job") return t.label || t.name;
+  const more = t.count > 1 ? ` (${t.index} of ${t.count})` : "";
+  if (t.src === "save") return `${t.name}${more} → ${baseName(ST && ST.shared_root) || "PC"}`;
+  return `${t.name}${more} → ${t.direction === "PC to iPhone" ? "iPhone" : "PC"}`;
+}
+function pctOf(t) { return t.total > 0 ? Math.min(100, 100 * t.bytes / t.total) : 0; }
+function statText(t) {
+  const p = Math.floor(pctOf(t));
+  if (t.state === "paused") return `${p}% · Paused`;
+  if (t.state === "conflict") return "Waiting for your choice";
+  if (t.state === "failed") return "Failed" + (t.error ? " · " + t.error : "");
+  if (t.state === "cancelled") return "Cancelled";
+  const parts = [];
+  if (t.count > 3 && t.src === "job") parts.push(`${Math.max(0, t.index - 1)} of ${t.count}`); else if (t.total > 0) parts.push(p + "%");
+  if (t.speed > 0) { parts.push(fmtSpeed(t.speed)); if (t.total > t.bytes) { const s = Math.round((t.total - t.bytes) / t.speed); parts.push(s < 60 ? `${Math.max(1, s)} s left` : `${Math.round(s / 60)} min left`); } }
+  return parts.join(" · ") || "Starting…";
+}
+function trIcon(t) { return t.kind === "zip" || /\.zip$/i.test(t.name) ? "archive" : "picture"; }
+function makeTrRow(t) {
+  const holder = document.createElement("div"); holder.innerHTML = trTpl[trIcon(t) === "picture" ? 0 : 1]; const el = holder.firstElementChild;
+  el.classList.add("tr"); el.querySelector(".bar").style.width = "0%";
+  const spans = $$("span", el.querySelector("div[style*='justify-content: space-between']"));
+  const ctl = document.createElement("div"); ctl.className = "ctl";
+  ctl.innerHTML = `<button class="ib tp" aria-label="Pause">${SVG.pause}</button><button class="ib tc" aria-label="Cancel">${SVG.x}</button>`;
+  el.appendChild(ctl);
+  const r = { el, name: spans[0], stat: spans[1], bar: el.querySelector(".bar"), t };
+  ctl.querySelector(".tp").onclick = () => trControl(r, "pause");
+  ctl.querySelector(".tc").onclick = () => trControl(r, "cancel");
+  if (t.src === "phone") ctl.hidden = true;
+  if (t.src === "save") ctl.querySelector(".tp").hidden = true;
+  trSec.children[0].after(el);
+  const h = el.offsetHeight; el.classList.add("collapse"); el.style.height = "0px"; el.style.opacity = "0"; el.style.marginBottom = "-16px"; el.offsetWidth;
+  el.style.height = h + "px"; el.style.opacity = "1"; el.style.marginBottom = "0px"; setTimeout(() => { el.classList.remove("collapse"); el.style.height = ""; }, 360);
+  return r;
+}
+async function trControl(r, what) {
+  const t = r.t;
+  try {
+    if (what === "pause") {
+      if (t.state === "failed") { trRemove(r); return; }
+      await api(`/_nx_ui/jobs/control?id=${q(t.id)}&action=${t.state === "paused" ? "resume" : "pause"}`, { method: "POST" });
+    } else if (t.state === "failed" || t.state === "done" || t.state === "cancelled") trRemove(r);
+    else if (t.src === "job") await api(`/_nx_ui/jobs/control?id=${q(t.id)}&action=cancel`, { method: "POST" });
+    else if (t.src === "save") await api(`/_nx_ui/transfer/cancel?id=${q(t.id)}`, { method: "POST" });
+    pollSoon();
+  } catch (e) { fail(e); }
+}
+function trRemove(r) {
+  if (r.gone) return; r.gone = true; const el = r.el; el.style.height = el.offsetHeight + "px"; el.classList.add("collapse"); el.offsetWidth;
+  el.style.height = "0px"; el.style.marginTop = "-16px"; el.style.opacity = "0";
+  setTimeout(() => { el.remove(); TRM.delete(r.t.key); trCountText(); }, 340);
+}
+function trCountText() {
+  const rs = [...TRM.values()].filter(r => !r.gone && r.t.group === "tr" || !r.gone && r.t.src === "job");
+  const run = rs.filter(r => ACTIVE.has(r.t.state)).length, done = rs.filter(r => r.t.state === "done").length;
+  trCount.textContent = run ? `${run} running` : done ? "All done" : "Nothing running";
+}
+function paintTr(r) {
+  const t = r.t, el = r.el;
+  r.name.textContent = trTitle(t);
+  el.classList.toggle("paused", t.state === "paused"); el.classList.toggle("fail", t.state === "failed"); el.classList.toggle("ask", t.state === "conflict");
+  el.classList.toggle("cancel", t.state === "cancelled");
+  if (t.state === "done") { if (!el.classList.contains("done")) { el.classList.add("done"); r.stat.innerHTML = `<span class="st">${SVG.chk}Done</span>`; } r.bar.style.width = "100%"; return; }
+  r.bar.style.width = (t.count > 3 && t.src === "job" && !(t.total > 0) ? 100 * Math.max(0, t.index - 1) / t.count : pctOf(t)) + "%";
+  r.stat.textContent = statText(t);
+  const tp = el.querySelector(".tp");
+  if (t.state === "failed") { tp.innerHTML = SVG.x; tp.setAttribute("aria-label", "Dismiss"); el.querySelector(".tc").hidden = true; }
+  else { tp.innerHTML = t.state === "paused" ? SVG.play : SVG.pause; tp.setAttribute("aria-label", t.state === "paused" ? "Resume" : "Pause"); }
+}
+// One sound per real state change the engine reports.
+function trSound(t, from) {
+  if (quietPoll) return;
+  const file = t.group === "file";
+  if (from === undefined) { if (!file && ACTIVE.has(t.state)) sfx("tStart"); return; }
+  if (t.state === from) return;
+  if (t.state === "paused") sfx("tPause");
+  else if (from === "paused" && t.state === "running") sfx("tResume");
+  else if (t.state === "conflict") sfx("warn");
+  else if (t.state === "done") {
+    if (file) sfx(t.count === 1 && t.kind === "copy" ? "fCopy" : t.count === 1 && t.kind === "move" ? "fMove" : "fDone");
+    else { const more = [...TRM.values()].some(r => r.t !== t && r.t.group === "tr" && ACTIVE.has(r.t.state)); sfx(more ? "tDone" : "tAll", "tDone"); }
+  } else if (t.state === "failed") sfx(file ? "fFail" : "tFail");
+  else if (t.state === "cancelled") sfx(file ? "fCancel" : "tCancel");
+}
+let quietPoll = true, pendingOp = null;
+const jobWaiters = new Map(); // job id -> resolve(final job)
+function onJobEnd(id) { return new Promise(res => jobWaiters.set(id, res)); }
+function ingest(list) {
+  const seen = new Set();
+  for (const t of list) {
+    seen.add(t.key); t.group = groupOf(t);
+    let r = TRM.get(t.key);
+    if (!r) {
+      if (!ACTIVE.has(t.state) && !(t.src === "job")) continue; // old finished iPhone transfers aren't news
+      r = makeTrRow(t); TRM.set(t.key, r); trSound(t, ACTIVE.has(t.state) ? undefined : "running");
+    } else { const from = r.t.state; r.t = t; trSound(t, from); }
+    if (r.gone) continue;
+    paintTr(r);
+    if (!ACTIVE.has(t.state) && !r.ended) {
+      r.ended = true;
+      if (t.src === "job") { api(`/_nx_ui/jobs/control?id=${q(t.id)}&action=dismiss`, { method: "POST" }).catch(() => {}); const w = jobWaiters.get(t.id); if (w) { jobWaiters.delete(t.id); w(t); } }
+      setTimeout(() => trRemove(r), t.state === "done" ? 12000 : t.state === "cancelled" ? 3000 : 30000);
+    }
+    if (t.state === "conflict") askConflict(t);
+    let mine = false; if (t.id === pendingOp) { pendingOp = null; OPID = null; mine = true; }
+    if (OPID === t.id || (!OPID && t.src === "job" && (mine || ACTIVE.has(t.state)))) showOp(t);
+  }
+  // keep at most five rows
+  const rows = [...TRM.values()].filter(r => !r.gone);
+  rows.filter(r => !ACTIVE.has(r.t.state)).slice(0, Math.max(0, rows.length - 5)).forEach(trRemove);
+  trCountText(); quietPoll = false;
+}
+let pollT = 0, lastActive = 0;
+function pollSoon() { clearTimeout(pollT); pollT = setTimeout(pollTransfers, 150); }
+async function pollTransfers() {
+  clearTimeout(pollT);
+  const list = [];
+  try {
+    const [j, s, p] = await Promise.all([api("/_nx_ui/jobs"), api("/_nx_ui/transfer").catch(() => null), api("/_nx_ui/phone-transfers").catch(() => [])]);
+    for (const x of j.jobs || []) list.push({ key: "j" + x.id, src: "job", id: x.id, kind: x.kind, label: x.label, name: x.name, index: x.index, count: x.count, bytes: x.bytes, total: x.total, speed: x.speed, state: x.state, error: x.error, result: x.result, conflict: x.conflict });
+    if (s && s.id && s.state !== "idle") list.push({ key: "s" + s.id, src: "save", id: s.id, kind: "save", name: s.name, index: s.index, count: s.count, bytes: s.bytes, total: s.total || 0, speed: s.speed, state: normState(s.state) });
+    for (const x of Array.isArray(p) ? p : []) list.push({ key: "p" + x.id, src: "phone", id: x.id, kind: "phone", name: x.name, direction: x.direction, index: x.index, count: x.count, bytes: x.bytes, total: x.total || 0, speed: x.speed, state: normState(x.state) });
+    ingest(list);
+  } catch (e) {}
+  const busy = list.some(t => ACTIVE.has(t.state)); if (busy) lastActive = Date.now();
+  pollT = setTimeout(pollTransfers, document.hidden ? 5000 : Date.now() - lastActive < 4000 ? 500 : 2000);
+}
+
+/* conflicts: the engine waits until you choose */
+const askEl = $("#ask"); let asking = null;
+function askConflict(t) {
+  if (asking || !t.conflict) return; asking = t.id; const c = t.conflict;
+  $("#askT").textContent = c.is_dir ? `“${c.name}” is already there` : `Replace “${c.name}”?`;
+  $("#askP").innerHTML = c.is_dir ? `A folder with this name is already in <b>${esc(baseName(c.dest_dir))}</b>. Replace merges the two folders.` :
+    `<b>${esc(baseName(c.dest_dir))}</b> already has a file with this name. Yours: ${fmtSize(c.src_size)}, ${fmtDate(c.src_mtime)}. There: ${fmtSize(c.dst_size)}, ${fmtDate(c.dst_mtime)}.`;
+  $("#askAll").checked = false;
+  askEl.hidden = false; requestAnimationFrame(() => askEl.classList.add("on")); $("[data-c=replace]", askEl).focus();
+}
+$$("[data-c]", askEl).forEach(b => b.addEventListener("click", async () => {
+  const id = asking; if (!id) return;
+  askEl.classList.remove("on"); setTimeout(() => { askEl.hidden = true; }, 220);
+  try { await api(`/_nx_ui/jobs/answer?id=${q(id)}`, { method: "POST", json: { choice: b.dataset.c, all: $("#askAll").checked } }); } catch (e) { fail(e); }
+  asking = null; pollSoon();
+}));
+
+/* operation bar on This PC: the latest job, one at a time */
+const pcPage = pages.thispc;
+const cbar = $(".cb", pcPage);
+const cbLabel = $$("span", cbar)[0], cbStat = $$("span", cbar)[1], cbBar = $(".bar", cbar), cbBtn = $(".btn", cbar); cbBtn.classList.add("cbtn");
+let OPID = null, opHideT = 0;
+function showOp(t) {
+  if (t.src !== "job") return;
+  if (OPID !== t.id) {
+    OPID = t.id; clearTimeout(opHideT); cbar.classList.remove("done", "cancel", "fail", "paused");
+    cbBar.style.transition = "none"; cbBar.style.width = "0%"; cbBar.offsetWidth; cbBar.style.transition = "";
+    if (cbar.hidden) { cbar.hidden = false; anim(cbar, [{ opacity: 0, transform: "translateY(10px)" }, { opacity: 1, transform: "none" }], 280); requestAnimationFrame(() => layoutPanes(false)); }
+  }
+  cbLabel.textContent = t.label;
+  cbar.classList.toggle("paused", t.state === "paused");
+  if (t.state === "done") { cbar.classList.add("done"); cbBar.style.width = "100%"; cbStat.innerHTML = `<span class="st">${SVG.chk}Done</span>`; }
+  else if (t.state === "failed") { cbar.classList.add("fail"); cbStat.textContent = t.error || "Failed"; }
+  else if (t.state === "cancelled") { cbar.classList.add("cancel"); cbStat.textContent = "Cancelled"; }
+  else { cbBar.style.width = (t.total > 0 ? pctOf(t) : t.count ? 100 * Math.max(0, t.index - 1) / t.count : 0) + "%"; cbStat.textContent = statText(t); }
+  if (!ACTIVE.has(t.state)) { clearTimeout(opHideT); opHideT = setTimeout(() => { if (OPID === t.id) { OPID = null; anim(cbar, [{ opacity: 1 }, { opacity: 0, transform: "translateY(10px)" }], 220, { fill: "forwards" }).finished.then(a => { if (!OPID) { cbar.hidden = true; layoutPanes(false); } cbar.getAnimations && cbar.getAnimations().forEach(x => x.cancel()); }); } }, t.state === "failed" ? 8000 : 4000); }
+}
+cbBtn.addEventListener("click", async () => { if (!OPID) return; try { await api(`/_nx_ui/jobs/control?id=${q(OPID)}&action=cancel`, { method: "POST" }); pollSoon(); } catch (e) { fail(e); } });
+async function startJob(path, body, what) {
+  try { const r = await api(path, { method: "POST", json: body }); pendingOp = r.id; pollSoon(); return r.id; }
+  catch (e) { fail(e, what); return null; }
+}
+
+
+/* ================= THIS PC: drives, panes, tabs, files ================= */
+const panesEl = $(".panes", pcPage), tabsEl = $("#tabs", pcPage);
+const BADGE = { zip: ["rgba(255,149,0,.16)", "#C93400"], rar: ["rgba(255,149,0,.16)", "#C93400"], "7z": ["rgba(255,149,0,.16)", "#C93400"], txt: ["rgba(0,0,0,.05)", "#6E6E73"], md: ["rgba(0,0,0,.05)", "#6E6E73"], png: ["rgba(52,199,89,.16)", "#1E7B34"], jpg: ["rgba(52,199,89,.16)", "#1E7B34"], jpeg: ["rgba(52,199,89,.16)", "#1E7B34"], heic: ["rgba(52,199,89,.16)", "#1E7B34"], gif: ["rgba(52,199,89,.16)", "#1E7B34"], mp4: ["rgba(52,199,89,.16)", "#1E7B34"], mov: ["rgba(52,199,89,.16)", "#1E7B34"], xlsx: ["rgba(52,199,89,.16)", "#1E7B34"], csv: ["rgba(52,199,89,.16)", "#1E7B34"], stl: ["rgba(255,59,48,.16)", "#D70015"], obj: ["rgba(255,59,48,.16)", "#D70015"], pdf: ["rgba(255,59,48,.16)", "#D70015"], docx: ["rgba(0,122,255,.14)", "#0060DF"], doc: ["rgba(0,122,255,.14)", "#0060DF"], pptx: ["rgba(255,149,0,.16)", "#C93400"], exe: ["rgba(88,86,214,.14)", "#4B44C8"], msi: ["rgba(88,86,214,.14)", "#4B44C8"] };
+const ext = n => { const i = String(n).lastIndexOf("."); return i > 0 ? n.slice(i + 1).toLowerCase() : ""; };
+const THUMB_EXT = new Set(["jpg", "jpeg", "png", "heic", "heif", "gif", "bmp", "webp", "tif", "tiff", "mp4", "mov", "m4v", "avi", "mkv", "wmv"]);
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+function badgeHTML(e) { const b = BADGE[e] || BADGE.txt; return `<div style="width: 32px; height: 32px; border-radius: 10px; background: ${b[0]}; color: ${b[1]}; font-size: 9px; font-weight: 700; display: flex; align-items: center; justify-content: center; flex-shrink: 0">${esc((e || "file").slice(0, 4).toUpperCase())}</div>`; }
+function rowHTML(it, i) {
+  const ic = it.dir ? SVG.folder : badgeHTML(ext(it.name));
+  const st = i < 30 ? `animation-delay: ${(i * 0.025).toFixed(3)}s` : "animation: none";
+  return `<div class="row" draggable="true" data-i="${i}" style="${st}"><div style="width: 32px; display: flex; justify-content: center; flex-shrink: 0">${ic}</div><div style="min-width: 0; flex-grow: 1"><div style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500">${esc(it.name)}</div><div class="meta">${esc(metaOf(it))}</div></div></div>`;
+}
+function metaOf(it) {
+  if (it.note) return "in " + it.note;
+  if (it.place) return it.place;
+  const d = fmtDate(it.mtime);
+  return it.dir ? d : [d, fmtSize(it.size)].filter(Boolean).join(" · ");
+}
+function thumbHTML(it, i) {
+  const st = i < 30 ? `animation-delay: ${(i * 0.025).toFixed(3)}s` : "animation: none";
+  if (!it.dir && THUMB_EXT.has(ext(it.name))) return `<div class="thumb ph" draggable="true" data-i="${i}" data-name="${esc(it.name)}" title="${esc(it.name)}" style="${st}"></div>`;
+  const b = BADGE[ext(it.name)] || BADGE.txt;
+  const inner = it.dir ? SVG.folder.replace('width="20" height="20"', 'width="34" height="34"') : `<span>${esc((ext(it.name) || "file").slice(0, 4).toUpperCase())}</span>`;
+  return `<div class="thumb ftile" draggable="true" data-i="${i}" data-name="${esc(it.name)}" title="${esc(it.name)}" style="color: ${it.dir ? "#007AFF" : b[1]}; ${st}">${inner}<small>${esc(it.name)}</small></div>`;
+}
+
+/* thumbnails: fixed cells, a placeholder, at most four loads at once, only for cells in view */
+const thumbQ = []; let thumbBusy = 0;
+const thumbIO = new IntersectionObserver(ents => { ents.forEach(e => { if (e.isIntersecting) { thumbIO.unobserve(e.target); thumbQ.push(e.target); } }); pumpThumbs(); }, { rootMargin: "200px" });
+function pumpThumbs() {
+  while (thumbBusy < 4 && thumbQ.length) {
+    const el = thumbQ.shift(); if (!el.isConnected || !el.dataset.src) continue;
+    thumbBusy++;
+    const img = new Image(); const src = el.dataset.src;
+    const done = ok => { thumbBusy--; if (ok && el.isConnected) { el.style.backgroundImage = `url("${src}")`; el.classList.remove("ph"); el.classList.add("img-in"); } else if (el.isConnected) { el.classList.remove("ph"); } pumpThumbs(); };
+    img.onload = () => done(true); img.onerror = () => done(false); img.src = src;
+  }
+}
+function watchThumbs(root) { $$(".thumb.ph[data-src]", root).forEach(t => thumbIO.observe(t)); }
+
+const P = [];
+const paneTpl = $$(".pane", panesEl)[0].outerHTML;
+$$(".pane", panesEl).forEach(x => x.remove());
+let ROOTS = { drives: [], places: [] };
+const sepOf = path => (/^[A-Za-z]:/.test(path) || path.includes("\\") ? "\\" : "/");
+function child(path, name) { const s = sepOf(path); return path.endsWith(s) ? path + name : path + s + name; }
+function placeFor(path) {
+  const lp = path.toLowerCase(); let best = null;
+  for (const pl of ROOTS.places) { const pp = pl.path.toLowerCase(); if ((lp === pp || lp.startsWith(pp + sepOf(path))) && (!best || pp.length > best.path.length)) best = pl; }
+  return best;
+}
+function crumbsOf(path) {
+  const out = [{ label: "This PC", path: "" }];
+  if (!path) return out;
+  const pl = placeFor(path), s = sepOf(path);
+  let base, rest;
+  if (pl) { out.push({ label: pl.name, path: pl.path }); base = pl.path; rest = path.slice(pl.path.length); }
+  else {
+    const m = path.match(/^[A-Za-z]:\\?/) || (path.startsWith("/") ? ["/"] : null);
+    base = m ? (m[0].endsWith(s) ? m[0] : m[0] + s) : ""; rest = path.slice(m ? m[0].length : 0);
+    const d = ROOTS.drives.find(x => x.path.toLowerCase() === base.toLowerCase());
+    out.push({ label: d ? d.name : base.replace(/\\$/, ""), path: base });
+  }
+  rest.split(/[\\/]/).filter(Boolean).forEach(seg => { base = child(base, seg); out.push({ label: seg, path: base }); });
+  return out;
+}
+function crumbsHTML(path) {
+  const c = crumbsOf(path);
+  return c.map((n, i) => `<span style="color: #AEAEB2">›</span><span class="crumb" data-i="${i}" style="padding: 4px 10px; border-radius: 999px; ${i === c.length - 1 ? "background: rgba(0,0,0,.06); color: #1D1D1F" : "color: #6E6E73"}">${esc(n.label)}</span>`).join("");
+}
+function paneLabel(p) { const c = crumbsOf(p.path); return c[c.length - 1].label; }
+function setupPane(el, kind, path) {
+  const pin = $(".pin", el), bar = pin.firstElementChild, ibs = $$(".ib", bar);
+  const p = { el, pin, kind, path, hist: [], items: [], view: [], crumbs: bar.children[2], search: $("input", pin), body: pin.lastElementChild, back: ibs[0], up: ibs[1], more: ibs[2], tab: null, seq: 0, scroll: {} };
+  if (kind === "grid" && p.body.classList.contains("list")) toGrid(p, false);
+  if (kind === "list" && p.body.classList.contains("grid")) toGrid(p, true);
+  el._p = p;
+  p.back.onclick = () => paneBack(p);
+  p.up.onclick = () => { if (!p.path) { bump(p.up); return; } const c = crumbsOf(p.path); nav(p, c.length > 1 ? c[c.length - 2].path : "", -1, true); };
+  p.more.onclick = e => { e.stopPropagation(); const r = p.more.getBoundingClientRect(); paneMenu(p, null, r.left, r.bottom + 4); };
+  let st = 0;
+  p.search.addEventListener("input", () => { clearTimeout(st); st = setTimeout(() => paneSearch(p), 280); });
+  p.search.addEventListener("keydown", e => { if (e.key === "Escape") { p.search.value = ""; paneSearch(p); } });
+  return p;
+}
+// A pane shows its items as a list (rows) or as a grid (thumbnails). The two bodies have the design's own classes.
+function toGrid(p, toList) {
+  const nb = document.createElement("div");
+  if (toList) { nb.className = "list scroll-y"; nb.setAttribute("style", "display: flex; flex-direction: column; gap: 2px; flex: 1; min-height: 0"); }
+  else { nb.className = "grid scroll-y"; nb.setAttribute("style", "display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding: 4px; flex: 1; min-height: 0; align-content: start"); }
+  p.body.replaceWith(nb); p.body = nb; p.kind = toList ? "list" : "grid";
+}
+function bump(b) { anim(b, [{ transform: "translateX(0)" }, { transform: "translateX(-3px)" }, { transform: "translateX(2px)" }, { transform: "none" }], 260); }
+function sortItems(a) { return a.sort((x, y) => (y.dir - x.dir) || x.name.localeCompare(y.name, undefined, { numeric: true, sensitivity: "base" })); }
+function rootItems() {
+  const pl = ROOTS.places.map(x => ({ name: x.name, path: x.path, dir: true, place: "Folder" }));
+  const dr = ROOTS.drives.map(d => ({ name: d.name, path: d.path, dir: true, place: d.total ? `${fmtSize(d.free)} free of ${fmtSize(d.total)}` : "Drive" }));
+  return pl.concat(dr);
+}
+function renderBody(p, items, emptyText) {
+  p.view = items;
+  if (!items.length) p.body.innerHTML = `<div class="empty">${esc(emptyText || "This folder is empty.")}</div>`;
+  else p.body.innerHTML = items.map((it, i) => (p.kind === "list" ? rowHTML(it, i) : thumbHTML(it, i))).join("");
+  if (p.kind === "grid") { $$(".thumb.ph", p.body).forEach(t => { const it = p.view[+t.dataset.i]; t.dataset.src = `/_nx_ui/pc/thumb?path=${q(it.path)}&px=256`; }); watchThumbs(p.body); }
+}
+async function load(p) {
+  const my = ++p.seq;
+  if (!p.path) { p.items = rootItems(); return true; }
+  try { const r = await api(`/_nx_ui/pc/list?path=${q(p.path)}`); if (my !== p.seq) return false; p.items = sortItems(r.items || []); p.path = r.path || p.path; return true; }
+  catch (e) { if (my === p.seq) fail(e); return false; }
+}
+async function nav(p, path, dir, push) {
+  const old = p.path; p.scroll[old] = p.body.scrollTop;
+  const fade = anim(p.body, [{ opacity: 1, transform: "none" }, { opacity: 0, transform: `translateX(${-14 * dir}px)` }], 120, { fill: "forwards" }).finished;
+  p.path = path;
+  const [ok] = await Promise.all([load(p), fade]);
+  if (!ok) { p.path = old; p.body.getAnimations && p.body.getAnimations().forEach(a => a.cancel()); return; }
+  if (push && old !== p.path) p.hist.push(old);
+  p.search.value = ""; renderBody(p, p.items); p.body.scrollTop = p.scroll[p.path] || 0;
+  p.crumbs.innerHTML = crumbsHTML(p.path); p.search.placeholder = "Search " + paneLabel(p);
+  if (p.tab) p.tab.querySelector(".tl").textContent = paneLabel(p);
+  p.body.getAnimations && p.body.getAnimations().forEach(a => a.cancel());
+  anim(p.body, [{ opacity: 0, transform: `translateX(${14 * dir}px)` }, { opacity: 1, transform: "none" }], 240);
+  placeTabInd(true); savePc();
+}
+async function refresh(p) {
+  if (p.search.value.trim()) return paneSearch(p);
+  const top = p.body.scrollTop, sel = new Set($$(".sel", p.body).map(n => p.view[+n.dataset.i]?.path));
+  if (!(await load(p))) return;
+  renderBody(p, p.items); $$(".row,.thumb", p.body).forEach(n => { n.style.animation = "none"; if (sel.has(p.view[+n.dataset.i]?.path)) n.classList.add("sel"); });
+  p.body.scrollTop = top;
+}
+function refreshPath(dir) { const d = String(dir || "").toLowerCase(); P.forEach(p => { if (p.path && (!d || p.path.toLowerCase() === d)) refresh(p); }); }
+async function paneSearch(p) {
+  const text = p.search.value.trim();
+  if (!text) { renderBody(p, p.items); return; }
+  if (!p.path || text.length < 2) { const t = text.toLowerCase(); renderBody(p, p.items.filter(i => i.name.toLowerCase().includes(t)), `Nothing here matches “${text}”.`); return; }
+  const my = ++p.seq;
+  try {
+    const r = await api(`/_nx_ui/pc/search?path=${q(p.path)}&q=${q(text)}`);
+    if (my !== p.seq || p.search.value.trim() !== text) return;
+    renderBody(p, sortItems(r.items || []), `Nothing in ${paneLabel(p)} matches “${text}”.`);
+    if (r.truncated) toast("warn", "Showing the first 500 matches.");
+  } catch (e) { fail(e); }
+}
+function paneBack(p) { const h = p.hist.pop(); if (h !== undefined) nav(p, h, -1, false); else bump(p.back); }
+function itemOf(p, el) { return el ? p.view[+el.dataset.i] : null; }
+function openItem(p, el) {
+  const it = itemOf(p, el); if (!it) return;
+  if (it.dir) nav(p, it.path, 1, true);
+  else api("/_nx_ui/pc/open", { method: "POST", json: { path: it.path } }).catch(e => fail(e, "Couldn't open it"));
+}
+
+/* drives: one card per drive, then the iPhone, in the design's cards */
+const drivesEl = $("#drives", pcPage);
+const drvTpl = $$(".drive", drivesEl).map(d => d.outerHTML);
+drivesEl.innerHTML = "";
+function renderDrives() {
+  const tplFor = k => drvTpl[k === "removable" ? 2 : k === "network" ? 1 : 0];
+  let h = ROOTS.drives.map((d, i) => {
+    const used = d.total ? d.total - d.free : 0, pct = d.total ? Math.round(100 * used / d.total) : 0;
+    const color = d.kind === "removable" ? "#34C759" : pct >= 85 ? "#FF9500" : "#007AFF";
+    const box = document.createElement("div"); box.innerHTML = tplFor(d.kind); const c = box.firstElementChild;
+    c.dataset.path = d.path; c.style.animationDelay = (0.06 * (i + 1)).toFixed(2) + "s"; c.setAttribute("role", "button"); c.tabIndex = 0;
+    $("span", c).textContent = d.name;
+    const bar = $(".bar", c); bar.style.width = pct + "%"; bar.style.backgroundColor = color;
+    $(".meta", c).textContent = d.total ? `${fmtSize(used)} used of ${fmtSize(d.total)}` : "Not ready";
+    return c.outerHTML;
+  }).join("");
+  const box = document.createElement("div"); box.innerHTML = drvTpl[3]; const ic = box.firstElementChild;
+  ic.classList.add("iphone"); ic.style.animationDelay = (0.06 * (ROOTS.drives.length + 1)).toFixed(2) + "s"; ic.setAttribute("role", "button"); ic.tabIndex = 0;
+  $(".meta", ic).textContent = CONN_T[conn || "off"][1];
+  drivesEl.innerHTML = h + ic.outerHTML;
+}
+drivesEl.addEventListener("click", e => {
+  const c = e.target.closest(".drive"); if (!c) return;
+  if (c.classList.contains("iphone")) { go("files"); return; }
+  const p = lastPane && !lastPane.el.classList.contains("hid") ? lastPane : P[mode === "tabs" ? active : 0];
+  nav(p, c.dataset.path, 1, true);
+});
+drivesEl.addEventListener("keydown", e => { if ((e.key === "Enter" || e.key === " ") && e.target.closest(".drive")) { e.preventDefault(); e.target.closest(".drive").click(); } });
+
+/* layout: each pane keeps its own fixed-width content (.pin), so nothing stretches */
+let mode = "two", active = 0;
+function layoutPanes(animate = true) {
+  if (!P.length) return;
+  const cw = panesEl.clientWidth, two = mode === "two", W2 = Math.floor((cw - 16) / 2);
+  panesEl.classList.toggle("instant", !animate);
+  P.forEach((p, i) => {
+    const vis = two ? i < 2 : i === active;
+    p.el.style.width = (vis ? (two ? W2 : cw) : 0) + "px";
+    p.el.style.marginRight = (two && i === 0 ? 16 : 0) + "px";
+    p.el.classList.toggle("hid", !vis); p.el.setAttribute("aria-hidden", !vis);
+    if (vis) p.pin.style.width = (two ? W2 : cw) + "px";
+    else if (!animate) p.pin.style.width = cw + "px";
+    else setTimeout(() => { if (p.el.classList.contains("hid")) p.pin.style.width = (mode === "two" ? W2 : cw) + "px"; }, 380);
+  });
+  if (!animate) { panesEl.offsetWidth; panesEl.classList.remove("instant"); }
+}
+function renderTabs() {
+  tabsEl.innerHTML = '<span class="tabind"></span>' + P.map((p, i) => `<button class="tab${i === active ? " on" : ""}" role="tab" aria-selected="${i === active}" data-i="${i}"><span class="tl">${esc(paneLabel(p))}</span>${i > 1 ? `<span class="tx" role="button" aria-label="Close tab">${SVG.x}</span>` : ""}</button>`).join("") + '<button class="addtab" aria-label="New tab">+</button>';
+  $$(".tab", tabsEl).forEach((t, i) => P[i].tab = t);
+}
+function placeTabInd(animate = true) {
+  const ind = $(".tabind", tabsEl), t = P[active] && P[active].tab; if (!ind || !t) return;
+  if (!animate) ind.style.transition = "none";
+  ind.style.width = t.offsetWidth + "px"; ind.style.transform = `translateX(${t.offsetLeft}px)`;
+  if (!animate) { ind.offsetWidth; ind.style.transition = ""; }
+}
+function setMode(m, quiet) {
+  if (m === mode) return; mode = m;
+  $("#segPanes", pcPage).checked = m === "two"; $("#segTabs", pcPage).checked = m === "tabs";
+  if (m === "two" && active > 1) active = 0;
+  tabsEl.classList.toggle("on", m === "tabs");
+  $$(".tab", tabsEl).forEach((t, i) => { t.classList.toggle("on", i === active); });
+  layoutPanes(true); setTimeout(() => placeTabInd(false), 30);
+  if (!quiet) { sfx("pane"); savePc(); }
+}
+function switchTab(i, quiet) {
+  if (i === active && mode === "tabs") return; const dir = i > active ? 1 : -1; active = i;
+  $$(".tab", tabsEl).forEach((t, j) => { t.classList.toggle("on", j === i); t.setAttribute("aria-selected", j === i); });
+  placeTabInd(true); layoutPanes(false);
+  anim(P[i].pin, [{ opacity: 0, transform: `translateX(${22 * dir}px)` }, { opacity: 1, transform: "none" }], 280);
+  if (!quiet) { sfx("tabSwitch"); savePc(); }
+}
+function newPane(kind, path) {
+  const holder = document.createElement("div"); holder.innerHTML = paneTpl; const el = holder.firstElementChild;
+  panesEl.appendChild(el); const p = setupPane(el, kind, path); P.push(p);
+  p.crumbs.innerHTML = crumbsHTML(path); p.search.placeholder = "Search " + paneLabel(p); p.body.innerHTML = "";
+  return p;
+}
+async function addTab() {
+  const docs = ROOTS.places.find(x => x.icon === "documents");
+  const p = newPane("list", docs ? docs.path : ""); p.el.classList.remove("rise");
+  await load(p); renderBody(p, p.items); p.crumbs.innerHTML = crumbsHTML(p.path);
+  renderTabs(); P[P.length - 1].tab.classList.add("new"); layoutPanes(false); switchTab(P.length - 1, true); sfx("tabOpen"); savePc();
+}
+function closeTab(i) {
+  const p = P[i], t = p.tab; t.classList.add("closing"); sfx("tabClose");
+  const next = i === active ? Math.max(0, i - 1) : (active > i ? active - 1 : active);
+  setTimeout(() => { p.el.remove(); P.splice(i, 1); active = next; renderTabs(); layoutPanes(false); placeTabInd(false); anim(P[active].pin, [{ opacity: 0, transform: "translateX(-22px)" }, { opacity: 1, transform: "none" }], 260); savePc(); }, 280);
+}
+tabsEl.addEventListener("click", e => {
+  if (e.target.closest(".tx")) { closeTab(+e.target.closest(".tab").dataset.i); return; }
+  if (e.target.closest(".addtab")) { addTab(); return; }
+  const t = e.target.closest(".tab"); if (t) switchTab(+t.dataset.i);
+});
+$("#segPanes", pcPage).addEventListener("change", () => setMode("two"));
+$("#segTabs", pcPage).addEventListener("change", () => setMode("tabs"));
+function savePc() { if (!P.length) return; UIS.pc = { mode, active, panes: P.map(p => ({ path: p.path, kind: p.kind })) }; persist(); }
+
+/* selection, open, context menu, rename, delete, new folder, drag and drop */
+let lastPane = null, menuEl = null;
+function selectEl(p, el, add) {
+  if (!add) $$(".sel", p.body).forEach(n => n !== el && n.classList.remove("sel"));
+  if (el) { el.classList.toggle("sel", add ? !el.classList.contains("sel") : true); anim(el, [{ transform: "scale(.985)" }, { transform: "none" }], 220, { easing: SPRING }); }
+  sfx("sel");
+}
+function selItems(p) { return $$(".sel", p.body).map(n => itemOf(p, n)).filter(Boolean); }
+panesEl.addEventListener("click", e => {
+  const pane = e.target.closest(".pane"); if (!pane) return; const p = pane._p; lastPane = p;
+  const c = e.target.closest(".crumb"); if (c) { const cs = crumbsOf(p.path), i = +c.dataset.i; if (i < cs.length - 1) nav(p, cs[i].path, -1, true); return; }
+  const it = e.target.closest(".row,.thumb"); if (it && !e.target.closest("input")) selectEl(p, it, e.ctrlKey || e.metaKey);
+  else if (!it && e.target.closest(".list,.grid")) { $$(".sel", p.body).forEach(n => n.classList.remove("sel")); }
+});
+panesEl.addEventListener("dblclick", e => { const r = e.target.closest(".row,.thumb"); const pane = e.target.closest(".pane"); if (r && pane && !e.target.closest("input")) openItem(pane._p, r); });
+panesEl.addEventListener("contextmenu", e => {
+  const pane = e.target.closest(".pane"); if (!pane || e.target.closest("input")) return; e.preventDefault(); const p = pane._p; lastPane = p;
+  const it = e.target.closest(".row,.thumb"); if (it && !it.classList.contains("sel")) selectEl(p, it, false);
+  paneMenu(p, it, e.clientX, e.clientY);
+});
+function closeMenu() { if (menuEl) { menuEl.remove(); menuEl = null; } }
+document.addEventListener("pointerdown", e => { if (menuEl && !menuEl.contains(e.target)) closeMenu(); }, true);
+document.addEventListener("keydown", e => { if (e.key === "Escape") closeMenu(); });
+function otherPane(p) { const vis = P.filter(x => !x.el.classList.contains("hid") && x !== p); return vis[0] || P.find(x => x !== p); }
+function placeMenu(m, cx, cy) {
+  ws.appendChild(m); const W = ws.clientWidth, Hh = ws.clientHeight;
+  const x = Math.max(8, Math.min(cx, W - m.offsetWidth - 8)), y = Math.max(8, Math.min(cy, Hh - m.offsetHeight - 8));
+  m.style.left = x + "px"; m.style.top = y + "px"; menuEl = m; m.querySelector("button").focus();
+  m.addEventListener("keydown", ev => { const bs = $$("button", m), i = bs.indexOf(document.activeElement); if (ev.key === "ArrowDown") { ev.preventDefault(); bs[(i + 1) % bs.length].focus(); } if (ev.key === "ArrowUp") { ev.preventDefault(); bs[(i - 1 + bs.length) % bs.length].focus(); } });
+}
+const MB = (id, label, cls = "") => `<button role="menuitem" data-a="${id}" class="${cls}">${label}</button>`;
+function paneMenu(p, el, cx, cy) {
+  closeMenu();
+  const m = document.createElement("div"); m.className = "menu"; m.setAttribute("role", "menu");
+  const o = otherPane(p), on = o && o.path ? paneLabel(o) : "", sel = el ? selItems(p) : [];
+  const one = sel.length === 1 ? sel[0] : null, real = !!p.path;
+  let h = "";
+  if (sel.length) {
+    if (one) h += MB("open", one.dir ? "Open" : "Open with Windows");
+    if (one && real) h += MB("reveal", "Show in File Explorer");
+    if (on) h += MB("copy", `Copy to ${esc(on)}`) + MB("move", `Move to ${esc(on)}`);
+    if (conn === "wifi" || conn === "usb") h += MB("send", "Send to iPhone");
+    if (real) h += MB("zip", "Compress to ZIP");
+    if (one && !one.dir && ext(one.name) === "zip") h += MB("extract", "Extract here");
+    if (one && real) h += MB("rename", "Rename");
+    if (one) h += MB("info", "Properties");
+    if (real) h += '<hr>' + MB("delete", "Delete", "danger");
+  } else {
+    if (real) h += MB("newf", "New folder");
+    h += MB("view", p.kind === "list" ? "View as grid" : "View as list");
+    h += MB("refresh", "Refresh");
+    if (real) h += MB("reveal-here", "Open in File Explorer");
+  }
+  m.innerHTML = h; const wr = ws.getBoundingClientRect(); placeMenu(m, cx - wr.left, cy - wr.top);
+  m.addEventListener("click", ev => {
+    const a = ev.target.closest("button")?.dataset.a; if (!a) return; closeMenu();
+    if (a === "open") openItem(p, el);
+    if (a === "reveal") api("/_nx_ui/pc/open", { method: "POST", json: { path: one.path, reveal: true } }).catch(e => fail(e));
+    if (a === "reveal-here") api("/_nx_ui/pc/open", { method: "POST", json: { path: p.path } }).catch(e => fail(e));
+    if (a === "copy" || a === "move") fileOp(a, p, sel, o);
+    if (a === "send") sendToIphone(sel.map(i => i.path));
+    if (a === "zip") zipItems(p, sel);
+    if (a === "extract") extractZip(p, one);
+    if (a === "rename") rename(p, $(".sel", p.body));
+    if (a === "info") showInfo(one);
+    if (a === "delete") del(p, sel, ev.shiftKey);
+    if (a === "newf") newFolder(p);
+    if (a === "view") setView(p, p.kind === "grid");
+    if (a === "refresh") refresh(p);
+  });
+}
+function rename(p, el) {
+  const it = itemOf(p, el); if (!it || !p.path) return;
+  if (p.kind !== "list") { setView(p, true, true); requestAnimationFrame(() => { const r = $(`.row[data-i="${p.view.indexOf(it)}"]`, p.body); if (r) { r.classList.add("sel"); rename(p, r); } }); return; }
+  const nm = el.children[1].firstElementChild, old = it.name; const inp = document.createElement("input"); inp.className = "ren"; inp.value = old; inp.setAttribute("aria-label", "New name");
+  nm.textContent = ""; nm.appendChild(inp); inp.focus(); const dot = it.dir ? -1 : old.lastIndexOf("."); inp.setSelectionRange(0, dot > 0 ? dot : old.length);
+  let done = false;
+  const fin = async ok => {
+    if (done) return; done = true; const v = inp.value.trim(); nm.textContent = ok && v ? v : old;
+    if (!(ok && v && v !== old)) return;
+    try { await api("/_nx_ui/pc/rename", { method: "POST", json: { path: it.path, name: v } }); sfx("fRename"); anim(nm, [{ opacity: 0.3 }, { opacity: 1 }], 220); await refresh(p); refreshOthers(p); }
+    catch (e) { nm.textContent = old; fail(e, "Couldn't rename"); }
+  };
+  inp.addEventListener("keydown", e => { e.stopPropagation(); if (e.key === "Enter") fin(true); if (e.key === "Escape") fin(false); });
+  inp.addEventListener("blur", () => fin(true));
+}
+function refreshOthers(p) { P.forEach(x => { if (x !== p && x.path && x.path.toLowerCase() === p.path.toLowerCase()) refresh(x); }); }
+async function del(p, items, permanent) {
+  items = items.filter(Boolean); if (!items.length || !p.path) return;
+  const n = items.length === 1 ? `“${items[0].name}”` : `${items.length} items`;
+  const ok = await confirmDlg(`Delete ${n}?`, permanent ? "It's deleted for good. You can't restore it." : "It goes to the Recycle Bin, so you can restore it later.", "Delete");
+  if (!ok) return;
+  try {
+    await api("/_nx_ui/pc/delete", { method: "POST", json: { paths: items.map(i => i.path), permanent: !!permanent } });
+    const paths = new Set(items.map(i => i.path));
+    $$(".row,.thumb", p.body).filter(n => paths.has(itemOf(p, n)?.path)).forEach(removeItem);
+    sfx("fDelete"); setTimeout(() => { refresh(p); refreshOthers(p); }, 340);
+  } catch (e) { fail(e, "Couldn't delete"); refresh(p); }
+}
+function removeItem(it) {
+  if (it.classList.contains("row")) { it.style.height = it.offsetHeight + "px"; it.offsetWidth; it.classList.add("gone"); setTimeout(() => it.remove(), 320); }
+  else { anim(it, [{ opacity: 1, transform: "none" }, { opacity: 0, transform: "scale(.8)" }], 220, { fill: "forwards" }).finished.then(() => it.remove()); }
+}
+async function newFolder(p) {
+  if (!p.path) return;
+  try {
+    const r = await api("/_nx_ui/pc/mkdir", { method: "POST", json: { path: p.path, name: "New folder" } });
+    sfx("fFolder"); if (p.kind !== "list") setView(p, true, true);
+    if (p.search.value) p.search.value = "";
+    await load(p); renderBody(p, p.items); $$(".row", p.body).forEach(n => n.style.animation = "none");
+    const i = p.view.findIndex(x => x.path === r.path); const row = $(`.row[data-i="${i}"]`, p.body);
+    if (row) { row.classList.add("add", "sel"); row.style.animation = ""; row.scrollIntoView({ block: "nearest" }); setTimeout(() => rename(p, row), 200); }
+    refreshOthers(p);
+  } catch (e) { fail(e, "Couldn't create the folder"); }
+}
+function setView(p, list, quiet) {
+  if ((p.kind === "list") === list) return;
+  const sel = new Set(selItems(p).map(i => i.path));
+  toGrid(p, list); renderBody(p, p.view);
+  $$(".row,.thumb", p.body).forEach(n => { if (sel.has(itemOf(p, n)?.path)) n.classList.add("sel"); });
+  anim(p.body, [{ opacity: 0, transform: "scale(.985)" }, { opacity: 1, transform: "none" }], 260);
+  if (!quiet) sfx("pane"); savePc();
+}
+async function showInfo(it) {
+  if (!it) return;
+  let i; try { i = await api(`/_nx_ui/pc/info?path=${q(it.path)}`); } catch (e) { fail(e); return; }
+  const lines = [i.dir ? `${fmtSize(i.size)} in ${i.files} files and ${i.folders} folders${i.complete === false ? " (too many to count them all)" : ""}` : fmtSize(i.size), `Modified ${fmtDate(i.mtime)}`, `Created ${fmtDate(i.created)}`, `In ${i.location}`];
+  const want = await confirmDlg(it.name, lines.join("\n"), i.dir ? "Close" : "Checksums", i.dir ? null : "Close");
+  if (!want || i.dir) return;
+  try { const h = await api(`/_nx_ui/pc/hash?path=${q(it.path)}`); await confirmDlg(it.name, `SHA-256\n${h.sha256}\n\nMD5\n${h.md5}`, "Close", null); } catch (e) { fail(e); }
+}
+
+/* operations run in the engine; the bar and Home show them, and sounds play when the engine says how they ended */
+async function fileOp(kind, src, items, dst) {
+  items = items.filter(Boolean); if (!items.length || !dst || !dst.path) return;
+  const id = await startJob("/_nx_ui/pc/transfer", { op: kind, sources: items.map(i => i.path), dest: dst.path }, kind === "copy" ? "Couldn't copy" : "Couldn't move");
+  if (id) onJobEnd(id).then(() => { refresh(dst); if (kind === "move") refresh(src); });
+}
+async function zipItems(p, items) {
+  if (!items.length || !p.path) return;
+  const n = items[0].name, d = items[0].dir ? -1 : n.lastIndexOf(".");
+  const id = await startJob("/_nx_ui/pc/zip", { sources: items.map(i => i.path), dest: child(p.path, (d > 0 ? n.slice(0, d) : n) + ".zip") }, "Couldn't make the ZIP");
+  if (id) onJobEnd(id).then(() => refreshPath(p.path));
+}
+async function extractZip(p, it) {
+  const id = await startJob("/_nx_ui/pc/extract", { path: it.path }, "Couldn't extract");
+  if (id) onJobEnd(id).then(() => refreshPath(p.path));
+}
+/* drag and drop: between panes, and files dropped from File Explorer */
+let dragData = null;
+panesEl.addEventListener("dragstart", e => {
+  const it = e.target.closest(".row,.thumb"), pane = e.target.closest(".pane"); if (!it || !pane) return;
+  const p = pane._p; if (!it.classList.contains("sel")) selectEl(p, it, false);
+  dragData = { p, items: selItems(p) }; e.dataTransfer.effectAllowed = "copyMove"; e.dataTransfer.setData("text/plain", dragData.items.map(i => i.name).join("\n"));
+  $$(".sel", p.body).forEach(n => n.style.opacity = ".5");
+});
+panesEl.addEventListener("dragend", () => { if (dragData) $$(".sel", dragData.p.body).forEach(n => n.style.opacity = ""); dragData = null; $$(".pane.drop", panesEl).forEach(x => x.classList.remove("drop")); });
+const external = e => !dragData && e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+panesEl.addEventListener("dragover", e => {
+  const pane = e.target.closest(".pane"); if (!pane || !pane._p.path) return;
+  if (!external(e) && (!dragData || pane._p === dragData.p)) return;
+  e.preventDefault(); e.dataTransfer.dropEffect = external(e) ? "copy" : e.shiftKey ? "move" : "copy"; $$(".pane", panesEl).forEach(x => x.classList.toggle("drop", x === pane));
+});
+panesEl.addEventListener("dragleave", e => { const pane = e.target.closest(".pane"); if (pane && !pane.contains(e.relatedTarget)) pane.classList.remove("drop"); });
+panesEl.addEventListener("drop", e => {
+  const pane = e.target.closest(".pane"); if (!pane) return; e.preventDefault(); pane.classList.remove("drop");
+  if (external(e)) { dropFiles(pane._p, [...e.dataTransfer.files]); return; }
+  if (!dragData) return; const d = dragData; fileOp(e.shiftKey ? "move" : "copy", d.p, d.items, pane._p);
+});
+async function dropFiles(p, files) {
+  if (!files.length || !p.path) return;
+  let n = 0;
+  toast("ok", files.length === 1 ? `Copying “${files[0].name}” to ${paneLabel(p)}…` : `Copying ${files.length} files to ${paneLabel(p)}…`);
+  for (const f of files) {
+    try { await api(`/_nx_ui/pc/write?dir=${q(p.path)}&name=${q(f.name)}`, { method: "PUT", body: f, type: "application/octet-stream" }); n++; }
+    catch (e) { fail(e, `Couldn't copy “${f.name}”`); }
+  }
+  if (n) { sfx(n === 1 ? "fCopy" : "fDone"); toast("ok", n === 1 ? `Copied “${files[0].name}”` : `Copied ${n} files to ${paneLabel(p)}`); refresh(p); refreshOthers(p); }
+}
+// Nothing dropped outside a pane opens as a page.
+document.addEventListener("dragover", e => { if (!e.defaultPrevented) e.preventDefault(); });
+document.addEventListener("drop", e => { if (!e.defaultPrevented) e.preventDefault(); });
+
+/* keyboard */
+document.addEventListener("keydown", e => {
+  if (!e.target.closest) return;
+  if (cur !== "thispc" || e.target.closest("input,select,textarea") || !scrim.hidden || !askEl.hidden || menuEl) return;
+  const p = lastPane || P[mode === "tabs" ? active : 0]; if (!p) return; const sel = $$(".sel", p.body);
+  if (e.key === "Delete" && sel.length) { e.preventDefault(); del(p, selItems(p), e.shiftKey); }
+  else if (e.key === "F2" && sel[0]) { e.preventDefault(); rename(p, sel[0]); }
+  else if (e.key === "Enter" && sel[0]) { e.preventDefault(); openItem(p, sel[0]); }
+  else if (e.key === "Backspace") { e.preventDefault(); paneBack(p); }
+  else if (e.key === "F5") { e.preventDefault(); refresh(p); }
+  else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") { e.preventDefault(); $$(".row,.thumb", p.body).forEach(n => n.classList.add("sel")); sfx("sel"); }
+  else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault(); const all = $$(".row,.thumb", p.body); if (!all.length) return;
+    const i = sel.length ? all.indexOf(sel[sel.length - 1]) : -1; const n = all[Math.max(0, Math.min(all.length - 1, i + (e.key === "ArrowDown" ? 1 : -1)))];
+    selectEl(p, n, false); n.scrollIntoView({ block: "nearest" });
+  }
+  else if (e.key === "Tab" && mode === "two" && !e.shiftKey && !e.ctrlKey) { /* normal focus movement */ }
+});
+
+/* start: drives and places, then the two panes the way you left them */
+async function startPc() {
+  try { ROOTS = await api("/_nx_ui/pc/roots"); } catch (e) { fail(e); }
+  renderDrives();
+  const s = UIS.pc || {};
+  const pics = ROOTS.places.find(x => x.icon === "pictures"), docs = ROOTS.places.find(x => x.icon === "documents");
+  const saved = Array.isArray(s.panes) && s.panes.length >= 2 ? s.panes.slice(0, 8) : [{ path: docs ? docs.path : "", kind: "list" }, { path: pics ? pics.path : "", kind: "grid" }];
+  saved.forEach((x, i) => { const p = newPane(x.kind === "grid" ? "grid" : "list", x.path || ""); if (i > 1) p.el.classList.remove("rise"); });
+  $$(".pane", panesEl).forEach((el, i) => el.style.animationDelay = i < 2 ? (0.3 + 0.06 * i) + "s" : "0s");
+  await Promise.all(P.map(async p => { if (!(await load(p))) { p.path = ""; await load(p); } renderBody(p, p.items); p.crumbs.innerHTML = crumbsHTML(p.path); p.search.placeholder = "Search " + paneLabel(p); }));
+  active = Math.min(+s.active || 0, P.length - 1);
+  renderTabs(); if (s.mode === "tabs") setMode("tabs", true);
+  layoutPanes(false); placeTabInd(false);
+}
+
+
+/* ================= PHOTOS (from the iPhone) ================= */
+const phPage = pages.photos;
+const phAlbum = $("#phAlbum"), phKind = $("#phKind"), phSearch = $("#phSearch"), phSel = $("#phSel"), phZip = $("#phZip"), phSave = $("#phSave");
+const phScroll = $("#phScroll"), phGrid = $("#phGrid"), phEmpty = $("#phEmpty");
+const PH = { items: [], offset: 0, more: false, loading: false, seq: 0, sel: new Set(), albums: [], ctrl: null };
+const KIND_Q = { all: "all", photos: "photo", videos: "video" };
+const phoneOk = () => conn === "wifi" || conn === "usb";
+function durText(s) { s = Math.round(+s || 0); const m = Math.floor(s / 60), x = s % 60; return m >= 60 ? `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")}:${String(x).padStart(2, "0")}` : `${m}:${String(x).padStart(2, "0")}`; }
+function phoneFail(e, what) { if (e && e.status === 401) { if (ST) ST.pin_set = false; setConn("lock"); return; } fail(e, what); }
+
+// Cells keep a fixed size from the start, so the grid never jumps while pictures arrive.
+const phIO = new IntersectionObserver(ents => { ents.forEach(e => { if (e.isIntersecting) { phIO.unobserve(e.target); thumbQ.push(e.target); } }); pumpThumbs(); }, { root: phScroll, rootMargin: "300px" });
+const phEnd = document.createElement("div"); phEnd.style.height = "1px"; phScroll.appendChild(phEnd);
+const endIO = new IntersectionObserver(ents => { if (ents.some(e => e.isIntersecting)) loadPhotos(false); }, { root: phScroll, rootMargin: "600px" });
+endIO.observe(phEnd);
+function cellHTML(it, i) {
+  return `<div class="thumb ph" data-i="${i}" data-src="${phone(`/_nx_usb/photos/thumb?id=${q(it.id)}&size=320`)}" title="${esc(it.name)}" role="button" tabindex="-1">${it.is_video ? `<span class="vd">${durText(it.duration)}</span>` : ""}</div>`;
+}
+async function loadAlbums() {
+  try {
+    const r = await api(phone("/_nx_usb/photos/albums"));
+    PH.albums = r.albums || [];
+    const keep = phAlbum.value || (UIS.photos && UIS.photos.album) || "all";
+    phAlbum.innerHTML = PH.albums.map(a => `<option value="${esc(a.id)}">${esc(a.title)}${a.count != null ? ` (${a.count})` : ""}</option>`).join("") || '<option value="all">All photos</option>';
+    phAlbum.value = PH.albums.some(a => a.id === keep) ? keep : (PH.albums[0] ? PH.albums[0].id : "all");
+    return true;
+  } catch (e) { phoneFail(e, "Couldn't load your albums"); return false; }
+}
+async function loadPhotos(reset) {
+  if (!phoneOk()) return;
+  if (reset) {
+    if (PH.ctrl) PH.ctrl.abort(); PH.seq++; PH.items = []; PH.offset = 0; PH.more = true; PH.loading = false; PH.sel.clear();
+    thumbQ.length = 0; phGrid.innerHTML = ""; phEmpty.hidden = true; phScroll.scrollTop = 0; phSelUI();
+  }
+  if (PH.loading || !PH.more) return;
+  PH.loading = true; const my = PH.seq; PH.ctrl = new AbortController();
+  const url = `/_nx_usb/photos/items?album=${q(phAlbum.value || "all")}&offset=${PH.offset}&limit=120&kind=${KIND_Q[phKind.value] || "all"}&q=${q(phSearch.value.trim())}`;
+  // Placeholders first, in the final layout.
+  const holders = document.createElement("div"); holders.style.display = "contents";
+  if (reset) { holders.innerHTML = '<div class="thumb ph"></div>'.repeat(24); phGrid.appendChild(holders); }
+  try {
+    const r = await api(phone(url), { signal: PH.ctrl.signal });
+    if (my !== PH.seq) return;
+    holders.remove();
+    const items = r.items || [], base = PH.items.length;
+    PH.items.push(...items); PH.offset += items.length; PH.more = !!r.has_more && items.length > 0;
+    phGrid.insertAdjacentHTML("beforeend", items.map((it, i) => cellHTML(it, base + i)).join(""));
+    $$(".thumb.ph[data-src]", phGrid).forEach(t => { if (!t._w) { t._w = 1; phIO.observe(t); } });
+    if (!PH.items.length) { phEmpty.hidden = false; phEmpty.textContent = phSearch.value.trim() ? `No photos match “${phSearch.value.trim()}”.` : "This album is empty."; }
+  } catch (e) { holders.remove(); if (my === PH.seq) { PH.more = false; phoneFail(e, "Couldn't load photos"); } }
+  finally { if (my === PH.seq) PH.loading = false; }
+  // A tall window may need a second page straight away.
+  if (my === PH.seq && PH.more && phScroll.scrollHeight <= phScroll.clientHeight + 600) loadPhotos(false);
+}
+function phSelUI() {
+  const n = PH.sel.size;
+  phSel.textContent = n ? (n === 1 ? "1 selected" : `${n} selected`) : "";
+  phSave.disabled = phZip.disabled = !n || !phoneOk();
+}
+function phToggle(el, add) {
+  const i = +el.dataset.i; if (Number.isNaN(i)) return;
+  if (!add) { $$(".thumb.sel", phGrid).forEach(n => { if (n !== el) n.classList.remove("sel"); }); PH.sel.clear(); }
+  if (PH.sel.has(i) && add) { PH.sel.delete(i); el.classList.remove("sel"); } else { PH.sel.add(i); el.classList.add("sel"); }
+  anim(el, [{ transform: "scale(.96)" }, { transform: "none" }], 240, { easing: SPRING }); sfx("sel"); phSelUI();
+}
+let phLast = -1;
+phGrid.addEventListener("click", e => {
+  const el = e.target.closest(".thumb[data-i]"); if (!el) return;
+  const i = +el.dataset.i;
+  if (e.shiftKey && phLast >= 0) {
+    const [a, b] = [Math.min(phLast, i), Math.max(phLast, i)];
+    for (let k = a; k <= b; k++) { PH.sel.add(k); const n = $(`.thumb[data-i="${k}"]`, phGrid); if (n) n.classList.add("sel"); }
+    sfx("sel"); phSelUI(); return;
+  }
+  phToggle(el, e.ctrlKey || e.metaKey); phLast = i;
+});
+phGrid.addEventListener("dblclick", e => { const el = e.target.closest(".thumb[data-i]"); if (el) openViewer(PH.items[+el.dataset.i]); });
+phGrid.addEventListener("keydown", e => { if (e.key === "Enter") { const el = e.target.closest(".thumb[data-i]"); if (el) openViewer(PH.items[+el.dataset.i]); } });
+document.addEventListener("keydown", e => {
+  if (!e.target.closest) return;
+  if (cur !== "photos" || e.target.closest("input,select,textarea") || !viewer.hidden) return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") { e.preventDefault(); PH.items.forEach((_, i) => PH.sel.add(i)); $$(".thumb[data-i]", phGrid).forEach(n => n.classList.add("sel")); sfx("sel"); phSelUI(); }
+  if (e.key === "Escape" && PH.sel.size) { PH.sel.clear(); $$(".thumb.sel", phGrid).forEach(n => n.classList.remove("sel")); phSelUI(); }
+});
+phAlbum.addEventListener("change", () => { UIS.photos = { ...(UIS.photos || {}), album: phAlbum.value }; persist(); loadPhotos(true); });
+phKind.addEventListener("change", () => loadPhotos(true));
+let phST = 0; phSearch.addEventListener("input", () => { clearTimeout(phST); phST = setTimeout(() => loadPhotos(true), 350); });
+
+/* viewer: pictures as JPEG (Windows can't show HEIC in the window), videos as they are */
+const viewer = $("#viewer"), vBody = $("#vBody"), vName = $("#vName"); let vItem = null, vFiles = null;
+function openViewer(it, fileItem) {
+  if (!it && !fileItem) return; vItem = it || null; vFiles = fileItem || null;
+  vName.textContent = (it || fileItem).name;
+  if (it) vBody.innerHTML = it.is_video ? `<video controls autoplay src="${phone(`/_nx_usb/photos/download?id=${q(it.id)}&format=original`)}"></video>` : `<img alt="" src="${phone(`/_nx_usb/photos/download?id=${q(it.id)}&format=jpeg`)}">`;
+  else vBody.innerHTML = fileItem.video ? `<video controls autoplay src="${fileItem.url}"></video>` : `<img alt="" src="${fileItem.url}">`;
+  const m = $("img,video", vBody); if (m) m.addEventListener("error", () => { vBody.innerHTML = '<div class="empty">This item can\'t be shown here. Save it to the PC to open it.</div>'; }, { once: true });
+  viewer.hidden = false; requestAnimationFrame(() => viewer.classList.add("on")); $("#vClose").focus();
+}
+function closeViewer() { viewer.classList.remove("on"); const v = $("video", vBody); if (v) v.pause(); setTimeout(() => { viewer.hidden = true; vBody.innerHTML = ""; }, 200); }
+$("#vClose").onclick = closeViewer;
+document.addEventListener("keydown", e => { if (!viewer.hidden && e.key === "Escape") closeViewer(); });
+$("#vSave").onclick = () => { if (vItem) savePhotos([vItem]); else if (vFiles) saveFiles([vFiles.entry]); };
+
+/* save: to the shared folder, or one ZIP in a folder you choose */
+const photoItem = it => ({ kind: "photo", id: it.id, name: it.name, format: "original" });
+const selPhotos = () => [...PH.sel].sort((a, b) => a - b).map(i => PH.items[i]).filter(Boolean);
+async function saveToPc(items, what) {
+  if (!items.length) return;
+  pollSoon();
+  try {
+    const r = await api("/_nx_ui/save-from-iphone", { method: "POST", json: { items } });
+    toast("ok", `Saved ${r.saved === 1 ? "1 item" : `${r.saved} items`} to ${baseName(r.destination)}`);
+  } catch (e) { if (e.status === 409 || /cancel/i.test(e.message)) return; phoneFail(e, `Couldn't save ${what}`); }
+  pollSoon();
+}
+function savePhotos(list) { return saveToPc(list.map(photoItem), list.length === 1 ? "the photo" : "the photos"); }
+phSave.onclick = () => savePhotos(selPhotos());
+async function pickFolder(title) {
+  if (TAURI && TAURI.dialog) { try { const d = await TAURI.dialog.open({ directory: true, title, defaultPath: ST && ST.shared_root || undefined }); return Array.isArray(d) ? d[0] : d; } catch (e) { return null; } }
+  return ST && ST.shared_root;
+}
+function zipName(kind) { const d = new Date(); const p = n => String(n).padStart(2, "0"); return `iPhone ${kind} ${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}.${p(d.getMinutes())}.zip`; }
+async function zipToPc(items, kind) {
+  if (!items.length) return;
+  const dir = await pickFolder("Save the ZIP in"); if (!dir) return;
+  await startJob("/_nx_ui/zip-from-iphone", { items, dest: child(dir, zipName(kind)) }, "Couldn't make the ZIP");
+}
+phZip.onclick = () => zipToPc(selPhotos().map(photoItem), "photos");
+
+async function startPhotos() {
+  if (!phoneOk()) return;
+  if (!PH.albums.length && !(await loadAlbums())) return;
+  if (!PH.items.length && !PH.loading) loadPhotos(true);
+}
+onShow.photos = () => startPhotos();
+
+
+/* ================= IPHONE FILES ================= */
+const fiRoot = $("#fiRoot"), fiSearch = $("#fiSearch"), fiSel = $("#fiSel"), fiNew = $("#fiNew"), fiUp = $("#fiUp"), fiZip = $("#fiZip"), fiSave = $("#fiSave");
+const fiBack = $("#fiBack"), fiCrumbs = $("#fiCrumbs"), fiList = $("#fiList"), filePick = $("#filePick");
+const FI = { roots: [], root: "", path: "/", hist: [], items: [], view: [], seq: 0 };
+const fiJoin = (dir, name) => (dir === "/" ? "/" : dir.replace(/\/+$/, "") + "/") + name;
+const fiParent = p => { const s = p.replace(/\/+$/, ""); const i = s.lastIndexOf("/"); return i <= 0 ? "/" : s.slice(0, i); };
+const fiEntry = e => ({ name: e.name, path: e.path, dir: !!e.is_dir, size: e.size, mtime: e.mtime, note: e.note });
+const VIEW_IMG = new Set(["jpg", "jpeg", "png", "gif", "webp", "bmp"]), VIEW_VID = new Set(["mp4", "m4v", "mov", "webm"]);
+async function loadRoots() {
+  try {
+    const r = await api(phone("/_nx_usb/roots"));
+    FI.roots = (r.roots || []).filter(x => !x.is_photos);
+    const keep = FI.root || (UIS.files && UIS.files.root) || "";
+    fiRoot.innerHTML = FI.roots.map(x => `<option value="${esc(x.id)}">${esc(x.title)}</option>`).join("");
+    FI.root = FI.roots.some(x => x.id === keep) ? keep : (FI.roots[0] ? FI.roots[0].id : "");
+    fiRoot.value = FI.root;
+    if (!FI.roots.length) { fiList.innerHTML = '<div class="empty">No folders are shared from the iPhone. Turn on file sharing in NewExplorer on your iPhone.</div>'; }
+    return FI.roots.length > 0;
+  } catch (e) { phoneFail(e, "Couldn't load the iPhone folders"); return false; }
+}
+function fiCrumbsHTML() {
+  const rt = FI.roots.find(x => x.id === FI.root); const parts = FI.path.split("/").filter(Boolean);
+  const c = [{ label: rt ? rt.title : "iPhone", path: "/" }]; let acc = "";
+  parts.forEach(s => { acc += "/" + s; c.push({ label: s, path: acc }); });
+  fiCrumbs.innerHTML = c.map((n, i) => `<span style="color: #AEAEB2">›</span><span class="crumb" data-p="${esc(n.path)}" style="padding: 4px 10px; border-radius: 999px; ${i === c.length - 1 ? "background: rgba(0,0,0,.06); color: #1D1D1F" : "color: #6E6E73"}">${esc(n.label)}</span>`).join("");
+}
+function fiRender(items, emptyText) {
+  FI.view = items;
+  fiList.innerHTML = items.length ? items.map((it, i) => rowHTML(it, i)).join("") : `<div class="empty">${esc(emptyText || "This folder is empty.")}</div>`;
+  $$(".row", fiList).forEach(r => r.draggable = false);
+  fiSelUI();
+}
+async function fiLoad(path, dir = 1, push = false) {
+  if (!phoneOk() || !FI.root) return;
+  const my = ++FI.seq, old = FI.path;
+  const fade = anim(fiList, [{ opacity: 1, transform: "none" }, { opacity: 0, transform: `translateX(${-14 * dir}px)` }], 120, { fill: "forwards" }).finished;
+  try {
+    const [r] = await Promise.all([api(phone(`/_nx_usb/files/list?root=${q(FI.root)}&path=${q(path)}`)), fade]);
+    if (my !== FI.seq) return;
+    if (push && old !== path) FI.hist.push(old);
+    FI.path = path; FI.items = sortItems((r.entries || []).map(fiEntry)); fiSearch.value = "";
+    fiRender(FI.items); fiCrumbsHTML();
+    UIS.files = { root: FI.root, path: FI.path }; persist();
+  } catch (e) { if (my === FI.seq) { if (path !== "/" && !FI.items.length && e.status !== 401) { fiLoad("/", 1, false); return; } phoneFail(e, "Couldn't open that folder"); } }
+  fiList.getAnimations && fiList.getAnimations().forEach(a => a.cancel());
+  anim(fiList, [{ opacity: 0, transform: `translateX(${14 * dir}px)` }, { opacity: 1, transform: "none" }], 240);
+}
+const fiRefresh = () => fiLoad(FI.path, 0, false);
+fiRoot.addEventListener("change", () => { FI.root = fiRoot.value; FI.hist = []; fiLoad("/", 1, false); });
+fiBack.onclick = () => { const h = FI.hist.pop(); if (h !== undefined) fiLoad(h, -1, false); else if (FI.path !== "/") fiLoad(fiParent(FI.path), -1, false); else bump(fiBack); };
+fiCrumbs.addEventListener("click", e => { const c = e.target.closest(".crumb"); if (c && c.dataset.p !== FI.path) fiLoad(c.dataset.p, -1, true); });
+let fiST = 0;
+fiSearch.addEventListener("input", () => { clearTimeout(fiST); fiST = setTimeout(fiDoSearch, 300); });
+fiSearch.addEventListener("keydown", e => { if (e.key === "Escape") { fiSearch.value = ""; fiRender(FI.items); } });
+async function fiDoSearch() {
+  const t = fiSearch.value.trim(); if (!t) { fiRender(FI.items); return; }
+  if (t.length < 2) { const l = t.toLowerCase(); fiRender(FI.items.filter(i => i.name.toLowerCase().includes(l)), `Nothing here matches “${t}”.`); return; }
+  const my = ++FI.seq;
+  try { const r = await api(phone(`/_nx_usb/files/search?root=${q(FI.root)}&path=${q(FI.path)}&q=${q(t)}`)); if (my !== FI.seq || fiSearch.value.trim() !== t) return; fiRender(sortItems((r.results || []).map(fiEntry)), `Nothing matches “${t}”.`); }
+  catch (e) { phoneFail(e, "Couldn't search"); }
+}
+const fiSelItems = () => $$(".row.sel", fiList).map(n => FI.view[+n.dataset.i]).filter(Boolean);
+function fiSelUI() {
+  const s = fiSelItems(), ok = phoneOk();
+  fiSel.textContent = s.length ? (s.length === 1 ? "1 selected" : `${s.length} selected`) : "";
+  const files = s.length && s.every(x => !x.dir);
+  fiSave.disabled = fiZip.disabled = !files || !ok;
+  fiNew.disabled = fiUp.disabled = !ok || !FI.root;
+}
+fiList.addEventListener("click", e => {
+  const r = e.target.closest(".row"); if (!r || e.target.closest("input")) { if (!r) { $$(".row.sel", fiList).forEach(n => n.classList.remove("sel")); fiSelUI(); } return; }
+  if (!(e.ctrlKey || e.metaKey)) $$(".row.sel", fiList).forEach(n => n !== r && n.classList.remove("sel"));
+  r.classList.toggle("sel", (e.ctrlKey || e.metaKey) ? !r.classList.contains("sel") : true);
+  anim(r, [{ transform: "scale(.985)" }, { transform: "none" }], 220, { easing: SPRING }); sfx("sel"); fiSelUI();
+});
+fiList.addEventListener("dblclick", e => { const r = e.target.closest(".row"); if (r && !e.target.closest("input")) fiOpen(FI.view[+r.dataset.i]); });
+function fiOpen(it) {
+  if (!it) return;
+  if (it.dir) { fiLoad(it.path, 1, true); return; }
+  const x = ext(it.name), url = phone(`/_nx_usb/files/download?root=${q(FI.root)}&path=${q(it.path)}`);
+  if (VIEW_IMG.has(x) || VIEW_VID.has(x)) openViewer(null, { name: it.name, url, video: VIEW_VID.has(x), entry: it });
+  else saveFiles([it]);
+}
+const fileItem = it => ({ kind: "file", root: FI.root, path: it.path, name: it.name });
+function saveFiles(list) { return saveToPc(list.filter(i => !i.dir).map(fileItem), list.length === 1 ? `“${list[0].name}”` : "the files"); }
+fiSave.onclick = () => saveFiles(fiSelItems());
+fiZip.onclick = () => zipToPc(fiSelItems().filter(i => !i.dir).map(fileItem), "files");
+fiNew.onclick = async () => {
+  if (!phoneOk()) return;
+  let name = "New folder", n = 2; const names = new Set(FI.items.map(i => i.name.toLowerCase()));
+  while (names.has(name.toLowerCase())) name = `New folder ${n++}`;
+  try {
+    await api(phone(`/_nx_usb/files/mkdir?root=${q(FI.root)}&path=${q(fiJoin(FI.path, name))}`), { method: "POST" });
+    sfx("fFolder"); await fiRefresh();
+    const i = FI.view.findIndex(x => x.name === name), row = $(`.row[data-i="${i}"]`, fiList);
+    if (row) { row.classList.add("add", "sel"); row.scrollIntoView({ block: "nearest" }); setTimeout(() => fiRename(row), 200); }
+  } catch (e) { phoneFail(e, "Couldn't create the folder"); }
+};
+function fiRename(row) {
+  const it = FI.view[+row.dataset.i]; if (!it) return;
+  const nm = row.children[1].firstElementChild, old = it.name, inp = document.createElement("input"); inp.className = "ren"; inp.value = old; inp.setAttribute("aria-label", "New name");
+  nm.textContent = ""; nm.appendChild(inp); inp.focus(); const dot = it.dir ? -1 : old.lastIndexOf("."); inp.setSelectionRange(0, dot > 0 ? dot : old.length);
+  let done = false;
+  const fin = async ok => {
+    if (done) return; done = true; const v = inp.value.trim(); nm.textContent = ok && v ? v : old;
+    if (!(ok && v && v !== old)) return;
+    if (/[\\/]/.test(v)) { nm.textContent = old; toast("warn", "A name can't contain / or \\."); return; }
+    try { await api(phone(`/_nx_usb/files/rename?root=${q(FI.root)}&from=${q(it.path)}&to=${q(fiJoin(fiParent(it.path), v))}`), { method: "POST" }); sfx("fRename"); fiRefresh(); }
+    catch (e) { nm.textContent = old; phoneFail(e, "Couldn't rename"); }
+  };
+  inp.addEventListener("keydown", e => { e.stopPropagation(); if (e.key === "Enter") fin(true); if (e.key === "Escape") fin(false); });
+  inp.addEventListener("blur", () => fin(true));
+}
+async function fiDelete(items) {
+  if (!items.length) return;
+  const n = items.length === 1 ? `“${items[0].name}”` : `${items.length} items`;
+  if (!(await confirmDlg(`Delete ${n} from the iPhone?`, "It's removed from the iPhone.", "Delete"))) return;
+  let ok = 0;
+  for (const it of items) { try { await api(phone(`/_nx_usb/files/item?root=${q(FI.root)}&path=${q(it.path)}`), { method: "DELETE" }); ok++; } catch (e) { phoneFail(e, `Couldn't delete “${it.name}”`); break; } }
+  if (ok) { sfx("fDelete"); $$(".row.sel", fiList).forEach(removeItem); setTimeout(fiRefresh, 340); }
+}
+fiList.addEventListener("contextmenu", e => {
+  e.preventDefault(); const r = e.target.closest(".row");
+  if (r && !r.classList.contains("sel")) { $$(".row.sel", fiList).forEach(n => n.classList.remove("sel")); r.classList.add("sel"); fiSelUI(); }
+  const s = fiSelItems(), one = s.length === 1 ? s[0] : null; closeMenu();
+  const m = document.createElement("div"); m.className = "menu"; m.setAttribute("role", "menu");
+  let h = "";
+  if (s.length) {
+    if (one) h += MB("open", one.dir ? "Open" : "Open");
+    if (s.every(x => !x.dir)) h += MB("save", "Save to PC") + MB("zip", "Save as ZIP");
+    if (one) h += MB("rename", "Rename");
+    h += "<hr>" + MB("delete", "Delete", "danger");
+  } else h += MB("newf", "New folder") + MB("add", "Add files") + MB("refresh", "Refresh");
+  m.innerHTML = h; const wr = ws.getBoundingClientRect(); placeMenu(m, e.clientX - wr.left, e.clientY - wr.top);
+  m.addEventListener("click", ev => {
+    const a = ev.target.closest("button")?.dataset.a; if (!a) return; closeMenu();
+    if (a === "open") fiOpen(one); if (a === "save") saveFiles(s); if (a === "zip") fiZip.onclick();
+    if (a === "rename") fiRename($(".row.sel", fiList)); if (a === "delete") fiDelete(s);
+    if (a === "newf") fiNew.onclick(); if (a === "add") fiUp.onclick(); if (a === "refresh") fiRefresh();
+  });
+});
+document.addEventListener("keydown", e => {
+  if (!e.target.closest) return;
+  if (cur !== "files" || e.target.closest("input,select,textarea") || !scrim.hidden || !viewer.hidden || menuEl) return;
+  const s = fiSelItems();
+  if (e.key === "Delete" && s.length) { e.preventDefault(); fiDelete(s); }
+  else if (e.key === "F2" && s.length === 1) { e.preventDefault(); fiRename($(".row.sel", fiList)); }
+  else if (e.key === "Enter" && s.length === 1) { e.preventDefault(); fiOpen(s[0]); }
+  else if (e.key === "Backspace") { e.preventDefault(); fiBack.onclick(); }
+  else if (e.key === "F5") { e.preventDefault(); fiRefresh(); }
+  else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") { e.preventDefault(); $$(".row", fiList).forEach(n => n.classList.add("sel")); sfx("sel"); fiSelUI(); }
+  else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault(); const all = $$(".row", fiList); if (!all.length) return; const sel = $$(".row.sel", fiList);
+    const i = sel.length ? all.indexOf(sel[sel.length - 1]) : -1; const n = all[Math.max(0, Math.min(all.length - 1, i + (e.key === "ArrowDown" ? 1 : -1)))];
+    all.forEach(x => x.classList.toggle("sel", x === n)); n.scrollIntoView({ block: "nearest" }); sfx("sel"); fiSelUI();
+  }
+});
+
+/* sending to the iPhone: picked files go through the engine (progress, pause, cancel on Home); dropped files upload directly */
+async function sendToIphone(paths) {
+  if (!paths.length) return;
+  if (!phoneOk()) { toast("warn", "Connect your iPhone first."); return; }
+  if (!FI.roots.length) await loadRoots();
+  const root = FI.root || (FI.roots[0] && FI.roots[0].id); if (!root) { toast("warn", "No folders are shared from the iPhone."); return; }
+  const id = await startJob("/_nx_ui/send-to-iphone", { root, folder: FI.root === root ? FI.path : "/", files: paths }, "Couldn't send to the iPhone");
+  if (id) onJobEnd(id).then(() => { if (cur === "files") fiRefresh(); });
+}
+fiUp.onclick = async () => {
+  if (!phoneOk()) return;
+  if (TAURI && TAURI.dialog) {
+    let r; try { r = await TAURI.dialog.open({ multiple: true, title: "Add files to the iPhone" }); } catch (e) { return; }
+    const paths = Array.isArray(r) ? r : r ? [r] : []; if (paths.length) sendToIphone(paths);
+  } else filePick.click();
+};
+filePick.addEventListener("change", () => { const f = [...filePick.files]; filePick.value = ""; uploadFiles(f); });
+const fiCard = fiList.closest(".pcard");
+fiCard.addEventListener("dragover", e => { if (!phoneOk() || !e.dataTransfer || ![...e.dataTransfer.types].includes("Files")) return; e.preventDefault(); e.dataTransfer.dropEffect = "copy"; fiCard.classList.add("drop"); });
+fiCard.addEventListener("dragleave", e => { if (!fiCard.contains(e.relatedTarget)) fiCard.classList.remove("drop"); });
+fiCard.addEventListener("drop", e => { fiCard.classList.remove("drop"); if (!phoneOk()) return; e.preventDefault(); uploadFiles([...e.dataTransfer.files]); });
+async function uploadFiles(files) {
+  files = files.filter(f => f && f.size >= 0); if (!files.length || !FI.root) return;
+  const names = new Set(FI.items.map(i => i.name.toLowerCase()));
+  const clash = files.filter(f => names.has(f.name.toLowerCase()));
+  let replace = true;
+  if (clash.length) replace = await confirmDlg(clash.length === 1 ? `Replace “${clash[0].name}” on the iPhone?` : `Replace ${clash.length} files on the iPhone?`, "Files with the same names are already in this folder.", "Replace", "Keep both");
+  const job = Math.random().toString(16).slice(2, 14); let ok = 0;
+  toast("ok", files.length === 1 ? `Sending “${files[0].name}” to the iPhone…` : `Sending ${files.length} files to the iPhone…`);
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i]; let name = f.name;
+    if (!replace && names.has(name.toLowerCase())) { const d = name.lastIndexOf("."); const b = d > 0 ? name.slice(0, d) : name, x = d > 0 ? name.slice(d) : ""; let n = 2; while (names.has(`${b} (${n})${x}`.toLowerCase())) n++; name = `${b} (${n})${x}`; }
+    try { await api(phone(`/_nx_usb/files/upload?root=${q(FI.root)}&path=${q(fiJoin(FI.path, name))}&overwrite=1&job=${job}&index=${i + 1}&count=${files.length}`), { method: "PUT", body: f, type: "application/octet-stream" }); ok++; names.add(name.toLowerCase()); }
+    catch (e) { phoneFail(e, `Couldn't send “${f.name}”`); break; }
+  }
+  if (ok) { sfx(ok === files.length ? "tDone" : "tFail"); toast(ok === files.length ? "ok" : "warn", ok === 1 ? `Sent “${files[0].name}” to the iPhone` : `Sent ${ok} of ${files.length} files to the iPhone`); fiRefresh(); }
+}
+
+async function startFiles() {
+  if (!phoneOk()) return;
+  if (!FI.roots.length && !(await loadRoots())) return;
+  if (!FI.items.length) { const s = UIS.files || {}; fiLoad(s.root === FI.root && s.path ? s.path : "/", 1, false); }
+}
+onShow.files = () => startFiles();
+
+
+/* ================= SETTINGS ================= */
+const sp = pages.settings;
+function rangeFill(r) { r.style.setProperty("--p", ((r.value - r.min) / (r.max - r.min) * 100) + "%"); }
+function renderSounds() {
+  const box = $("#sgroups", sp), open = new Set($$(".sgrp.open", box).map(g => g.dataset.g));
+  box.innerHTML = GROUPS.map(([g, title]) => {
+    const ids = Object.keys(EV).filter(id => EV[id].g === g);
+    const rows = ids.map(id => {
+      const e = EV[id], c = S.ev[id];
+      return `<div class="srow" data-id="${id}"><div class="nm">${esc(e.name)}</div>
+<select class="sel2" aria-label="Sound for ${esc(e.name)}">${e.voices.map((v, i) => `<option value="${i}"${i === c.voice ? " selected" : ""}>${VOICES[v][0]}</option>`).join("")}</select>
+<input type="range" min="0" max="100" value="${Math.round(c.v * 100)}" aria-label="Volume for ${esc(e.name)}">
+<button class="play" aria-label="Preview ${esc(e.name)}">${SVG.speaker}</button>
+<label class="sw"><input type="checkbox"${c.on ? " checked" : ""} aria-label="${esc(e.name)}"><span></span></label></div>`;
+    }).join("");
+    return `<section class="card sgrp${open.has(g) ? " open" : ""}" data-g="${g}"><button class="hd" aria-expanded="${open.has(g)}">${SVG.chev}<b>${title}</b><small></small></button><div class="sbody"><div>${rows}</div></div></section>`;
+  }).join("");
+  $$("input[type=range]", box).forEach(rangeFill); groupCounts(); masterUI();
+}
+function groupCounts() { $$(".sgrp", sp).forEach(g => { const ids = Object.keys(EV).filter(id => EV[id].g === g.dataset.g); g.querySelector(".hd small").textContent = `${ids.filter(id => S.ev[id].on).length} of ${ids.length} on`; }); }
+// The master switch keeps every per-event choice; it only mutes them.
+function masterUI() { $("#mMaster", sp).checked = S.master; const v = $("#mVol", sp); v.value = Math.round(S.vol * 100); rangeFill(v); $("#sgroups", sp).classList.toggle("muted", !S.master); }
+const sg = $("#sgroups", sp);
+sg.addEventListener("click", e => {
+  const hd = e.target.closest(".hd"); if (hd) { const g = hd.parentElement; g.classList.toggle("open"); hd.setAttribute("aria-expanded", g.classList.contains("open")); return; }
+  const pl = e.target.closest(".play"); if (pl) { const id = pl.closest(".srow").dataset.id; playNow(id, true); pl.classList.remove("on"); pl.offsetWidth; pl.classList.add("on"); }
+});
+sg.addEventListener("change", e => {
+  e.stopPropagation();
+  const row = e.target.closest(".srow"); if (!row) return; const id = row.dataset.id, c = S.ev[id];
+  if (e.target.matches(".sw input")) { c.on = e.target.checked; groupCounts(); if (c.on) playNow(id, true); }
+  else if (e.target.matches("select")) { c.voice = +e.target.value; playNow(id, true); }
+  else if (e.target.matches("input[type=range]")) { playNow(id, true); }
+  saved();
+});
+sg.addEventListener("input", e => { if (e.target.matches("input[type=range]")) { rangeFill(e.target); S.ev[e.target.closest(".srow").dataset.id].v = e.target.value / 100; } });
+$("#mMaster", sp).addEventListener("change", e => { S.master = e.target.checked; masterUI(); saved(); });
+$("#mVol", sp).addEventListener("input", e => { S.vol = e.target.value / 100; rangeFill(e.target); });
+$("#mVol", sp).addEventListener("change", () => { playNow("confirm", true); saved(); });
+$("#sndReset", sp).addEventListener("click", async () => {
+  if (!(await confirmDlg("Restore the default sounds?", "Every sound goes back to its first choice, volume and on or off setting.", "Restore"))) return;
+  S = defSound(); renderSounds(); saved(); toast("ok", "Sound settings restored to the defaults");
+});
+
+/* appearance */
+function appearUI() {
+  $("#aTransp", sp).checked = A.transp; $("#aAnim", sp).checked = A.anim; $("#aReduce", sp).checked = A.reduce || sysReduce.matches;
+  const g = $("#aGlass", sp), t = $("#aTint", sp); g.value = Math.round(A.glass * 100); t.value = Math.round(A.tint * 100); rangeFill(g); rangeFill(t);
+  const live = A.transp && NATIVE.acrylic;
+  $("#rGlass", sp).classList.toggle("dis", !live); $("#rTint", sp).classList.toggle("dis", !live); $("#rReduce", sp).classList.toggle("dis", !A.anim);
+  const note = $("#acrNote", sp);
+  if (!note.dataset.t) note.dataset.t = note.textContent;
+  note.textContent = !TAURI ? note.dataset.t : NATIVE.acrylic ? note.dataset.t : "Windows isn't drawing see-through windows right now, so the app uses a solid light look. Turn on Transparency effects in Windows Settings, Personalization, Colors to bring the glass back. Windows 10 always uses the solid look.";
+}
+$("#aTransp", sp).addEventListener("change", e => { A.transp = e.target.checked; applyA(); appearUI(); saved(); });
+$("#aAnim", sp).addEventListener("change", e => { A.anim = e.target.checked; applyA(); appearUI(); saved(); });
+$("#aReduce", sp).addEventListener("change", e => { A.reduce = e.target.checked; applyA(); saved(); });
+$("#aGlass", sp).addEventListener("input", e => { A.glass = e.target.value / 100; rangeFill(e.target); applyA(); });
+$("#aTint", sp).addEventListener("input", e => { A.tint = e.target.value / 100; rangeFill(e.target); applyA(); });
+["#aGlass", "#aTint"].forEach(s => $(s, sp).addEventListener("change", saved));
+$("#apReset", sp).addEventListener("click", async () => {
+  if (!(await confirmDlg("Restore the default appearance?", "Transparency, glass, tint and animations go back to their first settings.", "Restore"))) return;
+  A = { ...DEF_A }; applyA(); appearUI(); saved(); toast("ok", "Appearance restored to the defaults");
+});
+sysReduce.addEventListener && sysReduce.addEventListener("change", () => { applyA(); appearUI(); });
+
+/* connection */
+const cRoot = $("#cRoot", sp), cQrImg = $("#cQrImg", sp), cQrNote = $("#cQrNote", sp), cVer = $("#cVer", sp);
+let qrUrl = "";
+function connInfo() {
+  if (!ST) return;
+  cRoot.textContent = ST.shared_root || "Not set";
+  cVer.textContent = `Companion ${ST.version || NATIVE.build || ""}${ST.iphone_version ? ` · iPhone app ${ST.iphone_version}` : ""} · ${ST.hostname || ""}`.replace(/ · $/, "");
+  if (!ST.lan_enabled) { cQrImg.hidden = true; cQrNote.textContent = "Turn on Wi-Fi connections on Home to pair over Wi-Fi."; return; }
+  cQrNote.textContent = ST.lan_url ? ST.lan_url : "";
+  const want = "/_nx_ui/pair-qr?v=" + q((ST.lan_url || "") + (ST.lan_fingerprint || ""));
+  if (want === qrUrl) return; qrUrl = want;
+  const img = new Image();
+  img.onload = () => { cQrImg.src = img.src; cQrImg.hidden = false; anim(cQrImg, [{ opacity: 0, transform: "scale(.96)" }, { opacity: 1, transform: "none" }], 260); };
+  img.onerror = () => { cQrImg.hidden = true; cQrNote.textContent = "The pairing code isn't ready yet. Check that Wi-Fi connections are on."; qrUrl = ""; };
+  img.src = want;
+}
+$("#cRootBtn", sp).addEventListener("click", async () => {
+  const dir = await pickFolder("Choose where iPhone photos and files are saved");
+  if (!dir || dir === (ST && ST.shared_root)) return;
+  try { await api("/_nx_ui/config", { method: "POST", json: { shared_root: dir } }); if (ST) ST.shared_root = dir; connInfo(); saved(); toast("ok", `Photos and files now save to ${baseName(dir)}`); }
+  catch (e) { fail(e, "Couldn't change the folder"); }
+});
+
+const SEG = { sounds: "#paneSounds", appear: "#paneAppear", conn: "#paneConn" };
+function settingsTab(which, quiet) {
+  $("#segSounds", sp).checked = which === "sounds"; $("#segAppear", sp).checked = which === "appear"; $("#segConn", sp).checked = which === "conn";
+  for (const k in SEG) $(SEG[k], sp).classList.toggle("cur", k === which);
+  if (which === "conn") connInfo();
+  if (!quiet) sfx("tabSwitch");
+}
+$("#segSounds", sp).addEventListener("change", () => settingsTab("sounds"));
+$("#segAppear", sp).addEventListener("change", () => settingsTab("appear"));
+$("#segConn", sp).addEventListener("change", () => settingsTab("conn"));
+
+
+/* ================= START ================= */
+function phoneReady() {
+  // A fresh connection may be a different iPhone or a changed library: start Photos and Files over.
+  if (PH.ctrl) PH.ctrl.abort(); PH.albums = []; PH.items = []; PH.sel.clear(); PH.seq++; phGrid.innerHTML = ""; phSelUI();
+  FI.roots = []; FI.items = []; FI.hist = []; FI.seq++;
+  if (cur === "photos") startPhotos(); else if (cur === "files") startFiles();
+}
+const _lockPanels = lockPanels;
+lockPanels = function () { _lockPanels(); phSelUI(); fiSelUI(); };
+let statusT = 0;
+async function statusLoop() { clearTimeout(statusT); await pollStatus(); statusT = setTimeout(statusLoop, document.hidden ? 5000 : 1500); }
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { statusLoop(); pollSoon(); } });
+(async () => {
+  try { const u = await api("/_nx_ui/ui-settings"); if (u && typeof u === "object") UIS = u; } catch (e) {}
+  S = loadSound(UIS.sound); A = { ...DEF_A, ...(UIS.appear || {}) };
+  applyA(); renderSounds(); appearUI(); settingsTab("sounds", true); placeNav(false);
+  lockPanels();
+  await statusLoop();
+  pollTransfers();
+  await startPc();
+  const want = location.hash.slice(1); if (pages[want]) go(want, true);
+})();
+// The window calls this when it is started again with --page.
+window.nxGo = name => { if (pages[name]) go(name); };
+
+})();

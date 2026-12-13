@@ -17,6 +17,21 @@
 
 ## Current work
 
+### Build 55 (1.0.55) — Companion window rewritten in Tauri 2, Wi-Fi flicker fix (`dev/build55`, based on `dev/build54`)
+
+Approved by Amine on 13 Dec 2026 ("Start build 55"), after he approved the light design prototype and spec. He found the WinUI 3 window flat and classic. No PR and no merge until Amine decides. The icon change was dropped; the current icons stay.
+
+- `Windows/Desktop/`: Tauri 2 window (`NewExplorerCompanion.exe`, Rust + WebView2), replacing the C# WinUI 3 app (removed with `Windows/global.json`). It starts the engine when needed, shows a local splash, then loads the engine's `/app/` page. Desktop Acrylic only on Windows 11 with transparency on (registry checked every 2 s, the page told through `window.nxNative`); DWM round corners; native resize, snap and shadow; one instance (`--page` on a second start switches page through `window.nxGo`). Cross-check here with `cargo check --target x86_64-pc-windows-gnu`.
+- `Companion/ui/` (`index.html`, `app.css`, `app.js`, Inter): the approved screens, served by the engine at `/app/` (built in with `include_bytes`, so rebuild the engine after a UI change). Sounds play only after the engine reports the event. Settings: Sounds and Appearance, saved in `%APPDATA%\NewExplorer\ui-settings.json` (`/_nx_ui/ui-settings`).
+- Engine: `pc_files.rs` (This PC: roots, list, search, info, hash, thumbnails, new folder, rename, delete, open, copy/move, ZIP, extract, write) and `jobs.rs` (transfer jobs with pause, resume, cancel and conflict answers), `save-from-iphone`, `zip-from-iphone`, `send-to-iphone`, `pair-qr`.
+- Installer: takes the Tauri exe and runs Microsoft's WebView2 bootstrapper only when WebView2 is missing. CI builds `Windows/Desktop` with `--locked` and checks the bootstrapper's Microsoft signature. `Scripts/windows_screenshots.ps1` seeds `ui-settings.json` and shoots `3-thispc`.
+- App `PhoneWiFiLink.swift`: connections serving a request count as connected (`busy`), so the state no longer drops to `.connecting` while all waiting connections are in use.
+
+Open:
+- On a real Windows 11 PC: the glass look, sounds, This PC, Photos, iPhone Files, transfers.
+- Content search (milestone 6) waits on Amine's answer.
+- Build 56 (planned): the iOS app in the same design with a photo background the user picks; prototype first.
+
 ### Build 54 (1.0.54) — This PC explorer in the Windows Companion (`dev/build54`, based on `dev/build53`)
 
 Approved by Amine on 12 Dec 2026 ("Start build 54"), milestone 1 of 6 for bringing iPhone features to the Companion (2 viewer/archives/tools, 3 3D view, 4 3D tools/SCAD/export, 5 DXF and G-code, 6 content search). No PR and no merge until Amine decides.
@@ -76,7 +91,7 @@ Open:
 Approved by Amine on 11 Dec 2026 ("Start build 50"). Build 49 is still being tested on his iPhone; no PR and no merge until Amine decides.
 
 What changed:
-- `Windows/NewExplorerCompanion/`: C# .NET 8 WinUI 3 app (Windows App SDK 1.7, unpackaged, self-contained), UI built in code (`HomePage`, `PhotosPage`, `FilesPage`, `SettingsPage`, `TransferQueue`). It talks to the Rust engine's dashboard API on `127.0.0.1:<ui_port>` with the dashboard cookie, and starts the engine (`--background`) when it isn't running. The engine's tray **Open** starts `NewExplorerCompanion.exe --ui-url …` when it sits beside the engine, else the old webview window.
+- `Windows/NewExplorerCompanion/` (replaced in build 55 by `Windows/Desktop/`): C# .NET 8 WinUI 3 app (Windows App SDK 1.7, unpackaged, self-contained), UI built in code (`HomePage`, `PhotosPage`, `FilesPage`, `SettingsPage`, `TransferQueue`). It talks to the Rust engine's dashboard API on `127.0.0.1:<ui_port>` with the dashboard cookie, and starts the engine (`--background`) when it isn't running. The engine's tray **Open** starts `NewExplorerCompanion.exe --ui-url …` when it sits beside the engine, else the old webview window.
 - `Windows/installer/NewExplorerCompanion.iss`: Inno Setup, per-user (`{localappdata}\Programs\NewExplorer Companion`), Start menu, optional start with Windows (`HKCU\…\Run`, engine `--background`), uninstaller.
 - CI `companion-windows`: `dotnet publish`, ISCC, then `Scripts/windows_screenshots.ps1` installs silently, runs the engine in loopback mode against `Scripts/mock_iphone.py` and photographs the window (artifact `companion-windows-screenshots`).
 - Wi-Fi link: Companion `phone_tunnel.rs` (`POST /_nx/v1/phone-tunnel`, token, TLS or loopback only; `G`/`K` handshake; idle connections closed after 50 s, at most 6 per phone). `usb_bridge.rs` `IphoneLink::{Usb, Wifi}` and `connect_iphone` replace the four direct USB connections; with no cable the watcher reports `connected` with `link: "wifi"`; status adds `link` and `wifi_phones`. App `PhoneWiFiLink.swift` (Network.framework, TLS pinned to the saved SHA-256, 4 lanes) and the **Let my PC browse over Wi-Fi** switch with a PC picker in `USBModeSheet`.

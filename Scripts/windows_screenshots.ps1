@@ -80,8 +80,9 @@ $pg.Dispose(); $pic.Dispose()
 Compress-Archive -Path (Join-Path $demo 'notes.txt') -DestinationPath (Join-Path $demo 'backup.zip') -Force
 $cfg = Join-Path $env:APPDATA 'NewExplorer'
 New-Item -ItemType Directory -Force -Path $cfg | Out-Null
-$panes = @(@{ path = $demo; sort = 'name'; reversed = $false }, @{ path = ''; sort = 'name'; reversed = $false })
-@{ tabs = $false; tab = 0; hidden = $false; panes = $panes } | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $cfg 'pc-explorer.json')
+# The window keeps its layout in ui-settings.json beside the engine's config.json: two panes, the demo folder on the left.
+$panes = @(@{ path = $demo; kind = 'list' }, @{ path = ''; kind = 'list' })
+@{ pc = @{ mode = 'two'; active = 0; panes = $panes } } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM -Path (Join-Path $cfg 'ui-settings.json')
 
 # 3. The window, first waiting for the PIN, then unlocked on each page.
 Start-Process (Join-Path $app 'NewExplorerCompanion.exe') -ArgumentList '--ui-url', 'http://127.0.0.1:8089/', '--page', 'home'
@@ -93,7 +94,7 @@ Invoke-WebRequest 'http://127.0.0.1:8089/' -WebSession $session -UseBasicParsing
 Invoke-RestMethod 'http://127.0.0.1:8089/_nx_ui/pin' -Method Post -WebSession $session -ContentType 'application/json' -Body "{`"pin`":`"$pin`"}" | Out-Null
 Shot '2-home-connected'
 
-foreach ($page in 'pc', 'photos', 'files', 'settings') {
+foreach ($page in 'thispc', 'photos', 'files', 'settings') {
   Start-Process (Join-Path $app 'NewExplorerCompanion.exe') -ArgumentList '--page', $page
   Shot "3-$page"
 }

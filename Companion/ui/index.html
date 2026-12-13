@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NewExplorer</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="acrylic"></div>
+<div class="workspace" style="width: 100%; height: 100%; box-sizing: border-box; display: flex; position: relative; overflow: hidden; background: #F4F6FB; font-family: -apple-system, Inter, system-ui, sans-serif; color: #1D1D1F">
+<div class="drag" id="drag" data-tauri-drag-region></div>
+<div class="caps"><button id="cMin" aria-label="Minimize"><svg width="10" height="10" viewBox="0 0 10 10"><path d="M0 5h10" stroke="currentColor" stroke-width="1"/></svg></button><button id="cMax" aria-label="Maximize"><svg width="10" height="10" viewBox="0 0 10 10"><rect x=".5" y=".5" width="9" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1"/></svg></button><button id="cClose" class="x" aria-label="Close"><svg width="10" height="10" viewBox="0 0 10 10"><path d="M0 0l10 10M10 0L0 10" stroke="currentColor" stroke-width="1"/></svg></button></div>
+<div class="toast" id="toast" role="status"><i></i><span></span></div>
+<div class="scrim" id="scrim" hidden><div class="dlg" role="dialog" aria-modal="true" aria-labelledby="dlgT"><h3 id="dlgT"></h3><p id="dlgP"></p><div class="acts"><button class="btn gray" id="dlgNo" style="height:38px">Cancel</button><button class="btn red" id="dlgYes" style="height:38px">Delete</button></div></div></div>
+<div class="scrim" id="ask" hidden><div class="dlg conflict" role="dialog" aria-modal="true" aria-labelledby="askT"><h3 id="askT"></h3><p id="askP"></p><label class="all"><span class="sw"><input type="checkbox" id="askAll"><span></span></span>Do this for every conflict</label><div class="acts wrap"><button class="btn gray" data-c="skip" style="height:38px">Skip</button><button class="btn gray" data-c="keep" style="height:38px">Keep both</button><button class="btn green" data-c="replace" style="height:38px">Replace</button></div></div></div>
+<div class="viewer" id="viewer" hidden><div class="vbar"><button class="ib" id="vClose" aria-label="Close"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M15 6l-6 6 6 6"></path></svg></button><b id="vName"></b><button class="btn green sm" id="vSave">Save to PC</button></div><div class="vbody" id="vBody"></div></div>
+<input type="file" id="filePick" multiple hidden>
+<aside class="glass" style="position: relative; z-index: 1; width: 236px; flex-shrink: 0; box-sizing: border-box; padding: 22px 14px; display: flex; flex-direction: column; gap: 6px; border-right: 1px solid rgba(255,255,255,.7); box-shadow: 1px 0 0 rgba(20,30,60,.05)">
+    <div data-tauri-drag-region style="display: flex; align-items: center; gap: 10px; padding: 4px 10px 22px">
+      <div style="width: 34px; height: 34px; border-radius: 11px; background: #007AFF; display: flex; align-items: center; justify-content: center">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path></svg>
+      </div>
+      <div style="font-size: 15px; font-weight: 700; letter-spacing: -0.01em">NewExplorer</div>
+    </div>
+    <div class="navind" id="navind" aria-hidden="true"></div>
+    <a class="nav navon" href="Main.dc.html"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"></path></svg>Home</a>
+    <a class="nav" href="ThisPC.dc.html"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M8 20h8M12 16v4"></path></svg>This PC</a>
+    <a class="nav" href="#"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"></rect><circle cx="9" cy="9" r="2"></circle><path d="M21 15l-5-5L5 21"></path></svg>Photos</a>
+    <a class="nav" href="#"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="2" width="10" height="20" rx="2.5"></rect><path d="M11 18h2"></path></svg>iPhone Files</a>
+    <div style="flex-grow: 1"></div>
+    <a class="nav" href="#"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.8 1.2V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-2.8-1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0-1.2-2.8H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.2-2.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 2.8-1.2V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 2.8 1.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0 1.2 2.8H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"></path></svg>Settings</a>
+    <div style="margin-top: 10px; padding: 12px 14px; border-radius: 16px; background: rgba(52,199,89,.10); display: flex; align-items: center; gap: 10px; font-size: 13px; color: #1E7B34">
+      <div class="dot" style="width: 8px; height: 8px; border-radius: 50%; background: #34C759"></div>Connected over Wi-Fi
+    </div>
+  </aside>
+<div class="pages"><div class="pg" data-pg="home"><main class="scroll-y" style="position: relative; z-index: 1; flex-grow: 1; min-width: 0; box-sizing: border-box; padding: 36px 48px; display: flex; flex-direction: column; gap: 22px">
+    <div class="rise">
+      <h1 style="margin: 0; font-size: 32px; font-weight: 700; letter-spacing: -0.02em">Home</h1>
+      <p style="margin: 6px 0 0; font-size: 15px; color: #6E6E73">Your iPhone and this PC, in one place.</p>
+    </div>
+
+    <section class="card rise" style="padding: 24px 28px; display: flex; flex-direction: column; gap: 18px; animation-delay: .08s">
+      <div style="display: flex; align-items: center; gap: 28px">
+      <div class="device" style="width: 76px; height: 76px; border-radius: 24px; background: rgba(0,122,255,.12); display: flex; align-items: center; justify-content: center; flex-shrink: 0">
+        <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#007AFF" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6.5" y="2" width="11" height="20" rx="3"></rect><path d="M10.5 18.5h3"></path></svg>
+      </div>
+      <div style="flex-grow: 1; display: flex; flex-direction: column; gap: 8px">
+        <div style="display: flex; align-items: center; gap: 12px">
+          <h2 style="margin: 0; font-size: 22px; font-weight: 600">iPhone</h2>
+          <span style="padding: 4px 10px; border-radius: 999px; background: rgba(52,199,89,.14); color: #1E7B34; font-size: 12px; font-weight: 600">Connected · Wi-Fi</span>
+        </div>
+        <p id="devNote" style="margin: 0; font-size: 14px; color: #6E6E73">Photos, App files, On My iPhone and iCloud Drive are shared with this PC.</p>
+      </div>
+      <div style="display: flex; gap: 10px; flex-shrink: 0">
+        <button class="btn gray">Switch to USB</button>
+        <button class="btn green">Disconnect</button>
+      </div>
+      </div>
+      <div class="pinrow" id="pinRow" hidden><div class="tx">Enter the PIN shown in NewExplorer on your iPhone<small id="pinMsg">It keeps your files private to this PC.</small></div><input class="field" id="pinIn" inputmode="numeric" autocomplete="off" maxlength="12" placeholder="PIN" aria-label="PIN from your iPhone"><button class="btn green sm" id="pinGo">Unlock</button></div>
+      <div style="height: 1px; background: rgba(0,0,0,.06)"></div>
+      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 28px">
+        <label style="display: flex; align-items: center; gap: 14px; cursor: pointer">
+          <div style="flex-grow: 1"><div style="font-size: 14px; font-weight: 500">Let my PC browse over Wi-Fi</div><div style="font-size: 12px; color: #6E6E73; margin-top: 2px">The iPhone stays visible here without a cable.</div></div>
+          <span class="sw"><input type="checkbox" id="swLan" checked=""><span></span></span>
+        </label>
+        <label style="display: flex; align-items: center; gap: 14px; cursor: pointer">
+          <div style="flex-grow: 1"><div style="font-size: 14px; font-weight: 500">Open the Companion when Windows starts</div><div style="font-size: 12px; color: #6E6E73; margin-top: 2px">Sits in the tray, ready when the iPhone connects.</div></div>
+          <span class="sw"><input type="checkbox" id="swAuto"><span></span></span>
+        </label>
+      </div>
+    </section>
+
+    <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px">
+      <a class="card tile rise" href="#" style="animation-delay: .16s">
+        <div class="ic" style="width: 44px; height: 44px; border-radius: 14px; background: rgba(255,149,0,.14); display: flex; align-items: center; justify-content: center"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#C93400" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"></rect><circle cx="9" cy="9" r="2"></circle><path d="M21 15l-5-5L5 21"></path></svg></div>
+        <div style="font-size: 16px; font-weight: 600; color: #1D1D1F">Photos</div>
+        <div style="font-size: 13px; color: #6E6E73; line-height: 1.5">Browse albums and save photos to this PC.</div>
+      </a>
+      <a class="card tile rise" href="#" style="animation-delay: .22s">
+        <div class="ic" style="width: 44px; height: 44px; border-radius: 14px; background: rgba(0,122,255,.14); display: flex; align-items: center; justify-content: center"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#007AFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="2" width="10" height="20" rx="2.5"></rect><path d="M11 18h2"></path></svg></div>
+        <div style="font-size: 16px; font-weight: 600; color: #1D1D1F">iPhone Files</div>
+        <div style="font-size: 13px; color: #6E6E73; line-height: 1.5">Open the folders you shared from the iPhone.</div>
+      </a>
+      <a class="card tile rise" href="ThisPC.dc.html" style="animation-delay: .28s">
+        <div class="ic" style="width: 44px; height: 44px; border-radius: 14px; background: rgba(52,199,89,.14); display: flex; align-items: center; justify-content: center"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#1E7B34" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M8 20h8M12 16v4"></path></svg></div>
+        <div style="font-size: 16px; font-weight: 600; color: #1D1D1F">This PC</div>
+        <div style="font-size: 13px; color: #6E6E73; line-height: 1.5">Every drive and folder, in two panes.</div>
+      </a>
+    </div>
+
+    <section class="card rise" style="padding: 22px 26px; display: flex; flex-direction: column; gap: 16px; animation-delay: .34s">
+      <div style="display: flex; justify-content: space-between; align-items: center">
+        <h2 style="margin: 0; font-size: 16px; font-weight: 600">Transfers</h2>
+        <span style="font-size: 13px; color: #6E6E73">2 running</span>
+      </div>
+      <div style="display: flex; align-items: center; gap: 16px">
+        <div class="picture" style="width: 40px; height: 40px; border-radius: 13px; background: rgba(118,118,128,.14); flex-shrink: 0"></div>
+        <div style="flex-grow: 1; display: flex; flex-direction: column; gap: 8px">
+          <div style="display: flex; justify-content: space-between; font-size: 14px"><span style="font-weight: 500">IMG_2041.HEIC → Pictures</span><span style="color: #6E6E73">64% · 38 MB/s</span></div>
+          <div style="height: 6px; border-radius: 3px; background: rgba(118,118,128,.14)"><div class="bar live" style="width: 64%; height: 6px; border-radius: 3px; background-color: #007AFF"></div></div>
+        </div>
+      </div>
+      <div style="display: flex; align-items: center; gap: 16px">
+        <div class="archive" style="width: 40px; height: 40px; border-radius: 13px; background: rgba(118,118,128,.14); flex-shrink: 0"></div>
+        <div style="flex-grow: 1; display: flex; flex-direction: column; gap: 8px">
+          <div style="display: flex; justify-content: space-between; font-size: 14px"><span style="font-weight: 500">backup.zip → iPhone · Downloads</span><span style="color: #6E6E73">21% · 12 s left</span></div>
+          <div style="height: 6px; border-radius: 3px; background: rgba(118,118,128,.14)"><div class="bar live" style="width: 21%; height: 6px; border-radius: 3px; background-color: #007AFF"></div></div>
+        </div>
+      </div>
+    </section>
+  </main></div><div class="pg" data-pg="thispc"><main style="position: relative; z-index: 1; flex-grow: 1; min-width: 0; box-sizing: border-box; padding: 32px 40px; display: flex; flex-direction: column; gap: 20px">
+    <div class="rise" data-tauri-drag-region style="display: flex; align-items: center; justify-content: space-between">
+      <h1 style="margin: 0; font-size: 32px; font-weight: 700; letter-spacing: -0.02em">This PC</h1>
+      <div class="seg">
+        <input type="radio" name="view" id="segPanes" checked=""><label for="segPanes">Two panes</label>
+        <input type="radio" name="view" id="segTabs"><label for="segTabs">Tabs</label>
+        <span class="pill"></span>
+      </div>
+    </div>
+    <div class="drives" id="drives">
+<div class="card drive rise" style="padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; animation-delay: 0.06s">
+<div style="display: flex; align-items: center; gap: 10px"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#6E6E73" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="7" width="20" height="10" rx="2"></rect><path d="M6 12h.01M10 12h.01"></path></svg><span style="font-size: 14px; font-weight: 600">Windows (C:)</span></div>
+<div style="height: 6px; border-radius: 3px; background: rgba(118,118,128,.14)"><div class="bar" style="width: 27%; height: 6px; border-radius: 3px; background-color: #007AFF"></div></div>
+<div class="meta" style="margin: 0">130 GB used of 476 GB</div></div>
+<div class="card drive rise" style="padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; animation-delay: 0.12s">
+<div style="display: flex; align-items: center; gap: 10px"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#6E6E73" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="7" width="20" height="10" rx="2"></rect><path d="M6 12h.01M10 12h.01"></path></svg><span style="font-size: 14px; font-weight: 600">Data (D:)</span></div>
+<div style="height: 6px; border-radius: 3px; background: rgba(118,118,128,.14)"><div class="bar" style="width: 87%; height: 6px; border-radius: 3px; background-color: #FF9500"></div></div>
+<div class="meta" style="margin: 0">812 GB used of 931 GB</div></div>
+<div class="card drive rise" style="padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; animation-delay: 0.18s">
+<div style="display: flex; align-items: center; gap: 10px"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#6E6E73" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="7" width="20" height="10" rx="2"></rect><path d="M6 12h.01M10 12h.01"></path></svg><span style="font-size: 14px; font-weight: 600">USB drive (E:)</span></div>
+<div style="height: 6px; border-radius: 3px; background: rgba(118,118,128,.14)"><div class="bar" style="width: 9%; height: 6px; border-radius: 3px; background-color: #34C759"></div></div>
+<div class="meta" style="margin: 0">3 GB used of 32 GB</div></div>
+<div class="card drive rise" style="padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; animation-delay: 0.24s">
+<div style="display: flex; align-items: center; gap: 10px"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#6E6E73" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="7" width="20" height="10" rx="2"></rect><path d="M6 12h.01M10 12h.01"></path></svg><span style="font-size: 14px; font-weight: 600">iPhone</span></div>
+<div style="height: 6px"></div>
+<div class="meta" style="margin: 0">Connected over Wi-Fi</div></div>
+    </div>
+    <div class="tabs" id="tabs" role="tablist" aria-label="Tabs"></div>
+    <div class="panes" style="display: flex; gap: 16px; flex-grow: 1; min-height: 0">
+      <section class="card rise pane" style="flex: 1 1 0; min-width: 0; padding: 16px; display: flex; flex-direction: column; gap: 10px; animation-delay: .3s"><div class="pin">
+<div style="display: flex; align-items: center; gap: 4px">
+<button class="ib" aria-label="Back"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"></path></svg></button>
+<button class="ib" aria-label="Up"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"></path></svg></button>
+<div style="display: flex; align-items: center; gap: 4px; font-size: 13px; flex-grow: 1; min-width: 0; overflow: hidden; white-space: nowrap; margin-left: 6px"><span style="color: #AEAEB2">›</span><span style="padding: 4px 10px; border-radius: 999px; color: #6E6E73">D:</span><span style="color: #AEAEB2">›</span><span style="padding: 4px 10px; border-radius: 999px; color: #6E6E73">Work</span><span style="color: #AEAEB2">›</span><span style="padding: 4px 10px; border-radius: 999px; background: rgba(0,0,0,.06); color: #1D1D1F">Demo</span></div>
+<button class="ib" aria-label="More"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.7"></circle><circle cx="12" cy="12" r="1.7"></circle><circle cx="19" cy="12" r="1.7"></circle></svg></button>
+</div>
+<label style="display: flex; align-items: center; gap: 8px; height: 38px; padding: 0 14px; border-radius: 999px; background: rgba(255,255,255,.55); border: 1px solid rgba(255,255,255,.85); box-shadow: inset 0 1px 2px rgba(20,30,60,.06); color: #6E6E73; font-size: 13px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg><input placeholder="Search Demo" style="flex-grow: 1; background: transparent; border: none; outline: none; color: #1D1D1F; font: 13px Inter, sans-serif"></label>
+        <div class="list scroll-y" style="display: flex; flex-direction: column; gap: 2px; flex: 1; min-height: 0">
+<div class="row" style="animation-delay: 0.40s"><div style="width: 32px; display: flex; justify-content: center; flex-shrink: 0"><svg width="20" height="20" viewBox="0 0 24 24" fill="#007AFF" fill-opacity=".9" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path></svg></div><div style="min-width: 0; flex-grow: 1"><div style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500">Projects</div><div class="meta">Today 9:00 PM · 12 items</div></div></div>
+<div class="row" style="animation-delay: 0.45s"><div style="width: 32px; display: flex; justify-content: center; flex-shrink: 0"><svg width="20" height="20" viewBox="0 0 24 24" fill="#007AFF" fill-opacity=".9" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path></svg></div><div style="min-width: 0; flex-grow: 1"><div style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500">Photos</div><div class="meta">Today 9:00 PM · 48 items</div></div></div>
+<div class="row" style="background: rgba(0,122,255,.14); box-shadow: inset 0 0 0 1px rgba(0,122,255,.35); animation-delay: 0.50s"><div style="width: 32px; display: flex; justify-content: center; flex-shrink: 0"><div style="width: 32px; height: 32px; border-radius: 10px; background: rgba(255,149,0,.16); color: #C93400; font-size: 9px; font-weight: 700; display: flex; align-items: center; justify-content: center; flex-shrink: 0">ZIP</div></div><div style="min-width: 0; flex-grow: 1"><div style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500">backup.zip</div><div class="meta">Today 9:00 PM · 144 KB</div></div></div>
+<div class="row" style="animation-delay: 0.55s"><div style="width: 32px; display: flex; justify-content: center; flex-shrink: 0"><div style="width: 32px; height: 32px; border-radius: 10px; background: rgba(0,0,0,.05); color: #6E6E73; font-size: 9px; font-weight: 700; display: flex; align-items: center; justify-content: center; flex-shrink: 0">TXT</div></div><div style="min-width: 0; flex-grow: 1"><div style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500">notes.txt</div><div class="meta">Today 9:00 PM · 26 bytes</div></div></div>
+<div class="row" style="animation-delay: 0.60s"><div style="width: 32px; display: flex; justify-content: center; flex-shrink: 0"><div style="width: 32px; height: 32px; border-radius: 10px; background: rgba(52,199,89,.16); color: #1E7B34; font-size: 9px; font-weight: 700; display: flex; align-items: center; justify-content: center; flex-shrink: 0">PNG</div></div><div style="min-width: 0; flex-grow: 1"><div style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500">picture.png</div><div class="meta">Today 9:00 PM · 645 bytes</div></div></div>
+<div class="row" style="animation-delay: 0.65s"><div style="width: 32px; display: flex; justify-content: center; flex-shrink: 0"><div style="width: 32px; height: 32px; border-radius: 10px; background: rgba(255,59,48,.16); color: #D70015; font-size: 9px; font-weight: 700; display: flex; align-items: center; justify-content: center; flex-shrink: 0">STL</div></div><div style="min-width: 0; flex-grow: 1"><div style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500">bracket.stl</div><div class="meta">Yesterday · 2.1 MB</div></div></div>
+        </div>
+      </div></section>
+      <section class="card rise pane" style="flex: 1 1 0; min-width: 0; padding: 16px; display: flex; flex-direction: column; gap: 10px; animation-delay: .36s"><div class="pin">
+<div style="display: flex; align-items: center; gap: 4px">
+<button class="ib" aria-label="Back"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"></path></svg></button>
+<button class="ib" aria-label="Up"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"></path></svg></button>
+<div style="display: flex; align-items: center; gap: 4px; font-size: 13px; flex-grow: 1; min-width: 0; overflow: hidden; white-space: nowrap; margin-left: 6px"><span style="color: #AEAEB2">›</span><span style="padding: 4px 10px; border-radius: 999px; color: #6E6E73">This PC</span><span style="color: #AEAEB2">›</span><span style="padding: 4px 10px; border-radius: 999px; background: rgba(0,0,0,.06); color: #1D1D1F">Pictures</span></div>
+<button class="ib" aria-label="More"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.7"></circle><circle cx="12" cy="12" r="1.7"></circle><circle cx="19" cy="12" r="1.7"></circle></svg></button>
+</div>
+<label style="display: flex; align-items: center; gap: 8px; height: 38px; padding: 0 14px; border-radius: 999px; background: rgba(255,255,255,.55); border: 1px solid rgba(255,255,255,.85); box-shadow: inset 0 1px 2px rgba(20,30,60,.06); color: #6E6E73; font-size: 13px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg><input placeholder="Search Pictures" style="flex-grow: 1; background: transparent; border: none; outline: none; color: #1D1D1F; font: 13px Inter, sans-serif"></label>
+        <div class="grid scroll-y" style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding: 4px; flex: 1; min-height: 0; align-content: start">
+<div class="thumb" style="background: #D6E4FF; animation-delay: 0.45s"></div><div class="thumb" style="background: #FFE8CC; animation-delay: 0.51s"></div><div class="thumb" style="background: #D4F2DF; animation-delay: 0.57s"></div><div class="thumb" style="background: #EBDDFB; animation-delay: 0.63s"></div><div class="thumb" style="background: #D3EEF7; animation-delay: 0.69s"></div><div class="thumb" style="background: #FBDDE3; animation-delay: 0.75s"></div>
+        </div>
+      </div></section>
+    </div>
+    <section class="card rise cb" hidden style="padding: 14px 18px; display: flex; align-items: center; gap: 16px; animation-delay: .5s">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#007AFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"></rect><path d="M5 15V5a2 2 0 0 1 2-2h10"></path></svg>
+      <div style="flex-grow: 1; display: flex; flex-direction: column; gap: 8px">
+        <div style="display: flex; justify-content: space-between; font-size: 13px"><span style="font-weight: 500">Copying 3 items to Pictures</span><span style="color: #6E6E73">42% · 86 MB/s · 9 s left</span></div>
+        <div style="height: 6px; border-radius: 3px; background: rgba(118,118,128,.14)"><div class="bar live" style="width: 42%; height: 6px; border-radius: 3px; background-color: #007AFF"></div></div>
+      </div>
+      <button class="btn gray" style="height: 36px">Cancel</button>
+    </section>
+  </main></div><div class="pg" data-pg="photos"><main style="flex-grow: 1; min-width: 0; box-sizing: border-box; padding: 36px 48px; display: flex; flex-direction: column; gap: 22px"><div class="rise" data-tauri-drag-region><h1 style="margin: 0; font-size: 32px; font-weight: 700; letter-spacing: -0.02em">Photos</h1><p style="margin: 6px 0 0; font-size: 15px; color: #6E6E73">Albums from your iPhone.</p></div>
+<div class="tools rise" id="phTools" style="animation-delay:.04s"><select class="sel2" id="phAlbum" aria-label="Album" style="height:38px;min-width:200px"></select>
+<select class="sel2" id="phKind" aria-label="Show" style="height:38px"><option value="all">Photos and videos</option><option value="photos">Photos</option><option value="videos">Videos</option></select>
+<label class="search"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg><input id="phSearch" placeholder="Search photos" aria-label="Search photos"></label><span class="grow"></span><span class="selinfo" id="phSel"></span>
+<button class="btn gray sm" id="phZip" disabled>Save as ZIP</button><button class="btn green sm" id="phSave" disabled>Save to PC</button></div>
+<section class="card rise pcard" style="animation-delay: .08s"><div class="lock" data-lock hidden><h2 data-lock-t>Connect your iPhone</h2><p data-lock-p>Open NewExplorer on your iPhone and connect it by cable or over Wi-Fi.</p>
+<div class="tools" data-lock-pin hidden><input class="field" inputmode="numeric" autocomplete="off" maxlength="12" placeholder="PIN" aria-label="PIN from your iPhone" style="width:150px;letter-spacing:.2em;text-align:center"><button class="btn green sm">Unlock</button></div></div><div class="scroll-y" id="phScroll"><div class="pgrid" id="phGrid"></div><div class="empty" id="phEmpty" hidden></div></div></section></main></div><div class="pg" data-pg="files"><main style="flex-grow: 1; min-width: 0; box-sizing: border-box; padding: 36px 48px; display: flex; flex-direction: column; gap: 22px"><div class="rise" data-tauri-drag-region><h1 style="margin: 0; font-size: 32px; font-weight: 700; letter-spacing: -0.02em">iPhone Files</h1><p style="margin: 6px 0 0; font-size: 15px; color: #6E6E73">The folders you shared from the iPhone.</p></div>
+<div class="tools rise" id="fiTools" style="animation-delay:.04s"><select class="sel2" id="fiRoot" aria-label="Location" style="height:38px;min-width:180px"></select>
+<label class="search"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg><input id="fiSearch" placeholder="Search" aria-label="Search iPhone files"></label><span class="grow"></span><span class="selinfo" id="fiSel"></span>
+<button class="btn gray sm" id="fiNew">New folder</button><button class="btn gray sm" id="fiUp">Add files</button><button class="btn gray sm" id="fiZip" disabled>Save as ZIP</button><button class="btn green sm" id="fiSave" disabled>Save to PC</button></div>
+<section class="card rise pcard" style="animation-delay: .08s; gap: 10px"><div class="lock" data-lock hidden><h2 data-lock-t>Connect your iPhone</h2><p data-lock-p>Open NewExplorer on your iPhone and connect it by cable or over Wi-Fi.</p>
+<div class="tools" data-lock-pin hidden><input class="field" inputmode="numeric" autocomplete="off" maxlength="12" placeholder="PIN" aria-label="PIN from your iPhone" style="width:150px;letter-spacing:.2em;text-align:center"><button class="btn green sm">Unlock</button></div></div><div data-files style="display:flex;flex-direction:column;gap:10px;flex:1;min-height:0">
+<div style="display: flex; align-items: center; gap: 4px"><button class="ib" id="fiBack" aria-label="Back"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6l-6 6 6 6"></path></svg></button>
+<div id="fiCrumbs" style="display: flex; align-items: center; gap: 4px; font-size: 13px; flex-grow: 1; min-width: 0; overflow: hidden; white-space: nowrap; margin-left: 6px"></div></div>
+<div class="list scroll-y" id="fiList" style="flex:1;min-height:0"></div></div></section></main></div><div class="pg" data-pg="settings"><main class="scroll-y" style="flex-grow: 1; min-width: 0; box-sizing: border-box; padding: 36px 48px; display: flex; flex-direction: column; gap: 22px">
+<div class="rise" data-tauri-drag-region style="display: flex; align-items: flex-end; justify-content: space-between; gap: 20px">
+  <div><h1 style="margin: 0; font-size: 32px; font-weight: 700; letter-spacing: -0.02em">Settings</h1><p style="margin: 6px 0 0; font-size: 15px; color: #6E6E73">Sounds, how the window looks, and the connection.</p></div>
+  <div class="seg seg2"><input type="radio" name="sview" id="segSounds" checked><label for="segSounds">Sounds</label><input type="radio" name="sview" id="segAppear"><label for="segAppear">Appearance</label><input type="radio" name="sview" id="segConn"><label for="segConn">Connection</label><span class="pill"></span></div>
+</div>
+<div class="spane cur" id="paneSounds">
+  <section class="card mcard">
+    <div class="mrow"><div class="nm">Play sounds<small>Turning this off keeps every choice below for when you turn it back on.</small></div><label class="sw"><input type="checkbox" id="mMaster" checked><span></span></label></div>
+    <div class="mrow"><div class="nm">Volume<small>For all sounds. Each sound also has its own volume.</small></div><div class="rng"><span>Low</span><input type="range" id="mVol" min="0" max="100" aria-label="Volume for all sounds"><span>High</span></div></div>
+    <div class="mrow"><div class="nm">Default sounds<small>Completion, failure and connection sounds on. Frequent interface sounds off.</small></div><button class="btn gray" id="sndReset" style="height: 38px">Restore defaults</button></div>
+  </section>
+  <div id="sgroups" class="set"></div>
+</div>
+<div class="spane" id="paneAppear">
+  <section class="card mcard">
+    <div class="mrow"><div class="nm">Transparency<small>Frosted glass that takes on the colors behind the window. Off gives a solid light window.</small></div><label class="sw"><input type="checkbox" id="aTransp" checked><span></span></label></div>
+    <div class="mrow2" id="rGlass"><div class="nm">Glass intensity<small>How see-through the sidebar, cards and panes are.</small></div><div class="rng"><span>Clear</span><input type="range" id="aGlass" min="40" max="160" aria-label="Glass intensity"><span>Solid</span></div></div>
+    <div class="mrow2" id="rTint"><div class="nm">Background tint<small>How milky the window background is.</small></div><div class="rng"><span>Light</span><input type="range" id="aTint" min="25" max="90" aria-label="Background tint"><span>Strong</span></div></div>
+    <p class="note" id="acrNote" style="padding: 4px 22px 10px; margin: 0">Windows sets the blur strength itself, so the app can't offer a frosting slider. The blur is always strong enough that text behind the window can't be read.</p>
+  </section>
+  <section class="card mcard">
+    <div class="mrow"><div class="nm">Animations<small>Transitions, springs and moving highlights.</small></div><label class="sw"><input type="checkbox" id="aAnim" checked><span></span></label></div>
+    <div class="mrow2" id="rReduce"><div class="nm">Reduce motion<small>Short fades instead of movement. Windows' own Reduce motion setting also turns this on.</small></div><label class="sw"><input type="checkbox" id="aReduce"><span></span></label></div>
+    <div class="mrow"><div class="nm">Appearance defaults<small>The light look you approved.</small></div><button class="btn gray" id="apReset" style="height: 38px">Restore defaults</button></div>
+  </section>
+</div>
+<div class="spane" id="paneConn">
+  <section class="card mcard">
+    <div class="mrow"><div class="nm">Shared folder<small>Where photos and files from your iPhone are saved.</small><div class="path sel-text" id="cRoot"></div></div><button class="btn gray" id="cRootBtn" style="height: 38px">Change</button></div>
+    <div class="mrow"><div class="nm">Pair over Wi-Fi<small>In NewExplorer on your iPhone, choose PC Connection, then scan this code.</small><div class="path" id="cQrNote"></div></div><div class="qr" id="cQr"><img alt="Pairing code for NewExplorer on your iPhone" id="cQrImg" hidden></div></div>
+    <div class="mrow"><div class="nm">Version<small id="cVer"></small></div><span></span></div>
+  </section>
+</div>
+</main></div></div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

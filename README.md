@@ -362,6 +362,12 @@ Notes:
 
 ## Version history
 
+### 1.0.55 (build 55) — development candidate
+
+- Windows Companion: a new window in the approved light design, with see-through Windows 11 glass (a solid light look when transparency is off or on Windows 10), rounded corners, animations and sounds. Home, This PC, Photos, iPhone Files and Settings keep their layout. Settings adds **Sounds** (a switch, voice, volume and preview for each of the 34 sounds) and **Appearance** (transparency, glass, tint, animations, reduce motion).
+- Windows: the setup file installs Microsoft Edge WebView2 first on a PC that doesn't have it (Windows 11 already does).
+- Wi-Fi: the PC connection no longer flickers to "Connecting" while photo thumbnails load over Wi-Fi.
+
 ### 1.0.54 (build 54) — development candidate
 
 - Windows Companion: new **This PC** page that browses every drive of the PC in two panes or tabs, with copy, cut, paste, rename, delete to the Recycle Bin, new folder, ZIP and extract, search with Subfolders, Info with checksums, Send to iPhone, and each pane reopening where you left it. This is the first of the steps that bring NewExplorer's features to the PC.

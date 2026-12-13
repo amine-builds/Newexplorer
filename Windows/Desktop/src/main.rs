@@ -1,0 +1,304 @@
+// NewExplorer Companion window for Windows (build 55).
+//
+// A Tauri 2 window (Rust + WebView2) that shows the screens served by the Companion engine,
+// newexplorer-companion.exe, on 127.0.0.1. The engine keeps doing all the work (USB, Wi-Fi,
+// files, transfers); this window only draws it. Closing the window leaves the engine in the tray.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use tauri::ipc::CapabilityBuilder;
+use tauri::webview::PageLoadEvent;
+use tauri::window::{Effect, EffectsBuilder};
+use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+
+const BUILD: &str = env!("CARGO_PKG_VERSION");
+const DEFAULT_UI_PORT: u16 = 8089;
+const PAGES: [&str; 5] = ["home", "thispc", "photos", "files", "settings"];
+
+/// Whether Windows is drawing the acrylic backdrop right now.
+static ACRYLIC: AtomicBool = AtomicBool::new(false);
+
+#[derive(Default)]
+struct Options {
+    port: Option<u16>,
+    page: Option<String>,
+}
+
+/// --ui-url http://127.0.0.1:PORT/ (from the engine's tray) and --page NAME (one section).
+fn parse_args(args: &[String]) -> Options {
+    let mut o = Options::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--ui-url" if i + 1 < args.len() => {
+                i += 1;
+                if let Ok(u) = Url::parse(&args[i]) {
+                    let local = matches!(u.host_str(), Some("127.0.0.1") | Some("localhost"));
+                    if u.scheme() == "http" && local {
+                        o.port = u.port();
+                    }
+                }
+            }
+            "--page" if i + 1 < args.len() => {
+                i += 1;
+                let p = args[i].to_ascii_lowercase();
+                if PAGES.contains(&p.as_str()) {
+                    o.page = Some(p);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    o
+}
+
+/// The port the engine was set to in %APPDATA%\NewExplorer\config.json, else 8089.
+fn configured_port() -> u16 {
+    let Some(appdata) = std::env::var_os("APPDATA") else { return DEFAULT_UI_PORT };
+    let path = PathBuf::from(appdata).join("NewExplorer").join("config.json");
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v["ui_port"].as_u64())
+        .filter(|p| *p > 0 && *p < 65536)
+        .map(|p| p as u16)
+        .unwrap_or(DEFAULT_UI_PORT)
+}
+
+fn engine_healthy(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(600)) else { return false };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let req = format!("GET /_nx_ui/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if s.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    text.contains("200 OK") && text.contains("\"ok\":true")
+}
+
+/// Starts newexplorer-companion.exe, which the setup file puts beside this window, in the tray.
+fn start_engine() -> bool {
+    let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)) else { return false };
+    let exe = dir.join("newexplorer-companion.exe");
+    if !exe.is_file() {
+        return false;
+    }
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--background").current_dir(&dir);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn().is_ok()
+}
+
+/// Acrylic only on Windows 11 with Transparency effects on. Windows 10 gets the solid light look.
+#[cfg(windows)]
+fn acrylic_available() -> bool {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    use winreg::RegKey;
+    let build: u32 = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion")
+        .and_then(|k| k.get_value::<String, _>("CurrentBuildNumber"))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    if build < 22000 {
+        return false;
+    }
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize")
+        .and_then(|k| k.get_value::<u32, _>("EnableTransparency"))
+        .map(|v| v != 0)
+        .unwrap_or(true)
+}
+
+#[cfg(not(windows))]
+fn acrylic_available() -> bool {
+    false
+}
+
+fn acrylic_effects() -> tauri::utils::config::WindowEffectsConfig {
+    EffectsBuilder::new().effect(Effect::Acrylic).build()
+}
+
+/// Windows 11 rounds the window's corners (8 px) like any other app window.
+#[cfg(windows)]
+fn round_corners(win: &WebviewWindow) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+    let Ok(handle) = win.window_handle() else { return };
+    if let RawWindowHandle::Win32(h) = handle.as_raw() {
+        let pref = DWMWCP_ROUND;
+        unsafe {
+            DwmSetWindowAttribute(
+                h.hwnd.get() as _,
+                DWMWA_WINDOW_CORNER_PREFERENCE as _,
+                &pref as *const _ as *const _,
+                std::mem::size_of_val(&pref) as u32,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn round_corners(_win: &WebviewWindow) {}
+
+fn tell_page(win: &WebviewWindow) {
+    let on = ACRYLIC.load(Ordering::Relaxed);
+    let _ = win.eval(&format!("window.nxNative&&window.nxNative({{acrylic:{on}}})"));
+}
+
+fn show_page(win: &WebviewWindow, page: &str) {
+    let _ = win.eval(&format!("window.nxGo&&window.nxGo({})", serde_json::Value::from(page)));
+}
+
+/// Finds or starts the engine, then lets the engine's pages use the window and opens them.
+fn connect(app: AppHandle, opts: Options) {
+    let Some(win) = app.get_webview_window("main") else { return };
+    let port = opts.port.unwrap_or_else(configured_port);
+    if !engine_healthy(port) {
+        let started = start_engine();
+        let deadline = Instant::now() + Duration::from_secs(if started { 20 } else { 3 });
+        while !engine_healthy(port) {
+            if Instant::now() > deadline {
+                let text = if started {
+                    "The Companion engine didn't start. Restart your PC, or reinstall NewExplorer Companion."
+                } else {
+                    "The Companion engine is missing. Reinstall NewExplorer Companion."
+                };
+                let _ = win.eval(&format!("window.nxSplashError&&window.nxSplashError({})", serde_json::Value::from(text)));
+                return;
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
+    // Only the engine on this PC, on this port, may use the window controls and the folder picker.
+    let cap = CapabilityBuilder::new("engine")
+        .remote(format!("http://127.0.0.1:{port}/*"))
+        .window("main")
+        .permission("core:window:allow-start-dragging")
+        .permission("core:window:allow-internal-toggle-maximize")
+        .permission("core:window:allow-toggle-maximize")
+        .permission("core:window:allow-minimize")
+        .permission("core:window:allow-close")
+        .permission("core:window:allow-is-maximized")
+        .permission("core:event:allow-listen")
+        .permission("core:event:allow-unlisten")
+        .permission("dialog:allow-open");
+    if app.add_capability(cap).is_err() {
+        let _ = win.eval("window.nxSplashError&&window.nxSplashError('The window could not connect to the Companion engine. Reinstall NewExplorer Companion.')");
+        return;
+    }
+    let mut url = format!("http://127.0.0.1:{port}/app/");
+    if let Some(p) = opts.page {
+        url.push('#');
+        url.push_str(&p);
+    }
+    if let Ok(u) = Url::parse(&url) {
+        let _ = win.navigate(u);
+    }
+}
+
+/// Follows Windows when Transparency effects are turned on or off while the window is open.
+fn watch_transparency(app: AppHandle) {
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_secs(2));
+        let now = acrylic_available();
+        if now == ACRYLIC.swap(now, Ordering::Relaxed) {
+            continue;
+        }
+        let Some(win) = app.get_webview_window("main") else { return };
+        let _ = if now { win.set_effects(acrylic_effects()) } else { win.set_effects(None) };
+        tell_page(&win);
+    });
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let opts = parse_args(&args);
+    tauri::Builder::default()
+        // One window at a time: a second start (Start menu, the tray's Open) brings this one forward.
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            let o = parse_args(argv.get(1..).unwrap_or(&[]));
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+                if let Some(p) = o.page {
+                    show_page(&w, &p);
+                }
+            }
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .setup(move |app| {
+            let acrylic = acrylic_available();
+            ACRYLIC.store(acrylic, Ordering::Relaxed);
+            let init = format!("window.__NX_NATIVE__={{acrylic:{acrylic},build:{}}};", serde_json::Value::from(BUILD));
+            let mut b = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                .title("NewExplorer Companion")
+                .inner_size(1220.0, 800.0)
+                .min_inner_size(980.0, 640.0)
+                .center()
+                .decorations(false)
+                .transparent(true)
+                .shadow(true)
+                .resizable(true)
+                .visible(false)
+                // Files dropped from File Explorer reach the page as normal drops.
+                .disable_drag_drop_handler()
+                .initialization_script(&init)
+                .on_page_load(|w, p| {
+                    if p.event() == PageLoadEvent::Finished {
+                        tell_page(&w);
+                    }
+                });
+            if acrylic {
+                b = b.effects(acrylic_effects());
+            }
+            let win = b.build()?;
+            round_corners(&win);
+            win.show()?;
+            let handle = app.handle().clone();
+            thread::spawn(move || connect(handle, opts));
+            watch_transparency(app.handle().clone());
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("NewExplorer Companion window failed to start");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn a(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn reads_the_engine_url_and_page() {
+        let o = parse_args(&a(&["--ui-url", "http://127.0.0.1:8123/", "--page", "Photos"]));
+        assert_eq!(o.port, Some(8123));
+        assert_eq!(o.page.as_deref(), Some("photos"));
+    }
+
+    #[test]
+    fn ignores_urls_that_are_not_this_pc() {
+        assert_eq!(parse_args(&a(&["--ui-url", "http://example.com:8123/"])).port, None);
+        assert_eq!(parse_args(&a(&["--ui-url", "https://127.0.0.1:8123/"])).port, None);
+        assert_eq!(parse_args(&a(&["--page", "evil"])).page, None);
+    }
+}
