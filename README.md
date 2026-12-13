@@ -1,13 +1,102 @@
-# NewExplorer
+# <img src="docs/media/icon.png" width="44" alt=""> NewExplorer
 
-A two-pane file explorer for iPhone. Browse two places at once and copy or move files between them: NewExplorer's own folder, On My iPhone, iCloud Drive, folders from the Files app, the Photos library and shared folders on Windows PCs. Archives open like folders, files open in a built-in viewer, DXF drawings open in a drawing viewer, STL, OBJ, 3MF, STEP, IGES and OpenSCAD (`.scad`) models open in a 3D view, and a storage review finds duplicate files and empty folders.
+A dual-pane file manager for iPhone. Open two folders at once, browse network shares and move files or photos between iPhone and Windows with NewExplorer Companion over Wi-Fi or USB.
 
-**Version 1.0.56 (build 56)** · iPhone with iOS 18 or later · SwiftUI
+[Website](https://aminmigo88.github.io/Newexplorer/) · [Installation](#installation) · [User guide](#usage) · [Technical documentation](#technical-documentation)
 
-> [!IMPORTANT]
-> The app's bundle ID must be exactly the App ID in your signing profile. If it isn't, the app installs but can't use the files and folders you pick in Files. See [Signing and the bundle ID](#signing-and-the-bundle-id).
+## Downloads
+
+**[Build 56 · Prerelease · December 13, 2026](https://github.com/aminmigo88/Newexplorer/releases/tag/build56)** — Testing continues. No stable release has been published for either platform.
+
+| Application | Version | Download | Requirements |
+| --- | --- | --- | --- |
+| NewExplorer for iPhone | 1.0.56 | [**↓ Unsigned IPA**](https://github.com/aminmigo88/Newexplorer/releases/download/build56/NewExplorer-v1.0.56-unsigned.ipa) | iOS 18+ and [signing](#signing-and-the-bundle-id) |
+| NewExplorer Companion for Windows | 1.0.56 | [**↓ Windows setup EXE**](https://github.com/aminmigo88/Newexplorer/releases/download/build56/NewExplorer-Companion-v1.0.56-Setup.exe) | x64-compatible Windows 10 version 1809 or later |
+
+[SHA-256 checksums](https://github.com/aminmigo88/Newexplorer/releases/download/build56/SHA256SUMS.txt) · [All releases](https://github.com/aminmigo88/Newexplorer/releases) · [Build evidence](https://github.com/aminmigo88/Newexplorer/actions/runs/49145847365)
+
+## What’s new in 1.0.56
+
+- **iPhone** — The PC connection indicator stays steady as Wi-Fi connections renew. 3D thumbnails show the entire model and stay available as you scroll.
+- **Windows Companion** — Follow transfers from the sidebar, preview pictures in iPhone Files and open the target folders behind the Windows media shortcuts. PIN checks show progress and time out when the phone does not respond. The window can restart a stuck engine.
+
+## Screenshots
+
+| iPhone · Files and Photos | Windows Companion · This PC |
+| :---: | :---: |
+| <img src="docs/media/iphone.webp" alt="Two iPhone panes with Files locations and photo albums" width="185"> | <img src="docs/media/thispc.webp" alt="Two folders open in the Windows desktop app" width="575"> |
+
+[More screenshots](https://aminmigo88.github.io/Newexplorer/#screenshots) · Captured from the build 56 iPhone simulator and installed Windows app with demo data.
+
+## Version history
+
+| Build | Highlights |
+| --- | --- |
+| [1.0.56](CHANGELOG.md#1056-build-56) | Connection status, 3D thumbnails, PIN handling and Windows transfer progress |
+| [1.0.55](CHANGELOG.md#1055-build-55) | New Tauri desktop window, appearance and sound settings, WebView2 setup |
+| [1.0.54](CHANGELOG.md#1054-build-54) | Two-pane Windows file browsing, ZIP operations and checksums |
+
+[Full version history](CHANGELOG.md)
 
 ## Features
+
+- **Two independent panes or tabs** for local files, iCloud Drive, Photos and shared folders.
+- **Network access** over SMB, SFTP and WebDAV, plus Wi-Fi and USB transfers with Windows Companion.
+- **File tools** for searching, renaming, comparing folders, checking hashes and finding duplicates.
+- **Archives and viewers** for ZIP, 7z, RAR, DXF drawings, 3D models and more. See [supported operations](#locations).
+- **Windows Companion** for browsing PC drives, saving iPhone photos and sending files to the phone.
+
+## Installation
+
+### iPhone
+
+1. Download the [unsigned IPA](#downloads). Check its SHA-256 hash before signing.
+2. Use your own certificate and provisioning profile with a signer such as KravaSigner. Match the app ID and sign the embedded AMSMB2 framework and Live Activity extension.
+3. Install the signed app. Open a folder in Files and confirm that you can reopen it after relaunching.
+
+### Windows Companion
+
+1. Download the [Windows setup program](#downloads) and compare its SHA-256 hash with the published checksum. This installer is unsigned.
+2. Run setup for your Windows account. It installs the desktop window, the transfer engine and, if needed, WebView2.
+3. Open Companion. For USB, install the Apple device driver via Apple Devices or iTunes. For Wi-Fi, use the pairing options on the Home page.
+
+### Signing and the bundle ID
+
+The IPA built here is unsigned. Sign it with your own certificate and provisioning profile, for example with a signing service such as KravaSigner, an on-device signer or Xcode. The signer must also sign the embedded `AMSMB2.framework`.
+
+#### The bundle ID must match your profile's App ID
+
+The source code uses the placeholder bundle ID `com.example.newexplorer`. A provisioning profile is made for one App ID, for example `com.yourname.newexplorer`. If the IPA's bundle ID differs from that App ID, the signed app still installs and opens, but iOS doesn't hand it the files and folders you pick in Files:
+
+- In the Files picker, **Open** does nothing. iOS can't resolve the picked item for the app (error 257, no permission) and drops the pick.
+- Folders you opened in Files don't reopen after a relaunch.
+
+This is the problem we hit while building NewExplorer. Picks from Files failed on the iPhone until the bundle ID was set to exactly the App ID of the signing profile (version 0.3.0).
+
+To find your App ID: it's the App ID (bundle ID) of your provisioning profile. Signing services usually show it with the certificate. In a `.mobileprovision` file, it's the `application-identifier` value after the team ID and the first dot.
+
+#### How to get a working app
+
+| Way | What to do | When it works |
+|---|---|---|
+| 1. Build with your App ID (recommended) | GitHub: add the repository secret `BUNDLE_ID` (steps below). Xcode: generate the project with your App ID, see [Xcode](#xcode). | Always |
+| 2. Let the signer change it | When signing, set the app's bundle ID to exactly the profile's App ID: same spelling, no extra suffix. | If your signer can change the bundle ID |
+| 3. Use a wildcard profile | A profile whose App ID ends in `*`, such as `com.yourname.*`, accepts any bundle ID that fits the pattern. | If you have a wildcard profile |
+
+To add the `BUNDLE_ID` secret on GitHub:
+
+1. Open your repository on github.com, then **Settings** › **Secrets and variables** › **Actions**.
+2. Tap **New repository secret**.
+3. Name: `BUNDLE_ID`. Secret: your App ID, such as `com.yourname.newexplorer`.
+4. Tap **Add secret**. The next build on `main` uses it.
+
+Without the secret, the build shows the warning "The BUNDLE_ID secret is not set" and the IPA keeps the placeholder. The secret doesn't appear in the code or in the build logs. The IPA itself always contains its bundle ID.
+
+Keep the same bundle ID for every update. iOS treats a different bundle ID as a different app: it installs next to the old one, and the old one keeps its App files, added folders and saved shares.
+
+## Usage
+
+Open the location menu in each pane and choose a source and destination. Select files, tap **Copy**, then tap **Paste here** in the other pane. For a PC connection, see [Wi-Fi and WebDAV](#webdav--fast-companion) or [USB and pairing](#wired-usb-c-mode-both-directions-zero-cli-on-windows).
 
 ### Two panes or tabs
 
@@ -238,7 +327,7 @@ What you can do in each:
 - **Find duplicates and empty folders** works in **On My iPhone** and **iCloud Drive** roots (scanning their top-level items plus added app folders while skipping undownloaded iCloud stubs) as well as **App files** and **Files folders**. It lists files with identical contents (same size and SHA-256), the space their extra copies take, the top 25 **Largest files**, and **Empty folders**.
 - Tick multiple duplicate copies, large files or empty folders (or use **Select extra copies** to keep one preferred copy per duplicate group automatically), tap any file name to preview it in the viewer, then tap **Delete selected…** to remove them all in a single confirmed pass.
 
-## Permissions
+### Permissions
 
 | Permission | Used for |
 |---|---|
@@ -247,56 +336,44 @@ What you can do in each:
 | Local Network | Finding computers and drives on your Wi-Fi, and connecting to a share |
 | Files | Each folder or file you open in the Files picker is its own grant |
 
-## Signing and the bundle ID
+## System requirements and compatibility
 
-The IPA built here is unsigned. Sign it with your own certificate and provisioning profile, for example with a signing service such as KravaSigner, an on-device signer or Xcode. The signer must also sign the embedded `AMSMB2.framework`.
+| Platform | Requirements |
+| --- | --- |
+| iPhone | iOS 18 or later. File access depends on the selected folder permissions and matching signing profile. |
+| Windows Companion | x64-compatible Windows 10 version 1809 (build 17763) or later, including Windows 11. WebView2 is required. Its bootstrapper needs internet access if the runtime is missing. |
+| USB | Data cable, Apple device driver on Windows and PIN pairing. |
+| Wi-Fi | Both devices on the same trusted network. Keep NewExplorer open while connected. |
 
-### The bundle ID must match your profile's App ID
+## Limits and known issues
 
-The source code uses the placeholder bundle ID `com.example.newexplorer`. A provisioning profile is made for one App ID, for example `com.yourname.newexplorer`. If the IPA's bundle ID differs from that App ID, the signed app still installs and opens, but iOS doesn't hand it the files and folders you pick in Files:
+- Keep the app open during large transfers, because iOS can pause it in the background.
+- Reopen the affected Windows folder using the same host, share and account to recover a build 17 transfer. Earlier builds created unnamed `.NX-` backups without a record of their destination. Those are left alone.
+- Deleting is permanent outside Photos, so check the location and the ticked items first.
+- iOS gives each app folder in On My iPhone and iCloud Drive as its own grant, so add each one once.
+- Find devices doesn't find a PC whose firewall blocks file sharing. Type its name or IP address instead.
+- Drag and drop between panes (build 43) still needs a check on an iPhone; in build 40 an earlier version broke taps, long presses and the Files picker in the simulator tests.
+- Undo after Delete covers deletes and renames only, not moves.
+- In 3D, lines are thin and solid: dashes and line widths show only in 2D, and a DXF drawing shows only its first 2,000 fills and 1,000 texts. DXF 3D solids, multileaders and DWG files can't be shown, and IGES colors aren't used.
 
-- In the Files picker, **Open** does nothing. iOS can't resolve the picked item for the app (error 257, no permission) and drops the pick.
-- Folders you opened in Files don't reopen after a relaunch.
+## Technical documentation
 
-This is the problem we hit while building NewExplorer. Picks from Files failed on the iPhone until the bundle ID was set to exactly the App ID of the signing profile (version 0.3.0).
+### Building
 
-To find your App ID: it's the App ID (bundle ID) of your provisioning profile. Signing services usually show it with the certificate. In a `.mobileprovision` file, it's the `application-identifier` value after the team ID and the first dot.
+#### GitHub Actions
 
-### How to get a working app
-
-| Way | What to do | When it works |
-|---|---|---|
-| 1. Build with your App ID (recommended) | GitHub: add the repository secret `BUNDLE_ID` (steps below). Xcode: generate the project with your App ID, see [Xcode](#xcode). | Always |
-| 2. Let the signer change it | When signing, set the app's bundle ID to exactly the profile's App ID: same spelling, no extra suffix. | If your signer can change the bundle ID |
-| 3. Use a wildcard profile | A profile whose App ID ends in `*`, such as `com.yourname.*`, accepts any bundle ID that fits the pattern. | If you have a wildcard profile |
-
-To add the `BUNDLE_ID` secret on GitHub:
-
-1. Open your repository on github.com, then **Settings** › **Secrets and variables** › **Actions**.
-2. Tap **New repository secret**.
-3. Name: `BUNDLE_ID`. Secret: your App ID, such as `com.yourname.newexplorer`.
-4. Tap **Add secret**. The next build on `main` uses it.
-
-Without the secret, the build shows the warning "The BUNDLE_ID secret is not set" and the IPA keeps the placeholder. The secret doesn't appear in the code or in the build logs. The IPA itself always contains its bundle ID.
-
-Keep the same bundle ID for every update. iOS treats a different bundle ID as a different app: it installs next to the old one, and the old one keeps its App files, added folders and saved shares.
-
-## Building
-
-### GitHub Actions
-
-The workflow in `.github/workflows/simulator.yml` runs on every push and pull request:
+The workflow in `.github/workflows/simulator.yml` runs on pushes and pull requests unless skipped, and supports manual dispatch:
 
 1. It prepares the patched SMB client (`Scripts/prepare_amsmb2.sh`), the SFTP client (`Scripts/prepare_citadel.sh`), the Manifold + Clipper2 CSG engine (`Scripts/prepare_manifold.sh`), the pure-Rust SMB2/3 client (`Scripts/build_rust_smb.sh`, cached across runs), and Open CASCADE 7.9.3 (`Scripts/build_occt.sh`, cached across runs).
 2. It builds the app for an iPhone simulator and runs the unit and UI tests.
-3. On `main`, it builds an unsigned arm64 Release app with your `BUNDLE_ID`. It checks the version, bundle ID, arm64 code, the embedded AMSMB2 framework and the permission texts, then packages the IPA.
-4. It uploads the artifacts **NewExplorer-v1.0.49-unsigned** (the IPA, with the Windows Companion inside, and `SHA256.txt`) and **newexplorer-companion-v1.0.49-windows-x86_64** (the portable standalone Windows `newexplorer-companion.exe` and `SHA256.txt`). Open the run under **Actions** and download them from **Artifacts** while signed in to GitHub.
+3. On `main` and `dev/build*`, it builds an unsigned arm64 Release app with your `BUNDLE_ID`. It checks the version, bundle ID, arm64 code, the embedded AMSMB2 framework and the permission texts, then packages the IPA.
+4. It uploads the unsigned IPA and its checksum, the matching Windows engine and its checksum, the full Windows installer and its checksum, simulator results and Windows screenshots. These Actions artifacts expire. Use the [release downloads](#downloads) for installation.
 
 In a fork, add the `BUNDLE_ID` secret first. GitHub also keeps workflows off in a new fork until you turn them on in its **Actions** tab.
 
-### Xcode
+#### Xcode
 
-You need a Mac with Xcode 16.3 or later, Rust 1.90 or later (`rustup`), and an iPhone with iOS 18 or later. The workflow runs on GitHub's macOS 15 runner, which currently has Xcode 16.4.
+You need a Mac with Xcode 16.3 or later, Rust 1.90 or later (`rustup`), and an iPhone with iOS 18 or later. The workflow runs on GitHub's macOS 15 runner, using the runner’s selected Xcode version.
 
 1. Clone the repository and run `bash Scripts/prepare_amsmb2.sh`, `bash Scripts/prepare_citadel.sh`, `bash Scripts/prepare_manifold.sh` and `bash Scripts/build_rust_smb.sh` to prepare the pinned AMSMB2 client, SFTP client, Manifold + Clipper2 CSG sources, and pure-Rust `smb2` static library (`Vendor/rust-smb`).
 2. Install CMake (`brew install cmake`). In Terminal, in the repository folder, run `bash Scripts/build_occt.sh` once. It downloads Open CASCADE 7.9.3 and builds it for iPhone and simulator into `Vendor/occt`, which takes about an hour.
@@ -326,7 +403,7 @@ Notes:
 
   Their licenses are in `App/ThirdPartyNotices.txt`, which ships inside the app.
 
-## Tests
+### Tests
 
 - **Unit tests** cover:
   - copying, streaming and cancelling, name conflicts, moves and unique names
@@ -347,20 +424,9 @@ Notes:
   - empty panes, the Windows connection form and the Photos permission request
   - picking folders and files in Files, and relaunching
   - Photos folders, the viewer (swipe, Info, Send, swipe back from the left edge), Cut, long-press Info and archives
-- Folder picking, navigation after selection and reopening a folder are blocking tests. The native single-file picker and Photos end-to-end tests also run. Their simulator results are reported separately and can be checked on the iPhone.
+- The workflow allows warnings for three timing-sensitive tests covering folder reopening, Photos and queued actions. The single-file picker has a separate expected failure. See the [workflow](.github/workflows/simulator.yml) for the precise criteria.
 
-## Limits and known issues
-
-- Keep the app open during large transfers, because iOS can pause it in the background.
-- Reopen the affected Windows folder using the same host, share and account to recover a build 17 transfer. Earlier builds created unnamed `.NX-` backups without a record of their destination. Those are left alone.
-- Deleting is permanent outside Photos, so check the location and the ticked items first.
-- iOS gives each app folder in On My iPhone and iCloud Drive as its own grant, so add each one once.
-- Find devices doesn't find a PC whose firewall blocks file sharing. Type its name or IP address instead.
-- Drag and drop between panes (build 43) still needs a check on an iPhone; in build 40 an earlier version broke taps, long presses and the Files picker in the simulator tests.
-- Undo after Delete covers deletes and renames only, not moves.
-- In 3D, lines are thin and solid: dashes and line widths show only in 2D, and a DXF drawing shows only its first 2,000 fills and 1,000 texts. DXF 3D solids, multileaders and DWG files can't be shown, and IGES colors aren't used.
-
-## Companion roadmap
+### Companion roadmap
 
 Agreed with Amine on 12 Dec 2026: bring the iPhone app's features to the Windows Companion in 6 milestones. The full plan, status and decisions are in [HANDOVER.md](HANDOVER.md#companion-roadmap-milestones-1-to-6).
 
@@ -373,409 +439,8 @@ Agreed with Amine on 12 Dec 2026: bring the iPhone app's features to the Windows
 | 5 | DXF and G-code | Not started |
 | 6 | Content search | Waiting on Amine's answer |
 
-## Version history
+## License and contributions
 
-Build 56 (1.0.56) was merged into `main` on 13 Dec 2026, bringing in builds 36 to 56. Each of those builds is kept as a git tag (`build36`, `build37`, `build39`, `build40` … `build56`).
+The repository has no project-wide license file. See the [bundled third-party notices](App/ThirdPartyNotices.txt), [Companion manifest](Companion/Cargo.toml) and [Inter font license](docs/media/Inter-LICENSE.txt) for component-specific terms.
 
-### 1.0.56 (build 56)
-
-- Windows Companion: checking the PIN shows "Checking the PIN…" and gives a clear answer within seconds, also when the iPhone doesn't answer over Wi-Fi. If the engine is stuck, the window stops it and starts a fresh one. The engine keeps a log in `%APPDATA%\NewExplorer\companion.log`.
-- Windows Companion: pictures in iPhone Files open in the viewer; the sidebar status shows a running transfer (name, %, time left) and opens Home when clicked; My Music, My Pictures and My Videos in Documents open the real folders.
-- iPhone: the PC Connection status stays steady while Wi-Fi connections are replaced; 3D thumbnails draw the whole model (detailed models are simplified evenly) and are kept after scrolling away.
-
-### 1.0.55 (build 55)
-
-- Windows Companion: a new window in the approved light design, with see-through Windows 11 glass (a solid light look when transparency is off or on Windows 10), rounded corners, animations and sounds. Home, This PC, Photos, iPhone Files and Settings keep their layout. Settings adds **Sounds** (a switch, voice, volume and preview for each of the 34 sounds) and **Appearance** (transparency, glass, tint, animations, reduce motion).
-- Windows: the setup file installs Microsoft Edge WebView2 first on a PC that doesn't have it (Windows 11 already does).
-- Wi-Fi: the PC connection no longer flickers to "Connecting" while photo thumbnails load over Wi-Fi.
-
-### 1.0.54 (build 54)
-
-- Windows Companion: new **This PC** page that browses every drive of the PC in two panes or tabs, with copy, cut, paste, rename, delete to the Recycle Bin, new folder, ZIP and extract, search with Subfolders, Info with checksums, Send to iPhone, and each pane reopening where you left it. This is the first of the steps that bring NewExplorer's features to the PC.
-
-### 1.0.53 (build 53)
-
-- The USB Cable Mode button shows a plug until the PC is connected, then a cable for USB or Wi-Fi for Wi-Fi. The icon at the top of USB Cable Mode does the same.
-- Opening USB Cable Mode starts nothing: USB starts with **Start USB Cable Mode**, Wi-Fi with **Let my PC browse over Wi-Fi**. That switch is off each time the app starts.
-- The USB Cable Mode screen is now called **PC Connection**, since it covers USB and Wi-Fi. The Companion's hints on the PC use the new name.
-
-### 1.0.52 (build 52)
-
-- USB Cable Mode: **Let my PC browse over Wi-Fi** no longer starts the USB part. The USB part starts only with **Start USB Cable Mode**, and the top line says whether the PC is connected over USB or Wi-Fi. The pairing PIN shows for Wi-Fi too.
-- Faster Wi-Fi: the iPhone keeps 8 connections ready for the PC, the PC waits a moment for a free one instead of failing, and the Companion's Photos page tries a missing thumbnail again.
-- Thumbnails for the PC use the preview already saved on the iPhone, so browsing doesn't download photos from iCloud.
-- The iPhone screen stays awake while the Wi-Fi switch is on (with **Keep screen awake during transfers**).
-- Windows: **Your iPhone is browsing this PC** stays steady while NewExplorer shows the PC and goes away about 40 seconds after it stops. When the iPhone browses the PC but the Wi-Fi switch is off, Home says to turn it on.
-- After scanning the PC's QR code, NewExplorer asks whether the PC may also see the iPhone's photos and files.
-- Wi-Fi icon in the PC transfer bar and on the USB Cable Mode button when only Wi-Fi is on.
-
-### 1.0.51 (build 51)
-
-- Pair by QR code: the Companion's Home page shows a QR code with the PC's address, pairing token and certificate fingerprint. In NewExplorer, **Connect to WebDAV / Companion → Scan QR code from PC** (or **Scan QR code on PC** in USB Cable Mode) adds the PC with nothing to type and no certificate question.
-- The pairing token is accepted in any case, with or without dashes, and the token field shows what you type.
-- USB Cable Mode: **Let my PC browse over Wi-Fi** is always shown (under **Without the cable**), and turning it on starts what it needs.
-- Windows: Home shows **Your iPhone is browsing this PC** while NewExplorer browses the PC over Wi-Fi.
-- Send: with several files ticked, **Send** in the long-press menu sends them all, and the bottom bar has a **Send** button.
-
-### 1.0.50 (build 50)
-
-- Windows: NewExplorer Companion has a native Windows window (WinUI 3, Mica, light and dark), in place of the web page. Home shows the iPhone and the PIN entry, then **Photos**, **iPhone Files** and **Settings**; transfers run in a queue at the bottom of the window.
-- Windows: one installer, `NewExplorer-Companion-Setup.exe`, with everything included (no WebView2 or .NET to install). It adds a Start menu entry and an uninstaller, and can start NewExplorer Companion with Windows. It installs for the current user only, so it needs no administrator rights. The file isn't signed yet, so Windows SmartScreen may warn the first time.
-- **Let my PC browse over Wi-Fi** (USB Cable Mode): the PC can browse the iPhone without the cable. The iPhone connects to NewExplorer Companion over HTTPS, only to the certificate saved when the PC was added, and the PC still needs the PIN. Nothing on the iPhone listens on Wi-Fi. NewExplorer has to stay open on the iPhone.
-
-### 1.0.49 (build 49)
-
-- Measure: picks stay on the model until you tap off the model. A point, an edge length or a circle diameter stays lit; for a centre-to-centre or face-to-face result both picks stay. Tapping the model again starts a new measurement. Holding a finger still on the model picks once when you lift it.
-- Measure: the camera button in the measure bar shares a picture of the model with the marks and the result written along the bottom.
-- Companion: Wi-Fi connections use HTTPS with a pinned certificate (see [WebDAV & Fast Companion](#webdav--fast-companion)). A PC saved over `http://` now stops with a certificate message: add it once more with **Connect to WebDAV / Companion**, trust the fingerprint, and the old `http://` entry is replaced by the `https://` one. The Companion also refuses new connections past 64 at once.
-- Faster SFTP downloads and uploads (several requests in flight), safer Photos export, one shared Keychain store for SMB, SFTP and WebDAV passwords (saved passwords are kept), and faster edge picking in Measure.
-
-### 1.0.48 (build 48)
-
-- Measure: Face, Circle and Edge read the model's triangles again. The 3D view draws models without an index list, and the measuring tool read none, so Circle and Edge failed on every tap and Face used only the spot under the finger.
-- Edge and Circle pick the edge line nearest your finger on screen, within about a fingertip (22 points), on the model or just beside it. Edges hidden behind the model are skipped.
-- While your finger rests on the model in Edge or Circle, the edge it would pick lights up in yellow before you lift.
-- A tap that finds no edge says how far away the nearest edge was.
-
-### 1.0.47 (build 47)
-
-- The X/Y/Z globe turns the model freely in any direction, like a trackball, and no longer stops when you drag over the top or bottom.
-- The dark outline is half as thick, and the sharp-edge lines are a lighter grey.
-- In grid view the small file-type badge sits inside the picture's corner, so it is no longer cut off. The globe's bottom lines up with the tool bar's bottom, and the Measure and Section panels sit higher to clear it.
-- Circle: tapping a round edge or the flat face next to it now follows the edge all the way round and gives the diameter and centre. Tapping the round wall works as before.
-- Edge: snaps to the nearest edge within a fingertip's reach, curved or straight, and lights up the whole edge. A full round edge also shows its diameter.
-
-### 1.0.46 (build 46)
-
-- 3D models: no more soft corner shadows, which left patches of different shade on flat faces. Sharp edges get thin dark lines, the model gets a dark outline whether or not its edge is sharp, and faces farther away are a little darker. A small disc on a bigger plate now stands out seen from the top.
-- Changing tabs slides the pages with a springy bounce and a light haptic tap.
-- Switching between tabs and two panes moves and resizes the panes in one layout, with the same bounce and haptic.
-- The X/Y/Z globe is 1.5 times bigger (108 points) and sits in from the screen edge; the tool bar moves left to make room.
-
-### 1.0.45 (build 45)
-
-- Switching between two panes and tabs is animated: pane A grows to fill the screen while pane B slides away, and back. Changing tabs slides the pages left or right with a spring.
-- 3D models are shaded by a main light, a softer second light and soft shadows in corners, so faces turned different ways look different. The lights turn with the camera.
-- The X/Y/Z globe is now a see-through ball: drag it to turn the model, or tap an axis to look along it.
-- Circle finds the triangle actually under your tap and uses only the round wall, so fillets and long STL triangles no longer give "That spot isn't round".
-- Face lights up the whole flat face, takes its direction from the whole face, and counts faces within 1° as parallel.
-- New Edge mode: tap two edges. Parallel edges give the distance between them; other edges give the closest distance and the angle, with ΔX, ΔY and ΔZ.
-
-### 1.0.44 (build 44)
-
-- 3D viewer: the Inspect menu is now a tool bar at the bottom (Measure, Section, Views, Parts, Hide and Show).
-- Measure has three modes: Point, Face (the gap between two parallel faces, or the angle between them) and Circle (the diameter of a hole or round edge, and the distance between two centres). Results show ΔX, ΔY and ΔZ.
-- An X/Y/Z globe at the bottom right turns with the model; tap an axis and the view glides to it. Camera presets glide too.
-- Pull down to close now works for videos, documents and text, not only photos. Pages that scroll close only when pulled down from the top.
-- In grid view, files open out of their thumbnail and shrink back into it when closed (needs iOS 18, now the minimum). List view keeps the fade, because the zoom broke the long-press menu on list rows.
-
-### 1.0.43 (build 43)
-
-- Photo and file viewer: pull a photo down to close it, tap to hide or show the bars, and the back swipe now follows your finger and springs back if you let go early. Send from the viewer copies the file it already loaded.
-- File lists: swipe a row to Send, Delete or see Info, pull down to refresh, and long-press for a preview. Delete waits 5 seconds with an Undo bar; Rename can be undone too.
-- New: grid view per pane, Recent files, drag files from one pane to the other, and a Shortcuts action that opens a favorite folder.
-- Live Activity: a running copy or move shows on the Lock Screen and in the Dynamic Island (iOS 18 to 25; iOS 26 shows its own progress there).
-- Smoother animations that follow Reduce Motion, larger thumbnails, and one surface style for the transfer and progress bars.
-- Windows Companion: the NewExplorer icon on the .exe, the tray and the window; Cancel on a PC upload shows as cancelled, not as an error.
-
-### 1.0.42 (build 42)
-
-- Native Windows WebView2 companion with compact teal workspace; the tray keeps the service running when the window is hidden.
-- Queue additional transfers while browsing, close previews during transfers and defer incoming-file cleanup until queued work finishes.
-- Save to PC and PC uploads report receiver-measured progress on Windows and iPhone, sharing an explicit FIFO and cancellation controls. iPhone-initiated Fast Companion transfers mirror their meter to Windows over USB or LAN.
-- Transfer cancellation diagnostics distinguish user requests from system expiration; display speed in MB/s.
-- Swipe in from the left edge of a file or photo to go back to its folder; swipes elsewhere still move between files.
-
-### 1.0.41 (build 41)
-
-- The Companion's browser dashboard only answers its own page (host name and session cookie checked), and **Share over Wi-Fi** really turns the Wi-Fi side off; USB keeps working.
-- USB PIN: only in headers, never in links; the dashboard keeps it on the PC side; 10 different wrong PINs make a new PIN. WebDAV apps sign in with the PIN as password and get links under `/iphone/dav/`.
-- One name, **NewExplorer**, everywhere you see it; committed Python cache files removed.
-- Copies, moves, pastes and **Send to** keep running after you leave the app (iOS 26 continued processing, with the system's progress and Stop button).
-- NewExplorer Companion folders show Windows thumbnails for photos, videos and PDFs.
-- Bambu Studio, OrcaSlicer and PrusaSlicer 3MF pictures as thumbnails at any size; `.gcode.3mf` opens in the G-code preview with a plate menu; G-code over 10 MB opens with the whole print in the preview.
-- The IPA carries the Windows Companion 1.0.41, and **USB Cable Mode** can update an older Companion (1.0.41 or later) over the cable.
-
-### 1.0.40 (build 40)
-
-Seaglass adds a frosted toolbar and transfer strip around the iPhone’s dual-pane workspace. Silverline groups the Windows companion’s existing destinations in a silver sidebar on wide displays. Both follow system appearance with a charcoal and champagne dark palette. The iPhone uses opaque control surfaces when Reduce Transparency is enabled.
-
-### 1.0.39 (build 39)
-
-- **Multi-GB (>2 GB) USB & Companion transfer reliability**:
-  - **Constant-memory POSIX chunked streaming on iOS**: replaced Objective-C `FileHandle` chunk reads in parallel Companion uploads and streaming WebDAV downloads with pure-POSIX file descriptors (`Darwin.open`/`Darwin.read`/`Darwin.write`), pre-read worker slot throttling, and `URLSession.uploadTask(with:from:)` inside `autoreleasepool` — capping peak upload memory at ~16 MiB instead of accumulating ~2 GB of autoreleased buffers on 3+ GB files.
-  - **Automatic idempotent per-chunk retries**: parallel Companion uploads and `Range` downloads now automatically retry transient socket drops, timeouts, HTTP `408`/`5xx` errors, and truncated byte ranges (up to 4 attempts with backoff) without double-counting transfer progress, with 10-minute timeouts for multi-GB SHA-256 commit verification.
-  - **Windows Companion single-handle uploads & clean keep-alive rotation (`1.0.39`)**: keeps a single open staged `File` handle per active upload session (eliminating hundreds of Windows handle open/close and antivirus scan cycles per multi-GB file while closing cleanly before commit/abort rename), periodically rotates HTTP/1.1 keep-alive connections every `32` requests / `128 MiB`, uses clean TCP half-close (`SHUT_WR`) across the USB reverse tunnel splice, and debounces USB health pings during heavy transfers.
-
-### 1.0.38 (build 38)
-
-- **Bidirectional Wired USB-C Mode & Zero-CLI Windows Companion**:
-  - **Zero-CLI Windows Companion (`newexplorer-companion.exe` `1.0.38`, zero external dependencies)**: double-clicking launches quietly in the Windows System Tray (no CMD/PowerShell window, single-instance safe), opens an offline local browser dashboard (`http://127.0.0.1:8089`), persists settings in `%APPDATA%\NewExplorer\config.json`, includes a visual Windows drive/folder picker, and offers a one-click **Start automatically with Windows** toggle (`HKCU\...\Run`, no admin needed).
-  - **Direction 1 — Browse iPhone Photos & Files from Windows over USB-C**: native pure-Rust `usbmuxd` client connects over a regular USB-C cable to NewExplorer's loopback-only server (`127.0.0.1:27889`, protected by a 6-digit pairing PIN). Browse Photos by real albums (**All**, **Pictures**, **Videos**, **Screenshots**, **Others**, and custom albums) with thumbnails, search, video scrubbing (`Range`), optional **HEIC → JPEG** conversion, direct **Save to PC Folder**, and streaming **Download ZIP**; browse, search, drag-and-drop upload, rename and delete inside **App files**, **On My iPhone**, **iCloud Drive**, and open **Pane A / B** folders, plus standard WebDAV at `http://127.0.0.1:8089/iphone/dav/`.
-  - **Direction 2 — Browse Windows PC inside NewExplorer on iPhone over USB-C**: 6-stream pooled Reverse USB Tunnel (`127.0.0.1:27890`) delivers your PC's shared folder directly into Pane A or Pane B in one tap from **USB Cable Mode**, running the full 4-stream parallel Fast Companion engine over USB-C with Wi-Fi off.
-
-### 0.20.37 (build 37)
-
-- **Hybrid WebDAV & Portable Fast Companion (Milestone 3 / Option C)**:
-  - Adds first-class **WebDAV / Companion** browsing in either pane (`Location.webdav`) supporting standard RFC 4918 WebDAV servers (`OPTIONS`, `PROPFIND`, `GET`/`HEAD` with byte ranges, atomic staged `PUT`+`MOVE`, `MKCOL`, `DELETE`, `MOVE`, `COPY`), HTTP on local LAN (`NSAllowsLocalNetworking`), HTTPS with strict trust-on-first-use (TOFU) SHA-256 certificate pinning for self-signed LAN certificates, Bearer Token / HTTP Basic / Anonymous auth, Keychain saved servers, Bonjour discovery (`_newexplorer._tcp`, `_webdav._tcp`, `_webdavs._tcp`), remote text file edit-and-save-back, and **WebDAV speed test…** with **Copy report** and **Raw LAN comparison**.
-  - Adds automatic capability detection (`X-NewExplorer-Companion: 1` + `GET /_nx/v1/caps`) unlocking 4-stream parallel byte-range downloads (`Darwin.pwrite`), 4-stream parallel chunked uploads with SHA-256 commit verification & abort cleanup, fast JSON directory listings, instant server-side subfolder search, server-side folder measurement, and server-side SHA-256 in **ⓘ Info**, with a **WebDAV mode** selector (**Auto (Companion Fast)** / **Standard WebDAV**) in **⚙︎** and the speed test sheet.
-  - Ships the standalone, zero-dependency Rust Companion (`Companion/` → `newexplorer-companion.exe`, ~500 KB, built and tested in CI for Windows x86_64, macOS, and Linux) with strict root path jailing, mandatory auth by default (auto-generated random token or Basic), Windows-safe parallel upload handles, and atomic case-preserving renames.
-
-### 0.19.36 (build 36)
-
-- **Pure-Rust SMB2/3 Engine (`Rust (smb2)`, Milestone 2 / Option B)**:
-  - Integrates the pure-Rust `vdavid/smb2` (`0.43.4`, MIT OR Apache-2.0, zero C dependencies) SMB2/3 client as a selectable **SMB engine** (**Rust (smb2)**) alongside **Pipelined (Fast)** (default) and **Legacy (8 MiB)** across **⚙︎**, **Connect to Windows**, and **SMB speed test**.
-  - Supports SMB 2.0.2–3.1.1, AES-CMAC/GMAC/HMAC signing, SMB3 encryption, LZ4 compression, adaptive sliding-window pipelined reads and writes, dedicated background transfer sessions, read-size comparison, and detailed per-transfer session & timing diagnostics.
-  - Adds live engine switching (`SwitchableSMBBackend`) with lazy per-engine share connection so you can switch between **Pipelined (Fast)**, **Rust (smb2)**, and **Legacy (8 MiB)** on an already-open Windows share and benchmark all three back-to-back without reconnecting.
-  - Statically linked into the app binary (`libnx_smb_rust.a`), requiring no extra framework bundle for signing.
-
-### 0.18.35 (build 35)
-
-- **Dual-Pane & Archive Power**:
-  - **Compare & Sync two panes** (`⋯ → Compare with other pane…`): highlights files only in left, only in right, newer in either pane (2 s timestamp tolerance), or differing in size, with one-tap sync of missing & newer files or selective row sync in either direction.
-  - **Batch Rename** (`⋯ → Batch rename selected…`): live preview of Find & Replace (with optional extension inclusion), prefix/suffix, letter case, sequential numbering, conflict & Windows-name validation, and two-phase collision-free renaming (supporting swap cycles and shifts safely).
-  - **Browse `.7z` archives like folders**: tap local `.7z` archives (including password-protected `.7z` files, with interactive password prompting) to browse and selectively unpack files without extracting the whole archive.
-  - **Full-text content search (grep)**: toggle the search-inside-files icon in the pane search bar to search inside local text, config, Markdown, G-code and source files (skipping binaries) with matching line numbers and snippets.
-- **Code/Text Editor & Non-Blocking Operations**:
-  - **Upgraded Text & Code Editor**: adds a **Find & Replace** bar (case-sensitive toggle, match counter, Next/Previous, Replace & Replace All), **Line numbers** gutter + **Go to line**, code symbol keyboard accessory bar, syntax highlighting (OpenSCAD, G-code, JSON, CFG/YAML/INI, Markdown, source code) across both viewer and editor, and direct **Edit & save back** for text files on SFTP servers.
-  - **Non-blocking background operations**: Archive Extract, Create ZIP / Compress, Duplicate & Empty Folder Scan, and OpenSCAD Export now run in a cancellable bottom bar with `ScreenWakeLock` so both panes stay browsable.
-- **CAD, 3D Printing & DXF Power**:
-  - **3D Inspector, Camera Presets & Section-Cut Plane**: X/Y/Z dimensions and two-point surface measurement now work on STL, 3MF, OBJ and OpenSCAD models, alongside orthographic **Camera View** presets (`Iso`, `Top`, `Front`, `Right`, `Left`, `Back`, `Bottom`) and an interactive **Section Cut** plane (`X`/`Y`/`Z` axis + slider).
-  - **OpenSCAD Console & Presets**: adds an `echo()` **Console** drawer and standard OpenSCAD Customizer `<model>.json` **Presets** (load, save, delete) inside **Parameters**.
-  - **G-code Print Summary & 2D Layer Preview**: `.gcode`/`.gco`/`.nc`/`.cnc` files now open in a dedicated G-code viewer with slicer metadata summary (slicer, print time, filament, layer height, nozzle/bed temperatures, build dimensions), zoomable 2D layer canvas with layer slider/steppers, **Travel** moves toggle, and **Preview | Code** switch.
-  - **DXF Layers & 2D Distance Ruler**: adds a **Layers** visibility sheet and a tap-to-measure **2D Ruler** (`L · ΔX · ΔY` in drawing units).
-  - **3D Model Thumbnails**: file lists now render isometric shaded thumbnails for `.stl`, `.3mf`, `.obj` and `.scad` files.
-- **Networking & Media**:
-  - **First-class SFTP Pane**: connect via **Connect to SFTP** in the location menu (Password or Ed25519/RSA/ECDSA SSH private key, Keychain saved servers, strict TOFU SHA-256 host-key verification before sending credentials) and browse, copy, move, rename, delete, search, inspect and edit remote text files directly inside either pane with atomic staged uploads.
-  - **Dedicated SMB Transfer Connection**: background SMB transfers open a dedicated session so browsing the same Windows share in either pane stays responsive during large transfers.
-  - **HEIC → JPEG for Windows Shares**: optional **⚙︎** toggle converts iPhone Photos `.heic`/`.heif` images to `.jpg` (preserving EXIF/GPS metadata) when copying to Windows shares.
-
-### 0.18.34 (build 34)
-
-- **Preserved folder navigation & scroll position**:
-  - Hitting **Back (`‹`)**, **Parent (`↑`)**, or an address-bar breadcrumb now restores your scroll position and highlights the folder or archive you just left instead of jumping back to the top of the list (including across local folders, On My iPhone/iCloud Drive, SMB shares, archives, Photos folders, and cold relaunches).
-  - Adds a **Back (`‹`)** button beside **Parent (`↑`)** and **Forward** in the pane `⋯` menu, and remembers loaded photo pages per album.
-- **Color-coded file-type icons & thumbnail badges**:
-  - Files without previews now show a color-coded rounded icon card with an extension badge (covering Markdown, OpenSCAD, STEP/IGES, STL/3MF/OBJ, DXF, G-code/CNC, archives, PDF, media, spreadsheets/presentations/docs, config/JSON/YAML/CFG, shell scripts, installers/IPA, source code, and generic extensions).
-  - Files and Photos items that do have thumbnail previews now show a small bottom-right type badge (e.g., photo vs video play icon, PDF, DXF).
-- **Persistent files/folders sorting**:
-  - Sort settings persist per folder across launches, panes, and tabs, and stay synced live across panes.
-  - Adds a **Folders on top** toggle, **Use as default for all folders** (inherited by newly added tabs and uncustomized folders), and **Reset folder to default** in the **Sort by** menu.
-- **Quick wins**:
-  - **Keep screen awake during transfers** (on by default, toggle in **⚙︎**): prevents auto-lock while transfers, SMB/LAN speed tests, storage scans, archive extraction/compression, or OpenSCAD exports are running.
-  - **Copy report** in **SMB speed test**: copies a paste-ready summary of throughput, engine, SHA-256 verification, request timings, and raw LAN results in one tap.
-  - **Paste-to-Verify checksums** in **ⓘ Info**: paste a SHA-256, MD5, or `SHA256.txt` line for instant green/red verification against the computed digests.
-  - **Smart "Send to" target picker in Tab Mode**: when 3 or more tabs are open, long-pressing a row offers a **Send to** menu listing every eligible tab instead of sending only to the first tab.
-
-### 0.17.33 (build 33)
-
-- **Formatted Markdown (`.md`) preview**:
-  - `.md`, `.markdown`, `.mdown`, `.mkd` and `.mkdn` files now open in a formatted offline Markdown viewer with full GitHub-Flavored Markdown (GFM) support: horizontally scrollable tables (with alignment, escaped pipes, pipes inside inline code and `<br>` breaks), headings with anchor links, fenced and indented code blocks with language badges, nested lists and task checkboxes, blockquotes and GitHub callout alerts, YAML frontmatter cards, inline bold/italic/strikethrough with intraword-underscore preservation, reference and bare links, local relative image embedding, native Light/Dark Mode styling and Find-in-page.
-  - Adds a **Preview | Raw** switch in the status bar while keeping the toolbar **Edit** button and atomic text editor (refreshing the formatted view on save).
-  - Hardened with JavaScript disabled, strict Content Security Policy and external link routing so untrusted Markdown files cannot run scripts or fetch remote resources.
-
-### 0.17.32 (build 32)
-
-- **SMB, transfer diagnostics & networking fixes**:
-  - **Compare SMB read sizes** now runs both the 512 KiB and server-maximum passes through the active SMB engine (including pipelined chunk-size capping and detailed call/request/peak-inflight timings) instead of mixing Pipelined vs Legacy.
-  - Hardened pipelined SMB transfers against oversized server I/O counts and zero-credit deadlocks, fixed lock-gap races when invalidating broken sessions, zeroized failed AES-CCM encryptions, and added automatic SMB share reconnection so recovery and refreshes succeed after a dropped pipelined transfer.
-  - Fixed `TransferRate` stall-recovery spikes, excluded conflict-prompt wait time and metadata-only moves from average transfer speed, preserved benchmark run errors if cleanup also fails, added a fast 10 s connect timeout to **Test LAN connection** (with corrected `py -3 Scripts/lan_peer.py` hint), improved Find Devices over USB-C Ethernet and first-time Local Network permission prompts, and added SFTP cancellation, relaxed file-type detection, and coordinated iCloud uploads.
-- **Files, viewer, iCloud, search, favorites, archives & text editor fixes**:
-  - Replaced SwiftUI's smart-quote `TextEditor` with a code-safe `UITextView` (`smartQuotesType = .no`, `smartDashesType = .no`) with debounced stats and POSIX permission/creation-date preservation on save.
-  - Fixed symlink path normalization across Storage review, breadcrumbs and subfolder search; extended folder-grant lifetimes through SHA-256 hashing; hardened SMB/local tree copies and ZIP creation against symlinks, `.NX-` staging files, and nested undownloaded iCloud stubs.
-  - Protected active viewer, share, OpenSCAD export and Inbox archive temp workspaces from **Clear temporary transfer files**, cleaned up Inbox archive temp folders when closed, deduplicated subfolder search results by canonical path, skipped unreadable SMB subfolders during search/Info, deduplicated Files favorites and saved shares cleanly without overwriting **Reopen**, matched **Delete selected…** to visible filtered items, enabled audio playback with the silent switch on, deduplicated/cancelled viewer downloads, made **ⓘ Info** hashing and Photos export genuinely cancellable, and tightened single-line rename / New folder inputs.
-- **OpenSCAD, CAD Inspector, 3D models & DXF fixes**:
-  - Eliminated the `SCADEnv` closure retain cycle on every `.scad` evaluation, fixed `for(...)` / `{ ... }` grouping inside `difference()` and `intersection()`, propagated dynamic `$`-variables into `children()`, fixed `-2^2` precedence, `cylinder(h, r, center)`, `linear_extrude` positional args, `$preview = false` on STL export, STL/C++ cancellation, and Customizer continuation/deduplication/negative-slider input/save-conflict recovery.
-  - Fixed concave `polyhedron` triangulation, overlapping variable-font glyph rendering (`NonZero` fill rule), Z-translated 2D shapes staying 2D, OCCT thread locking and mirrored 2D face orientation, CAD Inspector isolation/deselection, 3MF XML size limits, zero-overhead sequential 3D index buffers, and DXF `230`-only normals and CR-only line endings.
-
-### 0.17.31 (build 31)
-
-- **Fast pipelined SMB transfers (`Pipelined (Fast)` engine, Milestone 1 / Option A)**:
-  - Replaces sequential 8 MiB stop-and-wait SMB reads and writes with credit-aware pipelining (`1 MiB` target chunks, up to 8 concurrent requests in flight / 8 MiB window, overlapped background disk I/O via POSIX `pread`/`pwrite`, and zero-copy scatter-gather SMB3 AES-128-CMAC signing using a reused CommonCrypto `CCCryptorRef` plus reused ECB cryptor for AES-128-CCM).
-  - Introduces the `SMBBackend` protocol abstraction and a selectable **SMB engine** (`Pipelined (Fast)` default vs `Legacy (8 MiB)` for direct A/B comparison) in **⚙︎**, **Connect to Windows**, and **SMB speed test**, while keeping Build 29/30's session & timing diagnostics and read-size comparison intact.
-  - Preserves `ShareRecovery` staging and cancellation semantics, draining in-flight chunks and closing remote handles cleanly on cancel, and appends average transfer speed to completion banners.
-
-### 0.17.30 (build 30)
-
-- In a Windows share, open the pane menu → **SMB speed test**, select **32 MiB**, enable **Compare SMB read sizes** and start. One upload stages a random file. Four downloads reuse it with two request sizes in balanced order. Compare elapsed seconds and the largest completed read in **Request timings**. The cap is 512 KiB or the negotiated maximum, whichever is smaller. The ordinary speed test and file copies continue to use the negotiated maximum.
-- Each download has an independent SHA-256 check outside the timed interval. Read times include file opening, local writes and close. The server may serve cached data. One outstanding read per pass isolates the effect of request size.
-
-### 0.17.29 (build 29)
-- Ordinary file and folder Rename now uses a sheet. Both rename editors give the text room above and below its baseline and wrap long names.
-- SMB speed test reports transfer call counts, session settings, local stream time, SMB call time and final flush. Request counts describe application calls. Wire-level limits may reduce a request.
-- To compare raw TCP throughput on the same LAN, run `py -3 Scripts/lan_peer.py` on the Windows share host, then select **Test LAN connection** in the SMB speed test. The peer listens on TCP 49729 until Ctrl+C. It transfers memory buffers and accepts no file paths. Repeat at 32 and 128 MiB and compare whole-run speeds in each direction.
-
-### 0.17.28 (build 28)
-
-- Live effective transfer rate and rolling countdown for known-size copy/move operations; conflict, stall and finalization states.
-- Bidirectional SMB benchmark using the same upload/download implementation, random temporary payload, SHA-256 verification and durable cleanup journal.
-- Improved app-folder name lookup, optional aliases for unidentified Documents folders, larger rename sheet with contents preview and independent saved shortcut identities.
-
-### 0.16.27 (build 27)
-
-OpenSCAD previews accept grouped arithmetic in polygon coordinates and allow larger finite coordinate calculations. Loop and geometry limits still apply, and cancellation interrupts expression evaluation.
-
-### 0.16.26 (build 26)
-
-Includes build 24’s OpenSCAD viewer and exports. Editor and Customizer saves check the opened revision before atomically publishing new contents.
-
-### 0.16.24 (build 24)
-
-- **Fast Manifold + Clipper2 OpenSCAD engine & optimized STEP export**:
-  - Opening `.scad` files, updating **Parameters** sliders, editing `.scad` code and exporting **`.stl`** now run on **Manifold 3.0.1 + Clipper2 1.5.2** with lazy module/union grouping instead of single-threaded Open CASCADE B-Rep booleans — cutting complex multi-hole/offset `.scad` 3D load times from ~1 minute to well under a second.
-  - **Export STEP (`.step`)** and **Export STP (`.stp`)** evaluate Open CASCADE 7.9.3 B-Rep solids on demand with multi-threaded booleans (`SetRunParallel`), Clipper2-accelerated complex 2D offsets/projections, lazy tool-list flattening and single-pass leaf face unification.
-
-### 0.16.23 (build 23)
-
-- **OpenSCAD (`.scad`) 3D viewer, Customizer & CAD export**:
-  - `.scad` files now open in a dedicated 3D B-Rep viewer powered by Open CASCADE Technology 7.9.3 with a **3D | Code** switch, in-place **Edit text** with live re-rendering, and **Inspect** (module assembly tree, X/Y/Z dimensions and two-point surface distance).
-  - Supports OpenSCAD expressions, variables, list comprehensions, user `function` and `module` definitions with `children()`, `include <...>` / `use <...>` from the same folder, 3D primitives (`cube`, `sphere`, `cylinder`, `polyhedron`, `import` of STL/3MF/STEP/IGES), 2D primitives (`circle`, `square`, `polygon`, `text` via CoreText outlines), `linear_extrude` (including twist and scale), `rotate_extrude`, `offset` (analytic circular fillets and miters), `projection`, transforms (`translate`, `rotate`, `scale`, `mirror`, `multmatrix`), CSG (`union`, `difference`, `intersection`, `hull`, `minkowski`), colors, and `#`/`%`/`*`/`!` modifiers.
-  - **Parameters (OpenSCAD Customizer)**: discovers top-level parameters (`/* [Section] */`, slider ranges `[min:step:max]`, dropdown choices, toggles, numbers, strings and vectors), updates the 3D model live, and optionally writes updated parameter defaults back into the `.scad` file.
-  - **Export to `.step`, `.stp`, and `.stl`**: exports ISO-10303-21 AP214 B-Rep `.step`/`.stp` solids (preserving analytic surfaces, part names and colors) and binary `.stl` meshes either next to local `.scad` files (from the viewer **Export** menu or long-press **Export 3D model**) or via the iOS Share sheet for read-only sources.
-
-### 0.15.22 (build 22)
-
-- **Preview now & Browse archive** when opening files from other apps: inspect incoming STEP, DXF, 3D, text, PDF or media files in the viewer — or browse inside an incoming ZIP, RAR, TAR, TGZ or ISO — without saving a copy to a folder first.
-- **Built-in plain-text, config and G-code viewer and editor**: view and edit `.txt`, `.md`, `.log`, `.cfg`, `.conf`, `.ini`, `.toml`, `.yaml`, `.json`, `.xml`, `.csv`, `.gcode`, `.nc` and source files up to 10 MB with Find, **New text file** in the ⋯ menu, **Edit text** in the viewer and row menu, line-ending and BOM/encoding preservation, and staged atomic saves.
-- **Multi-root & batch-delete Storage review**: **Find duplicates and empty folders** now runs directly on **On My iPhone** and **iCloud Drive** roots (including added app folders, deduplicating overlapping grants and skipping undownloaded iCloud stubs) as well as local folders, lists the top 25 **Largest files**, supports **Select extra copies** (keeping one clean original per group) and **Select all empty folders**, previews files on tap, and removes all ticked items in a single **Delete selected…** pass.
-- **SHA-256 and MD5 checksums in ⓘ Info**: single-pass streaming checksums with copyable hex digests (calculated automatically up to 64 MB and on demand for larger files).
-- **Bug fixes**:
-  - Case-only renames (`readme.txt` → `README.txt`) now work on local case-insensitive APFS volumes and Windows SMB shares (with crash-safe recovery on SMB disconnect).
-  - Long-pressing a row and choosing **Delete…** targets only that row without overwriting existing multi-selection ticks.
-  - Subfolder search (**Subfolders**) groups swipeable viewer neighbours by actual folder identity instead of display note text, **Send to** skips the same SMB folder when open in both panes, and archive/Photos → SMB copies count transfer progress bytes once instead of twice.
-
-### 0.15.0 (build 21, superseded by build 22)
-
-- **Preview now & Browse archive** for files opened from other apps, a plain-text, config and G-code viewer and editor, a Storage review you can act on (largest files, tap to preview, delete), and SHA-256 / MD5 checksums in ⓘ Info.
-- Fixed: case-only renames on APFS and Windows shares, row **Delete…** no longer clears ticked rows, subfolder search viewer grouping, **Send to** the same Windows folder, and double-counted progress when copying from archives or Photos to a share.
-- Amine's iPhone test: all of the above worked; Storage review still needed the On My iPhone and iCloud Drive roots and deleting many items at once, which build 22 added.
-
-### 0.14.0 (build 20)
-
-- Fixed: opening, copying from or extracting RAR and other browsable archives containing non-ASCII UTF-8 entry names (such as `™` or `—`) failed on iPhone with `LibArchive.ArchiveError error 11`. Archive browsing, selective unpacking and extraction now read UTF-8 headers directly through `CArchive` in a single pass and check purgeable-aware APFS capacity for large archives.
-- Use the pane location menu to add or open a favorite. In tab mode the Tabs menu opens additional independent folders and restores them on launch.
-- Paste or Send while another transfer runs to queue work in order. Tap Queued to remove a waiting transfer. The active transfer has its own Cancel button. Waiting jobs are kept for this app session.
-- Long-press a local 7z file and choose Extract here. Use Extract with password for encrypted 7z and ZIP files. Extraction publishes a new folder after the complete archive succeeds.
-- Open Settings → SFTP connection to browse a server, download into App files or upload a file. Use password authentication and paste the server’s OpenSSH host public key from a trusted source.
-
-### 0.14.0 (build 19, superseded by build 20)
-
-- Favorites, extra tabs, a transfer queue for this app session, plain and encrypted 7z and ZIP extraction, and an SFTP browser.
-- Amine's iPhone test: a RAR file with non-ASCII names (such as `™`) failed to open with `LibArchive.ArchiveError error 11`, which build 20 fixed.
-
-### 0.13.0 (build 18)
-
-STEP files open with their assembly hierarchy, surface colors and individually selectable occurrences. Tap a part or choose **Inspect → Assembly tree**. Tap a branch to browse it, or use its info button to select the whole branch. **Hide selected**, **Isolate selected** and **Show all** control visibility.
-
-The inspector shows model-axis X/Y/Z extents in millimetres. **Measure two surface points** reports straight-line distance between two taps on the displayed mesh. Curved surfaces and touch placement make this measurement approximate.
-
-### 0.12.0 (build 17)
-
-- STEP and IGES coordinates share storage with the renderer. Closing an unfinished model cancels native transfer, meshing and coordinate extraction. The file-read phase checks cancellation when Open CASCADE returns.
-- Interrupted Windows uploads and replacements write a local recovery record. Reopen the same shared folder using the same host and account. If the destination is missing, the original regains its name. If publication was unacknowledged and both versions exist, the original is preserved alongside the destination as `Recovered-<UUID>`. Unfinished uploads restart through Paste. The clipboard lasts for the current app session.
-- Folder selection and reopening now have their own blocking UI test. Simulator results are available as an Actions artifact. Shared roadmap, verification and device checks are in HANDOVER.md.
-
-### 0.11.0 (build 16)
-
-- **STEP and IGES**: `.step`, `.stp`, `.iges` and `.igs` files open in the 3D view, read with Open CASCADE Technology 7.9.3.
-- IGES wireframes and loose curves show as lines.
-- The README notes that a DXF drawing in 3D shows only its first 2,000 fills and 1,000 texts.
-
-### 0.10.0 (build 15)
-
-- **3D view**: STL, OBJ and 3MF models open in a 3D view. One finger turns the model, two fingers move it, pinch zooms, and double-tap fits it back.
-- In the 3D view, swiping is off; the ‹ › buttons go to the previous and next file.
-- DXF drawings get a **2D | 3D** switch for the main drawing. 3D faces and meshes show as surfaces.
-- 3MF objects made of parts in other files, as slicers save them, with their moves and colors.
-
-### 0.9.0 (build 14)
-
-- **DXF viewer**: DXF drawings open in NewExplorer's own viewer, from every location. It handles text and binary files of every AutoCAD version, with lines, polylines, circles, arcs, ellipses, splines, blocks, dimensions, text, hatches, meshes and pictures.
-- Layer and object colors, dashed and dotted line types, and line weights. Hidden and frozen layers are left out.
-- A sheet button switches between the main drawing and its layouts, with their windows at scale.
-- The drawing's size under it, in the file's units.
-- DXF thumbnails in the file lists.
-
-### 0.8.2 (build 13)
-
-- Fixed: with the same Windows share open in both panes, cutting a file, pasting it into its own folder and choosing Replace deleted it. Moving a folder into one of its own subfolders on a share deleted the folder. Two connections to the same PC and share now count as one place.
-- A move within one Windows share is a rename on the PC: instant, with no download and upload.
-- Replace on a Windows share keeps the old item as a hidden backup until the new one has its name.
-- After a failed, cancelled or stopped paste, the clipboard keeps only the unfinished items.
-
-### 0.8.1 (build 12)
-
-- Fixed: the Windows sheet stayed locked after tapping a saved share whose PC was offline. **Cancel** and swipe-down now work even while connecting.
-- A computer that doesn't answer gives an error within 5 seconds instead of a 1-minute wait. This covers Connect, Show shared folders, saved shares opened from a pane's location menu, and reopening a share at launch.
-- The location icon is a little bigger and has a border.
-- The location menu lists On My iPhone, iCloud Drive, Open Photos and Connect to Windows first, above a divider.
-
-### 0.8.0 (build 11)
-
-- **Tab mode**: one pane over the whole screen, with a Chrome-style tab for each pane at the bottom. Switch with the button next to the gear.
-- **Address bar** with the full path, such as `On My iPhone/Downloads/Documents`, `MSI/shared` or `Photos/Others`. Tap a part to go back to it, and the icon before it opens the location menu. It replaces the A and B pane letters.
-- Rows show the date and time for files and photos, plus the size for files.
-- **Send to** names the destination's address instead of the pane letter.
-- Windows shares show the PC's name. The IP address appears only in Find devices.
-- Build: the Files picker and Photos UI tests are reported but no longer block the build.
-- Source: the bundle ID is a placeholder, and builds take yours from the `BUNDLE_ID` secret.
-
-### 0.7.0 (build 10)
-
-- Thumbnails for photos, videos and PDFs on this iPhone, and type icons for every other file.
-- **Remember this share**: saved shares appear in the location menus and the Windows sheet, with the password in the Keychain. Swipe to forget one.
-- Files on a Windows share open in the viewer after downloading and can be swiped.
-- Search can include subfolders (first 500 matches). Results keep their folder for opening, Copy, Cut, Send, Share, Info and Show in folder.
-- Files from other apps (Open in, Copy to) can be saved where you choose.
-- Each pane reopens in the exact folder after a relaunch.
-- **Find devices** (Bonjour, plus a port 445 scan of the Wi-Fi with NetBIOS names) and **Show shared folders**.
-- Drag and drop between panes was tried and left out.
-
-### 0.6.0 (build 9)
-
-- Copies go straight into the destination: cloned on the same drive, streamed in 4 MB chunks elsewhere. Extract here and Create ZIP write next to the item without a temporary copy.
-- **Cut** and Paste move items.
-- Name conflicts ask Replace, Keep both or Skip, with "for all" choices, or Stop.
-- A transfer bar shows MB and percent and has Cancel, and the panes stay usable.
-- Only panes that show a changed location reload, in place.
-- Long-press: Send to the other pane, Share and Info (folders show total size and item counts). Extract here works for every browsable archive type, also at the top of On My iPhone and iCloud Drive. **Compress selected items** makes one ZIP.
-- Photos: the date order comes from Photos for the whole folder. Name and Kind sorting and search load the whole folder.
-- Deleting a mixed selection at the top of On My iPhone or iCloud Drive deletes the top-level items and reports the skipped app folders.
-- Selected files show their size and date. Lists are sorted once per change.
-
-### 0.5.1 (build 8)
-
-- **Pictures** holds camera shots, and the new **Others** folder holds every other image. Neither includes screenshots.
-- **Show more photos** adds the next 150 and keeps your place.
-
-### 0.5.0 (build 7)
-
-- Photos opens to folders: All, Pictures, Videos, Screenshots and one per album. Pasting into an album folder adds the item to that album.
-- The viewer swipes through the list and shows **Info**, with camera data for photos and details for videos.
-- ZIP, RAR, TAR, TGZ and ISO archives open like read-only folders.
-
-### 0.4.0 (build 6)
-
-- Photos, videos and files open in NewExplorer's viewer, with Close, Share and **Send to** the other pane.
-- Photos copy as Photos shows them: the edited version, and the still image of a Live Photo.
-- **Sort by** Name, Date, Size or Kind, remembered per pane.
-- The ✓ button shows or hides the selection circles.
-
-### 0.3.0 (build 5)
-
-- **On My iPhone** and **iCloud Drive** as combined lists: the top-level items plus app folders you add once. The lists are kept across relaunches and show real names. iCloud files that aren't downloaded still show and download when needed.
-- Files picks work on the iPhone: the bundle ID was set to the signing profile's App ID (see [Signing and the bundle ID](#signing-and-the-bundle-id)). **Browse Files locations** opens the original files again instead of copies.
-
-### 0.2.0 to 0.2.2 (builds 2 to 4)
-
-- 0.2.2: **Open a folder in this pane** and **Browse Files locations**. Each pane remembers its confirmed folder (**Reopen**). Later fixes on 0.2.2:
-  - The Files app's own listing opens when a provider returns an empty folder.
-  - Picked files come back as copies so Open always delivers them. 0.3.0 replaced this.
-- 0.2.1: empty panes offer the folder, Photos and Windows choices. Adds **Show hidden files**, and **Open Settings** when Photos access is limited.
-- 0.2.0: New folder, Rename, Delete, Delete selected, selection controls and **Clear temporary transfer files**. Adds the app icon and the first unsigned IPA built by GitHub Actions.
-
-### First builds
-
-- Two panes with the app's own folder, a chosen folder, Photos and Windows shares.
-- Copy and Paste between the panes, search, Create ZIP, and the review of duplicate files and empty folders.
-- ZIP and RAR extraction.
+[Report an issue](https://github.com/aminmigo88/Newexplorer/issues) with your platform, build number, steps and expected result. Remove personal information and credentials from logs. Read [AGENTS.md](AGENTS.md) and the [handover](HANDOVER.md) before proposing a code change.

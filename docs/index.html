@@ -1,0 +1,407 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>NewExplorer | Dual-pane iPhone file manager &amp; Windows Companion</title>
+    <meta
+      name="description"
+      content="Browse two folders at once on iPhone with NewExplorer. Transfer files and photos over Wi-Fi or USB with Windows Companion. Download both apps and see how to pair them."
+    />
+    <link rel="canonical" href="https://aminmigo88.github.io/Newexplorer/" />
+    <link rel="icon" href="media/icon.png" />
+    <link rel="apple-touch-icon" href="media/icon.png" />
+    <link rel="preload" href="media/Inter.woff2" as="font" type="font/woff2" crossorigin />
+    <meta property="og:title" content="NewExplorer for iPhone and Windows" />
+    <meta
+      property="og:description"
+      content="Browse two folders at once on iPhone with NewExplorer. Transfer files and photos over Wi-Fi or USB with Windows Companion. Download both apps and see how to pair them."
+    />
+    <meta property="og:url" content="https://aminmigo88.github.io/Newexplorer/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="NewExplorer" />
+    <meta property="og:image" content="https://aminmigo88.github.io/Newexplorer/media/social.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="NewExplorer showing iPhone Files and the Windows Companion desktop app"
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebPage",
+            "@id": "https://aminmigo88.github.io/Newexplorer/",
+            "name": "NewExplorer | Dual-pane iPhone file manager & Windows Companion",
+            "description": "Browse two folders at once on iPhone with NewExplorer. Transfer files and photos over Wi-Fi or USB with Windows Companion. Download both apps and see how to pair them.",
+            "image": "https://aminmigo88.github.io/Newexplorer/media/social.png",
+            "url": "https://aminmigo88.github.io/Newexplorer/",
+            "mainEntity": [
+              {
+                "@id": "https://aminmigo88.github.io/Newexplorer/#ios"
+              },
+              {
+                "@id": "https://aminmigo88.github.io/Newexplorer/#windows"
+              }
+            ]
+          },
+          {
+            "@type": "SoftwareApplication",
+            "@id": "https://aminmigo88.github.io/Newexplorer/#ios",
+            "name": "NewExplorer",
+            "operatingSystem": "iOS 18 or later",
+            "applicationCategory": "UtilitiesApplication",
+            "softwareVersion": "1.0.56",
+            "releaseNotes": "https://github.com/aminmigo88/Newexplorer/releases/tag/build56",
+            "downloadUrl": "https://github.com/aminmigo88/Newexplorer/releases/download/build56/NewExplorer-v1.0.56-unsigned.ipa",
+            "screenshot": "https://aminmigo88.github.io/Newexplorer/media/iphone.webp",
+            "description": "Prerelease dual-pane file manager for iPhone. The IPA requires signing."
+          },
+          {
+            "@type": "SoftwareApplication",
+            "@id": "https://aminmigo88.github.io/Newexplorer/#windows",
+            "name": "NewExplorer Companion",
+            "operatingSystem": "Windows 10 version 1809 or later (x64)",
+            "applicationCategory": "UtilitiesApplication",
+            "softwareVersion": "1.0.56",
+            "releaseNotes": "https://github.com/aminmigo88/Newexplorer/releases/tag/build56",
+            "downloadUrl": "https://github.com/aminmigo88/Newexplorer/releases/download/build56/NewExplorer-Companion-v1.0.56-Setup.exe",
+            "screenshot": "https://aminmigo88.github.io/Newexplorer/media/thispc.webp",
+            "description": "Windows desktop prerelease for file transfers over Wi-Fi and USB."
+          }
+        ]
+      }
+    </script>
+    <script>
+      try {
+        document.documentElement.dataset.theme =
+          localStorage.getItem("nx-theme") ||
+          (matchMedia("(prefers-color-scheme:dark)").matches ? "dark" : "light");
+      } catch {}
+      document.documentElement.classList.add("js");
+    </script>
+    <link rel="stylesheet" href="style.css" />
+    <script defer src="site.js"></script>
+  </head>
+  <body>
+    <svg style="position: absolute; width: 0; height: 0" aria-hidden="true">
+      <defs>
+        <symbol id="apple" viewBox="0 0 24 24">
+          <path
+            d="M17.05 12.54c0-2.13 1.76-3.16 1.84-3.21a4.08 4.08 0 0 0-3.21-1.74c-1.35-.14-2.66.81-3.35.81-.7 0-1.75-.8-2.89-.78a4.26 4.26 0 0 0-3.6 2.2c-1.56 2.7-.4 6.68 1.1 8.86.75 1.07 1.63 2.26 2.78 2.22 1.11-.04 1.53-.71 2.88-.71 1.34 0 1.73.71 2.9.68 1.2-.02 1.96-1.07 2.68-2.15a8.94 8.94 0 0 0 1.22-2.49c-.03-.01-2.32-.89-2.35-3.69ZM14.9 6.19c.62-.75 1.04-1.77.92-2.8-.89.04-2 .61-2.64 1.36-.57.65-1.08 1.71-.95 2.7 1 .08 2.02-.5 2.67-1.26Z"
+            transform="translate(-2 -2) scale(1.16)"
+          />
+        </symbol>
+        <symbol id="windows" viewBox="0 0 24 24">
+          <path d="M2 2h9.2v9.2H2zm10.8 0H22v9.2h-9.2zM2 12.8h9.2V22H2zm10.8 0H22V22h-9.2z" />
+        </symbol>
+        <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5" /></symbol>
+        <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7" /></symbol>
+      </defs>
+    </svg>
+    <a class="skip" href="#main">Skip to content</a>
+    <header>
+      <nav class="wrap">
+        <a class="brand" href="./"><img src="media/icon.png" width="39" height="39" alt="" />NewExplorer</a>
+        <div class="links" id="links">
+          <a href="#new">What's new</a><a href="#features">Features</a
+          ><a href="#installation">Installation</a
+          ><a href="https://github.com/aminmigo88/Newexplorer#technical-documentation">Docs</a>
+        </div>
+        <div class="actions">
+          <a class="flex" href="https://github.com/aminmigo88/Newexplorer" aria-label="GitHub"
+            ><svg class="solid" viewBox="0 0 24 24">
+              <path
+                d="M12 .4a12 12 0 0 0-3.8 23.38c.6.11.82-.26.82-.58l-.02-2.2c-3.34.73-4.04-1.42-4.04-1.42-.54-1.4-1.33-1.77-1.33-1.77-1.09-.75.08-.74.08-.74 1.2.09 1.84 1.24 1.84 1.24 1.07 1.83 2.81 1.3 3.5.99.1-.78.42-1.31.76-1.61-2.66-.3-5.46-1.33-5.46-5.93 0-1.31.47-2.39 1.24-3.23-.13-.3-.54-1.52.11-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.65 1.66.24 2.88.11 3.18a4.67 4.67 0 0 1 1.24 3.23c0 4.61-2.81 5.62-5.49 5.92.44.37.82 1.1.82 2.22l-.01 3.3c0 .32.21.7.83.58A12 12 0 0 0 12 .4Z"
+              /></svg
+            ><span>GitHub</span></a
+          >
+          <button aria-label="Switch theme" id="theme">
+            <svg class="moon" viewBox="0 0 24 24">
+              <path d="M20.7 14.2A9.2 9.2 0 0 1 9.8 3.3a9 9 0 1 0 10.9 10.9Z" /></svg
+            ><svg class="sun" viewBox="0 0 24 24">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5" />
+            </svg></button
+          ><button class="menu" aria-controls="links" aria-expanded="false" aria-label="Menu">
+            <svg viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18" /></svg>
+          </button>
+        </div>
+      </nav>
+    </header>
+    <main id="main">
+      <div class="hero">
+        <svg class="waves" viewBox="0 0 1440 650" preserveAspectRatio="none" aria-hidden="true"></svg>
+        <div class="grid wrap">
+          <div class="copy">
+            <div class="badge" id="channel">Build 56 &nbsp; / &nbsp; Prerelease</div>
+            <h1>
+              <span class="sr">NewExplorer for iPhone and Windows. </span>Your files,<br /><span
+                >side by side.</span
+              >
+            </h1>
+            <p class="lead">
+              Open two folders at once on your iPhone. Move files and photos between your phone and Windows
+              PC over Wi-Fi or USB.
+            </p>
+            <div class="buttons">
+              <a
+                class="download"
+                href="https://github.com/aminmigo88/Newexplorer/releases/download/build56/NewExplorer-v1.0.56-unsigned.ipa"
+                aria-label="Download iPhone 1.0.56 unsigned IPA"
+                ><svg class="solid"><use href="#apple" /></svg
+                ><span>iPhone<small>1.0.56 · Unsigned IPA</small></span
+                ><svg><use href="#download" /></svg
+              ></a>
+              <a
+                class="download"
+                href="https://github.com/aminmigo88/Newexplorer/releases/download/build56/NewExplorer-Companion-v1.0.56-Setup.exe"
+                aria-label="Download Windows Companion 1.0.56 setup EXE"
+                ><svg class="solid"><use href="#windows" /></svg
+                ><span>Windows<small>1.0.56 · Setup EXE</small></span
+                ><svg><use href="#download" /></svg
+              ></a>
+            </div>
+            <div class="meta">
+              iOS 18+ &nbsp;·&nbsp; Windows 10 1809+ (x64)<a class="textlink" href="#installation"
+                >Install guide <svg><use href="#arrow" /></svg
+              ></a>
+            </div>
+            <div id="updates" class="updates" aria-live="polite"></div>
+          </div>
+          <figure class="stage">
+            <div class="pc">
+              <img src="media/thispc.webp" alt="Demo folder and This PC in Windows Companion" />
+            </div>
+            <div class="phone">
+              <img src="media/iphone.webp" alt="NewExplorer showing Files and Photos on iPhone" />
+            </div>
+            <figcaption>Windows Companion with demo files &nbsp;·&nbsp; iPhone simulator</figcaption>
+          </figure>
+        </div>
+      </div>
+      <section class="wrap" id="new">
+        <div class="sectionhead">
+          <h2>What’s new in 1.0.56</h2>
+          <a class="textlink" href="https://github.com/aminmigo88/Newexplorer/blob/main/CHANGELOG.md"
+            >Version history <svg><use href="#arrow" /></svg
+          ></a>
+        </div>
+        <div class="cards">
+          <article>
+            <h3>
+              <span class="symbol"
+                ><svg viewBox="0 0 24 24">
+                  <rect x="6" y="2" width="12" height="20" rx="3" />
+                  <path d="M11 18.5h2" /></svg></span
+              >iPhone
+            </h3>
+            <p>
+              The PC connection status stays steady as Wi-Fi reconnects. 3D thumbnails show the whole model
+              and stay available as you scroll.
+            </p>
+          </article>
+          <article>
+            <h3>
+              <span class="symbol"
+                ><svg viewBox="0 0 24 24">
+                  <rect x="2" y="3" width="20" height="14" rx="2" />
+                  <path d="M8 21h8m-4-4v4" /></svg></span
+              >Windows Companion
+            </h3>
+            <p>
+              Track transfers in the sidebar, preview pictures in iPhone Files and see when the Companion is
+              checking your PIN.
+            </p>
+          </article>
+        </div>
+        <div class="release">
+          <a href="https://github.com/aminmigo88/Newexplorer/releases/tag/build56">Build 56 prerelease</a> ·
+          <time datetime="2026-12-13">December 13, 2026</time> ·
+          <a href="https://github.com/aminmigo88/Newexplorer/releases/download/build56/SHA256SUMS.txt"
+            >SHA-256 checksums</a
+          >
+          · <a href="https://github.com/aminmigo88/Newexplorer/releases">All releases</a>
+          <p id="availability">
+            No stable release was available for either app when build 56 was published.
+          </p>
+        </div>
+      </section>
+      <div class="band">
+        <section class="wrap" id="screenshots">
+          <div class="sectionhead">
+            <h2>Inside Windows Companion</h2>
+            <a class="textlink" href="media/iphone.webp">View iPhone screenshot ↗</a>
+          </div>
+          <p class="info">
+            The installed Windows app is shown with sample files and a simulated phone. Select any
+            screenshot for a larger view.
+          </p>
+          <div class="gallery">
+            <a href="media/home-connected.webp"
+              ><img
+                src="media/home-connected.webp"
+                width="1028"
+                height="719"
+                loading="lazy"
+                alt="Connected iPhone and sharing controls on the Home page"
+              />Connect your iPhone ↗</a
+            >
+            <a href="media/photos.webp"
+              ><img
+                src="media/photos.webp"
+                width="1028"
+                height="719"
+                loading="lazy"
+                alt="Sample photo thumbnails in the Windows Photos grid"
+              />Browse photo albums ↗</a
+            >
+            <a href="media/files.webp"
+              ><img
+                src="media/files.webp"
+                width="1028"
+                height="719"
+                loading="lazy"
+                alt="App files shared with the Windows Companion"
+              />Open iPhone files ↗</a
+            >
+          </div>
+        </section>
+      </div>
+      <section class="wrap" id="features">
+        <div class="sectionhead">
+          <h2>Work across two folders</h2>
+          <a class="textlink" href="https://github.com/aminmigo88/Newexplorer#usage"
+            >Explore the user guide →</a
+          >
+        </div>
+        <div class="tools">
+          <article>
+            <h3>Files, iCloud Drive and Photos</h3>
+            <p>
+              Choose a source in one pane and a destination in the other. Switch to tabs to give a folder
+              the full screen without losing your place.
+            </p>
+          </article>
+          <article>
+            <h3>Network shares</h3>
+            <p>
+              Open SMB shares, SFTP servers and WebDAV folders on iPhone. Use Companion to move photos and
+              files over Wi-Fi or a USB cable.
+            </p>
+          </article>
+          <article>
+            <h3>Archives and 3D previews</h3>
+            <p>
+              On iPhone, browse ZIP, 7z and RAR archives or inspect DXF drawings, STEP assemblies, STL
+              meshes and OpenSCAD models.
+            </p>
+          </article>
+          <article>
+            <h3>Two panes on Windows</h3>
+            <p>
+              Open two drives in This PC, search subfolders, create ZIP archives, compare checksums and send
+              selected files to iPhone.
+            </p>
+          </article>
+        </div>
+      </section>
+      <div class="band">
+        <section class="wrap" id="installation">
+          <div class="sectionhead">
+            <h2>Install and pair</h2>
+            <a class="textlink" href="https://github.com/aminmigo88/Newexplorer/releases/tag/build56"
+              >Build 56 release notes →</a
+            >
+          </div>
+          <p class="info">
+            These instructions apply to the 1.0.56 prerelease. Check the
+            <a href="https://github.com/aminmigo88/Newexplorer/releases/download/build56/SHA256SUMS.txt"
+              >SHA-256 checksums</a
+            >
+            before signing or running the downloads.
+          </p>
+          <div class="guide">
+            <div id="ios">
+              <h3>iPhone · iOS 18 or later</h3>
+              <ol>
+                <li>
+                  <a
+                    href="https://github.com/aminmigo88/Newexplorer/releases/download/build56/NewExplorer-v1.0.56-unsigned.ipa"
+                    >Download the unsigned IPA</a
+                  >. It requires your own signing certificate and provisioning profile.
+                </li>
+                <li>
+                  Use a signer such as KravaSigner. Match the bundle ID to your App ID and sign the embedded
+                  framework and Live Activity extension. See the
+                  <a href="https://github.com/aminmigo88/Newexplorer#signing-and-the-bundle-id"
+                    >signing guide</a
+                  >.
+                </li>
+                <li>
+                  Install NewExplorer, choose a folder in Files and verify that it reopens after restarting
+                  the app.
+                </li>
+              </ol>
+            </div>
+            <div id="windows">
+              <h3>Windows Companion · x64</h3>
+              <ol>
+                <li>
+                  <a
+                    href="https://github.com/aminmigo88/Newexplorer/releases/download/build56/NewExplorer-Companion-v1.0.56-Setup.exe"
+                    >Download the Windows installer</a
+                  >
+                  for Windows 10 version 1809 or later, including Windows 11. The installer is unsigned.
+                </li>
+                <li>
+                  Run setup for your user account. Setup includes the desktop window and transfer engine. It
+                  needs internet access to install WebView2 if it’s missing.
+                </li>
+                <li>
+                  Open Companion. For USB, install Apple Devices or iTunes to provide the Apple USB driver.
+                </li>
+              </ol>
+            </div>
+          </div>
+          <details>
+            <summary>How do I connect over Wi-Fi?</summary>
+            <p>
+              Connect both devices to the same trusted network. On iPhone, open USB Cable Mode and enable
+              Let my PC browse over Wi-Fi. Select your PC or scan its QR code from Companion Home. Enter the
+              phone’s PIN on the PC and keep NewExplorer open.
+            </p>
+          </details>
+          <details>
+            <summary>How do I use a USB cable?</summary>
+            <p>
+              Connect the phone with a data cable. In NewExplorer choose Connect via USB Cable, start USB
+              mode and enter the six-digit PIN in Companion. From the PC, open Photos or iPhone Files. Keep
+              the phone app open during transfers.
+            </p>
+          </details>
+          <details>
+            <summary>What was tested in build 56?</summary>
+            <p>
+              Both jobs succeeded in
+              <a class="textlink" href="https://github.com/aminmigo88/Newexplorer/actions/runs/49145847365"
+                >run #278</a
+              >. Windows setup ran with a simulated phone. The iPhone simulator recorded 281 passes, an
+              expected file picker failure and a Photos timeout. The maintainer reports successful hands-on
+              use and continues to test.
+            </p>
+          </details>
+        </section>
+      </div>
+    </main>
+    <footer class="wrap">
+      <span>NewExplorer</span><a href="https://github.com/aminmigo88/Newexplorer">GitHub</a
+      ><a href="https://github.com/aminmigo88/Newexplorer/blob/main/CHANGELOG.md">Changelog</a
+      ><a href="https://github.com/aminmigo88/Newexplorer#technical-documentation">Developer docs</a
+      ><a href="https://github.com/aminmigo88/Newexplorer/issues">Report an issue</a>
+    </footer>
+  </body>
+</html>
