@@ -1497,9 +1497,12 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) { st
   await statusLoop();
   pollTransfers();
   await startPc();
-  const want = location.hash.slice(1); if (pages[want]) go(want, true);
+  const want = asked || location.hash.slice(1); if (pages[want]) go(want, true);
+  started = true;
 })();
-// The window calls this when it is started again with --page.
-window.nxGo = name => { if (pages[name]) go(name); };
+// The window calls this when it is started again with --page. A page asked for while the window is
+// still starting is opened when it's ready, so the start doesn't switch back to its own page.
+let started = false, asked = "";
+window.nxGo = name => { if (!pages[name]) return; if (started) go(name); else asked = name; };
 
 })();

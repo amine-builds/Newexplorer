@@ -13,17 +13,26 @@ public static class Win {
   [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int a, out RECT r, int s);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string c, string t);
 }
 '@
 [Win]::SetProcessDPIAware() | Out-Null
 
+# The window by its title (the process also owns a small hidden helper window).
+function Window {
+  $h = [Win]::FindWindowW($null, 'NewExplorer Companion')
+  if ($h -eq [IntPtr]::Zero) { throw 'The Companion window was not found' }
+  $h
+}
+
 function Shot($name) {
-  Start-Sleep -Seconds 4
-  $p = Get-Process NewExplorerCompanion -ErrorAction Stop | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-  [Win]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
-  Start-Sleep -Milliseconds 800
+  Start-Sleep -Seconds 3
+  $h = Window
+  [Win]::SetForegroundWindow($h) | Out-Null
+  # WebView2 stops drawing while the window is covered; give it time to draw the current page.
+  Start-Sleep -Seconds 2
   $r = New-Object Win+RECT
-  [Win]::DwmGetWindowAttribute($p.MainWindowHandle, 9, [ref]$r, 16) | Out-Null
+  [Win]::DwmGetWindowAttribute($h, 9, [ref]$r, 16) | Out-Null
   $w = $r.Right - $r.Left; $h = $r.Bottom - $r.Top
   $bmp = New-Object System.Drawing.Bitmap $w, $h
   $g = [System.Drawing.Graphics]::FromImage($bmp)
@@ -95,6 +104,7 @@ Invoke-RestMethod 'http://127.0.0.1:8089/_nx_ui/pin' -Method Post -WebSession $s
 Shot '2-home-connected'
 
 foreach ($page in 'thispc', 'photos', 'files', 'settings') {
+  [Win]::SetForegroundWindow((Window)) | Out-Null
   Start-Process (Join-Path $app 'NewExplorerCompanion.exe') -ArgumentList '--page', $page
   Shot "3-$page"
 }
