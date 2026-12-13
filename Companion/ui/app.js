@@ -636,6 +636,12 @@ function crumbsHTML(path) {
   const c = crumbsOf(path);
   return c.map((n, i) => `<span style="color: #AEAEB2">›</span><span class="crumb" data-i="${i}" style="padding: 4px 10px; border-radius: 999px; ${i === c.length - 1 ? "background: rgba(0,0,0,.06); color: #1D1D1F" : "color: #6E6E73"}">${esc(n.label)}</span>`).join("");
 }
+// Long paths keep the current folder in view: the trail is scrolled to its end.
+function setCrumbs(p, path) {
+  p.crumbs.innerHTML = crumbsHTML(path);
+  const end = () => { p.crumbs.scrollLeft = p.crumbs.scrollWidth; };
+  end(); requestAnimationFrame(end);
+}
 function paneLabel(p) { const c = crumbsOf(p.path); return c[c.length - 1].label; }
 function setupPane(el, kind, path) {
   const pin = $(".pin", el), bar = pin.firstElementChild, ibs = $$(".ib", bar);
@@ -685,7 +691,7 @@ async function nav(p, path, dir, push) {
   if (!ok) { p.path = old; p.body.getAnimations && p.body.getAnimations().forEach(a => a.cancel()); return; }
   if (push && old !== p.path) p.hist.push(old);
   p.search.value = ""; renderBody(p, p.items); p.body.scrollTop = p.scroll[p.path] || 0;
-  p.crumbs.innerHTML = crumbsHTML(p.path); p.search.placeholder = "Search " + paneLabel(p);
+  setCrumbs(p, p.path); p.search.placeholder = "Search " + paneLabel(p);
   if (p.tab) p.tab.querySelector(".tl").textContent = paneLabel(p);
   p.body.getAnimations && p.body.getAnimations().forEach(a => a.cancel());
   anim(p.body, [{ opacity: 0, transform: `translateX(${14 * dir}px)` }, { opacity: 1, transform: "none" }], 240);
@@ -794,13 +800,13 @@ function switchTab(i, quiet) {
 function newPane(kind, path) {
   const holder = document.createElement("div"); holder.innerHTML = paneTpl; const el = holder.firstElementChild;
   panesEl.appendChild(el); const p = setupPane(el, kind, path); P.push(p);
-  p.crumbs.innerHTML = crumbsHTML(path); p.search.placeholder = "Search " + paneLabel(p); p.body.innerHTML = "";
+  setCrumbs(p, path); p.search.placeholder = "Search " + paneLabel(p); p.body.innerHTML = "";
   return p;
 }
 async function addTab() {
   const docs = ROOTS.places.find(x => x.icon === "documents");
   const p = newPane("list", docs ? docs.path : ""); p.el.classList.remove("rise");
-  await load(p); renderBody(p, p.items); p.crumbs.innerHTML = crumbsHTML(p.path);
+  await load(p); renderBody(p, p.items); setCrumbs(p, p.path);
   renderTabs(); P[P.length - 1].tab.classList.add("new"); layoutPanes(false); switchTab(P.length - 1, true); sfx("tabOpen"); savePc();
 }
 function closeTab(i) {
@@ -1028,7 +1034,7 @@ async function startPc() {
   const saved = Array.isArray(s.panes) && s.panes.length >= 2 ? s.panes.slice(0, 8) : [{ path: docs ? docs.path : "", kind: "list" }, { path: pics ? pics.path : "", kind: "grid" }];
   saved.forEach((x, i) => { const p = newPane(x.kind === "grid" ? "grid" : "list", x.path || ""); if (i > 1) p.el.classList.remove("rise"); });
   $$(".pane", panesEl).forEach((el, i) => el.style.animationDelay = i < 2 ? (0.3 + 0.06 * i) + "s" : "0s");
-  await Promise.all(P.map(async p => { if (!(await load(p))) { p.path = ""; await load(p); } renderBody(p, p.items); p.crumbs.innerHTML = crumbsHTML(p.path); p.search.placeholder = "Search " + paneLabel(p); }));
+  await Promise.all(P.map(async p => { if (!(await load(p))) { p.path = ""; await load(p); } renderBody(p, p.items); setCrumbs(p, p.path); p.search.placeholder = "Search " + paneLabel(p); }));
   active = Math.min(+s.active || 0, P.length - 1);
   renderTabs(); if (s.mode === "tabs") setMode("tabs", true);
   layoutPanes(false); placeTabInd(false);
@@ -1197,6 +1203,7 @@ function fiCrumbsHTML() {
   const c = [{ label: rt ? rt.title : "iPhone", path: "/" }]; let acc = "";
   parts.forEach(s => { acc += "/" + s; c.push({ label: s, path: acc }); });
   fiCrumbs.innerHTML = c.map((n, i) => `<span style="color: #AEAEB2">›</span><span class="crumb" data-p="${esc(n.path)}" style="padding: 4px 10px; border-radius: 999px; ${i === c.length - 1 ? "background: rgba(0,0,0,.06); color: #1D1D1F" : "color: #6E6E73"}">${esc(n.label)}</span>`).join("");
+  const end = () => { fiCrumbs.scrollLeft = fiCrumbs.scrollWidth; }; end(); requestAnimationFrame(end);
 }
 function fiRender(items, emptyText) {
   FI.view = items;
