@@ -20,7 +20,7 @@ public static class Win {
 
 # The window by its title (the process also owns a small hidden helper window).
 function Window {
-  $h = [Win]::FindWindowW($null, 'NewExplorer Companion')
+  $h = [Win]::FindWindowW([NullString]::Value, 'NewExplorer Companion')
   if ($h -eq [IntPtr]::Zero) { throw 'The Companion window was not found' }
   $h
 }
