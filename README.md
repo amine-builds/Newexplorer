@@ -1,12 +1,12 @@
 # <img src="docs/media/icon.png" width="44" alt=""> NewExplorer
 
-A dual-pane file manager for iPhone. Open two folders at once, browse network shares and move files or photos between iPhone and Windows with NewExplorer Companion over Wi-Fi or USB.
+**NewExplorer for iPhone** and **NewExplorer Companion for Windows** are independent dual-pane file managers. Browse archives, code and 3D models on iPhone. Use Companion to manage PC drives without a phone. Pair the apps to transfer files and photos over Wi-Fi or USB.
 
-[Website](https://aminmigo88.github.io/Newexplorer/) · [Installation](#installation) · [User guide](#usage) · [Technical documentation](#technical-documentation)
+[Website](https://aminmigo88.github.io/Newexplorer/) · [Supported files and limits](#supported-files-and-limits) · [Installation](#installation) · [User guide](#usage) · [Technical documentation](#technical-documentation)
 
 ## Downloads
 
-**[Build 56 · Prerelease · December 13, 2026](https://github.com/aminmigo88/Newexplorer/releases/tag/build56)** — Testing continues. No stable release has been published for either platform.
+**[Build 56 · Prerelease · December 13, 2026](https://github.com/aminmigo88/Newexplorer/releases/tag/build56)** — Build 56 is working well in my tests so far. I’m still testing both apps before marking them stable.
 
 | Application | Version | Download | Requirements |
 | --- | --- | --- | --- |
@@ -14,6 +14,8 @@ A dual-pane file manager for iPhone. Open two folders at once, browse network sh
 | NewExplorer Companion for Windows | 1.0.56 | [**↓ Windows setup EXE**](https://github.com/aminmigo88/Newexplorer/releases/download/build56/NewExplorer-Companion-v1.0.56-Setup.exe) | x64-compatible Windows 10 version 1809 or later |
 
 [SHA-256 checksums](https://github.com/aminmigo88/Newexplorer/releases/download/build56/SHA256SUMS.txt) · [All releases](https://github.com/aminmigo88/Newexplorer/releases) · [Build evidence](https://github.com/aminmigo88/Newexplorer/actions/runs/49145847365)
+
+> **Before signing the IPA** — Keep the same bundle ID for updates and make sure your profile covers it. The app may open and show its own files even when some Files selections fail. [Check signing and folder access](#signing-and-the-bundle-id).
 
 ## What’s new in 1.0.56
 
@@ -44,44 +46,95 @@ A dual-pane file manager for iPhone. Open two folders at once, browse network sh
 - **Network access** over SMB, SFTP and WebDAV, plus Wi-Fi and USB transfers with Windows Companion.
 - **File tools** for searching, renaming, comparing folders, checking hashes and finding duplicates.
 - **Archives and viewers** for ZIP, 7z, RAR, DXF drawings, 3D models and more. See [supported operations](#locations).
-- **Windows Companion** for browsing PC drives, saving iPhone photos and sending files to the phone.
+- **Windows Companion** works without an iPhone. Open **This PC** to browse drives in two panes or tabs, search subfolders, copy or move files, create and extract ZIP archives, and check file hashes.
+
+### Supported files and limits
+
+**Copying and previewing are separate operations.** You can copy a file that has no built-in viewer, provided you can read the source and write to the destination. For example, you can transfer a DWG drawing even though the iPhone drawing viewer cannot display it.
+
+#### iPhone
+
+| Type | Formats | What to expect in 1.0.56 |
+| --- | --- | --- |
+| [Archives](#archives) | ZIP, 7Z, RAR, TAR, TGZ, TAR.GZ, ISO | Browse read-only and extract. Create ZIP. Password extraction for ZIP and 7Z. No encrypted or multipart RAR, and no RAR creation. |
+| [3D models](#3d-models) | STL, OBJ, 3MF, STEP/STP, IGES/IGS | 500 MB input limit for STL, OBJ and 3MF. 200 MB for STEP and IGES. Large models may need coarser meshes. Keep OBJ materials and textures alongside the file. IGES colors are ignored. |
+| OpenSCAD | SCAD | Preview, edit parameters and export STL, STEP or STP. The source limit is 10 MiB. Some OpenSCAD features are unsupported. |
+| [Drawings](#dxf-drawings) | Text and binary DXF | 2D and 3D views. No DWG, DXF 3D solids or multileaders. In 3D, only the first 2,000 fills and 1,000 text items are shown. |
+| Toolpaths | GCODE, GCO, G, NC, CNC, TAP, MPF, sliced .gcode.3mf | Preview print layers. For G-code over 10 MiB, the Code tab shows the first 2 MiB. Sliced 3MF opens by plate when supported. |
+| Markdown | MD, MARKDOWN, MDOWN, MKD, MKDN | Rendered preview and source. Text loading is limited to 10 MiB. |
+| Text, data and code | TXT, LOG, CSV, TSV, JSON, XML, INI, YAML, TOML, Swift, Python, JavaScript and more | View and edit supported text up to 10 MiB when writable. HTML, HTM and SVG can also be edited as source. |
+| Documents and images | For example PDF, RTF, DOCX, XLSX, PPTX, Pages, Numbers, Keynote, JPEG, PNG and HEIC | System Quick Look handles compatible files. The available previews depend on iOS and the individual file. |
+| Media and Photos | For example MOV, MP4, M4A and MP3 | Playback depends on the codec and iOS. Photos access follows the library permission you grant. Only pictures and videos can be pasted into Photos. |
+
+<details>
+<summary>Full list of explicitly recognized plain-text extensions and filenames</summary>
+
+- Documents and markup — `txt text md markdown mdown mkd mkdn rst log`
+- Settings and data — `cfg conf config ini toml yaml yml env properties json jsonl ndjson geojson xml plist csv tsv`
+- Toolpaths — `gcode gco g nc cnc tap mpf`
+- Scripts and code — `sql sh bash zsh fish ps1 bat cmd py js mjs cjs ts tsx jsx swift c h cpp hpp cc cxx m mm rs go java kt kts rb php lua pl r css scss less cmake gradle podspec`
+- Filenames — `Makefile Dockerfile README LICENSE COPYING AUTHORS CHANGELOG .gitignore .gitattributes .editorconfig .clang-format .env`
+
+NewExplorer also checks the file type reported by iOS. A recognized extension alone cannot guarantee that a file contains decodable text. See [TextFile.swift](App/TextFile.swift).
+
+</details>
+
+#### Windows Companion
+
+| Location | Supported operations and limits |
+| --- | --- |
+| **This PC** without an iPhone | Manage local files across drives, search, calculate hashes and create or extract ZIP files. Local files open in the default Windows app for that extension. |
+| **iPhone Files** when paired | The built-in viewer recognizes JPG, JPEG, PNG, GIF, WebP, BMP, MP4, M4V, MOV and WebM. Actual playback depends on WebView2 and available codecs. Save other files to the PC to open them. |
+| **Photos** when paired | Companion requests JPEG previews for photos and streams original videos. A video that cannot play in the window can still be saved to the PC. |
+
+### Opening files on Windows
+
+In build 56, double-clicking a local file opens it in the default Windows app. For the [next Companion milestone](#companion-roadmap), I plan to bring the iPhone app’s file viewer and archive browser to Windows so you can open supported formats directly in Companion. Specialized viewers for 3D models, DXF and G-code are planned for later milestones.
 
 ## Installation
 
 ### iPhone
 
 1. Download the [unsigned IPA](#downloads). Check its SHA-256 hash before signing.
-2. Use your own certificate and provisioning profile with a signer such as KravaSigner. Match the app ID and sign the embedded AMSMB2 framework and Live Activity extension.
+2. Use your own certificate and provisioning profile with a signer such as KravaSigner. Check that the signed bundle ID is covered by the profile. Sign the embedded AMSMB2 framework and Live Activity extension too.
 3. Install the signed app. Open a folder in Files and confirm that you can reopen it after relaunching.
 
 ### Windows Companion
 
 1. Download the [Windows setup program](#downloads) and compare its SHA-256 hash with the published checksum. This installer is unsigned.
 2. Run setup for your Windows account. It installs the desktop window, the transfer engine and, if needed, WebView2.
-3. Open Companion. For USB, install the Apple device driver via Apple Devices or iTunes. For Wi-Fi, use the pairing options on the Home page.
+3. Open **This PC** to start managing local files. No phone or pairing is required.
+4. **Optional iPhone connection** — For USB, install the Apple device driver via Apple Devices or iTunes. For Wi-Fi, use the pairing options on the Home page.
 
 ### Signing and the bundle ID
 
 The IPA built here is unsigned. Sign it with your own certificate and provisioning profile, for example with a signing service such as KravaSigner, an on-device signer or Xcode. The signer must also sign the embedded `AMSMB2.framework`.
 
-#### The bundle ID must match your profile's App ID
+#### Why some files can open while others are missing
 
-The source code uses the placeholder bundle ID `com.example.newexplorer`. A provisioning profile is made for one App ID, for example `com.yourname.newexplorer`. If the IPA's bundle ID differs from that App ID, the signed app still installs and opens, but iOS doesn't hand it the files and folders you pick in Files:
+**App files** is NewExplorer’s own storage. It can still work when iOS does not deliver a file or folder selected through the Files picker. Photos and network shares use separate permissions. Opening the app or seeing its own files only confirms that part of the setup.
 
-- In the Files picker, **Open** does nothing. iOS can't resolve the picked item for the app (error 257, no permission) and drops the pick.
-- Folders you opened in Files don't reopen after a relaunch.
+| What changed | Effect on access |
+| --- | --- |
+| Downloaded IPA filename, display name, version or build number alone | These are separate from the signed bundle ID. Renaming the IPA alone does not change file permissions. If your signer changes more than the name, check the resulting bundle ID. |
+| Signed bundle ID | iOS treats a new ID as a different app. Do not expect the previous installation’s local data or saved folder grants to carry over. Back up important files before removing the original installation. |
+| Signing profile or signing settings | An incompatible signature can prevent installation. Even if the app launches, test opening originals in Files and reopening saved folders. Use a bundle ID authorized by the profile. |
+| Only the top of On My iPhone or iCloud Drive was granted | Use **Add app folders** for each additional folder that Files makes available. Granting the root does not unlock every app’s private storage. |
+| Only some photos appear | Check the iOS Photos permission. Limited access exposes only the items you allowed. |
 
-This is the problem we hit while building NewExplorer. Picks from Files failed on the iPhone until the bundle ID was set to exactly the App ID of the signing profile (version 0.3.0).
+**What happened in my early builds** — In [0.2.2](https://github.com/aminmigo88/Newexplorer/commit/83d3011), some open-in-place selections failed with Cocoa error 257. Tapping **Open** appeared to do nothing. I temporarily imported selected files as copies. In [0.3.0](https://github.com/aminmigo88/Newexplorer/commit/488fc23), I matched the bundle ID to my KravaSigner profile and could open originals again. This was a partial access issue. A missing folder alone does not establish a signing problem.
 
-To find your App ID: it's the App ID (bundle ID) of your provisioning profile. Signing services usually show it with the certificate. In a `.mobileprovision` file, it's the `application-identifier` value after the team ID and the first dot.
+#### Check the signing identity
+
+For an explicit App ID, match the bundle ID exactly, including capitalization. In the provisioning profile’s `application-identifier`, the part after the App ID prefix and first dot is the bundle ID or allowed pattern. The source placeholder is `com.example.newexplorer`. Check what your signer actually installs. Keep the Live Activity extension’s identifier aligned with the app (`<bundle ID>.transferactivity`) and sign it with a compatible profile. See [Apple’s provisioning profile guide](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles).
 
 #### How to get a working app
 
 | Way | What to do | When it works |
 |---|---|---|
-| 1. Build with your App ID (recommended) | GitHub: add the repository secret `BUNDLE_ID` (steps below). Xcode: generate the project with your App ID, see [Xcode](#xcode). | Always |
+| 1. Build with your App ID (recommended) | GitHub: add the repository secret `BUNDLE_ID` (steps below). Xcode: generate the project with your App ID, see [Xcode](#xcode). | When building from source with your own signing profile |
 | 2. Let the signer change it | When signing, set the app's bundle ID to exactly the profile's App ID: same spelling, no extra suffix. | If your signer can change the bundle ID |
-| 3. Use a wildcard profile | A profile whose App ID ends in `*`, such as `com.yourname.*`, accepts any bundle ID that fits the pattern. | If you have a wildcard profile |
+| 3. Use a wildcard profile | A profile whose App ID ends in `*`, such as `com.yourname.*`, can cover matching bundle IDs. Check the extension and required capabilities separately. | If you have a wildcard profile |
 
 To add the `BUNDLE_ID` secret on GitHub:
 
@@ -92,7 +145,7 @@ To add the `BUNDLE_ID` secret on GitHub:
 
 Without the secret, the build shows the warning "The BUNDLE_ID secret is not set" and the IPA keeps the placeholder. The secret doesn't appear in the code or in the build logs. The IPA itself always contains its bundle ID.
 
-Keep the same bundle ID for every update. iOS treats a different bundle ID as a different app: it installs next to the old one, and the old one keeps its App files, added folders and saved shares.
+For updates, keep the same signing identity and bundle ID when possible. If a folder stops reopening, grant it again through Files and test after relaunch.
 
 ## Usage
 
@@ -347,9 +400,11 @@ What you can do in each:
 
 ## Limits and known issues
 
+See [file formats by platform](#supported-files-and-limits) and [why only some files may be accessible](#signing-and-the-bundle-id).
+
 - Keep the app open during large transfers, because iOS can pause it in the background.
 - Reopen the affected Windows folder using the same host, share and account to recover a build 17 transfer. Earlier builds created unnamed `.NX-` backups without a record of their destination. Those are left alone.
-- Deleting is permanent outside Photos, so check the location and the ticked items first.
+- Check the location and selection before deleting. Some iPhone operations cannot be undone. On Windows, This PC uses the Recycle Bin for supported deletions.
 - iOS gives each app folder in On My iPhone and iCloud Drive as its own grant, so add each one once.
 - Find devices doesn't find a PC whose firewall blocks file sharing. Type its name or IP address instead.
 - Drag and drop between panes (build 43) still needs a check on an iPhone; in build 40 an earlier version broke taps, long presses and the Files picker in the simulator tests.
@@ -428,16 +483,16 @@ Notes:
 
 ### Companion roadmap
 
-Agreed with Amine on 12 Dec 2026: bring the iPhone app's features to the Windows Companion in 6 milestones. The full plan, status and decisions are in [HANDOVER.md](HANDOVER.md#companion-roadmap-milestones-1-to-6).
+I’m bringing the iPhone app’s features to Windows Companion in six milestones. See the [full plan](HANDOVER.md#companion-roadmap-milestones-1-to-6).
 
 | Milestone | Scope | Status |
 | --- | --- | --- |
 | 1 | PC explorer (This PC) | Done in build 54, rebuilt in the new window in build 55 |
-| 2 | Viewer, archives and tools | Next, not started |
+| 2 | Built-in viewer for file formats supported on iPhone, archive browsing and file tools | Next milestone |
 | 3 | 3D view | Not started |
 | 4 | 3D tools, OpenSCAD and export | Not started |
 | 5 | DXF and G-code | Not started |
-| 6 | Content search | Waiting on Amine's answer |
+| 6 | Content search | Scope undecided |
 
 ## License and contributions
 

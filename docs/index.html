@@ -4,10 +4,10 @@
     <meta name="google-site-verification" content="Bt-dlemwNx1d3Va0Wzp3r2HpBgNgsUbXlkzd84HZTYs" />
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>NewExplorer | Dual-pane iPhone file manager &amp; Windows Companion</title>
+    <title>NewExplorer | Dual-pane file managers for iPhone and Windows</title>
     <meta
       name="description"
-      content="Browse two folders at once on iPhone with NewExplorer. Transfer files and photos over Wi-Fi or USB with Windows Companion. Download both apps and see how to pair them."
+      content="Explore ZIP, RAR, DXF and 3D files on iPhone. Manage PC drives with standalone Windows Companion. See supported formats, limits and Wi-Fi or USB transfers."
     />
     <link rel="canonical" href="https://aminmigo88.github.io/Newexplorer/" />
     <link rel="icon" href="media/icon.png" />
@@ -16,7 +16,7 @@
     <meta property="og:title" content="NewExplorer for iPhone and Windows" />
     <meta
       property="og:description"
-      content="Browse two folders at once on iPhone with NewExplorer. Transfer files and photos over Wi-Fi or USB with Windows Companion. Download both apps and see how to pair them."
+      content="Explore ZIP, RAR, DXF and 3D files on iPhone. Manage PC drives with standalone Windows Companion. See supported formats, limits and Wi-Fi or USB transfers."
     />
     <meta property="og:url" content="https://aminmigo88.github.io/Newexplorer/" />
     <meta property="og:type" content="website" />
@@ -36,8 +36,8 @@
           {
             "@type": "WebPage",
             "@id": "https://aminmigo88.github.io/Newexplorer/",
-            "name": "NewExplorer | Dual-pane iPhone file manager & Windows Companion",
-            "description": "Browse two folders at once on iPhone with NewExplorer. Transfer files and photos over Wi-Fi or USB with Windows Companion. Download both apps and see how to pair them.",
+            "name": "NewExplorer | Dual-pane file managers for iPhone and Windows",
+            "description": "Explore ZIP, RAR, DXF and 3D files on iPhone. Manage PC drives with standalone Windows Companion. See supported formats, limits and Wi-Fi or USB transfers.",
             "image": "https://aminmigo88.github.io/Newexplorer/media/social.png",
             "url": "https://aminmigo88.github.io/Newexplorer/",
             "mainEntity": [
@@ -71,7 +71,7 @@
             "releaseNotes": "https://github.com/aminmigo88/Newexplorer/releases/tag/build56",
             "downloadUrl": "https://github.com/aminmigo88/Newexplorer/releases/download/build56/NewExplorer-Companion-v1.0.56-Setup.exe",
             "screenshot": "https://aminmigo88.github.io/Newexplorer/media/thispc.webp",
-            "description": "Windows desktop prerelease for file transfers over Wi-Fi and USB."
+            "description": "Standalone dual-pane Windows file manager with optional iPhone transfers over Wi-Fi or USB. Prerelease."
           }
         ]
       }
@@ -108,7 +108,7 @@
       <nav class="wrap">
         <a class="brand" href="./"><img src="media/icon.png" width="39" height="39" alt="" />NewExplorer</a>
         <div class="links" id="links">
-          <a href="#new">What's new</a><a href="#features">Features</a
+          <a href="#new">What's new</a><a href="#features">Features</a><a href="#formats">Formats</a
           ><a href="#installation">Installation</a
           ><a href="https://github.com/aminmigo88/Newexplorer#technical-documentation">Docs</a>
         </div>
@@ -145,8 +145,8 @@
               >
             </h1>
             <p class="lead">
-              Open two folders at once on your iPhone. Move files and photos between your phone and Windows
-              PC over Wi-Fi or USB.
+              Manage files on iPhone or Windows. Each app works on its own. Pair them to move files and
+              photos over Wi-Fi or USB.
             </p>
             <div class="buttons">
               <a
@@ -225,7 +225,8 @@
           <a href="https://github.com/aminmigo88/Newexplorer/releases/download/build56/SHA256SUMS.txt"
             >SHA-256 checksums</a
           >
-          · <a href="https://github.com/aminmigo88/Newexplorer/releases">All releases</a>
+          · <a href="https://github.com/aminmigo88/Newexplorer/releases">All releases</a> ·
+          <a href="#formats">File formats and limits</a> · <a href="#file-access">iPhone file access</a>
           <p id="availability">
             No stable release was available for either app when build 56 was published.
           </p>
@@ -238,18 +239,18 @@
             <a class="textlink" href="media/iphone.webp">View iPhone screenshot ↗</a>
           </div>
           <p class="info">
-            The installed Windows app is shown with sample files and a simulated phone. Select any
-            screenshot for a larger view.
+            Start with <strong>This PC</strong> to work on local files without an iPhone. These screenshots
+            show the installed app with demo files and a simulated phone for optional transfers.
           </p>
           <div class="gallery">
-            <a href="media/home-connected.webp"
+            <a href="media/thispc.webp"
               ><img
-                src="media/home-connected.webp"
+                src="media/thispc.webp"
                 width="1028"
                 height="719"
                 loading="lazy"
-                alt="Connected iPhone and sharing controls on the Home page"
-              />Connect your iPhone ↗</a
+                alt="Two independent panes showing local drives and folders in This PC"
+              />Browse PC drives ↗</a
             >
             <a href="media/photos.webp"
               ><img
@@ -302,18 +303,94 @@
             </p>
           </article>
           <article>
-            <h3>Two panes on Windows</h3>
+            <h3>Windows Companion works on its own</h3>
             <p>
-              Open two drives in This PC, search subfolders, create ZIP archives, compare checksums and send
-              selected files to iPhone.
+              Browse two drives side by side, search subfolders, copy or move files, create and extract ZIP
+              archives, and check file hashes. No iPhone or pairing is required.
             </p>
           </article>
         </div>
       </section>
       <div class="band">
+        <section class="wrap" id="formats">
+          <div class="sectionhead">
+            <h2>Supported files and limits</h2>
+            <a class="textlink" href="https://github.com/aminmigo88/Newexplorer#supported-files-and-limits"
+              >Full format list →</a
+            >
+          </div>
+          <p class="info">
+            You can copy files even when the app can’t preview them, as long as you have permission to read
+            the source and write to the destination.
+          </p>
+          <div class="guide">
+            <div>
+              <h3>NewExplorer for iPhone</h3>
+              <dl>
+                <dt>Archives</dt>
+                <dd>
+                  Browse and extract ZIP, 7Z, RAR, TAR, TGZ, TAR.GZ and ISO. Create ZIP archives. Password
+                  extraction works for ZIP and 7Z. Encrypted and multipart RAR files aren’t supported.
+                </dd>
+                <dt>Drawings and 3D models</dt>
+                <dd>
+                  View DXF, STL, OBJ, 3MF, STEP/STP and IGES/IGS. The input limit is 500 MB for STL, OBJ and
+                  3MF, and 200 MB for STEP and IGES. DWG and DXF 3D solids aren’t supported.
+                </dd>
+                <dt>OpenSCAD and 3D printing</dt>
+                <dd>
+                  Preview SCAD and export STL, STEP or STP. Inspect GCODE, GCO, G, NC, CNC, TAP, MPF and
+                  supported sliced .gcode.3mf files. For G-code over 10 MiB, the Code tab shows the first 2
+                  MiB.
+                </dd>
+                <dt>Text, code and Markdown</dt>
+                <dd>
+                  Read Markdown, TXT, CSV, JSON, XML, YAML, scripts and source files. Edit supported text up
+                  to 10 MiB when writable.
+                </dd>
+                <dt>Documents, photos and media</dt>
+                <dd>
+                  Quick Look and iOS media playback handle compatible files such as PDF, DOCX, XLSX, JPG,
+                  PNG, HEIC, MP4, MOV and MP3. Previews depend on iOS and available codecs.
+                </dd>
+              </dl>
+            </div>
+            <div>
+              <h3>Windows Companion</h3>
+              <dl>
+                <dt>This PC · No phone required</dt>
+                <dd>
+                  Browse local drives, search, copy or move files, check hashes, and create or extract ZIP
+                  archives. Double-click a file to open it in the default Windows app for its extension.
+                </dd>
+                <dt>iPhone Files · Paired</dt>
+                <dd>
+                  Preview JPG, JPEG, PNG, GIF, WebP and BMP images. Play MP4, M4V, MOV and WebM videos when
+                  WebView2 supports the codec. Save other files to your PC to open them.
+                </dd>
+                <dt>Photos · Paired</dt>
+                <dd>
+                  Browse albums, preview photos as JPEG and play supported videos. If a video won’t play in
+                  Companion, save it to your PC.
+                </dd>
+                <dt>Planned for the next milestone</dt>
+                <dd>
+                  I plan to bring the iPhone app’s file viewer and archive browser to Windows so you can
+                  open supported files directly in Companion. Specialized 3D, DXF and G-code viewers are
+                  planned for
+                  <a class="textlink" href="https://github.com/aminmigo88/Newexplorer#companion-roadmap"
+                    >later milestones</a
+                  >.
+                </dd>
+              </dl>
+            </div>
+          </div>
+        </section>
+      </div>
+      <div>
         <section class="wrap" id="installation">
           <div class="sectionhead">
-            <h2>Install and pair</h2>
+            <h2>Install either app</h2>
             <a class="textlink" href="https://github.com/aminmigo88/Newexplorer/releases/tag/build56"
               >Build 56 release notes →</a
             >
@@ -336,8 +413,8 @@
                   >. It requires your own signing certificate and provisioning profile.
                 </li>
                 <li>
-                  Use a signer such as KravaSigner. Match the bundle ID to your App ID and sign the embedded
-                  framework and Live Activity extension. See the
+                  Use a signer such as KravaSigner. Use a bundle ID covered by your profile and sign the
+                  embedded framework and Live Activity extension. See the
                   <a href="https://github.com/aminmigo88/Newexplorer#signing-and-the-bundle-id"
                     >signing guide</a
                   >.
@@ -363,11 +440,35 @@
                   needs internet access to install WebView2 if it’s missing.
                 </li>
                 <li>
-                  Open Companion. For USB, install Apple Devices or iTunes to provide the Apple USB driver.
+                  Open <strong>This PC</strong> to manage files immediately. To connect an iPhone over USB,
+                  install Apple Devices or iTunes for the Apple USB driver.
                 </li>
               </ol>
             </div>
           </div>
+          <details open id="file-access">
+            <summary>Why can I see some files but not others after signing the IPA?</summary>
+            <p>
+              <strong>App files</strong> is NewExplorer’s own storage. It can still work even when the Files
+              picker fails to open an original file or reopen a folder. Photos and network shares have
+              separate permissions.
+            </p>
+            <p>
+              Renaming the IPA or changing only the display name or build number does not change the signed
+              bundle ID. Check whether your signer also changed that ID. Use an ID covered by your profile
+              and keep it consistent for updates. A different ID creates a separate app with its own storage
+              and folder grants.
+            </p>
+            <p>
+              In early builds I saw error 257 when opening some Files selections. Matching the bundle ID to
+              my signing profile restored access to originals in 0.3.0. Even with correct signing, use
+              <strong>Add app folders</strong> to grant access to each additional folder exposed by Files.
+              Opening the top of On My iPhone or iCloud Drive doesn’t unlock every app’s data.
+              <a class="textlink" href="https://github.com/aminmigo88/Newexplorer#signing-and-the-bundle-id"
+                >Check signing and access →</a
+              >
+            </p>
+          </details>
           <details>
             <summary>How do I connect over Wi-Fi?</summary>
             <p>
@@ -391,8 +492,11 @@
               <a class="textlink" href="https://github.com/aminmigo88/Newexplorer/actions/runs/49145847365"
                 >run #278</a
               >. Windows setup ran with a simulated phone. The iPhone simulator recorded 281 passes, an
-              expected file picker failure and a Photos timeout. The maintainer reports successful hands-on
-              use and continues to test.
+              expected file picker failure and a Photos timeout.
+            </p>
+            <p>
+              Build 56 is working well in my tests so far. I’m still testing both apps before marking them
+              stable.
             </p>
           </details>
         </section>

@@ -277,7 +277,7 @@ Includes build 24’s OpenSCAD viewer and exports. Editor and Customizer saves c
 
 - **Preview now & Browse archive** for files opened from other apps, a plain-text, config and G-code viewer and editor, a Storage review you can act on (largest files, tap to preview, delete), and SHA-256 / MD5 checksums in ⓘ Info.
 - Fixed: case-only renames on APFS and Windows shares, row **Delete…** no longer clears ticked rows, subfolder search viewer grouping, **Send to** the same Windows folder, and double-counted progress when copying from archives or Photos to a share.
-- Amine's iPhone test: all of the above worked; Storage review still needed the On My iPhone and iCloud Drive roots and deleting many items at once, which build 22 added.
+- I tested these changes on my iPhone and they worked. Build 22 added support for the On My iPhone and iCloud Drive roots in Storage review, along with deleting multiple items at once.
 
 ### 0.14.0 (build 20)
 
@@ -290,7 +290,7 @@ Includes build 24’s OpenSCAD viewer and exports. Editor and Customizer saves c
 ### 0.14.0 (build 19, superseded by build 20)
 
 - Favorites, extra tabs, a transfer queue for this app session, plain and encrypted 7z and ZIP extraction, and an SFTP browser.
-- Amine's iPhone test: a RAR file with non-ASCII names (such as `™`) failed to open with `LibArchive.ArchiveError error 11`, which build 20 fixed.
+- When I opened a RAR file with non-ASCII names (such as `™`) on my iPhone, I got `LibArchive.ArchiveError error 11`. Build 20 fixed this.
 
 ### 0.13.0 (build 18)
 
@@ -393,13 +393,13 @@ The inspector shows model-axis X/Y/Z extents in millimetres. **Measure two surfa
 ### 0.3.0 (build 5)
 
 - **On My iPhone** and **iCloud Drive** as combined lists: the top-level items plus app folders you add once. The lists are kept across relaunches and show real names. iCloud files that aren't downloaded still show and download when needed.
-- Files picks work on the iPhone: the bundle ID was set to the signing profile's App ID (see [Signing and the bundle ID](README.md#signing-and-the-bundle-id)). **Browse Files locations** opens the original files again instead of copies.
+- After I matched the bundle ID to my signing profile, **Browse Files locations** opened original files again. Each additional app folder still needed its own grant. See [Signing and the bundle ID](README.md#signing-and-the-bundle-id).
 
 ### 0.2.0 to 0.2.2 (builds 2 to 4)
 
 - 0.2.2: **Open a folder in this pane** and **Browse Files locations**. Each pane remembers its confirmed folder (**Reopen**). Later fixes on 0.2.2:
   - The Files app's own listing opens when a provider returns an empty folder.
-  - Picked files come back as copies so Open always delivers them. 0.3.0 replaced this.
+  - Some selections failed with Cocoa error 257 when opening originals. I temporarily imported files as copies. Folder picks still opened in place. Version 0.3.0 restored opening original files.
 - 0.2.1: empty panes offer the folder, Photos and Windows choices. Adds **Show hidden files**, and **Open Settings** when Photos access is limited.
 - 0.2.0: New folder, Rename, Delete, Delete selected, selection controls and **Clear temporary transfer files**. Adds the app icon and the first unsigned IPA built by GitHub Actions.
 

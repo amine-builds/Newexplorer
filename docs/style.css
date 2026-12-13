@@ -895,3 +895,24 @@ html:not(.js) .actions button {
     font-size: 15px;
   }
 }
+
+#formats .guide {
+  margin-bottom: 0;
+}
+#formats dl {
+  margin: 0;
+}
+#formats dt {
+  margin: 21px 0 4px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+#formats dd {
+  color: var(--ink2);
+  margin: 0;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+#installation details p {
+  max-width: 84ch;
+}
