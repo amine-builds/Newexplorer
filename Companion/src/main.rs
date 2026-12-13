@@ -16,6 +16,7 @@ mod config;
 mod crypto;
 mod fs_ops;
 mod jobs;
+mod nxlog;
 mod pc_files;
 mod phone_tunnel;
 mod protocol;
@@ -282,7 +283,11 @@ fn main() {
 
     // Zero-CLI single-instance check: if already running in the Windows System Tray,
     // double-clicking the .exe simply opens the desktop dashboard and exits cleanly.
+    if gui_tray_mode {
+        nxlog::log(&format!("start v{COMPANION_VERSION} (dashboard port {chosen_ui_port}, background {background})"));
+    }
     if gui_tray_mode && is_existing_instance_running(chosen_ui_port) {
+        nxlog::log("another engine already answers on the dashboard port, so this one exits");
         if !background && !no_browser {
             windows_tray::show_existing_dashboard();
         }
@@ -364,6 +369,8 @@ fn main() {
         Ok(s) => s,
         Err(e) if gui_tray_mode => {
             // In Zero-CLI mode, never fail to launch just because 8088 is in use — fall back to an ephemeral port!
+            // The iPhone saved the usual port, so Wi-Fi can't reach this engine until that port is free.
+            nxlog::log(&format!("could not open the Wi-Fi port {primary_bind}: {e}; using a spare port, so the iPhone can't reach this PC over Wi-Fi"));
             CompanionServer::bind("0.0.0.0:0", dav_cfg).unwrap_or_else(|_| {
                 eprintln!("error: failed to bind WebDAV server: {e}");
                 process::exit(1);
@@ -430,6 +437,7 @@ fn main() {
             Ok(b) => Some(b),
             Err(e) => {
                 eprintln!("warning: could not bind USB dashboard on {ui_bind}: {e}");
+                nxlog::log(&format!("could not open the dashboard port {ui_bind}: {e}"));
                 None
             }
         }

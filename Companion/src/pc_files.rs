@@ -98,6 +98,40 @@ fn is_hidden(_meta: &fs::Metadata, name: &str) -> bool {
     name.starts_with('.')
 }
 
+/// Where a link folder points (a symbolic link or a Windows junction), as a full path.
+fn link_folder_target(path: &Path, meta: &fs::Metadata) -> Option<PathBuf> {
+    if !meta.is_dir() || !fs::symlink_metadata(path).ok()?.file_type().is_symlink() {
+        return None;
+    }
+    fs::canonicalize(path).ok()
+}
+
+/// The user's own Music, Pictures and Videos folders.
+fn media_folders() -> Vec<PathBuf> {
+    let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) else { return Vec::new() };
+    ["Music", "Pictures", "Videos"]
+        .iter()
+        .filter_map(|f| fs::canonicalize(PathBuf::from(&home).join(f)).ok())
+        .collect()
+}
+
+/// Whether an entry is hidden, judged by the entry itself and not by where a link points. Windows
+/// keeps old link folders in Documents and the user folder, marked hidden and system, and refuses
+/// to open them by those names on purpose; Explorer hides them. "My Music", "My Pictures" and
+/// "My Videos" still show, and open the real folder they point to (build 56).
+fn entry_hidden(path: &Path, meta: &fs::Metadata, name: &str) -> bool {
+    let own_hidden = fs::symlink_metadata(path).map(|own| is_hidden(&own, name)).unwrap_or(false);
+    if own_hidden {
+        if let Some(target) = link_folder_target(path, meta) {
+            if media_folders().contains(&target) && !is_hidden(meta, name) {
+                return false;
+            }
+        }
+        return true;
+    }
+    is_hidden(meta, name)
+}
+
 /// Our own half-copied files: never listed.
 fn is_temp(name: &str) -> bool {
     name.starts_with(".NX-")
@@ -106,14 +140,20 @@ fn is_temp(name: &str) -> bool {
 fn entry_json(path: &Path, meta: &fs::Metadata) -> Value {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| shown(path));
     let dir = meta.is_dir();
-    json!({
+    let mut v = json!({
         "name": name,
         "path": shown(path),
         "dir": dir,
         "size": if dir { 0 } else { meta.len() },
         "mtime": epoch(meta.modified()),
-        "hidden": is_hidden(meta, &name),
-    })
+        "hidden": entry_hidden(path, meta, &name),
+    });
+    // A link folder opens the folder it points to: Windows won't open old ones by their own name.
+    // Rename and delete still act on the link itself.
+    if let Some(target) = link_folder_target(path, meta) {
+        v["open"] = json!(shown(&target));
+    }
+    v
 }
 
 fn arg<'a>(head: &'a HttpRequestHead, k: &str) -> &'a str {
@@ -314,7 +354,7 @@ fn list_json(dir: &Path, hidden: bool) -> io::Result<Value> {
         }
         let path = entry.path();
         let Ok(meta) = fs::metadata(&path) else { continue };
-        if !hidden && is_hidden(&meta, &name) {
+        if !hidden && entry_hidden(&path, &meta, &name) {
             continue;
         }
         items.push(entry_json(&path, &meta));
@@ -339,7 +379,7 @@ fn search_json(dir: &Path, q: &str, sub: bool, hidden: bool) -> Value {
             let path = entry.path();
             let Ok(ft) = entry.file_type() else { continue };
             let Ok(meta) = fs::metadata(&path) else { continue };
-            if !hidden && is_hidden(&meta, &name) {
+            if !hidden && entry_hidden(&path, &meta, &name) {
                 continue;
             }
             if name.to_lowercase().contains(&needle) {
@@ -1477,6 +1517,50 @@ pub fn new_jobs() -> SharedJobs {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    /// A link folder opens the folder it points to.
+    #[cfg(unix)]
+    #[test]
+    fn link_folders_open_their_target() {
+        let base = std::env::temp_dir().join(format!("nx-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("Music")).unwrap();
+        std::os::unix::fs::symlink(base.join("Music"), base.join("My Music")).unwrap();
+        let listed = list_json(&base, false).unwrap();
+        let items = listed["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        let link = items.iter().find(|i| i["name"] == "My Music").unwrap();
+        assert_eq!(link["open"].as_str().unwrap(), shown(&fs::canonicalize(base.join("Music")).unwrap()));
+        assert_eq!(link["path"].as_str().unwrap(), shown(&base.join("My Music")));
+        assert_eq!(link["dir"], true);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A hidden, system link folder (like "My Music" in Documents) pointing to a plain folder is
+    /// left out, as Explorer does; the folder it points to still shows.
+    #[cfg(windows)]
+    #[test]
+    fn hidden_link_folders_stay_hidden() {
+        use std::process::Command;
+        let base = std::env::temp_dir().join(format!("nx-junction-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("Music")).unwrap();
+        let link = base.join("My Music");
+        let ok = Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(base.join("Music")).status().unwrap();
+        assert!(ok.success());
+        let ok = Command::new("attrib").args(["+H", "+S", "/L"]).arg(&link).status().unwrap();
+        assert!(ok.success());
+        let listed = list_json(&base, false).unwrap();
+        let names: Vec<String> = listed["items"].as_array().unwrap().iter()
+            .map(|i| i["name"].as_str().unwrap().to_string()).collect();
+        assert_eq!(names, vec!["Music".to_string()]);
+        let all = list_json(&base, true).unwrap();
+        assert_eq!(all["items"].as_array().unwrap().len(), 2);
+        let opened = all["items"].as_array().unwrap().iter().find(|i| i["name"] == "My Music").unwrap();
+        assert_eq!(opened["open"].as_str().unwrap(), shown(&fs::canonicalize(base.join("Music")).unwrap()));
+        let _ = Command::new("cmd").args(["/C", "rmdir"]).arg(&link).status();
+        let _ = fs::remove_dir_all(&base);
+    }
 
     fn head(method: &str, path: &str, q: &[(&str, &str)]) -> HttpRequestHead {
         HttpRequestHead {

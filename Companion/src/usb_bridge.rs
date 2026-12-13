@@ -932,16 +932,23 @@ fn handle_ui_connection(
             let Some(device_id) = current_connected_device(&status) else {
                 return write_resp(&mut writer, 503, "Service Unavailable", "text/plain; charset=utf-8", b"NewExplorer on the iPhone is not connected.", &[]);
             };
+            let over = match device_id { IphoneLink::Usb(_) => "USB", IphoneLink::Wifi => "Wi-Fi" };
+            let started = std::time::Instant::now();
             match open_iphone_get(&cfg, device_id, &pin, "/_nx_usb/roots") {
                 Ok(_) => {
+                    crate::nxlog::log(&format!("PIN check over {over}: accepted in {} ms", started.elapsed().as_millis()));
                     *ui.pin.write().unwrap() = Some(pin);
                     write_resp(&mut writer, 200, "OK", "application/json; charset=utf-8", b"{\"ok\":true}", &[])
                 }
                 Err(e) if e.contains("HTTP 401") => {
+                    crate::nxlog::log(&format!("PIN check over {over}: wrong PIN"));
                     *ui.pin.write().unwrap() = None;
                     write_resp(&mut writer, 401, "Unauthorized", "application/json; charset=utf-8", b"{\"ok\":false,\"error\":\"Wrong PIN\"}", &[])
                 }
-                Err(e) => write_resp(&mut writer, 502, "Bad Gateway", "text/plain; charset=utf-8", e.as_bytes(), &[]),
+                Err(e) => {
+                    crate::nxlog::log(&format!("PIN check over {over}: failed after {} ms: {e}", started.elapsed().as_millis()));
+                    write_resp(&mut writer, 502, "Bad Gateway", "text/plain; charset=utf-8", e.as_bytes(), &[])
+                }
             }
         }
         ("DELETE", "/_nx_ui/pin") => {
@@ -953,6 +960,47 @@ fn handle_ui_connection(
             let _ = read_small_body(&mut reader, &head);
             let body = cfg.phone_transfers.lock().unwrap().json();
             write_resp(&mut writer, 200, "OK", "application/json", body.as_bytes(), &[("Cache-Control", "no-store")])
+        }
+        ("GET", "/_nx_ui/iphone-picture") => {
+            // Pictures from iPhone Files for the viewer, fetched the way Save to PC fetches them.
+            let _ = read_small_body(&mut reader, &head);
+            let root = head.query.get("root").cloned().unwrap_or_default();
+            let path = head.query.get("path").cloned().unwrap_or_default();
+            let ext = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+            let Some(mime) = picture_mime(&ext) else {
+                return write_resp(&mut writer, 415, "Unsupported Media Type", "text/plain; charset=utf-8", b"This kind of file can't be shown here.", &[]);
+            };
+            let Some(device_id) = current_connected_device(&status) else {
+                return write_resp(&mut writer, 503, "Service Unavailable", "text/plain; charset=utf-8", b"NewExplorer on the iPhone is not connected.", &[]);
+            };
+            let pin = session_pin(&ui, &head);
+            let target = format!(
+                "/_nx_usb/files/download?root={}&path={}",
+                encode_query_component(&root),
+                encode_query_component(&path)
+            );
+            match open_iphone_get(&cfg, device_id, &pin, &target) {
+                Ok((mut upstream, len)) => {
+                    let mut hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nCache-Control: no-store\r\nConnection: close\r\n");
+                    if let Some(n) = len {
+                        hdr.push_str(&format!("Content-Length: {n}\r\n"));
+                    }
+                    hdr.push_str("\r\n");
+                    writer.write_all(hdr.as_bytes())?;
+                    io::copy(&mut upstream, &mut writer)?;
+                    writer.flush()
+                }
+                Err(e) => {
+                    crate::nxlog::log(&format!("picture for the viewer failed: {e}"));
+                    let code = if e.contains("HTTP 401") { 401 } else if e.contains("HTTP 404") { 404 } else { 502 };
+                    let text = match code {
+                        401 => "Enter the PIN from your iPhone again.".to_string(),
+                        404 => "This file is no longer on the iPhone.".to_string(),
+                        _ => e,
+                    };
+                    write_resp(&mut writer, code, "Error", "text/plain; charset=utf-8", text.as_bytes(), &[])
+                }
+            }
         }
         ("GET", "/_nx_ui/transfer") => {
             let _ = read_small_body(&mut reader, &head);
@@ -1077,8 +1125,8 @@ fn proxy_to_iphone(
             &[],
         );
     };
-    let _ = upstream.set_read_timeout(Some(Duration::from_secs(300)));
-    let _ = upstream.set_write_timeout(Some(Duration::from_secs(300)));
+    let _ = upstream.set_read_timeout(Some(Duration::from_secs(120)));
+    let _ = upstream.set_write_timeout(Some(Duration::from_secs(120)));
 
     // Reconstruct raw query string cleanly from parsed query parameters.
     let mut full_target = percent_encode_path(target_path);
@@ -1293,6 +1341,31 @@ fn parse_pull_items(json_text: &str) -> Result<Vec<PullItem>, String> {
     Ok(items)
 }
 
+/// Pictures the window can show, by file extension.
+fn picture_mime(ext: &str) -> Option<&'static str> {
+    Some(match ext {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        _ => return None,
+    })
+}
+
+/// How long to wait for the iPhone to start answering a request.
+const IPHONE_ANSWER_WAIT: Duration = Duration::from_secs(15);
+
+const IPHONE_NO_ANSWER: &str = "The iPhone didn't answer. Open NewExplorer on the iPhone, keep it on screen, and try again.";
+
+fn no_answer(e: io::Error) -> String {
+    if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) {
+        IPHONE_NO_ANSWER.to_string()
+    } else {
+        format!("The connection to the iPhone ended: {e}")
+    }
+}
+
 /// Opens a streaming GET request to iPhone port 27889, reads response status/headers, and returns
 /// the body reader along with optional Content-Length.
 fn open_iphone_get(
@@ -1302,8 +1375,10 @@ fn open_iphone_get(
     target: &str,
 ) -> Result<(BufReader<UsbStream>, Option<u64>), String> {
     let mut s = connect_iphone(cfg, device_id)?;
-    let _ = s.set_read_timeout(Some(Duration::from_secs(300)));
-    let _ = s.set_write_timeout(Some(Duration::from_secs(60)));
+    // The iPhone answers the request line within seconds when it's reachable; a link that has gone
+    // quiet (Wi-Fi dropped, app suspended) must not keep the dashboard waiting for minutes.
+    let _ = s.set_read_timeout(Some(IPHONE_ANSWER_WAIT));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(20)));
     let req = format!(
         "GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-NX-Pin: {pin}\r\nConnection: close\r\n\r\n"
     );
@@ -1312,7 +1387,7 @@ fn open_iphone_get(
 
     let mut reader = BufReader::with_capacity(64 * 1024, s);
     let mut status_line = String::new();
-    reader.read_line(&mut status_line).map_err(|e| e.to_string())?;
+    reader.read_line(&mut status_line).map_err(no_answer)?;
     let code = status_line
         .split_whitespace()
         .nth(1)
@@ -1321,7 +1396,7 @@ fn open_iphone_get(
     let mut headers: HashMap<String, String> = HashMap::new();
     loop {
         let mut line = String::new();
-        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        let n = reader.read_line(&mut line).map_err(no_answer)?;
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
         }
@@ -1329,6 +1404,11 @@ fn open_iphone_get(
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
     }
+    if status_line.is_empty() {
+        return Err(IPHONE_NO_ANSWER.to_string());
+    }
+    // The answer has started; the file itself may pause longer between pieces.
+    let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(120)));
     if !(200..300).contains(&code) {
         return Err(format!("iPhone returned HTTP {code} for {target}"));
     }

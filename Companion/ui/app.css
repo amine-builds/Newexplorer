@@ -504,3 +504,9 @@ html.noanim *,html.noanim *::before,html.noanim *::after{transition:none!importa
 .qr img{width:100%;height:100%}
 .path{font-size:13px;color:#485c76;word-break:break-all}
 
+/* build 56: the sidebar pill shows a running transfer */
+.pill-tr{position:relative;overflow:hidden;cursor:pointer;background:rgba(0,122,255,.09)!important;color:#0a4fa8!important}
+.pill-tr .dot{background:#007AFF!important;animation:none!important}
+.pill-tr>.swap{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pstat{flex-shrink:0;font-variant-numeric:tabular-nums;opacity:.85}
+.pbar{position:absolute;left:0;bottom:0;height:3px;width:0;background:#007AFF;border-radius:0 3px 3px 0;transition:width .4s var(--ease)}

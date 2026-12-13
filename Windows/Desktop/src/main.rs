@@ -86,6 +86,53 @@ fn engine_healthy(port: u16) -> bool {
     text.contains("200 OK") && text.contains("\"ok\":true")
 }
 
+/// Adds a line to the engine's log (%APPDATA%\NewExplorer\companion.log), so a failure to start
+/// shows its cause afterwards.
+fn log(line: &str) {
+    let Some(appdata) = std::env::var_os("APPDATA") else { return };
+    let dir = PathBuf::from(appdata).join("NewExplorer");
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("companion.log")) {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "unix {secs} [window {}] {line}", std::process::id());
+    }
+}
+
+/// Something answers on the port at all (a hung engine, or another program).
+fn port_taken(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(600)).is_ok()
+}
+
+/// Stops NewExplorer engines that don't answer (hung, or left over from an older version), so a
+/// fresh one can open the ports. Only processes named newexplorer-companion.exe.
+#[cfg(windows)]
+fn stop_stuck_engines() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let done = std::process::Command::new("taskkill")
+        .args(["/F", "/T", "/IM", "newexplorer-companion.exe"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if done {
+        // Give Windows a moment to free the ports.
+        thread::sleep(Duration::from_millis(800));
+    }
+    done
+}
+
+#[cfg(not(windows))]
+fn stop_stuck_engines() -> bool {
+    false
+}
+
 /// Starts newexplorer-companion.exe, which the setup file puts beside this window, in the tray.
 fn start_engine() -> bool {
     let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)) else { return false };
@@ -170,15 +217,22 @@ fn connect(app: AppHandle, opts: Options) {
     let Some(win) = app.get_webview_window("main") else { return };
     let port = opts.port.unwrap_or_else(configured_port);
     if !engine_healthy(port) {
+        // An engine that holds the port but doesn't answer is stuck: stop it and start a fresh one.
+        let held = port_taken(port);
+        let stopped = stop_stuck_engines();
+        log(&format!("engine not answering on port {port} (port in use: {held}); stopped old engines: {stopped}"));
         let started = start_engine();
         let deadline = Instant::now() + Duration::from_secs(if started { 20 } else { 3 });
         while !engine_healthy(port) {
             if Instant::now() > deadline {
-                let text = if started {
-                    "The Companion engine didn't start. Restart your PC, or reinstall NewExplorer Companion."
+                let text = if !started {
+                    "The Companion engine is missing. Reinstall NewExplorer Companion.".to_string()
+                } else if port_taken(port) {
+                    format!("Another program is using port {port}, which the Companion engine needs. Restart your PC and open NewExplorer Companion again.")
                 } else {
-                    "The Companion engine is missing. Reinstall NewExplorer Companion."
+                    "The Companion engine didn't start. Restart your PC, or reinstall NewExplorer Companion. Details are in %APPDATA%\\NewExplorer\\companion.log.".to_string()
                 };
+                log(&format!("engine still not answering after 20 s; showed: {text}"));
                 let _ = win.eval(&format!("window.nxSplashError&&window.nxSplashError({})", serde_json::Value::from(text)));
                 return;
             }

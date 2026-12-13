@@ -265,6 +265,22 @@ const chip = $("h2 + span", devCard); chip.classList.add("swap");
 const [btnUsb, btnDisc] = $$(".btn", devCard).filter(b => b.id !== "pinGo");
 [btnUsb, btnDisc].forEach(b => { const t = [...b.childNodes].find(n => n.nodeType === 3 && n.textContent.trim()); const s = document.createElement("span"); s.className = "swap"; s.textContent = t.textContent.trim(); t.replaceWith(s); });
 const pill = aside.lastElementChild; const pillTxt = (() => { const t = [...pill.childNodes].find(n => n.nodeType === 3 && n.textContent.trim()); const s = document.createElement("span"); s.className = "swap"; s.textContent = t.textContent.trim(); t.replaceWith(s); return s; })();
+// While something transfers, the pill shows it (name, %, time left and a thin bar); a click opens Home (build 56).
+let pillConn = pillTxt.textContent, pillBusy = false;
+const pillStat = document.createElement("span"); pillStat.className = "pstat"; pillStat.hidden = true; pill.appendChild(pillStat);
+const pillBar = document.createElement("i"); pillBar.className = "pbar"; pill.appendChild(pillBar);
+pill.addEventListener("click", () => { if (pillBusy) go("home"); });
+function pillTransfer(t) {
+  const on = !!t;
+  if (on !== pillBusy) { pillBusy = on; pill.classList.toggle("pill-tr", on); pillStat.hidden = !on; pill.title = on ? "Show transfers on Home" : ""; if (!on) { pillTxt.textContent = pillConn; pillBar.style.width = "0%"; } }
+  if (!on) return;
+  pillTxt.textContent = t.name || "Transferring";
+  const pct = Math.floor(pctOf(t)), parts = [];
+  if (t.state === "paused") parts.push("Paused"); else if (t.state === "conflict") parts.push("Waiting");
+  else { if (t.total > 0) parts.push(pct + "%"); if (t.speed > 0 && t.total > t.bytes) { const s = Math.round((t.total - t.bytes) / t.speed); parts.push(s < 60 ? `${Math.max(1, s)} s` : `${Math.round(s / 60)} min`); } }
+  pillStat.textContent = parts.join(" · ");
+  pillBar.style.width = (t.total > 0 ? pct : 0) + "%";
+}
 const devNote = $("#devNote"), DEV_NOTE = devNote.textContent;
 const pinRow = $("#pinRow"), pinIn = $("#pinIn"), pinMsg = $("#pinMsg"), PIN_MSG = pinMsg.textContent;
 let conn = null, ST = null, lostT = 0, everConnected = false;
@@ -273,7 +289,7 @@ const CONN_T = { wifi: ["Connected · Wi-Fi", "Connected over Wi-Fi"], usb: ["Co
 function setConn(state, sound) {
   const was = conn; conn = state; clearTimeout(lostT);
   const T = CONN_T[state];
-  swapText(chip, T[0]); swapText(pillTxt, T[1]); const dm = $("#drives .drive.iphone .meta"); if (dm) swapText(dm, T[1]);
+  swapText(chip, T[0]); pillConn = T[1]; if (!pillBusy) swapText(pillTxt, T[1]); const dm = $("#drives .drive.iphone .meta"); if (dm) swapText(dm, T[1]);
   const warn = state === "warn" || state === "lock";
   chip.classList.toggle("chip-off", state === "off"); chip.classList.toggle("chip-warn", warn);
   pill.classList.toggle("pill-off", state === "off"); pill.classList.toggle("pill-warn", warn);
@@ -299,18 +315,24 @@ btnDisc.addEventListener("click", async () => {
   if (conn !== "wifi" && conn !== "usb") return;
   try { await api("/_nx_ui/pin", { method: "DELETE" }); ST.pin_set = false; setConn("lock", ["disconnected"]); } catch (e) { fail(e, "Couldn't disconnect"); }
 });
+let checkingPin = false;
 async function unlock(input, msgEl) {
   const pin = input.value.replace(/\s+/g, "");
   if (!pin) { input.focus(); return; }
+  if (checkingPin) return;
+  // The engine gives up after about 15 seconds; this only covers an engine that stops answering.
+  checkingPin = true; if (msgEl) msgEl.textContent = "Checking the PIN…";
+  const stop = new AbortController(), timer = setTimeout(() => stop.abort(), 35000);
   try {
-    await api("/_nx_ui/pin", { method: "POST", json: { pin } });
+    try { await api("/_nx_ui/pin", { method: "POST", json: { pin }, signal: stop.signal }); }
+    catch (e) { if (e.name === "AbortError") throw new ApiError(0, "The iPhone didn't answer. Open NewExplorer on the iPhone, keep it on screen, and try again."); throw e; }
     input.value = ""; if (msgEl) msgEl.textContent = PIN_MSG;
     ST.pin_set = true; setConn(ST.link === "usb" ? "usb" : "wifi", ["connected", ST.link === "usb" ? "usb" : "wifi"]);
   } catch (e) {
     const t = e.status === 401 ? "That PIN didn't work. Check the PIN in NewExplorer on your iPhone." : e.message;
     if (msgEl) msgEl.textContent = t; else toast("error", t);
     sfx("error"); anim(input, [{ transform: "translateX(-5px)" }, { transform: "translateX(5px)" }, { transform: "translateX(-3px)" }, { transform: "none" }], 300); input.select();
-  }
+  } finally { clearTimeout(timer); checkingPin = false; }
 }
 $("#pinGo").onclick = () => unlock(pinIn, pinMsg);
 pinIn.addEventListener("keydown", e => { if (e.key === "Enter") unlock(pinIn, pinMsg); });
@@ -505,6 +527,8 @@ function ingest(list) {
   const rows = [...TRM.values()].filter(r => !r.gone);
   rows.filter(r => !ACTIVE.has(r.t.state)).slice(0, Math.max(0, rows.length - 5)).forEach(trRemove);
   trCountText(); quietPoll = false;
+  const running = [...TRM.values()].find(r => !r.gone && ACTIVE.has(r.t.state));
+  pillTransfer(running ? running.t : null);
 }
 let pollT = 0, lastActive = 0;
 function pollSoon() { clearTimeout(pollT); pollT = setTimeout(pollTransfers, 150); }
@@ -721,7 +745,7 @@ function paneBack(p) { const h = p.hist.pop(); if (h !== undefined) nav(p, h, -1
 function itemOf(p, el) { return el ? p.view[+el.dataset.i] : null; }
 function openItem(p, el) {
   const it = itemOf(p, el); if (!it) return;
-  if (it.dir) nav(p, it.path, 1, true);
+  if (it.dir) nav(p, it.open || it.path, 1, true);
   else api("/_nx_ui/pc/open", { method: "POST", json: { path: it.path } }).catch(e => fail(e, "Couldn't open it"));
 }
 
@@ -1135,11 +1159,30 @@ function openViewer(it, fileItem) {
   if (!it && !fileItem) return; vItem = it || null; vFiles = fileItem || null;
   vName.textContent = (it || fileItem).name;
   if (it) vBody.innerHTML = it.is_video ? `<video controls autoplay src="${phone(`/_nx_usb/photos/download?id=${q(it.id)}&format=original`)}"></video>` : `<img alt="" src="${phone(`/_nx_usb/photos/download?id=${q(it.id)}&format=jpeg`)}">`;
-  else vBody.innerHTML = fileItem.video ? `<video controls autoplay src="${fileItem.url}"></video>` : `<img alt="" src="${fileItem.url}">`;
+  else if (fileItem.video) vBody.innerHTML = `<video controls autoplay src="${fileItem.url}"></video>`;
+  else { vBody.innerHTML = '<div class="empty">Loading…</div>'; showFilePicture(fileItem); }
   const m = $("img,video", vBody); if (m) m.addEventListener("error", () => { vBody.innerHTML = '<div class="empty">This item can\'t be shown here. Save it to the PC to open it.</div>'; }, { once: true });
   viewer.hidden = false; requestAnimationFrame(() => viewer.classList.add("on")); $("#vClose").focus();
 }
-function closeViewer() { viewer.classList.remove("on"); const v = $("video", vBody); if (v) v.pause(); setTimeout(() => { viewer.hidden = true; vBody.innerHTML = ""; }, 200); }
+/* pictures from iPhone Files: the engine fetches them the way Save to PC does (build 56) */
+let vBlob = "";
+function dropBlob() { if (vBlob) { URL.revokeObjectURL(vBlob); vBlob = ""; } }
+async function showFilePicture(fileItem) {
+  dropBlob();
+  const e = fileItem.entry, src = `/_nx_ui/iphone-picture?root=${q(FI.root)}&path=${q(e.path)}`;
+  try {
+    const r = await api(src, { raw: true }), b = await r.blob();
+    if (vFiles !== fileItem) return;
+    vBlob = URL.createObjectURL(b);
+    vBody.innerHTML = ""; const img = new Image(); img.alt = "";
+    img.onerror = () => { vBody.innerHTML = '<div class="empty">This picture can\'t be shown here. Save it to the PC to open it.</div>'; };
+    img.src = vBlob; vBody.appendChild(img);
+  } catch (err) {
+    if (vFiles !== fileItem) return;
+    const d = document.createElement("div"); d.className = "empty"; d.textContent = err.message || "This picture couldn't be loaded."; vBody.innerHTML = ""; vBody.appendChild(d);
+  }
+}
+function closeViewer() { viewer.classList.remove("on"); const v = $("video", vBody); if (v) v.pause(); setTimeout(() => { viewer.hidden = true; vBody.innerHTML = ""; dropBlob(); }, 200); }
 $("#vClose").onclick = closeViewer;
 document.addEventListener("keydown", e => { if (!viewer.hidden && e.key === "Escape") closeViewer(); });
 $("#vSave").onclick = () => { if (vItem) savePhotos([vItem]); else if (vFiles) saveFiles([vFiles.entry]); };

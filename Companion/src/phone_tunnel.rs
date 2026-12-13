@@ -32,6 +32,8 @@ pub(crate) const MAX_IDLE_PER_PHONE: usize = 10;
 /// When every waiting connection is in use, how long `open` waits for the iPhone to send a new
 /// one before giving up, so a burst of requests (like a page of photo thumbnails) doesn't fail.
 pub(crate) const OPEN_WAIT: Duration = Duration::from_secs(6);
+/// Extra time `open` may spend trying waiting connections that turn out stale.
+const STALE_ALLOWANCE: Duration = Duration::from_secs(6);
 
 pub type SharedPhoneTunnels = Arc<PhoneTunnels>;
 
@@ -182,7 +184,15 @@ impl PhoneTunnels {
             }
             match reply_rx.recv_timeout(HANDSHAKE_TIMEOUT + Duration::from_secs(1)) {
                 Ok(Some(stream)) => return Some(stream),
-                _ => continue, // that connection was stale; its thread records the end
+                _ => {
+                    // That connection was stale; its thread records the end. Several stale ones in
+                    // a row (the iPhone went to sleep) must not keep the dashboard waiting long.
+                    crate::nxlog::log("Wi-Fi link: a waiting iPhone connection didn't answer");
+                    if Instant::now() >= deadline + STALE_ALLOWANCE {
+                        return None;
+                    }
+                    continue;
+                }
             }
         }
     }
