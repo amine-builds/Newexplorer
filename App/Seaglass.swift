@@ -1,38 +1,223 @@
 import SwiftUI
 import UIKit
+import PhotosUI
 
 enum Seaglass {
     static let uiAccent = UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.90, green: 0.79, blue: 0.60, alpha: 1)
-            : UIColor(red: 0.03, green: 0.40, blue: 0.38, alpha: 1)
+            ? UIColor(red: 0.36, green: 0.63, blue: 1.00, alpha: 1)
+            : UIColor(red: 0.00, green: 0.396, blue: 0.863, alpha: 1)
     }
+    // Build 59: the Companion's blue, so the phone and the PC look like one app.
     static let accent = Color(uiColor: uiAccent)
+    /// Text and symbols drawn on a solid accent fill.
+    static let onAccent = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark ? UIColor(white: 0.06, alpha: 1) : .white
+    })
 
+    // The "Plain light" background.
     static let canvas = Color(uiColor: UIColor { traits in
         traits.userInterfaceStyle == .dark
             ? UIColor(white: 0.10, alpha: 1)
-            : UIColor(red: 0.90, green: 0.96, blue: 0.95, alpha: 1)
+            : UIColor(red: 0.93, green: 0.95, blue: 0.98, alpha: 1)
     })
+
+    /// Frosted glass for bars, panes and sheets. With Reduce Transparency on it is a solid panel.
+    static func glass(_ reduceTransparency: Bool) -> AnyShapeStyle {
+        reduceTransparency ? AnyShapeStyle(panel) : AnyShapeStyle(.regularMaterial)
+    }
+    static let hairline = Color.primary.opacity(0.10)
 
     static let panel = Color(uiColor: UIColor { traits in
         traits.userInterfaceStyle == .dark ? UIColor(white: 0.15, alpha: 1) : .white
     })
 }
 
+// Build 59: bars are full-width glass docked edge to edge, not floating rounded cards.
+// The glass also runs under the status bar or the home indicator when the bar touches that edge.
 private struct SeaglassSurface: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
         content
-            .background(reduceTransparency ? AnyShapeStyle(Seaglass.panel) : AnyShapeStyle(.regularMaterial), in: shape)
-            .overlay { shape.strokeBorder(.primary.opacity(0.10)).allowsHitTesting(false) }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Seaglass.glass(reduceTransparency))
+            .overlay(alignment: .top) {
+                Rectangle().fill(Seaglass.hairline).frame(height: 0.5).allowsHitTesting(false)
+            }
     }
 }
 
 extension View {
     func seaglassSurface() -> some View { modifier(SeaglassSurface()) }
+}
+
+// MARK: - Background behind the glass (build 59)
+
+enum BackgroundChoice: String, CaseIterable, Identifiable {
+    case sample, plain, photo
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .sample: return "Sample"
+        case .plain: return "Plain light"
+        case .photo: return "My photo"
+        }
+    }
+}
+
+/// The picture behind the app. A chosen photo is copied into the app's own storage and stays on this iPhone.
+@MainActor
+final class AppBackground: ObservableObject {
+    static let shared = AppBackground()
+    static let choiceKey = "appBackground"
+    static let maxSide: CGFloat = 2400
+
+    @Published var choice: BackgroundChoice {
+        didSet { defaults.set(choice.rawValue, forKey: Self.choiceKey) }
+    }
+    @Published private(set) var photo: UIImage?
+
+    private let defaults: UserDefaults
+    let photoURL: URL
+
+    init(defaults: UserDefaults = .standard, folder: URL? = nil) {
+        self.defaults = defaults
+        let base = folder ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Background", isDirectory: true)
+        photoURL = base.appendingPathComponent("background.jpg")
+        let saved = (try? Data(contentsOf: photoURL)).flatMap { UIImage(data: $0) }
+        photo = saved
+        let stored = defaults.string(forKey: Self.choiceKey).flatMap(BackgroundChoice.init(rawValue:)) ?? .sample
+        choice = (stored == .photo && saved == nil) ? .sample : stored
+    }
+
+    /// What is drawn now: a missing photo falls back to the sample.
+    var shown: BackgroundChoice { choice == .photo && photo == nil ? .sample : choice }
+
+    /// Saves a picked photo (made smaller when it is very large) and shows it.
+    @discardableResult
+    func setPhoto(_ data: Data) -> Bool {
+        guard let image = UIImage(data: data) else { return false }
+        let scaled = Self.fit(image, maxSide: Self.maxSide)
+        guard let jpeg = scaled.jpegData(compressionQuality: 0.85) else { return false }
+        do {
+            try FileManager.default.createDirectory(at: photoURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try jpeg.write(to: photoURL, options: .atomic)
+        } catch {
+            NSLog("Background photo not saved: %@", error.localizedDescription)
+            return false
+        }
+        photo = scaled
+        choice = .photo
+        return true
+    }
+
+    func removePhoto() {
+        try? FileManager.default.removeItem(at: photoURL)
+        photo = nil
+        if choice == .photo { choice = .sample }
+    }
+
+    nonisolated static func fit(_ image: UIImage, maxSide: CGFloat) -> UIImage {
+        let size = image.size
+        let longest = max(size.width, size.height)
+        guard longest > maxSide, longest > 0 else { return image }
+        let scale = maxSide / longest
+        let target = CGSize(width: (size.width * scale).rounded(), height: (size.height * scale).rounded())
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: target, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+    }
+}
+
+/// Settings > Background > Choose photo: the system photo picker, which needs no Photos permission.
+struct BackgroundPhotoPicker: ViewModifier {
+    @Binding var isPresented: Bool
+    @State private var item: PhotosPickerItem?
+
+    func body(content: Content) -> some View {
+        content
+            .photosPicker(isPresented: $isPresented, selection: $item, matching: .images, preferredItemEncoding: .compatible)
+            .onChange(of: item) { _, picked in
+                guard let picked else { return }
+                item = nil
+                Task { @MainActor in
+                    if let data = try? await picked.loadTransferable(type: Data.self) {
+                        AppBackground.shared.setPhoto(data)
+                    }
+                }
+            }
+    }
+}
+
+/// Drawn behind everything, edge to edge.
+struct SeaglassBackdrop: View {
+    @ObservedObject var background = AppBackground.shared
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ZStack {
+            switch background.shown {
+            case .plain:
+                Seaglass.canvas
+            case .photo:
+                if let photo = background.photo {
+                    Color.clear.overlay {
+                        Image(uiImage: photo).resizable().scaledToFill()
+                    }.clipped()
+                } else {
+                    SampleLandscape()
+                }
+            case .sample:
+                SampleLandscape()
+            }
+            if colorScheme == .dark && background.shown != .plain {
+                Color.black.opacity(0.35)
+            }
+        }
+        .ignoresSafeArea()
+        .accessibilityHidden(true)
+        .allowsHitTesting(false)
+    }
+}
+
+/// The sample background: a soft sky over green hills, drawn so the app needs no picture file.
+struct SampleLandscape: View {
+    private static func rgb(_ hex: UInt32) -> Color {
+        Color(red: Double((hex >> 16) & 0xFF) / 255, green: Double((hex >> 8) & 0xFF) / 255, blue: Double(hex & 0xFF) / 255)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            ZStack {
+                LinearGradient(stops: [
+                    .init(color: Self.rgb(0x6FA6DE), location: 0),
+                    .init(color: Self.rgb(0xAECDEE), location: 0.34),
+                    .init(color: Self.rgb(0xF1DCCB), location: 0.60),
+                    .init(color: Self.rgb(0xEAD2BD), location: 1)
+                ], startPoint: .top, endPoint: .bottom)
+                Ellipse().fill(Self.rgb(0xA7C6B0))
+                    .frame(width: w * 1.26, height: h * 0.235)
+                    .position(x: w * 0.50, y: h * 0.92)
+                Ellipse().fill(Self.rgb(0x557F6C))
+                    .frame(width: w * 0.99, height: h * 0.27)
+                    .position(x: w * 0.92, y: h * 1.06)
+                Ellipse().fill(Self.rgb(0x6F9C84))
+                    .frame(width: w * 1.10, height: h * 0.31)
+                    .position(x: w * 0.18, y: h * 1.04)
+                Ellipse()
+                    .fill(EllipticalGradient(colors: [Color(red: 1, green: 0.886, blue: 0.745).opacity(0.95), .clear],
+                                             center: .center, startRadiusFraction: 0, endRadiusFraction: 0.35))
+                    .frame(width: w * 1.2, height: h * 0.44)
+                    .position(x: w * 0.72, y: h * 0.40)
+            }
+        }
+    }
 }
 
 // One motion style for the whole app. With Reduce Motion on, things fade instead of moving or bouncing.

@@ -720,6 +720,8 @@ struct ExplorerView: View {
     @State private var workingWakeToken: UUID?
     @State private var showingSFTP = false
     @State private var showingUSB = false
+    @State private var choosingBackground = false
+    @ObservedObject private var appBackground = AppBackground.shared
     @StateObject private var transfers = TransferCenter()
     @StateObject private var bgOps = BackgroundOpCenter()
     @State private var picker: FilesPickerRequest?
@@ -747,6 +749,7 @@ struct ExplorerView: View {
     @AppStorage("tabMode") private var tabMode = false
     @AppStorage("activeTab") private var activeTab = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.scenePhase) private var scenePhase
     // A delete or rename that can still be undone for a few seconds.
     @State private var undoOffer: UndoOffer?
@@ -755,7 +758,8 @@ struct ExplorerView: View {
 
     var body: some View {
         GeometryReader { geo in
-            VStack(alignment: .leading, spacing: 8) {
+            // Build 59: everything is edge to edge with no gaps; glass over the chosen background.
+            VStack(alignment: .leading, spacing: 0) {
                 HStack {
                     Image(systemName: "rectangle.split.2x1.fill").foregroundStyle(Seaglass.accent)
                     Text("NewExplorer").font(.headline.weight(.semibold))
@@ -788,6 +792,19 @@ struct ExplorerView: View {
                             .accessibilityIdentifier("heic-to-jpeg-toggle")
                         Toggle("Keep screen awake during transfers", isOn: $wakeLock.enabled)
                             .accessibilityIdentifier("keep-screen-awake-toggle")
+                        Menu("Background", systemImage: "photo") {
+                            Picker("Background", selection: $appBackground.choice) {
+                                ForEach(BackgroundChoice.allCases.filter { $0 != .photo || appBackground.photo != nil }) { choice in
+                                    Text(choice.title).tag(choice)
+                                }
+                            }
+                            Button("Choose photo…", systemImage: "photo.on.rectangle") { choosingBackground = true }
+                                .accessibilityIdentifier("choose-background-photo")
+                            if appBackground.photo != nil {
+                                Button("Remove my photo", role: .destructive) { appBackground.removePhoto() }
+                            }
+                        }
+                        .accessibilityIdentifier("background-menu")
                         Button("Quick SFTP transfer…") { showingSFTP = true }
                         Button("Clear temporary transfer files") {
                             working = true
@@ -802,7 +819,9 @@ struct ExplorerView: View {
                 .padding(.leading, 14)
                 .padding(.trailing, 4)
                 .seaglassSurface()
-                .padding(.horizontal, 8)
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(Seaglass.hairline).frame(height: 0.5).allowsHitTesting(false)
+                }
                 // One layout for both modes: panes A and B stay the same views and only move and resize,
                 // so switching between two panes and tabs, and between tabs, springs smoothly with a tap.
                 // Both panes stay loaded, so each tab keeps its folder and scroll position. Inactive tabs move
@@ -814,7 +833,7 @@ struct ExplorerView: View {
                 .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.7), trigger: activeTab)
                 .sensoryFeedback(.impact(flexibility: .solid, intensity: 0.8), trigger: tabMode)
                 // Bars slide up from the bottom when they appear and slide away when they finish.
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 0) {
                     if let snapshot = usbBridge.pcTransfer { USBPCTransferBar(snapshot: snapshot).transition(Motion.bar(reduceMotion)) }
                     if bgOps.running { BackgroundOpBar(center: bgOps).transition(Motion.bar(reduceMotion)) }
                     if let offer = undoOffer {
@@ -826,7 +845,8 @@ struct ExplorerView: View {
                             Text(status)
                             Spacer()
                             Button("OK") { transferStatus = nil }
-                        }.font(.footnote).padding(.horizontal, 16).transition(Motion.bar(reduceMotion))
+                        }.font(.footnote).padding(.horizontal, 16).padding(.vertical, 8).seaglassSurface()
+                        .transition(Motion.bar(reduceMotion))
                     }
                     else if let shelf {
                         HStack {
@@ -835,7 +855,8 @@ struct ExplorerView: View {
                                 .contentTransition(.numericText())
                             Spacer()
                             Button("Clear") { self.shelf = nil }
-                        }.font(.footnote).padding(.horizontal, 16).transition(Motion.bar(reduceMotion))
+                        }.font(.footnote).padding(.horizontal, 16).padding(.vertical, 8).seaglassSurface()
+                        .transition(Motion.bar(reduceMotion))
                     }
                 }
                 .animation(Motion.spring(reduceMotion), value: usbBridge.pcTransfer != nil)
@@ -862,12 +883,18 @@ struct ExplorerView: View {
                         } label: {
                             Label(activeTab >= 2 ? "Tab " + String(activeTab + 1) : "Tabs", systemImage: "rectangle.on.rectangle")
                         }
-                    }.padding(.trailing, 10)
+                    }
+                    .padding(.trailing, 10)
+                    .padding(.vertical, 6)
+                    .seaglassSurface()
                 }
-            }.padding(.vertical, 6)
+                // Glass under the home indicator, so the last bar reaches the bottom edge.
+                Color.clear.frame(height: 0).background(Seaglass.glass(reduceTransparency))
+            }
         }
-        .background(Seaglass.canvas.ignoresSafeArea())
+        .background { SeaglassBackdrop() }
         .tint(Seaglass.accent)
+        .modifier(BackgroundPhotoPicker(isPresented: $choosingBackground))
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { expireUndo() }
             // Build 58: back in the app, the link to a trusted PC starts again by itself.
@@ -1040,12 +1067,23 @@ struct ExplorerView: View {
         // accessibilityHidden: on iOS 26 SwiftUI, transitioning those modifiers from hidden to
         // visible re-wraps icon-only Buttons around orphaned child Images (parent == nil),
         // breaking hit-testing on the active tab.
-        let place: CGRect = Self.paneFrame(index: index, active: activeTab, tabMode: tabMode, size: size)
+        let place: CGRect = Self.paneFrame(index: index, active: activeTab, tabMode: tabMode, size: size, gap: Self.paneGap)
+        let sideBySide = size.width > size.height
         return pane(model, label: label)
             .frame(width: place.width, height: place.height)
+            // Build 59: panes touch; a hairline marks where pane B starts.
+            .overlay(alignment: sideBySide ? .leading : .top) {
+                if index == 1 && !tabMode {
+                    Rectangle().fill(Seaglass.hairline)
+                        .frame(width: sideBySide ? 0.5 : nil, height: sideBySide ? nil : 0.5)
+                        .allowsHitTesting(false)
+                }
+            }
             .offset(x: place.minX, y: place.minY)
     }
 
+    /// Build 59: no space between the panes.
+    nonisolated static let paneGap: CGFloat = 0
     /// Where a pane sits. With two panes, A and B share the screen (side by side when it is wide,
     /// one above the other otherwise); in tab mode each tab fills it, with earlier tabs off to the
     /// left and later ones off to the right.
@@ -1569,7 +1607,6 @@ struct UndoBar: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .seaglassSurface()
-        .padding(.horizontal, 8)
         .sensoryFeedback(.impact(weight: .light), trigger: offer.id)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("undo-bar")
@@ -1635,6 +1672,7 @@ struct PaneView: View {
     @ObservedObject var recents = RecentFiles.shared
     @ObservedObject var layouts = PaneLayouts.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var dropTargeted = false
     @State private var connecting = false
     @State private var prefill: SavedShare?
@@ -1957,10 +1995,12 @@ struct PaneView: View {
                         Text(label).font(.caption2.weight(.bold)).monospacedDigit()
                         Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Seaglass.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-                    .contentShape(RoundedRectangle(cornerRadius: 8))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    // Build 59: a solid button, like the mockup.
+                    .foregroundStyle(Seaglass.onAccent)
+                    .background(Seaglass.accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .menuOrder(.fixed)
                 .accessibilityLabel("Pane \(label) location").accessibilityValue(pane.location.title)
@@ -2231,17 +2271,16 @@ struct PaneView: View {
     private var framedPane: some View {
         paneStack
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Seaglass.panel)
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay { RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.primary.opacity(0.10)).allowsHitTesting(false) }
+        // Build 59: the pane is edge-to-edge glass, with no rounded card or gap around it.
+        .background(Seaglass.glass(reduceTransparency))
+        .clipped()
         .overlay {
             if dropTargeted {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                Rectangle()
                     .strokeBorder(Seaglass.accent, lineWidth: 2)
                     .allowsHitTesting(false)
             }
         }
-        .padding(.horizontal, 6)
         // A folder's rows fade in once loaded, instead of appearing all at once.
         .animation(Motion.quick(reduceMotion), value: pane.busy)
         // Rows dragged from the other pane are sent here, like Send to.

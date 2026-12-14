@@ -34,6 +34,7 @@
 
 | Build | Highlights |
 | --- | --- |
+| [1.0.59](CHANGELOG.md#1059-build-59) | New look: edge-to-edge glass panes and bars with no gaps, a background picker (sample, plain or your own photo), the Companion's blue |
 | [1.0.58](CHANGELOG.md#1058-build-58) | Trust this PC (no PIN, Wi-Fi link starts by itself), one PC section in the menu, fewer settings, frozen transfer pieces retried in seconds |
 | [1.0.57](CHANGELOG.md#1057-build-57) | Companion installs in Program Files, Wi-Fi shared-folder status, iPhone updates with an administrator prompt |
 | [1.0.56](CHANGELOG.md#1056-build-56) | Connection status, 3D thumbnails, PIN handling and Windows transfer progress |

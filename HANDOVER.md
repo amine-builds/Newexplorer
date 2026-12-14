@@ -50,7 +50,26 @@ Rules for every agent (Amine's rules and how we have worked):
 
 ## Current work
 
-Build 58 (1.0.58) is on `dev/build58`, made from `dev/build57` because build 57 isn't merged yet; it waits for Amine's test. Build 57 (1.0.57) is on `dev/build57`; see their sections below. Repository layout since 13 Dec 2026: `main` is build 56 (1.0.56), merged on Amine's word ("Merge 56 to main and clean the mess"). It is the only branch. Every earlier build branch was turned into an annotated tag on its last commit and deleted: `build36`, `build37`, `build39` (was `dev/build38`), `build40` (was `dev/build40-ui`), `build41`, `build42` (was `dev/build42-companion`), `build43` (was `dev/build43-premium`), and `build44` to `build56` (were `dev/build44` to `dev/build56`). Branch names in the build notes below now mean those tags. `tmp/b41-picker-check` (3 throwaway picker experiments) was deleted. Draft PRs #34 to #39 were closed (their work is in `main`). CI builds the IPA and setup file on `main` and on any `dev/build*` branch; the artifact names still carry the version, so bump it with every build. Build 56 had not yet been tested on Amine's PC and iPhone when it was merged.
+Build 59 (1.0.59) is on `dev/build59`, made from `dev/build58`; it waits for Amine's test. Build 58 (1.0.58) is on `dev/build58`, made from `dev/build57` because build 57 isn't merged yet; it waits for Amine's test. Build 57 (1.0.57) is on `dev/build57`; see their sections below. Repository layout since 13 Dec 2026: `main` is build 56 (1.0.56), merged on Amine's word ("Merge 56 to main and clean the mess"). It is the only branch. Every earlier build branch was turned into an annotated tag on its last commit and deleted: `build36`, `build37`, `build39` (was `dev/build38`), `build40` (was `dev/build40-ui`), `build41`, `build42` (was `dev/build42-companion`), `build43` (was `dev/build43-premium`), and `build44` to `build56` (were `dev/build44` to `dev/build56`). Branch names in the build notes below now mean those tags. `tmp/b41-picker-check` (3 throwaway picker experiments) was deleted. Draft PRs #34 to #39 were closed (their work is in `main`). CI builds the IPA and setup file on `main` and on any `dev/build*` branch; the artifact names still carry the version, so bump it with every build. Build 56 had not yet been tested on Amine's PC and iPhone when it was merged.
+
+### Build 59 (1.0.59) — iOS redesign: edge-to-edge glass over a background photo (`dev/build59`, based on `dev/build58`)
+
+Planned with mockups and approved by Amine on 14 Dec 2026 in a Claude Duet task ("That's better go ahead"). Mockups: the "Newexplorer iOS redesign" canvas (5 screens; generator kept at `/mnt/project-files/newexplorer-mockups/gen.py` in the project folder, not in git). Only the look changes: buttons, menus and wording stay as in build 58. No PR and no merge until Amine decides.
+
+Problem / cause / fix:
+1. The app looked "windowed": floating rounded cards with 6 to 8 pt gaps and unused space around the panes. Amine asked for no gaps and full use of the screen. Cause: every bar and pane was a separate rounded card (`seaglassSurface()` with radius 18 plus outer padding; panes clipped to radius 16 with 6 pt padding; `paneFrame` gap 8; 8 pt spacing in the main stack). Fix: `seaglassSurface()` (`App/Seaglass.swift`) is now full-width glass (`.regularMaterial`, solid panel with Reduce Transparency) with a hairline on top, running under the status bar and home indicator where it touches them. Panes are edge-to-edge glass with no rounded corners; `ExplorerView.paneGap = 0` and a hairline marks where pane B starts. The top bar, transfer bars (copy, PC transfer, background work, undo, status, shelf) and the tab row are docked full width.
+2. Background: new `AppBackground` (Settings ⚙︎ → **Background**: **Sample**, **Plain light**, **Choose photo…**, **Remove my photo**). The sample is a sky-and-hills picture drawn in SwiftUI (`SampleLandscape`, no image file). A chosen photo comes from the system photo picker (no Photos permission), is made smaller when its longest side is over 2400 px, and is saved as `Application Support/Background/background.jpg` on the iPhone; a missing photo falls back to the sample. In Dark Mode the photo or sample is dimmed.
+3. Colours: the accent is the Companion's blue (#0065DC; a lighter blue in Dark Mode) instead of teal, so the phone and the PC look like one app. The pane location button is a solid blue button with white text.
+4. **PC Connection** is one full-height glass sheet: a plain list with sections split by lines instead of grey cards.
+
+Tests: `Tests/Build59Tests.swift` (panes touch with no gap; the sample is the first background and the choice is kept; a picked photo is saved, made smaller, shown and removed; a missing photo falls back to the sample). Version 1.0.59 / build 59 everywhere build 58 bumped it.
+
+Checked here: nothing compiles Swift here (CI only). Not checked here: the look on a real iPhone.
+
+Open / next checks on Amine's iPhone:
+- The panes and bars reach the screen edges with no gaps, in both pane mode and tab mode, upright and sideways.
+- ⚙︎ → Background → Choose photo…: the photo shows behind the glass and is still there after reopening the app.
+- Text stays readable over a busy photo; Reduce Transparency (Settings → Accessibility) gives solid panes.
 
 ### Build 58 (1.0.58) — Trust this PC, one PC section, fewer settings, faster retry of a frozen piece (`dev/build58`, based on `dev/build57`)
 

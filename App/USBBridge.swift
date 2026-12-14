@@ -644,7 +644,6 @@ struct USBPCTransferBar: View {
         }
         .padding(.horizontal, 12).padding(.vertical, 6)
         .seaglassSurface()
-        .padding(.horizontal, 8)
         .accessibilityIdentifier("usb-pc-transfer")
     }
 }
@@ -849,7 +848,7 @@ private final class USBHTTPServer: @unchecked Sendable {
 
         // 1. Unauthenticated minimal health probe (reveals zero user data).
         if req.method == "GET" && req.path == "/_nx_usb/ping" {
-            let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.58"
+            let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.59"
             let payload: [String: Any] = ["app": "NewExplorer", "version": ver, "requires_pin": true]
             sendJSON(fd: fd, status: 200, object: payload)
             return
@@ -2540,6 +2539,7 @@ enum USBBridgeStatusText {
 
 struct USBModeSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @ObservedObject private var bridge = USBBridgeService.shared
     @ObservedObject private var settings = USBSettings.shared
     @ObservedObject private var savedServers = SavedWebDAVServers.shared
@@ -2555,7 +2555,9 @@ struct USBModeSheet: View {
 
     var body: some View {
         NavigationStack {
-            Form {
+            // Build 59: one full-height glass sheet; sections are split by lines, not grey cards.
+            List {
+                Group {
                 Section("Status") {
                     HStack(spacing: 12) {
                         Image(systemName: statusIcon)
@@ -2724,7 +2726,11 @@ struct USBModeSheet: View {
                         Text(errorMessage).foregroundStyle(.red).font(.callout)
                     }
                 }
+                }
+                .listRowBackground(Color.clear)
             }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
             .navigationTitle("PC Connection")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -2736,6 +2742,7 @@ struct USBModeSheet: View {
                 CompanionQRScanSheet { code in scannedPC = code }
             }
         }
+        .presentationBackground(Seaglass.glass(reduceTransparency))
     }
 
     /// Saves the PC from its QR code, then starts the Wi-Fi link to it.

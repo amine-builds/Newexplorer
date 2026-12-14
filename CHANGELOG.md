@@ -6,6 +6,13 @@
 
 Build 56 (1.0.56) was merged into `main` on 13 Dec 2026, bringing in builds 36 to 56. Each of those builds is kept as a git tag (`build36`, `build37`, `build39`, `build40` … `build56`).
 
+### 1.0.59 (build 59)
+
+- iPhone: a new look. The panes, the top bar and the copy and transfer bars are frosted glass edge to edge, with no gaps or floating cards, so the files get the whole screen. A hairline divides pane A and pane B.
+- iPhone: ⚙︎ → **Background** puts a picture behind the glass: **Sample** (sky and hills), **Plain light**, or your own photo with **Choose photo…**. Your photo stays on this iPhone; **Remove my photo** goes back to the sample.
+- iPhone: the Companion's blue replaces the teal, and the pane location button is a solid blue button.
+- iPhone: **PC Connection** is one full-height glass sheet with sections split by lines.
+
 ### 1.0.58 (build 58)
 
 - iPhone: **Trust this PC** in **PC Connection**, one switch for each saved PC. A trusted PC reaches the iPhone with no PIN, and the Wi-Fi link to it starts by itself when NewExplorer opens on the same Wi-Fi (no more **Let my PC browse over Wi-Fi** switch, no question after scanning the QR code). A PC added with its QR code is trusted; PCs saved before are trusted once on the update. Turning trust off or **Forget this PC** removes the key, and the PC asks for the PIN again. The PIN stays only for a PC you don't trust and for other PC apps.
