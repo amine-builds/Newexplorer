@@ -35,6 +35,7 @@ async function api(path, opt = {}) {
   if (opt.json !== undefined) { init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(opt.json); }
   else if (opt.body !== undefined) { init.body = opt.body; if (opt.type) init.headers["Content-Type"] = opt.type; }
   if (opt.signal) init.signal = opt.signal;
+  if (opt.headers) Object.assign(init.headers, opt.headers);
   let r;
   try { r = await fetch(path, init); } catch (e) { if (e.name === "AbortError") throw e; throw new ApiError(0, "The Companion engine isn't answering."); }
   if (!r.ok) { let t = ""; try { t = (await r.text()).trim(); } catch (e) {} if (t.startsWith("{")) { try { t = JSON.parse(t).error || t; } catch (e) {} } throw new ApiError(r.status, t || "Something went wrong (" + r.status + ")."); }
@@ -419,7 +420,7 @@ const trCount = trSec.querySelector("h2 + span");
 const trTpl = [...trSec.children].slice(1).map(r => r.outerHTML);
 [...trSec.children].slice(1).forEach(r => r.remove());
 const TRM = new Map(); // key -> row
-const FILE_KINDS = new Set(["copy", "move", "extract"]);
+const FILE_KINDS = new Set(["copy", "move", "extract", "dupes"]);
 function groupOf(t) { if (t.src === "job" && (FILE_KINDS.has(t.kind) || (t.kind === "zip" && !/iPhone/.test(t.label)))) return "file"; return "tr"; }
 function normState(s) { return s === "preparing" || s === "copying" ? "running" : s; }
 const ACTIVE = new Set(["running", "paused", "conflict"]);
@@ -618,7 +619,7 @@ function metaOf(it) {
 }
 function thumbHTML(it, i) {
   const st = i < 30 ? `animation-delay: ${(i * 0.025).toFixed(3)}s` : "animation: none";
-  if (!it.dir && THUMB_EXT.has(ext(it.name))) return `<div class="thumb ph" draggable="true" data-i="${i}" data-name="${esc(it.name)}" title="${esc(it.name)}" style="${st}"></div>`;
+  if (!it.dir && !it.arc && THUMB_EXT.has(ext(it.name))) return `<div class="thumb ph" draggable="true" data-i="${i}" data-name="${esc(it.name)}" title="${esc(it.name)}" style="${st}"></div>`;
   const b = BADGE[ext(it.name)] || BADGE.txt;
   const inner = it.dir ? SVG.folder.replace('width="20" height="20"', 'width="34" height="34"') : `<span>${esc((ext(it.name) || "file").slice(0, 4).toUpperCase())}</span>`;
   return `<div class="thumb ftile" draggable="true" data-i="${i}" data-name="${esc(it.name)}" title="${esc(it.name)}" style="color: ${it.dir ? "#007AFF" : b[1]}; ${st}">${inner}<small>${esc(it.name)}</small></div>`;
@@ -650,6 +651,13 @@ function placeFor(path) {
   return best;
 }
 function crumbsOf(path) {
+  if (isArc(path)) {
+    // Build 62: inside an archive the trail is the archive's folder, then the archive, then its folders.
+    const { file, inner } = arcParts(path), c = crumbsOf(parentOf(file));
+    c.push({ label: baseName(file), path: file + ARC_SEP }); let acc = "";
+    inner.split("/").filter(Boolean).forEach(seg => { acc = acc ? acc + "/" + seg : seg; c.push({ label: seg, path: file + ARC_SEP + acc }); });
+    return c;
+  }
   const out = [{ label: "This PC", path: "" }];
   if (!path) return out;
   const pl = placeFor(path), s = sepOf(path);
@@ -746,6 +754,14 @@ function renderBody(p, items, emptyText) {
 async function load(p) {
   const my = ++p.seq;
   if (!p.path) { p.items = rootItems(); return true; }
+  if (isArc(p.path)) {
+    const { file, inner } = arcParts(p.path);
+    try {
+      const r = await arcList(file); if (my !== p.seq || !r) return false;
+      const inn = inner && r.items.some(e => e.dir && e.inner === inner) ? inner : "";
+      p.path = file + ARC_SEP + inn; p.items = sortItems(arcItemsAt(r, file, inn), p.sort); return true;
+    } catch (e) { if (my === p.seq) fail(e, "Couldn't open the archive"); return false; }
+  }
   try { const r = await api(`/_nx_ui/pc/list?path=${q(p.path)}`); if (my !== p.seq) return false; p.items = sortItems(r.items || [], p.sort); p.path = r.path || p.path; return true; }
   catch (e) { if (my === p.seq) fail(e); return false; }
 }
@@ -766,6 +782,7 @@ async function nav(p, path, dir, push) {
 async function refresh(p) {
   if (p.search.value.trim()) return paneSearch(p);
   const top = p.body.scrollTop, sel = new Set($$(".sel", p.body).map(n => p.view[+n.dataset.i]?.path));
+  if (isArc(p.path)) ARC.delete(arcParts(p.path).file);
   if (!(await load(p))) return;
   renderBody(p, p.items); $$(".row,.thumb", p.body).forEach(n => { n.style.animation = "none"; if (sel.has(p.view[+n.dataset.i]?.path)) n.classList.add("sel"); });
   p.body.scrollTop = top;
@@ -774,6 +791,12 @@ function refreshPath(dir) { const d = String(dir || "").toLowerCase(); P.forEach
 async function paneSearch(p) {
   const text = p.search.value.trim();
   if (!text) { renderBody(p, p.items); return; }
+  if (isArc(p.path)) {
+    // Build 62: searching inside an archive looks through all of it, folders included.
+    const { file } = arcParts(p.path), r = ARC.get(file), t = text.toLowerCase();
+    const found = (r ? r.items : []).filter(e => e.name.toLowerCase().includes(t)).map(e => { const it = arcItem(file, e), k = e.inner.lastIndexOf("/"); it.note = baseName(file) + (k > 0 ? "/" + e.inner.slice(0, k) : ""); return it; });
+    renderBody(p, sortItems(found, p.sort), `Nothing in ${paneLabel(p)} matches “${text}”.`); return;
+  }
   if (!p.path || text.length < 2) { const t = text.toLowerCase(); renderBody(p, p.items.filter(i => i.name.toLowerCase().includes(t)), `Nothing here matches “${text}”.`); return; }
   const my = ++p.seq, ocr = p.ocr;
   if (ocr) p.ocrBtn.classList.add("busy");
@@ -791,8 +814,12 @@ function paneBack(p) { const h = p.hist.pop(); if (h !== undefined) nav(p, h, -1
 function itemOf(p, el) { return el ? p.view[+el.dataset.i] : null; }
 function openItem(p, el) {
   const it = itemOf(p, el); if (!it) return;
-  if (it.dir) nav(p, it.open || it.path, 1, true);
-  else api("/_nx_ui/pc/open", { method: "POST", json: { path: it.path } }).catch(e => fail(e, "Couldn't open it"));
+  if (it.dir) { nav(p, it.open || it.path, 1, true); return; }
+  // Build 62: archives open like a folder, ISO files open as a drive, and pictures, video, sound, PDF and text open in the viewer.
+  if (isArchiveFile(it)) { nav(p, it.path + ARC_SEP, 1, true); return; }
+  if (isIso(it)) { openIso(p, it); return; }
+  if (viewKind(it.name)) { openPcViewer(p, it); return; }
+  openWithWindows(it);
 }
 
 /* drives: one card per drive, then the iPhone, in the design's cards */
@@ -896,7 +923,7 @@ tabsEl.addEventListener("click", e => {
 });
 $("#segPanes", pcPage).addEventListener("change", () => setMode("two"));
 $("#segTabs", pcPage).addEventListener("change", () => setMode("tabs"));
-function savePc() { if (!P.length) return; UIS.pc = { mode, active, panes: P.map(p => ({ path: p.path, kind: p.kind, sort: p.sort, cols: p.cols, ocr: p.ocr })) }; persist(); }
+function savePc() { if (!P.length) return; UIS.pc = { mode, active, panes: P.map(p => ({ path: isArc(p.path) ? parentOf(arcParts(p.path).file) : p.path, kind: p.kind, sort: p.sort, cols: p.cols, ocr: p.ocr })) }; persist(); }
 
 /* selection, open, context menu, rename, delete, new folder, drag and drop */
 let lastPane = null, menuEl = null;
@@ -941,16 +968,22 @@ const MB = (id, label, cls = "") => `<button role="menuitem" data-a="${id}" clas
 function paneMenu(p, el, cx, cy) {
   closeMenu();
   const m = document.createElement("div"); m.className = "menu"; m.setAttribute("role", "menu");
-  const o = otherPane(p), on = o && o.path ? paneLabel(o) : "", sel = el ? selItems(p) : [];
-  const one = sel.length === 1 ? sel[0] : null, real = !!p.path;
+  const o = otherPane(p), on = realPath(o) ? paneLabel(o) : "", sel = el ? selItems(p) : [];
+  const one = sel.length === 1 ? sel[0] : null, real = realPath(p), arc = isArc(p.path);
   let h = "";
-  if (sel.length) {
-    if (one) h += MB("open", one.dir ? "Open" : "Open with Windows");
+  if (sel.length && arc) {
+    if (one) h += MB("open", "Open");
+    if (one && !one.dir && viewKind(one.name)) h += MB("openwin", "Open with Windows");
+    if (on) h += MB("xto", `Extract to ${esc(on)}`);
+    h += MB("xnext", "Extract next to the archive");
+  } else if (sel.length) {
+    if (one) h += MB("open", one.dir || isArchiveFile(one) || isIso(one) || viewKind(one.name) ? "Open" : "Open with Windows");
+    if (one && !one.dir && viewKind(one.name)) h += MB("openwin", "Open with Windows");
     if (one && real) h += MB("reveal", "Show in File Explorer");
     if (on) h += MB("copy", `Copy to ${esc(on)}`) + MB("move", `Move to ${esc(on)}`);
     if (conn === "wifi" || conn === "usb") h += MB("send", "Send to iPhone");
     if (real) h += MB("zip", "Compress to ZIP");
-    if (one && !one.dir && ext(one.name) === "zip") h += MB("extract", "Extract here");
+    if (one && isArchiveFile(one)) h += MB("xhere", "Extract here") + (on ? MB("xother", `Extract to ${esc(on)}`) : "");
     if (one && real) h += MB("rename", "Rename");
     if (one) h += MB("info", "Properties");
     if (real) h += '<hr>' + MB("delete", "Delete", "danger");
@@ -961,10 +994,13 @@ function paneMenu(p, el, cx, cy) {
       h += '<hr><div class="mh">Grid size</div>' + MB("glarge", "Larger tiles") + MB("gsmall", "Smaller tiles");
       if (p.cols) h += MB("gfit", "Fit to width");
     }
-    if (real) {
+    if (real || arc) {
       const lab = { name: "Name", date: "Date modified", size: "Size", kind: "Kind" };
       h += '<hr><div class="mh">Sort by</div>' + Object.keys(lab).map(k => MB("sort-" + k, `<span class="ck">${p.sort.key === k ? "✓" : ""}</span>${lab[k]}${p.sort.key === k ? `<span class="dir">${p.sort.desc ? "↓" : "↑"}</span>` : ""}`)).join("");
     }
+    if (arc) h += "<hr>" + MB("xall", "Extract all here") + (on ? MB("xallto", `Extract all to ${esc(on)}`) : "");
+    if (real) h += '<hr><div class="mh">Tools</div>' + (on && o.path.toLowerCase() !== p.path.toLowerCase() ? MB("cmp", `Compare with ${esc(on)}`) : "") + MB("dupes", "Find duplicate files");
+    if (isoOf(p)) h += "<hr>" + MB("eject", "Eject ISO");
     h += "<hr>" + MB("refresh", "Refresh");
     if (real) h += MB("reveal-here", "Open in File Explorer");
   }
@@ -972,12 +1008,21 @@ function paneMenu(p, el, cx, cy) {
   m.addEventListener("click", ev => {
     const a = ev.target.closest("button")?.dataset.a; if (!a) return; closeMenu();
     if (a === "open") openItem(p, el);
+    if (a === "openwin") openWithWindows(one);
+    if (a === "xto") extractSelected(p, sel, o.path);
+    if (a === "xnext") extractSelected(p, sel, "");
+    if (a === "xhere") extractArc(one.path, {}, p.path);
+    if (a === "xother") extractArc(one.path, { dest: o.path }, o.path);
+    if (a === "xall") extractArc(arcParts(p.path).file, {}, parentOf(arcParts(p.path).file));
+    if (a === "xallto") extractArc(arcParts(p.path).file, { dest: o.path }, o.path);
+    if (a === "cmp") compareFolders(p, o);
+    if (a === "dupes") findDuplicates(p);
+    if (a === "eject") ejectIso(p);
     if (a === "reveal") api("/_nx_ui/pc/open", { method: "POST", json: { path: one.path, reveal: true } }).catch(e => fail(e));
     if (a === "reveal-here") api("/_nx_ui/pc/open", { method: "POST", json: { path: p.path } }).catch(e => fail(e));
     if (a === "copy" || a === "move") fileOp(a, p, sel, o);
     if (a === "send") sendToIphone(sel.map(i => i.path));
     if (a === "zip") zipItems(p, sel);
-    if (a === "extract") extractZip(p, one);
     if (a === "rename") rename(p, $(".sel", p.body));
     if (a === "info") showInfo(one);
     if (a === "delete") del(p, sel, ev.shiftKey);
@@ -991,7 +1036,7 @@ function paneMenu(p, el, cx, cy) {
   });
 }
 function rename(p, el) {
-  const it = itemOf(p, el); if (!it || !p.path) return;
+  const it = itemOf(p, el); if (!it || !realPath(p)) return;
   if (p.kind !== "list") { setView(p, true, true); requestAnimationFrame(() => { const r = $(`.row[data-i="${p.view.indexOf(it)}"]`, p.body); if (r) { r.classList.add("sel"); rename(p, r); } }); return; }
   const nm = el.children[1].firstElementChild, old = it.name; const inp = document.createElement("input"); inp.className = "ren"; inp.value = old; inp.setAttribute("aria-label", "New name");
   nm.textContent = ""; nm.appendChild(inp); inp.focus(); const dot = it.dir ? -1 : old.lastIndexOf("."); inp.setSelectionRange(0, dot > 0 ? dot : old.length);
@@ -1007,7 +1052,7 @@ function rename(p, el) {
 }
 function refreshOthers(p) { P.forEach(x => { if (x !== p && x.path && x.path.toLowerCase() === p.path.toLowerCase()) refresh(x); }); }
 async function del(p, items, permanent) {
-  items = items.filter(Boolean); if (!items.length || !p.path) return;
+  items = items.filter(Boolean); if (!items.length || !realPath(p)) return;
   const n = items.length === 1 ? `“${items[0].name}”` : `${items.length} items`;
   const ok = await confirmDlg(`Delete ${n}?`, permanent ? "It's deleted for good. You can't restore it." : "It goes to the Recycle Bin, so you can restore it later.", "Delete");
   if (!ok) return;
@@ -1023,7 +1068,7 @@ function removeItem(it) {
   else { anim(it, [{ opacity: 1, transform: "none" }, { opacity: 0, transform: "scale(.8)" }], 220, { fill: "forwards" }).finished.then(() => it.remove()); }
 }
 async function newFolder(p) {
-  if (!p.path) return;
+  if (!realPath(p)) return;
   try {
     const r = await api("/_nx_ui/pc/mkdir", { method: "POST", json: { path: p.path, name: "New folder" } });
     sfx("fFolder"); if (p.kind !== "list") setView(p, true, true);
@@ -1053,18 +1098,15 @@ async function showInfo(it) {
 
 /* operations run in the engine; the bar and Home show them, and sounds play when the engine says how they ended */
 async function fileOp(kind, src, items, dst) {
-  items = items.filter(Boolean); if (!items.length || !dst || !dst.path) return;
+  items = items.filter(Boolean); if (!items.length || !realPath(dst)) return;
+  if (isArc(src.path)) { extractSelected(src, items, dst.path); return; }
   const id = await startJob("/_nx_ui/pc/transfer", { op: kind, sources: items.map(i => i.path), dest: dst.path }, kind === "copy" ? "Couldn't copy" : "Couldn't move");
   if (id) onJobEnd(id).then(() => { refresh(dst); if (kind === "move") refresh(src); });
 }
 async function zipItems(p, items) {
-  if (!items.length || !p.path) return;
+  if (!items.length || !realPath(p)) return;
   const n = items[0].name, d = items[0].dir ? -1 : n.lastIndexOf(".");
   const id = await startJob("/_nx_ui/pc/zip", { sources: items.map(i => i.path), dest: child(p.path, (d > 0 ? n.slice(0, d) : n) + ".zip") }, "Couldn't make the ZIP");
-  if (id) onJobEnd(id).then(() => refreshPath(p.path));
-}
-async function extractZip(p, it) {
-  const id = await startJob("/_nx_ui/pc/extract", { path: it.path }, "Couldn't extract");
   if (id) onJobEnd(id).then(() => refreshPath(p.path));
 }
 /* drag and drop: between panes, and files dropped from File Explorer */
@@ -1078,7 +1120,7 @@ panesEl.addEventListener("dragstart", e => {
 panesEl.addEventListener("dragend", () => { if (dragData) $$(".sel", dragData.p.body).forEach(n => n.style.opacity = ""); dragData = null; $$(".pane.drop", panesEl).forEach(x => x.classList.remove("drop")); });
 const external = e => !dragData && e.dataTransfer && [...e.dataTransfer.types].includes("Files");
 panesEl.addEventListener("dragover", e => {
-  const pane = e.target.closest(".pane"); if (!pane || !pane._p.path) return;
+  const pane = e.target.closest(".pane"); if (!pane || !realPath(pane._p)) return;
   if (!external(e) && (!dragData || pane._p === dragData.p)) return;
   e.preventDefault(); e.dataTransfer.dropEffect = external(e) ? "copy" : e.shiftKey ? "move" : "copy"; $$(".pane", panesEl).forEach(x => x.classList.toggle("drop", x === pane));
 });
@@ -1089,7 +1131,7 @@ panesEl.addEventListener("drop", e => {
   if (!dragData) return; const d = dragData; fileOp(e.shiftKey ? "move" : "copy", d.p, d.items, pane._p);
 });
 async function dropFiles(p, files) {
-  if (!files.length || !p.path) return;
+  if (!files.length || !realPath(p)) return;
   let n = 0;
   toast("ok", files.length === 1 ? `Copying “${files[0].name}” to ${paneLabel(p)}…` : `Copying ${files.length} files to ${paneLabel(p)}…`);
   for (const f of files) {
@@ -1105,7 +1147,7 @@ document.addEventListener("drop", e => { if (!e.defaultPrevented) e.preventDefau
 /* keyboard */
 document.addEventListener("keydown", e => {
   if (!e.target.closest) return;
-  if (cur !== "thispc" || e.target.closest("input,select,textarea") || !scrim.hidden || !askEl.hidden || menuEl) return;
+  if (cur !== "thispc" || e.target.closest("input,select,textarea") || !scrim.hidden || !askEl.hidden || menuEl || !pcv.hidden || !toolEl.hidden || !pwEl.hidden) return;
   const p = lastPane || P[mode === "tabs" ? active : 0]; if (!p) return; const sel = $$(".sel", p.body);
   if (e.key === "Delete" && sel.length) { e.preventDefault(); del(p, selItems(p), e.shiftKey); }
   else if (e.key === "F2" && sel[0]) { e.preventDefault(); rename(p, sel[0]); }
@@ -1633,5 +1675,321 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) { st
 // still starting is opened when it's ready, so the start doesn't switch back to its own page.
 let started = false, asked = "";
 window.nxGo = name => { if (!pages[name]) return; if (started) go(name); else asked = name; };
+
+/* ===== Build 62: archives open like folders, the viewer, ISO files, compare folders and duplicates ===== */
+const ARC_SEP = "::";
+const isArc = path => typeof path === "string" && path.includes(ARC_SEP);
+function arcParts(path) { const i = path.indexOf(ARC_SEP); return { file: path.slice(0, i), inner: path.slice(i + ARC_SEP.length) }; }
+const ARC_RE = /\.(zip|7z|rar|tar|tgz|tar\.gz)$/i;
+const isArchiveFile = it => !!it && !it.dir && !it.arc && ARC_RE.test(it.name);
+const isIso = it => !!it && !it.dir && !it.arc && ext(it.name) === "iso";
+const realPath = p => !!(p && p.path) && !isArc(p.path);
+function parentOf(path) {
+  const s = sepOf(path), t = String(path).replace(/[\\/]+$/, ""), i = t.lastIndexOf(s);
+  if (i < 0) return "";
+  return i <= 2 && /^[A-Za-z]:/.test(t) ? t.slice(0, i + 1) : t.slice(0, i);
+}
+// What each archive holds, read once and kept until you refresh.
+const ARC = new Map();
+const arcItem = (file, e) => ({ name: e.name, path: file + ARC_SEP + e.inner, inner: e.inner, dir: e.dir, size: e.size, mtime: e.mtime, arc: file, enc: e.enc });
+function arcItemsAt(r, file, inner) {
+  const pre = inner ? inner + "/" : "";
+  return r.items.filter(e => e.inner.length > pre.length && e.inner.startsWith(pre) && !e.inner.slice(pre.length).includes("/")).map(e => arcItem(file, e));
+}
+async function arcList(file) {
+  if (ARC.has(file)) return ARC.get(file);
+  for (;;) {
+    try { const r = await api(`/_nx_ui/pc/archive/list?path=${q(file)}`); ARC.set(file, r); return r; }
+    catch (e) { if (e.status !== 401) throw e; if (!(await unlockArc(file))) return null; }
+  }
+}
+/* the password box: the password goes to the engine, which keeps it until it closes */
+const pwEl = $("#pw"), pwIn = $("#pwIn");
+function askPassword(text) {
+  return new Promise(res => {
+    $("#pwP").textContent = text; pwIn.value = ""; pwEl.hidden = false; requestAnimationFrame(() => pwEl.classList.add("on")); setTimeout(() => pwIn.focus(), 30);
+    const done = v => { pwEl.classList.remove("on"); setTimeout(() => pwEl.hidden = true, 220); $("#pwYes").onclick = $("#pwNo").onclick = pwIn.onkeydown = null; res(v); };
+    $("#pwYes").onclick = () => done(pwIn.value); $("#pwNo").onclick = () => done(null);
+    pwIn.onkeydown = e => { e.stopPropagation(); if (e.key === "Enter" && pwIn.value) done(pwIn.value); if (e.key === "Escape") done(null); };
+  });
+}
+async function unlockArc(file) {
+  let note = `“${baseName(file)}” is protected. Type its password to open it.`;
+  for (;;) {
+    const pw = await askPassword(note); if (pw === null) return false;
+    if (!pw) continue;
+    try { await api("/_nx_ui/pc/archive/unlock", { method: "POST", json: { path: file, password: pw } }); ARC.delete(file); return true; }
+    catch (e) { if (e.status === 401) { note = "That password didn't work. Try again."; sfx("error"); continue; } fail(e); return false; }
+  }
+}
+// One item copied out of its archive, for the viewer or for Windows to open.
+async function arcFile(it) {
+  const call = () => api(`/_nx_ui/pc/archive/view?path=${q(it.arc)}&name=${q(it.inner)}`);
+  try { return (await call()).file; } catch (e) { if (e.status !== 401) throw e; }
+  if (!(await unlockArc(it.arc))) return null;
+  return (await call()).file;
+}
+async function openWithWindows(it) {
+  try { const path = it.arc ? await arcFile(it) : it.path; if (path) await api("/_nx_ui/pc/open", { method: "POST", json: { path } }); }
+  catch (e) { fail(e, "Couldn't open it"); }
+}
+// Extract all of an archive (names empty) or the chosen items. No dest: a new folder next to the archive.
+async function extractArc(file, opt, refreshDir) {
+  const body = { path: file, names: opt.names || [], base: opt.base || "", dest: opt.dest || "" };
+  for (let tries = 0; tries < 2; tries++) {
+    try {
+      const r = await api("/_nx_ui/pc/archive/extract", { method: "POST", json: body });
+      pendingOp = r.id; pollSoon();
+      onJobEnd(r.id).then(t => { refreshPath(refreshDir); if (t && t.state === "failed" && /password/i.test(t.error || "")) ARC.delete(file); });
+      return;
+    } catch (e) {
+      if (e.status === 401 && tries === 0 && (await unlockArc(file))) continue;
+      if (e.status !== 401) fail(e, "Couldn't extract");
+      return;
+    }
+  }
+}
+function extractSelected(p, items, dest) {
+  const { file, inner } = arcParts(p.path);
+  extractArc(file, { names: items.map(i => i.inner), base: inner, dest }, dest || parentOf(file));
+}
+
+/* ISO files: Windows mounts them, and they open as their own drive */
+const ISO = new Map(); // "e:\" -> the ISO file
+function driveOf(path) { const m = String(path || "").match(/^[A-Za-z]:/); return m ? m[0].toLowerCase() + "\\" : ""; }
+function isoOf(p) { return realPath(p) ? ISO.get(driveOf(p.path)) || null : null; }
+async function openIso(p, it) {
+  toast("ok", `Opening “${it.name}”…`);
+  try { const r = await api("/_nx_ui/pc/iso/mount", { method: "POST", json: { path: it.path } }); ISO.set(driveOf(r.path), it.path); nav(p, r.path, 1, true); }
+  catch (e) { fail(e); }
+}
+async function ejectIso(p) {
+  const iso = isoOf(p); if (!iso) return;
+  const on = P.filter(x => isoOf(x) === iso);
+  try {
+    await api("/_nx_ui/pc/iso/eject", { method: "POST", json: { path: iso } });
+    for (const [k, v] of ISO) if (v === iso) ISO.delete(k);
+    on.forEach(x => nav(x, parentOf(iso), -1, true)); toast("ok", `Ejected “${baseName(iso)}”`);
+  } catch (e) { fail(e); }
+}
+
+/* the viewer: pictures with zoom, video, sound, PDF, Markdown, and text or code with Find */
+const IMG_V = new Set(["jpg", "jpeg", "jfif", "png", "gif", "webp", "bmp", "ico", "avif", "svg"]);
+const VID_V = new Set(["mp4", "m4v", "mov", "webm", "mkv", "ogv"]);
+const AUD_V = new Set(["mp3", "m4a", "aac", "wav", "ogg", "oga", "opus", "flac"]);
+const TXT_V = new Set(["txt", "log", "json", "jsonc", "xml", "html", "htm", "css", "scss", "less", "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "rs", "c", "h", "cpp", "hpp", "cc", "cxx", "cs", "java", "kt", "kts", "swift", "go", "rb", "php", "sh", "bash", "zsh", "bat", "cmd", "ps1", "psm1", "ini", "cfg", "conf", "toml", "yaml", "yml", "csv", "tsv", "sql", "lua", "r", "pl", "dart", "vue", "svelte", "gradle", "properties", "env", "gitignore", "gitattributes", "editorconfig", "srt", "vtt", "nfo", "reg", "inf", "iss", "plist", "m", "mm", "asm", "s", "make", "cmake", "dockerfile", "tex", "rst", "adoc"]);
+const TXT_NAMES = new Set(["makefile", "dockerfile", "license", "readme", "changelog", "authors", "copying"]);
+function viewKind(name) {
+  const e = ext(name);
+  if (IMG_V.has(e)) return "img"; if (VID_V.has(e)) return "video"; if (AUD_V.has(e)) return "audio";
+  if (e === "pdf") return "pdf"; if (e === "md" || e === "markdown") return "md";
+  if (TXT_V.has(e) || (!e && TXT_NAMES.has(String(name).toLowerCase()))) return "text";
+  return null;
+}
+const pcv = $("#pcv"), pvBody = $("#pvBody"), pvName = $("#pvName"), pvPos = $("#pvPos"), pvZoom = $("#pvZoom"), pvFind = $("#pvFind"), pvQ = $("#pvQ"), pvHits = $("#pvHits");
+const PV = { list: [], i: 0, seq: 0, z: null, find: null };
+const fileUrl = path => `/_nx_ui/pc/file?path=${q(path)}`;
+function openPcViewer(p, it) {
+  PV.list = p.view.filter(x => !x.dir && viewKind(x.name)); PV.i = Math.max(0, PV.list.indexOf(it));
+  if (!PV.list.length) { PV.list = [it]; PV.i = 0; }
+  pcv.hidden = false; requestAnimationFrame(() => pcv.classList.add("on")); $("#pvClose").focus(); sfx("pane");
+  showPv();
+}
+function closePcViewer() {
+  pcv.classList.remove("on"); PV.seq++; $$("video,audio", pvBody).forEach(m => m.pause());
+  setTimeout(() => { pcv.hidden = true; pvBody.innerHTML = ""; }, 200);
+}
+async function showPv() {
+  const it = PV.list[PV.i], my = ++PV.seq, kind = viewKind(it.name);
+  pvName.textContent = it.name; pvPos.textContent = PV.list.length > 1 ? `${PV.i + 1} of ${PV.list.length}` : "";
+  $("#pvPrev").disabled = $("#pvNext").disabled = PV.list.length < 2;
+  pvZoom.hidden = kind !== "img"; pvFind.hidden = kind !== "text"; PV.z = null; PV.find = null; pvQ.value = ""; pvHits.textContent = "";
+  $$("video,audio", pvBody).forEach(m => m.pause());
+  pvBody.className = "vbody"; pvBody.innerHTML = '<div class="empty">Loading…</div>';
+  let path = it.path;
+  try { if (it.arc) path = await arcFile(it); } catch (e) { if (my === PV.seq) pvMsg(e.message); return; }
+  if (my !== PV.seq) return;
+  if (!path) { pvMsg("This item is protected. Open it again and type the password."); return; }
+  const url = fileUrl(path);
+  if (kind === "img") showImg(url, my);
+  else if (kind === "video") { pvBody.innerHTML = `<video controls autoplay src="${esc(url)}"></video>`; mediaFail(); }
+  else if (kind === "audio") { pvBody.innerHTML = `<div class="pvaudio"><div class="pvnote">♪</div><b>${esc(it.name)}</b><audio controls autoplay src="${esc(url)}"></audio></div>`; mediaFail(); }
+  else if (kind === "pdf") { pvBody.classList.add("pvpdf"); pvBody.innerHTML = `<iframe title="${esc(it.name)}" src="${esc(url)}"></iframe>`; }
+  else showText(url, kind, my, it.size);
+}
+function pvMsg(text) { pvBody.className = "vbody"; const d = document.createElement("div"); d.className = "empty"; d.textContent = text; pvBody.innerHTML = ""; pvBody.appendChild(d); }
+function mediaFail() { const m = $("video,audio", pvBody); if (m) m.addEventListener("error", () => pvMsg("Windows can't play this file in the window. Use Open with Windows."), { once: true }); }
+function pvStep(d) { if (PV.list.length < 2) return; PV.i = (PV.i + d + PV.list.length) % PV.list.length; showPv(); sfx("sel"); }
+
+/* pictures: wheel or + and − to zoom (around the pointer), drag to move, double-click for Fit or 100% */
+function showImg(url, my) {
+  const img = new Image(); img.alt = ""; img.draggable = false;
+  img.onerror = () => { if (my === PV.seq) pvMsg("This picture can't be shown here. Use Open with Windows."); };
+  img.onload = () => {
+    if (my !== PV.seq) return;
+    pvBody.className = "vbody pvstage"; pvBody.innerHTML = ""; pvBody.appendChild(img);
+    PV.z = { img, w: img.naturalWidth || 1, h: img.naturalHeight || 1, s: 1, x: 0, y: 0 }; zFit();
+  };
+  img.src = url;
+}
+function zFitScale() { const z = PV.z, r = pvBody.getBoundingClientRect(); return Math.min(1, (r.width - 48) / z.w, (r.height - 24) / z.h) || 1; }
+function zApply() { const z = PV.z; if (!z) return; z.img.style.width = z.w + "px"; z.img.style.height = z.h + "px"; z.img.style.transform = `translate(${z.x}px, ${z.y}px) scale(${z.s})`; $("#pvPct").textContent = Math.round(z.s * 100) + "%"; }
+function zFit() { const z = PV.z; if (!z) return; z.s = zFitScale(); z.x = z.y = 0; zApply(); }
+function zTo(s, cx, cy) {
+  const z = PV.z; if (!z) return; const r = pvBody.getBoundingClientRect();
+  s = Math.max(0.05, Math.min(16, s));
+  // Keep the point under the pointer still: positions are from the stage's centre.
+  const px = (cx === undefined ? r.width / 2 : cx - r.left) - r.width / 2, py = (cy === undefined ? r.height / 2 : cy - r.top) - r.height / 2;
+  z.x = px - (px - z.x) * s / z.s; z.y = py - (py - z.y) * s / z.s; z.s = s; zApply();
+}
+pvBody.addEventListener("wheel", e => { if (!PV.z) return; e.preventDefault(); zTo(PV.z.s * (e.deltaY < 0 ? 1.15 : 1 / 1.15), e.clientX, e.clientY); }, { passive: false });
+pvBody.addEventListener("dblclick", e => { if (!PV.z) return; const fit = zFitScale(); if (Math.abs(PV.z.s - fit) < 0.01) zTo(1, e.clientX, e.clientY); else zFit(); });
+pvBody.addEventListener("pointerdown", e => {
+  if (!PV.z || e.button !== 0) return; const z = PV.z, sx = e.clientX - z.x, sy = e.clientY - z.y;
+  pvBody.setPointerCapture(e.pointerId); pvBody.classList.add("drag");
+  const mv = ev => { z.x = ev.clientX - sx; z.y = ev.clientY - sy; zApply(); };
+  const up = () => { pvBody.classList.remove("drag"); pvBody.removeEventListener("pointermove", mv); pvBody.removeEventListener("pointerup", up); pvBody.removeEventListener("pointercancel", up); };
+  pvBody.addEventListener("pointermove", mv); pvBody.addEventListener("pointerup", up); pvBody.addEventListener("pointercancel", up);
+});
+pvZoom.addEventListener("click", e => { const z = e.target.closest("[data-z]")?.dataset.z; if (!z || !PV.z) return; if (z === "fit") zFit(); else zTo(PV.z.s * (z === "in" ? 1.25 : 0.8)); });
+window.addEventListener("resize", () => { if (PV.z && !pcv.hidden) zFit(); });
+
+/* text and code: the first 2 MB, with Find; Markdown is shown formatted */
+const TEXT_MAX = 2 * 1024 * 1024;
+function decodeText(buf) {
+  const b = new Uint8Array(buf);
+  if (b[0] === 0xFF && b[1] === 0xFE) return new TextDecoder("utf-16le").decode(b.subarray(2));
+  if (b[0] === 0xFE && b[1] === 0xFF) return new TextDecoder("utf-16be").decode(b.subarray(2));
+  if (b[0] === 0xEF && b[1] === 0xBB && b[2] === 0xBF) return new TextDecoder("utf-8").decode(b.subarray(3));
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(b); } catch (e) { return new TextDecoder("windows-1252").decode(b); }
+}
+async function showText(url, kind, my, size) {
+  let text;
+  try {
+    const r = await api(url, { raw: true, headers: { Range: `bytes=0-${TEXT_MAX - 1}` } });
+    text = decodeText(await r.arrayBuffer());
+  } catch (e) { if (my === PV.seq) pvMsg(e.message); return; }
+  if (my !== PV.seq) return;
+  const cut = size > TEXT_MAX ? `<div class="pvcut">Showing the first 2 MB of ${esc(fmtSize(size))}. Use Open with Windows for the rest.</div>` : "";
+  if (kind === "md") { pvBody.className = "vbody pvdoc scroll-y"; pvBody.innerHTML = cut + `<article class="md">${mdHTML(text)}</article>`; return; }
+  pvBody.className = "vbody pvdoc scroll-y"; pvBody.innerHTML = cut + `<pre class="pvtext"></pre>`;
+  PV.find = { text, pre: $(".pvtext", pvBody), marks: [], at: -1 }; PV.find.pre.textContent = text;
+}
+function runFind(step) {
+  const f = PV.find; if (!f) return; const qy = pvQ.value;
+  if (step === undefined) {
+    if (!qy) { f.pre.textContent = f.text; f.marks = []; pvHits.textContent = ""; return; }
+    const low = f.text.toLowerCase(), ql = qy.toLowerCase(); let h = "", i = 0, n = 0;
+    for (let j = low.indexOf(ql); j >= 0 && n < 5000; j = low.indexOf(ql, j + ql.length)) { h += esc(f.text.slice(i, j)) + `<mark>${esc(f.text.slice(j, j + ql.length))}</mark>`; i = j + ql.length; n++; }
+    f.pre.innerHTML = h + esc(f.text.slice(i)); f.marks = $$("mark", f.pre); f.at = f.marks.length ? 0 : -1;
+  } else if (f.marks.length) f.at = (f.at + step + f.marks.length) % f.marks.length;
+  f.marks.forEach((m, k) => m.classList.toggle("cur", k === f.at));
+  if (f.at >= 0) f.marks[f.at].scrollIntoView({ block: "center" });
+  pvHits.textContent = qy ? (f.marks.length ? `${f.at + 1} of ${f.marks.length}${f.marks.length >= 5000 ? "+" : ""}` : "No matches") : "";
+}
+let findT = 0;
+pvQ.addEventListener("input", () => { clearTimeout(findT); findT = setTimeout(() => runFind(), 160); });
+pvQ.addEventListener("keydown", e => { e.stopPropagation(); if (e.key === "Enter") { e.preventDefault(); runFind(e.shiftKey ? -1 : 1); } if (e.key === "Escape") { pvQ.value = ""; runFind(); pvQ.blur(); } });
+pvFind.addEventListener("click", e => { const d = e.target.closest("[data-f]")?.dataset.f; if (d) { e.preventDefault(); runFind(+d); } });
+// Markdown: everything is escaped first, so a file can only add the formatting below. Links show
+// their address and don't open, so a file can't send the window anywhere.
+function mdInline(s) {
+  return s
+    .replace(/`([^`]+)`/g, (m, c) => `<code>${c}</code>`)
+    .replace(/!\[([^\]]*)\]\(([^)\s]+)[^)]*\)/g, (m, a) => `<span class="mdimg">[${a || "picture"}]</span>`)
+    .replace(/\[([^\]]+)\]\(([^)\s]+)[^)]*\)/g, (m, t, u) => `<span class="mdl" title="${u}">${t}</span>`)
+    .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>").replace(/__([^_]+)__/g, "<b>$1</b>")
+    .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<i>$2</i>").replace(/(^|\W)_([^_\s][^_]*)_(?=\W|$)/g, "$1<i>$2</i>")
+    .replace(/~~([^~]+)~~/g, "<s>$1</s>");
+}
+function mdHTML(src) {
+  const L = esc(src).replace(/\r\n?/g, "\n").split("\n"); let h = "", para = [], list = null, i = 0;
+  const flushP = () => { if (para.length) { h += `<p>${mdInline(para.join(" "))}</p>`; para = []; } };
+  const flushL = () => { if (list) { h += `<${list.t}>${list.items.map(x => `<li>${mdInline(x)}</li>`).join("")}</${list.t}>`; list = null; } };
+  const cells = r => r.replace(/^\s*\|/, "").replace(/\|\s*$/, "").split("|").map(c => mdInline(c.trim()));
+  while (i < L.length) {
+    const ln = L[i];
+    if (/^\s*```/.test(ln)) { flushP(); flushL(); const code = []; i++; while (i < L.length && !/^\s*```/.test(L[i])) code.push(L[i++]); i++; h += `<pre><code>${code.join("\n")}</code></pre>`; continue; }
+    let m;
+    if ((m = ln.match(/^(#{1,6})\s+(.*)$/))) { flushP(); flushL(); h += `<h${m[1].length}>${mdInline(m[2].replace(/\s#+\s*$/, ""))}</h${m[1].length}>`; i++; continue; }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(ln)) { flushP(); flushL(); h += "<hr>"; i++; continue; }
+    if (/^\s*\|.*\|\s*$/.test(ln) && i + 1 < L.length && /^\s*\|?\s*:?-{2,}/.test(L[i + 1])) {
+      flushP(); flushL(); const head = cells(ln); i += 2; const rows = [];
+      while (i < L.length && /^\s*\|/.test(L[i])) rows.push(cells(L[i++]));
+      h += `<table><thead><tr>${head.map(c => `<th>${c}</th>`).join("")}</tr></thead><tbody>${rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody></table>`; continue;
+    }
+    if ((m = ln.match(/^\s*&gt;\s?(.*)$/))) { flushP(); flushL(); const q2 = [m[1]]; i++; while (i < L.length && (m = L[i].match(/^\s*&gt;\s?(.*)$/))) { q2.push(m[1]); i++; } h += `<blockquote>${mdInline(q2.join(" "))}</blockquote>`; continue; }
+    if ((m = ln.match(/^\s*([-*+]|\d+[.)])\s+(.*)$/))) { flushP(); const t = /\d/.test(m[1]) ? "ol" : "ul"; if (list && list.t !== t) flushL(); if (!list) list = { t, items: [] }; list.items.push(m[2].replace(/^\[( |x)\]\s/i, (s, x) => (x.trim() ? "☑ " : "☐ "))); i++; continue; }
+    if (!ln.trim()) { flushP(); flushL(); i++; continue; }
+    if (list && /^\s{2,}\S/.test(ln)) { list.items[list.items.length - 1] += " " + ln.trim(); i++; continue; }
+    flushL(); para.push(ln.trim()); i++;
+  }
+  flushP(); flushL(); return h;
+}
+$("#pvClose").onclick = closePcViewer;
+$("#pvPrev").onclick = () => pvStep(-1); $("#pvNext").onclick = () => pvStep(1);
+$("#pvWin").onclick = () => { const it = PV.list[PV.i]; if (it) openWithWindows(it); };
+document.addEventListener("keydown", e => {
+  if (pcv.hidden || !pwEl.hidden) return;
+  if (e.key === "Escape") { e.preventDefault(); closePcViewer(); return; }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f" && !pvFind.hidden) { e.preventDefault(); pvQ.focus(); pvQ.select(); return; }
+  if (e.target.closest && e.target.closest("input,textarea")) return;
+  if (e.key === "ArrowRight") { e.preventDefault(); pvStep(1); } else if (e.key === "ArrowLeft") { e.preventDefault(); pvStep(-1); }
+  else if (PV.z && (e.key === "+" || e.key === "=")) zTo(PV.z.s * 1.25); else if (PV.z && e.key === "-") zTo(PV.z.s * 0.8); else if (PV.z && e.key === "0") zFit();
+}, true);
+
+/* tools: Compare folders and Find duplicate files, shown in their own panel */
+const toolEl = $("#tool"), tlBody = $("#tlBody"), tlActs = $("#tlActs");
+function openTool(title) { $("#tlName").textContent = title; tlActs.innerHTML = ""; tlBody.innerHTML = '<div class="empty">Working…</div>'; toolEl.hidden = false; requestAnimationFrame(() => toolEl.classList.add("on")); $("#tlClose").focus(); }
+function closeTool() { toolEl.classList.remove("on"); setTimeout(() => { toolEl.hidden = true; tlBody.innerHTML = ""; }, 200); }
+$("#tlClose").onclick = closeTool;
+document.addEventListener("keydown", e => { if (!toolEl.hidden && pcv.hidden && pwEl.hidden && scrim.hidden && e.key === "Escape") closeTool(); });
+const tlRow = (icon, name, meta) => `<div class="trow"><div class="tic">${icon}</div><div class="tnm"><div>${esc(name)}</div><div class="meta">${esc(meta)}</div></div></div>`;
+async function compareFolders(p, o) {
+  if (!realPath(p) || !realPath(o)) return;
+  const A = paneLabel(p), B = paneLabel(o);
+  openTool(`Compare ${A} and ${B}`);
+  let r; try { r = await api(`/_nx_ui/pc/compare?a=${q(p.path)}&b=${q(o.path)}`); } catch (e) { tlBody.innerHTML = ""; const d = document.createElement("div"); d.className = "empty"; d.textContent = e.message; tlBody.appendChild(d); return; }
+  const ic = it => it.dir ? SVG.folder : badgeHTML(ext(it.rel));
+  const why = d => d.why === "kind" ? "A folder on one side, a file on the other" : d.why === "size" ? `${fmtSize(d.a_size)} in ${A}, ${fmtSize(d.b_size)} in ${B}` : `Modified ${fmtDate(d.a_mtime)} in ${A}, ${fmtDate(d.b_mtime)} in ${B}`;
+  const sec = (title, n, rows) => `<section class="tsec"><h4>${esc(title)} <span>${n}</span></h4>${rows || '<div class="meta tnone">None</div>'}</section>`;
+  const c = r.counts;
+  tlBody.innerHTML = `<div class="tsum">${c.only_a + c.only_b + r.differ.length === 0 ? "These folders match." : `${r.differ.length} different, ${c.only_a} only in ${esc(A)}, ${c.only_b} only in ${esc(B)}, ${c.same} the same.`}${r.truncated ? " These folders are very large, so not everything was compared." : ""}</div>`
+    + sec("Different", r.differ.length, r.differ.map(d => tlRow(ic(d), d.rel, why(d))).join(""))
+    + sec(`Only in ${A}`, c.only_a, r.only_a.map(i => tlRow(ic(i), i.rel, i.dir ? "Folder" : `${fmtSize(i.size)} · ${fmtDate(i.mtime)}`)).join(""))
+    + sec(`Only in ${B}`, c.only_b, r.only_b.map(i => tlRow(ic(i), i.rel, i.dir ? "Folder" : `${fmtSize(i.size)} · ${fmtDate(i.mtime)}`)).join(""));
+}
+async function findDuplicates(p) {
+  if (!realPath(p)) return;
+  const id = await startJob("/_nx_ui/pc/duplicates", { path: p.path }, "Couldn't look for duplicates");
+  if (!id) return;
+  toast("ok", `Looking for duplicate files in ${paneLabel(p)}…`);
+  const t = await onJobEnd(id);
+  if (!t || t.state !== "done" || !t.result) return;
+  showDuplicates(p, t.result);
+}
+function showDuplicates(p, r) {
+  openTool(`Duplicates in ${paneLabel(p)}`);
+  if (!r.groups.length) { tlBody.innerHTML = `<div class="empty">No duplicate files here. ${r.checked} files checked.</div>`; return; }
+  tlActs.innerHTML = `<button class="btn gray sm" id="dpAuto">Tick all but the newest</button><button class="btn red sm" id="dpDel" disabled>Move to Recycle Bin</button>`;
+  tlBody.innerHTML = `<div class="tsum">${r.group_count} sets of identical files. Removing the extra copies frees ${fmtSize(r.wasted)}.${r.truncated ? " Only the largest 1,000 sets are shown." : ""} Tick the copies you don't need.</div>`
+    + r.groups.map((g, gi) => `<section class="tsec dgrp"><h4>${g.files.length} copies <span>${esc(fmtSize(g.size))} each</span></h4>${g.files.map((f, fi) => `<label class="trow dfile"><input type="checkbox" data-g="${gi}" data-f="${fi}"><div class="tic">${badgeHTML(ext(f.name))}</div><div class="tnm"><div>${esc(f.name)}</div><div class="meta">${esc(f.folder)} · ${esc(fmtDate(f.mtime))}</div></div></label>`).join("")}</section>`).join("");
+  const boxes = () => $$("input[type=checkbox]", tlBody);
+  const upd = () => { const n = boxes().filter(b => b.checked && !b.disabled).length; const b = $("#dpDel"); b.disabled = !n; b.textContent = n ? `Move ${n} to Recycle Bin` : "Move to Recycle Bin"; };
+  tlBody.onchange = upd;
+  $("#dpAuto").onclick = () => { boxes().forEach(b => { if (!b.disabled) b.checked = +b.dataset.f > 0; }); upd(); };
+  $("#dpDel").onclick = async () => {
+    const picked = boxes().filter(b => b.checked && !b.disabled);
+    const groups = new Map(); picked.forEach(b => groups.set(+b.dataset.g, (groups.get(+b.dataset.g) || 0) + 1));
+    for (const [gi, n] of groups) { const left = boxes().filter(b => +b.dataset.g === gi && !b.disabled).length; if (n >= left) { toast("warn", "Keep at least one copy in each set."); sfx("error"); return; } }
+    const files = picked.map(b => r.groups[+b.dataset.g].files[+b.dataset.f]);
+    if (!(await confirmDlg(`Move ${files.length === 1 ? `“${files[0].name}”` : files.length + " files"} to the Recycle Bin?`, "You can restore them from the Recycle Bin later.", "Move"))) return;
+    try {
+      await api("/_nx_ui/pc/delete", { method: "POST", json: { paths: files.map(f => f.path), permanent: false } });
+      picked.forEach(b => { b.checked = false; b.disabled = true; b.closest(".trow").classList.add("gone2"); });
+      sfx("fDelete"); upd(); P.forEach(x => { if (realPath(x)) refresh(x); });
+    } catch (e) { fail(e, "Couldn't move them"); }
+  };
+}
 
 })();

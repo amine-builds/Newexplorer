@@ -691,6 +691,10 @@ fn handle_ui_connection(
         let r = crate::pc_files::receive_upload(&head, &mut reader);
         return write_reply(&mut writer, r);
     }
+    if (head.method == "GET" || head.method == "HEAD") && head.path == "/_nx_ui/pc/file" {
+        let _ = read_small_body(&mut reader, &head);
+        return crate::viewer::serve_file(&head, &mut writer);
+    }
     if head.path.starts_with("/_nx_ui/pc/") {
         let body = read_small_body(&mut reader, &head)?;
         let r = crate::pc_files::route(&head, &body, &ui.jobs);

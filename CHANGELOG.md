@@ -6,6 +6,14 @@
 
 Build 56 (1.0.56) was merged into `main` on 13 Dec 2026, bringing in builds 36 to 56. Each of those builds is kept as a git tag (`build36`, `build37`, `build39`, `build40` … `build56`).
 
+### 1.0.62 (build 62)
+
+- Windows: double-click a picture, video, song, PDF, Markdown or text file to see it inside the app. Pictures zoom with the mouse wheel and drag; ← → go to the next file; Ctrl+F finds words in text and code. **Open with Windows** is still there, and Office files still open in their own app.
+- Windows: ZIP, 7Z, RAR, TAR and TGZ archives open like a folder (read-only). Open a file inside, or extract the ones you pick to the other pane, next to the archive, or by dragging them across. Protected ZIP and 7Z archives ask for their password.
+- Windows: an ISO file opens as its own drive; ⋯ → **Eject ISO** closes it.
+- Windows: ⋯ → **Compare with** the other pane shows what's only on one side and what's different.
+- Windows: ⋯ → **Find duplicate files** lists identical files, and you choose which copies go to the Recycle Bin.
+
 ### 1.0.61 (build 61)
 
 - iPhone: pinch the grid, or ⋯ → **Grid size**, to show 2 to 6 tiles per row. Each pane remembers its choice; 3 stays the default.

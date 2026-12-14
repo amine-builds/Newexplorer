@@ -17,6 +17,7 @@ use crate::crypto::{Crc32, Sha256};
 use crate::jobs::{Choice, Conflict, Job, SharedJobs};
 use crate::protocol::{stream_request_body, HttpRequestHead};
 
+#[derive(Debug)]
 pub struct Reply {
     pub code: u16,
     pub content_type: &'static str,
@@ -24,20 +25,23 @@ pub struct Reply {
 }
 
 impl Reply {
-    fn json(v: Value) -> Self {
+    pub(crate) fn json(v: Value) -> Self {
         Reply { code: 200, content_type: "application/json; charset=utf-8", body: v.to_string().into_bytes() }
     }
-    fn err(code: u16, msg: impl Into<String>) -> Self {
+    pub(crate) fn err(code: u16, msg: impl Into<String>) -> Self {
         Reply { code, content_type: "text/plain; charset=utf-8", body: msg.into().into_bytes() }
     }
     pub fn reason(&self) -> &'static str {
         match self.code {
             200 => "OK",
+            206 => "Partial Content",
             400 => "Bad Request",
+            401 => "Unauthorized",
             403 => "Forbidden",
             404 => "Not Found",
             409 => "Conflict",
             415 => "Unsupported Media Type",
+            416 => "Range Not Satisfiable",
             _ => "Internal Server Error",
         }
     }
@@ -56,7 +60,7 @@ pub fn open_repo_page() -> Reply {
     Reply::json(json!({ "ok": true, "url": REPO_URL }))
 }
 
-fn io_reply(e: io::Error, what: &str) -> Reply {
+pub(crate) fn io_reply(e: io::Error, what: &str) -> Reply {
     let msg = match e.kind() {
         io::ErrorKind::NotFound => format!("{what}: it isn't there any more."),
         io::ErrorKind::PermissionDenied => format!("{what}: Windows doesn't allow it here."),
@@ -79,7 +83,7 @@ pub fn epoch(t: io::Result<SystemTime>) -> f64 {
         .unwrap_or(0.0)
 }
 
-fn shown(p: &Path) -> String {
+pub(crate) fn shown(p: &Path) -> String {
     strip_verbatim_prefix(p)
 }
 
@@ -132,7 +136,7 @@ fn media_folders() -> Vec<PathBuf> {
 /// keeps old link folders in Documents and the user folder, marked hidden and system, and refuses
 /// to open them by those names on purpose; Explorer hides them. "My Music", "My Pictures" and
 /// "My Videos" still show, and open the real folder they point to (build 56).
-fn entry_hidden(path: &Path, meta: &fs::Metadata, name: &str) -> bool {
+pub(crate) fn entry_hidden(path: &Path, meta: &fs::Metadata, name: &str) -> bool {
     let own_hidden = fs::symlink_metadata(path).map(|own| is_hidden(&own, name)).unwrap_or(false);
     if own_hidden {
         if let Some(target) = link_folder_target(path, meta) {
@@ -146,7 +150,7 @@ fn entry_hidden(path: &Path, meta: &fs::Metadata, name: &str) -> bool {
 }
 
 /// Our own half-copied files: never listed.
-fn is_temp(name: &str) -> bool {
+pub(crate) fn is_temp(name: &str) -> bool {
     name.starts_with(".NX-")
 }
 
@@ -169,15 +173,15 @@ fn entry_json(path: &Path, meta: &fs::Metadata) -> Value {
     v
 }
 
-fn arg<'a>(head: &'a HttpRequestHead, k: &str) -> &'a str {
+pub(crate) fn arg<'a>(head: &'a HttpRequestHead, k: &str) -> &'a str {
     head.query.get(k).map(|s| s.as_str()).unwrap_or("")
 }
 
-fn body_json(body: &[u8]) -> Option<Value> {
+pub(crate) fn body_json(body: &[u8]) -> Option<Value> {
     serde_json::from_slice(body).ok()
 }
 
-fn str_list(v: &Value, k: &str) -> Vec<String> {
+pub(crate) fn str_list(v: &Value, k: &str) -> Vec<String> {
     v.get(k)
         .and_then(|a| a.as_array())
         .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
@@ -1134,7 +1138,7 @@ pub fn worth_deflating(name: &str) -> bool {
     !matches!(ext.as_str(), "zip" | "7z" | "rar" | "gz" | "jpg" | "jpeg" | "heic" | "png" | "gif" | "webp" | "mp4" | "mov" | "m4v" | "mp3" | "m4a" | "aac" | "mkv" | "avi" | "docx" | "xlsx" | "pptx")
 }
 
-fn stop_err() -> io::Error {
+pub(crate) fn stop_err() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "Cancelled")
 }
 
@@ -1279,7 +1283,7 @@ fn cp437(b: u8) -> char {
 }
 
 /// A path inside the ZIP made safe: no drive letters, no "..", no reserved names.
-fn safe_parts(name: &str) -> Option<Vec<String>> {
+pub(crate) fn safe_parts(name: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     for part in name.replace('\\', "/").split('/') {
         if part.is_empty() || part == "." {
@@ -1293,7 +1297,7 @@ fn safe_parts(name: &str) -> Option<Vec<String>> {
     (!out.is_empty()).then_some(out)
 }
 
-fn dos_to_system(time: u16, date: u16) -> Option<SystemTime> {
+pub(crate) fn dos_to_system(time: u16, date: u16) -> Option<SystemTime> {
     let y = 1980 + (date >> 9) as i64;
     let m = ((date >> 5) & 0xF) as i64;
     let d = (date & 0x1F) as i64;
@@ -1409,8 +1413,16 @@ pub fn route(head: &HttpRequestHead, body: &[u8], jobs: &SharedJobs) -> Reply {
         Ok(v) => Reply::json(v),
         Err(e) => e,
     };
+    if sub.starts_with("archive/") || sub.starts_with("iso/") {
+        return crate::archive::route(head.method.as_str(), sub, head, body, jobs);
+    }
     match (head.method.as_str(), sub) {
         ("GET", "roots") => Reply::json(roots_json()),
+        ("GET", "compare") => ok(crate::tools::compare(Path::new(arg(head, "a")), Path::new(arg(head, "b")), Duration::from_secs(30))),
+        ("POST", "duplicates") => {
+            let v = b();
+            ok(crate::tools::start_duplicates(jobs, bpath(&v, "path")))
+        }
         ("GET", "list") => match list_json(&path(), arg(head, "hidden") == "1") {
             Ok(v) => Reply::json(v),
             Err(e) => io_reply(e, "Couldn't open the folder"),
@@ -1548,6 +1560,32 @@ pub fn ui_settings_route(head: &HttpRequestHead, body: &[u8], file: Option<&Path
 /// Lets other modules start jobs with the same registry.
 pub fn new_jobs() -> SharedJobs {
     Arc::new(crate::jobs::Jobs::default())
+}
+
+/// A request head for tests.
+#[cfg(test)]
+pub fn tests_head(method: &str, path: &str, q: &[(&str, &str)]) -> HttpRequestHead {
+    HttpRequestHead {
+        method: method.into(),
+        path: path.into(),
+        query: q.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        version: "HTTP/1.1".into(),
+        headers: std::collections::HashMap::new(),
+    }
+}
+
+/// Waits for a job to end (tests only).
+#[cfg(test)]
+pub fn tests_wait(jobs: &SharedJobs, id: &str) -> Value {
+    for _ in 0..1000 {
+        let v: Value = serde_json::from_str(&jobs.json()).unwrap();
+        let j = v["jobs"].as_array().unwrap().iter().find(|j| j["id"] == id).cloned().unwrap();
+        if matches!(j["state"].as_str(), Some("done" | "failed" | "cancelled" | "conflict")) {
+            return j;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("job didn't finish");
 }
 
 #[cfg(test)]
