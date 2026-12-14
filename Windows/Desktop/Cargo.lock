@@ -1920,7 +1920,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "newexplorer-companion-desktop"
-version = "1.0.56"
+version = "1.0.57"
 dependencies = [
  "raw-window-handle",
  "serde_json",

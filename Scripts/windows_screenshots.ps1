@@ -53,14 +53,20 @@ function Shot($name) {
   Write-Host "Saved $name.png ($w x $h)"
 }
 
-# 1. Install for the current user, silently, without Start with Windows.
+# 1. Install silently, without Start with Windows. Since build 57 it goes to Program Files (the runner
+#    is an administrator, so there is no prompt). Run setup twice: the second run is an update.
 $setup = Get-Item 'output-companion/NewExplorer-Companion-Setup.exe'
-$p = Start-Process $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS=""' -PassThru -Wait
-if ($p.ExitCode -ne 0) { throw "Setup failed with code $($p.ExitCode)" }
-$app = Join-Path $env:LOCALAPPDATA 'Programs\NewExplorer Companion'
+foreach ($run in 'install', 'update') {
+  $p = Start-Process $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS=""' -PassThru -Wait
+  if ($p.ExitCode -ne 0) { throw "Setup ($run) failed with code $($p.ExitCode)" }
+}
+$app = Join-Path $env:ProgramFiles 'NewExplorer Companion'
 foreach ($f in 'NewExplorerCompanion.exe', 'newexplorer-companion.exe') {
   if (-not (Test-Path (Join-Path $app $f))) { throw "$f was not installed" }
 }
+if (Test-Path (Join-Path $env:LOCALAPPDATA 'Programs\NewExplorer Companion')) { throw 'Setup left a copy in AppData' }
+$run = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name NewExplorerCompanion -ErrorAction SilentlyContinue
+if ($run) { throw 'Start with Windows was unticked, but its entry is there' }
 Write-Host "Installed to $app"
 
 # 2. A stand-in iPhone and the engine talking to it over loopback instead of USB.

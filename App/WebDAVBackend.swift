@@ -1274,7 +1274,8 @@ final class WebDAVSession: @unchecked Sendable {
     /// Returns true when the PC said it restarts by itself.
     func installCompanionUpdate(_ exe: Data, version: String) async throws -> Bool {
         let digest = SHA256.hash(data: exe).map { String(format: "%02x", $0) }.joined()
-        var req = makeRequest(url: companionAPIURL("companion/update"), method: "POST", timeout: 120)
+        // Build 57: a PC Companion in Program Files waits up to 2 minutes for Yes on its administrator prompt.
+        var req = makeRequest(url: companionAPIURL("companion/update"), method: "POST", timeout: 180)
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         req.setValue(version, forHTTPHeaderField: "X-Companion-Version")
         req.setValue(digest, forHTTPHeaderField: "X-Content-SHA256")

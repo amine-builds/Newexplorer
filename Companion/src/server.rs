@@ -22,7 +22,8 @@ use crate::protocol::{
     HttpRequestHead, JsonVal,
 };
 use crate::self_update::{
-    install, is_newer, parse_version, schedule_restart, validate_upload, SelfUpdateTarget,
+    install, install_with_elevation, is_newer, needs_elevation, parse_version, schedule_restart,
+    validate_upload, Elevation, SelfUpdateTarget, ELEVATION_WAIT,
     UpdateError, MAX_UPDATE_BYTES,
 };
 use crate::phone_tunnel::{self, SharedPhoneTunnels};
@@ -1228,22 +1229,49 @@ fn handle_companion_update(
     if let Err(UpdateError::Rejected(code, msg)) = validate_upload(&bytes, &version, &expected, &actual) {
         return refuse(writer, code, "Rejected", &msg);
     }
-    let staged = match target.staging_path() {
-        Ok(p) => p,
-        Err(e) => return refuse(writer, 500, "Internal Server Error", &format!("Couldn't stage the update: {e}")),
-    };
-    if let Err(e) = fs::write(&staged, &bytes) {
-        let _ = fs::remove_file(&staged);
-        return refuse(writer, 500, "Internal Server Error", &format!("Couldn't save the update: {e}"));
-    }
-    if let Err(e) = install(&target, &staged) {
-        let _ = fs::remove_file(&staged);
-        return refuse(
-            writer,
-            500,
-            "Internal Server Error",
-            &format!("Couldn't replace the Companion: {e}"),
-        );
+    if target.relaunch && needs_elevation(&target) {
+        // Build 57: installed in Program Files. Windows asks for administrator rights on the PC.
+        crate::nxlog::log(&format!("Update: {version} from the iPhone waits for Yes on the administrator prompt"));
+        let outcome = install_with_elevation(&target, &bytes, &version, &actual, ELEVATION_WAIT);
+        crate::nxlog::log(&format!("Update: administrator prompt answer: {outcome:?}"));
+        match outcome {
+            Elevation::Installed => {}
+            Elevation::Declined => {
+                return refuse(
+                    writer,
+                    409,
+                    "Conflict",
+                    "The PC Companion wasn't updated because No was clicked on the administrator prompt on the PC. Nothing was changed. Try again and click Yes on the PC.",
+                )
+            }
+            Elevation::NoAnswer => {
+                return refuse(
+                    writer,
+                    409,
+                    "Conflict",
+                    "The PC Companion wasn't updated because nobody clicked Yes on the administrator prompt on the PC within 2 minutes. Nothing was changed. Try again and click Yes on the PC.",
+                )
+            }
+            Elevation::Failed(msg) => return refuse(writer, 500, "Internal Server Error", &msg),
+        }
+    } else {
+        let staged = match target.staging_path() {
+            Ok(p) => p,
+            Err(e) => return refuse(writer, 500, "Internal Server Error", &format!("Couldn't stage the update: {e}")),
+        };
+        if let Err(e) = fs::write(&staged, &bytes) {
+            let _ = fs::remove_file(&staged);
+            return refuse(writer, 500, "Internal Server Error", &format!("Couldn't save the update: {e}"));
+        }
+        if let Err(e) = install(&target, &staged) {
+            let _ = fs::remove_file(&staged);
+            return refuse(
+                writer,
+                500,
+                "Internal Server Error",
+                &format!("Couldn't replace the Companion: {e}"),
+            );
+        }
     }
     let body = format!(
         "{{\"ok\":true,\"version\":{},\"sha256\":{},\"restarting\":{}}}",

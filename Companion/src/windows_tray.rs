@@ -205,11 +205,23 @@ mod win {
 
     /// Opens the native NewExplorer Companion window that the installer puts beside this engine, or the
     /// built-in web window when it isn't there (the portable .exe on its own).
+    /// Build 57: the log records which window opened, or why the new one didn't start, because the
+    /// old window once opened from the tray with no visible cause.
     pub fn open_dashboard(url: &str) {
-        if let Some(app) = native_app_path() {
-            if std::process::Command::new(&app).arg("--ui-url").arg(url).spawn().is_ok() {
-                return;
-            }
+        match native_app_path() {
+            Some(app) => match std::process::Command::new(&app).arg("--ui-url").arg(url).spawn() {
+                Ok(_) => {
+                    crate::nxlog::log(&format!("Window: opened the new window ({})", app.display()));
+                    return;
+                }
+                Err(e) => crate::nxlog::log(&format!(
+                    "Window: the new window ({}) didn't start: {e}. Opening the old window instead.",
+                    app.display()
+                )),
+            },
+            None => crate::nxlog::log(
+                "Window: NewExplorerCompanion.exe isn't beside the engine. Opening the old window.",
+            ),
         }
         crate::desktop_window::show(url);
     }

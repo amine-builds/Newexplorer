@@ -2745,4 +2745,16 @@ mod tests {
         dav_stop.store(true, Ordering::SeqCst);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// Build 57: at 1000 px and wider an earlier rule sets `body { align-items: start }`. The later
+    /// one-column body rule must stretch its children again, or the header, page and transfer bar
+    /// stay only as wide as their contents and leave an empty grey strip on the right.
+    #[test]
+    fn old_window_body_stretches_full_width() {
+        let start = WEB_UI_HTML
+            .rfind("body { display: flex; flex-direction: column;")
+            .expect("one-column body rule");
+        let rule = &WEB_UI_HTML[start..start + WEB_UI_HTML[start..].find('}').unwrap()];
+        assert!(rule.contains("align-items: stretch"), "{rule}");
+    }
 }

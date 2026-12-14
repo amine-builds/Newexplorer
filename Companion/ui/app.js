@@ -285,20 +285,25 @@ const devNote = $("#devNote"), DEV_NOTE = devNote.textContent;
 const pinRow = $("#pinRow"), pinIn = $("#pinIn"), pinMsg = $("#pinMsg"), PIN_MSG = pinMsg.textContent;
 let conn = null, ST = null, lostT = 0, everConnected = false;
 function swapText(el, txt) { if (!el || el.textContent === txt) return; el.classList.add("out"); setTimeout(() => { el.textContent = txt; el.classList.remove("out"); }, 160); }
-const CONN_T = { wifi: ["Connected · Wi-Fi", "Connected over Wi-Fi"], usb: ["Connected · USB", "Connected over USB"], off: ["Not connected", "Not connected"], warn: ["Reconnecting…", "Reconnecting…"], lock: ["Waiting for PIN", "Enter the PIN"] };
+const CONN_T = { wifi: ["Connected · Wi-Fi", "Connected over Wi-Fi"], usb: ["Connected · USB", "Connected over USB"], off: ["Not connected", "Not connected"], warn: ["Reconnecting…", "Reconnecting…"], lock: ["Waiting for PIN", "Enter the PIN"], share: ["Using shared folder · Wi-Fi", "Using shared folder · Wi-Fi"] };
+// Build 57: the iPhone is using this PC's shared folder over Wi-Fi, but it hasn't connected so the
+// PC can browse it (Let my PC browse over Wi-Fi is off on the iPhone). Photos and iPhone Files stay locked.
+const SHARE_NOTE = "To see its photos and files here, turn on Let my PC browse over Wi-Fi on the iPhone.";
+const offLike = s => s === "off" || s === "share";
+const sharing = st => !!(st && st.wifi_visitors && st.wifi_visitors.length);
 function setConn(state, sound) {
   const was = conn; conn = state; clearTimeout(lostT);
   const T = CONN_T[state];
   swapText(chip, T[0]); pillConn = T[1]; if (!pillBusy) swapText(pillTxt, T[1]); const dm = $("#drives .drive.iphone .meta"); if (dm) swapText(dm, T[1]);
   const warn = state === "warn" || state === "lock";
-  chip.classList.toggle("chip-off", state === "off"); chip.classList.toggle("chip-warn", warn);
-  pill.classList.toggle("pill-off", state === "off"); pill.classList.toggle("pill-warn", warn);
-  ws.classList.toggle("conn-off", state === "off"); ws.classList.toggle("conn-warn", warn);
+  chip.classList.toggle("chip-off", offLike(state)); chip.classList.toggle("chip-warn", warn);
+  pill.classList.toggle("pill-off", offLike(state)); pill.classList.toggle("pill-warn", warn);
+  ws.classList.toggle("conn-off", offLike(state)); ws.classList.toggle("conn-warn", warn);
   swapText(btnUsb.firstElementChild, state === "usb" ? "Switch to Wi-Fi" : "Switch to USB");
-  swapText(btnDisc.firstElementChild, state === "off" || state === "lock" ? "Connect" : "Disconnect");
+  swapText(btnDisc.firstElementChild, offLike(state) || state === "lock" ? "Connect" : "Disconnect");
   btnUsb.disabled = !(state === "wifi" || state === "usb");
-  btnDisc.disabled = state === "off" || state === "warn";
-  devNote.textContent = state === "off" ? "Open NewExplorer on your iPhone, then connect it with a cable or over Wi-Fi." : state === "lock" ? "Enter the PIN to see your photos and files here." : state === "warn" ? "The iPhone stopped answering. Waiting for it to come back." : DEV_NOTE;
+  btnDisc.disabled = offLike(state) || state === "warn";
+  devNote.textContent = state === "share" ? SHARE_NOTE : state === "off" ? "Open NewExplorer on your iPhone, then connect it with a cable or over Wi-Fi." : state === "lock" ? "Enter the PIN to see your photos and files here." : state === "warn" ? "The iPhone stopped answering. Waiting for it to come back." : DEV_NOTE;
   const showPin = state === "lock";
   if (showPin && pinRow.hidden) { pinRow.hidden = false; anim(pinRow, [{ opacity: 0, transform: "translateY(-6px)" }, { opacity: 1, transform: "none" }], 260); }
   if (!showPin) pinRow.hidden = true;
@@ -344,7 +349,7 @@ function lockPanels() {
     l.hidden = ok;
     $("[data-lock-pin]", l).hidden = conn !== "lock";
     $("[data-lock-t]", l).textContent = conn === "lock" ? "Enter the PIN from your iPhone" : "Connect your iPhone";
-    $("[data-lock-p]", l).textContent = conn === "lock" ? "NewExplorer on your iPhone shows the PIN in PC Connection." : conn === "warn" ? "The iPhone stopped answering. Waiting for it to come back." : "Open NewExplorer on your iPhone and connect it by cable or over Wi-Fi.";
+    $("[data-lock-p]", l).textContent = conn === "lock" ? "NewExplorer on your iPhone shows the PIN in PC Connection." : conn === "warn" ? "The iPhone stopped answering. Waiting for it to come back." : conn === "share" ? SHARE_NOTE : "Open NewExplorer on your iPhone and connect it by cable or over Wi-Fi.";
   });
   $("#phTools").classList.toggle("dis", !ok); $("#fiTools").classList.toggle("dis", !ok);
   $("#phScroll").hidden = !ok; $("[data-files]").hidden = !ok;
@@ -362,7 +367,7 @@ async function pollStatus() {
   const present = st.usb_state === "connected";
   if (first) {
     swLan.checked = !!st.lan_enabled; swAuto.checked = !!st.autostart;
-    setConn(!present ? "off" : !st.pin_set ? "lock" : linkOf(st));
+    setConn(!present ? (sharing(st) ? "share" : "off") : !st.pin_set ? "lock" : linkOf(st));
     everConnected = present; connInfo(); return;
   }
   if (prev.lan_enabled !== st.lan_enabled) swLan.checked = !!st.lan_enabled;
@@ -372,14 +377,17 @@ async function pollStatus() {
     everConnected = true;
     const want = !st.pin_set ? "lock" : linkOf(st);
     if (want === conn) return;
-    if (conn === "off" || conn === "warn") setConn(want, want === "lock" ? ["connected"] : ["connected", want]);
+    if (offLike(conn) || conn === "warn") setConn(want, want === "lock" ? ["connected"] : ["connected", want]);
     else if (want === "lock") setConn("lock");
     else if (conn === "lock") setConn(want, ["connected", want]);
     else setConn(want, ["method", want]);
-  } else if (conn !== "off" && conn !== "warn") {
+  } else if (offLike(conn)) {
+    const want = sharing(st) ? "share" : "off";
+    if (want !== conn) setConn(want);
+  } else if (conn !== "warn") {
     // a short drop is shown as Reconnecting; after a while it counts as disconnected
     setConn("warn", ["lost"]);
-    lostT = setTimeout(() => { if (conn === "warn") setConn("off", ["disconnected"]); }, 8000);
+    lostT = setTimeout(() => { if (conn === "warn") setConn(sharing(ST) ? "share" : "off", ["disconnected"]); }, 8000);
   }
 }
 const swLan = $("#swLan"), swAuto = $("#swAuto");

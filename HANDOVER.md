@@ -31,7 +31,8 @@ Agreed with Amine on 12 Dec 2026: bring the iPhone app's features to the Windows
 Builds outside the plan, approved by Amine one at a time:
 - Build 55: the Companion window rewritten in Tauri 2 in his approved light design (he found WinUI 3 flat). Every later milestone builds on `Windows/Desktop/` and `Companion/ui/`, not the removed C# app.
 - Build 56: fixes from his build 55 test.
-- Build 57 (planned, not started): the iOS app redesigned in the Companion's style, with a background photo he picks. Show him a prototype first.
+- Build 57: fixes from his build 56 test (old window, Wi-Fi shared-folder status, switch name, tray log) and the installer moved to Program Files with updates from the iPhone kept (his option B).
+- Build 58 (planned, not started): the iOS app redesigned in the Companion's style, with a background photo he picks. Show him a prototype first.
 
 Decisions:
 - The iPhone still sees only the shared folder; the PC explorer is for the person at the PC.
@@ -41,13 +42,39 @@ Decisions:
 Rules for every agent (Amine's rules and how we have worked):
 - Milestones 2 to 6 have only the scope above. Agree the details with Amine before starting each one.
 - Describe the plan and wait for his OK before building anything. Do only what he asks; no extra redesigns or changes.
-- One build at a time, on its own `dev/buildNN` branch made from `main` (next: `dev/build57`). No PR and no merge to `main` until he says so. After he says to merge, fast-forward `main`, tag the build `buildNN` and delete its branch.
+- One build at a time, on its own `dev/buildNN` branch made from `main` (current: `dev/build57`, next: `dev/build58`). No PR and no merge to `main` until he says so. After he says to merge, fast-forward `main`, tag the build `buildNN` and delete its branch.
 - Keep signing material, his bundle ID and tokens out of git (`BUNDLE_ID` is a GitHub secret only).
 - For each build, record in this file the problem he reported, its cause and the fix, and add a README version entry.
 
 ## Current work
 
-Repository layout since 13 Dec 2026: `main` is build 56 (1.0.56), merged on Amine's word ("Merge 56 to main and clean the mess"). It is the only branch. Every earlier build branch was turned into an annotated tag on its last commit and deleted: `build36`, `build37`, `build39` (was `dev/build38`), `build40` (was `dev/build40-ui`), `build41`, `build42` (was `dev/build42-companion`), `build43` (was `dev/build43-premium`), and `build44` to `build56` (were `dev/build44` to `dev/build56`). Branch names in the build notes below now mean those tags. `tmp/b41-picker-check` (3 throwaway picker experiments) was deleted. Draft PRs #34 to #39 were closed (their work is in `main`). CI builds the IPA and setup file on `main` and on any `dev/build*` branch; the artifact names still carry the version, so bump it with every build. Build 56 had not yet been tested on Amine's PC and iPhone when it was merged.
+Build 57 (1.0.57) is on `dev/build57`, waiting for Amine's test; see its section below. Repository layout since 13 Dec 2026: `main` is build 56 (1.0.56), merged on Amine's word ("Merge 56 to main and clean the mess"). It is the only branch. Every earlier build branch was turned into an annotated tag on its last commit and deleted: `build36`, `build37`, `build39` (was `dev/build38`), `build40` (was `dev/build40-ui`), `build41`, `build42` (was `dev/build42-companion`), `build43` (was `dev/build43-premium`), and `build44` to `build56` (were `dev/build44` to `dev/build56`). Branch names in the build notes below now mean those tags. `tmp/b41-picker-check` (3 throwaway picker experiments) was deleted. Draft PRs #34 to #39 were closed (their work is in `main`). CI builds the IPA and setup file on `main` and on any `dev/build*` branch; the artifact names still carry the version, so bump it with every build. Build 56 had not yet been tested on Amine's PC and iPhone when it was merged.
+
+### Build 57 (1.0.57) — Program Files installer, Wi-Fi shared-folder status, fixes from Amine's build 56 test (`dev/build57`, based on `main` at build 56)
+
+Approved by Amine on 14 Dec 2026 ("Start build 57"), with option B for updates from the iPhone. Planned in the Claude Code session "Main branch bugs" on 13 Dec, which stopped at its usage limit; finished in a Claude Duet task. No PR and no merge until Amine decides. The iOS redesign moves to build 58.
+
+Problem / cause (Amine's build 56 test, 13 Dec, 3 screenshots):
+1. The old window left an empty grey strip on the right. Cause: at 1000 px and wider `body { align-items: start }`, and the later one-column body rule (`web_ui.html`, Build 42 design) didn't undo it, so header, page and transfer bar were only as wide as their contents. Fix: `align-items: stretch` on that rule; test `old_window_body_stretches_full_width` (`usb_bridge.rs`).
+2. Both windows said "Not connected" / "Waiting for USB Cable…" while the iPhone was copying a file to the PC. Cause: the PC counts the iPhone as connected only for USB or the iPhone's **Let my PC browse over Wi-Fi**, which is off at every app start since 1.0.53; the iPhone was using the shared folder over Wi-Fi (seen by the engine as `wifi_visitors`). Fix: new state `share` in `ui/app.js` ("Using shared folder · Wi-Fi", note "To see its photos and files here, turn on Let my PC browse over Wi-Fi on the iPhone."), shown when no phone link is up and `wifi_visitors` isn't empty; a dropped link still shows Reconnecting first. The old window's pill and gate say the same. Photos and iPhone Files stay locked.
+3. The Home switch "Let my PC browse over Wi-Fi" was mislabelled: it is the PC's **Share over Wi-Fi** (`lan_enabled`). Renamed, with "The iPhone can open the shared folder without a cable." Behaviour unchanged.
+4. The tray icon opened the old window once. Not proven: his PowerShell output showed only the installed engine running, Start with Windows pointing to it, and no leftover copies; the tray opens the old window only when starting `NewExplorerCompanion.exe` fails. Asked whether the tray still opens the old window, he answered "it opens 1.056" (read as the new 1.0.56 window). Fix: `windows_tray::open_dashboard` logs which window opened, or the error (`companion.log`). Ask for the log if it happens again.
+5. He asked for Program Files instead of AppData, and for setup to know it's an update.
+
+What changed:
+- Installer (`Windows/installer/NewExplorerCompanion.iss`): `{autopf}\NewExplorer Companion`, `PrivilegesRequired=admin`, dir page hidden, same AppId. Ready page says "Updating NewExplorer Companion from X to Y" (or "Reinstalling") from `DisplayVersion` in HKLM64, else HKCU (per-user installs up to 1.0.56), and the button reads Update. `PrepareToInstall`: taskkill both exes, then run the per-user uninstaller from HKCU silently, wait for it (it hands over to a temp copy), delete its key and anything left in `%LOCALAPPDATA%\Programs\NewExplorer Companion`. Start with Windows: ticked writes HKCU Run to the Program Files engine; unticked deletes the value (`CurStepChanged`). Post-install launch uses `runasoriginaluser`. `[InstallDelete]`/`[UninstallDelete]` remove `.exe.old*` and `.update-*.tmp`.
+- Update from the iPhone in Program Files (option B, `self_update.rs`): `needs_elevation` probes the exe folder. If it can't be written, `install_with_elevation` saves the checked upload in `%APPDATA%\NewExplorer\update`, runs the engine itself with `ShellExecuteExW` verb `runas` and `--apply-update "<file>" <version> <sha256>` (handled first in `main`), and waits up to `ELEVATION_WAIT` (120 s). The elevated helper reads the file once, checks size, newer version, SHA-256, PE x64 and marker again, writes it beside the exe and swaps it with `install`, then exits 0 (2 when the file is gone). The engine that runs as the user then starts the new one (`schedule_restart`), so the Companion never runs as administrator. No (`ERROR_CANCELLED`) or no answer returns 409 with a message the iPhone shows, and the staged file is deleted so a late Yes changes nothing. The new engine can't delete `.exe.old` in Program Files; the next helper or setup does. Tests: `elevated_helper_rechecks_and_swaps_in_the_staged_update`, `elevated_helper_arguments_quote_the_staged_path`, `a_folder_the_user_cant_write_needs_elevation`.
+- iPhone: the update request waits 180 s (was 120) and shows "Updating… If the PC shows an administrator prompt, click Yes on the PC." while it runs.
+- CI: `Scripts/windows_screenshots.ps1` installs to Program Files, runs setup twice (install, then update), and checks no AppData copy and no Run entry with Start with Windows unticked.
+- Version 1.0.57 / build 57 everywhere (`generate_project.py`, project, `package_ipa.py`, workflow artifacts, both Cargo.toml/lock, `tauri.conf.json`, `.iss`, `mock_iphone.py`). `docs/` still points to the build 56 release.
+
+Checked here: `cargo test` for the engine (54 pass, Linux) and `cargo check` of engine (with tests) and window for `x86_64-pc-windows-gnu`. Not checked here: the .iss (compiled by CI), the old window's look (no browser here), anything on a real PC.
+
+Open / next checks on Amine's PC:
+- Update over 1.0.56 in AppData: setup says "Updating … from 1.0.56 to 1.0.57", the AppData folder is gone, settings and PIN pairing kept, Start with Windows as ticked.
+- Update PC Companion from the iPhone: prompt shows, Yes updates and the Companion restarts as him (drag from File Explorer still works); No and no answer leave 1.0.57 and the iPhone says why.
+- Known limit: setup and the helper use the HKCU and `%APPDATA%` of the account that runs them. If a standard Windows user types another account's administrator password, Start with Windows and the old-copy removal apply to that other account.
+- Wi-Fi copy without Let my PC browse: both windows show "Using shared folder · Wi-Fi"; the old window has no grey strip.
 
 ### Build 56 (1.0.56) — fixes from Amine's build 55 test (`dev/build56`, based on `dev/build55`)
 

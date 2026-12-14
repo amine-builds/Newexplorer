@@ -308,6 +308,241 @@ fn spawn_new_companion(_target: &SelfUpdateTarget) -> io::Result<()> {
     ))
 }
 
+// ---------------------------------------------------------------------------------------------
+// Build 57: the Companion installs in C:\Program Files, which the engine (running as the user)
+// can't write. The update then waits in the user's settings folder while Windows asks for
+// administrator rights; only the elevated helper swaps the file, and the engine that is already
+// running as the user starts the new one, so the new Companion never runs as administrator.
+// ---------------------------------------------------------------------------------------------
+
+/// Runs this Companion as the elevated helper that swaps in an update:
+/// `--apply-update "<staged file>" <version> <sha256>`.
+pub const APPLY_UPDATE_ARG: &str = "--apply-update";
+/// How long the PC waits for someone to answer the administrator prompt.
+pub const ELEVATION_WAIT: Duration = Duration::from_secs(120);
+
+/// What came of asking Windows for administrator rights to install an update.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Elevation {
+    Installed,
+    /// No was clicked on the administrator prompt.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Declined,
+    /// Nobody answered within [`ELEVATION_WAIT`].
+    NoAnswer,
+    Failed(String),
+}
+
+/// True when this user can't create files beside the Companion (an install in Program Files).
+pub fn needs_elevation(target: &SelfUpdateTarget) -> bool {
+    let Ok(probe) = target.staging_path() else {
+        return false;
+    };
+    match fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            false
+        }
+        Err(e) => e.kind() == io::ErrorKind::PermissionDenied,
+    }
+}
+
+/// Where an update waits for the administrator prompt: `%APPDATA%\NewExplorer\update`.
+pub fn user_staging_path() -> io::Result<PathBuf> {
+    let dir = crate::config::AppConfig::default_config_path().with_file_name("update");
+    fs::create_dir_all(&dir)?;
+    Ok(dir.join(format!("newexplorer-companion-{}.exe.tmp", generate_hex_id()?)))
+}
+
+/// The helper's command line (after the program name).
+pub fn apply_update_arguments(staged: &Path, version: &str, sha256: &str) -> String {
+    format!("{APPLY_UPDATE_ARG} \"{}\" {version} {sha256}", staged.display())
+}
+
+/// The elevated helper. Its exit code: 0 installed, 2 the staged file is gone (the PC stopped
+/// waiting, so nothing may change), 1 refused or failed.
+pub fn apply_update_main(args: &[String]) -> i32 {
+    let (Some(staged), Some(version), Some(sha256)) = (args.first(), args.get(1), args.get(2)) else {
+        return 1;
+    };
+    let Some(target) = SelfUpdateTarget::production() else {
+        return 1;
+    };
+    let code = match apply_staged(&target, Path::new(staged), version, sha256, crate::server::COMPANION_VERSION) {
+        Ok(()) => 0,
+        Err(code) => code,
+    };
+    crate::nxlog::log(&format!("Update: administrator helper for {version} finished with code {code}"));
+    code
+}
+
+/// Checks the staged update again, because it waited in a folder the user can write, then swaps
+/// it in. The bytes are read once, so what was checked is what gets installed.
+pub fn apply_staged(
+    target: &SelfUpdateTarget,
+    staged: &Path,
+    version: &str,
+    sha256: &str,
+    current_version: &str,
+) -> Result<(), i32> {
+    let bytes = match fs::read(staged) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(2),
+        Err(_) => return Err(1),
+    };
+    if bytes.len() as u64 > MAX_UPDATE_BYTES || !is_newer(version, current_version) {
+        return Err(1);
+    }
+    let mut hasher = crate::crypto::Sha256::new();
+    hasher.update(&bytes);
+    if validate_upload(&bytes, version, sha256, &hasher.finalize_hex()).is_err() {
+        return Err(1);
+    }
+    let beside = target.staging_path().map_err(|_| 1)?;
+    if fs::write(&beside, &bytes).is_err() {
+        let _ = fs::remove_file(&beside);
+        return Err(1);
+    }
+    if install(target, &beside).is_err() {
+        let _ = fs::remove_file(&beside);
+        return Err(1);
+    }
+    let _ = fs::remove_file(staged);
+    Ok(())
+}
+
+/// Saves the checked update in the user's folder, asks Windows for administrator rights and waits
+/// up to `wait` for the helper. Unless it installed, the staged file is removed, so a late Yes on
+/// the prompt changes nothing.
+pub fn install_with_elevation(
+    target: &SelfUpdateTarget,
+    bytes: &[u8],
+    version: &str,
+    sha256: &str,
+    wait: Duration,
+) -> Elevation {
+    let staged = match user_staging_path() {
+        Ok(p) => p,
+        Err(e) => return Elevation::Failed(format!("Couldn't stage the update: {e}")),
+    };
+    if let Err(e) = fs::write(&staged, bytes) {
+        let _ = fs::remove_file(&staged);
+        return Elevation::Failed(format!("Couldn't save the update: {e}"));
+    }
+    let params = apply_update_arguments(&staged, version, sha256);
+    let exe = target.exe_path.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(run_elevated_and_wait(&exe, &params));
+    });
+    let outcome = rx.recv_timeout(wait).unwrap_or(Elevation::NoAnswer);
+    if outcome != Elevation::Installed {
+        let _ = fs::remove_file(&staged);
+    }
+    outcome
+}
+
+#[cfg(windows)]
+fn run_elevated_and_wait(exe: &Path, params: &str) -> Elevation {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    #[repr(C)]
+    struct ShellExecuteInfoW {
+        cb_size: u32,
+        f_mask: u32,
+        hwnd: isize,
+        lp_verb: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show: i32,
+        h_inst_app: isize,
+        lp_id_list: *mut c_void,
+        lp_class: *const u16,
+        hkey_class: isize,
+        dw_hot_key: u32,
+        h_icon_or_monitor: isize,
+        h_process: isize,
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteExW(info: *mut ShellExecuteInfoW) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLastError() -> u32;
+        fn WaitForSingleObject(handle: isize, millis: u32) -> u32;
+        fn GetExitCodeProcess(handle: isize, code: *mut u32) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const SEE_MASK_NOASYNC: u32 = 0x0000_0100;
+    const SEE_MASK_FLAG_NO_UI: u32 = 0x0000_0400;
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+    const ERROR_CANCELLED: u32 = 1223;
+    const WAIT_OBJECT_0: u32 = 0;
+
+    let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let verb = wide(std::ffi::OsStr::new("runas"));
+    let file = wide(exe.as_os_str());
+    let args = wide(std::ffi::OsStr::new(params));
+    let mut info = ShellExecuteInfoW {
+        cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+        f_mask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        hwnd: 0,
+        lp_verb: verb.as_ptr(),
+        lp_file: file.as_ptr(),
+        lp_parameters: args.as_ptr(),
+        lp_directory: ptr::null(),
+        n_show: 0, // SW_HIDE
+        h_inst_app: 0,
+        lp_id_list: ptr::null_mut(),
+        lp_class: ptr::null(),
+        hkey_class: 0,
+        dw_hot_key: 0,
+        h_icon_or_monitor: 0,
+        h_process: 0,
+    };
+    unsafe {
+        CoInitializeEx(ptr::null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        if ShellExecuteExW(&mut info) == 0 {
+            let err = GetLastError();
+            return if err == ERROR_CANCELLED {
+                Elevation::Declined
+            } else {
+                Elevation::Failed(format!("Windows couldn't start the administrator step (error {err})."))
+            };
+        }
+        if info.h_process == 0 {
+            return Elevation::Failed("Windows didn't report the administrator step.".to_string());
+        }
+        let waited = WaitForSingleObject(info.h_process, 60_000);
+        let mut code = 1u32;
+        let got = GetExitCodeProcess(info.h_process, &mut code);
+        CloseHandle(info.h_process);
+        if waited != WAIT_OBJECT_0 || got == 0 {
+            return Elevation::Failed("The administrator step didn't finish.".to_string());
+        }
+        match code {
+            0 => Elevation::Installed,
+            2 => Elevation::NoAnswer,
+            _ => Elevation::Failed("The administrator step couldn't replace the Companion.".to_string()),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn run_elevated_and_wait(_exe: &Path, _params: &str) -> Elevation {
+    Elevation::Failed("Administrator rights are only asked for on Windows.".to_string())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -404,5 +639,64 @@ pub(crate) mod tests {
             99,
         );
         assert_eq!(again, vec!["--background", "--after-update", "99"]);
+    }
+
+    /// Build 57: the elevated helper checks the staged update again and installs only a newer,
+    /// intact Companion. A staged file that is gone (the PC stopped waiting) changes nothing.
+    #[test]
+    fn elevated_helper_rechecks_and_swaps_in_the_staged_update() {
+        let dir = std::env::temp_dir().join(format!("nx-elevate-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = SelfUpdateTarget { exe_path: dir.join("newexplorer-companion.exe"), relaunch: false };
+        fs::write(&target.exe_path, b"old build").unwrap();
+        let exe = fake_companion_exe("1.0.57");
+        let sha = {
+            let mut h = crate::crypto::Sha256::new();
+            h.update(&exe);
+            h.finalize_hex()
+        };
+        let staged = dir.join("staged.exe.tmp");
+
+        // Gone: exit code 2, nothing changes.
+        assert_eq!(apply_staged(&target, &staged, "1.0.57", &sha, "1.0.56"), Err(2));
+        assert_eq!(fs::read(&target.exe_path).unwrap(), b"old build");
+
+        // Changed after the engine checked it: refused.
+        fs::write(&staged, fake_companion_exe("1.0.58")).unwrap();
+        assert_eq!(apply_staged(&target, &staged, "1.0.57", &sha, "1.0.56"), Err(1));
+        // Not newer than the running Companion: refused.
+        fs::write(&staged, &exe).unwrap();
+        assert_eq!(apply_staged(&target, &staged, "1.0.57", &sha, "1.0.57"), Err(1));
+        assert_eq!(fs::read(&target.exe_path).unwrap(), b"old build");
+
+        assert_eq!(apply_staged(&target, &staged, "1.0.57", &sha, "1.0.56"), Ok(()));
+        assert_eq!(fs::read(&target.exe_path).unwrap(), exe);
+        assert_eq!(fs::read(target.old_path()).unwrap(), b"old build");
+        assert!(!staged.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn elevated_helper_arguments_quote_the_staged_path() {
+        let args = apply_update_arguments(Path::new("C:\\Users\\A B\\update\\x.exe.tmp"), "1.0.57", "ab12");
+        assert_eq!(args, "--apply-update \"C:\\Users\\A B\\update\\x.exe.tmp\" 1.0.57 ab12");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_the_user_cant_write_needs_elevation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("nx-ro-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = SelfUpdateTarget { exe_path: dir.join("newexplorer-companion.exe"), relaunch: false };
+        assert!(!needs_elevation(&target));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "the probe file is removed");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        // Root can write anywhere, so only check when the folder really is read-only.
+        if fs::write(dir.join("w"), b"x").is_err() {
+            assert!(needs_elevation(&target));
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

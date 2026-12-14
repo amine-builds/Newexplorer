@@ -847,7 +847,7 @@ private final class USBHTTPServer: @unchecked Sendable {
 
         // 1. Unauthenticated minimal health probe (reveals zero user data).
         if req.method == "GET" && req.path == "/_nx_usb/ping" {
-            let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.56"
+            let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.57"
             let payload: [String: Any] = ["app": "NewExplorer", "version": ver, "requires_pin": true]
             sendJSON(fd: fd, status: 200, object: payload)
             return
@@ -2422,7 +2422,8 @@ final class USBBridgeService: ObservableObject {
     func updatePCCompanion() async {
         guard !companionUpdateBusy, let bundled = CompanionBundle.bundled else { return }
         companionUpdateBusy = true
-        companionUpdateMessage = nil
+        // Build 57: a Companion installed in Program Files asks for administrator rights on the PC.
+        companionUpdateMessage = "Updating… If the PC shows an administrator prompt, click Yes on the PC."
         defer { companionUpdateBusy = false }
         do {
             let exe = try Data(contentsOf: bundled.url)

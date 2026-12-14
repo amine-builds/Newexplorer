@@ -6,6 +6,13 @@
 
 Build 56 (1.0.56) was merged into `main` on 13 Dec 2026, bringing in builds 36 to 56. Each of those builds is kept as a git tag (`build36`, `build37`, `build39`, `build40` … `build56`).
 
+### 1.0.57 (build 57)
+
+- Windows: setup installs in `C:\Program Files\NewExplorer Companion` and asks for administrator rights. When the Companion is already installed it says "Updating NewExplorer Companion from X to Y". It closes the running Companion, removes an older copy installed for the user in AppData, and keeps settings, PIN pairing and the shared folder. **Start with Windows** ticked points to the engine in Program Files; unticked removes the entry. The Companion opens as the user, not as administrator.
+- Windows Companion: **Update PC Companion** from the iPhone still works. The PC shows the administrator prompt; after **Yes** the new Companion starts as the user. After **No**, or no answer within 2 minutes, nothing changes and the iPhone says the update needs Yes on the PC.
+- Windows Companion: while the iPhone copies to or from the PC's shared folder over Wi-Fi without **Let my PC browse over Wi-Fi**, the status says "Using shared folder · Wi-Fi" instead of "Not connected", with a note on how to see the iPhone's photos and files on the PC.
+- Windows Companion: the Home switch is now called **Share over Wi-Fi**, which is what it controls. The old window no longer leaves an empty grey strip on the right in wide windows. The log records which window the tray icon opened, or why the new window didn't start.
+
 ### 1.0.56 (build 56)
 
 - Windows Companion: checking the PIN shows "Checking the PIN…" and gives a clear answer within seconds, also when the iPhone doesn't answer over Wi-Fi. If the engine is stuck, the window stops it and starts a fresh one. The engine keeps a log in `%APPDATA%\NewExplorer\companion.log`.

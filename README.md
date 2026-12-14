@@ -34,6 +34,7 @@
 
 | Build | Highlights |
 | --- | --- |
+| [1.0.57](CHANGELOG.md#1057-build-57) | Companion installs in Program Files, Wi-Fi shared-folder status, iPhone updates with an administrator prompt |
 | [1.0.56](CHANGELOG.md#1056-build-56) | Connection status, 3D thumbnails, PIN handling and Windows transfer progress |
 | [1.0.55](CHANGELOG.md#1055-build-55) | New Tauri desktop window, appearance and sound settings, WebView2 setup |
 | [1.0.54](CHANGELOG.md#1054-build-54) | Two-pane Windows file browsing, ZIP operations and checksums |
@@ -104,7 +105,7 @@ For the [next Companion milestone](#companion-roadmap), I plan to bring the iPho
 ### Windows Companion
 
 1. Download the [Windows setup program](#downloads) and compare its SHA-256 hash with the published checksum. This installer is unsigned.
-2. Run setup for your Windows account. It installs the desktop window, the transfer engine and, if needed, WebView2.
+2. Run setup and click **Yes** on the Windows administrator prompt. From 1.0.57 it installs the desktop window, the transfer engine and, if needed, WebView2 in `C:\Program Files\NewExplorer Companion`. An older copy installed for your account is removed. Your settings and shared folder stay in `%APPDATA%\NewExplorer`. Running setup again over an installed copy updates it and says from which version.
 3. Open **This PC** to start managing local files. No phone or pairing is required.
 4. **Optional iPhone connection** — For USB, install the Apple device driver via Apple Devices or iTunes. For Wi-Fi, use the pairing options on the Home page.
 
@@ -337,7 +338,7 @@ What you can do in each:
 - **Dashboard:** the local dashboard only answers its own page, so other websites can't use it. **Share over Wi-Fi** turns the Wi-Fi side of the Companion off and on; USB keeps working either way.
 - **Without the cable (1.0.50 and later):** turn on **Let my PC browse over Wi-Fi** in **USB Cable Mode** and pick the PC. From 1.0.51 the switch is always shown, and if no PC is saved yet, **Scan QR code on PC** adds it from the QR code on the Companion's Home page. The iPhone keeps a few encrypted connections open to that PC's Companion, and the PC uses them in place of the cable. From 1.0.52 the switch works on its own: it doesn't start the USB part of USB Cable Mode, and the screen stays awake while it is on. From 1.0.53 the switch is off each time the app starts, and opening USB Cable Mode starts nothing until you pick USB or Wi-Fi. The PIN is still needed, and nothing on the iPhone listens on Wi-Fi. Keep NewExplorer open on the iPhone.
 - **This PC (1.0.54 and later):** the Companion's **This PC** page browses the whole PC: every drive, plus Desktop, Documents, Downloads, Pictures, Music, Videos and your user folder. It shows two panes side by side or one pane at a time with a tab for each (**Two panes** | **Tabs**). Each pane has Back, Up, a clickable address, **Type a folder's address**, search (tick **Subfolders** for the first 500 matches below), and a ⋯ menu with **Paste here**, **New folder**, **Select all**, **Refresh**, **Show hidden files** and **Sort by** Name, Date modified, Size or Kind (pick the current order again to reverse it). Right-click items for **Open**, **Extract here** (ZIP), **Copy**, **Cut**, **Rename**, **Create ZIP**, **Send to iPhone** (to the folder open on the iPhone Files page), **Info** (with SHA-256 and MD5, automatic up to 64 MB) and **Delete** (to the Recycle Bin, asks first). Ctrl+C, Ctrl+X, Ctrl+V, F2, Delete, Enter, Backspace and F5 work in the list. Copies show size, percent, speed and time left with **Cancel**; a taken name asks **Replace**, **Keep both** or **Skip**. Double-click opens a file in its usual Windows app. Each pane reopens its folder after a restart. The iPhone still sees only the shared folder.
-- **Updating the Companion:** the IPA carries the matching Windows Companion. When the PC's Companion is older, **USB Cable Mode** offers **Update PC Companion** over the cable; the PC checks the file (SHA-256, 64-bit Windows program, version, never older) before it swaps itself and restarts. A Companion older than 1.0.41 has to be replaced by hand once.
+- **Updating the Companion:** the IPA carries the matching Windows Companion. When the PC's Companion is older, **USB Cable Mode** offers **Update PC Companion** over the cable; the PC checks the file (SHA-256, 64-bit Windows program, version, never older) before it swaps itself and restarts. A Companion older than 1.0.41 has to be replaced by hand once. From 1.0.57 the Companion lives in Program Files, so the PC shows the Windows administrator prompt during the update. Click **Yes** on the PC within 2 minutes; if you click **No** or nobody answers, nothing changes and the iPhone says so.
 
 ### Archives
 

@@ -1,4 +1,4 @@
-//! NewExplorer Companion v1.0.56 — Zero-CLI Wired USB + Fast LAN Companion for NewExplorer.
+//! NewExplorer Companion v1.0.57 — Zero-CLI Wired USB + Fast LAN Companion for NewExplorer.
 //!
 //! Double-click `newexplorer-companion.exe` on Windows (no CMD/PowerShell needed!):
 //!   - Runs quietly in the Windows System Tray and opens a standalone WebView2 desktop window.
@@ -97,6 +97,10 @@ fn detect_hostname() -> String {
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    // Build 57: started with administrator rights only to swap in an update from the iPhone.
+    if args.first().map(String::as_str) == Some(self_update::APPLY_UPDATE_ARG) {
+        process::exit(self_update::apply_update_main(&args[1..]));
+    }
     let mut root: Option<PathBuf> = None;
     let mut bind = "0.0.0.0".to_string();
     let mut port: Option<u16> = None;
