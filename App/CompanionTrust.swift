@@ -39,6 +39,15 @@ final class TrustedPCKeys: @unchecked Sendable {
     }
 }
 
+/// Where the trusted PCs' keys are kept: the Keychain in the app, memory in tests.
+protocol TrustKeyStoring: Sendable {
+    func get(account: String) -> String?
+    @discardableResult func set(_ secret: String, account: String) -> Bool
+    func remove(account: String)
+}
+
+extension KeychainStore: TrustKeyStoring {}
+
 @MainActor
 final class TrustedPCs: ObservableObject {
     static let shared = TrustedPCs()
@@ -47,11 +56,13 @@ final class TrustedPCs: ObservableObject {
     nonisolated static let migratedKey = "trustedPCs.migrated.v1"
 
     private let defaults: UserDefaults
+    private let keys: any TrustKeyStoring
     /// Fingerprints ("AB:CD:…") of the trusted PCs' certificates.
     @Published private(set) var fingerprints: Set<String>
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, keys: any TrustKeyStoring = TrustedPCs.keychain) {
         self.defaults = defaults
+        self.keys = keys
         fingerprints = Set(defaults.stringArray(forKey: Self.listKey) ?? [])
     }
 
@@ -79,12 +90,14 @@ final class TrustedPCs: ObservableObject {
     func setTrusted(_ on: Bool, for server: SavedWebDAVServer) {
         guard let fp = Self.fingerprint(of: server) else { return }
         if on {
-            if Self.keychain.get(account: fp)?.isEmpty ?? true {
-                _ = Self.keychain.set(Self.newKey(), account: fp)
+            if keys.get(account: fp)?.isEmpty ?? true, !keys.set(Self.newKey(), account: fp) {
+                // No key could be kept, so the PC would still ask for a PIN: don't show it as trusted.
+                NSLog("Trust this PC: the key couldn't be saved in the Keychain")
+                return
             }
             fingerprints.insert(fp)
         } else {
-            Self.keychain.remove(account: fp)
+            keys.remove(account: fp)
             fingerprints.remove(fp)
         }
         defaults.set(Array(fingerprints).sorted(), forKey: Self.listKey)
@@ -94,7 +107,7 @@ final class TrustedPCs: ObservableObject {
     /// The key for a trusted PC, or nil when it isn't trusted.
     func key(for server: SavedWebDAVServer) -> String? {
         guard let fp = Self.fingerprint(of: server), fingerprints.contains(fp) else { return nil }
-        return Self.keychain.get(account: fp)
+        return keys.get(account: fp)
     }
 
     /// The trusted PC among the saved ones: the one the Wi-Fi link last used, else the first.
@@ -104,7 +117,7 @@ final class TrustedPCs: ObservableObject {
     }
 
     private func publishKeys() {
-        TrustedPCKeys.shared.set(fingerprints.compactMap { Self.keychain.get(account: $0) })
+        TrustedPCKeys.shared.set(fingerprints.compactMap { keys.get(account: $0) })
     }
 
     /// 32 random bytes as base64url: 43 characters the PC accepts as a key.

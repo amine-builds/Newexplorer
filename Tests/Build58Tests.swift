@@ -152,7 +152,7 @@ final class Build58Tests: XCTestCase {
         let pc = SavedWebDAVServer(urlString: "https://192.168.1.20:8443", authKind: .token, username: "",
                                    displayName: "MSI", pinnedCertSHA256: fp, isCompanion: true)
         let plainWebDAV = SavedWebDAVServer(urlString: "http://nas.local:8080", authKind: .basic, username: "a")
-        let trust = TrustedPCs(defaults: defaults)
+        let trust = TrustedPCs(defaults: defaults, keys: MemoryKeyStore())
         defer { trust.setTrusted(false, for: pc) }
 
         trust.migrateOnce([pc, plainWebDAV])
@@ -240,4 +240,13 @@ final class Build58Tests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: out), body)
         XCTAssertLessThan(took, 30, "the frozen piece is retried in seconds, not after a long wait")
     }
+}
+
+/// The trusted PCs' keys kept in memory, so the test doesn't depend on the simulator's Keychain.
+final class MemoryKeyStore: TrustKeyStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [String: String] = [:]
+    func get(account: String) -> String? { lock.withLock { items[account] } }
+    @discardableResult func set(_ secret: String, account: String) -> Bool { lock.withLock { items[account] = secret }; return true }
+    func remove(account: String) { lock.withLock { items[account] = nil } }
 }
