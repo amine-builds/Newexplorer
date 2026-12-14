@@ -218,10 +218,7 @@ final class Build58Tests: XCTestCase {
     /// 35 s for that piece. Now a piece that gets no data is dropped and asked for again in about 12 s.
     func testAFrozenPieceIsAskedForAgainAndTheFileArrivesWhole() async throws {
         let size = 8 * 1024 * 1024
-        var body = Data(count: size)
-        body.withUnsafeMutableBytes { raw in
-            for i in 0..<size { raw[i] = UInt8(truncatingIfNeeded: i &* 31 &+ 7) }
-        }
+        let body = Data((0..<size).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ 7) })
         let server = try FreezingCompanion(body: body, freezeStart: 4_194_304)
         try server.start()
         defer { server.stop() }
