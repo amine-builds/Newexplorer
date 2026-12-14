@@ -1,6 +1,6 @@
 # NewExplorer changelog
 
-[Downloads and installation](README.md#downloads) · [Published releases](https://github.com/aminmigo88/Newexplorer/releases)
+[Downloads and installation](README.md#downloads) · [Published releases](https://github.com/amine-builds/Newexplorer/releases)
 
 ## Version history
 

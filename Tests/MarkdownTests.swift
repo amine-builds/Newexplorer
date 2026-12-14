@@ -88,7 +88,7 @@ final class MarkdownTests: XCTestCase {
         Visit [NewExplorer][repo] or https://example.com/docs_(v1).
         Bad link: [click](javascript:alert(1)) and raw <img src=x onerror=alert(1)>.
 
-        [repo]: https://github.com/aminmigo88/Newexplorer "Repo"
+        [repo]: https://github.com/amine-builds/Newexplorer "Repo"
         """
 
         let full = MarkdownDocument.renderHTML(md)
@@ -100,7 +100,7 @@ final class MarkdownTests: XCTestCase {
         XCTAssertTrue(full.contains("<strong>bold <em>italic</em></strong>"))
         XCTAssertTrue(full.contains("<em>italic <strong>bold</strong></em>"))
         XCTAssertTrue(full.contains("<del>old</del>"))
-        XCTAssertTrue(full.contains("<a href=\"https://github.com/aminmigo88/Newexplorer\" title=\"Repo\">NewExplorer</a>"))
+        XCTAssertTrue(full.contains("<a href=\"https://github.com/amine-builds/Newexplorer\" title=\"Repo\">NewExplorer</a>"))
         XCTAssertTrue(full.contains("<a href=\"https://example.com/docs_(v1)\">https://example.com/docs_(v1)</a>"))
         XCTAssertFalse(full.contains("javascript:"), "javascript: links must be neutralized")
         XCTAssertFalse(full.contains("<img src=x"), "Raw HTML tags must be escaped")
