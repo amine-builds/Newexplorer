@@ -416,12 +416,22 @@ final class Pane: ObservableObject {
         let ticket = generation
         busy = true
         defer { if generation == ticket { busy = false } }
-        let session = try await WebDAVSession.connect(
-            url: saved.urlString,
-            auth: auth,
-            pinnedCertSHA256: saved.pinnedCertSHA256,
-            displayName: saved.title
-        )
+        let session: WebDAVSession
+        do {
+            session = try await WebDAVSession.connect(
+                url: saved.urlString,
+                auth: auth,
+                pinnedCertSHA256: saved.pinnedCertSHA256,
+                displayName: saved.title
+            )
+        } catch let challenge as WebDAVCertificateChallenge {
+            throw challenge
+        } catch {
+            // Build 58: plain reason when the iPhone is off Wi-Fi; else the PC may have a new address.
+            guard WiFiStatus.shared.isOnWiFi else { throw WiFiStatus.explain(error) }
+            guard saved.isCompanion, let found = await PCRefinder.reconnect(saved, auth: auth) else { throw error }
+            session = found
+        }
         guard generation == ticket else {
             session.disconnect()
             return false
@@ -463,9 +473,13 @@ final class Pane: ObservableObject {
         busy = true
         defer { if generation == ticket { busy = false } }
         let server = try Share(host: saved.host, share: saved.share, user: saved.user, password: password)
-        try await Share.checkAnswering(server.host)
-        guard generation == ticket else { return false }
-        try await server.backend.connect(share: server.name)
+        do {
+            try await Share.checkAnswering(server.host)
+            guard generation == ticket else { return false }
+            try await server.backend.connect(share: server.name)
+        } catch {
+            throw WiFiStatus.explain(error)
+        }
         guard generation == ticket else {
             try? await server.backend.disconnect()
             return false
@@ -700,8 +714,6 @@ struct ExplorerView: View {
     @StateObject private var first = Pane(label: "A")
     @StateObject private var second = Pane(label: "B")
     @StateObject private var tabs = ExtraTabs()
-    @ObservedObject private var smbSettings = SMBSettings.shared
-    @ObservedObject private var webdavSettings = WebDAVSettings.shared
     @ObservedObject private var usbBridge = USBBridgeService.shared
     @ObservedObject private var mediaSettings = MediaExportSettings.shared
     @ObservedObject private var wakeLock = ScreenWakeLock.shared
@@ -749,14 +761,20 @@ struct ExplorerView: View {
                     Text("NewExplorer").font(.headline.weight(.semibold))
                     Spacer()
                     if working { ProgressView() }
-                    Button { showingUSB = true } label: {
-                        Image(systemName: USBBridgeStatusText.icon(usbConnected: usbBridge.connectedPeer != nil, wifiReady: usbBridge.wifiLinkReady))
+                    // Build 58: only shows how the PC is connected. PC Connection opens from the location menu.
+                    TimelineView(.periodic(from: .now, by: 3)) { context in
+                        let browsing = usbBridge.lastActivity.map { context.date.timeIntervalSince($0) < 8 } ?? false
+                        Image(systemName: USBBridgeStatusText.icon(usbConnected: usbBridge.connectedPeer != nil,
+                                                                   wifiReady: usbBridge.wifiLinkReady,
+                                                                   pcBrowsing: browsing))
                             .foregroundStyle(usbBridge.connectedPeer != nil || usbBridge.wifiLinkReady ? .green : .secondary)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
+                            .frame(minWidth: 32, minHeight: 44)
+                            .accessibilityLabel(USBBridgeStatusText.connectionLabel(usbPeer: usbBridge.connectedPeer?.pcName,
+                                                                                     wifiReady: usbBridge.wifiLinkReady,
+                                                                                     wifiPC: usbBridge.wifiLinkPCName,
+                                                                                     pcBrowsing: browsing))
+                            .accessibilityIdentifier("connection-status")
                     }
-                    .accessibilityLabel("PC Connection")
-                    .accessibilityIdentifier("usb-mode-button")
                     Button { tabMode.toggle() } label: {
                         Image(systemName: tabMode ? "rectangle.split.1x2" : "rectangle.on.rectangle")
                             .frame(minWidth: 44, minHeight: 44)
@@ -766,36 +784,6 @@ struct ExplorerView: View {
                     .accessibilityIdentifier("view-mode")
                     Menu {
                         Text("Version " + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""))
-                        Menu("SMB engine: \(smbSettings.engine.shortTitle)") {
-                            ForEach(SMBEngine.allCases) { option in
-                                Button {
-                                    smbSettings.engine = option
-                                } label: {
-                                    if smbSettings.engine == option {
-                                        Label(option.title, systemImage: "checkmark")
-                                    } else {
-                                        Text(option.title)
-                                    }
-                                }
-                                .accessibilityIdentifier("smb-engine-\(option.rawValue)")
-                            }
-                        }
-                        .accessibilityIdentifier("smb-engine-menu")
-                        Menu("WebDAV mode: \(webdavSettings.mode.shortTitle)") {
-                            ForEach(WebDAVTransportMode.allCases) { option in
-                                Button {
-                                    webdavSettings.mode = option
-                                } label: {
-                                    if webdavSettings.mode == option {
-                                        Label(option.title, systemImage: "checkmark")
-                                    } else {
-                                        Text(option.title)
-                                    }
-                                }
-                                .accessibilityIdentifier("webdav-mode-\(option.rawValue)")
-                            }
-                        }
-                        .accessibilityIdentifier("webdav-mode-menu")
                         Toggle("Convert HEIC photos to JPEG on Windows shares", isOn: $mediaSettings.convertHEICToJPEGForShares)
                             .accessibilityIdentifier("heic-to-jpeg-toggle")
                         Toggle("Keep screen awake during transfers", isOn: $wakeLock.enabled)
@@ -882,6 +870,8 @@ struct ExplorerView: View {
         .tint(Seaglass.accent)
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { expireUndo() }
+            // Build 58: back in the app, the link to a trusted PC starts again by itself.
+            if phase == .active { usbBridge.startTrustedLinkIfPossible() }
         }
         .onChange(of: working) { _, isWorking in
             if isWorking {
@@ -898,6 +888,12 @@ struct ExplorerView: View {
         .task {
             async let a: Void = first.start(); async let b: Void = second.start(); _ = await (a, b)
             panesStarted = true
+        }
+        .task {
+            // Build 58: a trusted PC is reached over Wi-Fi as soon as NewExplorer opens (the Wi-Fi
+            // check gets a moment to learn the network first).
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            usbBridge.startTrustedLinkIfPossible()
         }
         // A Shortcut or Siri asked to open a favorite location: it opens in the pane in front once the panes are ready.
         .onChange(of: panesStarted) { _, _ in openShortcutRequest() }
@@ -1645,6 +1641,8 @@ struct PaneView: View {
     @State private var connectingSFTP = false
     @State private var sftpPrefill: SavedSFTPServer?
     @State private var connectingWebDAV = false
+    /// Build 58: the connect sheet opens as "Add a PC" or as "WebDAV server".
+    @State private var webdavPCMode = true
     @State private var webdavPrefill: SavedWebDAVServer?
     @State private var viewing: ViewerRequest?
     @State private var viewerOutcome: ViewerOutcome?
@@ -1809,21 +1807,60 @@ struct PaneView: View {
             .accessibilityIdentifier("browse-files-" + label)
         Button("Open Photos", systemImage: "photo.on.rectangle") { open(.photos(nil)) }
             .accessibilityIdentifier("open-photos-" + label)
-        Button("Connect to Windows", systemImage: "network") { prefill = nil; connecting = true }
-            .accessibilityIdentifier("connect-windows-" + label)
-        Button("Connect to SFTP / SSH", systemImage: "server.rack") { sftpPrefill = nil; connectingSFTP = true }
-            .accessibilityIdentifier("connect-sftp-" + label)
-        Button("Connect to WebDAV / Companion", systemImage: "globe") { webdavPrefill = nil; connectingWebDAV = true }
-            .accessibilityIdentifier("connect-webdav-" + label)
-        Button("Connect via USB Cable", systemImage: "cable.connector") { openUSB() }
+        // Same rows as the menu's PC section and "Other connections"; the network share row stays
+        // near the top so it shows without scrolling in a half-height pane.
+        otherConnectionChoices
+        pcChoices
+    }
+
+    // MARK: Build 58: one PC section, the rest under "Other connections"
+
+    /// Saved NewExplorer Companion PCs.
+    private var savedPCs: [SavedWebDAVServer] { webdavServers.all.filter(\.isCompanion) }
+
+    /// Saved plain WebDAV servers.
+    private var savedWebDAVOnly: [SavedWebDAVServer] { webdavServers.all.filter { !$0.isCompanion } }
+
+    /// Saved Windows shares, without the ones on a PC that is already saved as a PC
+    /// (the same PC once as "MSI" and once as "MSI/shared" was confusing). They stay saved.
+    private var otherShares: [SavedShare] {
+        var pcNames = Set<String>()
+        for pc in savedPCs {
+            if let host = URL(string: pc.urlString)?.host?.lowercased() { pcNames.insert(host) }
+            pcNames.insert(pc.title.lowercased())
+        }
+        return shares.all.filter { share in
+            !pcNames.contains(share.host.lowercased()) && !pcNames.contains((share.name ?? "").lowercased())
+        }
+    }
+
+    private func addPC() { webdavPrefill = nil; webdavPCMode = true; connectingWebDAV = true }
+
+    @ViewBuilder private var pcChoices: some View {
+        ForEach(savedPCs) { item in
+            Button(item.title, systemImage: "laptopcomputer") { connectSavedWebDAV(item) }
+                .accessibilityIdentifier("saved-pc-" + label)
+        }
+        Button("PC Connection", systemImage: "cable.connector") { openUSB() }
             .accessibilityIdentifier("connect-usb-" + label)
-        ForEach(shares.all) { item in
+        Button("Add a PC", systemImage: "qrcode.viewfinder") { addPC() }
+            .accessibilityIdentifier("add-pc-" + label)
+    }
+
+    @ViewBuilder private var otherConnectionChoices: some View {
+        Button("Network share (SMB)", systemImage: "network") { prefill = nil; connecting = true }
+            .accessibilityIdentifier("connect-windows-" + label)
+        Button("SFTP / SSH", systemImage: "server.rack") { sftpPrefill = nil; connectingSFTP = true }
+            .accessibilityIdentifier("connect-sftp-" + label)
+        Button("WebDAV server", systemImage: "globe") { webdavPrefill = nil; webdavPCMode = false; connectingWebDAV = true }
+            .accessibilityIdentifier("connect-webdav-" + label)
+        ForEach(otherShares) { item in
             Button(item.title, systemImage: "externaldrive.connected.to.line.below") { connectSaved(item) }
         }
         ForEach(sftpServers.all) { item in
             Button(item.title, systemImage: "server.rack") { connectSavedSFTP(item) }
         }
-        ForEach(webdavServers.all) { item in
+        ForEach(savedWebDAVOnly) { item in
             Button(item.title, systemImage: "globe") { connectSavedWebDAV(item) }
         }
     }
@@ -1872,15 +1909,10 @@ struct PaneView: View {
                         }
                         Button("Open Photos", systemImage: "photo.on.rectangle") { open(.photos(nil)) }
                             .accessibilityIdentifier("open-photos-" + label)
-                        Button("Connect to Windows", systemImage: "network") { prefill = nil; connecting = true }
-                            .accessibilityIdentifier("connect-windows-" + label)
-                        Button("Connect to SFTP / SSH", systemImage: "server.rack") { sftpPrefill = nil; connectingSFTP = true }
-                            .accessibilityIdentifier("connect-sftp-" + label)
-                        Button("Connect to WebDAV / Companion", systemImage: "globe") { webdavPrefill = nil; connectingWebDAV = true }
-                            .accessibilityIdentifier("connect-webdav-" + label)
-                        Button("Connect via USB Cable", systemImage: "cable.connector") { openUSB() }
-                            .accessibilityIdentifier("connect-usb-" + label)
                     }
+                    Section("PC") { pcChoices }
+                    Menu("Other connections", systemImage: "network") { otherConnectionChoices }
+                        .accessibilityIdentifier("other-connections-" + label)
                     Section {
                         Button("App files", systemImage: "iphone") { open(.appFiles) }
                         if let name = pane.savedFolderName {
@@ -1917,19 +1949,6 @@ struct PaneView: View {
                             Button("Clear recent files", role: .destructive) { recents.clear() }
                         }
                         .accessibilityIdentifier("recent-files-" + label)
-                    }
-                    if !shares.all.isEmpty || !sftpServers.all.isEmpty || !webdavServers.all.isEmpty {
-                        Section {
-                            ForEach(shares.all) { item in
-                                Button(item.title, systemImage: "externaldrive.connected.to.line.below") { connectSaved(item) }
-                            }
-                            ForEach(sftpServers.all) { item in
-                                Button(item.title, systemImage: "server.rack") { connectSavedSFTP(item) }
-                            }
-                            ForEach(webdavServers.all) { item in
-                                Button(item.title, systemImage: "globe") { connectSavedWebDAV(item) }
-                            }
-                        }
                     }
                 } label: {
                     // A bigger icon with a visible border, so it reads as a button.
@@ -2324,7 +2343,7 @@ struct PaneView: View {
             }
         }
         .sheet(isPresented: $connectingWebDAV) {
-            WebDAVConnectionSheet(prefill: webdavPrefill) { session in
+            WebDAVConnectionSheet(prefill: webdavPrefill, pcMode: webdavPCMode) { session in
                 open(.webdav(session, "/"))
             }
         }

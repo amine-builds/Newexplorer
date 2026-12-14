@@ -801,7 +801,7 @@ function updateHeaderStatus(st) {
     // Build 57: the iPhone uses the shared folder over Wi-Fi without the PC browsing it.
     dot.classList.add('warn');
     pill.textContent = 'Using shared folder · Wi-Fi';
-    pill.title = 'To see its photos and files here, turn on Let my PC browse over Wi-Fi on the iPhone.';
+    pill.title = 'To see its photos and files here, turn on Trust this PC in PC Connection on the iPhone.';
   } else {
     pill.textContent = 'Waiting for USB Cable…';
   }
@@ -841,7 +841,7 @@ function renderVisibility() {
     $('gateView').classList.remove('hidden');
     if (st && st.usb_state === 'waiting_for_iphone' && st.wifi_visitors && st.wifi_visitors.length) {
       $('gateTitle').textContent = 'Using shared folder · Wi-Fi';
-      $('gateMessage').textContent = 'To see its photos and files here, turn on Let my PC browse over Wi-Fi on the iPhone.';
+      $('gateMessage').textContent = 'To see its photos and files here, turn on Trust this PC in PC Connection on the iPhone.';
       $('pinForm').classList.add('hidden');
     } else if (!st || st.usb_state === 'waiting_for_iphone') {
       $('gateTitle').textContent = 'Plug in your iPhone via USB-C';

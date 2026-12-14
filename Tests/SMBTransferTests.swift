@@ -163,20 +163,17 @@ final class SMBTransferTests: XCTestCase {
         }
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        XCTAssertEqual(SMBSettings.currentEngine(defaults: defaults), .pipelined)
+        // Build 58: the Rust engine is the only SMB engine; an older saved choice is ignored.
+        XCTAssertEqual(SMBSettings.currentEngine(defaults: defaults), .rust)
 
         let settings = SMBSettings(defaults: defaults)
-        XCTAssertEqual(settings.engine, .pipelined)
+        XCTAssertEqual(settings.engine, .rust)
 
         settings.engine = .legacy
-        XCTAssertEqual(SMBSettings.currentEngine(defaults: defaults), .legacy)
-        XCTAssertEqual(SMBSettings(defaults: defaults).engine, .legacy)
-
-        settings.engine = .pipelined
-        XCTAssertEqual(SMBSettings.currentEngine(defaults: defaults), .pipelined)
+        XCTAssertEqual(SMBSettings.currentEngine(defaults: defaults), .rust)
 
         defaults.set("unknown-engine", forKey: SMBSettings.engineKey)
-        XCTAssertEqual(SMBSettings.currentEngine(defaults: defaults), .pipelined)
+        XCTAssertEqual(SMBSettings.currentEngine(defaults: defaults), .rust)
     }
 
     func testTransferAndShareRecoveryWorkThroughMockSMBBackend() async throws {

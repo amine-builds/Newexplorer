@@ -287,8 +287,8 @@ let conn = null, ST = null, lostT = 0, everConnected = false;
 function swapText(el, txt) { if (!el || el.textContent === txt) return; el.classList.add("out"); setTimeout(() => { el.textContent = txt; el.classList.remove("out"); }, 160); }
 const CONN_T = { wifi: ["Connected · Wi-Fi", "Connected over Wi-Fi"], usb: ["Connected · USB", "Connected over USB"], off: ["Not connected", "Not connected"], warn: ["Reconnecting…", "Reconnecting…"], lock: ["Waiting for PIN", "Enter the PIN"], share: ["Using shared folder · Wi-Fi", "Using shared folder · Wi-Fi"] };
 // Build 57: the iPhone is using this PC's shared folder over Wi-Fi, but it hasn't connected so the
-// PC can browse it (Let my PC browse over Wi-Fi is off on the iPhone). Photos and iPhone Files stay locked.
-const SHARE_NOTE = "To see its photos and files here, turn on Let my PC browse over Wi-Fi on the iPhone.";
+// PC can browse it (this PC isn't trusted on the iPhone, or the link isn't up). Photos and iPhone Files stay locked.
+const SHARE_NOTE = "To see its photos and files here, turn on Trust this PC in PC Connection on the iPhone.";
 const offLike = s => s === "off" || s === "share";
 const sharing = st => !!(st && st.wifi_visitors && st.wifi_visitors.length);
 function setConn(state, sound) {
@@ -303,7 +303,7 @@ function setConn(state, sound) {
   swapText(btnDisc.firstElementChild, offLike(state) || state === "lock" ? "Connect" : "Disconnect");
   btnUsb.disabled = !(state === "wifi" || state === "usb");
   btnDisc.disabled = offLike(state) || state === "warn";
-  devNote.textContent = state === "share" ? SHARE_NOTE : state === "off" ? "Open NewExplorer on your iPhone, then connect it with a cable or over Wi-Fi." : state === "lock" ? "Enter the PIN to see your photos and files here." : state === "warn" ? "The iPhone stopped answering. Waiting for it to come back." : DEV_NOTE;
+  devNote.textContent = state === "share" ? SHARE_NOTE : state === "off" ? "Open NewExplorer on your iPhone, then connect it with a cable or over Wi-Fi." : state === "lock" ? "Enter the PIN to see your photos and files here, or trust this PC on the iPhone and no PIN is needed." : state === "warn" ? "The iPhone stopped answering. Waiting for it to come back." : DEV_NOTE;
   const showPin = state === "lock";
   if (showPin && pinRow.hidden) { pinRow.hidden = false; anim(pinRow, [{ opacity: 0, transform: "translateY(-6px)" }, { opacity: 1, transform: "none" }], 260); }
   if (!showPin) pinRow.hidden = true;
@@ -349,7 +349,7 @@ function lockPanels() {
     l.hidden = ok;
     $("[data-lock-pin]", l).hidden = conn !== "lock";
     $("[data-lock-t]", l).textContent = conn === "lock" ? "Enter the PIN from your iPhone" : "Connect your iPhone";
-    $("[data-lock-p]", l).textContent = conn === "lock" ? "NewExplorer on your iPhone shows the PIN in PC Connection." : conn === "warn" ? "The iPhone stopped answering. Waiting for it to come back." : conn === "share" ? SHARE_NOTE : "Open NewExplorer on your iPhone and connect it by cable or over Wi-Fi.";
+    $("[data-lock-p]", l).textContent = conn === "lock" ? "NewExplorer on your iPhone shows the PIN in PC Connection. Turn on Trust this PC there and no PIN is needed." : conn === "warn" ? "The iPhone stopped answering. Waiting for it to come back." : conn === "share" ? SHARE_NOTE : "Open NewExplorer on your iPhone and connect it by cable or over Wi-Fi.";
   });
   $("#phTools").classList.toggle("dis", !ok); $("#fiTools").classList.toggle("dis", !ok);
   $("#phScroll").hidden = !ok; $("[data-files]").hidden = !ok;

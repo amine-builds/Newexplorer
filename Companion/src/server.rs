@@ -415,6 +415,34 @@ fn handle_connection(
             config.phone_tunnels.visited(ip);
         }
 
+        if head.method == "POST" && head.path == "/_nx/v1/phone-key" {
+            // "Trust this PC" (build 58): the iPhone hands this PC its key, so the dashboard can
+            // reach it without the pairing PIN. Sent with the token, over HTTPS or the USB tunnel.
+            let _ = read_small_body(&mut reader, &head);
+            let info = phone_tunnel::phone_info(
+                head.header("x-nx-phone-id"),
+                head.header("x-nx-phone-name"),
+                head.header("x-nx-phone-version"),
+            )
+            .map(|mut i| {
+                i.key = phone_tunnel::clean_key(head.header("x-nx-phone-key"));
+                i
+            })
+            .filter(|i| i.key.is_some());
+            let (code, reason, body): (u16, &str, &[u8]) = match info {
+                Some(info) => {
+                    config.phone_tunnels.remember_key(&info);
+                    (204, "No Content", b"")
+                }
+                None => (400, "Bad Request", b"The phone's id and key are needed."),
+            };
+            write_simple_response(&mut writer, code, reason, "text/plain; charset=utf-8", body, keep_alive, &[])?;
+            if !keep_alive {
+                break;
+            }
+            continue;
+        }
+
         if head.method == "POST" && head.path == "/_nx/v1/phone-tunnel" {
             // The iPhone leaves this connection here for the dashboard ("Let my PC browse over
             // Wi-Fi"). Only over HTTPS, so its traffic can't be read on the network.
@@ -424,7 +452,11 @@ fn handle_connection(
                 head.header("x-nx-phone-id"),
                 head.header("x-nx-phone-name"),
                 head.header("x-nx-phone-version"),
-            );
+            )
+            .map(|mut i| {
+                i.key = phone_tunnel::clean_key(head.header("x-nx-phone-key"));
+                i
+            });
             let Some(info) = info.filter(|_| (is_tls || from_loopback) && reader.buffer().is_empty()) else {
                 let _ = write_simple_response(
                     &mut writer,
@@ -444,7 +476,8 @@ fn handle_connection(
             return Ok(());
         }
 
-        let (cont, payload_bytes) = dispatch_request(
+        let started = std::time::Instant::now();
+        let (cont, payload_bytes) = match dispatch_request(
             &head,
             &mut reader,
             &mut writer,
@@ -452,7 +485,22 @@ fn handle_connection(
             &uploads,
             keep_alive,
             from_loopback,
-        )?;
+        ) {
+            Ok(done) => done,
+            Err(e) => {
+                // Build 58: a transfer piece that stops partway is logged, so a stall the iPhone
+                // shows as "Waiting for data…" can be matched with what the PC saw.
+                if head.method == "PUT" || head.header("range").is_some() || head.path.contains("/chunk") {
+                    crate::nxlog::log(&format!(
+                        "Transfer piece stopped after {} ms ({} {}): {e}",
+                        started.elapsed().as_millis(),
+                        head.method,
+                        if head.header("range").is_some() { "range read" } else { "upload" },
+                    ));
+                }
+                return Err(e);
+            }
+        };
         bytes_transferred = bytes_transferred.saturating_add(payload_bytes);
         if !cont || !keep_alive {
             break;

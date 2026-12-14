@@ -17,7 +17,7 @@ final class LocationChoiceTests: XCTestCase {
         }
         let selectA = app.buttons["select-mode-A"]
         let selectB = app.buttons["select-mode-B"]
-        XCTAssertTrue(waitUntilHittable(app.buttons["usb-mode-button"]), app.debugDescription)
+        XCTAssertTrue(waitUntilHittable(app.images["connection-status"]), app.debugDescription)
         XCTAssertTrue(waitUntilHittable(selectA), app.debugDescription)
         XCTAssertTrue(waitUntilHittable(selectB), app.debugDescription)
 
@@ -37,7 +37,7 @@ final class LocationChoiceTests: XCTestCase {
         mode.tap()
         XCTAssertTrue(waitUntilHittable(selectA), app.debugDescription)
         XCTAssertTrue(waitUntilHittable(selectB), app.debugDescription)
-        XCTAssertTrue(waitUntilHittable(app.buttons["usb-mode-button"]), app.debugDescription)
+        XCTAssertTrue(waitUntilHittable(app.images["connection-status"]), app.debugDescription)
     }
 
     private func waitUntilHittable(_ element: XCUIElement, timeout: TimeInterval = 5) -> Bool {

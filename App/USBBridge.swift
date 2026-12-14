@@ -31,7 +31,7 @@ final class USBSettings: ObservableObject {
     @Published var shareAppFiles: Bool { didSet { defaults.set(shareAppFiles, forKey: Self.appFilesKey) } }
     @Published var shareOnMyIPhone: Bool { didSet { defaults.set(shareOnMyIPhone, forKey: Self.onMyIPhoneKey) } }
     @Published var shareICloudDrive: Bool { didSet { defaults.set(shareICloudDrive, forKey: Self.iCloudKey) } }
-    /// "Let my PC browse over Wi-Fi": keep a link open to a saved Companion. Off each time the app
+    /// The Wi-Fi link to a trusted PC (build 58: started by itself, no switch). Off each time the app
     /// starts, so nothing connects until it is turned on.
     @Published var wifiLink: Bool
     /// The saved Companion (its `SavedWebDAVServer.id`) the Wi-Fi link goes to.
@@ -759,6 +759,8 @@ private final class USBHTTPServer: @unchecked Sendable {
 
     /// Checks a PIN sent in a header. The tenth different wrong PIN replaces the PIN with a new one.
     private func pinMatches(_ supplied: String) -> Bool {
+        // Build 58: a trusted PC sends its key in place of the PIN.
+        if supplied.count >= 32, TrustedPCKeys.shared.matches(supplied) { return true }
         var rotated: String?
         let ok = lock.withLock { () -> Bool in
             if Self.constantTimeEqual(supplied, pin) { return true }
@@ -847,7 +849,7 @@ private final class USBHTTPServer: @unchecked Sendable {
 
         // 1. Unauthenticated minimal health probe (reveals zero user data).
         if req.method == "GET" && req.path == "/_nx_usb/ping" {
-            let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.57"
+            let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.58"
             let payload: [String: Any] = ["app": "NewExplorer", "version": ver, "requires_pin": true]
             sendJSON(fd: fd, status: 200, object: payload)
             return
@@ -2173,7 +2175,7 @@ final class USBBridgeService: ObservableObject {
     @Published private(set) var companionUpdateMessage: String?
     @Published private(set) var pcTransfer: USBPCTransferSnapshot?
     private var pcTransferExpiry: Task<Void, Never>?
-    /// The Wi-Fi link to the PC ("Let my PC browse over Wi-Fi"), while it runs.
+    /// The Wi-Fi link to the PC (to a trusted PC), while it runs.
     @Published private(set) var wifiLinkState: PhoneWiFiLinkState = .off
     @Published private(set) var wifiLinkPCName: String?
     private var wifiLink: PhoneWiFiLink?
@@ -2277,7 +2279,10 @@ final class USBBridgeService: ObservableObject {
                 self.connectedPeer = peer
                 self.standbyStreams = count
                 if changed, peer != nil {
-                    Task { await self.refreshPeerCompanion() }
+                    Task {
+                        await self.refreshPeerCompanion()
+                        await self.sendTrustKeyOverUSB()
+                    }
                 }
             }
         }
@@ -2310,6 +2315,7 @@ final class USBBridgeService: ObservableObject {
         var target: PhoneWiFiLinkTarget?
         if settings.wifiLink, let server, case let .token(token)? = SavedWebDAVServers.shared.auth(for: server) {
             target = PhoneWiFiLinkTarget(server: server, token: token)
+            target?.trustKey = TrustedPCs.shared.key(for: server)
         }
         if let current = wifiLink, current.target == target, httpServer != nil { return }
         wifiLink?.stop()
@@ -2338,6 +2344,20 @@ final class USBBridgeService: ObservableObject {
         wifiLinkPCName = target.pcName
         wifiLinkState = .connecting
         link.start()
+    }
+
+    /// Build 58: when a trusted PC is saved, the link to it starts by itself (app start, back to
+    /// the app, trust turned on), only while this iPhone is on Wi-Fi. A PC that isn't trusted
+    /// still needs the link started by hand.
+    func startTrustedLinkIfPossible(settings given: USBSettings? = nil) {
+        let settings = given ?? .shared
+        TrustedPCs.shared.migrateOnce(SavedWebDAVServers.shared.all)
+        guard WiFiStatus.shared.isOnWiFi,
+              let server = TrustedPCs.shared.preferredServer(in: wifiLinkCandidates, lastUsedID: settings.wifiLinkServerID)
+        else { return }
+        if settings.wifiLinkServerID != server.id { settings.wifiLinkServerID = server.id }
+        if !settings.wifiLink { settings.wifiLink = true }
+        refreshWiFiLink(settings: settings)
     }
 
     /// The Wi-Fi link is running (the switch is on and a PC is chosen).
@@ -2412,6 +2432,25 @@ final class USBBridgeService: ObservableObject {
         session.disconnect()
     }
 
+    /// Build 58: a trusted PC on the cable gets this iPhone's key, so its dashboard needs no PIN.
+    /// The PC is matched by name (the saved PC's title holds the PC's name), or it's the only trusted PC.
+    func sendTrustKeyOverUSB() async {
+        guard let peer = connectedPeer else { return }
+        TrustedPCs.shared.migrateOnce(SavedWebDAVServers.shared.all)
+        let trusted = wifiLinkCandidates.filter { TrustedPCs.shared.isTrusted($0) }
+        let name = peer.pcName.lowercased()
+        let match = trusted.first { $0.title.lowercased().contains(name) || name.contains($0.title.lowercased()) }
+            ?? (trusted.count == 1 ? trusted.first : nil)
+        guard let server = match, let key = TrustedPCs.shared.key(for: server),
+              let session = try? await makeUSBWebDAVSession() else { return }
+        defer { session.disconnect() }
+        do {
+            try await session.sendPhoneKey(key, identity: .current())
+        } catch {
+            NSLog("NewExplorer: couldn't hand the trust key to \(peer.pcName) over USB: \(error.localizedDescription)")
+        }
+    }
+
     /// The Companion in this app is newer than the one on the PC.
     var pcCompanionIsOlder: Bool {
         guard let bundled = CompanionBundle.bundled, let current = peerCompanionVersion else { return false }
@@ -2475,6 +2514,20 @@ enum USBBridgeStatusText {
         return "USB Cable Mode Off"
     }
 
+    /// Build 58: what the status icon at the top says (it's no longer a button).
+    static func connectionLabel(usbPeer: String?, wifiReady: Bool, wifiPC: String?, pcBrowsing: Bool) -> String {
+        if let usbPeer { return "Connected to \(usbPeer) over USB" }
+        if wifiReady && pcBrowsing { return "\(wifiPC ?? "Your PC") is browsing this iPhone over Wi-Fi" }
+        if wifiReady { return "Connected to \(wifiPC ?? "your PC") over Wi-Fi" }
+        return "Not connected to a PC"
+    }
+
+    /// The icon for Wi-Fi while the PC is browsing this iPhone, else the plain icon.
+    static func icon(usbConnected: Bool, wifiReady: Bool, pcBrowsing: Bool) -> String {
+        if !usbConnected && wifiReady && pcBrowsing { return "laptopcomputer.and.iphone" }
+        return icon(usbConnected: usbConnected, wifiReady: wifiReady)
+    }
+
     /// A plug until the PC is connected: a cable over USB, Wi-Fi over Wi-Fi.
     static func icon(usbConnected: Bool, wifiReady: Bool) -> String {
         if usbConnected { return "cable.connector.horizontal" }
@@ -2490,6 +2543,7 @@ struct USBModeSheet: View {
     @ObservedObject private var bridge = USBBridgeService.shared
     @ObservedObject private var settings = USBSettings.shared
     @ObservedObject private var savedServers = SavedWebDAVServers.shared
+    @ObservedObject private var trusted = TrustedPCs.shared
     let openInPane: (String, WebDAVSession) -> Void
 
     @State private var connectingPane: String?
@@ -2537,7 +2591,7 @@ struct USBModeSheet: View {
                     Section("PC transfer") { USBPCTransferBar(snapshot: snapshot) }
                 }
                 if bridge.isServing {
-                    Section("1. Browse iPhone from Windows PC") {
+                    Section("PIN for other PC apps") {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Pairing PIN")
@@ -2574,15 +2628,13 @@ struct USBModeSheet: View {
                                 .foregroundStyle(.orange)
                                 .accessibilityIdentifier("usb-pin-rotated-notice")
                         }
-                        Text(bridge.isRunning
-                             ? "Plug in the USB-C cable and double-click NewExplorer Companion on Windows (no command line needed). Enter this PIN in the browser to browse Photos albums and iPhone files at USB speed."
-                             : "Enter this PIN in NewExplorer Companion on the PC to browse Photos albums and iPhone files over Wi-Fi.")
+                        Text("A trusted PC (below) needs no PIN. This PIN is only for a PC you don't trust, or for other PC apps such as WinSCP or rclone.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
                 }
                 if bridge.isRunning {
-                    Section("2. Browse Windows PC on iPhone") {
+                    Section("Browse the PC on this iPhone") {
                         if let peer = bridge.connectedPeer {
                             HStack {
                                 Label("\(peer.pcName) ready over USB", systemImage: "laptopcomputer")
@@ -2652,7 +2704,7 @@ struct USBModeSheet: View {
                 Section {
                     wifiLinkRows
                 } header: {
-                    Text("Without the cable")
+                    Text("Your PCs")
                 }
 
                 Section("iPhone Locations Shared with the PC") {
@@ -2661,7 +2713,7 @@ struct USBModeSheet: View {
                     Toggle("On My iPhone (granted folders)", isOn: $settings.shareOnMyIPhone)
                     Toggle("iCloud Drive (granted folders)", isOn: $settings.shareICloudDrive)
                     Text(settings.wifiLink
-                         ? "Reachable through the USB cable, and over Wi-Fi only by the PC picked above, through an encrypted connection this iPhone makes to it. Nothing listens on Wi-Fi. Keep NewExplorer open during transfers."
+                         ? "Reachable through the USB cable, and over Wi-Fi only by your trusted PC, through an encrypted connection this iPhone makes to it. Nothing listens on Wi-Fi. Keep NewExplorer open during transfers."
                          : "Only reachable through your physical USB cable (127.0.0.1 loopback — never exposed on Wi-Fi). Keep NewExplorer open during transfers.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -2695,84 +2747,111 @@ struct USBModeSheet: View {
         Task {
             defer { pairingPC = false }
             do {
+                // Pairing trusts the PC and starts the Wi-Fi link to it (build 58).
                 _ = try await CompanionPairing.pair(code)
-                if let server = bridge.wifiLinkCandidates.first(where: { URL(string: $0.urlString)?.host?.lowercased() == URL(string: code.url)?.host?.lowercased() }) {
-                    settings.wifiLinkServerID = server.id
-                }
-                settings.wifiLink = true
-                bridge.refreshWiFiLink()
+                await bridge.sendTrustKeyOverUSB()
             } catch {
                 errorMessage = error.localizedDescription
             }
         }
     }
 
+    /// Build 58: one row per saved PC with "Trust this PC". The Wi-Fi link runs to a trusted PC by
+    /// itself while this iPhone is on Wi-Fi; there is no separate Wi-Fi switch or PIN for it.
     @ViewBuilder
     private var wifiLinkRows: some View {
         let candidates = bridge.wifiLinkCandidates
-        Toggle(isOn: $settings.wifiLink) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Let my PC browse over Wi-Fi")
-                Text(wifiLinkCaption(hasCandidates: !candidates.isEmpty))
-                    .font(.footnote)
-                    .foregroundStyle(wifiLinkFailed ? .orange : .secondary)
-                    .accessibilityIdentifier("usb-wifi-link-status")
+        ForEach(candidates) { server in
+            Toggle(isOn: Binding(
+                get: { trusted.isTrusted(server) },
+                set: { setTrust($0, for: server) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Trust \(server.title)")
+                    Text(trustCaption(for: server))
+                        .font(.footnote)
+                        .foregroundStyle(linkFailed(for: server) ? .orange : .secondary)
+                        .accessibilityIdentifier("usb-wifi-link-status")
+                }
+            }
+            .accessibilityIdentifier("pc-trust-toggle")
+            .swipeActions {
+                Button("Forget", role: .destructive) { forget(server) }
+            }
+            .contextMenu {
+                Button("Forget this PC", systemImage: "trash", role: .destructive) { forget(server) }
             }
         }
-        .accessibilityIdentifier("usb-wifi-link-toggle")
-        .onChange(of: settings.wifiLink) { _, isOn in
+        .onChange(of: savedServers.all) { _, _ in
             bridge.refreshWiFiLink()
+            bridge.startTrustedLinkIfPossible()
         }
-        .onChange(of: savedServers.all) { _, _ in bridge.refreshWiFiLink() }
-        if candidates.isEmpty {
-            Button {
-                scanningPC = true
-            } label: {
-                HStack {
-                    Label("Scan QR code on PC", systemImage: "qrcode.viewfinder")
-                    if pairingPC { Spacer(); ProgressView() }
-                }
+        Button {
+            scanningPC = true
+        } label: {
+            HStack {
+                Label(candidates.isEmpty ? "Add your PC: scan its QR code" : "Add another PC", systemImage: "qrcode.viewfinder")
+                if pairingPC { Spacer(); ProgressView() }
             }
-            .disabled(pairingPC)
-            .accessibilityIdentifier("usb-wifi-link-scan")
         }
-        if settings.wifiLink, candidates.count > 1 {
-            Picker("PC", selection: $settings.wifiLinkServerID) {
-                ForEach(candidates) { server in
-                    Text(server.title).tag(server.id)
-                }
+        .disabled(pairingPC)
+        .accessibilityIdentifier("usb-wifi-link-scan")
+        Text(candidates.isEmpty
+             ? "Open NewExplorer Companion on the PC and scan the QR code on its Home page."
+             : "A trusted PC reaches this iPhone over Wi-Fi with no PIN, through an encrypted connection this iPhone makes to it. It starts by itself when NewExplorer opens on the same Wi-Fi. Keep NewExplorer open.")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+    }
+
+    private func setTrust(_ on: Bool, for server: SavedWebDAVServer) {
+        trusted.setTrusted(on, for: server)
+        if on {
+            settings.wifiLinkServerID = server.id
+            bridge.startTrustedLinkIfPossible()
+            Task { await bridge.sendTrustKeyOverUSB() }
+        } else {
+            if let next = trusted.preferredServer(in: bridge.wifiLinkCandidates, lastUsedID: settings.wifiLinkServerID) {
+                settings.wifiLinkServerID = next.id
+                bridge.startTrustedLinkIfPossible()
+            } else {
+                settings.wifiLink = false
+                bridge.refreshWiFiLink()
             }
-            .accessibilityIdentifier("usb-wifi-link-pc")
-            .onChange(of: settings.wifiLinkServerID) { _, _ in bridge.refreshWiFiLink() }
-            .onAppear {
-                if !candidates.contains(where: { $0.id == settings.wifiLinkServerID }), let first = candidates.first {
-                    settings.wifiLinkServerID = first.id
-                }
-            }
+        }
+    }
+
+    private func forget(_ server: SavedWebDAVServer) {
+        setTrust(false, for: server)
+        savedServers.forget(server)
+    }
+
+    private func isLinkPC(_ server: SavedWebDAVServer) -> Bool {
+        bridge.wifiLinkActive && settings.wifiLinkServerID == server.id
+    }
+
+    private func linkFailed(for server: SavedWebDAVServer) -> Bool {
+        isLinkPC(server) && wifiLinkFailed
+    }
+
+    private func trustCaption(for server: SavedWebDAVServer) -> String {
+        guard trusted.isTrusted(server) else {
+            return "Not trusted: this PC can browse the iPhone only with the cable and the PIN."
+        }
+        guard WiFiStatus.shared.isOnWiFi else { return WiFiStatus.notOnWiFiMessage }
+        guard isLinkPC(server) else { return "Trusted. Connects over Wi-Fi when NewExplorer opens." }
+        switch bridge.wifiLinkState {
+        case .off, .connecting:
+            return "Connecting over Wi-Fi…"
+        case .ready:
+            return "Connected over Wi-Fi. The PC can browse this iPhone with no PIN."
+        case let .failed(message):
+            return message
         }
     }
 
     private var wifiLinkFailed: Bool {
         if case .failed = bridge.wifiLinkState { return true }
         return false
-    }
-
-    private func wifiLinkCaption(hasCandidates: Bool) -> String {
-        guard hasCandidates else {
-            return "First add your PC: open NewExplorer Companion on the PC and scan the QR code on its Home page."
-        }
-        guard settings.wifiLink else {
-            return "The PC can also reach this iPhone without the cable, through an encrypted connection this iPhone makes to it. Keep NewExplorer open."
-        }
-        let pc = bridge.wifiLinkPCName ?? "your PC"
-        switch bridge.wifiLinkState {
-        case .off, .connecting:
-            return "Connecting to \(pc) over Wi-Fi…"
-        case .ready:
-            return "\(pc) can browse this iPhone over Wi-Fi. Enter the pairing PIN shown above on the PC. Keep NewExplorer open."
-        case let .failed(message):
-            return message
-        }
     }
 
     private var wifiReady: Bool { bridge.wifiLinkReady }
@@ -2793,7 +2872,7 @@ struct USBModeSheet: View {
             return "Listening on USB (loopback only) · Screen stays awake while active"
         }
         if bridge.wifiLinkActive {
-            return "Wi-Fi only · USB is off · Screen stays awake while the switch is on"
+            return "Wi-Fi only · USB is off · Screen stays awake while connected"
         }
         return "Connect your iPhone and Windows PC with a USB-C cable."
     }

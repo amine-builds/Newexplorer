@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -43,6 +44,67 @@ pub struct PhoneInfo {
     pub id: String,
     pub name: String,
     pub version: String,
+    /// The iPhone's key for this PC ("Trust this PC", build 58), from `X-NX-Phone-Key`. The PC
+    /// sends it to the iPhone in place of the pairing PIN.
+    pub key: Option<String>,
+}
+
+/// An iPhone that trusts this PC: the key it sent over its Wi-Fi link or `POST /_nx/v1/phone-key`.
+#[derive(Clone, Debug, PartialEq)]
+struct TrustedPhone {
+    id: String,
+    name: String,
+    key: String,
+}
+
+/// The trusted iPhones, newest last, kept in `trusted-phones.json` beside the settings.
+#[derive(Default)]
+struct KeyStore {
+    path: Option<PathBuf>,
+    phones: Vec<TrustedPhone>,
+}
+
+impl KeyStore {
+    fn load(path: PathBuf) -> KeyStore {
+        let phones = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| v.get("phones").and_then(|p| p.as_array()).cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|p| {
+                let id = p.get("id")?.as_str()?.to_string();
+                let key = clean_key(p.get("key")?.as_str())?;
+                let name = p.get("name").and_then(|n| n.as_str()).unwrap_or("iPhone").to_string();
+                Some(TrustedPhone { id, name, key })
+            })
+            .collect();
+        KeyStore { path: Some(path), phones }
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.path else { return };
+        let list: Vec<serde_json::Value> = self
+            .phones
+            .iter()
+            .map(|p| serde_json::json!({ "id": p.id, "name": p.name, "key": p.key }))
+            .collect();
+        let body = serde_json::json!({ "phones": list }).to_string();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, body).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+/// A key as the iPhone sends it: 32 to 128 letters, digits, `-` or `_`.
+pub fn clean_key(raw: Option<&str>) -> Option<String> {
+    let key = raw?.trim();
+    let ok = (32..=128).contains(&key.len()) && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    ok.then(|| key.to_string())
 }
 
 type Reply = SyncSender<Option<TcpStream>>;
@@ -76,6 +138,8 @@ pub struct PhoneTunnels {
     /// Devices on Wi-Fi that browsed this PC (NewExplorer's Browse PC), by address, with the time
     /// of their last request, so the dashboard can show that the iPhone is connected.
     visitors: Mutex<HashMap<IpAddr, Instant>>,
+    /// iPhones that trust this PC, so the dashboard needs no PIN for them.
+    keys: Mutex<KeyStore>,
 }
 
 /// How long after its last request a device still shows as browsing this PC over Wi-Fi.
@@ -93,6 +157,60 @@ pub struct PresentPhone {
 impl PhoneTunnels {
     pub fn new() -> SharedPhoneTunnels {
         Arc::new(Self::default())
+    }
+
+    /// Keeps trusted iPhones' keys in `path` from now on, starting with the ones saved there.
+    pub fn use_key_store(&self, path: PathBuf) {
+        *self.keys.lock().unwrap() = KeyStore::load(path);
+    }
+
+    /// Notes the key an iPhone sent; saved only when it's new or changed.
+    pub fn remember_key(&self, phone: &PhoneInfo) {
+        let Some(key) = phone.key.clone() else { return };
+        let mut store = self.keys.lock().unwrap();
+        if let Some(i) = store.phones.iter().position(|p| p.id == phone.id) {
+            if store.phones[i].key == key && store.phones[i].name == phone.name {
+                return;
+            }
+            store.phones.remove(i);
+        }
+        store.phones.push(TrustedPhone { id: phone.id.clone(), name: phone.name.clone(), key });
+        if store.phones.len() > 8 {
+            store.phones.remove(0);
+        }
+        crate::nxlog::log(&format!("Trusted iPhone saved: {}", phone.name));
+        store.save();
+    }
+
+    /// The key to send to the iPhone in place of the PIN: the one of the iPhone connected over
+    /// Wi-Fi now, else the iPhone that trusted this PC most recently.
+    pub fn trusted_key(&self) -> Option<String> {
+        let present = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .phones
+                .iter()
+                .filter(|(_, p)| p.idle > 0 || p.busy > 0 || p.last_seen.elapsed() < PRESENT_GRACE)
+                .max_by_key(|(_, p)| p.last_seen)
+                .map(|(id, _)| id.clone())
+        };
+        let store = self.keys.lock().unwrap();
+        present
+            .and_then(|id| store.phones.iter().find(|p| p.id == id))
+            .or_else(|| store.phones.last())
+            .map(|p| p.key.clone())
+    }
+
+    /// The iPhone turned down this key (it no longer trusts this PC): forget it, so the dashboard
+    /// asks for the PIN again.
+    pub fn forget_key(&self, key: &str) {
+        let mut store = self.keys.lock().unwrap();
+        let before = store.phones.len();
+        store.phones.retain(|p| p.key != key);
+        if store.phones.len() != before {
+            crate::nxlog::log("A trusted iPhone turned down its key; the PIN is needed again");
+            store.save();
+        }
     }
 
     /// Notes an accepted request from another device on the network.
@@ -209,6 +327,10 @@ impl PhoneTunnels {
         if entry.idle >= MAX_IDLE_PER_PHONE {
             return None;
         }
+        drop(inner);
+        self.remember_key(phone);
+        let mut inner = self.inner.lock().unwrap();
+        let entry = inner.phones.get_mut(&phone.id)?;
         entry.name = phone.name.clone();
         entry.version = phone.version.clone();
         entry.idle += 1;
@@ -274,7 +396,7 @@ pub fn phone_info(id: Option<&str>, name: Option<&str>, version: Option<&str>) -
     }
     let name = name.map(|n| clean(n, 80)).filter(|n| !n.is_empty()).unwrap_or_else(|| "iPhone".to_string());
     let version = version.map(|v| clean(v, 24)).unwrap_or_default();
-    Some(PhoneInfo { id, name, version })
+    Some(PhoneInfo { id, name, version, key: None })
 }
 
 /// Keeps an accepted tunnel connection waiting until it's needed, then passes bytes through.
@@ -449,7 +571,7 @@ mod tests {
     use super::*;
 
     fn phone(id: &str, name: &str) -> PhoneInfo {
-        PhoneInfo { id: id.into(), name: name.into(), version: "1.0.50".into() }
+        PhoneInfo { id: id.into(), name: name.into(), version: "1.0.50".into(), key: None }
     }
 
     /// An iPhone stand-in: answers `G` by connecting to `server` and passing bytes through.
@@ -614,6 +736,33 @@ mod tests {
         assert_eq!(tunnels.recent_visitors(), vec![b, a]);
         tunnels.visitors.lock().unwrap().insert(a, Instant::now() - VISITOR_GRACE - Duration::from_secs(1));
         assert_eq!(tunnels.recent_visitors(), vec![b]);
+    }
+
+    #[test]
+    fn trusted_keys_are_kept_used_and_forgotten() {
+        let dir = std::env::temp_dir().join(format!("nx-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("trusted-phones.json");
+        let tunnels = PhoneTunnels::new();
+        tunnels.use_key_store(path.clone());
+        assert_eq!(tunnels.trusted_key(), None);
+        let key_a = "a".repeat(43);
+        let key_b = "b".repeat(43);
+        tunnels.remember_key(&PhoneInfo { key: Some(key_a.clone()), ..phone("A", "iPhone A") });
+        tunnels.remember_key(&PhoneInfo { key: Some(key_b.clone()), ..phone("B", "iPhone B") });
+        assert_eq!(tunnels.trusted_key().as_deref(), Some(key_b.as_str()));
+        // Kept across a restart.
+        let again = PhoneTunnels::new();
+        again.use_key_store(path.clone());
+        assert_eq!(again.trusted_key().as_deref(), Some(key_b.as_str()));
+        again.forget_key(&key_b);
+        assert_eq!(again.trusted_key().as_deref(), Some(key_a.as_str()));
+        let third = PhoneTunnels::new();
+        third.use_key_store(path);
+        assert_eq!(third.trusted_key().as_deref(), Some(key_a.as_str()));
+        assert!(clean_key(Some("short")).is_none());
+        assert!(clean_key(Some(&format!("{}!", "a".repeat(40)))).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

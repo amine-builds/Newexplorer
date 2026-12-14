@@ -69,14 +69,22 @@ enum CompanionPairing {
             && URL(string: old.urlString)?.host?.lowercased() == host {
             saved.forget(old)
         }
-        saved.remember(SavedWebDAVServer(
+        let record = SavedWebDAVServer(
             urlString: session.baseURLString,
             authKind: auth.kind,
             username: auth.username,
             displayName: code.pcName.isEmpty ? session.displayName : code.pcName,
             pinnedCertSHA256: code.fingerprint,
             isCompanion: session.capabilities.isCompanion
-        ), auth: auth)
+        )
+        saved.remember(record, auth: auth)
+        // Build 58: a PC added with its QR code is trusted, so it needs no PIN and the Wi-Fi link
+        // to it starts by itself.
+        if PhoneWiFiLinkTarget.eligible(record) {
+            TrustedPCs.shared.setTrusted(true, for: record)
+            USBSettings.shared.wifiLinkServerID = record.id
+            USBBridgeService.shared.startTrustedLinkIfPossible()
+        }
         return session
     }
 }

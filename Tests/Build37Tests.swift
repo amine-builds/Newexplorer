@@ -131,12 +131,13 @@ final class Build37Tests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
+        // Build 58: always the fast Companion mode; the mode picker is gone.
         let settings = WebDAVSettings(defaults: defaults)
         XCTAssertEqual(settings.mode, .auto)
         settings.mode = .standard
-        XCTAssertEqual(WebDAVSettings.currentMode(defaults: defaults), .standard)
+        XCTAssertEqual(WebDAVSettings.currentMode(defaults: defaults), .auto)
         let reloaded = WebDAVSettings(defaults: defaults)
-        XCTAssertEqual(reloaded.mode, .standard)
+        XCTAssertEqual(reloaded.mode, .auto)
 
         let caps = WebDAVCapabilities(
             isCompanion: true,

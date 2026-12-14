@@ -6,6 +6,15 @@
 
 Build 56 (1.0.56) was merged into `main` on 13 Dec 2026, bringing in builds 36 to 56. Each of those builds is kept as a git tag (`build36`, `build37`, `build39`, `build40` … `build56`).
 
+### 1.0.58 (build 58)
+
+- iPhone: **Trust this PC** in **PC Connection**, one switch for each saved PC. A trusted PC reaches the iPhone with no PIN, and the Wi-Fi link to it starts by itself when NewExplorer opens on the same Wi-Fi (no more **Let my PC browse over Wi-Fi** switch, no question after scanning the QR code). A PC added with its QR code is trusted; PCs saved before are trusted once on the update. Turning trust off or **Forget this PC** removes the key, and the PC asks for the PIN again. The PIN stays only for a PC you don't trust and for other PC apps.
+- iPhone: the location menu has one **PC** section (saved PCs, **PC Connection**, **Add a PC**) and **Other connections** (Network share (SMB), SFTP / SSH, WebDAV server). A saved network share on a PC that is already saved as a PC (such as MSI/shared next to MSI) is no longer listed; it stays saved.
+- iPhone: the plug icon at the top only shows the connection (not connected, USB, Wi-Fi, or Wi-Fi with the PC browsing); it is no longer a button.
+- iPhone: fewer settings. Network shares always use the Rust engine, PCs always use the fast Companion mode; the engine and WebDAV mode pickers, and the PC's sign-in method picker, are gone.
+- iPhone: "This iPhone isn't on Wi-Fi" when a PC or share can't be reached because the iPhone uses mobile data. A saved PC that got a new IP address is found again on Wi-Fi.
+- iPhone and Windows Companion: a piece of a PC transfer that gets no data for 12 seconds is asked for again (it waited 35 seconds before, shown as "Waiting for data…"). Both sides log such pieces.
+
 ### 1.0.57 (build 57)
 
 - Windows: setup installs in `C:\Program Files\NewExplorer Companion` and asks for administrator rights. When the Companion is already installed it says "Updating NewExplorer Companion from X to Y". It closes the running Companion, removes an older copy installed for the user in AppData, and keeps settings, PIN pairing and the shared folder. **Start with Windows** ticked points to the engine in Program Files; unticked removes the entry. The Companion opens as the user, not as administrator.

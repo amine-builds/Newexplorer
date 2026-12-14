@@ -1,4 +1,4 @@
-//! NewExplorer Companion v1.0.57 — Zero-CLI Wired USB + Fast LAN Companion for NewExplorer.
+//! NewExplorer Companion v1.0.58 — Zero-CLI Wired USB + Fast LAN Companion for NewExplorer.
 //!
 //! Double-click `newexplorer-companion.exe` on Windows (no CMD/PowerShell needed!):
 //!   - Runs quietly in the Windows System Tray and opens a standalone WebView2 desktop window.
@@ -345,6 +345,7 @@ fn main() {
     };
     let phone_transfers: server::SharedPhoneTransfers = Default::default();
     let phone_tunnels = phone_tunnel::PhoneTunnels::new();
+    phone_tunnels.use_key_store(tls::default_dir(&cfg_path).join("trusted-phones.json"));
     // HTTPS for Wi-Fi, with a certificate kept beside the settings so its fingerprint stays the same.
     let tls = match tls::CompanionTls::load_or_create(&tls::default_dir(&cfg_path)) {
         Ok(t) => Some(Arc::new(t)),

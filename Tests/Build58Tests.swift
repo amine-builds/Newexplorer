@@ -1,0 +1,246 @@
+import Foundation
+import Network
+import XCTest
+@testable import Newexplorer
+
+/// A tiny NewExplorer Companion stand-in on loopback: answers OPTIONS like a Companion and serves
+/// byte ranges of one file. The first request for `freezeStart` gets its headers and then nothing,
+/// like the piece that hung in build 57 ("Waiting for data…").
+private final class FreezingCompanion: @unchecked Sendable {
+    let listener: NWListener
+    let body: Data
+    let freezeStart: Int
+    private let lock = NSLock()
+    private var froze = false
+    private var held: [NWConnection] = []
+    private(set) var rangeRequests: [String] = []
+    private(set) var port: UInt16 = 0
+
+    init(body: Data, freezeStart: Int) throws {
+        self.body = body
+        self.freezeStart = freezeStart
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: params)
+        listener.newConnectionHandler = { [weak self] conn in
+            conn.start(queue: .global())
+            self?.serve(conn, buffer: Data())
+        }
+    }
+
+    func start() throws {
+        let ready = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { state in
+            if case .ready = state { ready.signal() }
+        }
+        listener.start(queue: .global())
+        guard ready.wait(timeout: .now() + 5) == .success, let port = listener.port?.rawValue else {
+            throw ExplorerError("listener did not start")
+        }
+        self.port = port
+    }
+
+    func stop() {
+        listener.cancel()
+        lock.withLock { held.forEach { $0.cancel() }; held.removeAll() }
+    }
+
+    var frozeOnce: Bool { lock.withLock { froze } }
+    var requestedRanges: [String] { lock.withLock { rangeRequests } }
+
+    private func serve(_ conn: NWConnection, buffer: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, complete, error in
+            guard let self else { return }
+            var all = buffer
+            if let data { all.append(data) }
+            guard let end = all.range(of: Data("\r\n\r\n".utf8)) else {
+                if complete || error != nil { conn.cancel() } else { self.serve(conn, buffer: all) }
+                return
+            }
+            let head = String(decoding: all[..<end.lowerBound], as: UTF8.self)
+            let rest = Data(all[end.upperBound...])
+            let lines = head.components(separatedBy: "\r\n")
+            let method = lines.first?.split(separator: " ").first.map(String.init) ?? ""
+            var range: String?
+            for line in lines.dropFirst() where line.lowercased().hasPrefix("range:") {
+                range = line.dropFirst("range:".count).trimmingCharacters(in: .whitespaces)
+            }
+            self.answer(conn, method: method, range: range) { keepGoing in
+                if keepGoing { self.serve(conn, buffer: rest) }
+            }
+        }
+    }
+
+    private func answer(_ conn: NWConnection, method: String, range: String?, then: @escaping @Sendable (Bool) -> Void) {
+        func send(_ status: String, _ headers: [String], _ payload: Data) {
+            var text = "HTTP/1.1 \(status)\r\n"
+            for h in headers { text += h + "\r\n" }
+            text += "Content-Length: \(payload.count)\r\n\r\n"
+            var out = Data(text.utf8)
+            out.append(payload)
+            conn.send(content: out, completion: .contentProcessed { _ in then(true) })
+        }
+        switch method {
+        case "OPTIONS":
+            send("200 OK", ["DAV: 1, 2", "Accept-Ranges: bytes",
+                            "X-NewExplorer-Companion: 1", "X-NewExplorer-Version: 1.0.58",
+                            "X-NewExplorer-Capabilities: range-download"], Data())
+        case "GET":
+            guard let range, range.hasPrefix("bytes=") else {
+                send("404 Not Found", [], Data())
+                return
+            }
+            let parts = range.dropFirst("bytes=".count).split(separator: "-").compactMap { Int($0) }
+            guard parts.count == 2, parts[0] <= parts[1], parts[1] < body.count else {
+                send("416 Range Not Satisfiable", [], Data())
+                return
+            }
+            let start = parts[0], last = parts[1]
+            let shouldFreeze: Bool = lock.withLock {
+                rangeRequests.append(range)
+                if start == freezeStart && !froze { froze = true; held.append(conn); return true }
+                return false
+            }
+            if shouldFreeze {
+                // Headers, then silence: the connection stays open and no data comes.
+                let text = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes \(start)-\(last)/\(body.count)\r\nContent-Length: \(last - start + 1)\r\n\r\n"
+                conn.send(content: Data(text.utf8), completion: .contentProcessed { _ in })
+                return
+            }
+            send("206 Partial Content", ["Content-Range: bytes \(start)-\(last)/\(body.count)"],
+                 body.subdata(in: start..<(last + 1)))
+        default:
+            send("405 Method Not Allowed", [], Data())
+        }
+    }
+}
+
+final class Build58Tests: XCTestCase {
+
+    // MARK: Trust this PC
+
+    func testTrustedKeysMatchOnlyExactly() {
+        let keys = TrustedPCKeys()
+        let key = TrustedPCs.newKey()
+        XCTAssertEqual(key.count, 43)
+        XCTAssertFalse(key.contains("+") || key.contains("/") || key.contains("="))
+        XCTAssertFalse(keys.matches(key))
+        keys.set([key])
+        XCTAssertTrue(keys.matches(key))
+        XCTAssertFalse(keys.matches(String(key.dropLast()) + "x"))
+        XCTAssertFalse(keys.matches(""))
+        keys.set([])
+        XCTAssertFalse(keys.matches(key))
+    }
+
+    func testTheWiFiLinkRequestCarriesTheTrustKeyOnlyWhenTrusted() {
+        var target = PhoneWiFiLinkTarget(host: "192.168.1.20", port: 8443, token: "TOKEN-1",
+                                         pinnedSHA256: "AB:CD", pcName: "MSI")
+        let identity = PhoneWiFiLinkIdentity(id: "A1", name: "iPhone", version: "1.0.58")
+        let plain = String(decoding: PhoneWiFiLink.tunnelRequest(target: target, identity: identity), as: UTF8.self)
+        XCTAssertFalse(plain.contains("X-NX-Phone-Key"))
+        target.trustKey = "trustkey-0123456789abcdefghijklmnopqrstuv"
+        let trusted = String(decoding: PhoneWiFiLink.tunnelRequest(target: target, identity: identity), as: UTF8.self)
+        XCTAssertTrue(trusted.contains("X-NX-Phone-Key: trustkey-0123456789abcdefghijklmnopqrstuv\r\n"))
+    }
+
+    @MainActor func testSavedPCsAreTrustedOnceAndTrustFollowsTheCertificate() throws {
+        let suite = "Build58Trust.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let fp = (0..<32).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined(separator: ":")
+        let pc = SavedWebDAVServer(urlString: "https://192.168.1.20:8443", authKind: .token, username: "",
+                                   displayName: "MSI", pinnedCertSHA256: fp, isCompanion: true)
+        let plainWebDAV = SavedWebDAVServer(urlString: "http://nas.local:8080", authKind: .basic, username: "a")
+        let trust = TrustedPCs(defaults: defaults)
+        defer { trust.setTrusted(false, for: pc) }
+
+        trust.migrateOnce([pc, plainWebDAV])
+        XCTAssertTrue(trust.isTrusted(pc))
+        XCTAssertFalse(trust.isTrusted(plainWebDAV))
+        let key = try XCTUnwrap(trust.key(for: pc))
+        XCTAssertTrue(TrustedPCKeys.shared.matches(key))
+
+        // The PC got a new IP address: still the same certificate, so still trusted, same key.
+        let moved = SavedWebDAVServer(urlString: "https://192.168.1.37:8443", authKind: .token, username: "",
+                                      displayName: "MSI", pinnedCertSHA256: fp.uppercased(), isCompanion: true)
+        XCTAssertTrue(trust.isTrusted(moved))
+        XCTAssertEqual(trust.key(for: moved), key)
+
+        // Turned off: the key is gone, and the upgrade doesn't trust it again.
+        trust.setTrusted(false, for: pc)
+        XCTAssertFalse(trust.isTrusted(pc))
+        XCTAssertNil(trust.key(for: pc))
+        XCTAssertFalse(TrustedPCKeys.shared.matches(key))
+        trust.migrateOnce([pc])
+        XCTAssertFalse(trust.isTrusted(pc))
+        XCTAssertEqual(trust.preferredServer(in: [pc], lastUsedID: pc.id), nil)
+    }
+
+    // MARK: Fewer settings
+
+    func testSMBAlwaysUsesTheRustEngineAndWebDAVAlwaysTheFastMode() throws {
+        let suite = "Build58Settings.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(SMBEngine.legacy.rawValue, forKey: SMBSettings.engineKey)
+        defaults.set(WebDAVTransportMode.standard.rawValue, forKey: WebDAVSettings.modeKey)
+        XCTAssertEqual(SMBSettings.currentEngine(defaults: defaults), .rust)
+        XCTAssertEqual(WebDAVSettings.currentMode(defaults: defaults), .auto)
+    }
+
+    func testTheTopIconOnlyDescribesTheConnection() {
+        XCTAssertEqual(USBBridgeStatusText.connectionLabel(usbPeer: nil, wifiReady: false, wifiPC: nil, pcBrowsing: false),
+                       "Not connected to a PC")
+        XCTAssertEqual(USBBridgeStatusText.connectionLabel(usbPeer: "MSI", wifiReady: true, wifiPC: "MSI", pcBrowsing: true),
+                       "Connected to MSI over USB")
+        XCTAssertEqual(USBBridgeStatusText.connectionLabel(usbPeer: nil, wifiReady: true, wifiPC: "MSI", pcBrowsing: false),
+                       "Connected to MSI over Wi-Fi")
+        XCTAssertEqual(USBBridgeStatusText.connectionLabel(usbPeer: nil, wifiReady: true, wifiPC: "MSI", pcBrowsing: true),
+                       "MSI is browsing this iPhone over Wi-Fi")
+        XCTAssertEqual(USBBridgeStatusText.icon(usbConnected: false, wifiReady: true, pcBrowsing: true), "laptopcomputer.and.iphone")
+        XCTAssertEqual(USBBridgeStatusText.icon(usbConnected: true, wifiReady: true, pcBrowsing: true), "cable.connector.horizontal")
+        XCTAssertEqual(USBBridgeStatusText.icon(usbConnected: false, wifiReady: false, pcBrowsing: false), "powerplug")
+    }
+
+    // MARK: Find the PC again
+
+    @MainActor func testAPCWithANewAddressIsTriedAtItsSavedPortFirst() {
+        let pc = SavedWebDAVServer(urlString: "https://192.168.1.20:8443", authKind: .token, username: "",
+                                   displayName: "MSI", pinnedCertSHA256: "AB", isCompanion: true)
+        let urls = PCRefinder.candidateURLs(for: pc, resolved: ["http://192.168.1.37:8088", "http://192.168.1.20:8088"])
+        XCTAssertEqual(urls, ["https://192.168.1.37:8443", "http://192.168.1.37:8088"])
+    }
+
+    // MARK: A frozen piece
+
+    /// Build 57 could sit on "Waiting for data…" when one piece of a parallel download hung: it waited
+    /// 35 s for that piece. Now a piece that gets no data is dropped and asked for again in about 12 s.
+    func testAFrozenPieceIsAskedForAgainAndTheFileArrivesWhole() async throws {
+        let size = 8 * 1024 * 1024
+        var body = Data(count: size)
+        body.withUnsafeMutableBytes { raw in
+            for i in 0..<size { raw[i] = UInt8(truncatingIfNeeded: i &* 31 &+ 7) }
+        }
+        let server = try FreezingCompanion(body: body, freezeStart: 4_194_304)
+        try server.start()
+        defer { server.stop() }
+
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(server.port)", auth: .none)
+        defer { session.disconnect() }
+        XCTAssertTrue(session.capabilities.isCompanion)
+        XCTAssertTrue(session.capabilities.supportsRangeDownload)
+
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent("frozen-\(UUID().uuidString).bin")
+        defer { try? FileManager.default.removeItem(at: out) }
+        let started = Date()
+        try await session.downloadFile(atPath: "/frozen.bin", to: out, knownSize: Int64(size), mode: .auto)
+        let took = Date().timeIntervalSince(started)
+
+        XCTAssertTrue(server.frozeOnce)
+        XCTAssertEqual(server.requestedRanges.filter { $0 == "bytes=4194304-8388607" }.count, 2,
+                       "the frozen piece is asked for a second time")
+        XCTAssertEqual(try Data(contentsOf: out), body)
+        XCTAssertLessThan(took, 30, "the frozen piece is retried in seconds, not after a long wait")
+    }
+}

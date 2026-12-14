@@ -32,7 +32,8 @@ Builds outside the plan, approved by Amine one at a time:
 - Build 55: the Companion window rewritten in Tauri 2 in his approved light design (he found WinUI 3 flat). Every later milestone builds on `Windows/Desktop/` and `Companion/ui/`, not the removed C# app.
 - Build 56: fixes from his build 55 test.
 - Build 57: fixes from his build 56 test (old window, Wi-Fi shared-folder status, switch name, tray log) and the installer moved to Program Files with updates from the iPhone kept (his option B).
-- Build 58 (planned, not started): the iOS app redesigned in the Companion's style, with a background photo he picks. Show him a prototype first.
+- Build 58: connection fixes from his build 57 test: Trust this PC (no PIN, Wi-Fi link starts by itself), one PC section in the menu, fewer settings, frozen transfer pieces retried in seconds (his picks: all A).
+- Build 59 (planned, not started): the iOS app redesigned in the Companion's style, with a background photo he picks. Show him a prototype first.
 
 Decisions:
 - The iPhone still sees only the shared folder; the PC explorer is for the person at the PC.
@@ -42,14 +43,36 @@ Decisions:
 Rules for every agent (Amine's rules and how we have worked):
 - Milestones 2 to 6 have only the scope above. Agree the details with Amine before starting each one.
 - Describe the plan and wait for his OK before building anything. Do only what he asks; no extra redesigns or changes.
-- One build at a time, on its own `dev/buildNN` branch made from `main` (current: `dev/build57`, next: `dev/build58`). No PR and no merge to `main` until he says so. After he says to merge, fast-forward `main`, tag the build `buildNN` and delete its branch.
+- One build at a time, on its own `dev/buildNN` branch made from `main` (current: `dev/build58`, next: `dev/build59`). No PR and no merge to `main` until he says so. After he says to merge, fast-forward `main`, tag the build `buildNN` and delete its branch.
 - Keep signing material, his bundle ID and tokens out of git (`BUNDLE_ID` is a GitHub secret only).
 - For each build, record in this file the problem he reported, its cause and the fix, and add a README version entry.
 - In every build report, give a direct download link for each file (IPA, Windows setup, engine): `https://github.com/aminmigo88/Newexplorer/actions/runs/RUN_ID/artifacts/ARTIFACT_ID`, ids from `gh api repos/aminmigo88/Newexplorer/actions/runs/RUN_ID/artifacts`. Not only the run page.
 
 ## Current work
 
-Build 57 (1.0.57) is on `dev/build57`, waiting for Amine's test; see its section below. Repository layout since 13 Dec 2026: `main` is build 56 (1.0.56), merged on Amine's word ("Merge 56 to main and clean the mess"). It is the only branch. Every earlier build branch was turned into an annotated tag on its last commit and deleted: `build36`, `build37`, `build39` (was `dev/build38`), `build40` (was `dev/build40-ui`), `build41`, `build42` (was `dev/build42-companion`), `build43` (was `dev/build43-premium`), and `build44` to `build56` (were `dev/build44` to `dev/build56`). Branch names in the build notes below now mean those tags. `tmp/b41-picker-check` (3 throwaway picker experiments) was deleted. Draft PRs #34 to #39 were closed (their work is in `main`). CI builds the IPA and setup file on `main` and on any `dev/build*` branch; the artifact names still carry the version, so bump it with every build. Build 56 had not yet been tested on Amine's PC and iPhone when it was merged.
+Build 58 (1.0.58) is on `dev/build58`, made from `dev/build57` because build 57 isn't merged yet; it waits for Amine's test. Build 57 (1.0.57) is on `dev/build57`; see their sections below. Repository layout since 13 Dec 2026: `main` is build 56 (1.0.56), merged on Amine's word ("Merge 56 to main and clean the mess"). It is the only branch. Every earlier build branch was turned into an annotated tag on its last commit and deleted: `build36`, `build37`, `build39` (was `dev/build38`), `build40` (was `dev/build40-ui`), `build41`, `build42` (was `dev/build42-companion`), `build43` (was `dev/build43-premium`), and `build44` to `build56` (were `dev/build44` to `dev/build56`). Branch names in the build notes below now mean those tags. `tmp/b41-picker-check` (3 throwaway picker experiments) was deleted. Draft PRs #34 to #39 were closed (their work is in `main`). CI builds the IPA and setup file on `main` and on any `dev/build*` branch; the artifact names still carry the version, so bump it with every build. Build 56 had not yet been tested on Amine's PC and iPhone when it was merged.
+
+### Build 58 (1.0.58) — Trust this PC, one PC section, fewer settings, faster retry of a frozen piece (`dev/build58`, based on `dev/build57`)
+
+Planned and approved by Amine on 14 Dec 2026 in a Claude Duet task: "Yes, use your picks" (all A: keep SMB only for other devices; keep only the Rust SMB engine; the trusted PC link starts by itself on the same Wi-Fi; these fixes are build 58 and the iOS redesign moves to build 59). He also asked that the top icon only show the connection mode. No PR and no merge until Amine decides.
+
+Problem / cause (Amine's build 57 test, 14 Dec, 4 iPhone screenshots):
+1. Both "MSI/shared" and "MSI" in the menu. Cause: the same PC was saved twice, once as an SMB share and once as a Companion (two separate lists). Fix: one **PC** section (saved Companion PCs, **PC Connection**, **Add a PC**) and **Other connections** (Network share (SMB), SFTP / SSH, WebDAV server); a saved SMB share whose host or name matches a saved PC isn't listed (it stays saved).
+2. "Computer isn't answering" (SMB) and "request timed out" (Companion). Cause: the status bar showed 5G, so the iPhone wasn't on Wi-Fi. Fix: `WiFiStatus` (`App/CompanionTrust.swift`, `NWPathMonitor`) and the plain message "This iPhone isn't on Wi-Fi…" on SMB and Companion connect errors. Also: a saved PC is stored by its address, so a new IP address broke it. Fix: `PCRefinder` looks for Companions on Wi-Fi (Bonjour, 4 s), tries each with the saved certificate, and moves the saved PC to the new address (trust is kept by certificate).
+3. After scanning the QR code the PC still wanted a PIN, and the Wi-Fi link was off. Cause: the iPhone's PIN is new each time its server starts, and since 1.0.53 the Wi-Fi switch is off at every app start. Fix: **Trust this PC**. The iPhone makes a 43-character key per trusted PC (Keychain `Newexplorer.TrustedPC`, keyed by certificate fingerprint), sends it to the PC on the Wi-Fi link (`X-NX-Phone-Key` on `/_nx/v1/phone-tunnel`) and over USB (`POST /_nx/v1/phone-key`, with the token). The engine keeps it in `%APPDATA%\NewExplorer\trusted-phones.json` (up to 8 iPhones) and sends it in place of the PIN; the iPhone's server accepts a trusted key. When the iPhone answers 401 to a key, the engine forgets it. A QR-paired PC is trusted, PCs saved before are trusted once (`trustedPCs.migrated.v1`), and the link to a trusted PC starts at app start and when the app comes back, only on Wi-Fi. The "Let my PC browse over Wi-Fi" switch and the "Also let this PC see…" question are gone; the PIN section is labelled for other PC apps (WinSCP, rclone) and a PC that isn't trusted.
+4. Too many settings (SMB engine, WebDAV mode, sign-in method). Fix: `SMBSettings.currentEngine` is always Rust, `WebDAVSettings.currentMode` always Auto; the pickers in ⚙︎, the Windows share sheet and the SMB speed test are gone. The connect sheet opens as **Add a PC** (QR, address, token, PCs on Wi-Fi) or **WebDAV server** (user name and password or none).
+5. "Waiting for data…" and resumes in Companion transfers (as in earlier builds). Likely cause, not proven: one piece of a parallel transfer hung and the iPhone waited 35 s before asking again. Fix: pieces time out after 12 s without data (`pieceIdleTimeout`) and are asked for again on a new connection; the iPhone logs it, and the engine logs a transfer piece that fails ("Transfer piece stopped after X ms"). Test `testAFrozenPieceIsAskedForAgainAndTheFileArrivesWhole` (a local server that freezes one piece).
+6. The top plug icon only shows the connection (not connected, USB, Wi-Fi, Wi-Fi with the PC browsing in the last 8 s); PC Connection opens from the location menu.
+
+Also: the PC window's notes say "turn on Trust this PC in PC Connection on the iPhone" instead of the removed switch. Version 1.0.58 / build 58 everywhere build 57 bumped it.
+
+Checked here: engine `cargo test` (55 pass, Linux; `a_waiting_connection_carries_a_request_both_ways` failed once under load and passed on 3 reruns, timing only). Not checked here: Swift (compiled and tested only by CI), anything on a real PC or iPhone.
+
+Open / next checks on Amine's PC and iPhone:
+- On Wi-Fi: open NewExplorer, the Wi-Fi icon turns green by itself, and the PC window shows Photos and iPhone Files with no PIN.
+- On 5G: connecting to MSI says "This iPhone isn't on Wi-Fi".
+- Trust off for MSI: the PC asks for the PIN again. Forget this PC: it leaves the menu.
+- A large copy to and from the PC: no long "Waiting for data…".
 
 ### Build 57 (1.0.57) — Program Files installer, Wi-Fi shared-folder status, fixes from Amine's build 56 test (`dev/build57`, based on `main` at build 56)
 
