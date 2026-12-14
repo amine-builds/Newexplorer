@@ -2,18 +2,18 @@
 
 **NewExplorer for iPhone** and **NewExplorer Companion for Windows** are independent dual-pane file managers. On iPhone, view SCAD, STEP, STP, IGES, IGS, STL, OBJ, 3MF, DXF and G-code, and browse ZIP, RAR, 7Z, TAR, TGZ, TAR.GZ and ISO archives. On Windows, work across drives in two panes or tabs. Pair the apps for Wi-Fi or USB transfers.
 
-[Website](https://aminmigo88.github.io/Newexplorer/) · [Supported files and limits](#supported-files-and-limits) · [Installation](#installation) · [User guide](#usage) · [Technical documentation](#technical-documentation)
+[Website](https://amine-builds.github.io/Newexplorer/) · [Supported files and limits](#supported-files-and-limits) · [Installation](#installation) · [User guide](#usage) · [Technical documentation](#technical-documentation)
 
 ## Downloads
 
-**[Build 56 · Prerelease · December 13, 2026](https://github.com/aminmigo88/Newexplorer/releases/tag/build56)** — Build 56 is working well in my tests so far. I’m still testing both apps before marking them stable.
+**[Build 56 · Prerelease · December 13, 2026](https://github.com/amine-builds/Newexplorer/releases/tag/build56)** — Build 56 is working well in my tests so far. I’m still testing both apps before marking them stable.
 
 | Application | Version | Download | Requirements |
 | --- | --- | --- | --- |
-| NewExplorer for iPhone | 1.0.56 | [**↓ Unsigned IPA**](https://github.com/aminmigo88/Newexplorer/releases/download/build56/NewExplorer-v1.0.56-unsigned.ipa) | iOS 18+ and [signing](#signing-and-the-bundle-id) |
-| NewExplorer Companion for Windows | 1.0.56 | [**↓ Windows setup EXE**](https://github.com/aminmigo88/Newexplorer/releases/download/build56/NewExplorer-Companion-v1.0.56-Setup.exe) | x64-compatible Windows 10 version 1809 or later |
+| NewExplorer for iPhone | 1.0.56 | [**↓ Unsigned IPA**](https://github.com/amine-builds/Newexplorer/releases/download/build56/NewExplorer-v1.0.56-unsigned.ipa) | iOS 18+ and [signing](#signing-and-the-bundle-id) |
+| NewExplorer Companion for Windows | 1.0.56 | [**↓ Windows setup EXE**](https://github.com/amine-builds/Newexplorer/releases/download/build56/NewExplorer-Companion-v1.0.56-Setup.exe) | x64-compatible Windows 10 version 1809 or later |
 
-[SHA-256 checksums](https://github.com/aminmigo88/Newexplorer/releases/download/build56/SHA256SUMS.txt) · [All releases](https://github.com/aminmigo88/Newexplorer/releases) · [Build evidence](https://github.com/aminmigo88/Newexplorer/actions/runs/49145847365)
+[SHA-256 checksums](https://github.com/amine-builds/Newexplorer/releases/download/build56/SHA256SUMS.txt) · [All releases](https://github.com/amine-builds/Newexplorer/releases) · [Build evidence](https://github.com/amine-builds/Newexplorer/actions/runs/49145847365)
 
 > **Before signing the IPA** — Keep the same bundle ID for updates and make sure your profile covers it. The app may open and show its own files even when some Files selections fail. [Check signing and folder access](#signing-and-the-bundle-id).
 
@@ -28,7 +28,7 @@
 | :---: | :---: |
 | <img src="docs/media/iphone.webp" alt="Two iPhone panes with Files locations and photo albums" width="185"> | <img src="docs/media/thispc.webp" alt="Two folders open in the Windows desktop app" width="575"> |
 
-[More screenshots](https://aminmigo88.github.io/Newexplorer/#screenshots) · Captured from the build 56 iPhone simulator and installed Windows app with demo data.
+[More screenshots](https://amine-builds.github.io/Newexplorer/#screenshots) · Captured from the build 56 iPhone simulator and installed Windows app with demo data.
 
 ## Version history
 
@@ -125,7 +125,7 @@ The IPA built here is unsigned. Sign it with your own certificate and provisioni
 | Only the top of On My iPhone or iCloud Drive was granted | Use **Add app folders** for each additional folder that Files makes available. Granting the root does not unlock every app’s private storage. |
 | Only some photos appear | Check the iOS Photos permission. Limited access exposes only the items you allowed. |
 
-**What happened in my early builds** — In [0.2.2](https://github.com/aminmigo88/Newexplorer/commit/83d3011), some open-in-place selections failed with Cocoa error 257. Tapping **Open** appeared to do nothing. I temporarily imported selected files as copies. In [0.3.0](https://github.com/aminmigo88/Newexplorer/commit/488fc23), I matched the bundle ID to my KravaSigner profile and could open originals again. This was a partial access issue. A missing folder alone does not establish a signing problem.
+**What happened in my early builds** — In [0.2.2](https://github.com/amine-builds/Newexplorer/commit/83d3011), some open-in-place selections failed with Cocoa error 257. Tapping **Open** appeared to do nothing. I temporarily imported selected files as copies. In [0.3.0](https://github.com/amine-builds/Newexplorer/commit/488fc23), I matched the bundle ID to my KravaSigner profile and could open originals again. This was a partial access issue. A missing folder alone does not establish a signing problem.
 
 #### Check the signing identity
 
@@ -501,4 +501,4 @@ I’m bringing the iPhone app’s features to Windows Companion in six milestone
 
 The repository has no project-wide license file. See the [bundled third-party notices](App/ThirdPartyNotices.txt), [Companion manifest](Companion/Cargo.toml) and [Inter font license](docs/media/Inter-LICENSE.txt) for component-specific terms.
 
-[Report an issue](https://github.com/aminmigo88/Newexplorer/issues) with your platform, build number, steps and expected result. Remove personal information and credentials from logs. Read [AGENTS.md](AGENTS.md) and the [handover](HANDOVER.md) before proposing a code change.
+[Report an issue](https://github.com/amine-builds/Newexplorer/issues) with your platform, build number, steps and expected result. Remove personal information and credentials from logs. Read [AGENTS.md](AGENTS.md) and the [handover](HANDOVER.md) before proposing a code change.
