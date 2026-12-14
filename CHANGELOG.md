@@ -1,10 +1,17 @@
 # NewExplorer changelog
 
-[Downloads and installation](README.md#downloads) · [Published releases](https://github.com/aminmigo88/Newexplorer/releases)
+[Downloads and installation](README.md#downloads) · [Published releases](https://github.com/amine-builds/Newexplorer/releases)
 
 ## Version history
 
 Build 56 (1.0.56) was merged into `main` on 13 Dec 2026, bringing in builds 36 to 56. Each of those builds is kept as a git tag (`build36`, `build37`, `build39`, `build40` … `build56`).
+
+### 1.0.60 (build 60)
+
+- Windows: grid view on This PC shows each tile with its name; tiles no longer overlap.
+- Windows: the drives row above the panes and the tab titles in Tabs mode are fully readable again.
+- Windows: Settings is ordered **Connections**, **Appearance**, **Sounds**, then a new **About** tab with a short description, the project page (github.com/amine-builds/Newexplorer) and the version.
+- Links now use the new GitHub name, amine-builds.
 
 ### 1.0.59 (build 59)
 

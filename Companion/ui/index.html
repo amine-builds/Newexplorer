@@ -192,10 +192,10 @@
 <div id="fiCrumbs" style="display: flex; align-items: center; gap: 4px; font-size: 13px; flex-grow: 1; min-width: 0; overflow: hidden; white-space: nowrap; margin-left: 6px"></div></div>
 <div class="list scroll-y" id="fiList" style="flex:1;min-height:0"></div></div></section></main></div><div class="pg" data-pg="settings"><main class="scroll-y" style="flex-grow: 1; min-width: 0; box-sizing: border-box; padding: 36px 48px; display: flex; flex-direction: column; gap: 22px">
 <div class="rise" data-tauri-drag-region style="display: flex; align-items: flex-end; justify-content: space-between; gap: 20px">
-  <div><h1 style="margin: 0; font-size: 32px; font-weight: 700; letter-spacing: -0.02em">Settings</h1><p style="margin: 6px 0 0; font-size: 15px; color: #6E6E73">Sounds, how the window looks, and the connection.</p></div>
-  <div class="seg seg2"><input type="radio" name="sview" id="segSounds" checked><label for="segSounds">Sounds</label><input type="radio" name="sview" id="segAppear"><label for="segAppear">Appearance</label><input type="radio" name="sview" id="segConn"><label for="segConn">Connection</label><span class="pill"></span></div>
+  <div><h1 style="margin: 0; font-size: 32px; font-weight: 700; letter-spacing: -0.02em">Settings</h1><p style="margin: 6px 0 0; font-size: 15px; color: #6E6E73">The connection, how the window looks, sounds, and about the app.</p></div>
+  <div class="seg seg2"><input type="radio" name="sview" id="segConn" checked><label for="segConn">Connections</label><input type="radio" name="sview" id="segAppear"><label for="segAppear">Appearance</label><input type="radio" name="sview" id="segSounds"><label for="segSounds">Sounds</label><input type="radio" name="sview" id="segAbout"><label for="segAbout">About</label><span class="pill"></span></div>
 </div>
-<div class="spane cur" id="paneSounds">
+<div class="spane" id="paneSounds">
   <section class="card mcard">
     <div class="mrow"><div class="nm">Play sounds<small>Turning this off keeps every choice below for when you turn it back on.</small></div><label class="sw"><input type="checkbox" id="mMaster" checked><span></span></label></div>
     <div class="mrow"><div class="nm">Volume<small>For all sounds. Each sound also has its own volume.</small></div><div class="rng"><span>Low</span><input type="range" id="mVol" min="0" max="100" aria-label="Volume for all sounds"><span>High</span></div></div>
@@ -216,10 +216,16 @@
     <div class="mrow"><div class="nm">Appearance defaults<small>The light look you approved.</small></div><button class="btn gray" id="apReset" style="height: 38px">Restore defaults</button></div>
   </section>
 </div>
-<div class="spane" id="paneConn">
+<div class="spane cur" id="paneConn">
   <section class="card mcard">
     <div class="mrow"><div class="nm">Shared folder<small>Where photos and files from your iPhone are saved.</small><div class="path sel-text" id="cRoot"></div></div><button class="btn gray" id="cRootBtn" style="height: 38px">Change</button></div>
     <div class="mrow"><div class="nm">Pair over Wi-Fi<small>In NewExplorer on your iPhone, choose PC Connection, then scan this code.</small><div class="path" id="cQrNote"></div></div><div class="qr" id="cQr"><img alt="Pairing code for NewExplorer on your iPhone" id="cQrImg" hidden></div></div>
+  </section>
+</div>
+<div class="spane" id="paneAbout">
+  <section class="card mcard about">
+    <div class="mrow"><div class="nm">NewExplorer Companion<small>NewExplorer Companion lets your PC open your iPhone's photos and files, and lets NewExplorer on your iPhone browse this PC, over a USB cable or Wi-Fi.</small></div><span></span></div>
+    <div class="mrow"><div class="nm">Project page<small class="sel-text" id="abRepo">github.com/amine-builds/Newexplorer</small></div><button class="btn gray" id="abOpen" style="height: 38px">Open</button></div>
     <div class="mrow"><div class="nm">Version<small id="cVer"></small></div><span></span></div>
   </section>
 </div>

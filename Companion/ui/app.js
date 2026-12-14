@@ -1523,16 +1523,23 @@ $("#cRootBtn", sp).addEventListener("click", async () => {
   catch (e) { fail(e, "Couldn't change the folder"); }
 });
 
-const SEG = { sounds: "#paneSounds", appear: "#paneAppear", conn: "#paneConn" };
+// Build 60: Connections first, then Appearance, Sounds and About.
+const SEG = { conn: "#paneConn", appear: "#paneAppear", sounds: "#paneSounds", about: "#paneAbout" };
 function settingsTab(which, quiet) {
-  $("#segSounds", sp).checked = which === "sounds"; $("#segAppear", sp).checked = which === "appear"; $("#segConn", sp).checked = which === "conn";
+  $("#segConn", sp).checked = which === "conn"; $("#segAppear", sp).checked = which === "appear";
+  $("#segSounds", sp).checked = which === "sounds"; $("#segAbout", sp).checked = which === "about";
   for (const k in SEG) $(SEG[k], sp).classList.toggle("cur", k === which);
-  if (which === "conn") connInfo();
+  if (which === "conn" || which === "about") connInfo();
   if (!quiet) sfx("tabSwitch");
 }
 $("#segSounds", sp).addEventListener("change", () => settingsTab("sounds"));
 $("#segAppear", sp).addEventListener("change", () => settingsTab("appear"));
 $("#segConn", sp).addEventListener("change", () => settingsTab("conn"));
+$("#segAbout", sp).addEventListener("change", () => settingsTab("about"));
+$("#abOpen", sp).addEventListener("click", async () => {
+  try { await api("/_nx_ui/open-repo", { method: "POST" }); }
+  catch (e) { fail(e, "Couldn't open the project page"); }
+});
 
 
 /* ================= START ================= */
@@ -1550,7 +1557,7 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) { st
 (async () => {
   try { const u = await api("/_nx_ui/ui-settings"); if (u && typeof u === "object") UIS = u; } catch (e) {}
   S = loadSound(UIS.sound); A = { ...DEF_A, ...(UIS.appear || {}) };
-  applyA(); renderSounds(); appearUI(); settingsTab("sounds", true); placeNav(false);
+  applyA(); renderSounds(); appearUI(); settingsTab("conn", true); placeNav(false);
   lockPanels();
   await statusLoop();
   pollTransfers();

@@ -707,6 +707,10 @@ fn handle_ui_connection(
         let r = crate::pc_files::ui_settings_route(&head, &body, Some(&file));
         return write_reply(&mut writer, r);
     }
+    if head.method == "POST" && head.path == "/_nx_ui/open-repo" {
+        let _ = read_small_body(&mut reader, &head);
+        return write_reply(&mut writer, crate::pc_files::open_repo_page());
+    }
     if head.method == "GET" && head.path == "/_nx_ui/pair-qr" {
         let _ = read_small_body(&mut reader, &head);
         return match pairing_qr_svg(&cfg) {

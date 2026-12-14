@@ -43,6 +43,19 @@ impl Reply {
     }
 }
 
+/// The project's page, opened from Settings > About (build 60). The page can only open this one address.
+pub const REPO_URL: &str = "https://github.com/amine-builds/Newexplorer";
+
+pub fn open_repo_page() -> Reply {
+    #[cfg(windows)]
+    {
+        if !win::open(Path::new(REPO_URL)) {
+            return Reply::err(500, "Windows couldn't open your web browser.");
+        }
+    }
+    Reply::json(json!({ "ok": true, "url": REPO_URL }))
+}
+
 fn io_reply(e: io::Error, what: &str) -> Reply {
     let msg = match e.kind() {
         io::ErrorKind::NotFound => format!("{what}: it isn't there any more."),
@@ -1718,6 +1731,18 @@ mod tests {
         assert_eq!(fs::read_to_string(out.join("sub/readme.txt")).unwrap(), "hello zip ".repeat(1000));
         assert_eq!(fs::read(out.join("photo.jpg")).unwrap(), b"not really a jpeg");
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_about_page_opens_only_the_project_page() {
+        // Build 60: the address is fixed in the engine; the page sends no address.
+        assert_eq!(REPO_URL, "https://github.com/amine-builds/Newexplorer");
+        #[cfg(not(windows))]
+        {
+            let r = open_repo_page();
+            assert_eq!(r.code, 200);
+            assert!(String::from_utf8_lossy(&r.body).contains("amine-builds/Newexplorer"));
+        }
     }
 
     #[test]
