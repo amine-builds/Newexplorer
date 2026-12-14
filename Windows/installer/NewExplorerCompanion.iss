@@ -6,7 +6,7 @@
 ; Windows 11 already has WebView2; on a PC without it, setup installs it first with Microsoft's
 ; WebView2 installer. Built by CI with Inno Setup 6.
 
-#define AppVersion "1.0.63"
+#define AppVersion "1.0.64"
 #define Root "..\.."
 
 [Setup]
@@ -45,6 +45,10 @@ Name: "desktopicon"; Description: "Add a desktop shortcut"; GroupDescription: "O
 Source: "{#Root}\build\windows-app\NewExplorerCompanion.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Root}\build\windows-app\MicrosoftEdgeWebview2Setup.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall; Check: NeedsWebView2
 Source: "{#Root}\output-companion\newexplorer-companion.exe"; DestDir: "{app}"; Flags: ignoreversion
+; Build 64: the STEP and IGES reader for the 3D view, and Open CASCADE's licence.
+Source: "{#Root}\build\windows-app\nx-cad.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Root}\build\windows-app\LICENSE_LGPL_21.txt"; DestDir: "{app}\licenses\occt"; Flags: ignoreversion
+Source: "{#Root}\build\windows-app\OCCT_LGPL_EXCEPTION.txt"; DestDir: "{app}\licenses\occt"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\NewExplorer Companion"; Filename: "{app}\NewExplorerCompanion.exe"

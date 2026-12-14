@@ -168,7 +168,7 @@ jobs:
           # The companion-windows job runs alongside this one and is normally done long before this step.
           for attempt in $(seq 1 60); do
             if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].name' \
-                | grep -qx "newexplorer-companion-v1.0.63-windows-x86_64"; then
+                | grep -qx "newexplorer-companion-v1.0.64-windows-x86_64"; then
               exit 0
             fi
             sleep 10
@@ -179,7 +179,7 @@ jobs:
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
         uses: actions/download-artifact@v4
         with:
-          name: newexplorer-companion-v1.0.63-windows-x86_64
+          name: newexplorer-companion-v1.0.64-windows-x86_64
           path: build/companion
       - name: Package and validate IPA
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
@@ -189,15 +189,68 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
         with:
-          name: NewExplorer-v1.0.63-unsigned
+          name: NewExplorer-v1.0.64-unsigned
           path: |
             output/*.ipa
             output/SHA256.txt
           if-no-files-found: error
 
+  # Build 64: nx-cad.exe, the STEP and IGES reader for the PC app's 3D view, built with Open CASCADE for Windows.
+  # The first build of Open CASCADE takes about an hour; after that it comes from the cache.
+  cad-helper-windows:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v5
+      - name: Restore Open CASCADE for Windows
+        id: occtwin
+        uses: actions/cache/restore@v4
+        with:
+          path: Vendor/occt-windows
+          key: occt-windows-${{ hashFiles('Scripts/build_occt_windows.ps1') }}
+      - name: Build Open CASCADE for Windows
+        if: steps.occtwin.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: ./Scripts/build_occt_windows.ps1
+      - name: Save Open CASCADE for Windows
+        if: steps.occtwin.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: Vendor/occt-windows
+          key: ${{ steps.occtwin.outputs.cache-primary-key }}
+      - name: Build nx-cad.exe and test it
+        shell: pwsh
+        run: |
+          cmake -S Windows/CADHelper -B build/cad -A x64
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          cmake --build build/cad --config Release -- /m /v:minimal
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $exe = (Resolve-Path build/cad/Release/nx-cad.exe).Path
+          # It must run on a PC with nothing else installed: no Visual C++ runtime DLLs.
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe | Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1
+          $deps = & $dumpbin.FullName /dependents $exe | Select-String '\.dll' | ForEach-Object { $_.ToString().Trim() }
+          $deps
+          if ($deps -match '(?i)msvcp|vcruntime|tk\w+\.dll') { throw 'nx-cad.exe needs DLLs that a PC may not have' }
+          New-Item -ItemType Directory -Force -Path build/cad-test, output-cad | Out-Null
+          & $exe --self-test (Resolve-Path build/cad-test).Path
+          if ($LASTEXITCODE -ne 0) { throw "nx-cad self-test failed ($LASTEXITCODE)" }
+          # The engine's view of it: the answer file for the test box.
+          & $exe 0 (Resolve-Path build/cad-test/box.step).Path "$PWD/build/cad-test/box.bin"
+          if ($LASTEXITCODE -ne 0) { throw "nx-cad read failed ($LASTEXITCODE)" }
+          Copy-Item $exe output-cad/nx-cad.exe
+          Copy-Item Vendor/occt-windows/LICENSE_LGPL_21.txt, Vendor/occt-windows/OCCT_LGPL_EXCEPTION.txt output-cad/
+          Get-Item output-cad/nx-cad.exe | Format-List Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nx-cad-windows
+          path: output-cad/*
+          if-no-files-found: error
+          retention-days: 7
   companion-windows:
     runs-on: windows-latest
-    timeout-minutes: 45
+    # Waits for nx-cad.exe before making the setup file (up to about 3 hours on the first Open CASCADE build).
+    timeout-minutes: 220
     steps:
       - uses: actions/checkout@v5
       - name: Test Companion on Windows
@@ -222,7 +275,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
         with:
-          name: newexplorer-companion-v1.0.63-windows-x86_64
+          name: newexplorer-companion-v1.0.64-windows-x86_64
           path: |
             output-companion/newexplorer-companion.exe
             output-companion/SHA256.txt
@@ -241,6 +294,25 @@ jobs:
           $sig = Get-AuthenticodeSignature build/windows-app/MicrosoftEdgeWebview2Setup.exe
           if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { throw 'WebView2 bootstrapper signature check failed' }
           Get-ChildItem build/windows-app | Format-Table Name, Length
+      - name: Wait for the 3D reader (nx-cad.exe)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The cad-helper-windows job runs alongside this one; its first run builds Open CASCADE.
+          for ($i = 0; $i -lt 1000; $i++) {
+            $names = gh api "repos/${env:GITHUB_REPOSITORY}/actions/runs/${env:GITHUB_RUN_ID}/artifacts" --jq '.artifacts[].name'
+            if ($names -contains 'nx-cad-windows') { exit 0 }
+            $job = gh api "repos/${env:GITHUB_REPOSITORY}/actions/runs/${env:GITHUB_RUN_ID}/jobs" --jq '.jobs[] | select(.name == "cad-helper-windows") | .conclusion'
+            if ($job -and $job -ne 'success') { Write-Host "::error::The cad-helper-windows job ended: $job"; exit 1 }
+            Start-Sleep -Seconds 10
+          }
+          Write-Host '::error::nx-cad.exe did not appear.'; exit 1
+      - name: Get the 3D reader
+        uses: actions/download-artifact@v4
+        with:
+          name: nx-cad-windows
+          path: build/windows-app
       - name: Build the setup file
         shell: pwsh
         run: |
@@ -264,7 +336,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
         with:
-          name: NewExplorer-Companion-Setup-v1.0.63
+          name: NewExplorer-Companion-Setup-v1.0.64
           path: |
             output-companion/NewExplorer-Companion-Setup.exe
             output-companion/SHA256-setup.txt

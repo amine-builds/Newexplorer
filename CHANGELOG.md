@@ -6,6 +6,10 @@
 
 Build 56 (1.0.56) was merged into `main` on 13 Dec 2026, bringing in builds 36 to 56. Each of those builds is kept as a git tag (`build36`, `build37`, `build39`, `build40` … `build56`).
 
+### 1.0.64 (build 64)
+
+- Windows: double-click an STL, OBJ, 3MF, STEP or IGES file to see it in 3D inside the app. Drag to turn, right-drag to move, use the wheel to zoom, and press **Fit** (or double-click) to see all of it. Edges are drawn, STEP and 3MF colors are kept, and the bar shows the model's size in mm.
+
 ### 1.0.63 (build 63)
 
 - Windows: the Companion engine no longer stops when the iPhone's Wi-Fi link has trouble, and if it ever stops, the window starts it again. Problems are written to `companion.log`.

@@ -1707,6 +1707,11 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) { st
   await startPc();
   const want = asked || location.hash.slice(1); if (pages[want]) go(want, true);
   started = true;
+  // CI only (Scripts/windows_screenshots.ps1): open one file in the viewer at start, to take its picture.
+  if (typeof UIS.openOnStart === "string" && UIS.openOnStart) {
+    const path = UIS.openOnStart, it = { name: path.split(/[\\/]/).pop(), path, dir: false, size: 0 };
+    delete UIS.openOnStart; persist(); openPcViewer({ view: [it] }, it);
+  }
 })();
 // The window calls this when it is started again with --page. A page asked for while the window is
 // still starting is opened when it's ready, so the start doesn't switch back to its own page.
@@ -1815,11 +1820,12 @@ const IMG_V = new Set(["jpg", "jpeg", "jfif", "png", "gif", "webp", "bmp", "ico"
 const VID_V = new Set(["mp4", "m4v", "mov", "webm", "mkv", "ogv"]);
 const AUD_V = new Set(["mp3", "m4a", "aac", "wav", "ogg", "oga", "opus", "flac"]);
 const TXT_V = new Set(["txt", "log", "json", "jsonc", "xml", "html", "htm", "css", "scss", "less", "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "rs", "c", "h", "cpp", "hpp", "cc", "cxx", "cs", "java", "kt", "kts", "swift", "go", "rb", "php", "sh", "bash", "zsh", "bat", "cmd", "ps1", "psm1", "ini", "cfg", "conf", "toml", "yaml", "yml", "csv", "tsv", "sql", "lua", "r", "pl", "dart", "vue", "svelte", "gradle", "properties", "env", "gitignore", "gitattributes", "editorconfig", "srt", "vtt", "nfo", "reg", "inf", "iss", "plist", "m", "mm", "asm", "s", "make", "cmake", "dockerfile", "tex", "rst", "adoc"]);
+const M3D_V = new Set(["stl", "obj", "3mf", "step", "stp", "iges", "igs"]);
 const TXT_NAMES = new Set(["makefile", "dockerfile", "license", "readme", "changelog", "authors", "copying"]);
 function viewKind(name) {
   const e = ext(name);
   if (IMG_V.has(e)) return "img"; if (VID_V.has(e)) return "video"; if (AUD_V.has(e)) return "audio";
-  if (e === "pdf") return "pdf"; if (e === "md" || e === "markdown") return "md";
+  if (e === "pdf") return "pdf"; if (e === "md" || e === "markdown") return "md"; if (M3D_V.has(e)) return "3d";
   if (TXT_V.has(e) || (!e && TXT_NAMES.has(String(name).toLowerCase()))) return "text";
   return null;
 }
@@ -1833,7 +1839,7 @@ function openPcViewer(p, it) {
   showPv();
 }
 function closePcViewer() {
-  pcv.classList.remove("on"); PV.seq++; $$("video,audio", pvBody).forEach(m => m.pause());
+  pcv.classList.remove("on"); PV.seq++; $$("video,audio", pvBody).forEach(m => m.pause()); stop3d();
   setTimeout(() => { pcv.hidden = true; pvBody.innerHTML = ""; }, 200);
 }
 async function showPv() {
@@ -1841,7 +1847,7 @@ async function showPv() {
   pvName.textContent = it.name; pvPos.textContent = PV.list.length > 1 ? `${PV.i + 1} of ${PV.list.length}` : "";
   $("#pvPrev").disabled = $("#pvNext").disabled = PV.list.length < 2;
   pvZoom.hidden = kind !== "img"; pvFind.hidden = kind !== "text"; PV.z = null; PV.find = null; pvQ.value = ""; pvHits.textContent = "";
-  $$("video,audio", pvBody).forEach(m => m.pause());
+  $$("video,audio", pvBody).forEach(m => m.pause()); stop3d();
   pvBody.className = "vbody"; pvBody.innerHTML = '<div class="empty">Loading…</div>';
   let path = it.path;
   try { if (it.arc) path = await arcFile(it); } catch (e) { if (my === PV.seq) pvMsg(e.message); return; }
@@ -1851,6 +1857,7 @@ async function showPv() {
   if (kind === "img") showImg(url, my);
   else if (kind === "video") { pvBody.innerHTML = `<video controls autoplay src="${esc(url)}"></video>`; mediaFail(); }
   else if (kind === "audio") { pvBody.innerHTML = `<div class="pvaudio"><div class="pvnote">♪</div><b>${esc(it.name)}</b><audio controls autoplay src="${esc(url)}"></audio></div>`; mediaFail(); }
+  else if (kind === "3d") show3d(path, it, my);
   else if (kind === "pdf") { pvBody.classList.add("pvpdf"); pvBody.innerHTML = `<iframe title="${esc(it.name)}" src="${esc(url)}"></iframe>`; }
   else showText(url, kind, my, it.size);
 }
@@ -2086,4 +2093,119 @@ boxSelect(panesEl, ".row,.thumb", e => { const pane = e.target.closest(".pane");
 boxSelect(fiList, ".row", () => fiList, () => { sfx("sel"); fiSelUI(); });
 boxSelect(phScroll, ".thumb[data-i]", () => phGrid, () => { PH.sel = new Set($$(".thumb.sel[data-i]", phGrid).map(n => +n.dataset.i)); sfx("sel"); phSelUI(); });
 
+
+/* Build 64: the 3D view (STL, OBJ, 3MF, STEP, IGES). The engine sends triangles and edges; WebGL draws them.
+   Drag to turn, right-drag or Shift-drag to move, wheel to zoom, double-click or Fit to see all of it. */
+const pv3d = $("#pv3d"), pv3dSize = $("#pv3dSize");
+function stop3d() { if (PV.g3) { PV.g3.stop(); PV.g3 = null; } pv3d.hidden = true; }
+async function show3d(path, it, my) {
+  const ab = new AbortController(); PV.g3 = { stop: () => ab.abort() };
+  const slow = /\.(step|stp|iges|igs)$/i.test(it.name);
+  pvMsg(slow ? "Reading the model… STEP and IGES files can take a while." : "Reading the model…");
+  let buf;
+  try { buf = await (await api(`/_nx_ui/pc/model?path=${q(path)}`, { raw: true, signal: ab.signal })).arrayBuffer(); }
+  catch (e) { if (my === PV.seq && e.name !== "AbortError") { PV.g3 = null; pvMsg(e.message); } return; }
+  if (my !== PV.seq) return;
+  let m;
+  try { m = parseModel(buf); } catch (e) { PV.g3 = null; pvMsg("The model couldn't be read."); return; }
+  const cv = document.createElement("canvas");
+  const gl = cv.getContext("webgl2", { antialias: true, alpha: true, premultipliedAlpha: true });
+  if (!gl) { PV.g3 = null; pvMsg("This PC's graphics can't show 3D here. Use Open with Windows."); return; }
+  pvBody.className = "vbody pv3dstage"; pvBody.innerHTML = ""; pvBody.appendChild(cv);
+  // OBJ files usually have Y up; the others Z up (as in the iPhone app).
+  PV.g3 = view3d(cv, gl, m, ext(it.name) === "obj");
+  const s = m.size, n = v => v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2);
+  pv3dSize.textContent = `${n(s[0])} × ${n(s[1])} × ${n(s[2])} mm · ${m.tris.length / 9 >= 1000 ? Math.round(m.tris.length / 9000) + "k" : m.tris.length / 9} triangles` + (m.noEdges ? " · edges hidden (very detailed)" : "");
+  pv3d.hidden = false;
+}
+function parseModel(buf) {
+  const d = new DataView(buf);
+  if (buf.byteLength < 20 || String.fromCharCode(d.getUint8(0), d.getUint8(1), d.getUint8(2), d.getUint8(3)) !== "NXM1") throw new Error("bad");
+  const flags = d.getUint32(4, true), nt = d.getUint32(8, true), nl = d.getUint32(12, true), ng = d.getUint32(16, true);
+  const groups = [];
+  for (let i = 0; i < ng; i++) { const o = 20 + i * 12; groups.push({ color: d.getUint32(o, true), start: d.getUint32(o + 4, true), count: d.getUint32(o + 8, true) }); }
+  const off = 20 + ng * 12;
+  const tris = new Float32Array(buf, off, nt), lines = new Float32Array(buf, off + nt * 4, nl);
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for (const a of [tris, lines]) for (let i = 0; i + 2 < a.length; i += 3) for (let k = 0; k < 3; k++) { const v = a[i + k]; if (v < lo[k]) lo[k] = v; if (v > hi[k]) hi[k] = v; }
+  if (!isFinite(lo[0])) { lo.fill(0); hi.fill(0); }
+  return { tris, lines, groups, noEdges: !!(flags & 1), lo, hi, size: [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]] };
+}
+function view3d(cv, gl, m, yUp) {
+  const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+  const prog = fs => { const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs)); gl.bindAttribLocation(p, 0, "p"); gl.linkProgram(p); return p; };
+  const VS = "#version 300 es\nin vec3 p;uniform mat4 mv,pr;out vec3 vp;void main(){vec4 q=mv*vec4(p,1.0);vp=q.xyz;gl_Position=pr*q;}";
+  // Flat shading from the surface's own slope, lit from the viewer's side; both sides lit the same.
+  const FS = "#version 300 es\nprecision highp float;in vec3 vp;uniform vec3 col;out vec4 o;void main(){vec3 n=normalize(cross(dFdx(vp),dFdy(vp)));vec3 l=normalize(vec3(0.35,0.55,1.0));float d=abs(dot(n,l));float s=pow(abs(n.z),24.0);o=vec4(col*(0.30+0.62*d)+vec3(0.12*s),1.0);}";
+  const LS = "#version 300 es\nprecision highp float;in vec3 vp;uniform vec3 col;out vec4 o;void main(){o=vec4(col,1.0);}";
+  const pt = prog(FS), pl = prog(LS);
+  const buf = a => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, a, gl.STATIC_DRAW); return b; };
+  const bt = m.tris.length ? buf(m.tris) : null, bl = m.lines.length ? buf(m.lines) : null;
+  const c = [(m.lo[0] + m.hi[0]) / 2, (m.lo[1] + m.hi[1]) / 2, (m.lo[2] + m.hi[2]) / 2];
+  const r = Math.max(1e-6, Math.hypot(m.size[0], m.size[1], m.size[2]) / 2), fov = 35 * Math.PI / 180;
+  const cam = { az: -Math.PI / 4, el: Math.PI / 6, dist: 1, px: 0, py: 0 };
+  const rgb = v => v === 0xFFFFFFFF ? [0.60, 0.71, 0.86] : [(v >> 16 & 255) / 255, (v >> 8 & 255) / 255, (v & 255) / 255];
+  let raf = 0, live = true;
+  const fit = () => { cam.dist = r / Math.sin(fov / 2) * 1.08; cam.px = cam.py = 0; draw(); };
+  function draw() { if (live && !raf) raf = requestAnimationFrame(frame); }
+  function frame() {
+    raf = 0; if (!live) return;
+    const dpr = window.devicePixelRatio || 1, w = Math.max(1, Math.round(cv.clientWidth * dpr)), h = Math.max(1, Math.round(cv.clientHeight * dpr));
+    if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+    gl.viewport(0, 0, w, h); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT); gl.enable(gl.DEPTH_TEST);
+    // The camera turns around the model's middle, with Z up (3D printing and CAD) or Y up (OBJ).
+    const ce = Math.cos(cam.el), a = cam.dist * ce * Math.cos(cam.az), b = cam.dist * ce * Math.sin(cam.az), up = cam.dist * Math.sin(cam.el);
+    const eye = yUp ? [c[0] + a, c[1] + up, c[2] - b] : [c[0] + a, c[1] + b, c[2] + up];
+    const mv = lookAt(eye, c, yUp ? [0, 1, 0] : [0, 0, 1]); mv[12] += cam.px; mv[13] += cam.py;
+    const near = Math.max(cam.dist - r * 1.6, r * 0.002), pr = persp(fov, w / h, near, cam.dist + r * 1.6);
+    gl.enableVertexAttribArray(0);
+    if (bt) {
+      gl.useProgram(pt); gl.uniformMatrix4fv(gl.getUniformLocation(pt, "mv"), false, mv); gl.uniformMatrix4fv(gl.getUniformLocation(pt, "pr"), false, pr);
+      gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1, 1);
+      gl.bindBuffer(gl.ARRAY_BUFFER, bt); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+      const cu = gl.getUniformLocation(pt, "col");
+      for (const g of m.groups) { gl.uniform3fv(cu, rgb(g.color)); gl.drawArrays(gl.TRIANGLES, g.start / 3, g.count / 3); }
+      gl.disable(gl.POLYGON_OFFSET_FILL);
+    }
+    if (bl) {
+      gl.useProgram(pl); gl.uniformMatrix4fv(gl.getUniformLocation(pl, "mv"), false, mv); gl.uniformMatrix4fv(gl.getUniformLocation(pl, "pr"), false, pr);
+      gl.uniform3fv(gl.getUniformLocation(pl, "col"), [0.13, 0.17, 0.24]);
+      gl.bindBuffer(gl.ARRAY_BUFFER, bl); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0); gl.drawArrays(gl.LINES, 0, m.lines.length / 3);
+    }
+  }
+  let drag = null;
+  const down = e => {
+    if (e.button !== 0 && e.button !== 1 && e.button !== 2) return;
+    e.preventDefault(); cv.setPointerCapture(e.pointerId);
+    drag = { x: e.clientX, y: e.clientY, move: e.button !== 0 || e.shiftKey }; cv.classList.add("drag");
+  };
+  const move = e => {
+    if (!drag) return; const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.x = e.clientX; drag.y = e.clientY;
+    if (drag.move) { const k = 2 * cam.dist * Math.tan(fov / 2) / Math.max(1, cv.clientHeight); cam.px += dx * k; cam.py -= dy * k; }
+    else { cam.az -= dx * 0.008; cam.el = Math.max(-1.55, Math.min(1.55, cam.el + dy * 0.008)); }
+    draw();
+  };
+  const up = () => { drag = null; cv.classList.remove("drag"); };
+  const wheel = e => { e.preventDefault(); cam.dist = Math.max(r * 0.02, Math.min(r * 60, cam.dist * (e.deltaY < 0 ? 1 / 1.12 : 1.12))); draw(); };
+  cv.addEventListener("pointerdown", down); cv.addEventListener("pointermove", move); cv.addEventListener("pointerup", up); cv.addEventListener("pointercancel", up);
+  cv.addEventListener("wheel", wheel, { passive: false }); cv.addEventListener("dblclick", fit);
+  const ro = new ResizeObserver(draw); ro.observe(cv);
+  fit();
+  return {
+    fit,
+    stop() { live = false; ro.disconnect(); if (raf) cancelAnimationFrame(raf); [bt, bl].forEach(b => b && gl.deleteBuffer(b)); const x = gl.getExtension("WEBGL_lose_context"); if (x) x.loseContext(); }
+  };
+}
+function lookAt(e, t, u) {
+  let z = [e[0] - t[0], e[1] - t[1], e[2] - t[2]]; const zl = Math.hypot(...z) || 1; z = z.map(v => v / zl);
+  let x = [u[1] * z[2] - u[2] * z[1], u[2] * z[0] - u[0] * z[2], u[0] * z[1] - u[1] * z[0]]; const xl = Math.hypot(...x) || 1; x = x.map(v => v / xl);
+  const y = [z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]];
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  return new Float32Array([x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0, -dot(x, e), -dot(y, e), -dot(z, e), 1]);
+}
+function persp(fov, asp, n, f) {
+  const t = 1 / Math.tan(fov / 2);
+  return new Float32Array([t / asp, 0, 0, 0, 0, t, 0, 0, 0, 0, (f + n) / (n - f), -1, 0, 0, 2 * f * n / (n - f), 0]);
+}
+$("#pv3dFit").addEventListener("click", () => { if (PV.g3 && PV.g3.fit) PV.g3.fit(); });
 })();

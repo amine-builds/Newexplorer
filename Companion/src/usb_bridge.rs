@@ -695,6 +695,10 @@ fn handle_ui_connection(
         let _ = read_small_body(&mut reader, &head);
         return crate::viewer::serve_file(&head, &mut writer);
     }
+    if head.method == "GET" && head.path == "/_nx_ui/pc/model" {
+        let _ = read_small_body(&mut reader, &head);
+        return crate::model3d::serve_model(&head, &mut writer);
+    }
     if head.path.starts_with("/_nx_ui/pc/") {
         let body = read_small_body(&mut reader, &head)?;
         let r = crate::pc_files::route(&head, &body, &ui.jobs);
