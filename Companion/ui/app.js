@@ -162,7 +162,7 @@ document.addEventListener("pointerdown", () => { if (AC && AC.state === "suspend
 
 
 /* ================= APPEARANCE ================= */
-const DEF_A = { transp: true, glass: 1, tint: 0.56, anim: true, reduce: false };
+const DEF_A = { transp: true, glass: 1, tint: 0.56, anim: true, reduce: false, click1: false };
 let A = { ...DEF_A };
 const sysReduce = matchMedia("(prefers-reduced-motion: reduce)");
 function applyA() {
@@ -242,6 +242,8 @@ function go(name, quiet) {
   anim(b, [{ opacity: 0, transform: `translateY(${10 * dir}px)` }, { opacity: 1, transform: "none" }], 280);
   const out = anim(a, [{ opacity: 1 }, { opacity: 0, transform: `translateY(${-6 * dir}px)` }], 190, { fill: "forwards" });
   out.finished.then(() => { if (cur !== was) a.classList.remove("cur"); out.cancel && out.cancel(); });
+  if (was === "photos" && typeof stopPhotoLoads === "function") stopPhotoLoads();
+  if (name === "photos" && firstShow.photos && typeof resumePhotoLoads === "function") resumePhotoLoads();
   const first = !firstShow[name]; firstShow[name] = 1;
   onShow[name] && onShow[name](first);
   if (name === "thispc") requestAnimationFrame(() => { layoutPanes(false); placeTabInd(false); });
@@ -625,18 +627,31 @@ function thumbHTML(it, i) {
   return `<div class="thumb ftile" draggable="true" data-i="${i}" data-name="${esc(it.name)}" title="${esc(it.name)}" style="color: ${it.dir ? "#007AFF" : b[1]}; ${st}">${inner}<small>${esc(it.name)}</small></div>`;
 }
 
-/* thumbnails: fixed cells, a placeholder, at most four loads at once, only for cells in view */
-const thumbQ = []; let thumbBusy = 0;
-const thumbIO = new IntersectionObserver(ents => { ents.forEach(e => { if (e.isIntersecting) { thumbIO.unobserve(e.target); thumbQ.push(e.target); } }); pumpThumbs(); }, { rootMargin: "200px" });
-function pumpThumbs() {
-  while (thumbBusy < 4 && thumbQ.length) {
-    const el = thumbQ.shift(); if (!el.isConnected || !el.dataset.src) continue;
-    thumbBusy++;
-    const img = new Image(); const src = el.dataset.src;
-    const done = ok => { thumbBusy--; if (ok && el.isConnected) { el.style.backgroundImage = `url("${src}")`; el.classList.remove("ph"); el.classList.add("img-in"); } else if (el.isConnected) { el.classList.remove("ph"); } pumpThumbs(); };
-    img.onload = () => done(true); img.onerror = () => done(false); img.src = src;
-  }
+/* thumbnails: fixed cells, a placeholder, at most four loads at once, only for cells in view.
+   Build 63: This PC and iPhone Photos each have their own queue, so This PC never waits behind
+   iPhone pictures, and the iPhone's loads stop when you leave Photos. */
+function thumbLoader(max) {
+  const L = { q: [], busy: 0, live: new Set() };
+  L.pump = () => {
+    while (L.busy < max && L.q.length) {
+      const el = L.q.shift(); if (!el.isConnected || !el.dataset.src) continue;
+      L.busy++;
+      const img = new Image(), src = el.dataset.src, job = { img, dead: false };
+      L.live.add(job);
+      const done = ok => {
+        if (job.dead) return; job.dead = true; L.live.delete(job); L.busy--;
+        if (ok && el.isConnected) { el.style.backgroundImage = `url("${src}")`; el.classList.remove("ph"); el.classList.add("img-in"); } else if (el.isConnected) { el.classList.remove("ph"); }
+        L.pump();
+      };
+      img.onload = () => done(true); img.onerror = () => done(false); img.src = src;
+    }
+  };
+  // Drops what's waiting and stops what's loading; those cells keep their placeholder.
+  L.stop = () => { L.q.length = 0; L.live.forEach(j => { j.dead = true; j.img.onload = j.img.onerror = null; j.img.src = ""; }); L.live.clear(); L.busy = 0; };
+  return L;
 }
+const PCT = thumbLoader(4), PHT = thumbLoader(4);
+const thumbIO = new IntersectionObserver(ents => { ents.forEach(e => { if (e.isIntersecting) { thumbIO.unobserve(e.target); PCT.q.push(e.target); } }); PCT.pump(); }, { rootMargin: "200px" });
 function watchThumbs(root) { $$(".thumb.ph[data-src]", root).forEach(t => thumbIO.observe(t)); }
 
 const P = [];
@@ -936,7 +951,16 @@ function selItems(p) { return $$(".sel", p.body).map(n => itemOf(p, n)).filter(B
 panesEl.addEventListener("click", e => {
   const pane = e.target.closest(".pane"); if (!pane) return; const p = pane._p; lastPane = p;
   const c = e.target.closest(".crumb"); if (c) { const cs = crumbsOf(p.path), i = +c.dataset.i; if (i < cs.length - 1) nav(p, cs[i].path, -1, true); return; }
-  const it = e.target.closest(".row,.thumb"); if (it && !e.target.closest("input")) selectEl(p, it, e.ctrlKey || e.metaKey);
+  if (boxJustEnded()) return;
+  const it = e.target.closest(".row,.thumb");
+  if (it && !e.target.closest("input")) {
+    // Build 63: Shift selects a range, Ctrl adds or removes one, and with single click on, a
+    // plain click opens.
+    if (e.shiftKey && p.anchor !== undefined) { selectRange(p.body, ".row,.thumb", p.anchor, +it.dataset.i, e.ctrlKey || e.metaKey); sfx("sel"); return; }
+    p.anchor = +it.dataset.i;
+    if (A.click1 && !(e.ctrlKey || e.metaKey)) { selectEl(p, it, false); openItem(p, it); return; }
+    selectEl(p, it, e.ctrlKey || e.metaKey);
+  }
   else if (!it && e.target.closest(".list,.grid")) { $$(".sel", p.body).forEach(n => n.classList.remove("sel")); }
 });
 // Build 61: Ctrl + mouse wheel over a grid makes the tiles larger (wheel up) or smaller (wheel down).
@@ -948,7 +972,7 @@ panesEl.addEventListener("wheel", e => {
   wheelAcc += e.deltaY; if (Math.abs(wheelAcc) < 60) return;
   const step = wheelAcc > 0 ? 1 : -1; wheelAcc = 0; setCols(p, colsNow(p) + step);
 }, { passive: false });
-panesEl.addEventListener("dblclick", e => { const r = e.target.closest(".row,.thumb"); const pane = e.target.closest(".pane"); if (r && pane && !e.target.closest("input")) openItem(pane._p, r); });
+panesEl.addEventListener("dblclick", e => { if (A.click1) return; const r = e.target.closest(".row,.thumb"); const pane = e.target.closest(".pane"); if (r && pane && !e.target.closest("input")) openItem(pane._p, r); });
 panesEl.addEventListener("contextmenu", e => {
   const pane = e.target.closest(".pane"); if (!pane || e.target.closest("input")) return; e.preventDefault(); const p = pane._p; lastPane = p;
   const it = e.target.closest(".row,.thumb"); if (it && !it.classList.contains("sel")) selectEl(p, it, false);
@@ -1190,7 +1214,10 @@ function durText(s) { s = Math.round(+s || 0); const m = Math.floor(s / 60), x =
 function phoneFail(e, what) { if (e && e.status === 401) { if (ST) ST.pin_set = false; setConn("lock"); return; } fail(e, what); }
 
 // Cells keep a fixed size from the start, so the grid never jumps while pictures arrive.
-const phIO = new IntersectionObserver(ents => { ents.forEach(e => { if (e.isIntersecting) { phIO.unobserve(e.target); thumbQ.push(e.target); } }); pumpThumbs(); }, { root: phScroll, rootMargin: "300px" });
+const phIO = new IntersectionObserver(ents => { ents.forEach(e => { if (e.isIntersecting) { phIO.unobserve(e.target); PHT.q.push(e.target); } }); PHT.pump(); }, { root: phScroll, rootMargin: "300px" });
+// Build 63: leaving Photos stops its picture loads; coming back picks up the cells still waiting.
+function stopPhotoLoads() { PHT.stop(); }
+function resumePhotoLoads() { $$(".thumb.ph[data-src]", phGrid).forEach(t => phIO.observe(t)); }
 const phEnd = document.createElement("div"); phEnd.style.height = "1px"; phScroll.appendChild(phEnd);
 const endIO = new IntersectionObserver(ents => { if (ents.some(e => e.isIntersecting)) loadPhotos(false); }, { root: phScroll, rootMargin: "600px" });
 endIO.observe(phEnd);
@@ -1211,7 +1238,7 @@ async function loadPhotos(reset) {
   if (!phoneOk()) return;
   if (reset) {
     if (PH.ctrl) PH.ctrl.abort(); PH.seq++; PH.items = []; PH.offset = 0; PH.more = true; PH.loading = false; PH.sel.clear();
-    thumbQ.length = 0; phGrid.innerHTML = ""; phEmpty.hidden = true; phScroll.scrollTop = 0; phSelUI();
+    PHT.stop(); phGrid.innerHTML = ""; phEmpty.hidden = true; phScroll.scrollTop = 0; phSelUI();
   }
   if (PH.loading || !PH.more) return;
   PH.loading = true; const my = PH.seq; PH.ctrl = new AbortController();
@@ -1246,6 +1273,7 @@ function phToggle(el, add) {
 }
 let phLast = -1;
 phGrid.addEventListener("click", e => {
+  if (boxJustEnded()) return;
   const el = e.target.closest(".thumb[data-i]"); if (!el) return;
   const i = +el.dataset.i;
   if (e.shiftKey && phLast >= 0) {
@@ -1253,9 +1281,10 @@ phGrid.addEventListener("click", e => {
     for (let k = a; k <= b; k++) { PH.sel.add(k); const n = $(`.thumb[data-i="${k}"]`, phGrid); if (n) n.classList.add("sel"); }
     sfx("sel"); phSelUI(); return;
   }
+  if (A.click1 && !(e.ctrlKey || e.metaKey)) { phLast = i; openViewer(PH.items[i]); return; }
   phToggle(el, e.ctrlKey || e.metaKey); phLast = i;
 });
-phGrid.addEventListener("dblclick", e => { const el = e.target.closest(".thumb[data-i]"); if (el) openViewer(PH.items[+el.dataset.i]); });
+phGrid.addEventListener("dblclick", e => { if (A.click1) return; const el = e.target.closest(".thumb[data-i]"); if (el) openViewer(PH.items[+el.dataset.i]); });
 phGrid.addEventListener("keydown", e => { if (e.key === "Enter") { const el = e.target.closest(".thumb[data-i]"); if (el) openViewer(PH.items[+el.dataset.i]); } });
 document.addEventListener("keydown", e => {
   if (!e.target.closest) return;
@@ -1298,6 +1327,8 @@ async function showFilePicture(fileItem) {
 }
 function closeViewer() { viewer.classList.remove("on"); const v = $("video", vBody); if (v) v.pause(); setTimeout(() => { viewer.hidden = true; vBody.innerHTML = ""; dropBlob(); }, 200); }
 $("#vClose").onclick = closeViewer;
+// Build 63: a click on the empty space around the picture closes it too.
+vBody.addEventListener("click", e => { if (e.target === vBody) closeViewer(); });
 document.addEventListener("keydown", e => { if (!viewer.hidden && e.key === "Escape") closeViewer(); });
 $("#vSave").onclick = () => { if (vItem) savePhotos([vItem]); else if (vFiles) saveFiles([vFiles.entry]); };
 
@@ -1405,13 +1436,18 @@ function fiSelUI() {
   fiSave.disabled = fiZip.disabled = !files || !ok;
   fiNew.disabled = fiUp.disabled = !ok || !FI.root;
 }
+let fiAnchor;
 fiList.addEventListener("click", e => {
+  if (boxJustEnded()) return;
   const r = e.target.closest(".row"); if (!r || e.target.closest("input")) { if (!r) { $$(".row.sel", fiList).forEach(n => n.classList.remove("sel")); fiSelUI(); } return; }
+  if (e.shiftKey && fiAnchor !== undefined) { selectRange(fiList, ".row", fiAnchor, +r.dataset.i, e.ctrlKey || e.metaKey); sfx("sel"); fiSelUI(); return; }
+  fiAnchor = +r.dataset.i;
+  if (A.click1 && !(e.ctrlKey || e.metaKey)) { fiOpen(FI.view[+r.dataset.i]); return; }
   if (!(e.ctrlKey || e.metaKey)) $$(".row.sel", fiList).forEach(n => n !== r && n.classList.remove("sel"));
   r.classList.toggle("sel", (e.ctrlKey || e.metaKey) ? !r.classList.contains("sel") : true);
   anim(r, [{ transform: "scale(.985)" }, { transform: "none" }], 220, { easing: SPRING }); sfx("sel"); fiSelUI();
 });
-fiList.addEventListener("dblclick", e => { const r = e.target.closest(".row"); if (r && !e.target.closest("input")) fiOpen(FI.view[+r.dataset.i]); });
+fiList.addEventListener("dblclick", e => { if (A.click1) return; const r = e.target.closest(".row"); if (r && !e.target.closest("input")) fiOpen(FI.view[+r.dataset.i]); });
 function fiOpen(it) {
   if (!it) return;
   if (it.dir) { fiLoad(it.path, 1, true); return; }
@@ -1586,7 +1622,7 @@ $("#sndReset", sp).addEventListener("click", async () => {
 
 /* appearance */
 function appearUI() {
-  $("#aTransp", sp).checked = A.transp; $("#aAnim", sp).checked = A.anim; $("#aReduce", sp).checked = A.reduce || sysReduce.matches;
+  $("#aTransp", sp).checked = A.transp; $("#aClick", sp).checked = !!A.click1; $("#aAnim", sp).checked = A.anim; $("#aReduce", sp).checked = A.reduce || sysReduce.matches;
   const g = $("#aGlass", sp), t = $("#aTint", sp); g.value = Math.round(A.glass * 100); t.value = Math.round(A.tint * 100); rangeFill(g); rangeFill(t);
   const live = A.transp && NATIVE.acrylic;
   $("#rGlass", sp).classList.toggle("dis", !live); $("#rTint", sp).classList.toggle("dis", !live); $("#rReduce", sp).classList.toggle("dis", !A.anim);
@@ -1595,13 +1631,14 @@ function appearUI() {
   note.textContent = !TAURI ? note.dataset.t : NATIVE.acrylic ? note.dataset.t : "Windows isn't drawing see-through windows right now, so the app uses a solid light look. Turn on Transparency effects in Windows Settings, Personalization, Colors to bring the glass back. Windows 10 always uses the solid look.";
 }
 $("#aTransp", sp).addEventListener("change", e => { A.transp = e.target.checked; applyA(); appearUI(); saved(); });
+$("#aClick", sp).addEventListener("change", e => { A.click1 = e.target.checked; saved(); });
 $("#aAnim", sp).addEventListener("change", e => { A.anim = e.target.checked; applyA(); appearUI(); saved(); });
 $("#aReduce", sp).addEventListener("change", e => { A.reduce = e.target.checked; applyA(); saved(); });
 $("#aGlass", sp).addEventListener("input", e => { A.glass = e.target.value / 100; rangeFill(e.target); applyA(); });
 $("#aTint", sp).addEventListener("input", e => { A.tint = e.target.value / 100; rangeFill(e.target); applyA(); });
 ["#aGlass", "#aTint"].forEach(s => $(s, sp).addEventListener("change", saved));
 $("#apReset", sp).addEventListener("click", async () => {
-  if (!(await confirmDlg("Restore the default appearance?", "Transparency, glass, tint and animations go back to their first settings.", "Restore"))) return;
+  if (!(await confirmDlg("Restore the default appearance?", "Transparency, glass, tint, animations and double click to open go back to their first settings.", "Restore"))) return;
   A = { ...DEF_A }; applyA(); appearUI(); saved(); toast("ok", "Appearance restored to the defaults");
 });
 sysReduce.addEventListener && sysReduce.addEventListener("change", () => { applyA(); appearUI(); });
@@ -1927,6 +1964,15 @@ function mdHTML(src) {
   flushP(); flushL(); return h;
 }
 $("#pvClose").onclick = closePcViewer;
+// Build 63: a click on the empty space around the file closes it too; dragging a zoomed picture
+// doesn't. The press is remembered because dragging hands the pointer to the stage itself.
+let pvDown = null;
+pvBody.addEventListener("pointerdown", e => { pvDown = { t: e.target, x: e.clientX, y: e.clientY }; }, true);
+pvBody.addEventListener("click", e => {
+  const d = pvDown; pvDown = null;
+  if (e.target !== pvBody || !d || d.t !== pvBody || Math.hypot(e.clientX - d.x, e.clientY - d.y) > 5) return;
+  closePcViewer();
+});
 $("#pvPrev").onclick = () => pvStep(-1); $("#pvNext").onclick = () => pvStep(1);
 $("#pvWin").onclick = () => { const it = PV.list[PV.i]; if (it) openWithWindows(it); };
 document.addEventListener("keydown", e => {
@@ -1991,5 +2037,53 @@ function showDuplicates(p, r) {
     } catch (e) { fail(e, "Couldn't move them"); }
   };
 }
+
+/* ===== Build 63: selecting several items =====
+   Shift + click selects a range, Ctrl + click adds or removes one, Ctrl + A selects all, and
+   dragging a box from empty space selects what it touches (with Ctrl, adds to the selection).
+   Works in This PC, iPhone Files and Photos. */
+function selectRange(root, itemSel, from, to, keep) {
+  const [a, b] = [Math.min(from, to), Math.max(from, to)];
+  $$(itemSel, root).forEach(n => { const i = +n.dataset.i; if (i >= a && i <= b) n.classList.add("sel"); else if (!keep) n.classList.remove("sel"); });
+}
+let boxEnded = 0;
+function boxJustEnded() { if (Date.now() - boxEnded < 250) { boxEnded = 0; return true; } return false; }
+function boxSelect(area, itemSel, rootOf, done) {
+  area.addEventListener("pointerdown", e => {
+    if (e.button !== 0 || e.target.closest(itemSel + ",input,button,select,textarea,a,.crumb")) return;
+    const root = rootOf(e); if (!root || !(root === e.target || root.contains(e.target) || e.target.contains(root))) return;
+    const sx = e.clientX, sy = e.clientY, add = e.ctrlKey || e.metaKey;
+    const base = new Set($$(itemSel, root).filter(n => n.classList.contains("sel")));
+    let box = null, raf = 0, ex = sx, ey = sy;
+    const paint = () => {
+      raf = 0;
+      const l = Math.min(sx, ex), t = Math.min(sy, ey), r = Math.max(sx, ex), b = Math.max(sy, ey);
+      Object.assign(box.style, { left: l + "px", top: t + "px", width: r - l + "px", height: b - t + "px" });
+      $$(itemSel, root).forEach(n => {
+        const q = n.getBoundingClientRect(), hit = q.left < r && q.right > l && q.top < b && q.bottom > t;
+        n.classList.toggle("sel", add ? base.has(n) !== hit : hit);
+      });
+    };
+    const mv = ev => {
+      ex = ev.clientX; ey = ev.clientY;
+      if (!box) {
+        if (Math.hypot(ex - sx, ey - sy) < 5) return;
+        box = document.createElement("div"); box.className = "selbox"; document.body.appendChild(box);
+        try { area.setPointerCapture(e.pointerId); } catch (_) {}
+      }
+      if (!raf) raf = requestAnimationFrame(paint);
+    };
+    const end = () => {
+      area.removeEventListener("pointermove", mv); area.removeEventListener("pointerup", end); area.removeEventListener("pointercancel", end);
+      if (!box) return;
+      if (raf) { cancelAnimationFrame(raf); paint(); }
+      box.parentNode && box.parentNode.removeChild(box); boxEnded = Date.now(); done(root);
+    };
+    area.addEventListener("pointermove", mv); area.addEventListener("pointerup", end); area.addEventListener("pointercancel", end);
+  });
+}
+boxSelect(panesEl, ".row,.thumb", e => { const pane = e.target.closest(".pane"); if (!pane || !pane._p || !e.target.closest(".list,.grid")) return null; lastPane = pane._p; return pane._p.body; }, () => sfx("sel"));
+boxSelect(fiList, ".row", () => fiList, () => { sfx("sel"); fiSelUI(); });
+boxSelect(phScroll, ".thumb[data-i]", () => phGrid, () => { PH.sel = new Set($$(".thumb.sel[data-i]", phGrid).map(n => +n.dataset.i)); sfx("sel"); phSelUI(); });
 
 })();

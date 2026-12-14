@@ -1108,6 +1108,27 @@ fn connect_iphone(cfg: &UsbBridgeConfig, link: IphoneLink) -> Result<UsbStream, 
     }
 }
 
+/// Build 63: notes which kind of iPhone request couldn't reach the iPhone (the path only, never the
+/// query, which can hold file names), at most one line every 5 s with a count of the rest.
+fn note_iphone_failure(target_path: &str) {
+    static LAST: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    let now = Instant::now();
+    match *last {
+        Some((at, ref mut more)) if now.duration_since(at) < Duration::from_secs(5) => *more += 1,
+        Some((_, more)) => {
+            *last = Some((now, 0));
+            drop(last);
+            crate::nxlog::log(&format!("iPhone request failed: {target_path} (and {more} more before it)"));
+        }
+        None => {
+            *last = Some((now, 0));
+            drop(last);
+            crate::nxlog::log(&format!("iPhone request failed: {target_path}"));
+        }
+    }
+}
+
 /// Transparent streaming HTTP/1.1 proxy from browser -> USB iPhone port 27889.
 fn proxy_to_iphone(
     head: &HttpRequestHead,
@@ -1132,6 +1153,7 @@ fn proxy_to_iphone(
     };
     let Ok(mut upstream) = connect_iphone(cfg, device_id)
     else {
+        note_iphone_failure(target_path);
         let _ = read_small_body(client_reader, head);
         return write_resp(
             client_writer,

@@ -591,3 +591,12 @@ label.dfile input{width:16px;height:16px;accent-color:#007AFF;flex-shrink:0}
 #scrim,#ask,#pw{z-index:31}
 .toast{z-index:32}
 .menu{z-index:33}
+
+/* Build 63: in This PC's lists nothing moves under the pointer or plays again, so rows and tiles
+   stay still; the highlight alone shows where the pointer is. */
+.pane .row, .pane .thumb { animation: none !important; transition: background .15s, box-shadow .15s !important; }
+.pane .row:hover, .pane .row:active, .pane .thumb:hover, .pane .thumb:active { transform: none !important; }
+/* Build 63: the viewers close with a Close button (and Esc, or a click beside the file). */
+.viewer .vbar .vx{display:inline-flex;align-items:center;gap:6px}
+/* Build 63: the box drawn while dragging to select several items. */
+.selbox{position:fixed;z-index:40;pointer-events:none;border:1px solid #3d8bff;background:rgba(61,139,255,.14);border-radius:4px}

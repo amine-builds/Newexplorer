@@ -34,6 +34,7 @@
 
 | Build | Highlights |
 | --- | --- |
+| [1.0.63](CHANGELOG.md#1063-build-63) | Fixes: engine no longer stops and restarts itself, This PC works without the iPhone, still rows, viewer Close, single click option, Shift and box selection, iPhone keyboard closes |
 | [1.0.62](CHANGELOG.md#1062-build-62) | Windows: viewer for pictures, video, sound, PDF, Markdown and text; ZIP, 7Z, RAR and TAR open like folders; ISO; compare folders; find duplicates |
 | [1.0.61](CHANGELOG.md#1061-build-61) | Grid size on iPhone and Windows, Sort by on Windows, text in pictures search, clearer search box, iPhone PNG thumbnails |
 | [1.0.60](CHANGELOG.md#1060-build-60) | Windows: grid tiles show their names, readable drive and tab titles, Settings ordered Connections, Appearance, Sounds, About |

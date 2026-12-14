@@ -1,6 +1,6 @@
 [package]
 name = "newexplorer-companion"
-version = "1.0.62"
+version = "1.0.63"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Portable USB + WebDAV Fast Companion for NewExplorer on iPhone (Windows window uses the WebView2 Runtime)"
@@ -41,4 +41,5 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
+# Build 63: one failing request must not stop the whole engine; the panic is logged instead.
+panic = "unwind"

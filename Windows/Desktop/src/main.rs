@@ -262,8 +262,68 @@ fn connect(app: AppHandle, opts: Options) {
         url.push_str(&p);
     }
     if let Ok(u) = Url::parse(&url) {
-        let _ = win.navigate(u);
+        let _ = win.navigate(u.clone());
+        watch_engine(app.clone(), port, u);
     }
+}
+
+/// True when the engine wrote that it stopped on purpose (Quit in the tray, or an update).
+fn engine_quit_on_purpose() -> bool {
+    std::env::var_os("APPDATA")
+        .map(|a| PathBuf::from(a).join("NewExplorer").join("engine-quit").is_file())
+        .unwrap_or(false)
+}
+
+/// Build 63: the window keeps an eye on the engine. If it stops (nothing on the port for two
+/// checks) or hangs (holds the port without answering for 30 s), the window starts a fresh one and
+/// reloads its page. Before, the window only started the engine when it opened.
+fn watch_engine(app: AppHandle, port: u16, url: Url) {
+    thread::spawn(move || {
+        let mut misses = 0u32;
+        let mut restarts: Vec<Instant> = Vec::new();
+        let mut told_quit = false;
+        loop {
+            thread::sleep(Duration::from_secs(3));
+            if engine_healthy(port) {
+                misses = 0;
+                told_quit = false;
+                continue;
+            }
+            misses += 1;
+            let held = port_taken(port);
+            if (held && misses < 10) || (!held && misses < 2) {
+                continue;
+            }
+            if engine_quit_on_purpose() {
+                if !told_quit {
+                    log("engine was closed on purpose (Quit or update); not starting it again");
+                    told_quit = true;
+                }
+                misses = 0;
+                continue;
+            }
+            restarts.retain(|t| t.elapsed() < Duration::from_secs(600));
+            if restarts.len() >= 5 {
+                log("engine stopped 5 times in 10 minutes; not starting it again");
+                return;
+            }
+            restarts.push(Instant::now());
+            let stopped = if held { stop_stuck_engines() } else { false };
+            let started = start_engine();
+            log(&format!("engine stopped answering (port in use: {held}); stopped it: {stopped}; started a new one: {started}"));
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !engine_healthy(port) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(250));
+            }
+            if engine_healthy(port) {
+                log("engine is back; reloaded the window");
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.navigate(url.clone());
+                }
+            }
+            misses = 0;
+        }
+    });
 }
 
 /// Follows Windows when Transparency effects are turned on or off while the window is open.

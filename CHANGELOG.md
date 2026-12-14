@@ -6,6 +6,16 @@
 
 Build 56 (1.0.56) was merged into `main` on 13 Dec 2026, bringing in builds 36 to 56. Each of those builds is kept as a git tag (`build36`, `build37`, `build39`, `build40` … `build56`).
 
+### 1.0.63 (build 63)
+
+- Windows: the Companion engine no longer stops when the iPhone's Wi-Fi link has trouble, and if it ever stops, the window starts it again. Problems are written to `companion.log`.
+- Windows: This PC no longer waits behind iPhone photo loads, and leaving Photos stops them.
+- Windows: rows and tiles in This PC stay still under the pointer.
+- Windows: the picture viewers have a **Close** button, and a click beside the picture closes it.
+- Windows: Settings → Appearance → **Open with a single click**.
+- Windows: Shift+click selects a range, and dragging a box selects several items, in This PC, iPhone Files and Photos.
+- iPhone: the keyboard goes away after searching, when you scroll, or when you tap the list.
+
 ### 1.0.62 (build 62)
 
 - Windows: double-click a picture, video, song, PDF, Markdown or text file to see it inside the app. Pictures zoom with the mouse wheel and drag; ← → go to the next file; Ctrl+F finds words in text and code. **Open with Windows** is still there, and Office files still open in their own app.

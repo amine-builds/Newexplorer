@@ -1674,6 +1674,8 @@ struct PaneView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var dropTargeted = false
+    /// Build 63: the search box gives up the keyboard after Search, on a scroll and on a tap in the list.
+    @FocusState private var searchFocused: Bool
     @State private var connecting = false
     @State private var prefill: SavedShare?
     @State private var connectingSFTP = false
@@ -2143,6 +2145,9 @@ struct PaneView: View {
                 Image(systemName: "magnifyingglass").fontWeight(.semibold).foregroundStyle(.primary)
                 TextField("Search this location", text: $pane.query)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .focused($searchFocused)
+                    .submitLabel(.search)
+                    .onSubmit { searchFocused = false }
                 if !pane.query.isEmpty { Button { pane.query = "" } label: { Image(systemName: "xmark.circle.fill") } }
                 if DeepSearch.supports(pane.location) {
                     Button { pane.deepSearch.toggle() } label: {
@@ -2256,6 +2261,8 @@ struct PaneView: View {
                         else if value.magnification < 0.87 { setGridColumns(gridColumns + 1) }
                     })
                     .sensoryFeedback(.selection, trigger: pane.marked)
+                    .scrollDismissesKeyboard(.immediately)
+                    .simultaneousGesture(TapGesture().onEnded { if searchFocused { searchFocused = false } })
                     .onAppear { restoreScroll(using: proxy) }
                     .onChange(of: pane.pendingScrollTarget) { _, _ in restoreScroll(using: proxy) }
                     .onDisappear { highlightTask?.cancel() }
