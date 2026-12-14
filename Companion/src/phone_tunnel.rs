@@ -736,12 +736,17 @@ mod tests {
                     let (pc_end, _) = l.accept().unwrap();
                     let t = tunnels.clone();
                     thread::spawn(move || park(Conn::Plain(pc_end), &t, &phone("p9", "Sleepy phone")));
-                    sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    // Counts the connections the PC actually tried (sent G on).
+                    let sent = sent.clone();
                     thread::spawn(move || {
                         let mut g = [0u8; 1];
-                        let _ = phone_end.read_exact(&mut g);
+                        if phone_end.read_exact(&mut g).is_ok() {
+                            sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         let _ = phone_end.write_all(b"N");
                     });
+                    // Let the new connection register before deciding on the next one.
+                    thread::sleep(Duration::from_millis(5));
                 }
             })
         };
