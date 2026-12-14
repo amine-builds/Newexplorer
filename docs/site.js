@@ -45,7 +45,7 @@ for (let n = 0; n < 52; n++) {
 
 // Keep the reviewed build and its notes together. Surface separate newer builds above
 // the fold without changing the minimum OS, signing notes or hashes for build 56.
-const ownerRepo = "aminmigo88/Newexplorer";
+const ownerRepo = "amine-builds/Newexplorer";
 const releases = "https://github.com/" + ownerRepo + "/releases";
 const patterns = {
   iPhone: /^NewExplorer-v(\d+\.\d+\.\d+)-unsigned\.ipa$/,
