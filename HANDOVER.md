@@ -66,6 +66,8 @@ Tests: `Tests/Build59Tests.swift` (panes touch with no gap; the sample is the fi
 
 Checked here: nothing compiles Swift here (CI only). Not checked here: the look on a real iPhone.
 
+CI: run [49288431087](https://github.com/aminmigo88/Newexplorer/actions/runs/49288431087) on `3e102f7` passed (iPhone tests and companion-windows) on the first try.
+
 Open / next checks on Amine's iPhone:
 - The panes and bars reach the screen edges with no gaps, in both pane mode and tab mode, upright and sideways.
 - ⚙︎ → Background → Choose photo…: the photo shows behind the glass and is still there after reopening the app.
