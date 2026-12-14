@@ -45,6 +45,7 @@ Rules for every agent (Amine's rules and how we have worked):
 - One build at a time, on its own `dev/buildNN` branch made from `main` (current: `dev/build57`, next: `dev/build58`). No PR and no merge to `main` until he says so. After he says to merge, fast-forward `main`, tag the build `buildNN` and delete its branch.
 - Keep signing material, his bundle ID and tokens out of git (`BUNDLE_ID` is a GitHub secret only).
 - For each build, record in this file the problem he reported, its cause and the fix, and add a README version entry.
+- In every build report, give a direct download link for each file (IPA, Windows setup, engine): `https://github.com/aminmigo88/Newexplorer/actions/runs/RUN_ID/artifacts/ARTIFACT_ID`, ids from `gh api repos/aminmigo88/Newexplorer/actions/runs/RUN_ID/artifacts`. Not only the run page.
 
 ## Current work
 
