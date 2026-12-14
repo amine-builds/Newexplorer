@@ -2148,6 +2148,13 @@ struct PaneView: View {
                     .focused($searchFocused)
                     .submitLabel(.search)
                     .onSubmit { searchFocused = false }
+                // Build 63: a button beside the box puts the keyboard away (a tap gesture on the list stopped its buttons working).
+                if searchFocused {
+                    Button { searchFocused = false } label: { Image(systemName: "keyboard.chevron.compact.down") }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Hide keyboard")
+                        .accessibilityIdentifier("hide-keyboard-" + label)
+                }
                 if !pane.query.isEmpty { Button { pane.query = "" } label: { Image(systemName: "xmark.circle.fill") } }
                 if DeepSearch.supports(pane.location) {
                     Button { pane.deepSearch.toggle() } label: {
@@ -2262,7 +2269,6 @@ struct PaneView: View {
                     })
                     .sensoryFeedback(.selection, trigger: pane.marked)
                     .scrollDismissesKeyboard(.immediately)
-                    .simultaneousGesture(TapGesture().onEnded { if searchFocused { searchFocused = false } })
                     .onAppear { restoreScroll(using: proxy) }
                     .onChange(of: pane.pendingScrollTarget) { _, _ in restoreScroll(using: proxy) }
                     .onDisappear { highlightTask?.cancel() }

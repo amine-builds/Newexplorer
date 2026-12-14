@@ -64,7 +64,7 @@ Problem / cause / fix:
 4. The picture viewers closed only with a back arrow. Fix: a **Close** button with ✕ at the right of the bar in both viewers (iPhone pictures `#viewer` and the PC viewer `#pcv`), and a click on the empty space around the file closes it. Dragging a zoomed picture doesn't close it (the press is remembered because dragging captures the pointer). Esc still closes.
 5. Single click to open. Fix: Settings → Appearance → **Open with a single click** (off by default, kept in the UI settings as `appear.click1`). On: a plain click opens folders and files in This PC, iPhone Files and Photos; Ctrl or Shift click, or a box, selects; double click does nothing extra. Restore defaults turns it off.
 6. Multi-select. Ctrl+click and Ctrl+A were there in This PC and iPhone Files, Shift was only in Photos. Fix: Shift+click selects a range in This PC and iPhone Files, and dragging a box from empty space selects what it touches in all three (with Ctrl it adds to the selection) (`selectRange`, `boxSelect` at the end of `app.js`).
-7. iPhone: after tapping the search field the keyboard stayed until the app was closed. Cause: the pane's search `TextField` in `App/Browser.swift` had no focus handling. Fix: `@FocusState searchFocused`; Search on the keyboard closes it, scrolling the list closes it (`scrollDismissesKeyboard(.immediately)`), and a tap in the list closes it.
+7. iPhone: after tapping the search field the keyboard stayed until the app was closed. Cause: the pane's search `TextField` in `App/Browser.swift` had no focus handling. Fix: `@FocusState searchFocused`; Search on the keyboard closes it, scrolling the list closes it (`scrollDismissesKeyboard(.immediately)`), and a keyboard button beside the search box closes it. A first try closed it on any tap in the list, but that tap gesture stopped the list's own buttons (CI's `testEmptyPanesOfferLocationsAndRequestPhotoAccessOnDemand` failed), so it was replaced by the button.
 
 Version 1.0.63 / build 63 everywhere build 62 bumped it.
 
@@ -76,7 +76,7 @@ Open / next checks:
 - PC: open a picture, close with Close, with a click beside it, and with Esc.
 - PC: Settings → Appearance → Open with a single click, on and off.
 - PC: Shift+click, Ctrl+click, box drag in This PC, iPhone Files and Photos.
-- iPhone: tap search, type, press Search; tap search and scroll; the keyboard should go away.
+- iPhone: tap search, type, press Search; tap search and scroll; the keyboard should go away. The keyboard button beside the search box also closes it.
 
 ### Build 62 (1.0.62) — PC app: viewer, archives as folders, ISO, compare folders, duplicates (`dev/build62`, based on `dev/build61`)
 

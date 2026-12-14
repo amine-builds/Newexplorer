@@ -14,7 +14,7 @@ Build 56 (1.0.56) was merged into `main` on 13 Dec 2026, bringing in builds 36 t
 - Windows: the picture viewers have a **Close** button, and a click beside the picture closes it.
 - Windows: Settings → Appearance → **Open with a single click**.
 - Windows: Shift+click selects a range, and dragging a box selects several items, in This PC, iPhone Files and Photos.
-- iPhone: the keyboard goes away after searching, when you scroll, or when you tap the list.
+- iPhone: the keyboard goes away after searching, when you scroll, or with the keyboard button beside the search box.
 
 ### 1.0.62 (build 62)
 
