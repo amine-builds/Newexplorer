@@ -68,6 +68,8 @@ Also: the PC window's notes say "turn on Trust this PC in PC Connection on the i
 
 Checked here: engine `cargo test` (55 pass, Linux; `a_waiting_connection_carries_a_request_both_ways` failed once under load and passed on 3 reruns, timing only). Not checked here: Swift (compiled and tested only by CI), anything on a real PC or iPhone.
 
+CI: run [49261156995](https://github.com/aminmigo88/Newexplorer/actions/runs/49261156995) on `095b94c` passed (iPhone tests and companion-windows). Two earlier runs failed: `withUnsafeMutableBytes` was ambiguous in `Build58Tests` (fixed by building the bytes with `map`), and the trust test got no key because the CI simulator's test host has no Keychain. Fix: `TrustedPCs` takes a `TrustKeyStoring` store (the Keychain in the app, `MemoryKeyStore` in the test), and a PC is only shown as trusted when its key was saved.
+
 Open / next checks on Amine's PC and iPhone:
 - On Wi-Fi: open NewExplorer, the Wi-Fi icon turns green by itself, and the PC window shows Photos and iPhone Files with no PIN.
 - On 5G: connecting to MSI says "This iPhone isn't on Wi-Fi".
