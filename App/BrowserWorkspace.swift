@@ -129,11 +129,25 @@ final class PaneLayouts: ObservableObject {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         grid = Set(defaults.stringArray(forKey: "gridPanes") ?? [])
+        columnsByPane = defaults.dictionary(forKey: "gridColumns") as? [String: Int] ?? [:]
     }
     func isGrid(_ label: String) -> Bool { grid.contains(label) }
     func setGrid(_ on: Bool, for label: String) {
         if on { grid.insert(label) } else { grid.remove(label) }
         defaults.set(grid.sorted(), forKey: "gridPanes")
+    }
+
+    // Build 61: tiles per row in the grid, 2 to 6, remembered for each pane. Pinch the grid or use Grid size in ⋯.
+    static let columnRange = 2...6
+    static let defaultColumns = 3
+    @Published private(set) var columnsByPane: [String: Int]
+    func columns(_ label: String) -> Int {
+        return columnsByPane[label].map { min(max($0, Self.columnRange.lowerBound), Self.columnRange.upperBound) } ?? Self.defaultColumns
+    }
+    func setColumns(_ count: Int, for label: String) {
+        let clamped = min(max(count, Self.columnRange.lowerBound), Self.columnRange.upperBound)
+        columnsByPane[label] = clamped
+        defaults.set(columnsByPane, forKey: "gridColumns")
     }
 }
 

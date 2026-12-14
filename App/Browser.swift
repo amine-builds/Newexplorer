@@ -1724,6 +1724,16 @@ struct PaneView: View {
     // The folder a search result is in; nil for rows of this folder.
     private func home(_ row: Entry) -> Location? { pane.found == nil ? nil : pane.homes[row.id] }
     private func base(_ row: Entry) -> Location { home(row) ?? pane.location }
+    // Build 61: pictures on a PC share, an SFTP server or in an archive get a thumbnail made from a copy of the file.
+    private func fetchedThumbnail(_ row: Entry) -> FetchedThumbnailSource? {
+        guard !row.isFolder, !row.inCloud, ImageFileThumbnail.isPicture(row.name),
+              let bytes = row.bytes, bytes > 0, bytes <= FetchedThumbnailSource.maxBytes else { return nil }
+        let origin = base(row)
+        switch origin {
+        case .share, .sftp, .archive: return FetchedThumbnailSource(origin: origin, place: origin.addressText)
+        default: return nil
+        }
+    }
     // In a NewExplorer Companion folder on a PC, the PC makes the thumbnails.
     private func remoteThumbnail(_ row: Entry) -> RemoteThumbnailSource? {
         guard !row.isFolder, case let .webdav(session, folder) = base(row), session.capabilities.supportsThumbnails else { return nil }
@@ -2046,6 +2056,17 @@ struct PaneView: View {
                         set: { layouts.setGrid($0, for: label) }
                     ))
                     .accessibilityIdentifier("grid-view-" + label)
+                    if grid {
+                        Menu {
+                            ForEach(Array(PaneLayouts.columnRange), id: \.self) { count in
+                                Button { setGridColumns(count) } label: {
+                                    if count == gridColumns { Label("\(count) per row", systemImage: "checkmark") }
+                                    else { Text("\(count) per row") }
+                                }.accessibilityIdentifier("grid-size-\(count)-" + label)
+                            }
+                        } label: { Label("Grid size", systemImage: "square.grid.2x2") }
+                        .accessibilityIdentifier("grid-size-" + label)
+                    }
                     if !photosTop {
                         Menu {
                             ForEach(pane.sortKeys, id: \.self) { key in
@@ -2118,7 +2139,8 @@ struct PaneView: View {
             .background(Seaglass.accent.opacity(0.055))
             Divider()
             HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                // Build 61: a darker, bolder magnifier and a visible border make the search box easy to find.
+                Image(systemName: "magnifyingglass").fontWeight(.semibold).foregroundStyle(.primary)
                 TextField("Search this location", text: $pane.query)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                 if !pane.query.isEmpty { Button { pane.query = "" } label: { Image(systemName: "xmark.circle.fill") } }
@@ -2137,11 +2159,13 @@ struct PaneView: View {
                             .foregroundStyle(pane.contentSearch ? Color.accentColor : Color.secondary)
                     }
                     .buttonStyle(.borderless)
-                    .accessibilityLabel("Search inside text files")
+                    .accessibilityLabel("Search inside files and pictures")
                     .accessibilityValue(pane.contentSearch ? "On" : "Off")
                     .accessibilityIdentifier("content-search-" + label)
                 }
-            }.font(.subheadline).padding(.horizontal, 12).padding(.vertical, 6)
+            }.font(.subheadline).padding(.horizontal, 10).padding(.vertical, 6)
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.28), lineWidth: 1))
+            .padding(.horizontal, 8).padding(.vertical, 4)
             if pane.busy { Spacer(); ProgressView(); Spacer() }
             else if let message = pane.message {
                 List {
@@ -2173,7 +2197,7 @@ struct PaneView: View {
                         if let place = currentPlace, pane.found == nil { placeHeader(place) }
                         if pane.searching {
                             HStack {
-                                Text(pane.contentSearch ? "Searching files and contents…" : "Searching subfolders…")
+                                Text(pane.contentSearch ? "Searching files, contents and pictures…" : "Searching subfolders…")
                                 Spacer()
                                 ProgressView()
                             }.font(.footnote).foregroundStyle(.secondary)
@@ -2188,7 +2212,7 @@ struct PaneView: View {
                             ForEach(gridChunks) { chunk in
                                 HStack(alignment: .top, spacing: 8) {
                                     ForEach(chunk.rows) { row in cell(row) }
-                                    ForEach(0..<(Self.gridColumns - chunk.rows.count), id: \.self) { _ in
+                                    ForEach(0..<max(0, gridColumns - chunk.rows.count), id: \.self) { _ in
                                         Color.clear.frame(maxWidth: .infinity)
                                     }
                                 }
@@ -2224,6 +2248,13 @@ struct PaneView: View {
                     .refreshable { await pane.reload() }
                     .animation(Motion.quick(reduceMotion), value: pane.selecting)
                     .animation(Motion.quick(reduceMotion), value: grid)
+                    .animation(Motion.quick(reduceMotion), value: gridColumns)
+                    // Build 61: pinch the grid to change how many tiles fit in a row.
+                    .simultaneousGesture(MagnifyGesture().onEnded { value in
+                        guard grid else { return }
+                        if value.magnification > 1.15 { setGridColumns(gridColumns - 1) }
+                        else if value.magnification < 0.87 { setGridColumns(gridColumns + 1) }
+                    })
                     .sensoryFeedback(.selection, trigger: pane.marked)
                     .onAppear { restoreScroll(using: proxy) }
                     .onChange(of: pane.pendingScrollTarget) { _, _ in restoreScroll(using: proxy) }
@@ -2393,16 +2424,20 @@ struct PaneView: View {
 
     // MARK: Rows, grid cells, swipe actions, drag and drop
 
-    static let gridColumns = 3
     private var grid: Bool { layouts.isGrid(label) }
+    private var gridColumns: Int { layouts.columns(label) }
+    // The tile follows the number per row: 3 per row keeps the old size.
+    private var gridSide: CGFloat { Thumbnail.gridTile(columns: gridColumns) }
+    private func setGridColumns(_ count: Int) { layouts.setColumns(count, for: label) }
     private struct GridChunk: Identifiable {
         let id: String
         let rows: [Entry]
     }
     private var gridChunks: [GridChunk] {
         let rows = pane.listed
-        return stride(from: 0, to: rows.count, by: Self.gridColumns).map { start in
-            let part = Array(rows[start..<min(start + Self.gridColumns, rows.count)])
+        let columns = gridColumns
+        return stride(from: 0, to: rows.count, by: columns).map { start in
+            let part = Array(rows[start..<min(start + columns, rows.count)])
             return GridChunk(id: part[0].id, rows: part)
         }
     }
@@ -2412,7 +2447,7 @@ struct PaneView: View {
     }
     @ViewBuilder private func thumbnail(_ row: Entry, side: CGFloat) -> some View {
         if row.isPhoto { PhotoThumbnail(id: row.id, name: row.name, side: side) }
-        else { FileThumbnail(row: row, url: row.isFolder ? nil : base(row).fileURL(for: row), remote: remoteThumbnail(row), side: side) }
+        else { FileThumbnail(row: row, url: row.isFolder ? nil : base(row).fileURL(for: row), remote: remoteThumbnail(row), fetched: fetchedThumbnail(row), side: side) }
     }
     // The viewer zooms out of this thumbnail and back into it.
     private func zoomThumbnail(_ row: Entry, side: CGFloat) -> some View {
@@ -2460,7 +2495,7 @@ struct PaneView: View {
         Button { tap(row) } label: {
             VStack(spacing: 6) {
                 ZStack(alignment: .topTrailing) {
-                    zoomThumbnail(row, side: Thumbnail.gridSide)
+                    zoomThumbnail(row, side: gridSide)
                     if pane.selecting && selectable(row) {
                         Image(systemName: pane.marked.contains(row.id) ? "checkmark.circle.fill" : "circle")
                             .font(.title3)

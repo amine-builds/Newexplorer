@@ -376,7 +376,8 @@ fn list_json(dir: &Path, hidden: bool) -> io::Result<Value> {
     Ok(json!({ "path": shown(dir), "parent": parent, "items": items }))
 }
 
-fn search_json(dir: &Path, q: &str, sub: bool, hidden: bool) -> Value {
+// Build 61: with `ocr`, pictures whose names don't match are also read for text (see ocr.rs).
+fn search_json(dir: &Path, q: &str, sub: bool, hidden: bool, mut ocr: Option<&mut crate::ocr::Pass>) -> Value {
     let needle = q.to_lowercase();
     let mut results = Vec::new();
     let mut queue = std::collections::VecDeque::from([dir.to_path_buf()]);
@@ -395,9 +396,17 @@ fn search_json(dir: &Path, q: &str, sub: bool, hidden: bool) -> Value {
             if !hidden && entry_hidden(&path, &meta, &name) {
                 continue;
             }
-            if name.to_lowercase().contains(&needle) {
+            let by_name = name.to_lowercase().contains(&needle);
+            let by_text = !by_name
+                && ft.is_file()
+                && crate::ocr::is_picture(&name)
+                && ocr.as_mut().is_some_and(|pass| pass.matches(&path, &meta, &needle));
+            if by_name || by_text {
                 let mut v = entry_json(&path, &meta);
                 v["note"] = json!(shown(&d));
+                if by_text {
+                    v["ocr"] = json!(true);
+                }
                 results.push(v);
                 if results.len() >= 500 {
                     truncated = true;
@@ -408,12 +417,21 @@ fn search_json(dir: &Path, q: &str, sub: bool, hidden: bool) -> Value {
                 queue.push_back(path);
             }
         }
-        if truncated || started.elapsed() > Duration::from_secs(20) {
+        let limit = Duration::from_secs(if ocr.is_some() { 60 } else { 20 });
+        if truncated || started.elapsed() > limit {
             truncated = truncated || !queue.is_empty();
             break;
         }
     }
-    json!({ "items": results, "truncated": truncated })
+    let mut out = json!({ "items": results, "truncated": truncated });
+    if let Some(pass) = ocr {
+        pass.finish();
+        out["unread"] = json!(pass.unread);
+        if let Some(why) = &pass.unavailable {
+            out["ocr_error"] = json!(why);
+        }
+    }
+    out
 }
 
 // MARK: - Info and checksums
@@ -1402,7 +1420,13 @@ pub fn route(head: &HttpRequestHead, body: &[u8], jobs: &SharedJobs) -> Reply {
             if q.is_empty() {
                 return Reply::err(400, "Type something to search for.");
             }
-            Reply::json(search_json(&path(), q, arg(head, "sub") != "0", arg(head, "hidden") == "1"))
+            let (sub, hidden) = (arg(head, "sub") != "0", arg(head, "hidden") == "1");
+            if arg(head, "ocr") == "1" {
+                let read = crate::ocr::read_text;
+                let mut pass = crate::ocr::Pass::new(&read, crate::ocr::shared_cache(), crate::ocr::BUDGET);
+                return Reply::json(search_json(&path(), q, sub, hidden, Some(&mut pass)));
+            }
+            Reply::json(search_json(&path(), q, sub, hidden, None))
         }
         ("GET", "info") => match info_json(&path()) {
             Ok(v) => Reply::json(v),
@@ -1646,6 +1670,36 @@ mod tests {
         let r = ui_settings_route(&head("GET", "/_nx_ui/ui-settings", &[]), b"", Some(&sfile));
         assert!(String::from_utf8_lossy(&r.body).contains("\"master\":false"));
         assert_eq!(ui_settings_route(&head("POST", "/_nx_ui/ui-settings", &[]), b"[1]", Some(&sfile)).code, 400);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn search_finds_text_in_pictures_when_asked() {
+        // Build 61: "Text in pictures" finds a picture by the words in it, marks it, and reads it only once.
+        let d = tmpdir("ocr");
+        fs::create_dir_all(d.join("scans")).unwrap();
+        fs::write(d.join("scans").join("IMG_001.png"), b"pic").unwrap();
+        fs::write(d.join("notes.txt"), b"invoice in a text file is not a picture").unwrap();
+        let calls = std::cell::Cell::new(0);
+        let read = |p: &Path| -> Result<String, crate::ocr::OcrError> {
+            calls.set(calls.get() + 1);
+            assert!(p.ends_with("IMG_001.png"));
+            Ok("Invoice 2026".into())
+        };
+        let cache = std::sync::Mutex::new(crate::ocr::Cache::in_memory());
+        let none = search_json(&d, "invoice", true, false, None);
+        assert_eq!(none["items"].as_array().unwrap().len(), 0, "without the switch only names count");
+        let mut pass = crate::ocr::Pass::new(&read, &cache, crate::ocr::BUDGET);
+        let v = search_json(&d, "invoice", true, false, Some(&mut pass));
+        let items = v["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["name"], "IMG_001.png");
+        assert_eq!(items[0]["ocr"], true);
+        assert_eq!(v["unread"], 0);
+        let mut again = crate::ocr::Pass::new(&read, &cache, crate::ocr::BUDGET);
+        let v2 = search_json(&d, "2026", true, false, Some(&mut again));
+        assert_eq!(v2["items"].as_array().unwrap().len(), 1);
+        assert_eq!(calls.get(), 1, "the second search uses the cache");
         fs::remove_dir_all(&d).unwrap();
     }
 

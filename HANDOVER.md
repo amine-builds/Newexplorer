@@ -15,18 +15,19 @@
 | 0.20.0 | Build 37 (`0.20.37`, `dev/build37`): Milestone 3 (Option C Hybrid) — first-class standard RFC 4918 WebDAV client in NewExplorer with automatic capability detection unlocking 4-stream parallel transfers, instant server-side search/measure/SHA-256 against the tiny portable zero-dependency Rust Windows companion (`Companion/` → `newexplorer-companion.exe`). |
 | 1.0.0 | Build 38 (`1.0.38`) → Build 39 (`1.0.39`, `dev/build38`): Milestone 4 — Bidirectional Wired USB-C Mode over Apple `usbmuxd` (Direction 1: browse/search/preview/save/ZIP iPhone Photos by real albums & iPhone Files from a zero-CLI Windows browser dashboard & WebDAV endpoint; Direction 2: browse Windows shared folder inside NewExplorer panes over a 6-stream pooled Reverse USB Tunnel with Wi-Fi off) + Zero-CLI Windows Companion System Tray app with one-click startup auto-launch (`HKCU\...\Run`) and visual PC folder picker; Build 39 fixes the >2 GB upload stall with constant-memory POSIX chunked streaming, idempotent per-chunk retries, single-handle Windows staged uploads, and periodic HTTP/1.1 keep-alive rotation. |
 
-## Companion roadmap (milestones 1 to 6)
+## Companion roadmap (milestones 1 to 7)
 
 Agreed with Amine on 12 Dec 2026: bring the iPhone app's features to the Windows Companion (the PC window), milestone by milestone. These milestones are separate from the older SMB milestones 1 to 4 (Options A to C and USB-C, builds 31 to 39) in the table above.
 
 | Milestone | Scope | Status |
 | --- | --- | --- |
 | 1 | PC explorer: browse all PC drives in the Companion (two panes or tabs, search, copy and move with progress, ZIP and unzip, rename, delete, checksums, thumbnails) | Done in build 54 (C# WinUI 3), rebuilt as the **This PC** page of the Tauri window in build 55 (`Companion/src/pc_files.rs`, `jobs.rs`, `Companion/ui/`) |
-| 2 | Viewer, archives and tools: open files in the Companion like the iPhone viewer, browse archives, file tools | Next. Not started |
+| 2 | Viewer, archives and tools: open files in the Companion like the iPhone viewer, browse archives, file tools | Started in build 61 (grid size on both apps, Sort by in the PC app, text in pictures search). Build 62: viewer, archives and tools in the PC app |
 | 3 | 3D view: STEP, IGES, STL, 3MF and OBJ in the Companion. Plan: reuse the iPhone's Open CASCADE (OCCT) C++ code | Not started |
 | 4 | 3D tools, OpenSCAD and export: measure and inspect, `.scad` with Customizer, export to STL, STEP and STP, as on the iPhone | Not started |
 | 5 | DXF and G-code viewers, as on the iPhone | Not started |
-| 6 | Content search on the PC | Waiting on Amine's answer. Proposed for the iPhone on 12 Dec: text in pictures (Vision OCR) and labels, plus an optional smart search model. His pick (both, labels only, or not now) is still open. Don't build it before he answers |
+| 6 | Content search on the PC | Text in pictures done in build 61 (14 Dec 2026, Amine's pick: "searching text in pictures"), on the iPhone (Vision) and the PC (Windows OCR). The rest moved to milestone 7 |
+| 7 | Optional: picture labels and smart search (describe a photo in your own words, a model of about 100 to 300 MB) | Only if Amine decides to add it later ("we add this on 7th milestone if I decide to add otherwise we don't need it much"). Don't start it without his word |
 
 Builds outside the plan, approved by Amine one at a time:
 - Build 55: the Companion window rewritten in Tauri 2 in his approved light design (he found WinUI 3 flat). Every later milestone builds on `Windows/Desktop/` and `Companion/ui/`, not the removed C# app.
@@ -41,7 +42,7 @@ Decisions:
 - UI parts are built into the engine (`include_bytes`), so rebuild the engine after a UI change.
 
 Rules for every agent (Amine's rules and how we have worked):
-- Milestones 2 to 6 have only the scope above. Agree the details with Amine before starting each one.
+- Milestones 2 to 7 have only the scope above. Agree the details with Amine before starting each one.
 - Describe the plan and wait for his OK before building anything. Do only what he asks; no extra redesigns or changes.
 - One build at a time, on its own `dev/buildNN` branch made from `main` (current: `dev/build58`, next: `dev/build59`). No PR and no merge to `main` until he says so. After he says to merge, fast-forward `main`, tag the build `buildNN` and delete its branch.
 - Keep signing material, his bundle ID and tokens out of git (`BUNDLE_ID` is a GitHub secret only).
@@ -50,7 +51,28 @@ Rules for every agent (Amine's rules and how we have worked):
 
 ## Current work
 
-Build 60 (1.0.60) is on `dev/build60`, made from `dev/build59`; it waits for Amine's test. Build 59 (1.0.59) is on `dev/build59`, made from `dev/build58`; it waits for Amine's test. Build 58 (1.0.58) is on `dev/build58`, made from `dev/build57` because build 57 isn't merged yet; it waits for Amine's test. Build 57 (1.0.57) is on `dev/build57`; see their sections below. Repository layout since 13 Dec 2026: `main` is build 56 (1.0.56), merged on Amine's word ("Merge 56 to main and clean the mess"). It is the only branch. Every earlier build branch was turned into an annotated tag on its last commit and deleted: `build36`, `build37`, `build39` (was `dev/build38`), `build40` (was `dev/build40-ui`), `build41`, `build42` (was `dev/build42-companion`), `build43` (was `dev/build43-premium`), and `build44` to `build56` (were `dev/build44` to `dev/build56`). Branch names in the build notes below now mean those tags. `tmp/b41-picker-check` (3 throwaway picker experiments) was deleted. Draft PRs #34 to #39 were closed (their work is in `main`). CI builds the IPA and setup file on `main` and on any `dev/build*` branch; the artifact names still carry the version, so bump it with every build. Build 56 had not yet been tested on Amine's PC and iPhone when it was merged.
+Build 61 (1.0.61) is on `dev/build61`, made from `dev/build60`; it waits for Amine's test. On 14 Dec Amine asked to start build 62 (the rest of milestone 2: viewer, archives and tools in the PC app) on `dev/build62` from build 61 once build 61's CI is green. Build 60 (1.0.60) is on `dev/build60`, made from `dev/build59`; it waits for Amine's test. Build 59 (1.0.59) is on `dev/build59`, made from `dev/build58`; it waits for Amine's test. Build 58 (1.0.58) is on `dev/build58`, made from `dev/build57` because build 57 isn't merged yet; it waits for Amine's test. Build 57 (1.0.57) is on `dev/build57`; see their sections below. Repository layout since 13 Dec 2026: `main` is build 56 (1.0.56), merged on Amine's word ("Merge 56 to main and clean the mess"). It is the only branch. Every earlier build branch was turned into an annotated tag on its last commit and deleted: `build36`, `build37`, `build39` (was `dev/build38`), `build40` (was `dev/build40-ui`), `build41`, `build42` (was `dev/build42-companion`), `build43` (was `dev/build43-premium`), and `build44` to `build56` (were `dev/build44` to `dev/build56`). Branch names in the build notes below now mean those tags. `tmp/b41-picker-check` (3 throwaway picker experiments) was deleted. Draft PRs #34 to #39 were closed (their work is in `main`). CI builds the IPA and setup file on `main` and on any `dev/build*` branch; the artifact names still carry the version, so bump it with every build. Build 56 had not yet been tested on Amine's PC and iPhone when it was merged.
+
+### Build 61 (1.0.61) — grid size, Sort by on the PC, text in pictures, clearer search box, iPhone PNG thumbnails (`dev/build61`, based on `dev/build60`)
+
+Planned with Amine on 14 Dec 2026 in a Claude Duet task and started on his word ("Start build 61"). No PR and no merge until he decides.
+
+Problem / cause / fix:
+1. Grid size couldn't be changed (Amine: "adjustable grid view"). Cause: the iPhone grid was fixed at 3 per row (`static let gridColumns = 3`); the PC grid fitted itself to the width with no control. Fix: iPhone: pinch the grid, or ⋯ → **Grid size**, 2 to 6 per row; the default stays 3 and each pane remembers its choice (`PaneLayouts.columns`, UserDefaults `gridColumns`); tiles grow or shrink with it (`Thumbnail.gridTile`). PC app: Ctrl + mouse wheel over a grid, or ⋯ → **Larger tiles** / **Smaller tiles** / **Fit to width**, 2 to 8 per row, remembered per pane (`p.cols`, `.grid.cols` in `app.css`). Without a choice the PC grid still fits itself to the width.
+2. The PC app had no Sort option ("companion also lacks a sorting option"). Cause: the sort menu wasn't carried over when the window was rewritten in build 55; panes sorted by name only. Fix: ⋯ → **Sort by**: Name, Date modified, Size, Kind; picking the same one again reverses it; folders stay on top; each pane remembers its sort (`sortItems(a, sort)`, saved in `UIS.pc.panes`).
+3. Content search: Amine picked "searching text in pictures" (labels and smart search moved to optional milestone 7). Fix: iPhone: the existing **search inside files** button (`contentSearch`) also finds words in JPEG, PNG and HEIC pictures, read with Apple Vision (`App/PictureText.swift`, used by `DeepSearch.scan`); results say "Text in picture". PC app: a **Text in pictures** switch in each pane's search box; the engine reads pictures with Windows' built-in OCR (`Windows.Media.Ocr` through the `windows` crate, `Companion/src/ocr.rs`, `search?ocr=1`). Each picture is read once; the text is cached (iPhone: Caches/picture-text.json; PC: %APPDATA%\NewExplorer\ocr-cache.json), keyed by path, size and modified time. Folders only, not the Photos library. The PC search reads pictures for at most 45 seconds and then says how many are left ("Search again to read them"). If no Windows OCR language is installed, it says so.
+4. The search box was hard to see ("make the magnifier icon darker or thicker"). Fix: both apps: a darker, bolder magnifier and a visible grey border around the search box.
+5. iPhone: PNG files showed no thumbnail or long-press preview without opening them. Causes: (a) on On My iPhone, iCloud and Files folders, QuickLook sometimes returns no thumbnail for a picture and there was no other way to draw it; (b) on a PC share (SMB), SFTP and in archives, pictures never had thumbnails, because those files aren't on the iPhone (`fileURL(for:)` is nil there). Fix: (a) when QuickLook gives nothing, the picture is drawn from the file with ImageIO (`ImageFileThumbnail`); (b) pictures up to 20 MB on SMB, SFTP and in archives are copied once their tile is on screen (at most three at a time) and the thumbnail is kept on disk (Caches/picture-thumbnails), so it's made once (`FetchedThumbnailSource`). The long-press preview uses the same thumbnail. Amine said the PC app's PNG thumbnails are fine ("Thumbnail in the iPhone not companion"), so the PC side is unchanged.
+
+Version 1.0.61 / build 61 everywhere build 60 bumped it.
+
+Tests: engine `cargo test` (60 pass on Linux, including `ocr::tests` and `search_finds_text_in_pictures_when_asked`); the engine also type-checks for Windows (`cargo check --target x86_64-pc-windows-gnu`), which covers the OCR code. iPhone: `Tests/Build61Tests.swift` (grid size per pane and its range, tile size, picture text cached and found by Search inside files, PNG thumbnail drawn from the file). Not checked here: the Windows window and the iPhone UI (no Mac or Windows here; CI is the first run).
+
+Open / next checks:
+- PC: Ctrl + wheel over a grid changes tiles per row; ⋯ → Sort by works and is remembered after restarting.
+- PC: Text in pictures finds a screenshot by a word in it; a second search is instant.
+- iPhone: pinch the grid; ⋯ → Grid size; Search inside files finds a picture by its text.
+- iPhone: PNG thumbnails and long-press previews in On My iPhone, iCloud, a PC share, SFTP and a ZIP.
 
 ### Build 60 (1.0.60) — PC app: grid tiles, readable drive and tab titles, Settings order and About (`dev/build60`, based on `dev/build59`)
 

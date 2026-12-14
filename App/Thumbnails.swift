@@ -1,6 +1,8 @@
 import SwiftUI
 import QuickLookThumbnailing
 import UniformTypeIdentifiers
+import ImageIO
+import CryptoKit
 
 struct FileTypeStyle: Equatable {
     let symbol: String
@@ -188,6 +190,11 @@ struct FileTypeIconView: View {
 enum Thumbnail {
     static let rowSide: CGFloat = 44
     static let gridSide: CGFloat = 96
+    // Build 61: the grid's tile size for a number of tiles per row (2 to 6); 3 per row is gridSide.
+    static func gridTile(columns: Int) -> CGFloat {
+        let count = min(max(columns, 2), 6)
+        return (gridSide * 3 / CGFloat(count)).rounded()
+    }
     static func shape(_ side: CGFloat) -> RoundedRectangle {
         RoundedRectangle(cornerRadius: (side * 0.22).rounded(), style: .continuous)
     }
@@ -236,6 +243,54 @@ final class ThumbnailCache {
 struct RemoteThumbnailSource: Sendable {
     let session: WebDAVSession
     let path: String
+}
+
+// Build 61: a picture on a PC share (SMB), an SFTP server or in an archive has no file on this iPhone, so its
+// thumbnail is made from a copy of the file. Only pictures up to 20 MB, once their tile is on screen.
+struct FetchedThumbnailSource {
+    let origin: Location
+    // Names the place the picture comes from, for the cache key.
+    let place: String
+    static let maxBytes: Int64 = 20 * 1024 * 1024
+}
+
+// Build 61: a picture's thumbnail drawn from the file itself with ImageIO, for when QuickLook gives nothing (often PNG).
+enum ImageFileThumbnail {
+    static func isPicture(_ name: String) -> Bool {
+        guard let type = UTType(filenameExtension: (name as NSString).pathExtension) else { return false }
+        return type.conforms(to: .image)
+    }
+    static func image(_ url: URL, maxPixels: CGFloat) -> UIImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(1, Int(maxPixels.rounded())),
+        ]
+        guard let picture = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: picture)
+    }
+}
+
+// Build 61: thumbnails made from copied files are kept on disk too, so a picture is copied and drawn only once.
+enum ThumbnailDiskCache {
+    static var folder: URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?.appendingPathComponent("picture-thumbnails", isDirectory: true)
+    }
+    static func file(_ key: String) -> URL? {
+        let name = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+        return folder?.appendingPathComponent(name + ".png")
+    }
+    static func image(_ key: String) -> UIImage? {
+        guard let file = file(key), let data = try? Data(contentsOf: file) else { return nil }
+        return UIImage(data: data)
+    }
+    static func store(_ data: Data, _ key: String) {
+        guard let folder, let file = file(key) else { return }
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? data.write(to: file, options: .atomic)
+    }
 }
 
 enum RemoteThumbnailResult: Sendable {
@@ -298,6 +353,7 @@ struct FileThumbnail: View {
     let row: Entry
     let url: URL?
     var remote: RemoteThumbnailSource? = nil
+    var fetched: FetchedThumbnailSource? = nil
     var side: CGFloat = Thumbnail.rowSide
     @Environment(\.displayScale) private var scale
     @Environment(\.colorScheme) private var scheme
@@ -309,6 +365,7 @@ struct FileThumbnail: View {
         guard !row.isFolder, !row.inCloud, FileIcon.hasThumbnail(row.name) else { return nil }
         let stamp = "|" + String(row.date?.timeIntervalSince1970 ?? 0) + "|" + String(row.bytes ?? -1)
         if let remote { return Thumbnail.cacheKey("remote|" + remote.session.baseURLString + "|" + remote.path + stamp, side: side) }
+        if let fetched { return Thumbnail.cacheKey("fetched|" + fetched.place + "|" + row.id + "|" + row.name + stamp, side: side) }
         guard let url else { return nil }
         let version = url.path + stamp
         // Drawings and 3D models are rendered in light or dark mode colors.
@@ -365,6 +422,40 @@ struct FileThumbnail: View {
             }
             return
         }
+        if let fetched {
+            if let saved = await Task.detached(priority: .utility, operation: { ThumbnailDiskCache.image(key) }).value {
+                ThumbnailCache.shared.store(saved, key)
+                if !Task.isCancelled { picture = saved }
+                return
+            }
+            guard !ThumbnailCache.shared.isMissing(key) else { return }
+            let pixels = side * scale
+            let entry = row
+            let origin = fetched.origin
+            let result = await RemoteThumbnailGate.shared.run {
+                guard !Task.isCancelled else { return .failed }
+                do {
+                    let (file, temporary) = try await Transfer.localFile(entry, from: origin)
+                    defer { if let temporary { try? FileManager.default.removeItem(at: temporary) } }
+                    guard let made = ImageFileThumbnail.image(file, maxPixels: pixels), let data = made.pngData() else { return .missing }
+                    return .image(data)
+                } catch {
+                    return .failed
+                }
+            }
+            switch result {
+            case .image(let data):
+                guard let made = UIImage(data: data) else { ThumbnailCache.shared.markMissing(key); return }
+                ThumbnailCache.shared.store(made, key)
+                await Task.detached(priority: .utility) { ThumbnailDiskCache.store(data, key) }.value
+                if !Task.isCancelled { picture = made }
+            case .missing:
+                ThumbnailCache.shared.markMissing(key)
+            case .failed:
+                break
+            }
+            return
+        }
         guard let url else { return }
         if DXFDrawing.handles(row.name) {
             // Very large drawings keep their icon rather than being read for a thumbnail.
@@ -404,8 +495,16 @@ struct FileThumbnail: View {
         }
         let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: side, height: side), scale: scale,
                                                    representationTypes: .thumbnail)
-        guard let made = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request) else { return }
-        ThumbnailCache.shared.store(made.uiImage, key)
-        if !Task.isCancelled { picture = made.uiImage }
+        if let made = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request) {
+            ThumbnailCache.shared.store(made.uiImage, key)
+            if !Task.isCancelled { picture = made.uiImage }
+            return
+        }
+        // Build 61: QuickLook gave nothing (this happened with PNG files), so the picture is drawn from the file itself.
+        guard ImageFileThumbnail.isPicture(row.name), !Task.isCancelled else { return }
+        let pixels = side * scale
+        guard let drawn = await Task.detached(priority: .utility, operation: { ImageFileThumbnail.image(url, maxPixels: pixels) }).value else { return }
+        ThumbnailCache.shared.store(drawn, key)
+        if !Task.isCancelled { picture = drawn }
     }
 }

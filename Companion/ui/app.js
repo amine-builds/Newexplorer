@@ -611,7 +611,7 @@ function rowHTML(it, i) {
   return `<div class="row" draggable="true" data-i="${i}" style="${st}"><div style="width: 32px; display: flex; justify-content: center; flex-shrink: 0">${ic}</div><div style="min-width: 0; flex-grow: 1"><div style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500">${esc(it.name)}</div><div class="meta">${esc(metaOf(it))}</div></div></div>`;
 }
 function metaOf(it) {
-  if (it.note) return "in " + it.note;
+  if (it.note) return (it.ocr ? "Text in picture · " : "") + "in " + it.note;
   if (it.place) return it.place;
   const d = fmtDate(it.mtime);
   return it.dir ? d : [d, fmtSize(it.size)].filter(Boolean).join(" · ");
@@ -677,7 +677,12 @@ function setCrumbs(p, path) {
 function paneLabel(p) { const c = crumbsOf(p.path); return c[c.length - 1].label; }
 function setupPane(el, kind, path) {
   const pin = $(".pin", el), bar = pin.firstElementChild, ibs = $$(".ib", bar);
-  const p = { el, pin, kind, path, hist: [], items: [], view: [], crumbs: bar.children[2], search: $("input", pin), body: pin.lastElementChild, back: ibs[0], up: ibs[1], more: ibs[2], tab: null, seq: 0, scroll: {} };
+  const p = { el, pin, kind, path, hist: [], items: [], view: [], crumbs: bar.children[2], search: $("input", pin), body: pin.lastElementChild, back: ibs[0], up: ibs[1], more: ibs[2], tab: null, seq: 0, scroll: {}, sort: { key: "name", desc: false }, cols: null, ocr: false };
+  // Build 61: a "Text in pictures" switch inside the search box; when it's on, search also reads the words in pictures.
+  p.ocrBtn = document.createElement("button"); p.ocrBtn.type = "button"; p.ocrBtn.className = "ocrb";
+  p.ocrBtn.title = "Also find words written inside pictures"; p.ocrBtn.innerHTML = `<i aria-hidden="true"></i>Text in pictures`;
+  p.search.after(p.ocrBtn);
+  p.ocrBtn.onclick = e => { e.preventDefault(); setOcr(p, !p.ocr); savePc(); if (p.search.value.trim()) paneSearch(p); };
   if (kind === "grid" && p.body.classList.contains("list")) toGrid(p, false);
   if (kind === "list" && p.body.classList.contains("grid")) toGrid(p, true);
   el._p = p;
@@ -689,15 +694,44 @@ function setupPane(el, kind, path) {
   p.search.addEventListener("keydown", e => { if (e.key === "Escape") { p.search.value = ""; paneSearch(p); } });
   return p;
 }
+function setOcr(p, on) { p.ocr = !!on; p.ocrBtn.classList.toggle("on", p.ocr); p.ocrBtn.setAttribute("aria-pressed", p.ocr ? "true" : "false"); }
+// Build 61: the grid's tiles per row. null keeps the automatic fit; 2 to 8 fixes the count (Ctrl + mouse wheel or the ⋯ menu).
+const COLS_MIN = 2, COLS_MAX = 8;
+function applyCols(p) {
+  if (p.kind !== "grid") return;
+  p.body.classList.toggle("cols", !!p.cols);
+  if (p.cols) p.body.style.setProperty("--cols", p.cols); else p.body.style.removeProperty("--cols");
+}
+function colsNow(p) { return p.cols || Math.max(1, getComputedStyle(p.body).gridTemplateColumns.split(" ").filter(Boolean).length); }
+function setCols(p, n) {
+  const v = n === null ? null : Math.max(COLS_MIN, Math.min(COLS_MAX, n));
+  if (v === p.cols) { if (v !== null) bump(p.body); return; }
+  p.cols = v; applyCols(p); savePc();
+}
 // A pane shows its items as a list (rows) or as a grid (thumbnails). The two bodies have the design's own classes.
 function toGrid(p, toList) {
   const nb = document.createElement("div");
   if (toList) { nb.className = "list scroll-y"; nb.setAttribute("style", "display: flex; flex-direction: column; gap: 2px; flex: 1; min-height: 0"); }
   else { nb.className = "grid scroll-y"; nb.setAttribute("style", "display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding: 4px; flex: 1; min-height: 0; align-content: start"); }
   p.body.replaceWith(nb); p.body = nb; p.kind = toList ? "list" : "grid";
+  applyCols(p);
 }
 function bump(b) { anim(b, [{ transform: "translateX(0)" }, { transform: "translateX(-3px)" }, { transform: "translateX(2px)" }, { transform: "none" }], 260); }
-function sortItems(a) { return a.sort((x, y) => (y.dir - x.dir) || x.name.localeCompare(y.name, undefined, { numeric: true, sensitivity: "base" })); }
+// Build 61: Sort by Name, Date modified, Size or Kind. Folders stay on top; ties fall back to the name.
+const byName = (x, y) => x.name.localeCompare(y.name, undefined, { numeric: true, sensitivity: "base" });
+const SORTS = { name: byName, date: (x, y) => (x.mtime || 0) - (y.mtime || 0), size: (x, y) => (x.size || 0) - (y.size || 0), kind: (x, y) => ext(x.name).localeCompare(ext(y.name)) };
+function sortItems(a, s) {
+  const f = SORTS[s && s.key] || byName, d = s && s.desc ? -1 : 1;
+  return a.sort((x, y) => (y.dir - x.dir) || d * (f(x, y) || (f === byName ? 0 : byName(x, y))));
+}
+function setSort(p, key) {
+  p.sort = p.sort.key === key ? { key, desc: !p.sort.desc } : { key, desc: key === "date" || key === "size" };
+  if (p.path) sortItems(p.items, p.sort);
+  const sel = new Set(selItems(p).map(i => i.path));
+  renderBody(p, p.search.value.trim() && p.path ? sortItems(p.view.slice(), p.sort) : (p.search.value.trim() ? p.view : p.items));
+  $$(".row,.thumb", p.body).forEach(n => { n.style.animation = "none"; if (sel.has(itemOf(p, n)?.path)) n.classList.add("sel"); });
+  savePc();
+}
 function rootItems() {
   const pl = ROOTS.places.map(x => ({ name: x.name, path: x.path, dir: true, place: "Folder" }));
   const dr = ROOTS.drives.map(d => ({ name: d.name, path: d.path, dir: true, place: d.total ? `${fmtSize(d.free)} free of ${fmtSize(d.total)}` : "Drive" }));
@@ -712,7 +746,7 @@ function renderBody(p, items, emptyText) {
 async function load(p) {
   const my = ++p.seq;
   if (!p.path) { p.items = rootItems(); return true; }
-  try { const r = await api(`/_nx_ui/pc/list?path=${q(p.path)}`); if (my !== p.seq) return false; p.items = sortItems(r.items || []); p.path = r.path || p.path; return true; }
+  try { const r = await api(`/_nx_ui/pc/list?path=${q(p.path)}`); if (my !== p.seq) return false; p.items = sortItems(r.items || [], p.sort); p.path = r.path || p.path; return true; }
   catch (e) { if (my === p.seq) fail(e); return false; }
 }
 async function nav(p, path, dir, push) {
@@ -741,13 +775,17 @@ async function paneSearch(p) {
   const text = p.search.value.trim();
   if (!text) { renderBody(p, p.items); return; }
   if (!p.path || text.length < 2) { const t = text.toLowerCase(); renderBody(p, p.items.filter(i => i.name.toLowerCase().includes(t)), `Nothing here matches “${text}”.`); return; }
-  const my = ++p.seq;
+  const my = ++p.seq, ocr = p.ocr;
+  if (ocr) p.ocrBtn.classList.add("busy");
   try {
-    const r = await api(`/_nx_ui/pc/search?path=${q(p.path)}&q=${q(text)}`);
+    const r = await api(`/_nx_ui/pc/search?path=${q(p.path)}&q=${q(text)}${ocr ? "&ocr=1" : ""}`);
     if (my !== p.seq || p.search.value.trim() !== text) return;
-    renderBody(p, sortItems(r.items || []), `Nothing in ${paneLabel(p)} matches “${text}”.`);
-    if (r.truncated) toast("warn", "Showing the first 500 matches.");
+    renderBody(p, sortItems(r.items || [], p.sort), `Nothing in ${paneLabel(p)} matches “${text}”.`);
+    if (r.ocr_error) toast("warn", r.ocr_error);
+    else if (r.unread) toast("warn", `${r.unread} more pictures still to read. Search again to read them.`);
+    else if (r.truncated) toast("warn", "Showing the first 500 matches.");
   } catch (e) { fail(e); }
+  finally { if (my === p.seq) p.ocrBtn.classList.remove("busy"); }
 }
 function paneBack(p) { const h = p.hist.pop(); if (h !== undefined) nav(p, h, -1, false); else bump(p.back); }
 function itemOf(p, el) { return el ? p.view[+el.dataset.i] : null; }
@@ -829,9 +867,14 @@ function switchTab(i, quiet) {
   anim(P[i].pin, [{ opacity: 0, transform: `translateX(${22 * dir}px)` }, { opacity: 1, transform: "none" }], 280);
   if (!quiet) { sfx("tabSwitch"); savePc(); }
 }
-function newPane(kind, path) {
+function newPane(kind, path, opt) {
   const holder = document.createElement("div"); holder.innerHTML = paneTpl; const el = holder.firstElementChild;
   panesEl.appendChild(el); const p = setupPane(el, kind, path); P.push(p);
+  if (opt) {
+    if (opt.sort && SORTS[opt.sort.key]) p.sort = { key: opt.sort.key, desc: !!opt.sort.desc };
+    if (Number.isInteger(opt.cols)) { p.cols = Math.max(COLS_MIN, Math.min(COLS_MAX, opt.cols)); applyCols(p); }
+    setOcr(p, opt.ocr);
+  }
   setCrumbs(p, path); p.search.placeholder = "Search " + paneLabel(p); p.body.innerHTML = "";
   return p;
 }
@@ -853,7 +896,7 @@ tabsEl.addEventListener("click", e => {
 });
 $("#segPanes", pcPage).addEventListener("change", () => setMode("two"));
 $("#segTabs", pcPage).addEventListener("change", () => setMode("tabs"));
-function savePc() { if (!P.length) return; UIS.pc = { mode, active, panes: P.map(p => ({ path: p.path, kind: p.kind })) }; persist(); }
+function savePc() { if (!P.length) return; UIS.pc = { mode, active, panes: P.map(p => ({ path: p.path, kind: p.kind, sort: p.sort, cols: p.cols, ocr: p.ocr })) }; persist(); }
 
 /* selection, open, context menu, rename, delete, new folder, drag and drop */
 let lastPane = null, menuEl = null;
@@ -869,6 +912,15 @@ panesEl.addEventListener("click", e => {
   const it = e.target.closest(".row,.thumb"); if (it && !e.target.closest("input")) selectEl(p, it, e.ctrlKey || e.metaKey);
   else if (!it && e.target.closest(".list,.grid")) { $$(".sel", p.body).forEach(n => n.classList.remove("sel")); }
 });
+// Build 61: Ctrl + mouse wheel over a grid makes the tiles larger (wheel up) or smaller (wheel down).
+let wheelAcc = 0;
+panesEl.addEventListener("wheel", e => {
+  if (!e.ctrlKey) return;
+  const pane = e.target.closest(".pane"); if (!pane) return; e.preventDefault();
+  const p = pane._p; if (p.kind !== "grid") return;
+  wheelAcc += e.deltaY; if (Math.abs(wheelAcc) < 60) return;
+  const step = wheelAcc > 0 ? 1 : -1; wheelAcc = 0; setCols(p, colsNow(p) + step);
+}, { passive: false });
 panesEl.addEventListener("dblclick", e => { const r = e.target.closest(".row,.thumb"); const pane = e.target.closest(".pane"); if (r && pane && !e.target.closest("input")) openItem(pane._p, r); });
 panesEl.addEventListener("contextmenu", e => {
   const pane = e.target.closest(".pane"); if (!pane || e.target.closest("input")) return; e.preventDefault(); const p = pane._p; lastPane = p;
@@ -905,7 +957,15 @@ function paneMenu(p, el, cx, cy) {
   } else {
     if (real) h += MB("newf", "New folder");
     h += MB("view", p.kind === "list" ? "View as grid" : "View as list");
-    h += MB("refresh", "Refresh");
+    if (p.kind === "grid") {
+      h += '<hr><div class="mh">Grid size</div>' + MB("glarge", "Larger tiles") + MB("gsmall", "Smaller tiles");
+      if (p.cols) h += MB("gfit", "Fit to width");
+    }
+    if (real) {
+      const lab = { name: "Name", date: "Date modified", size: "Size", kind: "Kind" };
+      h += '<hr><div class="mh">Sort by</div>' + Object.keys(lab).map(k => MB("sort-" + k, `<span class="ck">${p.sort.key === k ? "✓" : ""}</span>${lab[k]}${p.sort.key === k ? `<span class="dir">${p.sort.desc ? "↓" : "↑"}</span>` : ""}`)).join("");
+    }
+    h += "<hr>" + MB("refresh", "Refresh");
     if (real) h += MB("reveal-here", "Open in File Explorer");
   }
   m.innerHTML = h; const wr = ws.getBoundingClientRect(); placeMenu(m, cx - wr.left, cy - wr.top);
@@ -924,6 +984,10 @@ function paneMenu(p, el, cx, cy) {
     if (a === "newf") newFolder(p);
     if (a === "view") setView(p, p.kind === "grid");
     if (a === "refresh") refresh(p);
+    if (a === "glarge") setCols(p, colsNow(p) - 1);
+    if (a === "gsmall") setCols(p, colsNow(p) + 1);
+    if (a === "gfit") setCols(p, null);
+    if (a.startsWith("sort-")) setSort(p, a.slice(5));
   });
 }
 function rename(p, el) {
@@ -1064,7 +1128,7 @@ async function startPc() {
   const s = UIS.pc || {};
   const pics = ROOTS.places.find(x => x.icon === "pictures"), docs = ROOTS.places.find(x => x.icon === "documents");
   const saved = Array.isArray(s.panes) && s.panes.length >= 2 ? s.panes.slice(0, 8) : [{ path: docs ? docs.path : "", kind: "list" }, { path: pics ? pics.path : "", kind: "grid" }];
-  saved.forEach((x, i) => { const p = newPane(x.kind === "grid" ? "grid" : "list", x.path || ""); if (i > 1) p.el.classList.remove("rise"); });
+  saved.forEach((x, i) => { const p = newPane(x.kind === "grid" ? "grid" : "list", x.path || "", x); if (i > 1) p.el.classList.remove("rise"); });
   $$(".pane", panesEl).forEach((el, i) => el.style.animationDelay = i < 2 ? (0.3 + 0.06 * i) + "s" : "0s");
   await Promise.all(P.map(async p => { if (!(await load(p))) { p.path = ""; await load(p); } renderBody(p, p.items); setCrumbs(p, p.path); p.search.placeholder = "Search " + paneLabel(p); }));
   active = Math.min(+s.active || 0, P.length - 1);

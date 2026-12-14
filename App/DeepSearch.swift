@@ -133,7 +133,9 @@ enum DeepSearch {
         return matches.map { Found(entry: $0.0, home: .folder(grant, $0.1)) }
     }
     static func scan(_ text: String, below folder: URL, hidden: Bool, label: String = "",
-                     contentSearch: Bool = false, stop: TransferMeter? = nil) throws -> [(Entry, URL)] {
+                     contentSearch: Bool = false, stop: TransferMeter? = nil,
+                     pictures: PictureText = .shared) throws -> [(Entry, URL)] {
+        defer { if contentSearch { pictures.save() } }
         let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey, .ubiquitousItemDownloadingStatusKey]
         let resolvedRoot = folder.standardizedFileURL.resolvingSymlinksInPath()
         guard let walker = Files.fm.enumerator(at: resolvedRoot, includingPropertiesForKeys: keys, options: [.skipsPackageDescendants],
@@ -156,10 +158,18 @@ enum DeepSearch {
             let inCloud = stub != nil || info?.ubiquitousItemDownloadingStatus == .notDownloaded
             let nameMatched = name.localizedCaseInsensitiveContains(text)
             var grepHit: (line: Int, snippet: String)? = nil
+            var pictureHit = false
             if !nameMatched {
                 guard contentSearch, !isFolder, !inCloud else { continue }
-                guard let hit = grepFile(url, query: text) else { continue }
-                grepHit = hit
+                if let hit = grepFile(url, query: text) {
+                    grepHit = hit
+                } else if PictureText.isPicture(url),
+                          pictures.contains(url, size: info?.fileSize ?? 0, date: info?.contentModificationDate, query: text) {
+                    // Build 61: the words are written in the picture.
+                    pictureHit = true
+                } else {
+                    continue
+                }
             }
             let parent = url.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
             let canonicalID = parent.appendingPathComponent(name).path
@@ -169,6 +179,9 @@ enum DeepSearch {
             if let hit = grepHit {
                 let prefix = folders.isEmpty ? "" : folders.joined(separator: "/") + " · "
                 rowNote = "\(prefix)Line \(hit.line) · \(hit.snippet)"
+            } else if pictureHit {
+                let prefix = folders.isEmpty ? "" : folders.joined(separator: "/") + " · "
+                rowNote = "\(prefix)Text in picture"
             } else {
                 rowNote = note(folders)
             }

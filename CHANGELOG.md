@@ -6,6 +6,16 @@
 
 Build 56 (1.0.56) was merged into `main` on 13 Dec 2026, bringing in builds 36 to 56. Each of those builds is kept as a git tag (`build36`, `build37`, `build39`, `build40` … `build56`).
 
+### 1.0.61 (build 61)
+
+- iPhone: pinch the grid, or ⋯ → **Grid size**, to show 2 to 6 tiles per row. Each pane remembers its choice; 3 stays the default.
+- Windows: Ctrl + mouse wheel over a grid, or ⋯ → **Larger tiles** / **Smaller tiles**, shows 2 to 8 tiles per row; **Fit to width** goes back to the automatic fit. Each pane remembers it.
+- Windows: ⋯ → **Sort by** Name, Date modified, Size or Kind. Pick it again to reverse; folders stay on top; each pane remembers its sort.
+- iPhone: **Search inside files** also finds words written in JPEG, PNG and HEIC pictures (read on the iPhone with Apple's text recognition). Each picture is read once.
+- Windows: a **Text in pictures** switch in the search box finds pictures by the words in them, using Windows' own text recognition. Each picture is read once.
+- iPhone and Windows: a darker, bolder magnifier and a visible border make the search box easy to find.
+- iPhone: PNG files show their thumbnail and long-press preview again, and pictures on a PC share, SFTP and in archives (up to 20 MB) get thumbnails too.
+
 ### 1.0.60 (build 60)
 
 - Windows: grid view on This PC shows each tile with its name; tiles no longer overlap.

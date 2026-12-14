@@ -34,6 +34,7 @@
 
 | Build | Highlights |
 | --- | --- |
+| [1.0.61](CHANGELOG.md#1061-build-61) | Grid size on iPhone and Windows, Sort by on Windows, text in pictures search, clearer search box, iPhone PNG thumbnails |
 | [1.0.60](CHANGELOG.md#1060-build-60) | Windows: grid tiles show their names, readable drive and tab titles, Settings ordered Connections, Appearance, Sounds, About |
 | [1.0.59](CHANGELOG.md#1059-build-59) | New look: edge-to-edge glass panes and bars with no gaps, a background picker (sample, plain or your own photo), the Companion's blue |
 | [1.0.58](CHANGELOG.md#1058-build-58) | Trust this PC (no PIN, Wi-Fi link starts by itself), one PC section in the menu, fewer settings, frozen transfer pieces retried in seconds |
