@@ -70,6 +70,7 @@ Problem / cause / fix:
 3. The engine test for a broken file expected "line 2" and got "line 3". Cause: the file ends with a newline, so the end of the file is on line 3, where the reader notices the missing bracket. Fix: the test expects line 3 (same as the iPhone).
 4. The Windows cross-compile warned about comparing signed and unsigned numbers in the STL triangle count. Fix: unsigned cast.
 5. Each new drawing replaced the whole 3D area, which would have stopped a slider in the middle of a drag. Fix: the Customizer, code and console stay in place; only the model part is swapped.
+6. First CI run: `nx-cad.exe` didn't build with Visual C++ (`scad_text.cpp`: illegal token on right side of '::' at `std::max`). Cause: `windows.h` makes `min` and `max` macros unless `NOMINMAX` is set; the local MinGW check didn't catch it. Fix: `NOMINMAX` before `windows.h`. That run did build and cache OCCT for this branch.
 
 Not checked here:
 - The window itself: no headless browser could be downloaded in this environment, so the Customizer was checked in code and through the API (draw with values, error answer, STL and STEP export, presets), and the CI screenshot `5-3d-view-scad` shows it on Windows.
