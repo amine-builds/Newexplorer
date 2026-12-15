@@ -1810,7 +1810,9 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) { st
     const path = UIS.openOnStart, it = { name: path.split(/[\\/]/).pop(), path, dir: false, size: 0 };
     // Build 68: the screenshot test can also ask for a section cut on the model (openCut: axis, t, part, az, el).
     if (UIS.openCut && typeof UIS.openCut === "object") PV.testCut = UIS.openCut;
-    delete UIS.openOnStart; delete UIS.openCut; persist(); openPcViewer({ view: [it] }, it);
+    // Build 69: and a layer, sheet, Layers list, ruler or 3D for G-code and DXF (openPlan).
+    if (UIS.openPlan && typeof UIS.openPlan === "object") PV.testPlan = UIS.openPlan;
+    delete UIS.openOnStart; delete UIS.openCut; delete UIS.openPlan; persist(); openPcViewer({ view: [it] }, it);
   }
 })();
 // The window calls this when it is started again with --page. A page asked for while the window is
@@ -1926,10 +1928,13 @@ const VID_V = new Set(["mp4", "m4v", "mov", "webm", "mkv", "ogv"]);
 const AUD_V = new Set(["mp3", "m4a", "aac", "wav", "ogg", "oga", "opus", "flac"]);
 const TXT_V = new Set(["txt", "log", "json", "jsonc", "xml", "html", "htm", "css", "scss", "less", "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "rs", "c", "h", "cpp", "hpp", "cc", "cxx", "cs", "java", "kt", "kts", "swift", "go", "rb", "php", "sh", "bash", "zsh", "bat", "cmd", "ps1", "psm1", "ini", "cfg", "conf", "toml", "yaml", "yml", "csv", "tsv", "sql", "lua", "r", "pl", "dart", "vue", "svelte", "gradle", "properties", "env", "gitignore", "gitattributes", "editorconfig", "srt", "vtt", "nfo", "reg", "inf", "iss", "plist", "m", "mm", "asm", "s", "make", "cmake", "dockerfile", "tex", "rst", "adoc"]);
 const M3D_V = new Set(["stl", "obj", "3mf", "step", "stp", "iges", "igs", "scad"]);
+const GC_V = new Set(["gcode", "gco", "g", "nc", "cnc", "tap", "mpf"]);
 const TXT_NAMES = new Set(["makefile", "dockerfile", "license", "readme", "changelog", "authors", "copying"]);
 function viewKind(name) {
   const e = ext(name);
   if (IMG_V.has(e)) return "img"; if (VID_V.has(e)) return "video"; if (AUD_V.has(e)) return "audio";
+  // Build 69: G-code (and a sliced .gcode.3mf, which holds G-code for each plate) and DXF drawings.
+  if (/\.gcode\.3mf$/i.test(String(name)) || GC_V.has(e)) return "gcode"; if (e === "dxf") return "dxf";
   if (e === "pdf") return "pdf"; if (e === "md" || e === "markdown") return "md"; if (M3D_V.has(e)) return "3d";
   if (TXT_V.has(e) || (!e && TXT_NAMES.has(String(name).toLowerCase()))) return "text";
   return null;
@@ -1963,6 +1968,8 @@ async function showPv() {
   else if (kind === "video") { pvBody.innerHTML = `<video controls autoplay src="${esc(url)}"></video>`; mediaFail(); }
   else if (kind === "audio") { pvBody.innerHTML = `<div class="pvaudio"><div class="pvnote">♪</div><b>${esc(it.name)}</b><audio controls autoplay src="${esc(url)}"></audio></div>`; mediaFail(); }
   else if (kind === "3d") show3d(path, it, my);
+  else if (kind === "gcode") showGcode(path, it, my);
+  else if (kind === "dxf") showDxf(path, it, my);
   else if (kind === "pdf") { pvBody.classList.add("pvpdf"); pvBody.innerHTML = `<iframe title="${esc(it.name)}" src="${esc(url)}"></iframe>`; }
   else showText(url, kind, my, it.size);
 }
@@ -3667,4 +3674,379 @@ function persp(fov, asp, n, f) {
   return new Float32Array([t / asp, 0, 0, 0, 0, t, 0, 0, 0, 0, (f + n) / (n - f), -1, 0, 0, 2 * f * n / (n - f), 0]);
 }
 $("#pv3dFit").addEventListener("click", () => { if (PV.g3 && PV.g3.fit) PV.g3.fit(); });
+/* Build 69 (milestone 5): G-code and DXF in the viewer, as in the iPhone app.
+   G-code (and a sliced .gcode.3mf with its plates): the toolpath layer by layer, with travel moves,
+   the slicer's summary and a Code tab. DXF: the drawing and its layouts (sheets), layers to show or hide,
+   a ruler, pictures from the drawing's folder, text, and a 3D view for drawings with 3D faces.
+   Both: wheel to zoom, drag to move, double-click or Fit to see all of it. */
+const planN = v => { const a = Math.abs(v); return (a >= 1000 ? v.toFixed(0) : a >= 100 ? v.toFixed(1) : v.toFixed(2)).replace(/\.?0+$/, "") || "0"; };
+const planDir = p => { const i = Math.max(p.lastIndexOf("\\"), p.lastIndexOf("/")); return i >= 0 ? p.slice(0, i + 1) : ""; };
+
+/* A canvas that shows a flat drawing: world units → pixels with Y up, zoom around the pointer, drag to move. */
+function plan2d(cv, opt) {
+  const ctx = cv.getContext("2d");
+  const V = { s: 1, ox: 0, oy: 0, box: opt.box, dead: false, raf: 0, w: 1, h: 1, dpr: 1 };
+  const size = () => {
+    const r = cv.getBoundingClientRect(); V.dpr = window.devicePixelRatio || 1;
+    const w = Math.max(1, Math.round(r.width * V.dpr)), h = Math.max(1, Math.round(r.height * V.dpr));
+    if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+    V.w = r.width || 1; V.h = r.height || 1;
+  };
+  V.fit = () => {
+    size(); const b = V.box() || [0, 0, 1, 1], pad = 24;
+    const w = Math.max(b[2] - b[0], 1e-9), h = Math.max(b[3] - b[1], 1e-9);
+    V.s = Math.max(1e-12, Math.min((V.w - 2 * pad) / w, (V.h - 2 * pad) / h));
+    V.ox = V.w / 2 - (b[0] + b[2]) / 2 * V.s; V.oy = V.h / 2 + (b[1] + b[3]) / 2 * V.s; V.draw();
+  };
+  V.world = (px, py) => [(px - V.ox) / V.s, (V.oy - py) / V.s];
+  V.draw = () => { if (V.raf || V.dead) return; V.raf = requestAnimationFrame(() => { V.raf = 0; if (V.dead) return; size(); ctx.setTransform(V.dpr, 0, 0, V.dpr, 0, 0); ctx.clearRect(0, 0, V.w, V.h); opt.draw(ctx, V); }); };
+  const zoom = (f, px, py) => { const [wx, wy] = V.world(px, py); V.s = Math.max(1e-12, Math.min(V.s * f, 1e12)); V.ox = px - wx * V.s; V.oy = py + wy * V.s; V.draw(); };
+  V.zoom = f => zoom(f, V.w / 2, V.h / 2);
+  const local = e => { const r = cv.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+  cv.addEventListener("wheel", e => { e.preventDefault(); const [x, y] = local(e); zoom(e.deltaY < 0 ? 1.15 : 1 / 1.15, x, y); }, { passive: false });
+  cv.addEventListener("dblclick", e => { e.preventDefault(); V.fit(); });
+  cv.addEventListener("pointerdown", e => {
+    if (e.button !== 0 && e.button !== 1 && e.button !== 2) return;
+    const [x0, y0] = local(e), sx = V.ox, sy = V.oy; let moved = false;
+    cv.setPointerCapture(e.pointerId);
+    const mv = ev => { const [x, y] = local(ev); if (!moved && Math.hypot(x - x0, y - y0) < 4) return; moved = true; cv.classList.add("grabbing"); V.ox = sx + x - x0; V.oy = sy + y - y0; V.draw(); };
+    const up = ev => {
+      cv.classList.remove("grabbing"); cv.removeEventListener("pointermove", mv); cv.removeEventListener("pointerup", up); cv.removeEventListener("pointercancel", up);
+      if (!moved && ev.type === "pointerup" && e.button === 0 && opt.click) opt.click(...V.world(x0, y0));
+    };
+    cv.addEventListener("pointermove", mv); cv.addEventListener("pointerup", up); cv.addEventListener("pointercancel", up);
+  });
+  cv.addEventListener("contextmenu", e => e.preventDefault());
+  const ro = new ResizeObserver(() => { const w = V.w, h = V.h; size(); if (Math.abs(V.w - w) > 1 || Math.abs(V.h - h) > 1) { V.ox += (V.w - w) / 2; V.oy += (V.h - h) / 2; } V.draw(); });
+  ro.observe(cv);
+  V.stop = () => { V.dead = true; ro.disconnect(); if (V.raf) cancelAnimationFrame(V.raf); };
+  return V;
+}
+
+/* ---------------------------------------------------------------- G-code */
+async function showGcode(path, it, my, plate) {
+  const ab = new AbortController(); PV.g3 = { stop: () => ab.abort() };
+  pvMsg("Reading the toolpath…");
+  let buf;
+  try { buf = await (await api(`/_nx_ui/pc/gcode?path=${q(path)}${plate ? "&plate=" + plate : ""}`, { raw: true, signal: ab.signal })).arrayBuffer(); }
+  catch (e) { if (my === PV.seq && e.name !== "AbortError") { PV.g3 = null; pvMsg(e.message); } return; }
+  if (my !== PV.seq) return;
+  let g;
+  try {
+    const n = new DataView(buf).getUint32(0, true), head = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, n)));
+    const f = new Float32Array(buf, 4 + n), layers = []; let o = 0;
+    for (const [z, pc, tc] of head.layers) { layers.push({ z, print: f.subarray(o, o + pc * 4), travel: f.subarray(o + pc * 4, o + (pc + tc) * 4) }); o += (pc + tc) * 4; }
+    g = { head, layers };
+  } catch (e) { PV.g3 = null; pvMsg("This G-code file can't be read."); return; }
+  const h = g.head, sliced = /\.gcode\.3mf$/i.test(it.name);
+  const wrap = document.createElement("div"); wrap.className = "plwrap";
+  const plates = (h.plates || []).length > 1 ? `<select class="plsel" aria-label="Plate">${h.plates.map(p => `<option value="${p}"${p === h.plate ? " selected" : ""}>Plate ${p}</option>`).join("")}</select>` : "";
+  wrap.innerHTML = `<div class="plbar"><div class="m3modes plmode"><button data-mode="p" class="on">Preview</button><button data-mode="c">Code</button></div>${plates}<label class="pltog"><input type="checkbox" class="pltravel"> Travel moves</label><span class="plsum"></span></div>
+<div class="plstage"><canvas class="plcv" aria-label="Toolpath"></canvas><pre class="plcode" hidden></pre></div>
+<div class="plfoot"><span class="pllayer"></span><div class="plslide"><button class="ib" data-l="-1" aria-label="Layer down">−</button><input type="range" class="plrange" min="0" value="0" aria-label="Layer"><button class="ib" data-l="1" aria-label="Layer up">+</button></div></div>`;
+  pvBody.className = "vbody pv3dstage pvplan"; pvBody.innerHTML = ""; pvBody.appendChild(wrap);
+  const L = g.layers, range = $(".plrange", wrap), cv = $(".plcv", wrap), code = $(".plcode", wrap), travel = $(".pltravel", wrap);
+  let at = Math.max(0, L.length - 1), codeOk = false;
+  range.max = String(Math.max(0, L.length - 1)); range.value = String(at); range.disabled = L.length < 2;
+  $$("[data-l]", wrap).forEach(b => b.disabled = L.length < 2);
+  const sum = [];
+  if (h.slicer) sum.push(h.slicer); if (h.layerCount > 0) sum.push(`${h.layerCount} layers`); if (h.time) sum.push(h.time);
+  if (h.grams != null) sum.push(`${h.grams.toFixed(1)}g`); else if (h.meters != null) sum.push(`${h.meters.toFixed(2)}m`);
+  if (h.layerHeight != null) sum.push(`${h.layerHeight.toFixed(2)} mm layer`);
+  if (h.nozzle != null && h.bed != null) sum.push(`${h.nozzle}°/${h.bed}°C`); else if (h.nozzle != null) sum.push(`Nozzle ${h.nozzle}°C`);
+  if (h.truncated) sum.push("preview capped");
+  $(".plsum", wrap).textContent = sum.length ? sum.join(" · ") : "G-code toolpath";
+  const box = h.box ? [h.box[0], h.box[1], h.box[2], h.box[3]] : null;
+  const line = (ctx, V, a) => { for (let i = 0; i + 3 < a.length; i += 4) { ctx.moveTo(V.ox + a[i] * V.s, V.oy - a[i + 1] * V.s); ctx.lineTo(V.ox + a[i + 2] * V.s, V.oy - a[i + 3] * V.s); } };
+  const V = plan2d(cv, {
+    box: () => box,
+    draw: (ctx, V) => {
+      if (!box || !L.length) return;
+      ctx.lineCap = ctx.lineJoin = "round";
+      ctx.strokeStyle = "rgba(18,34,59,.22)"; ctx.lineWidth = 0.75;
+      ctx.strokeRect(V.ox + box[0] * V.s, V.oy - box[3] * V.s, (box[2] - box[0]) * V.s, (box[3] - box[1]) * V.s);
+      // Up to 12 layers below, faintly, for context.
+      ctx.beginPath(); for (let k = Math.max(0, at - 12); k < at; k++) line(ctx, V, L[k].print);
+      ctx.strokeStyle = "rgba(60,70,90,.18)"; ctx.lineWidth = 1; ctx.stroke();
+      const cur = L[at];
+      if (travel.checked) { ctx.save(); ctx.beginPath(); line(ctx, V, cur.travel); ctx.setLineDash([3, 3]); ctx.strokeStyle = "rgba(255,149,0,.55)"; ctx.lineWidth = 0.75; ctx.stroke(); ctx.restore(); }
+      ctx.beginPath(); line(ctx, V, cur.print); ctx.strokeStyle = "#1aa6b7"; ctx.lineWidth = 1.6; ctx.stroke();
+    }
+  });
+  const show = () => {
+    const l = L[at];
+    $(".pllayer", wrap).textContent = !L.length ? "No toolpath moves found" : `Layer ${at + 1} of ${L.length} · Z = ${l.z.toFixed(2)} mm`;
+    range.value = String(at); V.draw();
+  };
+  const step = d => { if (L.length < 2) return; at = Math.max(0, Math.min(L.length - 1, at + d)); show(); };
+  range.addEventListener("input", () => { at = +range.value; show(); });
+  $$("[data-l]", wrap).forEach(b => b.addEventListener("click", () => step(+b.dataset.l)));
+  travel.addEventListener("change", () => V.draw());
+  const sel = $(".plsel", wrap);
+  if (sel) sel.addEventListener("change", () => { const p = +sel.value; V.stop(); showGcode(path, it, ++PV.seq, p); });
+  const mode = async m => {
+    $$(".plmode button", wrap).forEach(b => b.classList.toggle("on", b.dataset.mode === m));
+    const c = m === "c"; code.hidden = !c; cv.hidden = c; $(".plfoot", wrap).hidden = c; $(".pltog", wrap).hidden = c;
+    if (!c) { V.draw(); return; }
+    if (codeOk) return; codeOk = true; code.textContent = "Loading…";
+    try {
+      let text, cut;
+      if (sliced) { const r = await api(`/_nx_ui/pc/gcode-code?path=${q(path)}&plate=${h.plate || 1}`, { raw: true }); cut = r.headers.get("X-NX-Cut") === "1"; text = decodeText(await r.arrayBuffer()); }
+      else { const r = await api(fileUrl(path), { raw: true, headers: { Range: `bytes=0-${TEXT_MAX - 1}` } }); text = decodeText(await r.arrayBuffer()); cut = (it.size || 0) > TEXT_MAX; if (cut) text = text.slice(0, text.lastIndexOf("\n") + 1); }
+      code.textContent = (cut ? "; The Code tab shows the first 2 MB of this file.\n" : "") + text;
+    } catch (e) { codeOk = false; code.textContent = e.message; }
+  };
+  $$(".plmode button", wrap).forEach(b => b.addEventListener("click", () => mode(b.dataset.mode)));
+  if (!L.length) mode("c");
+  PV.g3 = { stop: () => V.stop(), fit: () => V.fit(), step, esc: () => false };
+  pv3dSize.textContent = h.size || ""; pv3d.hidden = false;
+  requestAnimationFrame(() => { V.fit(); show(); });
+  if (PV.testPlan) { const t = PV.testPlan; PV.testPlan = null; if (t.travel) { travel.checked = true; } if (t.layer != null) { at = Math.max(0, Math.min(L.length - 1, t.layer)); show(); } }
+}
+
+/* ---------------------------------------------------------------- DXF */
+const DX_FG = "#12223b";
+// Colors close to white (AutoCAD's black-on-white swap) use the foreground, so they show on the light page.
+function dxInk(c) {
+  if (c === "fg" || !c) return DX_FG;
+  const r = parseInt(c.slice(1, 3), 16), g = parseInt(c.slice(3, 5), 16), b = parseInt(c.slice(5, 7), 16);
+  return 0.299 * r + 0.587 * g + 0.114 * b > 235 ? DX_FG : c;
+}
+const DX_FONT = '100px "Segoe UI", Inter, sans-serif';
+let dxMetrics = null;
+function dxFont(ctx) {
+  ctx.font = DX_FONT;
+  if (!dxMetrics) { const m = ctx.measureText("H"), d = ctx.measureText("gjpqy"); dxMetrics = { cap: m.actualBoundingBoxAscent || 70, desc: d.actualBoundingBoxDescent || 22 }; }
+  return dxMetrics;
+}
+// A label's lines, wrapped to its box, in font units (the font is 100 px).
+function dxLines(ctx, l, unit, factor) {
+  const out = [];
+  for (const para of String(l.t).split("\n")) {
+    if (!(l.wrap > 0)) { out.push(para); continue; }
+    const limit = l.wrap / unit / factor; let cur = "";
+    for (const w of para.split(" ")) { const c = cur ? cur + " " + w : w; if (cur && ctx.measureText(c).width > limit) { out.push(cur); cur = w; } else cur = c; }
+    out.push(cur);
+  }
+  return out;
+}
+// Applies an affine T = [a, b, c, d, e, f] (world → screen) to a point or a vector.
+const dxP = (T, x, y) => [T[0] * x + T[2] * y + T[4], T[1] * x + T[3] * y + T[5]];
+const dxV = (T, x, y) => [T[0] * x + T[2] * y, T[1] * x + T[3] * y];
+
+/* What a scene draws, made once per scene and set of hidden layers: one path for each line look, one fill for each color. */
+function dxCache(scene, looks, hidden) {
+  const key = [...hidden].sort().join("\u0001");
+  if (scene._c && scene._c.key === key) return scene._c;
+  const off = l => hidden.has(l);
+  const strokes = new Map(), fills = new Map();
+  for (const [pts, closed, look, layer] of scene.paths) {
+    if (off(layer) || pts.length < 4) continue;
+    let p = strokes.get(look); if (!p) strokes.set(look, p = new Path2D());
+    p.moveTo(pts[0], pts[1]); for (let i = 2; i + 1 < pts.length; i += 2) p.lineTo(pts[i], pts[i + 1]); if (closed) p.closePath();
+  }
+  for (const [rings, ink, layer] of scene.fills) {
+    if (off(layer)) continue;
+    let p = fills.get(ink); if (!p) fills.set(ink, p = new Path2D());
+    for (const r of rings) { if (r.length < 6) continue; p.moveTo(r[0], r[1]); for (let i = 2; i + 1 < r.length; i += 2) p.lineTo(r[i], r[i + 1]); p.closePath(); }
+  }
+  return (scene._c = { key, strokes, fills });
+}
+
+/* Draws a scene through T; k is pixels per drawing unit. Fills, then pictures, lines, dots and text, as in the iPhone app. */
+function dxDraw(ctx, D, scene, T, k, hidden, dpr) {
+  const C = dxCache(scene, D.looks, hidden), off = i => hidden.has(i);
+  const set = () => ctx.setTransform(T[0] * dpr, T[1] * dpr, T[2] * dpr, T[3] * dpr, T[4] * dpr, T[5] * dpr);
+  ctx.save(); set();
+  for (const [ink, p] of C.fills) { ctx.fillStyle = dxInk(ink); ctx.fill(p, "evenodd"); }
+  ctx.restore();
+  for (const pic of scene.pictures) {
+    if (off(pic.l)) continue;
+    const img = D.pic(pic.f), o = dxP(T, pic.o[0] + pic.v[0], pic.o[1] + pic.v[1]), u = dxV(T, ...pic.u), v = dxV(T, ...pic.v);
+    if (img && img.complete && img.naturalWidth) {
+      ctx.save(); ctx.setTransform(u[0] / img.naturalWidth * dpr, u[1] / img.naturalWidth * dpr, -v[0] / img.naturalHeight * dpr, -v[1] / img.naturalHeight * dpr, o[0] * dpr, o[1] * dpr);
+      ctx.drawImage(img, 0, 0); ctx.restore();
+    } else {
+      // A picture that isn't in the drawing's folder shows as a frame with its file name.
+      const a = dxP(T, ...pic.o);
+      ctx.save(); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.strokeStyle = "rgba(120,130,150,.9)"; ctx.lineWidth = 1; ctx.beginPath();
+      ctx.moveTo(a[0], a[1]); ctx.lineTo(a[0] + u[0], a[1] + u[1]); ctx.lineTo(a[0] + u[0] + v[0], a[1] + u[1] + v[1]); ctx.lineTo(a[0] + v[0], a[1] + v[1]); ctx.closePath();
+      ctx.moveTo(a[0], a[1]); ctx.lineTo(a[0] + u[0] + v[0], a[1] + u[1] + v[1]); ctx.moveTo(a[0] + u[0], a[1] + u[1]); ctx.lineTo(a[0] + v[0], a[1] + v[1]); ctx.stroke();
+      ctx.fillStyle = "rgba(90,100,120,1)"; ctx.font = '12px "Segoe UI", Inter, sans-serif'; ctx.fillText(pic.f || "Picture", Math.min(a[0], a[0] + v[0]) + 4, Math.min(a[1], a[1] + v[1]) + 16); ctx.restore();
+    }
+  }
+  ctx.save(); set(); ctx.lineCap = "round"; ctx.lineJoin = "round";
+  for (const [look, p] of C.strokes) {
+    const [ink, weight, dashes, width] = D.looks[look];
+    ctx.strokeStyle = dxInk(ink);
+    ctx.lineWidth = width > 0 ? Math.max(width, 1 / k) : Math.max(weight, 1) / k;
+    // Dashes too small to see on screen are drawn solid.
+    const total = dashes.reduce((s, x) => s + x, 0);
+    ctx.setLineDash(dashes.length && total * k > 3 ? dashes.map(x => Math.max(x, 0.5 / k)) : []);
+    ctx.stroke(p);
+  }
+  ctx.restore();
+  ctx.save(); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  for (const [pt, ink, layer] of scene.dots) {
+    if (off(layer)) continue; const s = dxP(T, ...pt);
+    ctx.fillStyle = dxInk(ink); ctx.beginPath(); ctx.arc(s[0], s[1], 1.6, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+  if (!scene.labels.length) return;
+  ctx.save(); const M = dxFont(ctx); ctx.textBaseline = "alphabetic";
+  for (const l of scene.labels) {
+    if (off(l.l) || !(l.h > 0) || l.h * k < 1.2) continue;
+    const unit = l.h / M.cap, factor = l.wf > 0 ? l.wf : 1, lines = dxLines(ctx, l, unit, factor);
+    const widths = lines.map(s => ctx.measureText(s).width), widest = Math.max(0, ...widths);
+    if (!(widest > 0)) continue;
+    const lh = M.cap * 5 / 3 * (l.sp || 1), extra = (lines.length - 1) * lh;
+    const first = l.va === 3 ? -M.cap : l.va === 2 ? -M.cap / 2 + extra / 2 : l.va === 1 ? M.desc + extra : 0;
+    let sx = unit * factor, sy = unit;
+    if (l.fit > 0) { const st = l.fit / (widest * sx); sx *= st; if (l.st) sy *= st; }
+    // Font units: x along the text, y up from the baseline; the canvas draws y down, so it is flipped.
+    const o = dxP(T, ...l.o), X = dxV(T, l.x[0] * sx, l.x[1] * sx), Y = dxV(T, l.y[0] * sy, l.y[1] * sy);
+    ctx.setTransform(X[0] * dpr, X[1] * dpr, -Y[0] * dpr, -Y[1] * dpr, o[0] * dpr, o[1] * dpr);
+    ctx.fillStyle = dxInk(l.i);
+    lines.forEach((s, i) => { const x = l.ha === 1 ? -widths[i] / 2 : l.ha === 2 ? -widths[i] : 0; ctx.fillText(s, x, -(first - i * lh)); });
+  }
+  ctx.restore();
+}
+
+async function showDxf(path, it, my) {
+  const ab = new AbortController(); PV.g3 = { stop: () => ab.abort() };
+  pvMsg("Reading the drawing…");
+  let D;
+  try { D = await api(`/_nx_ui/pc/dxf?path=${q(path)}`, { signal: ab.signal }); }
+  catch (e) { if (my === PV.seq && e.name !== "AbortError") { PV.g3 = null; pvMsg(e.message); } return; }
+  if (my !== PV.seq) return;
+  if (!D || !Array.isArray(D.sheets) || !D.sheets.length) { PV.g3 = null; pvMsg("This DXF file can't be read."); return; }
+  // Pictures come from the drawing's own folder, as on the iPhone; files inside an archive have none.
+  const dir = it.arc ? "" : planDir(path), pics = new Map();
+  D.pic = f => {
+    if (!f || !dir) return null;
+    if (pics.has(f)) return pics.get(f);
+    const img = new Image(); img.onload = () => S.V && S.V.draw(); img.onerror = () => pics.set(f, null); img.src = fileUrl(dir + f); pics.set(f, img); return img;
+  };
+  const model = D.model || (D.sheets.find(s => s.isModel) || D.sheets[0]).scene;
+  const S = { sheet: 0, hidden: new Set(), measuring: false, a: null, b: null, V: null, three: false, g3: null };
+  const wrap = document.createElement("div"); wrap.className = "plwrap";
+  const sheetSel = D.sheets.length > 1 ? `<select class="plsel dxsheet" aria-label="Sheet">${D.sheets.map((s, i) => `<option value="${i}">${esc(s.name)}</option>`).join("")}</select>` : "";
+  wrap.innerHTML = `<div class="plbar">${sheetSel}<button class="btn gray sm dxlay">Layers</button><button class="btn gray sm dxruler">Measure</button>${D.has3d ? '<div class="m3modes dxmode"><button data-mode="2" class="on">2D</button><button data-mode="3">3D</button></div>' : ""}<span class="plsum dxcap"></span></div>
+<div class="plstage"><canvas class="plcv" aria-label="Drawing"></canvas><div class="m3parts dxlayers" hidden><b>Layers</b><div class="m3tree"></div><div class="m3pa"><button class="btn gray sm" data-a="all">Show all</button><button class="btn gray sm" data-a="none">Hide all</button></div></div></div>`;
+  pvBody.className = "vbody pv3dstage pvplan"; pvBody.innerHTML = ""; pvBody.appendChild(wrap);
+  const cv = $(".plcv", wrap), stage = $(".plstage", wrap), panel = $(".dxlayers", wrap), cap = $(".dxcap", wrap);
+  const sheet = () => D.sheets[S.sheet];
+  const world = V => [V.s, 0, 0, -V.s, V.ox, V.oy];
+  // Layers on this sheet: its own, plus the main drawing's when it has windows onto it.
+  const layers = () => {
+    const sh = sheet(), m = new Map();
+    for (const sc of sh.isModel || !sh.viewports.length ? [sh.scene] : [model, sh.scene]) for (const [n, c, ink] of sc.layers) { const e = m.get(n); if (e) e[1] += c; else m.set(n, [n, c, ink]); }
+    return [...m.values()].sort((a, b) => a[0] === "0" ? -1 : b[0] === "0" ? 1 : a[0].localeCompare(b[0], undefined, { numeric: true, sensitivity: "base" }));
+  };
+  // Hidden layers are kept by name; the scenes refer to layers by number.
+  const idx = new Map(D.layerNames.map((n, i) => [n, i]));
+  const hiddenIdx = names => { const s = new Set(); for (const n of names) if (idx.has(n)) s.add(idx.get(n)); return s; };
+  const caption = () => {
+    if (S.measuring) {
+      if (S.a && S.b) { const dx = Math.abs(S.b[0] - S.a[0]), dy = Math.abs(S.b[1] - S.a[1]); cap.textContent = `L ${planN(Math.hypot(dx, dy))} ${D.unit}  ·  ΔX ${planN(dx)}  ·  ΔY ${planN(dy)}`; }
+      else cap.textContent = S.a ? "Click the second point" : "Click the first point to measure";
+    } else cap.textContent = sheet().isModel ? (D.size || "") : "";
+    const n = S.hidden.size; $(".dxlay", wrap).textContent = n ? `Layers · ${n} off` : "Layers"; $(".dxlay", wrap).classList.toggle("on", n > 0);
+    $(".dxlay", wrap).hidden = !layers().length; $(".dxruler", wrap).classList.toggle("on", S.measuring);
+    cv.classList.toggle("measuring", S.measuring);
+    const mode = $(".dxmode", wrap); if (mode) mode.hidden = !sheet().isModel;
+  };
+  const V = S.V = plan2d(cv, {
+    box: () => sheet().box,
+    click: (x, y) => { if (!S.measuring) return; if (!S.a || S.b) { S.a = [x, y]; S.b = null; } else S.b = [x, y]; caption(); V.draw(); },
+    draw: (ctx, V) => {
+      const sh = sheet(), T = world(V), dpr = V.dpr, hid = hiddenIdx(S.hidden);
+      if (sh.paper) {
+        // The sheet of paper: white with a soft edge.
+        const a = dxP(T, sh.paper[0], sh.paper[3]), b = dxP(T, sh.paper[2], sh.paper[1]);
+        ctx.save(); ctx.shadowColor = "rgba(18,40,80,.18)"; ctx.shadowBlur = 18; ctx.fillStyle = "#fff"; ctx.fillRect(a[0], a[1], b[0] - a[0], b[1] - a[1]); ctx.restore();
+        ctx.strokeStyle = "rgba(150,150,150,1)"; ctx.lineWidth = 1; ctx.strokeRect(a[0], a[1], b[0] - a[0], b[1] - a[1]);
+      }
+      // A layout window shows the main drawing, cut to its frame and scaled.
+      for (const vp of sh.viewports) {
+        const a = dxP(T, vp.c[0] - vp.w / 2, vp.c[1] + vp.h / 2), b = dxP(T, vp.c[0] + vp.w / 2, vp.c[1] - vp.h / 2);
+        const sc = vp.vh > 0 ? vp.h / vp.vh : 1, co = Math.cos(vp.tw), si = Math.sin(vp.tw), s = V.s, t = vp.t;
+        const M = [s * sc * co, s * sc * si, s * sc * si, -s * sc * co,
+          V.ox + s * (vp.c[0] - sc * vp.vc[0] - sc * (co * t[0] + si * t[1])),
+          V.oy - s * (vp.c[1] - sc * vp.vc[1] + sc * (si * t[0] - co * t[1]))];
+        ctx.save(); ctx.beginPath(); ctx.rect(a[0], a[1], b[0] - a[0], b[1] - a[1]); ctx.clip();
+        dxDraw(ctx, D, model, M, s * sc, new Set([...hid, ...hiddenIdx(vp.hidden)]), dpr);
+        ctx.restore(); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+      dxDraw(ctx, D, sh.scene, T, V.s, hid, dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      if (S.measuring && S.a) {
+        const a = dxP(T, ...S.a); ctx.fillStyle = ctx.strokeStyle = "#ff9500";
+        if (S.b) { const b = dxP(T, ...S.b); ctx.lineWidth = 2; ctx.lineCap = "round"; ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke(); ctx.beginPath(); ctx.arc(b[0], b[1], 4, 0, Math.PI * 2); ctx.fill(); }
+        ctx.beginPath(); ctx.arc(a[0], a[1], 4, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+  });
+  const fillLayers = () => {
+    const rows = layers();
+    $(".m3tree", panel).innerHTML = rows.map(([n, c, ink]) => `<label class="dxrow"><input type="checkbox" data-n="${esc(n)}"${S.hidden.has(n) ? "" : " checked"}><span class="dxdot" style="background:${esc(dxInk(ink))}"></span><span class="dxname">${esc(n)}</span><span class="dxn">${c}</span></label>`).join("");
+  };
+  panel.addEventListener("change", e => { const b = e.target.closest("input[data-n]"); if (!b) return; if (b.checked) S.hidden.delete(b.dataset.n); else S.hidden.add(b.dataset.n); caption(); V.draw(); });
+  $$("[data-a]", panel).forEach(b => b.addEventListener("click", () => { if (b.dataset.a === "all") S.hidden.clear(); else layers().forEach(([n]) => S.hidden.add(n)); fillLayers(); caption(); V.draw(); }));
+  $(".dxlay", wrap).addEventListener("click", () => { panel.hidden = !panel.hidden; if (!panel.hidden) fillLayers(); });
+  $(".dxruler", wrap).addEventListener("click", () => { S.measuring = !S.measuring; S.a = S.b = null; caption(); V.draw(); });
+  const sel = $(".dxsheet", wrap);
+  if (sel) sel.addEventListener("change", () => { S.sheet = +sel.value; S.a = S.b = null; if (!panel.hidden) fillLayers(); caption(); V.fit(); });
+  // 3D: the main drawing's 3D faces and lines in the 3D view, as on the iPhone.
+  const to3d = on => {
+    $$(".dxmode button", wrap).forEach(b => b.classList.toggle("on", b.dataset.mode === (on ? "3" : "2")));
+    if (on === S.three) return; S.three = on;
+    if (on) {
+      const m = dxModel(D.m3), w3 = document.createElement("div"); w3.className = "m3wrap"; w3.innerHTML = m3html(false);
+      const gl = $("canvas.m3gl", w3).getContext("webgl2", { antialias: true, alpha: true, premultipliedAlpha: true, stencil: true });
+      if (!gl) { S.three = false; cap.textContent = "This PC's graphics can't show 3D here."; return; }
+      cv.hidden = true; panel.hidden = true; stage.appendChild(w3);
+      $(".dxlay", wrap).hidden = $(".dxruler", wrap).hidden = true; if (sel) sel.hidden = true;
+      S.g3 = view3d(w3, $("canvas.m3gl", w3), gl, m, false);
+    } else {
+      if (S.g3) { S.g3.stop(); S.g3 = null; } const w3 = $(".m3wrap", stage); if (w3) w3.remove();
+      cv.hidden = false; $(".dxruler", wrap).hidden = false; if (sel) sel.hidden = false; caption(); V.fit();
+    }
+  };
+  $$(".dxmode button", wrap).forEach(b => b.addEventListener("click", () => to3d(b.dataset.mode === "3")));
+  PV.g3 = {
+    stop: () => { V.stop(); if (S.g3) S.g3.stop(); },
+    fit: () => { if (S.g3) { if (S.g3.fit) S.g3.fit(); } else V.fit(); },
+    esc: () => { if (S.g3 && S.g3.esc && S.g3.esc()) return true; if (!panel.hidden) { panel.hidden = true; return true; } if (S.measuring) { S.measuring = false; S.a = S.b = null; caption(); V.draw(); return true; } return false; }
+  };
+  pv3dSize.textContent = D.unit && D.unit !== "units" ? `Units: ${D.unit}` : ""; pv3d.hidden = false;
+  caption();
+  requestAnimationFrame(() => V.fit());
+  if (PV.testPlan) {
+    const t = PV.testPlan; PV.testPlan = null;
+    if (t.sheet != null && D.sheets[t.sheet]) { S.sheet = t.sheet; if (sel) sel.value = String(t.sheet); caption(); requestAnimationFrame(() => V.fit()); }
+    if (t.layers) { panel.hidden = false; fillLayers(); }
+    if (t.measure) { S.measuring = true; caption(); requestAnimationFrame(() => requestAnimationFrame(() => { const b = sheet().box; if (b) { S.a = [b[0], b[1]]; S.b = [b[2], b[3]]; caption(); V.draw(); } })); }
+    if (t.three && D.has3d) requestAnimationFrame(() => to3d(true));
+  }
+}
+// The 3D view's model from a drawing's faces and lines.
+function dxModel(m3) {
+  const tris = new Float32Array(m3 ? m3.t : []), lines = new Float32Array(m3 ? m3.l : []);
+  const box = (a, from, to) => {
+    const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for (let i = from; i + 2 < to; i += 3) for (let k = 0; k < 3; k++) { const v = a[i + k]; if (v < lo[k]) lo[k] = v; if (v > hi[k]) hi[k] = v; }
+    return [lo, hi];
+  };
+  const groups = (m3 ? m3.g : []).map(([color, start, count]) => { const g = { color: color >>> 0, start, count, part: -1 }; [g.lo, g.hi] = box(tris, start, start + count); return g; });
+  const [lo, hi] = box(tris, 0, tris.length), [llo, lhi] = box(lines, 0, lines.length);
+  for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], llo[k]); hi[k] = Math.max(hi[k], lhi[k]); }
+  if (!isFinite(lo[0])) { lo.fill(0); hi.fill(0); }
+  return { info: null, tris, lines, groups, lineGroups: lines.length ? [{ start: 0, count: lines.length, part: -1 }] : [], parts: [], noEdges: false, lo, hi, size: [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]] };
+}
+document.addEventListener("keydown", e => {
+  if (pcv.hidden || !PV.g3 || !PV.g3.step || (e.target.closest && e.target.closest("input,textarea,select"))) return;
+  if (e.key === "ArrowUp" || e.key === "PageUp") { e.preventDefault(); PV.g3.step(e.key === "PageUp" ? 10 : 1); }
+  else if (e.key === "ArrowDown" || e.key === "PageDown") { e.preventDefault(); PV.g3.step(e.key === "PageDown" ? -10 : -1); }
+});
 })();

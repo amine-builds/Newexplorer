@@ -699,6 +699,19 @@ fn handle_ui_connection(
         let _ = read_small_body(&mut reader, &head);
         return crate::model3d::serve_model(&head, &mut writer);
     }
+    // Build 69 (milestone 5): G-code and DXF for the viewer.
+    if head.method == "GET" && head.path == "/_nx_ui/pc/gcode" {
+        let _ = read_small_body(&mut reader, &head);
+        return crate::gcode::serve(&head, &mut writer);
+    }
+    if head.method == "GET" && head.path == "/_nx_ui/pc/gcode-code" {
+        let _ = read_small_body(&mut reader, &head);
+        return crate::gcode::serve_code(&head, &mut writer);
+    }
+    if head.method == "GET" && head.path == "/_nx_ui/pc/dxf" {
+        let _ = read_small_body(&mut reader, &head);
+        return crate::dxf::serve(&head, &mut writer);
+    }
     if head.path.starts_with("/_nx_ui/pc/") {
         let body = read_small_body(&mut reader, &head)?;
         let r = crate::pc_files::route(&head, &body, &ui.jobs);

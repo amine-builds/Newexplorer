@@ -723,3 +723,30 @@ label.dfile input{width:16px;height:16px;accent-color:#007AFF;flex-shrink:0}
 .thumb.tth.img-in>small{visibility:visible;position:absolute;left:6px;right:6px;bottom:6px;max-width:none;padding:3px 7px;border-radius:8px;background:rgba(255,255,255,.88);color:#12223b;text-align:center;box-shadow:0 1px 4px rgba(18,34,59,.12)}
 /* With the OpenSCAD Customizer open on the right, the globe sits just left of it. */
 .pcv .m3wrap.custom-on canvas.m3globe{right:324px}
+
+/* Build 69 (milestone 5): G-code and DXF in the viewer */
+.pcv .vbody.pvplan{flex-direction:column}
+.pcv .plwrap{flex:1;min-height:0;display:flex;flex-direction:column;gap:10px}
+.pcv .plbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-height:34px}
+.pcv .plbar .m3modes{padding:3px}
+.pcv .plbar .btn.on{background:#0065dc;color:#fff}
+.pcv .plbar [hidden]{display:none}
+.pcv .plsum{flex:1;min-width:0;font-size:13px;color:#5b6b82;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:right}
+.pcv .plsel{height:32px;padding:0 10px;border:1px solid rgba(18,34,59,.14);border-radius:9px;background:rgba(255,255,255,.9);font:600 13px Inter,sans-serif;color:#12223b}
+.pcv .pltog{display:flex;align-items:center;gap:6px;font-size:13px;color:#12223b;cursor:pointer}
+.pcv .plstage{position:relative;flex:1;min-height:0;display:flex;border-radius:14px;overflow:hidden;background:rgba(255,255,255,.72);box-shadow:inset 0 0 0 1px rgba(18,34,59,.08)}
+.pcv .pv3dstage .plstage canvas.plcv{border-radius:0}
+.pcv .pv3dstage canvas.plcv.measuring{cursor:crosshair}
+.pcv .plstage [hidden]{display:none}
+.pcv .plcode{flex:1;margin:0;padding:14px 16px;overflow:auto;font:12.5px/1.5 Consolas,"Cascadia Mono",monospace;color:#12223b;white-space:pre;user-select:text}
+.pcv .plstage .m3wrap{flex:1;border-radius:0}
+.pcv .plfoot{display:flex;flex-direction:column;align-items:center;gap:4px}
+.pcv .plfoot[hidden]{display:none}
+.pcv .pllayer{font-size:12.5px;font-variant-numeric:tabular-nums;color:#12223b}
+.pcv .plslide{display:flex;align-items:center;gap:8px;width:min(640px,100%)}
+.pcv .plrange{flex:1;accent-color:#0065dc}
+.pcv .dxrow{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:8px;font-size:13px;cursor:pointer}
+.pcv .dxrow:hover{background:rgba(0,101,220,.08)}
+.pcv .dxdot{width:10px;height:10px;border-radius:50%;flex:none;box-shadow:0 0 0 1px rgba(18,34,59,.2)}
+.pcv .dxname{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pcv .dxn{color:#8a96a8;font-variant-numeric:tabular-nums}

@@ -6,6 +6,11 @@
 
 Build 56 (1.0.56) was merged into `main` on 13 Dec 2026, bringing in builds 36 to 56. Each of those builds is kept as a git tag (`build36`, `build37`, `build39`, `build40` … `build56`).
 
+### 1.0.69 (build 69)
+
+- Windows: G-code files open in the viewer, as on the iPhone: the toolpath layer by layer with the layers below it, travel moves, the slicer's summary (time, filament, layer height, temperatures) and a Code tab. Sliced Bambu Studio and OrcaSlicer files (`.gcode.3mf`) have a Plate menu.
+- Windows: DXF drawings open in the viewer: the plan and its layouts, layers to show or hide, Measure, pictures from the drawing's folder, text, and a 3D view for drawings with 3D parts.
+
 ### 1.0.68 (build 68)
 
 - Both apps: the section cut can go through only the selected part of a multi-part model (**All parts / Selected part** on Windows, **Cut through** in the iPhone's Section cut menu).
