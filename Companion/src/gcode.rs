@@ -16,6 +16,7 @@ use std::time::Instant;
 use crate::protocol::HttpRequestHead;
 
 /// File name endings the viewer opens as G-code (as on the iPhone).
+#[cfg(test)]
 pub const EXTENSIONS: [&str; 7] = ["gcode", "gco", "g", "nc", "cnc", "tap", "mpf"];
 /// Enough for a whole multi-hour print; later moves are left out of the preview (as on the iPhone).
 pub const MAX_SEGMENTS: usize = 2_000_000;
@@ -52,6 +53,7 @@ pub struct Model {
     pub layers: Vec<Layer>,
 }
 
+#[cfg(test)]
 pub fn handles(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     if is_sliced_name(&lower) {
@@ -378,6 +380,7 @@ pub fn parse<R: Read>(r: R) -> io::Result<Model> {
     Ok(p.finish())
 }
 
+#[cfg(test)]
 pub fn parse_str(text: &str) -> Model {
     let mut p = Parser::default();
     for line in text.lines() {
