@@ -66,6 +66,7 @@ Problem / cause / fix:
 Found while building:
 - `zip` 9 gives file names as `Result`, so plate names are read with `filter_map`.
 - A layer name escaping a closure in the layer count map (`-D warnings`). Fix: the map keeps owned names.
+- The first CI run failed on Windows: the release engine build (`-D warnings`) found `EXTENSIONS`, `handles` and `parse_str` in `gcode.rs` used only by tests. The local Windows cross-check had used `--tests`, which hides that. Fix: those three are `#[cfg(test)]`; run the Windows cross-check both with and without `--tests`.
 
 Limits:
 - DXF text uses the window's font (Segoe UI), not the drawing's SHX or TrueType fonts, so widths can differ a little.
