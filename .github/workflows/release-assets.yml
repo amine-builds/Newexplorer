@@ -1,0 +1,61 @@
+name: Release assets
+# Attaches the IPA and the Windows setup made by a green "iPhone simulator" run to a GitHub release,
+# with SHA256SUMS.txt. Started by hand (workflow_dispatch) once the release exists (it may still be a draft).
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Id of the green iPhone simulator run that made the files"
+        required: true
+      release_id:
+        description: "Id of the release to attach them to"
+        required: true
+      version:
+        description: "Version, such as 2.0.71"
+        required: true
+permissions:
+  contents: write
+  actions: read
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the IPA
+        uses: actions/download-artifact@v4
+        with:
+          name: NewExplorer-v${{ inputs.version }}-unsigned
+          path: ipa
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Download the Windows setup
+        uses: actions/download-artifact@v4
+        with:
+          name: NewExplorer-Companion-Setup-v${{ inputs.version }}
+          path: exe
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Name the files, make SHA256SUMS.txt and attach them
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          RELEASE_ID: ${{ inputs.release_id }}
+        run: |
+          set -euo pipefail
+          ls -lR ipa exe
+          [ "$(find ipa -name '*.ipa' | wc -l)" = 1 ] || { echo "Expected one IPA"; exit 1; }
+          [ "$(find exe -name '*.exe' | wc -l)" = 1 ] || { echo "Expected one setup EXE"; exit 1; }
+          mkdir out
+          cp "$(find ipa -name '*.ipa')" "out/NewExplorer-v${VERSION}-unsigned.ipa"
+          cp "$(find exe -name '*.exe')" "out/NewExplorer-Companion-v${VERSION}-Setup.exe"
+          cd out
+          sha256sum "NewExplorer-v${VERSION}-unsigned.ipa" "NewExplorer-Companion-v${VERSION}-Setup.exe" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          for f in "NewExplorer-v${VERSION}-unsigned.ipa" "NewExplorer-Companion-v${VERSION}-Setup.exe" SHA256SUMS.txt; do
+            curl --fail-with-body -sS -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary "@${f}" \
+              "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?name=${f}" > /dev/null
+            echo "Attached ${f}"
+          done
