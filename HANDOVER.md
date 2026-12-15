@@ -64,7 +64,8 @@ What was built:
 - `Companion/ui/app.js`: the viewer opens STL, OBJ, 3MF, STEP, STP, IGES and IGS in a WebGL2 view: drag to turn (Z up), right-drag or Shift-drag to move, wheel to zoom, double-click or **Fit**. Flat shading lit from the viewer, part colors from STEP and 3MF, dark edges. The bar shows the size (X × Y × Z mm) and triangle count.
 - CI: `Scripts/windows_screenshots.ps1` makes the test box with the installed `nx-cad.exe`, reads `box.step`, `box.igs` and a small STL through the installed engine, and takes `4-3d-view-step` (the window opening the box at start through `openOnStart` in `ui-settings.json`, a CI-only setting that the window removes after use).
 
-Problem / cause / fix: none yet; this is new work.
+Problem / cause / fix:
+1. First CI run: `nx-cad.exe` didn't build on Windows (`CP_UTF8` and `WideCharToMultiByte` undeclared in `main.cpp`). Cause: OCCT's `Standard_Macro.hxx` brings in `windows.h` with `NONLS` set, which leaves out the code-page part of Windows. Fix: the helper turns its arguments into UTF-8 with `TCollection_AsciiString(wchar_t*)` and opens its answer file with `OSD_OpenFile`, both OCCT's own; `windows.h` stays only for `SetErrorMode`. Checked here with a Linux OCCT build (self-test, STEP and IGES samples, a non-ASCII answer path) and a MinGW compile of the Windows part.
 
 What to test:
 - Double-click an STL, OBJ, 3MF (one from Bambu Studio too), STEP and IGES file in This PC; also one inside a ZIP.

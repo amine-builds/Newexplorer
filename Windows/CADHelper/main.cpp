@@ -14,7 +14,10 @@
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <IGESControl_Controller.hxx>
 #include <IGESControl_Writer.hxx>
+#include <OSD_OpenFile.hxx>
 #include <STEPControl_Writer.hxx>
+#include <TCollection_AsciiString.hxx>
+#include <TCollection_ExtendedString.hxx>
 
 #include <cstdint>
 #include <cstdio>
@@ -23,23 +26,12 @@
 #include <string>
 #include <vector>
 
+// Build 64 fix: UTF-8 names go through Open CASCADE's own helpers. Its headers bring in windows.h with
+// NONLS set, which leaves out CP_UTF8 and Windows' own UTF-8 conversions, so those didn't build.
 #ifdef _WIN32
-#include <windows.h>
-static std::string utf8(const wchar_t *w) {
-    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
-    std::string s(n > 0 ? n - 1 : 0, '\0');
-    if (n > 1) WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
-    return s;
-}
-static FILE *openOut(const std::string &path) {
-    int n = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
-    std::wstring w(n > 0 ? n - 1 : 0, L'\0');
-    if (n > 1) MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, w.data(), n);
-    return _wfopen(w.c_str(), L"wb");
-}
-#else
-static FILE *openOut(const std::string &path) { return std::fopen(path.c_str(), "wb"); }
+static std::string utf8(const wchar_t *w) { return TCollection_AsciiString(w).ToCString(); }
 #endif
+static FILE *openOut(const std::string &path) { return OSD_OpenFile(TCollection_ExtendedString(path.c_str(), Standard_True), "wb"); }
 
 static void put32(FILE *f, uint32_t v) {
     unsigned char b[4] = {static_cast<unsigned char>(v), static_cast<unsigned char>(v >> 8),
@@ -137,6 +129,7 @@ static int run(const std::vector<std::string> &a) {
 }
 
 #ifdef _WIN32
+#include <windows.h> // SetErrorMode (not part of what NONLS leaves out)
 int wmain(int argc, wchar_t **argv) {
     // Windows shows no error boxes for this background reader.
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
