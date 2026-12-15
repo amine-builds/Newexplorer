@@ -719,3 +719,5 @@ label.dfile input{width:16px;height:16px;accent-color:#007AFF;flex-shrink:0}
 .pcv .m3parts:not([hidden])~canvas.m3globe{right:286px}
 /* As on the iPhone, a thumbnail tile keeps its name: a small caption over the bottom of the picture. */
 .thumb.tth.img-in>small{visibility:visible;position:absolute;left:6px;right:6px;bottom:6px;max-width:none;padding:3px 7px;border-radius:8px;background:rgba(255,255,255,.88);color:#12223b;text-align:center;box-shadow:0 1px 4px rgba(18,34,59,.12)}
+/* With the OpenSCAD Customizer open on the right, the globe sits just left of it. */
+.pcv .m3wrap.custom-on canvas.m3globe{right:324px}
