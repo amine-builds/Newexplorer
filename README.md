@@ -1,26 +1,28 @@
 # <img src="docs/media/icon.png" width="44" alt=""> NewExplorer
 
-**NewExplorer for iPhone** and **NewExplorer Companion for Windows** are independent dual-pane file managers. On iPhone, view SCAD, STEP, STP, IGES, IGS, STL, OBJ, 3MF, DXF and G-code, and browse ZIP, RAR, 7Z, TAR, TGZ, TAR.GZ and ISO archives. On Windows, work across drives in two panes or tabs. Pair the apps for Wi-Fi or USB transfers.
+**NewExplorer for iPhone** and **NewExplorer Companion for Windows** are independent dual-pane file managers. On iPhone, view SCAD, STEP, STP, IGES, IGS, STL, OBJ, 3MF, DXF and G-code, and browse ZIP, RAR, 7Z, TAR, TGZ, TAR.GZ and ISO archives. On Windows, work across drives in two panes or tabs, open the same files in built-in viewers and see 3D models, drawings and toolpaths. Pair the apps for Wi-Fi or USB transfers.
 
 [Website](https://amine-builds.github.io/Newexplorer/) · [Supported files and limits](#supported-files-and-limits) · [Installation](#installation) · [User guide](#usage) · [Technical documentation](#technical-documentation)
 
 ## Downloads
 
-**[Build 56 · Prerelease · December 13, 2026](https://github.com/amine-builds/Newexplorer/releases/tag/build56)** — Build 56 is working well in my tests so far. I’m still testing both apps before marking them stable.
+**[Version 2.0 · Prerelease · December 2026](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.0)**
 
 | Application | Version | Download | Requirements |
 | --- | --- | --- | --- |
-| NewExplorer for iPhone | 1.0.56 | [**↓ Unsigned IPA**](https://github.com/amine-builds/Newexplorer/releases/download/build56/NewExplorer-v1.0.56-unsigned.ipa) | iOS 18+ and [signing](#signing-and-the-bundle-id) |
-| NewExplorer Companion for Windows | 1.0.56 | [**↓ Windows setup EXE**](https://github.com/amine-builds/Newexplorer/releases/download/build56/NewExplorer-Companion-v1.0.56-Setup.exe) | x64-compatible Windows 10 version 1809 or later |
+| NewExplorer for iPhone | 2.0.0 | [**↓ Unsigned IPA**](https://github.com/amine-builds/Newexplorer/releases/download/v2.0.0/NewExplorer-v2.0.0-unsigned.ipa) | iOS 18+ and [signing](#signing-and-the-bundle-id) |
+| NewExplorer Companion for Windows | 2.0.0 | [**↓ Windows setup EXE**](https://github.com/amine-builds/Newexplorer/releases/download/v2.0.0/NewExplorer-Companion-v2.0.0-Setup.exe) | x64-compatible Windows 10 version 1809 or later |
 
-[SHA-256 checksums](https://github.com/amine-builds/Newexplorer/releases/download/build56/SHA256SUMS.txt) · [All releases](https://github.com/amine-builds/Newexplorer/releases) · [Build evidence](https://github.com/amine-builds/Newexplorer/actions/runs/49145847365)
+[SHA-256 checksums](https://github.com/amine-builds/Newexplorer/releases/download/v2.0.0/SHA256SUMS.txt) · [All releases](https://github.com/amine-builds/Newexplorer/releases)
 
 > **Before signing the IPA** — Keep the same bundle ID for updates and make sure your profile covers it. The app may open and show its own files even when some Files selections fail. [Check signing and folder access](#signing-and-the-bundle-id).
 
-## What’s new in 1.0.56
+## What’s new in 2.0
 
-- **iPhone** — The PC connection indicator stays steady as Wi-Fi connections renew. 3D thumbnails show the entire model and stay available as you scroll.
-- **Windows Companion** — Follow transfers from the sidebar, preview pictures in iPhone Files and open the target folders behind the Windows media shortcuts. PIN checks show progress and time out when the phone does not respond. The window can restart a stuck engine.
+Version 2.0 brings together builds 57 to 70.
+
+- **iPhone** — A new frosted-glass look with a background you choose, **Trust this PC** (no PIN, the Wi-Fi link starts by itself), simpler connections and settings, 2 to 6 tiles per row, search that finds words in pictures, and a section cut through one selected part with solid cut faces.
+- **Windows Companion** — Now a full explorer: a built-in viewer (pictures, video, music, PDF, Markdown, text), archives as folders (ZIP, 7Z, RAR, TAR, TGZ, ISO), a 3D view for STL, OBJ, 3MF, STEP and IGES with Measure, Section cut and Parts, OpenSCAD with the Customizer and export, G-code and DXF viewers, a 3MF Print panel, Sort by, compare folders, find duplicates and a Compact layout.
 
 ## Screenshots
 
@@ -28,12 +30,13 @@
 | :---: | :---: |
 | <img src="docs/media/iphone.webp" alt="Two iPhone panes with Files locations and photo albums" width="185"> | <img src="docs/media/thispc.webp" alt="Two folders open in the Windows desktop app" width="575"> |
 
-[More screenshots](https://amine-builds.github.io/Newexplorer/#screenshots) · Captured from the build 56 iPhone simulator and installed Windows app with demo data.
+[More screenshots](https://amine-builds.github.io/Newexplorer/#screenshots) · Windows pictures are from the installed 2.0 app with demo data; the iPhone picture is from an earlier build.
 
 ## Version history
 
 | Build | Highlights |
 | --- | --- |
+| [2.0.0](CHANGELOG.md#200-version-20) | Version 2.0: builds 57 to 70 merged into `main` and published as one release |
 | [1.0.70](CHANGELOG.md#1070-build-70) | Windows: globe turns freely like the iPhone's, Compact layout with a Normal/Compact button, 3MF Print panel (printer, plates, bed with 1 cm grid, colors, settings, time and weight when sliced) |
 | [1.0.69](CHANGELOG.md#1069-build-69) | Windows: G-code viewer (layers, travel, summary, Code, plates of sliced 3MF) and DXF viewer (sheets, layers, measure, pictures, text, 3D) |
 | [1.0.68](CHANGELOG.md#1068-build-68) | Both apps: cut only the selected part, filled cut faces with holes left open, Measure on a cut model. Windows: globe no longer jumps while dragging |
@@ -60,7 +63,7 @@
 - **Network access** over SMB, SFTP and WebDAV, plus Wi-Fi and USB transfers with Windows Companion.
 - **File tools** for searching, renaming, comparing folders, checking hashes and finding duplicates.
 - **iPhone viewers** for archives, CAD drawings, 3D models, toolpaths, Markdown and code. See [supported operations](#locations).
-- **Windows Companion** — Open **This PC** to browse drives in two panes or tabs, search subfolders, copy or move files, create and extract ZIP archives, and check file hashes.
+- **Windows Companion** — Open **This PC** to browse drives in two panes or tabs, search subfolders, copy or move files, open files in the built-in viewers, browse archives, view 3D models, compare folders, find duplicates and check file hashes.
 
 ### Supported files and limits
 
@@ -68,7 +71,7 @@
 
 #### iPhone
 
-| Type | Formats | What to expect in 1.0.56 |
+| Type | Formats | What to expect in 2.0 |
 | --- | --- | --- |
 | [Archives](#archives) | ZIP, 7Z, RAR, TAR, TGZ, TAR.GZ, ISO | Browse read-only and extract. Create ZIP. Password extraction for ZIP and 7Z. No encrypted or multipart RAR, and no RAR creation. |
 | [3D models](#3d-models) | STL, OBJ, 3MF, STEP/STP, IGES/IGS | 500 MB input limit for STL, OBJ and 3MF. 200 MB for STEP and IGES. Large models may need coarser meshes. Keep OBJ materials and textures alongside the file. IGES colors are ignored. |
@@ -95,17 +98,16 @@ NewExplorer also checks the file type reported by iOS. A recognized extension al
 
 #### Windows Companion
 
-| Location | Supported operations and limits |
-| --- | --- |
-| **This PC · Local files** | Manage files across drives, search and calculate hashes. Double-click any file, including .rar, .scad, .step or .stp, to launch the associated Windows app if installed. |
-| **This PC · ZIP archives** | Double-click a .zip to view its contents in the default Windows app. Right-click files or folders and choose **Compress to ZIP**, or right-click a ZIP and choose **Extract here**. Both commands run locally in Companion. |
-| **ZIP limits in Companion** | Extraction supports Store and Deflate. No encrypted ZIP extraction or ZIP64. To create and extract a ZIP in Companion, keep it under 4 GiB with fewer than 65,535 entries. |
-| **iPhone Files** when paired | The built-in viewer recognizes JPG, JPEG, PNG, GIF, WebP, BMP, MP4, M4V, MOV and WebM. Actual playback depends on WebView2 and available codecs. Save other files to the PC to open them. |
-| **Photos** when paired | Companion requests JPEG previews for photos and streams original videos. A video that cannot play in the window can still be saved to the PC. |
-
-### Opening files on Windows
-
-For the [next Companion milestone](#companion-roadmap), I plan to bring the iPhone app’s file viewer and archive browser to Windows so you can open supported formats directly in Companion. Specialized viewers for 3D models, OpenSCAD, DXF and G-code are planned for later milestones.
+| Type | Formats | What to expect in 2.0 |
+| --- | --- | --- |
+| Local files | Any | Two panes or tabs, list or grid (2 to 8 tiles per row), Sort by, search with **Text in pictures**, copy, move, rename, hashes, **Compare with** and **Find duplicate files**. Normal or Compact layout. |
+| Viewer | Pictures, video, music, PDF, Markdown, text and code | Opens inside the app. Pictures zoom and pan, ← → go to the next file, Ctrl+F finds words in text. Office files and others open with **Open with Windows**. |
+| Archives | ZIP, 7Z, RAR, TAR, TGZ, ISO | Open like a folder (read-only) and extract. Password for ZIP and 7Z. ISO files open inside the app; UDF-only discs are opened by Windows. **Compress to ZIP** creates ZIP files. |
+| 3D models | STL, OBJ, 3MF, STEP/STP, IGES/IGS | 3D view with Measure, Section cut, Views, Parts and the X/Y/Z globe. 3MF files have a **Print** panel: printer, plates, the bed with a 1 cm grid, filaments, print settings, and time and weight for sliced plates. |
+| OpenSCAD | SCAD | 3D view with the Customizer and presets, Code and Console, and export to STL, STEP or STP. |
+| Toolpaths | GCODE, GCO, G, NC, CNC, TAP, MPF, sliced .gcode.3mf | Layers with travel moves, the slicer's summary and a Code tab (first 2 MB). Sliced 3MF opens by plate. |
+| Drawings | Text and binary DXF | Sheets and layouts, layers, Measure, pictures, text and a 3D view. No DWG or 3D solids. |
+| **iPhone Files** and **Photos** when paired | Pictures and videos | Browse, preview and save to the PC. Photos are downloaded whole, picking up where they stopped. |
 
 ## Installation
 

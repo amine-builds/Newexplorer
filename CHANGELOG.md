@@ -4,6 +4,13 @@
 
 ## Version history
 
+### 2.0.0 (version 2.0)
+
+Builds 57 to 70 were merged into `main` and published together as version 2.0 (iPhone build 71). Nothing new beyond build 70; see each build below for what changed.
+
+- iPhone: the glass look with your own background, Trust this PC, simpler connections and settings, grid size, search for words in pictures, section cut through a selected part with solid cut faces, Measure on a cut model.
+- Windows: viewer, archives as folders, ISO inside the app, 3D view with Measure, Section cut and Parts, OpenSCAD with the Customizer and export, G-code and DXF, the 3MF Print panel, Sort by, compare folders, find duplicates, the Compact layout, and a steadier engine with a log you can open from Settings → About.
+
 Build 56 (1.0.56) was merged into `main` on 13 Dec 2026, bringing in builds 36 to 56. Each of those builds is kept as a git tag (`build36`, `build37`, `build39`, `build40` … `build56`).
 
 ### 1.0.70 (build 70)

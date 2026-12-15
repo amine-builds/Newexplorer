@@ -43,8 +43,8 @@ for (let n = 0; n < 52; n++) {
   waves.append(line);
 }
 
-// Keep the reviewed build and its notes together. Surface separate newer builds above
-// the fold without changing the minimum OS, signing notes or hashes for build 56.
+// Keep the reviewed version and its notes together. Surface separate newer builds above
+// the fold without changing the minimum OS, signing notes or hashes for version 2.0.
 const ownerRepo = "amine-builds/Newexplorer";
 const releases = "https://github.com/" + ownerRepo + "/releases";
 const patterns = {
@@ -113,7 +113,7 @@ async function refresh() {
     if (!entries.size) return;
     const updates = document.createDocumentFragment();
     for (const item of entries.values()) {
-      if (item.channel === "prerelease" && compare(item.version, "1.0.56") <= 0) continue;
+      if (compare(item.version, "2.0.0") <= 0) continue;
       const line = document.createElement("p");
       const asset = document.createElement("a");
       asset.href = item.url;
