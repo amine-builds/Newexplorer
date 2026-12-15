@@ -218,6 +218,10 @@ jobs:
         with:
           path: Vendor/occt-windows
           key: ${{ steps.occtwin.outputs.cache-primary-key }}
+      # Build 66: Manifold and Clipper2 for the OpenSCAD reader, at the iPhone app's versions.
+      - name: Get Manifold and Clipper2
+        shell: bash
+        run: bash Scripts/prepare_manifold.sh
       - name: Build nx-cad.exe and test it
         shell: pwsh
         run: |
@@ -238,8 +242,18 @@ jobs:
           # The engine's view of it: the answer file for the test box.
           & $exe 0 (Resolve-Path build/cad-test/box.step).Path "$PWD/build/cad-test/box.bin"
           if ($LASTEXITCODE -ne 0) { throw "nx-cad read failed ($LASTEXITCODE)" }
+          # Build 66: OpenSCAD scripts drawn, exported to STL and STEP, and the Customizer's values saved.
+          New-Item -ItemType Directory -Force -Path build/scad-test | Out-Null
+          & $exe --scad-self-test (Resolve-Path build/scad-test).Path
+          if ($LASTEXITCODE -ne 0) { throw "nx-cad OpenSCAD self-test failed ($LASTEXITCODE)" }
+          # text() uses the PC's fonts.
+          Set-Content -Path build/scad-test/text.scad -Value 'linear_extrude(2) text("Hi", size = 10);' -Encoding utf8
+          & $exe --scad (Resolve-Path build/scad-test/text.scad).Path "$PWD/build/scad-test/text.bin" "$PWD/build/scad-test/text.json"
+          if ($LASTEXITCODE -ne 0) { Get-Content build/scad-test/text.json; throw "nx-cad text() failed ($LASTEXITCODE)" }
           Copy-Item $exe output-cad/nx-cad.exe
           Copy-Item Vendor/occt-windows/LICENSE_LGPL_21.txt, Vendor/occt-windows/OCCT_LGPL_EXCEPTION.txt output-cad/
+          Copy-Item Vendor/manifold/LICENSE output-cad/LICENSE_Manifold.txt
+          Copy-Item Vendor/Clipper2/LICENSE output-cad/LICENSE_Clipper2.txt
           Get-Item output-cad/nx-cad.exe | Format-List Name, Length
       - uses: actions/upload-artifact@v4
         with:

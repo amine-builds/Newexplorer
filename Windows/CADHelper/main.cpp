@@ -5,6 +5,8 @@
 //   nx-cad.exe <0 for STEP | 1 for IGES> <file> <answer file> [most triangles]
 //   nx-cad.exe --self-test <folder>     writes a box as STEP and IGES and reads both back, and (build 65) a
 //                                       two-part assembly as asm.step, read back with its part names (used by CI)
+//   nx-cad.exe --scad ...               (build 66) OpenSCAD files: preview, export, save the Customizer's values,
+//                                       and --scad-self-test <folder>; see scad.h
 //
 // The answer file (little-endian): "NXC2", i32 status (as CADMesh.h), u32 triangle floats, u32 line floats,
 // u32 span count, u32 part count, spans (i32 part, i32 color or -1, i32 is-line, u32 first float, u32 float
@@ -13,6 +15,7 @@
 // 3D view's parts list.)
 
 #include "CADMesh.h"
+#include "scad.h"
 
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <STEPCAFControl_Writer.hxx>
@@ -57,7 +60,7 @@ static void putFloats(FILE *f, const float *p, long n) {
     }
 }
 
-static int writeAnswer(const std::string &out, const CADMesh *m) {
+int writeAnswer(const std::string &out, const CADMesh *m) {
     int status = m ? m->status : 4;
     FILE *f = openOut(out);
     if (!f) return 1;
@@ -174,6 +177,15 @@ static int selfTest(const std::string &dir) {
 
 static int run(const std::vector<std::string> &a) {
     if (a.size() == 3 && a[1] == "--self-test") return selfTest(a[2]);
+    // Build 66: OpenSCAD files.
+    if (a.size() == 3 && a[1] == "--scad-self-test") return scadSelfTest(a[2]);
+    if (a.size() >= 5 && a[1] == "--scad") {
+        long most = a.size() > 6 ? std::strtol(a[6].c_str(), nullptr, 10) : 6000000;
+        if (most <= 0) most = 6000000;
+        return scadPreview(a[2], a[3], a[4], a.size() > 5 ? a[5] : "", most);
+    }
+    if (a.size() >= 6 && a[1] == "--scad-export") return scadExport(a[2], a[3], a[4], a[5], a.size() > 6 ? a[6] : "");
+    if (a.size() == 6 && a[1] == "--scad-save") return scadSave(a[2], a[3], a[4], a[5]);
     if (a.size() < 4) {
         std::puts("nx-cad.exe <0 STEP | 1 IGES> <file> <answer file> [most triangles]");
         return 1;

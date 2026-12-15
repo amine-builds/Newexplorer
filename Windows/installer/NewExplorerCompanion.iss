@@ -49,6 +49,9 @@ Source: "{#Root}\output-companion\newexplorer-companion.exe"; DestDir: "{app}"; 
 Source: "{#Root}\build\windows-app\nx-cad.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Root}\build\windows-app\LICENSE_LGPL_21.txt"; DestDir: "{app}\licenses\occt"; Flags: ignoreversion
 Source: "{#Root}\build\windows-app\OCCT_LGPL_EXCEPTION.txt"; DestDir: "{app}\licenses\occt"; Flags: ignoreversion
+; Build 66: the OpenSCAD reader's mesh libraries and their licences.
+Source: "{#Root}\build\windows-app\LICENSE_Manifold.txt"; DestDir: "{app}\licenses\manifold"; Flags: ignoreversion
+Source: "{#Root}\build\windows-app\LICENSE_Clipper2.txt"; DestDir: "{app}\licenses\clipper2"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\NewExplorer Companion"; Filename: "{app}\NewExplorerCompanion.exe"
