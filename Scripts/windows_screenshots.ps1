@@ -256,6 +256,26 @@ foreach ($plate in @(@(1, 'square', 12), @(2, 'round', 20))) {
 }
 $zip.Dispose()
 Copy-Item (Join-Path $PSScriptRoot 'fixtures\plan.dxf'), (Join-Path $PSScriptRoot 'fixtures\pyramid.dxf') $demo
+# Build 70: a Bambu-style project (print.3mf): a cube on plate 1 and a tower on plate 2, the printer and its settings,
+# a picture of plate 1, and plate 2 sliced (print time and weight). The Print panel reads it through /_nx_ui/pc/3mf-info.
+function Cube-Xml($id, $name, $sx, $sy, $sz) {
+  $v = @(@(0,0,0), @($sx,0,0), @($sx,$sy,0), @(0,$sy,0), @(0,0,$sz), @($sx,0,$sz), @($sx,$sy,$sz), @(0,$sy,$sz)) | ForEach-Object { "<vertex x=`"$($_[0] - $sx / 2)`" y=`"$($_[1] - $sy / 2)`" z=`"$($_[2])`"/>" }
+  $t = @(@(0,2,1), @(0,3,2), @(4,5,6), @(4,6,7), @(0,1,5), @(0,5,4), @(1,2,6), @(1,6,5), @(2,3,7), @(2,7,6), @(3,0,4), @(3,4,7)) | ForEach-Object { "<triangle v1=`"$($_[0])`" v2=`"$($_[1])`" v3=`"$($_[2])`"/>" }
+  "<object id=`"$id`" name=`"$name`" type=`"model`"><mesh><vertices>$($v -join '')</vertices><triangles>$($t -join '')</triangles></mesh></object>"
+}
+$model = "<?xml version=`"1.0`" encoding=`"UTF-8`"?><model unit=`"millimeter`" xmlns=`"http://schemas.microsoft.com/3dmanufacturing/core/2015/02`"><resources>$(Cube-Xml 2 'Cube' 30 30 30)$(Cube-Xml 4 'Tower' 20 20 80)</resources><build><item objectid=`"2`" transform=`"1 0 0 0 1 0 0 0 1 128 128 0`"/><item objectid=`"4`" transform=`"1 0 0 0 1 0 0 0 1 435.2 128 0`"/></build></model>"
+$project = '{"printer_model":"Bambu Lab A1","printer_settings_id":"Bambu Lab A1 0.4 nozzle","nozzle_diameter":["0.4"],"printable_area":["0x0","256x0","256x256","0x256"],"printable_height":"256","layer_height":"0.2","initial_layer_print_height":"0.2","wall_loops":"2","top_shell_layers":"5","bottom_shell_layers":"3","sparse_infill_density":"15%","sparse_infill_pattern":"grid","enable_support":"0","brim_type":"auto_brim","nozzle_temperature":["220","250"],"curr_bed_type":"Textured PEI Plate","textured_plate_temp":["65","70"],"filament_colour":["#2F6FDE","#F2A33A"],"filament_type":["PLA","PETG"],"filament_settings_id":["Bambu PLA Basic @BBL A1","Generic PETG"],"print_settings_id":"0.20mm Standard @BBL A1"}'
+$settingsXml = '<?xml version="1.0" encoding="UTF-8"?><config><object id="2"><metadata key="name" value="Cube"/></object><object id="4"><metadata key="name" value="Tower"/></object><plate><metadata key="plater_id" value="1"/><metadata key="plater_name" value="Cube"/><model_instance><metadata key="object_id" value="2"/><metadata key="instance_id" value="0"/></model_instance></plate><plate><metadata key="plater_id" value="2"/><metadata key="plater_name" value="Tower"/><model_instance><metadata key="object_id" value="4"/><metadata key="instance_id" value="0"/></model_instance></plate></config>'
+$sliceXml = '<?xml version="1.0" encoding="UTF-8"?><config><plate><metadata key="index" value="2"/><metadata key="prediction" value="5520"/><metadata key="weight" value="18.40"/><object identify_id="7" name="Tower" skipped="false"/><filament id="2" type="PETG" color="#F2A33A" used_m="6.02" used_g="18.40"/></plate></config>'
+$zip = [IO.Compression.ZipFile]::Open((Join-Path $demo 'print.3mf'), 'Create')
+foreach ($e in @(@('3D/3dmodel.model', $model), @('Metadata/project_settings.config', $project), @('Metadata/model_settings.config', $settingsXml), @('Metadata/slice_info.config', $sliceXml))) {
+  $w = [IO.StreamWriter]::new($zip.CreateEntry($e[0]).Open()); $w.Write($e[1]); $w.Dispose()
+}
+[IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $demo 'picture.png'), 'Metadata/plate_1.png') | Out-Null
+$zip.Dispose()
+$pinfo = Invoke-RestMethod "http://127.0.0.1:8089/_nx_ui/pc/3mf-info?path=$([uri]::EscapeDataString((Join-Path $demo 'print.3mf')))" -WebSession $session
+Write-Host "3MF print info: $($pinfo.printer.model), bed $($pinfo.printer.bed.w) x $($pinfo.printer.bed.d), plates $(@($pinfo.plates).Count), plate 2 $($pinfo.plates[1].timeText) $($pinfo.plates[1].weight) g, $(@($pinfo.settings).Count) settings"
+if ($pinfo.printer.model -ne 'Bambu Lab A1' -or @($pinfo.plates).Count -ne 2 -or $pinfo.plates[1].time -ne 5520 -or -not $pinfo.plates[0].picture -or @($pinfo.plates[1].items)[0] -ne 1) { throw "The Print panel couldn't read print.3mf" }
 foreach ($g in @(@('tower.gcode', 30, 0), @('two plates.gcode.3mf', 12, 2))) {
   $r = Invoke-WebRequest "http://127.0.0.1:8089/_nx_ui/pc/gcode?path=$([uri]::EscapeDataString((Join-Path $demo $g[0])))" -WebSession $session -UseBasicParsing
   $b = $r.Content
@@ -341,5 +361,31 @@ foreach ($v in @(
   Shot $v[2]
   Get-Process NewExplorerCompanion -ErrorAction SilentlyContinue | Stop-Process -Force
 }
+# Build 70: the 3MF Print panel (all plates with their beds; plate 1 on an A1 mini's bed), and the globe dragged
+# up past the top (free turning, like the iPhone).
+foreach ($v in @(
+    @('print.3mf', @{ openPrint = @{ plate = -1 } }, '14-3mf-print-all-plates'),
+    @('print.3mf', @{ openPrint = @{ plate = 0; bed = 'a1mini' } }, '15-3mf-plate-on-other-bed'),
+    @('wedge.stl', @{ openGlobe = @{ dx = 0; dy = -110 } }, '16-globe-over-the-top'))) {
+  $set = @{ pc = @{ mode = 'two'; active = 0; panes = $panes }; openOnStart = (Join-Path $demo $v[0]) }
+  foreach ($k in $v[1].Keys) { $set[$k] = $v[1][$k] }
+  $set | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM -Path (Join-Path $cfg 'ui-settings.json')
+  Start-Process (Join-Path $app 'NewExplorerCompanion.exe') -ArgumentList '--ui-url', 'http://127.0.0.1:8089/', '--page', 'thispc'
+  Start-Sleep -Seconds 12
+  Shot $v[2]
+  Get-Process NewExplorerCompanion -ErrorAction SilentlyContinue | Stop-Process -Force
+}
+
+# Build 70: the Compact layout on each page (Settings > Appearance > Layout, or the button beside the window buttons).
+@{ pc = @{ mode = 'two'; active = 0; panes = $panes }; appear = @{ compact = $true } } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM -Path (Join-Path $cfg 'ui-settings.json')
+Start-Process (Join-Path $app 'NewExplorerCompanion.exe') -ArgumentList '--ui-url', 'http://127.0.0.1:8089/', '--page', 'home'
+Start-Sleep -Seconds 10
+Shot '17-compact-home'
+foreach ($page in 'thispc', 'photos', 'files', 'settings') {
+  [Win]::SetForegroundWindow((Window)) | Out-Null
+  Start-Process (Join-Path $app 'NewExplorerCompanion.exe') -ArgumentList '--page', $page
+  Shot "17-compact-$page"
+}
+Get-Process NewExplorerCompanion -ErrorAction SilentlyContinue | Stop-Process -Force
 Stop-Process -Id $engine.Id -Force -ErrorAction SilentlyContinue
 Stop-Process -Id $mock.Id -Force -ErrorAction SilentlyContinue

@@ -643,7 +643,7 @@ impl ThreeMfPart {
 }
 
 /// XML's five escapes, for names.
-fn unescape(s: &str) -> String {
+pub(crate) fn unescape(s: &str) -> String {
     s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
 }
 
@@ -663,27 +663,27 @@ fn hex_color(s: Option<&str>) -> Option<u32> {
 
 /// Just enough XML for 3MF: each tag's name (without its namespace prefix), its attributes, and
 /// whether it ends an element or closes itself.
-struct Tag<'a> {
-    name: &'a str,
-    end: bool,
-    closed: bool,
+pub(crate) struct Tag<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) end: bool,
+    pub(crate) closed: bool,
     attrs: Vec<(&'a str, &'a str)>,
 }
 
 impl<'a> Tag<'a> {
     /// An attribute by name; a prefixed one ("p:path") also answers to its plain name.
-    fn attr(&self, k: &str) -> Option<&'a str> {
+    pub(crate) fn attr(&self, k: &str) -> Option<&'a str> {
         self.attrs.iter().find(|(n, _)| *n == k || n.rsplit(':').next() == Some(k)).map(|(_, v)| *v)
     }
 }
 
-struct Tags<'a> {
+pub(crate) struct Tags<'a> {
     s: &'a str,
     i: usize,
 }
 
 impl<'a> Tags<'a> {
-    fn new(s: &'a str) -> Self {
+    pub(crate) fn new(s: &'a str) -> Self {
         Tags { s, i: 0 }
     }
 }

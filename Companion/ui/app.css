@@ -750,3 +750,93 @@ label.dfile input{width:16px;height:16px;accent-color:#007AFF;flex-shrink:0}
 .pcv .dxdot{width:10px;height:10px;border-radius:50%;flex:none;box-shadow:0 0 0 1px rgba(18,34,59,.2)}
 .pcv .dxname{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .pcv .dxn{color:#8a96a8;font-variant-numeric:tabular-nums}
+
+/* ===== Build 70: Layout — Normal or Compact =====
+   The Layout button sits beside the window buttons in both layouts; the columns header and the row columns
+   only show in Compact. Compact rules use !important because the pages keep their sizes in inline styles. */
+.lay{display:flex;align-items:center;gap:0;margin:4px 10px 0 0;height:24px;padding:2px;border-radius:999px;background:rgba(118,118,128,.14);box-sizing:border-box}
+.caps .lay button{width:auto;height:20px;padding:0 9px;border-radius:999px;font:600 11px Inter,sans-serif;color:#5b6678;gap:4px;background:transparent}
+.caps .lay button:hover{background:rgba(255,255,255,.5);color:#1D1D1F}
+.caps .lay button[aria-pressed="true"]{background:#fff;color:#0065DC;box-shadow:0 1px 3px rgba(0,0,0,.12)}
+.rc,.rhead{display:none}
+#aLayC:checked~.pill{transform:translateX(112px)}
+html.compact aside.glass{width:56px!important;padding:8px 0 10px!important;align-items:center;gap:4px!important}
+html.compact aside.glass>div:first-child{padding:2px 0 10px!important;justify-content:center}
+html.compact aside.glass>div:first-child>div{display:none}
+html.compact .applogo{width:28px;height:28px}
+html.compact .nav{width:40px;height:36px;padding:0!important;justify-content:center;gap:0!important;font-size:0!important;border-radius:10px}
+html.compact .navind{left:8px!important;right:8px!important;height:36px!important;border-radius:10px!important}
+html.compact aside.glass>div:last-child{width:40px;height:24px;margin-top:6px!important;padding:0!important;justify-content:center;font-size:0!important;border-radius:8px!important;gap:0!important}
+html.compact aside.glass>div:last-child .swap{display:none}
+html.compact .drag{display:none}
+html.compact .pg>main{padding:0 8px 8px!important;gap:8px!important}
+html.compact .pg>main>.rise:first-child{display:flex!important;align-items:center;justify-content:flex-start!important;flex-wrap:wrap;gap:8px;min-height:32px;padding-right:300px;box-sizing:border-box}
+html.compact .pg>main>.rise:first-child h1{font-size:16px!important;letter-spacing:-0.01em!important;white-space:nowrap}
+html.compact .pg>main>.rise:first-child p{display:none}
+html.compact .pg>main>.rise:first-child>div:not(.tools){margin:0!important}
+html.compact .pg>main>.rise:first-child .tools{flex:1 1 auto;gap:6px;flex-wrap:nowrap;min-width:0;animation:none}
+html.compact .pg .btn{height:30px!important;padding:0 12px!important;font-size:13px!important}
+html.compact .pg .btn.sm{height:28px!important;padding:0 10px!important;font-size:12px!important}
+html.compact .sel2{height:30px!important;min-width:0!important;font-size:12px!important}
+html.compact .search{height:30px!important;min-width:110px;flex:1 1 140px}
+html.compact .field{height:30px}
+html.compact .seg label,html.compact .seg .pill{width:84px;height:24px;font-size:12px}
+html.compact #segTabs:checked~.pill,html.compact #segAppear:checked~.pill,html.compact #aLayC:checked~.pill{transform:translateX(84px)}
+html.compact #segSounds:checked~.pill{transform:translateX(168px)}
+html.compact #segAbout:checked~.pill{transform:translateX(252px)}
+html.compact .card{border-radius:12px!important}
+html.compact .pane{border-radius:12px!important}
+html.compact section.card:not(.pane):not(.mcard){padding:8px 10px!important;gap:8px!important}
+html.compact .pin{padding:8px;gap:6px}
+html.compact .mrow{min-height:38px!important;padding:6px 14px!important;font-size:13px}
+html.compact .row{height:28px!important;gap:10px;padding:0 8px!important;font-size:13px!important;border-radius:8px!important}
+html.compact .row>div:first-child{width:22px!important}
+html.compact .row>div:first-child>*{transform:scale(.58);transform-origin:center}
+html.compact .row .meta{display:none}
+html.compact .rc{display:block;flex:none;font-size:12px;color:#6E6E73;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+html.compact .rdate{width:118px}html.compact .rtype{width:86px}html.compact .rsize{width:70px;text-align:right}
+html.compact .rwide{width:274px}
+html.compact .rhead{display:flex;align-items:center;gap:10px;height:22px;padding:0 8px 0 40px;font-size:11px;font-weight:600;color:#8a96a8;border-bottom:1px solid rgba(18,34,59,.08);flex-shrink:0}
+html.compact .rhead>span:first-child{flex:1}
+html.compact .rhead:not(:has(+ .list)){display:none}
+html.compact .drives{grid-auto-columns:max-content;gap:6px}
+html.compact .drive{flex-direction:row!important;align-items:center;height:30px;box-sizing:border-box;padding:0 12px!important;gap:8px!important;border-radius:999px!important}
+html.compact .drive>div:first-child span{font-size:13px!important}
+html.compact .drive>div:first-child svg{width:16px;height:16px}
+html.compact .drive>div:nth-child(2){width:38px;height:4px!important;flex:none}
+html.compact .drive .bar{height:4px!important}
+html.compact .drive[data-free] .meta{display:none}
+html.compact .drive[data-free]::after{content:attr(data-free);font-size:12px;color:#6E6E73;white-space:nowrap}
+html.compact .drive .meta{font-size:12px}
+html.compact .drive:hover{transform:none}
+html.compact .pgrid{grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:6px}
+html.compact .pgrid .thumb{border-radius:10px}
+html.compact .thumb{border-radius:10px}
+html.compact .grid{gap:6px!important}
+
+/* Build 70: the Print panel of a 3MF file (beside the 3D view, where the Parts panel sits). */
+.pcv .m3print{position:absolute;right:12px;top:12px;bottom:12px;width:286px;z-index:2;display:flex;flex-direction:column;gap:8px;padding:12px;border-radius:14px;background:rgba(255,255,255,.96);border:1px solid rgba(18,34,59,.12);box-shadow:0 10px 30px rgba(18,34,59,.16);color:#12223b;box-sizing:border-box}
+.pcv .m3print[hidden]{display:none}
+.pcv .m3print:not([hidden])~canvas.m3globe{right:312px}
+.pcv .m3pbody{flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:6px;font-size:13px}
+.pcv .m3pbody h4{margin:8px 0 2px;font-size:12px;font-weight:700;color:#5b6678;text-transform:uppercase;letter-spacing:.04em}
+.pcv .m3kv{display:flex;justify-content:space-between;gap:10px;padding:3px 0;border-bottom:1px solid rgba(18,34,59,.06)}
+.pcv .m3kv span{color:#5b6678}.pcv .m3kv b{font-weight:600;text-align:right}
+.pcv .m3pl{display:flex;flex-direction:column;gap:4px;font-size:12px;color:#5b6678}
+.pcv .m3pl .sel2{height:32px;width:100%;min-width:0;font-size:12px}
+.pcv .m3chk{display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer}
+.pcv .m3pnote{font-size:12px;color:#5b6678;line-height:1.4}
+.pcv .m3pnote.warn{color:#b25000;font-weight:600}
+.pcv .m3pnote[hidden]{display:none}
+.pcv .m3plates{display:flex;flex-direction:column;gap:4px}
+.pcv .m3plate{all:unset;display:flex;align-items:center;gap:10px;padding:6px;border-radius:10px;cursor:pointer;border:1px solid transparent}
+.pcv .m3plate:hover{background:rgba(0,101,220,.06)}
+.pcv .m3plate.on{background:rgba(0,101,220,.1);border-color:rgba(0,101,220,.35)}
+.pcv .m3plate img,.pcv .m3pimg{width:44px;height:44px;border-radius:8px;object-fit:cover;background:#e8eef6;flex:none}
+.pcv .m3pimg.all{background:repeating-linear-gradient(45deg,#e8eef6 0 6px,#dbe4f0 6px 12px)}
+.pcv .m3plate>span:last-child{display:flex;flex-direction:column;min-width:0}
+.pcv .m3plate b{font-size:13px;display:flex;align-items:center;gap:4px}
+.pcv .m3plate small{font-size:11px;color:#5b6678;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pcv .m3prow{display:flex;align-items:center;gap:8px;padding:2px 0}
+.pcv .m3prow small{margin-left:auto;color:#8a96a8;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:130px}
+.pcv .m3sw{width:12px;height:12px;border-radius:50%;flex:none;box-shadow:0 0 0 1px rgba(18,34,59,.2);display:inline-block}

@@ -162,7 +162,7 @@ document.addEventListener("pointerdown", () => { if (AC && AC.state === "suspend
 
 
 /* ================= APPEARANCE ================= */
-const DEF_A = { transp: true, glass: 1, tint: 0.56, anim: true, reduce: false, click1: false };
+const DEF_A = { transp: true, glass: 1, tint: 0.56, anim: true, reduce: false, click1: false, compact: false };
 let A = { ...DEF_A };
 const sysReduce = matchMedia("(prefers-reduced-motion: reduce)");
 function applyA() {
@@ -171,6 +171,26 @@ function applyA() {
   H.style.setProperty("--g", A.glass); H.style.setProperty("--tint", A.tint);
   H.classList.toggle("noanim", !A.anim);
   H.classList.toggle("rm", A.anim && (A.reduce || sysReduce.matches));
+  applyLayout();
+}
+/* Build 70: Normal or Compact. Compact has a side bar of icons, the page title in the window bar with the page's
+   tools beside it, and one-line file rows with columns. The button beside the window buttons and Settings >
+   Appearance > Layout both switch it. */
+function applyLayout() {
+  const on = !!A.compact;
+  H.classList.toggle("compact", on);
+  document.querySelectorAll("#lay [data-lay]").forEach(b => b.setAttribute("aria-pressed", String((b.dataset.lay === "1") === on)));
+  const r = document.getElementById(on ? "aLayC" : "aLayN"); if (r) r.checked = true;
+  // The page title row takes the window bar's place, so it is where the window is dragged from.
+  document.querySelectorAll(".pg>main>.rise:first-child").forEach(h => h.setAttribute("data-tauri-drag-region", ""));
+  // Photos and iPhone Files: their tools sit beside the title in Compact, under it in Normal.
+  for (const id of ["phTools", "fiTools"]) {
+    const t = document.getElementById(id); if (!t) continue;
+    const head = t.closest("main") && t.closest("main").firstElementChild; if (!head || head === t) continue;
+    if (on && t.parentElement !== head) head.appendChild(t);
+    else if (!on && t.parentElement === head) head.after(t);
+  }
+  if (applyLayout.nav) requestAnimationFrame(applyLayout.nav); // set once the side bar is ready (below)
 }
 applyA();
 let saveT = 0;
@@ -232,6 +252,7 @@ function placeNav(animate = true) {
   navind.style.transform = `translateY(${a.offsetTop}px)`;
   if (!animate) { navind.offsetWidth; navind.style.transition = ""; }
 }
+applyLayout.nav = () => placeNav(false);
 const firstShow = {}, onShow = {};
 function go(name, quiet) {
   if (name === cur || !pages[name]) return;
@@ -268,6 +289,9 @@ const chip = $("h2 + span", devCard); chip.classList.add("swap");
 const [btnUsb, btnDisc] = $$(".btn", devCard).filter(b => b.id !== "pinGo");
 [btnUsb, btnDisc].forEach(b => { const t = [...b.childNodes].find(n => n.nodeType === 3 && n.textContent.trim()); const s = document.createElement("span"); s.className = "swap"; s.textContent = t.textContent.trim(); t.replaceWith(s); });
 const pill = aside.lastElementChild; const pillTxt = (() => { const t = [...pill.childNodes].find(n => n.nodeType === 3 && n.textContent.trim()); const s = document.createElement("span"); s.className = "swap"; s.textContent = t.textContent.trim(); t.replaceWith(s); return s; })();
+// Build 70: Compact shows only the dot, so the words show on hover.
+const pillTitle = () => { pill.title = pillTxt.textContent.trim(); };
+pillTitle(); new MutationObserver(pillTitle).observe(pillTxt, { childList: true, characterData: true, subtree: true });
 // While something transfers, the pill shows it (name, %, time left and a thin bar); a click opens Home (build 56).
 let pillConn = pillTxt.textContent, pillBusy = false;
 const pillStat = document.createElement("span"); pillStat.className = "pstat"; pillStat.hidden = true; pill.appendChild(pillStat);
@@ -684,7 +708,18 @@ function rowHTML(it, i) {
   let ic = typeIcon(it.name, it.dir, 36);
   if (it.path && thumbable(it)) ic = `<span class="rthumb ph${ext(it.name) === "pdf" ? " tpdf" : ""}" data-i="${i}">${ic}</span>`;
   const st = i < 30 ? `animation-delay: ${(i * 0.025).toFixed(3)}s` : "animation: none";
-  return `<div class="row" draggable="true" data-i="${i}" style="${st}"><div style="width: 36px; display: flex; justify-content: center; flex-shrink: 0">${ic}</div><div style="min-width: 0; flex-grow: 1"><div style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500">${esc(it.name)}</div><div class="meta">${esc(metaOf(it))}</div></div></div>`;
+  return `<div class="row" draggable="true" data-i="${i}" style="${st}"><div style="width: 36px; display: flex; justify-content: center; flex-shrink: 0">${ic}</div><div style="min-width: 0; flex-grow: 1"><div style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500">${esc(it.name)}</div><div class="meta">${esc(metaOf(it))}</div></div>${rowCols(it)}</div>`;
+}
+// Build 70: the columns that Compact shows in place of the second line (hidden in Normal).
+const RHEAD = `<div class="rhead" aria-hidden="true"><span>Name</span><span class="rc rdate">Date modified</span><span class="rc rtype">Type</span><span class="rc rsize">Size</span></div>`;
+function typeName(it) {
+  if (it.dir) return "Folder";
+  const e = ext(it.name);
+  return e ? e.toUpperCase() + " file" : "File";
+}
+function rowCols(it) {
+  if (it.note || it.place) return `<span class="rc rwide">${esc(metaOf(it))}</span>`;
+  return `<span class="rc rdate">${esc(fmtDate(it.mtime) || "")}</span><span class="rc rtype">${esc(typeName(it))}</span><span class="rc rsize">${it.dir ? "" : esc(fmtSize(it.size) || "")}</span>`;
 }
 function metaOf(it) {
   if (it.note) return (it.ocr ? "Text in picture · " : "") + "in " + it.note;
@@ -774,6 +809,7 @@ function paneLabel(p) { const c = crumbsOf(p.path); return c[c.length - 1].label
 function setupPane(el, kind, path) {
   const pin = $(".pin", el), bar = pin.firstElementChild, ibs = $$(".ib", bar);
   const p = { el, pin, kind, path, hist: [], items: [], view: [], crumbs: bar.children[2], search: $("input", pin), body: pin.lastElementChild, back: ibs[0], up: ibs[1], more: ibs[2], tab: null, seq: 0, scroll: {}, sort: { key: "name", desc: false }, cols: null, ocr: false };
+  p.body.insertAdjacentHTML("beforebegin", RHEAD);
   // Build 61: a "Text in pictures" switch inside the search box; when it's on, search also reads the words in pictures.
   p.ocrBtn = document.createElement("button"); p.ocrBtn.type = "button"; p.ocrBtn.className = "ocrb";
   p.ocrBtn.title = "Also find words written inside pictures"; p.ocrBtn.innerHTML = `<i aria-hidden="true"></i>Text in pictures`;
@@ -926,6 +962,7 @@ function renderDrives() {
     $("span", c).textContent = d.name;
     const bar = $(".bar", c); bar.style.width = pct + "%"; bar.style.backgroundColor = color;
     $(".meta", c).textContent = d.total ? `${fmtSize(used)} used of ${fmtSize(d.total)}` : "Not ready";
+    c.dataset.free = d.total ? `${fmtSize(d.free)} free` : "Not ready"; c.title = $(".meta", c).textContent;
     return c.outerHTML;
   }).join("");
   const box = document.createElement("div"); box.innerHTML = drvTpl[3]; const ic = box.firstElementChild;
@@ -1723,13 +1760,16 @@ function appearUI() {
 }
 $("#aTransp", sp).addEventListener("change", e => { A.transp = e.target.checked; applyA(); appearUI(); saved(); });
 $("#aClick", sp).addEventListener("change", e => { A.click1 = e.target.checked; saved(); });
+function setLayout(on) { if (!!A.compact === on) return; A.compact = on; applyLayout(); saved(); sfx("sel"); }
+$("#aLay", sp).addEventListener("change", e => setLayout(e.target.id === "aLayC"));
+$("#lay").addEventListener("click", e => { const b = e.target.closest("[data-lay]"); if (b) setLayout(b.dataset.lay === "1"); });
 $("#aAnim", sp).addEventListener("change", e => { A.anim = e.target.checked; applyA(); appearUI(); saved(); });
 $("#aReduce", sp).addEventListener("change", e => { A.reduce = e.target.checked; applyA(); saved(); });
 $("#aGlass", sp).addEventListener("input", e => { A.glass = e.target.value / 100; rangeFill(e.target); applyA(); });
 $("#aTint", sp).addEventListener("input", e => { A.tint = e.target.value / 100; rangeFill(e.target); applyA(); });
 ["#aGlass", "#aTint"].forEach(s => $(s, sp).addEventListener("change", saved));
 $("#apReset", sp).addEventListener("click", async () => {
-  if (!(await confirmDlg("Restore the default appearance?", "Transparency, glass, tint, animations and double click to open go back to their first settings.", "Restore"))) return;
+  if (!(await confirmDlg("Restore the default appearance?", "Transparency, glass, tint, animations, the layout and double click to open go back to their first settings.", "Restore"))) return;
   A = { ...DEF_A }; applyA(); appearUI(); saved(); toast("ok", "Appearance restored to the defaults");
 });
 sysReduce.addEventListener && sysReduce.addEventListener("change", () => { applyA(); appearUI(); });
@@ -1812,7 +1852,10 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) { st
     if (UIS.openCut && typeof UIS.openCut === "object") PV.testCut = UIS.openCut;
     // Build 69: and a layer, sheet, Layers list, ruler or 3D for G-code and DXF (openPlan).
     if (UIS.openPlan && typeof UIS.openPlan === "object") PV.testPlan = UIS.openPlan;
-    delete UIS.openOnStart; delete UIS.openCut; delete UIS.openPlan; persist(); openPcViewer({ view: [it] }, it);
+    // Build 70: the Print panel of a 3MF (openPrint: plate, bed) and a drag on the axis globe (openGlobe: dx, dy).
+    if (UIS.openPrint && typeof UIS.openPrint === "object") PV.testPrint = UIS.openPrint;
+    if (UIS.openGlobe && typeof UIS.openGlobe === "object") PV.testGlobe = UIS.openGlobe;
+    delete UIS.openOnStart; delete UIS.openCut; delete UIS.openPlan; delete UIS.openPrint; delete UIS.openGlobe; persist(); openPcViewer({ view: [it] }, it);
   }
 })();
 // The window calls this when it is started again with --page. A page asked for while the window is
@@ -2670,15 +2713,17 @@ const M3_ICON = {
   measure: '<path d="M3 17L17 3l4 4L7 21z"/><path d="M7 13l2 2M10 10l2 2M13 7l2 2"/>',
   cut: '<path d="M4 20L20 4"/><rect x="3" y="3" width="18" height="18" rx="3"/>',
   views: '<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/>',
-  parts: '<rect x="3" y="4" width="7" height="7" rx="1.5"/><rect x="14" y="13" width="7" height="7" rx="1.5"/><path d="M6.5 11v5.5H14"/>'
+  parts: '<rect x="3" y="4" width="7" height="7" rx="1.5"/><rect x="14" y="13" width="7" height="7" rx="1.5"/><path d="M6.5 11v5.5H14"/>',
+  print: '<path d="M6 9V3h12v6"/><rect x="3" y="9" width="18" height="8" rx="2"/><path d="M7 14h10v7H7z"/>'
 };
 const m3btn = (t, label) => `<button class="m3b" data-t="${t}"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${M3_ICON[t]}</svg>${label}</button>`;
-function m3html(hasParts, scad) {
+function m3html(hasParts, scad, print) {
   return `<canvas class="m3gl"></canvas><canvas class="m3ov"></canvas>
-<div class="m3tools">${m3btn("measure", "Measure")}${m3btn("cut", "Section cut")}${m3btn("views", "Views")}${hasParts ? m3btn("parts", "Parts") : ""}${scad ? '<span class="m3gap"></span>' + scadButtons(true) : ""}</div>${scad ? '<div class="m3menu" data-m="export" hidden><button data-x="step">STEP file (.step)</button><button data-x="stp">STEP file (.stp)</button><button data-x="stl">STL file (.stl)</button></div>' : ""}
+<div class="m3tools">${m3btn("measure", "Measure")}${m3btn("cut", "Section cut")}${m3btn("views", "Views")}${hasParts ? m3btn("parts", "Parts") : ""}${print ? m3btn("print", "Print") : ""}${scad ? '<span class="m3gap"></span>' + scadButtons(true) : ""}</div>${scad ? '<div class="m3menu" data-m="export" hidden><button data-x="step">STEP file (.step)</button><button data-x="stp">STEP file (.stp)</button><button data-x="stl">STL file (.stl)</button></div>' : ""}
 <div class="m3menu" data-m="cut" hidden><button data-cut="-1">Off</button><button data-cut="0">Cut along X</button><button data-cut="1">Cut along Y</button><button data-cut="2">Cut along Z</button></div>
 <div class="m3menu" data-m="views" hidden><button data-v="iso">Isometric (Fit)</button><button data-v="top">Top</button><button data-v="front">Front</button><button data-v="right">Right</button><button data-v="left">Left</button><button data-v="back">Back</button><button data-v="bottom">Bottom</button></div>
 <div class="m3parts" hidden><b>Parts</b><div class="m3tree"></div><div class="m3pa"><button class="btn gray sm" data-p="hide">Hide selected</button><button class="btn gray sm" data-p="iso">Isolate selected</button><button class="btn gray sm" data-p="all">Show all</button></div></div>
+${print ? '<div class="m3print" hidden><b>Print</b><div class="m3pbody"><div class="m3pnote">Reading the print settings…</div></div></div>' : ""}
 <canvas class="m3globe" title="Drag to turn the model. Click an axis to look along it." aria-label="Axis globe"></canvas>
 <div class="m3bottom"><div class="m3card m3meas" hidden><div class="m3modes"><button data-mode="0">Point</button><button data-mode="1">Face</button><button data-mode="2">Circle</button><button data-mode="3">Edge</button></div><div class="m3stat"></div></div><div class="m3card m3sel" hidden></div><div class="m3card m3cut" hidden><span class="m3cutl"></span>${hasParts ? '<div class="m3modes m3who"><button data-who="0">All parts</button><button data-who="1">Selected part</button></div>' : ""}<input type="range" min="0" max="1000" value="500" aria-label="Where to cut"><button class="btn gray sm" data-cut="-1">Off</button></div></div>`;
 }
@@ -2693,18 +2738,97 @@ async function show3d(path, it, my) {
   if (my !== PV.seq) return;
   let m;
   try { m = parseModel(buf); } catch (e) { PV.g3 = null; pvMsg("The model couldn't be read."); return; }
-  const wrap = document.createElement("div"); wrap.className = "m3wrap"; wrap.innerHTML = m3html(m.parts.length > 0);
+  const is3mf = ext(it.name) === "3mf";
+  const wrap = document.createElement("div"); wrap.className = "m3wrap"; wrap.innerHTML = m3html(m.parts.length > 0, false, is3mf);
   const cv = $("canvas.m3gl", wrap);
   const gl = cv.getContext("webgl2", { antialias: true, alpha: true, premultipliedAlpha: true, stencil: true });
   if (!gl) { PV.g3 = null; pvMsg("This PC's graphics can't show 3D here. Use Open with Windows."); return; }
   pvBody.className = "vbody pv3dstage"; pvBody.innerHTML = ""; pvBody.appendChild(wrap);
   // OBJ files usually have Y up; the others Z up (as in the iPhone app).
   PV.g3 = view3d(wrap, cv, gl, m, ext(it.name) === "obj");
+  if (is3mf) printPanel3mf(wrap, PV.g3, path, my);
+  if (PV.testGlobe) { const g = PV.testGlobe; PV.testGlobe = null; PV.g3.globeDrag(+g.dx || 0, +g.dy || 0); }
   const s = m.size;
   pv3dSize.textContent = `${m3n(s[0])} × ${m3n(s[1])} × ${m3n(s[2])} mm · ${m.tris.length / 9 >= 1000 ? Math.round(m.tris.length / 9000) + "k" : m.tris.length / 9} triangles` + (m.noEdges ? " · edges hidden (very detailed)" : "");
   pv3d.hidden = false;
 }
 const m3n = v => v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2);
+/* Build 70: the Print panel of a 3MF file. It reads what the slicer saved (printer, plates, filaments, print
+   settings, and print time and weight once a plate is sliced) and shows the bed under the model at its real size,
+   with a 1 cm grid. Another printer's bed can be shown for a look; the file itself is never changed. */
+const BEDS = [
+  { id: "a1mini", name: "Bambu Lab A1 mini", w: 180, d: 180, h: 180 },
+  { id: "a1", name: "Bambu Lab A1", w: 256, d: 256, h: 256 },
+  { id: "p1", name: "Bambu Lab P1P / P1S", w: 256, d: 256, h: 256 },
+  { id: "x1", name: "Bambu Lab X1 / X1 Carbon / X1E", w: 256, d: 256, h: 256 },
+  { id: "h2d", name: "Bambu Lab H2D", w: 350, d: 320, h: 325 }
+];
+async function printPanel3mf(wrap, v3, path, my) {
+  const panel = $(".m3print", wrap), body = panel && $(".m3pbody", panel); if (!body) return;
+  let info;
+  try { info = await api(`/_nx_ui/pc/3mf-info?path=${q(path)}`); }
+  catch (e) { if (my === PV.seq) body.innerHTML = `<div class="m3pnote">${esc(e.message)}</div>`; return; }
+  if (my !== PV.seq || PV.g3 !== v3) return;
+  const pr = info.printer || {}, own = pr.bed, plates = info.plates || [];
+  const st = { plate: 0, bed: own ? "file" : (BEDS.find(b => (pr.model || "").includes(b.name.replace("Bambu Lab ", "")))?.id || "a1"), show: true, grid: true };
+  const bedSize = () => st.bed === "file" && own ? own : BEDS.find(b => b.id === st.bed) || BEDS[1];
+  const fmtT = s => s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.round(s % 3600 / 60)} min` : `${Math.max(1, Math.round(s / 60))} min`;
+  const sw = c => `<span class="m3sw" style="background:${/^#[0-9a-f]{6,8}$/i.test(c || "") ? c.slice(0, 7) : "#c8c8c8"}"></span>`;
+  const bedOpts = (own ? [`<option value="file">${esc(pr.model || "This file's printer")} · ${m3n(own.w)} × ${m3n(own.d)} mm</option>`] : [])
+    .concat(BEDS.map(b => `<option value="${b.id}">${esc(b.name)} · ${b.w} × ${b.d} mm</option>`)).join("");
+  const plateRow = (p, i) => {
+    const extra = [p.objects?.length ? p.objects.slice(0, 3).join(", ") + (p.objects.length > 3 ? ` and ${p.objects.length - 3} more` : "") : "", p.time ? fmtT(p.time) : "", p.weight ? `${m3n(p.weight)} g` : ""].filter(Boolean).join(" · ");
+    return `<button class="m3plate" data-pl="${i}">${p.picture ? `<img src="/_nx_ui/pc/3mf-pic?path=${q(path)}&plate=${p.n}" alt="">` : '<span class="m3pimg"></span>'}<span><b>Plate ${p.n}${p.name ? " · " + esc(p.name) : ""}${(p.filaments || []).map(f => sw(f.color)).join("")}</b><small>${esc(extra || "Nothing on it")}</small></span></button>`;
+  };
+  const fil = (info.filaments || []).filter(f => f.color || f.type).map(f => `<div class="m3prow">${sw(f.color)}<span>${f.n}. ${esc(f.type || "Filament")}</span><small>${esc(f.name || "")}</small></div>`).join("");
+  const sets = (info.settings || []).map(([k, val]) => `<div class="m3kv"><span>${esc(k)}</span><b>${esc(val)}</b></div>`).join("");
+  body.innerHTML = `<div class="m3psec"><div class="m3kv"><span>Printer</span><b>${esc(pr.model || pr.preset || "Not saved in the file")}</b></div>${pr.nozzle ? `<div class="m3kv"><span>Nozzle</span><b>${esc(pr.nozzle)}</b></div>` : ""}${info.slicer ? `<div class="m3kv"><span>Made with</span><b>${esc(info.slicer)}</b></div>` : ""}</div>
+<label class="m3pl">Show on the bed of<select class="sel2" data-bed>${bedOpts}</select></label>
+<div class="m3pnote" data-bednote></div>
+<label class="m3chk"><input type="checkbox" data-show checked> Show the bed</label><label class="m3chk"><input type="checkbox" data-grid checked> 1 cm grid</label>
+<h4>Plates</h4><div class="m3plates">${plates.length > 1 ? '<button class="m3plate" data-pl="-1"><span class="m3pimg all"></span><span><b>All plates</b><small>' + plates.length + ' plates</small></span></button>' : ""}${plates.map(plateRow).join("")}</div>
+${info.sliced ? "" : '<div class="m3pnote">Print time and weight show for sliced files only. Slice and save the project in Bambu Studio or OrcaSlicer to see them here.</div>'}
+${fil ? `<h4>Filaments</h4>${fil}` : ""}
+<h4>Print settings</h4>${sets || '<div class="m3pnote">This file has no print settings saved in it.</div>'}`;
+  const bedSel = $("[data-bed]", body); bedSel.value = st.bed;
+  // Bambu Studio puts plate n of a project in a grid: columns side by side, rows going toward -Y, 1/5 of a bed apart.
+  const cols = Math.max(1, Math.ceil(Math.sqrt(plates.length || 1)));
+  const fileRect = i => own ? { x: own.x + (i % cols) * own.w * 1.2, y: own.y - Math.floor(i / cols) * own.d * 1.2, w: own.w, d: own.d } : null;
+  const inside = (b, box) => { const cx = (box.lo[0] + box.hi[0]) / 2, cy = (box.lo[1] + box.hi[1]) / 2; return cx >= b.x && cx <= b.x + b.w && cy >= b.y && cy <= b.y + b.d; };
+  const place = (i, box) => {
+    // The file's own plate where its objects are on it; another printer's bed, or no plate data: centred under them.
+    const fr = fileRect(i), size = bedSize();
+    const mid = fr && inside(fr, box) ? [fr.x + fr.w / 2, fr.y + fr.d / 2] : [(box.lo[0] + box.hi[0]) / 2, (box.lo[1] + box.hi[1]) / 2];
+    if (st.bed === "file" && fr && inside(fr, box)) return fr;
+    return { x: mid[0] - size.w / 2, y: mid[1] - size.d / 2, w: size.w, d: size.d };
+  };
+  function apply() {
+    const one = st.plate >= 0 && plates[st.plate];
+    v3.showItems(one && one.items && one.items.length && info.items > 1 ? one.items : null);
+    const box = v3.shownBox(), z = Math.abs(box.lo[2]) < 1 ? 0 : box.lo[2];
+    let beds = [];
+    if (st.show) {
+      if (one || plates.length <= 1) beds = [place(Math.max(0, st.plate), box)];
+      // All plates: a bed under each plate's own objects.
+      else beds = plates.map((p, i) => p.items && p.items.length && info.items > 1 ? place(i, v3.boxOf(p.items)) : fileRect(i)).filter(Boolean);
+    }
+    v3.setBeds(beds, st.grid, z);
+    const size = bedSize(), span = [box.hi[0] - box.lo[0], box.hi[1] - box.lo[1], box.hi[2] - box.lo[2]];
+    const big = (one || plates.length <= 1) && (span[0] > size.w + 0.5 || span[1] > size.d + 0.5 || (size.h && span[2] > size.h + 0.5));
+    const note = $("[data-bednote]", body);
+    note.textContent = big ? `This is bigger than the ${m3n(size.w)} × ${m3n(size.d)}${size.h ? " × " + m3n(size.h) : ""} mm space of this printer.` : st.bed === "file" ? "" : "Only for a look. The file keeps its own printer.";
+    note.classList.toggle("warn", !!big); note.hidden = !note.textContent;
+    $$(".m3plate", body).forEach(b => b.classList.toggle("on", +b.dataset.pl === st.plate || (plates.length <= 1 && +b.dataset.pl === 0)));
+  }
+  st.plate = plates.length > 1 ? -1 : 0;
+  bedSel.addEventListener("change", () => { st.bed = bedSel.value; apply(); });
+  $("[data-show]", body).addEventListener("change", e => { st.show = e.target.checked; apply(); });
+  $("[data-grid]", body).addEventListener("change", e => { st.grid = e.target.checked; v3.grid(st.grid); });
+  $(".m3plates", body).addEventListener("click", e => { const b = e.target.closest("[data-pl]"); if (!b) return; st.plate = +b.dataset.pl; apply(); });
+  apply();
+  // Test hook: open the panel on a plate (-1: all) and a bed.
+  if (PV.testPrint) { const t = PV.testPrint; PV.testPrint = null; if (typeof t.plate === "number") st.plate = t.plate; if (t.bed) { st.bed = t.bed; bedSel.value = t.bed; } apply(); $('[data-t="print"]', wrap)?.click(); }
+}
 function parseModel(buf) {
   const d = new DataView(buf), u = o => d.getUint32(o, true), i32 = o => d.getInt32(o, true);
   if (buf.byteLength < 28 || String.fromCharCode(d.getUint8(0), d.getUint8(1), d.getUint8(2), d.getUint8(3)) !== "NXM2") throw new Error("bad");
@@ -2747,10 +2871,43 @@ function view3d(wrap, cv, gl, m, yUp) {
   const buf = a => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, a, gl.STATIC_DRAW); return b; };
   const bt = m.tris.length ? buf(m.tris) : null, bl = m.lines.length ? buf(m.lines) : null;
   let bp = null, patchFloats = 0, patchCut = 1, bq = null;
+  // Build 70: the printer bed under a 3MF file (outline, then the 1 cm grid, then the plate itself as two triangles).
+  let bb = null, bed = null;
   const c = [(m.lo[0] + m.hi[0]) / 2, (m.lo[1] + m.hi[1]) / 2, (m.lo[2] + m.hi[2]) / 2];
-  const r = Math.max(1e-6, Math.hypot(m.size[0], m.size[1], m.size[2]) / 2), fov = 35 * Math.PI / 180;
+  let r = Math.max(1e-6, Math.hypot(m.size[0], m.size[1], m.size[2]) / 2); const fov = 35 * Math.PI / 180;
   const ISO = { az: -Math.PI / 4, el: Math.PI / 6 };
-  const cam = { az: ISO.az, el: ISO.el, dist: 1, px: 0, py: 0 };
+  /* Build 70: the camera keeps its own direction (d, from the middle toward the eye) and up (u), in a frame where
+     the third axis is up, so it can turn over the top and bottom like the iPhone's globe (AxisGlobe trackball).
+     az/el still name the fixed views. */
+  const aeDir = (az, el) => [Math.cos(el) * Math.cos(az), Math.cos(el) * Math.sin(az), Math.sin(el)];
+  const aeUp = (az, el) => [-Math.sin(el) * Math.cos(az), -Math.sin(el) * Math.sin(az), Math.cos(el)];
+  const cam = { d: aeDir(ISO.az, ISO.el), u: aeUp(ISO.az, ISO.el), dist: 1, px: 0, py: 0 };
+  const camAE = () => ({ az: Math.atan2(cam.d[1], cam.d[0]), el: Math.asin(Math.max(-1, Math.min(1, cam.d[2]))) });
+  // Turns v around a unit axis by an angle (Rodrigues).
+  const turn = (v, a, t) => {
+    const co = Math.cos(t), si = Math.sin(t), k = (a[0] * v[0] + a[1] * v[1] + a[2] * v[2]) * (1 - co);
+    return [v[0] * co + (a[1] * v[2] - a[2] * v[1]) * si + a[0] * k, v[1] * co + (a[2] * v[0] - a[0] * v[2]) * si + a[1] * k, v[2] * co + (a[0] * v[1] - a[1] * v[0]) * si + a[2] * k];
+  };
+  const unit = v => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; };
+  const crs = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const dt3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  // Keeps d and u at right angles and of length 1 after many small turns.
+  const tidy = () => { cam.d = unit(cam.d); const k = dt3(cam.u, cam.d); cam.u = unit([cam.u[0] - cam.d[0] * k, cam.u[1] - cam.d[1] * k, cam.u[2] - cam.d[2] * k]); };
+  // The globe: free turning around the camera's own up and right, as on the iPhone (no stop at the top or bottom).
+  function trackball(dx, dy, k) {
+    const right = unit(crs(cam.u, cam.d));
+    cam.d = turn(cam.d, cam.u, -dx * k);
+    cam.d = turn(cam.d, right, -dy * k); cam.u = turn(cam.u, right, -dy * k); tidy();
+  }
+  // The model: turns around the model's up, and tips up or down without passing the top or bottom (as before).
+  function turntable(dx, dy, k) {
+    const Z = [0, 0, 1];
+    cam.d = turn(cam.d, Z, -dx * k); cam.u = turn(cam.u, Z, -dx * k);
+    const right = unit(crs(cam.u, cam.d)), nd = turn(cam.d, right, -dy * k), nu = turn(cam.u, right, -dy * k);
+    const was = Math.abs(cam.d[2]), now = Math.abs(nd[2]);
+    if (now <= Math.sin(1.55) || now < was) { cam.d = nd; cam.u = nu; }
+    tidy();
+  }
   const rgb = v => v === 0xFFFFFFFF ? [0.60, 0.71, 0.86] : [(v >> 16 & 255) / 255, (v >> 8 & 255) / 255, (v & 255) / 255];
   const fitDist = () => r / Math.sin(fov / 2) * 1.08;
   let raf = 0, live = true, glide = null;
@@ -2768,9 +2925,10 @@ function view3d(wrap, cv, gl, m, yUp) {
 
   /* The camera. */
   function mats(W, H) {
-    const ce = Math.cos(cam.el), a = cam.dist * ce * Math.cos(cam.az), b = cam.dist * ce * Math.sin(cam.az), up = cam.dist * Math.sin(cam.el);
-    const eye = yUp ? [c[0] + a, c[1] + up, c[2] - b] : [c[0] + a, c[1] + b, c[2] + up];
-    const mv = lookAt(eye, c, yUp ? [0, 1, 0] : [0, 0, 1]); mv[12] += cam.px; mv[13] += cam.py;
+    // From the up-is-third frame to the model's own (y up for some files).
+    const M = v => yUp ? [v[0], v[2], -v[1]] : v;
+    const o = M(cam.d), eye = [c[0] + o[0] * cam.dist, c[1] + o[1] * cam.dist, c[2] + o[2] * cam.dist];
+    const mv = lookAt(eye, c, M(cam.u)); mv[12] += cam.px; mv[13] += cam.py;
     const near = Math.max(cam.dist - r * 1.6, r * 0.002), pr = persp(fov, W / H, near, cam.dist + r * 1.6);
     return { mv, pr, W, H };
   }
@@ -3097,12 +3255,19 @@ function view3d(wrap, cv, gl, m, yUp) {
     const b = e.target.closest("[data-t]"); if (!b) return;
     const t = b.dataset.t;
     if (t === "measure") { closeMenus(); setMeasure(!ms.on); return; }
-    if (t === "parts") { closeMenus(); const p = $(".m3parts", wrap); p.hidden = !p.hidden; renderTree(); return; }
+    if (t === "parts") { closeMenus(); const p = $(".m3parts", wrap); p.hidden = !p.hidden; if (!p.hidden) printPanel(false); renderTree(); return; }
+    if (t === "print") { closeMenus(); const pp = $(".m3print", wrap); if (pp) printPanel(pp.hidden); return; }
     const mm = menus.find(x => x.dataset.m === t); if (!mm) return;
     const was = !mm.hidden;
     closeMenus(); mm.hidden = was;
     if (!was) mm.style.top = (b.offsetParent.offsetTop + b.offsetTop) + "px";
   });
+  // Build 70: the Print panel of a 3MF file sits where the Parts panel does, so one closes the other.
+  function printPanel(on) {
+    const pp = $(".m3print", wrap); if (!pp) return;
+    pp.hidden = !on; $('[data-t="print"]', wrap)?.classList.toggle("on", on);
+    if (on) { const p = $(".m3parts", wrap); if (p && !p.hidden) { p.hidden = true; renderTree(); } }
+  }
   function setCut(axis) {
     cutState.axis = axis; if (axis >= 0) { cutState.t = 0.5; slider.value = 500; }
     cutCard.hidden = axis < 0; $('[data-t="cut"]', wrap).classList.toggle("on", axis >= 0);
@@ -3129,8 +3294,14 @@ function view3d(wrap, cv, gl, m, yUp) {
   const VIEWS = { iso: ISO, top: { az: -Math.PI / 2, el: EL }, bottom: { az: -Math.PI / 2, el: -EL }, front: { az: -Math.PI / 2, el: 0 }, back: { az: Math.PI / 2, el: 0 }, right: { az: 0, el: 0 }, left: { az: Math.PI, el: 0 } };
   function view(name) {
     const to = VIEWS[name]; if (!to) return;
-    let daz = (to.az - cam.az) % (Math.PI * 2); if (daz > Math.PI) daz -= Math.PI * 2; if (daz < -Math.PI) daz += Math.PI * 2;
-    glide = { t0: performance.now(), from: { ...cam }, to: { az: cam.az + daz, el: to.el, dist: fitDist(), px: 0, py: 0 } };
+    glideTo(to.az, to.el);
+  }
+  // A short glide to a direction: the eye swings along the shortest way and the up settles to the view's up.
+  function glideTo(az, el) {
+    const td = aeDir(az, el), tu = aeUp(az, el);
+    let ax = crs(cam.d, td); const sn = Math.hypot(ax[0], ax[1], ax[2]), ang = Math.atan2(sn, dt3(cam.d, td));
+    ax = sn > 1e-9 ? ax.map(v => v / sn) : cam.u.slice();
+    glide = { t0: performance.now(), from: { d: cam.d.slice(), u: cam.u.slice(), dist: cam.dist, px: cam.px, py: cam.py }, to: { d: td, u: tu, dist: fitDist(), px: 0, py: 0 }, ax, ang };
     draw();
   }
   const fit = () => { glide = null; cam.dist = fitDist(); cam.px = cam.py = 0; draw(); };
@@ -3140,8 +3311,12 @@ function view3d(wrap, cv, gl, m, yUp) {
     raf = 0; if (!live) return;
     if (glide) {
       const k = Math.min(1, (performance.now() - glide.t0) / 380), e = 1 - Math.pow(1 - k, 3);
-      for (const key of ["az", "el", "dist", "px", "py"]) cam[key] = glide.from[key] + (glide.to[key] - glide.from[key]) * e;
-      if (k >= 1) glide = null; else draw();
+      for (const key of ["dist", "px", "py"]) cam[key] = glide.from[key] + (glide.to[key] - glide.from[key]) * e;
+      const g = glide; cam.d = turn(g.from.d, g.ax, g.ang * e);
+      const ru = turn(g.from.u, g.ax, g.ang * e); cam.u = [0, 1, 2].map(i => ru[i] * (1 - e) + g.to.u[i] * e);
+      if (Math.hypot(...cam.u) < 1e-6) cam.u = g.to.u.slice();
+      tidy();
+      if (k >= 1) { glide = null; cam.d = g.to.d.slice(); cam.u = g.to.u.slice(); } else draw();
     }
     const dpr = window.devicePixelRatio || 1, W = Math.max(1, cv.clientWidth), H = Math.max(1, cv.clientHeight), w = Math.round(W * dpr), h = Math.round(H * dpr);
     if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
@@ -3205,6 +3380,16 @@ function view3d(wrap, cv, gl, m, yUp) {
       const lo = U(pl, "cutOn");
       for (const g of m.lineGroups) if (shown(g.part)) { gl.uniform1i(lo, cutsPart(g.part) ? 1 : 0); gl.drawArrays(gl.LINES, g.start / 3, g.count / 3); }
     }
+    if (bb && bed) {
+      // The bed: a see-through plate, its edge, and the 1 cm grid when it is on. The section cut leaves it alone.
+      setup(pl); gl.uniform1i(U(pl, "cutOn"), 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, bb); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+      gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false); gl.depthFunc(gl.LEQUAL);
+      gl.uniform4fv(U(pl, "col4"), [0.42, 0.52, 0.66, 0.10]); gl.drawArrays(gl.TRIANGLES, bed.fill[0], bed.fill[1]);
+      if (bed.grid && bed.lines[1]) { gl.uniform4fv(U(pl, "col4"), [0.30, 0.40, 0.56, 0.30]); gl.drawArrays(gl.LINES, bed.lines[0], bed.lines[1]); }
+      gl.uniform4fv(U(pl, "col4"), [0.0, 0.40, 0.86, 0.85]); gl.drawArrays(gl.LINES, bed.edge[0], bed.edge[1]);
+      gl.disable(gl.BLEND); gl.depthMask(true); gl.depthFunc(gl.LESS);
+    }
     if (bp) {
       // A measured face: a see-through orange layer over it.
       setup(pl); gl.uniform4fv(U(pl, "col4"), [1, 0.58, 0, 0.38]); gl.uniform1i(U(pl, "cutOn"), cutOn && patchCut ? 1 : 0);
@@ -3266,9 +3451,7 @@ function view3d(wrap, cv, gl, m, yUp) {
     const h = yUp ? d[1] : d[2], flat = yUp ? [d[0], -d[2]] : [d[0], d[1]];
     let el = Math.asin(Math.max(-1, Math.min(1, h))), az = Math.atan2(flat[1], flat[0]);
     if (Math.abs(h) > 0.99) { el = Math.sign(h) * (Math.PI / 2 - 0.001); az = -Math.PI / 2; }
-    let daz = (az - cam.az) % (Math.PI * 2); if (daz > Math.PI) daz -= Math.PI * 2; if (daz < -Math.PI) daz += Math.PI * 2;
-    glide = { t0: performance.now(), from: { ...cam }, to: { az: cam.az + daz, el, dist: fitDist(), px: 0, py: 0 } };
-    draw();
+    glideTo(az, el);
   }
   if (gc) {
     let gd = null;
@@ -3277,8 +3460,8 @@ function view3d(wrap, cv, gl, m, yUp) {
       if (!gd) return; const dx = e.clientX - gd.x, dy = e.clientY - gd.y; gd.x = e.clientX; gd.y = e.clientY;
       if (!gd.far && Math.hypot(e.clientX - gd.x0, e.clientY - gd.y0) < 3) return;
       gd.far = true; gc.classList.add("grabbing");
-      // As on the iPhone: 0.02 radians for each point dragged.
-      cam.az -= dx * 0.02; cam.el = Math.max(-1.55, Math.min(1.55, cam.el + dy * 0.02)); draw();
+      // As on the iPhone: 0.02 radians for each point dragged, turning freely over the top and bottom.
+      trackball(dx, dy, 0.02); draw();
     });
     const gup = e => {
       const d = gd; gd = null; gc.classList.remove("grabbing");
@@ -3304,7 +3487,7 @@ function view3d(wrap, cv, gl, m, yUp) {
     if (!drag.far && Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) < 4) return;
     drag.far = true; cv.classList.add("grabbing");
     if (drag.move) { const k = 2 * cam.dist * Math.tan(fov / 2) / Math.max(1, cv.clientHeight); cam.px += dx * k; cam.py -= dy * k; }
-    else { cam.az -= dx * 0.008; cam.el = Math.max(-1.55, Math.min(1.55, cam.el + dy * 0.008)); }
+    else turntable(dx, dy, 0.008);
     draw();
   };
   const up = e => {
@@ -3327,14 +3510,69 @@ function view3d(wrap, cv, gl, m, yUp) {
     if (tc.part >= 0 && tc.part < np) { sel = tc.part; cutState.only = true; partsChanged(); }
     setCut(Math.max(0, Math.min(2, tc.axis | 0)));
     if (typeof tc.t === "number") { cutState.t = Math.max(0, Math.min(1, tc.t)); slider.value = Math.round(cutState.t * 1000); showCutLabel(); }
-    if (typeof tc.az === "number") cam.az = tc.az;
-    if (typeof tc.el === "number") cam.el = tc.el;
+    if (typeof tc.az === "number" || typeof tc.el === "number") {
+      const a0 = camAE(), az = typeof tc.az === "number" ? tc.az : a0.az, el = typeof tc.el === "number" ? tc.el : a0.el;
+      cam.d = aeDir(az, el); cam.u = aeUp(az, el);
+    }
     draw();
   }
   return {
     fit,
     // Build 66: an OpenSCAD model drawn again keeps the camera.
-    camera(v) { if (v) { glide = null; Object.assign(cam, v); draw(); } return { az: cam.az, el: cam.el, dist: cam.dist, px: cam.px, py: cam.py }; },
+    camera(v) {
+      if (v) {
+        glide = null;
+        if (Array.isArray(v.d) && Array.isArray(v.u)) { cam.d = v.d.slice(); cam.u = v.u.slice(); tidy(); }
+        else if (typeof v.az === "number" && typeof v.el === "number") { cam.d = aeDir(v.az, v.el); cam.u = aeUp(v.az, v.el); }
+        for (const key of ["dist", "px", "py"]) if (typeof v[key] === "number") cam[key] = v[key];
+        draw();
+      }
+      return { ...camAE(), d: cam.d.slice(), u: cam.u.slice(), dist: cam.dist, px: cam.px, py: cam.py };
+    },
+    /* Build 70: the Print panel. showItems shows only the given build items (top parts, in file order; null: all).
+       setBeds draws beds ({x, y, w, d} in mm, at the bottom of what shows) and frames them with what shows. */
+    showItems(list) {
+      if (!np) return;
+      const tops = []; for (let p = 0; p < np; p++) if (m.parts[p].parent < 0) tops.push(p);
+      hidden.clear(); if (list) { const keep = new Set(list.map(i => tops[i]).filter(p => p !== undefined)); for (const p of tops) if (!keep.has(p)) hidden.add(p); }
+      partsChanged();
+    },
+    boxOf(list) {
+      const tops = []; for (let p = 0; p < np; p++) if (m.parts[p].parent < 0) tops.push(p);
+      const keep = new Set(list.map(i => tops[i])), top = p => { for (let k = 0; p >= 0 && m.parts[p].parent >= 0 && k < 256; k++) p = m.parts[p].parent; return p; };
+      const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+      for (const g of m.groups) if ((g.part < 0 || keep.has(top(g.part))) && isFinite(g.lo[0])) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], g.lo[k]); hi[k] = Math.max(hi[k], g.hi[k]); }
+      return isFinite(lo[0]) ? { lo, hi } : { lo: m.lo.slice(), hi: m.hi.slice() };
+    },
+    shownBox() {
+      const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+      for (const g of m.groups) if (shown(g.part) && isFinite(g.lo[0])) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], g.lo[k]); hi[k] = Math.max(hi[k], g.hi[k]); }
+      return isFinite(lo[0]) ? { lo, hi } : { lo: m.lo.slice(), hi: m.hi.slice() };
+    },
+    setBeds(beds, grid, z) {
+      const edge = [], lines = [], fill = [];
+      for (const b of beds || []) {
+        const x0 = b.x, y0 = b.y, x1 = b.x + b.w, y1 = b.y + b.d;
+        edge.push(x0, y0, z, x1, y0, z, x1, y0, z, x1, y1, z, x1, y1, z, x0, y1, z, x0, y1, z, x0, y0, z);
+        for (let x = Math.ceil(x0 / 10 + 1e-6) * 10; x < x1 - 1e-6; x += 10) lines.push(x, y0, z, x, y1, z);
+        for (let y = Math.ceil(y0 / 10 + 1e-6) * 10; y < y1 - 1e-6; y += 10) lines.push(x0, y, z, x1, y, z);
+        fill.push(x0, y0, z, x1, y0, z, x1, y1, z, x0, y0, z, x1, y1, z, x0, y1, z);
+      }
+      if (bb) { gl.deleteBuffer(bb); bb = null; } bed = null;
+      if (edge.length) {
+        bb = buf(new Float32Array([...fill, ...edge, ...lines]));
+        bed = { grid: !!grid, fill: [0, fill.length / 3], edge: [fill.length / 3, edge.length / 3], lines: [(fill.length + edge.length) / 3, lines.length / 3] };
+      }
+      // Frame what shows together with the beds.
+      const bx = this.shownBox(), lo = bx.lo, hi = bx.hi;
+      for (const b of beds || []) { lo[0] = Math.min(lo[0], b.x); lo[1] = Math.min(lo[1], b.y); hi[0] = Math.max(hi[0], b.x + b.w); hi[1] = Math.max(hi[1], b.y + b.d); lo[2] = Math.min(lo[2], z); }
+      for (let k = 0; k < 3; k++) c[k] = (lo[k] + hi[k]) / 2;
+      r = Math.max(1e-6, Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) / 2);
+      fit();
+    },
+    grid(on) { if (bed) { bed.grid = !!on; draw(); } },
+    // Build 70 test hook: a globe drag of dx, dy points (free turning, like the iPhone).
+    globeDrag(dx, dy) { glide = null; trackball(dx, dy, 0.02); draw(); return { ...camAE(), d: cam.d.slice(), u: cam.u.slice() }; },
     // Esc steps back one thing at a time: a menu, the measurement, measuring, the selection. False: close the viewer.
     esc() {
       if (closeMenus()) return true;
@@ -3343,7 +3581,7 @@ function view3d(wrap, cv, gl, m, yUp) {
       if (sel >= 0) { select(-1); return true; }
       return false;
     },
-    stop() { live = false; ms.busy++; ro.disconnect(); if (raf) cancelAnimationFrame(raf); [bt, bl, bp, bq].forEach(b => b && gl.deleteBuffer(b)); const x = gl.getExtension("WEBGL_lose_context"); if (x) x.loseContext(); }
+    stop() { live = false; ms.busy++; ro.disconnect(); if (raf) cancelAnimationFrame(raf); [bt, bl, bp, bq, bb].forEach(b => b && gl.deleteBuffer(b)); const x = gl.getExtension("WEBGL_lose_context"); if (x) x.loseContext(); }
   };
 }
 /* Build 66: OpenSCAD (.scad) files. The engine's nx-cad draws them with a port of the iPhone app's reader and

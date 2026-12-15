@@ -34,6 +34,7 @@
 
 | Build | Highlights |
 | --- | --- |
+| [1.0.70](CHANGELOG.md#1070-build-70) | Windows: globe turns freely like the iPhone's, Compact layout with a Normal/Compact button, 3MF Print panel (printer, plates, bed with 1 cm grid, colors, settings, time and weight when sliced) |
 | [1.0.69](CHANGELOG.md#1069-build-69) | Windows: G-code viewer (layers, travel, summary, Code, plates of sliced 3MF) and DXF viewer (sheets, layers, measure, pictures, text, 3D) |
 | [1.0.68](CHANGELOG.md#1068-build-68) | Both apps: cut only the selected part, filled cut faces with holes left open, Measure on a cut model. Windows: globe no longer jumps while dragging |
 | [1.0.67](CHANGELOG.md#1067-build-67) | Windows: 3D globe like the iPhone's, iPhone-style icons and thumbnails (pictures, PDF, 3D), ISO opens inside the app, app logo, whole iPhone photos with retry and logging, Open log folder |

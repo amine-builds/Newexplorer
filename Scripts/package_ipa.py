@@ -9,7 +9,7 @@ import hashlib
 
 app = Path("build/device/Build/Products/Release-iphoneos/Newexplorer.app")
 info = plistlib.loads((app / "Info.plist").read_bytes())
-assert info["CFBundleShortVersionString"] == "1.0.69"
+assert info["CFBundleShortVersionString"] == "1.0.70"
 assert info["CFBundleVersion"] == "69"
 assert info["CFBundleShortVersionString"].endswith("." + info["CFBundleVersion"]), "IPA version must end with the build number"
 # The bundle ID set for this build: the BUNDLE_ID secret, or the placeholder when it isn't set.

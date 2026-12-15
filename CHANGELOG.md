@@ -6,6 +6,13 @@
 
 Build 56 (1.0.56) was merged into `main` on 13 Dec 2026, bringing in builds 36 to 56. Each of those builds is kept as a git tag (`build36`, `build37`, `build39`, `build40` … `build56`).
 
+### 1.0.70 (build 70)
+
+- Windows: the 3D view's globe turns freely like the iPhone's: drag it over the top or the bottom and keep going.
+- Windows: a Compact layout beside the existing one: a side bar of icons, the page title in the window bar with its tools beside it, one-line file rows with Date modified, Type and Size columns, drive chips with free space and more photos per row. Switch with the Normal / Compact button beside the window buttons, or in Settings > Appearance > Layout.
+- Windows: a Print panel for 3MF files in the 3D view: printer and nozzle, plates (one at a time or all, with the slicer's picture), the bed at its real size with a 1 cm grid you can turn off, filament colors, print settings, and print time and weight for sliced plates. Another printer's bed can be shown for a look; the file isn't changed.
+- The iPhone app is unchanged in this build (only its version number).
+
 ### 1.0.69 (build 69)
 
 - Windows: G-code files open in the viewer, as on the iPhone: the toolpath layer by layer with the layers below it, travel moves, the slicer's summary (time, filament, layer height, temperatures) and a Code tab. Sliced Bambu Studio and OrcaSlicer files (`.gcode.3mf`) have a Plate menu.

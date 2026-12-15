@@ -708,6 +708,15 @@ fn handle_ui_connection(
         let _ = read_small_body(&mut reader, &head);
         return crate::gcode::serve_code(&head, &mut writer);
     }
+    // Build 70: the Print panel of a 3MF file.
+    if head.method == "GET" && head.path == "/_nx_ui/pc/3mf-info" {
+        let _ = read_small_body(&mut reader, &head);
+        return crate::threemf::serve_info(&head, &mut writer);
+    }
+    if head.method == "GET" && head.path == "/_nx_ui/pc/3mf-pic" {
+        let _ = read_small_body(&mut reader, &head);
+        return crate::threemf::serve_picture(&head, &mut writer);
+    }
     if head.method == "GET" && head.path == "/_nx_ui/pc/dxf" {
         let _ = read_small_body(&mut reader, &head);
         return crate::dxf::serve(&head, &mut writer);
