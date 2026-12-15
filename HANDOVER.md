@@ -66,6 +66,7 @@ What was built:
 
 Problem / cause / fix:
 1. First CI run: `nx-cad.exe` didn't build on Windows (`CP_UTF8` and `WideCharToMultiByte` undeclared in `main.cpp`). Cause: OCCT's `Standard_Macro.hxx` brings in `windows.h` with `NONLS` set, which leaves out the code-page part of Windows. Fix: the helper turns its arguments into UTF-8 with `TCollection_AsciiString(wchar_t*)` and opens its answer file with `OSD_OpenFile`, both OCCT's own; `windows.h` stays only for `SetErrorMode`. Checked here with a Linux OCCT build (self-test, STEP and IGES samples, a non-ASCII answer path) and a MinGW compile of the Windows part.
+2. Second CI run: everything passed (helper, setup, screenshots, all iPhone tests) except packaging the IPA: `Scripts/package_ipa.py` still expected build number 63. Cause: I changed its version text to 1.0.64 but not the build number line. Fix: it now expects 64. When bumping a build, search the whole repo for the old build number too, not only the old version text.
 
 What to test:
 - Double-click an STL, OBJ, 3MF (one from Bambu Studio too), STEP and IGES file in This PC; also one inside a ZIP.
