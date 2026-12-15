@@ -6,6 +6,10 @@
 
 Build 56 (1.0.56) was merged into `main` on 13 Dec 2026, bringing in builds 36 to 56. Each of those builds is kept as a git tag (`build36`, `build37`, `build39`, `build40` … `build56`).
 
+### 1.0.66 (build 66)
+
+- Windows: double-click an OpenSCAD file (`.scad`) to see it in 3D. The **Customizer** shows the file's parameters in their groups (sliders, lists, switches, numbers, text and vectors); each change draws the model again. Presets are kept beside the file in OpenSCAD's own format (`name.json`): pick one, save the current values as a new one, or delete one. **Save values to the .scad file** writes the changed values into the file itself. **Code** shows the file (the line of an error is marked), **Console** shows `echo()` lines, and **Export** saves STEP (`.step` or `.stp`) or STL next to the file with the current values. Measure, Section cut, Views and Parts work on OpenSCAD models too.
+
 ### 1.0.65 (build 65)
 
 - Windows: the 3D view has **Measure** (Point, Face, Circle and Edge, as on the iPhone), **Section cut** along X, Y or Z with a slider, **Views** (Isometric, Top, Front, Right, Left, Back, Bottom) and, for STEP and 3MF assemblies, **Parts** with Hide, Isolate and Show all.

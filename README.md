@@ -34,6 +34,7 @@
 
 | Build | Highlights |
 | --- | --- |
+| [1.0.66](CHANGELOG.md#1066-build-66) | Windows 3D view: OpenSCAD files with the Customizer and presets, Save values, code and console, export to STEP, STP and STL |
 | [1.0.65](CHANGELOG.md#1065-build-65) | Windows 3D view: measure (Point, Face, Circle, Edge), section cut, camera views, parts list with hide and isolate |
 | [1.0.64](CHANGELOG.md#1064-build-64) | Windows: 3D view for STL, OBJ, 3MF, STEP and IGES (turn, move, zoom, Fit, edges, size) |
 | [1.0.63](CHANGELOG.md#1063-build-63) | Fixes: engine no longer stops and restarts itself, This PC works without the iPhone, still rows, viewer Close, single click option, Shift and box selection, iPhone keyboard closes |
