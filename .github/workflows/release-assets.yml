@@ -1,18 +1,21 @@
 name: Release assets
 # Attaches the IPA and the Windows setup made by a green "iPhone simulator" run to a GitHub release,
-# with SHA256SUMS.txt. Started by hand (workflow_dispatch) once the release exists (it may still be a draft).
+# with SHA256SUMS.txt. Started by hand (Actions > Release assets > Run workflow) once the release exists.
 on:
   workflow_dispatch:
     inputs:
       run_id:
         description: "Id of the green iPhone simulator run that made the files"
         required: true
-      release_id:
-        description: "Id of the release to attach them to"
+        default: "49610673189"
+      tag:
+        description: "Tag of the release to attach them to (the release must exist)"
         required: true
+        default: "v2.0.71"
       version:
         description: "Version, such as 2.0.71"
         required: true
+        default: "2.0.71"
 permissions:
   contents: write
   actions: read
@@ -38,9 +41,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
-          RELEASE_ID: ${{ inputs.release_id }}
+          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
+          RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq .id)
           ls -lR ipa exe
           [ "$(find ipa -name '*.ipa' | wc -l)" = 1 ] || { echo "Expected one IPA"; exit 1; }
           [ "$(find exe -name '*.exe' | wc -l)" = 1 ] || { echo "Expected one setup EXE"; exit 1; }
