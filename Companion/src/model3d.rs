@@ -5,11 +5,14 @@
 //! with Open CASCADE (Windows/CADHelper), which runs as its own process: a file that makes Open
 //! CASCADE crash or run forever can't take the engine down with it.
 //!
-//! What the window gets (little-endian):
-//! `NXM1`, u32 flags (1: edges left out, too many triangles), u32 triangle floats, u32 line floats,
-//! u32 group count, then per group u32 color (0xRRGGBB, or 0xFFFFFFFF for the default), u32 first
-//! float, u32 float count; then the triangle floats (9 per triangle, x y z of each corner, in mm)
-//! and the line floats (6 per segment).
+//! What the window gets (little-endian; build 65 added parts, so the measuring tools and the parts
+//! list can work part by part):
+//! `NXM2`, u32 flags (1: edges left out, too many triangles), u32 triangle floats, u32 line floats,
+//! u32 group count, u32 line group count, u32 part count; then per group u32 color (0xRRGGBB, or
+//! 0xFFFFFFFF for the default), u32 first float, u32 float count, i32 part (-1: none); per line
+//! group u32 first float, u32 float count, i32 part; per part i32 parent (-1: top), u32 name
+//! length, the name in UTF-8, padded with zeros to 4 bytes; then the triangle floats (9 per
+//! triangle, x y z of each corner, in mm) and the line floats (6 per segment).
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -35,6 +38,23 @@ pub struct Group {
     pub color: u32,
     pub start: usize,
     pub count: usize,
+    /// The part these triangles belong to, or -1.
+    pub part: i32,
+}
+
+/// Lines of one part (edges, or an IGES wireframe).
+#[derive(Debug)]
+pub struct LineGroup {
+    pub start: usize,
+    pub count: usize,
+    pub part: i32,
+}
+
+/// A part of an assembly, as STEP, 3MF and OBJ name them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Part {
+    pub name: String,
+    pub parent: i32,
 }
 
 #[derive(Default, Debug)]
@@ -42,18 +62,25 @@ pub struct Mesh {
     pub tris: Vec<f32>,
     pub lines: Vec<f32>,
     pub groups: Vec<Group>,
+    pub line_groups: Vec<LineGroup>,
+    pub parts: Vec<Part>,
     pub edges_left_out: bool,
 }
 
 impl Mesh {
     /// Triangles collected by color, so each color is one group.
     fn from_colored(parts: Vec<(u32, Vec<f32>)>) -> Mesh {
-        let mut m = Mesh::default();
-        for (color, t) in parts {
+        Mesh::from_parts(parts.into_iter().map(|(c, t)| (c, -1, t)).collect(), Vec::new())
+    }
+
+    /// Triangles collected by color and part.
+    fn from_parts(groups: Vec<(u32, i32, Vec<f32>)>, parts: Vec<Part>) -> Mesh {
+        let mut m = Mesh { parts, ..Default::default() };
+        for (color, part, t) in groups {
             if t.is_empty() {
                 continue;
             }
-            m.groups.push(Group { color, start: m.tris.len(), count: t.len() });
+            m.groups.push(Group { color, start: m.tris.len(), count: t.len(), part });
             m.tris.extend_from_slice(&t);
         }
         m
@@ -64,17 +91,34 @@ impl Mesh {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(20 + self.groups.len() * 12 + (self.tris.len() + self.lines.len()) * 4);
-        out.extend_from_slice(b"NXM1");
+        let names: usize = self.parts.iter().map(|p| p.name.len() + 12).sum();
+        let mut out = Vec::with_capacity(28 + self.groups.len() * 16 + self.line_groups.len() * 12 + names + (self.tris.len() + self.lines.len()) * 4);
+        out.extend_from_slice(b"NXM2");
         let u = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
         u(&mut out, self.edges_left_out as u32);
         u(&mut out, self.tris.len() as u32);
         u(&mut out, self.lines.len() as u32);
         u(&mut out, self.groups.len() as u32);
+        u(&mut out, self.line_groups.len() as u32);
+        u(&mut out, self.parts.len() as u32);
         for g in &self.groups {
             u(&mut out, g.color);
             u(&mut out, g.start as u32);
             u(&mut out, g.count as u32);
+            u(&mut out, g.part as u32);
+        }
+        for g in &self.line_groups {
+            u(&mut out, g.start as u32);
+            u(&mut out, g.count as u32);
+            u(&mut out, g.part as u32);
+        }
+        for p in &self.parts {
+            u(&mut out, p.parent as u32);
+            u(&mut out, p.name.len() as u32);
+            out.extend_from_slice(p.name.as_bytes());
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
         }
         for f in self.tris.iter().chain(self.lines.iter()) {
             out.extend_from_slice(&f.to_le_bytes());
@@ -121,9 +165,31 @@ pub fn read(path: &Path) -> Result<Mesh, String> {
     if mesh.tris.is_empty() && mesh.lines.is_empty() {
         return Err("This file has no shapes to show.".into());
     }
+    // Lines that came with the file (an IGES wireframe) and have no group yet belong to no part.
+    let grouped: usize = mesh.line_groups.iter().map(|g| g.count).sum();
+    if grouped < mesh.lines.len() && mesh.line_groups.is_empty() {
+        mesh.line_groups.push(LineGroup { start: 0, count: mesh.lines.len(), part: -1 });
+    }
     if mesh.triangles() <= EDGE_LIMIT {
-        let edges = feature_edges(&mesh.tris);
-        mesh.lines.extend_from_slice(&edges);
+        // Build 65: edges part by part, so hiding a part hides its edges, and no edge is drawn
+        // where two parts touch.
+        let mut order: Vec<i32> = Vec::new();
+        for g in &mesh.groups {
+            if !order.contains(&g.part) {
+                order.push(g.part);
+            }
+        }
+        for part in order {
+            let mut tris = Vec::new();
+            for g in mesh.groups.iter().filter(|g| g.part == part) {
+                tris.extend_from_slice(&mesh.tris[g.start..g.start + g.count]);
+            }
+            let edges = feature_edges(&tris);
+            if !edges.is_empty() {
+                mesh.line_groups.push(LineGroup { start: mesh.lines.len(), count: edges.len(), part });
+                mesh.lines.extend_from_slice(&edges);
+            }
+        }
     } else {
         mesh.edges_left_out = true;
     }
@@ -187,17 +253,47 @@ pub fn parse_stl(data: &[u8]) -> Result<Vec<f32>, String> {
 
 fn read_obj(path: &Path) -> Result<Mesh, String> {
     let data = fs::read(path).map_err(|e| format!("Windows won't open it: {e}"))?;
-    let tris = parse_obj(&String::from_utf8_lossy(&data))?;
-    Ok(Mesh::from_colored(vec![(NO_COLOR, tris)]))
+    let named = parse_obj_parts(&String::from_utf8_lossy(&data))?;
+    // Build 65: named objects ("o") or groups ("g") become parts, when there are two or more.
+    if named.len() < 2 {
+        return Ok(Mesh::from_colored(named.into_iter().map(|(_, t)| (NO_COLOR, t)).collect()));
+    }
+    let parts = named.iter().map(|(n, _)| Part { name: n.clone(), parent: -1 }).collect();
+    Ok(Mesh::from_parts(named.into_iter().enumerate().map(|(i, (_, t))| (NO_COLOR, i as i32, t)).collect(), parts))
 }
 
 pub fn parse_obj(text: &str) -> Result<Vec<f32>, String> {
+    Ok(parse_obj_parts(text)?.into_iter().flat_map(|(_, t)| t).collect())
+}
+
+/// The triangles of an OBJ file, by the object or group they are in (in the order they first come).
+pub fn parse_obj_parts(text: &str) -> Result<Vec<(String, Vec<f32>)>, String> {
     let mut v: Vec<[f32; 3]> = Vec::new();
-    let mut out = Vec::new();
+    let mut named: Vec<(String, Vec<f32>)> = vec![(String::new(), Vec::new())];
+    let mut current = 0usize;
+    let mut total = 0usize;
+    let mut has_o = false;
     let mut face: Vec<usize> = Vec::new();
     for line in text.lines() {
         let line = line.trim_start();
-        if let Some(rest) = line.strip_prefix("v ").or_else(|| line.strip_prefix("v\t")) {
+        let name_of = |rest: &str| rest.trim().to_string();
+        if let Some(rest) = line.strip_prefix("o ").or_else(|| line.strip_prefix("o\t")) {
+            has_o = true;
+            let n = name_of(rest);
+            current = named.iter().position(|(k, _)| *k == n).unwrap_or_else(|| {
+                named.push((n, Vec::new()));
+                named.len() - 1
+            });
+        } else if let Some(rest) = line.strip_prefix("g ").or_else(|| line.strip_prefix("g\t")) {
+            // Groups name parts only in files without objects.
+            if !has_o {
+                let n = name_of(rest);
+                current = named.iter().position(|(k, _)| *k == n).unwrap_or_else(|| {
+                    named.push((n, Vec::new()));
+                    named.len() - 1
+                });
+            }
+        } else if let Some(rest) = line.strip_prefix("v ").or_else(|| line.strip_prefix("v\t")) {
             let p: Vec<f32> = rest.split_whitespace().take(3).map(|s| s.parse().unwrap_or(0.0)).collect();
             if p.len() == 3 {
                 v.push([p[0], p[1], p[2]]);
@@ -213,20 +309,28 @@ pub fn parse_obj(text: &str) -> Result<Vec<f32>, String> {
                 }
             }
             // A face with more corners is cut into triangles from its first corner.
+            let out = &mut named[current].1;
             for k in 1..face.len().saturating_sub(1) {
                 for &c in &[face[0], face[k], face[k + 1]] {
                     out.extend_from_slice(&v[c]);
                 }
-                if out.len() / 9 > MAX_TRIANGLES {
+                total += 1;
+                if total > MAX_TRIANGLES {
                     return Err(too_many());
                 }
             }
         }
     }
-    if out.is_empty() {
+    named.retain(|(_, t)| !t.is_empty());
+    if named.is_empty() {
         return Err("This OBJ file has no faces to show.".into());
     }
-    Ok(out)
+    for (i, (n, _)) in named.iter_mut().enumerate() {
+        if n.is_empty() {
+            *n = format!("Part {}", i + 1);
+        }
+    }
+    Ok(named)
 }
 
 /* ---------- 3MF ---------- */
@@ -276,17 +380,21 @@ fn read_3mf(path: &Path) -> Result<Mesh, String> {
     let unit = parts[&root].unit;
     let items = parts[&root].items.clone();
 
-    let mut groups: Vec<(u32, Vec<f32>)> = Vec::new();
-    let mut slot: HashMap<u32, usize> = HashMap::new();
+    let mut groups: Vec<(u32, i32, Vec<f32>)> = Vec::new();
+    let mut slot: HashMap<(u32, i32), usize> = HashMap::new();
+    let mut tree: Vec<Part> = Vec::new();
     let mut count = 0usize;
-    // Depth-first, with the files each component needs loaded on the way.
-    let mut stack: Vec<(String, String, Mat, u32)> = items.into_iter().map(|(id, m)| (root.clone(), id, m, 0)).collect();
+    // Depth-first, with the files each component needs loaded on the way. Build 65: each placed
+    // object is a part, under the object it is a component of.
+    let mut stack: Vec<(String, String, Mat, u32, i32)> = items.into_iter().map(|(id, m)| (root.clone(), id, m, 0, -1)).collect();
     stack.reverse();
-    while let Some((file, id, m, depth)) = stack.pop() {
+    while let Some((file, id, m, depth, parent)) = stack.pop() {
         if depth > 16 || !load(&mut z, &file, &mut parts)? {
             continue;
         }
         let Some(obj) = parts[&file].objects.get(&id) else { continue };
+        let part = tree.len() as i32;
+        tree.push(Part { name: obj.name.clone().unwrap_or_else(|| format!("Object {id}")), parent });
         let n = obj.verts.len() / 3;
         let placed: Vec<[f32; 3]> = (0..n).map(|i| m.apply([obj.verts[i * 3], obj.verts[i * 3 + 1], obj.verts[i * 3 + 2]], unit)).collect();
         for t in &obj.tris {
@@ -297,21 +405,31 @@ fn read_3mf(path: &Path) -> Result<Mesh, String> {
             if count > MAX_TRIANGLES {
                 return Err(too_many());
             }
-            let g = *slot.entry(t.3).or_insert_with(|| {
-                groups.push((t.3, Vec::new()));
+            let g = *slot.entry((t.3, part)).or_insert_with(|| {
+                groups.push((t.3, part, Vec::new()));
                 groups.len() - 1
             });
-            let dst = &mut groups[g].1;
+            let dst = &mut groups[g].2;
             for c in [t.0, t.1, t.2] {
                 dst.extend_from_slice(&placed[c]);
             }
         }
         for c in obj.comps.iter().rev() {
             let f = c.path.clone().map(|p| p.trim_start_matches('/').to_string()).unwrap_or_else(|| file.clone());
-            stack.push((f, c.object.clone(), m.mul(&c.m), depth + 1));
+            stack.push((f, c.object.clone(), m.mul(&c.m), depth + 1, part));
         }
     }
-    Ok(Mesh::from_colored(groups))
+    // A single part with triangles is no assembly: no parts list.
+    let mut filled: Vec<i32> = groups.iter().filter(|g| !g.2.is_empty()).map(|g| g.1).collect();
+    filled.sort_unstable();
+    filled.dedup();
+    if filled.len() < 2 {
+        tree.clear();
+        for g in &mut groups {
+            g.1 = -1;
+        }
+    }
+    Ok(Mesh::from_parts(groups, tree))
 }
 
 /// A 3MF transform: where the three axes go, then the shift (12 numbers).
@@ -366,6 +484,7 @@ struct Comp {
 
 #[derive(Default)]
 struct Obj {
+    name: Option<String>,
     verts: Vec<f32>,
     tris: Vec<(usize, usize, usize, u32)>,
     comps: Vec<Comp>,
@@ -415,7 +534,8 @@ impl ThreeMfPart {
                 ("object", false) => {
                     let pid = t.attr("pid").map(str::to_string);
                     let ink = pick(&colors, pid.as_deref(), t.attr("pindex")).unwrap_or(NO_COLOR);
-                    open = Some((t.attr("id").unwrap_or("").to_string(), Obj::default(), pid, ink));
+                    let obj = Obj { name: t.attr("name").filter(|n| !n.trim().is_empty()).map(|n| unescape(n.trim())), ..Default::default() };
+                    open = Some((t.attr("id").unwrap_or("").to_string(), obj, pid, ink));
                     if t.closed {
                         if let Some((id, o, _, _)) = open.take() {
                             p.objects.insert(id, o);
@@ -458,6 +578,11 @@ impl ThreeMfPart {
         }
         p
     }
+}
+
+/// XML's five escapes, for names.
+fn unescape(s: &str) -> String {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
 }
 
 fn pick(colors: &HashMap<String, Vec<u32>>, group: Option<&str>, index: Option<&str>) -> Option<u32> {
@@ -679,11 +804,12 @@ fn read_cad(path: &Path, kind: Kind) -> Result<Mesh, String> {
     decode_cad(&data)
 }
 
-/// The helper's answer: `NXC1`, i32 status, u32 triangle floats, u32 line floats, u32 span count,
-/// spans (i32 part, i32 color or -1, i32 is-line, u32 first float, u32 float count), then floats.
+/// The helper's answer: `NXC2`, i32 status, u32 triangle floats, u32 line floats, u32 span count,
+/// u32 part count, spans (i32 part, i32 color or -1, i32 is-line, u32 first float, u32 float count),
+/// parts (i32 parent, u32 name length, the name, padded to 4 bytes), then floats.
 pub fn decode_cad(d: &[u8]) -> Result<Mesh, String> {
     let bad = || "The 3D reader's answer is damaged.".to_string();
-    if d.len() < 20 || &d[..4] != b"NXC1" {
+    if d.len() < 20 || &d[..4] != b"NXC2" {
         return Err(bad());
     }
     let w = |i: usize| -> Option<u32> { d.get(i..i + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) };
@@ -695,8 +821,17 @@ pub fn decode_cad(d: &[u8]) -> Result<Mesh, String> {
         4 => return Err("There isn't enough memory to show this model.".into()),
         _ => return Err("This file can't be read. It may be damaged or use a version the reader doesn't know.".into()),
     }
-    let (nt, nl, ns) = (w(8).ok_or_else(bad)? as usize, w(12).ok_or_else(bad)? as usize, w(16).ok_or_else(bad)? as usize);
-    let floats_at = 20 + ns * 20;
+    let (nt, nl, ns, np) = (w(8).ok_or_else(bad)? as usize, w(12).ok_or_else(bad)? as usize, w(16).ok_or_else(bad)? as usize, w(20).ok_or_else(bad)? as usize);
+    let mut at = 24 + ns.checked_mul(20).ok_or_else(bad)?;
+    let mut parts = Vec::with_capacity(np.min(1 << 16));
+    for _ in 0..np {
+        let parent = w(at).ok_or_else(bad)? as i32;
+        let len = w(at + 4).ok_or_else(bad)? as usize;
+        let name = d.get(at + 8..at + 8 + len).ok_or_else(bad)?;
+        parts.push(Part { name: String::from_utf8_lossy(name).into_owned(), parent: if parent >= 0 && (parent as usize) < np { parent } else { -1 } });
+        at += 8 + len.div_ceil(4) * 4;
+    }
+    let floats_at = at;
     if d.len() != floats_at + (nt + nl) * 4 {
         return Err(bad());
     }
@@ -704,18 +839,35 @@ pub fn decode_cad(d: &[u8]) -> Result<Mesh, String> {
     let tris: Vec<f32> = (0..nt).map(|k| f(floats_at + k * 4)).collect();
     let lines: Vec<f32> = (0..nl).map(|k| f(floats_at + (nt + k) * 4)).collect();
     let mut m = Mesh { tris, lines, ..Default::default() };
+    // One part alone is no assembly.
+    let many = np > 1;
     for s in 0..ns {
-        let o = 20 + s * 20;
+        let o = 24 + s * 20;
+        let part = w(o).ok_or_else(bad)? as i32;
+        let part = if many && part >= 0 && (part as usize) < np { part } else { -1 };
         let color = w(o + 4).ok_or_else(bad)? as i32;
         let is_line = w(o + 8).ok_or_else(bad)? != 0;
         let (start, count) = (w(o + 12).ok_or_else(bad)? as usize, w(o + 16).ok_or_else(bad)? as usize);
-        if is_line || start + count > nt {
+        if is_line {
+            if start + count <= nl {
+                m.line_groups.push(LineGroup { start, count, part });
+            }
             continue;
         }
-        m.groups.push(Group { color: if color < 0 { NO_COLOR } else { color as u32 & 0xFF_FFFF }, start, count });
+        if start + count > nt {
+            continue;
+        }
+        m.groups.push(Group { color: if color < 0 { NO_COLOR } else { color as u32 & 0xFF_FFFF }, start, count, part });
     }
     if m.groups.is_empty() && nt > 0 {
-        m.groups.push(Group { color: NO_COLOR, start: 0, count: nt });
+        m.groups.push(Group { color: NO_COLOR, start: 0, count: nt, part: -1 });
+    }
+    let lined: usize = m.line_groups.iter().map(|g| g.count).sum();
+    if lined != nl {
+        m.line_groups = if nl > 0 { vec![LineGroup { start: 0, count: nl, part: -1 }] } else { Vec::new() };
+    }
+    if many {
+        m.parts = parts;
     }
     Ok(m)
 }
@@ -835,21 +987,47 @@ mod tests {
         assert_eq!(&m.tris[3..6], &[110., 0., 50.]);
         assert_eq!(m.groups.len(), 1);
         assert_eq!(m.groups[0].color, 0x00FF00);
+        // One object alone is no assembly.
+        assert!(m.parts.is_empty());
         let enc = m.encode();
-        assert_eq!(&enc[..4], b"NXM1");
+        assert_eq!(&enc[..4], b"NXM2");
+    }
+
+    #[test]
+    fn reads_3mf_objects_as_parts_with_their_names() {
+        let rels = r#"<Relationships xmlns="x"><Relationship Target="/3D/3dmodel.model" Id="r0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>"#;
+        let tri = r#"<mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh>"#;
+        let main = format!(
+            r#"<model unit="millimeter"><resources><object id="1" name="Lid &amp; hinge">{tri}</object><object id="2">{tri}</object></resources>
+<build><item objectid="1"/><item objectid="2" transform="1 0 0 0 1 0 0 0 1 5 0 0"/></build></model>"#
+        );
+        let p = zip_with(&[("_rels/.rels", rels), ("3D/3dmodel.model", &main)]);
+        let m = read(&p).unwrap();
+        let _ = fs::remove_file(&p);
+        assert_eq!(m.parts, vec![Part { name: "Lid & hinge".into(), parent: -1 }, Part { name: "Object 2".into(), parent: -1 }]);
+        assert_eq!(m.groups.iter().map(|g| g.part).collect::<Vec<_>>(), [0, 1]);
     }
 
     #[test]
     fn decodes_the_helpers_answer() {
-        let mut d = b"NXC1".to_vec();
-        for v in [0u32, 9, 6, 1] {
+        let mut d = b"NXC2".to_vec();
+        // status, tri floats, line floats, 2 spans, 2 parts
+        for v in [0u32, 9, 6, 2, 2] {
             d.extend_from_slice(&v.to_le_bytes());
         }
-        for v in [0i32, 0x112233, 0] {
+        for v in [1i32, 0x112233, 0, 0, 9] {
             d.extend_from_slice(&v.to_le_bytes());
         }
-        for v in [0u32, 9] {
+        for v in [1i32, -1, 1, 0, 6] {
             d.extend_from_slice(&v.to_le_bytes());
+        }
+        for (parent, name) in [(-1i32, "Assembly"), (0, "Bolt M3")] {
+            d.extend_from_slice(&parent.to_le_bytes());
+            d.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            d.extend_from_slice(name.as_bytes());
+            while d.len() % 4 != 0 {
+                d.push(0);
+            }
         }
         for f in [0f32, 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 1.] {
             d.extend_from_slice(&f.to_le_bytes());
@@ -858,10 +1036,57 @@ mod tests {
         assert_eq!(m.triangles(), 1);
         assert_eq!(m.lines.len(), 6);
         assert_eq!(m.groups[0].color, 0x112233);
-        let mut bad = b"NXC1".to_vec();
+        assert_eq!(m.groups[0].part, 1);
+        assert_eq!(m.line_groups.len(), 1);
+        assert_eq!(m.line_groups[0].part, 1);
+        assert_eq!(m.parts, vec![Part { name: "Assembly".into(), parent: -1 }, Part { name: "Bolt M3".into(), parent: 0 }]);
+        let mut bad = b"NXC2".to_vec();
         bad.extend_from_slice(&3u32.to_le_bytes());
-        bad.extend_from_slice(&[0u8; 12]);
+        bad.extend_from_slice(&[0u8; 16]);
         assert!(decode_cad(&bad).unwrap_err().contains("too many"));
+        // A name that runs past the end is a damaged answer, not a crash.
+        let mut cut = d[..20].to_vec();
+        cut.extend_from_slice(&1u32.to_le_bytes());
+        cut.extend_from_slice(&[0u8; 40]);
+        cut.extend_from_slice(&0i32.to_le_bytes());
+        cut.extend_from_slice(&999u32.to_le_bytes());
+        assert!(decode_cad(&cut).unwrap_err().contains("damaged"));
+    }
+
+    #[test]
+    fn encodes_parts_and_edges_part_by_part() {
+        // Two cubes side by side in one OBJ, as two objects: two parts, each with its own 12 edges.
+        let mut text = String::new();
+        let mut base = 0;
+        for (name, dx) in [("Left", 0.0), ("Right", 1.0)] {
+            text.push_str(&format!("o {name}\n"));
+            for (x, y, z) in [(0., 0., 0.), (1., 0., 0.), (1., 1., 0.), (0., 1., 0.), (0., 0., 1.), (1., 0., 1.), (1., 1., 1.), (0., 1., 1.)] {
+                text.push_str(&format!("v {} {y} {z}\n", x + dx));
+            }
+            for f in [[1, 4, 3, 2], [5, 6, 7, 8], [1, 2, 6, 5], [2, 3, 7, 6], [3, 4, 8, 7], [4, 1, 5, 8]] {
+                text.push_str(&format!("f {} {} {} {}\n", f[0] + base, f[1] + base, f[2] + base, f[3] + base));
+            }
+            base += 8;
+        }
+        let d = std::env::temp_dir().join(format!("nx-parts-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let f = d.join("two.obj");
+        fs::write(&f, &text).unwrap();
+        let m = read(&f).unwrap();
+        let _ = fs::remove_dir_all(&d);
+        assert_eq!(m.parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Left", "Right"]);
+        assert_eq!(m.groups.iter().map(|g| g.part).collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(m.line_groups.len(), 2);
+        assert!(m.line_groups.iter().all(|g| g.count == 12 * 6));
+        let enc = m.encode();
+        assert_eq!(&enc[..4], b"NXM2");
+        let u = |i: usize| u32::from_le_bytes([enc[i], enc[i + 1], enc[i + 2], enc[i + 3]]);
+        assert_eq!((u(16), u(20), u(24)), (2, 2, 2));
+        // After the groups (16 bytes each) and line groups (12 each) come the parts.
+        let at = 28 + 2 * 16 + 2 * 12;
+        assert_eq!((u(at) as i32, u(at + 4)), (-1, 4));
+        assert_eq!(&enc[at + 8..at + 12], b"Left");
+        assert_eq!(enc.len() % 4, 0);
     }
 
     #[test]

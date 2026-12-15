@@ -114,15 +114,19 @@ Invoke-WebRequest 'http://127.0.0.1:8089/' -WebSession $session -UseBasicParsing
 Invoke-RestMethod 'http://127.0.0.1:8089/_nx_ui/pin' -Method Post -WebSession $session -ContentType 'application/json' -Body "{`"pin`":`"$pin`"}" | Out-Null
 Shot '2-home-connected'
 
-# Build 64: the installed engine reads each 3D file through /_nx_ui/pc/model (STEP and IGES through nx-cad.exe).
-foreach ($f in 'box.step', 'box.igs', 'wedge.stl') {
+# Build 64 (NXM2 since build 65): the installed engine reads each 3D file through /_nx_ui/pc/model (STEP and IGES through nx-cad.exe).
+foreach ($f in 'box.step', 'box.igs', 'wedge.stl', 'asm.step') {
   $r = Invoke-WebRequest "http://127.0.0.1:8089/_nx_ui/pc/model?path=$([uri]::EscapeDataString((Join-Path $demo $f)))" -WebSession $session -UseBasicParsing
   $b = $r.Content
   if ($b -is [string]) { $b = [System.Text.Encoding]::Latin1.GetBytes($b) }
   $magic = [System.Text.Encoding]::ASCII.GetString($b, 0, 4)
   $tris = [BitConverter]::ToUInt32($b, 8) / 9
   Write-Host "3D view: $f -> $magic, $tris triangles, $($b.Length) bytes"
-  if ($magic -ne 'NXM1' -or $tris -lt 1) { throw "The 3D view couldn't read $f" }
+  if ($magic -ne 'NXM2' -or $tris -lt 1) { throw "The 3D view couldn't read $f" }
+  # Build 65: the assembly the helper's self-test wrote comes with its three parts (assembly, plate, pin).
+  $parts = [BitConverter]::ToUInt32($b, 24)
+  Write-Host "3D view: $f -> $parts parts"
+  if ($f -eq 'asm.step' -and $parts -ne 3) { throw "The 3D view lost the parts of $f" }
 }
 
 foreach ($page in 'thispc', 'photos', 'files', 'settings') {
@@ -135,8 +139,9 @@ $running = Get-Process NewExplorerCompanion -ErrorAction SilentlyContinue
 if (-not $running) { throw 'The Companion window closed by itself' }
 $running | Stop-Process -Force
 
-# Build 64: the window again, opening the test box (STEP, read by nx-cad.exe) in the 3D view at start.
-@{ pc = @{ mode = 'two'; active = 0; panes = $panes }; openOnStart = (Join-Path $demo 'box.step') } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM -Path (Join-Path $cfg 'ui-settings.json')
+# Build 64: the window again, opening a STEP file (read by nx-cad.exe) in the 3D view at start; since build 65 the
+# two-part assembly, so the shot shows the 3D tools and the Parts button.
+@{ pc = @{ mode = 'two'; active = 0; panes = $panes }; openOnStart = (Join-Path $demo 'asm.step') } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM -Path (Join-Path $cfg 'ui-settings.json')
 Start-Process (Join-Path $app 'NewExplorerCompanion.exe') -ArgumentList '--ui-url', 'http://127.0.0.1:8089/', '--page', 'thispc'
 Start-Sleep -Seconds 12
 Shot '4-3d-view-step'

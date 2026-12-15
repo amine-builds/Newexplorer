@@ -1984,7 +1984,7 @@ $("#pvPrev").onclick = () => pvStep(-1); $("#pvNext").onclick = () => pvStep(1);
 $("#pvWin").onclick = () => { const it = PV.list[PV.i]; if (it) openWithWindows(it); };
 document.addEventListener("keydown", e => {
   if (pcv.hidden || !pwEl.hidden) return;
-  if (e.key === "Escape") { e.preventDefault(); closePcViewer(); return; }
+  if (e.key === "Escape") { e.preventDefault(); if (PV.g3 && PV.g3.esc && PV.g3.esc()) return; closePcViewer(); return; }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f" && !pvFind.hidden) { e.preventDefault(); pvQ.focus(); pvQ.select(); return; }
   if (e.target.closest && e.target.closest("input,textarea")) return;
   if (e.key === "ArrowRight") { e.preventDefault(); pvStep(1); } else if (e.key === "ArrowLeft") { e.preventDefault(); pvStep(-1); }
@@ -2094,10 +2094,481 @@ boxSelect(fiList, ".row", () => fiList, () => { sfx("sel"); fiSelUI(); });
 boxSelect(phScroll, ".thumb[data-i]", () => phGrid, () => { PH.sel = new Set($$(".thumb.sel[data-i]", phGrid).map(n => +n.dataset.i)); sfx("sel"); phSelUI(); });
 
 
+/* Build 65: measuring in the 3D view, ported from the iPhone app's App/MeshMeasure.swift: the same rules,
+   tolerances and wording (with "click" for "tap"). Points are [x, y, z] in model millimetres. */
+const MM = (() => {
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+  const mul = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const len = a => Math.hypot(a[0], a[1], a[2]);
+  const dist = (a, b) => len(sub(a, b));
+  const norm = a => { const l = len(a); return l > 0 ? mul(a, 1 / l) : [0, 0, 0]; };
+  const clamp01 = x => Math.min(Math.max(x, 0), 1);
+  const rad = d => d * Math.PI / 180;
+  const f = (v, n) => v.toFixed(n);
+  // Faces or edges that differ by less than 1° are parallel.
+  const PARALLEL = Math.cos(rad(1));
+
+  const deltaText = (a, b) => `ΔX ${f(Math.abs(b[0] - a[0]), 2)} · ΔY ${f(Math.abs(b[1] - a[1]), 2)} · ΔZ ${f(Math.abs(b[2] - a[2]), 2)} mm`;
+  const pointText = (a, b) => `Distance ${f(dist(a, b), 3)} mm\n` + deltaText(a, b);
+  // Parallel faces give the gap between their planes; other faces give the angle between them.
+  function faceText(a, b) {
+    const c = dot(a.normal, b.normal);
+    if (Math.abs(c) >= PARALLEL) {
+      const shared = norm(add(a.normal, c < 0 ? mul(b.normal, -1) : b.normal));
+      return `Gap between faces ${f(Math.abs(dot(sub(b.point, a.point), shared)), 3)} mm\nParallel faces`;
+    }
+    const angle = Math.acos(Math.min(Math.max(c, -1), 1)) * 180 / Math.PI;
+    return `Angle between faces ${f(angle, 1)}°\nPoint distance ${f(dist(a.point, b.point), 3)} mm`;
+  }
+  const circleText = c => `Diameter ${f(c.radius * 2, 3)} mm\nRadius ${f(c.radius, 3)} mm`;
+  const edgeDir = e => { const d = sub(e.end, e.start), l = len(d); return l > 0 ? mul(d, 1 / l) : [1, 0, 0]; };
+  // Square across for parallel edges, otherwise between the closest points of the two edges.
+  function edgeLink(a, b) {
+    const da = edgeDir(a), db = edgeDir(b);
+    if (Math.abs(dot(da, db)) >= PARALLEL) {
+      const offset = sub(b.start, a.start), across = sub(offset, mul(da, dot(offset, da)));
+      return { from: a.start, to: add(a.start, across), parallel: true };
+    }
+    const pair = closestPoints(a.start, a.end, b.start, b.end);
+    return { from: pair[0], to: pair[1], parallel: false };
+  }
+  function edgeText(a, b) {
+    const link = edgeLink(a, b), d = dist(link.from, link.to);
+    if (link.parallel) return `Distance between edges ${f(d, 3)} mm · parallel\n` + deltaText(link.from, link.to);
+    const angle = Math.acos(Math.min(Math.abs(dot(edgeDir(a), edgeDir(b))), 1)) * 180 / Math.PI;
+    return `Closest distance ${f(d, 3)} mm · angle ${f(angle, 1)}°\n` + deltaText(link.from, link.to);
+  }
+  const twoCirclesText = (a, b) => `Centre distance ${f(dist(a.center, b.center), 3)} mm · Ø ${f(a.radius * 2, 2)} / ${f(b.radius * 2, 2)}\n` + deltaText(a.center, b.center);
+  const roundEdgeText = e => e.closed ? circleText(e.circle) : `Arc radius ${f(e.circle.radius, 3)} mm\nDiameter ${f(e.circle.radius * 2, 3)} mm`;
+  function missText(circle, nearest) {
+    const first = circle ? "No round edge under the pointer" : "No edge under the pointer";
+    return nearest == null ? first + "\nClick the model on or right next to an edge" : first + `\nThe nearest edge is ${f(nearest, 2)} mm from where you clicked`;
+  }
+
+  // The closest points between the segments p1–q1 and p2–q2.
+  function closestPoints(p1, q1, p2, q2) {
+    const d1 = sub(q1, p1), d2 = sub(q2, p2), r = sub(p1, p2);
+    const a = dot(d1, d1), e = dot(d2, d2), ff = dot(d2, r), tiny = 1e-12;
+    if (a <= tiny && e <= tiny) return [p1, p2];
+    let s = 0, t = 0;
+    if (a <= tiny) t = clamp01(ff / e);
+    else {
+      const c = dot(d1, r);
+      if (e <= tiny) s = clamp01(-c / a);
+      else {
+        const b = dot(d1, d2), den = a * e - b * b;
+        s = den > tiny ? clamp01((b * ff - c * e) / den) : 0;
+        t = (b * s + ff) / e;
+        if (t < 0) { t = 0; s = clamp01(-c / a); } else if (t > 1) { t = 1; s = clamp01((b - c) / a); }
+      }
+    }
+    return [add(p1, mul(d1, s)), add(p2, mul(d2, t))];
+  }
+  // The point of triangle abc nearest to p.
+  function closestPoint(p, a, b, c) {
+    const ab = sub(b, a), ac = sub(c, a), ap = sub(p, a);
+    const d1 = dot(ab, ap), d2 = dot(ac, ap);
+    if (d1 <= 0 && d2 <= 0) return a;
+    const bp = sub(p, b), d3 = dot(ab, bp), d4 = dot(ac, bp);
+    if (d3 >= 0 && d4 <= d3) return b;
+    const vc = d1 * d4 - d3 * d2;
+    if (vc <= 0 && d1 >= 0 && d3 <= 0) return add(a, mul(ab, d1 / (d1 - d3)));
+    const cp = sub(p, c), d5 = dot(ab, cp), d6 = dot(ac, cp);
+    if (d6 >= 0 && d5 <= d6) return c;
+    const vb = d5 * d2 - d1 * d6;
+    if (vb <= 0 && d2 >= 0 && d6 <= 0) return add(a, mul(ac, d2 / (d2 - d6)));
+    const va = d3 * d6 - d5 * d4, e1 = d4 - d3, e2 = d5 - d6;
+    if (va <= 0 && e1 >= 0 && e2 >= 0) return add(b, mul(sub(c, b), e1 / (e1 + e2)));
+    const sum = va + vb + vc;
+    if (sum === 0) return a;
+    return add(a, add(mul(ab, vb / sum), mul(ac, vc / sum)));
+  }
+
+  // The eigenvector of the smallest eigenvalue of a symmetric 3×3 matrix (Jacobi rotations).
+  function leastEigenvector(m) {
+    const a = m.map(r => r.slice()), v = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+    for (let it = 0; it < 50; it++) {
+      let p = 0, q = 1, largest = Math.abs(a[0][1]);
+      if (Math.abs(a[0][2]) > largest) { largest = Math.abs(a[0][2]); p = 0; q = 2; }
+      if (Math.abs(a[1][2]) > largest) { largest = Math.abs(a[1][2]); p = 1; q = 2; }
+      if (largest < 1e-12) break;
+      const theta = (a[q][q] - a[p][p]) / (2 * a[p][q]);
+      const t = (theta >= 0 ? 1 : -1) / (Math.abs(theta) + Math.sqrt(theta * theta + 1));
+      const c = 1 / Math.sqrt(t * t + 1), s = t * c;
+      for (let k = 0; k < 3; k++) { const akp = a[k][p], akq = a[k][q]; a[k][p] = c * akp - s * akq; a[k][q] = s * akp + c * akq; }
+      for (let k = 0; k < 3; k++) { const apk = a[p][k], aqk = a[q][k]; a[p][k] = c * apk - s * aqk; a[q][k] = s * apk + c * aqk; }
+      for (let k = 0; k < 3; k++) { const vkp = v[k][p], vkq = v[k][q]; v[k][p] = c * vkp - s * vkq; v[k][q] = s * vkp + c * vkq; }
+    }
+    let small = 0;
+    for (let i = 1; i < 3; i++) if (a[i][i] < a[small][small]) small = i;
+    const vec = [v[0][small], v[1][small], v[2][small]], l = len(vec);
+    return l > 0 ? mul(vec, 1 / l) : null;
+  }
+  const scatter = (vs, center) => {
+    const m = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+    for (const p of vs) { const d = center ? sub(p, center) : p; for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) m[r][c] += d[r] * d[c]; }
+    return m;
+  };
+  // The direction square to the plane a set of points lies in.
+  function planeNormal(points) {
+    if (points.length < 3) return null;
+    let mid = [0, 0, 0]; for (const p of points) mid = add(mid, p); mid = mul(mid, 1 / points.length);
+    return leastEigenvector(scatter(points, mid));
+  }
+  // The axis that a set of surface normals turn around: the direction they vary least in.
+  const normalAxis = normals => leastEigenvector(scatter(normals, null));
+  function solve3(m, b) {
+    const a = m.map(r => r.slice()), x = b.slice();
+    for (let col = 0; col < 3; col++) {
+      let pivot = col;
+      for (let r = col + 1; r < 3; r++) if (Math.abs(a[r][col]) > Math.abs(a[pivot][col])) pivot = r;
+      if (Math.abs(a[pivot][col]) <= 1e-12) return null;
+      [a[col], a[pivot]] = [a[pivot], a[col]]; [x[col], x[pivot]] = [x[pivot], x[col]];
+      for (let row = 0; row < 3; row++) {
+        if (row === col) continue;
+        const k = a[row][col] / a[col][col];
+        for (let j = col; j < 3; j++) a[row][j] -= k * a[col][j];
+        x[row] -= k * x[col];
+      }
+    }
+    return [x[0] / a[0][0], x[1] / a[1][1], x[2] / a[2][2]];
+  }
+  // Least-squares circle through points seen along `axis`. Null when the points don't lie on a circle.
+  function fitCircle(points, axis) {
+    if (points.length < 3) return null;
+    const w = norm(axis), helper = Math.abs(w[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0];
+    const u = norm(cross(w, helper)), v = cross(w, u);
+    let origin = [0, 0, 0]; for (const p of points) origin = add(origin, p); origin = mul(origin, 1 / points.length);
+    const ata = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], atb = [0, 0, 0], flat = [];
+    for (const p of points) {
+      const d = sub(p, origin), x = dot(d, u), y = dot(d, v), row = [x, y, 1], rhs = -(x * x + y * y);
+      flat.push([x, y]);
+      for (let i = 0; i < 3; i++) { atb[i] += row[i] * rhs; for (let j = 0; j < 3; j++) ata[i][j] += row[i] * row[j]; }
+    }
+    const sol = solve3(ata, atb);
+    if (!sol) return null;
+    const cx = -sol[0] / 2, cy = -sol[1] / 2, r2 = cx * cx + cy * cy - sol[2];
+    if (!(r2 > 0)) return null;
+    const r = Math.sqrt(r2);
+    // Every point should sit on the circle: allow 3% of the radius, at least 0.02 mm.
+    let worst = 0;
+    for (const [x, y] of flat) worst = Math.max(worst, Math.abs(Math.hypot(x - cx, y - cy) - r));
+    if (worst > Math.max(r * 0.03, 0.02)) return null;
+    const c3 = add(origin, add(mul(u, cx), mul(v, cy)));
+    // The centre halfway along the round surface's length.
+    let lo = Infinity, hi = -Infinity;
+    for (const p of points) { const h = dot(sub(p, c3), w); lo = Math.min(lo, h); hi = Math.max(hi, h); }
+    return { center: add(c3, mul(w, (lo + hi) / 2)), axis: w, radius: r };
+  }
+  // Whether points run along one straight line, within 0.5% of its length (at least 0.01 mm).
+  function isStraight(points) {
+    if (!points.length) return true;
+    const first = points[0], span = sub(points[points.length - 1], first), l = len(span);
+    if (!(l > 0)) return false;
+    const dir = mul(span, 1 / l), allowed = Math.max(0.01, l * 0.005);
+    for (const p of points) { const d = sub(p, first); if (len(sub(d, mul(dir, dot(d, dir)))) > allowed) return false; }
+    return true;
+  }
+  // The circle a curved edge follows, or null when the edge is straight or not part of a circle.
+  function roundEdge(points, closed) {
+    if (points.length < 5 || isStraight(points)) return null;
+    const axis = planeNormal(points); if (!axis) return null;
+    const circle = fitCircle(points, axis);
+    return circle ? { points, closed, circle } : null;
+  }
+
+  /* A triangle mesh with welded vertices (STL files repeat them for every triangle). `raw` holds 9 floats
+     per triangle, as the engine sends them. Hash tables and flat lists keep a model of a million triangles
+     to a second or two. */
+  const pow2 = n => { let c = 1024; while (c < n) c *= 2; return c; };
+  // Spreads keys over a hash table (the last steps of MurmurHash3).
+  const mix = h => { h = Math.imul(h ^ (h >>> 16), 0x85EBCA6B); h = Math.imul(h ^ (h >>> 13), 0xC2B2AE35); return h ^ (h >>> 16); };
+  // Welding at 1/1000 mm: corners that land on the same spot become one vertex. (Each step is its own
+  // function, so the browser can speed up each loop on its own.)
+  function weld(raw, nc) {
+    const cap = pow2(nc * 2), mask = cap - 1, slot = new Int32Array(cap).fill(-1);
+    const qx = new Int32Array(nc), qy = new Int32Array(nc), qz = new Int32Array(nc), pos = new Float64Array(nc * 3), remap = new Int32Array(nc);
+    let nv = 0;
+    for (let i = 0; i < nc; i++) {
+      const x = raw[i * 3], y = raw[i * 3 + 1], z = raw[i * 3 + 2];
+      const ix = Math.round(x * 1000) | 0, iy = Math.round(y * 1000) | 0, iz = Math.round(z * 1000) | 0;
+      let h = mix(ix ^ mix(iy ^ mix(iz))) & mask;
+      for (;;) {
+        const id = slot[h];
+        if (id < 0) { slot[h] = nv; qx[nv] = ix; qy[nv] = iy; qz[nv] = iz; pos[nv * 3] = x; pos[nv * 3 + 1] = y; pos[nv * 3 + 2] = z; remap[i] = nv++; break; }
+        if (qx[id] === ix && qy[id] === iy && qz[id] === iz) { remap[i] = id; break; }
+        h = (h + 1) & mask;
+      }
+    }
+    return { pos: pos.slice(0, nv * 3), nv, remap };
+  }
+  function faceNormals(tri, pos, nt) {
+    const nrm = new Float64Array(nt * 3);
+    for (let i = 0; i < nt; i++) {
+      const a = tri[i * 3] * 3, b = tri[i * 3 + 1] * 3, c = tri[i * 3 + 2] * 3;
+      const ux = pos[b] - pos[a], uy = pos[b + 1] - pos[a + 1], uz = pos[b + 2] - pos[a + 2], vx = pos[c] - pos[a], vy = pos[c + 1] - pos[a + 1], vz = pos[c + 2] - pos[a + 2];
+      const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx, l = Math.hypot(nx, ny, nz);
+      if (l > 0) { nrm[i * 3] = nx / l; nrm[i * 3 + 1] = ny / l; nrm[i * 3 + 2] = nz / l; }
+    }
+    return nrm;
+  }
+  // Edges: each triangle side once, with the triangles on it (flat lists: where each edge's triangles start).
+  function sides(tri, nt) {
+    const ecap = pow2(nt * 6), emask = ecap - 1, eslot = new Int32Array(ecap).fill(-1);
+    const eu = new Int32Array(nt * 3), ev = new Int32Array(nt * 3), side = new Int32Array(nt * 3), ecount = new Int32Array(nt * 3);
+    let ne = 0;
+    for (let h = 0; h < nt * 3; h++) {
+      const t = (h / 3) | 0, k = h - t * 3, p = tri[h], q = tri[t * 3 + (k + 1) % 3], u = p < q ? p : q, v = p < q ? q : p;
+      let s = mix(u ^ mix(v)) & emask;
+      for (;;) {
+        const id = eslot[s];
+        if (id < 0) { eslot[s] = ne; eu[ne] = u; ev[ne] = v; side[h] = ne++; break; }
+        if (eu[id] === u && ev[id] === v) { side[h] = id; break; }
+        s = (s + 1) & emask;
+      }
+      ecount[side[h]]++;
+    }
+    const estart = new Int32Array(ne + 1);
+    for (let e = 0; e < ne; e++) estart[e + 1] = estart[e] + ecount[e];
+    const efaces = new Int32Array(nt * 3), fill = estart.slice(0, ne);
+    for (let h = 0; h < nt * 3; h++) efaces[fill[side[h]]++] = (h / 3) | 0;
+    return { eslot, emask, eu, ev, side, estart, efaces, ne };
+  }
+  // A sharp edge: the open edge of a surface, or a fold of more than 30°.
+  function sharpOf(m) {
+    const sharpCos = Math.cos(rad(30)), { ne, estart, efaces, eu, ev, nrm } = m, sharp = new Uint8Array(ne), list = [];
+    for (let e = 0; e < ne; e++) {
+      const n = estart[e + 1] - estart[e];
+      let bent = n !== 2;
+      if (!bent) { const a = efaces[estart[e]] * 3, b = efaces[estart[e] + 1] * 3; bent = Math.abs(nrm[a] * nrm[b] + nrm[a + 1] * nrm[b + 1] + nrm[a + 2] * nrm[b + 2]) < sharpCos; }
+      if (bent) { sharp[e] = 1; list.push(eu[e], ev[e]); }
+    }
+    return { sharp, sharpEdges: Int32Array.from(list) };
+  }
+  // The edges at each vertex.
+  function vertexEdges(eu, ev, ne, nv) {
+    const vstart = new Int32Array(nv + 1);
+    for (let e = 0; e < ne; e++) { vstart[eu[e] + 1]++; vstart[ev[e] + 1]++; }
+    for (let i = 0; i < nv; i++) vstart[i + 1] += vstart[i];
+    const vedges = new Int32Array(ne * 2), vfill = vstart.slice(0, nv);
+    for (let e = 0; e < ne; e++) { vedges[vfill[eu[e]]++] = e; vedges[vfill[ev[e]]++] = e; }
+    return { vstart, vedges };
+  }
+  class Mesh {
+    constructor(raw) {
+      const nr = Math.floor(raw.length / 9), w = weld(raw, nr * 3), remap = w.remap;
+      this.pos = w.pos; this.nv = w.nv;
+      const tri = new Int32Array(nr * 3), fromRaw = new Int32Array(nr).fill(-1);
+      let nt = 0;
+      for (let i = 0; i < nr; i++) {
+        const a = remap[i * 3], b = remap[i * 3 + 1], c = remap[i * 3 + 2];
+        if (a === b || b === c || a === c) continue;
+        fromRaw[i] = nt; tri[nt * 3] = a; tri[nt * 3 + 1] = b; tri[nt * 3 + 2] = c; nt++;
+      }
+      this.tri = tri.slice(0, nt * 3); this.fromRaw = fromRaw;
+      this.nrm = faceNormals(this.tri, this.pos, nt);
+      Object.assign(this, sides(this.tri, nt));
+      Object.assign(this, sharpOf(this));
+      Object.assign(this, vertexEdges(this.eu, this.ev, this.ne, this.nv));
+    }
+    // The edge between two vertices, or -1.
+    edge(u, v) {
+      const a = Math.min(u, v), b = Math.max(u, v);
+      for (let s = mix(a ^ mix(b)) & this.emask; ; s = (s + 1) & this.emask) {
+        const id = this.eslot[s]; if (id < 0) return -1;
+        if (this.eu[id] === a && this.ev[id] === b) return id;
+      }
+    }
+    // The triangles that share a side with triangle t.
+    neighbours(t, fn) {
+      for (let k = 0; k < 3; k++) {
+        const e = this.side[t * 3 + k];
+        for (let j = this.estart[e]; j < this.estart[e + 1]; j++) if (this.efaces[j] !== t) fn(this.efaces[j]);
+      }
+    }
+    // The vertices joined to v by an edge, with whether that edge is sharp.
+    links(v, fn) { for (let j = this.vstart[v]; j < this.vstart[v + 1]; j++) { const e = this.vedges[j]; if (fn(this.eu[e] === v ? this.ev[e] : this.eu[e], this.sharp[e] === 1) === false) return; } }
+    get count() { return this.tri.length / 3; }
+    P(v) { return [this.pos[v * 3], this.pos[v * 3 + 1], this.pos[v * 3 + 2]]; }
+    N(t) { return [this.nrm[t * 3], this.nrm[t * 3 + 1], this.nrm[t * 3 + 2]]; }
+    ndot(a, b) { return this.nrm[a * 3] * this.nrm[b * 3] + this.nrm[a * 3 + 1] * this.nrm[b * 3 + 1] + this.nrm[a * 3 + 2] * this.nrm[b * 3 + 2]; }
+    corners(t) { return [this.P(this.tri[t * 3]), this.P(this.tri[t * 3 + 1]), this.P(this.tri[t * 3 + 2])]; }
+    distanceTo(p, t) { const [a, b, c] = this.corners(t); return dist(p, closestPoint(p, a, b, c)); }
+    nearest(p) { let best = -1, bd = Infinity; for (let i = 0; i < this.count; i++) { const d = this.distanceTo(p, i); if (d < bd) { bd = d; best = i; } } return best < 0 ? null : best; }
+    // The clicked triangle: the one the ray hit when it is really there, otherwise the nearest.
+    clicked(rawIndex, p) {
+      if (rawIndex >= 0 && rawIndex < this.fromRaw.length) { const w = this.fromRaw[rawIndex]; if (w >= 0 && this.distanceTo(p, w) <= 0.05) return w; }
+      return this.nearest(p);
+    }
+    /* Triangles joined to `start` while the surface bends by less than `maxBend` degrees from one triangle
+       to the next and `keep` allows them. Normals are compared either way round. */
+    region(start, maxBend, limit = 60000, keep = () => true) {
+      if (start == null || start < 0 || start >= this.count || !keep(start)) return [];
+      const minCos = Math.cos(rad(maxBend)), seen = new Set([start]), queue = [start];
+      for (let head = 0; head < queue.length && queue.length < limit; head++) {
+        const cur = queue[head];
+        this.neighbours(cur, n => {
+          if (seen.has(n) || Math.abs(this.ndot(cur, n)) < minCos || !keep(n)) return;
+          seen.add(n); queue.push(n);
+        });
+      }
+      return queue;
+    }
+    // Fits a circle to the round surface around `start`. Null when the surface is flat or isn't round.
+    circleAround(start) {
+      const rough = this.region(start, 40);
+      if (rough.length < 3) return null;
+      const roughAxis = this.turningAxis(rough); if (!roughAxis) return null;
+      // Only the round wall itself, where normals are square to the axis, so fillets and flat faces don't spoil it.
+      const wall = this.region(start, 60, 60000, i => Math.abs(dot(this.N(i), roughAxis)) < 0.1);
+      if (wall.length < 3) return null;
+      const axis = normalAxis(wall.map(i => this.N(i))); if (!axis) return null;
+      const first = this.N(start);
+      if (!wall.some(i => len(cross(this.N(i), first)) > 0.09)) return null;
+      let along = 0; for (const i of wall) along += Math.abs(dot(this.N(i), axis));
+      if (along / wall.length >= 0.35) return null;
+      const used = new Set(); for (const i of wall) for (let k = 0; k < 3; k++) used.add(this.tri[i * 3 + k]);
+      return fitCircle([...used].map(v => this.P(v)), axis);
+    }
+    // The line a round surface turns around: the line most bending pairs of neighbouring triangles agree on.
+    turningAxis(region) {
+      const inside = new Set(region), turns = [];
+      for (const i of region) this.neighbours(i, n => {
+        if (n <= i || !inside.has(n)) return;
+        const c = cross(this.N(i), this.N(n)), l = len(c);
+        if (l > 0.017) turns.push(mul(c, 1 / l));
+      });
+      if (!turns.length) return null;
+      const close = Math.cos(rad(3));
+      const voters = turns.filter((_, k) => k % Math.max(1, Math.floor(turns.length / 3000)) === 0);
+      const choices = turns.filter((_, k) => k % Math.max(1, Math.floor(turns.length / 300)) === 0);
+      let best = null, bestVotes = -1;
+      for (const ch of choices) { let votes = 0; for (const o of voters) if (Math.abs(dot(ch, o)) >= close) votes++; if (votes > bestVotes) { best = ch; bestVotes = votes; } }
+      let sum = [0, 0, 0];
+      for (const o of turns) { const d = dot(best, o); if (Math.abs(d) >= close) sum = add(sum, d < 0 ? mul(o, -1) : o); }
+      const l = len(sum);
+      return l > 0 ? mul(sum, 1 / l) : best;
+    }
+    // The whole flat face around a triangle, with its normal averaged over the face by area.
+    flatFace(start, tol = 1) {
+      if (start == null || start < 0 || start >= this.count) return null;
+      const base = this.N(start); if (!(len(base) > 0)) return null;
+      const minCos = Math.cos(rad(tol));
+      const face = this.region(start, tol, 60000, i => Math.abs(dot(this.N(i), base)) >= minCos);
+      let sum = [0, 0, 0];
+      for (const i of face) { const [a, b, c] = this.corners(i), n = cross(sub(b, a), sub(c, a)); sum = add(sum, dot(n, base) < 0 ? mul(n, -1) : n); }
+      const l = len(sum);
+      return l > 0 ? { normal: mul(sum, 1 / l), triangles: face } : null;
+    }
+    // The open edge of a surface, or a fold of more than 30°.
+    isSharp(u, v) { const e = this.edge(u, v); return e >= 0 && this.sharp[e] === 1; }
+    // Follows sharp edges from u–v both ways while each step bends by less than 40°, so it goes round a curve
+    // but stops at a corner. `closed` when it comes back round.
+    chain(u, v) {
+      const minCos = Math.cos(rad(40)), visited = new Set([u, v]);
+      const walk = (vertex, previous) => {
+        const path = []; let cur = vertex, before = previous;
+        for (let n = 0; n < 100000; n++) {
+          const inc = sub(this.P(cur), this.P(before)), il = len(inc);
+          if (!(il > 0)) break;
+          let step = -1, bc = -Infinity;
+          this.links(cur, (o, sharp) => {
+            if (o === before || !sharp) return;
+            const d = sub(this.P(o), this.P(cur)), l = len(d);
+            if (!(l > 0)) return;
+            const c = dot(d, inc) / (l * il);
+            if (c >= minCos && c > bc) { step = o; bc = c; }
+          });
+          if (step < 0) break;
+          if (step === u || step === v) return { path, back: true };
+          if (visited.has(step)) break;
+          visited.add(step); path.push(step); before = cur; cur = step;
+        }
+        return { path, back: false };
+      };
+      const fwd = walk(v, u);
+      if (fwd.back) return { vertices: [u, v, ...fwd.path], closed: true };
+      const bwd = walk(u, v);
+      return { vertices: [...bwd.path.reverse(), u, v, ...fwd.path], closed: false };
+    }
+    // Walks along sharp edges that carry on in the same straight line, and returns the last vertex.
+    follow(vertex, previous, dir) {
+      const straight = Math.cos(rad(2)), visited = new Set([previous, vertex]);
+      let cur = vertex;
+      for (let n = 0; n < 100000; n++) {
+        const here = this.P(cur); let next = -1;
+        this.links(cur, (o, sharp) => {
+          if (visited.has(o) || !sharp) return;
+          const d = sub(this.P(o), here), l = len(d);
+          if (l > 0 && dot(d, dir) / l >= straight) { next = o; return false; }
+        });
+        if (next < 0) break;
+        visited.add(next); cur = next;
+      }
+      return cur;
+    }
+    // The edge that the sharp edge u–v belongs to, end to end: round with its circle when it follows one,
+    // otherwise the straight edge through u–v.
+    pickEdge(u, v) {
+      const found = this.chain(u, v), points = found.vertices.map(x => this.P(x));
+      if (isStraight(points)) return { straight: { start: points[0], end: points[points.length - 1] } };
+      const round = roundEdge(points, found.closed);
+      if (round) return { round };
+      const dir = norm(sub(this.P(v), this.P(u)));
+      const end = this.follow(v, u, dir), begin = this.follow(u, v, mul(dir, -1));
+      return { straight: { start: this.P(begin), end: this.P(end) } };
+    }
+  }
+
+  /* The sharp edges nearest the pointer on screen, nearest first. `project` gives [x, y, w] in CSS pixels
+     (null behind the camera). Each carries its distance in pixels and the spot on the edge nearest the pointer. */
+  function screenEdges(mesh, project, touch, limit = 12) {
+    const proj = new Map(), at = v => { let p = proj.get(v); if (p === undefined) { p = project(mesh.P(v)); proj.set(v, p); } return p; };
+    const found = [];
+    const list = mesh.sharpEdges;
+    for (let k = 0; k + 1 < list.length; k += 2) {
+      const u = list[k], v = list[k + 1], pa = at(u), pb = at(v);
+      if (!pa || !pb) continue;
+      const sx = pb[0] - pa[0], sy = pb[1] - pa[1], l2 = sx * sx + sy * sy;
+      const t = l2 > 0 ? Math.min(1, Math.max(0, ((touch[0] - pa[0]) * sx + (touch[1] - pa[1]) * sy) / l2)) : 0;
+      const d = Math.hypot(touch[0] - (pa[0] + sx * t), touch[1] - (pa[1] + sy * t));
+      if (found.length >= limit && d >= found[found.length - 1].distance) continue;
+      // A step along the screen is not the same step along the edge when one end is nearer the camera.
+      const wgt = t * pa[2] + (1 - t) * pb[2], s = wgt > 0 ? t * pa[2] / wgt : t;
+      const a = mesh.P(u), b = mesh.P(v);
+      found.push({ u, v, distance: d, point: add(a, mul(sub(b, a), s)) });
+      found.sort((x, y) => x.distance - y.distance);
+      if (found.length > limit) found.length = limit;
+    }
+    return found;
+  }
+
+  return { dot, sub, add, mul, cross, len, dist, norm, pointText, faceText, circleText, edgeText, edgeLink, twoCirclesText, roundEdgeText, missText, closestPoints, closestPoint, fitCircle, isStraight, roundEdge, planeNormal, Mesh, screenEdges };
+})();
 /* Build 64: the 3D view (STL, OBJ, 3MF, STEP, IGES). The engine sends triangles and edges; WebGL draws them.
-   Drag to turn, right-drag or Shift-drag to move, wheel to zoom, double-click or Fit to see all of it. */
+   Drag to turn, right-drag or Shift-drag to move, wheel to zoom, double-click or Fit to see all of it.
+   Build 65: the tools of the iPhone app's 3D view: Measure (Point, Face, Circle, Edge), Section cut,
+   Camera views and, for assemblies, Parts (select, hide, isolate). */
 const pv3d = $("#pv3d"), pv3dSize = $("#pv3dSize");
 function stop3d() { if (PV.g3) { PV.g3.stop(); PV.g3 = null; } pv3d.hidden = true; }
+const M3_ICON = {
+  measure: '<path d="M3 17L17 3l4 4L7 21z"/><path d="M7 13l2 2M10 10l2 2M13 7l2 2"/>',
+  cut: '<path d="M4 20L20 4"/><rect x="3" y="3" width="18" height="18" rx="3"/>',
+  views: '<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/>',
+  parts: '<rect x="3" y="4" width="7" height="7" rx="1.5"/><rect x="14" y="13" width="7" height="7" rx="1.5"/><path d="M6.5 11v5.5H14"/>'
+};
+const m3btn = (t, label) => `<button class="m3b" data-t="${t}"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${M3_ICON[t]}</svg>${label}</button>`;
+function m3html(hasParts) {
+  return `<canvas class="m3gl"></canvas><canvas class="m3ov"></canvas>
+<div class="m3tools">${m3btn("measure", "Measure")}${m3btn("cut", "Section cut")}${m3btn("views", "Views")}${hasParts ? m3btn("parts", "Parts") : ""}</div>
+<div class="m3menu" data-m="cut" hidden><button data-cut="-1">Off</button><button data-cut="0">Cut along X</button><button data-cut="1">Cut along Y</button><button data-cut="2">Cut along Z</button></div>
+<div class="m3menu" data-m="views" hidden><button data-v="iso">Isometric (Fit)</button><button data-v="top">Top</button><button data-v="front">Front</button><button data-v="right">Right</button><button data-v="left">Left</button><button data-v="back">Back</button><button data-v="bottom">Bottom</button></div>
+<div class="m3parts" hidden><b>Parts</b><div class="m3tree"></div><div class="m3pa"><button class="btn gray sm" data-p="hide">Hide selected</button><button class="btn gray sm" data-p="iso">Isolate selected</button><button class="btn gray sm" data-p="all">Show all</button></div></div>
+<div class="m3bottom"><div class="m3card m3meas" hidden><div class="m3modes"><button data-mode="0">Point</button><button data-mode="1">Face</button><button data-mode="2">Circle</button><button data-mode="3">Edge</button></div><div class="m3stat"></div></div><div class="m3card m3sel" hidden></div><div class="m3card m3cut" hidden><span class="m3cutl"></span><input type="range" min="0" max="1000" value="500" aria-label="Where to cut"><button class="btn gray sm" data-cut="-1">Off</button></div></div>`;
+}
 async function show3d(path, it, my) {
   const ab = new AbortController(); PV.g3 = { stop: () => ab.abort() };
   const slow = /\.(step|stp|iges|igs)$/i.test(it.name);
@@ -2108,92 +2579,446 @@ async function show3d(path, it, my) {
   if (my !== PV.seq) return;
   let m;
   try { m = parseModel(buf); } catch (e) { PV.g3 = null; pvMsg("The model couldn't be read."); return; }
-  const cv = document.createElement("canvas");
+  const wrap = document.createElement("div"); wrap.className = "m3wrap"; wrap.innerHTML = m3html(m.parts.length > 0);
+  const cv = $("canvas.m3gl", wrap);
   const gl = cv.getContext("webgl2", { antialias: true, alpha: true, premultipliedAlpha: true });
   if (!gl) { PV.g3 = null; pvMsg("This PC's graphics can't show 3D here. Use Open with Windows."); return; }
-  pvBody.className = "vbody pv3dstage"; pvBody.innerHTML = ""; pvBody.appendChild(cv);
+  pvBody.className = "vbody pv3dstage"; pvBody.innerHTML = ""; pvBody.appendChild(wrap);
   // OBJ files usually have Y up; the others Z up (as in the iPhone app).
-  PV.g3 = view3d(cv, gl, m, ext(it.name) === "obj");
-  const s = m.size, n = v => v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2);
-  pv3dSize.textContent = `${n(s[0])} × ${n(s[1])} × ${n(s[2])} mm · ${m.tris.length / 9 >= 1000 ? Math.round(m.tris.length / 9000) + "k" : m.tris.length / 9} triangles` + (m.noEdges ? " · edges hidden (very detailed)" : "");
+  PV.g3 = view3d(wrap, cv, gl, m, ext(it.name) === "obj");
+  const s = m.size;
+  pv3dSize.textContent = `${m3n(s[0])} × ${m3n(s[1])} × ${m3n(s[2])} mm · ${m.tris.length / 9 >= 1000 ? Math.round(m.tris.length / 9000) + "k" : m.tris.length / 9} triangles` + (m.noEdges ? " · edges hidden (very detailed)" : "");
   pv3d.hidden = false;
 }
+const m3n = v => v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2);
 function parseModel(buf) {
-  const d = new DataView(buf);
-  if (buf.byteLength < 20 || String.fromCharCode(d.getUint8(0), d.getUint8(1), d.getUint8(2), d.getUint8(3)) !== "NXM1") throw new Error("bad");
-  const flags = d.getUint32(4, true), nt = d.getUint32(8, true), nl = d.getUint32(12, true), ng = d.getUint32(16, true);
-  const groups = [];
-  for (let i = 0; i < ng; i++) { const o = 20 + i * 12; groups.push({ color: d.getUint32(o, true), start: d.getUint32(o + 4, true), count: d.getUint32(o + 8, true) }); }
-  const off = 20 + ng * 12;
-  const tris = new Float32Array(buf, off, nt), lines = new Float32Array(buf, off + nt * 4, nl);
-  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
-  for (const a of [tris, lines]) for (let i = 0; i + 2 < a.length; i += 3) for (let k = 0; k < 3; k++) { const v = a[i + k]; if (v < lo[k]) lo[k] = v; if (v > hi[k]) hi[k] = v; }
+  const d = new DataView(buf), u = o => d.getUint32(o, true), i32 = o => d.getInt32(o, true);
+  if (buf.byteLength < 28 || String.fromCharCode(d.getUint8(0), d.getUint8(1), d.getUint8(2), d.getUint8(3)) !== "NXM2") throw new Error("bad");
+  const flags = u(4), nt = u(8), nl = u(12), ng = u(16), nlg = u(20), np = u(24);
+  let o = 28;
+  const groups = [], lineGroups = [], parts = [], td = new TextDecoder("utf-8");
+  for (let i = 0; i < ng; i++, o += 16) groups.push({ color: u(o), start: u(o + 4), count: u(o + 8), part: i32(o + 12) });
+  for (let i = 0; i < nlg; i++, o += 12) lineGroups.push({ start: u(o), count: u(o + 4), part: i32(o + 8) });
+  for (let i = 0; i < np; i++) { const n = u(o + 4); parts.push({ parent: i32(o), name: td.decode(new Uint8Array(buf, o + 8, n)) }); o += 8 + Math.ceil(n / 4) * 4; }
+  const tris = new Float32Array(buf, o, nt), lines = new Float32Array(buf, o + nt * 4, nl);
+  const box = (a, from, to) => {
+    const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for (let i = from; i + 2 < to; i += 3) for (let k = 0; k < 3; k++) { const v = a[i + k]; if (v < lo[k]) lo[k] = v; if (v > hi[k]) hi[k] = v; }
+    return [lo, hi];
+  };
+  // Each group's box, for picking and for a selected part's size.
+  for (const g of groups) [g.lo, g.hi] = box(tris, g.start, g.start + g.count);
+  const [lo, hi] = box(tris, 0, tris.length), [llo, lhi] = box(lines, 0, lines.length);
+  for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], llo[k]); hi[k] = Math.max(hi[k], lhi[k]); }
   if (!isFinite(lo[0])) { lo.fill(0); hi.fill(0); }
-  return { tris, lines, groups, noEdges: !!(flags & 1), lo, hi, size: [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]] };
+  for (const p of parts) if (!(p.parent >= 0 && p.parent < np)) p.parent = -1;
+  return { tris, lines, groups, lineGroups, parts, noEdges: !!(flags & 1), lo, hi, size: [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]] };
 }
-function view3d(cv, gl, m, yUp) {
+function view3d(wrap, cv, gl, m, yUp) {
+  const ov = $("canvas.m3ov", wrap), ctx = ov.getContext("2d");
   const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
   const prog = fs => { const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs)); gl.bindAttribLocation(p, 0, "p"); gl.linkProgram(p); return p; };
-  const VS = "#version 300 es\nin vec3 p;uniform mat4 mv,pr;out vec3 vp;void main(){vec4 q=mv*vec4(p,1.0);vp=q.xyz;gl_Position=pr*q;}";
-  // Flat shading from the surface's own slope, lit from the viewer's side; both sides lit the same.
-  const FS = "#version 300 es\nprecision highp float;in vec3 vp;uniform vec3 col;out vec4 o;void main(){vec3 n=normalize(cross(dFdx(vp),dFdy(vp)));vec3 l=normalize(vec3(0.35,0.55,1.0));float d=abs(dot(n,l));float s=pow(abs(n.z),24.0);o=vec4(col*(0.30+0.62*d)+vec3(0.12*s),1.0);}";
-  const LS = "#version 300 es\nprecision highp float;in vec3 vp;uniform vec3 col;out vec4 o;void main(){o=vec4(col,1.0);}";
+  const VS = "#version 300 es\nin vec3 p;uniform mat4 mv,pr;out vec3 vp;out vec3 wp;void main(){vec4 q=mv*vec4(p,1.0);vp=q.xyz;wp=p;gl_Position=pr*q;}";
+  // Flat shading from the surface's own slope, lit from the viewer's side; both sides lit the same. Build 65: the
+  // section cut drops everything past the cut, the inside shows darker, and a selected part is tinted yellow.
+  const CUT = "if(cutOn==1&&dot(wp,cut.xyz)>cut.w)discard;";
+  const FS = "#version 300 es\nprecision highp float;in vec3 vp;in vec3 wp;uniform vec3 col;uniform vec4 tint,cut;uniform int cutOn;out vec4 o;void main(){" + CUT + "vec3 n=normalize(cross(dFdx(vp),dFdy(vp)));vec3 l=normalize(vec3(0.35,0.55,1.0));float d=abs(dot(n,l));float s=pow(abs(n.z),24.0);vec3 c=mix(col,tint.rgb,tint.a);float k=(cutOn==1&&!gl_FrontFacing)?0.55:1.0;o=vec4((c*(0.30+0.62*d)+vec3(0.12*s))*k,1.0);}";
+  const LS = "#version 300 es\nprecision highp float;in vec3 vp;in vec3 wp;uniform vec4 col4,cut;uniform int cutOn;out vec4 o;void main(){" + CUT + "o=col4;}";
   const pt = prog(FS), pl = prog(LS);
+  const U = (p, n) => gl.getUniformLocation(p, n);
   const buf = a => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, a, gl.STATIC_DRAW); return b; };
   const bt = m.tris.length ? buf(m.tris) : null, bl = m.lines.length ? buf(m.lines) : null;
+  let bp = null, patchFloats = 0;
   const c = [(m.lo[0] + m.hi[0]) / 2, (m.lo[1] + m.hi[1]) / 2, (m.lo[2] + m.hi[2]) / 2];
   const r = Math.max(1e-6, Math.hypot(m.size[0], m.size[1], m.size[2]) / 2), fov = 35 * Math.PI / 180;
-  const cam = { az: -Math.PI / 4, el: Math.PI / 6, dist: 1, px: 0, py: 0 };
+  const ISO = { az: -Math.PI / 4, el: Math.PI / 6 };
+  const cam = { az: ISO.az, el: ISO.el, dist: 1, px: 0, py: 0 };
   const rgb = v => v === 0xFFFFFFFF ? [0.60, 0.71, 0.86] : [(v >> 16 & 255) / 255, (v >> 8 & 255) / 255, (v & 255) / 255];
-  let raf = 0, live = true;
-  const fit = () => { cam.dist = r / Math.sin(fov / 2) * 1.08; cam.px = cam.py = 0; draw(); };
-  function draw() { if (live && !raf) raf = requestAnimationFrame(frame); }
-  function frame() {
-    raf = 0; if (!live) return;
-    const dpr = window.devicePixelRatio || 1, w = Math.max(1, Math.round(cv.clientWidth * dpr)), h = Math.max(1, Math.round(cv.clientHeight * dpr));
-    if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
-    gl.viewport(0, 0, w, h); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT); gl.enable(gl.DEPTH_TEST);
-    // The camera turns around the model's middle, with Z up (3D printing and CAD) or Y up (OBJ).
+  const fitDist = () => r / Math.sin(fov / 2) * 1.08;
+  let raf = 0, live = true, glide = null;
+
+  /* Parts: which are hidden (with everything under them) and which is selected (with everything under it). */
+  const np = m.parts.length, hidden = new Set();
+  let sel = -1, off = new Uint8Array(np), inSel = new Uint8Array(np);
+  const under = (set, p) => { for (let k = 0; p >= 0 && k < 256; p = m.parts[p].parent, k++) if (set(p)) return true; return false; };
+  function partsChanged() {
+    off = new Uint8Array(np); inSel = new Uint8Array(np);
+    for (let p = 0; p < np; p++) { off[p] = under(x => hidden.has(x), p) ? 1 : 0; inSel[p] = sel >= 0 && under(x => x === sel, p) ? 1 : 0; }
+    renderTree(); showSel(); draw();
+  }
+  const shown = part => part < 0 || !off[part];
+
+  /* The camera. */
+  function mats(W, H) {
     const ce = Math.cos(cam.el), a = cam.dist * ce * Math.cos(cam.az), b = cam.dist * ce * Math.sin(cam.az), up = cam.dist * Math.sin(cam.el);
     const eye = yUp ? [c[0] + a, c[1] + up, c[2] - b] : [c[0] + a, c[1] + b, c[2] + up];
     const mv = lookAt(eye, c, yUp ? [0, 1, 0] : [0, 0, 1]); mv[12] += cam.px; mv[13] += cam.py;
-    const near = Math.max(cam.dist - r * 1.6, r * 0.002), pr = persp(fov, w / h, near, cam.dist + r * 1.6);
+    const near = Math.max(cam.dist - r * 1.6, r * 0.002), pr = persp(fov, W / H, near, cam.dist + r * 1.6);
+    return { mv, pr, W, H };
+  }
+  let cur = null;
+  // Where a point lands on the canvas, in CSS pixels, with the clip w (null behind the camera).
+  function project(p, k = cur) {
+    const v = k.mv, x = v[0] * p[0] + v[4] * p[1] + v[8] * p[2] + v[12], y = v[1] * p[0] + v[5] * p[1] + v[9] * p[2] + v[13], z = v[2] * p[0] + v[6] * p[1] + v[10] * p[2] + v[14];
+    const P = k.pr, cx = P[0] * x + P[8] * z, cy = P[5] * y + P[9] * z, cw = -z;
+    if (!(cw > 1e-6)) return null;
+    return [(cx / cw + 1) / 2 * k.W, (1 - cy / cw) / 2 * k.H, cw];
+  }
+  // The ray under a pointer, in model millimetres.
+  function ray(x, y) {
+    const k = cur, v = k.mv, t = Math.tan(fov / 2), asp = k.W / k.H;
+    const dv = [((x / k.W) * 2 - 1) * t * asp, (1 - (y / k.H) * 2) * t, -1];
+    // The camera turns and moves the model; turning back is the transposed turn.
+    const tx = [v[12], v[13], v[14]];
+    const back = w => [v[0] * w[0] + v[1] * w[1] + v[2] * w[2], v[4] * w[0] + v[5] * w[1] + v[6] * w[2], v[8] * w[0] + v[9] * w[1] + v[10] * w[2]];
+    const o = back([-tx[0], -tx[1], -tx[2]]), d = MM.norm(back(dv));
+    return { o, d };
+  }
+
+  /* Section cut: X, Y or Z, at a position from the slider (0..1 over the model, a little past each side). */
+  const cutState = { axis: -1, t: 0.5 };
+  const cutPos = () => { const a = cutState.axis, half = (m.hi[a] - m.lo[a]) / 2 * 1.04; return c[a] + (cutState.t * 2 - 1) * Math.max(half, 1e-6); };
+  const isCut = p => cutState.axis >= 0 && p[cutState.axis] > cutPos();
+
+  /* Picking: the nearest triangle under the pointer among the parts on show, not past the cut. */
+  function pick(x, y) {
+    if (!cur) return null;
+    const { o, d } = ray(x, y), T = m.tris;
+    let best = null;
+    const inv = [1 / d[0], 1 / d[1], 1 / d[2]];
+    for (const g of m.groups) {
+      if (!shown(g.part) || !isFinite(g.lo[0])) continue;
+      let t0 = 0, t1 = Infinity;
+      for (let k = 0; k < 3; k++) {
+        let a = (g.lo[k] - o[k]) * inv[k], b = (g.hi[k] - o[k]) * inv[k];
+        if (a > b) [a, b] = [b, a];
+        t0 = Math.max(t0, a); t1 = Math.min(t1, b);
+      }
+      if (t0 > t1 * (1 + 1e-6) + 1e-6 || (best && t0 > best.t)) continue;
+      for (let i = g.start; i + 8 < g.start + g.count; i += 9) {
+        const e1x = T[i + 3] - T[i], e1y = T[i + 4] - T[i + 1], e1z = T[i + 5] - T[i + 2];
+        const e2x = T[i + 6] - T[i], e2y = T[i + 7] - T[i + 1], e2z = T[i + 8] - T[i + 2];
+        const px = d[1] * e2z - d[2] * e2y, py = d[2] * e2x - d[0] * e2z, pz = d[0] * e2y - d[1] * e2x;
+        const det = e1x * px + e1y * py + e1z * pz;
+        if (Math.abs(det) < 1e-12) continue;
+        const id = 1 / det, sx = o[0] - T[i], sy = o[1] - T[i + 1], sz = o[2] - T[i + 2];
+        const uu = (sx * px + sy * py + sz * pz) * id; if (uu < 0 || uu > 1) continue;
+        const qx = sy * e1z - sz * e1y, qy = sz * e1x - sx * e1z, qz = sx * e1y - sy * e1x;
+        const vv = (d[0] * qx + d[1] * qy + d[2] * qz) * id; if (vv < 0 || uu + vv > 1) continue;
+        const t = (e2x * qx + e2y * qy + e2z * qz) * id;
+        if (t <= 0 || (best && t >= best.t)) continue;
+        const p = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
+        if (isCut(p)) continue;
+        const n = MM.norm([e1y * e2z - e1z * e2y, e1z * e2x - e1x * e2z, e1x * e2y - e1y * e2x]);
+        best = { t, point: p, index: i / 9, group: g, part: g.part, normal: MM.dot(n, d) > 0 ? MM.mul(n, -1) : n };
+      }
+    }
+    return best;
+  }
+  // Whether a point on the model can be seen from the camera (nothing in front of it, not past the cut).
+  function canSee(p) {
+    if (isCut(p) || !cur) return false;
+    const s = project(p); if (!s) return false;
+    const h = pick(s[0], s[1]); if (!h) return true;
+    const eye = ray(s[0], s[1]).o, d = MM.dist(eye, p);
+    return h.t >= d - Math.max(d * 0.002, r * 0.002);
+  }
+
+  /* Measuring meshes: welded per part on first use (the parts without a part id together). */
+  const meshes = new Map();
+  function meshOf(part) {
+    if (meshes.has(part)) return meshes.get(part);
+    const gs = m.groups.filter(g => g.part === part), total = gs.reduce((s, g) => s + g.count, 0), raw = new Float32Array(total), starts = new Map();
+    let at = 0; for (const g of gs) { starts.set(g, at / 9); raw.set(m.tris.subarray(g.start, g.start + g.count), at); at += g.count; }
+    const one = { mesh: new MM.Mesh(raw), starts };
+    meshes.set(part, one);
+    return one;
+  }
+  const visibleParts = () => { const s = new Set(); for (const g of m.groups) if (shown(g.part)) s.add(g.part); return [...s]; };
+
+  /* Measure state, as in the iPhone app's CADInspector. */
+  const MODES = ["Point", "Face", "Circle", "Edge"];
+  const HINT = ["Click two points on the model", "Click two flat faces", "Click a round edge or the wall of a hole", "Click an edge of the model"];
+  const ms = { on: false, mode: 0, first: null, busy: 0 };
+  let marks = { dots: [], lines: [], paths: [] };
+  const statEl = $(".m3stat", wrap), measEl = $(".m3meas", wrap), selEl = $(".m3sel", wrap);
+  const say = t => { statEl.textContent = t; };
+  function clearMarks() { marks = { dots: [], lines: [], paths: [] }; setPatch(null); draw(); }
+  function setPatch(floats) {
+    if (bp) { gl.deleteBuffer(bp); bp = null; }
+    patchFloats = 0;
+    if (floats && floats.length) { bp = buf(floats); patchFloats = floats.length; }
+  }
+  function setMode(i) {
+    ms.mode = i; ms.first = null; clearMarks();
+    $$(".m3modes button", wrap).forEach(b => b.classList.toggle("on", +b.dataset.mode === i));
+    say(HINT[i]);
+  }
+  function setMeasure(on) {
+    ms.on = on; ms.first = null; ms.busy++;
+    wrap.classList.toggle("measuring", on); $('[data-t="measure"]', wrap).classList.toggle("on", on);
+    measEl.hidden = !on;
+    if (on) setMode(ms.mode); else clearMarks();
+    showSel();
+  }
+  const ring = (ci, n = 72) => {
+    const w = ci.axis, h = Math.abs(w[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0], u = MM.norm(MM.cross(w, h)), v = MM.cross(w, u), pts = [];
+    for (let i = 0; i < n; i++) { const a = i / n * Math.PI * 2; pts.push(MM.add(ci.center, MM.add(MM.mul(u, Math.cos(a) * ci.radius), MM.mul(v, Math.sin(a) * ci.radius)))); }
+    return pts;
+  };
+  function measureClick(x, y) {
+    const hit = pick(x, y), mode = ms.mode;
+    if (mode === 0) {
+      if (!hit) { ms.first = null; clearMarks(); say(HINT[0]); return; }
+      if (!ms.first) { clearMarks(); marks.dots.push(hit.point); ms.first = hit.point; say("Click the second point"); }
+      else { marks.dots.push(hit.point); marks.lines.push([ms.first, hit.point]); say(MM.pointText(ms.first, hit.point)); ms.first = null; }
+      draw(); sfx("btn"); return;
+    }
+    if (mode === 1 && !hit) { ms.first = null; clearMarks(); say(HINT[1]); return; }
+    // Welding a big part takes a moment: say so first, then work.
+    const token = ++ms.busy;
+    say(mode === 1 ? "Finding the face…" : mode === 2 ? "Finding the circle…" : "Finding the edge…");
+    setTimeout(() => { if (token === ms.busy && live) { try { find(hit, x, y, mode); } catch (e) { say("This model can't be measured here."); } } }, 30);
+  }
+  function find(hit, x, y, mode) {
+    if (mode === 1) {
+      const { mesh, starts } = meshOf(hit.part), start = mesh.clicked(starts.get(hit.group) + (hit.index - hit.group.start / 9), hit.point);
+      const flat = mesh.flatFace(start);
+      if (!flat) { say("That isn't a flat face\n" + HINT[1]); return; }
+      const normal = MM.dot(flat.normal, hit.normal) < 0 ? MM.mul(flat.normal, -1) : flat.normal;
+      const face = { point: hit.point, normal };
+      if (!ms.first) clearMarks();
+      const lift = MM.mul(normal, r * 0.0015), pf = [];
+      for (const i of flat.triangles.slice(0, 20000)) for (const p of mesh.corners(i)) pf.push(p[0] + lift[0], p[1] + lift[1], p[2] + lift[2]);
+      // Both faces stay lit: the new patch is added to the first one.
+      const old = ms.first && ms.first.patch ? ms.first.patch : [];
+      const all = new Float32Array(old.length + pf.length); all.set(old); all.set(pf, old.length); setPatch(all);
+      marks.dots.push(hit.point);
+      if (ms.first) { marks.lines.push([ms.first.point, hit.point]); say(MM.faceText(ms.first, face)); ms.first = null; sfx("btn"); }
+      else { ms.first = { ...face, patch: pf }; say("Click the second flat face"); }
+      draw(); return;
+    }
+    // Circle: a round wall under the pointer first. Then Circle and Edge: the edge nearest the pointer on screen.
+    if (mode === 2 && hit) {
+      const { mesh, starts } = meshOf(hit.part), start = mesh.clicked(starts.get(hit.group) + (hit.index - hit.group.start / 9), hit.point);
+      const wall = mesh.circleAround(start);
+      if (wall) { showCircle(wall); return; }
+    }
+    let nearest = null;
+    const cands = [];
+    for (const part of visibleParts()) { const { mesh } = meshOf(part); for (const e of MM.screenEdges(mesh, project, [x, y])) cands.push({ mesh, e }); }
+    cands.sort((a, b) => a.e.distance - b.e.distance);
+    for (const cd of cands.slice(0, 16)) if (canSee(cd.e.point)) { nearest = cd; break; }
+    if (!nearest || nearest.e.distance > 14) {
+      if (!hit) { ms.first = null; clearMarks(); say(HINT[mode]); return; }
+      say(MM.missText(mode === 2, nearest ? MM.dist(hit.point, nearest.e.point) : null)); return;
+    }
+    const res = nearest.mesh.pickEdge(nearest.e.u, nearest.e.v);
+    if (mode === 3 && res.straight) showEdge(res.straight);
+    else if (mode === 3 && res.round) showRoundEdge(res.round);
+    else if (mode === 2 && res.round) showCircle(res.round.circle);
+    else say(mode === 2 ? "That edge isn't round\nClick a round edge or the wall of a hole" : "No edge under the pointer\nClick the model on or right next to an edge");
+  }
+  function showCircle(ci) {
+    if (ms.first && ms.first.circle) {
+      const a = ms.first.circle; ms.first = null;
+      marks.paths.push({ pts: ring(ci), closed: true }); marks.dots.push(ci.center); marks.lines.push([a.center, ci.center]);
+      say(MM.twoCirclesText(a, ci));
+    } else {
+      clearMarks(); ms.first = { circle: ci };
+      marks.paths.push({ pts: ring(ci), closed: true }); marks.dots.push(ci.center);
+      say(MM.circleText(ci) + "\nClick another circle for the distance between centres");
+    }
+    draw(); sfx("btn");
+  }
+  function showEdge(e) {
+    if (ms.first && ms.first.edge) {
+      const a = ms.first.edge; ms.first = null;
+      const link = MM.edgeLink(a, e);
+      marks.lines.push([e.start, e.end, 1], [link.from, link.to]); marks.dots.push(link.from, link.to);
+      say(MM.edgeText(a, e));
+    } else { clearMarks(); ms.first = { edge: e }; marks.lines.push([e.start, e.end, 1]); say("Click the second edge"); }
+    draw(); sfx("btn");
+  }
+  // A round edge stands on its own: lit along its whole length, with its size.
+  function showRoundEdge(e) {
+    clearMarks(); ms.first = null;
+    marks.paths.push({ pts: e.points, closed: e.closed, thick: true }); marks.dots.push(e.circle.center);
+    say(MM.roundEdgeText(e) + "\nA round edge is measured on its own");
+    draw(); sfx("btn");
+  }
+
+  /* A selected part: tinted yellow, with its name and size. */
+  function showSel() {
+    if (sel < 0 || ms.on) { selEl.hidden = true; return; }
+    const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for (const g of m.groups) if (g.part >= 0 && inSel[g.part] && isFinite(g.lo[0])) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], g.lo[k]); hi[k] = Math.max(hi[k], g.hi[k]); }
+    const size = isFinite(lo[0]) ? `\nX ${m3n(hi[0] - lo[0])} · Y ${m3n(hi[1] - lo[1])} · Z ${m3n(hi[2] - lo[2])} mm` : "";
+    selEl.textContent = m.parts[sel].name + size; selEl.hidden = false;
+  }
+  function select(p) { sel = p; partsChanged(); const row = $(`.m3row[data-i="${p}"]`, wrap); if (row) row.scrollIntoView({ block: "nearest" }); }
+
+  /* The parts list. */
+  const tree = $(".m3tree", wrap);
+  const depth = p => { let d = 0; for (let k = 0; m.parts[p].parent >= 0 && k < 64; p = m.parts[p].parent, k++) d++; return d; };
+  function renderTree() {
+    if (!tree) return;
+    if (!tree.childElementCount && np) {
+      // In tree order: each part followed by the parts under it.
+      const kids = Array.from({ length: np }, () => []), roots = [];
+      m.parts.forEach((p, i) => (p.parent >= 0 ? kids[p.parent] : roots).push(i));
+      const order = [], walk = i => { order.push(i); kids[i].forEach(walk); };
+      roots.forEach(walk);
+      tree.innerHTML = order.map(i => `<div class="m3row" data-i="${i}" style="padding-left:${10 + Math.min(depth(i), 8) * 16}px">${esc(m.parts[i].name || "Part " + (i + 1))}</div>`).join("");
+    }
+    $$(".m3row", tree).forEach(el => { const i = +el.dataset.i; el.classList.toggle("sel", i === sel); el.classList.toggle("hid", !!off[i]); });
+    $$("[data-p]", wrap).forEach(b => { if (b.dataset.p !== "all") b.disabled = sel < 0; });
+    $('[data-t="parts"]', wrap)?.classList.toggle("on", !$(".m3parts", wrap).hidden);
+  }
+  tree?.addEventListener("click", e => { const row = e.target.closest(".m3row"); if (row) select(+row.dataset.i === sel ? -1 : +row.dataset.i); });
+  $(".m3pa", wrap)?.addEventListener("click", e => {
+    const a = e.target.closest("[data-p]")?.dataset.p; if (!a) return;
+    if (a === "hide" && sel >= 0) { hidden.add(sel); sel = -1; }
+    else if (a === "iso" && sel >= 0) {
+      // Everything that is neither the selected part, under it, nor above it goes out of view.
+      hidden.clear();
+      const above = new Set(); for (let p = m.parts[sel].parent, k = 0; p >= 0 && k < 256; p = m.parts[p].parent, k++) above.add(p);
+      for (let p = 0; p < np; p++) if (p !== sel && !above.has(p) && !under(x => x === sel, p)) hidden.add(p);
+    } else if (a === "all") hidden.clear();
+    ms.first = null; if (ms.on) { clearMarks(); say(HINT[ms.mode]); }
+    partsChanged();
+  });
+
+  /* Toolbar, menus and the cut slider. */
+  const menus = $$(".m3menu", wrap), cutCard = $(".m3cut", wrap), slider = $(".m3cut input", wrap), cutLabel = $(".m3cutl", wrap);
+  const closeMenus = () => { const any = menus.some(x => !x.hidden); menus.forEach(x => x.hidden = true); return any; };
+  $(".m3tools", wrap).addEventListener("click", e => {
+    const b = e.target.closest("[data-t]"); if (!b) return;
+    const t = b.dataset.t;
+    if (t === "measure") { closeMenus(); setMeasure(!ms.on); return; }
+    if (t === "parts") { closeMenus(); const p = $(".m3parts", wrap); p.hidden = !p.hidden; renderTree(); return; }
+    const mm = menus.find(x => x.dataset.m === t), was = !mm.hidden;
+    closeMenus(); mm.hidden = was;
+    if (!was) mm.style.top = (b.offsetParent.offsetTop + b.offsetTop) + "px";
+  });
+  function setCut(axis) {
+    cutState.axis = axis; if (axis >= 0) { cutState.t = 0.5; slider.value = 500; }
+    cutCard.hidden = axis < 0; $('[data-t="cut"]', wrap).classList.toggle("on", axis >= 0);
+    showCutLabel(); ms.first = null; if (ms.on) { clearMarks(); say(HINT[ms.mode]); } draw();
+  }
+  const showCutLabel = () => { if (cutState.axis >= 0) cutLabel.textContent = `Cut ${"XYZ"[cutState.axis]} ${cutPos().toFixed(1)} mm`; };
+  wrap.addEventListener("click", e => { const b = e.target.closest("[data-cut]"); if (b) { closeMenus(); setCut(+b.dataset.cut); } });
+  slider.addEventListener("input", () => { cutState.t = slider.value / 1000; showCutLabel(); draw(); });
+  $('[data-m="views"]', wrap).addEventListener("click", e => { const v = e.target.closest("[data-v]")?.dataset.v; if (v) { closeMenus(); view(v); } });
+  $(".m3modes", wrap).addEventListener("click", e => { const b = e.target.closest("[data-mode]"); if (b) setMode(+b.dataset.mode); });
+
+  /* Camera views, with a short glide to the new view (the view also fits the model). */
+  const EL = Math.PI / 2 - 0.001;
+  const VIEWS = { iso: ISO, top: { az: -Math.PI / 2, el: EL }, bottom: { az: -Math.PI / 2, el: -EL }, front: { az: -Math.PI / 2, el: 0 }, back: { az: Math.PI / 2, el: 0 }, right: { az: 0, el: 0 }, left: { az: Math.PI, el: 0 } };
+  function view(name) {
+    const to = VIEWS[name]; if (!to) return;
+    let daz = (to.az - cam.az) % (Math.PI * 2); if (daz > Math.PI) daz -= Math.PI * 2; if (daz < -Math.PI) daz += Math.PI * 2;
+    glide = { t0: performance.now(), from: { ...cam }, to: { az: cam.az + daz, el: to.el, dist: fitDist(), px: 0, py: 0 } };
+    draw();
+  }
+  const fit = () => { glide = null; cam.dist = fitDist(); cam.px = cam.py = 0; draw(); };
+
+  function draw() { if (live && !raf) raf = requestAnimationFrame(frame); }
+  function frame() {
+    raf = 0; if (!live) return;
+    if (glide) {
+      const k = Math.min(1, (performance.now() - glide.t0) / 380), e = 1 - Math.pow(1 - k, 3);
+      for (const key of ["az", "el", "dist", "px", "py"]) cam[key] = glide.from[key] + (glide.to[key] - glide.from[key]) * e;
+      if (k >= 1) glide = null; else draw();
+    }
+    const dpr = window.devicePixelRatio || 1, W = Math.max(1, cv.clientWidth), H = Math.max(1, cv.clientHeight), w = Math.round(W * dpr), h = Math.round(H * dpr);
+    if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+    if (ov.width !== w || ov.height !== h) { ov.width = w; ov.height = h; }
+    gl.viewport(0, 0, w, h); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT); gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS);
+    // The camera turns around the model's middle, with Z up (3D printing and CAD) or Y up (OBJ).
+    cur = mats(W, H);
+    const cutOn = cutState.axis >= 0 ? 1 : 0, cutV = [cutState.axis === 0 ? 1 : 0, cutState.axis === 1 ? 1 : 0, cutState.axis === 2 ? 1 : 0, cutOn ? cutPos() : 0];
+    const setup = p => { gl.useProgram(p); gl.uniformMatrix4fv(U(p, "mv"), false, cur.mv); gl.uniformMatrix4fv(U(p, "pr"), false, cur.pr); gl.uniform4fv(U(p, "cut"), cutV); gl.uniform1i(U(p, "cutOn"), cutOn); };
     gl.enableVertexAttribArray(0);
     if (bt) {
-      gl.useProgram(pt); gl.uniformMatrix4fv(gl.getUniformLocation(pt, "mv"), false, mv); gl.uniformMatrix4fv(gl.getUniformLocation(pt, "pr"), false, pr);
+      setup(pt);
       gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1, 1);
       gl.bindBuffer(gl.ARRAY_BUFFER, bt); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
-      const cu = gl.getUniformLocation(pt, "col");
-      for (const g of m.groups) { gl.uniform3fv(cu, rgb(g.color)); gl.drawArrays(gl.TRIANGLES, g.start / 3, g.count / 3); }
+      const cu = U(pt, "col"), tu = U(pt, "tint");
+      for (const g of m.groups) {
+        if (!shown(g.part)) continue;
+        gl.uniform3fv(cu, rgb(g.color)); gl.uniform4fv(tu, g.part >= 0 && inSel[g.part] ? [1, 0.80, 0.0, 0.45] : [0, 0, 0, 0]);
+        gl.drawArrays(gl.TRIANGLES, g.start / 3, g.count / 3);
+      }
       gl.disable(gl.POLYGON_OFFSET_FILL);
     }
     if (bl) {
-      gl.useProgram(pl); gl.uniformMatrix4fv(gl.getUniformLocation(pl, "mv"), false, mv); gl.uniformMatrix4fv(gl.getUniformLocation(pl, "pr"), false, pr);
-      gl.uniform3fv(gl.getUniformLocation(pl, "col"), [0.13, 0.17, 0.24]);
-      gl.bindBuffer(gl.ARRAY_BUFFER, bl); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0); gl.drawArrays(gl.LINES, 0, m.lines.length / 3);
+      setup(pl); gl.uniform4fv(U(pl, "col4"), [0.13, 0.17, 0.24, 1]);
+      gl.bindBuffer(gl.ARRAY_BUFFER, bl); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+      for (const g of m.lineGroups) if (shown(g.part)) gl.drawArrays(gl.LINES, g.start / 3, g.count / 3);
     }
+    if (bp) {
+      // A measured face: a see-through orange layer over it.
+      setup(pl); gl.uniform4fv(U(pl, "col4"), [1, 0.58, 0, 0.38]);
+      gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false); gl.depthFunc(gl.LEQUAL);
+      gl.bindBuffer(gl.ARRAY_BUFFER, bp); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0); gl.drawArrays(gl.TRIANGLES, 0, patchFloats / 3);
+      gl.disable(gl.BLEND); gl.depthMask(true); gl.depthFunc(gl.LESS);
+    }
+    // Marks on top: orange lines, rings and dots, the same size at any zoom.
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+    ctx.lineCap = ctx.lineJoin = "round"; ctx.strokeStyle = "#ff9500";
+    const path = (pts, closed, width) => {
+      ctx.lineWidth = width; ctx.beginPath(); let pen = false;
+      for (const p of closed ? [...pts, pts[0]] : pts) { const s = project(p); if (!s) { pen = false; continue; } if (pen) ctx.lineTo(s[0], s[1]); else { ctx.moveTo(s[0], s[1]); pen = true; } }
+      ctx.stroke();
+    };
+    for (const l of marks.lines) path([l[0], l[1]], false, l[2] ? 4 : 2.5);
+    for (const p of marks.paths) path(p.pts, p.closed, p.thick ? 4 : 2.5);
+    for (const p of marks.dots) { const s = project(p); if (!s) continue; ctx.beginPath(); ctx.arc(s[0], s[1], 5, 0, Math.PI * 2); ctx.fillStyle = "#ff9500"; ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = "#fff"; ctx.stroke(); ctx.strokeStyle = "#ff9500"; }
   }
+
+  /* Pointer: drag turns or moves; a click (no drag) measures or selects a part. */
   let drag = null;
   const down = e => {
     if (e.button !== 0 && e.button !== 1 && e.button !== 2) return;
-    e.preventDefault(); cv.setPointerCapture(e.pointerId);
-    drag = { x: e.clientX, y: e.clientY, move: e.button !== 0 || e.shiftKey }; cv.classList.add("drag");
+    e.preventDefault(); cv.setPointerCapture(e.pointerId); closeMenus();
+    drag = { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, move: e.button !== 0 || e.shiftKey, left: e.button === 0 && !e.shiftKey, far: false };
+    glide = null;
   };
   const move = e => {
     if (!drag) return; const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.x = e.clientX; drag.y = e.clientY;
+    if (!drag.far && Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) < 4) return;
+    drag.far = true; cv.classList.add("drag");
     if (drag.move) { const k = 2 * cam.dist * Math.tan(fov / 2) / Math.max(1, cv.clientHeight); cam.px += dx * k; cam.py -= dy * k; }
     else { cam.az -= dx * 0.008; cam.el = Math.max(-1.55, Math.min(1.55, cam.el + dy * 0.008)); }
     draw();
   };
-  const up = () => { drag = null; cv.classList.remove("drag"); };
-  const wheel = e => { e.preventDefault(); cam.dist = Math.max(r * 0.02, Math.min(r * 60, cam.dist * (e.deltaY < 0 ? 1 / 1.12 : 1.12))); draw(); };
+  const up = e => {
+    const d = drag; drag = null; cv.classList.remove("drag");
+    if (!d || d.far || !d.left || e.type !== "pointerup") return;
+    const b = cv.getBoundingClientRect(), x = e.clientX - b.left, y = e.clientY - b.top;
+    if (ms.on) { measureClick(x, y); return; }
+    if (!np) return;
+    const hit = pick(x, y);
+    select(hit && hit.part >= 0 ? hit.part : -1);
+  };
+  const wheel = e => { e.preventDefault(); glide = null; cam.dist = Math.max(r * 0.02, Math.min(r * 60, cam.dist * (e.deltaY < 0 ? 1 / 1.12 : 1.12))); draw(); };
   cv.addEventListener("pointerdown", down); cv.addEventListener("pointermove", move); cv.addEventListener("pointerup", up); cv.addEventListener("pointercancel", up);
-  cv.addEventListener("wheel", wheel, { passive: false }); cv.addEventListener("dblclick", fit);
+  cv.addEventListener("wheel", wheel, { passive: false }); cv.addEventListener("dblclick", () => { if (!ms.on) fit(); });
+  cv.addEventListener("contextmenu", e => e.preventDefault());
   const ro = new ResizeObserver(draw); ro.observe(cv);
-  fit();
+  partsChanged(); fit();
   return {
     fit,
-    stop() { live = false; ro.disconnect(); if (raf) cancelAnimationFrame(raf); [bt, bl].forEach(b => b && gl.deleteBuffer(b)); const x = gl.getExtension("WEBGL_lose_context"); if (x) x.loseContext(); }
+    // Esc steps back one thing at a time: a menu, the measurement, measuring, the selection. False: close the viewer.
+    esc() {
+      if (closeMenus()) return true;
+      if (ms.on && (ms.first || marks.dots.length || marks.lines.length || marks.paths.length || bp)) { ms.first = null; clearMarks(); say(HINT[ms.mode]); return true; }
+      if (ms.on) { setMeasure(false); return true; }
+      if (sel >= 0) { select(-1); return true; }
+      return false;
+    },
+    stop() { live = false; ms.busy++; ro.disconnect(); if (raf) cancelAnimationFrame(raf); [bt, bl, bp].forEach(b => b && gl.deleteBuffer(b)); const x = gl.getExtension("WEBGL_lose_context"); if (x) x.loseContext(); }
   };
 }
 function lookAt(e, t, u) {

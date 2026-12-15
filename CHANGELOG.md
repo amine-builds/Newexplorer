@@ -6,6 +6,10 @@
 
 Build 56 (1.0.56) was merged into `main` on 13 Dec 2026, bringing in builds 36 to 56. Each of those builds is kept as a git tag (`build36`, `build37`, `build39`, `build40` … `build56`).
 
+### 1.0.65 (build 65)
+
+- Windows: the 3D view has **Measure** (Point, Face, Circle and Edge, as on the iPhone), **Section cut** along X, Y or Z with a slider, **Views** (Isometric, Top, Front, Right, Left, Back, Bottom) and, for STEP and 3MF assemblies, **Parts** with Hide, Isolate and Show all.
+
 ### 1.0.64 (build 64)
 
 - Windows: double-click an STL, OBJ, 3MF, STEP or IGES file to see it in 3D inside the app. Drag to turn, right-drag to move, use the wheel to zoom, and press **Fit** (or double-click) to see all of it. Edges are drawn, STEP and 3MF colors are kept, and the bar shows the model's size in mm.

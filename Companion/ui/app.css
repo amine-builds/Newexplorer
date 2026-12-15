@@ -607,3 +607,38 @@ label.dfile input{width:16px;height:16px;accent-color:#007AFF;flex-shrink:0}
 .pcv .pv3dstage canvas.drag{cursor:grabbing}
 .pcv .pv3d{display:flex;align-items:center;gap:10px;font-size:13px;color:var(--muted,#5b6b82)}
 .pcv .pv3d[hidden]{display:none}
+
+/* Build 65: the 3D view's tools (Measure, Section cut, Views, Parts) */
+.pcv .m3wrap{position:relative;flex:1;min-height:0;display:flex;border-radius:14px;overflow:hidden}
+.pcv .pv3dstage canvas.m3ov{position:absolute;inset:0;width:100%;height:100%;flex:none;pointer-events:none;border-radius:0}
+.pcv .m3wrap.measuring canvas.m3gl{cursor:crosshair}
+.pcv .m3tools{position:absolute;left:12px;top:12px;width:136px;display:flex;flex-direction:column;gap:6px}
+.pcv .m3b{display:flex;align-items:center;gap:8px;height:36px;padding:0 12px;border:1px solid rgba(18,34,59,.14);border-radius:10px;background:rgba(255,255,255,.9);color:#12223b;font:600 13px Inter,sans-serif;cursor:pointer;box-shadow:0 2px 8px rgba(18,34,59,.08)}
+.pcv .m3b:hover{background:#fff}
+.pcv .m3b.on{background:#0065dc;border-color:#0065dc;color:#fff}
+.pcv .m3menu{position:absolute;left:158px;z-index:3;display:flex;flex-direction:column;min-width:170px;padding:6px;border-radius:12px;background:rgba(255,255,255,.98);border:1px solid rgba(18,34,59,.12);box-shadow:0 10px 30px rgba(18,34,59,.18)}
+.pcv .m3menu[hidden]{display:none}
+.pcv .m3menu button{all:unset;padding:8px 12px;border-radius:8px;font:500 13px Inter,sans-serif;color:#12223b;cursor:pointer}
+.pcv .m3menu button:hover{background:rgba(0,101,220,.1)}
+.pcv .m3parts{position:absolute;right:12px;top:12px;bottom:12px;width:260px;z-index:2;display:flex;flex-direction:column;gap:8px;padding:12px;border-radius:14px;background:rgba(255,255,255,.96);border:1px solid rgba(18,34,59,.12);box-shadow:0 10px 30px rgba(18,34,59,.16);color:#12223b}
+.pcv .m3parts[hidden]{display:none}
+.pcv .m3parts>b{font-size:14px}
+.pcv .m3tree{flex:1;min-height:0;overflow:auto}
+.pcv .m3row{padding:7px 10px;border-radius:8px;font-size:13px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pcv .m3row:hover{background:rgba(0,101,220,.08)}
+.pcv .m3row.sel{background:rgba(255,204,0,.38)}
+.pcv .m3row.hid{opacity:.45}
+.pcv .m3pa{display:flex;flex-direction:column;gap:6px}
+.pcv .m3pa .btn{justify-content:center}
+.pcv .m3pa .btn:disabled{opacity:.45;cursor:default}
+.pcv .m3bottom{position:absolute;left:50%;bottom:12px;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:8px;max-width:calc(100% - 24px);pointer-events:none}
+.pcv .m3card{pointer-events:auto;padding:10px 14px;border-radius:14px;background:rgba(255,255,255,.96);border:1px solid rgba(18,34,59,.12);box-shadow:0 6px 20px rgba(18,34,59,.14);font-size:13px;color:#12223b}
+.pcv .m3card[hidden]{display:none}
+.pcv .m3sel,.pcv .m3stat{white-space:pre-line;text-align:center;font-variant-numeric:tabular-nums;user-select:text;-webkit-user-select:text}
+.pcv .m3stat{margin-top:8px;font-weight:600}
+.pcv .m3modes{display:flex;gap:4px;justify-content:center;padding:3px;border-radius:10px;background:rgba(18,34,59,.06)}
+.pcv .m3modes button{all:unset;padding:6px 14px;border-radius:8px;font:600 13px Inter,sans-serif;color:#12223b;cursor:pointer}
+.pcv .m3modes button.on{background:#fff;color:#0065dc;box-shadow:0 1px 4px rgba(18,34,59,.18)}
+.pcv .m3cut{display:flex;align-items:center;gap:12px}
+.pcv .m3cut input{width:min(340px,40vw)}
+.pcv .m3cutl{min-width:130px;font-weight:600;font-variant-numeric:tabular-nums}

@@ -6,7 +6,7 @@
 ; Windows 11 already has WebView2; on a PC without it, setup installs it first with Microsoft's
 ; WebView2 installer. Built by CI with Inno Setup 6.
 
-#define AppVersion "1.0.64"
+#define AppVersion "1.0.65"
 #define Root "..\.."
 
 [Setup]

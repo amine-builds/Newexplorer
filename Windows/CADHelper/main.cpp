@@ -3,15 +3,25 @@
 // Open CASCADE crash or run forever can't stop the engine.
 //
 //   nx-cad.exe <0 for STEP | 1 for IGES> <file> <answer file> [most triangles]
-//   nx-cad.exe --self-test <folder>     writes a box as STEP and IGES and reads both back (used by CI)
+//   nx-cad.exe --self-test <folder>     writes a box as STEP and IGES and reads both back, and (build 65) a
+//                                       two-part assembly as asm.step, read back with its part names (used by CI)
 //
-// The answer file (little-endian): "NXC1", i32 status (as CADMesh.h), u32 triangle floats, u32 line floats,
-// u32 span count, spans (i32 part, i32 color or -1, i32 is-line, u32 first float, u32 float count), then the
-// triangle floats and the line floats. The exit code is the status too.
+// The answer file (little-endian): "NXC2", i32 status (as CADMesh.h), u32 triangle floats, u32 line floats,
+// u32 span count, u32 part count, spans (i32 part, i32 color or -1, i32 is-line, u32 first float, u32 float
+// count), parts (i32 parent or -1, u32 name length, the name in UTF-8 padded with zeros to 4 bytes), then the
+// triangle floats and the line floats. The exit code is the status too. (Build 65 added the parts, for the
+// 3D view's parts list.)
 
 #include "CADMesh.h"
 
 #include <BRepPrimAPI_MakeBox.hxx>
+#include <STEPCAFControl_Writer.hxx>
+#include <TDataStd_Name.hxx>
+#include <TDocStd_Document.hxx>
+#include <XCAFApp_Application.hxx>
+#include <XCAFDoc_DocumentTool.hxx>
+#include <XCAFDoc_ShapeTool.hxx>
+#include <gp_Trsf.hxx>
 #include <IGESControl_Controller.hxx>
 #include <IGESControl_Writer.hxx>
 #include <OSD_OpenFile.hxx>
@@ -51,17 +61,19 @@ static int writeAnswer(const std::string &out, const CADMesh *m) {
     int status = m ? m->status : 4;
     FILE *f = openOut(out);
     if (!f) return 1;
-    std::fwrite("NXC1", 1, 4, f);
+    std::fwrite("NXC2", 1, 4, f);
     put32(f, static_cast<uint32_t>(status));
     if (!m || status != 0) {
-        put32(f, 0); put32(f, 0); put32(f, 0);
+        put32(f, 0); put32(f, 0); put32(f, 0); put32(f, 0);
         std::fclose(f);
         return status;
     }
     int spans = CADSpanCount(m);
+    int parts = CADPartCount(m);
     put32(f, static_cast<uint32_t>(m->triangleFloats));
     put32(f, static_cast<uint32_t>(m->lineFloats));
     put32(f, static_cast<uint32_t>(spans));
+    put32(f, static_cast<uint32_t>(parts));
     for (int i = 0; i < spans; ++i) {
         CADSpan s = CADSpanAt(m, i);
         put32(f, static_cast<uint32_t>(s.part));
@@ -69,6 +81,15 @@ static int writeAnswer(const std::string &out, const CADMesh *m) {
         put32(f, static_cast<uint32_t>(s.isLine));
         put32(f, static_cast<uint32_t>(s.start));
         put32(f, static_cast<uint32_t>(s.count));
+    }
+    for (int i = 0; i < parts; ++i) {
+        const char *name = CADPartName(m, i);
+        uint32_t len = name ? static_cast<uint32_t>(std::strlen(name)) : 0;
+        put32(f, static_cast<uint32_t>(CADPartParent(m, i)));
+        put32(f, len);
+        if (len) std::fwrite(name, 1, len, f);
+        static const char zeros[4] = {0, 0, 0, 0};
+        if (len % 4) std::fwrite(zeros, 1, 4 - len % 4, f);
     }
     putFloats(f, m->triangles, m->triangleFloats);
     putFloats(f, m->lines, m->lineFloats);
@@ -113,6 +134,40 @@ static int selfTest(const std::string &dir) {
         CADMeshFree(m);
         if (status != 0 || tris != 12 || maxZ < 29.99f || maxZ > 30.01f) return 12 + k;
     }
+    // Build 65: an assembly with two named parts, so the 3D view's parts list can be checked.
+    std::string asmPath = dir + "/asm.step";
+    {
+        Handle(XCAFApp_Application) app = XCAFApp_Application::GetApplication();
+        Handle(TDocStd_Document) doc;
+        app->NewDocument("MDTV-XCAF", doc);
+        Handle(XCAFDoc_ShapeTool) shapes = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
+        TDF_Label assembly = shapes->NewShape();
+        TDataStd_Name::Set(assembly, "Bracket assembly");
+        TDF_Label plate = shapes->AddShape(BRepPrimAPI_MakeBox(40.0, 30.0, 6.0).Shape(), Standard_False);
+        TDataStd_Name::Set(plate, "Base plate");
+        TDF_Label pin = shapes->AddShape(BRepPrimAPI_MakeBox(8.0, 8.0, 24.0).Shape(), Standard_False);
+        TDataStd_Name::Set(pin, "Pin");
+        gp_Trsf up;
+        up.SetTranslation(gp_Vec(16.0, 11.0, 6.0));
+        shapes->AddComponent(assembly, plate, TopLoc_Location());
+        shapes->AddComponent(assembly, pin, TopLoc_Location(up));
+        shapes->UpdateAssemblies();
+        STEPCAFControl_Writer aw;
+        aw.SetNameMode(Standard_True);
+        if (!aw.Transfer(doc, STEPControl_AsIs) || aw.Write(asmPath.c_str()) != IFSelect_RetDone) {
+            std::puts("self-test: assembly writer failed");
+            return 14;
+        }
+    }
+    CADMesh *a = CADMeshRead(asmPath.c_str(), 0, 1000000, nullptr);
+    int parts = a ? CADPartCount(a) : -1;
+    bool named = parts == 3 && std::strcmp(CADPartName(a, 1), "Base plate") == 0 && std::strcmp(CADPartName(a, 2), "Pin") == 0 &&
+                 CADPartParent(a, 1) == 0 && CADPartParent(a, 2) == 0;
+    std::printf("self-test assembly: status %d, %d parts, %ld triangles\n", a ? a->status : -1, parts, a ? a->triangleFloats / 9 : -1);
+    for (int i = 0; parts > 0 && i < parts; ++i) std::printf("  part %d: \"%s\" under %d\n", i, CADPartName(a, i), CADPartParent(a, i));
+    bool ok = a && a->status == 0 && a->triangleFloats / 9 == 24 && named;
+    CADMeshFree(a);
+    if (!ok) return 15;
     std::puts("self-test: OK");
     return 0;
 }
