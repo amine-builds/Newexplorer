@@ -262,6 +262,7 @@ fn read_obj(path: &Path) -> Result<Mesh, String> {
     Ok(Mesh::from_parts(named.into_iter().enumerate().map(|(i, (_, t))| (NO_COLOR, i as i32, t)).collect(), parts))
 }
 
+#[cfg(test)]
 pub fn parse_obj(text: &str) -> Result<Vec<f32>, String> {
     Ok(parse_obj_parts(text)?.into_iter().flat_map(|(_, t)| t).collect())
 }

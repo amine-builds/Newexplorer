@@ -67,6 +67,7 @@ What was built:
 Problem / cause / fix:
 1. 3MF test: a single object placed through a component showed a parts list of one. Cause: every placed object became a tree entry even when only one had triangles. Fix: the tree is sent only when 2 or more parts have triangles.
 2. First timing of the measuring code took 5 seconds for 1 million triangles. Cause: the test harness ran the code through `eval`, which turns off the JavaScript engine's optimisation; through `new Function`, as in the app, it takes about 0.5 seconds. The typed-array rewrite done while looking for it stays (memory down from about 690 MB to about 11 MB).
+3. First CI run: the Windows engine didn't build (`function parse_obj is never used`, warnings are errors). Cause: after the parts change only a test called `parse_obj`, and my local checks built with `--tests`, where it is used. Fix: `parse_obj` is marked test-only. Check without `--tests` too (`cargo build` and the Windows `cargo check`) before pushing.
 
 What to test:
 - Measure on an STL, a 3MF from Bambu Studio and a STEP part: Point to point, two faces (gap and angle), a hole (Circle), two edges, a round edge.
