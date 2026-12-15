@@ -117,7 +117,7 @@ for target,folder,ext,typ in targets:
     fw=obj(target+'fw','PBXFrameworksBuildPhase',buildActionMask=2147483647,files=[ID(n+'link') for n in ['AMSMB2','ZIPFoundation','LibArchive','PLzmaSDK','Citadel']] if app else [],runOnlyForDeploymentPostprocessing=0)
     suffix = {'App': '', 'Tests': '.tests', 'UITests': '.uitests', 'Widget': '.transferactivity'}[folder]
     build_number = '71'
-    marketing_version = '2.0.0'
+    marketing_version = '2.0.71'
     cfg={'PRODUCT_BUNDLE_IDENTIFIER':bundle_id+suffix,'PRODUCT_NAME':'$(TARGET_NAME)','GENERATE_INFOPLIST_FILE':'YES','CODE_SIGN_STYLE':'Automatic','LD_RUNPATH_SEARCH_PATHS':['$(inherited)','@executable_path/Frameworks','@loader_path/Frameworks'],'MARKETING_VERSION':marketing_version,'CURRENT_PROJECT_VERSION':build_number}
     phases=[sources,fw,resourcePhase]
     deps=[]

@@ -113,7 +113,7 @@ async function refresh() {
     if (!entries.size) return;
     const updates = document.createDocumentFragment();
     for (const item of entries.values()) {
-      if (compare(item.version, "2.0.0") <= 0) continue;
+      if (compare(item.version, "2.0.71") <= 0) continue;
       const line = document.createElement("p");
       const asset = document.createElement("a");
       asset.href = item.url;

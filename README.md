@@ -6,14 +6,14 @@
 
 ## Downloads
 
-**[Version 2.0 · Prerelease · December 2026](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.0)**
+**[Version 2.0 · Prerelease · December 2026](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71)**
 
 | Application | Version | Download | Requirements |
 | --- | --- | --- | --- |
-| NewExplorer for iPhone | 2.0.0 | [**↓ Unsigned IPA**](https://github.com/amine-builds/Newexplorer/releases/download/v2.0.0/NewExplorer-v2.0.0-unsigned.ipa) | iOS 18+ and [signing](#signing-and-the-bundle-id) |
-| NewExplorer Companion for Windows | 2.0.0 | [**↓ Windows setup EXE**](https://github.com/amine-builds/Newexplorer/releases/download/v2.0.0/NewExplorer-Companion-v2.0.0-Setup.exe) | x64-compatible Windows 10 version 1809 or later |
+| NewExplorer for iPhone | 2.0.71 | [**↓ Unsigned IPA**](https://github.com/amine-builds/Newexplorer/releases/download/v2.0.71/NewExplorer-v2.0.71-unsigned.ipa) | iOS 18+ and [signing](#signing-and-the-bundle-id) |
+| NewExplorer Companion for Windows | 2.0.71 | [**↓ Windows setup EXE**](https://github.com/amine-builds/Newexplorer/releases/download/v2.0.71/NewExplorer-Companion-v2.0.71-Setup.exe) | x64-compatible Windows 10 version 1809 or later |
 
-[SHA-256 checksums](https://github.com/amine-builds/Newexplorer/releases/download/v2.0.0/SHA256SUMS.txt) · [All releases](https://github.com/amine-builds/Newexplorer/releases)
+[SHA-256 checksums](https://github.com/amine-builds/Newexplorer/releases/download/v2.0.71/SHA256SUMS.txt) · [All releases](https://github.com/amine-builds/Newexplorer/releases)
 
 > **Before signing the IPA** — Keep the same bundle ID for updates and make sure your profile covers it. The app may open and show its own files even when some Files selections fail. [Check signing and folder access](#signing-and-the-bundle-id).
 
@@ -36,7 +36,7 @@ Version 2.0 brings together builds 57 to 70.
 
 | Build | Highlights |
 | --- | --- |
-| [2.0.0](CHANGELOG.md#200-version-20) | Version 2.0: builds 57 to 70 merged into `main` and published as one release |
+| [2.0.71](CHANGELOG.md#2071-version-20) | Version 2.0: builds 57 to 70 merged into `main` and published as one release |
 | [1.0.70](CHANGELOG.md#1070-build-70) | Windows: globe turns freely like the iPhone's, Compact layout with a Normal/Compact button, 3MF Print panel (printer, plates, bed with 1 cm grid, colors, settings, time and weight when sliced) |
 | [1.0.69](CHANGELOG.md#1069-build-69) | Windows: G-code viewer (layers, travel, summary, Code, plates of sliced 3MF) and DXF viewer (sheets, layers, measure, pictures, text, 3D) |
 | [1.0.68](CHANGELOG.md#1068-build-68) | Both apps: cut only the selected part, filled cut faces with holes left open, Measure on a cut model. Windows: globe no longer jumps while dragging |
