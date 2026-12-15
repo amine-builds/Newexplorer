@@ -1,7 +1,9 @@
 //! Build 62: archives in the PC app. ZIP, 7Z, RAR, TAR and TGZ open like folders (read-only), single
 //! files inside them open in the viewer, and selected items (or everything) extract as a job.
 //! Passwords for ZIP, 7Z and RAR stay in the engine's memory until it closes; they never go in an
-//! address. ISO files are mounted by Windows itself and open as their drive.
+//! address. Since build 67 ISO files open the same way: ISO 9660 and Joliet discs are read here
+//! (iso9660.rs); discs that keep their files only in UDF are mounted by Windows without a drive
+//! letter, so no Explorer window opens, and read from that hidden volume.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -24,6 +26,7 @@ pub enum Kind {
     Rar,
     Tar,
     TarGz,
+    Iso,
 }
 
 /// Which kind of archive a file is, by its name.
@@ -37,6 +40,7 @@ pub fn kind_of(path: &Path) -> Option<Kind> {
         "7z" => Some(Kind::SevenZ),
         "rar" => Some(Kind::Rar),
         "tar" => Some(Kind::Tar),
+        "iso" => Some(Kind::Iso),
         _ => None,
     }
 }
@@ -154,6 +158,7 @@ pub fn list(path: &Path, pw: Option<&str>) -> Result<Vec<Entry>, ArcError> {
         Kind::Rar => list_rar(path, pw)?,
         Kind::Tar => list_tar(BufReader::new(File::open(path)?))?,
         Kind::TarGz => list_tar(flate2::read::GzDecoder::new(BufReader::new(File::open(path)?)))?,
+        Kind::Iso => list_iso(path)?,
     };
     add_implied_folders(&mut out);
     Ok(out)
@@ -304,7 +309,96 @@ pub fn extract(path: &Path, pw: Option<&str>, sink: &Sink) -> Result<usize, ArcE
         Kind::Rar => extract_rar(path, pw, sink),
         Kind::Tar => extract_tar(BufReader::new(File::open(path)?), sink),
         Kind::TarGz => extract_tar(flate2::read::GzDecoder::new(BufReader::new(File::open(path)?)), sink),
+        Kind::Iso => extract_iso(path, sink),
     }
+}
+
+// MARK: - ISO (build 67)
+
+/// Where an ISO's files are read from: the ISO itself, or the hidden volume Windows mounted for a UDF disc.
+enum IsoSource {
+    Read(Vec<crate::iso9660::IsoItem>),
+    Mounted(PathBuf),
+}
+
+fn iso_source(path: &Path) -> Result<IsoSource, ArcError> {
+    match crate::iso9660::list(path) {
+        Ok(items) => Ok(IsoSource::Read(items)),
+        Err(crate::iso9660::IsoError::UdfOnly) => mount_hidden(path).map(IsoSource::Mounted).map_err(|m| ArcError::Other(format!("Couldn't open this UDF disc: {m}"))),
+        Err(e) => Err(ArcError::Other(e.to_string())),
+    }
+}
+
+/// Lists a mounted volume's folders and files, as archive entries.
+fn walk_volume(root: &Path, mut each: impl FnMut(String, &Path, &fs::Metadata) -> Result<(), ArcError>) -> Result<(), ArcError> {
+    let mut todo = vec![(root.to_path_buf(), String::new(), 0usize)];
+    let mut count = 0usize;
+    while let Some((dir, prefix, depth)) = todo.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let Ok(md) = e.metadata() else { continue };
+            let n = e.file_name().to_string_lossy().into_owned();
+            let name = if prefix.is_empty() { n } else { format!("{prefix}/{n}") };
+            let Some(name) = clean(&name) else { continue };
+            count += 1;
+            if count > MAX_ENTRIES {
+                return Ok(());
+            }
+            if md.is_dir() && depth < 64 {
+                todo.push((e.path(), name.clone(), depth + 1));
+            }
+            each(name, &e.path(), &md)?;
+        }
+    }
+    Ok(())
+}
+
+fn list_iso(path: &Path) -> Result<Vec<Entry>, ArcError> {
+    match iso_source(path)? {
+        IsoSource::Read(items) => Ok(items
+            .into_iter()
+            .filter_map(|i| Some(Entry { name: clean(&i.name)?, dir: i.dir, size: i.size, mtime: i.mtime, encrypted: false }))
+            .collect()),
+        IsoSource::Mounted(root) => {
+            let mut out = Vec::new();
+            walk_volume(&root, |name, _, md| {
+                out.push(Entry { name, dir: md.is_dir(), size: if md.is_dir() { 0 } else { md.len() }, mtime: md.modified().ok().and_then(sys_secs), encrypted: false });
+                Ok(())
+            })?;
+            Ok(out)
+        }
+    }
+}
+
+fn extract_iso(path: &Path, sink: &Sink) -> Result<usize, ArcError> {
+    let mut n = 0;
+    match iso_source(path)? {
+        IsoSource::Read(items) => {
+            for i in &items {
+                let Some(name) = clean(&i.name) else { continue };
+                let Some(out) = (sink.want)(&name, i.dir) else { continue };
+                if i.dir {
+                    fs::create_dir_all(&out)?;
+                    continue;
+                }
+                copy_out(&mut crate::iso9660::open_item(path, i)?, &out, &name, sink)?;
+                n += 1;
+            }
+        }
+        IsoSource::Mounted(root) => {
+            walk_volume(&root, |name, from, md| {
+                let Some(out) = (sink.want)(&name, md.is_dir()) else { return Ok(()) };
+                if md.is_dir() {
+                    fs::create_dir_all(&out)?;
+                    return Ok(());
+                }
+                copy_out(&mut File::open(from)?, &out, &name, sink)?;
+                n += 1;
+                Ok(())
+            })?;
+        }
+    }
+    Ok(n)
 }
 
 fn extract_zip(path: &Path, pw: Option<&str>, sink: &Sink) -> Result<usize, ArcError> {
@@ -480,7 +574,7 @@ pub fn start_extract(jobs: &SharedJobs, path: PathBuf, names: Vec<String>, base:
             let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
             let n = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let lower = n.to_ascii_lowercase();
-            let stem = [".tar.gz", ".tgz", ".zip", ".7z", ".rar", ".tar"].iter().find_map(|x| lower.ends_with(x).then(|| n[..n.len() - x.len()].to_string())).unwrap_or(n);
+            let stem = [".tar.gz", ".tgz", ".zip", ".7z", ".rar", ".tar", ".iso"].iter().find_map(|x| lower.ends_with(x).then(|| n[..n.len() - x.len()].to_string())).unwrap_or(n);
             let stem = crate::pc_files::clean_name(&stem).unwrap_or_else(|| "Extracted".into());
             (unique_in(&parent, &stem, true), true)
         }
@@ -616,21 +710,42 @@ fn powershell(script: &str, iso: &Path) -> Result<String, String> {
     }
 }
 
-/// Mounts the ISO (or finds where it is already mounted) and returns its drive, like "E:\".
+/// UDF discs the app can't read itself, mounted by Windows with no drive letter, by ISO file.
+fn hidden_mounts() -> &'static Mutex<HashMap<PathBuf, PathBuf>> {
+    static M: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Whether the app mounted this ISO itself (so the window can offer to eject it).
+pub fn is_mounted(iso: &Path) -> bool {
+    hidden_mounts().lock().unwrap().contains_key(iso)
+}
+
+/// Mounts a UDF disc without a drive letter (or finds where it is already mounted) and returns its
+/// volume, like \\?\Volume{...}\. Without a drive letter Windows doesn't open an Explorer window.
 #[cfg(windows)]
-pub fn mount_iso(iso: &Path) -> Result<String, String> {
-    let script = "$ErrorActionPreference='Stop'; $p=$env:NX_ISO; $i=Get-DiskImage -ImagePath $p; if(-not $i.Attached){ $i=Mount-DiskImage -ImagePath $p -PassThru; Start-Sleep -Milliseconds 400 }; $v=$i | Get-Volume; ($v | Select-Object -First 1).DriveLetter";
-    let letter = powershell(script, iso)?;
-    let c = letter.chars().find(|c| c.is_ascii_alphabetic()).ok_or_else(|| "Windows mounted it, but it has no drive letter.".to_string())?;
-    Ok(format!("{}:\\", c.to_ascii_uppercase()))
+fn mount_hidden(iso: &Path) -> Result<PathBuf, String> {
+    if let Some(v) = hidden_mounts().lock().unwrap().get(iso).cloned() {
+        if fs::read_dir(&v).is_ok() {
+            return Ok(v);
+        }
+    }
+    let script = "$ErrorActionPreference='Stop'; $p=$env:NX_ISO; $i=Get-DiskImage -ImagePath $p; if(-not $i.Attached){ $i=Mount-DiskImage -ImagePath $p -NoDriveLetter -PassThru; Start-Sleep -Milliseconds 500 }; ($i | Get-Volume | Select-Object -First 1).Path";
+    let vol = powershell(script, iso)?;
+    let vol = vol.lines().map(str::trim).find(|l| l.starts_with("\\\\?\\")).ok_or_else(|| "Windows mounted it, but didn't say where.".to_string())?;
+    let v = PathBuf::from(if vol.ends_with('\\') { vol.to_string() } else { format!("{vol}\\") });
+    crate::nxlog::log(&format!("ISO: mounted {} without a drive letter at {}", shown(iso), v.display()));
+    hidden_mounts().lock().unwrap().insert(iso.to_path_buf(), v.clone());
+    Ok(v)
 }
 #[cfg(not(windows))]
-pub fn mount_iso(_iso: &Path) -> Result<String, String> {
-    Err("Opening ISO files needs Windows.".into())
+fn mount_hidden(_iso: &Path) -> Result<PathBuf, String> {
+    Err("UDF discs need Windows.".into())
 }
 
 #[cfg(windows)]
 pub fn eject_iso(iso: &Path) -> Result<(), String> {
+    hidden_mounts().lock().unwrap().remove(iso);
     powershell("$ErrorActionPreference='Stop'; Dismount-DiskImage -ImagePath $env:NX_ISO | Out-Null", iso).map(|_| ())
 }
 #[cfg(not(windows))]
@@ -666,6 +781,7 @@ pub fn route(method: &str, sub: &str, head: &HttpRequestHead, body: &[u8], jobs:
                     "items": items.iter().map(entry_json).collect::<Vec<_>>(),
                     "encrypted": items.iter().any(|e| e.encrypted),
                     "unlocked": pw.is_some(),
+                    "mounted": is_mounted(&path),
                 })),
                 Err(e) => arc_reply(e),
             }
@@ -697,10 +813,6 @@ pub fn route(method: &str, sub: &str, head: &HttpRequestHead, body: &[u8], jobs:
                 Err(r) => r,
             }
         }
-        ("POST", "iso/mount") => match mount_iso(Path::new(&bstr(&v(), "path"))) {
-            Ok(drive) => Reply::json(json!({ "path": drive })),
-            Err(m) => Reply::err(500, format!("Couldn't open the ISO: {m}")),
-        },
         ("POST", "iso/eject") => match eject_iso(Path::new(&bstr(&v(), "path"))) {
             Ok(()) => Reply::json(json!({ "ok": true })),
             Err(m) => Reply::err(500, format!("Couldn't eject the ISO: {m}")),
@@ -757,7 +869,29 @@ mod tests {
         assert_eq!(kind_of(Path::new("x.tgz")), Some(Kind::TarGz));
         assert_eq!(kind_of(Path::new("x.7z")), Some(Kind::SevenZ));
         assert_eq!(kind_of(Path::new("x.rar")), Some(Kind::Rar));
-        assert_eq!(kind_of(Path::new("x.iso")), None);
+        assert_eq!(kind_of(Path::new("x.ISO")), Some(Kind::Iso));
+        assert_eq!(kind_of(Path::new("x.img")), None);
+    }
+
+    #[test]
+    fn iso_opens_like_a_folder_and_extracts() {
+        use crate::iso9660::test_image::*;
+        let d = tmp("iso");
+        let iso = d.join("disc.iso");
+        let tree = vec![file("Read me.txt", b"hello"), folder("Tools", vec![file("a.bin", &[1u8; 3000])])];
+        fs::write(&iso, build(&tree, true, false, None)).unwrap();
+        let items = list(&iso, None).unwrap();
+        assert!(items.iter().any(|e| e.name == "Tools" && e.dir));
+        assert!(items.iter().any(|e| e.name == "Tools/a.bin" && e.size == 3000));
+        let out = view_entry(&iso, "Read me.txt").unwrap();
+        assert_eq!(fs::read_to_string(out).unwrap(), "hello");
+        let dest = d.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        let want = |n: &str, _dir: bool| Some(n.split('/').fold(dest.clone(), |p, s| p.join(s)));
+        let n = extract(&iso, None, &Sink { want: &want, progress: &|_, _| {}, stop: &|| false }).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(fs::read(dest.join("Tools").join("a.bin")).unwrap(), vec![1u8; 3000]);
+        let _ = fs::remove_dir_all(d);
     }
 
     #[test]

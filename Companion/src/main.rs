@@ -1,4 +1,4 @@
-//! NewExplorer Companion v1.0.66 — Zero-CLI Wired USB + Fast LAN Companion for NewExplorer.
+//! NewExplorer Companion v1.0.67 — Zero-CLI Wired USB + Fast LAN Companion for NewExplorer.
 //!
 //! Double-click `newexplorer-companion.exe` on Windows (no CMD/PowerShell needed!):
 //!   - Runs quietly in the Windows System Tray and opens a standalone WebView2 desktop window.
@@ -19,6 +19,7 @@ mod jobs;
 mod nxlog;
 mod ocr;
 mod archive;
+mod iso9660;
 mod viewer;
 mod model3d;
 mod tools;
@@ -28,6 +29,7 @@ mod protocol;
 mod self_update;
 mod server;
 mod thumbs;
+mod filethumbs;
 mod tls;
 mod usb_bridge;
 mod usbmux;

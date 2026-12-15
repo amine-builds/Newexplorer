@@ -1454,7 +1454,7 @@ pub fn route(head: &HttpRequestHead, body: &[u8], jobs: &SharedJobs) -> Reply {
         },
         ("GET", "thumb") => {
             let px = crate::thumbs::clamp_px(arg(head, "px").parse().ok());
-            match crate::thumbs::thumbnail_jpeg(&path(), px) {
+            match crate::filethumbs::thumbnail(&path(), px) {
                 Ok(jpeg) => Reply { code: 200, content_type: "image/jpeg", body: jpeg },
                 Err(e) => Reply::err(404, e.to_string()),
             }
@@ -1474,6 +1474,15 @@ pub fn route(head: &HttpRequestHead, body: &[u8], jobs: &SharedJobs) -> Reply {
                 return Reply::err(400, "Nothing was selected.");
             }
             ok(delete(&paths, v.get("permanent").and_then(|x| x.as_bool()).unwrap_or(false)))
+        }
+        // Build 67: Settings > About shows where companion.log is and opens its folder.
+        ("GET", "log-path") => Reply::json(json!({ "path": crate::nxlog::path().display().to_string() })),
+        ("POST", "open-logs") => {
+            let file = crate::nxlog::path();
+            if fs::metadata(&file).is_err() {
+                crate::nxlog::log("Log folder opened from Settings");
+            }
+            ok(open_item(&file, true))
         }
         ("POST", "open") => {
             let v = b();

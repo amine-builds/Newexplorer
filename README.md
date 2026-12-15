@@ -34,6 +34,7 @@
 
 | Build | Highlights |
 | --- | --- |
+| [1.0.67](CHANGELOG.md#1067-build-67) | Windows: 3D globe like the iPhone's, iPhone-style icons and thumbnails (pictures, PDF, 3D), ISO opens inside the app, app logo, whole iPhone photos with retry and logging, Open log folder |
 | [1.0.66](CHANGELOG.md#1066-build-66) | Windows 3D view: OpenSCAD files with the Customizer and presets, Save values, code and console, export to STEP, STP and STL |
 | [1.0.65](CHANGELOG.md#1065-build-65) | Windows 3D view: measure (Point, Face, Circle, Edge), section cut, camera views, parts list with hide and isolate |
 | [1.0.64](CHANGELOG.md#1064-build-64) | Windows: 3D view for STL, OBJ, 3MF, STEP and IGES (turn, move, zoom, Fit, edges, size) |

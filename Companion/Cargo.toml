@@ -1,6 +1,6 @@
 [package]
 name = "newexplorer-companion"
-version = "1.0.66"
+version = "1.0.67"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Portable USB + WebDAV Fast Companion for NewExplorer on iPhone (Windows window uses the WebView2 Runtime)"
@@ -34,7 +34,7 @@ embed-resource = "3"
 tao = "0.30"
 wry = "0.47"
 # Build 61: Windows' own text recognition for "Text in pictures" search.
-windows = { version = "0.58", features = ["Foundation", "Graphics_Imaging", "Media_Ocr", "Storage", "Storage_Streams", "Win32_System_WinRT"] }
+windows = { version = "0.58", features = ["Data_Pdf", "Foundation", "Graphics_Imaging", "Media_Ocr", "Storage", "Storage_Streams", "Win32_System_WinRT"] }
 
 [profile.release]
 opt-level = 3

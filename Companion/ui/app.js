@@ -603,15 +603,88 @@ async function startJob(path, body, what) {
 
 /* ================= THIS PC: drives, panes, tabs, files ================= */
 const panesEl = $(".panes", pcPage), tabsEl = $("#tabs", pcPage);
-const BADGE = { zip: ["rgba(255,149,0,.16)", "#C93400"], rar: ["rgba(255,149,0,.16)", "#C93400"], "7z": ["rgba(255,149,0,.16)", "#C93400"], txt: ["rgba(0,0,0,.05)", "#6E6E73"], md: ["rgba(0,0,0,.05)", "#6E6E73"], png: ["rgba(52,199,89,.16)", "#1E7B34"], jpg: ["rgba(52,199,89,.16)", "#1E7B34"], jpeg: ["rgba(52,199,89,.16)", "#1E7B34"], heic: ["rgba(52,199,89,.16)", "#1E7B34"], gif: ["rgba(52,199,89,.16)", "#1E7B34"], mp4: ["rgba(52,199,89,.16)", "#1E7B34"], mov: ["rgba(52,199,89,.16)", "#1E7B34"], xlsx: ["rgba(52,199,89,.16)", "#1E7B34"], csv: ["rgba(52,199,89,.16)", "#1E7B34"], stl: ["rgba(255,59,48,.16)", "#D70015"], obj: ["rgba(255,59,48,.16)", "#D70015"], scad: ["rgba(255,59,48,.16)", "#D70015"], pdf: ["rgba(255,59,48,.16)", "#D70015"], docx: ["rgba(0,122,255,.14)", "#0060DF"], doc: ["rgba(0,122,255,.14)", "#0060DF"], pptx: ["rgba(255,149,0,.16)", "#C93400"], exe: ["rgba(88,86,214,.14)", "#4B44C8"], msi: ["rgba(88,86,214,.14)", "#4B44C8"] };
 const ext = n => { const i = String(n).lastIndexOf("."); return i > 0 ? n.slice(i + 1).toLowerCase() : ""; };
-const THUMB_EXT = new Set(["jpg", "jpeg", "png", "heic", "heif", "gif", "bmp", "webp", "tif", "tiff", "mp4", "mov", "m4v", "avi", "mkv", "wmv"]);
+// Build 67: PDF and 3D files get thumbnails too (drawn by the engine), like on the iPhone.
+const THUMB_EXT = new Set(["jpg", "jpeg", "png", "heic", "heif", "gif", "bmp", "webp", "tif", "tiff", "mp4", "mov", "m4v", "avi", "mkv", "wmv", "pdf", "stl", "obj", "3mf", "step", "stp", "iges", "igs", "scad"]);
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
-function badgeHTML(e) { const b = BADGE[e] || BADGE.txt; return `<div style="width: 32px; height: 32px; border-radius: 10px; background: ${b[0]}; color: ${b[1]}; font-size: 9px; font-weight: 700; display: flex; align-items: center; justify-content: center; flex-shrink: 0">${esc((e || "file").slice(0, 4).toUpperCase())}</div>`; }
+/* Build 67: file icons like the iPhone app's (FileIcon.style): a tinted rounded tile with the
+   type's symbol in its colour and a short tag strip at the bottom; folders are a teal folder. */
+const IOSC = { teal: "#30B0C7", indigo: "#5856D6", mint: "#00C7BE", cyan: "#32ADE6", blue: "#007AFF", orange: "#FF9500", brown: "#A2845E", red: "#FF3B30", green: "#34C759", purple: "#AF52DE", pink: "#FF2D55", gray: "#8E8E93" };
+const GLYPH = {
+  folder: '<path d="M2.5 6.5A2.5 2.5 0 0 1 5 4h4.2c.6 0 1.2.25 1.6.7L12.3 6.3H19a2.5 2.5 0 0 1 2.5 2.5v8.7A2.5 2.5 0 0 1 19 20H5a2.5 2.5 0 0 1-2.5-2.5z"/>',
+  photo: '<path fill-rule="evenodd" d="M5 4h14a2.5 2.5 0 0 1 2.5 2.5v11A2.5 2.5 0 0 1 19 20H5a2.5 2.5 0 0 1-2.5-2.5v-11A2.5 2.5 0 0 1 5 4zm3.2 3.4a1.9 1.9 0 1 0 0 3.8 1.9 1.9 0 0 0 0-3.8zM4.5 17.2l4.6-4.8 3 3 4-4.6 3.4 4v1.9c0 .4-.3.8-.8.8H5.3c-.4 0-.8-.3-.8-.8z"/>',
+  film: '<path fill-rule="evenodd" d="M5 3.5h14A1.5 1.5 0 0 1 20.5 5v14a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 19V5A1.5 1.5 0 0 1 5 3.5zM5.3 5.5v1.8h1.8V5.5zm0 3.7V11h1.8V9.2zm0 3.8v1.8h1.8V13zm0 3.7v1.8h1.8v-1.8zm11.6-11.2v1.8h1.8V5.5zm0 3.7V11h1.8V9.2zm0 3.8v1.8h1.8V13zm0 3.7v1.8h1.8v-1.8z"/>',
+  music: '<path d="M19 3.2v11.6a3.2 3.2 0 1 1-1.8-2.9V7.4l-7.6 1.7v7.6a3.2 3.2 0 1 1-1.8-2.9V6.2c0-.5.3-.9.8-1z"/>',
+  docrich: '<path fill-rule="evenodd" d="M6.5 2.5h7.3L19.5 8.2v11.3a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2v-15a2 2 0 0 1 2-2zm6.7 1.2v3.8c0 .7.5 1.2 1.2 1.2h3.8zM7.5 12.3v5.4h9l-3-3.8-2.3 2.8-1.5-1.8z"/>',
+  doctext: '<path fill-rule="evenodd" d="M6.5 2.5h7.3L19.5 8.2v11.3a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2v-15a2 2 0 0 1 2-2zm6.7 1.2v3.8c0 .7.5 1.2 1.2 1.2h3.8zM7.6 11.6v1.4h8.8v-1.4zm0 2.9v1.4h8.8v-1.4zm0 2.9v1.4h6v-1.4z"/>',
+  doc: '<path fill-rule="evenodd" d="M6.5 2.5h7.3L19.5 8.2v11.3a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2v-15a2 2 0 0 1 2-2zm6.7 1.2v3.8c0 .7.5 1.2 1.2 1.2h3.8z"/>',
+  cube: '<path d="M12 2.3l8.4 4.6L12 11.5 3.6 6.9z"/><path d="M3 8.1l8.3 4.6v9L3 17.1z" opacity=".75"/><path d="M21 8.1v9l-8.3 4.6v-9z" opacity=".5"/>',
+  cubeT: '<path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" d="M12 2.6l8.2 4.6v9.6L12 21.4l-8.2-4.6V7.2zM3.8 7.2L12 11.8l8.2-4.6M12 11.8v9.6"/>',
+  cubeTF: '<path d="M12 2.3l8.4 4.6L12 11.5 3.6 6.9z" opacity=".55"/><path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" d="M12 2.6l8.2 4.6v9.6L12 21.4l-8.2-4.6V7.2zM3.8 7.2L12 11.8l8.2-4.6M12 11.8v9.6"/>',
+  ruler: '<path fill-rule="evenodd" d="M2.8 16.2L16.2 2.8a1.2 1.2 0 0 1 1.7 0l3.3 3.3a1.2 1.2 0 0 1 0 1.7L7.8 21.2a1.2 1.2 0 0 1-1.7 0l-3.3-3.3a1.2 1.2 0 0 1 0-1.7zm4.6-1.8l1.1-1.1 1.6 1.6-1.1 1.1zm3-3l1.1-1.1 2.3 2.3-1.1 1.1zm3-3l1.1-1.1 1.6 1.6-1.1 1.1zm3-3l1.1-1.1 2.3 2.3-1.1 1.1z"/>',
+  gear: '<path fill-rule="evenodd" d="M10.6 2h2.8l.5 2.6 1.7.7 2.2-1.5 2 2-1.5 2.2.7 1.7 2.6.5v2.8l-2.6.5-.7 1.7 1.5 2.2-2 2-2.2-1.5-1.7.7-.5 2.6h-2.8l-.5-2.6-1.7-.7-2.2 1.5-2-2 1.5-2.2-.7-1.7L2 13.4v-2.8l2.6-.5.7-1.7-1.5-2.2 2-2 2.2 1.5 1.7-.7zM12 8.6a3.4 3.4 0 1 0 0 6.8 3.4 3.4 0 0 0 0-6.8z"/>',
+  archive: '<path d="M3 4.5A1.5 1.5 0 0 1 4.5 3h15A1.5 1.5 0 0 1 21 4.5V7a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/><path fill-rule="evenodd" d="M4 9.5h16v9A2.5 2.5 0 0 1 17.5 21h-11A2.5 2.5 0 0 1 4 18.5zm5 2.5v1.6h6V12z"/>',
+  table: '<path fill-rule="evenodd" d="M5 3.5h14A2.5 2.5 0 0 1 21.5 6v12a2.5 2.5 0 0 1-2.5 2.5H5A2.5 2.5 0 0 1 2.5 18V6A2.5 2.5 0 0 1 5 3.5zM4.3 9.3v3.4h4.9V9.3zm6.7 0v3.4h8.7V9.3zm-6.7 5.2v3.6c0 .4.3.6.6.6h4.3v-4.2zm6.7 0v4.2h8.1c.3 0 .6-.2.6-.6v-3.6z"/>',
+  play: '<path fill-rule="evenodd" d="M5 4h14a2.5 2.5 0 0 1 2.5 2.5v11A2.5 2.5 0 0 1 19 20H5a2.5 2.5 0 0 1-2.5-2.5v-11A2.5 2.5 0 0 1 5 4zm5 4.3v7.4l6-3.7z"/>',
+  sliders: '<path d="M3 6.2h9.2a2.6 2.6 0 0 1 5 0H21v1.6h-3.8a2.6 2.6 0 0 1-5 0H3zm0 10h2.8a2.6 2.6 0 0 1 5 0H21v1.6H10.8a2.6 2.6 0 0 1-5 0H3z"/>',
+  terminal: '<path fill-rule="evenodd" d="M5 3.5h14A2.5 2.5 0 0 1 21.5 6v12a2.5 2.5 0 0 1-2.5 2.5H5A2.5 2.5 0 0 1 2.5 18V6A2.5 2.5 0 0 1 5 3.5zm1.8 4.3l-1 1.2 3.3 2.9-3.3 2.9 1 1.2 4.6-4.1zm5.2 7.1v1.6h5.4v-1.6z"/>',
+  box: '<path d="M12 2.5l8.6 4-3.2 1.6-8.8-4.2zM7 4.7l8.8 4.2L12 10.8 3.4 6.5z"/><path d="M3 8.1l8.2 4.1v9.3L3 17.4zm18 0v9.3l-8.2 4.1v-9.3z" opacity=".8"/>',
+  code: '<path d="M8.2 6.3l1.2 1.2L4.9 12l4.5 4.5-1.2 1.2L2.5 12zm7.6 0L21.5 12l-5.7 5.7-1.2-1.2 4.5-4.5-4.5-4.5zM13.1 4l1.6.4-3.8 15.6-1.6-.4z"/>',
+};
+const EXT_SETS = {
+  img: "jpg jpeg png heic heif gif bmp webp tif tiff ico svg avif raw dng cr2 nef arw psd",
+  vid: "mp4 mov m4v avi mkv wmv webm flv mpg mpeg 3gp ts mts m2ts",
+  aud: "mp3 m4a aac wav flac ogg opus wma aiff aif alac amr",
+  code: "c h cpp hpp cc cs java js mjs ts tsx jsx py rb go rs swift kt m mm php html htm css scss lua pl r sql vue dart ino",
+  txt: "txt log rtf csv tsv text",
+  arc: "zip rar 7z tar tgz gz bz2 xz zst iso cab tbz2 txz lz lzma",
+  cad: "step stp iges igs brep",
+  m3d: "stl obj 3mf ply glb gltf fbx dae amf off",
+};
+const EXT_KIND = {};
+for (const k in EXT_SETS) EXT_SETS[k].split(" ").forEach(e => { if (!EXT_KIND[e]) EXT_KIND[e] = k; });
+function fileStyle(name, dir) {
+  if (dir) return { g: "folder", c: IOSC.teal, tag: null };
+  const lower = String(name).toLowerCase(), e = ext(lower);
+  const tag = f => !e ? f : e === "jpeg" ? "JPG" : e === "markdown" ? "MD" : e === "gcode" ? "GCODE" : e.slice(0, 4).toUpperCase();
+  if (e === "md" || e === "markdown") return { g: "docrich", c: IOSC.indigo, tag: "MD" };
+  if (e === "scad") return { g: "cubeTF", c: IOSC.mint, tag: "SCAD" };
+  if (EXT_KIND[e] === "cad") return { g: "cube", c: IOSC.cyan, tag: tag("CAD") };
+  if (EXT_KIND[e] === "m3d") return { g: "cubeT", c: IOSC.blue, tag: tag("3D") };
+  if (e === "dxf") return { g: "ruler", c: IOSC.teal, tag: "DXF" };
+  if (["gcode", "gco", "g", "nc", "cnc", "tap", "mpf"].includes(e)) return { g: "gear", c: IOSC.orange, tag: tag("CNC") };
+  if (lower.endsWith(".tar.gz")) return { g: "archive", c: IOSC.brown, tag: "TGZ" };
+  if (EXT_KIND[e] === "arc") return { g: "archive", c: IOSC.brown, tag: tag("ARC") };
+  if (e === "pdf") return { g: "docrich", c: IOSC.red, tag: "PDF" };
+  if (["csv", "tsv", "xls", "xlsx", "numbers", "ods"].includes(e)) return { g: "table", c: IOSC.green, tag: tag("XLS") };
+  if (["ppt", "pptx", "key", "odp"].includes(e)) return { g: "play", c: IOSC.orange, tag: tag("PPT") };
+  if (["doc", "docx", "pages", "rtf", "rtfd", "odt"].includes(e)) return { g: "doctext", c: IOSC.blue, tag: tag("DOC") };
+  if (["json", "jsonl", "ndjson", "geojson", "yaml", "yml", "toml", "ini", "cfg", "conf", "config", "env", "plist", "xml", "properties", "reg"].includes(e) || lower === ".env" || lower === ".gitignore" || lower === ".editorconfig") return { g: "sliders", c: IOSC.indigo, tag: tag("CFG") };
+  if (["sh", "bash", "zsh", "fish", "ps1", "bat", "cmd"].includes(e)) return { g: "terminal", c: IOSC.green, tag: tag("SH") };
+  if (["ipa", "dmg", "pkg", "deb", "exe", "msi", "apk", "appx", "msix"].includes(e)) return { g: "box", c: IOSC.orange, tag: tag("APP") };
+  const k = EXT_KIND[e];
+  if (k === "img") return { g: "photo", c: IOSC.blue, tag: tag("IMG") };
+  if (k === "vid") return { g: "film", c: IOSC.purple, tag: tag("VID") };
+  if (k === "aud") return { g: "music", c: IOSC.pink, tag: tag("AUD") };
+  if (k === "code") return { g: "code", c: IOSC.purple, tag: tag("CODE") };
+  if (k === "txt") return { g: "doctext", c: IOSC.gray, tag: tag("TXT") };
+  return { g: "doc", c: IOSC.gray, tag: e ? tag("") : null };
+}
+// The icon tile, `side` pixels square (the iPhone's list rows use 44, its grid 96).
+function typeIcon(name, dir, side) {
+  const st = fileStyle(name, dir), z = side / 36;
+  if (dir) return `<span class="ftype fold" style="--c:${st.c};width:${side}px;height:${side}px"><svg viewBox="0 0 24 24" width="${Math.round(26 * z)}" height="${Math.round(26 * z)}" fill="currentColor" aria-hidden="true">${GLYPH.folder}</svg></span>`;
+  const g = Math.round((st.tag ? 15 : 19) * z), fs = (7.5 * Math.min(z, 1.6)).toFixed(1);
+  return `<span class="ftype" style="--c:${st.c};width:${side}px;height:${side}px;border-radius:${Math.round(side * 0.22)}px"><span class="fg"><svg viewBox="0 0 24 24" width="${g}" height="${g}" fill="currentColor" aria-hidden="true">${GLYPH[st.g] || GLYPH.doc}</svg></span>${st.tag ? `<b style="font-size:${fs}px">${esc(st.tag)}</b>` : ""}</span>`;
+}
+function badgeHTML(e) { return typeIcon(e ? "file." + e : "file", false, 32); }
+// This PC's files that get a thumbnail (not the iPhone's, and not inside an archive).
+const thumbable = it => !it.dir && !it.arc && !it.phone && THUMB_EXT.has(ext(it.name));
 function rowHTML(it, i) {
-  const ic = it.dir ? SVG.folder : badgeHTML(ext(it.name));
+  let ic = typeIcon(it.name, it.dir, 36);
+  if (it.path && thumbable(it)) ic = `<span class="rthumb ph${ext(it.name) === "pdf" ? " tpdf" : ""}" data-i="${i}">${ic}</span>`;
   const st = i < 30 ? `animation-delay: ${(i * 0.025).toFixed(3)}s` : "animation: none";
-  return `<div class="row" draggable="true" data-i="${i}" style="${st}"><div style="width: 32px; display: flex; justify-content: center; flex-shrink: 0">${ic}</div><div style="min-width: 0; flex-grow: 1"><div style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500">${esc(it.name)}</div><div class="meta">${esc(metaOf(it))}</div></div></div>`;
+  return `<div class="row" draggable="true" data-i="${i}" style="${st}"><div style="width: 36px; display: flex; justify-content: center; flex-shrink: 0">${ic}</div><div style="min-width: 0; flex-grow: 1"><div style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500">${esc(it.name)}</div><div class="meta">${esc(metaOf(it))}</div></div></div>`;
 }
 function metaOf(it) {
   if (it.note) return (it.ocr ? "Text in picture · " : "") + "in " + it.note;
@@ -621,10 +694,10 @@ function metaOf(it) {
 }
 function thumbHTML(it, i) {
   const st = i < 30 ? `animation-delay: ${(i * 0.025).toFixed(3)}s` : "animation: none";
-  if (!it.dir && !it.arc && THUMB_EXT.has(ext(it.name))) return `<div class="thumb ph" draggable="true" data-i="${i}" data-name="${esc(it.name)}" title="${esc(it.name)}" style="${st}"></div>`;
-  const b = BADGE[ext(it.name)] || BADGE.txt;
-  const inner = it.dir ? SVG.folder.replace('width="20" height="20"', 'width="34" height="34"') : `<span>${esc((ext(it.name) || "file").slice(0, 4).toUpperCase())}</span>`;
-  return `<div class="thumb ftile" draggable="true" data-i="${i}" data-name="${esc(it.name)}" title="${esc(it.name)}" style="color: ${it.dir ? "#007AFF" : b[1]}; ${st}">${inner}<small>${esc(it.name)}</small></div>`;
+  const icon = typeIcon(it.name, it.dir, 56);
+  // Build 67: the type icon shows until the thumbnail arrives, and stays if there's none.
+  if (thumbable(it)) return `<div class="thumb ph tth${ext(it.name) === "pdf" ? " tpdf" : ""}" draggable="true" data-i="${i}" data-name="${esc(it.name)}" title="${esc(it.name)}" style="${st}">${icon}<small>${esc(it.name)}</small></div>`;
+  return `<div class="thumb ftile" draggable="true" data-i="${i}" data-name="${esc(it.name)}" title="${esc(it.name)}" style="${st}">${icon}<small>${esc(it.name)}</small></div>`;
 }
 
 /* thumbnails: fixed cells, a placeholder, at most four loads at once, only for cells in view.
@@ -652,7 +725,7 @@ function thumbLoader(max) {
 }
 const PCT = thumbLoader(4), PHT = thumbLoader(4);
 const thumbIO = new IntersectionObserver(ents => { ents.forEach(e => { if (e.isIntersecting) { thumbIO.unobserve(e.target); PCT.q.push(e.target); } }); PCT.pump(); }, { rootMargin: "200px" });
-function watchThumbs(root) { $$(".thumb.ph[data-src]", root).forEach(t => thumbIO.observe(t)); }
+function watchThumbs(root) { $$(".thumb.ph[data-src],.rthumb.ph[data-src]", root).forEach(t => thumbIO.observe(t)); }
 
 const P = [];
 const paneTpl = $$(".pane", panesEl)[0].outerHTML;
@@ -764,7 +837,9 @@ function renderBody(p, items, emptyText) {
   p.view = items;
   if (!items.length) p.body.innerHTML = `<div class="empty">${esc(emptyText || "This folder is empty.")}</div>`;
   else p.body.innerHTML = items.map((it, i) => (p.kind === "list" ? rowHTML(it, i) : thumbHTML(it, i))).join("");
-  if (p.kind === "grid") { $$(".thumb.ph", p.body).forEach(t => { const it = p.view[+t.dataset.i]; t.dataset.src = `/_nx_ui/pc/thumb?path=${q(it.path)}&px=256`; }); watchThumbs(p.body); }
+  // Build 67: list rows get small thumbnails too.
+  $$(p.kind === "grid" ? ".thumb.ph" : ".rthumb.ph", p.body).forEach(t => { const it = p.view[+t.dataset.i]; t.dataset.src = `/_nx_ui/pc/thumb?path=${q(it.path)}&px=${p.kind === "grid" ? 256 : 96}`; });
+  watchThumbs(p.body);
 }
 async function load(p) {
   const my = ++p.seq;
@@ -792,7 +867,7 @@ async function nav(p, path, dir, push) {
   if (p.tab) p.tab.querySelector(".tl").textContent = paneLabel(p);
   p.body.getAnimations && p.body.getAnimations().forEach(a => a.cancel());
   anim(p.body, [{ opacity: 0, transform: `translateX(${14 * dir}px)` }, { opacity: 1, transform: "none" }], 240);
-  placeTabInd(true); savePc();
+  placeTabInd(true); savePc(); ejectUnused(old);
 }
 async function refresh(p) {
   if (p.search.value.trim()) return paneSearch(p);
@@ -830,9 +905,9 @@ function itemOf(p, el) { return el ? p.view[+el.dataset.i] : null; }
 function openItem(p, el) {
   const it = itemOf(p, el); if (!it) return;
   if (it.dir) { nav(p, it.open || it.path, 1, true); return; }
-  // Build 62: archives open like a folder, ISO files open as a drive, and pictures, video, sound, PDF and text open in the viewer.
+  // Build 62: archives open like a folder, and pictures, video, sound, PDF and text open in the viewer.
+  // Build 67: ISO files open like a folder too, inside the app.
   if (isArchiveFile(it)) { nav(p, it.path + ARC_SEP, 1, true); return; }
-  if (isIso(it)) { openIso(p, it); return; }
   if (viewKind(it.name)) { openPcViewer(p, it); return; }
   openWithWindows(it);
 }
@@ -1301,7 +1376,10 @@ const viewer = $("#viewer"), vBody = $("#vBody"), vName = $("#vName"); let vItem
 function openViewer(it, fileItem) {
   if (!it && !fileItem) return; vItem = it || null; vFiles = fileItem || null;
   vName.textContent = (it || fileItem).name;
-  if (it) vBody.innerHTML = it.is_video ? `<video controls autoplay src="${phone(`/_nx_usb/photos/download?id=${q(it.id)}&format=original`)}"></video>` : `<img alt="" src="${phone(`/_nx_usb/photos/download?id=${q(it.id)}&format=jpeg`)}">`;
+  dropBlob();
+  if (it && it.is_video) vBody.innerHTML = `<video controls autoplay src="${phone(`/_nx_usb/photos/download?id=${q(it.id)}&format=original`)}"></video>`;
+  // Build 67: a photo comes whole from the engine, which goes on from where the link stopped.
+  else if (it) { vBody.innerHTML = '<div class="empty">Loading…</div>'; showLibraryPhoto(it); }
   else if (fileItem.video) vBody.innerHTML = `<video controls autoplay src="${fileItem.url}"></video>`;
   else { vBody.innerHTML = '<div class="empty">Loading…</div>'; showFilePicture(fileItem); }
   const m = $("img,video", vBody); if (m) m.addEventListener("error", () => { vBody.innerHTML = '<div class="empty">This item can\'t be shown here. Save it to the PC to open it.</div>'; }, { once: true });
@@ -1310,6 +1388,19 @@ function openViewer(it, fileItem) {
 /* pictures from iPhone Files: the engine fetches them the way Save to PC does (build 56) */
 let vBlob = "";
 function dropBlob() { if (vBlob) { URL.revokeObjectURL(vBlob); vBlob = ""; } }
+async function showLibraryPhoto(it) {
+  try {
+    const r = await api(`/_nx_ui/iphone-photo?id=${q(it.id)}&format=jpeg`, { raw: true }), b = await r.blob();
+    if (vItem !== it) return;
+    vBlob = URL.createObjectURL(b);
+    vBody.innerHTML = ""; const img = new Image(); img.alt = "";
+    img.onerror = () => { if (vItem === it) vBody.innerHTML = '<div class="empty">This photo arrived but can\'t be shown here. Save it to the PC to open it.</div>'; };
+    img.src = vBlob; vBody.appendChild(img);
+  } catch (err) {
+    if (vItem !== it) return;
+    const d = document.createElement("div"); d.className = "empty"; d.textContent = err.message || "This photo couldn't be loaded."; vBody.innerHTML = ""; vBody.appendChild(d);
+  }
+}
 async function showFilePicture(fileItem) {
   dropBlob();
   const e = fileItem.entry, src = `/_nx_ui/iphone-picture?root=${q(FI.root)}&path=${q(e.path)}`;
@@ -1372,7 +1463,7 @@ const fiBack = $("#fiBack"), fiCrumbs = $("#fiCrumbs"), fiList = $("#fiList"), f
 const FI = { roots: [], root: "", path: "/", hist: [], items: [], view: [], seq: 0 };
 const fiJoin = (dir, name) => (dir === "/" ? "/" : dir.replace(/\/+$/, "") + "/") + name;
 const fiParent = p => { const s = p.replace(/\/+$/, ""); const i = s.lastIndexOf("/"); return i <= 0 ? "/" : s.slice(0, i); };
-const fiEntry = e => ({ name: e.name, path: e.path, dir: !!e.is_dir, size: e.size, mtime: e.mtime, note: e.note });
+const fiEntry = e => ({ name: e.name, path: e.path, dir: !!e.is_dir, size: e.size, mtime: e.mtime, note: e.note, phone: true });
 const VIEW_IMG = new Set(["jpg", "jpeg", "png", "gif", "webp", "bmp"]), VIEW_VID = new Set(["mp4", "m4v", "mov", "webm"]);
 async function loadRoots() {
   try {
@@ -1673,12 +1764,19 @@ function settingsTab(which, quiet) {
   $("#segSounds", sp).checked = which === "sounds"; $("#segAbout", sp).checked = which === "about";
   for (const k in SEG) $(SEG[k], sp).classList.toggle("cur", k === which);
   if (which === "conn" || which === "about") connInfo();
+  if (which === "about") logInfo();
   if (!quiet) sfx("tabSwitch");
 }
 $("#segSounds", sp).addEventListener("change", () => settingsTab("sounds"));
 $("#segAppear", sp).addEventListener("change", () => settingsTab("appear"));
 $("#segConn", sp).addEventListener("change", () => settingsTab("conn"));
 $("#segAbout", sp).addEventListener("change", () => settingsTab("about"));
+// Build 67: where companion.log is, and a button that opens its folder with the file selected.
+$("#abLogs", sp).addEventListener("click", async () => {
+  try { await api("/_nx_ui/pc/open-logs", { method: "POST" }); }
+  catch (e) { fail(e, "Couldn't open the log folder"); }
+});
+function logInfo() { api("/_nx_ui/pc/log-path").then(r => { if (r && r.path) $("#abLog", sp).textContent = r.path; }).catch(() => {}); }
 $("#abOpen", sp).addEventListener("click", async () => {
   try { await api("/_nx_ui/open-repo", { method: "POST" }); }
   catch (e) { fail(e, "Couldn't open the project page"); }
@@ -1722,7 +1820,7 @@ window.nxGo = name => { if (!pages[name]) return; if (started) go(name); else as
 const ARC_SEP = "::";
 const isArc = path => typeof path === "string" && path.includes(ARC_SEP);
 function arcParts(path) { const i = path.indexOf(ARC_SEP); return { file: path.slice(0, i), inner: path.slice(i + ARC_SEP.length) }; }
-const ARC_RE = /\.(zip|7z|rar|tar|tgz|tar\.gz)$/i;
+const ARC_RE = /\.(zip|7z|rar|tar|tgz|tar\.gz|iso)$/i;
 const isArchiveFile = it => !!it && !it.dir && !it.arc && ARC_RE.test(it.name);
 const isIso = it => !!it && !it.dir && !it.arc && ext(it.name) === "iso";
 const realPath = p => !!(p && p.path) && !isArc(p.path);
@@ -1796,23 +1894,28 @@ function extractSelected(p, items, dest) {
   extractArc(file, { names: items.map(i => i.inner), base: inner, dest }, dest || parentOf(file));
 }
 
-/* ISO files: Windows mounts them, and they open as their own drive */
-const ISO = new Map(); // "e:\" -> the ISO file
-function driveOf(path) { const m = String(path || "").match(/^[A-Za-z]:/); return m ? m[0].toLowerCase() + "\\" : ""; }
-function isoOf(p) { return realPath(p) ? ISO.get(driveOf(p.path)) || null : null; }
-async function openIso(p, it) {
-  toast("ok", `Opening “${it.name}”…`);
-  try { const r = await api("/_nx_ui/pc/iso/mount", { method: "POST", json: { path: it.path } }); ISO.set(driveOf(r.path), it.path); nav(p, r.path, 1, true); }
-  catch (e) { fail(e); }
+/* ISO files (build 67): they open inside the app like a ZIP. A UDF disc the engine can't read itself is
+   mounted by Windows with no drive letter; the window ejects it when no pane shows it any more. */
+function isoOf(p) {
+  if (!p || !isArc(p.path)) return null;
+  const f = arcParts(p.path).file, r = ARC.get(f);
+  return r && r.mounted ? f : null;
 }
-async function ejectIso(p) {
-  const iso = isoOf(p); if (!iso) return;
-  const on = P.filter(x => isoOf(x) === iso);
+async function ejectIso(p, quiet) {
+  const iso = typeof p === "string" ? p : isoOf(p); if (!iso) return;
   try {
     await api("/_nx_ui/pc/iso/eject", { method: "POST", json: { path: iso } });
-    for (const [k, v] of ISO) if (v === iso) ISO.delete(k);
-    on.forEach(x => nav(x, parentOf(iso), -1, true)); toast("ok", `Ejected “${baseName(iso)}”`);
-  } catch (e) { fail(e); }
+    ARC.delete(iso);
+    P.filter(x => isArc(x.path) && arcParts(x.path).file === iso).forEach(x => nav(x, parentOf(iso), -1, true));
+    if (!quiet) toast("ok", `Ejected “${baseName(iso)}”`);
+  } catch (e) { if (!quiet) fail(e); }
+}
+// Called after a pane leaves a folder: a mounted ISO that no pane shows any more is ejected.
+function ejectUnused(oldPath) {
+  if (!isArc(oldPath)) return;
+  const f = arcParts(oldPath).file, r = ARC.get(f);
+  if (!r || !r.mounted || P.some(x => isArc(x.path) && arcParts(x.path).file === f)) return;
+  ejectIso(f, true);
 }
 
 /* the viewer: pictures with zoom, video, sound, PDF, Markdown, and text or code with Find */
@@ -2567,6 +2670,7 @@ function m3html(hasParts, scad) {
 <div class="m3menu" data-m="cut" hidden><button data-cut="-1">Off</button><button data-cut="0">Cut along X</button><button data-cut="1">Cut along Y</button><button data-cut="2">Cut along Z</button></div>
 <div class="m3menu" data-m="views" hidden><button data-v="iso">Isometric (Fit)</button><button data-v="top">Top</button><button data-v="front">Front</button><button data-v="right">Right</button><button data-v="left">Left</button><button data-v="back">Back</button><button data-v="bottom">Bottom</button></div>
 <div class="m3parts" hidden><b>Parts</b><div class="m3tree"></div><div class="m3pa"><button class="btn gray sm" data-p="hide">Hide selected</button><button class="btn gray sm" data-p="iso">Isolate selected</button><button class="btn gray sm" data-p="all">Show all</button></div></div>
+<canvas class="m3globe" title="Drag to turn the model. Click an axis to look along it." aria-label="Axis globe"></canvas>
 <div class="m3bottom"><div class="m3card m3meas" hidden><div class="m3modes"><button data-mode="0">Point</button><button data-mode="1">Face</button><button data-mode="2">Circle</button><button data-mode="3">Edge</button></div><div class="m3stat"></div></div><div class="m3card m3sel" hidden></div><div class="m3card m3cut" hidden><span class="m3cutl"></span><input type="range" min="0" max="1000" value="500" aria-label="Where to cut"><button class="btn gray sm" data-cut="-1">Off</button></div></div>`;
 }
 async function show3d(path, it, my) {
@@ -2981,6 +3085,72 @@ function view3d(wrap, cv, gl, m, yUp) {
     for (const l of marks.lines) path([l[0], l[1]], false, l[2] ? 4 : 2.5);
     for (const p of marks.paths) path(p.pts, p.closed, p.thick ? 4 : 2.5);
     for (const p of marks.dots) { const s = project(p); if (!s) continue; ctx.beginPath(); ctx.arc(s[0], s[1], 5, 0, Math.PI * 2); ctx.fillStyle = "#ff9500"; ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = "#fff"; ctx.stroke(); ctx.strokeStyle = "#ff9500"; }
+    drawGlobe();
+  }
+
+  /* Build 67: the X/Y/Z globe in the corner, as on the iPhone: a see-through ball with the axes inside that turns
+     with the model. Dragging it turns the model; clicking an axis cap looks along that axis. */
+  const gc = $("canvas.m3globe", wrap), gx = gc && gc.getContext("2d");
+  const GAX = [["X", [1, 0, 0], "#ff3b30"], ["Y", [0, 1, 0], "#34c759"], ["Z", [0, 0, 1], "#007aff"]];
+  let gcaps = [];
+  // A model direction as it shows in the globe: right, up, and toward you.
+  const gdir = d => { const v = cur.mv; return [v[0] * d[0] + v[4] * d[1] + v[8] * d[2], v[1] * d[0] + v[5] * d[1] + v[9] * d[2], v[2] * d[0] + v[6] * d[1] + v[10] * d[2]]; };
+  function drawGlobe() {
+    if (!gx || !cur) return;
+    const dpr = window.devicePixelRatio || 1, S = gc.clientWidth || 96, px = Math.round(S * dpr);
+    if (gc.width !== px || gc.height !== px) { gc.width = gc.height = px; }
+    gx.setTransform(dpr, 0, 0, dpr, 0, 0); gx.clearRect(0, 0, S, S);
+    // The iPhone's globe: a ball of radius 1.08 seen with an orthographic scale of 1.35.
+    const k = S / 2 / 1.35, o = S / 2, at = q => [o + q[0] * k, o - q[1] * k];
+    gx.beginPath(); gx.arc(o, o, 1.08 * k, 0, Math.PI * 2); gx.fillStyle = "rgba(142,142,147,.16)"; gx.fill();
+    gx.lineWidth = 1.6; gx.strokeStyle = "rgba(60,60,67,.42)"; gx.stroke();
+    // Three lines of latitude and longitude that turn with the model.
+    gx.lineWidth = 0.9; gx.strokeStyle = "rgba(60,60,67,.22)";
+    for (const [a, b] of [[0, 1], [0, 2], [1, 2]]) {
+      gx.beginPath();
+      for (let i = 0; i <= 48; i++) { const t = i / 48 * Math.PI * 2, d = [0, 0, 0]; d[a] = Math.cos(t) * 1.08; d[b] = Math.sin(t) * 1.08; const q = at(gdir(d)); if (i) gx.lineTo(q[0], q[1]); else gx.moveTo(q[0], q[1]); }
+      gx.stroke();
+    }
+    // Sticks and caps, the far ones first.
+    const parts = [];
+    for (const [name, dir, col] of GAX) {
+      const p = gdir(dir), n = gdir(dir.map(v => -v * 0.85));
+      parts.push({ z: p[2] * 0.375, f: () => { const a = at([0, 0]), b = at(p.map(v => v * 0.75)); gx.lineWidth = 0.09 * k; gx.lineCap = "round"; gx.strokeStyle = col; gx.beginPath(); gx.moveTo(a[0], a[1]); gx.lineTo(b[0], b[1]); gx.stroke(); } });
+      parts.push({ z: p[2], cap: { name: "+" + name, dir, q: at(p), r: 0.24 * k }, f: () => { const q = at(p); gx.beginPath(); gx.arc(q[0], q[1], 0.24 * k, 0, Math.PI * 2); gx.fillStyle = col; gx.fill(); gx.fillStyle = "#fff"; gx.font = `700 ${Math.round(0.26 * k)}px Inter,sans-serif`; gx.textAlign = "center"; gx.textBaseline = "middle"; gx.fillText(name, q[0], q[1] + 0.5); } });
+      parts.push({ z: n[2], cap: { name: "-" + name, dir: dir.map(v => -v), q: at(n), r: 0.14 * k }, f: () => { const q = at(n); gx.globalAlpha = 0.45; gx.beginPath(); gx.arc(q[0], q[1], 0.14 * k, 0, Math.PI * 2); gx.fillStyle = col; gx.fill(); gx.globalAlpha = 1; } });
+    }
+    parts.push({ z: 0, f: () => { gx.beginPath(); gx.arc(o, o, 0.12 * k, 0, Math.PI * 2); gx.fillStyle = "rgba(60,60,67,.6)"; gx.fill(); } });
+    parts.sort((a, b) => a.z - b.z).forEach(x => x.f());
+    gcaps = parts.filter(x => x.cap).sort((a, b) => b.z - a.z).map(x => x.cap);
+  }
+  // Looks along a model direction (from that side toward the middle), fitting the model.
+  function lookAlong(d) {
+    const h = yUp ? d[1] : d[2], flat = yUp ? [d[0], -d[2]] : [d[0], d[1]];
+    let el = Math.asin(Math.max(-1, Math.min(1, h))), az = Math.atan2(flat[1], flat[0]);
+    if (Math.abs(h) > 0.99) { el = Math.sign(h) * (Math.PI / 2 - 0.001); az = -Math.PI / 2; }
+    let daz = (az - cam.az) % (Math.PI * 2); if (daz > Math.PI) daz -= Math.PI * 2; if (daz < -Math.PI) daz += Math.PI * 2;
+    glide = { t0: performance.now(), from: { ...cam }, to: { az: cam.az + daz, el, dist: fitDist(), px: 0, py: 0 } };
+    draw();
+  }
+  if (gc) {
+    let gd = null;
+    gc.addEventListener("pointerdown", e => { if (e.button !== 0) return; e.preventDefault(); e.stopPropagation(); gc.setPointerCapture(e.pointerId); closeMenus(); glide = null; gd = { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, far: false }; });
+    gc.addEventListener("pointermove", e => {
+      if (!gd) return; const dx = e.clientX - gd.x, dy = e.clientY - gd.y; gd.x = e.clientX; gd.y = e.clientY;
+      if (!gd.far && Math.hypot(e.clientX - gd.x0, e.clientY - gd.y0) < 3) return;
+      gd.far = true; gc.classList.add("drag");
+      // As on the iPhone: 0.02 radians for each point dragged.
+      cam.az -= dx * 0.02; cam.el = Math.max(-1.55, Math.min(1.55, cam.el + dy * 0.02)); draw();
+    });
+    const gup = e => {
+      const d = gd; gd = null; gc.classList.remove("drag");
+      if (!d || d.far || e.type !== "pointerup") return;
+      const b = gc.getBoundingClientRect(), x = e.clientX - b.left, y = e.clientY - b.top;
+      const hit = gcaps.find(c => Math.hypot(x - c.q[0], y - c.q[1]) <= c.r + 3);
+      if (hit) { sfx("btn"); lookAlong(hit.dir); }
+    };
+    gc.addEventListener("pointerup", gup); gc.addEventListener("pointercancel", gup);
+    gc.addEventListener("wheel", e => { e.preventDefault(); glide = null; cam.dist = Math.max(r * 0.02, Math.min(r * 60, cam.dist * (e.deltaY < 0 ? 1 / 1.12 : 1.12))); draw(); }, { passive: false });
   }
 
   /* Pointer: drag turns or moves; a click (no drag) measures or selects a part. */

@@ -190,6 +190,40 @@ pub fn read(path: &Path) -> Result<Mesh, String> {
     Ok(finish(mesh))
 }
 
+/// Build 67: thumbnails get the 3D reader one at a time, apart from the 3D view, so a folder of
+/// STEP files never keeps a model you open waiting.
+static THUMB_GATE: Mutex<()> = Mutex::new(());
+const THUMB_CAD_TIMEOUT: Duration = Duration::from_secs(60);
+/// Largest files drawn as thumbnails, as on the iPhone (OpenSCAD) or a little more (STEP, IGES).
+const THUMB_MESH_BYTES: u64 = 50 * 1024 * 1024;
+const THUMB_CAD_BYTES: u64 = 25 * 1024 * 1024;
+const THUMB_SCAD_BYTES: u64 = 128 * 1024;
+
+/// Build 67: a 3D file's triangles for its thumbnail (no edges), and whether its Z axis points up.
+pub fn read_for_thumbnail(path: &Path) -> Result<(Mesh, bool), String> {
+    let kind = kind_of(path).ok_or("not a 3D file")?;
+    let size = fs::metadata(path).map_err(|e| e.to_string())?.len();
+    let limit = match kind {
+        Kind::Scad => THUMB_SCAD_BYTES,
+        Kind::Step | Kind::Iges => THUMB_CAD_BYTES,
+        _ => THUMB_MESH_BYTES,
+    };
+    if size == 0 || size > limit {
+        return Err("too large for a thumbnail".into());
+    }
+    let mesh = match kind {
+        Kind::Stl => read_stl(path)?,
+        Kind::Obj => read_obj(path)?,
+        Kind::ThreeMf => read_3mf(path)?,
+        Kind::Step | Kind::Iges => read_cad_with(path, kind, &THUMB_GATE, THUMB_CAD_TIMEOUT)?,
+        Kind::Scad => read_scad_with(path, "{}", &THUMB_GATE, THUMB_CAD_TIMEOUT).0?,
+    };
+    if mesh.tris.is_empty() {
+        return Err("no triangles".into());
+    }
+    Ok((mesh, kind != Kind::Obj))
+}
+
 /// Groups loose lines and works out the edges, part by part.
 fn finish(mut mesh: Mesh) -> Mesh {
     // Lines that came with the file (an IGES wireframe) and have no group yet belong to no part.
@@ -825,19 +859,31 @@ fn run_helper(helper: &Path, args: &[&std::ffi::OsStr], limit: Duration) -> Resu
     }
 }
 
+fn wait_text(d: Duration) -> String {
+    match d.as_secs() {
+        60 => "1 minute".into(),
+        s if s % 60 == 0 => format!("{} minutes", s / 60),
+        s => format!("{s} seconds"),
+    }
+}
+
 fn read_cad(path: &Path, kind: Kind) -> Result<Mesh, String> {
+    read_cad_with(path, kind, &CAD_GATE, CAD_TIMEOUT)
+}
+
+fn read_cad_with(path: &Path, kind: Kind, gate: &Mutex<()>, limit: Duration) -> Result<Mesh, String> {
     let helper = helper_path().ok_or("STEP and IGES files need the 3D reader (nx-cad.exe), which isn't installed. Install the latest setup.")?;
-    let _one = CAD_GATE.lock().unwrap_or_else(|p| p.into_inner());
+    let _one = gate.lock().unwrap_or_else(|p| p.into_inner());
     let out = temp_file("cad", "bin");
     let most = MAX_TRIANGLES.to_string();
     let started = Instant::now();
     let format = std::ffi::OsStr::new(if kind == Kind::Iges { "1" } else { "0" });
-    let status = run_helper(&helper, &[format, path.as_os_str(), out.as_os_str(), std::ffi::OsStr::new(&most)], CAD_TIMEOUT)?;
+    let status = run_helper(&helper, &[format, path.as_os_str(), out.as_os_str(), std::ffi::OsStr::new(&most)], limit)?;
     let data = fs::read(&out);
     let _ = fs::remove_file(&out);
     let Some(status) = status else {
-        crate::nxlog::log(&format!("3D reader stopped after {} s: {}", CAD_TIMEOUT.as_secs(), path.display()));
-        return Err("This model took too long to read (over 3 minutes).".into());
+        crate::nxlog::log(&format!("3D reader stopped after {} s: {}", limit.as_secs(), path.display()));
+        return Err(format!("This model took too long to read (over {}).", wait_text(limit)));
     };
     crate::nxlog::log(&format!("3D reader: {} in {} ms ({status})", path.display(), started.elapsed().as_millis()));
     let data = data.map_err(|_| "The 3D reader stopped without an answer. The file may be damaged.".to_string())?;
@@ -954,10 +1000,14 @@ fn info_json(raw: Option<Vec<u8>>, error: Option<String>) -> serde_json::Value {
 /// Draws an OpenSCAD file with the Customizer's values `set` (JSON). The info (parameters, echo lines,
 /// error) comes back even when the model can't be drawn, so the Customizer stays usable.
 pub fn read_scad(path: &Path, set: &str) -> (Result<Mesh, String>, serde_json::Value) {
+    read_scad_with(path, set, &CAD_GATE, CAD_TIMEOUT)
+}
+
+fn read_scad_with(path: &Path, set: &str, gate: &Mutex<()>, limit: Duration) -> (Result<Mesh, String>, serde_json::Value) {
     let Some(helper) = helper_path() else {
         return (Err(no_helper()), info_json(None, Some(no_helper())));
     };
-    let _one = CAD_GATE.lock().unwrap_or_else(|p| p.into_inner());
+    let _one = gate.lock().unwrap_or_else(|p| p.into_inner());
     let (out, info, set_file) = (temp_file("scad", "bin"), temp_file("scad", "json"), temp_file("scad-set", "json"));
     if let Err(e) = fs::write(&set_file, clean_set(set)) {
         let msg = format!("The 3D reader couldn't start: {e}");
@@ -966,7 +1016,7 @@ pub fn read_scad(path: &Path, set: &str) -> (Result<Mesh, String>, serde_json::V
     let most = MAX_TRIANGLES.to_string();
     let started = Instant::now();
     let args = [std::ffi::OsStr::new("--scad"), path.as_os_str(), out.as_os_str(), info.as_os_str(), set_file.as_os_str(), std::ffi::OsStr::new(&most)];
-    let status = run_helper(&helper, &args, CAD_TIMEOUT);
+    let status = run_helper(&helper, &args, limit);
     let (data, raw) = (fs::read(&out), fs::read(&info).ok());
     for f in [&out, &info, &set_file] {
         let _ = fs::remove_file(f);
@@ -974,8 +1024,8 @@ pub fn read_scad(path: &Path, set: &str) -> (Result<Mesh, String>, serde_json::V
     let result = match status {
         Err(e) => Err(e),
         Ok(None) => {
-            crate::nxlog::log(&format!("OpenSCAD stopped after {} s: {}", CAD_TIMEOUT.as_secs(), path.display()));
-            Err("This OpenSCAD file took too long to draw (over 3 minutes).".into())
+            crate::nxlog::log(&format!("OpenSCAD stopped after {} s: {}", limit.as_secs(), path.display()));
+            Err(format!("This OpenSCAD file took too long to draw (over {}).", wait_text(limit)))
         }
         Ok(Some(st)) => {
             crate::nxlog::log(&format!("OpenSCAD: {} in {} ms ({st})", path.display(), started.elapsed().as_millis()));

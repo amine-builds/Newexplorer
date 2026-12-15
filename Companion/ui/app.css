@@ -543,7 +543,7 @@ html.noanim *,html.noanim *::before,html.noanim *::after{transition:none!importa
 .pvfind .ib,.pvzoom .ib{width:28px;height:28px;font-size:15px}
 .pcv .vbody.pvstage{position:relative;overflow:hidden;padding:0;cursor:grab;touch-action:none}
 .pcv .vbody.pvstage.drag{cursor:grabbing}
-.pcv .pvstage img{position:absolute;left:50%;top:50%;max-width:none;max-height:none;margin:0;transform-origin:center;user-select:none;-webkit-user-drag:none}
+.pcv .pvstage img{position:absolute;left:50%;top:50%;max-width:none;max-height:none;margin:0;transform-origin:center;user-select:none;-webkit-user-drag:none;pointer-events:none}
 .pcv .pvstage img{translate:-50% -50%}
 .pcv video{max-width:100%;max-height:100%;border-radius:14px;background:#000}
 .pvaudio{display:flex;flex-direction:column;align-items:center;gap:14px;padding:34px 40px;border-radius:24px;background:rgba(255,255,255,.85);box-shadow:0 12px 40px rgba(18,40,80,.12)}
@@ -688,3 +688,32 @@ label.dfile input{width:16px;height:16px;accent-color:#007AFF;flex-shrink:0}
 .pcv .m3wrap.scad .m3bottom{z-index:3}
 .pcv .m3wrap:has(.m3stage.measuring) .m3scards{bottom:120px}
 .pcv .m3stage{position:absolute;inset:0}
+.applogo{width:34px;height:34px;border-radius:9px;flex-shrink:0;display:block;-webkit-user-drag:none;pointer-events:none}
+/* Build 67: file icons like the iPhone app's, and thumbnails in list rows */
+.ftype{position:relative;display:inline-flex;flex-direction:column;flex-shrink:0;box-sizing:border-box;color:var(--c);background:color-mix(in srgb,var(--c) 13%,transparent);box-shadow:inset 0 0 0 .75px color-mix(in srgb,var(--c) 28%,transparent);overflow:hidden;container-type:inline-size;vertical-align:middle}
+.ftype .fg{flex:1;display:flex;align-items:center;justify-content:center;min-height:0}
+.ftype b{display:block;background:var(--c);color:#fff;font-weight:700;text-align:center;line-height:1.3;padding:1px 2px;letter-spacing:.02em;white-space:nowrap;overflow:hidden;text-overflow:clip}
+.ftype.fold{background:none;box-shadow:none;align-items:center;justify-content:center}
+.thumb .ftype{width:44%!important;height:auto!important;aspect-ratio:1/1;max-width:72px}
+.thumb .ftype .fg svg{width:46cqw;height:46cqw}
+.thumb .ftype:not(:has(b)) .fg svg{width:58cqw;height:58cqw}
+.thumb .ftype.fold svg{width:88cqw;height:88cqw}
+.thumb .ftype b{font-size:max(7px,15cqw)!important;padding:1.5cqw 2px}
+.grid.listv .thumb .ftype{width:78%!important;max-width:none}
+.grid.listv .thumb.tth small{display:none}
+.thumb.ftile{background:linear-gradient(150deg,#ffffff,#eef4fc)!important;color:inherit}
+.thumb.tth{display:flex;flex-direction:column;gap:6px;align-items:center;justify-content:center;padding:8px;overflow:hidden}
+.thumb.tth small{display:block;max-width:100%;font-size:11px;font-weight:500;color:#485c76;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.thumb.tth:not(.ph):not(.img-in){background:linear-gradient(150deg,#ffffff,#eef4fc)}
+.thumb.tth.img-in>*{visibility:hidden}
+.thumb.tpdf.img-in{background-size:contain;background-color:#fff}
+.rthumb{position:relative;display:inline-flex;width:36px;height:36px;border-radius:8px;flex-shrink:0;background-size:cover;background-position:center;background-repeat:no-repeat}
+.rthumb.ph>.ftype{opacity:.8}
+.rthumb.img-in{box-shadow:inset 0 0 0 .75px rgba(18,34,59,.12);animation:imgfade .32s var(--ease) both}
+.rthumb.img-in>*{visibility:hidden}
+.rthumb.tpdf.img-in{background-size:contain;background-color:#fff}
+
+/* Build 67: the X/Y/Z globe in the 3D view's corner, as on the iPhone */
+.pcv .pv3dstage canvas.m3globe{position:absolute;right:14px;top:14px;width:96px;height:96px;flex:none;z-index:2;border-radius:50%;cursor:grab;touch-action:none;min-height:0}
+.pcv .pv3dstage canvas.m3globe.drag{cursor:grabbing}
+.pcv .m3parts:not([hidden])~canvas.m3globe{right:286px}

@@ -6,6 +6,15 @@
 
 Build 56 (1.0.56) was merged into `main` on 13 Dec 2026, bringing in builds 36 to 56. Each of those builds is kept as a git tag (`build36`, `build37`, `build39`, `build40` … `build56`).
 
+### 1.0.67 (build 67)
+
+- Windows: the 3D view has the X/Y/Z globe from the iPhone in its corner. It turns with the model; drag it to turn the model, click an axis to look along it.
+- Windows: files show the iPhone's colored icons, and pictures, PDFs and 3D files (STL, OBJ, 3MF, STEP, IGES, SCAD) show thumbnails, in list and grid view.
+- Windows: ISO files open inside the app like a ZIP, with no Explorer window. Discs that only use UDF (like Windows install discs) are opened by Windows in the background.
+- Windows: the app logo is in the top left.
+- Windows: iPhone photos are downloaded whole before they show, picking up where they stopped if the link breaks, and each try is written to the log.
+- Windows: Settings → About shows where the log is, with an **Open log folder** button.
+
 ### 1.0.66 (build 66)
 
 - Windows: double-click an OpenSCAD file (`.scad`) to see it in 3D. The **Customizer** shows the file's parameters in their groups (sliders, lists, switches, numbers, text and vectors); each change draws the model again. Presets are kept beside the file in OpenSCAD's own format (`name.json`): pick one, save the current values as a new one, or delete one. **Save values to the .scad file** writes the changed values into the file itself. **Code** shows the file (the line of an error is marked), **Console** shows `echo()` lines, and **Export** saves STEP (`.step` or `.stp`) or STL next to the file with the current values. Measure, Section cut, Views and Parts work on OpenSCAD models too.

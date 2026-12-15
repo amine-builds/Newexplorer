@@ -21,9 +21,7 @@
 <input type="file" id="filePick" multiple hidden>
 <aside class="glass" style="position: relative; z-index: 1; width: 236px; flex-shrink: 0; box-sizing: border-box; padding: 22px 14px; display: flex; flex-direction: column; gap: 6px; border-right: 1px solid rgba(255,255,255,.7); box-shadow: 1px 0 0 rgba(20,30,60,.05)">
     <div data-tauri-drag-region style="display: flex; align-items: center; gap: 10px; padding: 4px 10px 22px">
-      <div style="width: 34px; height: 34px; border-radius: 11px; background: #007AFF; display: flex; align-items: center; justify-content: center">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path></svg>
-      </div>
+      <img class="applogo" src="logo.png" width="34" height="34" alt="NewExplorer Companion">
       <div style="font-size: 15px; font-weight: 700; letter-spacing: -0.01em">NewExplorer</div>
     </div>
     <div class="navind" id="navind" aria-hidden="true"></div>
@@ -233,6 +231,7 @@
     <div class="mrow"><div class="nm">NewExplorer Companion<small>NewExplorer Companion lets your PC open your iPhone's photos and files, and lets NewExplorer on your iPhone browse this PC, over a USB cable or Wi-Fi.</small></div><span></span></div>
     <div class="mrow"><div class="nm">Project page<small class="sel-text" id="abRepo">github.com/amine-builds/Newexplorer</small></div><button class="btn gray" id="abOpen" style="height: 38px">Open</button></div>
     <div class="mrow"><div class="nm">Version<small id="cVer"></small></div><span></span></div>
+    <div class="mrow"><div class="nm">Log file<small>Send this file with your test notes.</small><div class="path sel-text" id="abLog"></div></div><button class="btn gray" id="abLogs" style="height: 38px">Open log folder</button></div>
   </section>
 </div>
 </main></div></div>

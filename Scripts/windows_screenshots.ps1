@@ -98,6 +98,8 @@ if ($LASTEXITCODE -ne 0) { throw "The installed nx-cad.exe failed its self-test 
 $stl = "solid t`nfacet normal 0 0 1`nouter loop`nvertex 0 0 0`nvertex 40 0 0`nvertex 0 25 0`nendloop`nendfacet`nendsolid t`n"
 Set-Content -Path (Join-Path $demo 'wedge.stl') -Value $stl -NoNewline
 Compress-Archive -Path (Join-Path $demo 'notes.txt') -DestinationPath (Join-Path $demo 'backup.zip') -Force
+# Build 67: a one-page PDF, so the grid shows a PDF thumbnail beside the 3D thumbnails.
+[IO.File]::WriteAllBytes((Join-Path $demo 'guide.pdf'), [Convert]::FromBase64String('JVBERi0xLjQKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCA2MTIgNzkyXSAvQ29udGVudHMgNCAwIFIgL1Jlc291cmNlcyA8PCAvRm9udCA8PCAvRjEgNSAwIFIgPj4gPj4gPj4KZW5kb2JqCjQgMCBvYmoKPDwgL0xlbmd0aCA4OSA+PgpzdHJlYW0KQlQgL0YxIDI4IFRmIDYwIDcwMCBUZCAoTmV3RXhwbG9yZXIgZGVtbyBQREYpIFRqIEVUCjAuMiAwLjU4IDAuNzIgcmcgNjAgNDAwIDQ4MCAyMDAgcmUgZgplbmRzdHJlYW0KZW5kb2JqCjUgMCBvYmoKPDwgL1R5cGUgL0ZvbnQgL1N1YnR5cGUgL1R5cGUxIC9CYXNlRm9udCAvSGVsdmV0aWNhID4+CmVuZG9iagp4cmVmCjAgNgowMDAwMDAwMDAwIDY1NTM1IGYgCjAwMDAwMDAwMDkgMDAwMDAgbiAKMDAwMDAwMDA1OCAwMDAwMCBuIAowMDAwMDAwMTE1IDAwMDAwIG4gCjAwMDAwMDAyNDEgMDAwMDAgbiAKMDAwMDAwMDM3OSAwMDAwMCBuIAp0cmFpbGVyCjw8IC9TaXplIDYgL1Jvb3QgMSAwIFIgPj4Kc3RhcnR4cmVmCjQ0OQolJUVPRgo='))
 $cfg = Join-Path $env:APPDATA 'NewExplorer'
 New-Item -ItemType Directory -Force -Path $cfg | Out-Null
 # The window keeps its layout in ui-settings.json beside the engine's config.json: two panes, the demo folder on the left.
@@ -174,6 +176,54 @@ $pr = Invoke-RestMethod 'http://127.0.0.1:8089/_nx_ui/pc/scad/presets-save' -Met
 if (-not (Test-Path (Join-Path $demo 'plate.json')) -or -not $pr.sets.Wide) { throw 'The preset for plate.scad was not saved' }
 Write-Host "OpenSCAD: preset saved to plate.json"
 
+# Build 67: ISO files open inside the app. Windows' own disc writer (IMAPI2) makes two discs from the Projects
+# folder: ISO 9660 + Joliet (read by the engine) and UDF only (mounted by Windows with no drive letter).
+Add-Type -TypeDefinition @'
+using System; using System.IO; using System.Runtime.InteropServices; using System.Runtime.InteropServices.ComTypes;
+public static class IsoOut {
+  public static void Save(object stream, string path) {
+    var s = (IStream)stream; var buf = new byte[65536]; IntPtr n = Marshal.AllocHGlobal(4);
+    try { using (var f = File.Create(path)) { while (true) { s.Read(buf, buf.Length, n); int r = Marshal.ReadInt32(n); if (r <= 0) break; f.Write(buf, 0, r); } } }
+    finally { Marshal.FreeHGlobal(n); }
+  }
+}
+'@
+$isoSrc = Join-Path $env:RUNNER_TEMP 'IsoSource'
+New-Item -ItemType Directory -Force -Path (Join-Path $isoSrc 'Setup Files') | Out-Null
+Set-Content -Path (Join-Path $isoSrc 'Read me first.txt') -Value 'NewExplorer ISO demo'
+Copy-Item (Join-Path $demo 'wedge.stl') (Join-Path $isoSrc 'Setup Files')
+foreach ($d in @(@{ name = 'disc.iso'; fs = 3 }, @{ name = 'udf-disc.iso'; fs = 4 })) {
+  $fsi = New-Object -ComObject IMAPI2FS.MsftFileSystemImage
+  $fsi.FileSystemsToCreate = $d.fs
+  $fsi.VolumeName = 'NXDEMO'
+  $fsi.Root.AddTree($isoSrc, $false)
+  [IsoOut]::Save($fsi.CreateResultImage().ImageStream, (Join-Path $demo $d.name))
+  $isoPath = Join-Path $demo $d.name
+  $l = Invoke-RestMethod "http://127.0.0.1:8089/_nx_ui/pc/archive/list?path=$([uri]::EscapeDataString($isoPath))" -WebSession $session
+  $names = $l.items | ForEach-Object { $_.inner }
+  Write-Host "ISO: $($d.name) -> $($names -join ', '), mounted: $($l.mounted)"
+  if (-not ($names -contains 'Read me first.txt') -or -not ($names -contains 'Setup Files/wedge.stl')) { throw "The app couldn't open $($d.name)" }
+  if (($d.fs -eq 4) -ne [bool]$l.mounted) { throw "$($d.name) was read the wrong way (mounted: $($l.mounted))" }
+  $v = Invoke-RestMethod "http://127.0.0.1:8089/_nx_ui/pc/archive/view?path=$([uri]::EscapeDataString($isoPath))&name=$([uri]::EscapeDataString('Read me first.txt'))" -WebSession $session
+  if ((Get-Content $v.file -Raw).Trim() -ne 'NewExplorer ISO demo') { throw "Reading a file from $($d.name) gave the wrong text" }
+  if ($l.mounted) {
+    $letters = @(Get-DiskImage -ImagePath $isoPath | Get-Volume | Where-Object { $_.DriveLetter })
+    if ($letters.Count) { throw "$($d.name) got a drive letter" }
+    Invoke-RestMethod 'http://127.0.0.1:8089/_nx_ui/pc/iso/eject' -Method Post -WebSession $session -ContentType 'application/json' -Body (@{ path = $isoPath } | ConvertTo-Json -Compress) | Out-Null
+    if ((Get-DiskImage -ImagePath $isoPath).Attached) { throw "$($d.name) is still mounted after Eject" }
+  }
+}
+Remove-Item (Join-Path $demo 'udf-disc.iso')
+
+# Build 67: thumbnails made by the engine for a picture, a PDF (Windows' PDF reader) and 3D files (drawn like the iPhone's).
+foreach ($f in 'picture.png', 'guide.pdf', 'wedge.stl', 'box.step', 'plate.scad') {
+  $r = Invoke-WebRequest "http://127.0.0.1:8089/_nx_ui/pc/thumb?px=96&path=$([uri]::EscapeDataString((Join-Path $demo $f)))" -WebSession $session -UseBasicParsing
+  $b = $r.Content
+  if ($b -is [string]) { $b = [System.Text.Encoding]::Latin1.GetBytes($b) }
+  Write-Host "Thumbnail: $f -> $($r.Headers['Content-Type']), $($b.Length) bytes"
+  if ($b.Length -lt 200 -or $b[0] -ne 0xFF -or $b[1] -ne 0xD8) { throw "No thumbnail for $f" }
+}
+
 foreach ($page in 'thispc', 'photos', 'files', 'settings') {
   [Win]::SetForegroundWindow((Window)) | Out-Null
   Start-Process (Join-Path $app 'NewExplorerCompanion.exe') -ArgumentList '--page', $page
@@ -197,6 +247,14 @@ Get-Process NewExplorerCompanion -ErrorAction SilentlyContinue | Stop-Process -F
 Start-Process (Join-Path $app 'NewExplorerCompanion.exe') -ArgumentList '--ui-url', 'http://127.0.0.1:8089/', '--page', 'thispc'
 Start-Sleep -Seconds 12
 Shot '5-3d-view-scad'
+Get-Process NewExplorerCompanion -ErrorAction SilentlyContinue | Stop-Process -Force
+
+# Build 67: the demo folder as a grid, so the shot shows the iPhone-style icons and the picture, PDF and 3D thumbnails.
+$gridPanes = @(@{ path = $demo; kind = 'grid' }, @{ path = $demo; kind = 'list' })
+@{ pc = @{ mode = 'two'; active = 0; panes = $gridPanes } } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM -Path (Join-Path $cfg 'ui-settings.json')
+Start-Process (Join-Path $app 'NewExplorerCompanion.exe') -ArgumentList '--ui-url', 'http://127.0.0.1:8089/', '--page', 'thispc'
+Start-Sleep -Seconds 12
+Shot '6-icons-and-thumbnails'
 Get-Process NewExplorerCompanion -ErrorAction SilentlyContinue | Stop-Process -Force
 Stop-Process -Id $engine.Id -Force -ErrorAction SilentlyContinue
 Stop-Process -Id $mock.Id -Force -ErrorAction SilentlyContinue
