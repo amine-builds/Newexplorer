@@ -1808,7 +1808,9 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) { st
   // CI only (Scripts/windows_screenshots.ps1): open one file in the viewer at start, to take its picture.
   if (typeof UIS.openOnStart === "string" && UIS.openOnStart) {
     const path = UIS.openOnStart, it = { name: path.split(/[\\/]/).pop(), path, dir: false, size: 0 };
-    delete UIS.openOnStart; persist(); openPcViewer({ view: [it] }, it);
+    // Build 68: the screenshot test can also ask for a section cut on the model (openCut: axis, t, part, az, el).
+    if (UIS.openCut && typeof UIS.openCut === "object") PV.testCut = UIS.openCut;
+    delete UIS.openOnStart; delete UIS.openCut; persist(); openPcViewer({ view: [it] }, it);
   }
 })();
 // The window calls this when it is started again with --page. A page asked for while the window is
@@ -1993,9 +1995,9 @@ pvBody.addEventListener("wheel", e => { if (!PV.z) return; e.preventDefault(); z
 pvBody.addEventListener("dblclick", e => { if (!PV.z) return; const fit = zFitScale(); if (Math.abs(PV.z.s - fit) < 0.01) zTo(1, e.clientX, e.clientY); else zFit(); });
 pvBody.addEventListener("pointerdown", e => {
   if (!PV.z || e.button !== 0) return; const z = PV.z, sx = e.clientX - z.x, sy = e.clientY - z.y;
-  pvBody.setPointerCapture(e.pointerId); pvBody.classList.add("drag");
+  pvBody.setPointerCapture(e.pointerId); pvBody.classList.add("grabbing");
   const mv = ev => { z.x = ev.clientX - sx; z.y = ev.clientY - sy; zApply(); };
-  const up = () => { pvBody.classList.remove("drag"); pvBody.removeEventListener("pointermove", mv); pvBody.removeEventListener("pointerup", up); pvBody.removeEventListener("pointercancel", up); };
+  const up = () => { pvBody.classList.remove("grabbing"); pvBody.removeEventListener("pointermove", mv); pvBody.removeEventListener("pointerup", up); pvBody.removeEventListener("pointercancel", up); };
   pvBody.addEventListener("pointermove", mv); pvBody.addEventListener("pointerup", up); pvBody.addEventListener("pointercancel", up);
 });
 pvZoom.addEventListener("click", e => { const z = e.target.closest("[data-z]")?.dataset.z; if (!z || !PV.z) return; if (z === "fit") zFit(); else zTo(PV.z.s * (z === "in" ? 1.25 : 0.8)); });
@@ -2671,7 +2673,7 @@ function m3html(hasParts, scad) {
 <div class="m3menu" data-m="views" hidden><button data-v="iso">Isometric (Fit)</button><button data-v="top">Top</button><button data-v="front">Front</button><button data-v="right">Right</button><button data-v="left">Left</button><button data-v="back">Back</button><button data-v="bottom">Bottom</button></div>
 <div class="m3parts" hidden><b>Parts</b><div class="m3tree"></div><div class="m3pa"><button class="btn gray sm" data-p="hide">Hide selected</button><button class="btn gray sm" data-p="iso">Isolate selected</button><button class="btn gray sm" data-p="all">Show all</button></div></div>
 <canvas class="m3globe" title="Drag to turn the model. Click an axis to look along it." aria-label="Axis globe"></canvas>
-<div class="m3bottom"><div class="m3card m3meas" hidden><div class="m3modes"><button data-mode="0">Point</button><button data-mode="1">Face</button><button data-mode="2">Circle</button><button data-mode="3">Edge</button></div><div class="m3stat"></div></div><div class="m3card m3sel" hidden></div><div class="m3card m3cut" hidden><span class="m3cutl"></span><input type="range" min="0" max="1000" value="500" aria-label="Where to cut"><button class="btn gray sm" data-cut="-1">Off</button></div></div>`;
+<div class="m3bottom"><div class="m3card m3meas" hidden><div class="m3modes"><button data-mode="0">Point</button><button data-mode="1">Face</button><button data-mode="2">Circle</button><button data-mode="3">Edge</button></div><div class="m3stat"></div></div><div class="m3card m3sel" hidden></div><div class="m3card m3cut" hidden><span class="m3cutl"></span>${hasParts ? '<div class="m3modes m3who"><button data-who="0">All parts</button><button data-who="1">Selected part</button></div>' : ""}<input type="range" min="0" max="1000" value="500" aria-label="Where to cut"><button class="btn gray sm" data-cut="-1">Off</button></div></div>`;
 }
 async function show3d(path, it, my) {
   if (ext(it.name) === "scad") return showScad(path, it, my);
@@ -2686,7 +2688,7 @@ async function show3d(path, it, my) {
   try { m = parseModel(buf); } catch (e) { PV.g3 = null; pvMsg("The model couldn't be read."); return; }
   const wrap = document.createElement("div"); wrap.className = "m3wrap"; wrap.innerHTML = m3html(m.parts.length > 0);
   const cv = $("canvas.m3gl", wrap);
-  const gl = cv.getContext("webgl2", { antialias: true, alpha: true, premultipliedAlpha: true });
+  const gl = cv.getContext("webgl2", { antialias: true, alpha: true, premultipliedAlpha: true, stencil: true });
   if (!gl) { PV.g3 = null; pvMsg("This PC's graphics can't show 3D here. Use Open with Windows."); return; }
   pvBody.className = "vbody pv3dstage"; pvBody.innerHTML = ""; pvBody.appendChild(wrap);
   // OBJ files usually have Y up; the others Z up (as in the iPhone app).
@@ -2737,7 +2739,7 @@ function view3d(wrap, cv, gl, m, yUp) {
   const U = (p, n) => gl.getUniformLocation(p, n);
   const buf = a => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, a, gl.STATIC_DRAW); return b; };
   const bt = m.tris.length ? buf(m.tris) : null, bl = m.lines.length ? buf(m.lines) : null;
-  let bp = null, patchFloats = 0;
+  let bp = null, patchFloats = 0, patchCut = 1, bq = null;
   const c = [(m.lo[0] + m.hi[0]) / 2, (m.lo[1] + m.hi[1]) / 2, (m.lo[2] + m.hi[2]) / 2];
   const r = Math.max(1e-6, Math.hypot(m.size[0], m.size[1], m.size[2]) / 2), fov = 35 * Math.PI / 180;
   const ISO = { az: -Math.PI / 4, el: Math.PI / 6 };
@@ -2753,7 +2755,7 @@ function view3d(wrap, cv, gl, m, yUp) {
   function partsChanged() {
     off = new Uint8Array(np); inSel = new Uint8Array(np);
     for (let p = 0; p < np; p++) { off[p] = under(x => hidden.has(x), p) ? 1 : 0; inSel[p] = sel >= 0 && under(x => x === sel, p) ? 1 : 0; }
-    renderTree(); showSel(); draw();
+    renderTree(); showSel(); showCutLabel(); draw();
   }
   const shown = part => part < 0 || !off[part];
 
@@ -2785,9 +2787,12 @@ function view3d(wrap, cv, gl, m, yUp) {
   }
 
   /* Section cut: X, Y or Z, at a position from the slider (0..1 over the model, a little past each side). */
-  const cutState = { axis: -1, t: 0.5 };
+  // Build 68: the cut goes through all parts, or only the selected part (with the parts under it) while the rest
+  // stays whole. The cut faces are filled in solid (see caps in frame()), and holes inside them stay open.
+  const cutState = { axis: -1, t: 0.5, only: false };
   const cutPos = () => { const a = cutState.axis, half = (m.hi[a] - m.lo[a]) / 2 * 1.04; return c[a] + (cutState.t * 2 - 1) * Math.max(half, 1e-6); };
-  const isCut = p => cutState.axis >= 0 && p[cutState.axis] > cutPos();
+  const cutsPart = part => cutState.axis >= 0 && (!cutState.only || (part >= 0 && !!inSel[part]));
+  const isCut = (p, part) => cutsPart(part) && p[cutState.axis] > cutPos();
 
   /* Picking: the nearest triangle under the pointer among the parts on show, not past the cut. */
   function pick(x, y) {
@@ -2817,16 +2822,80 @@ function view3d(wrap, cv, gl, m, yUp) {
         const t = (e2x * qx + e2y * qy + e2z * qz) * id;
         if (t <= 0 || (best && t >= best.t)) continue;
         const p = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
-        if (isCut(p)) continue;
+        if (isCut(p, g.part)) continue;
         const n = MM.norm([e1y * e2z - e1z * e2y, e1z * e2x - e1x * e2z, e1x * e2y - e1y * e2x]);
         best = { t, point: p, index: i / 9, group: g, part: g.part, normal: MM.dot(n, d) > 0 ? MM.mul(n, -1) : n };
       }
     }
+    // Build 68: a filled cut face in front of the nearest surface. A point on the cut is inside the part when a ray
+    // from it crosses the part's surface an odd number of times (holes and inner spaces cross it evenly).
+    const a = cutState.axis;
+    if (a >= 0 && Math.abs(d[a]) > 1e-9) {
+      const tp = (cutPos() - o[a]) / d[a];
+      if (tp > 0 && (!best || tp < best.t)) {
+        const q = [o[0] + d[0] * tp, o[1] + d[1] * tp, o[2] + d[2] * tp];
+        for (const [part, gs] of capParts()) {
+          if (!gs.some(g => isFinite(g.lo[0]) && q.every((v, k) => k === a || (v >= g.lo[k] - 1e-6 && v <= g.hi[k] + 1e-6)))) continue;
+          if (!insidePart(gs, q, d)) continue;
+          const n = [0, 0, 0]; n[a] = d[a] > 0 ? -1 : 1;
+          best = { t: tp, point: q, cap: true, part, group: gs[0], normal: n };
+          break;
+        }
+      }
+    }
     return best;
   }
+  // The parts being cut, each with its groups (the groups without a part together).
+  function capParts() {
+    const map = new Map();
+    for (const g of m.groups) if (shown(g.part) && cutsPart(g.part)) { if (!map.has(g.part)) map.set(g.part, []); map.get(g.part).push(g); }
+    return map;
+  }
+  function insidePart(gs, q, d) {
+    const T = m.tris; let odd = 0;
+    for (const g of gs) for (let i = g.start; i + 8 < g.start + g.count; i += 9) {
+      const e1x = T[i + 3] - T[i], e1y = T[i + 4] - T[i + 1], e1z = T[i + 5] - T[i + 2];
+      const e2x = T[i + 6] - T[i], e2y = T[i + 7] - T[i + 1], e2z = T[i + 8] - T[i + 2];
+      const px = d[1] * e2z - d[2] * e2y, py = d[2] * e2x - d[0] * e2z, pz = d[0] * e2y - d[1] * e2x;
+      const det = e1x * px + e1y * py + e1z * pz; if (Math.abs(det) < 1e-12) continue;
+      const id = 1 / det, sx = q[0] - T[i], sy = q[1] - T[i + 1], sz = q[2] - T[i + 2];
+      const uu = (sx * px + sy * py + sz * pz) * id; if (uu < 0 || uu > 1) continue;
+      const qx = sy * e1z - sz * e1y, qy = sz * e1x - sx * e1z, qz = sx * e1y - sy * e1x;
+      const vv = (d[0] * qx + d[1] * qy + d[2] * qz) * id; if (vv < 0 || uu + vv > 1) continue;
+      if ((e2x * qx + e2y * qy + e2z * qz) * id > 0) odd ^= 1;
+    }
+    return odd === 1;
+  }
+  // Build 68: where the cut crosses a part's surface, as lines joined end to end (for a circle on a cut face).
+  function cutLoops(gs) {
+    const a = cutState.axis, w = cutPos(), T = m.tris, eps = r * 1e-6, key = p => p.map(v => Math.round(v / eps)).join(",");
+    const segs = [];
+    for (const g of gs) for (let i = g.start; i + 8 < g.start + g.count; i += 9) {
+      const pts = [];
+      for (let k = 0; k < 3; k++) {
+        const P = [T[i + k * 3], T[i + k * 3 + 1], T[i + k * 3 + 2]], Q = [T[i + (k + 1) % 3 * 3], T[i + (k + 1) % 3 * 3 + 1], T[i + (k + 1) % 3 * 3 + 2]];
+        const dp = P[a] - w, dq = Q[a] - w;
+        if ((dp < 0) !== (dq < 0)) { const f = dp / (dp - dq); pts.push([P[0] + (Q[0] - P[0]) * f, P[1] + (Q[1] - P[1]) * f, P[2] + (Q[2] - P[2]) * f]); }
+      }
+      if (pts.length === 2) segs.push(pts);
+    }
+    const ends = new Map(), used = new Uint8Array(segs.length);
+    segs.forEach((sg, i) => { for (const e of [0, 1]) { const k = key(sg[e]); if (!ends.has(k)) ends.set(k, []); ends.get(k).push(i); } });
+    const loops = [];
+    for (let i = 0; i < segs.length; i++) {
+      if (used[i]) continue; used[i] = 1;
+      const pts = [segs[i][0], segs[i][1]];
+      for (let guard = 0; guard < segs.length; guard++) {
+        const next = (ends.get(key(pts[pts.length - 1])) || []).find(j => !used[j]); if (next === undefined) break;
+        used[next] = 1; const sg = segs[next]; pts.push(key(sg[0]) === key(pts[pts.length - 1]) ? sg[1] : sg[0]);
+      }
+      loops.push(pts);
+    }
+    return loops;
+  }
   // Whether a point on the model can be seen from the camera (nothing in front of it, not past the cut).
-  function canSee(p) {
-    if (isCut(p) || !cur) return false;
+  function canSee(p, part) {
+    if (isCut(p, part) || !cur) return false;
     const s = project(p); if (!s) return false;
     const h = pick(s[0], s[1]); if (!h) return true;
     const eye = ray(s[0], s[1]).o, d = MM.dist(eye, p);
@@ -2860,7 +2929,7 @@ function view3d(wrap, cv, gl, m, yUp) {
   }
   function setMode(i) {
     ms.mode = i; ms.first = null; clearMarks();
-    $$(".m3modes button", wrap).forEach(b => b.classList.toggle("on", +b.dataset.mode === i));
+    $$(".m3modes button[data-mode]", wrap).forEach(b => b.classList.toggle("on", +b.dataset.mode === i));
     say(HINT[i]);
   }
   function setMeasure(on) {
@@ -2890,6 +2959,21 @@ function view3d(wrap, cv, gl, m, yUp) {
     setTimeout(() => { if (token === ms.busy && live) { try { find(hit, x, y, mode); } catch (e) { say("This model can't be measured here."); } } }, 30);
   }
   function find(hit, x, y, mode) {
+    // Build 68: a filled cut face is flat, and a hole through it is a circle on the cut.
+    if (mode === 1 && hit.cap) {
+      const face = { point: hit.point, normal: hit.normal };
+      if (!ms.first) clearMarks();
+      marks.dots.push(hit.point);
+      if (ms.first) { marks.lines.push([ms.first.point, hit.point]); say(MM.faceText(ms.first, face)); ms.first = null; sfx("btn"); }
+      else { ms.first = { ...face, patch: [] }; say("Click the second flat face"); }
+      draw(); return;
+    }
+    if (mode === 2 && hit && hit.cap) {
+      const axis = [0, 0, 0]; axis[cutState.axis] = 1;
+      const loops = cutLoops(capParts().get(hit.part) || []).filter(l => l.length >= 6)
+        .map(l => ({ l, d: Math.min(...l.map(p => MM.dist(p, hit.point))) })).sort((a, b) => a.d - b.d);
+      for (const { l } of loops.slice(0, 6)) { const ci = MM.fitCircle(l, axis); if (ci) { showCircle(ci); return; } }
+    }
     if (mode === 1) {
       const { mesh, starts } = meshOf(hit.part), start = mesh.clicked(starts.get(hit.group) + (hit.index - hit.group.start / 9), hit.point);
       const flat = mesh.flatFace(start);
@@ -2902,22 +2986,23 @@ function view3d(wrap, cv, gl, m, yUp) {
       // Both faces stay lit: the new patch is added to the first one.
       const old = ms.first && ms.first.patch ? ms.first.patch : [];
       const all = new Float32Array(old.length + pf.length); all.set(old); all.set(pf, old.length); setPatch(all);
+      patchCut = cutsPart(hit.part) && (!ms.first || ms.first.part === undefined || cutsPart(ms.first.part)) ? 1 : 0;
       marks.dots.push(hit.point);
       if (ms.first) { marks.lines.push([ms.first.point, hit.point]); say(MM.faceText(ms.first, face)); ms.first = null; sfx("btn"); }
-      else { ms.first = { ...face, patch: pf }; say("Click the second flat face"); }
+      else { ms.first = { ...face, patch: pf, part: hit.part }; say("Click the second flat face"); }
       draw(); return;
     }
     // Circle: a round wall under the pointer first. Then Circle and Edge: the edge nearest the pointer on screen.
-    if (mode === 2 && hit) {
+    if (mode === 2 && hit && !hit.cap) {
       const { mesh, starts } = meshOf(hit.part), start = mesh.clicked(starts.get(hit.group) + (hit.index - hit.group.start / 9), hit.point);
       const wall = mesh.circleAround(start);
       if (wall) { showCircle(wall); return; }
     }
     let nearest = null;
     const cands = [];
-    for (const part of visibleParts()) { const { mesh } = meshOf(part); for (const e of MM.screenEdges(mesh, project, [x, y])) cands.push({ mesh, e }); }
+    for (const part of visibleParts()) { const { mesh } = meshOf(part); for (const e of MM.screenEdges(mesh, project, [x, y])) cands.push({ mesh, e, part }); }
     cands.sort((a, b) => a.e.distance - b.e.distance);
-    for (const cd of cands.slice(0, 16)) if (canSee(cd.e.point)) { nearest = cd; break; }
+    for (const cd of cands.slice(0, 16)) if (canSee(cd.e.point, cd.part)) { nearest = cd; break; }
     if (!nearest || nearest.e.distance > 14) {
       if (!hit) { ms.first = null; clearMarks(); say(HINT[mode]); return; }
       say(MM.missText(mode === 2, nearest ? MM.dist(hit.point, nearest.e.point) : null)); return;
@@ -3016,8 +3101,18 @@ function view3d(wrap, cv, gl, m, yUp) {
     cutCard.hidden = axis < 0; $('[data-t="cut"]', wrap).classList.toggle("on", axis >= 0);
     showCutLabel(); ms.first = null; if (ms.on) { clearMarks(); say(HINT[ms.mode]); } draw();
   }
-  const showCutLabel = () => { if (cutState.axis >= 0) cutLabel.textContent = `Cut ${"XYZ"[cutState.axis]} ${cutPos().toFixed(1)} mm`; };
-  wrap.addEventListener("click", e => { const b = e.target.closest("[data-cut]"); if (b) { closeMenus(); setCut(+b.dataset.cut); } });
+  const showCutLabel = () => {
+    $$("[data-who]", wrap).forEach(b => b.classList.toggle("on", +b.dataset.who === (cutState.only ? 1 : 0)));
+    if (cutState.axis < 0) return;
+    const at = `Cut ${"XYZ"[cutState.axis]} ${cutPos().toFixed(1)} mm`;
+    cutLabel.textContent = !cutState.only ? at : sel < 0 ? "Select a part to cut it" : `${at} · ${m.parts[sel].name || "Part " + (sel + 1)}`;
+    cutLabel.title = cutLabel.textContent;
+  };
+  wrap.addEventListener("click", e => {
+    const b = e.target.closest("[data-cut]"); if (b) { closeMenus(); setCut(+b.dataset.cut); return; }
+    const w = e.target.closest("[data-who]");
+    if (w) { cutState.only = w.dataset.who === "1"; ms.first = null; if (ms.on) { clearMarks(); say(HINT[ms.mode]); } showCutLabel(); draw(); sfx("sel"); }
+  });
   slider.addEventListener("input", () => { cutState.t = slider.value / 1000; showCutLabel(); draw(); });
   $('[data-m="views"]', wrap).addEventListener("click", e => { const v = e.target.closest("[data-v]")?.dataset.v; if (v) { closeMenus(); view(v); } });
   $(".m3modes", wrap).addEventListener("click", e => { const b = e.target.closest("[data-mode]"); if (b) setMode(+b.dataset.mode); });
@@ -3054,22 +3149,58 @@ function view3d(wrap, cv, gl, m, yUp) {
       setup(pt);
       gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1, 1);
       gl.bindBuffer(gl.ARRAY_BUFFER, bt); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
-      const cu = U(pt, "col"), tu = U(pt, "tint");
+      const cu = U(pt, "col"), tu = U(pt, "tint"), ou = U(pt, "cutOn"), tintOf = part => part >= 0 && inSel[part] ? [1, 0.80, 0.0, 0.45] : [0, 0, 0, 0];
       for (const g of m.groups) {
         if (!shown(g.part)) continue;
-        gl.uniform3fv(cu, rgb(g.color)); gl.uniform4fv(tu, g.part >= 0 && inSel[g.part] ? [1, 0.80, 0.0, 0.45] : [0, 0, 0, 0]);
+        gl.uniform3fv(cu, rgb(g.color)); gl.uniform4fv(tu, tintOf(g.part)); gl.uniform1i(ou, cutsPart(g.part) ? 1 : 0);
         gl.drawArrays(gl.TRIANGLES, g.start / 3, g.count / 3);
       }
       gl.disable(gl.POLYGON_OFFSET_FILL);
+      // Build 68: the cut faces, filled. For each part being cut, the stencil counts how many of its surfaces lie in
+      // front of each pixel of the cut (an odd count is inside the part), then a flat face on the cut fills those
+      // pixels. Holes and inner spaces count even and stay open.
+      if (cutOn) {
+        const a = cutState.axis, w = cutPos(), quads = [];
+        const caps = [...capParts()].map(([part, gs]) => {
+          const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+          for (const g of gs) if (isFinite(g.lo[0])) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], g.lo[k]); hi[k] = Math.max(hi[k], g.hi[k]); }
+          if (!(w > lo[a] && w < hi[a])) return null;
+          const u = (a + 1) % 3, v = (a + 2) % 3, pad = r * 0.01, P = (x, y) => { const q = [0, 0, 0]; q[a] = w; q[u] = x; q[v] = y; return q; };
+          const c0 = P(lo[u] - pad, lo[v] - pad), c1 = P(hi[u] + pad, lo[v] - pad), c2 = P(hi[u] + pad, hi[v] + pad), c3 = P(lo[u] - pad, hi[v] + pad);
+          quads.push(...c0, ...c1, ...c2, ...c0, ...c2, ...c3);
+          return { part, gs, at: quads.length / 3 - 6 };
+        }).filter(Boolean);
+        if (caps.length) {
+          if (!bq) bq = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, bq); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(quads), gl.DYNAMIC_DRAW);
+          gl.enable(gl.STENCIL_TEST); gl.clearStencil(0);
+          for (const cp of caps) {
+            gl.stencilMask(0xff); gl.clear(gl.STENCIL_BUFFER_BIT);
+            // Count: every surface of the part on this side of the cut flips the lowest stencil bit.
+            gl.colorMask(false, false, false, false); gl.depthMask(false); gl.disable(gl.DEPTH_TEST);
+            gl.stencilFunc(gl.ALWAYS, 0, 0xff); gl.stencilOp(gl.KEEP, gl.KEEP, gl.INVERT); gl.stencilMask(1);
+            gl.bindBuffer(gl.ARRAY_BUFFER, bt); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0); gl.uniform1i(ou, 1);
+            for (const g of cp.gs) gl.drawArrays(gl.TRIANGLES, g.start / 3, g.count / 3);
+            // Fill: the flat face on the cut where the count is odd, in the part's colour.
+            gl.colorMask(true, true, true, true); gl.depthMask(true); gl.enable(gl.DEPTH_TEST);
+            gl.stencilFunc(gl.EQUAL, 1, 1); gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP); gl.stencilMask(0);
+            gl.bindBuffer(gl.ARRAY_BUFFER, bq); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0); gl.uniform1i(ou, 0);
+            gl.uniform3fv(cu, rgb(cp.gs[0].color).map(v => v * 0.86)); gl.uniform4fv(tu, tintOf(cp.part));
+            gl.drawArrays(gl.TRIANGLES, cp.at, 6);
+          }
+          gl.stencilMask(0xff); gl.disable(gl.STENCIL_TEST);
+        }
+      }
     }
     if (bl) {
       setup(pl); gl.uniform4fv(U(pl, "col4"), [0.13, 0.17, 0.24, 1]);
       gl.bindBuffer(gl.ARRAY_BUFFER, bl); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
-      for (const g of m.lineGroups) if (shown(g.part)) gl.drawArrays(gl.LINES, g.start / 3, g.count / 3);
+      const lo = U(pl, "cutOn");
+      for (const g of m.lineGroups) if (shown(g.part)) { gl.uniform1i(lo, cutsPart(g.part) ? 1 : 0); gl.drawArrays(gl.LINES, g.start / 3, g.count / 3); }
     }
     if (bp) {
       // A measured face: a see-through orange layer over it.
-      setup(pl); gl.uniform4fv(U(pl, "col4"), [1, 0.58, 0, 0.38]);
+      setup(pl); gl.uniform4fv(U(pl, "col4"), [1, 0.58, 0, 0.38]); gl.uniform1i(U(pl, "cutOn"), cutOn && patchCut ? 1 : 0);
       gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false); gl.depthFunc(gl.LEQUAL);
       gl.bindBuffer(gl.ARRAY_BUFFER, bp); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0); gl.drawArrays(gl.TRIANGLES, 0, patchFloats / 3);
       gl.disable(gl.BLEND); gl.depthMask(true); gl.depthFunc(gl.LESS);
@@ -3138,12 +3269,12 @@ function view3d(wrap, cv, gl, m, yUp) {
     gc.addEventListener("pointermove", e => {
       if (!gd) return; const dx = e.clientX - gd.x, dy = e.clientY - gd.y; gd.x = e.clientX; gd.y = e.clientY;
       if (!gd.far && Math.hypot(e.clientX - gd.x0, e.clientY - gd.y0) < 3) return;
-      gd.far = true; gc.classList.add("drag");
+      gd.far = true; gc.classList.add("grabbing");
       // As on the iPhone: 0.02 radians for each point dragged.
       cam.az -= dx * 0.02; cam.el = Math.max(-1.55, Math.min(1.55, cam.el + dy * 0.02)); draw();
     });
     const gup = e => {
-      const d = gd; gd = null; gc.classList.remove("drag");
+      const d = gd; gd = null; gc.classList.remove("grabbing");
       if (!d || d.far || e.type !== "pointerup") return;
       const b = gc.getBoundingClientRect(), x = e.clientX - b.left, y = e.clientY - b.top;
       const hit = gcaps.find(c => Math.hypot(x - c.q[0], y - c.q[1]) <= c.r + 3);
@@ -3164,13 +3295,13 @@ function view3d(wrap, cv, gl, m, yUp) {
   const move = e => {
     if (!drag) return; const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.x = e.clientX; drag.y = e.clientY;
     if (!drag.far && Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) < 4) return;
-    drag.far = true; cv.classList.add("drag");
+    drag.far = true; cv.classList.add("grabbing");
     if (drag.move) { const k = 2 * cam.dist * Math.tan(fov / 2) / Math.max(1, cv.clientHeight); cam.px += dx * k; cam.py -= dy * k; }
     else { cam.az -= dx * 0.008; cam.el = Math.max(-1.55, Math.min(1.55, cam.el + dy * 0.008)); }
     draw();
   };
   const up = e => {
-    const d = drag; drag = null; cv.classList.remove("drag");
+    const d = drag; drag = null; cv.classList.remove("grabbing");
     if (!d || d.far || !d.left || e.type !== "pointerup") return;
     const b = cv.getBoundingClientRect(), x = e.clientX - b.left, y = e.clientY - b.top;
     if (ms.on) { measureClick(x, y); return; }
@@ -3184,6 +3315,15 @@ function view3d(wrap, cv, gl, m, yUp) {
   cv.addEventListener("contextmenu", e => e.preventDefault());
   const ro = new ResizeObserver(draw); ro.observe(cv);
   partsChanged(); fit();
+  if (PV.testCut) {
+    const tc = PV.testCut; PV.testCut = null;
+    if (tc.part >= 0 && tc.part < np) { sel = tc.part; cutState.only = true; partsChanged(); }
+    setCut(Math.max(0, Math.min(2, tc.axis | 0)));
+    if (typeof tc.t === "number") { cutState.t = Math.max(0, Math.min(1, tc.t)); slider.value = Math.round(cutState.t * 1000); showCutLabel(); }
+    if (typeof tc.az === "number") cam.az = tc.az;
+    if (typeof tc.el === "number") cam.el = tc.el;
+    draw();
+  }
   return {
     fit,
     // Build 66: an OpenSCAD model drawn again keeps the camera.
@@ -3196,7 +3336,7 @@ function view3d(wrap, cv, gl, m, yUp) {
       if (sel >= 0) { select(-1); return true; }
       return false;
     },
-    stop() { live = false; ms.busy++; ro.disconnect(); if (raf) cancelAnimationFrame(raf); [bt, bl, bp].forEach(b => b && gl.deleteBuffer(b)); const x = gl.getExtension("WEBGL_lose_context"); if (x) x.loseContext(); }
+    stop() { live = false; ms.busy++; ro.disconnect(); if (raf) cancelAnimationFrame(raf); [bt, bl, bp, bq].forEach(b => b && gl.deleteBuffer(b)); const x = gl.getExtension("WEBGL_lose_context"); if (x) x.loseContext(); }
   };
 }
 /* Build 66: OpenSCAD (.scad) files. The engine's nx-cad draws them with a port of the iPhone app's reader and
@@ -3275,7 +3415,7 @@ async function scadDraw(S) {
   stage.innerHTML = has3d ? m3html(m.parts.length > 0, true) : `<div class="m3tools">${scadButtons(false)}</div>`;
   let gl = null;
   if (has3d) {
-    gl = $("canvas.m3gl", stage).getContext("webgl2", { antialias: true, alpha: true, premultipliedAlpha: true });
+    gl = $("canvas.m3gl", stage).getContext("webgl2", { antialias: true, alpha: true, premultipliedAlpha: true, stencil: true });
     if (!gl) { PV.g3 = null; pvMsg("This PC's graphics can't show 3D here. Use Open with Windows."); return; }
   }
   const cam = S.v3 && S.v3.camera ? S.v3.camera() : null;

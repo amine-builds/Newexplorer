@@ -174,6 +174,28 @@ final class Model3DViewController: UIViewController {
         let lit: Bool
     }
 
+    // Build 68: each surface keeps its own materials; a selected part is tinted and a cut part is cut through copies
+    // of them, so the cut can go through only the selected part while the rest stays whole.
+    private struct LookKey: Hashable {
+        let base: ObjectIdentifier
+        let tint: Bool
+        let cut: Bool
+    }
+    private var baseMaterials: [ObjectIdentifier: [SCNMaterial]] = [:]
+    private var looks: [LookKey: SCNMaterial] = [:]
+    private var shadeRadius: Float = 1
+    /// The part the inspector has selected (its node, with everything under it), and whether only it is cut.
+    private var selectedPart: SCNNode?
+    private(set) var cutOnlySelected = false
+    /// Filled cut faces, one node per part being cut, inside that part (so hiding the part hides its fill);
+    /// rebuilt off the main thread as the cut moves.
+    private var capNodes: [SCNNode] = []
+    private static let capName = "nx-cap"
+    private var capSources: [(node: SCNNode, owner: SCNNode, color: UIColor, points: [Float])]?
+    private var capRun = 0
+    private var capBusy = false
+    private var capAgain = false
+
     init(content: Model3DContent, folder: URL?) {
         self.content = content
         self.folder = folder
@@ -247,6 +269,7 @@ final class Model3DViewController: UIViewController {
         for (key, made) in materials where key.lit {
             made.setValue(NSNumber(value: radius), forKey: "nxShadeRadius")
         }
+        shadeRadius = radius
         camera.camera = lens
         let distance = radius / sin(22.5 * Float.pi / 180) * 1.15
         cameraDistance = distance
@@ -268,6 +291,12 @@ final class Model3DViewController: UIViewController {
 
         inspection?.onSelectCamera = { [weak self] preset in self?.applyCameraPreset(preset) }
         inspection?.onSelectSectionCut = { [weak self] axis in self?.setSectionCut(axis) }
+        inspection?.onSelectCutTarget = { [weak self] only in self?.setCutOnlySelected(only) }
+        inspection?.onSelectionChanged = { [weak self] node in
+            self?.selectedPart = node
+            self?.applySectionUniforms()
+        }
+        inspection?.isCutAway = { [weak self] world, node in self?.isCutAway(world, node) ?? false }
         inspection?.install(after: doubleTap)
 
         setupSectionBar()
@@ -552,8 +581,15 @@ final class Model3DViewController: UIViewController {
         applySectionUniforms()
     }
 
-    private func applySectionUniforms() {
-        guard let root = modelRoot else { return }
+    func setCutOnlySelected(_ only: Bool) {
+        cutOnlySelected = only
+        inspection?.activeCutOnlySelected = only
+        inspection?.refresh()
+        applySectionUniforms()
+    }
+
+    /// Where the cut is, along its world axis (the model sits around the middle).
+    private var clipPosition: Float {
         let half: Float
         switch sectionAxis {
         case .off: half = 1
@@ -562,31 +598,238 @@ final class Model3DViewController: UIViewController {
         case .z: half = max(worldHalfExtent.z, 0.001)
         }
         let span = half * 1.04
-        let clipPos = -span + sectionFraction * (2 * span)
-        if sectionAxis != .off {
-            sectionLabel.text = String(format: "Cut %@ %.1f mm", sectionAxis.shortAxis, clipPos)
+        return -span + sectionFraction * (2 * span)
+    }
+
+    private func isUnder(_ node: SCNNode, _ top: SCNNode?) -> Bool {
+        guard let top else { return false }
+        var current: SCNNode? = node
+        while let n = current {
+            if n === top { return true }
+            current = n.parent
         }
-        var visited = Set<ObjectIdentifier>()
-        root.enumerateHierarchy { node, _ in
-            guard let mats = node.geometry?.materials else { return }
-            for mat in mats where visited.insert(ObjectIdentifier(mat)).inserted {
-                // Other shader steps (depth shade, outline) stay; only the cut comes and goes.
-                var modifiers = mat.shaderModifiers ?? [:]
-                if sectionAxis == .off {
-                    if modifiers[.fragment] != nil {
-                        modifiers[.fragment] = nil
-                        mat.shaderModifiers = modifiers.isEmpty ? nil : modifiers
-                    }
-                } else {
-                    if modifiers[.fragment] == nil {
-                        modifiers[.fragment] = Self.sectionCutShader
-                        mat.shaderModifiers = modifiers
-                    }
-                    mat.setValue(NSNumber(value: Float(sectionAxis.rawValue)), forKey: "nxClipAxis")
-                    mat.setValue(NSNumber(value: clipPos), forKey: "nxClipPos")
-                }
+        return false
+    }
+
+    /// Whether the cut goes through this node: every part, or only the selected one.
+    private func isCut(_ node: SCNNode) -> Bool {
+        guard sectionAxis != .off, node.name != Self.capName else { return false }
+        return !cutOnlySelected || isUnder(node, selectedPart)
+    }
+
+    /// Build 68: a spot on a part past the cut is cut away, so a tap there measures what is behind it.
+    func isCutAway(_ world: SIMD3<Float>, _ node: SCNNode) -> Bool {
+        guard sectionAxis != .off, isCut(node) else { return false }
+        return world[sectionAxis.rawValue - 1] > clipPosition
+    }
+
+    private func look(_ base: SCNMaterial, tint: Bool, cut: Bool) -> SCNMaterial {
+        guard tint || cut else { return base }
+        let key = LookKey(base: ObjectIdentifier(base), tint: tint, cut: cut)
+        if let known = looks[key] { return known }
+        guard let made = base.copy() as? SCNMaterial else { return base }
+        if tint { made.emission.contents = UIColor.systemYellow.withAlphaComponent(0.4) }
+        if cut {
+            var modifiers = made.shaderModifiers ?? [:]
+            modifiers[.fragment] = Self.sectionCutShader
+            made.shaderModifiers = modifiers
+        }
+        if made.shaderModifiers?[.surface] != nil { made.setValue(NSNumber(value: shadeRadius), forKey: "nxShadeRadius") }
+        if base === hullMaterial { made.setValue(NSNumber(value: ModelOutline.outlineWidth), forKey: "nxOutline") }
+        looks[key] = made
+        return made
+    }
+
+    /// Puts each surface's materials as they should look now (tinted when selected, cut when the cut goes through
+    /// it), then fills the cut faces.
+    private func applySectionUniforms() {
+        guard let root = modelRoot else { return }
+        let clipPos = clipPosition
+        if sectionAxis != .off {
+            let at = String(format: "Cut %@ %.1f mm", sectionAxis.shortAxis, clipPos)
+            if cutOnlySelected {
+                sectionLabel.text = selectedPart == nil ? "Select a part to cut it" : at + " · " + (inspection?.selectedName ?? "")
+            } else {
+                sectionLabel.text = at
             }
         }
+        root.enumerateHierarchy { node, _ in
+            guard let geometry = node.geometry, node.name != Self.capName else { return }
+            let id = ObjectIdentifier(geometry)
+            let bases = baseMaterials[id] ?? geometry.materials
+            baseMaterials[id] = bases
+            let tint = node.categoryBitMask != Self.outlineMask && isUnder(node, selectedPart)
+            let cut = isCut(node)
+            let wanted = bases.map { look($0, tint: tint, cut: cut) }
+            if wanted.count != geometry.materials.count || zip(wanted, geometry.materials).contains(where: { $0 !== $1 }) {
+                geometry.materials = wanted
+            }
+        }
+        for (key, made) in looks where key.cut {
+            made.setValue(NSNumber(value: Float(sectionAxis.rawValue)), forKey: "nxClipAxis")
+            made.setValue(NSNumber(value: clipPos), forKey: "nxClipPos")
+        }
+        updateCaps()
+    }
+
+    // MARK: Filled cut faces
+
+    /// The surfaces that can be cut, in world space, read once.
+    private func readCapSources() -> [(node: SCNNode, owner: SCNNode, color: UIColor, points: [Float])] {
+        if let known = capSources { return known }
+        guard let root = modelRoot else { return [] }
+        var found: [(node: SCNNode, owner: SCNNode, color: UIColor, points: [Float])] = []
+        var total = 0
+        root.enumerateHierarchy { node, _ in
+            guard node.categoryBitMask & 1 != 0, node.categoryBitMask != Self.outlineMask, node.name != Self.capName,
+                  let geometry = node.geometry, geometry.elements.first?.primitiveType == .triangles,
+                  let raw = MeshMeasure.raw(of: node, in: node) else { return }
+            let m = node.simdWorldTransform
+            var points: [Float] = []
+            points.reserveCapacity(raw.triangles.count * 9)
+            for t in raw.triangles {
+                for i in [t.x, t.y, t.z] {
+                    guard raw.positions.indices.contains(Int(i)) else { continue }
+                    let q = m * SIMD4<Float>(raw.positions[Int(i)], 1)
+                    points.append(q.x); points.append(q.y); points.append(q.z)
+                }
+            }
+            total += points.count / 9
+            let color = ((bases(of: geometry).first?.diffuse.contents) as? UIColor) ?? Self.modelColor
+            found.append((node, node.parent ?? root, color, points))
+        }
+        // Very big models leave the cut faces open, as before: working them out while dragging would be slow.
+        capSources = total <= Self.maxCapTriangles ? found : []
+        return capSources ?? []
+    }
+    nonisolated static let maxCapTriangles = 1_500_000
+
+    private func bases(of geometry: SCNGeometry) -> [SCNMaterial] { baseMaterials[ObjectIdentifier(geometry)] ?? geometry.materials }
+
+    private func updateCaps() {
+        guard sectionAxis != .off else { removeCaps(); return }
+        if capBusy { capAgain = true; return }
+        let axis = sectionAxis.rawValue - 1, at = clipPosition
+        // One fill per part: its surfaces together, so a hole through the part stays open.
+        var groups: [ObjectIdentifier: (owner: SCNNode, color: UIColor, lists: [[Float]])] = [:]
+        var order: [ObjectIdentifier] = []
+        for source in readCapSources() where isCut(source.node) && !isHiddenUp(source.node) {
+            let key = ObjectIdentifier(source.owner)
+            if groups[key] == nil { groups[key] = (source.owner, source.color, []); order.append(key) }
+            groups[key]?.lists.append(source.points)
+        }
+        let work = order.compactMap { groups[$0] }
+        let lists = work.map { $0.lists }
+        let eps = max(max(worldHalfExtent.x, worldHalfExtent.y, worldHalfExtent.z) * 2e-6, 1e-6)
+        capRun += 1
+        let run = capRun
+        capBusy = true
+        Task { [weak self] in
+            let loops: [[[SIMD2<Float>]]] = await Task.detached(priority: .userInitiated) {
+                lists.map { Self.sectionLoops($0, axis: axis, at: at, eps: eps) }
+            }.value
+            guard let self else { return }
+            self.capBusy = false
+            if self.capAgain { self.capAgain = false; self.updateCaps(); return }
+            guard run == self.capRun, self.sectionAxis != .off else { return }
+            self.showCaps(zip(work, loops).map { (owner: $0.0.owner, color: $0.0.color, loops: $0.1) }, axis: axis, at: at)
+        }
+    }
+
+    private func isHiddenUp(_ node: SCNNode) -> Bool {
+        var current: SCNNode? = node
+        while let n = current {
+            if n.isHidden { return true }
+            if n === modelRoot { break }
+            current = n.parent
+        }
+        return false
+    }
+
+    private func removeCaps() {
+        inspection?.forget(capNodes)
+        capNodes.forEach { $0.removeFromParentNode() }
+        capNodes.removeAll()
+    }
+
+    private func showCaps(_ fills: [(owner: SCNNode, color: UIColor, loops: [[SIMD2<Float>]])], axis: Int, at: Float) {
+        removeCaps()
+        let u = (axis + 1) % 3, v = (axis + 2) % 3
+        var basis = matrix_identity_float4x4
+        var cu = SIMD4<Float>(0, 0, 0, 0), cv = SIMD4<Float>(0, 0, 0, 0), ca = SIMD4<Float>(0, 0, 0, 0), origin = SIMD4<Float>(0, 0, 0, 1)
+        cu[u] = 1; cv[v] = 1; ca[axis] = 1; origin[axis] = at
+        basis.columns = (cu, cv, ca, origin)
+        for fill in fills where !fill.loops.isEmpty {
+            let path = UIBezierPath()
+            path.usesEvenOddFillRule = true
+            for loop in fill.loops {
+                guard let first = loop.first else { continue }
+                path.move(to: CGPoint(x: CGFloat(first.x), y: CGFloat(first.y)))
+                for p in loop.dropFirst() { path.addLine(to: CGPoint(x: CGFloat(p.x), y: CGFloat(p.y))) }
+                path.close()
+            }
+            let shape = SCNShape(path: path, extrusionDepth: 0)
+            let made = SCNMaterial()
+            var r: CGFloat = 0.6, g: CGFloat = 0.65, b: CGFloat = 0.72, a: CGFloat = 1
+            fill.color.getRed(&r, green: &g, blue: &b, alpha: &a)
+            made.diffuse.contents = UIColor(red: r * 0.86, green: g * 0.86, blue: b * 0.86, alpha: 1)
+            made.lightingModel = .blinn
+            made.locksAmbientWithDiffuse = true
+            made.isDoubleSided = true
+            if isUnder(fill.owner, selectedPart) { made.emission.contents = UIColor.systemYellow.withAlphaComponent(0.4) }
+            shape.materials = [made]
+            let node = SCNNode(geometry: shape)
+            node.name = Self.capName
+            node.categoryBitMask = 1
+            node.castsShadow = false
+            fill.owner.addChildNode(node)
+            node.simdWorldTransform = basis
+            capNodes.append(node)
+        }
+    }
+
+    /// Where a cut along one world axis crosses triangles (9 floats each), joined end to end into closed loops on
+    /// the cut, in the cut's own 2D coordinates. Ends that don't meet (a surface with gaps) are left out.
+    nonisolated static func sectionLoops(_ lists: [[Float]], axis a: Int, at w: Float, eps: Float) -> [[SIMD2<Float>]] {
+        let u = (a + 1) % 3, v = (a + 2) % 3
+        struct Key: Hashable { let x: Int64; let y: Int64 }
+        func key(_ p: SIMD2<Float>) -> Key { Key(x: Int64((p.x / eps).rounded()), y: Int64((p.y / eps).rounded())) }
+        var segments: [(SIMD2<Float>, SIMD2<Float>)] = []
+        for list in lists {
+            var i = 0
+            while i + 8 < list.count {
+                var cross: [SIMD2<Float>] = []
+                for k in 0..<3 {
+                    let p = i + k * 3, q = i + ((k + 1) % 3) * 3
+                    let dp = list[p + a] - w, dq = list[q + a] - w
+                    if (dp < 0) != (dq < 0) {
+                        let f = dp / (dp - dq)
+                        cross.append(SIMD2(list[p + u] + (list[q + u] - list[p + u]) * f, list[p + v] + (list[q + v] - list[p + v]) * f))
+                    }
+                }
+                if cross.count == 2, key(cross[0]) != key(cross[1]) { segments.append((cross[0], cross[1])) }
+                i += 9
+            }
+        }
+        var ends: [Key: [Int]] = [:]
+        for (i, s) in segments.enumerated() { ends[key(s.0), default: []].append(i); ends[key(s.1), default: []].append(i) }
+        var used = [Bool](repeating: false, count: segments.count)
+        var loops: [[SIMD2<Float>]] = []
+        for i in segments.indices where !used[i] {
+            used[i] = true
+            var points = [segments[i].0, segments[i].1]
+            let start = key(points[0])
+            while true {
+                let last = key(points[points.count - 1])
+                if last == start { break }
+                guard let next = ends[last]?.first(where: { !used[$0] }) else { break }
+                used[next] = true
+                let s = segments[next]
+                points.append(key(s.0) == last ? s.1 : s.0)
+            }
+            if points.count >= 4, key(points[points.count - 1]) == start { points.removeLast(); loops.append(points) }
+        }
+        return loops
     }
 
     @objc private func fitBack() {
@@ -597,6 +840,7 @@ final class Model3DViewController: UIViewController {
         sceneView.backgroundColor = UIColor.systemBackground.resolvedColor(with: traitCollection)
         let foreground = UIColor.label.resolvedColor(with: traitCollection)
         for (key, material) in materials where key.ink == DXFInk.foreground { material.diffuse.contents = foreground }
+        if !looks.isEmpty { looks.removeAll(); applySectionUniforms() }
     }
 
     // MARK: Building the model

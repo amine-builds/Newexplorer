@@ -6,6 +6,13 @@
 
 Build 56 (1.0.56) was merged into `main` on 13 Dec 2026, bringing in builds 36 to 56. Each of those builds is kept as a git tag (`build36`, `build37`, `build39`, `build40` … `build56`).
 
+### 1.0.68 (build 68)
+
+- Both apps: the section cut can go through only the selected part of a multi-part model (**All parts / Selected part** on Windows, **Cut through** in the iPhone's Section cut menu).
+- Both apps: cut faces are filled, so a cut model looks solid; holes and inner spaces stay open.
+- Both apps: Measure works on a cut model. On Windows you can also measure on the filled cut face, including the circle of a hole.
+- Windows: the 3D globe no longer jumps to the left while you drag it, and the picture viewer pans in place.
+
 ### 1.0.67 (build 67)
 
 - Windows: the 3D view has the X/Y/Z globe from the iPhone in its corner. It turns with the model; drag it to turn the model, click an axis to look along it.

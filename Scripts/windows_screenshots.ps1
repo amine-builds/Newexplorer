@@ -256,5 +256,18 @@ Start-Process (Join-Path $app 'NewExplorerCompanion.exe') -ArgumentList '--ui-ur
 Start-Sleep -Seconds 12
 Shot '6-icons-and-thumbnails'
 Get-Process NewExplorerCompanion -ErrorAction SilentlyContinue | Stop-Process -Force
+
+# Build 68: section cuts with filled cut faces. plate.scad cut along Y through its three holes (the cut face is solid,
+# the holes stay open); then asm.step with only the Pin cut along X while the base plate stays whole.
+@{ pc = @{ mode = 'two'; active = 0; panes = $panes }; openOnStart = $scadPath; openCut = @{ axis = 1; t = 0.5; az = 1.25; el = 0.55 } } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM -Path (Join-Path $cfg 'ui-settings.json')
+Start-Process (Join-Path $app 'NewExplorerCompanion.exe') -ArgumentList '--ui-url', 'http://127.0.0.1:8089/', '--page', 'thispc'
+Start-Sleep -Seconds 12
+Shot '7-cut-solid-with-holes'
+Get-Process NewExplorerCompanion -ErrorAction SilentlyContinue | Stop-Process -Force
+@{ pc = @{ mode = 'two'; active = 0; panes = $panes }; openOnStart = (Join-Path $demo 'asm.step'); openCut = @{ axis = 0; t = 0.5; part = 2; az = 0.45; el = 0.5 } } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM -Path (Join-Path $cfg 'ui-settings.json')
+Start-Process (Join-Path $app 'NewExplorerCompanion.exe') -ArgumentList '--ui-url', 'http://127.0.0.1:8089/', '--page', 'thispc'
+Start-Sleep -Seconds 12
+Shot '8-cut-selected-part'
+Get-Process NewExplorerCompanion -ErrorAction SilentlyContinue | Stop-Process -Force
 Stop-Process -Id $engine.Id -Force -ErrorAction SilentlyContinue
 Stop-Process -Id $mock.Id -Force -ErrorAction SilentlyContinue
