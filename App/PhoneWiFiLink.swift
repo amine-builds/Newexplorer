@@ -12,7 +12,7 @@ import UIKit
 // Companion's token, and only to the certificate saved when the PC was added). When the PC's
 // dashboard needs the iPhone, it sends "G" on one of them; the iPhone connects that connection to
 // its own loopback server, answers "K", and passes the bytes through unchanged. Nothing listens on
-// Wi-Fi, and the PC still needs the pairing PIN.
+// Wi-Fi. The PC needs the pairing PIN, unless this iPhone trusts it (build 58, `X-NX-Phone-Key`).
 
 /// Where the Wi-Fi link goes: a NewExplorer Companion saved in NewExplorer over https.
 struct PhoneWiFiLinkTarget: Sendable, Equatable {
@@ -22,6 +22,8 @@ struct PhoneWiFiLinkTarget: Sendable, Equatable {
     /// SHA-256 of the PC's certificate, as saved when it was added ("AB:CD:…").
     var pinnedSHA256: String
     var pcName: String
+    /// Build 58: this iPhone's key for a trusted PC, sent so the PC needs no PIN.
+    var trustKey: String? = nil
     /// Plain TCP, for tests against this iPhone's own loopback only.
     var plainLoopbackForTests = false
 
@@ -154,6 +156,7 @@ final class PhoneWiFiLink: @unchecked Sendable {
             + "X-NX-Phone-Id: \(enc(identity.id))\r\n"
             + "X-NX-Phone-Name: \(enc(identity.name))\r\n"
             + "X-NX-Phone-Version: \(enc(identity.version))\r\n"
+            + (target.trustKey.map { "X-NX-Phone-Key: \($0)\r\n" } ?? "")
             + "Content-Length: 0\r\n\r\n"
         return Data(text.utf8)
     }

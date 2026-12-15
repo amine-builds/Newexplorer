@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -34,6 +35,14 @@ pub(crate) const MAX_IDLE_PER_PHONE: usize = 10;
 pub(crate) const OPEN_WAIT: Duration = Duration::from_secs(6);
 /// Extra time `open` may spend trying waiting connections that turn out stale.
 const STALE_ALLOWANCE: Duration = Duration::from_secs(6);
+/// Build 63: this many waiting connections failing in a row means the iPhone can't answer right
+/// now (asleep, or its server stopped) while it keeps sending new ones. Before, every request
+/// retried them as fast as they came, hundreds a second, until the engine stopped.
+const STALE_LIMIT: u32 = 3;
+/// Build 63: how long requests fail at once after that, so the iPhone gets a moment to recover.
+const COOL_DOWN: Duration = Duration::from_secs(2);
+/// Build 63: a short pause before trying the next waiting connection.
+const STALE_PAUSE: Duration = Duration::from_millis(150);
 
 pub type SharedPhoneTunnels = Arc<PhoneTunnels>;
 
@@ -43,6 +52,67 @@ pub struct PhoneInfo {
     pub id: String,
     pub name: String,
     pub version: String,
+    /// The iPhone's key for this PC ("Trust this PC", build 58), from `X-NX-Phone-Key`. The PC
+    /// sends it to the iPhone in place of the pairing PIN.
+    pub key: Option<String>,
+}
+
+/// An iPhone that trusts this PC: the key it sent over its Wi-Fi link or `POST /_nx/v1/phone-key`.
+#[derive(Clone, Debug, PartialEq)]
+struct TrustedPhone {
+    id: String,
+    name: String,
+    key: String,
+}
+
+/// The trusted iPhones, newest last, kept in `trusted-phones.json` beside the settings.
+#[derive(Default)]
+struct KeyStore {
+    path: Option<PathBuf>,
+    phones: Vec<TrustedPhone>,
+}
+
+impl KeyStore {
+    fn load(path: PathBuf) -> KeyStore {
+        let phones = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| v.get("phones").and_then(|p| p.as_array()).cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|p| {
+                let id = p.get("id")?.as_str()?.to_string();
+                let key = clean_key(p.get("key")?.as_str())?;
+                let name = p.get("name").and_then(|n| n.as_str()).unwrap_or("iPhone").to_string();
+                Some(TrustedPhone { id, name, key })
+            })
+            .collect();
+        KeyStore { path: Some(path), phones }
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.path else { return };
+        let list: Vec<serde_json::Value> = self
+            .phones
+            .iter()
+            .map(|p| serde_json::json!({ "id": p.id, "name": p.name, "key": p.key }))
+            .collect();
+        let body = serde_json::json!({ "phones": list }).to_string();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, body).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+/// A key as the iPhone sends it: 32 to 128 letters, digits, `-` or `_`.
+pub fn clean_key(raw: Option<&str>) -> Option<String> {
+    let key = raw?.trim();
+    let ok = (32..=128).contains(&key.len()) && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    ok.then(|| key.to_string())
 }
 
 type Reply = SyncSender<Option<TcpStream>>;
@@ -66,6 +136,10 @@ struct Inner {
     waiting: Vec<Waiting>,
     phones: HashMap<String, Phone>,
     next_tunnel: u64,
+    /// Build 63: waiting connections that failed in a row, across all requests.
+    stale_streak: u32,
+    /// Build 63: after several failures in a row, requests fail at once until then.
+    cool_until: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -76,6 +150,8 @@ pub struct PhoneTunnels {
     /// Devices on Wi-Fi that browsed this PC (NewExplorer's Browse PC), by address, with the time
     /// of their last request, so the dashboard can show that the iPhone is connected.
     visitors: Mutex<HashMap<IpAddr, Instant>>,
+    /// iPhones that trust this PC, so the dashboard needs no PIN for them.
+    keys: Mutex<KeyStore>,
 }
 
 /// How long after its last request a device still shows as browsing this PC over Wi-Fi.
@@ -95,16 +171,70 @@ impl PhoneTunnels {
         Arc::new(Self::default())
     }
 
+    /// Keeps trusted iPhones' keys in `path` from now on, starting with the ones saved there.
+    pub fn use_key_store(&self, path: PathBuf) {
+        *self.keys.lock().unwrap_or_else(|p| p.into_inner()) = KeyStore::load(path);
+    }
+
+    /// Notes the key an iPhone sent; saved only when it's new or changed.
+    pub fn remember_key(&self, phone: &PhoneInfo) {
+        let Some(key) = phone.key.clone() else { return };
+        let mut store = self.keys.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(i) = store.phones.iter().position(|p| p.id == phone.id) {
+            if store.phones[i].key == key && store.phones[i].name == phone.name {
+                return;
+            }
+            store.phones.remove(i);
+        }
+        store.phones.push(TrustedPhone { id: phone.id.clone(), name: phone.name.clone(), key });
+        if store.phones.len() > 8 {
+            store.phones.remove(0);
+        }
+        crate::nxlog::log(&format!("Trusted iPhone saved: {}", phone.name));
+        store.save();
+    }
+
+    /// The key to send to the iPhone in place of the PIN: the one of the iPhone connected over
+    /// Wi-Fi now, else the iPhone that trusted this PC most recently.
+    pub fn trusted_key(&self) -> Option<String> {
+        let present = {
+            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner
+                .phones
+                .iter()
+                .filter(|(_, p)| p.idle > 0 || p.busy > 0 || p.last_seen.elapsed() < PRESENT_GRACE)
+                .max_by_key(|(_, p)| p.last_seen)
+                .map(|(id, _)| id.clone())
+        };
+        let store = self.keys.lock().unwrap_or_else(|p| p.into_inner());
+        present
+            .and_then(|id| store.phones.iter().find(|p| p.id == id))
+            .or_else(|| store.phones.last())
+            .map(|p| p.key.clone())
+    }
+
+    /// The iPhone turned down this key (it no longer trusts this PC): forget it, so the dashboard
+    /// asks for the PIN again.
+    pub fn forget_key(&self, key: &str) {
+        let mut store = self.keys.lock().unwrap_or_else(|p| p.into_inner());
+        let before = store.phones.len();
+        store.phones.retain(|p| p.key != key);
+        if store.phones.len() != before {
+            crate::nxlog::log("A trusted iPhone turned down its key; the PIN is needed again");
+            store.save();
+        }
+    }
+
     /// Notes an accepted request from another device on the network.
     pub fn visited(&self, ip: IpAddr) {
-        let mut visitors = self.visitors.lock().unwrap();
+        let mut visitors = self.visitors.lock().unwrap_or_else(|p| p.into_inner());
         visitors.retain(|_, seen| seen.elapsed() < VISITOR_GRACE);
         visitors.insert(ip, Instant::now());
     }
 
     /// The devices that browsed this PC over Wi-Fi in the last moments, most recent first.
     pub fn recent_visitors(&self) -> Vec<IpAddr> {
-        let visitors = self.visitors.lock().unwrap();
+        let visitors = self.visitors.lock().unwrap_or_else(|p| p.into_inner());
         let mut recent: Vec<(IpAddr, Instant)> = visitors
             .iter()
             .filter(|(_, seen)| seen.elapsed() < VISITOR_GRACE)
@@ -116,7 +246,7 @@ impl PhoneTunnels {
 
     /// The iPhone to use over Wi-Fi: the one seen most recently that still has a connection here.
     pub fn present_phone(&self) -> Option<PresentPhone> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner
             .phones
             .values()
@@ -127,7 +257,7 @@ impl PhoneTunnels {
 
     /// How many iPhones are connected over Wi-Fi.
     pub fn present_count(&self) -> usize {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner
             .phones
             .values()
@@ -145,9 +275,12 @@ impl PhoneTunnels {
     pub fn open_within(&self, wait: Duration) -> Option<TcpStream> {
         let preferred = self.present_phone().map(|p| p.name);
         let deadline = Instant::now() + wait;
+        if self.cooling() {
+            return None;
+        }
         loop {
             let next = {
-                let mut inner = self.inner.lock().unwrap();
+                let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                 let index = loop {
                     let pick = inner
                         .waiting
@@ -167,7 +300,7 @@ impl PhoneTunnels {
                     if !phone_here || now >= deadline {
                         return None;
                     }
-                    inner = self.arrived.wait_timeout(inner, deadline - now).unwrap().0;
+                    inner = self.arrived.wait_timeout(inner, deadline - now).unwrap_or_else(|p| p.into_inner()).0;
                 };
                 let w = inner.waiting.remove(index);
                 if let Some(p) = inner.phones.get_mut(&w.phone) {
@@ -183,22 +316,60 @@ impl PhoneTunnels {
                 continue;
             }
             match reply_rx.recv_timeout(HANDSHAKE_TIMEOUT + Duration::from_secs(1)) {
-                Ok(Some(stream)) => return Some(stream),
+                Ok(Some(stream)) => {
+                    self.inner.lock().unwrap_or_else(|p| p.into_inner()).stale_streak = 0;
+                    return Some(stream);
+                }
                 _ => {
                     // That connection was stale; its thread records the end. Several stale ones in
-                    // a row (the iPhone went to sleep) must not keep the dashboard waiting long.
-                    crate::nxlog::log("Wi-Fi link: a waiting iPhone connection didn't answer");
-                    if Instant::now() >= deadline + STALE_ALLOWANCE {
+                    // a row (the iPhone went to sleep) must not keep the dashboard waiting long,
+                    // and must not be retried as fast as the iPhone sends them.
+                    if self.stale() || Instant::now() >= deadline + STALE_ALLOWANCE {
                         return None;
                     }
+                    thread::sleep(STALE_PAUSE);
                     continue;
                 }
             }
         }
     }
 
+    /// True while requests should fail at once (build 63).
+    fn cooling(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        match inner.cool_until {
+            Some(until) if Instant::now() < until => true,
+            Some(_) => {
+                inner.cool_until = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Counts a waiting connection that didn't answer. True when the iPhone has failed several in
+    /// a row: requests then fail at once for a moment, and the log gets one line, not hundreds.
+    fn stale(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.cool_until.is_some_and(|until| Instant::now() < until) {
+            return true;
+        }
+        inner.stale_streak += 1;
+        if inner.stale_streak < STALE_LIMIT {
+            return false;
+        }
+        inner.stale_streak = 0;
+        inner.cool_until = Some(Instant::now() + COOL_DOWN);
+        drop(inner);
+        crate::nxlog::log(&format!(
+            "Wi-Fi link: {STALE_LIMIT} waiting iPhone connections in a row didn't answer; iPhone requests pause for {} s",
+            COOL_DOWN.as_secs()
+        ));
+        true
+    }
+
     fn register(&self, phone: &PhoneInfo) -> Option<(u64, Receiver<Reply>)> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let entry = inner.phones.entry(phone.id.clone()).or_insert_with(|| Phone {
             name: String::new(),
             version: String::new(),
@@ -209,6 +380,10 @@ impl PhoneTunnels {
         if entry.idle >= MAX_IDLE_PER_PHONE {
             return None;
         }
+        drop(inner);
+        self.remember_key(phone);
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = inner.phones.get_mut(&phone.id)?;
         entry.name = phone.name.clone();
         entry.version = phone.version.clone();
         entry.idle += 1;
@@ -225,7 +400,7 @@ impl PhoneTunnels {
     /// A waiting connection's thread is ending without passing any bytes. If `open` took it in
     /// the meantime, it was counted as busy by then.
     fn dropped(&self, tunnel: u64, phone: &str) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let was_waiting = match inner.waiting.iter().position(|w| w.tunnel == tunnel) {
             Some(index) => {
                 inner.waiting.remove(index);
@@ -246,7 +421,7 @@ impl PhoneTunnels {
 
     /// A connection that was taken by `open` has ended (used, or failed the handshake).
     fn finished(&self, phone: &str) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(p) = inner.phones.get_mut(phone) {
             p.busy = p.busy.saturating_sub(1);
             p.last_seen = Instant::now();
@@ -274,7 +449,7 @@ pub fn phone_info(id: Option<&str>, name: Option<&str>, version: Option<&str>) -
     }
     let name = name.map(|n| clean(n, 80)).filter(|n| !n.is_empty()).unwrap_or_else(|| "iPhone".to_string());
     let version = version.map(|v| clean(v, 24)).unwrap_or_default();
-    Some(PhoneInfo { id, name, version })
+    Some(PhoneInfo { id, name, version, key: None })
 }
 
 /// Keeps an accepted tunnel connection waiting until it's needed, then passes bytes through.
@@ -449,7 +624,7 @@ mod tests {
     use super::*;
 
     fn phone(id: &str, name: &str) -> PhoneInfo {
-        PhoneInfo { id: id.into(), name: name.into(), version: "1.0.50".into() }
+        PhoneInfo { id: id.into(), name: name.into(), version: "1.0.50".into(), key: None }
     }
 
     /// An iPhone stand-in: answers `G` by connecting to `server` and passing bytes through.
@@ -541,6 +716,66 @@ mod tests {
         parker.join().unwrap();
     }
 
+    /// Build 63: an iPhone that keeps sending connections that refuse at once (its server isn't
+    /// running) used to be retried hundreds of times a second until the engine stopped.
+    #[test]
+    fn a_failing_iphone_is_not_retried_in_a_storm() {
+        let tunnels = PhoneTunnels::new();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let refuser = {
+            let (tunnels, stop, sent) = (tunnels.clone(), stop.clone(), sent.clone());
+            thread::spawn(move || {
+                let l = TcpListener::bind("127.0.0.1:0").unwrap();
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    if tunnels.inner.lock().unwrap().waiting.len() >= 2 {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    let mut phone_end = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+                    let (pc_end, _) = l.accept().unwrap();
+                    let t = tunnels.clone();
+                    thread::spawn(move || park(Conn::Plain(pc_end), &t, &phone("p9", "Sleepy phone")));
+                    // Counts the connections the PC actually tried (sent G on).
+                    let sent = sent.clone();
+                    thread::spawn(move || {
+                        let mut g = [0u8; 1];
+                        if phone_end.read_exact(&mut g).is_ok() {
+                            sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        let _ = phone_end.write_all(b"N");
+                    });
+                    // Let the new connection register before deciding on the next one.
+                    thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tunnels.present_count() == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let started = Instant::now();
+        let requests: Vec<_> = (0..8)
+            .map(|_| {
+                let t = tunnels.clone();
+                thread::spawn(move || t.open().is_none())
+            })
+            .collect();
+        for r in requests {
+            assert!(r.join().unwrap(), "a refusing iPhone gives no connection");
+        }
+        // Eight requests together give up quickly and try only a few connections.
+        assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
+        let used = sent.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(used < 30, "{used} connections tried");
+        // Right after, a new request fails at once instead of retrying.
+        let again = Instant::now();
+        assert!(tunnels.open().is_none());
+        assert!(again.elapsed() < Duration::from_millis(100));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        refuser.join().unwrap();
+    }
+
     #[test]
     fn a_closed_waiting_connection_is_forgotten() {
         let tunnels = PhoneTunnels::new();
@@ -614,6 +849,33 @@ mod tests {
         assert_eq!(tunnels.recent_visitors(), vec![b, a]);
         tunnels.visitors.lock().unwrap().insert(a, Instant::now() - VISITOR_GRACE - Duration::from_secs(1));
         assert_eq!(tunnels.recent_visitors(), vec![b]);
+    }
+
+    #[test]
+    fn trusted_keys_are_kept_used_and_forgotten() {
+        let dir = std::env::temp_dir().join(format!("nx-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("trusted-phones.json");
+        let tunnels = PhoneTunnels::new();
+        tunnels.use_key_store(path.clone());
+        assert_eq!(tunnels.trusted_key(), None);
+        let key_a = "a".repeat(43);
+        let key_b = "b".repeat(43);
+        tunnels.remember_key(&PhoneInfo { key: Some(key_a.clone()), ..phone("A", "iPhone A") });
+        tunnels.remember_key(&PhoneInfo { key: Some(key_b.clone()), ..phone("B", "iPhone B") });
+        assert_eq!(tunnels.trusted_key().as_deref(), Some(key_b.as_str()));
+        // Kept across a restart.
+        let again = PhoneTunnels::new();
+        again.use_key_store(path.clone());
+        assert_eq!(again.trusted_key().as_deref(), Some(key_b.as_str()));
+        again.forget_key(&key_b);
+        assert_eq!(again.trusted_key().as_deref(), Some(key_a.as_str()));
+        let third = PhoneTunnels::new();
+        third.use_key_store(path);
+        assert_eq!(third.trusted_key().as_deref(), Some(key_a.as_str()));
+        assert!(clean_key(Some("short")).is_none());
+        assert!(clean_key(Some(&format!("{}!", "a".repeat(40)))).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

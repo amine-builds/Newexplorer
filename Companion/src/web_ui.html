@@ -421,7 +421,7 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
     --accent-hover: #99f6e4; --accent-soft: rgba(13,148,136,.24); --on-accent: #102a29; }
 }
 html, body { height: 100%; }
-body { display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+body { display: flex; flex-direction: column; align-items: stretch; min-height: 0; overflow: hidden;
   font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
 header { height: auto; min-height: 46px; padding: 6px 12px; flex-direction: row;
   flex-wrap: wrap; align-items: center; gap: 8px; background: var(--surface2);
@@ -787,6 +787,7 @@ function updateHeaderStatus(st) {
   const dot = $('usbDot');
   const pill = $('usbStatusPill');
   dot.className = 'brand-dot';
+  pill.title = '';
   if (st.usb_state === 'connected') {
     dot.classList.add('ok');
     pill.textContent = 'iPhone Connected over USB' + (st.reverse_ready > 0 ? ' · PC Ready on iPhone' : '');
@@ -796,6 +797,11 @@ function updateHeaderStatus(st) {
   } else if (st.usb_state === 'no_driver') {
     dot.classList.add('err');
     pill.textContent = 'Apple USB Driver Not Found';
+  } else if (st.wifi_visitors && st.wifi_visitors.length) {
+    // Build 57: the iPhone uses the shared folder over Wi-Fi without the PC browsing it.
+    dot.classList.add('warn');
+    pill.textContent = 'Using shared folder · Wi-Fi';
+    pill.title = 'To see its photos and files here, turn on Trust this PC in PC Connection on the iPhone.';
   } else {
     pill.textContent = 'Waiting for USB Cable…';
   }
@@ -833,7 +839,11 @@ function renderVisibility() {
     $('photosView').classList.add('hidden');
     $('filesView').classList.add('hidden');
     $('gateView').classList.remove('hidden');
-    if (!st || st.usb_state === 'waiting_for_iphone') {
+    if (st && st.usb_state === 'waiting_for_iphone' && st.wifi_visitors && st.wifi_visitors.length) {
+      $('gateTitle').textContent = 'Using shared folder · Wi-Fi';
+      $('gateMessage').textContent = 'To see its photos and files here, turn on Trust this PC in PC Connection on the iPhone.';
+      $('pinForm').classList.add('hidden');
+    } else if (!st || st.usb_state === 'waiting_for_iphone') {
       $('gateTitle').textContent = 'Plug in your iPhone via USB-C';
       $('gateMessage').textContent = 'Connect your iPhone to this Windows PC with a USB-C cable, tap "Trust This Computer" if prompted, and open USB Cable Mode in NewExplorer.';
       $('pinForm').classList.add('hidden');

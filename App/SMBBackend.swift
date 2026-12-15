@@ -54,11 +54,10 @@ final class SMBSettings: ObservableObject {
         engine = Self.currentEngine(defaults: defaults)
     }
 
+    /// Build 58: the Rust engine is the only SMB engine; the engine picker is gone and an older
+    /// saved choice is ignored. The other engines stay in the code for tests and diagnostics only.
     nonisolated static func currentEngine(defaults: UserDefaults = .standard) -> SMBEngine {
-        guard let raw = defaults.string(forKey: engineKey), let saved = SMBEngine(rawValue: raw) else {
-            return .pipelined
-        }
-        return saved
+        .rust
     }
 }
 

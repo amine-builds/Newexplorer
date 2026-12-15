@@ -1,6 +1,6 @@
 [package]
 name = "newexplorer-companion"
-version = "1.0.56"
+version = "1.0.70"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Portable USB + WebDAV Fast Companion for NewExplorer on iPhone (Windows window uses the WebView2 Runtime)"
@@ -17,6 +17,15 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 serde_json = "1"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# Build 62: open archives like folders (read-only) and extract them, with passwords for ZIP and 7Z.
+zip = { version = "9", default-features = false, features = ["deflate-flate2", "deflate64", "lzma", "aes-crypto"] }
+sevenz-rust2 = { version = "0.28", default-features = false, features = ["aes256", "bzip2", "ppmd", "deflate"] }
+unrar = "0.5"
+tar = { version = "0.4", default-features = false }
+
+[dev-dependencies]
+# Tests make small 7Z files to read back.
+sevenz-rust2 = { version = "0.28", default-features = false, features = ["aes256", "bzip2", "ppmd", "deflate", "compress", "util"] }
 
 [build-dependencies]
 embed-resource = "3"
@@ -24,10 +33,13 @@ embed-resource = "3"
 [target.'cfg(windows)'.dependencies]
 tao = "0.30"
 wry = "0.47"
+# Build 61: Windows' own text recognition for "Text in pictures" search.
+windows = { version = "0.58", features = ["Data_Pdf", "Foundation", "Graphics_Imaging", "Media_Ocr", "Storage", "Storage_Streams", "Win32_System_WinRT"] }
 
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
+# Build 63: one failing request must not stop the whole engine; the panic is logged instead.
+panic = "unwind"

@@ -16,6 +16,7 @@ from PIL import Image, ImageDraw, ImageFilter
 PORT = int(sys.argv[1])
 PIN = sys.argv[2]
 NOW = time.time()
+CUT_DONE = []
 
 PALETTES = [
     ((255, 183, 94), (237, 100, 166)), ((86, 204, 242), (47, 128, 237)), ((168, 224, 99), (86, 171, 47)),
@@ -100,7 +101,7 @@ class Handler(BaseHTTPRequestHandler):
         if length:
             self.rfile.read(length)
         if u.path == "/_nx_usb/ping":
-            return self.send(200, {"app": "NewExplorer", "version": "1.0.56", "requires_pin": True})
+            return self.send(200, {"app": "NewExplorer", "version": "1.0.70", "requires_pin": True})
         if self.headers.get("x-nx-pin") != PIN:
             return self.send(401, b"Bad PIN", "text/plain")
         if u.path == "/_nx_usb/roots":
@@ -128,7 +129,30 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/_nx_usb/photos/thumb":
             return self.send(200, picture(q.get("id", ""), 320), "image/jpeg")
         if u.path == "/_nx_usb/photos/download":
-            return self.send(200, picture(q.get("id", ""), 1600), "image/jpeg")
+            body = picture(q.get("id", ""), 1600)
+            rng = self.headers.get("range", "")
+            if rng.startswith("bytes=") and rng[6:].rstrip("-").isdigit():
+                start = int(rng[6:].rstrip("-"))
+                self.send_response(206)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(body) - start))
+                self.send_header("Content-Range", f"bytes {start}-{len(body) - 1}/{len(body)}")
+                self.end_headers()
+                self.wfile.write(body[start:])
+                return
+            if q.get("id") == "P000" and not CUT_DONE:
+                # Build 67: the first photo stops halfway once, like a dropped Wi-Fi link, so the
+                # engine's resume is tested.
+                CUT_DONE.append(True)
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body[: len(body) // 2])
+                self.wfile.flush()
+                self.close_connection = True
+                return
+            return self.send(200, body, "image/jpeg")
         if u.path == "/_nx_usb/files/list":
             rows = FILES.get(q.get("root", ""), {}).get(q.get("path", "/"), [])
             base = q.get("path", "/").rstrip("/")

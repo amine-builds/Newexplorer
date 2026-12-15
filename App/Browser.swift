@@ -416,12 +416,22 @@ final class Pane: ObservableObject {
         let ticket = generation
         busy = true
         defer { if generation == ticket { busy = false } }
-        let session = try await WebDAVSession.connect(
-            url: saved.urlString,
-            auth: auth,
-            pinnedCertSHA256: saved.pinnedCertSHA256,
-            displayName: saved.title
-        )
+        let session: WebDAVSession
+        do {
+            session = try await WebDAVSession.connect(
+                url: saved.urlString,
+                auth: auth,
+                pinnedCertSHA256: saved.pinnedCertSHA256,
+                displayName: saved.title
+            )
+        } catch let challenge as WebDAVCertificateChallenge {
+            throw challenge
+        } catch {
+            // Build 58: plain reason when the iPhone is off Wi-Fi; else the PC may have a new address.
+            guard WiFiStatus.shared.isOnWiFi else { throw WiFiStatus.explain(error) }
+            guard saved.isCompanion, let found = await PCRefinder.reconnect(saved, auth: auth) else { throw error }
+            session = found
+        }
         guard generation == ticket else {
             session.disconnect()
             return false
@@ -463,9 +473,13 @@ final class Pane: ObservableObject {
         busy = true
         defer { if generation == ticket { busy = false } }
         let server = try Share(host: saved.host, share: saved.share, user: saved.user, password: password)
-        try await Share.checkAnswering(server.host)
-        guard generation == ticket else { return false }
-        try await server.backend.connect(share: server.name)
+        do {
+            try await Share.checkAnswering(server.host)
+            guard generation == ticket else { return false }
+            try await server.backend.connect(share: server.name)
+        } catch {
+            throw WiFiStatus.explain(error)
+        }
         guard generation == ticket else {
             try? await server.backend.disconnect()
             return false
@@ -700,14 +714,14 @@ struct ExplorerView: View {
     @StateObject private var first = Pane(label: "A")
     @StateObject private var second = Pane(label: "B")
     @StateObject private var tabs = ExtraTabs()
-    @ObservedObject private var smbSettings = SMBSettings.shared
-    @ObservedObject private var webdavSettings = WebDAVSettings.shared
     @ObservedObject private var usbBridge = USBBridgeService.shared
     @ObservedObject private var mediaSettings = MediaExportSettings.shared
     @ObservedObject private var wakeLock = ScreenWakeLock.shared
     @State private var workingWakeToken: UUID?
     @State private var showingSFTP = false
     @State private var showingUSB = false
+    @State private var choosingBackground = false
+    @ObservedObject private var appBackground = AppBackground.shared
     @StateObject private var transfers = TransferCenter()
     @StateObject private var bgOps = BackgroundOpCenter()
     @State private var picker: FilesPickerRequest?
@@ -735,6 +749,7 @@ struct ExplorerView: View {
     @AppStorage("tabMode") private var tabMode = false
     @AppStorage("activeTab") private var activeTab = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.scenePhase) private var scenePhase
     // A delete or rename that can still be undone for a few seconds.
     @State private var undoOffer: UndoOffer?
@@ -743,20 +758,27 @@ struct ExplorerView: View {
 
     var body: some View {
         GeometryReader { geo in
-            VStack(alignment: .leading, spacing: 8) {
+            // Build 59: everything is edge to edge with no gaps; glass over the chosen background.
+            VStack(alignment: .leading, spacing: 0) {
                 HStack {
                     Image(systemName: "rectangle.split.2x1.fill").foregroundStyle(Seaglass.accent)
                     Text("NewExplorer").font(.headline.weight(.semibold))
                     Spacer()
                     if working { ProgressView() }
-                    Button { showingUSB = true } label: {
-                        Image(systemName: USBBridgeStatusText.icon(usbConnected: usbBridge.connectedPeer != nil, wifiReady: usbBridge.wifiLinkReady))
+                    // Build 58: only shows how the PC is connected. PC Connection opens from the location menu.
+                    TimelineView(.periodic(from: .now, by: 3)) { context in
+                        let browsing = usbBridge.lastActivity.map { context.date.timeIntervalSince($0) < 8 } ?? false
+                        Image(systemName: USBBridgeStatusText.icon(usbConnected: usbBridge.connectedPeer != nil,
+                                                                   wifiReady: usbBridge.wifiLinkReady,
+                                                                   pcBrowsing: browsing))
                             .foregroundStyle(usbBridge.connectedPeer != nil || usbBridge.wifiLinkReady ? .green : .secondary)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
+                            .frame(minWidth: 32, minHeight: 44)
+                            .accessibilityLabel(USBBridgeStatusText.connectionLabel(usbPeer: usbBridge.connectedPeer?.pcName,
+                                                                                     wifiReady: usbBridge.wifiLinkReady,
+                                                                                     wifiPC: usbBridge.wifiLinkPCName,
+                                                                                     pcBrowsing: browsing))
+                            .accessibilityIdentifier("connection-status")
                     }
-                    .accessibilityLabel("PC Connection")
-                    .accessibilityIdentifier("usb-mode-button")
                     Button { tabMode.toggle() } label: {
                         Image(systemName: tabMode ? "rectangle.split.1x2" : "rectangle.on.rectangle")
                             .frame(minWidth: 44, minHeight: 44)
@@ -766,40 +788,23 @@ struct ExplorerView: View {
                     .accessibilityIdentifier("view-mode")
                     Menu {
                         Text("Version " + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""))
-                        Menu("SMB engine: \(smbSettings.engine.shortTitle)") {
-                            ForEach(SMBEngine.allCases) { option in
-                                Button {
-                                    smbSettings.engine = option
-                                } label: {
-                                    if smbSettings.engine == option {
-                                        Label(option.title, systemImage: "checkmark")
-                                    } else {
-                                        Text(option.title)
-                                    }
-                                }
-                                .accessibilityIdentifier("smb-engine-\(option.rawValue)")
-                            }
-                        }
-                        .accessibilityIdentifier("smb-engine-menu")
-                        Menu("WebDAV mode: \(webdavSettings.mode.shortTitle)") {
-                            ForEach(WebDAVTransportMode.allCases) { option in
-                                Button {
-                                    webdavSettings.mode = option
-                                } label: {
-                                    if webdavSettings.mode == option {
-                                        Label(option.title, systemImage: "checkmark")
-                                    } else {
-                                        Text(option.title)
-                                    }
-                                }
-                                .accessibilityIdentifier("webdav-mode-\(option.rawValue)")
-                            }
-                        }
-                        .accessibilityIdentifier("webdav-mode-menu")
                         Toggle("Convert HEIC photos to JPEG on Windows shares", isOn: $mediaSettings.convertHEICToJPEGForShares)
                             .accessibilityIdentifier("heic-to-jpeg-toggle")
                         Toggle("Keep screen awake during transfers", isOn: $wakeLock.enabled)
                             .accessibilityIdentifier("keep-screen-awake-toggle")
+                        Menu("Background", systemImage: "photo") {
+                            Picker("Background", selection: $appBackground.choice) {
+                                ForEach(BackgroundChoice.allCases.filter { $0 != .photo || appBackground.photo != nil }) { choice in
+                                    Text(choice.title).tag(choice)
+                                }
+                            }
+                            Button("Choose photo…", systemImage: "photo.on.rectangle") { choosingBackground = true }
+                                .accessibilityIdentifier("choose-background-photo")
+                            if appBackground.photo != nil {
+                                Button("Remove my photo", role: .destructive) { appBackground.removePhoto() }
+                            }
+                        }
+                        .accessibilityIdentifier("background-menu")
                         Button("Quick SFTP transfer…") { showingSFTP = true }
                         Button("Clear temporary transfer files") {
                             working = true
@@ -814,7 +819,9 @@ struct ExplorerView: View {
                 .padding(.leading, 14)
                 .padding(.trailing, 4)
                 .seaglassSurface()
-                .padding(.horizontal, 8)
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(Seaglass.hairline).frame(height: 0.5).allowsHitTesting(false)
+                }
                 // One layout for both modes: panes A and B stay the same views and only move and resize,
                 // so switching between two panes and tabs, and between tabs, springs smoothly with a tap.
                 // Both panes stay loaded, so each tab keeps its folder and scroll position. Inactive tabs move
@@ -826,7 +833,7 @@ struct ExplorerView: View {
                 .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.7), trigger: activeTab)
                 .sensoryFeedback(.impact(flexibility: .solid, intensity: 0.8), trigger: tabMode)
                 // Bars slide up from the bottom when they appear and slide away when they finish.
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 0) {
                     if let snapshot = usbBridge.pcTransfer { USBPCTransferBar(snapshot: snapshot).transition(Motion.bar(reduceMotion)) }
                     if bgOps.running { BackgroundOpBar(center: bgOps).transition(Motion.bar(reduceMotion)) }
                     if let offer = undoOffer {
@@ -838,7 +845,8 @@ struct ExplorerView: View {
                             Text(status)
                             Spacer()
                             Button("OK") { transferStatus = nil }
-                        }.font(.footnote).padding(.horizontal, 16).transition(Motion.bar(reduceMotion))
+                        }.font(.footnote).padding(.horizontal, 16).padding(.vertical, 8).seaglassSurface()
+                        .transition(Motion.bar(reduceMotion))
                     }
                     else if let shelf {
                         HStack {
@@ -847,7 +855,8 @@ struct ExplorerView: View {
                                 .contentTransition(.numericText())
                             Spacer()
                             Button("Clear") { self.shelf = nil }
-                        }.font(.footnote).padding(.horizontal, 16).transition(Motion.bar(reduceMotion))
+                        }.font(.footnote).padding(.horizontal, 16).padding(.vertical, 8).seaglassSurface()
+                        .transition(Motion.bar(reduceMotion))
                     }
                 }
                 .animation(Motion.spring(reduceMotion), value: usbBridge.pcTransfer != nil)
@@ -874,14 +883,22 @@ struct ExplorerView: View {
                         } label: {
                             Label(activeTab >= 2 ? "Tab " + String(activeTab + 1) : "Tabs", systemImage: "rectangle.on.rectangle")
                         }
-                    }.padding(.trailing, 10)
+                    }
+                    .padding(.trailing, 10)
+                    .padding(.vertical, 6)
+                    .seaglassSurface()
                 }
-            }.padding(.vertical, 6)
+                // Glass under the home indicator, so the last bar reaches the bottom edge.
+                Color.clear.frame(height: 0).background(Seaglass.glass(reduceTransparency))
+            }
         }
-        .background(Seaglass.canvas.ignoresSafeArea())
+        .background { SeaglassBackdrop() }
         .tint(Seaglass.accent)
+        .modifier(BackgroundPhotoPicker(isPresented: $choosingBackground))
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { expireUndo() }
+            // Build 58: back in the app, the link to a trusted PC starts again by itself.
+            if phase == .active { usbBridge.startTrustedLinkIfPossible() }
         }
         .onChange(of: working) { _, isWorking in
             if isWorking {
@@ -898,6 +915,12 @@ struct ExplorerView: View {
         .task {
             async let a: Void = first.start(); async let b: Void = second.start(); _ = await (a, b)
             panesStarted = true
+        }
+        .task {
+            // Build 58: a trusted PC is reached over Wi-Fi as soon as NewExplorer opens (the Wi-Fi
+            // check gets a moment to learn the network first).
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            usbBridge.startTrustedLinkIfPossible()
         }
         // A Shortcut or Siri asked to open a favorite location: it opens in the pane in front once the panes are ready.
         .onChange(of: panesStarted) { _, _ in openShortcutRequest() }
@@ -1044,12 +1067,23 @@ struct ExplorerView: View {
         // accessibilityHidden: on iOS 26 SwiftUI, transitioning those modifiers from hidden to
         // visible re-wraps icon-only Buttons around orphaned child Images (parent == nil),
         // breaking hit-testing on the active tab.
-        let place: CGRect = Self.paneFrame(index: index, active: activeTab, tabMode: tabMode, size: size)
+        let place: CGRect = Self.paneFrame(index: index, active: activeTab, tabMode: tabMode, size: size, gap: Self.paneGap)
+        let sideBySide = size.width > size.height
         return pane(model, label: label)
             .frame(width: place.width, height: place.height)
+            // Build 59: panes touch; a hairline marks where pane B starts.
+            .overlay(alignment: sideBySide ? .leading : .top) {
+                if index == 1 && !tabMode {
+                    Rectangle().fill(Seaglass.hairline)
+                        .frame(width: sideBySide ? 0.5 : nil, height: sideBySide ? nil : 0.5)
+                        .allowsHitTesting(false)
+                }
+            }
             .offset(x: place.minX, y: place.minY)
     }
 
+    /// Build 59: no space between the panes.
+    nonisolated static let paneGap: CGFloat = 0
     /// Where a pane sits. With two panes, A and B share the screen (side by side when it is wide,
     /// one above the other otherwise); in tab mode each tab fills it, with earlier tabs off to the
     /// left and later ones off to the right.
@@ -1573,7 +1607,6 @@ struct UndoBar: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .seaglassSurface()
-        .padding(.horizontal, 8)
         .sensoryFeedback(.impact(weight: .light), trigger: offer.id)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("undo-bar")
@@ -1639,12 +1672,17 @@ struct PaneView: View {
     @ObservedObject var recents = RecentFiles.shared
     @ObservedObject var layouts = PaneLayouts.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var dropTargeted = false
+    /// Build 63: the search box gives up the keyboard after Search, on a scroll and on a tap in the list.
+    @FocusState private var searchFocused: Bool
     @State private var connecting = false
     @State private var prefill: SavedShare?
     @State private var connectingSFTP = false
     @State private var sftpPrefill: SavedSFTPServer?
     @State private var connectingWebDAV = false
+    /// Build 58: the connect sheet opens as "Add a PC" or as "WebDAV server".
+    @State private var webdavPCMode = true
     @State private var webdavPrefill: SavedWebDAVServer?
     @State private var viewing: ViewerRequest?
     @State private var viewerOutcome: ViewerOutcome?
@@ -1688,6 +1726,16 @@ struct PaneView: View {
     // The folder a search result is in; nil for rows of this folder.
     private func home(_ row: Entry) -> Location? { pane.found == nil ? nil : pane.homes[row.id] }
     private func base(_ row: Entry) -> Location { home(row) ?? pane.location }
+    // Build 61: pictures on a PC share, an SFTP server or in an archive get a thumbnail made from a copy of the file.
+    private func fetchedThumbnail(_ row: Entry) -> FetchedThumbnailSource? {
+        guard !row.isFolder, !row.inCloud, ImageFileThumbnail.isPicture(row.name),
+              let bytes = row.bytes, bytes > 0, bytes <= FetchedThumbnailSource.maxBytes else { return nil }
+        let origin = base(row)
+        switch origin {
+        case .share, .sftp, .archive: return FetchedThumbnailSource(origin: origin, place: origin.addressText)
+        default: return nil
+        }
+    }
     // In a NewExplorer Companion folder on a PC, the PC makes the thumbnails.
     private func remoteThumbnail(_ row: Entry) -> RemoteThumbnailSource? {
         guard !row.isFolder, case let .webdav(session, folder) = base(row), session.capabilities.supportsThumbnails else { return nil }
@@ -1809,21 +1857,60 @@ struct PaneView: View {
             .accessibilityIdentifier("browse-files-" + label)
         Button("Open Photos", systemImage: "photo.on.rectangle") { open(.photos(nil)) }
             .accessibilityIdentifier("open-photos-" + label)
-        Button("Connect to Windows", systemImage: "network") { prefill = nil; connecting = true }
-            .accessibilityIdentifier("connect-windows-" + label)
-        Button("Connect to SFTP / SSH", systemImage: "server.rack") { sftpPrefill = nil; connectingSFTP = true }
-            .accessibilityIdentifier("connect-sftp-" + label)
-        Button("Connect to WebDAV / Companion", systemImage: "globe") { webdavPrefill = nil; connectingWebDAV = true }
-            .accessibilityIdentifier("connect-webdav-" + label)
-        Button("Connect via USB Cable", systemImage: "cable.connector") { openUSB() }
+        // Same rows as the menu's PC section and "Other connections"; the network share row stays
+        // near the top so it shows without scrolling in a half-height pane.
+        otherConnectionChoices
+        pcChoices
+    }
+
+    // MARK: Build 58: one PC section, the rest under "Other connections"
+
+    /// Saved NewExplorer Companion PCs.
+    private var savedPCs: [SavedWebDAVServer] { webdavServers.all.filter(\.isCompanion) }
+
+    /// Saved plain WebDAV servers.
+    private var savedWebDAVOnly: [SavedWebDAVServer] { webdavServers.all.filter { !$0.isCompanion } }
+
+    /// Saved Windows shares, without the ones on a PC that is already saved as a PC
+    /// (the same PC once as "MSI" and once as "MSI/shared" was confusing). They stay saved.
+    private var otherShares: [SavedShare] {
+        var pcNames = Set<String>()
+        for pc in savedPCs {
+            if let host = URL(string: pc.urlString)?.host?.lowercased() { pcNames.insert(host) }
+            pcNames.insert(pc.title.lowercased())
+        }
+        return shares.all.filter { share in
+            !pcNames.contains(share.host.lowercased()) && !pcNames.contains((share.name ?? "").lowercased())
+        }
+    }
+
+    private func addPC() { webdavPrefill = nil; webdavPCMode = true; connectingWebDAV = true }
+
+    @ViewBuilder private var pcChoices: some View {
+        ForEach(savedPCs) { item in
+            Button(item.title, systemImage: "laptopcomputer") { connectSavedWebDAV(item) }
+                .accessibilityIdentifier("saved-pc-" + label)
+        }
+        Button("PC Connection", systemImage: "cable.connector") { openUSB() }
             .accessibilityIdentifier("connect-usb-" + label)
-        ForEach(shares.all) { item in
+        Button("Add a PC", systemImage: "qrcode.viewfinder") { addPC() }
+            .accessibilityIdentifier("add-pc-" + label)
+    }
+
+    @ViewBuilder private var otherConnectionChoices: some View {
+        Button("Network share (SMB)", systemImage: "network") { prefill = nil; connecting = true }
+            .accessibilityIdentifier("connect-windows-" + label)
+        Button("SFTP / SSH", systemImage: "server.rack") { sftpPrefill = nil; connectingSFTP = true }
+            .accessibilityIdentifier("connect-sftp-" + label)
+        Button("WebDAV server", systemImage: "globe") { webdavPrefill = nil; webdavPCMode = false; connectingWebDAV = true }
+            .accessibilityIdentifier("connect-webdav-" + label)
+        ForEach(otherShares) { item in
             Button(item.title, systemImage: "externaldrive.connected.to.line.below") { connectSaved(item) }
         }
         ForEach(sftpServers.all) { item in
             Button(item.title, systemImage: "server.rack") { connectSavedSFTP(item) }
         }
-        ForEach(webdavServers.all) { item in
+        ForEach(savedWebDAVOnly) { item in
             Button(item.title, systemImage: "globe") { connectSavedWebDAV(item) }
         }
     }
@@ -1872,15 +1959,10 @@ struct PaneView: View {
                         }
                         Button("Open Photos", systemImage: "photo.on.rectangle") { open(.photos(nil)) }
                             .accessibilityIdentifier("open-photos-" + label)
-                        Button("Connect to Windows", systemImage: "network") { prefill = nil; connecting = true }
-                            .accessibilityIdentifier("connect-windows-" + label)
-                        Button("Connect to SFTP / SSH", systemImage: "server.rack") { sftpPrefill = nil; connectingSFTP = true }
-                            .accessibilityIdentifier("connect-sftp-" + label)
-                        Button("Connect to WebDAV / Companion", systemImage: "globe") { webdavPrefill = nil; connectingWebDAV = true }
-                            .accessibilityIdentifier("connect-webdav-" + label)
-                        Button("Connect via USB Cable", systemImage: "cable.connector") { openUSB() }
-                            .accessibilityIdentifier("connect-usb-" + label)
                     }
+                    Section("PC") { pcChoices }
+                    Menu("Other connections", systemImage: "network") { otherConnectionChoices }
+                        .accessibilityIdentifier("other-connections-" + label)
                     Section {
                         Button("App files", systemImage: "iphone") { open(.appFiles) }
                         if let name = pane.savedFolderName {
@@ -1918,19 +2000,6 @@ struct PaneView: View {
                         }
                         .accessibilityIdentifier("recent-files-" + label)
                     }
-                    if !shares.all.isEmpty || !sftpServers.all.isEmpty || !webdavServers.all.isEmpty {
-                        Section {
-                            ForEach(shares.all) { item in
-                                Button(item.title, systemImage: "externaldrive.connected.to.line.below") { connectSaved(item) }
-                            }
-                            ForEach(sftpServers.all) { item in
-                                Button(item.title, systemImage: "server.rack") { connectSavedSFTP(item) }
-                            }
-                            ForEach(webdavServers.all) { item in
-                                Button(item.title, systemImage: "globe") { connectSavedWebDAV(item) }
-                            }
-                        }
-                    }
                 } label: {
                     // A bigger icon with a visible border, so it reads as a button.
                     HStack(spacing: 3) {
@@ -1938,10 +2007,12 @@ struct PaneView: View {
                         Text(label).font(.caption2.weight(.bold)).monospacedDigit()
                         Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Seaglass.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-                    .contentShape(RoundedRectangle(cornerRadius: 8))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    // Build 59: a solid button, like the mockup.
+                    .foregroundStyle(Seaglass.onAccent)
+                    .background(Seaglass.accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .menuOrder(.fixed)
                 .accessibilityLabel("Pane \(label) location").accessibilityValue(pane.location.title)
@@ -1987,6 +2058,17 @@ struct PaneView: View {
                         set: { layouts.setGrid($0, for: label) }
                     ))
                     .accessibilityIdentifier("grid-view-" + label)
+                    if grid {
+                        Menu {
+                            ForEach(Array(PaneLayouts.columnRange), id: \.self) { count in
+                                Button { setGridColumns(count) } label: {
+                                    if count == gridColumns { Label("\(count) per row", systemImage: "checkmark") }
+                                    else { Text("\(count) per row") }
+                                }.accessibilityIdentifier("grid-size-\(count)-" + label)
+                            }
+                        } label: { Label("Grid size", systemImage: "square.grid.2x2") }
+                        .accessibilityIdentifier("grid-size-" + label)
+                    }
                     if !photosTop {
                         Menu {
                             ForEach(pane.sortKeys, id: \.self) { key in
@@ -2059,9 +2141,20 @@ struct PaneView: View {
             .background(Seaglass.accent.opacity(0.055))
             Divider()
             HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                // Build 61: a darker, bolder magnifier and a visible border make the search box easy to find.
+                Image(systemName: "magnifyingglass").fontWeight(.semibold).foregroundStyle(.primary)
                 TextField("Search this location", text: $pane.query)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .focused($searchFocused)
+                    .submitLabel(.search)
+                    .onSubmit { searchFocused = false }
+                // Build 63: a button beside the box puts the keyboard away (a tap gesture on the list stopped its buttons working).
+                if searchFocused {
+                    Button { searchFocused = false } label: { Image(systemName: "keyboard.chevron.compact.down") }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Hide keyboard")
+                        .accessibilityIdentifier("hide-keyboard-" + label)
+                }
                 if !pane.query.isEmpty { Button { pane.query = "" } label: { Image(systemName: "xmark.circle.fill") } }
                 if DeepSearch.supports(pane.location) {
                     Button { pane.deepSearch.toggle() } label: {
@@ -2078,11 +2171,13 @@ struct PaneView: View {
                             .foregroundStyle(pane.contentSearch ? Color.accentColor : Color.secondary)
                     }
                     .buttonStyle(.borderless)
-                    .accessibilityLabel("Search inside text files")
+                    .accessibilityLabel("Search inside files and pictures")
                     .accessibilityValue(pane.contentSearch ? "On" : "Off")
                     .accessibilityIdentifier("content-search-" + label)
                 }
-            }.font(.subheadline).padding(.horizontal, 12).padding(.vertical, 6)
+            }.font(.subheadline).padding(.horizontal, 10).padding(.vertical, 6)
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.28), lineWidth: 1))
+            .padding(.horizontal, 8).padding(.vertical, 4)
             if pane.busy { Spacer(); ProgressView(); Spacer() }
             else if let message = pane.message {
                 List {
@@ -2114,7 +2209,7 @@ struct PaneView: View {
                         if let place = currentPlace, pane.found == nil { placeHeader(place) }
                         if pane.searching {
                             HStack {
-                                Text(pane.contentSearch ? "Searching files and contents…" : "Searching subfolders…")
+                                Text(pane.contentSearch ? "Searching files, contents and pictures…" : "Searching subfolders…")
                                 Spacer()
                                 ProgressView()
                             }.font(.footnote).foregroundStyle(.secondary)
@@ -2129,7 +2224,7 @@ struct PaneView: View {
                             ForEach(gridChunks) { chunk in
                                 HStack(alignment: .top, spacing: 8) {
                                     ForEach(chunk.rows) { row in cell(row) }
-                                    ForEach(0..<(Self.gridColumns - chunk.rows.count), id: \.self) { _ in
+                                    ForEach(0..<max(0, gridColumns - chunk.rows.count), id: \.self) { _ in
                                         Color.clear.frame(maxWidth: .infinity)
                                     }
                                 }
@@ -2165,7 +2260,15 @@ struct PaneView: View {
                     .refreshable { await pane.reload() }
                     .animation(Motion.quick(reduceMotion), value: pane.selecting)
                     .animation(Motion.quick(reduceMotion), value: grid)
+                    .animation(Motion.quick(reduceMotion), value: gridColumns)
+                    // Build 61: pinch the grid to change how many tiles fit in a row.
+                    .simultaneousGesture(MagnifyGesture().onEnded { value in
+                        guard grid else { return }
+                        if value.magnification > 1.15 { setGridColumns(gridColumns - 1) }
+                        else if value.magnification < 0.87 { setGridColumns(gridColumns + 1) }
+                    })
                     .sensoryFeedback(.selection, trigger: pane.marked)
+                    .scrollDismissesKeyboard(.immediately)
                     .onAppear { restoreScroll(using: proxy) }
                     .onChange(of: pane.pendingScrollTarget) { _, _ in restoreScroll(using: proxy) }
                     .onDisappear { highlightTask?.cancel() }
@@ -2212,17 +2315,16 @@ struct PaneView: View {
     private var framedPane: some View {
         paneStack
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Seaglass.panel)
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay { RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.primary.opacity(0.10)).allowsHitTesting(false) }
+        // Build 59: the pane is edge-to-edge glass, with no rounded card or gap around it.
+        .background(Seaglass.glass(reduceTransparency))
+        .clipped()
         .overlay {
             if dropTargeted {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                Rectangle()
                     .strokeBorder(Seaglass.accent, lineWidth: 2)
                     .allowsHitTesting(false)
             }
         }
-        .padding(.horizontal, 6)
         // A folder's rows fade in once loaded, instead of appearing all at once.
         .animation(Motion.quick(reduceMotion), value: pane.busy)
         // Rows dragged from the other pane are sent here, like Send to.
@@ -2324,7 +2426,7 @@ struct PaneView: View {
             }
         }
         .sheet(isPresented: $connectingWebDAV) {
-            WebDAVConnectionSheet(prefill: webdavPrefill) { session in
+            WebDAVConnectionSheet(prefill: webdavPrefill, pcMode: webdavPCMode) { session in
                 open(.webdav(session, "/"))
             }
         }
@@ -2335,16 +2437,20 @@ struct PaneView: View {
 
     // MARK: Rows, grid cells, swipe actions, drag and drop
 
-    static let gridColumns = 3
     private var grid: Bool { layouts.isGrid(label) }
+    private var gridColumns: Int { layouts.columns(label) }
+    // The tile follows the number per row: 3 per row keeps the old size.
+    private var gridSide: CGFloat { Thumbnail.gridTile(columns: gridColumns) }
+    private func setGridColumns(_ count: Int) { layouts.setColumns(count, for: label) }
     private struct GridChunk: Identifiable {
         let id: String
         let rows: [Entry]
     }
     private var gridChunks: [GridChunk] {
         let rows = pane.listed
-        return stride(from: 0, to: rows.count, by: Self.gridColumns).map { start in
-            let part = Array(rows[start..<min(start + Self.gridColumns, rows.count)])
+        let columns = gridColumns
+        return stride(from: 0, to: rows.count, by: columns).map { start in
+            let part = Array(rows[start..<min(start + columns, rows.count)])
             return GridChunk(id: part[0].id, rows: part)
         }
     }
@@ -2354,7 +2460,7 @@ struct PaneView: View {
     }
     @ViewBuilder private func thumbnail(_ row: Entry, side: CGFloat) -> some View {
         if row.isPhoto { PhotoThumbnail(id: row.id, name: row.name, side: side) }
-        else { FileThumbnail(row: row, url: row.isFolder ? nil : base(row).fileURL(for: row), remote: remoteThumbnail(row), side: side) }
+        else { FileThumbnail(row: row, url: row.isFolder ? nil : base(row).fileURL(for: row), remote: remoteThumbnail(row), fetched: fetchedThumbnail(row), side: side) }
     }
     // The viewer zooms out of this thumbnail and back into it.
     private func zoomThumbnail(_ row: Entry, side: CGFloat) -> some View {
@@ -2402,7 +2508,7 @@ struct PaneView: View {
         Button { tap(row) } label: {
             VStack(spacing: 6) {
                 ZStack(alignment: .topTrailing) {
-                    zoomThumbnail(row, side: Thumbnail.gridSide)
+                    zoomThumbnail(row, side: gridSide)
                     if pane.selecting && selectable(row) {
                         Image(systemName: pane.marked.contains(row.id) ? "checkmark.circle.fill" : "circle")
                             .font(.title3)

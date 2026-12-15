@@ -5,7 +5,6 @@ import Photos
 struct ConnectionView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var saved = SavedShares.shared
-    @ObservedObject private var smbSettings = SMBSettings.shared
     @StateObject private var finder = DeviceFinder()
     @State private var host: String
     @State private var share: String
@@ -93,16 +92,6 @@ struct ConnectionView: View {
                 } footer: {
                     Text("Use the account password for the shared folder. Your Windows Hello PIN is for signing in on the laptop. A remembered password is kept in this iPhone’s Keychain.")
                 }
-                Section {
-                    Picker("Transfer engine", selection: $smbSettings.engine) {
-                        ForEach(SMBEngine.allCases) { option in
-                            Text(option.title).tag(option)
-                        }
-                    }
-                    .accessibilityIdentifier("smb-engine-picker")
-                } header: { Text("Transfer speed") } footer: {
-                    Text(smbSettings.engine.detail)
-                }
                 if let error { Text(error).foregroundStyle(.red) }
                 Button { connect() } label: { if busy { ProgressView() } else { Text("Connect") } }
                     .disabled(busy || host.isEmpty || share.isEmpty || user.isEmpty)
@@ -156,7 +145,7 @@ struct ConnectionView: View {
                 connected(server)
                 dismiss()
             } catch {
-                if !Task.isCancelled { self.error = error.localizedDescription }
+                if !Task.isCancelled { self.error = WiFiStatus.explain(error).localizedDescription }
             }
         }
     }
@@ -677,7 +666,6 @@ struct ShareSpeedRequest: Identifiable {
 struct ShareSpeedSheet: View {
     let request: ShareSpeedRequest
     @Environment(\.dismiss) private var dismiss
-    @ObservedObject private var smbSettings = SMBSettings.shared
     @State private var size = 32
     @State private var compareReadSizes = false
     @State private var running = false
@@ -730,15 +718,6 @@ struct ShareSpeedSheet: View {
                     LabeledContent("Folder", value: request.server.name + request.path)
                 }
                 Section {
-                    Picker("SMB engine", selection: $smbSettings.engine) {
-                        ForEach(SMBEngine.allCases) { option in
-                            Text(option.title).tag(option)
-                        }
-                    }
-                    .disabled(running || lanTask != nil)
-                    .accessibilityIdentifier("speed-smb-engine-picker")
-                    Text(smbSettings.engine.detail)
-                        .font(.footnote).foregroundStyle(.secondary)
                     Picker("Test size", selection: $size) {
                         ForEach([16, 32, 64, 128], id: \.self) { Text("\($0) MiB").tag($0) }
                     }.disabled(running || lanTask != nil)

@@ -1,4 +1,4 @@
-//! NewExplorer Companion v1.0.56 — Zero-CLI Wired USB + Fast LAN Companion for NewExplorer.
+//! NewExplorer Companion v1.0.70 — Zero-CLI Wired USB + Fast LAN Companion for NewExplorer.
 //!
 //! Double-click `newexplorer-companion.exe` on Windows (no CMD/PowerShell needed!):
 //!   - Runs quietly in the Windows System Tray and opens a standalone WebView2 desktop window.
@@ -17,12 +17,22 @@ mod crypto;
 mod fs_ops;
 mod jobs;
 mod nxlog;
+mod ocr;
+mod archive;
+mod iso9660;
+mod viewer;
+mod model3d;
+mod gcode;
+mod threemf;
+mod dxf;
+mod tools;
 mod pc_files;
 mod phone_tunnel;
 mod protocol;
 mod self_update;
 mod server;
 mod thumbs;
+mod filethumbs;
 mod tls;
 mod usb_bridge;
 mod usbmux;
@@ -95,8 +105,30 @@ fn detect_hostname() -> String {
     "Windows-PC".to_string()
 }
 
+/// Build 63: a failure on one connection's thread is written to companion.log (what failed and
+/// where), and only that thread ends. Before, the whole engine stopped without a word.
+fn install_panic_log() {
+    std::panic::set_hook(Box::new(|info| {
+        let what = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown error".to_string());
+        let place = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("worker");
+        nxlog::log(&format!("Error on {name} thread at {place}: {what}"));
+    }));
+}
+
 fn main() {
+    install_panic_log();
     let args: Vec<String> = env::args().skip(1).collect();
+    // Build 57: started with administrator rights only to swap in an update from the iPhone.
+    if args.first().map(String::as_str) == Some(self_update::APPLY_UPDATE_ARG) {
+        process::exit(self_update::apply_update_main(&args[1..]));
+    }
     let mut root: Option<PathBuf> = None;
     let mut bind = "0.0.0.0".to_string();
     let mut port: Option<u16> = None;
@@ -285,6 +317,7 @@ fn main() {
     // double-clicking the .exe simply opens the desktop dashboard and exits cleanly.
     if gui_tray_mode {
         nxlog::log(&format!("start v{COMPANION_VERSION} (dashboard port {chosen_ui_port}, background {background})"));
+        let _ = fs::remove_file(nxlog::path().with_file_name("engine-quit"));
     }
     if gui_tray_mode && is_existing_instance_running(chosen_ui_port) {
         nxlog::log("another engine already answers on the dashboard port, so this one exits");
@@ -341,6 +374,7 @@ fn main() {
     };
     let phone_transfers: server::SharedPhoneTransfers = Default::default();
     let phone_tunnels = phone_tunnel::PhoneTunnels::new();
+    phone_tunnels.use_key_store(tls::default_dir(&cfg_path).join("trusted-phones.json"));
     // HTTPS for Wi-Fi, with a certificate kept beside the settings so its fingerprint stays the same.
     let tls = match tls::CompanionTls::load_or_create(&tls::default_dir(&cfg_path)) {
         Ok(t) => Some(Arc::new(t)),
@@ -485,6 +519,9 @@ fn main() {
             }
             let bridge_stop = b.shutdown_handle();
             windows_tray::run_tray_loop(ui_url, bridge_stop.clone());
+            // Build 63: tells the window that the engine stopped on purpose (Quit, or an update),
+            // so it doesn't start it again.
+            let _ = fs::write(nxlog::path().with_file_name("engine-quit"), b"quit");
             bridge_stop.store(true, std::sync::atomic::Ordering::SeqCst);
             dav_shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
             return;

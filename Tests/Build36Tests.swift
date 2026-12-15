@@ -171,16 +171,13 @@ final class Build36Tests: XCTestCase {
         }
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        XCTAssertEqual(SMBSettings.currentEngine(defaults: defaults), .pipelined)
+        // Build 58: the Rust engine is the only SMB engine, whatever was saved before.
+        XCTAssertEqual(SMBSettings.currentEngine(defaults: defaults), .rust)
         let settings = SMBSettings(defaults: defaults)
-        settings.engine = .rust
+        XCTAssertEqual(settings.engine, .rust)
+        settings.engine = .legacy
         XCTAssertEqual(SMBSettings.currentEngine(defaults: defaults), .rust)
         XCTAssertEqual(SMBSettings(defaults: defaults).engine, .rust)
-
-        settings.engine = .legacy
-        XCTAssertEqual(SMBSettings.currentEngine(defaults: defaults), .legacy)
-        settings.engine = .pipelined
-        XCTAssertEqual(SMBSettings.currentEngine(defaults: defaults), .pipelined)
     }
 
     func testRustSMBEngineVersionAndHandleLifecycle() async throws {

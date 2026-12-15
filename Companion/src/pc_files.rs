@@ -17,6 +17,7 @@ use crate::crypto::{Crc32, Sha256};
 use crate::jobs::{Choice, Conflict, Job, SharedJobs};
 use crate::protocol::{stream_request_body, HttpRequestHead};
 
+#[derive(Debug)]
 pub struct Reply {
     pub code: u16,
     pub content_type: &'static str,
@@ -24,26 +25,42 @@ pub struct Reply {
 }
 
 impl Reply {
-    fn json(v: Value) -> Self {
+    pub(crate) fn json(v: Value) -> Self {
         Reply { code: 200, content_type: "application/json; charset=utf-8", body: v.to_string().into_bytes() }
     }
-    fn err(code: u16, msg: impl Into<String>) -> Self {
+    pub(crate) fn err(code: u16, msg: impl Into<String>) -> Self {
         Reply { code, content_type: "text/plain; charset=utf-8", body: msg.into().into_bytes() }
     }
     pub fn reason(&self) -> &'static str {
         match self.code {
             200 => "OK",
+            206 => "Partial Content",
             400 => "Bad Request",
+            401 => "Unauthorized",
             403 => "Forbidden",
             404 => "Not Found",
             409 => "Conflict",
             415 => "Unsupported Media Type",
+            416 => "Range Not Satisfiable",
             _ => "Internal Server Error",
         }
     }
 }
 
-fn io_reply(e: io::Error, what: &str) -> Reply {
+/// The project's page, opened from Settings > About (build 60). The page can only open this one address.
+pub const REPO_URL: &str = "https://github.com/amine-builds/Newexplorer";
+
+pub fn open_repo_page() -> Reply {
+    #[cfg(windows)]
+    {
+        if !win::open(Path::new(REPO_URL)) {
+            return Reply::err(500, "Windows couldn't open your web browser.");
+        }
+    }
+    Reply::json(json!({ "ok": true, "url": REPO_URL }))
+}
+
+pub(crate) fn io_reply(e: io::Error, what: &str) -> Reply {
     let msg = match e.kind() {
         io::ErrorKind::NotFound => format!("{what}: it isn't there any more."),
         io::ErrorKind::PermissionDenied => format!("{what}: Windows doesn't allow it here."),
@@ -66,7 +83,7 @@ pub fn epoch(t: io::Result<SystemTime>) -> f64 {
         .unwrap_or(0.0)
 }
 
-fn shown(p: &Path) -> String {
+pub(crate) fn shown(p: &Path) -> String {
     strip_verbatim_prefix(p)
 }
 
@@ -119,7 +136,7 @@ fn media_folders() -> Vec<PathBuf> {
 /// keeps old link folders in Documents and the user folder, marked hidden and system, and refuses
 /// to open them by those names on purpose; Explorer hides them. "My Music", "My Pictures" and
 /// "My Videos" still show, and open the real folder they point to (build 56).
-fn entry_hidden(path: &Path, meta: &fs::Metadata, name: &str) -> bool {
+pub(crate) fn entry_hidden(path: &Path, meta: &fs::Metadata, name: &str) -> bool {
     let own_hidden = fs::symlink_metadata(path).map(|own| is_hidden(&own, name)).unwrap_or(false);
     if own_hidden {
         if let Some(target) = link_folder_target(path, meta) {
@@ -133,7 +150,7 @@ fn entry_hidden(path: &Path, meta: &fs::Metadata, name: &str) -> bool {
 }
 
 /// Our own half-copied files: never listed.
-fn is_temp(name: &str) -> bool {
+pub(crate) fn is_temp(name: &str) -> bool {
     name.starts_with(".NX-")
 }
 
@@ -156,15 +173,15 @@ fn entry_json(path: &Path, meta: &fs::Metadata) -> Value {
     v
 }
 
-fn arg<'a>(head: &'a HttpRequestHead, k: &str) -> &'a str {
+pub(crate) fn arg<'a>(head: &'a HttpRequestHead, k: &str) -> &'a str {
     head.query.get(k).map(|s| s.as_str()).unwrap_or("")
 }
 
-fn body_json(body: &[u8]) -> Option<Value> {
+pub(crate) fn body_json(body: &[u8]) -> Option<Value> {
     serde_json::from_slice(body).ok()
 }
 
-fn str_list(v: &Value, k: &str) -> Vec<String> {
+pub(crate) fn str_list(v: &Value, k: &str) -> Vec<String> {
     v.get(k)
         .and_then(|a| a.as_array())
         .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
@@ -363,7 +380,8 @@ fn list_json(dir: &Path, hidden: bool) -> io::Result<Value> {
     Ok(json!({ "path": shown(dir), "parent": parent, "items": items }))
 }
 
-fn search_json(dir: &Path, q: &str, sub: bool, hidden: bool) -> Value {
+// Build 61: with `ocr`, pictures whose names don't match are also read for text (see ocr.rs).
+fn search_json(dir: &Path, q: &str, sub: bool, hidden: bool, mut ocr: Option<&mut crate::ocr::Pass>) -> Value {
     let needle = q.to_lowercase();
     let mut results = Vec::new();
     let mut queue = std::collections::VecDeque::from([dir.to_path_buf()]);
@@ -382,9 +400,17 @@ fn search_json(dir: &Path, q: &str, sub: bool, hidden: bool) -> Value {
             if !hidden && entry_hidden(&path, &meta, &name) {
                 continue;
             }
-            if name.to_lowercase().contains(&needle) {
+            let by_name = name.to_lowercase().contains(&needle);
+            let by_text = !by_name
+                && ft.is_file()
+                && crate::ocr::is_picture(&name)
+                && ocr.as_mut().is_some_and(|pass| pass.matches(&path, &meta, &needle));
+            if by_name || by_text {
                 let mut v = entry_json(&path, &meta);
                 v["note"] = json!(shown(&d));
+                if by_text {
+                    v["ocr"] = json!(true);
+                }
                 results.push(v);
                 if results.len() >= 500 {
                     truncated = true;
@@ -395,12 +421,21 @@ fn search_json(dir: &Path, q: &str, sub: bool, hidden: bool) -> Value {
                 queue.push_back(path);
             }
         }
-        if truncated || started.elapsed() > Duration::from_secs(20) {
+        let limit = Duration::from_secs(if ocr.is_some() { 60 } else { 20 });
+        if truncated || started.elapsed() > limit {
             truncated = truncated || !queue.is_empty();
             break;
         }
     }
-    json!({ "items": results, "truncated": truncated })
+    let mut out = json!({ "items": results, "truncated": truncated });
+    if let Some(pass) = ocr {
+        pass.finish();
+        out["unread"] = json!(pass.unread);
+        if let Some(why) = &pass.unavailable {
+            out["ocr_error"] = json!(why);
+        }
+    }
+    out
 }
 
 // MARK: - Info and checksums
@@ -1103,7 +1138,7 @@ pub fn worth_deflating(name: &str) -> bool {
     !matches!(ext.as_str(), "zip" | "7z" | "rar" | "gz" | "jpg" | "jpeg" | "heic" | "png" | "gif" | "webp" | "mp4" | "mov" | "m4v" | "mp3" | "m4a" | "aac" | "mkv" | "avi" | "docx" | "xlsx" | "pptx")
 }
 
-fn stop_err() -> io::Error {
+pub(crate) fn stop_err() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "Cancelled")
 }
 
@@ -1248,7 +1283,7 @@ fn cp437(b: u8) -> char {
 }
 
 /// A path inside the ZIP made safe: no drive letters, no "..", no reserved names.
-fn safe_parts(name: &str) -> Option<Vec<String>> {
+pub(crate) fn safe_parts(name: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     for part in name.replace('\\', "/").split('/') {
         if part.is_empty() || part == "." {
@@ -1262,7 +1297,7 @@ fn safe_parts(name: &str) -> Option<Vec<String>> {
     (!out.is_empty()).then_some(out)
 }
 
-fn dos_to_system(time: u16, date: u16) -> Option<SystemTime> {
+pub(crate) fn dos_to_system(time: u16, date: u16) -> Option<SystemTime> {
     let y = 1980 + (date >> 9) as i64;
     let m = ((date >> 5) & 0xF) as i64;
     let d = (date & 0x1F) as i64;
@@ -1378,8 +1413,20 @@ pub fn route(head: &HttpRequestHead, body: &[u8], jobs: &SharedJobs) -> Reply {
         Ok(v) => Reply::json(v),
         Err(e) => e,
     };
+    if sub.starts_with("archive/") || sub.starts_with("iso/") {
+        return crate::archive::route(head.method.as_str(), sub, head, body, jobs);
+    }
+    // Build 66: OpenSCAD presets, saving the Customizer's values, and export.
+    if sub.starts_with("scad/") {
+        return crate::model3d::scad_route(head.method.as_str(), sub, body);
+    }
     match (head.method.as_str(), sub) {
         ("GET", "roots") => Reply::json(roots_json()),
+        ("GET", "compare") => ok(crate::tools::compare(Path::new(arg(head, "a")), Path::new(arg(head, "b")), Duration::from_secs(30))),
+        ("POST", "duplicates") => {
+            let v = b();
+            ok(crate::tools::start_duplicates(jobs, bpath(&v, "path")))
+        }
         ("GET", "list") => match list_json(&path(), arg(head, "hidden") == "1") {
             Ok(v) => Reply::json(v),
             Err(e) => io_reply(e, "Couldn't open the folder"),
@@ -1389,7 +1436,13 @@ pub fn route(head: &HttpRequestHead, body: &[u8], jobs: &SharedJobs) -> Reply {
             if q.is_empty() {
                 return Reply::err(400, "Type something to search for.");
             }
-            Reply::json(search_json(&path(), q, arg(head, "sub") != "0", arg(head, "hidden") == "1"))
+            let (sub, hidden) = (arg(head, "sub") != "0", arg(head, "hidden") == "1");
+            if arg(head, "ocr") == "1" {
+                let read = crate::ocr::read_text;
+                let mut pass = crate::ocr::Pass::new(&read, crate::ocr::shared_cache(), crate::ocr::BUDGET);
+                return Reply::json(search_json(&path(), q, sub, hidden, Some(&mut pass)));
+            }
+            Reply::json(search_json(&path(), q, sub, hidden, None))
         }
         ("GET", "info") => match info_json(&path()) {
             Ok(v) => Reply::json(v),
@@ -1401,7 +1454,7 @@ pub fn route(head: &HttpRequestHead, body: &[u8], jobs: &SharedJobs) -> Reply {
         },
         ("GET", "thumb") => {
             let px = crate::thumbs::clamp_px(arg(head, "px").parse().ok());
-            match crate::thumbs::thumbnail_jpeg(&path(), px) {
+            match crate::filethumbs::thumbnail(&path(), px) {
                 Ok(jpeg) => Reply { code: 200, content_type: "image/jpeg", body: jpeg },
                 Err(e) => Reply::err(404, e.to_string()),
             }
@@ -1421,6 +1474,15 @@ pub fn route(head: &HttpRequestHead, body: &[u8], jobs: &SharedJobs) -> Reply {
                 return Reply::err(400, "Nothing was selected.");
             }
             ok(delete(&paths, v.get("permanent").and_then(|x| x.as_bool()).unwrap_or(false)))
+        }
+        // Build 67: Settings > About shows where companion.log is and opens its folder.
+        ("GET", "log-path") => Reply::json(json!({ "path": crate::nxlog::path().display().to_string() })),
+        ("POST", "open-logs") => {
+            let file = crate::nxlog::path();
+            if fs::metadata(&file).is_err() {
+                crate::nxlog::log("Log folder opened from Settings");
+            }
+            ok(open_item(&file, true))
         }
         ("POST", "open") => {
             let v = b();
@@ -1511,6 +1573,32 @@ pub fn ui_settings_route(head: &HttpRequestHead, body: &[u8], file: Option<&Path
 /// Lets other modules start jobs with the same registry.
 pub fn new_jobs() -> SharedJobs {
     Arc::new(crate::jobs::Jobs::default())
+}
+
+/// A request head for tests.
+#[cfg(test)]
+pub fn tests_head(method: &str, path: &str, q: &[(&str, &str)]) -> HttpRequestHead {
+    HttpRequestHead {
+        method: method.into(),
+        path: path.into(),
+        query: q.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        version: "HTTP/1.1".into(),
+        headers: std::collections::HashMap::new(),
+    }
+}
+
+/// Waits for a job to end (tests only).
+#[cfg(test)]
+pub fn tests_wait(jobs: &SharedJobs, id: &str) -> Value {
+    for _ in 0..1000 {
+        let v: Value = serde_json::from_str(&jobs.json()).unwrap();
+        let j = v["jobs"].as_array().unwrap().iter().find(|j| j["id"] == id).cloned().unwrap();
+        if matches!(j["state"].as_str(), Some("done" | "failed" | "cancelled" | "conflict")) {
+            return j;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("job didn't finish");
 }
 
 #[cfg(test)]
@@ -1637,6 +1725,36 @@ mod tests {
     }
 
     #[test]
+    fn search_finds_text_in_pictures_when_asked() {
+        // Build 61: "Text in pictures" finds a picture by the words in it, marks it, and reads it only once.
+        let d = tmpdir("ocr");
+        fs::create_dir_all(d.join("scans")).unwrap();
+        fs::write(d.join("scans").join("IMG_001.png"), b"pic").unwrap();
+        fs::write(d.join("notes.txt"), b"invoice in a text file is not a picture").unwrap();
+        let calls = std::cell::Cell::new(0);
+        let read = |p: &Path| -> Result<String, crate::ocr::OcrError> {
+            calls.set(calls.get() + 1);
+            assert!(p.ends_with("IMG_001.png"));
+            Ok("Invoice 2026".into())
+        };
+        let cache = std::sync::Mutex::new(crate::ocr::Cache::in_memory());
+        let none = search_json(&d, "invoice", true, false, None);
+        assert_eq!(none["items"].as_array().unwrap().len(), 0, "without the switch only names count");
+        let mut pass = crate::ocr::Pass::new(&read, &cache, crate::ocr::BUDGET);
+        let v = search_json(&d, "invoice", true, false, Some(&mut pass));
+        let items = v["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["name"], "IMG_001.png");
+        assert_eq!(items[0]["ocr"], true);
+        assert_eq!(v["unread"], 0);
+        let mut again = crate::ocr::Pass::new(&read, &cache, crate::ocr::BUDGET);
+        let v2 = search_json(&d, "2026", true, false, Some(&mut again));
+        assert_eq!(v2["items"].as_array().unwrap().len(), 1);
+        assert_eq!(calls.get(), 1, "the second search uses the cache");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn copy_asks_about_clashes_and_move_empties_the_source() {
         let jobs = new_jobs();
         let d = tmpdir("copy");
@@ -1718,6 +1836,18 @@ mod tests {
         assert_eq!(fs::read_to_string(out.join("sub/readme.txt")).unwrap(), "hello zip ".repeat(1000));
         assert_eq!(fs::read(out.join("photo.jpg")).unwrap(), b"not really a jpeg");
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_about_page_opens_only_the_project_page() {
+        // Build 60: the address is fixed in the engine; the page sends no address.
+        assert_eq!(REPO_URL, "https://github.com/amine-builds/Newexplorer");
+        #[cfg(not(windows))]
+        {
+            let r = open_repo_page();
+            assert_eq!(r.code, 200);
+            assert!(String::from_utf8_lossy(&r.body).contains("amine-builds/Newexplorer"));
+        }
     }
 
     #[test]

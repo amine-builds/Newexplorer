@@ -77,7 +77,6 @@ struct BackgroundOpBar: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .seaglassSurface()
-        .padding(.horizontal, 8)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("background-op-bar")
     }

@@ -19,23 +19,26 @@ Use [amine-builds/Newexplorer](https://github.com/amine-builds/Newexplorer) for 
 | 0.20.0 | Build 37 (`0.20.37`, `dev/build37`): Milestone 3 (Option C Hybrid) — first-class standard RFC 4918 WebDAV client in NewExplorer with automatic capability detection unlocking 4-stream parallel transfers, instant server-side search/measure/SHA-256 against the tiny portable zero-dependency Rust Windows companion (`Companion/` → `newexplorer-companion.exe`). |
 | 1.0.0 | Build 38 (`1.0.38`) → Build 39 (`1.0.39`, `dev/build38`): Milestone 4 — Bidirectional Wired USB-C Mode over Apple `usbmuxd` (Direction 1: browse/search/preview/save/ZIP iPhone Photos by real albums & iPhone Files from a zero-CLI Windows browser dashboard & WebDAV endpoint; Direction 2: browse Windows shared folder inside NewExplorer panes over a 6-stream pooled Reverse USB Tunnel with Wi-Fi off) + Zero-CLI Windows Companion System Tray app with one-click startup auto-launch (`HKCU\...\Run`) and visual PC folder picker; Build 39 fixes the >2 GB upload stall with constant-memory POSIX chunked streaming, idempotent per-chunk retries, single-handle Windows staged uploads, and periodic HTTP/1.1 keep-alive rotation. |
 
-## Companion roadmap (milestones 1 to 6)
+## Companion roadmap (milestones 1 to 7)
 
 Agreed with Amine on 12 Dec 2026: bring the iPhone app's features to the Windows Companion (the PC window), milestone by milestone. These milestones are separate from the older SMB milestones 1 to 4 (Options A to C and USB-C, builds 31 to 39) in the table above.
 
 | Milestone | Scope | Status |
 | --- | --- | --- |
 | 1 | PC explorer: browse all PC drives in the Companion (two panes or tabs, search, copy and move with progress, ZIP and unzip, rename, delete, checksums, thumbnails) | Done in build 54 (C# WinUI 3), rebuilt as the **This PC** page of the Tauri window in build 55 (`Companion/src/pc_files.rs`, `jobs.rs`, `Companion/ui/`) |
-| 2 | Viewer, archives and tools: open files in the Companion like the iPhone viewer, browse archives, file tools | Next. Not started |
-| 3 | 3D view: STEP, IGES, STL, 3MF and OBJ in the Companion. Plan: reuse the iPhone's Open CASCADE (OCCT) C++ code | Not started |
-| 4 | 3D tools, OpenSCAD and export: measure and inspect, `.scad` with Customizer, export to STL, STEP and STP, as on the iPhone | Not started |
-| 5 | DXF and G-code viewers, as on the iPhone | Not started |
-| 6 | Content search on the PC | Waiting on Amine's answer. Proposed for the iPhone on 12 Dec: text in pictures (Vision OCR) and labels, plus an optional smart search model. His pick (both, labels only, or not now) is still open. Don't build it before he answers |
+| 2 | Viewer, archives and tools: open files in the Companion like the iPhone viewer, browse archives, file tools | Done in builds 61 and 62 (61: grid size on both apps, Sort by in the PC app, text in pictures search; 62: viewer, archives as folders, ISO, compare folders and duplicates in the PC app). Waiting for Amine's test |
+| 3 | 3D view: STEP, IGES, STL, 3MF and OBJ in the Companion. Plan: reuse the iPhone's Open CASCADE (OCCT) C++ code | Build 64 (made from build 63 on Amine's word): STL, OBJ and 3MF read in the engine, STEP and IGES through `nx-cad.exe` (OCCT 7.9.3), WebGL view with turn, move, zoom, Fit, edges and model size. Waiting for Amine's test |
+| 4 | 3D tools, OpenSCAD and export: measure and inspect, `.scad` with Customizer, export to STL, STEP and STP, as on the iPhone | Split in two on 15 Dec 2026 (Amine's pick "A: split in two"). Build 65: measure (Point, Face, Circle, Edge), section cut, camera views and parts list in the PC 3D view. Build 66: OpenSCAD with Customizer and presets, Save values, export to STL, STEP and STP. Amine tested build 66 on 15 Dec 2026; build 67 adds the 3D globe. Build 68 (his wishes from 15 Dec): the cut can go through the selected part only, cut faces are filled, Measure works on a cut model, on both apps |
+| 5 | DXF and G-code viewers, as on the iPhone | Build 69: Amine said on 15 Dec 2026 "after completed successfully start milestone 5, 3mf thingys can wait". G-code (and sliced `.gcode.3mf` with plates) and DXF (sheets, layers, measure, pictures, text, 3D) in the PC viewer. Amine tested builds 68 and 69 on 15 Dec 2026 ("Okay good 👍"). The Bambu 3MF Print panel came in build 70 |
+| 6 | Content search on the PC | Text in pictures done in build 61 (14 Dec 2026, Amine's pick: "searching text in pictures"), on the iPhone (Vision) and the PC (Windows OCR). The rest moved to milestone 7 |
+| 7 | Optional: picture labels and smart search (describe a photo in your own words, a model of about 100 to 300 MB) | Only if Amine decides to add it later ("we add this on 7th milestone if I decide to add otherwise we don't need it much"). Don't start it without his word |
 
 Builds outside the plan, approved by Amine one at a time:
 - Build 55: the Companion window rewritten in Tauri 2 in his approved light design (he found WinUI 3 flat). Every later milestone builds on `Windows/Desktop/` and `Companion/ui/`, not the removed C# app.
 - Build 56: fixes from his build 55 test.
-- Build 57 (planned, not started): the iOS app redesigned in the Companion's style, with a background photo he picks. Show him a prototype first.
+- Build 57: fixes from his build 56 test (old window, Wi-Fi shared-folder status, switch name, tray log) and the installer moved to Program Files with updates from the iPhone kept (his option B).
+- Build 58: connection fixes from his build 57 test: Trust this PC (no PIN, Wi-Fi link starts by itself), one PC section in the menu, fewer settings, frozen transfer pieces retried in seconds (his picks: all A).
+- Build 59 (planned, not started): the iOS app redesigned in the Companion's style, with a background photo he picks. Show him a prototype first.
 
 Decisions:
 - The iPhone still sees only the shared folder; the PC explorer is for the person at the PC.
@@ -43,15 +46,343 @@ Decisions:
 - UI parts are built into the engine (`include_bytes`), so rebuild the engine after a UI change.
 
 Rules for every agent (Amine's rules and how we have worked):
-- Milestones 2 to 6 have only the scope above. Agree the details with Amine before starting each one.
+- Milestones 2 to 7 have only the scope above. Agree the details with Amine before starting each one.
 - Describe the plan and wait for his OK before building anything. Do only what he asks; no extra redesigns or changes.
-- One build at a time, on its own `dev/buildNN` branch made from `main` (next: `dev/build57`). No PR and no merge to `main` until he says so. After he says to merge, fast-forward `main`, tag the build `buildNN` and delete its branch.
+- One build at a time, on its own `dev/buildNN` branch made from `main` (current: `dev/build58`, next: `dev/build59`). No PR and no merge to `main` until he says so. After he says to merge, fast-forward `main`, tag the build `buildNN` and delete its branch.
 - Keep signing material, his bundle ID and tokens out of git (`BUNDLE_ID` is a GitHub secret only).
 - For each build, record in this file the problem he reported, its cause and the fix, and add a README version entry.
+- In every build report, give a direct download link for each file (IPA, Windows setup, engine): `https://github.com/amine-builds/Newexplorer/actions/runs/RUN_ID/artifacts/ARTIFACT_ID`, ids from `gh api repos/amine-builds/Newexplorer/actions/runs/RUN_ID/artifacts`. Not only the run page.
 
 ## Current work
 
-Repository layout since 13 Dec 2026: `main` is build 56 (1.0.56), merged on Amine's word ("Merge 56 to main and clean the mess"). It is the only branch. Every earlier build branch was turned into an annotated tag on its last commit and deleted: `build36`, `build37`, `build39` (was `dev/build38`), `build40` (was `dev/build40-ui`), `build41`, `build42` (was `dev/build42-companion`), `build43` (was `dev/build43-premium`), and `build44` to `build56` (were `dev/build44` to `dev/build56`). Branch names in the build notes below now mean those tags. `tmp/b41-picker-check` (3 throwaway picker experiments) was deleted. Draft PRs #34 to #39 were closed (their work is in `main`). CI builds the IPA and setup file on `main` and on any `dev/build*` branch; the artifact names still carry the version, so bump it with every build. Build 56 had not yet been tested on Amine's PC and iPhone when it was merged.
+Build 70 (1.0.70) is on `dev/build70`, made from `dev/build69`; it waits for Amine's test. Build 69 (1.0.69) is on `dev/build69`, made from `dev/build68`; Amine tested 68 and 69 on 15 Dec 2026 ("Okay good 👍"). Build 68 (1.0.68) is on `dev/build68`, made from `dev/build67`; it waits for Amine's test. Build 67 (1.0.67) is on `dev/build67`, made from `dev/build66`; it waits for Amine's test. Build 66 (1.0.66) was tested by Amine on 15 Dec 2026 (his fixes are build 67); it is on `dev/build66`, made from `dev/build65`. Build 65 (1.0.65) is on `dev/build65`, made from `dev/build64`; it waits for Amine's test. Build 64 (1.0.64) is on `dev/build64`, made from `dev/build63`; it waits for Amine's test. Build 63 (1.0.63) is on `dev/build63`, made from `dev/build62`; it waits for Amine's test. Build 62 (1.0.62) was tested by Amine on 14 Dec 2026 ("good so far!"); it is on `dev/build62`, made from `dev/build61`. Build 61 (1.0.61) is on `dev/build61`, made from `dev/build60`; it waits for Amine's test. Build 60 (1.0.60) is on `dev/build60`, made from `dev/build59`; it waits for Amine's test. Build 59 (1.0.59) is on `dev/build59`, made from `dev/build58`; it waits for Amine's test. Build 58 (1.0.58) is on `dev/build58`, made from `dev/build57` because build 57 isn't merged yet; it waits for Amine's test. Build 57 (1.0.57) is on `dev/build57`; see their sections below. Repository layout since 13 Dec 2026: `main` is build 56 (1.0.56), merged on Amine's word ("Merge 56 to main and clean the mess"). It is the only branch. Every earlier build branch was turned into an annotated tag on its last commit and deleted: `build36`, `build37`, `build39` (was `dev/build38`), `build40` (was `dev/build40-ui`), `build41`, `build42` (was `dev/build42-companion`), `build43` (was `dev/build43-premium`), and `build44` to `build56` (were `dev/build44` to `dev/build56`). Branch names in the build notes below now mean those tags. `tmp/b41-picker-check` (3 throwaway picker experiments) was deleted. Draft PRs #34 to #39 were closed (their work is in `main`). CI builds the IPA and setup file on `main` and on any `dev/build*` branch; the artifact names still carry the version, so bump it with every build. Build 56 had not yet been tested on Amine's PC and iPhone when it was merged.
+
+### Build 70 (1.0.70) — free-turning globe, Compact layout and the 3MF Print panel, PC app only (`dev/build70`, based on `dev/build69`)
+
+Amine said on 15 Dec 2026 at 14:10 UTC: "Now let's fix the glove 3d it's not moving freely like in the iPhone. One more thing, beside the existing design we add a compacted one, too much free space is unused so a switch in settings to switch between both modes ... You can add the 3mf panel alongside this fix", then "no need to touch the ipa now it's fine". He approved the compact mockups (v2, with the Normal/Compact button) and said "Start build 70" at 14:50 UTC. After it passes he asked to merge to main, update the docs, publish the IPA and EXE as version 2.0 and update the website; cleanup of branches only on his approval. The iPhone app has no changes in this build (only its version number).
+
+Problem / cause / fix:
+1. The PC globe stopped at the top and bottom. Cause: the camera was two angles (azimuth, elevation) with elevation clamped to ±1.55. Fix: the camera keeps a direction and an up vector; the globe turns them around the camera's own up and right (a trackball, 0.02 rad per point, as `AxisGlobe.trackball` on the iPhone), so it passes over the poles. Dragging the model keeps the turntable (it doesn't pass the poles), as before. Views and the axis clicks glide along the shortest turn. `camera()` takes and gives both `{d, u}` and `{az, el}`; the screenshot test's `openCut` az/el still work.
+2. Too much unused space in the window. Fix: a Compact layout (`html.compact`, saved as `appear.compact`): 56 px icon side bar (words on hover), page title in the 32 px window-bar row with the page's tools moved beside it, 8 px page padding, 28 px file rows with Date modified / Type / Size columns and a column header, drive chips with free space, smaller controls and more photos per row. The Normal / Compact button sits left of the window buttons in both layouts; Settings > Appearance > Layout does the same; Reset includes it. The old drag strip is hidden in Compact and the page headers are the drag area.
+3. 3MF files had no print information. Fix: `Companion/src/threemf.rs` (new) reads `Metadata/project_settings.config` (Bambu Studio, OrcaSlicer) or `Metadata/Slic3r_PE.config` (PrusaSlicer), `model_settings.config` (plates and which build items are on them), `slice_info.config` (time, weight and filaments of sliced plates) and `plate_<n>.png`. Routes: `/_nx_ui/pc/3mf-info` (JSON) and `/_nx_ui/pc/3mf-pic`. The 3D view has a Print button for `.3mf`: printer, nozzle, plates (all or one, with picture, objects, time and weight), the bed drawn at real size under the model with a 1 cm grid toggle, filament colors, print settings. "Show on the bed of" offers the file's printer and Bambu A1 mini, A1, P1P/P1S, X1 and H2D beds, for a look only. A model bigger than the chosen bed is flagged. Plate positions follow Bambu Studio's plate grid (columns of ceil(sqrt(plates)), 1/5 of a bed apart); when the objects aren't inside that grid, the bed is centred under them.
+
+Found in the first CI run (49571791256): iPhone tests and the Windows job passed, but packaging the IPA stopped: `Scripts/package_ipa.py` still checked for build number 69 (only the version string had been bumped). Fix: it checks 70. Bump both lines in that script with every build. The screenshots also showed that in Compact the page title sat at the top edge when the page's tools wrap to a second row (Photos, iPhone Files); the title row now has the window-bar height (32 px) so it lines up with the Normal / Compact button.
+
+Not doable (told Amine before the build): saving a printer change into the file, and a print time for plates that were never sliced.
+
+Tests: `threemf.rs` unit tests (Bambu project with two plates, sliced plate 2, Prusa settings, a file with no slicer data). The Windows screenshot test builds `print.3mf`, checks `/_nx_ui/pc/3mf-info`, and shoots 14 (all plates), 15 (plate 1 on an A1 mini bed), 16 (globe dragged over the top) and 17 (Compact on every page).
+
+### Build 69 (1.0.69) — milestone 5: G-code and DXF viewers in the PC app (`dev/build69`, based on `dev/build68`)
+
+Amine said on 15 Dec 2026 at 11:07 UTC: "Start, after completed successfully start milestone 5, 3mf thingys can wait". Build 68 went green first. Milestone 5 brings the iPhone's G-code and DXF viewers to the PC app. No PR and no merge until he decides.
+
+Problem / cause / fix:
+1. The PC app couldn't show G-code or DXF; double-click opened them with Windows (usually no program, or a text editor). Cause: milestone 5 wasn't built yet. Fix: two new engine readers and two viewers in the window.
+2. G-code: `Companion/src/gcode.rs` (new) is a port of `App/GCode.swift`: moves split into layers (by the slicer's layer comments, or by Z), printing and travel kept apart, absolute and relative moves and E, inches, arcs left as straight lines as on the iPhone, a file with no extrusion (CNC) shown as one layer, up to 2 million moves. It reads what the slicer wrote: slicer name (PrusaSlicer, SuperSlicer, OrcaSlicer, Bambu Studio, Cura), time, filament length and weight, layer height, nozzle and bed temperature. A sliced `.gcode.3mf` (Bambu Studio, OrcaSlicer) is read from inside the zip, one plate at a time (`Metadata/plate_N.gcode`). Routes: `/_nx_ui/pc/gcode` (a JSON summary, then the moves as floats) and `/_nx_ui/pc/gcode-code` (the first 2 MB of a plate's G-code). The window (`app.js` `showGcode`) draws the current layer in teal, the 12 layers below it faintly, travel moves dashed in orange when **Travel moves** is on, and the part's box; a layer slider with − and + (also the Up, Down, Page Up and Page Down keys), "Layer N of M · Z = …", the slicer's summary line, a **Plate** menu for a sliced 3MF, and a **Preview / Code** switch (Code shows the first 2 MB). Extensions: `.gcode .gco .g .nc .cnc .tap .mpf` and `.gcode.3mf`.
+3. DXF: `Companion/src/dxf.rs` (new) is a port of `App/DXF.swift` and `App/DXFScene.swift`: text and binary DXF of every version, UTF-8 or the old Windows code page; layers (color, off, frozen, line type, line weight), line types (dashes scaled by `$LTSCALE`), text styles, blocks (placed with scale, rotation and arrays, nested up to 16 deep), layouts with their paper size and windows (viewports) onto the main drawing, and pictures. Entities: LINE, POINT, CIRCLE, ARC, ELLIPSE, LWPOLYLINE and POLYLINE (bulges, widths, 3D polylines, polyface and polygon meshes), SPLINE (NURBS or fit points), TEXT, ATTRIB, MTEXT (formatting codes removed, stacked fractions, wrapping), SOLID, TRACE, 3DFACE, MESH, HATCH (solid fills; patterned hatches show their outline), IMAGE, LEADER, MLINE, XLINE, RAY, VIEWPORT, INSERT, tables and dimensions (their blocks). Route `/_nx_ui/pc/dxf` answers with JSON: the sheets (Model first, then each layout), each a scene of lines, fills, dots, text and pictures, plus the line looks and layer names, and for drawings with 3D faces or 3D lines the main drawing as triangles and lines for the 3D view. The window (`app.js` `showDxf`) draws it on a canvas like the iPhone: fills, pictures (from the drawing's folder; a frame with the file name when the picture isn't there), lines with their colors, weights and dashes, dots and text; layouts show the paper and their windows onto the plan, clipped. A **Sheet** menu (Model and layouts), **Layers** (tick to show or hide, with color and count, Show all, Hide all; the button says "N off"), **Measure** (click two points: "L … · ΔX … · ΔY …" in the drawing's unit), the drawing's size on the Model sheet, and **2D / 3D** for drawings with 3D parts (the build 64 3D view with its tools and globe). Colors close to white are drawn in the dark foreground, as AutoCAD swaps them on a white page.
+4. Both: wheel zooms around the pointer, drag moves (any mouse button), double-click or **Fit** fits it, Esc closes the Layers list or stops Measure before it closes the viewer.
+
+Found while building:
+- `zip` 9 gives file names as `Result`, so plate names are read with `filter_map`.
+- A layer name escaping a closure in the layer count map (`-D warnings`). Fix: the map keeps owned names.
+- The first CI run failed on Windows: the release engine build (`-D warnings`) found `EXTENSIONS`, `handles` and `parse_str` in `gcode.rs` used only by tests. The local Windows cross-check had used `--tests`, which hides that. Fix: those three are `#[cfg(test)]`; run the Windows cross-check both with and without `--tests`.
+
+Limits:
+- DXF text uses the window's font (Segoe UI), not the drawing's SHX or TrueType fonts, so widths can differ a little.
+- Patterned hatches show their boundary, not the pattern (as on the iPhone). 3D solids (ACIS) can't be shown; a drawing with only those says so.
+- The DXF 3D view has one color for lines and no Layers list.
+- G-code arcs (G2/G3) are drawn as straight lines, as on the iPhone.
+- No thumbnails for DXF and G-code in file lists yet (the icons are the iPhone's).
+
+Checked here: 103 engine tests (new: G-code layers and summary, relative and inch moves, CNC files, sliced 3MF plates, the binary answer; DXF layers, blocks, curves, bulges, text codes, hatches, layouts with windows, binary DXF, damaged and empty files, 3D faces, colors and dashes), Windows cross-check with tests, `node --check` and eslint. `Scripts/fixtures/plan.dxf` and `pyramid.dxf` read here: 2 sheets, 26 lines on the plan, units mm; the pyramid has 3D.
+
+CI checks (`Scripts/windows_screenshots.ps1`): the engine reads a 30-layer G-code tower and a two-plate `.gcode.3mf` (made in the script) and both DXF fixtures, and gives plate 2's code. Screenshots: `9-gcode-layers` (layer 18 with travel moves), `10-gcode-3mf-plates` (the Plate menu), `11-dxf-layers` (the plan with its Layers list), `12-dxf-layout-measure` (the layout sheet with its window onto the plan and a measurement), `13-dxf-3d` (the pyramid in 3D).
+
+Not checked here:
+- The look: no headless browser here, so it is seen in the CI screenshots only.
+- Large real drawings and big G-code files on Amine's PC.
+
+### Build 68 (1.0.68) — globe fix, cut through the selected part, filled cut faces, Measure on a cut model (`dev/build68`, based on `dev/build67`)
+
+Amine asked on 15 Dec 2026 (after his build 67 look): fix the PC globe moving left while dragging; on both apps, cut only the selected part of a multi-part model; picking a part must not clash with Measure, and Measure must work on a cut model; cut faces filled solid ("no need to be as printed but solid") while holes and inner spaces stay empty. He said "Start" at 11:07 UTC. The Bambu 3MF panel waits. No PR and no merge until he decides.
+
+Problem / cause / fix:
+1. The PC globe jumped left as soon as it was dragged. Cause: while dragging, the globe canvas got the class `drag`, which is also the window's drag strip (`.drag{position:absolute;left:0;right:138px;top:0;height:30px}` in `app.css`), so the canvas moved to the left edge. The picture viewer's pan had the same fault. Fix: the dragging class is now `grabbing` for the globe, the 3D canvas and the picture viewer, with its own cursor rule.
+2. The section cut always went through every part. Fix: the Section cut card has **All parts / Selected part** (PC, shown when the model has parts) and the iPhone's Section cut menu has a **Cut through** choice. With Selected part, only the part picked in the Parts list (and what is under it) is cut; the rest stays whole. The label says which part, or "Select a part to cut it". The part is picked in the Parts list, which Measure doesn't use, so the two don't clash. PC: each draw group gets its own `cutOn` uniform. iPhone: each surface keeps its own materials and gets a cut copy only when it is cut (`Model3DView.swift` `look`, `applySectionUniforms`); the yellow tint of a selected part moved there from `CADInspector` too, so tint and cut no longer overwrite each other.
+3. A cut model looked hollow: only the skin was cut. Fix: the cut faces are filled with the part's color, a little darker. Holes and inner spaces stay open because the fill uses the even-odd rule: a spot is filled only when it is inside the outline an odd number of times. PC: a stencil pass in WebGL2 (context made with `stencil:true`): the cut part is drawn into the stencil, flipping a bit for each layer in front, then a quad on the cut plane is drawn only where the bit is set. iPhone: `sectionLoops` joins where the cut crosses each triangle into closed loops (off the main thread), and an `SCNShape` with an even-odd `UIBezierPath` is placed on the cut, one per part, under that part (hiding the part hides its fill).
+4. Measure on a cut model hit the parts that were cut away. Cause: iPhone taps used the nearest hit, which could be on the hidden side of the cut; the PC already skipped cut-away triangles but had nothing on the cut face. Fix: iPhone taps look through all hits and skip spots that are cut away (`CADInspector.firstHit`); edges past the cut aren't offered. PC: a click on a filled cut face picks it (inside test by counting crossings), Point and Face measure on it, and Circle fits a circle to the hole outline nearest the click on the cut (`cutLoops`).
+
+Limits:
+- A surface with gaps (an open mesh) gets no fill where its outline doesn't close, so it still looks hollow there.
+- iPhone: models over 1.5 million triangles get no fill (working it out while dragging would be slow); the cut works as before.
+- PC: Face on a filled cut face measures the point and its direction; it has no outlined patch like a real face.
+
+Checked here: 93 engine tests, Windows cross-check, `node --check` and eslint. New iPhone tests (`Tests/SectionCutTests.swift`): cut loops of a block with a closed inner space (two loops, so the inner space stays empty), a block with a missing side (left open), and a cube's cut face filled and gone when the cut is off. There's no Swift compiler here, so the iPhone code compiles first in CI. CI screenshots: `7-cut-solid-with-holes` (a plate cut through its holes) and `8-cut-selected-part` (the STEP assembly with only the pin cut).
+
+Not checked here:
+- The look on a real PC and iPhone: seen in the CI screenshots only.
+- Very complex STEP parts: the fill can have small gaps where OCCT's mesh of a part isn't closed.
+
+### Build 67 (1.0.67) — fixes from Amine's build 66 test: 3D globe, iPhone-style icons and thumbnails, ISO inside the app, app logo, iPhone photos, log folder (`dev/build67`, based on `dev/build66`)
+
+Amine tested build 66 on 15 Dec 2026 and asked for six fixes; he said "Yes" to the plan. No PR and no merge until he decides.
+
+Problem / cause / fix:
+1. The PC 3D view had no X/Y/Z globe like the iPhone's. Cause: build 64 ported the view but not `App/AxisGlobe.swift`. Fix: `app.js` `view3d` draws the globe on its own canvas (`canvas.m3globe`, top right, moves left when Parts or the OpenSCAD Customizer is open): the see-through ball (radius 1.08 in an orthographic scale of 1.35, as on the iPhone), three turning rings, X red, Y green, Z blue sticks with lettered + caps and small faint − caps, far parts first. It turns with the camera. Dragging it turns the model (0.02 radians a pixel, as on the iPhone); clicking a cap glides the camera to look along that axis and fits the model.
+2. No thumbnails for pictures in list view, PDF or 3D files, and plain letter badges instead of the iPhone's icons. Cause: the PC app only asked the Windows shell for thumbnails (which has none for PDF or 3D files without extra software) and only in grid view; its icons were build 54's text badges. Fix: `filethumbs.rs` (new) makes thumbnails in the engine: PDF first page through Windows' own PDF reader (`Windows.Data.Pdf`), STL/OBJ/3MF/STEP/IGES/SCAD drawn like the iPhone's thumbnails (same angle, light and colors; STEP, IGES and SCAD read by `nx-cad.exe`, one at a time, 60 s limit, size limits), everything else from the Windows shell. They are cached in the config folder's `thumbs\` (up to 3000 files; keyed on path, size and modified time). `app.js` icons now follow the iPhone's `FileIcon.style`: the same colored rounded tiles, symbols and type tag, in list and grid; list rows show a small thumbnail too, and a grid tile with a thumbnail keeps its name as a caption, as the iPhone shows names under its tiles. iPhone Files rows get the icons as well.
+3. ISO files opened in a Windows Explorer window. Cause: build 62 mounted them with a drive letter, and Windows opens a new drive in Explorer. Fix: ISO files open inside the app like a ZIP. `iso9660.rs` (new) reads ISO 9660 with Joliet names (and plain names), files over 4 GB in several pieces, and dates. Discs that keep their files only in UDF (Windows install discs: their ISO 9660 side only holds a README) are mounted by Windows with `-NoDriveLetter`, so nothing pops up, and read from that hidden volume; the window ejects it when no pane shows it any more (or with Eject ISO). Extract and the viewer work as for other archives.
+4. A blue folder in the top left instead of the app logo. Cause: build 54's placeholder. Fix: the logo from the app icon (`Companion/ui/logo.png`, served at `/app/logo.png`).
+5. iPhone photos loaded partly, then asked to save to see them; a 3-second video played. Cause: the window streamed the photo straight from the iPhone; when the stream stopped partway nothing was logged and nothing tried again (Amine's log had no photo lines at all). Why the iPhone's stream stops is not known yet. Fix: the engine now downloads the whole photo first (`/_nx_ui/iphone-photo`), resumes from where it stopped with a Range request (up to 4 tries), and logs every try: link, bytes, seconds and why it stopped. A failure shows a clear message instead of half a picture. The proxy also logs any iPhone answer that ends early. Amine's next log will show where the cut happens.
+6. No easy way to find the log. Fix: Settings → About shows the log file's path (`%APPDATA%\NewExplorer\companion.log`) with an **Open log folder** button that opens Explorer with the file selected.
+
+Found while building:
+- A `-D warnings` failure for an unused first value in the proxy's stop reason. Fix: the variable is set on each way out.
+- 3D thumbnails were cached as "no thumbnail" when `nx-cad.exe` was missing or slow. Fix: those cases aren't cached, so the next look tries again.
+- The old archive test said `.iso` isn't an archive. Fix: the test now expects ISO.
+
+Checked here: 93 engine tests (new: ISO with Joliet, plain names, UDF-only and README-only discs, not a disc, ISO extract and viewer copy, photo resume, cut answers, 3D thumbnail drawing), Linux build, Windows cross-check with and without tests, `node --check` and eslint. With the mock iPhone cutting a photo halfway, the engine resumed and returned the whole picture; STL, STEP and SCAD thumbnails were drawn and cached.
+
+CI checks (`Scripts/windows_screenshots.ps1`): thumbnails for a PNG, a PDF, STL, STEP and SCAD; two ISO files made by Windows' own disc writer (IMAPI2), ISO 9660 + Joliet (read by the engine) and UDF only (mounted with no drive letter, checked, then ejected); and a new `6-icons-and-thumbnails` screenshot with the demo folder in grid and list.
+
+Not checked here:
+- The look of the icons, thumbnails and globe: no headless browser here, so they are seen in the CI screenshots.
+- The photo fix against the real iPhone: the mock iPhone cuts a download on purpose, but the real cause of the cut is still open.
+
+What to test:
+- Open a STEP or STL file: the globe in the top right turns with the model; drag it; click X, Y or Z.
+- This PC in list and grid: icons like the iPhone's, thumbnails for pictures, PDFs and 3D files.
+- Double-click an ISO: it opens inside the app with no Explorer window; open a file from it and extract it. Try a Windows install ISO too.
+- The logo in the top left.
+- iPhone Photos: open large photos; then Settings → About → Open log folder and send `companion.log`.
+
+### Build 66 (1.0.66) — milestone 4, part 2: OpenSCAD files and export in the PC app (`dev/build66`, based on `dev/build65`)
+
+Amine said "Start" on 15 Dec 2026 for build 66, the second half of milestone 4 as he split it ("A: split in two"): `.scad` files with the Customizer and presets, and export to STL, STEP and STP, as on the iPhone. No PR and no merge until he decides.
+
+What was built:
+- `Windows/CADHelper/scad.cpp` (new): a C++ port of the iPhone's OpenSCAD reader (`App/SCAD.swift`): lexer, parser, Customizer comments (groups, sliders, lists, captions), the evaluator with all modules and functions the iPhone has, `echo`/`assert`, the same limits and the same error wording ("… on line N"). It draws with the same two kernels as the iPhone: Manifold for the view and STL (`SCADManifold.cpp`), OCCT for STEP (`SCADShape.cpp`), both from `App/`. `import()` reads STL, STEP and IGES; 3MF in `import()` says it isn't available in the PC app yet. `text()` takes its letter shapes from Windows fonts through GDI (`scad_text.cpp`), so the font names are Windows ones (default Arial).
+- `nx-cad.exe` has `--scad` (draw with values, answer plus info JSON), `--scad-export` (STL or STEP), `--scad-save` (write changed values into the file, last to first, so the byte offsets stay right) and `--scad-self-test` (9 of the iPhone's test models, exports and save). CMake builds Manifold and Clipper2 from `Vendor/` (`Scripts/prepare_manifold.sh`) as a static library; their licences are installed under `licenses\manifold` and `licenses\clipper2`.
+- `Companion/src/model3d.rs`: `.scad` files open in the 3D view. The model answer (`NXM2`) sets flag 2 and adds a JSON block after the floats: parameters, echo lines, error and a stamp (size and modified time). The answer is always 200 for a `.scad` file, so the Customizer shows even when the model has an error. New routes under `/_nx_ui/pc/scad/`: `presets` and `presets-save` (`name.json` beside the file, OpenSCAD's `parameterSets` format), `save` (refuses with 409 when the file changed since it was drawn) and `export` (`step`, `stp` or `stl`, written next to the file as `name.stl`, `name (2).stl` and so on, through a staged file). Exports can run up to 10 minutes.
+- `Companion/ui/app.js` and `app.css`: for `.scad` files the 3D view's tool bar adds **Customizer**, **Code**, **Console** and **Export**. The Customizer opens by itself when the file has parameters; changes draw the model again after a short pause and keep the camera. Presets: pick, save as, delete (values in presets are read as the parameter's own kind, as the iPhone's `SCADPresetStore.coerce`). **Reset to the file's values**, **Save values to the .scad file**. A file opened from inside an archive can't save presets, values or exports.
+- CI: the Windows helper job runs `--scad-self-test` and draws `text("Hi")` with a Windows font. `Scripts/windows_screenshots.ps1` draws `plate.scad` through the installed engine with `width = 100` (checks 4 parameters and the echo line), exports STL and STEP, saves a preset, and opens the file at start for the `5-3d-view-scad` screenshot.
+
+Problem / cause / fix:
+1. Two self-test models (extrude, hull) failed on their size. Cause: my expected sizes were wrong, not the reader; checked by hand and against the iPhone code. Fix: expectations corrected (47 x 20 x 12, 25 x 45 x 15).
+2. The Customizer test with a value assigned twice gave the first value's size. Cause: assignments run in order, as `registerDefinitions` on the iPhone does. Fix: kept the iPhone's behaviour so both apps draw the same; the test expects it.
+3. The engine test for a broken file expected "line 2" and got "line 3". Cause: the file ends with a newline, so the end of the file is on line 3, where the reader notices the missing bracket. Fix: the test expects line 3 (same as the iPhone).
+4. The Windows cross-compile warned about comparing signed and unsigned numbers in the STL triangle count. Fix: unsigned cast.
+5. Each new drawing replaced the whole 3D area, which would have stopped a slider in the middle of a drag. Fix: the Customizer, code and console stay in place; only the model part is swapped.
+6. First CI run: `nx-cad.exe` didn't build with Visual C++ (`scad_text.cpp`: illegal token on right side of '::' at `std::max`). Cause: `windows.h` makes `min` and `max` macros unless `NOMINMAX` is set; the local MinGW check didn't catch it. Fix: `NOMINMAX` before `windows.h`. That run did build and cache OCCT for this branch.
+
+Not checked here:
+- The window itself: no headless browser could be downloaded in this environment, so the Customizer was checked in code and through the API (draw with values, error answer, STL and STEP export, presets), and the CI screenshot `5-3d-view-scad` shows it on Windows.
+- `text()` with Windows fonts runs only on Windows; CI checks that it draws.
+- The OCCT build cache isn't shared between sibling branches, so a new `dev/buildNN` rebuilds OCCT (about 50 minutes) the first time.
+
+What to test:
+- Open an OpenSCAD file with Customizer comments (for example from Printables or Thingiverse): move sliders, pick from lists, switch toggles; the model follows.
+- Save a preset, pick it again, delete it; open the same file in OpenSCAD and see the preset.
+- Save values to the .scad file, then open the file in OpenSCAD.
+- Export STEP, STP and STL and open them in Bambu Studio.
+- A file with an error: the red message and the marked line in Code.
+
+### Build 65 (1.0.65) — milestone 4, part 1: measure, section cut, views and parts in the PC 3D view (`dev/build65`, based on `dev/build64`)
+
+Amine asked on 15 Dec 2026 to start build 65 and picked "A: split in two" for milestone 4: build 65 has the 3D tools, build 66 has OpenSCAD and export. No PR and no merge until he decides.
+
+What was built:
+- `Companion/ui/app.js`: the 3D view has a tool bar. **Measure** has Point, Face, Circle and Edge modes, ported from the iPhone's `MeshMeasure.swift` and `CADInspector` (same wording, edge reach 14 px, wall circles first in Circle mode, orange marks and face patch). Esc steps back one pick at a time. **Section cut** cuts along X, Y or Z with a slider; the inside shows darker. **Views**: Isometric (Fit), Top, Front, Right, Left, Back, Bottom, with a short glide. **Parts** (STEP and 3MF assemblies, OBJ files with named objects): a tree; click a part in the view or the list to select it (yellow, with its size), then Hide selected, Isolate selected or Show all. Hidden and cut-away parts can't be picked or measured.
+- The measuring code works on welded triangles in typed arrays with its own hash tables, so a 1 million triangle model is ready in about half a second the first time a part is measured (checked with Node, not in a real browser: no headless browser could be downloaded here).
+- `Companion/src/model3d.rs`: the mesh format is now `NXM2`: color groups and edge groups each carry a part number, followed by the parts list (parent and name). 3MF objects become parts with their `name` (XML escapes read), OBJ `o` names (or `g` when there's no `o`) become parts, and edges are worked out part by part. A model with fewer than 2 parts sends no list.
+- `Windows/CADHelper/main.cpp`: the helper answers `NXC2` with the STEP assembly tree from the iPhone's reader (`CADPartCount`, `CADPartParent`, `CADPartName`). Its self-test also writes and reads back a 2-part STEP assembly (`asm.step`: "Bracket assembly" with "Base plate" and "Pin").
+- CI: `Scripts/windows_screenshots.ps1` checks `NXM2`, reads `asm.step` through the installed engine and requires 3 parts, and opens it at start for the `4-3d-view-step` screenshot.
+
+Problem / cause / fix:
+1. 3MF test: a single object placed through a component showed a parts list of one. Cause: every placed object became a tree entry even when only one had triangles. Fix: the tree is sent only when 2 or more parts have triangles.
+2. First timing of the measuring code took 5 seconds for 1 million triangles. Cause: the test harness ran the code through `eval`, which turns off the JavaScript engine's optimisation; through `new Function`, as in the app, it takes about 0.5 seconds. The typed-array rewrite done while looking for it stays (memory down from about 690 MB to about 11 MB).
+3. First CI run: the Windows engine didn't build (`function parse_obj is never used`, warnings are errors). Cause: after the parts change only a test called `parse_obj`, and my local checks built with `--tests`, where it is used. Fix: `parse_obj` is marked test-only. Check without `--tests` too (`cargo build` and the Windows `cargo check`) before pushing.
+
+What to test:
+- Measure on an STL, a 3MF from Bambu Studio and a STEP part: Point to point, two faces (gap and angle), a hole (Circle), two edges, a round edge.
+- Section cut on each axis, moving the slider; each camera view.
+- A STEP assembly and a multi-object 3MF: the Parts button, selecting in the view and the list, Hide, Isolate, Show all.
+
+### Build 64 (1.0.64) — milestone 3: the 3D view in the PC app (`dev/build64`, based on `dev/build63`)
+
+Amine asked on 14 Dec 2026 to start build 64 after build 63 passes, on top of 63 ("Start build 64 after this one success", "On top of 63"). Scope as agreed before: STL, OBJ and 3MF read in Rust; STEP and IGES through OCCT 7.9.3 built for Windows in CI; a WebGL view with turn, move, zoom, Fit, shaded with edges, and the model's size. Measuring, OpenSCAD and export stay in milestone 4. No PR and no merge until he decides.
+
+What was built:
+- `Companion/src/model3d.rs`: `GET /_nx_ui/pc/model?path=…` answers a small binary mesh (`NXM1`: flags, triangle floats, line floats, color groups, then floats in mm). STL (binary and text), OBJ (polygons cut into triangles, negative indices) and 3MF (components in other model files as Bambu Studio and PrusaSlicer write them, base material and color group colors, the model's unit) are read here, ported from the iPhone's `App/Model3D.swift`. Up to 6 million triangles, as on the iPhone. Edges: where two triangles meet at more than about 30 degrees, plus open borders, worked out for models up to 2 million triangles (past that the view says edges are hidden).
+- STEP, STP, IGES and IGS: `Windows/CADHelper/` builds `nx-cad.exe` from the iPhone's own reader (`App/CADMesh.cpp`, unchanged) and OCCT, linked statically with the static C runtime, so it needs nothing installed. The engine runs it as its own process (one at a time, 3 minute limit, no console window), so a file that makes OCCT crash or hang can't stop the engine. `nx-cad.exe --self-test DIR` writes a 10 × 20 × 30 mm box as STEP and IGES with OCCT and reads both back.
+- `Scripts/build_occt_windows.ps1`: the same OCCT version and toolkits as `Scripts/build_occt.sh` (plus TKPrim for the self-test), static, x64. CI job `cad-helper-windows` builds it once per version of the script (about an hour) and keeps it in the Actions cache as `Vendor/occt-windows`, then builds `nx-cad.exe`, fails if it needs Visual C++ DLLs, runs the self-test and uploads `nx-cad-windows`. `companion-windows` waits for that artifact before making the setup file; the installer puts `nx-cad.exe` beside the engine and OCCT's LGPL licence in `licenses\occt`.
+- `Companion/ui/app.js`: the viewer opens STL, OBJ, 3MF, STEP, STP, IGES and IGS in a WebGL2 view: drag to turn (Z up), right-drag or Shift-drag to move, wheel to zoom, double-click or **Fit**. Flat shading lit from the viewer, part colors from STEP and 3MF, dark edges. The bar shows the size (X × Y × Z mm) and triangle count.
+- CI: `Scripts/windows_screenshots.ps1` makes the test box with the installed `nx-cad.exe`, reads `box.step`, `box.igs` and a small STL through the installed engine, and takes `4-3d-view-step` (the window opening the box at start through `openOnStart` in `ui-settings.json`, a CI-only setting that the window removes after use).
+
+Problem / cause / fix:
+1. First CI run: `nx-cad.exe` didn't build on Windows (`CP_UTF8` and `WideCharToMultiByte` undeclared in `main.cpp`). Cause: OCCT's `Standard_Macro.hxx` brings in `windows.h` with `NONLS` set, which leaves out the code-page part of Windows. Fix: the helper turns its arguments into UTF-8 with `TCollection_AsciiString(wchar_t*)` and opens its answer file with `OSD_OpenFile`, both OCCT's own; `windows.h` stays only for `SetErrorMode`. Checked here with a Linux OCCT build (self-test, STEP and IGES samples, a non-ASCII answer path) and a MinGW compile of the Windows part.
+2. Second CI run: everything passed (helper, setup, screenshots, all iPhone tests) except packaging the IPA: `Scripts/package_ipa.py` still expected build number 63. Cause: I changed its version text to 1.0.64 but not the build number line. Fix: it now expects 64. When bumping a build, search the whole repo for the old build number too, not only the old version text.
+
+What to test:
+- Double-click an STL, OBJ, 3MF (one from Bambu Studio too), STEP and IGES file in This PC; also one inside a ZIP.
+- Turn, move, zoom, Fit; check the size in the bar against the real part.
+- A big STEP assembly: it should show colors and come back with a message if it takes over 3 minutes.
+
+### Build 63 (1.0.63) — fixes from Amine's build 62 test: engine crash, Wi-Fi retry storm, row jumping, viewer close, single click, multi-select, iPhone keyboard (`dev/build63`, based on `dev/build62`)
+
+Amine tested build 62 on 14 Dec 2026 and asked for these fixes before milestone 3 (3D view, planned as build 64). He sent `companion.log` and a video. Plan agreed in a Claude Duet task; started on his word ("go ahead"). No PR and no merge until he decides.
+
+Problem / cause / fix:
+1. The engine stopped after some light use, with an error in the window, and iPhone photos stopped loading halfway with "Failed to fetch". Cause, from his log: at 21:26 UTC build 62's engine wrote "a waiting iPhone connection didn't answer" 317 times in 12 seconds and then stopped without a line (1.0.57 and 1.0.58 did the same, 2134 and 705 lines). When the iPhone keeps sending Wi-Fi connections that fail at once (its server not answering), `PhoneTunnels::open_within` took the next one straight away, for up to 12 s per request, for every waiting request at once. The release build had `panic = "abort"`, so any failure in any thread ended the whole engine with no log line, and the window only started the engine when it opened. Fix: (a) `phone_tunnel.rs`: after 3 failed connections in a row (across all requests) iPhone requests fail at once for 2 s, a 150 ms pause between tries, and one log line instead of one per try; test `a_failing_iphone_is_not_retried_in_a_storm` (fails on build 62's code, passes now). (b) `Companion/Cargo.toml`: `panic = "unwind"`, and `install_panic_log` in `main.rs` writes "Error on … thread at file:line: message" to `companion.log`, so one failing request ends only its own thread. The tunnel's locks now recover from a poisoned lock. (c) The window (`Windows/Desktop/src/main.rs`, `watch_engine`) checks the engine every 3 s; if nothing answers on the port for 2 checks, or the port is held without an answer for 30 s, it starts a fresh engine and reloads its page; at most 5 times in 10 minutes. The engine writes `engine-quit` beside `config.json` when it is closed on purpose (tray Quit or an update), and the window then doesn't start it again; the file is removed when an engine starts.
+2. This PC asked the iPhone for things while Amine was on This PC. Cause: This PC and iPhone Photos shared one thumbnail queue (4 at a time), and photo thumbnails queued on the Photos page kept loading after leaving it. Fix: `thumbLoader` in `app.js` gives This PC and Photos their own queues; leaving Photos stops its loads (cells keep their placeholder and load again on return). The engine now logs which iPhone request couldn't reach the iPhone (`note_iphone_failure` in `usb_bridge.rs`: the path only, never the query, at most one line every 5 s with a count).
+3. Rows in This PC jumped up and down under the pointer in the lower part of the window (his video, filmed from the screen). Likely cause: list rows and tiles moved on hover (`translateX`, and `translateY` + scale on tiles) and had an entry animation (`rise`, which moves up from below); near an edge the hover move takes the row out from under the pointer and back. Fix: in This PC's panes rows and tiles no longer move or animate; only the highlight changes (end of `app.css`). Needs his check.
+4. The picture viewers closed only with a back arrow. Fix: a **Close** button with ✕ at the right of the bar in both viewers (iPhone pictures `#viewer` and the PC viewer `#pcv`), and a click on the empty space around the file closes it. Dragging a zoomed picture doesn't close it (the press is remembered because dragging captures the pointer). Esc still closes.
+5. Single click to open. Fix: Settings → Appearance → **Open with a single click** (off by default, kept in the UI settings as `appear.click1`). On: a plain click opens folders and files in This PC, iPhone Files and Photos; Ctrl or Shift click, or a box, selects; double click does nothing extra. Restore defaults turns it off.
+6. Multi-select. Ctrl+click and Ctrl+A were there in This PC and iPhone Files, Shift was only in Photos. Fix: Shift+click selects a range in This PC and iPhone Files, and dragging a box from empty space selects what it touches in all three (with Ctrl it adds to the selection) (`selectRange`, `boxSelect` at the end of `app.js`).
+7. iPhone: after tapping the search field the keyboard stayed until the app was closed. Cause: the pane's search `TextField` in `App/Browser.swift` had no focus handling. Fix: `@FocusState searchFocused`; Search on the keyboard closes it, scrolling the list closes it (`scrollDismissesKeyboard(.immediately)`), and a keyboard button beside the search box closes it. A first try closed it on any tap in the list, but that tap gesture stopped the list's own buttons (CI's `testEmptyPanesOfferLocationsAndRequestPhotoAccessOnDemand` failed), so it was replaced by the button.
+
+Version 1.0.63 / build 63 everywhere build 62 bumped it.
+
+Checked here: engine `cargo test --locked` with `-D warnings` (71 pass, including the new storm test), the engine and the window type-check for Windows (`cargo check --target x86_64-pc-windows-gnu`), `node --check` on `app.js`. Not checked here: the window on Windows, the iPhone app (CI builds and tests it on a Mac).
+
+Open / next checks:
+- PC: use iPhone Photos over Wi-Fi for a while; the engine should keep running. If it ever stops, `companion.log` now says why, and the window should start it again within a few seconds.
+- PC: This PC with the pointer over the lower rows: nothing should move.
+- PC: open a picture, close with Close, with a click beside it, and with Esc.
+- PC: Settings → Appearance → Open with a single click, on and off.
+- PC: Shift+click, Ctrl+click, box drag in This PC, iPhone Files and Photos.
+- iPhone: tap search, type, press Search; tap search and scroll; the keyboard should go away. The keyboard button beside the search box also closes it.
+
+### Build 62 (1.0.62) — PC app: viewer, archives as folders, ISO, compare folders, duplicates (`dev/build62`, based on `dev/build61`)
+
+The rest of milestone 2, in the PC app only. Plan agreed with Amine on 14 Dec 2026 in a Claude Duet task; started on his word ("Start build 62 after 61 finishes successfully") once build 61's CI was green. No PR and no merge until he decides. The iPhone app has no changes beyond the version.
+
+Problem / cause / fix:
+1. The PC app opened every file in another Windows app. Cause: This PC only had `POST /pc/open` (ShellExecute). Fix: a viewer inside the window (`#pcv` in `index.html`, `openPcViewer` in `app.js`). Pictures (JPG, PNG, GIF, WebP, BMP, ICO, AVIF, SVG): mouse wheel or − / + zoom around the pointer, drag to move, double-click for Fit or 100%. Video (MP4, M4V, MOV, WebM, MKV, OGV) and sound (MP3, M4A, AAC, WAV, OGG, Opus, FLAC) with the WebView's own player. PDF in the WebView's PDF viewer. Markdown shown formatted (escaped first; links show their address and never open). Text and code: the first 2 MB, encoding from the BOM, else UTF-8, else Windows-1252; Ctrl+F finds with Enter / Shift+Enter and "n of m" (up to 5000 marks). ← → go through the viewable files in the pane, Esc closes, **Open with Windows** stays. Office and other files still open in their Windows app. The engine streams files with `GET /_nx_ui/pc/file?path=` (`Companion/src/viewer.rs`), with Range for video seeking and the first 2 MB of text, `nosniff`, `no-store`, and a sandbox CSP on everything except PDF.
+2. Archives could only be extracted (ZIP only). Fix: ZIP, 7Z, RAR, TAR, TGZ / TAR.GZ open like a folder in the pane, read-only (`Companion/src/archive.rs`; paths look like `C:\x\a.zip::folder/sub`). Crumbs show the archive and its folders, search looks through the whole archive. Open a file inside to view it (it's copied to `%TEMP%\NewExplorer\viewer`, cleaned after 6 hours, 2 GB at most). Extract: ⋯ → **Extract to** the other pane, **Extract next to the archive** (a new folder named after it), **Extract all here**, or drag items to the other pane; on an archive file in a normal folder, **Extract here** or **Extract to** the other pane. Runs as a job with progress and Cancel. Protected ZIP (ZipCrypto and AES) and 7Z ask for the password in a box; the password is kept in the engine's memory only, until it closes; a wrong password says so. Names with `..` or a drive are dropped. Crates: `zip` 9 (MIT), `sevenz-rust2` 0.28 (Apache-2.0), `tar` 0.4 (MIT/Apache-2.0), `unrar` 0.5 (RAR; it builds RARLAB's unRAR source, whose licence allows extracting only, never making RAR files).
+3. ISO files: Open mounts it with Windows (`Mount-DiskImage` through PowerShell, the path passed in an environment variable) and opens its drive in the pane; ⋯ → **Eject ISO** in that pane dismounts it and goes back to the ISO's folder (`POST /pc/iso/mount`, `/pc/iso/eject`).
+4. Tools (⋯ on an empty spot in a folder): **Compare with** the other pane lists files only on one side and files that differ by size, date or kind, with counts (`GET /pc/compare`, `Companion/src/tools.rs`; at most 300,000 items and 30 seconds). **Find duplicate files** runs as a job: size, then the first 64 KB, then the whole file (SHA-256); groups are listed with nothing ticked, **Tick all but the newest** helps, and **Move to Recycle Bin** asks first and refuses to remove every copy of a set. Hidden and temporary files and linked folders are skipped.
+
+Version 1.0.62 / build 62 everywhere build 61 bumped it.
+
+Checked here: engine `cargo test` (70 pass on Linux: archive listing and unsafe names, extract selected and all, AES ZIP password, TGZ, 7Z, viewer Range and types, compare, duplicates), `cargo test --locked` with `-D warnings`, and the engine type-checks for Windows (`cargo check --target x86_64-pc-windows-gnu`). For that local check only, mingw needs two lower-case header shims (`PowrProf.h`, `Wbemidl.h`) for the unRAR C++ code; CI uses MSVC and doesn't need them. `node --check` on `app.js`; the Markdown and text decoding were run in Node. Not checked here: the window itself on Windows, PDF in WebView2, a real RAR file (no RAR maker here) and ISO mounting.
+
+Open / next checks:
+- PC: double-click a picture, a video, a song, a PDF, a .md and a .txt; zoom, ← →, Ctrl+F.
+- PC: open a ZIP, 7Z, RAR and TAR.GZ like a folder; open a file inside; extract selected, all, and by dragging; a password-protected ZIP and 7Z.
+- PC: open an ISO, then ⋯ → Eject ISO.
+- PC: ⋯ → Compare with the other pane; ⋯ → Find duplicate files, then move some to the Recycle Bin.
+
+### Build 61 (1.0.61) — grid size, Sort by on the PC, text in pictures, clearer search box, iPhone PNG thumbnails (`dev/build61`, based on `dev/build60`)
+
+Planned with Amine on 14 Dec 2026 in a Claude Duet task and started on his word ("Start build 61"). No PR and no merge until he decides.
+
+Problem / cause / fix:
+1. Grid size couldn't be changed (Amine: "adjustable grid view"). Cause: the iPhone grid was fixed at 3 per row (`static let gridColumns = 3`); the PC grid fitted itself to the width with no control. Fix: iPhone: pinch the grid, or ⋯ → **Grid size**, 2 to 6 per row; the default stays 3 and each pane remembers its choice (`PaneLayouts.columns`, UserDefaults `gridColumns`); tiles grow or shrink with it (`Thumbnail.gridTile`). PC app: Ctrl + mouse wheel over a grid, or ⋯ → **Larger tiles** / **Smaller tiles** / **Fit to width**, 2 to 8 per row, remembered per pane (`p.cols`, `.grid.cols` in `app.css`). Without a choice the PC grid still fits itself to the width.
+2. The PC app had no Sort option ("companion also lacks a sorting option"). Cause: the sort menu wasn't carried over when the window was rewritten in build 55; panes sorted by name only. Fix: ⋯ → **Sort by**: Name, Date modified, Size, Kind; picking the same one again reverses it; folders stay on top; each pane remembers its sort (`sortItems(a, sort)`, saved in `UIS.pc.panes`).
+3. Content search: Amine picked "searching text in pictures" (labels and smart search moved to optional milestone 7). Fix: iPhone: the existing **search inside files** button (`contentSearch`) also finds words in JPEG, PNG and HEIC pictures, read with Apple Vision (`App/PictureText.swift`, used by `DeepSearch.scan`); results say "Text in picture". PC app: a **Text in pictures** switch in each pane's search box; the engine reads pictures with Windows' built-in OCR (`Windows.Media.Ocr` through the `windows` crate, `Companion/src/ocr.rs`, `search?ocr=1`). Each picture is read once; the text is cached (iPhone: Caches/picture-text.json; PC: %APPDATA%\NewExplorer\ocr-cache.json), keyed by path, size and modified time. Folders only, not the Photos library. The PC search reads pictures for at most 45 seconds and then says how many are left ("Search again to read them"). If no Windows OCR language is installed, it says so.
+4. The search box was hard to see ("make the magnifier icon darker or thicker"). Fix: both apps: a darker, bolder magnifier and a visible grey border around the search box.
+5. iPhone: PNG files showed no thumbnail or long-press preview without opening them. Causes: (a) on On My iPhone, iCloud and Files folders, QuickLook sometimes returns no thumbnail for a picture and there was no other way to draw it; (b) on a PC share (SMB), SFTP and in archives, pictures never had thumbnails, because those files aren't on the iPhone (`fileURL(for:)` is nil there). Fix: (a) when QuickLook gives nothing, the picture is drawn from the file with ImageIO (`ImageFileThumbnail`); (b) pictures up to 20 MB on SMB, SFTP and in archives are copied once their tile is on screen (at most three at a time) and the thumbnail is kept on disk (Caches/picture-thumbnails), so it's made once (`FetchedThumbnailSource`). The long-press preview uses the same thumbnail. Amine said the PC app's PNG thumbnails are fine ("Thumbnail in the iPhone not companion"), so the PC side is unchanged.
+
+Version 1.0.61 / build 61 everywhere build 60 bumped it.
+
+Tests: engine `cargo test` (60 pass on Linux, including `ocr::tests` and `search_finds_text_in_pictures_when_asked`); the engine also type-checks for Windows (`cargo check --target x86_64-pc-windows-gnu`), which covers the OCR code. iPhone: `Tests/Build61Tests.swift` (grid size per pane and its range, tile size, picture text cached and found by Search inside files, PNG thumbnail drawn from the file). Not checked here: the Windows window and the iPhone UI (no Mac or Windows here; CI is the first run).
+
+Open / next checks:
+- PC: Ctrl + wheel over a grid changes tiles per row; ⋯ → Sort by works and is remembered after restarting.
+- PC: Text in pictures finds a screenshot by a word in it; a second search is instant.
+- iPhone: pinch the grid; ⋯ → Grid size; Search inside files finds a picture by its text.
+- iPhone: PNG thumbnails and long-press previews in On My iPhone, iCloud, a PC share, SFTP and a ZIP.
+
+### Build 60 (1.0.60) — PC app: grid tiles, readable drive and tab titles, Settings order and About (`dev/build60`, based on `dev/build59`)
+
+Planned and approved by Amine on 14 Dec 2026 in a Claude Duet task ("go ahead"). No PR and no merge until Amine decides. Amine's GitHub user name changed from `aminmigo88` to `amine-builds`; the repository is now `amine-builds/Newexplorer`.
+
+Problem / cause / fix (Amine's 3 screenshots of the Windows app, This PC page):
+1. Grid view: tiles overlapped and their names were hidden. Cause: the pane's grid is a scroll area with a fixed height, so the browser gave its `auto` rows only the tiles' minimum size (0, because the tiles hide overflow); each square tile then spilled over the next row. Fix: `.grid{grid-auto-rows:max-content}` in `Companion/ui/app.css`, so every row is as tall as its tile.
+2. The drives row (C:, D:, iPhone) above the panes, and the tab titles in Tabs mode, were cut off and unreadable. Cause: in the page's column, the drives row and the tab strip could shrink to give the panes room. Fix: `.drives,.tabs.on{flex-shrink:0}`.
+3. Settings order: now **Connections**, **Appearance**, **Sounds**, **About** (was Sounds, Appearance, Connection), and Settings opens on Connections.
+4. New **About** tab: a short description of the app, the project page (github.com/amine-builds/Newexplorer) with an **Open** button, and the version (moved from Connections). The button calls the engine's new `POST /_nx_ui/open-repo`, which opens only the fixed `REPO_URL` in the default browser (`pc_files::open_repo_page`); the page can't send any other address. Test `the_about_page_opens_only_the_project_page`.
+5. Links in README, CHANGELOG, HANDOVER and the project site (`docs/`, including `ownerRepo` in `docs/site.js`, which reads the releases) now use `amine-builds`. The site's address becomes https://amine-builds.github.io/Newexplorer/.
+
+Version 1.0.60 / build 60 everywhere build 59 bumped it. The iPhone app has no changes beyond the version.
+
+Checked here: engine `cargo test` (56 pass, Linux). Not checked here: the window on Windows (CI's companion-windows screenshots are the first look).
+
+Open / next checks on Amine's PC:
+- This PC in Two panes with grid view: every tile shows its name, nothing overlaps.
+- The drives row and, in Tabs, the tab titles are fully readable.
+- Settings → About → Open opens the project page in the browser.
+
+### Build 59 (1.0.59) — iOS redesign: edge-to-edge glass over a background photo (`dev/build59`, based on `dev/build58`)
+
+Planned with mockups and approved by Amine on 14 Dec 2026 in a Claude Duet task ("That's better go ahead"). Mockups: the "Newexplorer iOS redesign" canvas (5 screens; generator kept at `/mnt/project-files/newexplorer-mockups/gen.py` in the project folder, not in git). Only the look changes: buttons, menus and wording stay as in build 58. No PR and no merge until Amine decides.
+
+Problem / cause / fix:
+1. The app looked "windowed": floating rounded cards with 6 to 8 pt gaps and unused space around the panes. Amine asked for no gaps and full use of the screen. Cause: every bar and pane was a separate rounded card (`seaglassSurface()` with radius 18 plus outer padding; panes clipped to radius 16 with 6 pt padding; `paneFrame` gap 8; 8 pt spacing in the main stack). Fix: `seaglassSurface()` (`App/Seaglass.swift`) is now full-width glass (`.regularMaterial`, solid panel with Reduce Transparency) with a hairline on top, running under the status bar and home indicator where it touches them. Panes are edge-to-edge glass with no rounded corners; `ExplorerView.paneGap = 0` and a hairline marks where pane B starts. The top bar, transfer bars (copy, PC transfer, background work, undo, status, shelf) and the tab row are docked full width.
+2. Background: new `AppBackground` (Settings ⚙︎ → **Background**: **Sample**, **Plain light**, **Choose photo…**, **Remove my photo**). The sample is a sky-and-hills picture drawn in SwiftUI (`SampleLandscape`, no image file). A chosen photo comes from the system photo picker (no Photos permission), is made smaller when its longest side is over 2400 px, and is saved as `Application Support/Background/background.jpg` on the iPhone; a missing photo falls back to the sample. In Dark Mode the photo or sample is dimmed.
+3. Colours: the accent is the Companion's blue (#0065DC; a lighter blue in Dark Mode) instead of teal, so the phone and the PC look like one app. The pane location button is a solid blue button with white text.
+4. **PC Connection** is one full-height glass sheet: a plain list with sections split by lines instead of grey cards.
+
+Tests: `Tests/Build59Tests.swift` (panes touch with no gap; the sample is the first background and the choice is kept; a picked photo is saved, made smaller, shown and removed; a missing photo falls back to the sample). Version 1.0.59 / build 59 everywhere build 58 bumped it.
+
+Checked here: nothing compiles Swift here (CI only). Not checked here: the look on a real iPhone.
+
+CI: run [49288431087](https://github.com/amine-builds/Newexplorer/actions/runs/49288431087) on `3e102f7` passed (iPhone tests and companion-windows) on the first try.
+
+Open / next checks on Amine's iPhone:
+- The panes and bars reach the screen edges with no gaps, in both pane mode and tab mode, upright and sideways.
+- ⚙︎ → Background → Choose photo…: the photo shows behind the glass and is still there after reopening the app.
+- Text stays readable over a busy photo; Reduce Transparency (Settings → Accessibility) gives solid panes.
+
+### Build 58 (1.0.58) — Trust this PC, one PC section, fewer settings, faster retry of a frozen piece (`dev/build58`, based on `dev/build57`)
+
+Planned and approved by Amine on 14 Dec 2026 in a Claude Duet task: "Yes, use your picks" (all A: keep SMB only for other devices; keep only the Rust SMB engine; the trusted PC link starts by itself on the same Wi-Fi; these fixes are build 58 and the iOS redesign moves to build 59). He also asked that the top icon only show the connection mode. No PR and no merge until Amine decides.
+
+Problem / cause (Amine's build 57 test, 14 Dec, 4 iPhone screenshots):
+1. Both "MSI/shared" and "MSI" in the menu. Cause: the same PC was saved twice, once as an SMB share and once as a Companion (two separate lists). Fix: one **PC** section (saved Companion PCs, **PC Connection**, **Add a PC**) and **Other connections** (Network share (SMB), SFTP / SSH, WebDAV server); a saved SMB share whose host or name matches a saved PC isn't listed (it stays saved).
+2. "Computer isn't answering" (SMB) and "request timed out" (Companion). Cause: the status bar showed 5G, so the iPhone wasn't on Wi-Fi. Fix: `WiFiStatus` (`App/CompanionTrust.swift`, `NWPathMonitor`) and the plain message "This iPhone isn't on Wi-Fi…" on SMB and Companion connect errors. Also: a saved PC is stored by its address, so a new IP address broke it. Fix: `PCRefinder` looks for Companions on Wi-Fi (Bonjour, 4 s), tries each with the saved certificate, and moves the saved PC to the new address (trust is kept by certificate).
+3. After scanning the QR code the PC still wanted a PIN, and the Wi-Fi link was off. Cause: the iPhone's PIN is new each time its server starts, and since 1.0.53 the Wi-Fi switch is off at every app start. Fix: **Trust this PC**. The iPhone makes a 43-character key per trusted PC (Keychain `Newexplorer.TrustedPC`, keyed by certificate fingerprint), sends it to the PC on the Wi-Fi link (`X-NX-Phone-Key` on `/_nx/v1/phone-tunnel`) and over USB (`POST /_nx/v1/phone-key`, with the token). The engine keeps it in `%APPDATA%\NewExplorer\trusted-phones.json` (up to 8 iPhones) and sends it in place of the PIN; the iPhone's server accepts a trusted key. When the iPhone answers 401 to a key, the engine forgets it. A QR-paired PC is trusted, PCs saved before are trusted once (`trustedPCs.migrated.v1`), and the link to a trusted PC starts at app start and when the app comes back, only on Wi-Fi. The "Let my PC browse over Wi-Fi" switch and the "Also let this PC see…" question are gone; the PIN section is labelled for other PC apps (WinSCP, rclone) and a PC that isn't trusted.
+4. Too many settings (SMB engine, WebDAV mode, sign-in method). Fix: `SMBSettings.currentEngine` is always Rust, `WebDAVSettings.currentMode` always Auto; the pickers in ⚙︎, the Windows share sheet and the SMB speed test are gone. The connect sheet opens as **Add a PC** (QR, address, token, PCs on Wi-Fi) or **WebDAV server** (user name and password or none).
+5. "Waiting for data…" and resumes in Companion transfers (as in earlier builds). Likely cause, not proven: one piece of a parallel transfer hung and the iPhone waited 35 s before asking again. Fix: pieces time out after 12 s without data (`pieceIdleTimeout`) and are asked for again on a new connection; the iPhone logs it, and the engine logs a transfer piece that fails ("Transfer piece stopped after X ms"). Test `testAFrozenPieceIsAskedForAgainAndTheFileArrivesWhole` (a local server that freezes one piece).
+6. The top plug icon only shows the connection (not connected, USB, Wi-Fi, Wi-Fi with the PC browsing in the last 8 s); PC Connection opens from the location menu.
+
+Also: the PC window's notes say "turn on Trust this PC in PC Connection on the iPhone" instead of the removed switch. Version 1.0.58 / build 58 everywhere build 57 bumped it.
+
+Checked here: engine `cargo test` (55 pass, Linux; `a_waiting_connection_carries_a_request_both_ways` failed once under load and passed on 3 reruns, timing only). Not checked here: Swift (compiled and tested only by CI), anything on a real PC or iPhone.
+
+CI: run [49261156995](https://github.com/amine-builds/Newexplorer/actions/runs/49261156995) on `095b94c` passed (iPhone tests and companion-windows). Two earlier runs failed: `withUnsafeMutableBytes` was ambiguous in `Build58Tests` (fixed by building the bytes with `map`), and the trust test got no key because the CI simulator's test host has no Keychain. Fix: `TrustedPCs` takes a `TrustKeyStoring` store (the Keychain in the app, `MemoryKeyStore` in the test), and a PC is only shown as trusted when its key was saved.
+
+Open / next checks on Amine's PC and iPhone:
+- On Wi-Fi: open NewExplorer, the Wi-Fi icon turns green by itself, and the PC window shows Photos and iPhone Files with no PIN.
+- On 5G: connecting to MSI says "This iPhone isn't on Wi-Fi".
+- Trust off for MSI: the PC asks for the PIN again. Forget this PC: it leaves the menu.
+- A large copy to and from the PC: no long "Waiting for data…".
+
+### Build 57 (1.0.57) — Program Files installer, Wi-Fi shared-folder status, fixes from Amine's build 56 test (`dev/build57`, based on `main` at build 56)
+
+Approved by Amine on 14 Dec 2026 ("Start build 57"), with option B for updates from the iPhone. Planned in the Claude Code session "Main branch bugs" on 13 Dec, which stopped at its usage limit; finished in a Claude Duet task. No PR and no merge until Amine decides. The iOS redesign moves to build 58.
+
+Problem / cause (Amine's build 56 test, 13 Dec, 3 screenshots):
+1. The old window left an empty grey strip on the right. Cause: at 1000 px and wider `body { align-items: start }`, and the later one-column body rule (`web_ui.html`, Build 42 design) didn't undo it, so header, page and transfer bar were only as wide as their contents. Fix: `align-items: stretch` on that rule; test `old_window_body_stretches_full_width` (`usb_bridge.rs`).
+2. Both windows said "Not connected" / "Waiting for USB Cable…" while the iPhone was copying a file to the PC. Cause: the PC counts the iPhone as connected only for USB or the iPhone's **Let my PC browse over Wi-Fi**, which is off at every app start since 1.0.53; the iPhone was using the shared folder over Wi-Fi (seen by the engine as `wifi_visitors`). Fix: new state `share` in `ui/app.js` ("Using shared folder · Wi-Fi", note "To see its photos and files here, turn on Let my PC browse over Wi-Fi on the iPhone."), shown when no phone link is up and `wifi_visitors` isn't empty; a dropped link still shows Reconnecting first. The old window's pill and gate say the same. Photos and iPhone Files stay locked.
+3. The Home switch "Let my PC browse over Wi-Fi" was mislabelled: it is the PC's **Share over Wi-Fi** (`lan_enabled`). Renamed, with "The iPhone can open the shared folder without a cable." Behaviour unchanged.
+4. The tray icon opened the old window once. Not proven: his PowerShell output showed only the installed engine running, Start with Windows pointing to it, and no leftover copies; the tray opens the old window only when starting `NewExplorerCompanion.exe` fails. Asked whether the tray still opens the old window, he answered "it opens 1.056" (read as the new 1.0.56 window). Fix: `windows_tray::open_dashboard` logs which window opened, or the error (`companion.log`). Ask for the log if it happens again.
+5. He asked for Program Files instead of AppData, and for setup to know it's an update.
+
+What changed:
+- Installer (`Windows/installer/NewExplorerCompanion.iss`): `{autopf}\NewExplorer Companion`, `PrivilegesRequired=admin`, dir page hidden, same AppId. Ready page says "Updating NewExplorer Companion from X to Y" (or "Reinstalling") from `DisplayVersion` in HKLM64, else HKCU (per-user installs up to 1.0.56), and the button reads Update. `PrepareToInstall`: taskkill both exes, then run the per-user uninstaller from HKCU silently, wait for it (it hands over to a temp copy), delete its key and anything left in `%LOCALAPPDATA%\Programs\NewExplorer Companion`. Start with Windows: ticked writes HKCU Run to the Program Files engine; unticked deletes the value (`CurStepChanged`). Post-install launch uses `runasoriginaluser`. `[InstallDelete]`/`[UninstallDelete]` remove `.exe.old*` and `.update-*.tmp`.
+- Update from the iPhone in Program Files (option B, `self_update.rs`): `needs_elevation` probes the exe folder. If it can't be written, `install_with_elevation` saves the checked upload in `%APPDATA%\NewExplorer\update`, runs the engine itself with `ShellExecuteExW` verb `runas` and `--apply-update "<file>" <version> <sha256>` (handled first in `main`), and waits up to `ELEVATION_WAIT` (120 s). The elevated helper reads the file once, checks size, newer version, SHA-256, PE x64 and marker again, writes it beside the exe and swaps it with `install`, then exits 0 (2 when the file is gone). The engine that runs as the user then starts the new one (`schedule_restart`), so the Companion never runs as administrator. No (`ERROR_CANCELLED`) or no answer returns 409 with a message the iPhone shows, and the staged file is deleted so a late Yes changes nothing. The new engine can't delete `.exe.old` in Program Files; the next helper or setup does. Tests: `elevated_helper_rechecks_and_swaps_in_the_staged_update`, `elevated_helper_arguments_quote_the_staged_path`, `a_folder_the_user_cant_write_needs_elevation`.
+- iPhone: the update request waits 180 s (was 120) and shows "Updating… If the PC shows an administrator prompt, click Yes on the PC." while it runs.
+- CI: `Scripts/windows_screenshots.ps1` installs to Program Files, runs setup twice (install, then update), and checks no AppData copy and no Run entry with Start with Windows unticked.
+- Version 1.0.57 / build 57 everywhere (`generate_project.py`, project, `package_ipa.py`, workflow artifacts, both Cargo.toml/lock, `tauri.conf.json`, `.iss`, `mock_iphone.py`). `docs/` still points to the build 56 release.
+
+Checked here: `cargo test` for the engine (54 pass, Linux) and `cargo check` of engine (with tests) and window for `x86_64-pc-windows-gnu`. Not checked here: the .iss (compiled by CI), the old window's look (no browser here), anything on a real PC.
+
+Open / next checks on Amine's PC:
+- Update over 1.0.56 in AppData: setup says "Updating … from 1.0.56 to 1.0.57", the AppData folder is gone, settings and PIN pairing kept, Start with Windows as ticked.
+- Update PC Companion from the iPhone: prompt shows, Yes updates and the Companion restarts as him (drag from File Explorer still works); No and no answer leave 1.0.57 and the iPhone says why.
+- Known limit: setup and the helper use the HKCU and `%APPDATA%` of the account that runs them. If a standard Windows user types another account's administrator password, Start with Windows and the old-copy removal apply to that other account.
+- Wi-Fi copy without Let my PC browse: both windows show "Using shared folder · Wi-Fi"; the old window has no grey strip.
 
 ### Build 56 (1.0.56) — fixes from Amine's build 55 test (`dev/build56`, based on `dev/build55`)
 

@@ -34,6 +34,20 @@
 
 | Build | Highlights |
 | --- | --- |
+| [1.0.70](CHANGELOG.md#1070-build-70) | Windows: globe turns freely like the iPhone's, Compact layout with a Normal/Compact button, 3MF Print panel (printer, plates, bed with 1 cm grid, colors, settings, time and weight when sliced) |
+| [1.0.69](CHANGELOG.md#1069-build-69) | Windows: G-code viewer (layers, travel, summary, Code, plates of sliced 3MF) and DXF viewer (sheets, layers, measure, pictures, text, 3D) |
+| [1.0.68](CHANGELOG.md#1068-build-68) | Both apps: cut only the selected part, filled cut faces with holes left open, Measure on a cut model. Windows: globe no longer jumps while dragging |
+| [1.0.67](CHANGELOG.md#1067-build-67) | Windows: 3D globe like the iPhone's, iPhone-style icons and thumbnails (pictures, PDF, 3D), ISO opens inside the app, app logo, whole iPhone photos with retry and logging, Open log folder |
+| [1.0.66](CHANGELOG.md#1066-build-66) | Windows 3D view: OpenSCAD files with the Customizer and presets, Save values, code and console, export to STEP, STP and STL |
+| [1.0.65](CHANGELOG.md#1065-build-65) | Windows 3D view: measure (Point, Face, Circle, Edge), section cut, camera views, parts list with hide and isolate |
+| [1.0.64](CHANGELOG.md#1064-build-64) | Windows: 3D view for STL, OBJ, 3MF, STEP and IGES (turn, move, zoom, Fit, edges, size) |
+| [1.0.63](CHANGELOG.md#1063-build-63) | Fixes: engine no longer stops and restarts itself, This PC works without the iPhone, still rows, viewer Close, single click option, Shift and box selection, iPhone keyboard closes |
+| [1.0.62](CHANGELOG.md#1062-build-62) | Windows: viewer for pictures, video, sound, PDF, Markdown and text; ZIP, 7Z, RAR and TAR open like folders; ISO; compare folders; find duplicates |
+| [1.0.61](CHANGELOG.md#1061-build-61) | Grid size on iPhone and Windows, Sort by on Windows, text in pictures search, clearer search box, iPhone PNG thumbnails |
+| [1.0.60](CHANGELOG.md#1060-build-60) | Windows: grid tiles show their names, readable drive and tab titles, Settings ordered Connections, Appearance, Sounds, About |
+| [1.0.59](CHANGELOG.md#1059-build-59) | New look: edge-to-edge glass panes and bars with no gaps, a background picker (sample, plain or your own photo), the Companion's blue |
+| [1.0.58](CHANGELOG.md#1058-build-58) | Trust this PC (no PIN, Wi-Fi link starts by itself), one PC section in the menu, fewer settings, frozen transfer pieces retried in seconds |
+| [1.0.57](CHANGELOG.md#1057-build-57) | Companion installs in Program Files, Wi-Fi shared-folder status, iPhone updates with an administrator prompt |
 | [1.0.56](CHANGELOG.md#1056-build-56) | Connection status, 3D thumbnails, PIN handling and Windows transfer progress |
 | [1.0.55](CHANGELOG.md#1055-build-55) | New Tauri desktop window, appearance and sound settings, WebView2 setup |
 | [1.0.54](CHANGELOG.md#1054-build-54) | Two-pane Windows file browsing, ZIP operations and checksums |
@@ -104,7 +118,7 @@ For the [next Companion milestone](#companion-roadmap), I plan to bring the iPho
 ### Windows Companion
 
 1. Download the [Windows setup program](#downloads) and compare its SHA-256 hash with the published checksum. This installer is unsigned.
-2. Run setup for your Windows account. It installs the desktop window, the transfer engine and, if needed, WebView2.
+2. Run setup and click **Yes** on the Windows administrator prompt. From 1.0.57 it installs the desktop window, the transfer engine and, if needed, WebView2 in `C:\Program Files\NewExplorer Companion`. An older copy installed for your account is removed. Your settings and shared folder stay in `%APPDATA%\NewExplorer`. Running setup again over an installed copy updates it and says from which version.
 3. Open **This PC** to start managing local files. No phone or pairing is required.
 4. **Optional iPhone connection** — For USB, install the Apple device driver via Apple Devices or iTunes. For Wi-Fi, use the pairing options on the Home page.
 
@@ -163,7 +177,7 @@ Open the location menu in each pane and choose a source and destination. Select 
 
 - Each pane shows its full address, for example `On My iPhone/Downloads/Documents`, `MSI/shared` or `Photos/Others`. Tap any part to go back to it. ↑ opens the parent folder.
 - The bordered icon before the address opens the location menu:
-  - At the top: **On My iPhone**, **iCloud Drive**, **Open Photos**, **Connect to Windows**, **Connect to SFTP / SSH**, **Connect to WebDAV / Companion** and **Connect via USB Cable**.
+  - At the top: **On My iPhone**, **iCloud Drive** and **Open Photos**. From 1.0.58 a **PC** section follows with your saved PCs, **PC Connection** and **Add a PC**, then **Other connections** with **Network share (SMB)**, **SFTP / SSH**, **WebDAV server** and their saved items.
   - Below a divider: **App files**, **Reopen** *(the pane's last Files folder)*, **Open a folder in this pane** and **Browse Files locations**.
   - Then your saved Windows shares, saved SFTP servers and saved WebDAV / Companion servers.
 
@@ -228,7 +242,7 @@ What you can do in each:
 
 ### Windows shares
 
-- **Connect to Windows** asks for the computer name or IP address, the shared folder name, a Windows username and its password. **Show shared folders** lists the computer's shares so you can pick one.
+- **Network share (SMB)** (called **Connect to Windows** before 1.0.58) asks for the computer name or IP address, the shared folder name, a Windows username and its password. **Show shared folders** lists the computer's shares so you can pick one.
 - If the computer doesn't answer within 5 seconds, you get an error instead of a long wait. **Cancel** works at any time, even while connecting.
 - **Find devices** looks on the same Wi-Fi for computers that accept file sharing on port 445, and for Macs and NAS drives that announce it (Bonjour). It shows the PC's name when the PC gives it. A PC whose firewall blocks file sharing doesn't appear.
 - Use the password of the Windows account that has access to the share. A Windows Hello PIN only signs you in on the PC and doesn't work here.
@@ -325,7 +339,7 @@ What you can do in each:
   (Or drag-and-drop a folder onto `newexplorer-companion.exe`.) It prints the LAN URL and a random pairing token.
 - **Over Wi-Fi the Companion speaks HTTPS only** (1.0.49 and later). Its LAN URL starts with `https://`, and its dashboard and console show the certificate's SHA-256 fingerprint. The first time NewExplorer connects it shows the same fingerprint: check that the two match, then trust it. Typing the old `http://` address also works: NewExplorer moves to `https://` by itself. The certificate is made once and kept next to the Companion's settings, so the fingerprint stays the same. USB and `127.0.0.1` stay on plain HTTP because they never leave the PC. When NewExplorer connects, it automatically detects `X-NewExplorer-Companion: 1` (`GET /_nx/v1/caps`) and unlocks 4-stream parallel byte-range downloads, 4-stream parallel chunked uploads with SHA-256 commit verification, fast JSON directory listings, instant server-side subfolder search, server-side folder measurement, and server-side SHA-256 checksums in **ⓘ Info**.
 - In a NewExplorer Companion folder on a Windows PC, photos, videos and PDFs show the thumbnails Windows makes for them.
-- Switch between **Auto (Companion Fast)** and **Standard WebDAV** in **⚙︎ → WebDAV mode** or inside **⋯ → WebDAV speed test…** to benchmark both modes side by side against the raw TCP LAN peer (`py -3 Scripts/lan_peer.py`).
+- From 1.0.58 the app always uses **Auto (Companion Fast)**, which falls back to standard WebDAV by itself; the **⚙︎ → WebDAV mode** setting is gone. **⋯ → WebDAV speed test…** still benchmarks both modes side by side against the raw TCP LAN peer (`py -3 Scripts/lan_peer.py`). Network shares (SMB) always use the Rust engine; the engine picker is gone too.
 
 ### Wired USB-C Mode (Both Directions, Zero-CLI on Windows)
 
@@ -336,8 +350,9 @@ What you can do in each:
 - **PIN:** the PIN only travels in request headers, never in links. After 10 different wrong PINs the iPhone makes a new PIN and says so in **USB Cable Mode**. WebDAV apps on the PC sign in at `http://127.0.0.1:8089/iphone/dav/` with any user name and the PIN as password (Windows Explorer refuses that over plain HTTP unless its WebClient setting allows it).
 - **Dashboard:** the local dashboard only answers its own page, so other websites can't use it. **Share over Wi-Fi** turns the Wi-Fi side of the Companion off and on; USB keeps working either way.
 - **Without the cable (1.0.50 and later):** turn on **Let my PC browse over Wi-Fi** in **USB Cable Mode** and pick the PC. From 1.0.51 the switch is always shown, and if no PC is saved yet, **Scan QR code on PC** adds it from the QR code on the Companion's Home page. The iPhone keeps a few encrypted connections open to that PC's Companion, and the PC uses them in place of the cable. From 1.0.52 the switch works on its own: it doesn't start the USB part of USB Cable Mode, and the screen stays awake while it is on. From 1.0.53 the switch is off each time the app starts, and opening USB Cable Mode starts nothing until you pick USB or Wi-Fi. The PIN is still needed, and nothing on the iPhone listens on Wi-Fi. Keep NewExplorer open on the iPhone.
+- **Trust this PC (1.0.58 and later):** the switch is replaced by **Trust this PC** for each saved PC in **PC Connection**. A PC added with its QR code is trusted, and PCs saved before 1.0.58 are trusted once on the update. The iPhone gives a trusted PC its own key, so the PC needs no PIN, and the Wi-Fi link to it starts by itself when NewExplorer opens on the same Wi-Fi. Turning trust off, or **Forget this PC**, deletes the key and the PC asks for the PIN again. The PIN stays for a PC you don't trust and for other PC apps such as WinSCP or rclone. If the iPhone isn't on Wi-Fi it says so, and a saved PC that got a new IP address is found again on Wi-Fi. The plug icon at the top only shows how the PC is connected.
 - **This PC (1.0.54 and later):** the Companion's **This PC** page browses the whole PC: every drive, plus Desktop, Documents, Downloads, Pictures, Music, Videos and your user folder. It shows two panes side by side or one pane at a time with a tab for each (**Two panes** | **Tabs**). Each pane has Back, Up, a clickable address, **Type a folder's address**, search (tick **Subfolders** for the first 500 matches below), and a ⋯ menu with **Paste here**, **New folder**, **Select all**, **Refresh**, **Show hidden files** and **Sort by** Name, Date modified, Size or Kind (pick the current order again to reverse it). Right-click items for **Open**, **Extract here** (ZIP), **Copy**, **Cut**, **Rename**, **Create ZIP**, **Send to iPhone** (to the folder open on the iPhone Files page), **Info** (with SHA-256 and MD5, automatic up to 64 MB) and **Delete** (to the Recycle Bin, asks first). Ctrl+C, Ctrl+X, Ctrl+V, F2, Delete, Enter, Backspace and F5 work in the list. Copies show size, percent, speed and time left with **Cancel**; a taken name asks **Replace**, **Keep both** or **Skip**. Double-click opens a file in its usual Windows app. Each pane reopens its folder after a restart. The iPhone still sees only the shared folder.
-- **Updating the Companion:** the IPA carries the matching Windows Companion. When the PC's Companion is older, **USB Cable Mode** offers **Update PC Companion** over the cable; the PC checks the file (SHA-256, 64-bit Windows program, version, never older) before it swaps itself and restarts. A Companion older than 1.0.41 has to be replaced by hand once.
+- **Updating the Companion:** the IPA carries the matching Windows Companion. When the PC's Companion is older, **USB Cable Mode** offers **Update PC Companion** over the cable; the PC checks the file (SHA-256, 64-bit Windows program, version, never older) before it swaps itself and restarts. A Companion older than 1.0.41 has to be replaced by hand once. From 1.0.57 the Companion lives in Program Files, so the PC shows the Windows administrator prompt during the update. Click **Yes** on the PC within 2 minutes; if you click **No** or nobody answers, nothing changes and the iPhone says so.
 
 ### Archives
 

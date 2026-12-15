@@ -109,11 +109,10 @@ final class WebDAVSettings: ObservableObject {
         mode = Self.currentMode(defaults: defaults)
     }
 
+    /// Build 58: always the fast Companion mode (Auto); the mode picker is gone and an older saved
+    /// choice is ignored. Plain WebDAV servers still work, since Auto falls back to standard WebDAV.
     nonisolated static func currentMode(defaults: UserDefaults = .standard) -> WebDAVTransportMode {
-        guard let raw = defaults.string(forKey: modeKey), let saved = WebDAVTransportMode(rawValue: raw) else {
-            return .auto
-        }
-        return saved
+        .auto
     }
 }
 
@@ -971,6 +970,9 @@ final class WebDAVSession: @unchecked Sendable {
         return false
     }
 
+    /// Build 58: how long a piece of a parallel transfer may go without data before it is retried.
+    static let pieceIdleTimeout: TimeInterval = 12
+
     private func runChunkWithRetry(
         allowed: ClosedRange<Int> = 200...299,
         maxAttempts: Int = 4,
@@ -1000,6 +1002,9 @@ final class WebDAVSession: @unchecked Sendable {
                     throw CancellationError()
                 }
                 let disconnected = sessionLock.withLock { isDisconnected }
+                if (error as? URLError)?.code == .timedOut {
+                    NSLog("NewExplorer: a transfer piece got no data for %.0f s (try %d), asking for it again", Self.pieceIdleTimeout, attempt)
+                }
                 if !disconnected && attempt < maxAttempts && Self.shouldRetryChunkError(error) {
                     let delay = backoffsNs[min(attempt - 1, backoffsNs.count - 1)]
                     try await Task.sleep(nanoseconds: delay)
@@ -1272,9 +1277,24 @@ final class WebDAVSession: @unchecked Sendable {
     /// Sends a newer NewExplorer Companion to the PC over the USB cable. The PC checks the file (SHA-256,
     /// Windows program, version, never older) before it replaces itself and restarts.
     /// Returns true when the PC said it restarts by itself.
+    /// Build 58 "Trust this PC": hands the PC this iPhone's key (sent over the USB tunnel), so the
+    /// PC's dashboard reaches this iPhone without the pairing PIN. Older Companions answer 404.
+    func sendPhoneKey(_ key: String, identity: PhoneWiFiLinkIdentity) async throws {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        let enc: (String) -> String = { $0.addingPercentEncoding(withAllowedCharacters: allowed) ?? "" }
+        var req = makeRequest(url: companionAPIURL("phone-key"), method: "POST", timeout: 10)
+        req.setValue(enc(identity.id), forHTTPHeaderField: "X-NX-Phone-Id")
+        req.setValue(enc(identity.name), forHTTPHeaderField: "X-NX-Phone-Name")
+        req.setValue(enc(identity.version), forHTTPHeaderField: "X-NX-Phone-Version")
+        req.setValue(key, forHTTPHeaderField: "X-NX-Phone-Key")
+        let (data, http) = try await sendData(req)
+        guard http.statusCode == 204 else { throw Self.httpError(for: http, data: data) }
+    }
+
     func installCompanionUpdate(_ exe: Data, version: String) async throws -> Bool {
         let digest = SHA256.hash(data: exe).map { String(format: "%02x", $0) }.joined()
-        var req = makeRequest(url: companionAPIURL("companion/update"), method: "POST", timeout: 120)
+        // Build 57: a PC Companion in Program Files waits up to 2 minutes for Yes on its administrator prompt.
+        var req = makeRequest(url: companionAPIURL("companion/update"), method: "POST", timeout: 180)
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         req.setValue(version, forHTTPHeaderField: "X-Companion-Version")
         req.setValue(digest, forHTTPHeaderField: "X-Content-SHA256")
@@ -1525,7 +1545,9 @@ final class WebDAVSession: @unchecked Sendable {
                             let expectedLen = Int(end - start + 1)
                             let (data, _) = try await self.runChunkWithRetry(allowed: 200...206, meter: meter) {
                                 let req = autoreleasepool { () -> URLRequest in
-                                    var r = self.makeRequest(url: url, method: "GET", timeout: 35)
+                                    // Build 58: a piece that gets no data for 12 s is dropped and asked for
+                                    // again (it used to wait 35 s, shown as "Waiting for data…").
+                                    var r = self.makeRequest(url: url, method: "GET", timeout: Self.pieceIdleTimeout)
                                     r.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
                                     return r
                                 }
@@ -1793,7 +1815,7 @@ final class WebDAVSession: @unchecked Sendable {
                                 let url = self.companionAPIURL("upload/\(uploadID)", queryItems: [
                                     URLQueryItem(name: "offset", value: String(chunkOffset)),
                                 ])
-                                var r = self.makeRequest(url: url, method: "PUT", timeout: 35)
+                                var r = self.makeRequest(url: url, method: "PUT", timeout: Self.pieceIdleTimeout)
                                 r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
                                 return r
                             }
@@ -2039,7 +2061,6 @@ final class WebDAVDiscovery: ObservableObject {
 struct WebDAVConnectionSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var saved = SavedWebDAVServers.shared
-    @ObservedObject private var settings = WebDAVSettings.shared
     @StateObject private var discovery = WebDAVDiscovery()
 
     @State private var urlString = ""
@@ -2055,14 +2076,16 @@ struct WebDAVConnectionSheet: View {
     @State private var connectTask: Task<Void, Never>?
     @State private var scanning = false
     @State private var scannedCode: CompanionPairingCode?
-    /// Connected from a scanned code: asks whether the PC may see this iPhone too.
-    @State private var fromScan = false
-    @State private var offerWiFi: (session: WebDAVSession, serverID: String)?
 
+    /// Build 58: "Add a PC" (NewExplorer Companion: QR code, address and token only) or
+    /// "WebDAV server" (any other WebDAV server: user name and password, or no sign-in).
+    let pcMode: Bool
     let connected: (WebDAVSession) -> Void
 
-    init(prefill: SavedWebDAVServer? = nil, connected: @escaping (WebDAVSession) -> Void) {
+    init(prefill: SavedWebDAVServer? = nil, pcMode: Bool = true, connected: @escaping (WebDAVSession) -> Void) {
         self.connected = connected
+        self.pcMode = prefill?.isCompanion ?? pcMode
+        _authKind = State(initialValue: (prefill?.isCompanion ?? pcMode) ? .token : .basic)
         if let prefill {
             _urlString = State(initialValue: prefill.urlString)
             _authKind = State(initialValue: prefill.authKind)
@@ -2074,21 +2097,23 @@ struct WebDAVConnectionSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    Button {
-                        scanning = true
-                    } label: {
-                        Label("Scan QR code from PC", systemImage: "qrcode.viewfinder")
+                if pcMode {
+                    Section {
+                        Button {
+                            scanning = true
+                        } label: {
+                            Label("Scan QR code from PC", systemImage: "qrcode.viewfinder")
+                        }
+                        .disabled(busy)
+                        .accessibilityIdentifier("webdav-scan-qr")
+                    } footer: {
+                        Text("NewExplorer Companion shows the code on its Home page. Scanning it fills in everything and trusts the PC, so nothing has to be typed and no PIN is needed.")
                     }
-                    .disabled(busy)
-                    .accessibilityIdentifier("webdav-scan-qr")
-                } footer: {
-                    Text("NewExplorer Companion shows the code on its Home page. Scanning it fills in the address, token and certificate, so nothing has to be typed.")
                 }
 
-                if !saved.all.isEmpty {
-                    Section("Saved WebDAV & Companion servers") {
-                        ForEach(saved.all) { item in
+                if !savedHere.isEmpty {
+                    Section(pcMode ? "Saved PCs" : "Saved WebDAV servers") {
+                        ForEach(savedHere) { item in
                             Button {
                                 applySaved(item)
                             } label: {
@@ -2108,8 +2133,8 @@ struct WebDAVConnectionSheet: View {
                     }
                 }
 
-                Section("Server") {
-                    TextField("URL (e.g. http://192.168.1.50:8088)", text: $urlString)
+                Section(pcMode ? "Or type the PC's address" : "Server") {
+                    TextField(pcMode ? "Address (e.g. https://192.168.1.50:8443)" : "URL (e.g. http://192.168.1.50:8088)", text: $urlString)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -2118,10 +2143,12 @@ struct WebDAVConnectionSheet: View {
                         .autocorrectionDisabled()
                 }
 
-                Section("Authentication") {
-                    Picker("Method", selection: $authKind) {
-                        ForEach(WebDAVAuthKind.allCases) { kind in
-                            Text(kind.title).tag(kind)
+                Section(pcMode ? "Pairing token" : "Sign-in") {
+                    if !pcMode {
+                        Picker("Method", selection: $authKind) {
+                            ForEach(WebDAVAuthKind.allCases.filter { $0 != .token }) { kind in
+                                Text(kind.title).tag(kind)
+                            }
                         }
                     }
                     switch authKind {
@@ -2145,24 +2172,18 @@ struct WebDAVConnectionSheet: View {
                     Toggle("Remember server in Keychain", isOn: $remember)
                 }
 
-                Section("Transfer mode") {
-                    Picker("WebDAV mode", selection: $settings.mode) {
-                        ForEach(WebDAVTransportMode.allCases) { m in
-                            Text(m.title).tag(m)
-                        }
-                    }
-                    Text(settings.mode.detail).font(.footnote).foregroundStyle(.secondary)
-                }
-
-                Section("LAN discovery") {
-                    if discovery.found.isEmpty {
+                Section(pcMode ? "PCs on this Wi-Fi" : "LAN discovery") {
+                    if !WiFiStatus.shared.isOnWiFi {
+                        Text(WiFiStatus.notOnWiFiMessage)
+                            .font(.footnote).foregroundStyle(.orange)
+                    } else if foundHere.isEmpty {
                         HStack {
-                            Text(discovery.searching ? "Looking for WebDAV / Companion servers on Wi-Fi…" : "No LAN servers found yet.")
+                            Text(discovery.searching ? "Looking on Wi-Fi…" : "Nothing found yet.")
                                 .font(.footnote).foregroundStyle(.secondary)
                             if discovery.searching { Spacer(); ProgressView().controlSize(.small) }
                         }
                     } else {
-                        ForEach(discovery.found) { item in
+                        ForEach(foundHere) { item in
                             Button {
                                 Task {
                                     if let resolved = await WebDAVDiscovery.resolveURL(for: item) {
@@ -2176,8 +2197,10 @@ struct WebDAVConnectionSheet: View {
                             }
                         }
                     }
-                    Text("Open NewExplorer Companion on your PC, then scan its QR code above or type the address and pairing token from its Home page.")
-                        .font(.footnote).foregroundStyle(.secondary)
+                    if pcMode {
+                        Text("Open NewExplorer Companion on your PC, then scan its QR code above or type the address and pairing token from its Home page.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                 }
 
                 if let error {
@@ -2202,7 +2225,7 @@ struct WebDAVConnectionSheet: View {
                     .accessibilityIdentifier("webdav-connect-button")
                 }
             }
-            .navigationTitle("WebDAV / Companion")
+            .navigationTitle(pcMode ? "Add a PC" : "WebDAV server")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -2234,31 +2257,14 @@ struct WebDAVConnectionSheet: View {
             } message: { cert in
                 Text("\(cert.host):\(cert.port)\nSHA-256:\n\(cert.fingerprint)\n\nVerify this fingerprint on the server before sending credentials.")
             }
-            .alert(
-                "Also let this PC see your iPhone's photos and files?",
-                isPresented: Binding(get: { offerWiFi != nil }, set: { _ in })
-            ) {
-                Button("Yes") { finishOfferWiFi(allow: true) }
-                    .accessibilityIdentifier("webdav-offer-wifi-yes")
-                Button("Not now", role: .cancel) { finishOfferWiFi(allow: false) }
-            } message: {
-                Text("This turns on Let my PC browse over Wi-Fi in PC Connection. You can turn it off there.")
-            }
         }
     }
 
-    private func finishOfferWiFi(allow: Bool) {
-        guard let offer = offerWiFi else { return }
-        offerWiFi = nil
-        if allow {
-            let settings = USBSettings.shared
-            settings.wifiLinkServerID = offer.serverID
-            settings.wifiLink = true
-            USBBridgeService.shared.refreshWiFiLink()
-        }
-        connected(offer.session)
-        dismiss()
-    }
+    /// The saved servers of this sheet's kind.
+    private var savedHere: [SavedWebDAVServer] { saved.all.filter { $0.isCompanion == pcMode } }
+
+    /// What LAN discovery found, of this sheet's kind.
+    private var foundHere: [DiscoveredWebDAVServer] { discovery.found.filter { $0.isCompanion == pcMode } }
 
     // A scanned code carries everything: the address, the token and the certificate to trust.
     private func connectScannedCode() {
@@ -2269,7 +2275,6 @@ struct WebDAVConnectionSheet: View {
         token = code.token
         if displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { displayName = code.pcName }
         remember = true
-        fromScan = true
         startConnect(trustFingerprint: code.fingerprint)
     }
 
@@ -2332,20 +2337,20 @@ struct WebDAVConnectionSheet: View {
                         isCompanion: session.capabilities.isCompanion
                     )
                     saved.remember(record, auth: auth)
-                    if fromScan, record.isCompanion, !USBSettings.shared.wifiLink, PhoneWiFiLinkTarget.eligible(record) {
-                        fromScan = false
-                        offerWiFi = (session, record.id)
-                        return
+                    // Build 58: a PC added here is trusted (no PIN, Wi-Fi link starts by itself).
+                    if PhoneWiFiLinkTarget.eligible(record) {
+                        TrustedPCs.shared.setTrusted(true, for: record)
+                        USBSettings.shared.wifiLinkServerID = record.id
+                        USBBridgeService.shared.startTrustedLinkIfPossible()
                     }
                 }
-                fromScan = false
                 connected(session)
                 dismiss()
             } catch let cert as WebDAVCertificateChallenge {
                 pendingCert = cert
             } catch {
                 if !Task.isCancelled {
-                    self.error = error.localizedDescription
+                    self.error = WiFiStatus.explain(error).localizedDescription
                 }
             }
         }

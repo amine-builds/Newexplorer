@@ -35,6 +35,7 @@ async function api(path, opt = {}) {
   if (opt.json !== undefined) { init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(opt.json); }
   else if (opt.body !== undefined) { init.body = opt.body; if (opt.type) init.headers["Content-Type"] = opt.type; }
   if (opt.signal) init.signal = opt.signal;
+  if (opt.headers) Object.assign(init.headers, opt.headers);
   let r;
   try { r = await fetch(path, init); } catch (e) { if (e.name === "AbortError") throw e; throw new ApiError(0, "The Companion engine isn't answering."); }
   if (!r.ok) { let t = ""; try { t = (await r.text()).trim(); } catch (e) {} if (t.startsWith("{")) { try { t = JSON.parse(t).error || t; } catch (e) {} } throw new ApiError(r.status, t || "Something went wrong (" + r.status + ")."); }
@@ -161,7 +162,7 @@ document.addEventListener("pointerdown", () => { if (AC && AC.state === "suspend
 
 
 /* ================= APPEARANCE ================= */
-const DEF_A = { transp: true, glass: 1, tint: 0.56, anim: true, reduce: false };
+const DEF_A = { transp: true, glass: 1, tint: 0.56, anim: true, reduce: false, click1: false, compact: false };
 let A = { ...DEF_A };
 const sysReduce = matchMedia("(prefers-reduced-motion: reduce)");
 function applyA() {
@@ -170,6 +171,26 @@ function applyA() {
   H.style.setProperty("--g", A.glass); H.style.setProperty("--tint", A.tint);
   H.classList.toggle("noanim", !A.anim);
   H.classList.toggle("rm", A.anim && (A.reduce || sysReduce.matches));
+  applyLayout();
+}
+/* Build 70: Normal or Compact. Compact has a side bar of icons, the page title in the window bar with the page's
+   tools beside it, and one-line file rows with columns. The button beside the window buttons and Settings >
+   Appearance > Layout both switch it. */
+function applyLayout() {
+  const on = !!A.compact;
+  H.classList.toggle("compact", on);
+  document.querySelectorAll("#lay [data-lay]").forEach(b => b.setAttribute("aria-pressed", String((b.dataset.lay === "1") === on)));
+  const r = document.getElementById(on ? "aLayC" : "aLayN"); if (r) r.checked = true;
+  // The page title row takes the window bar's place, so it is where the window is dragged from.
+  document.querySelectorAll(".pg>main>.rise:first-child").forEach(h => h.setAttribute("data-tauri-drag-region", ""));
+  // Photos and iPhone Files: their tools sit beside the title in Compact, under it in Normal.
+  for (const id of ["phTools", "fiTools"]) {
+    const t = document.getElementById(id); if (!t) continue;
+    const head = t.closest("main") && t.closest("main").firstElementChild; if (!head || head === t) continue;
+    if (on && t.parentElement !== head) head.appendChild(t);
+    else if (!on && t.parentElement === head) head.after(t);
+  }
+  if (applyLayout.nav) requestAnimationFrame(applyLayout.nav); // set once the side bar is ready (below)
 }
 applyA();
 let saveT = 0;
@@ -231,6 +252,7 @@ function placeNav(animate = true) {
   navind.style.transform = `translateY(${a.offsetTop}px)`;
   if (!animate) { navind.offsetWidth; navind.style.transition = ""; }
 }
+applyLayout.nav = () => placeNav(false);
 const firstShow = {}, onShow = {};
 function go(name, quiet) {
   if (name === cur || !pages[name]) return;
@@ -241,6 +263,8 @@ function go(name, quiet) {
   anim(b, [{ opacity: 0, transform: `translateY(${10 * dir}px)` }, { opacity: 1, transform: "none" }], 280);
   const out = anim(a, [{ opacity: 1 }, { opacity: 0, transform: `translateY(${-6 * dir}px)` }], 190, { fill: "forwards" });
   out.finished.then(() => { if (cur !== was) a.classList.remove("cur"); out.cancel && out.cancel(); });
+  if (was === "photos" && typeof stopPhotoLoads === "function") stopPhotoLoads();
+  if (name === "photos" && firstShow.photos && typeof resumePhotoLoads === "function") resumePhotoLoads();
   const first = !firstShow[name]; firstShow[name] = 1;
   onShow[name] && onShow[name](first);
   if (name === "thispc") requestAnimationFrame(() => { layoutPanes(false); placeTabInd(false); });
@@ -265,6 +289,9 @@ const chip = $("h2 + span", devCard); chip.classList.add("swap");
 const [btnUsb, btnDisc] = $$(".btn", devCard).filter(b => b.id !== "pinGo");
 [btnUsb, btnDisc].forEach(b => { const t = [...b.childNodes].find(n => n.nodeType === 3 && n.textContent.trim()); const s = document.createElement("span"); s.className = "swap"; s.textContent = t.textContent.trim(); t.replaceWith(s); });
 const pill = aside.lastElementChild; const pillTxt = (() => { const t = [...pill.childNodes].find(n => n.nodeType === 3 && n.textContent.trim()); const s = document.createElement("span"); s.className = "swap"; s.textContent = t.textContent.trim(); t.replaceWith(s); return s; })();
+// Build 70: Compact shows only the dot, so the words show on hover.
+const pillTitle = () => { pill.title = pillTxt.textContent.trim(); };
+pillTitle(); new MutationObserver(pillTitle).observe(pillTxt, { childList: true, characterData: true, subtree: true });
 // While something transfers, the pill shows it (name, %, time left and a thin bar); a click opens Home (build 56).
 let pillConn = pillTxt.textContent, pillBusy = false;
 const pillStat = document.createElement("span"); pillStat.className = "pstat"; pillStat.hidden = true; pill.appendChild(pillStat);
@@ -285,20 +312,25 @@ const devNote = $("#devNote"), DEV_NOTE = devNote.textContent;
 const pinRow = $("#pinRow"), pinIn = $("#pinIn"), pinMsg = $("#pinMsg"), PIN_MSG = pinMsg.textContent;
 let conn = null, ST = null, lostT = 0, everConnected = false;
 function swapText(el, txt) { if (!el || el.textContent === txt) return; el.classList.add("out"); setTimeout(() => { el.textContent = txt; el.classList.remove("out"); }, 160); }
-const CONN_T = { wifi: ["Connected · Wi-Fi", "Connected over Wi-Fi"], usb: ["Connected · USB", "Connected over USB"], off: ["Not connected", "Not connected"], warn: ["Reconnecting…", "Reconnecting…"], lock: ["Waiting for PIN", "Enter the PIN"] };
+const CONN_T = { wifi: ["Connected · Wi-Fi", "Connected over Wi-Fi"], usb: ["Connected · USB", "Connected over USB"], off: ["Not connected", "Not connected"], warn: ["Reconnecting…", "Reconnecting…"], lock: ["Waiting for PIN", "Enter the PIN"], share: ["Using shared folder · Wi-Fi", "Using shared folder · Wi-Fi"] };
+// Build 57: the iPhone is using this PC's shared folder over Wi-Fi, but it hasn't connected so the
+// PC can browse it (this PC isn't trusted on the iPhone, or the link isn't up). Photos and iPhone Files stay locked.
+const SHARE_NOTE = "To see its photos and files here, turn on Trust this PC in PC Connection on the iPhone.";
+const offLike = s => s === "off" || s === "share";
+const sharing = st => !!(st && st.wifi_visitors && st.wifi_visitors.length);
 function setConn(state, sound) {
   const was = conn; conn = state; clearTimeout(lostT);
   const T = CONN_T[state];
   swapText(chip, T[0]); pillConn = T[1]; if (!pillBusy) swapText(pillTxt, T[1]); const dm = $("#drives .drive.iphone .meta"); if (dm) swapText(dm, T[1]);
   const warn = state === "warn" || state === "lock";
-  chip.classList.toggle("chip-off", state === "off"); chip.classList.toggle("chip-warn", warn);
-  pill.classList.toggle("pill-off", state === "off"); pill.classList.toggle("pill-warn", warn);
-  ws.classList.toggle("conn-off", state === "off"); ws.classList.toggle("conn-warn", warn);
+  chip.classList.toggle("chip-off", offLike(state)); chip.classList.toggle("chip-warn", warn);
+  pill.classList.toggle("pill-off", offLike(state)); pill.classList.toggle("pill-warn", warn);
+  ws.classList.toggle("conn-off", offLike(state)); ws.classList.toggle("conn-warn", warn);
   swapText(btnUsb.firstElementChild, state === "usb" ? "Switch to Wi-Fi" : "Switch to USB");
-  swapText(btnDisc.firstElementChild, state === "off" || state === "lock" ? "Connect" : "Disconnect");
+  swapText(btnDisc.firstElementChild, offLike(state) || state === "lock" ? "Connect" : "Disconnect");
   btnUsb.disabled = !(state === "wifi" || state === "usb");
-  btnDisc.disabled = state === "off" || state === "warn";
-  devNote.textContent = state === "off" ? "Open NewExplorer on your iPhone, then connect it with a cable or over Wi-Fi." : state === "lock" ? "Enter the PIN to see your photos and files here." : state === "warn" ? "The iPhone stopped answering. Waiting for it to come back." : DEV_NOTE;
+  btnDisc.disabled = offLike(state) || state === "warn";
+  devNote.textContent = state === "share" ? SHARE_NOTE : state === "off" ? "Open NewExplorer on your iPhone, then connect it with a cable or over Wi-Fi." : state === "lock" ? "Enter the PIN to see your photos and files here, or trust this PC on the iPhone and no PIN is needed." : state === "warn" ? "The iPhone stopped answering. Waiting for it to come back." : DEV_NOTE;
   const showPin = state === "lock";
   if (showPin && pinRow.hidden) { pinRow.hidden = false; anim(pinRow, [{ opacity: 0, transform: "translateY(-6px)" }, { opacity: 1, transform: "none" }], 260); }
   if (!showPin) pinRow.hidden = true;
@@ -344,7 +376,7 @@ function lockPanels() {
     l.hidden = ok;
     $("[data-lock-pin]", l).hidden = conn !== "lock";
     $("[data-lock-t]", l).textContent = conn === "lock" ? "Enter the PIN from your iPhone" : "Connect your iPhone";
-    $("[data-lock-p]", l).textContent = conn === "lock" ? "NewExplorer on your iPhone shows the PIN in PC Connection." : conn === "warn" ? "The iPhone stopped answering. Waiting for it to come back." : "Open NewExplorer on your iPhone and connect it by cable or over Wi-Fi.";
+    $("[data-lock-p]", l).textContent = conn === "lock" ? "NewExplorer on your iPhone shows the PIN in PC Connection. Turn on Trust this PC there and no PIN is needed." : conn === "warn" ? "The iPhone stopped answering. Waiting for it to come back." : conn === "share" ? SHARE_NOTE : "Open NewExplorer on your iPhone and connect it by cable or over Wi-Fi.";
   });
   $("#phTools").classList.toggle("dis", !ok); $("#fiTools").classList.toggle("dis", !ok);
   $("#phScroll").hidden = !ok; $("[data-files]").hidden = !ok;
@@ -362,7 +394,7 @@ async function pollStatus() {
   const present = st.usb_state === "connected";
   if (first) {
     swLan.checked = !!st.lan_enabled; swAuto.checked = !!st.autostart;
-    setConn(!present ? "off" : !st.pin_set ? "lock" : linkOf(st));
+    setConn(!present ? (sharing(st) ? "share" : "off") : !st.pin_set ? "lock" : linkOf(st));
     everConnected = present; connInfo(); return;
   }
   if (prev.lan_enabled !== st.lan_enabled) swLan.checked = !!st.lan_enabled;
@@ -372,14 +404,17 @@ async function pollStatus() {
     everConnected = true;
     const want = !st.pin_set ? "lock" : linkOf(st);
     if (want === conn) return;
-    if (conn === "off" || conn === "warn") setConn(want, want === "lock" ? ["connected"] : ["connected", want]);
+    if (offLike(conn) || conn === "warn") setConn(want, want === "lock" ? ["connected"] : ["connected", want]);
     else if (want === "lock") setConn("lock");
     else if (conn === "lock") setConn(want, ["connected", want]);
     else setConn(want, ["method", want]);
-  } else if (conn !== "off" && conn !== "warn") {
+  } else if (offLike(conn)) {
+    const want = sharing(st) ? "share" : "off";
+    if (want !== conn) setConn(want);
+  } else if (conn !== "warn") {
     // a short drop is shown as Reconnecting; after a while it counts as disconnected
     setConn("warn", ["lost"]);
-    lostT = setTimeout(() => { if (conn === "warn") setConn("off", ["disconnected"]); }, 8000);
+    lostT = setTimeout(() => { if (conn === "warn") setConn(sharing(ST) ? "share" : "off", ["disconnected"]); }, 8000);
   }
 }
 const swLan = $("#swLan"), swAuto = $("#swAuto");
@@ -411,7 +446,7 @@ const trCount = trSec.querySelector("h2 + span");
 const trTpl = [...trSec.children].slice(1).map(r => r.outerHTML);
 [...trSec.children].slice(1).forEach(r => r.remove());
 const TRM = new Map(); // key -> row
-const FILE_KINDS = new Set(["copy", "move", "extract"]);
+const FILE_KINDS = new Set(["copy", "move", "extract", "dupes"]);
 function groupOf(t) { if (t.src === "job" && (FILE_KINDS.has(t.kind) || (t.kind === "zip" && !/iPhone/.test(t.label)))) return "file"; return "tr"; }
 function normState(s) { return s === "preparing" || s === "copying" ? "running" : s; }
 const ACTIVE = new Set(["running", "paused", "conflict"]);
@@ -592,43 +627,140 @@ async function startJob(path, body, what) {
 
 /* ================= THIS PC: drives, panes, tabs, files ================= */
 const panesEl = $(".panes", pcPage), tabsEl = $("#tabs", pcPage);
-const BADGE = { zip: ["rgba(255,149,0,.16)", "#C93400"], rar: ["rgba(255,149,0,.16)", "#C93400"], "7z": ["rgba(255,149,0,.16)", "#C93400"], txt: ["rgba(0,0,0,.05)", "#6E6E73"], md: ["rgba(0,0,0,.05)", "#6E6E73"], png: ["rgba(52,199,89,.16)", "#1E7B34"], jpg: ["rgba(52,199,89,.16)", "#1E7B34"], jpeg: ["rgba(52,199,89,.16)", "#1E7B34"], heic: ["rgba(52,199,89,.16)", "#1E7B34"], gif: ["rgba(52,199,89,.16)", "#1E7B34"], mp4: ["rgba(52,199,89,.16)", "#1E7B34"], mov: ["rgba(52,199,89,.16)", "#1E7B34"], xlsx: ["rgba(52,199,89,.16)", "#1E7B34"], csv: ["rgba(52,199,89,.16)", "#1E7B34"], stl: ["rgba(255,59,48,.16)", "#D70015"], obj: ["rgba(255,59,48,.16)", "#D70015"], pdf: ["rgba(255,59,48,.16)", "#D70015"], docx: ["rgba(0,122,255,.14)", "#0060DF"], doc: ["rgba(0,122,255,.14)", "#0060DF"], pptx: ["rgba(255,149,0,.16)", "#C93400"], exe: ["rgba(88,86,214,.14)", "#4B44C8"], msi: ["rgba(88,86,214,.14)", "#4B44C8"] };
 const ext = n => { const i = String(n).lastIndexOf("."); return i > 0 ? n.slice(i + 1).toLowerCase() : ""; };
-const THUMB_EXT = new Set(["jpg", "jpeg", "png", "heic", "heif", "gif", "bmp", "webp", "tif", "tiff", "mp4", "mov", "m4v", "avi", "mkv", "wmv"]);
+// Build 67: PDF and 3D files get thumbnails too (drawn by the engine), like on the iPhone.
+const THUMB_EXT = new Set(["jpg", "jpeg", "png", "heic", "heif", "gif", "bmp", "webp", "tif", "tiff", "mp4", "mov", "m4v", "avi", "mkv", "wmv", "pdf", "stl", "obj", "3mf", "step", "stp", "iges", "igs", "scad"]);
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
-function badgeHTML(e) { const b = BADGE[e] || BADGE.txt; return `<div style="width: 32px; height: 32px; border-radius: 10px; background: ${b[0]}; color: ${b[1]}; font-size: 9px; font-weight: 700; display: flex; align-items: center; justify-content: center; flex-shrink: 0">${esc((e || "file").slice(0, 4).toUpperCase())}</div>`; }
+/* Build 67: file icons like the iPhone app's (FileIcon.style): a tinted rounded tile with the
+   type's symbol in its colour and a short tag strip at the bottom; folders are a teal folder. */
+const IOSC = { teal: "#30B0C7", indigo: "#5856D6", mint: "#00C7BE", cyan: "#32ADE6", blue: "#007AFF", orange: "#FF9500", brown: "#A2845E", red: "#FF3B30", green: "#34C759", purple: "#AF52DE", pink: "#FF2D55", gray: "#8E8E93" };
+const GLYPH = {
+  folder: '<path d="M2.5 6.5A2.5 2.5 0 0 1 5 4h4.2c.6 0 1.2.25 1.6.7L12.3 6.3H19a2.5 2.5 0 0 1 2.5 2.5v8.7A2.5 2.5 0 0 1 19 20H5a2.5 2.5 0 0 1-2.5-2.5z"/>',
+  photo: '<path fill-rule="evenodd" d="M5 4h14a2.5 2.5 0 0 1 2.5 2.5v11A2.5 2.5 0 0 1 19 20H5a2.5 2.5 0 0 1-2.5-2.5v-11A2.5 2.5 0 0 1 5 4zm3.2 3.4a1.9 1.9 0 1 0 0 3.8 1.9 1.9 0 0 0 0-3.8zM4.5 17.2l4.6-4.8 3 3 4-4.6 3.4 4v1.9c0 .4-.3.8-.8.8H5.3c-.4 0-.8-.3-.8-.8z"/>',
+  film: '<path fill-rule="evenodd" d="M5 3.5h14A1.5 1.5 0 0 1 20.5 5v14a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 19V5A1.5 1.5 0 0 1 5 3.5zM5.3 5.5v1.8h1.8V5.5zm0 3.7V11h1.8V9.2zm0 3.8v1.8h1.8V13zm0 3.7v1.8h1.8v-1.8zm11.6-11.2v1.8h1.8V5.5zm0 3.7V11h1.8V9.2zm0 3.8v1.8h1.8V13zm0 3.7v1.8h1.8v-1.8z"/>',
+  music: '<path d="M19 3.2v11.6a3.2 3.2 0 1 1-1.8-2.9V7.4l-7.6 1.7v7.6a3.2 3.2 0 1 1-1.8-2.9V6.2c0-.5.3-.9.8-1z"/>',
+  docrich: '<path fill-rule="evenodd" d="M6.5 2.5h7.3L19.5 8.2v11.3a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2v-15a2 2 0 0 1 2-2zm6.7 1.2v3.8c0 .7.5 1.2 1.2 1.2h3.8zM7.5 12.3v5.4h9l-3-3.8-2.3 2.8-1.5-1.8z"/>',
+  doctext: '<path fill-rule="evenodd" d="M6.5 2.5h7.3L19.5 8.2v11.3a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2v-15a2 2 0 0 1 2-2zm6.7 1.2v3.8c0 .7.5 1.2 1.2 1.2h3.8zM7.6 11.6v1.4h8.8v-1.4zm0 2.9v1.4h8.8v-1.4zm0 2.9v1.4h6v-1.4z"/>',
+  doc: '<path fill-rule="evenodd" d="M6.5 2.5h7.3L19.5 8.2v11.3a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2v-15a2 2 0 0 1 2-2zm6.7 1.2v3.8c0 .7.5 1.2 1.2 1.2h3.8z"/>',
+  cube: '<path d="M12 2.3l8.4 4.6L12 11.5 3.6 6.9z"/><path d="M3 8.1l8.3 4.6v9L3 17.1z" opacity=".75"/><path d="M21 8.1v9l-8.3 4.6v-9z" opacity=".5"/>',
+  cubeT: '<path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" d="M12 2.6l8.2 4.6v9.6L12 21.4l-8.2-4.6V7.2zM3.8 7.2L12 11.8l8.2-4.6M12 11.8v9.6"/>',
+  cubeTF: '<path d="M12 2.3l8.4 4.6L12 11.5 3.6 6.9z" opacity=".55"/><path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" d="M12 2.6l8.2 4.6v9.6L12 21.4l-8.2-4.6V7.2zM3.8 7.2L12 11.8l8.2-4.6M12 11.8v9.6"/>',
+  ruler: '<path fill-rule="evenodd" d="M2.8 16.2L16.2 2.8a1.2 1.2 0 0 1 1.7 0l3.3 3.3a1.2 1.2 0 0 1 0 1.7L7.8 21.2a1.2 1.2 0 0 1-1.7 0l-3.3-3.3a1.2 1.2 0 0 1 0-1.7zm4.6-1.8l1.1-1.1 1.6 1.6-1.1 1.1zm3-3l1.1-1.1 2.3 2.3-1.1 1.1zm3-3l1.1-1.1 1.6 1.6-1.1 1.1zm3-3l1.1-1.1 2.3 2.3-1.1 1.1z"/>',
+  gear: '<path fill-rule="evenodd" d="M10.6 2h2.8l.5 2.6 1.7.7 2.2-1.5 2 2-1.5 2.2.7 1.7 2.6.5v2.8l-2.6.5-.7 1.7 1.5 2.2-2 2-2.2-1.5-1.7.7-.5 2.6h-2.8l-.5-2.6-1.7-.7-2.2 1.5-2-2 1.5-2.2-.7-1.7L2 13.4v-2.8l2.6-.5.7-1.7-1.5-2.2 2-2 2.2 1.5 1.7-.7zM12 8.6a3.4 3.4 0 1 0 0 6.8 3.4 3.4 0 0 0 0-6.8z"/>',
+  archive: '<path d="M3 4.5A1.5 1.5 0 0 1 4.5 3h15A1.5 1.5 0 0 1 21 4.5V7a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/><path fill-rule="evenodd" d="M4 9.5h16v9A2.5 2.5 0 0 1 17.5 21h-11A2.5 2.5 0 0 1 4 18.5zm5 2.5v1.6h6V12z"/>',
+  table: '<path fill-rule="evenodd" d="M5 3.5h14A2.5 2.5 0 0 1 21.5 6v12a2.5 2.5 0 0 1-2.5 2.5H5A2.5 2.5 0 0 1 2.5 18V6A2.5 2.5 0 0 1 5 3.5zM4.3 9.3v3.4h4.9V9.3zm6.7 0v3.4h8.7V9.3zm-6.7 5.2v3.6c0 .4.3.6.6.6h4.3v-4.2zm6.7 0v4.2h8.1c.3 0 .6-.2.6-.6v-3.6z"/>',
+  play: '<path fill-rule="evenodd" d="M5 4h14a2.5 2.5 0 0 1 2.5 2.5v11A2.5 2.5 0 0 1 19 20H5a2.5 2.5 0 0 1-2.5-2.5v-11A2.5 2.5 0 0 1 5 4zm5 4.3v7.4l6-3.7z"/>',
+  sliders: '<path d="M3 6.2h9.2a2.6 2.6 0 0 1 5 0H21v1.6h-3.8a2.6 2.6 0 0 1-5 0H3zm0 10h2.8a2.6 2.6 0 0 1 5 0H21v1.6H10.8a2.6 2.6 0 0 1-5 0H3z"/>',
+  terminal: '<path fill-rule="evenodd" d="M5 3.5h14A2.5 2.5 0 0 1 21.5 6v12a2.5 2.5 0 0 1-2.5 2.5H5A2.5 2.5 0 0 1 2.5 18V6A2.5 2.5 0 0 1 5 3.5zm1.8 4.3l-1 1.2 3.3 2.9-3.3 2.9 1 1.2 4.6-4.1zm5.2 7.1v1.6h5.4v-1.6z"/>',
+  box: '<path d="M12 2.5l8.6 4-3.2 1.6-8.8-4.2zM7 4.7l8.8 4.2L12 10.8 3.4 6.5z"/><path d="M3 8.1l8.2 4.1v9.3L3 17.4zm18 0v9.3l-8.2 4.1v-9.3z" opacity=".8"/>',
+  code: '<path d="M8.2 6.3l1.2 1.2L4.9 12l4.5 4.5-1.2 1.2L2.5 12zm7.6 0L21.5 12l-5.7 5.7-1.2-1.2 4.5-4.5-4.5-4.5zM13.1 4l1.6.4-3.8 15.6-1.6-.4z"/>',
+};
+const EXT_SETS = {
+  img: "jpg jpeg png heic heif gif bmp webp tif tiff ico svg avif raw dng cr2 nef arw psd",
+  vid: "mp4 mov m4v avi mkv wmv webm flv mpg mpeg 3gp ts mts m2ts",
+  aud: "mp3 m4a aac wav flac ogg opus wma aiff aif alac amr",
+  code: "c h cpp hpp cc cs java js mjs ts tsx jsx py rb go rs swift kt m mm php html htm css scss lua pl r sql vue dart ino",
+  txt: "txt log rtf csv tsv text",
+  arc: "zip rar 7z tar tgz gz bz2 xz zst iso cab tbz2 txz lz lzma",
+  cad: "step stp iges igs brep",
+  m3d: "stl obj 3mf ply glb gltf fbx dae amf off",
+};
+const EXT_KIND = {};
+for (const k in EXT_SETS) EXT_SETS[k].split(" ").forEach(e => { if (!EXT_KIND[e]) EXT_KIND[e] = k; });
+function fileStyle(name, dir) {
+  if (dir) return { g: "folder", c: IOSC.teal, tag: null };
+  const lower = String(name).toLowerCase(), e = ext(lower);
+  const tag = f => !e ? f : e === "jpeg" ? "JPG" : e === "markdown" ? "MD" : e === "gcode" ? "GCODE" : e.slice(0, 4).toUpperCase();
+  if (e === "md" || e === "markdown") return { g: "docrich", c: IOSC.indigo, tag: "MD" };
+  if (e === "scad") return { g: "cubeTF", c: IOSC.mint, tag: "SCAD" };
+  if (EXT_KIND[e] === "cad") return { g: "cube", c: IOSC.cyan, tag: tag("CAD") };
+  if (EXT_KIND[e] === "m3d") return { g: "cubeT", c: IOSC.blue, tag: tag("3D") };
+  if (e === "dxf") return { g: "ruler", c: IOSC.teal, tag: "DXF" };
+  if (["gcode", "gco", "g", "nc", "cnc", "tap", "mpf"].includes(e)) return { g: "gear", c: IOSC.orange, tag: tag("CNC") };
+  if (lower.endsWith(".tar.gz")) return { g: "archive", c: IOSC.brown, tag: "TGZ" };
+  if (EXT_KIND[e] === "arc") return { g: "archive", c: IOSC.brown, tag: tag("ARC") };
+  if (e === "pdf") return { g: "docrich", c: IOSC.red, tag: "PDF" };
+  if (["csv", "tsv", "xls", "xlsx", "numbers", "ods"].includes(e)) return { g: "table", c: IOSC.green, tag: tag("XLS") };
+  if (["ppt", "pptx", "key", "odp"].includes(e)) return { g: "play", c: IOSC.orange, tag: tag("PPT") };
+  if (["doc", "docx", "pages", "rtf", "rtfd", "odt"].includes(e)) return { g: "doctext", c: IOSC.blue, tag: tag("DOC") };
+  if (["json", "jsonl", "ndjson", "geojson", "yaml", "yml", "toml", "ini", "cfg", "conf", "config", "env", "plist", "xml", "properties", "reg"].includes(e) || lower === ".env" || lower === ".gitignore" || lower === ".editorconfig") return { g: "sliders", c: IOSC.indigo, tag: tag("CFG") };
+  if (["sh", "bash", "zsh", "fish", "ps1", "bat", "cmd"].includes(e)) return { g: "terminal", c: IOSC.green, tag: tag("SH") };
+  if (["ipa", "dmg", "pkg", "deb", "exe", "msi", "apk", "appx", "msix"].includes(e)) return { g: "box", c: IOSC.orange, tag: tag("APP") };
+  const k = EXT_KIND[e];
+  if (k === "img") return { g: "photo", c: IOSC.blue, tag: tag("IMG") };
+  if (k === "vid") return { g: "film", c: IOSC.purple, tag: tag("VID") };
+  if (k === "aud") return { g: "music", c: IOSC.pink, tag: tag("AUD") };
+  if (k === "code") return { g: "code", c: IOSC.purple, tag: tag("CODE") };
+  if (k === "txt") return { g: "doctext", c: IOSC.gray, tag: tag("TXT") };
+  return { g: "doc", c: IOSC.gray, tag: e ? tag("") : null };
+}
+// The icon tile, `side` pixels square (the iPhone's list rows use 44, its grid 96).
+function typeIcon(name, dir, side) {
+  const st = fileStyle(name, dir), z = side / 36;
+  if (dir) return `<span class="ftype fold" style="--c:${st.c};width:${side}px;height:${side}px"><svg viewBox="0 0 24 24" width="${Math.round(26 * z)}" height="${Math.round(26 * z)}" fill="currentColor" aria-hidden="true">${GLYPH.folder}</svg></span>`;
+  const g = Math.round((st.tag ? 15 : 19) * z), fs = (7.5 * Math.min(z, 1.6)).toFixed(1);
+  return `<span class="ftype" style="--c:${st.c};width:${side}px;height:${side}px;border-radius:${Math.round(side * 0.22)}px"><span class="fg"><svg viewBox="0 0 24 24" width="${g}" height="${g}" fill="currentColor" aria-hidden="true">${GLYPH[st.g] || GLYPH.doc}</svg></span>${st.tag ? `<b style="font-size:${fs}px">${esc(st.tag)}</b>` : ""}</span>`;
+}
+function badgeHTML(e) { return typeIcon(e ? "file." + e : "file", false, 32); }
+// This PC's files that get a thumbnail (not the iPhone's, and not inside an archive).
+const thumbable = it => !it.dir && !it.arc && !it.phone && THUMB_EXT.has(ext(it.name));
 function rowHTML(it, i) {
-  const ic = it.dir ? SVG.folder : badgeHTML(ext(it.name));
+  let ic = typeIcon(it.name, it.dir, 36);
+  if (it.path && thumbable(it)) ic = `<span class="rthumb ph${ext(it.name) === "pdf" ? " tpdf" : ""}" data-i="${i}">${ic}</span>`;
   const st = i < 30 ? `animation-delay: ${(i * 0.025).toFixed(3)}s` : "animation: none";
-  return `<div class="row" draggable="true" data-i="${i}" style="${st}"><div style="width: 32px; display: flex; justify-content: center; flex-shrink: 0">${ic}</div><div style="min-width: 0; flex-grow: 1"><div style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500">${esc(it.name)}</div><div class="meta">${esc(metaOf(it))}</div></div></div>`;
+  return `<div class="row" draggable="true" data-i="${i}" style="${st}"><div style="width: 36px; display: flex; justify-content: center; flex-shrink: 0">${ic}</div><div style="min-width: 0; flex-grow: 1"><div style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500">${esc(it.name)}</div><div class="meta">${esc(metaOf(it))}</div></div>${rowCols(it)}</div>`;
+}
+// Build 70: the columns that Compact shows in place of the second line (hidden in Normal).
+const RHEAD = `<div class="rhead" aria-hidden="true"><span>Name</span><span class="rc rdate">Date modified</span><span class="rc rtype">Type</span><span class="rc rsize">Size</span></div>`;
+function typeName(it) {
+  if (it.dir) return "Folder";
+  const e = ext(it.name);
+  return e ? e.toUpperCase() + " file" : "File";
+}
+function rowCols(it) {
+  if (it.note || it.place) return `<span class="rc rwide">${esc(metaOf(it))}</span>`;
+  return `<span class="rc rdate">${esc(fmtDate(it.mtime) || "")}</span><span class="rc rtype">${esc(typeName(it))}</span><span class="rc rsize">${it.dir ? "" : esc(fmtSize(it.size) || "")}</span>`;
 }
 function metaOf(it) {
-  if (it.note) return "in " + it.note;
+  if (it.note) return (it.ocr ? "Text in picture · " : "") + "in " + it.note;
   if (it.place) return it.place;
   const d = fmtDate(it.mtime);
   return it.dir ? d : [d, fmtSize(it.size)].filter(Boolean).join(" · ");
 }
 function thumbHTML(it, i) {
   const st = i < 30 ? `animation-delay: ${(i * 0.025).toFixed(3)}s` : "animation: none";
-  if (!it.dir && THUMB_EXT.has(ext(it.name))) return `<div class="thumb ph" draggable="true" data-i="${i}" data-name="${esc(it.name)}" title="${esc(it.name)}" style="${st}"></div>`;
-  const b = BADGE[ext(it.name)] || BADGE.txt;
-  const inner = it.dir ? SVG.folder.replace('width="20" height="20"', 'width="34" height="34"') : `<span>${esc((ext(it.name) || "file").slice(0, 4).toUpperCase())}</span>`;
-  return `<div class="thumb ftile" draggable="true" data-i="${i}" data-name="${esc(it.name)}" title="${esc(it.name)}" style="color: ${it.dir ? "#007AFF" : b[1]}; ${st}">${inner}<small>${esc(it.name)}</small></div>`;
+  const icon = typeIcon(it.name, it.dir, 56);
+  // Build 67: the type icon shows until the thumbnail arrives, and stays if there's none.
+  if (thumbable(it)) return `<div class="thumb ph tth${ext(it.name) === "pdf" ? " tpdf" : ""}" draggable="true" data-i="${i}" data-name="${esc(it.name)}" title="${esc(it.name)}" style="${st}">${icon}<small>${esc(it.name)}</small></div>`;
+  return `<div class="thumb ftile" draggable="true" data-i="${i}" data-name="${esc(it.name)}" title="${esc(it.name)}" style="${st}">${icon}<small>${esc(it.name)}</small></div>`;
 }
 
-/* thumbnails: fixed cells, a placeholder, at most four loads at once, only for cells in view */
-const thumbQ = []; let thumbBusy = 0;
-const thumbIO = new IntersectionObserver(ents => { ents.forEach(e => { if (e.isIntersecting) { thumbIO.unobserve(e.target); thumbQ.push(e.target); } }); pumpThumbs(); }, { rootMargin: "200px" });
-function pumpThumbs() {
-  while (thumbBusy < 4 && thumbQ.length) {
-    const el = thumbQ.shift(); if (!el.isConnected || !el.dataset.src) continue;
-    thumbBusy++;
-    const img = new Image(); const src = el.dataset.src;
-    const done = ok => { thumbBusy--; if (ok && el.isConnected) { el.style.backgroundImage = `url("${src}")`; el.classList.remove("ph"); el.classList.add("img-in"); } else if (el.isConnected) { el.classList.remove("ph"); } pumpThumbs(); };
-    img.onload = () => done(true); img.onerror = () => done(false); img.src = src;
-  }
+/* thumbnails: fixed cells, a placeholder, at most four loads at once, only for cells in view.
+   Build 63: This PC and iPhone Photos each have their own queue, so This PC never waits behind
+   iPhone pictures, and the iPhone's loads stop when you leave Photos. */
+function thumbLoader(max) {
+  const L = { q: [], busy: 0, live: new Set() };
+  L.pump = () => {
+    while (L.busy < max && L.q.length) {
+      const el = L.q.shift(); if (!el.isConnected || !el.dataset.src) continue;
+      L.busy++;
+      const img = new Image(), src = el.dataset.src, job = { img, dead: false };
+      L.live.add(job);
+      const done = ok => {
+        if (job.dead) return; job.dead = true; L.live.delete(job); L.busy--;
+        if (ok && el.isConnected) { el.style.backgroundImage = `url("${src}")`; el.classList.remove("ph"); el.classList.add("img-in"); } else if (el.isConnected) { el.classList.remove("ph"); }
+        L.pump();
+      };
+      img.onload = () => done(true); img.onerror = () => done(false); img.src = src;
+    }
+  };
+  // Drops what's waiting and stops what's loading; those cells keep their placeholder.
+  L.stop = () => { L.q.length = 0; L.live.forEach(j => { j.dead = true; j.img.onload = j.img.onerror = null; j.img.src = ""; }); L.live.clear(); L.busy = 0; };
+  return L;
 }
-function watchThumbs(root) { $$(".thumb.ph[data-src]", root).forEach(t => thumbIO.observe(t)); }
+const PCT = thumbLoader(4), PHT = thumbLoader(4);
+const thumbIO = new IntersectionObserver(ents => { ents.forEach(e => { if (e.isIntersecting) { thumbIO.unobserve(e.target); PCT.q.push(e.target); } }); PCT.pump(); }, { rootMargin: "200px" });
+function watchThumbs(root) { $$(".thumb.ph[data-src],.rthumb.ph[data-src]", root).forEach(t => thumbIO.observe(t)); }
 
 const P = [];
 const paneTpl = $$(".pane", panesEl)[0].outerHTML;
@@ -642,6 +774,13 @@ function placeFor(path) {
   return best;
 }
 function crumbsOf(path) {
+  if (isArc(path)) {
+    // Build 62: inside an archive the trail is the archive's folder, then the archive, then its folders.
+    const { file, inner } = arcParts(path), c = crumbsOf(parentOf(file));
+    c.push({ label: baseName(file), path: file + ARC_SEP }); let acc = "";
+    inner.split("/").filter(Boolean).forEach(seg => { acc = acc ? acc + "/" + seg : seg; c.push({ label: seg, path: file + ARC_SEP + acc }); });
+    return c;
+  }
   const out = [{ label: "This PC", path: "" }];
   if (!path) return out;
   const pl = placeFor(path), s = sepOf(path);
@@ -669,7 +808,13 @@ function setCrumbs(p, path) {
 function paneLabel(p) { const c = crumbsOf(p.path); return c[c.length - 1].label; }
 function setupPane(el, kind, path) {
   const pin = $(".pin", el), bar = pin.firstElementChild, ibs = $$(".ib", bar);
-  const p = { el, pin, kind, path, hist: [], items: [], view: [], crumbs: bar.children[2], search: $("input", pin), body: pin.lastElementChild, back: ibs[0], up: ibs[1], more: ibs[2], tab: null, seq: 0, scroll: {} };
+  const p = { el, pin, kind, path, hist: [], items: [], view: [], crumbs: bar.children[2], search: $("input", pin), body: pin.lastElementChild, back: ibs[0], up: ibs[1], more: ibs[2], tab: null, seq: 0, scroll: {}, sort: { key: "name", desc: false }, cols: null, ocr: false };
+  p.body.insertAdjacentHTML("beforebegin", RHEAD);
+  // Build 61: a "Text in pictures" switch inside the search box; when it's on, search also reads the words in pictures.
+  p.ocrBtn = document.createElement("button"); p.ocrBtn.type = "button"; p.ocrBtn.className = "ocrb";
+  p.ocrBtn.title = "Also find words written inside pictures"; p.ocrBtn.innerHTML = `<i aria-hidden="true"></i>Text in pictures`;
+  p.search.after(p.ocrBtn);
+  p.ocrBtn.onclick = e => { e.preventDefault(); setOcr(p, !p.ocr); savePc(); if (p.search.value.trim()) paneSearch(p); };
   if (kind === "grid" && p.body.classList.contains("list")) toGrid(p, false);
   if (kind === "list" && p.body.classList.contains("grid")) toGrid(p, true);
   el._p = p;
@@ -681,15 +826,44 @@ function setupPane(el, kind, path) {
   p.search.addEventListener("keydown", e => { if (e.key === "Escape") { p.search.value = ""; paneSearch(p); } });
   return p;
 }
+function setOcr(p, on) { p.ocr = !!on; p.ocrBtn.classList.toggle("on", p.ocr); p.ocrBtn.setAttribute("aria-pressed", p.ocr ? "true" : "false"); }
+// Build 61: the grid's tiles per row. null keeps the automatic fit; 2 to 8 fixes the count (Ctrl + mouse wheel or the ⋯ menu).
+const COLS_MIN = 2, COLS_MAX = 8;
+function applyCols(p) {
+  if (p.kind !== "grid") return;
+  p.body.classList.toggle("cols", !!p.cols);
+  if (p.cols) p.body.style.setProperty("--cols", p.cols); else p.body.style.removeProperty("--cols");
+}
+function colsNow(p) { return p.cols || Math.max(1, getComputedStyle(p.body).gridTemplateColumns.split(" ").filter(Boolean).length); }
+function setCols(p, n) {
+  const v = n === null ? null : Math.max(COLS_MIN, Math.min(COLS_MAX, n));
+  if (v === p.cols) { if (v !== null) bump(p.body); return; }
+  p.cols = v; applyCols(p); savePc();
+}
 // A pane shows its items as a list (rows) or as a grid (thumbnails). The two bodies have the design's own classes.
 function toGrid(p, toList) {
   const nb = document.createElement("div");
   if (toList) { nb.className = "list scroll-y"; nb.setAttribute("style", "display: flex; flex-direction: column; gap: 2px; flex: 1; min-height: 0"); }
   else { nb.className = "grid scroll-y"; nb.setAttribute("style", "display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding: 4px; flex: 1; min-height: 0; align-content: start"); }
   p.body.replaceWith(nb); p.body = nb; p.kind = toList ? "list" : "grid";
+  applyCols(p);
 }
 function bump(b) { anim(b, [{ transform: "translateX(0)" }, { transform: "translateX(-3px)" }, { transform: "translateX(2px)" }, { transform: "none" }], 260); }
-function sortItems(a) { return a.sort((x, y) => (y.dir - x.dir) || x.name.localeCompare(y.name, undefined, { numeric: true, sensitivity: "base" })); }
+// Build 61: Sort by Name, Date modified, Size or Kind. Folders stay on top; ties fall back to the name.
+const byName = (x, y) => x.name.localeCompare(y.name, undefined, { numeric: true, sensitivity: "base" });
+const SORTS = { name: byName, date: (x, y) => (x.mtime || 0) - (y.mtime || 0), size: (x, y) => (x.size || 0) - (y.size || 0), kind: (x, y) => ext(x.name).localeCompare(ext(y.name)) };
+function sortItems(a, s) {
+  const f = SORTS[s && s.key] || byName, d = s && s.desc ? -1 : 1;
+  return a.sort((x, y) => (y.dir - x.dir) || d * (f(x, y) || (f === byName ? 0 : byName(x, y))));
+}
+function setSort(p, key) {
+  p.sort = p.sort.key === key ? { key, desc: !p.sort.desc } : { key, desc: key === "date" || key === "size" };
+  if (p.path) sortItems(p.items, p.sort);
+  const sel = new Set(selItems(p).map(i => i.path));
+  renderBody(p, p.search.value.trim() && p.path ? sortItems(p.view.slice(), p.sort) : (p.search.value.trim() ? p.view : p.items));
+  $$(".row,.thumb", p.body).forEach(n => { n.style.animation = "none"; if (sel.has(itemOf(p, n)?.path)) n.classList.add("sel"); });
+  savePc();
+}
 function rootItems() {
   const pl = ROOTS.places.map(x => ({ name: x.name, path: x.path, dir: true, place: "Folder" }));
   const dr = ROOTS.drives.map(d => ({ name: d.name, path: d.path, dir: true, place: d.total ? `${fmtSize(d.free)} free of ${fmtSize(d.total)}` : "Drive" }));
@@ -699,12 +873,22 @@ function renderBody(p, items, emptyText) {
   p.view = items;
   if (!items.length) p.body.innerHTML = `<div class="empty">${esc(emptyText || "This folder is empty.")}</div>`;
   else p.body.innerHTML = items.map((it, i) => (p.kind === "list" ? rowHTML(it, i) : thumbHTML(it, i))).join("");
-  if (p.kind === "grid") { $$(".thumb.ph", p.body).forEach(t => { const it = p.view[+t.dataset.i]; t.dataset.src = `/_nx_ui/pc/thumb?path=${q(it.path)}&px=256`; }); watchThumbs(p.body); }
+  // Build 67: list rows get small thumbnails too.
+  $$(p.kind === "grid" ? ".thumb.ph" : ".rthumb.ph", p.body).forEach(t => { const it = p.view[+t.dataset.i]; t.dataset.src = `/_nx_ui/pc/thumb?path=${q(it.path)}&px=${p.kind === "grid" ? 256 : 96}`; });
+  watchThumbs(p.body);
 }
 async function load(p) {
   const my = ++p.seq;
   if (!p.path) { p.items = rootItems(); return true; }
-  try { const r = await api(`/_nx_ui/pc/list?path=${q(p.path)}`); if (my !== p.seq) return false; p.items = sortItems(r.items || []); p.path = r.path || p.path; return true; }
+  if (isArc(p.path)) {
+    const { file, inner } = arcParts(p.path);
+    try {
+      const r = await arcList(file); if (my !== p.seq || !r) return false;
+      const inn = inner && r.items.some(e => e.dir && e.inner === inner) ? inner : "";
+      p.path = file + ARC_SEP + inn; p.items = sortItems(arcItemsAt(r, file, inn), p.sort); return true;
+    } catch (e) { if (my === p.seq) fail(e, "Couldn't open the archive"); return false; }
+  }
+  try { const r = await api(`/_nx_ui/pc/list?path=${q(p.path)}`); if (my !== p.seq) return false; p.items = sortItems(r.items || [], p.sort); p.path = r.path || p.path; return true; }
   catch (e) { if (my === p.seq) fail(e); return false; }
 }
 async function nav(p, path, dir, push) {
@@ -719,11 +903,12 @@ async function nav(p, path, dir, push) {
   if (p.tab) p.tab.querySelector(".tl").textContent = paneLabel(p);
   p.body.getAnimations && p.body.getAnimations().forEach(a => a.cancel());
   anim(p.body, [{ opacity: 0, transform: `translateX(${14 * dir}px)` }, { opacity: 1, transform: "none" }], 240);
-  placeTabInd(true); savePc();
+  placeTabInd(true); savePc(); ejectUnused(old);
 }
 async function refresh(p) {
   if (p.search.value.trim()) return paneSearch(p);
   const top = p.body.scrollTop, sel = new Set($$(".sel", p.body).map(n => p.view[+n.dataset.i]?.path));
+  if (isArc(p.path)) ARC.delete(arcParts(p.path).file);
   if (!(await load(p))) return;
   renderBody(p, p.items); $$(".row,.thumb", p.body).forEach(n => { n.style.animation = "none"; if (sel.has(p.view[+n.dataset.i]?.path)) n.classList.add("sel"); });
   p.body.scrollTop = top;
@@ -732,21 +917,35 @@ function refreshPath(dir) { const d = String(dir || "").toLowerCase(); P.forEach
 async function paneSearch(p) {
   const text = p.search.value.trim();
   if (!text) { renderBody(p, p.items); return; }
+  if (isArc(p.path)) {
+    // Build 62: searching inside an archive looks through all of it, folders included.
+    const { file } = arcParts(p.path), r = ARC.get(file), t = text.toLowerCase();
+    const found = (r ? r.items : []).filter(e => e.name.toLowerCase().includes(t)).map(e => { const it = arcItem(file, e), k = e.inner.lastIndexOf("/"); it.note = baseName(file) + (k > 0 ? "/" + e.inner.slice(0, k) : ""); return it; });
+    renderBody(p, sortItems(found, p.sort), `Nothing in ${paneLabel(p)} matches “${text}”.`); return;
+  }
   if (!p.path || text.length < 2) { const t = text.toLowerCase(); renderBody(p, p.items.filter(i => i.name.toLowerCase().includes(t)), `Nothing here matches “${text}”.`); return; }
-  const my = ++p.seq;
+  const my = ++p.seq, ocr = p.ocr;
+  if (ocr) p.ocrBtn.classList.add("busy");
   try {
-    const r = await api(`/_nx_ui/pc/search?path=${q(p.path)}&q=${q(text)}`);
+    const r = await api(`/_nx_ui/pc/search?path=${q(p.path)}&q=${q(text)}${ocr ? "&ocr=1" : ""}`);
     if (my !== p.seq || p.search.value.trim() !== text) return;
-    renderBody(p, sortItems(r.items || []), `Nothing in ${paneLabel(p)} matches “${text}”.`);
-    if (r.truncated) toast("warn", "Showing the first 500 matches.");
+    renderBody(p, sortItems(r.items || [], p.sort), `Nothing in ${paneLabel(p)} matches “${text}”.`);
+    if (r.ocr_error) toast("warn", r.ocr_error);
+    else if (r.unread) toast("warn", `${r.unread} more pictures still to read. Search again to read them.`);
+    else if (r.truncated) toast("warn", "Showing the first 500 matches.");
   } catch (e) { fail(e); }
+  finally { if (my === p.seq) p.ocrBtn.classList.remove("busy"); }
 }
 function paneBack(p) { const h = p.hist.pop(); if (h !== undefined) nav(p, h, -1, false); else bump(p.back); }
 function itemOf(p, el) { return el ? p.view[+el.dataset.i] : null; }
 function openItem(p, el) {
   const it = itemOf(p, el); if (!it) return;
-  if (it.dir) nav(p, it.open || it.path, 1, true);
-  else api("/_nx_ui/pc/open", { method: "POST", json: { path: it.path } }).catch(e => fail(e, "Couldn't open it"));
+  if (it.dir) { nav(p, it.open || it.path, 1, true); return; }
+  // Build 62: archives open like a folder, and pictures, video, sound, PDF and text open in the viewer.
+  // Build 67: ISO files open like a folder too, inside the app.
+  if (isArchiveFile(it)) { nav(p, it.path + ARC_SEP, 1, true); return; }
+  if (viewKind(it.name)) { openPcViewer(p, it); return; }
+  openWithWindows(it);
 }
 
 /* drives: one card per drive, then the iPhone, in the design's cards */
@@ -763,6 +962,7 @@ function renderDrives() {
     $("span", c).textContent = d.name;
     const bar = $(".bar", c); bar.style.width = pct + "%"; bar.style.backgroundColor = color;
     $(".meta", c).textContent = d.total ? `${fmtSize(used)} used of ${fmtSize(d.total)}` : "Not ready";
+    c.dataset.free = d.total ? `${fmtSize(d.free)} free` : "Not ready"; c.title = $(".meta", c).textContent;
     return c.outerHTML;
   }).join("");
   const box = document.createElement("div"); box.innerHTML = drvTpl[3]; const ic = box.firstElementChild;
@@ -821,9 +1021,14 @@ function switchTab(i, quiet) {
   anim(P[i].pin, [{ opacity: 0, transform: `translateX(${22 * dir}px)` }, { opacity: 1, transform: "none" }], 280);
   if (!quiet) { sfx("tabSwitch"); savePc(); }
 }
-function newPane(kind, path) {
+function newPane(kind, path, opt) {
   const holder = document.createElement("div"); holder.innerHTML = paneTpl; const el = holder.firstElementChild;
   panesEl.appendChild(el); const p = setupPane(el, kind, path); P.push(p);
+  if (opt) {
+    if (opt.sort && SORTS[opt.sort.key]) p.sort = { key: opt.sort.key, desc: !!opt.sort.desc };
+    if (Number.isInteger(opt.cols)) { p.cols = Math.max(COLS_MIN, Math.min(COLS_MAX, opt.cols)); applyCols(p); }
+    setOcr(p, opt.ocr);
+  }
   setCrumbs(p, path); p.search.placeholder = "Search " + paneLabel(p); p.body.innerHTML = "";
   return p;
 }
@@ -845,7 +1050,7 @@ tabsEl.addEventListener("click", e => {
 });
 $("#segPanes", pcPage).addEventListener("change", () => setMode("two"));
 $("#segTabs", pcPage).addEventListener("change", () => setMode("tabs"));
-function savePc() { if (!P.length) return; UIS.pc = { mode, active, panes: P.map(p => ({ path: p.path, kind: p.kind })) }; persist(); }
+function savePc() { if (!P.length) return; UIS.pc = { mode, active, panes: P.map(p => ({ path: isArc(p.path) ? parentOf(arcParts(p.path).file) : p.path, kind: p.kind, sort: p.sort, cols: p.cols, ocr: p.ocr })) }; persist(); }
 
 /* selection, open, context menu, rename, delete, new folder, drag and drop */
 let lastPane = null, menuEl = null;
@@ -858,10 +1063,28 @@ function selItems(p) { return $$(".sel", p.body).map(n => itemOf(p, n)).filter(B
 panesEl.addEventListener("click", e => {
   const pane = e.target.closest(".pane"); if (!pane) return; const p = pane._p; lastPane = p;
   const c = e.target.closest(".crumb"); if (c) { const cs = crumbsOf(p.path), i = +c.dataset.i; if (i < cs.length - 1) nav(p, cs[i].path, -1, true); return; }
-  const it = e.target.closest(".row,.thumb"); if (it && !e.target.closest("input")) selectEl(p, it, e.ctrlKey || e.metaKey);
+  if (boxJustEnded()) return;
+  const it = e.target.closest(".row,.thumb");
+  if (it && !e.target.closest("input")) {
+    // Build 63: Shift selects a range, Ctrl adds or removes one, and with single click on, a
+    // plain click opens.
+    if (e.shiftKey && p.anchor !== undefined) { selectRange(p.body, ".row,.thumb", p.anchor, +it.dataset.i, e.ctrlKey || e.metaKey); sfx("sel"); return; }
+    p.anchor = +it.dataset.i;
+    if (A.click1 && !(e.ctrlKey || e.metaKey)) { selectEl(p, it, false); openItem(p, it); return; }
+    selectEl(p, it, e.ctrlKey || e.metaKey);
+  }
   else if (!it && e.target.closest(".list,.grid")) { $$(".sel", p.body).forEach(n => n.classList.remove("sel")); }
 });
-panesEl.addEventListener("dblclick", e => { const r = e.target.closest(".row,.thumb"); const pane = e.target.closest(".pane"); if (r && pane && !e.target.closest("input")) openItem(pane._p, r); });
+// Build 61: Ctrl + mouse wheel over a grid makes the tiles larger (wheel up) or smaller (wheel down).
+let wheelAcc = 0;
+panesEl.addEventListener("wheel", e => {
+  if (!e.ctrlKey) return;
+  const pane = e.target.closest(".pane"); if (!pane) return; e.preventDefault();
+  const p = pane._p; if (p.kind !== "grid") return;
+  wheelAcc += e.deltaY; if (Math.abs(wheelAcc) < 60) return;
+  const step = wheelAcc > 0 ? 1 : -1; wheelAcc = 0; setCols(p, colsNow(p) + step);
+}, { passive: false });
+panesEl.addEventListener("dblclick", e => { if (A.click1) return; const r = e.target.closest(".row,.thumb"); const pane = e.target.closest(".pane"); if (r && pane && !e.target.closest("input")) openItem(pane._p, r); });
 panesEl.addEventListener("contextmenu", e => {
   const pane = e.target.closest(".pane"); if (!pane || e.target.closest("input")) return; e.preventDefault(); const p = pane._p; lastPane = p;
   const it = e.target.closest(".row,.thumb"); if (it && !it.classList.contains("sel")) selectEl(p, it, false);
@@ -881,45 +1104,75 @@ const MB = (id, label, cls = "") => `<button role="menuitem" data-a="${id}" clas
 function paneMenu(p, el, cx, cy) {
   closeMenu();
   const m = document.createElement("div"); m.className = "menu"; m.setAttribute("role", "menu");
-  const o = otherPane(p), on = o && o.path ? paneLabel(o) : "", sel = el ? selItems(p) : [];
-  const one = sel.length === 1 ? sel[0] : null, real = !!p.path;
+  const o = otherPane(p), on = realPath(o) ? paneLabel(o) : "", sel = el ? selItems(p) : [];
+  const one = sel.length === 1 ? sel[0] : null, real = realPath(p), arc = isArc(p.path);
   let h = "";
-  if (sel.length) {
-    if (one) h += MB("open", one.dir ? "Open" : "Open with Windows");
+  if (sel.length && arc) {
+    if (one) h += MB("open", "Open");
+    if (one && !one.dir && viewKind(one.name)) h += MB("openwin", "Open with Windows");
+    if (on) h += MB("xto", `Extract to ${esc(on)}`);
+    h += MB("xnext", "Extract next to the archive");
+  } else if (sel.length) {
+    if (one) h += MB("open", one.dir || isArchiveFile(one) || isIso(one) || viewKind(one.name) ? "Open" : "Open with Windows");
+    if (one && !one.dir && viewKind(one.name)) h += MB("openwin", "Open with Windows");
     if (one && real) h += MB("reveal", "Show in File Explorer");
     if (on) h += MB("copy", `Copy to ${esc(on)}`) + MB("move", `Move to ${esc(on)}`);
     if (conn === "wifi" || conn === "usb") h += MB("send", "Send to iPhone");
     if (real) h += MB("zip", "Compress to ZIP");
-    if (one && !one.dir && ext(one.name) === "zip") h += MB("extract", "Extract here");
+    if (one && isArchiveFile(one)) h += MB("xhere", "Extract here") + (on ? MB("xother", `Extract to ${esc(on)}`) : "");
     if (one && real) h += MB("rename", "Rename");
     if (one) h += MB("info", "Properties");
     if (real) h += '<hr>' + MB("delete", "Delete", "danger");
   } else {
     if (real) h += MB("newf", "New folder");
     h += MB("view", p.kind === "list" ? "View as grid" : "View as list");
-    h += MB("refresh", "Refresh");
+    if (p.kind === "grid") {
+      h += '<hr><div class="mh">Grid size</div>' + MB("glarge", "Larger tiles") + MB("gsmall", "Smaller tiles");
+      if (p.cols) h += MB("gfit", "Fit to width");
+    }
+    if (real || arc) {
+      const lab = { name: "Name", date: "Date modified", size: "Size", kind: "Kind" };
+      h += '<hr><div class="mh">Sort by</div>' + Object.keys(lab).map(k => MB("sort-" + k, `<span class="ck">${p.sort.key === k ? "✓" : ""}</span>${lab[k]}${p.sort.key === k ? `<span class="dir">${p.sort.desc ? "↓" : "↑"}</span>` : ""}`)).join("");
+    }
+    if (arc) h += "<hr>" + MB("xall", "Extract all here") + (on ? MB("xallto", `Extract all to ${esc(on)}`) : "");
+    if (real) h += '<hr><div class="mh">Tools</div>' + (on && o.path.toLowerCase() !== p.path.toLowerCase() ? MB("cmp", `Compare with ${esc(on)}`) : "") + MB("dupes", "Find duplicate files");
+    if (isoOf(p)) h += "<hr>" + MB("eject", "Eject ISO");
+    h += "<hr>" + MB("refresh", "Refresh");
     if (real) h += MB("reveal-here", "Open in File Explorer");
   }
   m.innerHTML = h; const wr = ws.getBoundingClientRect(); placeMenu(m, cx - wr.left, cy - wr.top);
   m.addEventListener("click", ev => {
     const a = ev.target.closest("button")?.dataset.a; if (!a) return; closeMenu();
     if (a === "open") openItem(p, el);
+    if (a === "openwin") openWithWindows(one);
+    if (a === "xto") extractSelected(p, sel, o.path);
+    if (a === "xnext") extractSelected(p, sel, "");
+    if (a === "xhere") extractArc(one.path, {}, p.path);
+    if (a === "xother") extractArc(one.path, { dest: o.path }, o.path);
+    if (a === "xall") extractArc(arcParts(p.path).file, {}, parentOf(arcParts(p.path).file));
+    if (a === "xallto") extractArc(arcParts(p.path).file, { dest: o.path }, o.path);
+    if (a === "cmp") compareFolders(p, o);
+    if (a === "dupes") findDuplicates(p);
+    if (a === "eject") ejectIso(p);
     if (a === "reveal") api("/_nx_ui/pc/open", { method: "POST", json: { path: one.path, reveal: true } }).catch(e => fail(e));
     if (a === "reveal-here") api("/_nx_ui/pc/open", { method: "POST", json: { path: p.path } }).catch(e => fail(e));
     if (a === "copy" || a === "move") fileOp(a, p, sel, o);
     if (a === "send") sendToIphone(sel.map(i => i.path));
     if (a === "zip") zipItems(p, sel);
-    if (a === "extract") extractZip(p, one);
     if (a === "rename") rename(p, $(".sel", p.body));
     if (a === "info") showInfo(one);
     if (a === "delete") del(p, sel, ev.shiftKey);
     if (a === "newf") newFolder(p);
     if (a === "view") setView(p, p.kind === "grid");
     if (a === "refresh") refresh(p);
+    if (a === "glarge") setCols(p, colsNow(p) - 1);
+    if (a === "gsmall") setCols(p, colsNow(p) + 1);
+    if (a === "gfit") setCols(p, null);
+    if (a.startsWith("sort-")) setSort(p, a.slice(5));
   });
 }
 function rename(p, el) {
-  const it = itemOf(p, el); if (!it || !p.path) return;
+  const it = itemOf(p, el); if (!it || !realPath(p)) return;
   if (p.kind !== "list") { setView(p, true, true); requestAnimationFrame(() => { const r = $(`.row[data-i="${p.view.indexOf(it)}"]`, p.body); if (r) { r.classList.add("sel"); rename(p, r); } }); return; }
   const nm = el.children[1].firstElementChild, old = it.name; const inp = document.createElement("input"); inp.className = "ren"; inp.value = old; inp.setAttribute("aria-label", "New name");
   nm.textContent = ""; nm.appendChild(inp); inp.focus(); const dot = it.dir ? -1 : old.lastIndexOf("."); inp.setSelectionRange(0, dot > 0 ? dot : old.length);
@@ -935,7 +1188,7 @@ function rename(p, el) {
 }
 function refreshOthers(p) { P.forEach(x => { if (x !== p && x.path && x.path.toLowerCase() === p.path.toLowerCase()) refresh(x); }); }
 async function del(p, items, permanent) {
-  items = items.filter(Boolean); if (!items.length || !p.path) return;
+  items = items.filter(Boolean); if (!items.length || !realPath(p)) return;
   const n = items.length === 1 ? `“${items[0].name}”` : `${items.length} items`;
   const ok = await confirmDlg(`Delete ${n}?`, permanent ? "It's deleted for good. You can't restore it." : "It goes to the Recycle Bin, so you can restore it later.", "Delete");
   if (!ok) return;
@@ -951,7 +1204,7 @@ function removeItem(it) {
   else { anim(it, [{ opacity: 1, transform: "none" }, { opacity: 0, transform: "scale(.8)" }], 220, { fill: "forwards" }).finished.then(() => it.remove()); }
 }
 async function newFolder(p) {
-  if (!p.path) return;
+  if (!realPath(p)) return;
   try {
     const r = await api("/_nx_ui/pc/mkdir", { method: "POST", json: { path: p.path, name: "New folder" } });
     sfx("fFolder"); if (p.kind !== "list") setView(p, true, true);
@@ -981,18 +1234,15 @@ async function showInfo(it) {
 
 /* operations run in the engine; the bar and Home show them, and sounds play when the engine says how they ended */
 async function fileOp(kind, src, items, dst) {
-  items = items.filter(Boolean); if (!items.length || !dst || !dst.path) return;
+  items = items.filter(Boolean); if (!items.length || !realPath(dst)) return;
+  if (isArc(src.path)) { extractSelected(src, items, dst.path); return; }
   const id = await startJob("/_nx_ui/pc/transfer", { op: kind, sources: items.map(i => i.path), dest: dst.path }, kind === "copy" ? "Couldn't copy" : "Couldn't move");
   if (id) onJobEnd(id).then(() => { refresh(dst); if (kind === "move") refresh(src); });
 }
 async function zipItems(p, items) {
-  if (!items.length || !p.path) return;
+  if (!items.length || !realPath(p)) return;
   const n = items[0].name, d = items[0].dir ? -1 : n.lastIndexOf(".");
   const id = await startJob("/_nx_ui/pc/zip", { sources: items.map(i => i.path), dest: child(p.path, (d > 0 ? n.slice(0, d) : n) + ".zip") }, "Couldn't make the ZIP");
-  if (id) onJobEnd(id).then(() => refreshPath(p.path));
-}
-async function extractZip(p, it) {
-  const id = await startJob("/_nx_ui/pc/extract", { path: it.path }, "Couldn't extract");
   if (id) onJobEnd(id).then(() => refreshPath(p.path));
 }
 /* drag and drop: between panes, and files dropped from File Explorer */
@@ -1006,7 +1256,7 @@ panesEl.addEventListener("dragstart", e => {
 panesEl.addEventListener("dragend", () => { if (dragData) $$(".sel", dragData.p.body).forEach(n => n.style.opacity = ""); dragData = null; $$(".pane.drop", panesEl).forEach(x => x.classList.remove("drop")); });
 const external = e => !dragData && e.dataTransfer && [...e.dataTransfer.types].includes("Files");
 panesEl.addEventListener("dragover", e => {
-  const pane = e.target.closest(".pane"); if (!pane || !pane._p.path) return;
+  const pane = e.target.closest(".pane"); if (!pane || !realPath(pane._p)) return;
   if (!external(e) && (!dragData || pane._p === dragData.p)) return;
   e.preventDefault(); e.dataTransfer.dropEffect = external(e) ? "copy" : e.shiftKey ? "move" : "copy"; $$(".pane", panesEl).forEach(x => x.classList.toggle("drop", x === pane));
 });
@@ -1017,7 +1267,7 @@ panesEl.addEventListener("drop", e => {
   if (!dragData) return; const d = dragData; fileOp(e.shiftKey ? "move" : "copy", d.p, d.items, pane._p);
 });
 async function dropFiles(p, files) {
-  if (!files.length || !p.path) return;
+  if (!files.length || !realPath(p)) return;
   let n = 0;
   toast("ok", files.length === 1 ? `Copying “${files[0].name}” to ${paneLabel(p)}…` : `Copying ${files.length} files to ${paneLabel(p)}…`);
   for (const f of files) {
@@ -1033,7 +1283,7 @@ document.addEventListener("drop", e => { if (!e.defaultPrevented) e.preventDefau
 /* keyboard */
 document.addEventListener("keydown", e => {
   if (!e.target.closest) return;
-  if (cur !== "thispc" || e.target.closest("input,select,textarea") || !scrim.hidden || !askEl.hidden || menuEl) return;
+  if (cur !== "thispc" || e.target.closest("input,select,textarea") || !scrim.hidden || !askEl.hidden || menuEl || !pcv.hidden || !toolEl.hidden || !pwEl.hidden) return;
   const p = lastPane || P[mode === "tabs" ? active : 0]; if (!p) return; const sel = $$(".sel", p.body);
   if (e.key === "Delete" && sel.length) { e.preventDefault(); del(p, selItems(p), e.shiftKey); }
   else if (e.key === "F2" && sel[0]) { e.preventDefault(); rename(p, sel[0]); }
@@ -1056,7 +1306,7 @@ async function startPc() {
   const s = UIS.pc || {};
   const pics = ROOTS.places.find(x => x.icon === "pictures"), docs = ROOTS.places.find(x => x.icon === "documents");
   const saved = Array.isArray(s.panes) && s.panes.length >= 2 ? s.panes.slice(0, 8) : [{ path: docs ? docs.path : "", kind: "list" }, { path: pics ? pics.path : "", kind: "grid" }];
-  saved.forEach((x, i) => { const p = newPane(x.kind === "grid" ? "grid" : "list", x.path || ""); if (i > 1) p.el.classList.remove("rise"); });
+  saved.forEach((x, i) => { const p = newPane(x.kind === "grid" ? "grid" : "list", x.path || "", x); if (i > 1) p.el.classList.remove("rise"); });
   $$(".pane", panesEl).forEach((el, i) => el.style.animationDelay = i < 2 ? (0.3 + 0.06 * i) + "s" : "0s");
   await Promise.all(P.map(async p => { if (!(await load(p))) { p.path = ""; await load(p); } renderBody(p, p.items); setCrumbs(p, p.path); p.search.placeholder = "Search " + paneLabel(p); }));
   active = Math.min(+s.active || 0, P.length - 1);
@@ -1076,7 +1326,10 @@ function durText(s) { s = Math.round(+s || 0); const m = Math.floor(s / 60), x =
 function phoneFail(e, what) { if (e && e.status === 401) { if (ST) ST.pin_set = false; setConn("lock"); return; } fail(e, what); }
 
 // Cells keep a fixed size from the start, so the grid never jumps while pictures arrive.
-const phIO = new IntersectionObserver(ents => { ents.forEach(e => { if (e.isIntersecting) { phIO.unobserve(e.target); thumbQ.push(e.target); } }); pumpThumbs(); }, { root: phScroll, rootMargin: "300px" });
+const phIO = new IntersectionObserver(ents => { ents.forEach(e => { if (e.isIntersecting) { phIO.unobserve(e.target); PHT.q.push(e.target); } }); PHT.pump(); }, { root: phScroll, rootMargin: "300px" });
+// Build 63: leaving Photos stops its picture loads; coming back picks up the cells still waiting.
+function stopPhotoLoads() { PHT.stop(); }
+function resumePhotoLoads() { $$(".thumb.ph[data-src]", phGrid).forEach(t => phIO.observe(t)); }
 const phEnd = document.createElement("div"); phEnd.style.height = "1px"; phScroll.appendChild(phEnd);
 const endIO = new IntersectionObserver(ents => { if (ents.some(e => e.isIntersecting)) loadPhotos(false); }, { root: phScroll, rootMargin: "600px" });
 endIO.observe(phEnd);
@@ -1097,7 +1350,7 @@ async function loadPhotos(reset) {
   if (!phoneOk()) return;
   if (reset) {
     if (PH.ctrl) PH.ctrl.abort(); PH.seq++; PH.items = []; PH.offset = 0; PH.more = true; PH.loading = false; PH.sel.clear();
-    thumbQ.length = 0; phGrid.innerHTML = ""; phEmpty.hidden = true; phScroll.scrollTop = 0; phSelUI();
+    PHT.stop(); phGrid.innerHTML = ""; phEmpty.hidden = true; phScroll.scrollTop = 0; phSelUI();
   }
   if (PH.loading || !PH.more) return;
   PH.loading = true; const my = PH.seq; PH.ctrl = new AbortController();
@@ -1132,6 +1385,7 @@ function phToggle(el, add) {
 }
 let phLast = -1;
 phGrid.addEventListener("click", e => {
+  if (boxJustEnded()) return;
   const el = e.target.closest(".thumb[data-i]"); if (!el) return;
   const i = +el.dataset.i;
   if (e.shiftKey && phLast >= 0) {
@@ -1139,9 +1393,10 @@ phGrid.addEventListener("click", e => {
     for (let k = a; k <= b; k++) { PH.sel.add(k); const n = $(`.thumb[data-i="${k}"]`, phGrid); if (n) n.classList.add("sel"); }
     sfx("sel"); phSelUI(); return;
   }
+  if (A.click1 && !(e.ctrlKey || e.metaKey)) { phLast = i; openViewer(PH.items[i]); return; }
   phToggle(el, e.ctrlKey || e.metaKey); phLast = i;
 });
-phGrid.addEventListener("dblclick", e => { const el = e.target.closest(".thumb[data-i]"); if (el) openViewer(PH.items[+el.dataset.i]); });
+phGrid.addEventListener("dblclick", e => { if (A.click1) return; const el = e.target.closest(".thumb[data-i]"); if (el) openViewer(PH.items[+el.dataset.i]); });
 phGrid.addEventListener("keydown", e => { if (e.key === "Enter") { const el = e.target.closest(".thumb[data-i]"); if (el) openViewer(PH.items[+el.dataset.i]); } });
 document.addEventListener("keydown", e => {
   if (!e.target.closest) return;
@@ -1158,7 +1413,10 @@ const viewer = $("#viewer"), vBody = $("#vBody"), vName = $("#vName"); let vItem
 function openViewer(it, fileItem) {
   if (!it && !fileItem) return; vItem = it || null; vFiles = fileItem || null;
   vName.textContent = (it || fileItem).name;
-  if (it) vBody.innerHTML = it.is_video ? `<video controls autoplay src="${phone(`/_nx_usb/photos/download?id=${q(it.id)}&format=original`)}"></video>` : `<img alt="" src="${phone(`/_nx_usb/photos/download?id=${q(it.id)}&format=jpeg`)}">`;
+  dropBlob();
+  if (it && it.is_video) vBody.innerHTML = `<video controls autoplay src="${phone(`/_nx_usb/photos/download?id=${q(it.id)}&format=original`)}"></video>`;
+  // Build 67: a photo comes whole from the engine, which goes on from where the link stopped.
+  else if (it) { vBody.innerHTML = '<div class="empty">Loading…</div>'; showLibraryPhoto(it); }
   else if (fileItem.video) vBody.innerHTML = `<video controls autoplay src="${fileItem.url}"></video>`;
   else { vBody.innerHTML = '<div class="empty">Loading…</div>'; showFilePicture(fileItem); }
   const m = $("img,video", vBody); if (m) m.addEventListener("error", () => { vBody.innerHTML = '<div class="empty">This item can\'t be shown here. Save it to the PC to open it.</div>'; }, { once: true });
@@ -1167,6 +1425,19 @@ function openViewer(it, fileItem) {
 /* pictures from iPhone Files: the engine fetches them the way Save to PC does (build 56) */
 let vBlob = "";
 function dropBlob() { if (vBlob) { URL.revokeObjectURL(vBlob); vBlob = ""; } }
+async function showLibraryPhoto(it) {
+  try {
+    const r = await api(`/_nx_ui/iphone-photo?id=${q(it.id)}&format=jpeg`, { raw: true }), b = await r.blob();
+    if (vItem !== it) return;
+    vBlob = URL.createObjectURL(b);
+    vBody.innerHTML = ""; const img = new Image(); img.alt = "";
+    img.onerror = () => { if (vItem === it) vBody.innerHTML = '<div class="empty">This photo arrived but can\'t be shown here. Save it to the PC to open it.</div>'; };
+    img.src = vBlob; vBody.appendChild(img);
+  } catch (err) {
+    if (vItem !== it) return;
+    const d = document.createElement("div"); d.className = "empty"; d.textContent = err.message || "This photo couldn't be loaded."; vBody.innerHTML = ""; vBody.appendChild(d);
+  }
+}
 async function showFilePicture(fileItem) {
   dropBlob();
   const e = fileItem.entry, src = `/_nx_ui/iphone-picture?root=${q(FI.root)}&path=${q(e.path)}`;
@@ -1184,6 +1455,8 @@ async function showFilePicture(fileItem) {
 }
 function closeViewer() { viewer.classList.remove("on"); const v = $("video", vBody); if (v) v.pause(); setTimeout(() => { viewer.hidden = true; vBody.innerHTML = ""; dropBlob(); }, 200); }
 $("#vClose").onclick = closeViewer;
+// Build 63: a click on the empty space around the picture closes it too.
+vBody.addEventListener("click", e => { if (e.target === vBody) closeViewer(); });
 document.addEventListener("keydown", e => { if (!viewer.hidden && e.key === "Escape") closeViewer(); });
 $("#vSave").onclick = () => { if (vItem) savePhotos([vItem]); else if (vFiles) saveFiles([vFiles.entry]); };
 
@@ -1227,7 +1500,7 @@ const fiBack = $("#fiBack"), fiCrumbs = $("#fiCrumbs"), fiList = $("#fiList"), f
 const FI = { roots: [], root: "", path: "/", hist: [], items: [], view: [], seq: 0 };
 const fiJoin = (dir, name) => (dir === "/" ? "/" : dir.replace(/\/+$/, "") + "/") + name;
 const fiParent = p => { const s = p.replace(/\/+$/, ""); const i = s.lastIndexOf("/"); return i <= 0 ? "/" : s.slice(0, i); };
-const fiEntry = e => ({ name: e.name, path: e.path, dir: !!e.is_dir, size: e.size, mtime: e.mtime, note: e.note });
+const fiEntry = e => ({ name: e.name, path: e.path, dir: !!e.is_dir, size: e.size, mtime: e.mtime, note: e.note, phone: true });
 const VIEW_IMG = new Set(["jpg", "jpeg", "png", "gif", "webp", "bmp"]), VIEW_VID = new Set(["mp4", "m4v", "mov", "webm"]);
 async function loadRoots() {
   try {
@@ -1291,13 +1564,18 @@ function fiSelUI() {
   fiSave.disabled = fiZip.disabled = !files || !ok;
   fiNew.disabled = fiUp.disabled = !ok || !FI.root;
 }
+let fiAnchor;
 fiList.addEventListener("click", e => {
+  if (boxJustEnded()) return;
   const r = e.target.closest(".row"); if (!r || e.target.closest("input")) { if (!r) { $$(".row.sel", fiList).forEach(n => n.classList.remove("sel")); fiSelUI(); } return; }
+  if (e.shiftKey && fiAnchor !== undefined) { selectRange(fiList, ".row", fiAnchor, +r.dataset.i, e.ctrlKey || e.metaKey); sfx("sel"); fiSelUI(); return; }
+  fiAnchor = +r.dataset.i;
+  if (A.click1 && !(e.ctrlKey || e.metaKey)) { fiOpen(FI.view[+r.dataset.i]); return; }
   if (!(e.ctrlKey || e.metaKey)) $$(".row.sel", fiList).forEach(n => n !== r && n.classList.remove("sel"));
   r.classList.toggle("sel", (e.ctrlKey || e.metaKey) ? !r.classList.contains("sel") : true);
   anim(r, [{ transform: "scale(.985)" }, { transform: "none" }], 220, { easing: SPRING }); sfx("sel"); fiSelUI();
 });
-fiList.addEventListener("dblclick", e => { const r = e.target.closest(".row"); if (r && !e.target.closest("input")) fiOpen(FI.view[+r.dataset.i]); });
+fiList.addEventListener("dblclick", e => { if (A.click1) return; const r = e.target.closest(".row"); if (r && !e.target.closest("input")) fiOpen(FI.view[+r.dataset.i]); });
 function fiOpen(it) {
   if (!it) return;
   if (it.dir) { fiLoad(it.path, 1, true); return; }
@@ -1472,7 +1750,7 @@ $("#sndReset", sp).addEventListener("click", async () => {
 
 /* appearance */
 function appearUI() {
-  $("#aTransp", sp).checked = A.transp; $("#aAnim", sp).checked = A.anim; $("#aReduce", sp).checked = A.reduce || sysReduce.matches;
+  $("#aTransp", sp).checked = A.transp; $("#aClick", sp).checked = !!A.click1; $("#aAnim", sp).checked = A.anim; $("#aReduce", sp).checked = A.reduce || sysReduce.matches;
   const g = $("#aGlass", sp), t = $("#aTint", sp); g.value = Math.round(A.glass * 100); t.value = Math.round(A.tint * 100); rangeFill(g); rangeFill(t);
   const live = A.transp && NATIVE.acrylic;
   $("#rGlass", sp).classList.toggle("dis", !live); $("#rTint", sp).classList.toggle("dis", !live); $("#rReduce", sp).classList.toggle("dis", !A.anim);
@@ -1481,13 +1759,17 @@ function appearUI() {
   note.textContent = !TAURI ? note.dataset.t : NATIVE.acrylic ? note.dataset.t : "Windows isn't drawing see-through windows right now, so the app uses a solid light look. Turn on Transparency effects in Windows Settings, Personalization, Colors to bring the glass back. Windows 10 always uses the solid look.";
 }
 $("#aTransp", sp).addEventListener("change", e => { A.transp = e.target.checked; applyA(); appearUI(); saved(); });
+$("#aClick", sp).addEventListener("change", e => { A.click1 = e.target.checked; saved(); });
+function setLayout(on) { if (!!A.compact === on) return; A.compact = on; applyLayout(); saved(); sfx("sel"); }
+$("#aLay", sp).addEventListener("change", e => setLayout(e.target.id === "aLayC"));
+$("#lay").addEventListener("click", e => { const b = e.target.closest("[data-lay]"); if (b) setLayout(b.dataset.lay === "1"); });
 $("#aAnim", sp).addEventListener("change", e => { A.anim = e.target.checked; applyA(); appearUI(); saved(); });
 $("#aReduce", sp).addEventListener("change", e => { A.reduce = e.target.checked; applyA(); saved(); });
 $("#aGlass", sp).addEventListener("input", e => { A.glass = e.target.value / 100; rangeFill(e.target); applyA(); });
 $("#aTint", sp).addEventListener("input", e => { A.tint = e.target.value / 100; rangeFill(e.target); applyA(); });
 ["#aGlass", "#aTint"].forEach(s => $(s, sp).addEventListener("change", saved));
 $("#apReset", sp).addEventListener("click", async () => {
-  if (!(await confirmDlg("Restore the default appearance?", "Transparency, glass, tint and animations go back to their first settings.", "Restore"))) return;
+  if (!(await confirmDlg("Restore the default appearance?", "Transparency, glass, tint, animations, the layout and double click to open go back to their first settings.", "Restore"))) return;
   A = { ...DEF_A }; applyA(); appearUI(); saved(); toast("ok", "Appearance restored to the defaults");
 });
 sysReduce.addEventListener && sysReduce.addEventListener("change", () => { applyA(); appearUI(); });
@@ -1515,16 +1797,30 @@ $("#cRootBtn", sp).addEventListener("click", async () => {
   catch (e) { fail(e, "Couldn't change the folder"); }
 });
 
-const SEG = { sounds: "#paneSounds", appear: "#paneAppear", conn: "#paneConn" };
+// Build 60: Connections first, then Appearance, Sounds and About.
+const SEG = { conn: "#paneConn", appear: "#paneAppear", sounds: "#paneSounds", about: "#paneAbout" };
 function settingsTab(which, quiet) {
-  $("#segSounds", sp).checked = which === "sounds"; $("#segAppear", sp).checked = which === "appear"; $("#segConn", sp).checked = which === "conn";
+  $("#segConn", sp).checked = which === "conn"; $("#segAppear", sp).checked = which === "appear";
+  $("#segSounds", sp).checked = which === "sounds"; $("#segAbout", sp).checked = which === "about";
   for (const k in SEG) $(SEG[k], sp).classList.toggle("cur", k === which);
-  if (which === "conn") connInfo();
+  if (which === "conn" || which === "about") connInfo();
+  if (which === "about") logInfo();
   if (!quiet) sfx("tabSwitch");
 }
 $("#segSounds", sp).addEventListener("change", () => settingsTab("sounds"));
 $("#segAppear", sp).addEventListener("change", () => settingsTab("appear"));
 $("#segConn", sp).addEventListener("change", () => settingsTab("conn"));
+$("#segAbout", sp).addEventListener("change", () => settingsTab("about"));
+// Build 67: where companion.log is, and a button that opens its folder with the file selected.
+$("#abLogs", sp).addEventListener("click", async () => {
+  try { await api("/_nx_ui/pc/open-logs", { method: "POST" }); }
+  catch (e) { fail(e, "Couldn't open the log folder"); }
+});
+function logInfo() { api("/_nx_ui/pc/log-path").then(r => { if (r && r.path) $("#abLog", sp).textContent = r.path; }).catch(() => {}); }
+$("#abOpen", sp).addEventListener("click", async () => {
+  try { await api("/_nx_ui/open-repo", { method: "POST" }); }
+  catch (e) { fail(e, "Couldn't open the project page"); }
+});
 
 
 /* ================= START ================= */
@@ -1542,17 +1838,2453 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) { st
 (async () => {
   try { const u = await api("/_nx_ui/ui-settings"); if (u && typeof u === "object") UIS = u; } catch (e) {}
   S = loadSound(UIS.sound); A = { ...DEF_A, ...(UIS.appear || {}) };
-  applyA(); renderSounds(); appearUI(); settingsTab("sounds", true); placeNav(false);
+  applyA(); renderSounds(); appearUI(); settingsTab("conn", true); placeNav(false);
   lockPanels();
   await statusLoop();
   pollTransfers();
   await startPc();
   const want = asked || location.hash.slice(1); if (pages[want]) go(want, true);
   started = true;
+  // CI only (Scripts/windows_screenshots.ps1): open one file in the viewer at start, to take its picture.
+  if (typeof UIS.openOnStart === "string" && UIS.openOnStart) {
+    const path = UIS.openOnStart, it = { name: path.split(/[\\/]/).pop(), path, dir: false, size: 0 };
+    // Build 68: the screenshot test can also ask for a section cut on the model (openCut: axis, t, part, az, el).
+    if (UIS.openCut && typeof UIS.openCut === "object") PV.testCut = UIS.openCut;
+    // Build 69: and a layer, sheet, Layers list, ruler or 3D for G-code and DXF (openPlan).
+    if (UIS.openPlan && typeof UIS.openPlan === "object") PV.testPlan = UIS.openPlan;
+    // Build 70: the Print panel of a 3MF (openPrint: plate, bed) and a drag on the axis globe (openGlobe: dx, dy).
+    if (UIS.openPrint && typeof UIS.openPrint === "object") PV.testPrint = UIS.openPrint;
+    if (UIS.openGlobe && typeof UIS.openGlobe === "object") PV.testGlobe = UIS.openGlobe;
+    delete UIS.openOnStart; delete UIS.openCut; delete UIS.openPlan; delete UIS.openPrint; delete UIS.openGlobe; persist(); openPcViewer({ view: [it] }, it);
+  }
 })();
 // The window calls this when it is started again with --page. A page asked for while the window is
 // still starting is opened when it's ready, so the start doesn't switch back to its own page.
 let started = false, asked = "";
 window.nxGo = name => { if (!pages[name]) return; if (started) go(name); else asked = name; };
 
+/* ===== Build 62: archives open like folders, the viewer, ISO files, compare folders and duplicates ===== */
+const ARC_SEP = "::";
+const isArc = path => typeof path === "string" && path.includes(ARC_SEP);
+function arcParts(path) { const i = path.indexOf(ARC_SEP); return { file: path.slice(0, i), inner: path.slice(i + ARC_SEP.length) }; }
+const ARC_RE = /\.(zip|7z|rar|tar|tgz|tar\.gz|iso)$/i;
+const isArchiveFile = it => !!it && !it.dir && !it.arc && ARC_RE.test(it.name);
+const isIso = it => !!it && !it.dir && !it.arc && ext(it.name) === "iso";
+const realPath = p => !!(p && p.path) && !isArc(p.path);
+function parentOf(path) {
+  const s = sepOf(path), t = String(path).replace(/[\\/]+$/, ""), i = t.lastIndexOf(s);
+  if (i < 0) return "";
+  return i <= 2 && /^[A-Za-z]:/.test(t) ? t.slice(0, i + 1) : t.slice(0, i);
+}
+// What each archive holds, read once and kept until you refresh.
+const ARC = new Map();
+const arcItem = (file, e) => ({ name: e.name, path: file + ARC_SEP + e.inner, inner: e.inner, dir: e.dir, size: e.size, mtime: e.mtime, arc: file, enc: e.enc });
+function arcItemsAt(r, file, inner) {
+  const pre = inner ? inner + "/" : "";
+  return r.items.filter(e => e.inner.length > pre.length && e.inner.startsWith(pre) && !e.inner.slice(pre.length).includes("/")).map(e => arcItem(file, e));
+}
+async function arcList(file) {
+  if (ARC.has(file)) return ARC.get(file);
+  for (;;) {
+    try { const r = await api(`/_nx_ui/pc/archive/list?path=${q(file)}`); ARC.set(file, r); return r; }
+    catch (e) { if (e.status !== 401) throw e; if (!(await unlockArc(file))) return null; }
+  }
+}
+/* the password box: the password goes to the engine, which keeps it until it closes */
+const pwEl = $("#pw"), pwIn = $("#pwIn");
+function askPassword(text) {
+  return new Promise(res => {
+    $("#pwP").textContent = text; pwIn.value = ""; pwEl.hidden = false; requestAnimationFrame(() => pwEl.classList.add("on")); setTimeout(() => pwIn.focus(), 30);
+    const done = v => { pwEl.classList.remove("on"); setTimeout(() => pwEl.hidden = true, 220); $("#pwYes").onclick = $("#pwNo").onclick = pwIn.onkeydown = null; res(v); };
+    $("#pwYes").onclick = () => done(pwIn.value); $("#pwNo").onclick = () => done(null);
+    pwIn.onkeydown = e => { e.stopPropagation(); if (e.key === "Enter" && pwIn.value) done(pwIn.value); if (e.key === "Escape") done(null); };
+  });
+}
+async function unlockArc(file) {
+  let note = `“${baseName(file)}” is protected. Type its password to open it.`;
+  for (;;) {
+    const pw = await askPassword(note); if (pw === null) return false;
+    if (!pw) continue;
+    try { await api("/_nx_ui/pc/archive/unlock", { method: "POST", json: { path: file, password: pw } }); ARC.delete(file); return true; }
+    catch (e) { if (e.status === 401) { note = "That password didn't work. Try again."; sfx("error"); continue; } fail(e); return false; }
+  }
+}
+// One item copied out of its archive, for the viewer or for Windows to open.
+async function arcFile(it) {
+  const call = () => api(`/_nx_ui/pc/archive/view?path=${q(it.arc)}&name=${q(it.inner)}`);
+  try { return (await call()).file; } catch (e) { if (e.status !== 401) throw e; }
+  if (!(await unlockArc(it.arc))) return null;
+  return (await call()).file;
+}
+async function openWithWindows(it) {
+  try { const path = it.arc ? await arcFile(it) : it.path; if (path) await api("/_nx_ui/pc/open", { method: "POST", json: { path } }); }
+  catch (e) { fail(e, "Couldn't open it"); }
+}
+// Extract all of an archive (names empty) or the chosen items. No dest: a new folder next to the archive.
+async function extractArc(file, opt, refreshDir) {
+  const body = { path: file, names: opt.names || [], base: opt.base || "", dest: opt.dest || "" };
+  for (let tries = 0; tries < 2; tries++) {
+    try {
+      const r = await api("/_nx_ui/pc/archive/extract", { method: "POST", json: body });
+      pendingOp = r.id; pollSoon();
+      onJobEnd(r.id).then(t => { refreshPath(refreshDir); if (t && t.state === "failed" && /password/i.test(t.error || "")) ARC.delete(file); });
+      return;
+    } catch (e) {
+      if (e.status === 401 && tries === 0 && (await unlockArc(file))) continue;
+      if (e.status !== 401) fail(e, "Couldn't extract");
+      return;
+    }
+  }
+}
+function extractSelected(p, items, dest) {
+  const { file, inner } = arcParts(p.path);
+  extractArc(file, { names: items.map(i => i.inner), base: inner, dest }, dest || parentOf(file));
+}
+
+/* ISO files (build 67): they open inside the app like a ZIP. A UDF disc the engine can't read itself is
+   mounted by Windows with no drive letter; the window ejects it when no pane shows it any more. */
+function isoOf(p) {
+  if (!p || !isArc(p.path)) return null;
+  const f = arcParts(p.path).file, r = ARC.get(f);
+  return r && r.mounted ? f : null;
+}
+async function ejectIso(p, quiet) {
+  const iso = typeof p === "string" ? p : isoOf(p); if (!iso) return;
+  try {
+    await api("/_nx_ui/pc/iso/eject", { method: "POST", json: { path: iso } });
+    ARC.delete(iso);
+    P.filter(x => isArc(x.path) && arcParts(x.path).file === iso).forEach(x => nav(x, parentOf(iso), -1, true));
+    if (!quiet) toast("ok", `Ejected “${baseName(iso)}”`);
+  } catch (e) { if (!quiet) fail(e); }
+}
+// Called after a pane leaves a folder: a mounted ISO that no pane shows any more is ejected.
+function ejectUnused(oldPath) {
+  if (!isArc(oldPath)) return;
+  const f = arcParts(oldPath).file, r = ARC.get(f);
+  if (!r || !r.mounted || P.some(x => isArc(x.path) && arcParts(x.path).file === f)) return;
+  ejectIso(f, true);
+}
+
+/* the viewer: pictures with zoom, video, sound, PDF, Markdown, and text or code with Find */
+const IMG_V = new Set(["jpg", "jpeg", "jfif", "png", "gif", "webp", "bmp", "ico", "avif", "svg"]);
+const VID_V = new Set(["mp4", "m4v", "mov", "webm", "mkv", "ogv"]);
+const AUD_V = new Set(["mp3", "m4a", "aac", "wav", "ogg", "oga", "opus", "flac"]);
+const TXT_V = new Set(["txt", "log", "json", "jsonc", "xml", "html", "htm", "css", "scss", "less", "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "rs", "c", "h", "cpp", "hpp", "cc", "cxx", "cs", "java", "kt", "kts", "swift", "go", "rb", "php", "sh", "bash", "zsh", "bat", "cmd", "ps1", "psm1", "ini", "cfg", "conf", "toml", "yaml", "yml", "csv", "tsv", "sql", "lua", "r", "pl", "dart", "vue", "svelte", "gradle", "properties", "env", "gitignore", "gitattributes", "editorconfig", "srt", "vtt", "nfo", "reg", "inf", "iss", "plist", "m", "mm", "asm", "s", "make", "cmake", "dockerfile", "tex", "rst", "adoc"]);
+const M3D_V = new Set(["stl", "obj", "3mf", "step", "stp", "iges", "igs", "scad"]);
+const GC_V = new Set(["gcode", "gco", "g", "nc", "cnc", "tap", "mpf"]);
+const TXT_NAMES = new Set(["makefile", "dockerfile", "license", "readme", "changelog", "authors", "copying"]);
+function viewKind(name) {
+  const e = ext(name);
+  if (IMG_V.has(e)) return "img"; if (VID_V.has(e)) return "video"; if (AUD_V.has(e)) return "audio";
+  // Build 69: G-code (and a sliced .gcode.3mf, which holds G-code for each plate) and DXF drawings.
+  if (/\.gcode\.3mf$/i.test(String(name)) || GC_V.has(e)) return "gcode"; if (e === "dxf") return "dxf";
+  if (e === "pdf") return "pdf"; if (e === "md" || e === "markdown") return "md"; if (M3D_V.has(e)) return "3d";
+  if (TXT_V.has(e) || (!e && TXT_NAMES.has(String(name).toLowerCase()))) return "text";
+  return null;
+}
+const pcv = $("#pcv"), pvBody = $("#pvBody"), pvName = $("#pvName"), pvPos = $("#pvPos"), pvZoom = $("#pvZoom"), pvFind = $("#pvFind"), pvQ = $("#pvQ"), pvHits = $("#pvHits");
+const PV = { list: [], i: 0, seq: 0, z: null, find: null };
+const fileUrl = path => `/_nx_ui/pc/file?path=${q(path)}`;
+function openPcViewer(p, it) {
+  PV.pane = p; PV.list = p.view.filter(x => !x.dir && viewKind(x.name)); PV.i = Math.max(0, PV.list.indexOf(it));
+  if (!PV.list.length) { PV.list = [it]; PV.i = 0; }
+  pcv.hidden = false; requestAnimationFrame(() => pcv.classList.add("on")); $("#pvClose").focus(); sfx("pane");
+  showPv();
+}
+function closePcViewer() {
+  pcv.classList.remove("on"); PV.seq++; $$("video,audio", pvBody).forEach(m => m.pause()); stop3d();
+  setTimeout(() => { pcv.hidden = true; pvBody.innerHTML = ""; }, 200);
+}
+async function showPv() {
+  const it = PV.list[PV.i], my = ++PV.seq, kind = viewKind(it.name);
+  pvName.textContent = it.name; pvPos.textContent = PV.list.length > 1 ? `${PV.i + 1} of ${PV.list.length}` : "";
+  $("#pvPrev").disabled = $("#pvNext").disabled = PV.list.length < 2;
+  pvZoom.hidden = kind !== "img"; pvFind.hidden = kind !== "text"; PV.z = null; PV.find = null; pvQ.value = ""; pvHits.textContent = "";
+  $$("video,audio", pvBody).forEach(m => m.pause()); stop3d();
+  pvBody.className = "vbody"; pvBody.innerHTML = '<div class="empty">Loading…</div>';
+  let path = it.path;
+  try { if (it.arc) path = await arcFile(it); } catch (e) { if (my === PV.seq) pvMsg(e.message); return; }
+  if (my !== PV.seq) return;
+  if (!path) { pvMsg("This item is protected. Open it again and type the password."); return; }
+  const url = fileUrl(path);
+  if (kind === "img") showImg(url, my);
+  else if (kind === "video") { pvBody.innerHTML = `<video controls autoplay src="${esc(url)}"></video>`; mediaFail(); }
+  else if (kind === "audio") { pvBody.innerHTML = `<div class="pvaudio"><div class="pvnote">♪</div><b>${esc(it.name)}</b><audio controls autoplay src="${esc(url)}"></audio></div>`; mediaFail(); }
+  else if (kind === "3d") show3d(path, it, my);
+  else if (kind === "gcode") showGcode(path, it, my);
+  else if (kind === "dxf") showDxf(path, it, my);
+  else if (kind === "pdf") { pvBody.classList.add("pvpdf"); pvBody.innerHTML = `<iframe title="${esc(it.name)}" src="${esc(url)}"></iframe>`; }
+  else showText(url, kind, my, it.size);
+}
+function pvMsg(text) { pvBody.className = "vbody"; const d = document.createElement("div"); d.className = "empty"; d.textContent = text; pvBody.innerHTML = ""; pvBody.appendChild(d); }
+function mediaFail() { const m = $("video,audio", pvBody); if (m) m.addEventListener("error", () => pvMsg("Windows can't play this file in the window. Use Open with Windows."), { once: true }); }
+function pvStep(d) { if (PV.list.length < 2) return; PV.i = (PV.i + d + PV.list.length) % PV.list.length; showPv(); sfx("sel"); }
+
+/* pictures: wheel or + and − to zoom (around the pointer), drag to move, double-click for Fit or 100% */
+function showImg(url, my) {
+  const img = new Image(); img.alt = ""; img.draggable = false;
+  img.onerror = () => { if (my === PV.seq) pvMsg("This picture can't be shown here. Use Open with Windows."); };
+  img.onload = () => {
+    if (my !== PV.seq) return;
+    pvBody.className = "vbody pvstage"; pvBody.innerHTML = ""; pvBody.appendChild(img);
+    PV.z = { img, w: img.naturalWidth || 1, h: img.naturalHeight || 1, s: 1, x: 0, y: 0 }; zFit();
+  };
+  img.src = url;
+}
+function zFitScale() { const z = PV.z, r = pvBody.getBoundingClientRect(); return Math.min(1, (r.width - 48) / z.w, (r.height - 24) / z.h) || 1; }
+function zApply() { const z = PV.z; if (!z) return; z.img.style.width = z.w + "px"; z.img.style.height = z.h + "px"; z.img.style.transform = `translate(${z.x}px, ${z.y}px) scale(${z.s})`; $("#pvPct").textContent = Math.round(z.s * 100) + "%"; }
+function zFit() { const z = PV.z; if (!z) return; z.s = zFitScale(); z.x = z.y = 0; zApply(); }
+function zTo(s, cx, cy) {
+  const z = PV.z; if (!z) return; const r = pvBody.getBoundingClientRect();
+  s = Math.max(0.05, Math.min(16, s));
+  // Keep the point under the pointer still: positions are from the stage's centre.
+  const px = (cx === undefined ? r.width / 2 : cx - r.left) - r.width / 2, py = (cy === undefined ? r.height / 2 : cy - r.top) - r.height / 2;
+  z.x = px - (px - z.x) * s / z.s; z.y = py - (py - z.y) * s / z.s; z.s = s; zApply();
+}
+pvBody.addEventListener("wheel", e => { if (!PV.z) return; e.preventDefault(); zTo(PV.z.s * (e.deltaY < 0 ? 1.15 : 1 / 1.15), e.clientX, e.clientY); }, { passive: false });
+pvBody.addEventListener("dblclick", e => { if (!PV.z) return; const fit = zFitScale(); if (Math.abs(PV.z.s - fit) < 0.01) zTo(1, e.clientX, e.clientY); else zFit(); });
+pvBody.addEventListener("pointerdown", e => {
+  if (!PV.z || e.button !== 0) return; const z = PV.z, sx = e.clientX - z.x, sy = e.clientY - z.y;
+  pvBody.setPointerCapture(e.pointerId); pvBody.classList.add("grabbing");
+  const mv = ev => { z.x = ev.clientX - sx; z.y = ev.clientY - sy; zApply(); };
+  const up = () => { pvBody.classList.remove("grabbing"); pvBody.removeEventListener("pointermove", mv); pvBody.removeEventListener("pointerup", up); pvBody.removeEventListener("pointercancel", up); };
+  pvBody.addEventListener("pointermove", mv); pvBody.addEventListener("pointerup", up); pvBody.addEventListener("pointercancel", up);
+});
+pvZoom.addEventListener("click", e => { const z = e.target.closest("[data-z]")?.dataset.z; if (!z || !PV.z) return; if (z === "fit") zFit(); else zTo(PV.z.s * (z === "in" ? 1.25 : 0.8)); });
+window.addEventListener("resize", () => { if (PV.z && !pcv.hidden) zFit(); });
+
+/* text and code: the first 2 MB, with Find; Markdown is shown formatted */
+const TEXT_MAX = 2 * 1024 * 1024;
+function decodeText(buf) {
+  const b = new Uint8Array(buf);
+  if (b[0] === 0xFF && b[1] === 0xFE) return new TextDecoder("utf-16le").decode(b.subarray(2));
+  if (b[0] === 0xFE && b[1] === 0xFF) return new TextDecoder("utf-16be").decode(b.subarray(2));
+  if (b[0] === 0xEF && b[1] === 0xBB && b[2] === 0xBF) return new TextDecoder("utf-8").decode(b.subarray(3));
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(b); } catch (e) { return new TextDecoder("windows-1252").decode(b); }
+}
+async function showText(url, kind, my, size) {
+  let text;
+  try {
+    const r = await api(url, { raw: true, headers: { Range: `bytes=0-${TEXT_MAX - 1}` } });
+    text = decodeText(await r.arrayBuffer());
+  } catch (e) { if (my === PV.seq) pvMsg(e.message); return; }
+  if (my !== PV.seq) return;
+  const cut = size > TEXT_MAX ? `<div class="pvcut">Showing the first 2 MB of ${esc(fmtSize(size))}. Use Open with Windows for the rest.</div>` : "";
+  if (kind === "md") { pvBody.className = "vbody pvdoc scroll-y"; pvBody.innerHTML = cut + `<article class="md">${mdHTML(text)}</article>`; return; }
+  pvBody.className = "vbody pvdoc scroll-y"; pvBody.innerHTML = cut + `<pre class="pvtext"></pre>`;
+  PV.find = { text, pre: $(".pvtext", pvBody), marks: [], at: -1 }; PV.find.pre.textContent = text;
+}
+function runFind(step) {
+  const f = PV.find; if (!f) return; const qy = pvQ.value;
+  if (step === undefined) {
+    if (!qy) { f.pre.textContent = f.text; f.marks = []; pvHits.textContent = ""; return; }
+    const low = f.text.toLowerCase(), ql = qy.toLowerCase(); let h = "", i = 0, n = 0;
+    for (let j = low.indexOf(ql); j >= 0 && n < 5000; j = low.indexOf(ql, j + ql.length)) { h += esc(f.text.slice(i, j)) + `<mark>${esc(f.text.slice(j, j + ql.length))}</mark>`; i = j + ql.length; n++; }
+    f.pre.innerHTML = h + esc(f.text.slice(i)); f.marks = $$("mark", f.pre); f.at = f.marks.length ? 0 : -1;
+  } else if (f.marks.length) f.at = (f.at + step + f.marks.length) % f.marks.length;
+  f.marks.forEach((m, k) => m.classList.toggle("cur", k === f.at));
+  if (f.at >= 0) f.marks[f.at].scrollIntoView({ block: "center" });
+  pvHits.textContent = qy ? (f.marks.length ? `${f.at + 1} of ${f.marks.length}${f.marks.length >= 5000 ? "+" : ""}` : "No matches") : "";
+}
+let findT = 0;
+pvQ.addEventListener("input", () => { clearTimeout(findT); findT = setTimeout(() => runFind(), 160); });
+pvQ.addEventListener("keydown", e => { e.stopPropagation(); if (e.key === "Enter") { e.preventDefault(); runFind(e.shiftKey ? -1 : 1); } if (e.key === "Escape") { pvQ.value = ""; runFind(); pvQ.blur(); } });
+pvFind.addEventListener("click", e => { const d = e.target.closest("[data-f]")?.dataset.f; if (d) { e.preventDefault(); runFind(+d); } });
+// Markdown: everything is escaped first, so a file can only add the formatting below. Links show
+// their address and don't open, so a file can't send the window anywhere.
+function mdInline(s) {
+  return s
+    .replace(/`([^`]+)`/g, (m, c) => `<code>${c}</code>`)
+    .replace(/!\[([^\]]*)\]\(([^)\s]+)[^)]*\)/g, (m, a) => `<span class="mdimg">[${a || "picture"}]</span>`)
+    .replace(/\[([^\]]+)\]\(([^)\s]+)[^)]*\)/g, (m, t, u) => `<span class="mdl" title="${u}">${t}</span>`)
+    .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>").replace(/__([^_]+)__/g, "<b>$1</b>")
+    .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<i>$2</i>").replace(/(^|\W)_([^_\s][^_]*)_(?=\W|$)/g, "$1<i>$2</i>")
+    .replace(/~~([^~]+)~~/g, "<s>$1</s>");
+}
+function mdHTML(src) {
+  const L = esc(src).replace(/\r\n?/g, "\n").split("\n"); let h = "", para = [], list = null, i = 0;
+  const flushP = () => { if (para.length) { h += `<p>${mdInline(para.join(" "))}</p>`; para = []; } };
+  const flushL = () => { if (list) { h += `<${list.t}>${list.items.map(x => `<li>${mdInline(x)}</li>`).join("")}</${list.t}>`; list = null; } };
+  const cells = r => r.replace(/^\s*\|/, "").replace(/\|\s*$/, "").split("|").map(c => mdInline(c.trim()));
+  while (i < L.length) {
+    const ln = L[i];
+    if (/^\s*```/.test(ln)) { flushP(); flushL(); const code = []; i++; while (i < L.length && !/^\s*```/.test(L[i])) code.push(L[i++]); i++; h += `<pre><code>${code.join("\n")}</code></pre>`; continue; }
+    let m;
+    if ((m = ln.match(/^(#{1,6})\s+(.*)$/))) { flushP(); flushL(); h += `<h${m[1].length}>${mdInline(m[2].replace(/\s#+\s*$/, ""))}</h${m[1].length}>`; i++; continue; }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(ln)) { flushP(); flushL(); h += "<hr>"; i++; continue; }
+    if (/^\s*\|.*\|\s*$/.test(ln) && i + 1 < L.length && /^\s*\|?\s*:?-{2,}/.test(L[i + 1])) {
+      flushP(); flushL(); const head = cells(ln); i += 2; const rows = [];
+      while (i < L.length && /^\s*\|/.test(L[i])) rows.push(cells(L[i++]));
+      h += `<table><thead><tr>${head.map(c => `<th>${c}</th>`).join("")}</tr></thead><tbody>${rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody></table>`; continue;
+    }
+    if ((m = ln.match(/^\s*&gt;\s?(.*)$/))) { flushP(); flushL(); const q2 = [m[1]]; i++; while (i < L.length && (m = L[i].match(/^\s*&gt;\s?(.*)$/))) { q2.push(m[1]); i++; } h += `<blockquote>${mdInline(q2.join(" "))}</blockquote>`; continue; }
+    if ((m = ln.match(/^\s*([-*+]|\d+[.)])\s+(.*)$/))) { flushP(); const t = /\d/.test(m[1]) ? "ol" : "ul"; if (list && list.t !== t) flushL(); if (!list) list = { t, items: [] }; list.items.push(m[2].replace(/^\[( |x)\]\s/i, (s, x) => (x.trim() ? "☑ " : "☐ "))); i++; continue; }
+    if (!ln.trim()) { flushP(); flushL(); i++; continue; }
+    if (list && /^\s{2,}\S/.test(ln)) { list.items[list.items.length - 1] += " " + ln.trim(); i++; continue; }
+    flushL(); para.push(ln.trim()); i++;
+  }
+  flushP(); flushL(); return h;
+}
+$("#pvClose").onclick = closePcViewer;
+// Build 63: a click on the empty space around the file closes it too; dragging a zoomed picture
+// doesn't. The press is remembered because dragging hands the pointer to the stage itself.
+let pvDown = null;
+pvBody.addEventListener("pointerdown", e => { pvDown = { t: e.target, x: e.clientX, y: e.clientY }; }, true);
+pvBody.addEventListener("click", e => {
+  const d = pvDown; pvDown = null;
+  if (e.target !== pvBody || !d || d.t !== pvBody || Math.hypot(e.clientX - d.x, e.clientY - d.y) > 5) return;
+  closePcViewer();
+});
+$("#pvPrev").onclick = () => pvStep(-1); $("#pvNext").onclick = () => pvStep(1);
+$("#pvWin").onclick = () => { const it = PV.list[PV.i]; if (it) openWithWindows(it); };
+document.addEventListener("keydown", e => {
+  if (pcv.hidden || !pwEl.hidden) return;
+  if (e.key === "Escape") { e.preventDefault(); if (PV.g3 && PV.g3.esc && PV.g3.esc()) return; closePcViewer(); return; }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f" && !pvFind.hidden) { e.preventDefault(); pvQ.focus(); pvQ.select(); return; }
+  if (e.target.closest && e.target.closest("input,textarea,select")) return;
+  if (e.key === "ArrowRight") { e.preventDefault(); pvStep(1); } else if (e.key === "ArrowLeft") { e.preventDefault(); pvStep(-1); }
+  else if (PV.z && (e.key === "+" || e.key === "=")) zTo(PV.z.s * 1.25); else if (PV.z && e.key === "-") zTo(PV.z.s * 0.8); else if (PV.z && e.key === "0") zFit();
+}, true);
+
+/* tools: Compare folders and Find duplicate files, shown in their own panel */
+const toolEl = $("#tool"), tlBody = $("#tlBody"), tlActs = $("#tlActs");
+function openTool(title) { $("#tlName").textContent = title; tlActs.innerHTML = ""; tlBody.innerHTML = '<div class="empty">Working…</div>'; toolEl.hidden = false; requestAnimationFrame(() => toolEl.classList.add("on")); $("#tlClose").focus(); }
+function closeTool() { toolEl.classList.remove("on"); setTimeout(() => { toolEl.hidden = true; tlBody.innerHTML = ""; }, 200); }
+$("#tlClose").onclick = closeTool;
+document.addEventListener("keydown", e => { if (!toolEl.hidden && pcv.hidden && pwEl.hidden && scrim.hidden && e.key === "Escape") closeTool(); });
+const tlRow = (icon, name, meta) => `<div class="trow"><div class="tic">${icon}</div><div class="tnm"><div>${esc(name)}</div><div class="meta">${esc(meta)}</div></div></div>`;
+async function compareFolders(p, o) {
+  if (!realPath(p) || !realPath(o)) return;
+  const A = paneLabel(p), B = paneLabel(o);
+  openTool(`Compare ${A} and ${B}`);
+  let r; try { r = await api(`/_nx_ui/pc/compare?a=${q(p.path)}&b=${q(o.path)}`); } catch (e) { tlBody.innerHTML = ""; const d = document.createElement("div"); d.className = "empty"; d.textContent = e.message; tlBody.appendChild(d); return; }
+  const ic = it => it.dir ? SVG.folder : badgeHTML(ext(it.rel));
+  const why = d => d.why === "kind" ? "A folder on one side, a file on the other" : d.why === "size" ? `${fmtSize(d.a_size)} in ${A}, ${fmtSize(d.b_size)} in ${B}` : `Modified ${fmtDate(d.a_mtime)} in ${A}, ${fmtDate(d.b_mtime)} in ${B}`;
+  const sec = (title, n, rows) => `<section class="tsec"><h4>${esc(title)} <span>${n}</span></h4>${rows || '<div class="meta tnone">None</div>'}</section>`;
+  const c = r.counts;
+  tlBody.innerHTML = `<div class="tsum">${c.only_a + c.only_b + r.differ.length === 0 ? "These folders match." : `${r.differ.length} different, ${c.only_a} only in ${esc(A)}, ${c.only_b} only in ${esc(B)}, ${c.same} the same.`}${r.truncated ? " These folders are very large, so not everything was compared." : ""}</div>`
+    + sec("Different", r.differ.length, r.differ.map(d => tlRow(ic(d), d.rel, why(d))).join(""))
+    + sec(`Only in ${A}`, c.only_a, r.only_a.map(i => tlRow(ic(i), i.rel, i.dir ? "Folder" : `${fmtSize(i.size)} · ${fmtDate(i.mtime)}`)).join(""))
+    + sec(`Only in ${B}`, c.only_b, r.only_b.map(i => tlRow(ic(i), i.rel, i.dir ? "Folder" : `${fmtSize(i.size)} · ${fmtDate(i.mtime)}`)).join(""));
+}
+async function findDuplicates(p) {
+  if (!realPath(p)) return;
+  const id = await startJob("/_nx_ui/pc/duplicates", { path: p.path }, "Couldn't look for duplicates");
+  if (!id) return;
+  toast("ok", `Looking for duplicate files in ${paneLabel(p)}…`);
+  const t = await onJobEnd(id);
+  if (!t || t.state !== "done" || !t.result) return;
+  showDuplicates(p, t.result);
+}
+function showDuplicates(p, r) {
+  openTool(`Duplicates in ${paneLabel(p)}`);
+  if (!r.groups.length) { tlBody.innerHTML = `<div class="empty">No duplicate files here. ${r.checked} files checked.</div>`; return; }
+  tlActs.innerHTML = `<button class="btn gray sm" id="dpAuto">Tick all but the newest</button><button class="btn red sm" id="dpDel" disabled>Move to Recycle Bin</button>`;
+  tlBody.innerHTML = `<div class="tsum">${r.group_count} sets of identical files. Removing the extra copies frees ${fmtSize(r.wasted)}.${r.truncated ? " Only the largest 1,000 sets are shown." : ""} Tick the copies you don't need.</div>`
+    + r.groups.map((g, gi) => `<section class="tsec dgrp"><h4>${g.files.length} copies <span>${esc(fmtSize(g.size))} each</span></h4>${g.files.map((f, fi) => `<label class="trow dfile"><input type="checkbox" data-g="${gi}" data-f="${fi}"><div class="tic">${badgeHTML(ext(f.name))}</div><div class="tnm"><div>${esc(f.name)}</div><div class="meta">${esc(f.folder)} · ${esc(fmtDate(f.mtime))}</div></div></label>`).join("")}</section>`).join("");
+  const boxes = () => $$("input[type=checkbox]", tlBody);
+  const upd = () => { const n = boxes().filter(b => b.checked && !b.disabled).length; const b = $("#dpDel"); b.disabled = !n; b.textContent = n ? `Move ${n} to Recycle Bin` : "Move to Recycle Bin"; };
+  tlBody.onchange = upd;
+  $("#dpAuto").onclick = () => { boxes().forEach(b => { if (!b.disabled) b.checked = +b.dataset.f > 0; }); upd(); };
+  $("#dpDel").onclick = async () => {
+    const picked = boxes().filter(b => b.checked && !b.disabled);
+    const groups = new Map(); picked.forEach(b => groups.set(+b.dataset.g, (groups.get(+b.dataset.g) || 0) + 1));
+    for (const [gi, n] of groups) { const left = boxes().filter(b => +b.dataset.g === gi && !b.disabled).length; if (n >= left) { toast("warn", "Keep at least one copy in each set."); sfx("error"); return; } }
+    const files = picked.map(b => r.groups[+b.dataset.g].files[+b.dataset.f]);
+    if (!(await confirmDlg(`Move ${files.length === 1 ? `“${files[0].name}”` : files.length + " files"} to the Recycle Bin?`, "You can restore them from the Recycle Bin later.", "Move"))) return;
+    try {
+      await api("/_nx_ui/pc/delete", { method: "POST", json: { paths: files.map(f => f.path), permanent: false } });
+      picked.forEach(b => { b.checked = false; b.disabled = true; b.closest(".trow").classList.add("gone2"); });
+      sfx("fDelete"); upd(); P.forEach(x => { if (realPath(x)) refresh(x); });
+    } catch (e) { fail(e, "Couldn't move them"); }
+  };
+}
+
+/* ===== Build 63: selecting several items =====
+   Shift + click selects a range, Ctrl + click adds or removes one, Ctrl + A selects all, and
+   dragging a box from empty space selects what it touches (with Ctrl, adds to the selection).
+   Works in This PC, iPhone Files and Photos. */
+function selectRange(root, itemSel, from, to, keep) {
+  const [a, b] = [Math.min(from, to), Math.max(from, to)];
+  $$(itemSel, root).forEach(n => { const i = +n.dataset.i; if (i >= a && i <= b) n.classList.add("sel"); else if (!keep) n.classList.remove("sel"); });
+}
+let boxEnded = 0;
+function boxJustEnded() { if (Date.now() - boxEnded < 250) { boxEnded = 0; return true; } return false; }
+function boxSelect(area, itemSel, rootOf, done) {
+  area.addEventListener("pointerdown", e => {
+    if (e.button !== 0 || e.target.closest(itemSel + ",input,button,select,textarea,a,.crumb")) return;
+    const root = rootOf(e); if (!root || !(root === e.target || root.contains(e.target) || e.target.contains(root))) return;
+    const sx = e.clientX, sy = e.clientY, add = e.ctrlKey || e.metaKey;
+    const base = new Set($$(itemSel, root).filter(n => n.classList.contains("sel")));
+    let box = null, raf = 0, ex = sx, ey = sy;
+    const paint = () => {
+      raf = 0;
+      const l = Math.min(sx, ex), t = Math.min(sy, ey), r = Math.max(sx, ex), b = Math.max(sy, ey);
+      Object.assign(box.style, { left: l + "px", top: t + "px", width: r - l + "px", height: b - t + "px" });
+      $$(itemSel, root).forEach(n => {
+        const q = n.getBoundingClientRect(), hit = q.left < r && q.right > l && q.top < b && q.bottom > t;
+        n.classList.toggle("sel", add ? base.has(n) !== hit : hit);
+      });
+    };
+    const mv = ev => {
+      ex = ev.clientX; ey = ev.clientY;
+      if (!box) {
+        if (Math.hypot(ex - sx, ey - sy) < 5) return;
+        box = document.createElement("div"); box.className = "selbox"; document.body.appendChild(box);
+        try { area.setPointerCapture(e.pointerId); } catch (_) {}
+      }
+      if (!raf) raf = requestAnimationFrame(paint);
+    };
+    const end = () => {
+      area.removeEventListener("pointermove", mv); area.removeEventListener("pointerup", end); area.removeEventListener("pointercancel", end);
+      if (!box) return;
+      if (raf) { cancelAnimationFrame(raf); paint(); }
+      box.parentNode && box.parentNode.removeChild(box); boxEnded = Date.now(); done(root);
+    };
+    area.addEventListener("pointermove", mv); area.addEventListener("pointerup", end); area.addEventListener("pointercancel", end);
+  });
+}
+boxSelect(panesEl, ".row,.thumb", e => { const pane = e.target.closest(".pane"); if (!pane || !pane._p || !e.target.closest(".list,.grid")) return null; lastPane = pane._p; return pane._p.body; }, () => sfx("sel"));
+boxSelect(fiList, ".row", () => fiList, () => { sfx("sel"); fiSelUI(); });
+boxSelect(phScroll, ".thumb[data-i]", () => phGrid, () => { PH.sel = new Set($$(".thumb.sel[data-i]", phGrid).map(n => +n.dataset.i)); sfx("sel"); phSelUI(); });
+
+
+/* Build 65: measuring in the 3D view, ported from the iPhone app's App/MeshMeasure.swift: the same rules,
+   tolerances and wording (with "click" for "tap"). Points are [x, y, z] in model millimetres. */
+const MM = (() => {
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+  const mul = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const len = a => Math.hypot(a[0], a[1], a[2]);
+  const dist = (a, b) => len(sub(a, b));
+  const norm = a => { const l = len(a); return l > 0 ? mul(a, 1 / l) : [0, 0, 0]; };
+  const clamp01 = x => Math.min(Math.max(x, 0), 1);
+  const rad = d => d * Math.PI / 180;
+  const f = (v, n) => v.toFixed(n);
+  // Faces or edges that differ by less than 1° are parallel.
+  const PARALLEL = Math.cos(rad(1));
+
+  const deltaText = (a, b) => `ΔX ${f(Math.abs(b[0] - a[0]), 2)} · ΔY ${f(Math.abs(b[1] - a[1]), 2)} · ΔZ ${f(Math.abs(b[2] - a[2]), 2)} mm`;
+  const pointText = (a, b) => `Distance ${f(dist(a, b), 3)} mm\n` + deltaText(a, b);
+  // Parallel faces give the gap between their planes; other faces give the angle between them.
+  function faceText(a, b) {
+    const c = dot(a.normal, b.normal);
+    if (Math.abs(c) >= PARALLEL) {
+      const shared = norm(add(a.normal, c < 0 ? mul(b.normal, -1) : b.normal));
+      return `Gap between faces ${f(Math.abs(dot(sub(b.point, a.point), shared)), 3)} mm\nParallel faces`;
+    }
+    const angle = Math.acos(Math.min(Math.max(c, -1), 1)) * 180 / Math.PI;
+    return `Angle between faces ${f(angle, 1)}°\nPoint distance ${f(dist(a.point, b.point), 3)} mm`;
+  }
+  const circleText = c => `Diameter ${f(c.radius * 2, 3)} mm\nRadius ${f(c.radius, 3)} mm`;
+  const edgeDir = e => { const d = sub(e.end, e.start), l = len(d); return l > 0 ? mul(d, 1 / l) : [1, 0, 0]; };
+  // Square across for parallel edges, otherwise between the closest points of the two edges.
+  function edgeLink(a, b) {
+    const da = edgeDir(a), db = edgeDir(b);
+    if (Math.abs(dot(da, db)) >= PARALLEL) {
+      const offset = sub(b.start, a.start), across = sub(offset, mul(da, dot(offset, da)));
+      return { from: a.start, to: add(a.start, across), parallel: true };
+    }
+    const pair = closestPoints(a.start, a.end, b.start, b.end);
+    return { from: pair[0], to: pair[1], parallel: false };
+  }
+  function edgeText(a, b) {
+    const link = edgeLink(a, b), d = dist(link.from, link.to);
+    if (link.parallel) return `Distance between edges ${f(d, 3)} mm · parallel\n` + deltaText(link.from, link.to);
+    const angle = Math.acos(Math.min(Math.abs(dot(edgeDir(a), edgeDir(b))), 1)) * 180 / Math.PI;
+    return `Closest distance ${f(d, 3)} mm · angle ${f(angle, 1)}°\n` + deltaText(link.from, link.to);
+  }
+  const twoCirclesText = (a, b) => `Centre distance ${f(dist(a.center, b.center), 3)} mm · Ø ${f(a.radius * 2, 2)} / ${f(b.radius * 2, 2)}\n` + deltaText(a.center, b.center);
+  const roundEdgeText = e => e.closed ? circleText(e.circle) : `Arc radius ${f(e.circle.radius, 3)} mm\nDiameter ${f(e.circle.radius * 2, 3)} mm`;
+  function missText(circle, nearest) {
+    const first = circle ? "No round edge under the pointer" : "No edge under the pointer";
+    return nearest == null ? first + "\nClick the model on or right next to an edge" : first + `\nThe nearest edge is ${f(nearest, 2)} mm from where you clicked`;
+  }
+
+  // The closest points between the segments p1–q1 and p2–q2.
+  function closestPoints(p1, q1, p2, q2) {
+    const d1 = sub(q1, p1), d2 = sub(q2, p2), r = sub(p1, p2);
+    const a = dot(d1, d1), e = dot(d2, d2), ff = dot(d2, r), tiny = 1e-12;
+    if (a <= tiny && e <= tiny) return [p1, p2];
+    let s = 0, t = 0;
+    if (a <= tiny) t = clamp01(ff / e);
+    else {
+      const c = dot(d1, r);
+      if (e <= tiny) s = clamp01(-c / a);
+      else {
+        const b = dot(d1, d2), den = a * e - b * b;
+        s = den > tiny ? clamp01((b * ff - c * e) / den) : 0;
+        t = (b * s + ff) / e;
+        if (t < 0) { t = 0; s = clamp01(-c / a); } else if (t > 1) { t = 1; s = clamp01((b - c) / a); }
+      }
+    }
+    return [add(p1, mul(d1, s)), add(p2, mul(d2, t))];
+  }
+  // The point of triangle abc nearest to p.
+  function closestPoint(p, a, b, c) {
+    const ab = sub(b, a), ac = sub(c, a), ap = sub(p, a);
+    const d1 = dot(ab, ap), d2 = dot(ac, ap);
+    if (d1 <= 0 && d2 <= 0) return a;
+    const bp = sub(p, b), d3 = dot(ab, bp), d4 = dot(ac, bp);
+    if (d3 >= 0 && d4 <= d3) return b;
+    const vc = d1 * d4 - d3 * d2;
+    if (vc <= 0 && d1 >= 0 && d3 <= 0) return add(a, mul(ab, d1 / (d1 - d3)));
+    const cp = sub(p, c), d5 = dot(ab, cp), d6 = dot(ac, cp);
+    if (d6 >= 0 && d5 <= d6) return c;
+    const vb = d5 * d2 - d1 * d6;
+    if (vb <= 0 && d2 >= 0 && d6 <= 0) return add(a, mul(ac, d2 / (d2 - d6)));
+    const va = d3 * d6 - d5 * d4, e1 = d4 - d3, e2 = d5 - d6;
+    if (va <= 0 && e1 >= 0 && e2 >= 0) return add(b, mul(sub(c, b), e1 / (e1 + e2)));
+    const sum = va + vb + vc;
+    if (sum === 0) return a;
+    return add(a, add(mul(ab, vb / sum), mul(ac, vc / sum)));
+  }
+
+  // The eigenvector of the smallest eigenvalue of a symmetric 3×3 matrix (Jacobi rotations).
+  function leastEigenvector(m) {
+    const a = m.map(r => r.slice()), v = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+    for (let it = 0; it < 50; it++) {
+      let p = 0, q = 1, largest = Math.abs(a[0][1]);
+      if (Math.abs(a[0][2]) > largest) { largest = Math.abs(a[0][2]); p = 0; q = 2; }
+      if (Math.abs(a[1][2]) > largest) { largest = Math.abs(a[1][2]); p = 1; q = 2; }
+      if (largest < 1e-12) break;
+      const theta = (a[q][q] - a[p][p]) / (2 * a[p][q]);
+      const t = (theta >= 0 ? 1 : -1) / (Math.abs(theta) + Math.sqrt(theta * theta + 1));
+      const c = 1 / Math.sqrt(t * t + 1), s = t * c;
+      for (let k = 0; k < 3; k++) { const akp = a[k][p], akq = a[k][q]; a[k][p] = c * akp - s * akq; a[k][q] = s * akp + c * akq; }
+      for (let k = 0; k < 3; k++) { const apk = a[p][k], aqk = a[q][k]; a[p][k] = c * apk - s * aqk; a[q][k] = s * apk + c * aqk; }
+      for (let k = 0; k < 3; k++) { const vkp = v[k][p], vkq = v[k][q]; v[k][p] = c * vkp - s * vkq; v[k][q] = s * vkp + c * vkq; }
+    }
+    let small = 0;
+    for (let i = 1; i < 3; i++) if (a[i][i] < a[small][small]) small = i;
+    const vec = [v[0][small], v[1][small], v[2][small]], l = len(vec);
+    return l > 0 ? mul(vec, 1 / l) : null;
+  }
+  const scatter = (vs, center) => {
+    const m = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+    for (const p of vs) { const d = center ? sub(p, center) : p; for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) m[r][c] += d[r] * d[c]; }
+    return m;
+  };
+  // The direction square to the plane a set of points lies in.
+  function planeNormal(points) {
+    if (points.length < 3) return null;
+    let mid = [0, 0, 0]; for (const p of points) mid = add(mid, p); mid = mul(mid, 1 / points.length);
+    return leastEigenvector(scatter(points, mid));
+  }
+  // The axis that a set of surface normals turn around: the direction they vary least in.
+  const normalAxis = normals => leastEigenvector(scatter(normals, null));
+  function solve3(m, b) {
+    const a = m.map(r => r.slice()), x = b.slice();
+    for (let col = 0; col < 3; col++) {
+      let pivot = col;
+      for (let r = col + 1; r < 3; r++) if (Math.abs(a[r][col]) > Math.abs(a[pivot][col])) pivot = r;
+      if (Math.abs(a[pivot][col]) <= 1e-12) return null;
+      [a[col], a[pivot]] = [a[pivot], a[col]]; [x[col], x[pivot]] = [x[pivot], x[col]];
+      for (let row = 0; row < 3; row++) {
+        if (row === col) continue;
+        const k = a[row][col] / a[col][col];
+        for (let j = col; j < 3; j++) a[row][j] -= k * a[col][j];
+        x[row] -= k * x[col];
+      }
+    }
+    return [x[0] / a[0][0], x[1] / a[1][1], x[2] / a[2][2]];
+  }
+  // Least-squares circle through points seen along `axis`. Null when the points don't lie on a circle.
+  function fitCircle(points, axis) {
+    if (points.length < 3) return null;
+    const w = norm(axis), helper = Math.abs(w[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0];
+    const u = norm(cross(w, helper)), v = cross(w, u);
+    let origin = [0, 0, 0]; for (const p of points) origin = add(origin, p); origin = mul(origin, 1 / points.length);
+    const ata = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], atb = [0, 0, 0], flat = [];
+    for (const p of points) {
+      const d = sub(p, origin), x = dot(d, u), y = dot(d, v), row = [x, y, 1], rhs = -(x * x + y * y);
+      flat.push([x, y]);
+      for (let i = 0; i < 3; i++) { atb[i] += row[i] * rhs; for (let j = 0; j < 3; j++) ata[i][j] += row[i] * row[j]; }
+    }
+    const sol = solve3(ata, atb);
+    if (!sol) return null;
+    const cx = -sol[0] / 2, cy = -sol[1] / 2, r2 = cx * cx + cy * cy - sol[2];
+    if (!(r2 > 0)) return null;
+    const r = Math.sqrt(r2);
+    // Every point should sit on the circle: allow 3% of the radius, at least 0.02 mm.
+    let worst = 0;
+    for (const [x, y] of flat) worst = Math.max(worst, Math.abs(Math.hypot(x - cx, y - cy) - r));
+    if (worst > Math.max(r * 0.03, 0.02)) return null;
+    const c3 = add(origin, add(mul(u, cx), mul(v, cy)));
+    // The centre halfway along the round surface's length.
+    let lo = Infinity, hi = -Infinity;
+    for (const p of points) { const h = dot(sub(p, c3), w); lo = Math.min(lo, h); hi = Math.max(hi, h); }
+    return { center: add(c3, mul(w, (lo + hi) / 2)), axis: w, radius: r };
+  }
+  // Whether points run along one straight line, within 0.5% of its length (at least 0.01 mm).
+  function isStraight(points) {
+    if (!points.length) return true;
+    const first = points[0], span = sub(points[points.length - 1], first), l = len(span);
+    if (!(l > 0)) return false;
+    const dir = mul(span, 1 / l), allowed = Math.max(0.01, l * 0.005);
+    for (const p of points) { const d = sub(p, first); if (len(sub(d, mul(dir, dot(d, dir)))) > allowed) return false; }
+    return true;
+  }
+  // The circle a curved edge follows, or null when the edge is straight or not part of a circle.
+  function roundEdge(points, closed) {
+    if (points.length < 5 || isStraight(points)) return null;
+    const axis = planeNormal(points); if (!axis) return null;
+    const circle = fitCircle(points, axis);
+    return circle ? { points, closed, circle } : null;
+  }
+
+  /* A triangle mesh with welded vertices (STL files repeat them for every triangle). `raw` holds 9 floats
+     per triangle, as the engine sends them. Hash tables and flat lists keep a model of a million triangles
+     to a second or two. */
+  const pow2 = n => { let c = 1024; while (c < n) c *= 2; return c; };
+  // Spreads keys over a hash table (the last steps of MurmurHash3).
+  const mix = h => { h = Math.imul(h ^ (h >>> 16), 0x85EBCA6B); h = Math.imul(h ^ (h >>> 13), 0xC2B2AE35); return h ^ (h >>> 16); };
+  // Welding at 1/1000 mm: corners that land on the same spot become one vertex. (Each step is its own
+  // function, so the browser can speed up each loop on its own.)
+  function weld(raw, nc) {
+    const cap = pow2(nc * 2), mask = cap - 1, slot = new Int32Array(cap).fill(-1);
+    const qx = new Int32Array(nc), qy = new Int32Array(nc), qz = new Int32Array(nc), pos = new Float64Array(nc * 3), remap = new Int32Array(nc);
+    let nv = 0;
+    for (let i = 0; i < nc; i++) {
+      const x = raw[i * 3], y = raw[i * 3 + 1], z = raw[i * 3 + 2];
+      const ix = Math.round(x * 1000) | 0, iy = Math.round(y * 1000) | 0, iz = Math.round(z * 1000) | 0;
+      let h = mix(ix ^ mix(iy ^ mix(iz))) & mask;
+      for (;;) {
+        const id = slot[h];
+        if (id < 0) { slot[h] = nv; qx[nv] = ix; qy[nv] = iy; qz[nv] = iz; pos[nv * 3] = x; pos[nv * 3 + 1] = y; pos[nv * 3 + 2] = z; remap[i] = nv++; break; }
+        if (qx[id] === ix && qy[id] === iy && qz[id] === iz) { remap[i] = id; break; }
+        h = (h + 1) & mask;
+      }
+    }
+    return { pos: pos.slice(0, nv * 3), nv, remap };
+  }
+  function faceNormals(tri, pos, nt) {
+    const nrm = new Float64Array(nt * 3);
+    for (let i = 0; i < nt; i++) {
+      const a = tri[i * 3] * 3, b = tri[i * 3 + 1] * 3, c = tri[i * 3 + 2] * 3;
+      const ux = pos[b] - pos[a], uy = pos[b + 1] - pos[a + 1], uz = pos[b + 2] - pos[a + 2], vx = pos[c] - pos[a], vy = pos[c + 1] - pos[a + 1], vz = pos[c + 2] - pos[a + 2];
+      const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx, l = Math.hypot(nx, ny, nz);
+      if (l > 0) { nrm[i * 3] = nx / l; nrm[i * 3 + 1] = ny / l; nrm[i * 3 + 2] = nz / l; }
+    }
+    return nrm;
+  }
+  // Edges: each triangle side once, with the triangles on it (flat lists: where each edge's triangles start).
+  function sides(tri, nt) {
+    const ecap = pow2(nt * 6), emask = ecap - 1, eslot = new Int32Array(ecap).fill(-1);
+    const eu = new Int32Array(nt * 3), ev = new Int32Array(nt * 3), side = new Int32Array(nt * 3), ecount = new Int32Array(nt * 3);
+    let ne = 0;
+    for (let h = 0; h < nt * 3; h++) {
+      const t = (h / 3) | 0, k = h - t * 3, p = tri[h], q = tri[t * 3 + (k + 1) % 3], u = p < q ? p : q, v = p < q ? q : p;
+      let s = mix(u ^ mix(v)) & emask;
+      for (;;) {
+        const id = eslot[s];
+        if (id < 0) { eslot[s] = ne; eu[ne] = u; ev[ne] = v; side[h] = ne++; break; }
+        if (eu[id] === u && ev[id] === v) { side[h] = id; break; }
+        s = (s + 1) & emask;
+      }
+      ecount[side[h]]++;
+    }
+    const estart = new Int32Array(ne + 1);
+    for (let e = 0; e < ne; e++) estart[e + 1] = estart[e] + ecount[e];
+    const efaces = new Int32Array(nt * 3), fill = estart.slice(0, ne);
+    for (let h = 0; h < nt * 3; h++) efaces[fill[side[h]]++] = (h / 3) | 0;
+    return { eslot, emask, eu, ev, side, estart, efaces, ne };
+  }
+  // A sharp edge: the open edge of a surface, or a fold of more than 30°.
+  function sharpOf(m) {
+    const sharpCos = Math.cos(rad(30)), { ne, estart, efaces, eu, ev, nrm } = m, sharp = new Uint8Array(ne), list = [];
+    for (let e = 0; e < ne; e++) {
+      const n = estart[e + 1] - estart[e];
+      let bent = n !== 2;
+      if (!bent) { const a = efaces[estart[e]] * 3, b = efaces[estart[e] + 1] * 3; bent = Math.abs(nrm[a] * nrm[b] + nrm[a + 1] * nrm[b + 1] + nrm[a + 2] * nrm[b + 2]) < sharpCos; }
+      if (bent) { sharp[e] = 1; list.push(eu[e], ev[e]); }
+    }
+    return { sharp, sharpEdges: Int32Array.from(list) };
+  }
+  // The edges at each vertex.
+  function vertexEdges(eu, ev, ne, nv) {
+    const vstart = new Int32Array(nv + 1);
+    for (let e = 0; e < ne; e++) { vstart[eu[e] + 1]++; vstart[ev[e] + 1]++; }
+    for (let i = 0; i < nv; i++) vstart[i + 1] += vstart[i];
+    const vedges = new Int32Array(ne * 2), vfill = vstart.slice(0, nv);
+    for (let e = 0; e < ne; e++) { vedges[vfill[eu[e]]++] = e; vedges[vfill[ev[e]]++] = e; }
+    return { vstart, vedges };
+  }
+  class Mesh {
+    constructor(raw) {
+      const nr = Math.floor(raw.length / 9), w = weld(raw, nr * 3), remap = w.remap;
+      this.pos = w.pos; this.nv = w.nv;
+      const tri = new Int32Array(nr * 3), fromRaw = new Int32Array(nr).fill(-1);
+      let nt = 0;
+      for (let i = 0; i < nr; i++) {
+        const a = remap[i * 3], b = remap[i * 3 + 1], c = remap[i * 3 + 2];
+        if (a === b || b === c || a === c) continue;
+        fromRaw[i] = nt; tri[nt * 3] = a; tri[nt * 3 + 1] = b; tri[nt * 3 + 2] = c; nt++;
+      }
+      this.tri = tri.slice(0, nt * 3); this.fromRaw = fromRaw;
+      this.nrm = faceNormals(this.tri, this.pos, nt);
+      Object.assign(this, sides(this.tri, nt));
+      Object.assign(this, sharpOf(this));
+      Object.assign(this, vertexEdges(this.eu, this.ev, this.ne, this.nv));
+    }
+    // The edge between two vertices, or -1.
+    edge(u, v) {
+      const a = Math.min(u, v), b = Math.max(u, v);
+      for (let s = mix(a ^ mix(b)) & this.emask; ; s = (s + 1) & this.emask) {
+        const id = this.eslot[s]; if (id < 0) return -1;
+        if (this.eu[id] === a && this.ev[id] === b) return id;
+      }
+    }
+    // The triangles that share a side with triangle t.
+    neighbours(t, fn) {
+      for (let k = 0; k < 3; k++) {
+        const e = this.side[t * 3 + k];
+        for (let j = this.estart[e]; j < this.estart[e + 1]; j++) if (this.efaces[j] !== t) fn(this.efaces[j]);
+      }
+    }
+    // The vertices joined to v by an edge, with whether that edge is sharp.
+    links(v, fn) { for (let j = this.vstart[v]; j < this.vstart[v + 1]; j++) { const e = this.vedges[j]; if (fn(this.eu[e] === v ? this.ev[e] : this.eu[e], this.sharp[e] === 1) === false) return; } }
+    get count() { return this.tri.length / 3; }
+    P(v) { return [this.pos[v * 3], this.pos[v * 3 + 1], this.pos[v * 3 + 2]]; }
+    N(t) { return [this.nrm[t * 3], this.nrm[t * 3 + 1], this.nrm[t * 3 + 2]]; }
+    ndot(a, b) { return this.nrm[a * 3] * this.nrm[b * 3] + this.nrm[a * 3 + 1] * this.nrm[b * 3 + 1] + this.nrm[a * 3 + 2] * this.nrm[b * 3 + 2]; }
+    corners(t) { return [this.P(this.tri[t * 3]), this.P(this.tri[t * 3 + 1]), this.P(this.tri[t * 3 + 2])]; }
+    distanceTo(p, t) { const [a, b, c] = this.corners(t); return dist(p, closestPoint(p, a, b, c)); }
+    nearest(p) { let best = -1, bd = Infinity; for (let i = 0; i < this.count; i++) { const d = this.distanceTo(p, i); if (d < bd) { bd = d; best = i; } } return best < 0 ? null : best; }
+    // The clicked triangle: the one the ray hit when it is really there, otherwise the nearest.
+    clicked(rawIndex, p) {
+      if (rawIndex >= 0 && rawIndex < this.fromRaw.length) { const w = this.fromRaw[rawIndex]; if (w >= 0 && this.distanceTo(p, w) <= 0.05) return w; }
+      return this.nearest(p);
+    }
+    /* Triangles joined to `start` while the surface bends by less than `maxBend` degrees from one triangle
+       to the next and `keep` allows them. Normals are compared either way round. */
+    region(start, maxBend, limit = 60000, keep = () => true) {
+      if (start == null || start < 0 || start >= this.count || !keep(start)) return [];
+      const minCos = Math.cos(rad(maxBend)), seen = new Set([start]), queue = [start];
+      for (let head = 0; head < queue.length && queue.length < limit; head++) {
+        const cur = queue[head];
+        this.neighbours(cur, n => {
+          if (seen.has(n) || Math.abs(this.ndot(cur, n)) < minCos || !keep(n)) return;
+          seen.add(n); queue.push(n);
+        });
+      }
+      return queue;
+    }
+    // Fits a circle to the round surface around `start`. Null when the surface is flat or isn't round.
+    circleAround(start) {
+      const rough = this.region(start, 40);
+      if (rough.length < 3) return null;
+      const roughAxis = this.turningAxis(rough); if (!roughAxis) return null;
+      // Only the round wall itself, where normals are square to the axis, so fillets and flat faces don't spoil it.
+      const wall = this.region(start, 60, 60000, i => Math.abs(dot(this.N(i), roughAxis)) < 0.1);
+      if (wall.length < 3) return null;
+      const axis = normalAxis(wall.map(i => this.N(i))); if (!axis) return null;
+      const first = this.N(start);
+      if (!wall.some(i => len(cross(this.N(i), first)) > 0.09)) return null;
+      let along = 0; for (const i of wall) along += Math.abs(dot(this.N(i), axis));
+      if (along / wall.length >= 0.35) return null;
+      const used = new Set(); for (const i of wall) for (let k = 0; k < 3; k++) used.add(this.tri[i * 3 + k]);
+      return fitCircle([...used].map(v => this.P(v)), axis);
+    }
+    // The line a round surface turns around: the line most bending pairs of neighbouring triangles agree on.
+    turningAxis(region) {
+      const inside = new Set(region), turns = [];
+      for (const i of region) this.neighbours(i, n => {
+        if (n <= i || !inside.has(n)) return;
+        const c = cross(this.N(i), this.N(n)), l = len(c);
+        if (l > 0.017) turns.push(mul(c, 1 / l));
+      });
+      if (!turns.length) return null;
+      const close = Math.cos(rad(3));
+      const voters = turns.filter((_, k) => k % Math.max(1, Math.floor(turns.length / 3000)) === 0);
+      const choices = turns.filter((_, k) => k % Math.max(1, Math.floor(turns.length / 300)) === 0);
+      let best = null, bestVotes = -1;
+      for (const ch of choices) { let votes = 0; for (const o of voters) if (Math.abs(dot(ch, o)) >= close) votes++; if (votes > bestVotes) { best = ch; bestVotes = votes; } }
+      let sum = [0, 0, 0];
+      for (const o of turns) { const d = dot(best, o); if (Math.abs(d) >= close) sum = add(sum, d < 0 ? mul(o, -1) : o); }
+      const l = len(sum);
+      return l > 0 ? mul(sum, 1 / l) : best;
+    }
+    // The whole flat face around a triangle, with its normal averaged over the face by area.
+    flatFace(start, tol = 1) {
+      if (start == null || start < 0 || start >= this.count) return null;
+      const base = this.N(start); if (!(len(base) > 0)) return null;
+      const minCos = Math.cos(rad(tol));
+      const face = this.region(start, tol, 60000, i => Math.abs(dot(this.N(i), base)) >= minCos);
+      let sum = [0, 0, 0];
+      for (const i of face) { const [a, b, c] = this.corners(i), n = cross(sub(b, a), sub(c, a)); sum = add(sum, dot(n, base) < 0 ? mul(n, -1) : n); }
+      const l = len(sum);
+      return l > 0 ? { normal: mul(sum, 1 / l), triangles: face } : null;
+    }
+    // The open edge of a surface, or a fold of more than 30°.
+    isSharp(u, v) { const e = this.edge(u, v); return e >= 0 && this.sharp[e] === 1; }
+    // Follows sharp edges from u–v both ways while each step bends by less than 40°, so it goes round a curve
+    // but stops at a corner. `closed` when it comes back round.
+    chain(u, v) {
+      const minCos = Math.cos(rad(40)), visited = new Set([u, v]);
+      const walk = (vertex, previous) => {
+        const path = []; let cur = vertex, before = previous;
+        for (let n = 0; n < 100000; n++) {
+          const inc = sub(this.P(cur), this.P(before)), il = len(inc);
+          if (!(il > 0)) break;
+          let step = -1, bc = -Infinity;
+          this.links(cur, (o, sharp) => {
+            if (o === before || !sharp) return;
+            const d = sub(this.P(o), this.P(cur)), l = len(d);
+            if (!(l > 0)) return;
+            const c = dot(d, inc) / (l * il);
+            if (c >= minCos && c > bc) { step = o; bc = c; }
+          });
+          if (step < 0) break;
+          if (step === u || step === v) return { path, back: true };
+          if (visited.has(step)) break;
+          visited.add(step); path.push(step); before = cur; cur = step;
+        }
+        return { path, back: false };
+      };
+      const fwd = walk(v, u);
+      if (fwd.back) return { vertices: [u, v, ...fwd.path], closed: true };
+      const bwd = walk(u, v);
+      return { vertices: [...bwd.path.reverse(), u, v, ...fwd.path], closed: false };
+    }
+    // Walks along sharp edges that carry on in the same straight line, and returns the last vertex.
+    follow(vertex, previous, dir) {
+      const straight = Math.cos(rad(2)), visited = new Set([previous, vertex]);
+      let cur = vertex;
+      for (let n = 0; n < 100000; n++) {
+        const here = this.P(cur); let next = -1;
+        this.links(cur, (o, sharp) => {
+          if (visited.has(o) || !sharp) return;
+          const d = sub(this.P(o), here), l = len(d);
+          if (l > 0 && dot(d, dir) / l >= straight) { next = o; return false; }
+        });
+        if (next < 0) break;
+        visited.add(next); cur = next;
+      }
+      return cur;
+    }
+    // The edge that the sharp edge u–v belongs to, end to end: round with its circle when it follows one,
+    // otherwise the straight edge through u–v.
+    pickEdge(u, v) {
+      const found = this.chain(u, v), points = found.vertices.map(x => this.P(x));
+      if (isStraight(points)) return { straight: { start: points[0], end: points[points.length - 1] } };
+      const round = roundEdge(points, found.closed);
+      if (round) return { round };
+      const dir = norm(sub(this.P(v), this.P(u)));
+      const end = this.follow(v, u, dir), begin = this.follow(u, v, mul(dir, -1));
+      return { straight: { start: this.P(begin), end: this.P(end) } };
+    }
+  }
+
+  /* The sharp edges nearest the pointer on screen, nearest first. `project` gives [x, y, w] in CSS pixels
+     (null behind the camera). Each carries its distance in pixels and the spot on the edge nearest the pointer. */
+  function screenEdges(mesh, project, touch, limit = 12) {
+    const proj = new Map(), at = v => { let p = proj.get(v); if (p === undefined) { p = project(mesh.P(v)); proj.set(v, p); } return p; };
+    const found = [];
+    const list = mesh.sharpEdges;
+    for (let k = 0; k + 1 < list.length; k += 2) {
+      const u = list[k], v = list[k + 1], pa = at(u), pb = at(v);
+      if (!pa || !pb) continue;
+      const sx = pb[0] - pa[0], sy = pb[1] - pa[1], l2 = sx * sx + sy * sy;
+      const t = l2 > 0 ? Math.min(1, Math.max(0, ((touch[0] - pa[0]) * sx + (touch[1] - pa[1]) * sy) / l2)) : 0;
+      const d = Math.hypot(touch[0] - (pa[0] + sx * t), touch[1] - (pa[1] + sy * t));
+      if (found.length >= limit && d >= found[found.length - 1].distance) continue;
+      // A step along the screen is not the same step along the edge when one end is nearer the camera.
+      const wgt = t * pa[2] + (1 - t) * pb[2], s = wgt > 0 ? t * pa[2] / wgt : t;
+      const a = mesh.P(u), b = mesh.P(v);
+      found.push({ u, v, distance: d, point: add(a, mul(sub(b, a), s)) });
+      found.sort((x, y) => x.distance - y.distance);
+      if (found.length > limit) found.length = limit;
+    }
+    return found;
+  }
+
+  return { dot, sub, add, mul, cross, len, dist, norm, pointText, faceText, circleText, edgeText, edgeLink, twoCirclesText, roundEdgeText, missText, closestPoints, closestPoint, fitCircle, isStraight, roundEdge, planeNormal, Mesh, screenEdges };
+})();
+/* Build 64: the 3D view (STL, OBJ, 3MF, STEP, IGES). The engine sends triangles and edges; WebGL draws them.
+   Drag to turn, right-drag or Shift-drag to move, wheel to zoom, double-click or Fit to see all of it.
+   Build 65: the tools of the iPhone app's 3D view: Measure (Point, Face, Circle, Edge), Section cut,
+   Camera views and, for assemblies, Parts (select, hide, isolate). */
+const pv3d = $("#pv3d"), pv3dSize = $("#pv3dSize");
+function stop3d() { if (PV.g3) { PV.g3.stop(); PV.g3 = null; } pv3d.hidden = true; }
+const M3_ICON = {
+  measure: '<path d="M3 17L17 3l4 4L7 21z"/><path d="M7 13l2 2M10 10l2 2M13 7l2 2"/>',
+  cut: '<path d="M4 20L20 4"/><rect x="3" y="3" width="18" height="18" rx="3"/>',
+  views: '<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/>',
+  parts: '<rect x="3" y="4" width="7" height="7" rx="1.5"/><rect x="14" y="13" width="7" height="7" rx="1.5"/><path d="M6.5 11v5.5H14"/>',
+  print: '<path d="M6 9V3h12v6"/><rect x="3" y="9" width="18" height="8" rx="2"/><path d="M7 14h10v7H7z"/>'
+};
+const m3btn = (t, label) => `<button class="m3b" data-t="${t}"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${M3_ICON[t]}</svg>${label}</button>`;
+function m3html(hasParts, scad, print) {
+  return `<canvas class="m3gl"></canvas><canvas class="m3ov"></canvas>
+<div class="m3tools">${m3btn("measure", "Measure")}${m3btn("cut", "Section cut")}${m3btn("views", "Views")}${hasParts ? m3btn("parts", "Parts") : ""}${print ? m3btn("print", "Print") : ""}${scad ? '<span class="m3gap"></span>' + scadButtons(true) : ""}</div>${scad ? '<div class="m3menu" data-m="export" hidden><button data-x="step">STEP file (.step)</button><button data-x="stp">STEP file (.stp)</button><button data-x="stl">STL file (.stl)</button></div>' : ""}
+<div class="m3menu" data-m="cut" hidden><button data-cut="-1">Off</button><button data-cut="0">Cut along X</button><button data-cut="1">Cut along Y</button><button data-cut="2">Cut along Z</button></div>
+<div class="m3menu" data-m="views" hidden><button data-v="iso">Isometric (Fit)</button><button data-v="top">Top</button><button data-v="front">Front</button><button data-v="right">Right</button><button data-v="left">Left</button><button data-v="back">Back</button><button data-v="bottom">Bottom</button></div>
+<div class="m3parts" hidden><b>Parts</b><div class="m3tree"></div><div class="m3pa"><button class="btn gray sm" data-p="hide">Hide selected</button><button class="btn gray sm" data-p="iso">Isolate selected</button><button class="btn gray sm" data-p="all">Show all</button></div></div>
+${print ? '<div class="m3print" hidden><b>Print</b><div class="m3pbody"><div class="m3pnote">Reading the print settings…</div></div></div>' : ""}
+<canvas class="m3globe" title="Drag to turn the model. Click an axis to look along it." aria-label="Axis globe"></canvas>
+<div class="m3bottom"><div class="m3card m3meas" hidden><div class="m3modes"><button data-mode="0">Point</button><button data-mode="1">Face</button><button data-mode="2">Circle</button><button data-mode="3">Edge</button></div><div class="m3stat"></div></div><div class="m3card m3sel" hidden></div><div class="m3card m3cut" hidden><span class="m3cutl"></span>${hasParts ? '<div class="m3modes m3who"><button data-who="0">All parts</button><button data-who="1">Selected part</button></div>' : ""}<input type="range" min="0" max="1000" value="500" aria-label="Where to cut"><button class="btn gray sm" data-cut="-1">Off</button></div></div>`;
+}
+async function show3d(path, it, my) {
+  if (ext(it.name) === "scad") return showScad(path, it, my);
+  const ab = new AbortController(); PV.g3 = { stop: () => ab.abort() };
+  const slow = /\.(step|stp|iges|igs)$/i.test(it.name);
+  pvMsg(slow ? "Reading the model… STEP and IGES files can take a while." : "Reading the model…");
+  let buf;
+  try { buf = await (await api(`/_nx_ui/pc/model?path=${q(path)}`, { raw: true, signal: ab.signal })).arrayBuffer(); }
+  catch (e) { if (my === PV.seq && e.name !== "AbortError") { PV.g3 = null; pvMsg(e.message); } return; }
+  if (my !== PV.seq) return;
+  let m;
+  try { m = parseModel(buf); } catch (e) { PV.g3 = null; pvMsg("The model couldn't be read."); return; }
+  const is3mf = ext(it.name) === "3mf";
+  const wrap = document.createElement("div"); wrap.className = "m3wrap"; wrap.innerHTML = m3html(m.parts.length > 0, false, is3mf);
+  const cv = $("canvas.m3gl", wrap);
+  const gl = cv.getContext("webgl2", { antialias: true, alpha: true, premultipliedAlpha: true, stencil: true });
+  if (!gl) { PV.g3 = null; pvMsg("This PC's graphics can't show 3D here. Use Open with Windows."); return; }
+  pvBody.className = "vbody pv3dstage"; pvBody.innerHTML = ""; pvBody.appendChild(wrap);
+  // OBJ files usually have Y up; the others Z up (as in the iPhone app).
+  PV.g3 = view3d(wrap, cv, gl, m, ext(it.name) === "obj");
+  if (is3mf) printPanel3mf(wrap, PV.g3, path, my);
+  if (PV.testGlobe) { const g = PV.testGlobe; PV.testGlobe = null; PV.g3.globeDrag(+g.dx || 0, +g.dy || 0); }
+  const s = m.size;
+  pv3dSize.textContent = `${m3n(s[0])} × ${m3n(s[1])} × ${m3n(s[2])} mm · ${m.tris.length / 9 >= 1000 ? Math.round(m.tris.length / 9000) + "k" : m.tris.length / 9} triangles` + (m.noEdges ? " · edges hidden (very detailed)" : "");
+  pv3d.hidden = false;
+}
+const m3n = v => v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2);
+/* Build 70: the Print panel of a 3MF file. It reads what the slicer saved (printer, plates, filaments, print
+   settings, and print time and weight once a plate is sliced) and shows the bed under the model at its real size,
+   with a 1 cm grid. Another printer's bed can be shown for a look; the file itself is never changed. */
+const BEDS = [
+  { id: "a1mini", name: "Bambu Lab A1 mini", w: 180, d: 180, h: 180 },
+  { id: "a1", name: "Bambu Lab A1", w: 256, d: 256, h: 256 },
+  { id: "p1", name: "Bambu Lab P1P / P1S", w: 256, d: 256, h: 256 },
+  { id: "x1", name: "Bambu Lab X1 / X1 Carbon / X1E", w: 256, d: 256, h: 256 },
+  { id: "h2d", name: "Bambu Lab H2D", w: 350, d: 320, h: 325 }
+];
+async function printPanel3mf(wrap, v3, path, my) {
+  const panel = $(".m3print", wrap), body = panel && $(".m3pbody", panel); if (!body) return;
+  let info;
+  try { info = await api(`/_nx_ui/pc/3mf-info?path=${q(path)}`); }
+  catch (e) { if (my === PV.seq) body.innerHTML = `<div class="m3pnote">${esc(e.message)}</div>`; return; }
+  if (my !== PV.seq || PV.g3 !== v3) return;
+  const pr = info.printer || {}, own = pr.bed, plates = info.plates || [];
+  const st = { plate: 0, bed: own ? "file" : (BEDS.find(b => (pr.model || "").includes(b.name.replace("Bambu Lab ", "")))?.id || "a1"), show: true, grid: true };
+  const bedSize = () => st.bed === "file" && own ? own : BEDS.find(b => b.id === st.bed) || BEDS[1];
+  const fmtT = s => s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.round(s % 3600 / 60)} min` : `${Math.max(1, Math.round(s / 60))} min`;
+  const sw = c => `<span class="m3sw" style="background:${/^#[0-9a-f]{6,8}$/i.test(c || "") ? c.slice(0, 7) : "#c8c8c8"}"></span>`;
+  const bedOpts = (own ? [`<option value="file">${esc(pr.model || "This file's printer")} · ${m3n(own.w)} × ${m3n(own.d)} mm</option>`] : [])
+    .concat(BEDS.map(b => `<option value="${b.id}">${esc(b.name)} · ${b.w} × ${b.d} mm</option>`)).join("");
+  const plateRow = (p, i) => {
+    const extra = [p.objects?.length ? p.objects.slice(0, 3).join(", ") + (p.objects.length > 3 ? ` and ${p.objects.length - 3} more` : "") : "", p.time ? fmtT(p.time) : "", p.weight ? `${m3n(p.weight)} g` : ""].filter(Boolean).join(" · ");
+    return `<button class="m3plate" data-pl="${i}">${p.picture ? `<img src="/_nx_ui/pc/3mf-pic?path=${q(path)}&plate=${p.n}" alt="">` : '<span class="m3pimg"></span>'}<span><b>Plate ${p.n}${p.name ? " · " + esc(p.name) : ""}${(p.filaments || []).map(f => sw(f.color)).join("")}</b><small>${esc(extra || "Nothing on it")}</small></span></button>`;
+  };
+  const fil = (info.filaments || []).filter(f => f.color || f.type).map(f => `<div class="m3prow">${sw(f.color)}<span>${f.n}. ${esc(f.type || "Filament")}</span><small>${esc(f.name || "")}</small></div>`).join("");
+  const sets = (info.settings || []).map(([k, val]) => `<div class="m3kv"><span>${esc(k)}</span><b>${esc(val)}</b></div>`).join("");
+  body.innerHTML = `<div class="m3psec"><div class="m3kv"><span>Printer</span><b>${esc(pr.model || pr.preset || "Not saved in the file")}</b></div>${pr.nozzle ? `<div class="m3kv"><span>Nozzle</span><b>${esc(pr.nozzle)}</b></div>` : ""}${info.slicer ? `<div class="m3kv"><span>Made with</span><b>${esc(info.slicer)}</b></div>` : ""}</div>
+<label class="m3pl">Show on the bed of<select class="sel2" data-bed>${bedOpts}</select></label>
+<div class="m3pnote" data-bednote></div>
+<label class="m3chk"><input type="checkbox" data-show checked> Show the bed</label><label class="m3chk"><input type="checkbox" data-grid checked> 1 cm grid</label>
+<h4>Plates</h4><div class="m3plates">${plates.length > 1 ? '<button class="m3plate" data-pl="-1"><span class="m3pimg all"></span><span><b>All plates</b><small>' + plates.length + ' plates</small></span></button>' : ""}${plates.map(plateRow).join("")}</div>
+${info.sliced ? "" : '<div class="m3pnote">Print time and weight show for sliced files only. Slice and save the project in Bambu Studio or OrcaSlicer to see them here.</div>'}
+${fil ? `<h4>Filaments</h4>${fil}` : ""}
+<h4>Print settings</h4>${sets || '<div class="m3pnote">This file has no print settings saved in it.</div>'}`;
+  const bedSel = $("[data-bed]", body); bedSel.value = st.bed;
+  // Bambu Studio puts plate n of a project in a grid: columns side by side, rows going toward -Y, 1/5 of a bed apart.
+  const cols = Math.max(1, Math.ceil(Math.sqrt(plates.length || 1)));
+  const fileRect = i => own ? { x: own.x + (i % cols) * own.w * 1.2, y: own.y - Math.floor(i / cols) * own.d * 1.2, w: own.w, d: own.d } : null;
+  const inside = (b, box) => { const cx = (box.lo[0] + box.hi[0]) / 2, cy = (box.lo[1] + box.hi[1]) / 2; return cx >= b.x && cx <= b.x + b.w && cy >= b.y && cy <= b.y + b.d; };
+  const place = (i, box) => {
+    // The file's own plate where its objects are on it; another printer's bed, or no plate data: centred under them.
+    const fr = fileRect(i), size = bedSize();
+    const mid = fr && inside(fr, box) ? [fr.x + fr.w / 2, fr.y + fr.d / 2] : [(box.lo[0] + box.hi[0]) / 2, (box.lo[1] + box.hi[1]) / 2];
+    if (st.bed === "file" && fr && inside(fr, box)) return fr;
+    return { x: mid[0] - size.w / 2, y: mid[1] - size.d / 2, w: size.w, d: size.d };
+  };
+  function apply() {
+    const one = st.plate >= 0 && plates[st.plate];
+    v3.showItems(one && one.items && one.items.length && info.items > 1 ? one.items : null);
+    const box = v3.shownBox(), z = Math.abs(box.lo[2]) < 1 ? 0 : box.lo[2];
+    let beds = [];
+    if (st.show) {
+      if (one || plates.length <= 1) beds = [place(Math.max(0, st.plate), box)];
+      // All plates: a bed under each plate's own objects.
+      else beds = plates.map((p, i) => p.items && p.items.length && info.items > 1 ? place(i, v3.boxOf(p.items)) : fileRect(i)).filter(Boolean);
+    }
+    v3.setBeds(beds, st.grid, z);
+    const size = bedSize(), span = [box.hi[0] - box.lo[0], box.hi[1] - box.lo[1], box.hi[2] - box.lo[2]];
+    const big = (one || plates.length <= 1) && (span[0] > size.w + 0.5 || span[1] > size.d + 0.5 || (size.h && span[2] > size.h + 0.5));
+    const note = $("[data-bednote]", body);
+    note.textContent = big ? `This is bigger than the ${m3n(size.w)} × ${m3n(size.d)}${size.h ? " × " + m3n(size.h) : ""} mm space of this printer.` : st.bed === "file" ? "" : "Only for a look. The file keeps its own printer.";
+    note.classList.toggle("warn", !!big); note.hidden = !note.textContent;
+    $$(".m3plate", body).forEach(b => b.classList.toggle("on", +b.dataset.pl === st.plate || (plates.length <= 1 && +b.dataset.pl === 0)));
+  }
+  st.plate = plates.length > 1 ? -1 : 0;
+  bedSel.addEventListener("change", () => { st.bed = bedSel.value; apply(); });
+  $("[data-show]", body).addEventListener("change", e => { st.show = e.target.checked; apply(); });
+  $("[data-grid]", body).addEventListener("change", e => { st.grid = e.target.checked; v3.grid(st.grid); });
+  $(".m3plates", body).addEventListener("click", e => { const b = e.target.closest("[data-pl]"); if (!b) return; st.plate = +b.dataset.pl; apply(); });
+  apply();
+  // Test hook: open the panel on a plate (-1: all) and a bed.
+  if (PV.testPrint) { const t = PV.testPrint; PV.testPrint = null; if (typeof t.plate === "number") st.plate = t.plate; if (t.bed) { st.bed = t.bed; bedSel.value = t.bed; } apply(); $('[data-t="print"]', wrap)?.click(); }
+}
+function parseModel(buf) {
+  const d = new DataView(buf), u = o => d.getUint32(o, true), i32 = o => d.getInt32(o, true);
+  if (buf.byteLength < 28 || String.fromCharCode(d.getUint8(0), d.getUint8(1), d.getUint8(2), d.getUint8(3)) !== "NXM2") throw new Error("bad");
+  const flags = u(4), nt = u(8), nl = u(12), ng = u(16), nlg = u(20), np = u(24);
+  let o = 28;
+  const groups = [], lineGroups = [], parts = [], td = new TextDecoder("utf-8");
+  for (let i = 0; i < ng; i++, o += 16) groups.push({ color: u(o), start: u(o + 4), count: u(o + 8), part: i32(o + 12) });
+  for (let i = 0; i < nlg; i++, o += 12) lineGroups.push({ start: u(o), count: u(o + 4), part: i32(o + 8) });
+  for (let i = 0; i < np; i++) { const n = u(o + 4); parts.push({ parent: i32(o), name: td.decode(new Uint8Array(buf, o + 8, n)) }); o += 8 + Math.ceil(n / 4) * 4; }
+  const tris = new Float32Array(buf, o, nt), lines = new Float32Array(buf, o + nt * 4, nl);
+  const box = (a, from, to) => {
+    const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for (let i = from; i + 2 < to; i += 3) for (let k = 0; k < 3; k++) { const v = a[i + k]; if (v < lo[k]) lo[k] = v; if (v > hi[k]) hi[k] = v; }
+    return [lo, hi];
+  };
+  // Each group's box, for picking and for a selected part's size.
+  for (const g of groups) [g.lo, g.hi] = box(tris, g.start, g.start + g.count);
+  const [lo, hi] = box(tris, 0, tris.length), [llo, lhi] = box(lines, 0, lines.length);
+  for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], llo[k]); hi[k] = Math.max(hi[k], lhi[k]); }
+  if (!isFinite(lo[0])) { lo.fill(0); hi.fill(0); }
+  for (const p of parts) if (!(p.parent >= 0 && p.parent < np)) p.parent = -1;
+  // Build 66: an OpenSCAD file's parameters, echo lines and error follow the floats.
+  let info = null;
+  const io = o + (nt + nl) * 4;
+  if ((flags & 2) && io + 4 <= buf.byteLength) { const n = u(io); try { info = JSON.parse(td.decode(new Uint8Array(buf, io + 4, Math.min(n, buf.byteLength - io - 4)))); } catch (e) { info = null; } }
+  return { info, tris, lines, groups, lineGroups, parts, noEdges: !!(flags & 1), lo, hi, size: [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]] };
+}
+function view3d(wrap, cv, gl, m, yUp) {
+  const ov = $("canvas.m3ov", wrap), ctx = ov.getContext("2d");
+  const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+  const prog = fs => { const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs)); gl.bindAttribLocation(p, 0, "p"); gl.linkProgram(p); return p; };
+  const VS = "#version 300 es\nin vec3 p;uniform mat4 mv,pr;out vec3 vp;out vec3 wp;void main(){vec4 q=mv*vec4(p,1.0);vp=q.xyz;wp=p;gl_Position=pr*q;}";
+  // Flat shading from the surface's own slope, lit from the viewer's side; both sides lit the same. Build 65: the
+  // section cut drops everything past the cut, the inside shows darker, and a selected part is tinted yellow.
+  const CUT = "if(cutOn==1&&dot(wp,cut.xyz)>cut.w)discard;";
+  const FS = "#version 300 es\nprecision highp float;in vec3 vp;in vec3 wp;uniform vec3 col;uniform vec4 tint,cut;uniform int cutOn;out vec4 o;void main(){" + CUT + "vec3 n=normalize(cross(dFdx(vp),dFdy(vp)));vec3 l=normalize(vec3(0.35,0.55,1.0));float d=abs(dot(n,l));float s=pow(abs(n.z),24.0);vec3 c=mix(col,tint.rgb,tint.a);float k=(cutOn==1&&!gl_FrontFacing)?0.55:1.0;o=vec4((c*(0.30+0.62*d)+vec3(0.12*s))*k,1.0);}";
+  const LS = "#version 300 es\nprecision highp float;in vec3 vp;in vec3 wp;uniform vec4 col4,cut;uniform int cutOn;out vec4 o;void main(){" + CUT + "o=col4;}";
+  const pt = prog(FS), pl = prog(LS);
+  const U = (p, n) => gl.getUniformLocation(p, n);
+  const buf = a => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, a, gl.STATIC_DRAW); return b; };
+  const bt = m.tris.length ? buf(m.tris) : null, bl = m.lines.length ? buf(m.lines) : null;
+  let bp = null, patchFloats = 0, patchCut = 1, bq = null;
+  // Build 70: the printer bed under a 3MF file (outline, then the 1 cm grid, then the plate itself as two triangles).
+  let bb = null, bed = null;
+  const c = [(m.lo[0] + m.hi[0]) / 2, (m.lo[1] + m.hi[1]) / 2, (m.lo[2] + m.hi[2]) / 2];
+  let r = Math.max(1e-6, Math.hypot(m.size[0], m.size[1], m.size[2]) / 2); const fov = 35 * Math.PI / 180;
+  const ISO = { az: -Math.PI / 4, el: Math.PI / 6 };
+  /* Build 70: the camera keeps its own direction (d, from the middle toward the eye) and up (u), in a frame where
+     the third axis is up, so it can turn over the top and bottom like the iPhone's globe (AxisGlobe trackball).
+     az/el still name the fixed views. */
+  const aeDir = (az, el) => [Math.cos(el) * Math.cos(az), Math.cos(el) * Math.sin(az), Math.sin(el)];
+  const aeUp = (az, el) => [-Math.sin(el) * Math.cos(az), -Math.sin(el) * Math.sin(az), Math.cos(el)];
+  const cam = { d: aeDir(ISO.az, ISO.el), u: aeUp(ISO.az, ISO.el), dist: 1, px: 0, py: 0 };
+  const camAE = () => ({ az: Math.atan2(cam.d[1], cam.d[0]), el: Math.asin(Math.max(-1, Math.min(1, cam.d[2]))) });
+  // Turns v around a unit axis by an angle (Rodrigues).
+  const turn = (v, a, t) => {
+    const co = Math.cos(t), si = Math.sin(t), k = (a[0] * v[0] + a[1] * v[1] + a[2] * v[2]) * (1 - co);
+    return [v[0] * co + (a[1] * v[2] - a[2] * v[1]) * si + a[0] * k, v[1] * co + (a[2] * v[0] - a[0] * v[2]) * si + a[1] * k, v[2] * co + (a[0] * v[1] - a[1] * v[0]) * si + a[2] * k];
+  };
+  const unit = v => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; };
+  const crs = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const dt3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  // Keeps d and u at right angles and of length 1 after many small turns.
+  const tidy = () => { cam.d = unit(cam.d); const k = dt3(cam.u, cam.d); cam.u = unit([cam.u[0] - cam.d[0] * k, cam.u[1] - cam.d[1] * k, cam.u[2] - cam.d[2] * k]); };
+  // The globe: free turning around the camera's own up and right, as on the iPhone (no stop at the top or bottom).
+  function trackball(dx, dy, k) {
+    const right = unit(crs(cam.u, cam.d));
+    cam.d = turn(cam.d, cam.u, -dx * k);
+    cam.d = turn(cam.d, right, -dy * k); cam.u = turn(cam.u, right, -dy * k); tidy();
+  }
+  // The model: turns around the model's up, and tips up or down without passing the top or bottom (as before).
+  function turntable(dx, dy, k) {
+    const Z = [0, 0, 1];
+    cam.d = turn(cam.d, Z, -dx * k); cam.u = turn(cam.u, Z, -dx * k);
+    const right = unit(crs(cam.u, cam.d)), nd = turn(cam.d, right, -dy * k), nu = turn(cam.u, right, -dy * k);
+    const was = Math.abs(cam.d[2]), now = Math.abs(nd[2]);
+    if (now <= Math.sin(1.55) || now < was) { cam.d = nd; cam.u = nu; }
+    tidy();
+  }
+  const rgb = v => v === 0xFFFFFFFF ? [0.60, 0.71, 0.86] : [(v >> 16 & 255) / 255, (v >> 8 & 255) / 255, (v & 255) / 255];
+  const fitDist = () => r / Math.sin(fov / 2) * 1.08;
+  let raf = 0, live = true, glide = null;
+
+  /* Parts: which are hidden (with everything under them) and which is selected (with everything under it). */
+  const np = m.parts.length, hidden = new Set();
+  let sel = -1, off = new Uint8Array(np), inSel = new Uint8Array(np);
+  const under = (set, p) => { for (let k = 0; p >= 0 && k < 256; p = m.parts[p].parent, k++) if (set(p)) return true; return false; };
+  function partsChanged() {
+    off = new Uint8Array(np); inSel = new Uint8Array(np);
+    for (let p = 0; p < np; p++) { off[p] = under(x => hidden.has(x), p) ? 1 : 0; inSel[p] = sel >= 0 && under(x => x === sel, p) ? 1 : 0; }
+    renderTree(); showSel(); showCutLabel(); draw();
+  }
+  const shown = part => part < 0 || !off[part];
+
+  /* The camera. */
+  function mats(W, H) {
+    // From the up-is-third frame to the model's own (y up for some files).
+    const M = v => yUp ? [v[0], v[2], -v[1]] : v;
+    const o = M(cam.d), eye = [c[0] + o[0] * cam.dist, c[1] + o[1] * cam.dist, c[2] + o[2] * cam.dist];
+    const mv = lookAt(eye, c, M(cam.u)); mv[12] += cam.px; mv[13] += cam.py;
+    const near = Math.max(cam.dist - r * 1.6, r * 0.002), pr = persp(fov, W / H, near, cam.dist + r * 1.6);
+    return { mv, pr, W, H };
+  }
+  let cur = null;
+  // Where a point lands on the canvas, in CSS pixels, with the clip w (null behind the camera).
+  function project(p, k = cur) {
+    const v = k.mv, x = v[0] * p[0] + v[4] * p[1] + v[8] * p[2] + v[12], y = v[1] * p[0] + v[5] * p[1] + v[9] * p[2] + v[13], z = v[2] * p[0] + v[6] * p[1] + v[10] * p[2] + v[14];
+    const P = k.pr, cx = P[0] * x + P[8] * z, cy = P[5] * y + P[9] * z, cw = -z;
+    if (!(cw > 1e-6)) return null;
+    return [(cx / cw + 1) / 2 * k.W, (1 - cy / cw) / 2 * k.H, cw];
+  }
+  // The ray under a pointer, in model millimetres.
+  function ray(x, y) {
+    const k = cur, v = k.mv, t = Math.tan(fov / 2), asp = k.W / k.H;
+    const dv = [((x / k.W) * 2 - 1) * t * asp, (1 - (y / k.H) * 2) * t, -1];
+    // The camera turns and moves the model; turning back is the transposed turn.
+    const tx = [v[12], v[13], v[14]];
+    const back = w => [v[0] * w[0] + v[1] * w[1] + v[2] * w[2], v[4] * w[0] + v[5] * w[1] + v[6] * w[2], v[8] * w[0] + v[9] * w[1] + v[10] * w[2]];
+    const o = back([-tx[0], -tx[1], -tx[2]]), d = MM.norm(back(dv));
+    return { o, d };
+  }
+
+  /* Section cut: X, Y or Z, at a position from the slider (0..1 over the model, a little past each side). */
+  // Build 68: the cut goes through all parts, or only the selected part (with the parts under it) while the rest
+  // stays whole. The cut faces are filled in solid (see caps in frame()), and holes inside them stay open.
+  const cutState = { axis: -1, t: 0.5, only: false };
+  const cutPos = () => { const a = cutState.axis, half = (m.hi[a] - m.lo[a]) / 2 * 1.04; return c[a] + (cutState.t * 2 - 1) * Math.max(half, 1e-6); };
+  const cutsPart = part => cutState.axis >= 0 && (!cutState.only || (part >= 0 && !!inSel[part]));
+  const isCut = (p, part) => cutsPart(part) && p[cutState.axis] > cutPos();
+
+  /* Picking: the nearest triangle under the pointer among the parts on show, not past the cut. */
+  function pick(x, y) {
+    if (!cur) return null;
+    const { o, d } = ray(x, y), T = m.tris;
+    let best = null;
+    const inv = [1 / d[0], 1 / d[1], 1 / d[2]];
+    for (const g of m.groups) {
+      if (!shown(g.part) || !isFinite(g.lo[0])) continue;
+      let t0 = 0, t1 = Infinity;
+      for (let k = 0; k < 3; k++) {
+        let a = (g.lo[k] - o[k]) * inv[k], b = (g.hi[k] - o[k]) * inv[k];
+        if (a > b) [a, b] = [b, a];
+        t0 = Math.max(t0, a); t1 = Math.min(t1, b);
+      }
+      if (t0 > t1 * (1 + 1e-6) + 1e-6 || (best && t0 > best.t)) continue;
+      for (let i = g.start; i + 8 < g.start + g.count; i += 9) {
+        const e1x = T[i + 3] - T[i], e1y = T[i + 4] - T[i + 1], e1z = T[i + 5] - T[i + 2];
+        const e2x = T[i + 6] - T[i], e2y = T[i + 7] - T[i + 1], e2z = T[i + 8] - T[i + 2];
+        const px = d[1] * e2z - d[2] * e2y, py = d[2] * e2x - d[0] * e2z, pz = d[0] * e2y - d[1] * e2x;
+        const det = e1x * px + e1y * py + e1z * pz;
+        if (Math.abs(det) < 1e-12) continue;
+        const id = 1 / det, sx = o[0] - T[i], sy = o[1] - T[i + 1], sz = o[2] - T[i + 2];
+        const uu = (sx * px + sy * py + sz * pz) * id; if (uu < 0 || uu > 1) continue;
+        const qx = sy * e1z - sz * e1y, qy = sz * e1x - sx * e1z, qz = sx * e1y - sy * e1x;
+        const vv = (d[0] * qx + d[1] * qy + d[2] * qz) * id; if (vv < 0 || uu + vv > 1) continue;
+        const t = (e2x * qx + e2y * qy + e2z * qz) * id;
+        if (t <= 0 || (best && t >= best.t)) continue;
+        const p = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
+        if (isCut(p, g.part)) continue;
+        const n = MM.norm([e1y * e2z - e1z * e2y, e1z * e2x - e1x * e2z, e1x * e2y - e1y * e2x]);
+        best = { t, point: p, index: i / 9, group: g, part: g.part, normal: MM.dot(n, d) > 0 ? MM.mul(n, -1) : n };
+      }
+    }
+    // Build 68: a filled cut face in front of the nearest surface. A point on the cut is inside the part when a ray
+    // from it crosses the part's surface an odd number of times (holes and inner spaces cross it evenly).
+    const a = cutState.axis;
+    if (a >= 0 && Math.abs(d[a]) > 1e-9) {
+      const tp = (cutPos() - o[a]) / d[a];
+      if (tp > 0 && (!best || tp < best.t)) {
+        const q = [o[0] + d[0] * tp, o[1] + d[1] * tp, o[2] + d[2] * tp];
+        for (const [part, gs] of capParts()) {
+          if (!gs.some(g => isFinite(g.lo[0]) && q.every((v, k) => k === a || (v >= g.lo[k] - 1e-6 && v <= g.hi[k] + 1e-6)))) continue;
+          if (!insidePart(gs, q, d)) continue;
+          const n = [0, 0, 0]; n[a] = d[a] > 0 ? -1 : 1;
+          best = { t: tp, point: q, cap: true, part, group: gs[0], normal: n };
+          break;
+        }
+      }
+    }
+    return best;
+  }
+  // The parts being cut, each with its groups (the groups without a part together).
+  function capParts() {
+    const map = new Map();
+    for (const g of m.groups) if (shown(g.part) && cutsPart(g.part)) { if (!map.has(g.part)) map.set(g.part, []); map.get(g.part).push(g); }
+    return map;
+  }
+  function insidePart(gs, q, d) {
+    const T = m.tris; let odd = 0;
+    for (const g of gs) for (let i = g.start; i + 8 < g.start + g.count; i += 9) {
+      const e1x = T[i + 3] - T[i], e1y = T[i + 4] - T[i + 1], e1z = T[i + 5] - T[i + 2];
+      const e2x = T[i + 6] - T[i], e2y = T[i + 7] - T[i + 1], e2z = T[i + 8] - T[i + 2];
+      const px = d[1] * e2z - d[2] * e2y, py = d[2] * e2x - d[0] * e2z, pz = d[0] * e2y - d[1] * e2x;
+      const det = e1x * px + e1y * py + e1z * pz; if (Math.abs(det) < 1e-12) continue;
+      const id = 1 / det, sx = q[0] - T[i], sy = q[1] - T[i + 1], sz = q[2] - T[i + 2];
+      const uu = (sx * px + sy * py + sz * pz) * id; if (uu < 0 || uu > 1) continue;
+      const qx = sy * e1z - sz * e1y, qy = sz * e1x - sx * e1z, qz = sx * e1y - sy * e1x;
+      const vv = (d[0] * qx + d[1] * qy + d[2] * qz) * id; if (vv < 0 || uu + vv > 1) continue;
+      if ((e2x * qx + e2y * qy + e2z * qz) * id > 0) odd ^= 1;
+    }
+    return odd === 1;
+  }
+  // Build 68: where the cut crosses a part's surface, as lines joined end to end (for a circle on a cut face).
+  function cutLoops(gs) {
+    const a = cutState.axis, w = cutPos(), T = m.tris, eps = r * 1e-6, key = p => p.map(v => Math.round(v / eps)).join(",");
+    const segs = [];
+    for (const g of gs) for (let i = g.start; i + 8 < g.start + g.count; i += 9) {
+      const pts = [];
+      for (let k = 0; k < 3; k++) {
+        const P = [T[i + k * 3], T[i + k * 3 + 1], T[i + k * 3 + 2]], Q = [T[i + (k + 1) % 3 * 3], T[i + (k + 1) % 3 * 3 + 1], T[i + (k + 1) % 3 * 3 + 2]];
+        const dp = P[a] - w, dq = Q[a] - w;
+        if ((dp < 0) !== (dq < 0)) { const f = dp / (dp - dq); pts.push([P[0] + (Q[0] - P[0]) * f, P[1] + (Q[1] - P[1]) * f, P[2] + (Q[2] - P[2]) * f]); }
+      }
+      if (pts.length === 2) segs.push(pts);
+    }
+    const ends = new Map(), used = new Uint8Array(segs.length);
+    segs.forEach((sg, i) => { for (const e of [0, 1]) { const k = key(sg[e]); if (!ends.has(k)) ends.set(k, []); ends.get(k).push(i); } });
+    const loops = [];
+    for (let i = 0; i < segs.length; i++) {
+      if (used[i]) continue; used[i] = 1;
+      const pts = [segs[i][0], segs[i][1]];
+      for (let guard = 0; guard < segs.length; guard++) {
+        const next = (ends.get(key(pts[pts.length - 1])) || []).find(j => !used[j]); if (next === undefined) break;
+        used[next] = 1; const sg = segs[next]; pts.push(key(sg[0]) === key(pts[pts.length - 1]) ? sg[1] : sg[0]);
+      }
+      loops.push(pts);
+    }
+    return loops;
+  }
+  // Whether a point on the model can be seen from the camera (nothing in front of it, not past the cut).
+  function canSee(p, part) {
+    if (isCut(p, part) || !cur) return false;
+    const s = project(p); if (!s) return false;
+    const h = pick(s[0], s[1]); if (!h) return true;
+    const eye = ray(s[0], s[1]).o, d = MM.dist(eye, p);
+    return h.t >= d - Math.max(d * 0.002, r * 0.002);
+  }
+
+  /* Measuring meshes: welded per part on first use (the parts without a part id together). */
+  const meshes = new Map();
+  function meshOf(part) {
+    if (meshes.has(part)) return meshes.get(part);
+    const gs = m.groups.filter(g => g.part === part), total = gs.reduce((s, g) => s + g.count, 0), raw = new Float32Array(total), starts = new Map();
+    let at = 0; for (const g of gs) { starts.set(g, at / 9); raw.set(m.tris.subarray(g.start, g.start + g.count), at); at += g.count; }
+    const one = { mesh: new MM.Mesh(raw), starts };
+    meshes.set(part, one);
+    return one;
+  }
+  const visibleParts = () => { const s = new Set(); for (const g of m.groups) if (shown(g.part)) s.add(g.part); return [...s]; };
+
+  /* Measure state, as in the iPhone app's CADInspector. */
+  const MODES = ["Point", "Face", "Circle", "Edge"];
+  const HINT = ["Click two points on the model", "Click two flat faces", "Click a round edge or the wall of a hole", "Click an edge of the model"];
+  const ms = { on: false, mode: 0, first: null, busy: 0 };
+  let marks = { dots: [], lines: [], paths: [] };
+  const statEl = $(".m3stat", wrap), measEl = $(".m3meas", wrap), selEl = $(".m3sel", wrap);
+  const say = t => { statEl.textContent = t; };
+  function clearMarks() { marks = { dots: [], lines: [], paths: [] }; setPatch(null); draw(); }
+  function setPatch(floats) {
+    if (bp) { gl.deleteBuffer(bp); bp = null; }
+    patchFloats = 0;
+    if (floats && floats.length) { bp = buf(floats); patchFloats = floats.length; }
+  }
+  function setMode(i) {
+    ms.mode = i; ms.first = null; clearMarks();
+    $$(".m3modes button[data-mode]", wrap).forEach(b => b.classList.toggle("on", +b.dataset.mode === i));
+    say(HINT[i]);
+  }
+  function setMeasure(on) {
+    ms.on = on; ms.first = null; ms.busy++;
+    wrap.classList.toggle("measuring", on); $('[data-t="measure"]', wrap).classList.toggle("on", on);
+    measEl.hidden = !on;
+    if (on) setMode(ms.mode); else clearMarks();
+    showSel();
+  }
+  const ring = (ci, n = 72) => {
+    const w = ci.axis, h = Math.abs(w[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0], u = MM.norm(MM.cross(w, h)), v = MM.cross(w, u), pts = [];
+    for (let i = 0; i < n; i++) { const a = i / n * Math.PI * 2; pts.push(MM.add(ci.center, MM.add(MM.mul(u, Math.cos(a) * ci.radius), MM.mul(v, Math.sin(a) * ci.radius)))); }
+    return pts;
+  };
+  function measureClick(x, y) {
+    const hit = pick(x, y), mode = ms.mode;
+    if (mode === 0) {
+      if (!hit) { ms.first = null; clearMarks(); say(HINT[0]); return; }
+      if (!ms.first) { clearMarks(); marks.dots.push(hit.point); ms.first = hit.point; say("Click the second point"); }
+      else { marks.dots.push(hit.point); marks.lines.push([ms.first, hit.point]); say(MM.pointText(ms.first, hit.point)); ms.first = null; }
+      draw(); sfx("btn"); return;
+    }
+    if (mode === 1 && !hit) { ms.first = null; clearMarks(); say(HINT[1]); return; }
+    // Welding a big part takes a moment: say so first, then work.
+    const token = ++ms.busy;
+    say(mode === 1 ? "Finding the face…" : mode === 2 ? "Finding the circle…" : "Finding the edge…");
+    setTimeout(() => { if (token === ms.busy && live) { try { find(hit, x, y, mode); } catch (e) { say("This model can't be measured here."); } } }, 30);
+  }
+  function find(hit, x, y, mode) {
+    // Build 68: a filled cut face is flat, and a hole through it is a circle on the cut.
+    if (mode === 1 && hit.cap) {
+      const face = { point: hit.point, normal: hit.normal };
+      if (!ms.first) clearMarks();
+      marks.dots.push(hit.point);
+      if (ms.first) { marks.lines.push([ms.first.point, hit.point]); say(MM.faceText(ms.first, face)); ms.first = null; sfx("btn"); }
+      else { ms.first = { ...face, patch: [] }; say("Click the second flat face"); }
+      draw(); return;
+    }
+    if (mode === 2 && hit && hit.cap) {
+      const axis = [0, 0, 0]; axis[cutState.axis] = 1;
+      const loops = cutLoops(capParts().get(hit.part) || []).filter(l => l.length >= 6)
+        .map(l => ({ l, d: Math.min(...l.map(p => MM.dist(p, hit.point))) })).sort((a, b) => a.d - b.d);
+      for (const { l } of loops.slice(0, 6)) { const ci = MM.fitCircle(l, axis); if (ci) { showCircle(ci); return; } }
+    }
+    if (mode === 1) {
+      const { mesh, starts } = meshOf(hit.part), start = mesh.clicked(starts.get(hit.group) + (hit.index - hit.group.start / 9), hit.point);
+      const flat = mesh.flatFace(start);
+      if (!flat) { say("That isn't a flat face\n" + HINT[1]); return; }
+      const normal = MM.dot(flat.normal, hit.normal) < 0 ? MM.mul(flat.normal, -1) : flat.normal;
+      const face = { point: hit.point, normal };
+      if (!ms.first) clearMarks();
+      const lift = MM.mul(normal, r * 0.0015), pf = [];
+      for (const i of flat.triangles.slice(0, 20000)) for (const p of mesh.corners(i)) pf.push(p[0] + lift[0], p[1] + lift[1], p[2] + lift[2]);
+      // Both faces stay lit: the new patch is added to the first one.
+      const old = ms.first && ms.first.patch ? ms.first.patch : [];
+      const all = new Float32Array(old.length + pf.length); all.set(old); all.set(pf, old.length); setPatch(all);
+      patchCut = cutsPart(hit.part) && (!ms.first || ms.first.part === undefined || cutsPart(ms.first.part)) ? 1 : 0;
+      marks.dots.push(hit.point);
+      if (ms.first) { marks.lines.push([ms.first.point, hit.point]); say(MM.faceText(ms.first, face)); ms.first = null; sfx("btn"); }
+      else { ms.first = { ...face, patch: pf, part: hit.part }; say("Click the second flat face"); }
+      draw(); return;
+    }
+    // Circle: a round wall under the pointer first. Then Circle and Edge: the edge nearest the pointer on screen.
+    if (mode === 2 && hit && !hit.cap) {
+      const { mesh, starts } = meshOf(hit.part), start = mesh.clicked(starts.get(hit.group) + (hit.index - hit.group.start / 9), hit.point);
+      const wall = mesh.circleAround(start);
+      if (wall) { showCircle(wall); return; }
+    }
+    let nearest = null;
+    const cands = [];
+    for (const part of visibleParts()) { const { mesh } = meshOf(part); for (const e of MM.screenEdges(mesh, project, [x, y])) cands.push({ mesh, e, part }); }
+    cands.sort((a, b) => a.e.distance - b.e.distance);
+    for (const cd of cands.slice(0, 16)) if (canSee(cd.e.point, cd.part)) { nearest = cd; break; }
+    if (!nearest || nearest.e.distance > 14) {
+      if (!hit) { ms.first = null; clearMarks(); say(HINT[mode]); return; }
+      say(MM.missText(mode === 2, nearest ? MM.dist(hit.point, nearest.e.point) : null)); return;
+    }
+    const res = nearest.mesh.pickEdge(nearest.e.u, nearest.e.v);
+    if (mode === 3 && res.straight) showEdge(res.straight);
+    else if (mode === 3 && res.round) showRoundEdge(res.round);
+    else if (mode === 2 && res.round) showCircle(res.round.circle);
+    else say(mode === 2 ? "That edge isn't round\nClick a round edge or the wall of a hole" : "No edge under the pointer\nClick the model on or right next to an edge");
+  }
+  function showCircle(ci) {
+    if (ms.first && ms.first.circle) {
+      const a = ms.first.circle; ms.first = null;
+      marks.paths.push({ pts: ring(ci), closed: true }); marks.dots.push(ci.center); marks.lines.push([a.center, ci.center]);
+      say(MM.twoCirclesText(a, ci));
+    } else {
+      clearMarks(); ms.first = { circle: ci };
+      marks.paths.push({ pts: ring(ci), closed: true }); marks.dots.push(ci.center);
+      say(MM.circleText(ci) + "\nClick another circle for the distance between centres");
+    }
+    draw(); sfx("btn");
+  }
+  function showEdge(e) {
+    if (ms.first && ms.first.edge) {
+      const a = ms.first.edge; ms.first = null;
+      const link = MM.edgeLink(a, e);
+      marks.lines.push([e.start, e.end, 1], [link.from, link.to]); marks.dots.push(link.from, link.to);
+      say(MM.edgeText(a, e));
+    } else { clearMarks(); ms.first = { edge: e }; marks.lines.push([e.start, e.end, 1]); say("Click the second edge"); }
+    draw(); sfx("btn");
+  }
+  // A round edge stands on its own: lit along its whole length, with its size.
+  function showRoundEdge(e) {
+    clearMarks(); ms.first = null;
+    marks.paths.push({ pts: e.points, closed: e.closed, thick: true }); marks.dots.push(e.circle.center);
+    say(MM.roundEdgeText(e) + "\nA round edge is measured on its own");
+    draw(); sfx("btn");
+  }
+
+  /* A selected part: tinted yellow, with its name and size. */
+  function showSel() {
+    if (sel < 0 || ms.on) { selEl.hidden = true; return; }
+    const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for (const g of m.groups) if (g.part >= 0 && inSel[g.part] && isFinite(g.lo[0])) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], g.lo[k]); hi[k] = Math.max(hi[k], g.hi[k]); }
+    const size = isFinite(lo[0]) ? `\nX ${m3n(hi[0] - lo[0])} · Y ${m3n(hi[1] - lo[1])} · Z ${m3n(hi[2] - lo[2])} mm` : "";
+    selEl.textContent = m.parts[sel].name + size; selEl.hidden = false;
+  }
+  function select(p) { sel = p; partsChanged(); const row = $(`.m3row[data-i="${p}"]`, wrap); if (row) row.scrollIntoView({ block: "nearest" }); }
+
+  /* The parts list. */
+  const tree = $(".m3tree", wrap);
+  const depth = p => { let d = 0; for (let k = 0; m.parts[p].parent >= 0 && k < 64; p = m.parts[p].parent, k++) d++; return d; };
+  function renderTree() {
+    if (!tree) return;
+    if (!tree.childElementCount && np) {
+      // In tree order: each part followed by the parts under it.
+      const kids = Array.from({ length: np }, () => []), roots = [];
+      m.parts.forEach((p, i) => (p.parent >= 0 ? kids[p.parent] : roots).push(i));
+      const order = [], walk = i => { order.push(i); kids[i].forEach(walk); };
+      roots.forEach(walk);
+      tree.innerHTML = order.map(i => `<div class="m3row" data-i="${i}" style="padding-left:${10 + Math.min(depth(i), 8) * 16}px">${esc(m.parts[i].name || "Part " + (i + 1))}</div>`).join("");
+    }
+    $$(".m3row", tree).forEach(el => { const i = +el.dataset.i; el.classList.toggle("sel", i === sel); el.classList.toggle("hid", !!off[i]); });
+    $$("[data-p]", wrap).forEach(b => { if (b.dataset.p !== "all") b.disabled = sel < 0; });
+    $('[data-t="parts"]', wrap)?.classList.toggle("on", !$(".m3parts", wrap).hidden);
+  }
+  tree?.addEventListener("click", e => { const row = e.target.closest(".m3row"); if (row) select(+row.dataset.i === sel ? -1 : +row.dataset.i); });
+  $(".m3pa", wrap)?.addEventListener("click", e => {
+    const a = e.target.closest("[data-p]")?.dataset.p; if (!a) return;
+    if (a === "hide" && sel >= 0) { hidden.add(sel); sel = -1; }
+    else if (a === "iso" && sel >= 0) {
+      // Everything that is neither the selected part, under it, nor above it goes out of view.
+      hidden.clear();
+      const above = new Set(); for (let p = m.parts[sel].parent, k = 0; p >= 0 && k < 256; p = m.parts[p].parent, k++) above.add(p);
+      for (let p = 0; p < np; p++) if (p !== sel && !above.has(p) && !under(x => x === sel, p)) hidden.add(p);
+    } else if (a === "all") hidden.clear();
+    ms.first = null; if (ms.on) { clearMarks(); say(HINT[ms.mode]); }
+    partsChanged();
+  });
+
+  /* Toolbar, menus and the cut slider. */
+  const menus = $$(".m3menu", wrap), cutCard = $(".m3cut", wrap), slider = $(".m3cut input", wrap), cutLabel = $(".m3cutl", wrap);
+  const closeMenus = () => { const any = menus.some(x => !x.hidden); menus.forEach(x => x.hidden = true); return any; };
+  $(".m3tools", wrap).addEventListener("click", e => {
+    const b = e.target.closest("[data-t]"); if (!b) return;
+    const t = b.dataset.t;
+    if (t === "measure") { closeMenus(); setMeasure(!ms.on); return; }
+    if (t === "parts") { closeMenus(); const p = $(".m3parts", wrap); p.hidden = !p.hidden; if (!p.hidden) printPanel(false); renderTree(); return; }
+    if (t === "print") { closeMenus(); const pp = $(".m3print", wrap); if (pp) printPanel(pp.hidden); return; }
+    const mm = menus.find(x => x.dataset.m === t); if (!mm) return;
+    const was = !mm.hidden;
+    closeMenus(); mm.hidden = was;
+    if (!was) mm.style.top = (b.offsetParent.offsetTop + b.offsetTop) + "px";
+  });
+  // Build 70: the Print panel of a 3MF file sits where the Parts panel does, so one closes the other.
+  function printPanel(on) {
+    const pp = $(".m3print", wrap); if (!pp) return;
+    pp.hidden = !on; $('[data-t="print"]', wrap)?.classList.toggle("on", on);
+    if (on) { const p = $(".m3parts", wrap); if (p && !p.hidden) { p.hidden = true; renderTree(); } }
+  }
+  function setCut(axis) {
+    cutState.axis = axis; if (axis >= 0) { cutState.t = 0.5; slider.value = 500; }
+    cutCard.hidden = axis < 0; $('[data-t="cut"]', wrap).classList.toggle("on", axis >= 0);
+    showCutLabel(); ms.first = null; if (ms.on) { clearMarks(); say(HINT[ms.mode]); } draw();
+  }
+  const showCutLabel = () => {
+    $$("[data-who]", wrap).forEach(b => b.classList.toggle("on", +b.dataset.who === (cutState.only ? 1 : 0)));
+    if (cutState.axis < 0) return;
+    const at = `Cut ${"XYZ"[cutState.axis]} ${cutPos().toFixed(1)} mm`;
+    cutLabel.textContent = !cutState.only ? at : sel < 0 ? "Select a part to cut it" : `${at} · ${m.parts[sel].name || "Part " + (sel + 1)}`;
+    cutLabel.title = cutLabel.textContent;
+  };
+  wrap.addEventListener("click", e => {
+    const b = e.target.closest("[data-cut]"); if (b) { closeMenus(); setCut(+b.dataset.cut); return; }
+    const w = e.target.closest("[data-who]");
+    if (w) { cutState.only = w.dataset.who === "1"; ms.first = null; if (ms.on) { clearMarks(); say(HINT[ms.mode]); } showCutLabel(); draw(); sfx("sel"); }
+  });
+  slider.addEventListener("input", () => { cutState.t = slider.value / 1000; showCutLabel(); draw(); });
+  $('[data-m="views"]', wrap).addEventListener("click", e => { const v = e.target.closest("[data-v]")?.dataset.v; if (v) { closeMenus(); view(v); } });
+  $(".m3modes", wrap).addEventListener("click", e => { const b = e.target.closest("[data-mode]"); if (b) setMode(+b.dataset.mode); });
+
+  /* Camera views, with a short glide to the new view (the view also fits the model). */
+  const EL = Math.PI / 2 - 0.001;
+  const VIEWS = { iso: ISO, top: { az: -Math.PI / 2, el: EL }, bottom: { az: -Math.PI / 2, el: -EL }, front: { az: -Math.PI / 2, el: 0 }, back: { az: Math.PI / 2, el: 0 }, right: { az: 0, el: 0 }, left: { az: Math.PI, el: 0 } };
+  function view(name) {
+    const to = VIEWS[name]; if (!to) return;
+    glideTo(to.az, to.el);
+  }
+  // A short glide to a direction: the eye swings along the shortest way and the up settles to the view's up.
+  function glideTo(az, el) {
+    const td = aeDir(az, el), tu = aeUp(az, el);
+    let ax = crs(cam.d, td); const sn = Math.hypot(ax[0], ax[1], ax[2]), ang = Math.atan2(sn, dt3(cam.d, td));
+    ax = sn > 1e-9 ? ax.map(v => v / sn) : cam.u.slice();
+    glide = { t0: performance.now(), from: { d: cam.d.slice(), u: cam.u.slice(), dist: cam.dist, px: cam.px, py: cam.py }, to: { d: td, u: tu, dist: fitDist(), px: 0, py: 0 }, ax, ang };
+    draw();
+  }
+  const fit = () => { glide = null; cam.dist = fitDist(); cam.px = cam.py = 0; draw(); };
+
+  function draw() { if (live && !raf) raf = requestAnimationFrame(frame); }
+  function frame() {
+    raf = 0; if (!live) return;
+    if (glide) {
+      const k = Math.min(1, (performance.now() - glide.t0) / 380), e = 1 - Math.pow(1 - k, 3);
+      for (const key of ["dist", "px", "py"]) cam[key] = glide.from[key] + (glide.to[key] - glide.from[key]) * e;
+      const g = glide; cam.d = turn(g.from.d, g.ax, g.ang * e);
+      const ru = turn(g.from.u, g.ax, g.ang * e); cam.u = [0, 1, 2].map(i => ru[i] * (1 - e) + g.to.u[i] * e);
+      if (Math.hypot(...cam.u) < 1e-6) cam.u = g.to.u.slice();
+      tidy();
+      if (k >= 1) { glide = null; cam.d = g.to.d.slice(); cam.u = g.to.u.slice(); } else draw();
+    }
+    const dpr = window.devicePixelRatio || 1, W = Math.max(1, cv.clientWidth), H = Math.max(1, cv.clientHeight), w = Math.round(W * dpr), h = Math.round(H * dpr);
+    if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+    if (ov.width !== w || ov.height !== h) { ov.width = w; ov.height = h; }
+    gl.viewport(0, 0, w, h); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT); gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS);
+    // The camera turns around the model's middle, with Z up (3D printing and CAD) or Y up (OBJ).
+    cur = mats(W, H);
+    const cutOn = cutState.axis >= 0 ? 1 : 0, cutV = [cutState.axis === 0 ? 1 : 0, cutState.axis === 1 ? 1 : 0, cutState.axis === 2 ? 1 : 0, cutOn ? cutPos() : 0];
+    const setup = p => { gl.useProgram(p); gl.uniformMatrix4fv(U(p, "mv"), false, cur.mv); gl.uniformMatrix4fv(U(p, "pr"), false, cur.pr); gl.uniform4fv(U(p, "cut"), cutV); gl.uniform1i(U(p, "cutOn"), cutOn); };
+    gl.enableVertexAttribArray(0);
+    if (bt) {
+      setup(pt);
+      gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1, 1);
+      gl.bindBuffer(gl.ARRAY_BUFFER, bt); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+      const cu = U(pt, "col"), tu = U(pt, "tint"), ou = U(pt, "cutOn"), tintOf = part => part >= 0 && inSel[part] ? [1, 0.80, 0.0, 0.45] : [0, 0, 0, 0];
+      for (const g of m.groups) {
+        if (!shown(g.part)) continue;
+        gl.uniform3fv(cu, rgb(g.color)); gl.uniform4fv(tu, tintOf(g.part)); gl.uniform1i(ou, cutsPart(g.part) ? 1 : 0);
+        gl.drawArrays(gl.TRIANGLES, g.start / 3, g.count / 3);
+      }
+      gl.disable(gl.POLYGON_OFFSET_FILL);
+      // Build 68: the cut faces, filled. For each part being cut, the stencil counts how many of its surfaces lie in
+      // front of each pixel of the cut (an odd count is inside the part), then a flat face on the cut fills those
+      // pixels. Holes and inner spaces count even and stay open.
+      if (cutOn) {
+        const a = cutState.axis, w = cutPos(), quads = [];
+        const caps = [...capParts()].map(([part, gs]) => {
+          const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+          for (const g of gs) if (isFinite(g.lo[0])) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], g.lo[k]); hi[k] = Math.max(hi[k], g.hi[k]); }
+          if (!(w > lo[a] && w < hi[a])) return null;
+          const u = (a + 1) % 3, v = (a + 2) % 3, pad = r * 0.01, P = (x, y) => { const q = [0, 0, 0]; q[a] = w; q[u] = x; q[v] = y; return q; };
+          const c0 = P(lo[u] - pad, lo[v] - pad), c1 = P(hi[u] + pad, lo[v] - pad), c2 = P(hi[u] + pad, hi[v] + pad), c3 = P(lo[u] - pad, hi[v] + pad);
+          quads.push(...c0, ...c1, ...c2, ...c0, ...c2, ...c3);
+          return { part, gs, at: quads.length / 3 - 6 };
+        }).filter(Boolean);
+        if (caps.length) {
+          if (!bq) bq = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, bq); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(quads), gl.DYNAMIC_DRAW);
+          gl.enable(gl.STENCIL_TEST); gl.clearStencil(0);
+          for (const cp of caps) {
+            gl.stencilMask(0xff); gl.clear(gl.STENCIL_BUFFER_BIT);
+            // Count: every surface of the part on this side of the cut flips the lowest stencil bit.
+            gl.colorMask(false, false, false, false); gl.depthMask(false); gl.disable(gl.DEPTH_TEST);
+            gl.stencilFunc(gl.ALWAYS, 0, 0xff); gl.stencilOp(gl.KEEP, gl.KEEP, gl.INVERT); gl.stencilMask(1);
+            gl.bindBuffer(gl.ARRAY_BUFFER, bt); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0); gl.uniform1i(ou, 1);
+            for (const g of cp.gs) gl.drawArrays(gl.TRIANGLES, g.start / 3, g.count / 3);
+            // Fill: the flat face on the cut where the count is odd, in the part's colour.
+            gl.colorMask(true, true, true, true); gl.depthMask(true); gl.enable(gl.DEPTH_TEST);
+            gl.stencilFunc(gl.EQUAL, 1, 1); gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP); gl.stencilMask(0);
+            gl.bindBuffer(gl.ARRAY_BUFFER, bq); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0); gl.uniform1i(ou, 0);
+            gl.uniform3fv(cu, rgb(cp.gs[0].color).map(v => v * 0.86)); gl.uniform4fv(tu, tintOf(cp.part));
+            gl.drawArrays(gl.TRIANGLES, cp.at, 6);
+          }
+          gl.stencilMask(0xff); gl.disable(gl.STENCIL_TEST);
+        }
+      }
+    }
+    if (bl) {
+      setup(pl); gl.uniform4fv(U(pl, "col4"), [0.13, 0.17, 0.24, 1]);
+      gl.bindBuffer(gl.ARRAY_BUFFER, bl); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+      const lo = U(pl, "cutOn");
+      for (const g of m.lineGroups) if (shown(g.part)) { gl.uniform1i(lo, cutsPart(g.part) ? 1 : 0); gl.drawArrays(gl.LINES, g.start / 3, g.count / 3); }
+    }
+    if (bb && bed) {
+      // The bed: a see-through plate, its edge, and the 1 cm grid when it is on. The section cut leaves it alone.
+      setup(pl); gl.uniform1i(U(pl, "cutOn"), 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, bb); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+      gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false); gl.depthFunc(gl.LEQUAL);
+      gl.uniform4fv(U(pl, "col4"), [0.42, 0.52, 0.66, 0.10]); gl.drawArrays(gl.TRIANGLES, bed.fill[0], bed.fill[1]);
+      if (bed.grid && bed.lines[1]) { gl.uniform4fv(U(pl, "col4"), [0.30, 0.40, 0.56, 0.30]); gl.drawArrays(gl.LINES, bed.lines[0], bed.lines[1]); }
+      gl.uniform4fv(U(pl, "col4"), [0.0, 0.40, 0.86, 0.85]); gl.drawArrays(gl.LINES, bed.edge[0], bed.edge[1]);
+      gl.disable(gl.BLEND); gl.depthMask(true); gl.depthFunc(gl.LESS);
+    }
+    if (bp) {
+      // A measured face: a see-through orange layer over it.
+      setup(pl); gl.uniform4fv(U(pl, "col4"), [1, 0.58, 0, 0.38]); gl.uniform1i(U(pl, "cutOn"), cutOn && patchCut ? 1 : 0);
+      gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false); gl.depthFunc(gl.LEQUAL);
+      gl.bindBuffer(gl.ARRAY_BUFFER, bp); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0); gl.drawArrays(gl.TRIANGLES, 0, patchFloats / 3);
+      gl.disable(gl.BLEND); gl.depthMask(true); gl.depthFunc(gl.LESS);
+    }
+    // Marks on top: orange lines, rings and dots, the same size at any zoom.
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+    ctx.lineCap = ctx.lineJoin = "round"; ctx.strokeStyle = "#ff9500";
+    const path = (pts, closed, width) => {
+      ctx.lineWidth = width; ctx.beginPath(); let pen = false;
+      for (const p of closed ? [...pts, pts[0]] : pts) { const s = project(p); if (!s) { pen = false; continue; } if (pen) ctx.lineTo(s[0], s[1]); else { ctx.moveTo(s[0], s[1]); pen = true; } }
+      ctx.stroke();
+    };
+    for (const l of marks.lines) path([l[0], l[1]], false, l[2] ? 4 : 2.5);
+    for (const p of marks.paths) path(p.pts, p.closed, p.thick ? 4 : 2.5);
+    for (const p of marks.dots) { const s = project(p); if (!s) continue; ctx.beginPath(); ctx.arc(s[0], s[1], 5, 0, Math.PI * 2); ctx.fillStyle = "#ff9500"; ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = "#fff"; ctx.stroke(); ctx.strokeStyle = "#ff9500"; }
+    drawGlobe();
+  }
+
+  /* Build 67: the X/Y/Z globe in the corner, as on the iPhone: a see-through ball with the axes inside that turns
+     with the model. Dragging it turns the model; clicking an axis cap looks along that axis. */
+  const gc = $("canvas.m3globe", wrap), gx = gc && gc.getContext("2d");
+  const GAX = [["X", [1, 0, 0], "#ff3b30"], ["Y", [0, 1, 0], "#34c759"], ["Z", [0, 0, 1], "#007aff"]];
+  let gcaps = [];
+  // A model direction as it shows in the globe: right, up, and toward you.
+  const gdir = d => { const v = cur.mv; return [v[0] * d[0] + v[4] * d[1] + v[8] * d[2], v[1] * d[0] + v[5] * d[1] + v[9] * d[2], v[2] * d[0] + v[6] * d[1] + v[10] * d[2]]; };
+  function drawGlobe() {
+    if (!gx || !cur) return;
+    const dpr = window.devicePixelRatio || 1, S = gc.clientWidth || 96, px = Math.round(S * dpr);
+    if (gc.width !== px || gc.height !== px) { gc.width = gc.height = px; }
+    gx.setTransform(dpr, 0, 0, dpr, 0, 0); gx.clearRect(0, 0, S, S);
+    // The iPhone's globe: a ball of radius 1.08 seen with an orthographic scale of 1.35.
+    const k = S / 2 / 1.35, o = S / 2, at = q => [o + q[0] * k, o - q[1] * k];
+    gx.beginPath(); gx.arc(o, o, 1.08 * k, 0, Math.PI * 2); gx.fillStyle = "rgba(142,142,147,.16)"; gx.fill();
+    gx.lineWidth = 1.6; gx.strokeStyle = "rgba(60,60,67,.42)"; gx.stroke();
+    // Three lines of latitude and longitude that turn with the model.
+    gx.lineWidth = 0.9; gx.strokeStyle = "rgba(60,60,67,.22)";
+    for (const [a, b] of [[0, 1], [0, 2], [1, 2]]) {
+      gx.beginPath();
+      for (let i = 0; i <= 48; i++) { const t = i / 48 * Math.PI * 2, d = [0, 0, 0]; d[a] = Math.cos(t) * 1.08; d[b] = Math.sin(t) * 1.08; const q = at(gdir(d)); if (i) gx.lineTo(q[0], q[1]); else gx.moveTo(q[0], q[1]); }
+      gx.stroke();
+    }
+    // Sticks and caps, the far ones first.
+    const parts = [];
+    for (const [name, dir, col] of GAX) {
+      const p = gdir(dir), n = gdir(dir.map(v => -v * 0.85));
+      parts.push({ z: p[2] * 0.375, f: () => { const a = at([0, 0]), b = at(p.map(v => v * 0.75)); gx.lineWidth = 0.09 * k; gx.lineCap = "round"; gx.strokeStyle = col; gx.beginPath(); gx.moveTo(a[0], a[1]); gx.lineTo(b[0], b[1]); gx.stroke(); } });
+      parts.push({ z: p[2], cap: { name: "+" + name, dir, q: at(p), r: 0.24 * k }, f: () => { const q = at(p); gx.beginPath(); gx.arc(q[0], q[1], 0.24 * k, 0, Math.PI * 2); gx.fillStyle = col; gx.fill(); gx.fillStyle = "#fff"; gx.font = `700 ${Math.round(0.26 * k)}px Inter,sans-serif`; gx.textAlign = "center"; gx.textBaseline = "middle"; gx.fillText(name, q[0], q[1] + 0.5); } });
+      parts.push({ z: n[2], cap: { name: "-" + name, dir: dir.map(v => -v), q: at(n), r: 0.14 * k }, f: () => { const q = at(n); gx.globalAlpha = 0.45; gx.beginPath(); gx.arc(q[0], q[1], 0.14 * k, 0, Math.PI * 2); gx.fillStyle = col; gx.fill(); gx.globalAlpha = 1; } });
+    }
+    parts.push({ z: 0, f: () => { gx.beginPath(); gx.arc(o, o, 0.12 * k, 0, Math.PI * 2); gx.fillStyle = "rgba(60,60,67,.6)"; gx.fill(); } });
+    parts.sort((a, b) => a.z - b.z).forEach(x => x.f());
+    gcaps = parts.filter(x => x.cap).sort((a, b) => b.z - a.z).map(x => x.cap);
+  }
+  // Looks along a model direction (from that side toward the middle), fitting the model.
+  function lookAlong(d) {
+    const h = yUp ? d[1] : d[2], flat = yUp ? [d[0], -d[2]] : [d[0], d[1]];
+    let el = Math.asin(Math.max(-1, Math.min(1, h))), az = Math.atan2(flat[1], flat[0]);
+    if (Math.abs(h) > 0.99) { el = Math.sign(h) * (Math.PI / 2 - 0.001); az = -Math.PI / 2; }
+    glideTo(az, el);
+  }
+  if (gc) {
+    let gd = null;
+    gc.addEventListener("pointerdown", e => { if (e.button !== 0) return; e.preventDefault(); e.stopPropagation(); gc.setPointerCapture(e.pointerId); closeMenus(); glide = null; gd = { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, far: false }; });
+    gc.addEventListener("pointermove", e => {
+      if (!gd) return; const dx = e.clientX - gd.x, dy = e.clientY - gd.y; gd.x = e.clientX; gd.y = e.clientY;
+      if (!gd.far && Math.hypot(e.clientX - gd.x0, e.clientY - gd.y0) < 3) return;
+      gd.far = true; gc.classList.add("grabbing");
+      // As on the iPhone: 0.02 radians for each point dragged, turning freely over the top and bottom.
+      trackball(dx, dy, 0.02); draw();
+    });
+    const gup = e => {
+      const d = gd; gd = null; gc.classList.remove("grabbing");
+      if (!d || d.far || e.type !== "pointerup") return;
+      const b = gc.getBoundingClientRect(), x = e.clientX - b.left, y = e.clientY - b.top;
+      const hit = gcaps.find(c => Math.hypot(x - c.q[0], y - c.q[1]) <= c.r + 3);
+      if (hit) { sfx("btn"); lookAlong(hit.dir); }
+    };
+    gc.addEventListener("pointerup", gup); gc.addEventListener("pointercancel", gup);
+    gc.addEventListener("wheel", e => { e.preventDefault(); glide = null; cam.dist = Math.max(r * 0.02, Math.min(r * 60, cam.dist * (e.deltaY < 0 ? 1 / 1.12 : 1.12))); draw(); }, { passive: false });
+  }
+
+  /* Pointer: drag turns or moves; a click (no drag) measures or selects a part. */
+  let drag = null;
+  const down = e => {
+    if (e.button !== 0 && e.button !== 1 && e.button !== 2) return;
+    e.preventDefault(); cv.setPointerCapture(e.pointerId); closeMenus();
+    drag = { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, move: e.button !== 0 || e.shiftKey, left: e.button === 0 && !e.shiftKey, far: false };
+    glide = null;
+  };
+  const move = e => {
+    if (!drag) return; const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.x = e.clientX; drag.y = e.clientY;
+    if (!drag.far && Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) < 4) return;
+    drag.far = true; cv.classList.add("grabbing");
+    if (drag.move) { const k = 2 * cam.dist * Math.tan(fov / 2) / Math.max(1, cv.clientHeight); cam.px += dx * k; cam.py -= dy * k; }
+    else turntable(dx, dy, 0.008);
+    draw();
+  };
+  const up = e => {
+    const d = drag; drag = null; cv.classList.remove("grabbing");
+    if (!d || d.far || !d.left || e.type !== "pointerup") return;
+    const b = cv.getBoundingClientRect(), x = e.clientX - b.left, y = e.clientY - b.top;
+    if (ms.on) { measureClick(x, y); return; }
+    if (!np) return;
+    const hit = pick(x, y);
+    select(hit && hit.part >= 0 ? hit.part : -1);
+  };
+  const wheel = e => { e.preventDefault(); glide = null; cam.dist = Math.max(r * 0.02, Math.min(r * 60, cam.dist * (e.deltaY < 0 ? 1 / 1.12 : 1.12))); draw(); };
+  cv.addEventListener("pointerdown", down); cv.addEventListener("pointermove", move); cv.addEventListener("pointerup", up); cv.addEventListener("pointercancel", up);
+  cv.addEventListener("wheel", wheel, { passive: false }); cv.addEventListener("dblclick", () => { if (!ms.on) fit(); });
+  cv.addEventListener("contextmenu", e => e.preventDefault());
+  const ro = new ResizeObserver(draw); ro.observe(cv);
+  partsChanged(); fit();
+  if (PV.testCut) {
+    const tc = PV.testCut; PV.testCut = null;
+    if (tc.part >= 0 && tc.part < np) { sel = tc.part; cutState.only = true; partsChanged(); }
+    setCut(Math.max(0, Math.min(2, tc.axis | 0)));
+    if (typeof tc.t === "number") { cutState.t = Math.max(0, Math.min(1, tc.t)); slider.value = Math.round(cutState.t * 1000); showCutLabel(); }
+    if (typeof tc.az === "number" || typeof tc.el === "number") {
+      const a0 = camAE(), az = typeof tc.az === "number" ? tc.az : a0.az, el = typeof tc.el === "number" ? tc.el : a0.el;
+      cam.d = aeDir(az, el); cam.u = aeUp(az, el);
+    }
+    draw();
+  }
+  return {
+    fit,
+    // Build 66: an OpenSCAD model drawn again keeps the camera.
+    camera(v) {
+      if (v) {
+        glide = null;
+        if (Array.isArray(v.d) && Array.isArray(v.u)) { cam.d = v.d.slice(); cam.u = v.u.slice(); tidy(); }
+        else if (typeof v.az === "number" && typeof v.el === "number") { cam.d = aeDir(v.az, v.el); cam.u = aeUp(v.az, v.el); }
+        for (const key of ["dist", "px", "py"]) if (typeof v[key] === "number") cam[key] = v[key];
+        draw();
+      }
+      return { ...camAE(), d: cam.d.slice(), u: cam.u.slice(), dist: cam.dist, px: cam.px, py: cam.py };
+    },
+    /* Build 70: the Print panel. showItems shows only the given build items (top parts, in file order; null: all).
+       setBeds draws beds ({x, y, w, d} in mm, at the bottom of what shows) and frames them with what shows. */
+    showItems(list) {
+      if (!np) return;
+      const tops = []; for (let p = 0; p < np; p++) if (m.parts[p].parent < 0) tops.push(p);
+      hidden.clear(); if (list) { const keep = new Set(list.map(i => tops[i]).filter(p => p !== undefined)); for (const p of tops) if (!keep.has(p)) hidden.add(p); }
+      partsChanged();
+    },
+    boxOf(list) {
+      const tops = []; for (let p = 0; p < np; p++) if (m.parts[p].parent < 0) tops.push(p);
+      const keep = new Set(list.map(i => tops[i])), top = p => { for (let k = 0; p >= 0 && m.parts[p].parent >= 0 && k < 256; k++) p = m.parts[p].parent; return p; };
+      const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+      for (const g of m.groups) if ((g.part < 0 || keep.has(top(g.part))) && isFinite(g.lo[0])) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], g.lo[k]); hi[k] = Math.max(hi[k], g.hi[k]); }
+      return isFinite(lo[0]) ? { lo, hi } : { lo: m.lo.slice(), hi: m.hi.slice() };
+    },
+    shownBox() {
+      const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+      for (const g of m.groups) if (shown(g.part) && isFinite(g.lo[0])) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], g.lo[k]); hi[k] = Math.max(hi[k], g.hi[k]); }
+      return isFinite(lo[0]) ? { lo, hi } : { lo: m.lo.slice(), hi: m.hi.slice() };
+    },
+    setBeds(beds, grid, z) {
+      const edge = [], lines = [], fill = [];
+      for (const b of beds || []) {
+        const x0 = b.x, y0 = b.y, x1 = b.x + b.w, y1 = b.y + b.d;
+        edge.push(x0, y0, z, x1, y0, z, x1, y0, z, x1, y1, z, x1, y1, z, x0, y1, z, x0, y1, z, x0, y0, z);
+        for (let x = Math.ceil(x0 / 10 + 1e-6) * 10; x < x1 - 1e-6; x += 10) lines.push(x, y0, z, x, y1, z);
+        for (let y = Math.ceil(y0 / 10 + 1e-6) * 10; y < y1 - 1e-6; y += 10) lines.push(x0, y, z, x1, y, z);
+        fill.push(x0, y0, z, x1, y0, z, x1, y1, z, x0, y0, z, x1, y1, z, x0, y1, z);
+      }
+      if (bb) { gl.deleteBuffer(bb); bb = null; } bed = null;
+      if (edge.length) {
+        bb = buf(new Float32Array([...fill, ...edge, ...lines]));
+        bed = { grid: !!grid, fill: [0, fill.length / 3], edge: [fill.length / 3, edge.length / 3], lines: [(fill.length + edge.length) / 3, lines.length / 3] };
+      }
+      // Frame what shows together with the beds.
+      const bx = this.shownBox(), lo = bx.lo, hi = bx.hi;
+      for (const b of beds || []) { lo[0] = Math.min(lo[0], b.x); lo[1] = Math.min(lo[1], b.y); hi[0] = Math.max(hi[0], b.x + b.w); hi[1] = Math.max(hi[1], b.y + b.d); lo[2] = Math.min(lo[2], z); }
+      for (let k = 0; k < 3; k++) c[k] = (lo[k] + hi[k]) / 2;
+      r = Math.max(1e-6, Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) / 2);
+      fit();
+    },
+    grid(on) { if (bed) { bed.grid = !!on; draw(); } },
+    // Build 70 test hook: a globe drag of dx, dy points (free turning, like the iPhone).
+    globeDrag(dx, dy) { glide = null; trackball(dx, dy, 0.02); draw(); return { ...camAE(), d: cam.d.slice(), u: cam.u.slice() }; },
+    // Esc steps back one thing at a time: a menu, the measurement, measuring, the selection. False: close the viewer.
+    esc() {
+      if (closeMenus()) return true;
+      if (ms.on && (ms.first || marks.dots.length || marks.lines.length || marks.paths.length || bp)) { ms.first = null; clearMarks(); say(HINT[ms.mode]); return true; }
+      if (ms.on) { setMeasure(false); return true; }
+      if (sel >= 0) { select(-1); return true; }
+      return false;
+    },
+    stop() { live = false; ms.busy++; ro.disconnect(); if (raf) cancelAnimationFrame(raf); [bt, bl, bp, bq, bb].forEach(b => b && gl.deleteBuffer(b)); const x = gl.getExtension("WEBGL_lose_context"); if (x) x.loseContext(); }
+  };
+}
+/* Build 66: OpenSCAD (.scad) files. The engine's nx-cad draws them with a port of the iPhone app's reader and
+   sends the Customizer's parameters, the echo lines and any error with the model. The window keeps the
+   Customizer's values; every change draws the model again with them. Presets live beside the file in
+   OpenSCAD's own format (name.json), and Save values writes the values into the .scad file itself. */
+Object.assign(M3_ICON, {
+  custom: '<path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>',
+  code: '<path d="M8 7l-5 5 5 5M16 7l5 5-5 5"/>',
+  console: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M7 9l3 3-3 3M12 15h5"/>',
+  export: '<path d="M12 3v11M7 9l5 5 5-5"/><path d="M4 16v3a2 2 0 002 2h12a2 2 0 002-2v-3"/>'
+});
+const scadSame = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+// A preset's value as the parameter's own kind (OpenSCAD writes presets as text), as the iPhone's SCADPresetStore.coerce.
+function scadCoerce(v, p) {
+  const d = p.default;
+  if (typeof v !== "string") return v;
+  const s = v.trim();
+  if (typeof d === "number") { const n = Number(s); return s !== "" && isFinite(n) ? n : v; }
+  if (typeof d === "boolean") { const l = s.toLowerCase(); return l === "true" ? true : l === "false" ? false : v; }
+  if (Array.isArray(d) && s.startsWith("[") && s.endsWith("]")) {
+    const n = s.slice(1, -1).split(",").map(x => x.trim()).filter(x => x !== "").map(Number).filter(x => isFinite(x));
+    return n.length ? n : v;
+  }
+  return v;
+}
+async function showScad(path, it, my) {
+  const S = { path, it, my, values: {}, params: [], sig: "", console: [], error: "", stamp: "", sets: {}, preset: "", ro: !!it.arc, first: true, open: null, code: null, ab: null, t: 0, v3: null, wrap: null, busy: "" };
+  S.ui = scadPanels(S);
+  PV.g3 = {
+    stop() { S.dead = true; clearTimeout(S.t); if (S.ab) S.ab.abort(); if (S.v3) S.v3.stop(); S.v3 = null; },
+    fit() { if (S.v3) S.v3.fit(); },
+    esc() {
+      if (S.v3 && S.v3.esc()) return true;
+      if (!S.ui.code.hidden) { scadOpen(S, "code", false); return true; }
+      if (!S.ui.panel.hidden) { scadOpen(S, "custom", false); return true; }
+      return false;
+    }
+  };
+  pvMsg("Drawing the OpenSCAD model…");
+  await scadDraw(S);
+  if (!S.ro && !S.dead) scadLoadPresets(S);
+}
+// Draws the model with the current values. The first time fills the viewer; later, the new model takes the old
+// one's place with the same camera, and the panels stay as they are.
+async function scadDraw(S) {
+  clearTimeout(S.t);
+  if (S.ab) S.ab.abort();
+  const ab = S.ab = new AbortController();
+  if (!S.first) scadBusy(S, "Drawing…");
+  let buf;
+  try { buf = await (await api(`/_nx_ui/pc/model?path=${q(S.path)}&set=${q(JSON.stringify(S.values))}`, { raw: true, signal: ab.signal })).arrayBuffer(); }
+  catch (e) {
+    if (S.dead || ab !== S.ab || e.name === "AbortError") return;
+    if (S.first) { PV.g3 = null; pvMsg(e.message); } else { scadBusy(S, ""); toast("error", e.message); }
+    return;
+  }
+  if (S.dead || ab !== S.ab || S.my !== PV.seq) return;
+  let m;
+  try { m = parseModel(buf); } catch (e) { if (S.first) { PV.g3 = null; pvMsg("The model couldn't be read."); } else { scadBusy(S, ""); toast("error", "The model couldn't be read."); } return; }
+  const info = m.info || {};
+  S.params = Array.isArray(info.params) ? info.params : [];
+  S.console = Array.isArray(info.console) ? info.console : [];
+  S.error = info.error || "";
+  if (info.stamp) S.stamp = info.stamp;
+  // Values for parameters the file no longer has are dropped.
+  const names = new Set(S.params.map(p => p.name));
+  for (const k of Object.keys(S.values)) if (!names.has(k)) delete S.values[k];
+  const has3d = m.tris.length > 0;
+  // The Customizer, code and console stay in place (a slider keeps its drag); only the 3D part is swapped.
+  if (!S.wrap) {
+    S.wrap = document.createElement("div"); S.wrap.className = "m3wrap scad";
+    for (const k of ["panel", "code", "cards", "busy"]) S.wrap.appendChild(S.ui[k]);
+  }
+  const stage = document.createElement("div"); stage.className = "m3wrap m3stage";
+  stage.innerHTML = has3d ? m3html(m.parts.length > 0, true) : `<div class="m3tools">${scadButtons(false)}</div>`;
+  let gl = null;
+  if (has3d) {
+    gl = $("canvas.m3gl", stage).getContext("webgl2", { antialias: true, alpha: true, premultipliedAlpha: true, stencil: true });
+    if (!gl) { PV.g3 = null; pvMsg("This PC's graphics can't show 3D here. Use Open with Windows."); return; }
+  }
+  const cam = S.v3 && S.v3.camera ? S.v3.camera() : null;
+  if (S.v3) { S.v3.stop(); S.v3 = null; }
+  if (S.stage) S.stage.replaceWith(stage); else S.wrap.prepend(stage);
+  S.stage = stage;
+  if (!pvBody.contains(S.wrap)) { pvBody.className = "vbody pv3dstage"; pvBody.innerHTML = ""; pvBody.appendChild(S.wrap); }
+  if (has3d) {
+    S.v3 = view3d(stage, $("canvas.m3gl", stage), gl, m, false);
+    if (cam) S.v3.camera(cam);
+    const s = m.size;
+    pv3dSize.textContent = `${m3n(s[0])} × ${m3n(s[1])} × ${m3n(s[2])} mm · ${m.tris.length / 9 >= 1000 ? Math.round(m.tris.length / 9000) + "k" : m.tris.length / 9} triangles` + (m.noEdges ? " · edges hidden (very detailed)" : "");
+    pv3d.hidden = false;
+  } else pv3d.hidden = true;
+  $(".m3tools", stage).addEventListener("click", e => {
+    const b = e.target.closest("[data-t]"); if (!b) return;
+    const t = b.dataset.t;
+    if (t === "custom" || t === "code") scadOpen(S, t, S.ui[t === "custom" ? "panel" : "code"].hidden);
+    else if (t === "console") { S.showCon = !S.showCon; scadCards(S); }
+    else if (t === "parts" && !$(".m3parts", stage).hidden) scadOpen(S, "custom", false);
+  });
+  const ex = $('[data-m="export"]', stage);
+  if (ex) ex.addEventListener("click", e => { const f = e.target.closest("[data-x]")?.dataset.x; if (f) { ex.hidden = true; scadExport(S, f); } });
+  // The panels: the Customizer opens by itself the first time when the file has parameters.
+  const sig = JSON.stringify(S.params.map(p => [p.name, p.group, p.caption, p.control, p.default]));
+  if (sig !== S.sig) { S.sig = sig; scadFill(S); } else scadSync(S);
+  if (S.first) { S.first = false; scadOpen(S, "custom", S.params.length > 0); } else scadOpen(S, null);
+  if (S.code && !S.ui.code.hidden) scadShowCode(S);
+  scadCards(S); scadBusy(S, S.busy === "Drawing…" ? "" : S.busy);
+}
+function scadButtons(has3d) {
+  return m3btn("custom", "Customizer") + m3btn("code", "Code") + m3btn("console", "Console") + (has3d ? m3btn("export", "Export") : "");
+}
+function scadPanels(S) {
+  const panel = document.createElement("div"); panel.className = "m3scad"; panel.hidden = true;
+  panel.innerHTML = `<div class="m3sh"><b>Customizer</b><button class="ib" data-s="close" aria-label="Close the Customizer">×</button></div>
+<div class="m3pre"><select aria-label="Preset"></select><button class="btn gray sm" data-s="del">Delete</button></div>
+<div class="m3pf"></div>
+<div class="m3sa"><div class="m3psave"><input type="text" placeholder="Preset name" aria-label="Preset name" maxlength="80"><button class="btn gray sm" data-s="keep">Save preset</button></div>
+<button class="btn gray sm" data-s="reset">Reset to the file's values</button><button class="btn green sm" data-s="write">Save values to the .scad file</button><p class="m3ro" hidden>Open this file from a folder to save presets, values or exports.</p></div>`;
+  const code = document.createElement("div"); code.className = "m3code"; code.hidden = true;
+  code.innerHTML = '<div class="m3sh"><b>Code</b><button class="ib" data-s="close" aria-label="Close the code">×</button></div><pre class="m3src"></pre>';
+  const cards = document.createElement("div"); cards.className = "m3scards";
+  cards.innerHTML = '<div class="m3card m3err" hidden></div><div class="m3card m3con" hidden><div class="m3sh"><b>Console</b><button class="ib" data-s="close" aria-label="Close the console">×</button></div><pre></pre></div>';
+  const busy = document.createElement("div"); busy.className = "m3busy"; busy.hidden = true;
+  panel.addEventListener("keydown", e => { if (e.key !== "Escape") e.stopPropagation(); });
+  panel.addEventListener("click", e => {
+    const s = e.target.closest("[data-s]")?.dataset.s; if (!s) return;
+    if (s === "close") scadOpen(S, "custom", false);
+    else if (s === "reset") { S.values = {}; S.preset = ""; scadSync(S); scadLater(S, 0); }
+    else if (s === "write") scadWrite(S);
+    else if (s === "keep") scadKeepPreset(S);
+    else if (s === "del") scadDeletePreset(S);
+  });
+  $("select", panel).addEventListener("change", e => scadUsePreset(S, e.target.value));
+  $(".m3psave input", panel).addEventListener("keydown", e => { if (e.key === "Enter") scadKeepPreset(S); });
+  code.addEventListener("click", e => { if (e.target.closest('[data-s="close"]')) scadOpen(S, "code", false); });
+  cards.addEventListener("click", e => { if (e.target.closest('[data-s="close"]')) { S.showCon = false; scadCards(S); } });
+  return { panel, code, cards, busy };
+}
+// Opens or closes the Customizer or the code; with no name, only brings the buttons up to date.
+function scadOpen(S, which, on) {
+  if (which === "custom") { S.ui.panel.hidden = !on; if (on && S.wrap) { const p = $(".m3parts", S.wrap); if (p) p.hidden = true; } }
+  if (which === "code") { S.ui.code.hidden = !on; if (on) scadShowCode(S); }
+  if (!S.wrap) return;
+  S.wrap.classList.toggle("custom-on", !S.ui.panel.hidden);
+  $('[data-t="custom"]', S.wrap)?.classList.toggle("on", !S.ui.panel.hidden);
+  $('[data-t="code"]', S.wrap)?.classList.toggle("on", !S.ui.code.hidden);
+  $('[data-t="console"]', S.wrap)?.classList.toggle("on", !!S.showCon);
+  const pb = $('[data-t="parts"]', S.wrap), pp = $(".m3parts", S.wrap);
+  if (pb && pp) pb.classList.toggle("on", !pp.hidden);
+}
+async function scadShowCode(S) {
+  const pre = $(".m3src", S.ui.code);
+  if (S.code === null) {
+    pre.textContent = "Loading…";
+    try { S.code = await (await api(fileUrl(S.path), { raw: true })).text(); } catch (e) { pre.textContent = e.message; return; }
+  }
+  // The line an error names is marked.
+  const bad = /line (\d+)/.exec(S.error || ""), n = bad ? +bad[1] : 0;
+  pre.innerHTML = "";
+  S.code.split(/\r?\n/).forEach((line, i) => {
+    const row = document.createElement("div"); row.className = "m3ln" + (i + 1 === n ? " bad" : "");
+    const no = document.createElement("i"); no.textContent = i + 1;
+    const tx = document.createElement("span"); tx.textContent = line || " ";
+    row.append(no, tx); pre.appendChild(row);
+  });
+  if (n) { const r = pre.children[n - 1]; if (r) r.scrollIntoView({ block: "center" }); }
+}
+function scadCards(S) {
+  const err = $(".m3err", S.ui.cards), con = $(".m3con", S.ui.cards);
+  err.hidden = !S.error; err.textContent = S.error;
+  con.hidden = !S.showCon;
+  $("pre", con).textContent = S.console.length ? S.console.join("\n") : "Nothing was printed. echo() lines show here.";
+  if (S.wrap) $('[data-t="console"]', S.wrap)?.classList.toggle("on", !!S.showCon);
+}
+function scadBusy(S, text) { S.busy = text; S.ui.busy.hidden = !text; S.ui.busy.textContent = text; }
+function scadLater(S, ms = 450) { clearTimeout(S.t); S.t = setTimeout(() => scadDraw(S), ms); }
+const scadValue = (S, p) => (p.name in S.values ? S.values[p.name] : p.default);
+function scadSet(S, p, v) {
+  if (scadSame(v, p.default)) delete S.values[p.name]; else S.values[p.name] = v;
+  S.preset = ""; $("select", S.ui.panel).value = "";
+  scadLater(S);
+}
+// Builds the Customizer's controls, in the file's groups, as on the iPhone.
+function scadFill(S) {
+  const box = $(".m3pf", S.ui.panel); box.innerHTML = "";
+  if (!S.params.length) { box.innerHTML = '<p class="m3none">This file has no Customizer parameters. Values set at the top of the file, like <code>width = 40;</code>, show here.</p>'; scadPresetsUI(S); scadSync(S); return; }
+  let group = null;
+  for (const p of S.params) {
+    if (p.group && p.group !== group) { const h = document.createElement("h4"); h.textContent = p.group; box.appendChild(h); }
+    group = p.group;
+    const row = document.createElement("div"); row.className = "m3prm"; row.dataset.n = p.name;
+    const lab = document.createElement("label"); lab.textContent = p.name.replace(/_/g, " ");
+    row.appendChild(lab);
+    if (p.caption) { const c = document.createElement("small"); c.textContent = p.caption; row.appendChild(c); }
+    row.appendChild(scadControl(S, p));
+    box.appendChild(row);
+  }
+  scadPresetsUI(S); scadSync(S);
+}
+function scadControl(S, p) {
+  const c = p.control || { kind: "text" }, wrap = document.createElement("div"); wrap.className = "m3ctl";
+  const num = (v, step) => { const i = document.createElement("input"); i.type = "number"; i.step = step || "any"; i.value = v; return i; };
+  if (c.kind === "toggle") {
+    const i = document.createElement("input"); i.type = "checkbox"; i.dataset.k = "toggle";
+    i.addEventListener("change", () => scadSet(S, p, i.checked));
+    wrap.appendChild(i);
+  } else if (c.kind === "slider") {
+    const r = document.createElement("input"); r.type = "range"; r.min = c.min; r.max = c.max; r.step = c.step > 0 ? c.step : "any"; r.dataset.k = "range";
+    const n = num(scadValue(S, p), c.step > 0 ? c.step : "any"); n.dataset.k = "num";
+    r.addEventListener("input", () => { n.value = r.value; scadSet(S, p, +r.value); });
+    n.addEventListener("change", () => { const v = Number(n.value); if (n.value !== "" && isFinite(v)) { r.value = v; scadSet(S, p, v); } });
+    wrap.append(r, n);
+  } else if (c.kind === "number") {
+    const n = num(scadValue(S, p)); n.dataset.k = "num";
+    n.addEventListener("change", () => { const v = Number(n.value); if (n.value !== "" && isFinite(v)) scadSet(S, p, v); });
+    wrap.appendChild(n);
+  } else if (c.kind === "options") {
+    const s = document.createElement("select"); s.dataset.k = "opt";
+    (c.options || []).forEach((o, i) => { const e = document.createElement("option"); e.value = i; e.textContent = o.label || String(o.value); s.appendChild(e); });
+    s.addEventListener("change", () => { const o = c.options[+s.value]; if (o) scadSet(S, p, o.value); });
+    wrap.appendChild(s);
+  } else if (c.kind === "vector") {
+    const k = c.count || (Array.isArray(p.default) ? p.default.length : 0);
+    for (let i = 0; i < k; i++) {
+      const n = num(0); n.dataset.k = "vec"; n.dataset.i = i;
+      n.addEventListener("change", () => {
+        const all = $$("input[data-k=vec]", wrap).map(x => Number(x.value));
+        if (all.every(v => isFinite(v))) scadSet(S, p, all);
+      });
+      wrap.appendChild(n);
+    }
+    wrap.classList.add("vec");
+  } else {
+    const t = document.createElement("input"); t.type = "text"; t.dataset.k = "text";
+    t.addEventListener("change", () => scadSet(S, p, t.value));
+    wrap.appendChild(t);
+  }
+  return wrap;
+}
+// Puts the current values into the controls.
+function scadSync(S) {
+  for (const p of S.params) {
+    const row = $(`.m3prm[data-n="${CSS.escape(p.name)}"]`, S.ui.panel); if (!row) continue;
+    const v = scadValue(S, p), c = p.control || {};
+    row.classList.toggle("changed", p.name in S.values);
+    const el = k => $(`[data-k="${k}"]`, row);
+    if (c.kind === "toggle") el("toggle").checked = !!v;
+    else if (c.kind === "slider") { el("range").value = v; if (document.activeElement !== el("num")) el("num").value = v; }
+    else if (c.kind === "number") { if (document.activeElement !== el("num")) el("num").value = v; }
+    else if (c.kind === "options") { const i = (c.options || []).findIndex(o => scadSame(o.value, v)); el("opt").value = i >= 0 ? i : 0; }
+    else if (c.kind === "vector") $$("input[data-k=vec]", row).forEach((x, i) => { if (document.activeElement !== x) x.value = Array.isArray(v) && v[i] !== undefined ? v[i] : 0; });
+    else { const t = el("text"); if (t && document.activeElement !== t) t.value = typeof v === "string" ? v : JSON.stringify(v); }
+  }
+  const any = Object.keys(S.values).length > 0;
+  $('[data-s="reset"]', S.ui.panel).disabled = !any;
+  $('[data-s="write"]', S.ui.panel).disabled = !any || S.ro;
+}
+function scadPresetsUI(S) {
+  const sel = $("select", S.ui.panel), names = Object.keys(S.sets).sort((a, b) => a.localeCompare(b));
+  sel.innerHTML = "";
+  const first = document.createElement("option"); first.value = ""; first.textContent = names.length ? "The file's own values" : "No presets yet"; sel.appendChild(first);
+  for (const n of names) { const o = document.createElement("option"); o.value = n; o.textContent = n; sel.appendChild(o); }
+  sel.value = S.sets[S.preset] ? S.preset : "";
+  $('[data-s="del"]', S.ui.panel).disabled = !S.preset || S.ro;
+  for (const x of $$(".m3psave, [data-s=write]", S.ui.panel)) x.hidden = S.ro;
+  $(".m3ro", S.ui.panel).hidden = !S.ro;
+}
+async function scadLoadPresets(S) {
+  try { const r = await api("/_nx_ui/pc/scad/presets", { method: "POST", json: { path: S.path } }); S.sets = r.sets || {}; }
+  catch (e) { S.sets = {}; if (e.status === 422) toast("warn", e.message); }
+  if (!S.dead) scadPresetsUI(S);
+}
+function scadUsePreset(S, name) {
+  S.preset = name; S.values = {};
+  const set = S.sets[name];
+  if (set) for (const p of S.params) if (p.name in set) { const v = scadCoerce(set[p.name], p); if (!scadSame(v, p.default)) S.values[p.name] = v; }
+  scadPresetsUI(S); scadSync(S); scadLater(S, 0);
+}
+async function scadSaveSets(S, sets, ok) {
+  try { const r = await api("/_nx_ui/pc/scad/presets-save", { method: "POST", json: { path: S.path, sets } }); S.sets = r.sets || {}; toast("ok", ok); return true; }
+  catch (e) { fail(e); return false; }
+}
+async function scadKeepPreset(S) {
+  const inp = $(".m3psave input", S.ui.panel), name = inp.value.trim();
+  if (!name) { inp.focus(); toast("warn", "Type a name for the preset."); return; }
+  const snap = {}; for (const p of S.params) snap[p.name] = scadValue(S, p);
+  const sets = Object.assign({}, S.sets, { [name]: snap });
+  if (await scadSaveSets(S, sets, `Preset "${name}" saved beside ${S.it.name}`)) { S.preset = name; inp.value = ""; scadPresetsUI(S); }
+}
+async function scadDeletePreset(S) {
+  const name = S.preset; if (!name || !S.sets[name]) return;
+  const sets = Object.assign({}, S.sets); delete sets[name];
+  if (await scadSaveSets(S, sets, `Preset "${name}" deleted`)) { S.preset = ""; scadPresetsUI(S); }
+}
+// Writes the changed values into the .scad file, as the iPhone's Save values. A file changed by another program
+// since it was opened isn't overwritten.
+async function scadWrite(S) {
+  if (!Object.keys(S.values).length || S.ro) return;
+  scadBusy(S, "Saving…");
+  try {
+    const r = await api("/_nx_ui/pc/scad/save", { method: "POST", json: { path: S.path, set: S.values, stamp: S.stamp } });
+    if (r.stamp) S.stamp = r.stamp;
+    if (r.changed > 0) { toast("ok", `${r.changed} value${r.changed === 1 ? "" : "s"} saved in ${S.it.name}`); S.values = {}; S.preset = ""; S.code = null; scadBusy(S, ""); scadPresetsUI(S); scadDraw(S); return; }
+    toast("warn", "Nothing to save: the values are already the file's own.");
+  } catch (e) { fail(e); }
+  scadBusy(S, "");
+}
+async function scadExport(S, format) {
+  if (S.ro) { toast("warn", "Open this file from a folder to export it."); return; }
+  scadBusy(S, format === "stl" ? "Exporting STL…" : "Exporting STEP… this can take a while");
+  try {
+    const r = await api("/_nx_ui/pc/scad/export", { method: "POST", json: { path: S.path, set: S.values, format } });
+    toast("ok", `Exported ${r.name}`);
+    if (PV.pane && PV.pane.body) refresh(PV.pane).catch(() => {});
+  } catch (e) { fail(e); }
+  if (!S.dead) scadBusy(S, "");
+}
+function lookAt(e, t, u) {
+  let z = [e[0] - t[0], e[1] - t[1], e[2] - t[2]]; const zl = Math.hypot(...z) || 1; z = z.map(v => v / zl);
+  let x = [u[1] * z[2] - u[2] * z[1], u[2] * z[0] - u[0] * z[2], u[0] * z[1] - u[1] * z[0]]; const xl = Math.hypot(...x) || 1; x = x.map(v => v / xl);
+  const y = [z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]];
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  return new Float32Array([x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0, -dot(x, e), -dot(y, e), -dot(z, e), 1]);
+}
+function persp(fov, asp, n, f) {
+  const t = 1 / Math.tan(fov / 2);
+  return new Float32Array([t / asp, 0, 0, 0, 0, t, 0, 0, 0, 0, (f + n) / (n - f), -1, 0, 0, 2 * f * n / (n - f), 0]);
+}
+$("#pv3dFit").addEventListener("click", () => { if (PV.g3 && PV.g3.fit) PV.g3.fit(); });
+/* Build 69 (milestone 5): G-code and DXF in the viewer, as in the iPhone app.
+   G-code (and a sliced .gcode.3mf with its plates): the toolpath layer by layer, with travel moves,
+   the slicer's summary and a Code tab. DXF: the drawing and its layouts (sheets), layers to show or hide,
+   a ruler, pictures from the drawing's folder, text, and a 3D view for drawings with 3D faces.
+   Both: wheel to zoom, drag to move, double-click or Fit to see all of it. */
+const planN = v => { const a = Math.abs(v); return (a >= 1000 ? v.toFixed(0) : a >= 100 ? v.toFixed(1) : v.toFixed(2)).replace(/\.?0+$/, "") || "0"; };
+const planDir = p => { const i = Math.max(p.lastIndexOf("\\"), p.lastIndexOf("/")); return i >= 0 ? p.slice(0, i + 1) : ""; };
+
+/* A canvas that shows a flat drawing: world units → pixels with Y up, zoom around the pointer, drag to move. */
+function plan2d(cv, opt) {
+  const ctx = cv.getContext("2d");
+  const V = { s: 1, ox: 0, oy: 0, box: opt.box, dead: false, raf: 0, w: 1, h: 1, dpr: 1 };
+  const size = () => {
+    const r = cv.getBoundingClientRect(); V.dpr = window.devicePixelRatio || 1;
+    const w = Math.max(1, Math.round(r.width * V.dpr)), h = Math.max(1, Math.round(r.height * V.dpr));
+    if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+    V.w = r.width || 1; V.h = r.height || 1;
+  };
+  V.fit = () => {
+    size(); const b = V.box() || [0, 0, 1, 1], pad = 24;
+    const w = Math.max(b[2] - b[0], 1e-9), h = Math.max(b[3] - b[1], 1e-9);
+    V.s = Math.max(1e-12, Math.min((V.w - 2 * pad) / w, (V.h - 2 * pad) / h));
+    V.ox = V.w / 2 - (b[0] + b[2]) / 2 * V.s; V.oy = V.h / 2 + (b[1] + b[3]) / 2 * V.s; V.draw();
+  };
+  V.world = (px, py) => [(px - V.ox) / V.s, (V.oy - py) / V.s];
+  V.draw = () => { if (V.raf || V.dead) return; V.raf = requestAnimationFrame(() => { V.raf = 0; if (V.dead) return; size(); ctx.setTransform(V.dpr, 0, 0, V.dpr, 0, 0); ctx.clearRect(0, 0, V.w, V.h); opt.draw(ctx, V); }); };
+  const zoom = (f, px, py) => { const [wx, wy] = V.world(px, py); V.s = Math.max(1e-12, Math.min(V.s * f, 1e12)); V.ox = px - wx * V.s; V.oy = py + wy * V.s; V.draw(); };
+  V.zoom = f => zoom(f, V.w / 2, V.h / 2);
+  const local = e => { const r = cv.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+  cv.addEventListener("wheel", e => { e.preventDefault(); const [x, y] = local(e); zoom(e.deltaY < 0 ? 1.15 : 1 / 1.15, x, y); }, { passive: false });
+  cv.addEventListener("dblclick", e => { e.preventDefault(); V.fit(); });
+  cv.addEventListener("pointerdown", e => {
+    if (e.button !== 0 && e.button !== 1 && e.button !== 2) return;
+    const [x0, y0] = local(e), sx = V.ox, sy = V.oy; let moved = false;
+    cv.setPointerCapture(e.pointerId);
+    const mv = ev => { const [x, y] = local(ev); if (!moved && Math.hypot(x - x0, y - y0) < 4) return; moved = true; cv.classList.add("grabbing"); V.ox = sx + x - x0; V.oy = sy + y - y0; V.draw(); };
+    const up = ev => {
+      cv.classList.remove("grabbing"); cv.removeEventListener("pointermove", mv); cv.removeEventListener("pointerup", up); cv.removeEventListener("pointercancel", up);
+      if (!moved && ev.type === "pointerup" && e.button === 0 && opt.click) opt.click(...V.world(x0, y0));
+    };
+    cv.addEventListener("pointermove", mv); cv.addEventListener("pointerup", up); cv.addEventListener("pointercancel", up);
+  });
+  cv.addEventListener("contextmenu", e => e.preventDefault());
+  const ro = new ResizeObserver(() => { const w = V.w, h = V.h; size(); if (Math.abs(V.w - w) > 1 || Math.abs(V.h - h) > 1) { V.ox += (V.w - w) / 2; V.oy += (V.h - h) / 2; } V.draw(); });
+  ro.observe(cv);
+  V.stop = () => { V.dead = true; ro.disconnect(); if (V.raf) cancelAnimationFrame(V.raf); };
+  return V;
+}
+
+/* ---------------------------------------------------------------- G-code */
+async function showGcode(path, it, my, plate) {
+  const ab = new AbortController(); PV.g3 = { stop: () => ab.abort() };
+  pvMsg("Reading the toolpath…");
+  let buf;
+  try { buf = await (await api(`/_nx_ui/pc/gcode?path=${q(path)}${plate ? "&plate=" + plate : ""}`, { raw: true, signal: ab.signal })).arrayBuffer(); }
+  catch (e) { if (my === PV.seq && e.name !== "AbortError") { PV.g3 = null; pvMsg(e.message); } return; }
+  if (my !== PV.seq) return;
+  let g;
+  try {
+    const n = new DataView(buf).getUint32(0, true), head = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, n)));
+    const f = new Float32Array(buf, 4 + n), layers = []; let o = 0;
+    for (const [z, pc, tc] of head.layers) { layers.push({ z, print: f.subarray(o, o + pc * 4), travel: f.subarray(o + pc * 4, o + (pc + tc) * 4) }); o += (pc + tc) * 4; }
+    g = { head, layers };
+  } catch (e) { PV.g3 = null; pvMsg("This G-code file can't be read."); return; }
+  const h = g.head, sliced = /\.gcode\.3mf$/i.test(it.name);
+  const wrap = document.createElement("div"); wrap.className = "plwrap";
+  const plates = (h.plates || []).length > 1 ? `<select class="plsel" aria-label="Plate">${h.plates.map(p => `<option value="${p}"${p === h.plate ? " selected" : ""}>Plate ${p}</option>`).join("")}</select>` : "";
+  wrap.innerHTML = `<div class="plbar"><div class="m3modes plmode"><button data-mode="p" class="on">Preview</button><button data-mode="c">Code</button></div>${plates}<label class="pltog"><input type="checkbox" class="pltravel"> Travel moves</label><span class="plsum"></span></div>
+<div class="plstage"><canvas class="plcv" aria-label="Toolpath"></canvas><pre class="plcode" hidden></pre></div>
+<div class="plfoot"><span class="pllayer"></span><div class="plslide"><button class="ib" data-l="-1" aria-label="Layer down">−</button><input type="range" class="plrange" min="0" value="0" aria-label="Layer"><button class="ib" data-l="1" aria-label="Layer up">+</button></div></div>`;
+  pvBody.className = "vbody pv3dstage pvplan"; pvBody.innerHTML = ""; pvBody.appendChild(wrap);
+  const L = g.layers, range = $(".plrange", wrap), cv = $(".plcv", wrap), code = $(".plcode", wrap), travel = $(".pltravel", wrap);
+  let at = Math.max(0, L.length - 1), codeOk = false;
+  range.max = String(Math.max(0, L.length - 1)); range.value = String(at); range.disabled = L.length < 2;
+  $$("[data-l]", wrap).forEach(b => b.disabled = L.length < 2);
+  const sum = [];
+  if (h.slicer) sum.push(h.slicer); if (h.layerCount > 0) sum.push(`${h.layerCount} layers`); if (h.time) sum.push(h.time);
+  if (h.grams != null) sum.push(`${h.grams.toFixed(1)}g`); else if (h.meters != null) sum.push(`${h.meters.toFixed(2)}m`);
+  if (h.layerHeight != null) sum.push(`${h.layerHeight.toFixed(2)} mm layer`);
+  if (h.nozzle != null && h.bed != null) sum.push(`${h.nozzle}°/${h.bed}°C`); else if (h.nozzle != null) sum.push(`Nozzle ${h.nozzle}°C`);
+  if (h.truncated) sum.push("preview capped");
+  $(".plsum", wrap).textContent = sum.length ? sum.join(" · ") : "G-code toolpath";
+  const box = h.box ? [h.box[0], h.box[1], h.box[2], h.box[3]] : null;
+  const line = (ctx, V, a) => { for (let i = 0; i + 3 < a.length; i += 4) { ctx.moveTo(V.ox + a[i] * V.s, V.oy - a[i + 1] * V.s); ctx.lineTo(V.ox + a[i + 2] * V.s, V.oy - a[i + 3] * V.s); } };
+  const V = plan2d(cv, {
+    box: () => box,
+    draw: (ctx, V) => {
+      if (!box || !L.length) return;
+      ctx.lineCap = ctx.lineJoin = "round";
+      ctx.strokeStyle = "rgba(18,34,59,.22)"; ctx.lineWidth = 0.75;
+      ctx.strokeRect(V.ox + box[0] * V.s, V.oy - box[3] * V.s, (box[2] - box[0]) * V.s, (box[3] - box[1]) * V.s);
+      // Up to 12 layers below, faintly, for context.
+      ctx.beginPath(); for (let k = Math.max(0, at - 12); k < at; k++) line(ctx, V, L[k].print);
+      ctx.strokeStyle = "rgba(60,70,90,.18)"; ctx.lineWidth = 1; ctx.stroke();
+      const cur = L[at];
+      if (travel.checked) { ctx.save(); ctx.beginPath(); line(ctx, V, cur.travel); ctx.setLineDash([3, 3]); ctx.strokeStyle = "rgba(255,149,0,.55)"; ctx.lineWidth = 0.75; ctx.stroke(); ctx.restore(); }
+      ctx.beginPath(); line(ctx, V, cur.print); ctx.strokeStyle = "#1aa6b7"; ctx.lineWidth = 1.6; ctx.stroke();
+    }
+  });
+  const show = () => {
+    const l = L[at];
+    $(".pllayer", wrap).textContent = !L.length ? "No toolpath moves found" : `Layer ${at + 1} of ${L.length} · Z = ${l.z.toFixed(2)} mm`;
+    range.value = String(at); V.draw();
+  };
+  const step = d => { if (L.length < 2) return; at = Math.max(0, Math.min(L.length - 1, at + d)); show(); };
+  range.addEventListener("input", () => { at = +range.value; show(); });
+  $$("[data-l]", wrap).forEach(b => b.addEventListener("click", () => step(+b.dataset.l)));
+  travel.addEventListener("change", () => V.draw());
+  const sel = $(".plsel", wrap);
+  if (sel) sel.addEventListener("change", () => { const p = +sel.value; V.stop(); showGcode(path, it, ++PV.seq, p); });
+  const mode = async m => {
+    $$(".plmode button", wrap).forEach(b => b.classList.toggle("on", b.dataset.mode === m));
+    const c = m === "c"; code.hidden = !c; cv.hidden = c; $(".plfoot", wrap).hidden = c; $(".pltog", wrap).hidden = c;
+    if (!c) { V.draw(); return; }
+    if (codeOk) return; codeOk = true; code.textContent = "Loading…";
+    try {
+      let text, cut;
+      if (sliced) { const r = await api(`/_nx_ui/pc/gcode-code?path=${q(path)}&plate=${h.plate || 1}`, { raw: true }); cut = r.headers.get("X-NX-Cut") === "1"; text = decodeText(await r.arrayBuffer()); }
+      else { const r = await api(fileUrl(path), { raw: true, headers: { Range: `bytes=0-${TEXT_MAX - 1}` } }); text = decodeText(await r.arrayBuffer()); cut = (it.size || 0) > TEXT_MAX; if (cut) text = text.slice(0, text.lastIndexOf("\n") + 1); }
+      code.textContent = (cut ? "; The Code tab shows the first 2 MB of this file.\n" : "") + text;
+    } catch (e) { codeOk = false; code.textContent = e.message; }
+  };
+  $$(".plmode button", wrap).forEach(b => b.addEventListener("click", () => mode(b.dataset.mode)));
+  if (!L.length) mode("c");
+  PV.g3 = { stop: () => V.stop(), fit: () => V.fit(), step, esc: () => false };
+  pv3dSize.textContent = h.size || ""; pv3d.hidden = false;
+  requestAnimationFrame(() => { V.fit(); show(); });
+  if (PV.testPlan) { const t = PV.testPlan; PV.testPlan = null; if (t.travel) { travel.checked = true; } if (t.layer != null) { at = Math.max(0, Math.min(L.length - 1, t.layer)); show(); } }
+}
+
+/* ---------------------------------------------------------------- DXF */
+const DX_FG = "#12223b";
+// Colors close to white (AutoCAD's black-on-white swap) use the foreground, so they show on the light page.
+function dxInk(c) {
+  if (c === "fg" || !c) return DX_FG;
+  const r = parseInt(c.slice(1, 3), 16), g = parseInt(c.slice(3, 5), 16), b = parseInt(c.slice(5, 7), 16);
+  return 0.299 * r + 0.587 * g + 0.114 * b > 235 ? DX_FG : c;
+}
+const DX_FONT = '100px "Segoe UI", Inter, sans-serif';
+let dxMetrics = null;
+function dxFont(ctx) {
+  ctx.font = DX_FONT;
+  if (!dxMetrics) { const m = ctx.measureText("H"), d = ctx.measureText("gjpqy"); dxMetrics = { cap: m.actualBoundingBoxAscent || 70, desc: d.actualBoundingBoxDescent || 22 }; }
+  return dxMetrics;
+}
+// A label's lines, wrapped to its box, in font units (the font is 100 px).
+function dxLines(ctx, l, unit, factor) {
+  const out = [];
+  for (const para of String(l.t).split("\n")) {
+    if (!(l.wrap > 0)) { out.push(para); continue; }
+    const limit = l.wrap / unit / factor; let cur = "";
+    for (const w of para.split(" ")) { const c = cur ? cur + " " + w : w; if (cur && ctx.measureText(c).width > limit) { out.push(cur); cur = w; } else cur = c; }
+    out.push(cur);
+  }
+  return out;
+}
+// Applies an affine T = [a, b, c, d, e, f] (world → screen) to a point or a vector.
+const dxP = (T, x, y) => [T[0] * x + T[2] * y + T[4], T[1] * x + T[3] * y + T[5]];
+const dxV = (T, x, y) => [T[0] * x + T[2] * y, T[1] * x + T[3] * y];
+
+/* What a scene draws, made once per scene and set of hidden layers: one path for each line look, one fill for each color. */
+function dxCache(scene, looks, hidden) {
+  const key = [...hidden].sort().join("\u0001");
+  if (scene._c && scene._c.key === key) return scene._c;
+  const off = l => hidden.has(l);
+  const strokes = new Map(), fills = new Map();
+  for (const [pts, closed, look, layer] of scene.paths) {
+    if (off(layer) || pts.length < 4) continue;
+    let p = strokes.get(look); if (!p) strokes.set(look, p = new Path2D());
+    p.moveTo(pts[0], pts[1]); for (let i = 2; i + 1 < pts.length; i += 2) p.lineTo(pts[i], pts[i + 1]); if (closed) p.closePath();
+  }
+  for (const [rings, ink, layer] of scene.fills) {
+    if (off(layer)) continue;
+    let p = fills.get(ink); if (!p) fills.set(ink, p = new Path2D());
+    for (const r of rings) { if (r.length < 6) continue; p.moveTo(r[0], r[1]); for (let i = 2; i + 1 < r.length; i += 2) p.lineTo(r[i], r[i + 1]); p.closePath(); }
+  }
+  return (scene._c = { key, strokes, fills });
+}
+
+/* Draws a scene through T; k is pixels per drawing unit. Fills, then pictures, lines, dots and text, as in the iPhone app. */
+function dxDraw(ctx, D, scene, T, k, hidden, dpr) {
+  const C = dxCache(scene, D.looks, hidden), off = i => hidden.has(i);
+  const set = () => ctx.setTransform(T[0] * dpr, T[1] * dpr, T[2] * dpr, T[3] * dpr, T[4] * dpr, T[5] * dpr);
+  ctx.save(); set();
+  for (const [ink, p] of C.fills) { ctx.fillStyle = dxInk(ink); ctx.fill(p, "evenodd"); }
+  ctx.restore();
+  for (const pic of scene.pictures) {
+    if (off(pic.l)) continue;
+    const img = D.pic(pic.f), o = dxP(T, pic.o[0] + pic.v[0], pic.o[1] + pic.v[1]), u = dxV(T, ...pic.u), v = dxV(T, ...pic.v);
+    if (img && img.complete && img.naturalWidth) {
+      ctx.save(); ctx.setTransform(u[0] / img.naturalWidth * dpr, u[1] / img.naturalWidth * dpr, -v[0] / img.naturalHeight * dpr, -v[1] / img.naturalHeight * dpr, o[0] * dpr, o[1] * dpr);
+      ctx.drawImage(img, 0, 0); ctx.restore();
+    } else {
+      // A picture that isn't in the drawing's folder shows as a frame with its file name.
+      const a = dxP(T, ...pic.o);
+      ctx.save(); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.strokeStyle = "rgba(120,130,150,.9)"; ctx.lineWidth = 1; ctx.beginPath();
+      ctx.moveTo(a[0], a[1]); ctx.lineTo(a[0] + u[0], a[1] + u[1]); ctx.lineTo(a[0] + u[0] + v[0], a[1] + u[1] + v[1]); ctx.lineTo(a[0] + v[0], a[1] + v[1]); ctx.closePath();
+      ctx.moveTo(a[0], a[1]); ctx.lineTo(a[0] + u[0] + v[0], a[1] + u[1] + v[1]); ctx.moveTo(a[0] + u[0], a[1] + u[1]); ctx.lineTo(a[0] + v[0], a[1] + v[1]); ctx.stroke();
+      ctx.fillStyle = "rgba(90,100,120,1)"; ctx.font = '12px "Segoe UI", Inter, sans-serif'; ctx.fillText(pic.f || "Picture", Math.min(a[0], a[0] + v[0]) + 4, Math.min(a[1], a[1] + v[1]) + 16); ctx.restore();
+    }
+  }
+  ctx.save(); set(); ctx.lineCap = "round"; ctx.lineJoin = "round";
+  for (const [look, p] of C.strokes) {
+    const [ink, weight, dashes, width] = D.looks[look];
+    ctx.strokeStyle = dxInk(ink);
+    ctx.lineWidth = width > 0 ? Math.max(width, 1 / k) : Math.max(weight, 1) / k;
+    // Dashes too small to see on screen are drawn solid.
+    const total = dashes.reduce((s, x) => s + x, 0);
+    ctx.setLineDash(dashes.length && total * k > 3 ? dashes.map(x => Math.max(x, 0.5 / k)) : []);
+    ctx.stroke(p);
+  }
+  ctx.restore();
+  ctx.save(); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  for (const [pt, ink, layer] of scene.dots) {
+    if (off(layer)) continue; const s = dxP(T, ...pt);
+    ctx.fillStyle = dxInk(ink); ctx.beginPath(); ctx.arc(s[0], s[1], 1.6, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+  if (!scene.labels.length) return;
+  ctx.save(); const M = dxFont(ctx); ctx.textBaseline = "alphabetic";
+  for (const l of scene.labels) {
+    if (off(l.l) || !(l.h > 0) || l.h * k < 1.2) continue;
+    const unit = l.h / M.cap, factor = l.wf > 0 ? l.wf : 1, lines = dxLines(ctx, l, unit, factor);
+    const widths = lines.map(s => ctx.measureText(s).width), widest = Math.max(0, ...widths);
+    if (!(widest > 0)) continue;
+    const lh = M.cap * 5 / 3 * (l.sp || 1), extra = (lines.length - 1) * lh;
+    const first = l.va === 3 ? -M.cap : l.va === 2 ? -M.cap / 2 + extra / 2 : l.va === 1 ? M.desc + extra : 0;
+    let sx = unit * factor, sy = unit;
+    if (l.fit > 0) { const st = l.fit / (widest * sx); sx *= st; if (l.st) sy *= st; }
+    // Font units: x along the text, y up from the baseline; the canvas draws y down, so it is flipped.
+    const o = dxP(T, ...l.o), X = dxV(T, l.x[0] * sx, l.x[1] * sx), Y = dxV(T, l.y[0] * sy, l.y[1] * sy);
+    ctx.setTransform(X[0] * dpr, X[1] * dpr, -Y[0] * dpr, -Y[1] * dpr, o[0] * dpr, o[1] * dpr);
+    ctx.fillStyle = dxInk(l.i);
+    lines.forEach((s, i) => { const x = l.ha === 1 ? -widths[i] / 2 : l.ha === 2 ? -widths[i] : 0; ctx.fillText(s, x, -(first - i * lh)); });
+  }
+  ctx.restore();
+}
+
+async function showDxf(path, it, my) {
+  const ab = new AbortController(); PV.g3 = { stop: () => ab.abort() };
+  pvMsg("Reading the drawing…");
+  let D;
+  try { D = await api(`/_nx_ui/pc/dxf?path=${q(path)}`, { signal: ab.signal }); }
+  catch (e) { if (my === PV.seq && e.name !== "AbortError") { PV.g3 = null; pvMsg(e.message); } return; }
+  if (my !== PV.seq) return;
+  if (!D || !Array.isArray(D.sheets) || !D.sheets.length) { PV.g3 = null; pvMsg("This DXF file can't be read."); return; }
+  // Pictures come from the drawing's own folder, as on the iPhone; files inside an archive have none.
+  const dir = it.arc ? "" : planDir(path), pics = new Map();
+  D.pic = f => {
+    if (!f || !dir) return null;
+    if (pics.has(f)) return pics.get(f);
+    const img = new Image(); img.onload = () => S.V && S.V.draw(); img.onerror = () => pics.set(f, null); img.src = fileUrl(dir + f); pics.set(f, img); return img;
+  };
+  const model = D.model || (D.sheets.find(s => s.isModel) || D.sheets[0]).scene;
+  const S = { sheet: 0, hidden: new Set(), measuring: false, a: null, b: null, V: null, three: false, g3: null };
+  const wrap = document.createElement("div"); wrap.className = "plwrap";
+  const sheetSel = D.sheets.length > 1 ? `<select class="plsel dxsheet" aria-label="Sheet">${D.sheets.map((s, i) => `<option value="${i}">${esc(s.name)}</option>`).join("")}</select>` : "";
+  wrap.innerHTML = `<div class="plbar">${sheetSel}<button class="btn gray sm dxlay">Layers</button><button class="btn gray sm dxruler">Measure</button>${D.has3d ? '<div class="m3modes dxmode"><button data-mode="2" class="on">2D</button><button data-mode="3">3D</button></div>' : ""}<span class="plsum dxcap"></span></div>
+<div class="plstage"><canvas class="plcv" aria-label="Drawing"></canvas><div class="m3parts dxlayers" hidden><b>Layers</b><div class="m3tree"></div><div class="m3pa"><button class="btn gray sm" data-a="all">Show all</button><button class="btn gray sm" data-a="none">Hide all</button></div></div></div>`;
+  pvBody.className = "vbody pv3dstage pvplan"; pvBody.innerHTML = ""; pvBody.appendChild(wrap);
+  const cv = $(".plcv", wrap), stage = $(".plstage", wrap), panel = $(".dxlayers", wrap), cap = $(".dxcap", wrap);
+  const sheet = () => D.sheets[S.sheet];
+  const world = V => [V.s, 0, 0, -V.s, V.ox, V.oy];
+  // Layers on this sheet: its own, plus the main drawing's when it has windows onto it.
+  const layers = () => {
+    const sh = sheet(), m = new Map();
+    for (const sc of sh.isModel || !sh.viewports.length ? [sh.scene] : [model, sh.scene]) for (const [n, c, ink] of sc.layers) { const e = m.get(n); if (e) e[1] += c; else m.set(n, [n, c, ink]); }
+    return [...m.values()].sort((a, b) => a[0] === "0" ? -1 : b[0] === "0" ? 1 : a[0].localeCompare(b[0], undefined, { numeric: true, sensitivity: "base" }));
+  };
+  // Hidden layers are kept by name; the scenes refer to layers by number.
+  const idx = new Map(D.layerNames.map((n, i) => [n, i]));
+  const hiddenIdx = names => { const s = new Set(); for (const n of names) if (idx.has(n)) s.add(idx.get(n)); return s; };
+  const caption = () => {
+    if (S.measuring) {
+      if (S.a && S.b) { const dx = Math.abs(S.b[0] - S.a[0]), dy = Math.abs(S.b[1] - S.a[1]); cap.textContent = `L ${planN(Math.hypot(dx, dy))} ${D.unit}  ·  ΔX ${planN(dx)}  ·  ΔY ${planN(dy)}`; }
+      else cap.textContent = S.a ? "Click the second point" : "Click the first point to measure";
+    } else cap.textContent = sheet().isModel ? (D.size || "") : "";
+    const n = S.hidden.size; $(".dxlay", wrap).textContent = n ? `Layers · ${n} off` : "Layers"; $(".dxlay", wrap).classList.toggle("on", n > 0);
+    $(".dxlay", wrap).hidden = !layers().length; $(".dxruler", wrap).classList.toggle("on", S.measuring);
+    cv.classList.toggle("measuring", S.measuring);
+    const mode = $(".dxmode", wrap); if (mode) mode.hidden = !sheet().isModel;
+  };
+  const V = S.V = plan2d(cv, {
+    box: () => sheet().box,
+    click: (x, y) => { if (!S.measuring) return; if (!S.a || S.b) { S.a = [x, y]; S.b = null; } else S.b = [x, y]; caption(); V.draw(); },
+    draw: (ctx, V) => {
+      const sh = sheet(), T = world(V), dpr = V.dpr, hid = hiddenIdx(S.hidden);
+      if (sh.paper) {
+        // The sheet of paper: white with a soft edge.
+        const a = dxP(T, sh.paper[0], sh.paper[3]), b = dxP(T, sh.paper[2], sh.paper[1]);
+        ctx.save(); ctx.shadowColor = "rgba(18,40,80,.18)"; ctx.shadowBlur = 18; ctx.fillStyle = "#fff"; ctx.fillRect(a[0], a[1], b[0] - a[0], b[1] - a[1]); ctx.restore();
+        ctx.strokeStyle = "rgba(150,150,150,1)"; ctx.lineWidth = 1; ctx.strokeRect(a[0], a[1], b[0] - a[0], b[1] - a[1]);
+      }
+      // A layout window shows the main drawing, cut to its frame and scaled.
+      for (const vp of sh.viewports) {
+        const a = dxP(T, vp.c[0] - vp.w / 2, vp.c[1] + vp.h / 2), b = dxP(T, vp.c[0] + vp.w / 2, vp.c[1] - vp.h / 2);
+        const sc = vp.vh > 0 ? vp.h / vp.vh : 1, co = Math.cos(vp.tw), si = Math.sin(vp.tw), s = V.s, t = vp.t;
+        const M = [s * sc * co, s * sc * si, s * sc * si, -s * sc * co,
+          V.ox + s * (vp.c[0] - sc * vp.vc[0] - sc * (co * t[0] + si * t[1])),
+          V.oy - s * (vp.c[1] - sc * vp.vc[1] + sc * (si * t[0] - co * t[1]))];
+        ctx.save(); ctx.beginPath(); ctx.rect(a[0], a[1], b[0] - a[0], b[1] - a[1]); ctx.clip();
+        dxDraw(ctx, D, model, M, s * sc, new Set([...hid, ...hiddenIdx(vp.hidden)]), dpr);
+        ctx.restore(); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+      dxDraw(ctx, D, sh.scene, T, V.s, hid, dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      if (S.measuring && S.a) {
+        const a = dxP(T, ...S.a); ctx.fillStyle = ctx.strokeStyle = "#ff9500";
+        if (S.b) { const b = dxP(T, ...S.b); ctx.lineWidth = 2; ctx.lineCap = "round"; ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke(); ctx.beginPath(); ctx.arc(b[0], b[1], 4, 0, Math.PI * 2); ctx.fill(); }
+        ctx.beginPath(); ctx.arc(a[0], a[1], 4, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+  });
+  const fillLayers = () => {
+    const rows = layers();
+    $(".m3tree", panel).innerHTML = rows.map(([n, c, ink]) => `<label class="dxrow"><input type="checkbox" data-n="${esc(n)}"${S.hidden.has(n) ? "" : " checked"}><span class="dxdot" style="background:${esc(dxInk(ink))}"></span><span class="dxname">${esc(n)}</span><span class="dxn">${c}</span></label>`).join("");
+  };
+  panel.addEventListener("change", e => { const b = e.target.closest("input[data-n]"); if (!b) return; if (b.checked) S.hidden.delete(b.dataset.n); else S.hidden.add(b.dataset.n); caption(); V.draw(); });
+  $$("[data-a]", panel).forEach(b => b.addEventListener("click", () => { if (b.dataset.a === "all") S.hidden.clear(); else layers().forEach(([n]) => S.hidden.add(n)); fillLayers(); caption(); V.draw(); }));
+  $(".dxlay", wrap).addEventListener("click", () => { panel.hidden = !panel.hidden; if (!panel.hidden) fillLayers(); });
+  $(".dxruler", wrap).addEventListener("click", () => { S.measuring = !S.measuring; S.a = S.b = null; caption(); V.draw(); });
+  const sel = $(".dxsheet", wrap);
+  if (sel) sel.addEventListener("change", () => { S.sheet = +sel.value; S.a = S.b = null; if (!panel.hidden) fillLayers(); caption(); V.fit(); });
+  // 3D: the main drawing's 3D faces and lines in the 3D view, as on the iPhone.
+  const to3d = on => {
+    $$(".dxmode button", wrap).forEach(b => b.classList.toggle("on", b.dataset.mode === (on ? "3" : "2")));
+    if (on === S.three) return; S.three = on;
+    if (on) {
+      const m = dxModel(D.m3), w3 = document.createElement("div"); w3.className = "m3wrap"; w3.innerHTML = m3html(false);
+      const gl = $("canvas.m3gl", w3).getContext("webgl2", { antialias: true, alpha: true, premultipliedAlpha: true, stencil: true });
+      if (!gl) { S.three = false; cap.textContent = "This PC's graphics can't show 3D here."; return; }
+      cv.hidden = true; panel.hidden = true; stage.appendChild(w3);
+      $(".dxlay", wrap).hidden = $(".dxruler", wrap).hidden = true; if (sel) sel.hidden = true;
+      S.g3 = view3d(w3, $("canvas.m3gl", w3), gl, m, false);
+    } else {
+      if (S.g3) { S.g3.stop(); S.g3 = null; } const w3 = $(".m3wrap", stage); if (w3) w3.remove();
+      cv.hidden = false; $(".dxruler", wrap).hidden = false; if (sel) sel.hidden = false; caption(); V.fit();
+    }
+  };
+  $$(".dxmode button", wrap).forEach(b => b.addEventListener("click", () => to3d(b.dataset.mode === "3")));
+  PV.g3 = {
+    stop: () => { V.stop(); if (S.g3) S.g3.stop(); },
+    fit: () => { if (S.g3) { if (S.g3.fit) S.g3.fit(); } else V.fit(); },
+    esc: () => { if (S.g3 && S.g3.esc && S.g3.esc()) return true; if (!panel.hidden) { panel.hidden = true; return true; } if (S.measuring) { S.measuring = false; S.a = S.b = null; caption(); V.draw(); return true; } return false; }
+  };
+  pv3dSize.textContent = D.unit && D.unit !== "units" ? `Units: ${D.unit}` : ""; pv3d.hidden = false;
+  caption();
+  requestAnimationFrame(() => V.fit());
+  if (PV.testPlan) {
+    const t = PV.testPlan; PV.testPlan = null;
+    if (t.sheet != null && D.sheets[t.sheet]) { S.sheet = t.sheet; if (sel) sel.value = String(t.sheet); caption(); requestAnimationFrame(() => V.fit()); }
+    if (t.layers) { panel.hidden = false; fillLayers(); }
+    if (t.measure) { S.measuring = true; caption(); requestAnimationFrame(() => requestAnimationFrame(() => { const b = sheet().box; if (b) { S.a = [b[0], b[1]]; S.b = [b[2], b[3]]; caption(); V.draw(); } })); }
+    if (t.three && D.has3d) requestAnimationFrame(() => to3d(true));
+  }
+}
+// The 3D view's model from a drawing's faces and lines.
+function dxModel(m3) {
+  const tris = new Float32Array(m3 ? m3.t : []), lines = new Float32Array(m3 ? m3.l : []);
+  const box = (a, from, to) => {
+    const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for (let i = from; i + 2 < to; i += 3) for (let k = 0; k < 3; k++) { const v = a[i + k]; if (v < lo[k]) lo[k] = v; if (v > hi[k]) hi[k] = v; }
+    return [lo, hi];
+  };
+  const groups = (m3 ? m3.g : []).map(([color, start, count]) => { const g = { color: color >>> 0, start, count, part: -1 }; [g.lo, g.hi] = box(tris, start, start + count); return g; });
+  const [lo, hi] = box(tris, 0, tris.length), [llo, lhi] = box(lines, 0, lines.length);
+  for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], llo[k]); hi[k] = Math.max(hi[k], lhi[k]); }
+  if (!isFinite(lo[0])) { lo.fill(0); hi.fill(0); }
+  return { info: null, tris, lines, groups, lineGroups: lines.length ? [{ start: 0, count: lines.length, part: -1 }] : [], parts: [], noEdges: false, lo, hi, size: [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]] };
+}
+document.addEventListener("keydown", e => {
+  if (pcv.hidden || !PV.g3 || !PV.g3.step || (e.target.closest && e.target.closest("input,textarea,select"))) return;
+  if (e.key === "ArrowUp" || e.key === "PageUp") { e.preventDefault(); PV.g3.step(e.key === "PageUp" ? 10 : 1); }
+  else if (e.key === "ArrowDown" || e.key === "PageDown") { e.preventDefault(); PV.g3.step(e.key === "PageDown" ? -10 : -1); }
+});
 })();

@@ -58,12 +58,30 @@ private enum MeshFind: Sendable {
     private let tracker = TouchTracker(target: nil, action: nil)
     /// A tap and a held finger lifting can both report the same pick; the second is dropped.
     private var picks = PickDebounce()
-    private var highlighted: [(SCNGeometry, SCNMaterial)] = []
     private let haptic = UISelectionFeedbackGenerator()
 
     var activeSectionAxis: SectionCutAxis = .off
     var onSelectCamera: ((Model3DCameraPreset) -> Void)?
     var onSelectSectionCut: ((SectionCutAxis) -> Void)?
+    // Build 68: the cut through all parts or only the selected one; the 3D view tints the selected part and says
+    // which spots are cut away, so taps measure what is left.
+    var activeCutOnlySelected = false
+    var onSelectCutTarget: ((Bool) -> Void)?
+    var onSelectionChanged: ((SCNNode?) -> Void)?
+    var isCutAway: ((SIMD3<Float>, SCNNode) -> Bool)?
+    var selectedName: String? { selected.flatMap { parts.indices.contains($0) ? parts[$0].name : nil } }
+
+    /// Drops what was worked out for nodes that are going away (the filled cut faces are made again as it moves).
+    func forget(_ gone: [SCNNode]) {
+        for node in gone { meshes[ObjectIdentifier(node)] = nil }
+    }
+
+    /// The nearest surface under a spot on screen that isn't cut away.
+    private func firstHit(at location: CGPoint) -> SCNHitTestResult? {
+        guard let scene else { return nil }
+        let all = scene.hitTest(location, options: [.categoryBitMask: 1, .searchMode: SCNHitTestSearchMode.all.rawValue])
+        return all.first { !(isCutAway?($0.simdWorldCoordinates, $0.node) ?? false) }
+    }
 
     init(parts: [Model3D.Part], root: SCNNode, scene: SCNView, host: UIViewController) {
         self.parts = parts
@@ -234,11 +252,18 @@ private enum MeshFind: Sendable {
             })
         }
         if onSelectSectionCut != nil {
-            sectionButton.menu = UIMenu(title: "Section cut", children: SectionCutAxis.allCases.map { axis in
+            var items: [UIMenuElement] = SectionCutAxis.allCases.map { axis in
                 UIAction(title: axis.title, state: axis == activeSectionAxis ? .on : .off) { [weak self] _ in
                     self?.onSelectSectionCut?(axis)
                 }
-            })
+            }
+            if !parts.isEmpty, onSelectCutTarget != nil {
+                items.append(UIMenu(title: "Cut through", options: .displayInline, children: [
+                    UIAction(title: "All parts", state: activeCutOnlySelected ? .off : .on) { [weak self] _ in self?.onSelectCutTarget?(false) },
+                    UIAction(title: "Selected part", state: activeCutOnlySelected ? .on : .off) { [weak self] _ in self?.onSelectCutTarget?(true) }
+                ]))
+            }
+            sectionButton.menu = UIMenu(title: "Section cut", children: items)
         }
         var visibility: [UIMenuElement] = []
         if selected != nil {
@@ -320,19 +345,11 @@ private enum MeshFind: Sendable {
     }
 
     private func select(_ id: Int?) {
-        for (geometry, original) in highlighted { geometry.firstMaterial = original }
-        highlighted.removeAll()
         clearMeasurement()
         selected = id
-        node(for: id)?.enumerateChildNodes { child, _ in
-            // The dark edge lines and outline stay dark.
-            guard child.categoryBitMask != Model3DViewController.outlineMask,
-                  let geometry = child.geometry, let original = geometry.firstMaterial,
-                  let tint = original.copy() as? SCNMaterial else { return }
-            tint.emission.contents = UIColor.systemYellow.withAlphaComponent(0.4)
-            self.highlighted.append((geometry, original))
-            geometry.firstMaterial = tint
-        }
+        // The 3D view tints the part (its dark edge lines and outline stay dark); since build 68 it also moves a cut
+        // that goes through the selected part only.
+        onSelectionChanged?(node(for: id))
         refresh()
     }
 
@@ -358,7 +375,7 @@ private enum MeshFind: Sendable {
         if measuring {
             guard picks.accept(at: location, time: CACurrentMediaTime()) else { return }
         }
-        let found = scene.hitTest(location, options: [.categoryBitMask: 1]).first
+        let found = firstHit(at: location)
         // Edge and Circle pick the edge line nearest the finger on screen, on the model or just beside it.
         if measuring && (mode == .edge || mode == .circle) {
             measureEdge(at: location, hit: found)
@@ -519,12 +536,13 @@ private enum MeshFind: Sendable {
     }
 
     /// Whether the camera sees a spot on an edge, rather than a face in front of it.
-    private func canSee(_ point: SIMD3<Float>) -> Bool {
+    private func canSee(_ point: SIMD3<Float>, on node: SCNNode? = nil) -> Bool {
         guard let scene, let eye = scene.pointOfView?.simdWorldPosition else { return true }
         let world = root.simdConvertPosition(point, to: nil)
+        if let node, isCutAway?(world, node) ?? false { return false }
         let projected = scene.projectPoint(SCNVector3(world.x, world.y, world.z))
         let spot = CGPoint(x: CGFloat(projected.x), y: CGFloat(projected.y))
-        guard let hit = scene.hitTest(spot, options: [.categoryBitMask: 1]).first else { return true }
+        guard let hit = firstHit(at: spot) else { return true }
         let far = simd_distance(eye, world)
         let near = simd_distance(eye, hit.simdWorldCoordinates)
         return near >= far - max(far * 0.02, 0.0001)
@@ -533,6 +551,7 @@ private enum MeshFind: Sendable {
     private struct FingerEdge {
         let mesh: MeshMeasure.Mesh
         let edge: ScreenEdge
+        let index: Int
     }
 
     /// The edge line nearest the finger on screen that the camera can see, within a fingertip's reach, and the
@@ -546,22 +565,23 @@ private enum MeshFind: Sendable {
         let viewport = SIMD2<Float>(Float(size.width), Float(size.height))
         let touch = SIMD2<Float>(Float(location.x), Float(location.y))
         var surfaces: [MeshMeasure.Mesh] = []
+        var owners: [SCNNode] = []
         for node in surfaceNodes() {
-            if let made = await mesh(for: node) { surfaces.append(made) }
+            if let made = await mesh(for: node) { surfaces.append(made); owners.append(node) }
         }
         let all = surfaces
         let candidates: [FingerEdge] = await Task.detached(priority: .userInitiated) { () -> [FingerEdge] in
             var list: [FingerEdge] = []
-            for one in all {
+            for (index, one) in all.enumerated() {
                 for edge in MeshMeasure.screenEdges(one, clip: clip, viewport: viewport, touch: touch) {
-                    list.append(FingerEdge(mesh: one, edge: edge))
+                    list.append(FingerEdge(mesh: one, edge: edge, index: index))
                 }
             }
             list.sort { $0.edge.distance < $1.edge.distance }
             return list
         }.value
         var nearest: FingerEdge?
-        for candidate in candidates.prefix(16) where canSee(candidate.edge.point) {
+        for candidate in candidates.prefix(16) where canSee(candidate.edge.point, on: owners[candidate.index]) {
             nearest = candidate
             break
         }

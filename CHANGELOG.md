@@ -6,6 +6,104 @@
 
 Build 56 (1.0.56) was merged into `main` on 13 Dec 2026, bringing in builds 36 to 56. Each of those builds is kept as a git tag (`build36`, `build37`, `build39`, `build40` … `build56`).
 
+### 1.0.70 (build 70)
+
+- Windows: the 3D view's globe turns freely like the iPhone's: drag it over the top or the bottom and keep going.
+- Windows: a Compact layout beside the existing one: a side bar of icons, the page title in the window bar with its tools beside it, one-line file rows with Date modified, Type and Size columns, drive chips with free space and more photos per row. Switch with the Normal / Compact button beside the window buttons, or in Settings > Appearance > Layout.
+- Windows: a Print panel for 3MF files in the 3D view: printer and nozzle, plates (one at a time or all, with the slicer's picture), the bed at its real size with a 1 cm grid you can turn off, filament colors, print settings, and print time and weight for sliced plates. Another printer's bed can be shown for a look; the file isn't changed.
+- The iPhone app is unchanged in this build (only its version number).
+
+### 1.0.69 (build 69)
+
+- Windows: G-code files open in the viewer, as on the iPhone: the toolpath layer by layer with the layers below it, travel moves, the slicer's summary (time, filament, layer height, temperatures) and a Code tab. Sliced Bambu Studio and OrcaSlicer files (`.gcode.3mf`) have a Plate menu.
+- Windows: DXF drawings open in the viewer: the plan and its layouts, layers to show or hide, Measure, pictures from the drawing's folder, text, and a 3D view for drawings with 3D parts.
+
+### 1.0.68 (build 68)
+
+- Both apps: the section cut can go through only the selected part of a multi-part model (**All parts / Selected part** on Windows, **Cut through** in the iPhone's Section cut menu).
+- Both apps: cut faces are filled, so a cut model looks solid; holes and inner spaces stay open.
+- Both apps: Measure works on a cut model. On Windows you can also measure on the filled cut face, including the circle of a hole.
+- Windows: the 3D globe no longer jumps to the left while you drag it, and the picture viewer pans in place.
+
+### 1.0.67 (build 67)
+
+- Windows: the 3D view has the X/Y/Z globe from the iPhone in its corner. It turns with the model; drag it to turn the model, click an axis to look along it.
+- Windows: files show the iPhone's colored icons, and pictures, PDFs and 3D files (STL, OBJ, 3MF, STEP, IGES, SCAD) show thumbnails, in list and grid view.
+- Windows: ISO files open inside the app like a ZIP, with no Explorer window. Discs that only use UDF (like Windows install discs) are opened by Windows in the background.
+- Windows: the app logo is in the top left.
+- Windows: iPhone photos are downloaded whole before they show, picking up where they stopped if the link breaks, and each try is written to the log.
+- Windows: Settings → About shows where the log is, with an **Open log folder** button.
+
+### 1.0.66 (build 66)
+
+- Windows: double-click an OpenSCAD file (`.scad`) to see it in 3D. The **Customizer** shows the file's parameters in their groups (sliders, lists, switches, numbers, text and vectors); each change draws the model again. Presets are kept beside the file in OpenSCAD's own format (`name.json`): pick one, save the current values as a new one, or delete one. **Save values to the .scad file** writes the changed values into the file itself. **Code** shows the file (the line of an error is marked), **Console** shows `echo()` lines, and **Export** saves STEP (`.step` or `.stp`) or STL next to the file with the current values. Measure, Section cut, Views and Parts work on OpenSCAD models too.
+
+### 1.0.65 (build 65)
+
+- Windows: the 3D view has **Measure** (Point, Face, Circle and Edge, as on the iPhone), **Section cut** along X, Y or Z with a slider, **Views** (Isometric, Top, Front, Right, Left, Back, Bottom) and, for STEP and 3MF assemblies, **Parts** with Hide, Isolate and Show all.
+
+### 1.0.64 (build 64)
+
+- Windows: double-click an STL, OBJ, 3MF, STEP or IGES file to see it in 3D inside the app. Drag to turn, right-drag to move, use the wheel to zoom, and press **Fit** (or double-click) to see all of it. Edges are drawn, STEP and 3MF colors are kept, and the bar shows the model's size in mm.
+
+### 1.0.63 (build 63)
+
+- Windows: the Companion engine no longer stops when the iPhone's Wi-Fi link has trouble, and if it ever stops, the window starts it again. Problems are written to `companion.log`.
+- Windows: This PC no longer waits behind iPhone photo loads, and leaving Photos stops them.
+- Windows: rows and tiles in This PC stay still under the pointer.
+- Windows: the picture viewers have a **Close** button, and a click beside the picture closes it.
+- Windows: Settings → Appearance → **Open with a single click**.
+- Windows: Shift+click selects a range, and dragging a box selects several items, in This PC, iPhone Files and Photos.
+- iPhone: the keyboard goes away after searching, when you scroll, or with the keyboard button beside the search box.
+
+### 1.0.62 (build 62)
+
+- Windows: double-click a picture, video, song, PDF, Markdown or text file to see it inside the app. Pictures zoom with the mouse wheel and drag; ← → go to the next file; Ctrl+F finds words in text and code. **Open with Windows** is still there, and Office files still open in their own app.
+- Windows: ZIP, 7Z, RAR, TAR and TGZ archives open like a folder (read-only). Open a file inside, or extract the ones you pick to the other pane, next to the archive, or by dragging them across. Protected ZIP and 7Z archives ask for their password.
+- Windows: an ISO file opens as its own drive; ⋯ → **Eject ISO** closes it.
+- Windows: ⋯ → **Compare with** the other pane shows what's only on one side and what's different.
+- Windows: ⋯ → **Find duplicate files** lists identical files, and you choose which copies go to the Recycle Bin.
+
+### 1.0.61 (build 61)
+
+- iPhone: pinch the grid, or ⋯ → **Grid size**, to show 2 to 6 tiles per row. Each pane remembers its choice; 3 stays the default.
+- Windows: Ctrl + mouse wheel over a grid, or ⋯ → **Larger tiles** / **Smaller tiles**, shows 2 to 8 tiles per row; **Fit to width** goes back to the automatic fit. Each pane remembers it.
+- Windows: ⋯ → **Sort by** Name, Date modified, Size or Kind. Pick it again to reverse; folders stay on top; each pane remembers its sort.
+- iPhone: **Search inside files** also finds words written in JPEG, PNG and HEIC pictures (read on the iPhone with Apple's text recognition). Each picture is read once.
+- Windows: a **Text in pictures** switch in the search box finds pictures by the words in them, using Windows' own text recognition. Each picture is read once.
+- iPhone and Windows: a darker, bolder magnifier and a visible border make the search box easy to find.
+- iPhone: PNG files show their thumbnail and long-press preview again, and pictures on a PC share, SFTP and in archives (up to 20 MB) get thumbnails too.
+
+### 1.0.60 (build 60)
+
+- Windows: grid view on This PC shows each tile with its name; tiles no longer overlap.
+- Windows: the drives row above the panes and the tab titles in Tabs mode are fully readable again.
+- Windows: Settings is ordered **Connections**, **Appearance**, **Sounds**, then a new **About** tab with a short description, the project page (github.com/amine-builds/Newexplorer) and the version.
+- Links now use the new GitHub name, amine-builds.
+
+### 1.0.59 (build 59)
+
+- iPhone: a new look. The panes, the top bar and the copy and transfer bars are frosted glass edge to edge, with no gaps or floating cards, so the files get the whole screen. A hairline divides pane A and pane B.
+- iPhone: ⚙︎ → **Background** puts a picture behind the glass: **Sample** (sky and hills), **Plain light**, or your own photo with **Choose photo…**. Your photo stays on this iPhone; **Remove my photo** goes back to the sample.
+- iPhone: the Companion's blue replaces the teal, and the pane location button is a solid blue button.
+- iPhone: **PC Connection** is one full-height glass sheet with sections split by lines.
+
+### 1.0.58 (build 58)
+
+- iPhone: **Trust this PC** in **PC Connection**, one switch for each saved PC. A trusted PC reaches the iPhone with no PIN, and the Wi-Fi link to it starts by itself when NewExplorer opens on the same Wi-Fi (no more **Let my PC browse over Wi-Fi** switch, no question after scanning the QR code). A PC added with its QR code is trusted; PCs saved before are trusted once on the update. Turning trust off or **Forget this PC** removes the key, and the PC asks for the PIN again. The PIN stays only for a PC you don't trust and for other PC apps.
+- iPhone: the location menu has one **PC** section (saved PCs, **PC Connection**, **Add a PC**) and **Other connections** (Network share (SMB), SFTP / SSH, WebDAV server). A saved network share on a PC that is already saved as a PC (such as MSI/shared next to MSI) is no longer listed; it stays saved.
+- iPhone: the plug icon at the top only shows the connection (not connected, USB, Wi-Fi, or Wi-Fi with the PC browsing); it is no longer a button.
+- iPhone: fewer settings. Network shares always use the Rust engine, PCs always use the fast Companion mode; the engine and WebDAV mode pickers, and the PC's sign-in method picker, are gone.
+- iPhone: "This iPhone isn't on Wi-Fi" when a PC or share can't be reached because the iPhone uses mobile data. A saved PC that got a new IP address is found again on Wi-Fi.
+- iPhone and Windows Companion: a piece of a PC transfer that gets no data for 12 seconds is asked for again (it waited 35 seconds before, shown as "Waiting for data…"). Both sides log such pieces.
+
+### 1.0.57 (build 57)
+
+- Windows: setup installs in `C:\Program Files\NewExplorer Companion` and asks for administrator rights. When the Companion is already installed it says "Updating NewExplorer Companion from X to Y". It closes the running Companion, removes an older copy installed for the user in AppData, and keeps settings, PIN pairing and the shared folder. **Start with Windows** ticked points to the engine in Program Files; unticked removes the entry. The Companion opens as the user, not as administrator.
+- Windows Companion: **Update PC Companion** from the iPhone still works. The PC shows the administrator prompt; after **Yes** the new Companion starts as the user. After **No**, or no answer within 2 minutes, nothing changes and the iPhone says the update needs Yes on the PC.
+- Windows Companion: while the iPhone copies to or from the PC's shared folder over Wi-Fi without **Let my PC browse over Wi-Fi**, the status says "Using shared folder · Wi-Fi" instead of "Not connected", with a note on how to see the iPhone's photos and files on the PC.
+- Windows Companion: the Home switch is now called **Share over Wi-Fi**, which is what it controls. The old window no longer leaves an empty grey strip on the right in wide windows. The log records which window the tray icon opened, or why the new window didn't start.
+
 ### 1.0.56 (build 56)
 
 - Windows Companion: checking the PIN shows "Checking the PIN…" and gives a clear answer within seconds, also when the iPhone doesn't answer over Wi-Fi. If the engine is stuck, the window stops it and starts a fresh one. The engine keeps a log in `%APPDATA%\NewExplorer\companion.log`.

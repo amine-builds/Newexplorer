@@ -673,7 +673,7 @@ fn handle_ui_connection(
     if head.path.starts_with("/api/iphone/") || head.path == "/api/iphone" {
         let suffix = head.path.strip_prefix("/api/iphone").unwrap_or("/");
         let target_path = if suffix.is_empty() { "/" } else { suffix };
-        let pin = ui.pin.read().unwrap().clone();
+        let pin = ui.pin.read().unwrap().clone().or_else(|| cfg.phone_tunnels.trusted_key());
         return proxy_to_iphone(&head, target_path, &mut reader, &mut writer, &cfg, &status, false, pin.as_deref());
     }
     if head.path.starts_with("/iphone/dav") {
@@ -691,6 +691,36 @@ fn handle_ui_connection(
         let r = crate::pc_files::receive_upload(&head, &mut reader);
         return write_reply(&mut writer, r);
     }
+    if (head.method == "GET" || head.method == "HEAD") && head.path == "/_nx_ui/pc/file" {
+        let _ = read_small_body(&mut reader, &head);
+        return crate::viewer::serve_file(&head, &mut writer);
+    }
+    if head.method == "GET" && head.path == "/_nx_ui/pc/model" {
+        let _ = read_small_body(&mut reader, &head);
+        return crate::model3d::serve_model(&head, &mut writer);
+    }
+    // Build 69 (milestone 5): G-code and DXF for the viewer.
+    if head.method == "GET" && head.path == "/_nx_ui/pc/gcode" {
+        let _ = read_small_body(&mut reader, &head);
+        return crate::gcode::serve(&head, &mut writer);
+    }
+    if head.method == "GET" && head.path == "/_nx_ui/pc/gcode-code" {
+        let _ = read_small_body(&mut reader, &head);
+        return crate::gcode::serve_code(&head, &mut writer);
+    }
+    // Build 70: the Print panel of a 3MF file.
+    if head.method == "GET" && head.path == "/_nx_ui/pc/3mf-info" {
+        let _ = read_small_body(&mut reader, &head);
+        return crate::threemf::serve_info(&head, &mut writer);
+    }
+    if head.method == "GET" && head.path == "/_nx_ui/pc/3mf-pic" {
+        let _ = read_small_body(&mut reader, &head);
+        return crate::threemf::serve_picture(&head, &mut writer);
+    }
+    if head.method == "GET" && head.path == "/_nx_ui/pc/dxf" {
+        let _ = read_small_body(&mut reader, &head);
+        return crate::dxf::serve(&head, &mut writer);
+    }
     if head.path.starts_with("/_nx_ui/pc/") {
         let body = read_small_body(&mut reader, &head)?;
         let r = crate::pc_files::route(&head, &body, &ui.jobs);
@@ -707,6 +737,10 @@ fn handle_ui_connection(
         let r = crate::pc_files::ui_settings_route(&head, &body, Some(&file));
         return write_reply(&mut writer, r);
     }
+    if head.method == "POST" && head.path == "/_nx_ui/open-repo" {
+        let _ = read_small_body(&mut reader, &head);
+        return write_reply(&mut writer, crate::pc_files::open_repo_page());
+    }
     if head.method == "GET" && head.path == "/_nx_ui/pair-qr" {
         let _ = read_small_body(&mut reader, &head);
         return match pairing_qr_svg(&cfg) {
@@ -716,13 +750,13 @@ fn handle_ui_connection(
     }
     if head.method == "POST" && head.path == "/_nx_ui/send-to-iphone" {
         let body = read_small_body(&mut reader, &head)?;
-        let pin = session_pin(&ui, &head);
+        let pin = session_pin(&ui, &head, &cfg);
         let r = start_send_to_iphone(&body, &cfg, &status, pin, &ui.jobs);
         return write_reply(&mut writer, r);
     }
     if head.method == "POST" && head.path == "/_nx_ui/zip-from-iphone" {
         let body = read_small_body(&mut reader, &head)?;
-        let pin = session_pin(&ui, &head);
+        let pin = session_pin(&ui, &head, &cfg);
         let r = start_zip_from_iphone(&body, &cfg, &status, pin, &ui.jobs);
         return write_reply(&mut writer, r);
     }
@@ -782,7 +816,7 @@ fn handle_ui_connection(
                 json_escape(&cfg.lan_token),
                 json_escape(&cfg.lan_fingerprint),
                 if cfg.lan_enabled.load(Ordering::Relaxed) { "true" } else { "false" },
-                if ui.pin.read().unwrap().is_some() { "true" } else { "false" },
+                if ui.pin.read().unwrap().is_some() || cfg.phone_tunnels.trusted_key().is_some() { "true" } else { "false" },
                 json_escape(st.link),
                 cfg.phone_tunnels.present_count(),
                 cfg.phone_tunnels
@@ -961,6 +995,40 @@ fn handle_ui_connection(
             let body = cfg.phone_transfers.lock().unwrap().json();
             write_resp(&mut writer, 200, "OK", "application/json", body.as_bytes(), &[("Cache-Control", "no-store")])
         }
+        ("GET", "/_nx_ui/iphone-photo") => {
+            // Build 67: a photo from the iPhone's library for the viewer. The engine gets the
+            // whole picture first, going on from where it stopped if the link drops (up to 4
+            // tries), and logs how each try ended; the window shows it only once it's complete.
+            let _ = read_small_body(&mut reader, &head);
+            let id = head.query.get("id").cloned().unwrap_or_default();
+            let format = match head.query.get("format").map(String::as_str) {
+                Some("original") => "original",
+                _ => "jpeg",
+            };
+            if id.is_empty() {
+                return write_resp(&mut writer, 400, "Bad Request", "text/plain; charset=utf-8", b"No photo was chosen.", &[]);
+            }
+            let Some(link) = current_connected_device(&status) else {
+                return write_resp(&mut writer, 503, "Service Unavailable", "text/plain; charset=utf-8", b"NewExplorer on the iPhone is not connected.", &[]);
+            };
+            let pin = session_pin(&ui, &head, &cfg);
+            let target = format!("/_nx_usb/photos/download?id={}&format={format}", encode_query_component(&id));
+            match fetch_whole_from_iphone(&cfg, link, &pin, &target, "photo for the viewer") {
+                Ok((bytes, ctype)) => {
+                    let mime = if ctype.starts_with("image/") { ctype } else { "image/jpeg".to_string() };
+                    write_resp(&mut writer, 200, "OK", &mime, &bytes, &[("Cache-Control", "no-store")])
+                }
+                Err(e) => {
+                    let code = if e.contains("HTTP 401") { 401 } else if e.contains("HTTP 404") { 404 } else { 502 };
+                    let text = match code {
+                        401 => "Enter the PIN from your iPhone again.".to_string(),
+                        404 => "This photo is no longer on the iPhone.".to_string(),
+                        _ => e,
+                    };
+                    write_resp(&mut writer, code, "Error", "text/plain; charset=utf-8", text.as_bytes(), &[])
+                }
+            }
+        }
         ("GET", "/_nx_ui/iphone-picture") => {
             // Pictures from iPhone Files for the viewer, fetched the way Save to PC fetches them.
             let _ = read_small_body(&mut reader, &head);
@@ -973,7 +1041,7 @@ fn handle_ui_connection(
             let Some(device_id) = current_connected_device(&status) else {
                 return write_resp(&mut writer, 503, "Service Unavailable", "text/plain; charset=utf-8", b"NewExplorer on the iPhone is not connected.", &[]);
             };
-            let pin = session_pin(&ui, &head);
+            let pin = session_pin(&ui, &head, &cfg);
             let target = format!(
                 "/_nx_usb/files/download?root={}&path={}",
                 encode_query_component(&root),
@@ -1026,11 +1094,11 @@ fn handle_ui_connection(
             }
         }
         ("POST", "/_nx_ui/save-from-iphone") => {
-            let pin = session_pin(&ui, &head);
+            let pin = session_pin(&ui, &head, &cfg);
             handle_save_from_iphone(&head, &mut reader, &mut writer, &cfg, &status, &pin, &ui)
         }
         ("POST", "/_nx_ui/download-zip") => {
-            let pin = session_pin(&ui, &head);
+            let pin = session_pin(&ui, &head, &cfg);
             handle_download_zip(&head, &mut reader, &mut writer, &cfg, &status, &pin)
         }
         _ => {
@@ -1047,14 +1115,23 @@ fn handle_ui_connection(
     }
 }
 
-/// The PIN the dashboard unlocked with, or one sent by a script on this PC.
-fn session_pin(ui: &UiSession, head: &HttpRequestHead) -> String {
+/// The PIN the dashboard unlocked with, or one sent by a script on this PC, else the key of an
+/// iPhone that trusts this PC (build 58), so a trusted iPhone needs no PIN.
+fn session_pin(ui: &UiSession, head: &HttpRequestHead, cfg: &UsbBridgeConfig) -> String {
     ui.pin
         .read()
         .unwrap()
         .clone()
         .or_else(|| head.header("x-nx-pin").map(|p| p.trim().to_string()))
+        .or_else(|| cfg.phone_tunnels.trusted_key())
         .unwrap_or_default()
+}
+
+/// When the iPhone turns down a trusted key, it no longer trusts this PC: forget the key.
+fn forget_turned_down_key(cfg: &UsbBridgeConfig, pin: &str) {
+    if cfg.phone_tunnels.trusted_key().as_deref() == Some(pin) {
+        cfg.phone_tunnels.forget_key(pin);
+    }
 }
 
 /// How to reach NewExplorer's server on the iPhone right now.
@@ -1091,6 +1168,27 @@ fn connect_iphone(cfg: &UsbBridgeConfig, link: IphoneLink) -> Result<UsbStream, 
     }
 }
 
+/// Build 63: notes which kind of iPhone request couldn't reach the iPhone (the path only, never the
+/// query, which can hold file names), at most one line every 5 s with a count of the rest.
+fn note_iphone_failure(target_path: &str) {
+    static LAST: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    let now = Instant::now();
+    match *last {
+        Some((at, ref mut more)) if now.duration_since(at) < Duration::from_secs(5) => *more += 1,
+        Some((_, more)) => {
+            *last = Some((now, 0));
+            drop(last);
+            crate::nxlog::log(&format!("iPhone request failed: {target_path} (and {more} more before it)"));
+        }
+        None => {
+            *last = Some((now, 0));
+            drop(last);
+            crate::nxlog::log(&format!("iPhone request failed: {target_path}"));
+        }
+    }
+}
+
 /// Transparent streaming HTTP/1.1 proxy from browser -> USB iPhone port 27889.
 fn proxy_to_iphone(
     head: &HttpRequestHead,
@@ -1115,6 +1213,7 @@ fn proxy_to_iphone(
     };
     let Ok(mut upstream) = connect_iphone(cfg, device_id)
     else {
+        note_iphone_failure(target_path);
         let _ = read_small_body(client_reader, head);
         return write_resp(
             client_writer,
@@ -1200,20 +1299,92 @@ fn proxy_to_iphone(
 
     // Stream raw HTTP response from iPhone straight back to browser/WebDAV client!
     let mut buf = vec![0u8; SPLICE_BUF];
+    let mut first = true;
+    // Build 67: counts the answer's body so a download that stops early leaves a log line.
+    let mut watch = AnswerWatch::default();
+    let why: String;
     loop {
         match upstream.read(&mut buf) {
-            Ok(0) => break,
+            Ok(0) => {
+                why = "the iPhone closed the connection".into();
+                break;
+            }
             Ok(n) => {
-                if client_writer.write_all(&buf[..n]).is_err() {
+                watch.feed(&buf[..n]);
+                if first {
+                    first = false;
+                    if let Some(pin) = pin_override {
+                        if buf[..n].starts_with(b"HTTP/1.1 401") || buf[..n].starts_with(b"HTTP/1.0 401") {
+                            forget_turned_down_key(cfg, pin);
+                        }
+                    }
+                }
+                if let Err(e) = client_writer.write_all(&buf[..n]) {
+                    why = format!("the window stopped reading ({:?})", e.kind());
                     break;
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(e) => {
+                why = if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) {
+                    "nothing arrived for 120 s".into()
+                } else {
+                    format!("{e} ({:?})", e.kind())
+                };
+                break;
+            }
         }
     }
     let _ = client_writer.flush();
+    if let Some((got, want)) = watch.short() {
+        // A window closing a video or picture early also ends here; the reason tells them apart.
+        crate::nxlog::log(&format!(
+            "iPhone answer for {target_path} ended at {} of {} over {}: {why}",
+            mb(got),
+            mb(want),
+            link_name(device_id)
+        ));
+    }
     Ok(())
+}
+
+/// Build 67: follows an HTTP answer passing through the proxy: its Content-Length and how much of
+/// the body went by.
+#[derive(Default)]
+struct AnswerWatch {
+    head: Vec<u8>,
+    body_from: Option<usize>,
+    want: Option<u64>,
+    got: u64,
+}
+
+impl AnswerWatch {
+    fn feed(&mut self, chunk: &[u8]) {
+        if self.body_from.is_some() {
+            self.got += chunk.len() as u64;
+            return;
+        }
+        if self.head.len() > 32 * 1024 {
+            return; // not an answer we can follow
+        }
+        self.head.extend_from_slice(chunk);
+        if let Some(end) = self.head.windows(4).position(|w| w == b"\r\n\r\n") {
+            self.body_from = Some(end + 4);
+            self.got = (self.head.len() - end - 4) as u64;
+            let text = String::from_utf8_lossy(&self.head[..end]);
+            self.want = text.lines().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+            });
+            self.head.truncate(end);
+        }
+    }
+
+    /// `(received, expected)` when the body stopped before its Content-Length.
+    fn short(&self) -> Option<(u64, u64)> {
+        let want = self.want?;
+        (self.got < want).then_some((self.got, want))
+    }
 }
 
 // MARK: - Direct USB-to-PC Save & Streaming Store-ZIP
@@ -1374,13 +1545,26 @@ fn open_iphone_get(
     pin: &str,
     target: &str,
 ) -> Result<(BufReader<UsbStream>, Option<u64>), String> {
+    open_iphone_get_with(cfg, device_id, pin, target, "", IPHONE_ANSWER_WAIT)
+}
+
+/// Build 67: `open_iphone_get` with extra request headers (a Range to go on from where a download
+/// stopped) and a longer wait for the first answer (a photo kept in iCloud is fetched first).
+fn open_iphone_get_with(
+    cfg: &Arc<UsbBridgeConfig>,
+    device_id: IphoneLink,
+    pin: &str,
+    target: &str,
+    extra_headers: &str,
+    answer_wait: Duration,
+) -> Result<(BufReader<UsbStream>, Option<u64>), String> {
     let mut s = connect_iphone(cfg, device_id)?;
     // The iPhone answers the request line within seconds when it's reachable; a link that has gone
     // quiet (Wi-Fi dropped, app suspended) must not keep the dashboard waiting for minutes.
-    let _ = s.set_read_timeout(Some(IPHONE_ANSWER_WAIT));
+    let _ = s.set_read_timeout(Some(answer_wait));
     let _ = s.set_write_timeout(Some(Duration::from_secs(20)));
     let req = format!(
-        "GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-NX-Pin: {pin}\r\nConnection: close\r\n\r\n"
+        "GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-NX-Pin: {pin}\r\n{extra_headers}Connection: close\r\n\r\n"
     );
     s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
     s.flush().map_err(|e| e.to_string())?;
@@ -1410,12 +1594,137 @@ fn open_iphone_get(
     // The answer has started; the file itself may pause longer between pieces.
     let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(120)));
     if !(200..300).contains(&code) {
+        if code == 401 {
+            forget_turned_down_key(cfg, pin);
+        }
         return Err(format!("iPhone returned HTTP {code} for {target}"));
     }
     let content_length = headers
         .get("content-length")
         .and_then(|v| v.parse::<u64>().ok());
     Ok((reader, content_length))
+}
+
+/// Largest picture the viewer holds in memory.
+const VIEWER_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+fn link_name(link: IphoneLink) -> &'static str {
+    match link {
+        IphoneLink::Usb(_) => "USB",
+        IphoneLink::Wifi => "Wi-Fi",
+    }
+}
+
+fn mb(n: u64) -> String {
+    if n < 1_048_576 {
+        format!("{} KB", n.div_ceil(1024))
+    } else {
+        format!("{:.1} MB", n as f64 / 1_048_576.0)
+    }
+}
+
+/// Build 67: gets a whole file from the iPhone. When the answer stops before its Content-Length,
+/// it asks again from the byte where it stopped (a Range request), up to 4 tries in all, and writes
+/// one log line per try that ended early and one when it's done. Never logs the id or a file name.
+fn fetch_whole_from_iphone(
+    cfg: &Arc<UsbBridgeConfig>,
+    link: IphoneLink,
+    pin: &str,
+    target: &str,
+    what: &str,
+) -> Result<(Vec<u8>, String), String> {
+    let started = Instant::now();
+    let mut data: Vec<u8> = Vec::new();
+    let mut total: Option<u64> = None;
+    let mut ctype = String::new();
+    let mut last_err = String::new();
+    for attempt in 1..=4u32 {
+        let from = data.len() as u64;
+        let range = if from > 0 { format!("Range: bytes={from}-\r\n") } else { String::new() };
+        let opened = open_iphone_get_with(cfg, link, pin, target, &range, Duration::from_secs(60));
+        let (mut rd, len) = match opened {
+            Ok(v) => v,
+            Err(e) => {
+                crate::nxlog::log(&format!(
+                    "iPhone {what}: try {attempt} over {} couldn't start after {:.1} s: {e}",
+                    link_name(link),
+                    started.elapsed().as_secs_f64()
+                ));
+                if e.contains("HTTP 4") {
+                    return Err(e);
+                }
+                last_err = e;
+                thread::sleep(Duration::from_millis(400));
+                continue;
+            }
+        };
+        if from == 0 {
+            total = len;
+            ctype = "image/jpeg".into();
+        } else if len.map(|n| n + from) != total {
+            // The iPhone sent the whole file again instead of the rest: start over with it.
+            data.clear();
+            total = len;
+        }
+        if total.unwrap_or(0) > VIEWER_MAX_BYTES {
+            return Err("This photo is too large to show here. Save it to the PC to open it.".into());
+        }
+        let mut buf = vec![0u8; 256 * 1024];
+        let why = loop {
+            match rd.read(&mut buf) {
+                Ok(0) => break "the iPhone closed the connection".to_string(),
+                Ok(n) => {
+                    data.extend_from_slice(&buf[..n]);
+                    if total.is_some_and(|t| data.len() as u64 >= t) {
+                        break String::new();
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    break "nothing arrived for 120 s".to_string()
+                }
+                Err(e) => break format!("{e} ({:?})", e.kind()),
+            }
+        };
+        match total {
+            Some(t) if data.len() as u64 >= t => {
+                data.truncate(t as usize);
+                crate::nxlog::log(&format!(
+                    "iPhone {what}: {} in {:.1} s over {}{}",
+                    mb(t),
+                    started.elapsed().as_secs_f64(),
+                    link_name(link),
+                    if attempt > 1 { format!(", after {} tries", attempt) } else { String::new() }
+                ));
+                return Ok((data, ctype));
+            }
+            None if why == "the iPhone closed the connection" && !data.is_empty() => {
+                crate::nxlog::log(&format!(
+                    "iPhone {what}: {} (no size given) in {:.1} s over {}",
+                    mb(data.len() as u64),
+                    started.elapsed().as_secs_f64(),
+                    link_name(link)
+                ));
+                return Ok((data, ctype));
+            }
+            _ => {
+                crate::nxlog::log(&format!(
+                    "iPhone {what}: try {attempt} over {} stopped at {} of {} after {:.1} s: {why}",
+                    link_name(link),
+                    mb(data.len() as u64),
+                    total.map(mb).unwrap_or_else(|| "an unknown size".into()),
+                    started.elapsed().as_secs_f64()
+                ));
+                last_err = why;
+                if total.is_none() {
+                    data.clear();
+                }
+            }
+        }
+    }
+    Err(format!(
+        "The photo stopped arriving from the iPhone ({last_err}). Try again, or save it to the PC."
+    ))
 }
 
 fn unique_dest_path(dir: &Path, desired: &str) -> PathBuf {
@@ -1857,6 +2166,7 @@ const APP_INDEX: &[u8] = include_bytes!("../ui/index.html");
 const APP_CSS: &[u8] = include_bytes!("../ui/app.css");
 const APP_JS: &[u8] = include_bytes!("../ui/app.js");
 const APP_FONT: &[u8] = include_bytes!("../ui/Inter.woff2");
+const APP_LOGO: &[u8] = include_bytes!("../ui/logo.png");
 
 fn serve_app_asset(writer: &mut TcpStream, path: &str, ui: &UiSession) -> io::Result<()> {
     let (ctype, body): (&str, &[u8]) = match path {
@@ -1864,6 +2174,7 @@ fn serve_app_asset(writer: &mut TcpStream, path: &str, ui: &UiSession) -> io::Re
         "/app/app.css" => ("text/css; charset=utf-8", APP_CSS),
         "/app/app.js" => ("text/javascript; charset=utf-8", APP_JS),
         "/app/Inter.woff2" => ("font/woff2", APP_FONT),
+        "/app/logo.png" => ("image/png", APP_LOGO),
         _ => return write_resp(writer, 404, "Not Found", "text/plain; charset=utf-8", b"Not Found", &[]),
     };
     if path == "/app" {
@@ -2176,6 +2487,25 @@ fn write_resp(
     writer.write_all(hdr.as_bytes())?;
     writer.write_all(body)?;
     writer.flush()
+}
+
+#[cfg(test)]
+mod answer_watch_tests {
+    use super::AnswerWatch;
+
+    #[test]
+    fn notices_an_answer_that_stops_early() {
+        let mut w = AnswerWatch::default();
+        w.feed(b"HTTP/1.1 200 OK\r\nContent-Le");
+        w.feed(b"ngth: 10\r\n\r\nabc");
+        w.feed(b"def");
+        assert_eq!(w.short(), Some((6, 10)));
+        w.feed(b"ghij");
+        assert_eq!(w.short(), None);
+        let mut none = AnswerWatch::default();
+        none.feed(b"HTTP/1.1 200 OK\r\n\r\nabc");
+        assert_eq!(none.short(), None);
+    }
 }
 
 #[cfg(test)]
@@ -2611,6 +2941,7 @@ mod tests {
 
     #[test]
     fn dashboard_reaches_the_iphone_over_wifi_without_a_cable() {
+        const TRUST_KEY: &str = "trustkey-0123456789abcdefghijklmnopqrstuv";
         let dir = std::env::temp_dir().join(format!("nx-wifi-test-{}", generate_hex_id().unwrap()));
         fs::create_dir_all(&dir).unwrap();
         let shared_root = Arc::new(RwLock::new(dir.clone()));
@@ -2649,7 +2980,7 @@ mod tests {
                     let mut reader = BufReader::new(s.try_clone().unwrap());
                     let Ok(Some(head)) = read_request_head(&mut reader) else { return };
                     let _ = read_small_body(&mut reader, &head);
-                    if head.header("x-nx-pin") != Some("2468") {
+                    if head.header("x-nx-pin") != Some("2468") && head.header("x-nx-pin") != Some(TRUST_KEY) {
                         let _ = write_resp(&mut s, 401, "Unauthorized", "text/plain", b"PIN", &[]);
                     } else if head.path == "/_nx_usb/roots" {
                         let _ = write_resp(&mut s, 200, "OK", "application/json", b"{\"roots\":[{\"id\":\"app_files\",\"name\":\"App files\"}]}", &[]);
@@ -2741,8 +3072,37 @@ mod tests {
             assert!(String::from_utf8_lossy(&body).contains("App files"));
         }
 
+        // Build 58, Trust this PC: with no PIN typed, the key the iPhone handed over is used.
+        let (code, _) = http_call(ui_addr, "DELETE", "/_nx_ui/pin", &[session], b"");
+        assert!((200..300).contains(&code), "{code}");
+        let (_, body) = http_call(ui_addr, "GET", "/_nx_ui/status", &[session], b"");
+        assert!(String::from_utf8_lossy(&body).contains("\"pin_set\":false"));
+        let mut s = TcpStream::connect(dav_addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(format!("POST /_nx/v1/phone-key HTTP/1.1\r\nHost: pc\r\nAuthorization: Bearer WIFITOK\r\nX-NX-Phone-Id: test-phone\r\nX-NX-Phone-Name: Test%20iPhone\r\nX-NX-Phone-Key: {TRUST_KEY}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+        let mut answer = String::new();
+        let _ = BufReader::new(s).read_line(&mut answer);
+        assert!(answer.starts_with("HTTP/1.1 204"), "{answer}");
+        let (_, body) = http_call(ui_addr, "GET", "/_nx_ui/status", &[session], b"");
+        assert!(String::from_utf8_lossy(&body).contains("\"pin_set\":true"));
+        let (code, body) = http_call(ui_addr, "GET", "/api/iphone/_nx_usb/roots", &[session], b"");
+        assert_eq!(code, 200);
+        assert!(String::from_utf8_lossy(&body).contains("App files"));
+
         stop.store(true, Ordering::SeqCst);
         dav_stop.store(true, Ordering::SeqCst);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Build 57: at 1000 px and wider an earlier rule sets `body { align-items: start }`. The later
+    /// one-column body rule must stretch its children again, or the header, page and transfer bar
+    /// stay only as wide as their contents and leave an empty grey strip on the right.
+    #[test]
+    fn old_window_body_stretches_full_width() {
+        let start = WEB_UI_HTML
+            .rfind("body { display: flex; flex-direction: column;")
+            .expect("one-column body rule");
+        let rule = &WEB_UI_HTML[start..start + WEB_UI_HTML[start..].find('}').unwrap()];
+        assert!(rule.contains("align-items: stretch"), "{rule}");
     }
 }
