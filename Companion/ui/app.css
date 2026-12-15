@@ -771,7 +771,7 @@ html.compact aside.glass>div:last-child .swap{display:none}
 html.compact .drag{display:none}
 html.compact .pg>main{padding:0 8px 8px!important;gap:8px!important}
 html.compact .pg>main>.rise:first-child{display:flex!important;align-items:center;justify-content:flex-start!important;flex-wrap:wrap;gap:8px;min-height:32px;padding-right:300px;box-sizing:border-box}
-html.compact .pg>main>.rise:first-child h1{font-size:16px!important;letter-spacing:-0.01em!important;white-space:nowrap}
+html.compact .pg>main>.rise:first-child h1{font-size:16px!important;letter-spacing:-0.01em!important;white-space:nowrap;min-height:32px;display:flex;align-items:center;margin:0!important}
 html.compact .pg>main>.rise:first-child p{display:none}
 html.compact .pg>main>.rise:first-child>div:not(.tools){margin:0!important}
 html.compact .pg>main>.rise:first-child .tools{flex:1 1 auto;gap:6px;flex-wrap:nowrap;min-width:0;animation:none}
