@@ -717,3 +717,5 @@ label.dfile input{width:16px;height:16px;accent-color:#007AFF;flex-shrink:0}
 .pcv .pv3dstage canvas.m3globe{position:absolute;right:14px;top:14px;width:96px;height:96px;flex:none;z-index:2;border-radius:50%;cursor:grab;touch-action:none;min-height:0}
 .pcv .pv3dstage canvas.m3globe.drag{cursor:grabbing}
 .pcv .m3parts:not([hidden])~canvas.m3globe{right:286px}
+/* As on the iPhone, a thumbnail tile keeps its name: a small caption over the bottom of the picture. */
+.thumb.tth.img-in>small{visibility:visible;position:absolute;left:6px;right:6px;bottom:6px;max-width:none;padding:3px 7px;border-radius:8px;background:rgba(255,255,255,.88);color:#12223b;text-align:center;box-shadow:0 1px 4px rgba(18,34,59,.12)}
