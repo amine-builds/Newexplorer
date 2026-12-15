@@ -44,7 +44,7 @@ for (let n = 0; n < 52; n++) {
 }
 
 // Keep the reviewed version and its notes together. Surface separate newer builds above
-// the fold without changing the minimum OS, signing notes or hashes for version 2.0.
+// the fold without changing the minimum OS, signing notes or hashes for version 2.0.71.
 const ownerRepo = "amine-builds/Newexplorer";
 const releases = "https://github.com/" + ownerRepo + "/releases";
 const patterns = {

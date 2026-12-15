@@ -6,7 +6,7 @@
 
 ## Downloads
 
-**[Version 2.0 · Prerelease · December 2026](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71)**
+**[Version 2.0.71 · Prerelease · December 2026](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71)**
 
 | Application | Version | Download | Requirements |
 | --- | --- | --- | --- |
@@ -17,9 +17,9 @@
 
 > **Before signing the IPA** — Keep the same bundle ID for updates and make sure your profile covers it. The app may open and show its own files even when some Files selections fail. [Check signing and folder access](#signing-and-the-bundle-id).
 
-## What’s new in 2.0
+## What’s new in 2.0.71
 
-Version 2.0 brings together builds 57 to 70.
+Version 2.0.71 brings together builds 57 to 70.
 
 - **iPhone** — A new frosted-glass look with a background you choose, **Trust this PC** (no PIN, the Wi-Fi link starts by itself), simpler connections and settings, 2 to 6 tiles per row, search that finds words in pictures, and a section cut through one selected part with solid cut faces.
 - **Windows Companion** — Now a full explorer: a built-in viewer (pictures, video, music, PDF, Markdown, text), archives as folders (ZIP, 7Z, RAR, TAR, TGZ, ISO), a 3D view for STL, OBJ, 3MF, STEP and IGES with Measure, Section cut and Parts, OpenSCAD with the Customizer and export, G-code and DXF viewers, a 3MF Print panel, Sort by, compare folders, find duplicates and a Compact layout.
@@ -30,13 +30,13 @@ Version 2.0 brings together builds 57 to 70.
 | :---: | :---: |
 | <img src="docs/media/iphone.webp" alt="Two iPhone panes with Files locations and photo albums" width="185"> | <img src="docs/media/thispc.webp" alt="Two folders open in the Windows desktop app" width="575"> |
 
-[More screenshots](https://amine-builds.github.io/Newexplorer/#screenshots) · Windows pictures are from the installed 2.0 app with demo data; the iPhone picture is from an earlier build.
+[More screenshots](https://amine-builds.github.io/Newexplorer/#screenshots) · Windows pictures are from the installed 2.0.71 app with demo data; the iPhone picture is from an earlier build.
 
 ## Version history
 
 | Build | Highlights |
 | --- | --- |
-| [2.0.71](CHANGELOG.md#2071-version-20) | Version 2.0: builds 57 to 70 merged into `main` and published as one release |
+| [2.0.71](CHANGELOG.md#2071-version-2071) | Version 2.0.71: builds 57 to 70 merged into `main` and published as one release |
 | [1.0.70](CHANGELOG.md#1070-build-70) | Windows: globe turns freely like the iPhone's, Compact layout with a Normal/Compact button, 3MF Print panel (printer, plates, bed with 1 cm grid, colors, settings, time and weight when sliced) |
 | [1.0.69](CHANGELOG.md#1069-build-69) | Windows: G-code viewer (layers, travel, summary, Code, plates of sliced 3MF) and DXF viewer (sheets, layers, measure, pictures, text, 3D) |
 | [1.0.68](CHANGELOG.md#1068-build-68) | Both apps: cut only the selected part, filled cut faces with holes left open, Measure on a cut model. Windows: globe no longer jumps while dragging |
@@ -71,7 +71,7 @@ Version 2.0 brings together builds 57 to 70.
 
 #### iPhone
 
-| Type | Formats | What to expect in 2.0 |
+| Type | Formats | What to expect in 2.0.71 |
 | --- | --- | --- |
 | [Archives](#archives) | ZIP, 7Z, RAR, TAR, TGZ, TAR.GZ, ISO | Browse read-only and extract. Create ZIP. Password extraction for ZIP and 7Z. No encrypted or multipart RAR, and no RAR creation. |
 | [3D models](#3d-models) | STL, OBJ, 3MF, STEP/STP, IGES/IGS | 500 MB input limit for STL, OBJ and 3MF. 200 MB for STEP and IGES. Large models may need coarser meshes. Keep OBJ materials and textures alongside the file. IGES colors are ignored. |
@@ -98,7 +98,7 @@ NewExplorer also checks the file type reported by iOS. A recognized extension al
 
 #### Windows Companion
 
-| Type | Formats | What to expect in 2.0 |
+| Type | Formats | What to expect in 2.0.71 |
 | --- | --- | --- |
 | Local files | Any | Two panes or tabs, list or grid (2 to 8 tiles per row), Sort by, search with **Text in pictures**, copy, move, rename, hashes, **Compare with** and **Find duplicate files**. Normal or Compact layout. |
 | Viewer | Pictures, video, music, PDF, Markdown, text and code | Opens inside the app. Pictures zoom and pan, ← → go to the next file, Ctrl+F finds words in text. Office files and others open with **Open with Windows**. |
