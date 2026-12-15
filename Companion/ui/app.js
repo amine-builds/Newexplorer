@@ -603,7 +603,7 @@ async function startJob(path, body, what) {
 
 /* ================= THIS PC: drives, panes, tabs, files ================= */
 const panesEl = $(".panes", pcPage), tabsEl = $("#tabs", pcPage);
-const BADGE = { zip: ["rgba(255,149,0,.16)", "#C93400"], rar: ["rgba(255,149,0,.16)", "#C93400"], "7z": ["rgba(255,149,0,.16)", "#C93400"], txt: ["rgba(0,0,0,.05)", "#6E6E73"], md: ["rgba(0,0,0,.05)", "#6E6E73"], png: ["rgba(52,199,89,.16)", "#1E7B34"], jpg: ["rgba(52,199,89,.16)", "#1E7B34"], jpeg: ["rgba(52,199,89,.16)", "#1E7B34"], heic: ["rgba(52,199,89,.16)", "#1E7B34"], gif: ["rgba(52,199,89,.16)", "#1E7B34"], mp4: ["rgba(52,199,89,.16)", "#1E7B34"], mov: ["rgba(52,199,89,.16)", "#1E7B34"], xlsx: ["rgba(52,199,89,.16)", "#1E7B34"], csv: ["rgba(52,199,89,.16)", "#1E7B34"], stl: ["rgba(255,59,48,.16)", "#D70015"], obj: ["rgba(255,59,48,.16)", "#D70015"], pdf: ["rgba(255,59,48,.16)", "#D70015"], docx: ["rgba(0,122,255,.14)", "#0060DF"], doc: ["rgba(0,122,255,.14)", "#0060DF"], pptx: ["rgba(255,149,0,.16)", "#C93400"], exe: ["rgba(88,86,214,.14)", "#4B44C8"], msi: ["rgba(88,86,214,.14)", "#4B44C8"] };
+const BADGE = { zip: ["rgba(255,149,0,.16)", "#C93400"], rar: ["rgba(255,149,0,.16)", "#C93400"], "7z": ["rgba(255,149,0,.16)", "#C93400"], txt: ["rgba(0,0,0,.05)", "#6E6E73"], md: ["rgba(0,0,0,.05)", "#6E6E73"], png: ["rgba(52,199,89,.16)", "#1E7B34"], jpg: ["rgba(52,199,89,.16)", "#1E7B34"], jpeg: ["rgba(52,199,89,.16)", "#1E7B34"], heic: ["rgba(52,199,89,.16)", "#1E7B34"], gif: ["rgba(52,199,89,.16)", "#1E7B34"], mp4: ["rgba(52,199,89,.16)", "#1E7B34"], mov: ["rgba(52,199,89,.16)", "#1E7B34"], xlsx: ["rgba(52,199,89,.16)", "#1E7B34"], csv: ["rgba(52,199,89,.16)", "#1E7B34"], stl: ["rgba(255,59,48,.16)", "#D70015"], obj: ["rgba(255,59,48,.16)", "#D70015"], scad: ["rgba(255,59,48,.16)", "#D70015"], pdf: ["rgba(255,59,48,.16)", "#D70015"], docx: ["rgba(0,122,255,.14)", "#0060DF"], doc: ["rgba(0,122,255,.14)", "#0060DF"], pptx: ["rgba(255,149,0,.16)", "#C93400"], exe: ["rgba(88,86,214,.14)", "#4B44C8"], msi: ["rgba(88,86,214,.14)", "#4B44C8"] };
 const ext = n => { const i = String(n).lastIndexOf("."); return i > 0 ? n.slice(i + 1).toLowerCase() : ""; };
 const THUMB_EXT = new Set(["jpg", "jpeg", "png", "heic", "heif", "gif", "bmp", "webp", "tif", "tiff", "mp4", "mov", "m4v", "avi", "mkv", "wmv"]);
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
@@ -1820,7 +1820,7 @@ const IMG_V = new Set(["jpg", "jpeg", "jfif", "png", "gif", "webp", "bmp", "ico"
 const VID_V = new Set(["mp4", "m4v", "mov", "webm", "mkv", "ogv"]);
 const AUD_V = new Set(["mp3", "m4a", "aac", "wav", "ogg", "oga", "opus", "flac"]);
 const TXT_V = new Set(["txt", "log", "json", "jsonc", "xml", "html", "htm", "css", "scss", "less", "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "rs", "c", "h", "cpp", "hpp", "cc", "cxx", "cs", "java", "kt", "kts", "swift", "go", "rb", "php", "sh", "bash", "zsh", "bat", "cmd", "ps1", "psm1", "ini", "cfg", "conf", "toml", "yaml", "yml", "csv", "tsv", "sql", "lua", "r", "pl", "dart", "vue", "svelte", "gradle", "properties", "env", "gitignore", "gitattributes", "editorconfig", "srt", "vtt", "nfo", "reg", "inf", "iss", "plist", "m", "mm", "asm", "s", "make", "cmake", "dockerfile", "tex", "rst", "adoc"]);
-const M3D_V = new Set(["stl", "obj", "3mf", "step", "stp", "iges", "igs"]);
+const M3D_V = new Set(["stl", "obj", "3mf", "step", "stp", "iges", "igs", "scad"]);
 const TXT_NAMES = new Set(["makefile", "dockerfile", "license", "readme", "changelog", "authors", "copying"]);
 function viewKind(name) {
   const e = ext(name);
@@ -1833,7 +1833,7 @@ const pcv = $("#pcv"), pvBody = $("#pvBody"), pvName = $("#pvName"), pvPos = $("
 const PV = { list: [], i: 0, seq: 0, z: null, find: null };
 const fileUrl = path => `/_nx_ui/pc/file?path=${q(path)}`;
 function openPcViewer(p, it) {
-  PV.list = p.view.filter(x => !x.dir && viewKind(x.name)); PV.i = Math.max(0, PV.list.indexOf(it));
+  PV.pane = p; PV.list = p.view.filter(x => !x.dir && viewKind(x.name)); PV.i = Math.max(0, PV.list.indexOf(it));
   if (!PV.list.length) { PV.list = [it]; PV.i = 0; }
   pcv.hidden = false; requestAnimationFrame(() => pcv.classList.add("on")); $("#pvClose").focus(); sfx("pane");
   showPv();
@@ -1986,7 +1986,7 @@ document.addEventListener("keydown", e => {
   if (pcv.hidden || !pwEl.hidden) return;
   if (e.key === "Escape") { e.preventDefault(); if (PV.g3 && PV.g3.esc && PV.g3.esc()) return; closePcViewer(); return; }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f" && !pvFind.hidden) { e.preventDefault(); pvQ.focus(); pvQ.select(); return; }
-  if (e.target.closest && e.target.closest("input,textarea")) return;
+  if (e.target.closest && e.target.closest("input,textarea,select")) return;
   if (e.key === "ArrowRight") { e.preventDefault(); pvStep(1); } else if (e.key === "ArrowLeft") { e.preventDefault(); pvStep(-1); }
   else if (PV.z && (e.key === "+" || e.key === "=")) zTo(PV.z.s * 1.25); else if (PV.z && e.key === "-") zTo(PV.z.s * 0.8); else if (PV.z && e.key === "0") zFit();
 }, true);
@@ -2561,15 +2561,16 @@ const M3_ICON = {
   parts: '<rect x="3" y="4" width="7" height="7" rx="1.5"/><rect x="14" y="13" width="7" height="7" rx="1.5"/><path d="M6.5 11v5.5H14"/>'
 };
 const m3btn = (t, label) => `<button class="m3b" data-t="${t}"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${M3_ICON[t]}</svg>${label}</button>`;
-function m3html(hasParts) {
+function m3html(hasParts, scad) {
   return `<canvas class="m3gl"></canvas><canvas class="m3ov"></canvas>
-<div class="m3tools">${m3btn("measure", "Measure")}${m3btn("cut", "Section cut")}${m3btn("views", "Views")}${hasParts ? m3btn("parts", "Parts") : ""}</div>
+<div class="m3tools">${m3btn("measure", "Measure")}${m3btn("cut", "Section cut")}${m3btn("views", "Views")}${hasParts ? m3btn("parts", "Parts") : ""}${scad ? '<span class="m3gap"></span>' + scadButtons(true) : ""}</div>${scad ? '<div class="m3menu" data-m="export" hidden><button data-x="step">STEP file (.step)</button><button data-x="stp">STEP file (.stp)</button><button data-x="stl">STL file (.stl)</button></div>' : ""}
 <div class="m3menu" data-m="cut" hidden><button data-cut="-1">Off</button><button data-cut="0">Cut along X</button><button data-cut="1">Cut along Y</button><button data-cut="2">Cut along Z</button></div>
 <div class="m3menu" data-m="views" hidden><button data-v="iso">Isometric (Fit)</button><button data-v="top">Top</button><button data-v="front">Front</button><button data-v="right">Right</button><button data-v="left">Left</button><button data-v="back">Back</button><button data-v="bottom">Bottom</button></div>
 <div class="m3parts" hidden><b>Parts</b><div class="m3tree"></div><div class="m3pa"><button class="btn gray sm" data-p="hide">Hide selected</button><button class="btn gray sm" data-p="iso">Isolate selected</button><button class="btn gray sm" data-p="all">Show all</button></div></div>
 <div class="m3bottom"><div class="m3card m3meas" hidden><div class="m3modes"><button data-mode="0">Point</button><button data-mode="1">Face</button><button data-mode="2">Circle</button><button data-mode="3">Edge</button></div><div class="m3stat"></div></div><div class="m3card m3sel" hidden></div><div class="m3card m3cut" hidden><span class="m3cutl"></span><input type="range" min="0" max="1000" value="500" aria-label="Where to cut"><button class="btn gray sm" data-cut="-1">Off</button></div></div>`;
 }
 async function show3d(path, it, my) {
+  if (ext(it.name) === "scad") return showScad(path, it, my);
   const ab = new AbortController(); PV.g3 = { stop: () => ab.abort() };
   const slow = /\.(step|stp|iges|igs)$/i.test(it.name);
   pvMsg(slow ? "Reading the model… STEP and IGES files can take a while." : "Reading the model…");
@@ -2612,7 +2613,11 @@ function parseModel(buf) {
   for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], llo[k]); hi[k] = Math.max(hi[k], lhi[k]); }
   if (!isFinite(lo[0])) { lo.fill(0); hi.fill(0); }
   for (const p of parts) if (!(p.parent >= 0 && p.parent < np)) p.parent = -1;
-  return { tris, lines, groups, lineGroups, parts, noEdges: !!(flags & 1), lo, hi, size: [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]] };
+  // Build 66: an OpenSCAD file's parameters, echo lines and error follow the floats.
+  let info = null;
+  const io = o + (nt + nl) * 4;
+  if ((flags & 2) && io + 4 <= buf.byteLength) { const n = u(io); try { info = JSON.parse(td.decode(new Uint8Array(buf, io + 4, Math.min(n, buf.byteLength - io - 4)))); } catch (e) { info = null; } }
+  return { info, tris, lines, groups, lineGroups, parts, noEdges: !!(flags & 1), lo, hi, size: [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]] };
 }
 function view3d(wrap, cv, gl, m, yUp) {
   const ov = $("canvas.m3ov", wrap), ctx = ov.getContext("2d");
@@ -2897,7 +2902,8 @@ function view3d(wrap, cv, gl, m, yUp) {
     const t = b.dataset.t;
     if (t === "measure") { closeMenus(); setMeasure(!ms.on); return; }
     if (t === "parts") { closeMenus(); const p = $(".m3parts", wrap); p.hidden = !p.hidden; renderTree(); return; }
-    const mm = menus.find(x => x.dataset.m === t), was = !mm.hidden;
+    const mm = menus.find(x => x.dataset.m === t); if (!mm) return;
+    const was = !mm.hidden;
     closeMenus(); mm.hidden = was;
     if (!was) mm.style.top = (b.offsetParent.offsetTop + b.offsetTop) + "px";
   });
@@ -3010,6 +3016,8 @@ function view3d(wrap, cv, gl, m, yUp) {
   partsChanged(); fit();
   return {
     fit,
+    // Build 66: an OpenSCAD model drawn again keeps the camera.
+    camera(v) { if (v) { glide = null; Object.assign(cam, v); draw(); } return { az: cam.az, el: cam.el, dist: cam.dist, px: cam.px, py: cam.py }; },
     // Esc steps back one thing at a time: a menu, the measurement, measuring, the selection. False: close the viewer.
     esc() {
       if (closeMenus()) return true;
@@ -3020,6 +3028,322 @@ function view3d(wrap, cv, gl, m, yUp) {
     },
     stop() { live = false; ms.busy++; ro.disconnect(); if (raf) cancelAnimationFrame(raf); [bt, bl, bp].forEach(b => b && gl.deleteBuffer(b)); const x = gl.getExtension("WEBGL_lose_context"); if (x) x.loseContext(); }
   };
+}
+/* Build 66: OpenSCAD (.scad) files. The engine's nx-cad draws them with a port of the iPhone app's reader and
+   sends the Customizer's parameters, the echo lines and any error with the model. The window keeps the
+   Customizer's values; every change draws the model again with them. Presets live beside the file in
+   OpenSCAD's own format (name.json), and Save values writes the values into the .scad file itself. */
+Object.assign(M3_ICON, {
+  custom: '<path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>',
+  code: '<path d="M8 7l-5 5 5 5M16 7l5 5-5 5"/>',
+  console: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M7 9l3 3-3 3M12 15h5"/>',
+  export: '<path d="M12 3v11M7 9l5 5 5-5"/><path d="M4 16v3a2 2 0 002 2h12a2 2 0 002-2v-3"/>'
+});
+const scadSame = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+// A preset's value as the parameter's own kind (OpenSCAD writes presets as text), as the iPhone's SCADPresetStore.coerce.
+function scadCoerce(v, p) {
+  const d = p.default;
+  if (typeof v !== "string") return v;
+  const s = v.trim();
+  if (typeof d === "number") { const n = Number(s); return s !== "" && isFinite(n) ? n : v; }
+  if (typeof d === "boolean") { const l = s.toLowerCase(); return l === "true" ? true : l === "false" ? false : v; }
+  if (Array.isArray(d) && s.startsWith("[") && s.endsWith("]")) {
+    const n = s.slice(1, -1).split(",").map(x => x.trim()).filter(x => x !== "").map(Number).filter(x => isFinite(x));
+    return n.length ? n : v;
+  }
+  return v;
+}
+async function showScad(path, it, my) {
+  const S = { path, it, my, values: {}, params: [], sig: "", console: [], error: "", stamp: "", sets: {}, preset: "", ro: !!it.arc, first: true, open: null, code: null, ab: null, t: 0, v3: null, wrap: null, busy: "" };
+  S.ui = scadPanels(S);
+  PV.g3 = {
+    stop() { S.dead = true; clearTimeout(S.t); if (S.ab) S.ab.abort(); if (S.v3) S.v3.stop(); S.v3 = null; },
+    fit() { if (S.v3) S.v3.fit(); },
+    esc() {
+      if (S.v3 && S.v3.esc()) return true;
+      if (!S.ui.code.hidden) { scadOpen(S, "code", false); return true; }
+      if (!S.ui.panel.hidden) { scadOpen(S, "custom", false); return true; }
+      return false;
+    }
+  };
+  pvMsg("Drawing the OpenSCAD model…");
+  await scadDraw(S);
+  if (!S.ro && !S.dead) scadLoadPresets(S);
+}
+// Draws the model with the current values. The first time fills the viewer; later, the new model takes the old
+// one's place with the same camera, and the panels stay as they are.
+async function scadDraw(S) {
+  clearTimeout(S.t);
+  if (S.ab) S.ab.abort();
+  const ab = S.ab = new AbortController();
+  if (!S.first) scadBusy(S, "Drawing…");
+  let buf;
+  try { buf = await (await api(`/_nx_ui/pc/model?path=${q(S.path)}&set=${q(JSON.stringify(S.values))}`, { raw: true, signal: ab.signal })).arrayBuffer(); }
+  catch (e) {
+    if (S.dead || ab !== S.ab || e.name === "AbortError") return;
+    if (S.first) { PV.g3 = null; pvMsg(e.message); } else { scadBusy(S, ""); toast("error", e.message); }
+    return;
+  }
+  if (S.dead || ab !== S.ab || S.my !== PV.seq) return;
+  let m;
+  try { m = parseModel(buf); } catch (e) { if (S.first) { PV.g3 = null; pvMsg("The model couldn't be read."); } else { scadBusy(S, ""); toast("error", "The model couldn't be read."); } return; }
+  const info = m.info || {};
+  S.params = Array.isArray(info.params) ? info.params : [];
+  S.console = Array.isArray(info.console) ? info.console : [];
+  S.error = info.error || "";
+  if (info.stamp) S.stamp = info.stamp;
+  // Values for parameters the file no longer has are dropped.
+  const names = new Set(S.params.map(p => p.name));
+  for (const k of Object.keys(S.values)) if (!names.has(k)) delete S.values[k];
+  const has3d = m.tris.length > 0;
+  // The Customizer, code and console stay in place (a slider keeps its drag); only the 3D part is swapped.
+  if (!S.wrap) {
+    S.wrap = document.createElement("div"); S.wrap.className = "m3wrap scad";
+    for (const k of ["panel", "code", "cards", "busy"]) S.wrap.appendChild(S.ui[k]);
+  }
+  const stage = document.createElement("div"); stage.className = "m3wrap m3stage";
+  stage.innerHTML = has3d ? m3html(m.parts.length > 0, true) : `<div class="m3tools">${scadButtons(false)}</div>`;
+  let gl = null;
+  if (has3d) {
+    gl = $("canvas.m3gl", stage).getContext("webgl2", { antialias: true, alpha: true, premultipliedAlpha: true });
+    if (!gl) { PV.g3 = null; pvMsg("This PC's graphics can't show 3D here. Use Open with Windows."); return; }
+  }
+  const cam = S.v3 && S.v3.camera ? S.v3.camera() : null;
+  if (S.v3) { S.v3.stop(); S.v3 = null; }
+  if (S.stage) S.stage.replaceWith(stage); else S.wrap.prepend(stage);
+  S.stage = stage;
+  if (!pvBody.contains(S.wrap)) { pvBody.className = "vbody pv3dstage"; pvBody.innerHTML = ""; pvBody.appendChild(S.wrap); }
+  if (has3d) {
+    S.v3 = view3d(stage, $("canvas.m3gl", stage), gl, m, false);
+    if (cam) S.v3.camera(cam);
+    const s = m.size;
+    pv3dSize.textContent = `${m3n(s[0])} × ${m3n(s[1])} × ${m3n(s[2])} mm · ${m.tris.length / 9 >= 1000 ? Math.round(m.tris.length / 9000) + "k" : m.tris.length / 9} triangles` + (m.noEdges ? " · edges hidden (very detailed)" : "");
+    pv3d.hidden = false;
+  } else pv3d.hidden = true;
+  $(".m3tools", stage).addEventListener("click", e => {
+    const b = e.target.closest("[data-t]"); if (!b) return;
+    const t = b.dataset.t;
+    if (t === "custom" || t === "code") scadOpen(S, t, S.ui[t === "custom" ? "panel" : "code"].hidden);
+    else if (t === "console") { S.showCon = !S.showCon; scadCards(S); }
+    else if (t === "parts" && !$(".m3parts", stage).hidden) scadOpen(S, "custom", false);
+  });
+  const ex = $('[data-m="export"]', stage);
+  if (ex) ex.addEventListener("click", e => { const f = e.target.closest("[data-x]")?.dataset.x; if (f) { ex.hidden = true; scadExport(S, f); } });
+  // The panels: the Customizer opens by itself the first time when the file has parameters.
+  const sig = JSON.stringify(S.params.map(p => [p.name, p.group, p.caption, p.control, p.default]));
+  if (sig !== S.sig) { S.sig = sig; scadFill(S); } else scadSync(S);
+  if (S.first) { S.first = false; scadOpen(S, "custom", S.params.length > 0); } else scadOpen(S, null);
+  if (S.code && !S.ui.code.hidden) scadShowCode(S);
+  scadCards(S); scadBusy(S, S.busy === "Drawing…" ? "" : S.busy);
+}
+function scadButtons(has3d) {
+  return m3btn("custom", "Customizer") + m3btn("code", "Code") + m3btn("console", "Console") + (has3d ? m3btn("export", "Export") : "");
+}
+function scadPanels(S) {
+  const panel = document.createElement("div"); panel.className = "m3scad"; panel.hidden = true;
+  panel.innerHTML = `<div class="m3sh"><b>Customizer</b><button class="ib" data-s="close" aria-label="Close the Customizer">×</button></div>
+<div class="m3pre"><select aria-label="Preset"></select><button class="btn gray sm" data-s="del">Delete</button></div>
+<div class="m3pf"></div>
+<div class="m3sa"><div class="m3psave"><input type="text" placeholder="Preset name" aria-label="Preset name" maxlength="80"><button class="btn gray sm" data-s="keep">Save preset</button></div>
+<button class="btn gray sm" data-s="reset">Reset to the file's values</button><button class="btn green sm" data-s="write">Save values to the .scad file</button><p class="m3ro" hidden>Open this file from a folder to save presets, values or exports.</p></div>`;
+  const code = document.createElement("div"); code.className = "m3code"; code.hidden = true;
+  code.innerHTML = '<div class="m3sh"><b>Code</b><button class="ib" data-s="close" aria-label="Close the code">×</button></div><pre class="m3src"></pre>';
+  const cards = document.createElement("div"); cards.className = "m3scards";
+  cards.innerHTML = '<div class="m3card m3err" hidden></div><div class="m3card m3con" hidden><div class="m3sh"><b>Console</b><button class="ib" data-s="close" aria-label="Close the console">×</button></div><pre></pre></div>';
+  const busy = document.createElement("div"); busy.className = "m3busy"; busy.hidden = true;
+  panel.addEventListener("keydown", e => { if (e.key !== "Escape") e.stopPropagation(); });
+  panel.addEventListener("click", e => {
+    const s = e.target.closest("[data-s]")?.dataset.s; if (!s) return;
+    if (s === "close") scadOpen(S, "custom", false);
+    else if (s === "reset") { S.values = {}; S.preset = ""; scadSync(S); scadLater(S, 0); }
+    else if (s === "write") scadWrite(S);
+    else if (s === "keep") scadKeepPreset(S);
+    else if (s === "del") scadDeletePreset(S);
+  });
+  $("select", panel).addEventListener("change", e => scadUsePreset(S, e.target.value));
+  $(".m3psave input", panel).addEventListener("keydown", e => { if (e.key === "Enter") scadKeepPreset(S); });
+  code.addEventListener("click", e => { if (e.target.closest('[data-s="close"]')) scadOpen(S, "code", false); });
+  cards.addEventListener("click", e => { if (e.target.closest('[data-s="close"]')) { S.showCon = false; scadCards(S); } });
+  return { panel, code, cards, busy };
+}
+// Opens or closes the Customizer or the code; with no name, only brings the buttons up to date.
+function scadOpen(S, which, on) {
+  if (which === "custom") { S.ui.panel.hidden = !on; if (on && S.wrap) { const p = $(".m3parts", S.wrap); if (p) p.hidden = true; } }
+  if (which === "code") { S.ui.code.hidden = !on; if (on) scadShowCode(S); }
+  if (!S.wrap) return;
+  S.wrap.classList.toggle("custom-on", !S.ui.panel.hidden);
+  $('[data-t="custom"]', S.wrap)?.classList.toggle("on", !S.ui.panel.hidden);
+  $('[data-t="code"]', S.wrap)?.classList.toggle("on", !S.ui.code.hidden);
+  $('[data-t="console"]', S.wrap)?.classList.toggle("on", !!S.showCon);
+  const pb = $('[data-t="parts"]', S.wrap), pp = $(".m3parts", S.wrap);
+  if (pb && pp) pb.classList.toggle("on", !pp.hidden);
+}
+async function scadShowCode(S) {
+  const pre = $(".m3src", S.ui.code);
+  if (S.code === null) {
+    pre.textContent = "Loading…";
+    try { S.code = await (await api(fileUrl(S.path), { raw: true })).text(); } catch (e) { pre.textContent = e.message; return; }
+  }
+  // The line an error names is marked.
+  const bad = /line (\d+)/.exec(S.error || ""), n = bad ? +bad[1] : 0;
+  pre.innerHTML = "";
+  S.code.split(/\r?\n/).forEach((line, i) => {
+    const row = document.createElement("div"); row.className = "m3ln" + (i + 1 === n ? " bad" : "");
+    const no = document.createElement("i"); no.textContent = i + 1;
+    const tx = document.createElement("span"); tx.textContent = line || " ";
+    row.append(no, tx); pre.appendChild(row);
+  });
+  if (n) { const r = pre.children[n - 1]; if (r) r.scrollIntoView({ block: "center" }); }
+}
+function scadCards(S) {
+  const err = $(".m3err", S.ui.cards), con = $(".m3con", S.ui.cards);
+  err.hidden = !S.error; err.textContent = S.error;
+  con.hidden = !S.showCon;
+  $("pre", con).textContent = S.console.length ? S.console.join("\n") : "Nothing was printed. echo() lines show here.";
+  if (S.wrap) $('[data-t="console"]', S.wrap)?.classList.toggle("on", !!S.showCon);
+}
+function scadBusy(S, text) { S.busy = text; S.ui.busy.hidden = !text; S.ui.busy.textContent = text; }
+function scadLater(S, ms = 450) { clearTimeout(S.t); S.t = setTimeout(() => scadDraw(S), ms); }
+const scadValue = (S, p) => (p.name in S.values ? S.values[p.name] : p.default);
+function scadSet(S, p, v) {
+  if (scadSame(v, p.default)) delete S.values[p.name]; else S.values[p.name] = v;
+  S.preset = ""; $("select", S.ui.panel).value = "";
+  scadLater(S);
+}
+// Builds the Customizer's controls, in the file's groups, as on the iPhone.
+function scadFill(S) {
+  const box = $(".m3pf", S.ui.panel); box.innerHTML = "";
+  if (!S.params.length) { box.innerHTML = '<p class="m3none">This file has no Customizer parameters. Values set at the top of the file, like <code>width = 40;</code>, show here.</p>'; scadPresetsUI(S); scadSync(S); return; }
+  let group = null;
+  for (const p of S.params) {
+    if (p.group && p.group !== group) { const h = document.createElement("h4"); h.textContent = p.group; box.appendChild(h); }
+    group = p.group;
+    const row = document.createElement("div"); row.className = "m3prm"; row.dataset.n = p.name;
+    const lab = document.createElement("label"); lab.textContent = p.name.replace(/_/g, " ");
+    row.appendChild(lab);
+    if (p.caption) { const c = document.createElement("small"); c.textContent = p.caption; row.appendChild(c); }
+    row.appendChild(scadControl(S, p));
+    box.appendChild(row);
+  }
+  scadPresetsUI(S); scadSync(S);
+}
+function scadControl(S, p) {
+  const c = p.control || { kind: "text" }, wrap = document.createElement("div"); wrap.className = "m3ctl";
+  const num = (v, step) => { const i = document.createElement("input"); i.type = "number"; i.step = step || "any"; i.value = v; return i; };
+  if (c.kind === "toggle") {
+    const i = document.createElement("input"); i.type = "checkbox"; i.dataset.k = "toggle";
+    i.addEventListener("change", () => scadSet(S, p, i.checked));
+    wrap.appendChild(i);
+  } else if (c.kind === "slider") {
+    const r = document.createElement("input"); r.type = "range"; r.min = c.min; r.max = c.max; r.step = c.step > 0 ? c.step : "any"; r.dataset.k = "range";
+    const n = num(scadValue(S, p), c.step > 0 ? c.step : "any"); n.dataset.k = "num";
+    r.addEventListener("input", () => { n.value = r.value; scadSet(S, p, +r.value); });
+    n.addEventListener("change", () => { const v = Number(n.value); if (n.value !== "" && isFinite(v)) { r.value = v; scadSet(S, p, v); } });
+    wrap.append(r, n);
+  } else if (c.kind === "number") {
+    const n = num(scadValue(S, p)); n.dataset.k = "num";
+    n.addEventListener("change", () => { const v = Number(n.value); if (n.value !== "" && isFinite(v)) scadSet(S, p, v); });
+    wrap.appendChild(n);
+  } else if (c.kind === "options") {
+    const s = document.createElement("select"); s.dataset.k = "opt";
+    (c.options || []).forEach((o, i) => { const e = document.createElement("option"); e.value = i; e.textContent = o.label || String(o.value); s.appendChild(e); });
+    s.addEventListener("change", () => { const o = c.options[+s.value]; if (o) scadSet(S, p, o.value); });
+    wrap.appendChild(s);
+  } else if (c.kind === "vector") {
+    const k = c.count || (Array.isArray(p.default) ? p.default.length : 0);
+    for (let i = 0; i < k; i++) {
+      const n = num(0); n.dataset.k = "vec"; n.dataset.i = i;
+      n.addEventListener("change", () => {
+        const all = $$("input[data-k=vec]", wrap).map(x => Number(x.value));
+        if (all.every(v => isFinite(v))) scadSet(S, p, all);
+      });
+      wrap.appendChild(n);
+    }
+    wrap.classList.add("vec");
+  } else {
+    const t = document.createElement("input"); t.type = "text"; t.dataset.k = "text";
+    t.addEventListener("change", () => scadSet(S, p, t.value));
+    wrap.appendChild(t);
+  }
+  return wrap;
+}
+// Puts the current values into the controls.
+function scadSync(S) {
+  for (const p of S.params) {
+    const row = $(`.m3prm[data-n="${CSS.escape(p.name)}"]`, S.ui.panel); if (!row) continue;
+    const v = scadValue(S, p), c = p.control || {};
+    row.classList.toggle("changed", p.name in S.values);
+    const el = k => $(`[data-k="${k}"]`, row);
+    if (c.kind === "toggle") el("toggle").checked = !!v;
+    else if (c.kind === "slider") { el("range").value = v; if (document.activeElement !== el("num")) el("num").value = v; }
+    else if (c.kind === "number") { if (document.activeElement !== el("num")) el("num").value = v; }
+    else if (c.kind === "options") { const i = (c.options || []).findIndex(o => scadSame(o.value, v)); el("opt").value = i >= 0 ? i : 0; }
+    else if (c.kind === "vector") $$("input[data-k=vec]", row).forEach((x, i) => { if (document.activeElement !== x) x.value = Array.isArray(v) && v[i] !== undefined ? v[i] : 0; });
+    else { const t = el("text"); if (t && document.activeElement !== t) t.value = typeof v === "string" ? v : JSON.stringify(v); }
+  }
+  const any = Object.keys(S.values).length > 0;
+  $('[data-s="reset"]', S.ui.panel).disabled = !any;
+  $('[data-s="write"]', S.ui.panel).disabled = !any || S.ro;
+}
+function scadPresetsUI(S) {
+  const sel = $("select", S.ui.panel), names = Object.keys(S.sets).sort((a, b) => a.localeCompare(b));
+  sel.innerHTML = "";
+  const first = document.createElement("option"); first.value = ""; first.textContent = names.length ? "The file's own values" : "No presets yet"; sel.appendChild(first);
+  for (const n of names) { const o = document.createElement("option"); o.value = n; o.textContent = n; sel.appendChild(o); }
+  sel.value = S.sets[S.preset] ? S.preset : "";
+  $('[data-s="del"]', S.ui.panel).disabled = !S.preset || S.ro;
+  for (const x of $$(".m3psave, [data-s=write]", S.ui.panel)) x.hidden = S.ro;
+  $(".m3ro", S.ui.panel).hidden = !S.ro;
+}
+async function scadLoadPresets(S) {
+  try { const r = await api("/_nx_ui/pc/scad/presets", { method: "POST", json: { path: S.path } }); S.sets = r.sets || {}; }
+  catch (e) { S.sets = {}; if (e.status === 422) toast("warn", e.message); }
+  if (!S.dead) scadPresetsUI(S);
+}
+function scadUsePreset(S, name) {
+  S.preset = name; S.values = {};
+  const set = S.sets[name];
+  if (set) for (const p of S.params) if (p.name in set) { const v = scadCoerce(set[p.name], p); if (!scadSame(v, p.default)) S.values[p.name] = v; }
+  scadPresetsUI(S); scadSync(S); scadLater(S, 0);
+}
+async function scadSaveSets(S, sets, ok) {
+  try { const r = await api("/_nx_ui/pc/scad/presets-save", { method: "POST", json: { path: S.path, sets } }); S.sets = r.sets || {}; toast("ok", ok); return true; }
+  catch (e) { fail(e); return false; }
+}
+async function scadKeepPreset(S) {
+  const inp = $(".m3psave input", S.ui.panel), name = inp.value.trim();
+  if (!name) { inp.focus(); toast("warn", "Type a name for the preset."); return; }
+  const snap = {}; for (const p of S.params) snap[p.name] = scadValue(S, p);
+  const sets = Object.assign({}, S.sets, { [name]: snap });
+  if (await scadSaveSets(S, sets, `Preset "${name}" saved beside ${S.it.name}`)) { S.preset = name; inp.value = ""; scadPresetsUI(S); }
+}
+async function scadDeletePreset(S) {
+  const name = S.preset; if (!name || !S.sets[name]) return;
+  const sets = Object.assign({}, S.sets); delete sets[name];
+  if (await scadSaveSets(S, sets, `Preset "${name}" deleted`)) { S.preset = ""; scadPresetsUI(S); }
+}
+// Writes the changed values into the .scad file, as the iPhone's Save values. A file changed by another program
+// since it was opened isn't overwritten.
+async function scadWrite(S) {
+  if (!Object.keys(S.values).length || S.ro) return;
+  scadBusy(S, "Saving…");
+  try {
+    const r = await api("/_nx_ui/pc/scad/save", { method: "POST", json: { path: S.path, set: S.values, stamp: S.stamp } });
+    if (r.stamp) S.stamp = r.stamp;
+    if (r.changed > 0) { toast("ok", `${r.changed} value${r.changed === 1 ? "" : "s"} saved in ${S.it.name}`); S.values = {}; S.preset = ""; S.code = null; scadBusy(S, ""); scadPresetsUI(S); scadDraw(S); return; }
+    toast("warn", "Nothing to save: the values are already the file's own.");
+  } catch (e) { fail(e); }
+  scadBusy(S, "");
+}
+async function scadExport(S, format) {
+  if (S.ro) { toast("warn", "Open this file from a folder to export it."); return; }
+  scadBusy(S, format === "stl" ? "Exporting STL…" : "Exporting STEP… this can take a while");
+  try {
+    const r = await api("/_nx_ui/pc/scad/export", { method: "POST", json: { path: S.path, set: S.values, format } });
+    toast("ok", `Exported ${r.name}`);
+    if (PV.pane && PV.pane.body) refresh(PV.pane).catch(() => {});
+  } catch (e) { fail(e); }
+  if (!S.dead) scadBusy(S, "");
 }
 function lookAt(e, t, u) {
   let z = [e[0] - t[0], e[1] - t[1], e[2] - t[2]]; const zl = Math.hypot(...z) || 1; z = z.map(v => v / zl);

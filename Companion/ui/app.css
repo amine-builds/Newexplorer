@@ -642,3 +642,49 @@ label.dfile input{width:16px;height:16px;accent-color:#007AFF;flex-shrink:0}
 .pcv .m3cut{display:flex;align-items:center;gap:12px}
 .pcv .m3cut input{width:min(340px,40vw)}
 .pcv .m3cutl{min-width:130px;font-weight:600;font-variant-numeric:tabular-nums}
+/* Build 66: OpenSCAD files: Customizer, code, console and export */
+.pcv .m3gap{height:4px}
+.pcv .m3scad{position:absolute;right:12px;top:12px;bottom:12px;width:300px;z-index:2;display:flex;flex-direction:column;gap:10px;padding:12px;border-radius:14px;background:rgba(255,255,255,.97);border:1px solid rgba(18,34,59,.12);box-shadow:0 10px 30px rgba(18,34,59,.16);color:#12223b}
+.pcv .m3scad[hidden],.pcv .m3code[hidden],.pcv .m3busy[hidden]{display:none}
+.pcv .m3sh{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.pcv .m3sh b{font-size:14px}
+.pcv .m3sh .ib{width:26px;height:26px;font-size:18px;line-height:1}
+.pcv .m3pre{display:flex;gap:6px}
+.pcv .m3pre select{flex:1;min-width:0}
+.pcv .m3scad select,.pcv .m3scad input[type=text],.pcv .m3scad input[type=number]{height:30px;padding:0 8px;border:1px solid rgba(18,34,59,.18);border-radius:8px;background:#fff;color:#12223b;font:500 13px Inter,sans-serif;box-sizing:border-box}
+.pcv .m3pf{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:12px;padding-right:2px}
+.pcv .m3pf h4{margin:6px 0 0;font-size:12px;letter-spacing:.04em;text-transform:uppercase;color:#5b6b82}
+.pcv .m3prm{display:flex;flex-direction:column;gap:4px;padding-left:8px;border-left:3px solid transparent}
+.pcv .m3prm.changed{border-left-color:#0065dc}
+.pcv .m3prm label{font-weight:600;font-size:13px}
+.pcv .m3prm small{font-size:12px;color:#5b6b82;white-space:pre-line}
+.pcv .m3ctl{display:flex;align-items:center;gap:8px}
+.pcv .m3ctl input[type=range]{flex:1;min-width:0}
+.pcv .m3ctl input[type=number]{width:84px}
+.pcv .m3ctl.vec input[type=number]{flex:1;width:0;min-width:0}
+.pcv .m3ctl input[type=text],.pcv .m3ctl select{flex:1;min-width:0}
+.pcv .m3ctl input[type=checkbox]{width:18px;height:18px}
+.pcv .m3none{margin:0;font-size:13px;color:#5b6b82}
+.pcv .m3sa{display:flex;flex-direction:column;gap:6px;padding-top:8px;border-top:1px solid rgba(18,34,59,.1)}
+.pcv .m3sa .btn{justify-content:center}
+.pcv .m3sa .btn:disabled,.pcv .m3pre .btn:disabled{opacity:.45;cursor:default}
+.pcv .m3psave{display:flex;gap:6px}
+.pcv .m3psave[hidden],.pcv .m3sa [hidden]{display:none}
+.pcv .m3psave input{flex:1;min-width:0}
+.pcv .m3ro{margin:0;font-size:12px;color:#5b6b82}
+.pcv .m3code{position:absolute;left:160px;right:12px;top:12px;bottom:12px;z-index:2;display:flex;flex-direction:column;gap:8px;padding:12px;border-radius:14px;background:rgba(255,255,255,.97);border:1px solid rgba(18,34,59,.12);box-shadow:0 10px 30px rgba(18,34,59,.16);color:#12223b}
+.pcv .m3wrap.custom-on .m3code{right:324px}
+.pcv .m3src{flex:1;min-height:0;overflow:auto;margin:0;font:13px/1.55 Consolas,"Cascadia Mono",monospace;user-select:text;-webkit-user-select:text}
+.pcv .m3ln{display:flex;white-space:pre}
+.pcv .m3ln i{flex:none;width:3.2em;padding-right:12px;text-align:right;color:#8a97aa;font-style:normal;user-select:none;-webkit-user-select:none}
+.pcv .m3ln.bad{background:rgba(255,59,48,.14)}
+.pcv .m3scards{position:absolute;left:160px;right:12px;bottom:12px;z-index:3;display:flex;flex-direction:column;align-items:flex-start;gap:8px;pointer-events:none}
+.pcv .m3wrap.custom-on .m3scards{right:324px}
+.pcv .m3scards .m3card{max-width:100%;box-sizing:border-box}
+.pcv .m3err{color:#c4101a;font-weight:600;white-space:pre-line;user-select:text;-webkit-user-select:text}
+.pcv .m3con{width:100%}
+.pcv .m3con pre{margin:6px 0 0;max-height:160px;overflow:auto;font:12px/1.5 Consolas,"Cascadia Mono",monospace;white-space:pre-wrap;user-select:text;-webkit-user-select:text}
+.pcv .m3busy{position:absolute;left:50%;top:12px;transform:translateX(-50%);z-index:4;padding:6px 14px;border-radius:999px;background:rgba(18,34,59,.82);color:#fff;font:600 12px Inter,sans-serif;pointer-events:none}
+.pcv .m3wrap.scad .m3bottom{z-index:3}
+.pcv .m3wrap:has(.m3stage.measuring) .m3scards{bottom:120px}
+.pcv .m3stage{position:absolute;inset:0}

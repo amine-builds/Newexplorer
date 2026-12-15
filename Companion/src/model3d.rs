@@ -5,6 +5,12 @@
 //! with Open CASCADE (Windows/CADHelper), which runs as its own process: a file that makes Open
 //! CASCADE crash or run forever can't take the engine down with it.
 //!
+//! Build 66: OpenSCAD (.scad) files are drawn by the same helper, which carries a port of the iPhone
+//! app's OpenSCAD reader. The answer then has flag 2 and, after the floats, u32 length and a JSON
+//! block: `{params, console, error, stamp}` (the Customizer's parameters, the echo lines, what went
+//! wrong, and the file's state for saving). `POST /_nx_ui/pc/scad/…` keeps presets, saves the
+//! Customizer's values into the file, and exports STEP, STP and STL beside it.
+//!
 //! What the window gets (little-endian; build 65 added parts, so the measuring tools and the parts
 //! list can work part by part):
 //! `NXM2`, u32 flags (1: edges left out, too many triangles), u32 triangle floats, u32 line floats,
@@ -31,6 +37,8 @@ const EDGE_LIMIT: usize = 2_000_000;
 const EDGE_COS: f32 = 0.866;
 /// STEP and IGES are given this long to read.
 const CAD_TIMEOUT: Duration = Duration::from_secs(180);
+/// Build 66: an OpenSCAD export (STEP is the slow one) is given this long.
+const EXPORT_TIMEOUT: Duration = Duration::from_secs(600);
 const NO_COLOR: u32 = 0xFFFF_FFFF;
 
 #[derive(Debug)]
@@ -91,11 +99,17 @@ impl Mesh {
     }
 
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_with(None)
+    }
+
+    /// Build 66: `info` (an OpenSCAD file's parameters, echo lines and error) goes after the floats.
+    pub fn encode_with(&self, info: Option<&str>) -> Vec<u8> {
         let names: usize = self.parts.iter().map(|p| p.name.len() + 12).sum();
-        let mut out = Vec::with_capacity(28 + self.groups.len() * 16 + self.line_groups.len() * 12 + names + (self.tris.len() + self.lines.len()) * 4);
+        let extra = info.map(|i| i.len() + 4).unwrap_or(0);
+        let mut out = Vec::with_capacity(28 + self.groups.len() * 16 + self.line_groups.len() * 12 + names + (self.tris.len() + self.lines.len()) * 4 + extra);
         out.extend_from_slice(b"NXM2");
         let u = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
-        u(&mut out, self.edges_left_out as u32);
+        u(&mut out, self.edges_left_out as u32 | if info.is_some() { 2 } else { 0 });
         u(&mut out, self.tris.len() as u32);
         u(&mut out, self.lines.len() as u32);
         u(&mut out, self.groups.len() as u32);
@@ -123,6 +137,10 @@ impl Mesh {
         for f in self.tris.iter().chain(self.lines.iter()) {
             out.extend_from_slice(&f.to_le_bytes());
         }
+        if let Some(info) = info {
+            u(&mut out, info.len() as u32);
+            out.extend_from_slice(info.as_bytes());
+        }
         out
     }
 }
@@ -135,6 +153,8 @@ pub enum Kind {
     ThreeMf,
     Step,
     Iges,
+    /// Build 66: OpenSCAD.
+    Scad,
 }
 
 pub fn kind_of(path: &Path) -> Option<Kind> {
@@ -145,6 +165,7 @@ pub fn kind_of(path: &Path) -> Option<Kind> {
         "3mf" => Kind::ThreeMf,
         "step" | "stp" => Kind::Step,
         "iges" | "igs" => Kind::Iges,
+        "scad" => Kind::Scad,
         _ => return None,
     })
 }
@@ -156,15 +177,21 @@ fn too_many() -> String {
 /// Reads a 3D file into triangles and edges.
 pub fn read(path: &Path) -> Result<Mesh, String> {
     let kind = kind_of(path).ok_or("The 3D view doesn't open this kind of file.")?;
-    let mut mesh = match kind {
+    let mesh = match kind {
         Kind::Stl => read_stl(path)?,
         Kind::Obj => read_obj(path)?,
         Kind::ThreeMf => read_3mf(path)?,
         Kind::Step | Kind::Iges => read_cad(path, kind)?,
+        Kind::Scad => read_scad(path, "{}").0?,
     };
     if mesh.tris.is_empty() && mesh.lines.is_empty() {
         return Err("This file has no shapes to show.".into());
     }
+    Ok(finish(mesh))
+}
+
+/// Groups loose lines and works out the edges, part by part.
+fn finish(mut mesh: Mesh) -> Mesh {
     // Lines that came with the file (an IGES wireframe) and have no group yet belong to no part.
     let grouped: usize = mesh.line_groups.iter().map(|g| g.count).sum();
     if grouped < mesh.lines.len() && mesh.line_groups.is_empty() {
@@ -193,7 +220,7 @@ pub fn read(path: &Path) -> Result<Mesh, String> {
     } else {
         mesh.edges_left_out = true;
     }
-    Ok(mesh)
+    mesh
 }
 
 /* ---------- STL ---------- */
@@ -767,12 +794,14 @@ fn helper_path() -> Option<PathBuf> {
 
 static CAD_GATE: Mutex<()> = Mutex::new(());
 
-fn read_cad(path: &Path, kind: Kind) -> Result<Mesh, String> {
-    let helper = helper_path().ok_or("STEP and IGES files need the 3D reader (nx-cad.exe), which isn't installed. Install the latest setup.")?;
-    let _one = CAD_GATE.lock().unwrap_or_else(|p| p.into_inner());
-    let out = std::env::temp_dir().join(format!("nx-cad-{}-{}.bin", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
-    let mut cmd = std::process::Command::new(&helper);
-    cmd.arg(if kind == Kind::Iges { "1" } else { "0" }).arg(path).arg(&out).arg(MAX_TRIANGLES.to_string());
+fn temp_file(what: &str, ext: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("nx-{what}-{}-{}.{ext}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)))
+}
+
+/// Runs the helper with no window, stopping it after `limit`. `None` when it ran out of time.
+fn run_helper(helper: &Path, args: &[&std::ffi::OsStr], limit: Duration) -> Result<Option<std::process::ExitStatus>, String> {
+    let mut cmd = std::process::Command::new(helper);
+    cmd.args(args);
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     #[cfg(windows)]
     {
@@ -782,18 +811,28 @@ fn read_cad(path: &Path, kind: Kind) -> Result<Mesh, String> {
     }
     let started = Instant::now();
     let mut child = cmd.spawn().map_err(|e| format!("The 3D reader didn't start: {e}"))?;
-    let status = loop {
+    loop {
         match child.try_wait() {
-            Ok(Some(s)) => break Some(s),
-            Ok(None) if started.elapsed() > CAD_TIMEOUT => {
+            Ok(Some(s)) => return Ok(Some(s)),
+            Ok(None) if started.elapsed() > limit => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break None;
+                return Ok(None);
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(_) => break None,
+            Err(_) => return Ok(None),
         }
-    };
+    }
+}
+
+fn read_cad(path: &Path, kind: Kind) -> Result<Mesh, String> {
+    let helper = helper_path().ok_or("STEP and IGES files need the 3D reader (nx-cad.exe), which isn't installed. Install the latest setup.")?;
+    let _one = CAD_GATE.lock().unwrap_or_else(|p| p.into_inner());
+    let out = temp_file("cad", "bin");
+    let most = MAX_TRIANGLES.to_string();
+    let started = Instant::now();
+    let format = std::ffi::OsStr::new(if kind == Kind::Iges { "1" } else { "0" });
+    let status = run_helper(&helper, &[format, path.as_os_str(), out.as_os_str(), std::ffi::OsStr::new(&most)], CAD_TIMEOUT)?;
     let data = fs::read(&out);
     let _ = fs::remove_file(&out);
     let Some(status) = status else {
@@ -873,6 +912,286 @@ pub fn decode_cad(d: &[u8]) -> Result<Mesh, String> {
     Ok(m)
 }
 
+/* ---------- OpenSCAD (build 66), through nx-cad.exe ---------- */
+
+fn no_helper() -> String {
+    "OpenSCAD files need the 3D reader (nx-cad.exe), which isn't installed. Install the latest setup.".into()
+}
+
+/// The file's size and change time, so a save can tell whether someone else changed it since it was opened.
+pub fn stamp(path: &Path) -> String {
+    let Ok(m) = fs::metadata(path) else { return String::new() };
+    let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{}-{t}", m.len())
+}
+
+/// The Customizer's values, as the helper reads them: a JSON object of name to value.
+fn clean_set(set: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(set) {
+        Ok(v @ serde_json::Value::Object(_)) => v.to_string(),
+        _ => "{}".into(),
+    }
+}
+
+fn info_json(raw: Option<Vec<u8>>, error: Option<String>) -> serde_json::Value {
+    let mut v = raw.and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok()).filter(|v| v.is_object()).unwrap_or_else(|| serde_json::json!({}));
+    for k in ["params", "console"] {
+        if !v.get(k).map(|x| x.is_array()).unwrap_or(false) {
+            v[k] = serde_json::json!([]);
+        }
+    }
+    if let Some(e) = error {
+        if v.get("error").map(|x| x.is_null()).unwrap_or(true) {
+            v["error"] = serde_json::Value::String(e);
+        }
+    }
+    if v.get("error").is_none() {
+        v["error"] = serde_json::Value::Null;
+    }
+    v
+}
+
+/// Draws an OpenSCAD file with the Customizer's values `set` (JSON). The info (parameters, echo lines,
+/// error) comes back even when the model can't be drawn, so the Customizer stays usable.
+pub fn read_scad(path: &Path, set: &str) -> (Result<Mesh, String>, serde_json::Value) {
+    let Some(helper) = helper_path() else {
+        return (Err(no_helper()), info_json(None, Some(no_helper())));
+    };
+    let _one = CAD_GATE.lock().unwrap_or_else(|p| p.into_inner());
+    let (out, info, set_file) = (temp_file("scad", "bin"), temp_file("scad", "json"), temp_file("scad-set", "json"));
+    if let Err(e) = fs::write(&set_file, clean_set(set)) {
+        let msg = format!("The 3D reader couldn't start: {e}");
+        return (Err(msg.clone()), info_json(None, Some(msg)));
+    }
+    let most = MAX_TRIANGLES.to_string();
+    let started = Instant::now();
+    let args = [std::ffi::OsStr::new("--scad"), path.as_os_str(), out.as_os_str(), info.as_os_str(), set_file.as_os_str(), std::ffi::OsStr::new(&most)];
+    let status = run_helper(&helper, &args, CAD_TIMEOUT);
+    let (data, raw) = (fs::read(&out), fs::read(&info).ok());
+    for f in [&out, &info, &set_file] {
+        let _ = fs::remove_file(f);
+    }
+    let result = match status {
+        Err(e) => Err(e),
+        Ok(None) => {
+            crate::nxlog::log(&format!("OpenSCAD stopped after {} s: {}", CAD_TIMEOUT.as_secs(), path.display()));
+            Err("This OpenSCAD file took too long to draw (over 3 minutes).".into())
+        }
+        Ok(Some(st)) => {
+            crate::nxlog::log(&format!("OpenSCAD: {} in {} ms ({st})", path.display(), started.elapsed().as_millis()));
+            match data {
+                Ok(d) => decode_cad(&d),
+                Err(_) => Err("The 3D reader stopped without an answer. The file may use more memory than the PC has.".into()),
+            }
+        }
+    };
+    let mut info = info_json(raw, result.as_ref().err().cloned());
+    // The helper's own words win over the general ones ("This file has no shapes to show.").
+    let result = match (&result, info.get("error").and_then(|e| e.as_str())) {
+        (Ok(_), Some(e)) if !e.is_empty() => Err(e.to_string()),
+        (Err(_), Some(e)) if !e.is_empty() => Err(e.to_string()),
+        _ => result,
+    };
+    info["stamp"] = serde_json::Value::String(stamp(path));
+    (result, info)
+}
+
+fn scad_reply(path: &Path, set: &str) -> Vec<u8> {
+    let (result, info) = read_scad(path, set);
+    let mesh = match result {
+        Ok(m) if !(m.tris.is_empty() && m.lines.is_empty()) => finish(m),
+        _ => Mesh::default(),
+    };
+    mesh.encode_with(Some(&info.to_string()))
+}
+
+use crate::pc_files::Reply;
+
+fn scad_path(v: &serde_json::Value) -> Result<PathBuf, Reply> {
+    let p = PathBuf::from(v.get("path").and_then(|s| s.as_str()).unwrap_or(""));
+    let is_scad = p.extension().map(|e| e.to_string_lossy().eq_ignore_ascii_case("scad")).unwrap_or(false);
+    if !is_scad {
+        return Err(Reply::err(400, "That isn't an OpenSCAD file."));
+    }
+    if !p.is_file() {
+        return Err(Reply::err(404, "That file isn't there any more."));
+    }
+    Ok(p)
+}
+
+/// `model.scad` keeps its presets in `model.json` beside it, as OpenSCAD and the iPhone app do.
+pub fn presets_path(scad: &Path) -> PathBuf {
+    scad.with_extension("json")
+}
+
+fn io_err(e: io::Error) -> Reply {
+    match e.kind() {
+        io::ErrorKind::PermissionDenied => Reply::err(403, "Windows didn't allow changes in this folder."),
+        _ if e.raw_os_error() == Some(112) => Reply::err(507, "There isn't enough space on the drive."),
+        _ => Reply::err(500, format!("Couldn't save: {e}")),
+    }
+}
+
+/// Writes a file beside `target` and then puts it in its place, so a failed write leaves the old file whole.
+fn replace_file(target: &Path, data: &[u8]) -> Result<(), Reply> {
+    let dir = target.parent().ok_or_else(|| Reply::err(400, "That file has no folder."))?;
+    let staged = dir.join(format!(".NX-save-{}-{}", std::process::id(), stamp_now()));
+    fs::write(&staged, data).map_err(|e| {
+        let _ = fs::remove_file(&staged);
+        io_err(e)
+    })?;
+    fs::rename(&staged, target).map_err(|e| {
+        let _ = fs::remove_file(&staged);
+        io_err(e)
+    })
+}
+
+fn stamp_now() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+}
+
+fn load_presets(scad: &Path) -> Result<serde_json::Value, Reply> {
+    let file = presets_path(scad);
+    let Ok(data) = fs::read(&file) else { return Ok(serde_json::json!({})) };
+    let root: serde_json::Value = serde_json::from_slice(&data).map_err(|_| {
+        Reply::err(422, format!("“{}” isn't a presets file OpenSCAD wrote, so it was left alone.", file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()))
+    })?;
+    let mut out = serde_json::Map::new();
+    if let Some(sets) = root.get("parameterSets").and_then(|s| s.as_object()) {
+        for (name, values) in sets {
+            if let Some(values) = values.as_object() {
+                out.insert(name.clone(), serde_json::Value::Object(values.clone()));
+            }
+        }
+    }
+    Ok(serde_json::Value::Object(out))
+}
+
+fn save_presets(scad: &Path, sets: &serde_json::Value) -> Result<(), Reply> {
+    let sets = sets.as_object().ok_or_else(|| Reply::err(400, "No presets were sent."))?;
+    let mut clean = serde_json::Map::new();
+    for (name, values) in sets {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(values) = values.as_object() {
+            clean.insert(name.to_string(), serde_json::Value::Object(values.clone()));
+        }
+    }
+    let root = serde_json::json!({ "fileFormatVersion": "1", "parameterSets": clean });
+    let text = serde_json::to_string_pretty(&root).unwrap_or_default();
+    replace_file(&presets_path(scad), text.as_bytes())
+}
+
+/// Writes the Customizer's values into the file itself, on the lines they came from.
+fn save_values(scad: &Path, set: &serde_json::Value, opened: &str) -> Result<serde_json::Value, Reply> {
+    if !opened.is_empty() && stamp(scad) != opened {
+        return Err(Reply::err(409, "This file changed since it was opened, so it wasn't saved. Open it again to see the changes."));
+    }
+    let helper = helper_path().ok_or_else(|| Reply::err(500, no_helper()))?;
+    let (set_file, out, info) = (temp_file("scad-set", "json"), temp_file("scad-save", "scad"), temp_file("scad", "json"));
+    let set_text = if set.is_object() { set.to_string() } else { "{}".into() };
+    fs::write(&set_file, set_text).map_err(io_err)?;
+    let args = [std::ffi::OsStr::new("--scad-save"), scad.as_os_str(), set_file.as_os_str(), out.as_os_str(), info.as_os_str()];
+    let status = run_helper(&helper, &args, CAD_TIMEOUT);
+    let (data, raw) = (fs::read(&out), fs::read(&info).ok());
+    for f in [&set_file, &out, &info] {
+        let _ = fs::remove_file(f);
+    }
+    let info = info_json(raw, None);
+    if let Some(e) = info.get("error").and_then(|e| e.as_str()) {
+        return Err(Reply::err(422, e));
+    }
+    match status {
+        Ok(Some(st)) if st.success() => {}
+        Err(e) => return Err(Reply::err(500, e)),
+        _ => return Err(Reply::err(500, "The values couldn't be written into the file.")),
+    }
+    let data = data.map_err(|_| Reply::err(500, "The values couldn't be written into the file."))?;
+    let changed = info.get("changed").and_then(|c| c.as_u64()).unwrap_or(0);
+    if changed > 0 {
+        if !opened.is_empty() && stamp(scad) != opened {
+            return Err(Reply::err(409, "This file changed since it was opened, so it wasn't saved. Open it again to see the changes."));
+        }
+        replace_file(scad, &data)?;
+    }
+    Ok(serde_json::json!({ "changed": changed, "stamp": stamp(scad) }))
+}
+
+/// Exports STEP, STP or STL beside the source, under a free name ("part.step", "part (2).step", …).
+fn export(scad: &Path, set: &serde_json::Value, format: &str) -> Result<serde_json::Value, Reply> {
+    let (ext, kind) = match format.to_ascii_lowercase().as_str() {
+        "step" => ("step", "step"),
+        "stp" => ("stp", "step"),
+        "stl" => ("stl", "stl"),
+        _ => return Err(Reply::err(400, "Export makes STEP, STP or STL files.")),
+    };
+    let helper = helper_path().ok_or_else(|| Reply::err(500, no_helper()))?;
+    let dir = scad.parent().ok_or_else(|| Reply::err(400, "That file has no folder."))?.to_path_buf();
+    let stem = scad.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "model".into());
+    let staged = dir.join(format!(".NX-scad-{}-{}.{ext}", std::process::id(), stamp_now()));
+    let (set_file, info) = (temp_file("scad-set", "json"), temp_file("scad", "json"));
+    let set_text = if set.is_object() { set.to_string() } else { "{}".into() };
+    fs::write(&set_file, set_text).map_err(io_err)?;
+    let started = Instant::now();
+    let args = [std::ffi::OsStr::new("--scad-export"), scad.as_os_str(), std::ffi::OsStr::new(kind), staged.as_os_str(), info.as_os_str(), set_file.as_os_str()];
+    let status = run_helper(&helper, &args, EXPORT_TIMEOUT);
+    let raw = fs::read(&info).ok();
+    for f in [&set_file, &info] {
+        let _ = fs::remove_file(f);
+    }
+    let info = info_json(raw, None);
+    let fail = |r: Reply| {
+        let _ = fs::remove_file(&staged);
+        Err(r)
+    };
+    match status {
+        Err(e) => return fail(Reply::err(500, e)),
+        Ok(None) => return fail(Reply::err(504, "The export took too long (over 10 minutes) and was stopped.")),
+        Ok(Some(_)) => {}
+    }
+    if let Some(e) = info.get("error").and_then(|e| e.as_str()) {
+        return fail(Reply::err(422, e));
+    }
+    if !staged.is_file() {
+        return fail(Reply::err(500, "The export stopped without a file. The model may need more memory than the PC has."));
+    }
+    let target = crate::pc_files::unique_in(&dir, &format!("{stem}.{ext}"), false);
+    if let Err(e) = fs::rename(&staged, &target) {
+        return fail(io_err(e));
+    }
+    crate::nxlog::log(&format!("OpenSCAD export: {} in {} ms", target.display(), started.elapsed().as_millis()));
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    Ok(serde_json::json!({ "path": target.to_string_lossy(), "name": name, "console": info.get("console").cloned().unwrap_or(serde_json::json!([])) }))
+}
+
+/// `POST /_nx_ui/pc/scad/presets`, `scad/presets-save`, `scad/save` and `scad/export`, each with a JSON body
+/// that names the file as `path`.
+pub fn scad_route(method: &str, sub: &str, body: &[u8]) -> Reply {
+    if method != "POST" {
+        return Reply::err(405, "Use POST.");
+    }
+    let v = crate::pc_files::body_json(body).unwrap_or(serde_json::Value::Null);
+    let path = match scad_path(&v) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let empty = serde_json::json!({});
+    let set = v.get("set").unwrap_or(&empty);
+    let result = match sub {
+        "scad/presets" => load_presets(&path).map(|sets| serde_json::json!({ "sets": sets })),
+        "scad/presets-save" => save_presets(&path, v.get("sets").unwrap_or(&empty)).and_then(|_| load_presets(&path).map(|sets| serde_json::json!({ "sets": sets }))),
+        "scad/save" => save_values(&path, set, v.get("stamp").and_then(|s| s.as_str()).unwrap_or("")),
+        "scad/export" => export(&path, set, v.get("format").and_then(|s| s.as_str()).unwrap_or("")),
+        _ => Err(Reply::err(404, "Not found.")),
+    };
+    match result {
+        Ok(v) => Reply::json(v),
+        Err(r) => r,
+    }
+}
+
 /* ---------- HTTP ---------- */
 
 fn plain<W: Write>(w: &mut W, code: u16, reason: &str, msg: &str) -> io::Result<()> {
@@ -887,6 +1206,14 @@ pub fn serve_model<W: Write>(head: &HttpRequestHead, w: &mut W) -> io::Result<()
         return plain(w, 404, "Not Found", "That file isn't there any more.");
     }
     let started = Instant::now();
+    if kind_of(path) == Some(Kind::Scad) {
+        // Build 66: always an answer with the Customizer's parameters, also when the model can't be drawn.
+        let body = scad_reply(path, head.query.get("set").map(|s| s.as_str()).unwrap_or("{}"));
+        crate::nxlog::log(&format!("3D view: OpenSCAD {} in {} ms", path.display(), started.elapsed().as_millis()));
+        write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n", body.len())?;
+        w.write_all(&body)?;
+        return w.flush();
+    }
     match read(path) {
         Ok(m) => {
             let body = m.encode();
@@ -1107,6 +1434,140 @@ mod tests {
         serve_model(&head, &mut out).unwrap();
         let s = String::from_utf8(out).unwrap();
         assert!(s.starts_with("HTTP/1.1 422") && s.contains("no faces"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /* Build 66: OpenSCAD */
+
+    fn scad_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("nx-scad-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn post(sub: &str, v: serde_json::Value) -> (u16, serde_json::Value, String) {
+        let r = scad_route("POST", sub, v.to_string().as_bytes());
+        let text = String::from_utf8_lossy(&r.body).into_owned();
+        (r.code, serde_json::from_str(&text).unwrap_or(serde_json::Value::Null), text)
+    }
+
+    #[test]
+    fn scad_files_open_in_the_3d_view() {
+        assert_eq!(kind_of(Path::new("C:/a/Part.SCAD")), Some(Kind::Scad));
+    }
+
+    #[test]
+    fn info_block_follows_the_floats_with_flag_2() {
+        let m = Mesh { tris: vec![0.0; 9], groups: vec![Group { color: NO_COLOR, start: 0, count: 9, part: -1 }], ..Default::default() };
+        let info = r#"{"params":[],"console":["ECHO: 1"],"error":null}"#;
+        let out = m.encode_with(Some(info));
+        assert_eq!(u32::from_le_bytes(out[4..8].try_into().unwrap()), 2);
+        let tail = &out[out.len() - info.len() - 4..];
+        assert_eq!(u32::from_le_bytes(tail[..4].try_into().unwrap()) as usize, info.len());
+        assert_eq!(&tail[4..], info.as_bytes());
+        // Without info the answer is as before.
+        assert_eq!(u32::from_le_bytes(m.encode()[4..8].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn info_always_has_params_console_and_error() {
+        let v = info_json(Some(b"not json".to_vec()), Some("It broke.".into()));
+        assert_eq!(v["params"], serde_json::json!([]));
+        assert_eq!(v["console"], serde_json::json!([]));
+        assert_eq!(v["error"], "It broke.");
+        let v = info_json(Some(br#"{"params":[{"name":"w"}],"console":["ECHO: 2"],"error":"Line 3."}"#.to_vec()), Some("General.".into()));
+        assert_eq!(v["error"], "Line 3.", "the helper's own words win");
+        assert_eq!(v["params"][0]["name"], "w");
+        assert_eq!(clean_set("[1,2]"), "{}");
+        assert_eq!(clean_set(r#"{"w":3}"#), r#"{"w":3}"#);
+    }
+
+    #[test]
+    fn presets_live_beside_the_file_in_openscads_format() {
+        let d = scad_dir("presets");
+        let f = d.join("bracket.scad");
+        fs::write(&f, "w = 10; // [1:50]\ncube(w);\n").unwrap();
+        let (code, v, _) = post("scad/presets", serde_json::json!({ "path": f }));
+        assert_eq!((code, v["sets"].clone()), (200, serde_json::json!({})));
+        let sets = serde_json::json!({ "Small": { "w": 5 }, " ": { "w": 1 }, "Big": { "w": 40, "label": "XL" } });
+        let (code, v, text) = post("scad/presets-save", serde_json::json!({ "path": f, "sets": sets }));
+        assert_eq!(code, 200, "{text}");
+        assert_eq!(v["sets"], serde_json::json!({ "Big": { "w": 40, "label": "XL" }, "Small": { "w": 5 } }), "a blank name is left out");
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(d.join("bracket.json")).unwrap()).unwrap();
+        assert_eq!(saved["fileFormatVersion"], "1");
+        assert_eq!(saved["parameterSets"]["Small"]["w"], 5);
+        // A JSON file that isn't OpenSCAD's is left alone.
+        fs::write(d.join("bracket.json"), "{oops").unwrap();
+        let (code, _, text) = post("scad/presets", serde_json::json!({ "path": f }));
+        assert_eq!(code, 422, "{text}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn scad_routes_check_the_file_and_the_format() {
+        let d = scad_dir("checks");
+        let stl = d.join("part.stl");
+        fs::write(&stl, cube_stl_ascii()).unwrap();
+        assert_eq!(post("scad/presets", serde_json::json!({ "path": stl })).0, 400);
+        assert_eq!(post("scad/presets", serde_json::json!({ "path": d.join("gone.scad") })).0, 404);
+        let f = d.join("part.scad");
+        fs::write(&f, "cube(1);").unwrap();
+        assert_eq!(post("scad/export", serde_json::json!({ "path": f, "format": "obj" })).0, 400);
+        assert_eq!(scad_route("GET", "scad/presets", b"{}").code, 405);
+        // A file changed since it was opened isn't overwritten.
+        let (code, _, text) = post("scad/save", serde_json::json!({ "path": f, "set": {}, "stamp": "1-2" }));
+        assert_eq!(code, 409, "{text}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// With nx-cad beside the test program (CI's Windows job has it only in the setup), this draws,
+    /// saves and exports for real; without it, the engine says the reader is missing.
+    #[test]
+    fn scad_draws_saves_and_exports_through_the_helper() {
+        let d = scad_dir("helper");
+        let f = d.join("plate.scad");
+        fs::write(&f, "width = 40; // [10:100]\nholes = 3; // [1, 2, 3, 4]\ncube([width, 20, 4]);\necho(w = width);\n").unwrap();
+        let (result, info) = read_scad(&f, r#"{"width": 60}"#);
+        if helper_path().is_none() {
+            assert_eq!(result.unwrap_err(), no_helper());
+            assert_eq!(info["error"], no_helper());
+            let _ = fs::remove_dir_all(&d);
+            return;
+        }
+        let m = result.unwrap();
+        let xs: Vec<f32> = m.tris.iter().step_by(3).copied().collect();
+        let span = xs.iter().cloned().fold(f32::MIN, f32::max) - xs.iter().cloned().fold(f32::MAX, f32::min);
+        assert!((span - 60.0).abs() < 0.01, "{span}");
+        assert_eq!(info["params"].as_array().unwrap().len(), 2);
+        assert_eq!(info["console"][0], "ECHO: w = 60");
+        assert_eq!(info["stamp"], stamp(&f));
+        // The window's answer carries the info.
+        let head = crate::pc_files::tests_head("GET", "/_nx_ui/pc/model", &[("path", f.to_str().unwrap()), ("set", "{}")]);
+        let mut out = Vec::new();
+        serve_model(&head, &mut out).unwrap();
+        assert!(out.starts_with(b"HTTP/1.1 200"));
+        // An error keeps the parameters.
+        let bad = d.join("bad.scad");
+        fs::write(&bad, "size = 3; // [1:9]\ncube(size\n").unwrap();
+        let (result, info) = read_scad(&bad, "{}");
+        assert!(result.unwrap_err().contains("line 3"), "{info}");
+        assert_eq!(info["params"].as_array().unwrap().len(), 1);
+        // Save the values into the file.
+        let (code, v, text) = post("scad/save", serde_json::json!({ "path": f, "set": { "width": 75, "holes": 3 }, "stamp": stamp(&f) }));
+        assert_eq!(code, 200, "{text}");
+        assert_eq!(v["changed"], 1);
+        assert!(fs::read_to_string(&f).unwrap().starts_with("width = 75; // [10:100]\nholes = 3;"));
+        // Exports beside the file, under free names.
+        for (format, name) in [("stl", "plate.stl"), ("step", "plate.step"), ("stp", "plate.stp"), ("stl", "plate (2).stl")] {
+            let (code, v, text) = post("scad/export", serde_json::json!({ "path": f, "format": format, "set": {} }));
+            assert_eq!(code, 200, "{text}");
+            assert_eq!(v["name"], name);
+            assert!(d.join(name).is_file());
+        }
+        assert!(fs::read_to_string(d.join("plate.step")).unwrap().starts_with("ISO-10303-21"));
+        let left: Vec<_> = fs::read_dir(&d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".NX-")).collect();
+        assert!(left.is_empty(), "staging files left behind");
         let _ = fs::remove_dir_all(&d);
     }
 }

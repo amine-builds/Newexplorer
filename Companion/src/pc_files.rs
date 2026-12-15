@@ -1416,6 +1416,10 @@ pub fn route(head: &HttpRequestHead, body: &[u8], jobs: &SharedJobs) -> Reply {
     if sub.starts_with("archive/") || sub.starts_with("iso/") {
         return crate::archive::route(head.method.as_str(), sub, head, body, jobs);
     }
+    // Build 66: OpenSCAD presets, saving the Customizer's values, and export.
+    if sub.starts_with("scad/") {
+        return crate::model3d::scad_route(head.method.as_str(), sub, body);
+    }
     match (head.method.as_str(), sub) {
         ("GET", "roots") => Reply::json(roots_json()),
         ("GET", "compare") => ok(crate::tools::compare(Path::new(arg(head, "a")), Path::new(arg(head, "b")), Duration::from_secs(30))),
