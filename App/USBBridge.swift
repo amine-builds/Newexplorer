@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import Photos
@@ -845,10 +846,15 @@ private final class USBHTTPServer: @unchecked Sendable {
 
     private func handleClient(_ fd: Int32) {
         guard let req = readRequestHeader(fd: fd) else { return }
+        let operation = req.query["job"] ?? req.header("x-nx-operation") ?? ""
+        NXDiagnostics.$operation.withValue(operation) { serve(fd, req: req) }
+    }
+
+    private func serve(_ fd: Int32, req: ParsedHTTPRequest) {
 
         // 1. Unauthenticated minimal health probe (reveals zero user data).
         if req.method == "GET" && req.path == "/_nx_usb/ping" {
-            let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.71"
+            let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.72"
             let payload: [String: Any] = ["app": "NewExplorer", "version": ver, "requires_pin": true]
             sendJSON(fd: fd, status: 200, object: payload)
             return
@@ -894,6 +900,8 @@ private final class USBHTTPServer: @unchecked Sendable {
             handlePhotoThumb(fd: fd, req: req)
         case ("GET", "/_nx_usb/photos/download"), ("HEAD", "/_nx_usb/photos/download"):
             handlePhotoDownload(fd: fd, req: req, headOnly: req.method == "HEAD")
+        case ("GET", "/_nx_usb/files/check"):
+            handleFileCheck(fd: fd, req: req)
         case ("GET", "/_nx_usb/files/list"):
             handleFilesList(fd: fd, req: req)
         case ("GET", "/_nx_usb/files/search"):
@@ -1263,6 +1271,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                 date: asset.creationDate,
                 isPhoto: true
             )
+            if !NXDiagnostics.operation.isEmpty { NXDiagnostics.shared.event("photo_export") }
             var fileURL = try usbRunThrowingAsyncBlocking { try await PhotosAccess.export(entry, into: ws) }
             if format == "jpeg",
                asset.mediaType == .image,
@@ -1278,11 +1287,54 @@ private final class USBHTTPServer: @unchecked Sendable {
         }
     }
 
+    // Tokens are local to one running server. Reopening a pane on a different directory
+    // or reconnecting to a different device invalidates the old UI's write authority.
+    private let listingSalt = UUID().uuidString
+    private func stamp(_ url: URL, folder: Bool = false) throws -> String {
+        let file = url.standardizedFileURL
+        let a = try Files.fm.attributesOfItem(atPath: file.path)
+        guard let device = a[.systemNumber] as? NSNumber, let inode = a[.systemFileNumber] as? NSNumber,
+              let type = a[.type] as? FileAttributeType, type != .typeSymbolicLink,
+              !folder || type == .typeDirectory else { throw ExplorerError("Refresh this folder first.") }
+        var data = "\(listingSalt)|\(device)|\(inode)|\(file.path)"
+        if !folder {
+            let time = (a[.modificationDate] as? Date)?.timeIntervalSince1970.bitPattern ?? 0
+            data += "|\(time)|\((a[.size] as? NSNumber)?.uint64Value ?? 0)"
+        }
+        return SHA256.hash(data: Data(data.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func validateScope(_ req: ParsedHTTPRequest, target: URL) throws {
+        guard let scope = req.query["scope"] else { return } // legacy create or DAV
+        var parent = target.deletingLastPathComponent()
+        let depth = Int(req.query["depth"] ?? "0") ?? -1
+        guard (0...128).contains(depth) else { throw ExplorerError("Invalid folder depth.") }
+        for _ in 0..<depth { parent.deleteLastPathComponent() }
+        guard try stamp(parent, folder: true) == scope else {
+            throw ExplorerError("The destination changed. Refresh the iPhone folder.")
+        }
+    }
+
+    private func handleFileCheck(fd: Int32, req: ParsedHTTPRequest) {
+        do {
+            let t = try resolveTarget(rootID: req.query["root"] ?? "", logicalPath: req.query["path"] ?? "")
+            guard case let .local(url, keep, norm) = t, norm != "/" else { throw ExplorerError("Invalid destination.") }
+            defer { withExtendedLifetime(keep) {} }
+            try validateScope(req, target: url)
+            var dir: ObjCBool = false
+            let exists = Files.fm.fileExists(atPath: url.path, isDirectory: &dir)
+            let size = (try? Files.fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
+            let revision = exists ? try stamp(url) : ""
+            sendJSON(fd: fd, status: 200, object: ["version": revision, "folder": dir.boolValue, "size": size])
+        } catch { sendText(fd: fd, status: 409, reason: "Conflict", body: error.localizedDescription) }
+    }
+
     private func handleFilesList(fd: Int32, req: ParsedHTTPRequest) {
         let rootID = req.query["root"] ?? "app_files"
         let path = req.query["path"] ?? "/"
         do {
             let target = try resolveTarget(rootID: rootID, logicalPath: path)
+            var scope = ""
             let rows: [[String: Any]]
             switch target {
             case let .placeVirtualRoot(place):
@@ -1300,13 +1352,15 @@ private final class USBHTTPServer: @unchecked Sendable {
                     return d
                 }
             case let .local(url, keep, norm):
-                _ = keep
+                defer { withExtendedLifetime(keep) {} }
+                scope = try stamp(url, folder: true)
                 let items = try Files.read(url) { try Directory.localEntries($0) }
                 rows = items.filter { !$0.name.hasPrefix(".NX-") }.map { e in
                     let itemPath = norm == "/" ? "/" + e.name : norm + "/" + e.name
                     var d: [String: Any] = [
                         "name": e.name,
                         "path": itemPath,
+                        "version": (try? stamp(url.appendingPathComponent(e.name))) ?? "",
                         "is_dir": e.isFolder,
                         "size": e.bytes ?? 0,
                         "in_cloud": e.inCloud,
@@ -1315,7 +1369,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                     return d
                 }
             }
-            sendJSON(fd: fd, status: 200, object: ["entries": rows])
+            sendJSON(fd: fd, status: 200, object: ["entries": rows, "scope": scope])
         } catch {
             sendText(fd: fd, status: 400, reason: "Bad Request", body: error.localizedDescription)
         }
@@ -1369,6 +1423,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                         var d: [String: Any] = [
                             "name": item.name,
                             "path": childPath,
+                            "version": (try? stamp(current.url.appendingPathComponent(item.name))) ?? "",
                             "is_dir": item.isFolder,
                             "size": item.bytes ?? 0,
                             "note": current.rel,
@@ -1424,6 +1479,13 @@ private final class USBHTTPServer: @unchecked Sendable {
     private func performStagedUpload(fd: Int32, req: ParsedHTTPRequest, rootID: String, logicalPath: String, overwrite: Bool) {
         let upload = USBIncomingUpload(query: req.query, name: (logicalPath as NSString).lastPathComponent, total: req.contentLength)
         var success = false
+        let operation = req.query["job"] ?? req.header("x-nx-operation") ?? ""
+        let started = ProcessInfo.processInfo.systemUptime
+        NXDiagnostics.shared.event("receive_start", id: operation, total: req.contentLength ?? -1)
+        defer {
+            NXDiagnostics.shared.event(success ? "receive_committed" : "receive_failed", id: operation,
+                                       total: req.contentLength ?? -1, elapsed: ProcessInfo.processInfo.systemUptime - started)
+        }
         if let upload, let id = req.query["job"] {
             let accepted = uploadLock.withLock {
                 uploads = uploads.filter { $0.value.snapshot().active }
@@ -1449,15 +1511,23 @@ private final class USBHTTPServer: @unchecked Sendable {
                 sendText(fd: fd, status: 403, reason: "Forbidden", body: "Choose a target file path inside a writable folder.")
                 return
             }
-            _ = keep
+            defer { withExtendedLifetime(keep) {} }
+            try validateScope(req, target: destURL)
             let parentDir = destURL.deletingLastPathComponent()
             var isDir: ObjCBool = false
             guard Files.fm.fileExists(atPath: parentDir.path, isDirectory: &isDir), isDir.boolValue else {
                 sendText(fd: fd, status: 409, reason: "Conflict", body: "Parent folder does not exist.")
                 return
             }
-            let existed = Files.fm.fileExists(atPath: destURL.path)
-            if existed && !overwrite {
+            var isFolder: ObjCBool = false
+            let existed = Files.fm.fileExists(atPath: destURL.path, isDirectory: &isFolder)
+            if isFolder.boolValue {
+                sendText(fd: fd, status: 409, reason: "Conflict", body: "A file cannot replace a folder.")
+                return
+            }
+            let approved = existed ? try stamp(destURL) : nil
+            let dav = req.path.hasPrefix("/dav/")
+            if existed && (!overwrite || (!dav && req.query["version"] != approved)) {
                 sendText(fd: fd, status: 412, reason: "Precondition Failed", body: "Destination file already exists.")
                 return
             }
@@ -1467,7 +1537,7 @@ private final class USBHTTPServer: @unchecked Sendable {
             }
 
             let stageURL = parentDir.appendingPathComponent(".NX-usb-\(UUID().uuidString)")
-            let outFD = Darwin.open(stageURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+            let outFD = Darwin.open(stageURL.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
             guard outFD >= 0 else {
                 sendText(fd: fd, status: 500, reason: "Internal Server Error", body: "Could not create staged upload file.")
                 return
@@ -1477,6 +1547,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                 return upload?.isCancelled != true
             })
             let syncOk = Darwin.fsync(outFD) == 0
+            if !syncOk { NXDiagnostics.shared.event("receive_sync_failed", id: operation, code: Int(errno)) }
             Darwin.close(outFD)
             if let failure = USBUploadOutcome.failure(cancelled: upload?.isCancelled == true, written: writeOk, synced: syncOk) {
                 // Nothing is kept. A cancel from the PC is reported as a cancel, not as a broken upload.
@@ -1485,7 +1556,16 @@ private final class USBHTTPServer: @unchecked Sendable {
                 return
             }
 
-            // Atomic replace with backup & rollback so existing files are preserved on failure.
+            defer { try? Files.fm.removeItem(at: stageURL) }
+            try validateScope(req, target: destURL)
+            // Never promote permission for the original file to a different file or folder.
+            var nowFolder: ObjCBool = false
+            let stillExists = Files.fm.fileExists(atPath: destURL.path, isDirectory: &nowFolder)
+            let current = stillExists ? try stamp(destURL) : nil
+            guard !nowFolder.boolValue, current == approved, upload?.isCancelled != true else {
+                sendText(fd: fd, status: 412, reason: "Precondition Failed", body: "The destination changed or the transfer was cancelled.")
+                return
+            }
             if Files.fm.fileExists(atPath: destURL.path) {
                 if !overwrite {
                     try? Files.fm.removeItem(at: stageURL)
@@ -1496,6 +1576,9 @@ private final class USBHTTPServer: @unchecked Sendable {
                 do {
                     try Files.fm.moveItem(at: destURL, to: backupURL)
                     do {
+                        guard (try backupURL.resourceValues(forKeys: [.isRegularFileKey])).isRegularFile == true else {
+                            throw ExplorerError("A file cannot replace a folder.")
+                        }
                         try Files.fm.moveItem(at: stageURL, to: destURL)
                         try? Files.fm.removeItem(at: backupURL)
                     } catch {
@@ -1527,8 +1610,14 @@ private final class USBHTTPServer: @unchecked Sendable {
                 sendText(fd: fd, status: 403, reason: "Forbidden", body: "Invalid folder path.")
                 return
             }
-            _ = keep
-            if Files.fm.fileExists(atPath: url.path) {
+            defer { withExtendedLifetime(keep) {} }
+            try validateScope(req, target: url)
+            var directory: ObjCBool = false
+            if Files.fm.fileExists(atPath: url.path, isDirectory: &directory) {
+                guard directory.boolValue else {
+                    sendText(fd: fd, status: 412, reason: "Precondition Failed", body: "A file blocks the folder.")
+                    return
+                }
                 sendText(fd: fd, status: 409, reason: "Conflict", body: "Folder already exists.")
                 return
             }
@@ -1543,10 +1632,10 @@ private final class USBHTTPServer: @unchecked Sendable {
         let rootID = req.query["root"] ?? "app_files"
         let fromPath = req.query["from"] ?? ""
         let toPath = req.query["to"] ?? ""
-        performMove(fd: fd, rootID: rootID, fromPath: fromPath, toPath: toPath, overwrite: false)
+        performMove(fd: fd, rootID: rootID, fromPath: fromPath, toPath: toPath, overwrite: false, version: req.query["version"])
     }
 
-    private func performMove(fd: Int32, rootID: String, fromPath: String, toPath: String, overwrite: Bool) {
+    private func performMove(fd: Int32, rootID: String, fromPath: String, toPath: String, overwrite: Bool, version: String? = nil) {
         do {
             let srcTarget = try resolveTarget(rootID: rootID, logicalPath: fromPath)
             let dstTarget = try resolveTarget(rootID: rootID, logicalPath: toPath)
@@ -1556,10 +1645,15 @@ private final class USBHTTPServer: @unchecked Sendable {
                 sendText(fd: fd, status: 403, reason: "Forbidden", body: "Cannot rename root location.")
                 return
             }
-            _ = (keep1, keep2)
+            defer { withExtendedLifetime((keep1, keep2)) {} }
             guard Files.fm.fileExists(atPath: srcURL.path) else {
                 sendText(fd: fd, status: 404, reason: "Not Found", body: "Source item not found.")
                 return
+            }
+            if let version {
+                guard try stamp(srcURL) == version, srcURL.deletingLastPathComponent().standardizedFileURL.path == dstURL.deletingLastPathComponent().standardizedFileURL.path else {
+                    throw ExplorerError("The item changed. Refresh the folder.")
+                }
             }
             if srcNorm == dstNorm {
                 sendJSON(fd: fd, status: 200, object: ["ok": true])
@@ -1613,10 +1707,15 @@ private final class USBHTTPServer: @unchecked Sendable {
                 sendText(fd: fd, status: 403, reason: "Forbidden", body: "Cannot delete root location.")
                 return
             }
-            _ = keep
+            defer { withExtendedLifetime(keep) {} }
             guard Files.fm.fileExists(atPath: url.path) else {
                 sendText(fd: fd, status: 404, reason: "Not Found", body: "Item not found.")
                 return
+            }
+            if let version = req.query["version"] {
+                guard try stamp(url) == version else { throw ExplorerError("The item changed. Refresh the folder.") }
+            } else if !req.path.hasPrefix("/dav/") {
+                throw ExplorerError("Refresh with an updated Companion before deleting.")
             }
             try Files.fm.removeItem(at: url)
             sendText(fd: fd, status: 204, reason: "No Content", body: "")
@@ -1684,7 +1783,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                         }
                     }
                 case let .local(url, keep, norm):
-                    _ = keep
+                    defer { withExtendedLifetime(keep) {} }
                     var isDir: ObjCBool = false
                     guard Files.fm.fileExists(atPath: url.path, isDirectory: &isDir) else {
                         sendText(fd: fd, status: 404, reason: "Not Found", body: "Not Found")
@@ -1720,7 +1819,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                     sendText(fd: fd, status: 405, reason: "Method Not Allowed", body: "Directory cannot be downloaded.")
                     return
                 }
-                _ = keep
+                defer { withExtendedLifetime(keep) {} }
                 streamLocalFile(fd: fd, url: url, req: req, headOnly: req.method == "HEAD", asAttachment: false)
             } catch {
                 sendText(fd: fd, status: 404, reason: "Not Found", body: error.localizedDescription)
@@ -1740,7 +1839,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         case "DELETE":
             let syntheticReq = ParsedHTTPRequest(
                 method: "DELETE",
-                path: "/_nx_usb/files/item",
+                path: req.path,
                 query: ["root": rootID, "path": innerPath],
                 headers: req.headers,
                 leftoverBody: Data()
@@ -1976,6 +2075,14 @@ private final class USBHTTPServer: @unchecked Sendable {
         let buf = UnsafeMutableRawPointer.allocate(byteCount: bufSize, alignment: 16)
         defer { buf.deallocate() }
         var remaining = sendLen
+        let began = ProcessInfo.processInfo.systemUptime
+        if !NXDiagnostics.operation.isEmpty { NXDiagnostics.shared.event("send_start", total: sendLen, code: status) }
+        defer {
+            if remaining > 0 || !NXDiagnostics.operation.isEmpty {
+                NXDiagnostics.shared.event(remaining == 0 ? "send_written" : "send_short", bytes: sendLen - remaining, total: sendLen,
+                                           code: status, elapsed: ProcessInfo.processInfo.systemUptime - began)
+            }
+        }
         while remaining > 0 {
             let toRead = Int(min(Int64(bufSize), remaining))
             let n = Darwin.read(fileFD, buf, toRead)
@@ -2000,6 +2107,7 @@ private final class USBHTTPServer: @unchecked Sendable {
     }
 
     private func sendBytes(fd: Int32, status: Int, reason: String, contentType: String, data: Data, extraHeaders: [String: String] = [:]) {
+        if status >= 400 { NXDiagnostics.shared.event("phone_http_error", code: status) }
         var hdr = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(contentType)\r\nContent-Length: \(data.count)\r\nConnection: close\r\n"
         for (k, v) in extraHeaders {
             hdr += "\(k): \(v)\r\n"

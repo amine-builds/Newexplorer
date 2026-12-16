@@ -121,6 +121,7 @@ struct WebDAVCapabilities: Sendable, Equatable {
     var companionVersion: String? = nil
     var serverHostname: String? = nil
     var rootName: String? = nil
+    var rootStamp: String? = nil
     var maxStreams: Int = 1
     var chunkSize: Int = 4 * 1024 * 1024
     var supportsRanges: Bool = false
@@ -793,6 +794,7 @@ final class WebDAVSession: @unchecked Sendable {
 
     func sameServer(as other: WebDAVSession) -> Bool {
         if self === other { return true }
+        guard capabilities.rootStamp == other.capabilities.rootStamp else { return false }
         return baseURLString.caseInsensitiveCompare(other.baseURLString) == .orderedSame
             && auth.kind == other.auth.kind
             && auth.username.caseInsensitiveCompare(other.auth.username) == .orderedSame
@@ -857,6 +859,10 @@ final class WebDAVSession: @unchecked Sendable {
     private func makeRequest(url: URL, method: String, timeout: TimeInterval = 30) -> URLRequest {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.httpMethod = method
+        if let root = capabilities.rootStamp { req.setValue(root, forHTTPHeaderField: "X-NX-Root") }
+        if capabilities.isCompanion, !NXDiagnostics.operation.isEmpty {
+            req.setValue(NXDiagnostics.operation, forHTTPHeaderField: "X-NX-Operation")
+        }
         if let hdr = auth.authorizationHeader {
             req.setValue(hdr, forHTTPHeaderField: "Authorization")
         }
@@ -992,6 +998,7 @@ final class WebDAVSession: @unchecked Sendable {
                 }
                 let err = Self.httpError(for: http, data: data)
                 if attempt < maxAttempts && Self.shouldRetryChunkStatus(http.statusCode) {
+                    NXDiagnostics.shared.event("retry_http", item: attempt, code: http.statusCode)
                     let delay = backoffsNs[min(attempt - 1, backoffsNs.count - 1)]
                     try await Task.sleep(nanoseconds: delay)
                     continue
@@ -1006,6 +1013,7 @@ final class WebDAVSession: @unchecked Sendable {
                     NSLog("NewExplorer: a transfer piece got no data for %.0f s (try %d), asking for it again", Self.pieceIdleTimeout, attempt)
                 }
                 if !disconnected && attempt < maxAttempts && Self.shouldRetryChunkError(error) {
+                    NXDiagnostics.shared.event("retry_io", item: attempt, code: (error as NSError).code)
                     let delay = backoffsNs[min(attempt - 1, backoffsNs.count - 1)]
                     try await Task.sleep(nanoseconds: delay)
                     continue
@@ -1100,6 +1108,7 @@ final class WebDAVSession: @unchecked Sendable {
         let companionFlag = optResp.value(forHTTPHeaderField: "X-NewExplorer-Companion")
         if companionFlag == "1" {
             caps.isCompanion = true
+            caps.rootStamp = optResp.value(forHTTPHeaderField: "X-NX-Root")
             caps.companionVersion = optResp.value(forHTTPHeaderField: "X-NewExplorer-Version")
             let rawFeatures = (optResp.value(forHTTPHeaderField: "X-NewExplorer-Capabilities") ?? "")
                 .split(separator: ",")
@@ -1432,9 +1441,20 @@ final class WebDAVSession: @unchecked Sendable {
         try Self.checkHTTP(http, data: data)
     }
 
-    func remove(atPath path: String) async throws {
+    func revision(at path: String) async throws -> String? {
+        guard capabilities.rootStamp != nil else { return nil }
+        let (data, http) = try await sendData(makeRequest(url: itemURL(forPath: path), method: "HEAD"))
+        try Self.checkHTTP(http, data: data)
+        guard let result = http.value(forHTTPHeaderField: "X-NX-Revision"), !result.isEmpty else {
+            throw ExplorerError("Could not verify the file on the PC.")
+        }
+        return result
+    }
+
+    func remove(atPath path: String, revision: String? = nil) async throws {
         let url = itemURL(forPath: path)
-        let req = makeRequest(url: url, method: "DELETE")
+        var req = makeRequest(url: url, method: "DELETE")
+        if let revision { req.setValue(revision, forHTTPHeaderField: "X-NX-Revision") }
         let (data, http) = try await sendData(req)
         try Self.checkHTTP(http, data: data)
     }
@@ -1474,7 +1494,7 @@ final class WebDAVSession: @unchecked Sendable {
         let url = itemURL(forPath: path)
         let req = makeRequest(url: url, method: "GET", timeout: 120)
         let taskHolder = TaskBox<URLSessionDataTask>()
-        let (_, bytesWritten) = try await withTaskCancellationHandler {
+        let (response, bytesWritten) = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(HTTPURLResponse, Int64), Error>) in
                 let created: URLSessionDataTask? = sessionLock.withLock {
                     guard !isDisconnected else { return nil }
@@ -1499,6 +1519,9 @@ final class WebDAVSession: @unchecked Sendable {
             taskHolder.get()?.cancel()
         }
         let elapsed = max(ProcessInfo.processInfo.systemUptime - started, 0.0001)
+        if response.expectedContentLength >= 0 && bytesWritten != response.expectedContentLength {
+            throw ExplorerError("Incomplete download. The source has been kept.")
+        }
         trace?(String(format: "engine=webdav-standard (1 stream), bytes=%lld, total=%.3fs", bytesWritten, elapsed))
     }
 
@@ -1506,6 +1529,8 @@ final class WebDAVSession: @unchecked Sendable {
                                   meter: TransferMeter?,
                                   trace: (@Sendable (String) -> Void)?) async throws {
         let started = ProcessInfo.processInfo.systemUptime
+        let version = try await revision(at: path)
+        NXDiagnostics.shared.event("range_begin", total: totalSize)
         let streamCount = max(2, min(capabilities.maxStreams, 6))
         let minChunk = 1_048_576
         let maxChunk = 4_194_304
@@ -1548,10 +1573,18 @@ final class WebDAVSession: @unchecked Sendable {
                                     // Build 58: a piece that gets no data for 12 s is dropped and asked for
                                     // again (it used to wait 35 s, shown as "Waiting for data…").
                                     var r = self.makeRequest(url: url, method: "GET", timeout: Self.pieceIdleTimeout)
+                                    if let version { r.setValue(version, forHTTPHeaderField: "X-NX-Revision") }
                                     r.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
                                     return r
                                 }
                                 let (chunkData, http) = try await self.sendData(req)
+                                if (200...206).contains(http.statusCode) {
+                                    guard http.statusCode == 206,
+                                          http.value(forHTTPHeaderField: "Content-Range") == "bytes \(start)-\(end)/\(totalSize)",
+                                          version == nil || http.value(forHTTPHeaderField: "X-NX-Revision") == version else {
+                                        throw ExplorerError("The requested range or file changed. No file was published.")
+                                    }
+                                }
                                 if (200...206).contains(http.statusCode) && chunkData.count != expectedLen {
                                     throw URLError(.networkConnectionLost)
                                 }
@@ -1567,7 +1600,10 @@ final class WebDAVSession: @unchecked Sendable {
                 }
                 try await group.waitForAll()
             }
-            Darwin.fsync(fd)
+            if let version {
+                guard try await revision(at: path) == version else { throw ExplorerError("The source changed during download.") }
+            }
+            guard Darwin.fsync(fd) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             Darwin.close(fd)
             let elapsed = max(ProcessInfo.processInfo.systemUptime - started, 0.0001)
             trace?(String(
@@ -1763,6 +1799,7 @@ final class WebDAVSession: @unchecked Sendable {
         try Self.checkHTTP(initHTTP, data: initData)
         let initInfo = try JSONDecoder().decode(CompanionUploadInitJSON.self, from: initData)
 
+        NXDiagnostics.shared.event("upload_begin", total: fileSize)
         let uploadID = initInfo.id
         let minUploadChunk = 524_288
         let maxUploadChunk = 8_388_608
@@ -1834,18 +1871,26 @@ final class WebDAVSession: @unchecked Sendable {
             var commitReq = makeRequest(url: companionAPIURL("upload/\(uploadID)/commit"), method: "POST", timeout: 600)
             commitReq.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
             commitReq.httpBody = try JSONSerialization.data(withJSONObject: ["sha256": digestHex])
-            let (commitData, commitHTTP) = try await sendData(commitReq)
-            try Self.checkHTTP(commitHTTP, data: commitData)
-            let commitInfo = try JSONDecoder().decode(CompanionUploadCommitJSON.self, from: commitData)
-            guard commitInfo.ok && commitInfo.size == fileSize else {
-                throw ExplorerError("Companion upload commit verification failed.")
+            NXDiagnostics.shared.event("commit_requested", total: fileSize)
+            let commitData: Data
+            let commitHTTP: HTTPURLResponse
+            do { (commitData, commitHTTP) = try await sendData(commitReq) }
+            catch {
+                NXDiagnostics.shared.event("commit_unknown", total: fileSize, code: (error as NSError).code)
+                throw TransferUncertain()
             }
+            try Self.checkHTTP(commitHTTP, data: commitData)
+            guard let commitInfo = try? JSONDecoder().decode(CompanionUploadCommitJSON.self, from: commitData),
+                  commitInfo.ok, commitInfo.size == fileSize else { throw TransferUncertain() }
+            NXDiagnostics.shared.event("committed", bytes: fileSize)
 
             let elapsed = max(ProcessInfo.processInfo.systemUptime - started, 0.0001)
             trace?(String(
                 format: "engine=webdav-companion (%d streams, %d chunks), chunk=%d, bytes=%lld, sha256=ok, total=%.3fs",
                 min(maxStreams, max(chunkCount, 1)), chunkCount, chunkSize, fileSize, elapsed
             ))
+        } catch is TransferUncertain {
+            throw TransferUncertain()
         } catch {
             await abortRemote()
             if meter?.isCancelled == true { throw CancellationError() }

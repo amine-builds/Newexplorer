@@ -405,6 +405,12 @@ final class PhoneWiFiLink: @unchecked Sendable {
         if case .ready = lastState, case .ready = state { return }
         // A failure message stays until a connection succeeds.
         if case .failed = lastState, state == .connecting { return }
+        switch state {
+        case .off: NXDiagnostics.shared.event("wifi_off")
+        case .connecting: NXDiagnostics.shared.event("wifi_connecting")
+        case .ready: NXDiagnostics.shared.event("wifi_ready")
+        case .failed: NXDiagnostics.shared.event("wifi_failed", item: failures)
+        }
         lastState = state
         onState(state)
     }
