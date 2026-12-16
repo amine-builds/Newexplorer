@@ -133,6 +133,7 @@ enum BatchRenameExecutor {
         let changes = pairs.filter { $0.entry.name != $0.target }
         guard !changes.isEmpty else { return 0 }
 
+        var published = 0
         var staged: [(original: Entry, tempName: String, target: String)] = []
         do {
             for item in changes {
@@ -145,15 +146,28 @@ enum BatchRenameExecutor {
                                       bytes: item.original.bytes, date: item.original.date,
                                       placeRole: item.original.placeRole)
                 try await FileActions.perform(.rename(tempEntry, item.target), at: location)
+                published += 1
             }
             return changes.count
         } catch {
-            // Roll back any items still sitting at temporary staging names so nothing is lost.
-            for item in staged {
+            // Vacate all final names before restoring the originals, including cycles.
+            var incomplete = false
+            for item in staged.prefix(published).reversed() {
+                let final = Entry(id: item.target, name: item.target, isFolder: item.original.isFolder,
+                                  bytes: item.original.bytes, date: item.original.date, placeRole: item.original.placeRole)
+                do { try await FileActions.perform(.rename(final, item.tempName), at: location) }
+                catch { incomplete = true }
+            }
+            for item in staged.reversed() {
                 let tempEntry = Entry(id: item.tempName, name: item.tempName, isFolder: item.original.isFolder,
                                       bytes: item.original.bytes, date: item.original.date,
                                       placeRole: item.original.placeRole)
-                _ = try? await FileActions.perform(.rename(tempEntry, item.original.name), at: location)
+                do { try await FileActions.perform(.rename(tempEntry, item.original.name), at: location) }
+                catch { incomplete = true }
+            }
+            if incomplete {
+                NXDiagnostics.shared.event("rename_recovery_needed", item: published)
+                throw ExplorerError("Rename stopped. Some items need recovery. Keep all .NX-rename- files.")
             }
             throw error
         }

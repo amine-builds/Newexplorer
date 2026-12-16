@@ -112,17 +112,50 @@ enum Files {
             throw ExplorerError("Unsupported file type.")
         }
     }
+    // Before a copy-then-delete move, account for every source entry, including hidden files.
+    // Reject anything the copy worker would omit or merge.
+    static func moveSnapshot(_ root: URL, meter: TransferMeter) throws -> [String: String] {
+        var result = [String: String]()
+        func visit(_ url: URL, _ key: String, _ depth: Int) throws {
+            try meter.check()
+            guard depth <= 128 else { throw ExplorerError("Folder nesting is too deep for a safe move.") }
+            let attrs = try fm.attributesOfItem(atPath: url.path)
+            guard let kind = attrs[.type] as? FileAttributeType, kind == .typeRegular || kind == .typeDirectory,
+                  let inode = attrs[.systemFileNumber] as? NSNumber, let time = attrs[.modificationDate] as? Date else {
+                throw ExplorerError("This item cannot be verified for a move. The original was kept.")
+            }
+            let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+            result[key] = "\(inode)|\(time.timeIntervalSince1970.bitPattern)|\(size)"
+            if kind == .typeDirectory {
+                var seen = Set<String>()
+                for child in try fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) {
+                    let n = child.lastPathComponent
+                    guard !n.hasPrefix(".NX-"), Directory.cloudStubName(n) == nil, seen.insert(n.lowercased()).inserted else {
+                        throw ExplorerError("This folder has hidden transfer items, cloud placeholders or conflicting names. The original was kept.")
+                    }
+                    try visit(child, key + "/" + n, depth + 1)
+                }
+            }
+        }
+        try visit(root, "", 0)
+        return result
+    }
+
     static func streamCopy(_ source: URL, to target: URL, meter: TransferMeter?) throws {
         guard fm.createFile(atPath: target.path, contents: nil) else { throw ExplorerError("Couldn’t create “\(target.lastPathComponent)”.") }
         let input = try FileHandle(forReadingFrom: source)
         defer { try? input.close() }
         let output = try FileHandle(forWritingTo: target)
         defer { try? output.close() }
+        let expected = try input.seekToEnd()
+        try input.seek(toOffset: 0)
         while let chunk = try input.read(upToCount: 4 << 20), !chunk.isEmpty {
             try meter?.check()
             try output.write(contentsOf: chunk)
             meter?.add(Int64(chunk.count))
         }
+        guard try output.offset() == expected else { throw ExplorerError("The source changed during the copy.") }
+        try output.synchronize()
         if let date = try? source.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate {
             var values = URLResourceValues()
             values.contentModificationDate = date
@@ -182,6 +215,9 @@ enum Files {
     static func place(_ item: URL, at final: URL, replacing: Bool) throws {
         guard fm.fileExists(atPath: final.path) else { try fm.moveItem(at: item, to: final); return }
         guard replacing else { throw ExplorerError("“\(final.lastPathComponent)” already exists. Choose a different folder.") }
+        let oldKind = try final.resourceValues(forKeys: [.isDirectoryKey]).isDirectory
+        let newKind = try item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory
+        guard let oldKind, let newKind, oldKind == newKind else { throw ExplorerError("A file and folder cannot replace one another.") }
         let aside = final.deletingLastPathComponent().appendingPathComponent(".NX-old-" + UUID().uuidString)
         try fm.moveItem(at: final, to: aside)
         do { try fm.moveItem(at: item, to: final) } catch {
@@ -224,11 +260,19 @@ enum Files {
         if let coordination { throw coordination }
         if let failure { throw failure }
     }
-    static func remove(_ url: URL) throws {
+    static func remove(_ url: URL, ifUnchanged snapshot: [String:String]? = nil, meter: TransferMeter? = nil) throws {
         var coordination: NSError?
         var failure: Error?
         NSFileCoordinator().coordinate(writingItemAt: url, options: .forDeleting, error: &coordination) { item in
-            do { try fm.removeItem(at: item) } catch { failure = error }
+            do {
+                if let snapshot, let meter {
+                    guard try moveSnapshot(item, meter: meter) == snapshot else {
+                        throw ExplorerError("The source changed. The copy was saved and the original kept.")
+                    }
+                    try meter.check()
+                }
+                try fm.removeItem(at: item)
+            } catch { failure = error }
         }
         if let coordination { throw coordination }
         if let failure { throw failure }

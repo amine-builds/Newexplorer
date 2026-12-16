@@ -25,6 +25,8 @@ final class BackgroundOpCenter: ObservableObject {
         self.cancelling = false
         self.cancelAction = onCancel
         let wake = ScreenWakeLock.shared.acquire()
+        let op = NXDiagnostics.newID()
+        NXDiagnostics.shared.event("background_start", id: op)
         activeTask = Task { [weak self] in
             defer {
                 ScreenWakeLock.shared.release(wake)
@@ -38,10 +40,13 @@ final class BackgroundOpCenter: ObservableObject {
             }
             do {
                 try await work()
+                NXDiagnostics.shared.event(Task.isCancelled ? "background_cancelled" : "background_done", id: op)
                 guard !Task.isCancelled else { return }
                 onSuccess()
             } catch is CancellationError {
+                NXDiagnostics.shared.event("background_cancelled", id: op)
             } catch {
+                NXDiagnostics.shared.event("background_error", id: op, code: (error as NSError).code)
                 if !Task.isCancelled {
                     onFailure(error.localizedDescription)
                 }

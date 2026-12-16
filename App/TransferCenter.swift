@@ -244,6 +244,8 @@ final class TransferCenter: ObservableObject {
     private var total: Int64?
     private var rate = TransferRate()
     private var verb = ""
+    private var diagnosticID = ""
+    private var lastSample: TimeInterval = 0
     private var companionProgress: CompanionProgressReporter?
 
     // homes gives the folder of items found by a search inside subfolders; other items come from origin.
@@ -262,6 +264,10 @@ final class TransferCenter: ObservableObject {
             return
         }
         running = true
+        let operation = NXDiagnostics.newID()
+        diagnosticID = operation
+        lastSample = ProcessInfo.processInfo.systemUptime
+        NXDiagnostics.shared.event(move ? "move_prepare" : "copy_prepare", id: operation, item: items.count)
         let wakeToken = ScreenWakeLock.shared.acquire()
         always = nil
         promptStartedAt = nil
@@ -312,7 +318,10 @@ final class TransferCenter: ObservableObject {
                     await self?.ask(name, place: place, more: more) ?? .stop
                 })
                 do {
-                    if try await Transfer.run(item, from: homes[item.id] ?? origin, to: destination, move: move, hooks: hooks) { report.done += 1 }
+                    let moved = try await NXDiagnostics.$operation.withValue(operation) {
+                        try await Transfer.run(item, from: homes[item.id] ?? origin, to: destination, move: move, hooks: hooks)
+                    }
+                    if moved { report.done += 1 }
                     else { report.skipped += 1 }
                     report.finished = index + 1
                     // Skipped items and metadata-only moves do not contribute transferred bytes.
@@ -325,7 +334,10 @@ final class TransferCenter: ObservableObject {
                     else { report.stopped = true }
                     break
                 } catch {
-                    if meter.isCancelled || error is CancellationError { report.cancelled = true }
+                    NXDiagnostics.shared.event("transfer_error", id: operation, bytes: meter.bytes, total: total ?? -1,
+                                               item: index + 1, code: (error as NSError).code)
+                    if error is TransferUncertain { report.failure = error.localizedDescription }
+                    else if meter.isCancelled || error is CancellationError { report.cancelled = true }
                     else { report.failure = error.localizedDescription }
                     break
                 }
@@ -342,6 +354,8 @@ final class TransferCenter: ObservableObject {
             prompt = nil
             let terminal = report.cancelled || report.stopped ? "cancelled" : report.failure == nil ? "done" : "failed"
             companionProgress?.submit(name: items[min(position, items.count - 1)].name, index: position + 1, count: items.count, bytes: meter.bytes, total: total, speed: nil, state: terminal, force: true)
+            NXDiagnostics.shared.event(terminal == "done" ? "done" : (terminal == "cancelled" ? "cancelled" : "failed"),
+                                       id: operation, bytes: report.bytes, total: total ?? -1, item: report.done, elapsed: report.elapsed)
             companionProgress = nil
             running = false
             timing = ""
@@ -361,6 +375,7 @@ final class TransferCenter: ObservableObject {
 
     func cancel(origin: CancelOrigin = .user) {
         guard running else { return }
+        NXDiagnostics.shared.event("cancel_requested", id: diagnosticID, bytes: meter.bytes, total: total ?? -1)
         logger.notice("Cancellation requested: \(origin.rawValue, privacy: .public)")
         if origin == .system {
             // Do not immediately start more background work after the OS stopped this job.
@@ -405,6 +420,10 @@ final class TransferCenter: ObservableObject {
         title = items.count == 1 ? "\(verb) \(name)" : "\(verb) \(position + 1) of \(items.count) · \(name)"
         let bytes = meter.bytes
         let now = ProcessInfo.processInfo.systemUptime
+        if now - lastSample >= 5 {
+            lastSample = now
+            NXDiagnostics.shared.event(prompt != nil ? "conflict" : "progress", id: diagnosticID, bytes: bytes, total: total ?? -1, item: position+1)
+        }
         if prompt != nil {
             rate.reset(bytes: bytes, now: now)
             timing = "Waiting for your choice"

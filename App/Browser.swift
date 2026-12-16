@@ -707,6 +707,7 @@ final class Pane: ObservableObject {
 
 @main
 struct NewexplorerApp: App {
+    init() { NXDiagnostics.shared.event("launch") }
     var body: some Scene { WindowGroup { ExplorerView() } }
 }
 
@@ -720,6 +721,7 @@ struct ExplorerView: View {
     @State private var workingWakeToken: UUID?
     @State private var showingSFTP = false
     @State private var showingUSB = false
+    @State private var diagnosticsFile: SharedFile?
     @State private var choosingBackground = false
     @ObservedObject private var appBackground = AppBackground.shared
     @StateObject private var transfers = TransferCenter()
@@ -805,6 +807,13 @@ struct ExplorerView: View {
                             }
                         }
                         .accessibilityIdentifier("background-menu")
+                        Button("Export diagnostics…") {
+                            Task {
+                                NXDiagnostics.shared.event("export_requested")
+                                do { diagnosticsFile = SharedFile(url: try await NXDiagnostics.shared.export()) }
+                                catch { notice = "Could not save diagnostics. Check storage and try again." }
+                            }
+                        }.accessibilityIdentifier("export-diagnostics")
                         Button("Quick SFTP transfer…") { showingSFTP = true }
                         Button("Clear temporary transfer files") {
                             working = true
@@ -971,6 +980,7 @@ struct ExplorerView: View {
         .alert("NewExplorer", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
             Button("OK") { notice = nil }
         } message: { Text(notice ?? "") }
+        .sheet(item: $diagnosticsFile) { file in ActivityView(items: [file.url]) }
         .sheet(item: $reportSession) { session in
             ReportView(session: session, otherPane: reportOtherPane ?? second, transfers: transfers) {
                 await reloadScannedPanes(for: session.roots)
