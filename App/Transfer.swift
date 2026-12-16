@@ -69,6 +69,50 @@ struct TransferHooks {
     var meter = TransferMeter()
     // Asked when the name already exists. Without it the copy fails, as a single Paste did before.
     var resolve: (@MainActor (String) async -> ConflictChoice)?
+    // Asked instead of `resolve` for a file clash on a PC running NewExplorer, so the question can leave
+    // Replace out and say why. Without it `resolve` is asked, and a Replace that can't be done stops.
+    var resolveClash: (@MainActor (ClashQuestion) async -> ConflictChoice)?
+    // Replace all: the revision this final name had when Replace all was chosen, or nil when the name
+    // wasn't approved then. Never refreshed after the choice.
+    var approvedRevision: (@MainActor (String) -> String?)?
+}
+
+// A name clash in a folder on the PC.
+struct ClashQuestion: Sendable, Equatable {
+    let name: String
+    // Why Replace isn't offered for this name; nil when it is.
+    var replaceUnavailable: String?
+}
+
+// What the destination held for one final name when Replace all was offered.
+enum ReplaceBaselineState: Sendable, Equatable {
+    case file(revision: String)
+    case absent
+    case unverifiable
+}
+
+// The checks behind earlier Replace all offers in one transfer, reused by later questions so the folder
+// isn't listed again and no name is checked twice. A name the transfer has since written is marked
+// unverifiable. A Replace all that was already chosen keeps its own copy and never sees later changes.
+struct ReplaceBaselineMemo {
+    // Whether the destination was listed; `rows` stays nil when the listing failed.
+    var listed = false
+    // Final name to "is a folder", from the listing.
+    var rows: [String: Bool]?
+    // Item id to its final name; nil when it has none.
+    var names: [String: String?] = [:]
+    var probes: [String: ReplaceBaselineState] = [:]
+
+    mutating func written(_ id: String) {
+        guard case let name?? = names[id] else { return }
+        touched(name)
+    }
+
+    // A name the transfer is about to write or has written: later questions never approve it in advance.
+    mutating func touched(_ name: String) {
+        probes[name] = .unverifiable
+        if rows != nil, rows?[name] == nil { rows?[name] = false }
+    }
 }
 
 struct TransferUncertain: LocalizedError {
@@ -439,11 +483,65 @@ enum Transfer {
             sameServerItem = here
         }
         let existingRows = try await session.entries(path)
-        let existing = existingRows.map(\.name)
+        let existing = Set(existingRows.map(\.name))
         func taken(_ candidate: String) -> Bool { existing.contains(candidate) }
         var name = wanted
         var replacing = false
-        if taken(wanted) {
+        var approved: String?
+        // A file going to a PC running NewExplorer: Replace is bound to the file the person saw.
+        // Same-server moves and folders keep their own backup renames.
+        let guarded = !entry.isFolder && !(move && sameServerItem != nil) && session.capabilities.isCompanion
+        if guarded {
+            let pinned = await hooks.approvedRevision?(wanted)
+            var question: ClashQuestion?
+            var current: String?
+            if !session.capabilities.supportsDestRevision {
+                if taken(wanted) {
+                    question = ClashQuestion(name: wanted, replaceUnavailable:
+                        "Replace is off because NewExplorer on the PC needs an update before it can check that “\(wanted)” hasn’t changed.")
+                }
+            } else if taken(wanted) || pinned != nil {
+                try hooks.meter.check()
+                // Only a real 404 means nothing is there; anything else can't be verified.
+                let probe = try? await session.destinationRevision(at: session.child(path, wanted))
+                try hooks.meter.check()
+                if let pinned {
+                    // Replace all approved this file: it must still be the very same file.
+                    guard case let .file(revision)? = probe, revision.caseInsensitiveCompare(pinned) == .orderedSame else {
+                        NXDiagnostics.shared.event("replace_refused_before_upload")
+                        throw ReplaceRefused(name: wanted)
+                    }
+                    replacing = true
+                    approved = pinned
+                } else {
+                    switch probe {
+                    case let .file(revision)?:
+                        current = revision
+                        question = ClashQuestion(name: wanted)
+                    case .missing?:
+                        break // gone before the question: a create-only upload that never replaces
+                    case nil:
+                        let folder = existingRows.contains { $0.name == wanted && $0.isFolder }
+                        question = ClashQuestion(name: wanted, replaceUnavailable: folder
+                            ? "A folder named “\(wanted)” is already there, so a file can’t replace it."
+                            : "NewExplorer couldn’t check “\(wanted)” on the PC, so Replace is off for it.")
+                    }
+                }
+            }
+            if let question {
+                switch try await clash(hooks, question) {
+                case .replace:
+                    replacing = true
+                    approved = current
+                case .keepBoth: name = Files.uniqueName(wanted, isFolder: entry.isFolder, taken: taken)
+                case .skip: return false
+                case .stop: throw TransferStopped()
+                }
+            }
+            if replacing && session.capabilities.supportsDestRevision && approved == nil {
+                throw ExplorerError("Could not verify the file on the PC.")
+            }
+        } else if taken(wanted) {
             switch try await ask(hooks, wanted) {
             case .replace:
                 if existingRows.contains(where: { $0.name.caseInsensitiveCompare(wanted) == .orderedSame && $0.isFolder != entry.isFolder }) {
@@ -455,6 +553,8 @@ enum Transfer {
             case .stop: throw TransferStopped()
             }
         }
+        // Fixed from here: the name and the revision the person approved are never refreshed.
+        let approvedRevision = replacing ? approved : nil
         let finalPath = session.child(path, name)
         if replacing, let sameServerItem {
             if WebDAVSession.samePath(sameServerItem, finalPath) { return false }
@@ -495,10 +595,63 @@ enum Transfer {
             local = try await produce(entry, from: origin, into: temporary, as: name, meter: hooks.meter.cancellationOnly())
         }
         try await withExtendedLifetimeAsync(origin) {
-            try await uploadWebDAV(local, session: session, path: finalPath, replacing: replacing, meter: hooks.meter)
+            try await uploadWebDAV(local, session: session, path: finalPath, replacing: replacing, meter: hooks.meter,
+                                   expectedRevision: approvedRevision)
         }
         if move { try await removeSource(entry, origin, meter: hooks.meter) }
         return true
+    }
+
+    // The destination revisions for Replace all, recorded before a question that offers it.
+    // nil when the destination doesn't check revisions (other servers keep their behaviour), or when
+    // the transfer was cancelled: no lookup starts after Cancel. `memo` keeps the listing and the checks
+    // for the next question, so a name is listed and checked at most once per transfer.
+    static func replaceBaseline(_ items: [(Entry, Location)], to destination: Location, meter: TransferMeter,
+                                memo: inout ReplaceBaselineMemo) async -> [String: ReplaceBaselineState]? {
+        guard case let .webdav(session, path) = destination,
+              session.capabilities.isCompanion, session.capabilities.supportsDestRevision else { return nil }
+        if meter.isCancelled { return nil }
+        if !memo.listed {
+            let listing = try? await session.entries(path)
+            if meter.isCancelled { return nil }
+            memo.listed = true
+            // Indexed by name; a name listed twice keeps its first row, as the earlier search did.
+            memo.rows = listing.map { rows in
+                var byName: [String: Bool] = [:]
+                for row in rows where byName[row.name] == nil { byName[row.name] = row.isFolder }
+                return byName
+            }
+        }
+        // No listing: nothing is approved, so every clash gets its own question.
+        guard let rows = memo.rows else { return [:] }
+        var result: [String: ReplaceBaselineState] = [:]
+        for (entry, origin) in items where !entry.isFolder {
+            if meter.isCancelled { return nil }
+            let name: String
+            if let known = memo.names[entry.id] {
+                guard let known else { continue }
+                name = known
+            } else {
+                let raw = try? await finalName(entry, from: origin)
+                let safe = raw.flatMap { try? safeName($0) }
+                memo.names[entry.id] = .some(safe)
+                if meter.isCancelled { return nil }
+                guard let safe else { continue }
+                name = safe
+            }
+            // Two items with one final name: neither is approved in advance.
+            guard result[name] == nil else { result[name] = .unverifiable; continue }
+            guard let isFolder = rows[name] else { result[name] = .absent; continue }
+            if isFolder { result[name] = .unverifiable; continue }
+            if let known = memo.probes[name] { result[name] = known; continue }
+            let probe = try? await session.destinationRevision(at: session.child(path, name))
+            if meter.isCancelled { return nil }
+            let state: ReplaceBaselineState
+            if case let .file(revision)? = probe { state = .file(revision: revision) } else { state = .unverifiable }
+            memo.probes[name] = state
+            result[name] = state
+        }
+        return result
     }
 
     private static func toPhotos(_ entry: Entry, from origin: Location, folder: PhotoFolder?, move: Bool, hooks: TransferHooks) async throws {
@@ -613,6 +766,14 @@ enum Transfer {
         return await resolve(name)
     }
 
+    private static func clash(_ hooks: TransferHooks, _ question: ClashQuestion) async throws -> ConflictChoice {
+        let choice: ConflictChoice
+        if let resolveClash = hooks.resolveClash { choice = await resolveClash(question) }
+        else { choice = try await ask(hooks, question.name) }
+        if choice == .replace, let reason = question.replaceUnavailable { throw ExplorerError(reason) }
+        return choice
+    }
+
     private static func withExtendedLifetimeAsync<T>(_ value: T, _ body: () async throws -> Void) async throws {
         defer { withExtendedLifetime(value) {} }
         try await body()
@@ -713,7 +874,8 @@ enum Transfer {
         }
     }
 
-    private static func uploadWebDAV(_ url: URL, session: WebDAVSession, path: String, replacing: Bool, meter: TransferMeter, isRoot: Bool = true) async throws {
+    private static func uploadWebDAV(_ url: URL, session: WebDAVSession, path: String, replacing: Bool, meter: TransferMeter, isRoot: Bool = true,
+                                     expectedRevision: String? = nil) async throws {
         try meter.check()
         let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey, .ubiquitousItemDownloadingStatusKey]
         let rawName = url.lastPathComponent
@@ -723,7 +885,8 @@ enum Transfer {
                 try? Files.fm.startDownloadingUbiquitousItem(at: realURL)
                 try Files.read(realURL) { _ in }
             }.value
-            try await uploadWebDAV(realURL, session: session, path: path, replacing: replacing, meter: meter, isRoot: isRoot)
+            try await uploadWebDAV(realURL, session: session, path: path, replacing: replacing, meter: meter, isRoot: isRoot,
+                                   expectedRevision: expectedRevision)
             return
         }
         let info = try url.resourceValues(forKeys: keys)
@@ -732,6 +895,7 @@ enum Transfer {
             return
         }
         if info.isDirectory == true {
+            if expectedRevision != nil { throw ExplorerError("A file and folder cannot replace one another.") }
             if replacing && isRoot {
                 let parent = (WebDAVSession.normalizePath(path) as NSString).deletingLastPathComponent
                 let stage = session.child(parent.isEmpty ? "/" : parent, ".NX-dir-" + UUID().uuidString)
@@ -771,7 +935,9 @@ enum Transfer {
                     try Files.read(url) { _ in }
                 }.value
             }
-            try await session.uploadFile(at: url, toPath: path, replacing: replacing, meter: meter)
+            // A Companion transfer reports a lost final reply as unknown and keeps the source.
+            try await session.uploadFile(at: url, toPath: path, replacing: replacing, meter: meter,
+                                         expectedRevision: isRoot ? expectedRevision : nil, reportsUnknownMove: true)
         } else if isRoot {
             throw ExplorerError("Unsupported file type.")
         }

@@ -4,6 +4,16 @@
 
 ## Version history
 
+### 2.0.73 (build 73)
+
+Use the iPhone app and Windows Companion together. Earlier builds could overwrite a PC edit made while the iPhone was asking whether to replace a file. On a Move, the iPhone could then delete its own copy.
+
+- Both upload methods now check the PC file against the version recorded before the prompt. If the check fails, the iPhone keeps the source. Check both locations before retrying after a lost final reply.
+- Replace All records individual file revisions. New conflicts need a decision. Folders and moves within the PC ask separately. Cancel stops further revision checks.
+- If the Companion cannot verify a file, choose Keep Both, Skip or Stop. Update the PC app to enable protected Replace. Third-party WebDAV and editor saves keep their existing behavior.
+
+Use disposable files for testing. A same-size edit with unchanged timestamps can escape detection on Windows, and a narrow race remains between the final check and rename. Folder recovery and remote text editing are outside this change.
+
 ### 2.0.72 (build 72)
 
 Install both test builds together. Refresh stale listings before retrying an operation. A changed destination can now stop a transfer. A copied remote folder whose contents cannot be verified stays at the source. Check both copies before removing anything.

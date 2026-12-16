@@ -135,6 +135,9 @@ struct WebDAVCapabilities: Sendable, Equatable {
     var supportsThumbnails: Bool = false
     /// The PC Companion takes a newer version of itself over the USB cable (`/_nx/v1/companion/update`).
     var supportsSelfUpdate: Bool = false
+    /// The PC refuses a Replace when the file changed after it was approved (`dest-revision`:
+    /// MOVE `X-NX-Dest-Revision` and upload/init `revision`). Older Companions don't offer it.
+    var supportsDestRevision: Bool = false
 
     var summaryText: String {
         if isCompanion {
@@ -681,6 +684,16 @@ private struct CompanionUploadInitJSON: Decodable {
     let max_streams: Int?
 }
 
+/// The PC refused a Replace because the file there changed after the person chose Replace
+/// (HTTP 409/412 with `X-NX-Refusal: destination-changed`). Nothing was replaced; the source is kept.
+struct ReplaceRefused: LocalizedError, Equatable {
+    var name: String?
+    var errorDescription: String? {
+        if let name { return "“\(name)” changed on the PC after you chose Replace. Nothing was replaced." }
+        return "The file changed on the PC after you chose Replace. Nothing was replaced."
+    }
+}
+
 private struct CompanionUploadCommitJSON: Decodable {
     let ok: Bool
     let size: Int64
@@ -1023,9 +1036,34 @@ final class WebDAVSession: @unchecked Sendable {
         }
     }
 
+    /// The Companion's comma-separated feature list from OPTIONS `X-NewExplorer-Capabilities`.
+    /// Unknown names are kept and simply never asked about.
+    static func companionFeatures(_ header: String?) -> Set<String> {
+        Set((header ?? "").split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+            .filter { !$0.isEmpty })
+    }
+
+    /// A revision as the Companion sends it in `X-NX-Revision`: exactly 64 hex digits.
+    static func isRevision(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 70) || ($0 >= 97 && $0 <= 102) }
+    }
+
+    /// Why the Companion refused a request, from its `X-NX-Refusal` header (never from the text).
+    static func refusal(of response: HTTPURLResponse) -> String? {
+        guard response.statusCode == 409 || response.statusCode == 412 else { return nil }
+        return response.value(forHTTPHeaderField: "X-NX-Refusal")?
+            .trimmingCharacters(in: .whitespaces).lowercased()
+    }
+
     static func httpError(for response: HTTPURLResponse, data: Data? = nil) -> Error {
         let body = data.flatMap { String(data: $0, encoding: .utf8) }?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        switch refusal(of: response) {
+        case "destination-changed": return ReplaceRefused(name: nil)
+        case "root-changed": return ExplorerError("Shared folder changed. Reconnect to the PC.")
+        default: break
+        }
         switch response.statusCode {
         case 401:
             return ExplorerError("Authentication failed (401). Check your token or username and password.")
@@ -1110,10 +1148,7 @@ final class WebDAVSession: @unchecked Sendable {
             caps.isCompanion = true
             caps.rootStamp = optResp.value(forHTTPHeaderField: "X-NX-Root")
             caps.companionVersion = optResp.value(forHTTPHeaderField: "X-NewExplorer-Version")
-            let rawFeatures = (optResp.value(forHTTPHeaderField: "X-NewExplorer-Capabilities") ?? "")
-                .split(separator: ",")
-                .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
-            let set = Set(rawFeatures)
+            let set = companionFeatures(optResp.value(forHTTPHeaderField: "X-NewExplorer-Capabilities"))
             caps.supportsFastList = set.contains("fast-list")
             caps.supportsRangeDownload = set.contains("range-download")
             caps.supportsChunkedUpload = set.contains("chunked-upload")
@@ -1122,6 +1157,7 @@ final class WebDAVSession: @unchecked Sendable {
             caps.supportsSHA256 = set.contains("sha256")
             caps.supportsThumbnails = set.contains("thumbnail")
             caps.supportsSelfUpdate = set.contains("self-update")
+            caps.supportsDestRevision = set.contains("dest-revision")
             caps.maxStreams = 4
 
             // Query /_nx/v1/caps for exact stream count, chunk size, hostname, and root name.
@@ -1451,6 +1487,28 @@ final class WebDAVSession: @unchecked Sendable {
         return result
     }
 
+    enum DestinationProbe: Equatable {
+        case file(String)
+        /// The server answered HEAD with 404: nothing is there now.
+        case missing
+    }
+
+    /// The destination's revision before the Replace question, on a Companion that checks it.
+    /// Throws when it can't be verified (no support, a folder, another status or a bad revision).
+    func destinationRevision(at path: String) async throws -> DestinationProbe {
+        guard capabilities.isCompanion, capabilities.supportsDestRevision else {
+            throw ExplorerError("Could not verify the file on the PC.")
+        }
+        let (data, http) = try await sendData(makeRequest(url: itemURL(forPath: path), method: "HEAD"))
+        if http.statusCode == 404 { return .missing }
+        try Self.checkHTTP(http, data: data)
+        guard let result = http.value(forHTTPHeaderField: "X-NX-Revision")?.trimmingCharacters(in: .whitespaces),
+              Self.isRevision(result) else {
+            throw ExplorerError("Could not verify the file on the PC.")
+        }
+        return .file(result)
+    }
+
     func remove(atPath path: String, revision: String? = nil) async throws {
         let url = itemURL(forPath: path)
         var req = makeRequest(url: url, method: "DELETE")
@@ -1661,11 +1719,21 @@ final class WebDAVSession: @unchecked Sendable {
 
     // MARK: Streaming & Parallel Chunked Fast Uploads
 
+    /// `expectedRevision` is the destination revision the person approved for Replace. The PC
+    /// refuses the upload if that file changed since; nil keeps the earlier behaviour.
     func uploadFile(at localURL: URL, toPath remotePath: String, replacing: Bool,
                     meter: TransferMeter? = nil,
                     mode: WebDAVTransportMode? = nil,
-                    trace: (@Sendable (String) -> Void)? = nil) async throws {
+                    trace: (@Sendable (String) -> Void)? = nil,
+                    expectedRevision: String? = nil,
+                    reportsUnknownMove: Bool = false) async throws {
         try meter?.check()
+        if let expectedRevision {
+            guard replacing, capabilities.isCompanion, capabilities.supportsDestRevision,
+                  Self.isRevision(expectedRevision) else {
+                throw ExplorerError("Could not verify the file on the PC.")
+            }
+        }
         let attrs = try localURL.resourceValues(forKeys: [.fileSizeKey])
         let fileSize = Int64(attrs.fileSize ?? 0)
         let effective = mode ?? WebDAVSettings.currentMode()
@@ -1674,14 +1742,26 @@ final class WebDAVSession: @unchecked Sendable {
         if effective == .auto,
            capabilities.supportsChunkedUpload,
            fileSize >= parallelThreshold {
-            try await uploadChunkedParallel(at: localURL, toPath: remotePath, fileSize: fileSize, replacing: replacing, meter: meter, trace: trace)
+            try await uploadChunkedParallel(at: localURL, toPath: remotePath, fileSize: fileSize, replacing: replacing,
+                                            expectedRevision: expectedRevision, meter: meter, trace: trace)
         } else {
-            try await uploadStandardStreaming(at: localURL, toPath: remotePath, fileSize: fileSize, replacing: replacing, meter: meter, trace: trace)
+            try await uploadStandardStreaming(at: localURL, toPath: remotePath, fileSize: fileSize, replacing: replacing,
+                                              expectedRevision: expectedRevision,
+                                              reportsUnknownMove: reportsUnknownMove && capabilities.isCompanion,
+                                              meter: meter, trace: trace)
         }
+    }
+
+    /// Gives a refusal from the PC the name of the file it was about.
+    private static func named(_ error: Error, _ remotePath: String) -> Error {
+        guard let refused = error as? ReplaceRefused, refused.name == nil else { return error }
+        return ReplaceRefused(name: (normalizePath(remotePath) as NSString).lastPathComponent)
     }
 
     private func uploadStandardStreaming(at localURL: URL, toPath remotePath: String,
                                          fileSize: Int64, replacing: Bool,
+                                         expectedRevision: String?,
+                                         reportsUnknownMove: Bool,
                                          meter: TransferMeter?,
                                          trace: (@Sendable (String) -> Void)?) async throws {
         let started = ProcessInfo.processInfo.systemUptime
@@ -1706,8 +1786,22 @@ final class WebDAVSession: @unchecked Sendable {
             }
             try Self.checkHTTP(http, data: data)
             try meter?.check()
-            if useStaged {
+            if useStaged && expectedRevision == nil && !reportsUnknownMove {
+                // Third-party servers and editor saves keep the original final MOVE.
                 try await rename(at: stagePath, to: norm, overwrite: replacing)
+            } else if useStaged {
+                var move = makeRequest(url: itemURL(forPath: stagePath), method: "MOVE")
+                move.setValue(itemURL(forPath: norm).absoluteString, forHTTPHeaderField: "Destination")
+                move.setValue(replacing ? "T" : "F", forHTTPHeaderField: "Overwrite")
+                if let expectedRevision { move.setValue(expectedRevision, forHTTPHeaderField: "X-NX-Dest-Revision") }
+                // From here a missing reply can't tell whether the PC published the file.
+                let moved: (Data, HTTPURLResponse)
+                do { moved = try await sendData(move) }
+                catch {
+                    NXDiagnostics.shared.event("move_unknown", total: fileSize, code: (error as NSError).code)
+                    throw TransferUncertain()
+                }
+                try Self.checkHTTP(moved.1, data: moved.0)
             }
             let elapsed = max(ProcessInfo.processInfo.systemUptime - started, 0.0001)
             trace?(String(format: "engine=webdav-standard (1 stream), bytes=%lld, total=%.3fs", fileSize, elapsed))
@@ -1716,6 +1810,8 @@ final class WebDAVSession: @unchecked Sendable {
                 try? await remove(atPath: stagePath)
             }
             if let challenge = delegate.consumeCertificateChallenge() { throw challenge }
+            // A refusal or an unknown result is reported as such, even if Cancel was pressed meanwhile.
+            if error is TransferUncertain || error is ReplaceRefused { throw Self.named(error, remotePath) }
             if meter?.isCancelled == true { throw CancellationError() }
             throw error
         }
@@ -1785,6 +1881,7 @@ final class WebDAVSession: @unchecked Sendable {
 
     private func uploadChunkedParallel(at localURL: URL, toPath remotePath: String,
                                        fileSize: Int64, replacing: Bool,
+                                       expectedRevision: String?,
                                        meter: TransferMeter?,
                                        trace: (@Sendable (String) -> Void)?) async throws {
         let started = ProcessInfo.processInfo.systemUptime
@@ -1793,10 +1890,11 @@ final class WebDAVSession: @unchecked Sendable {
         // 1. Initialize upload session on Companion.
         var initReq = makeRequest(url: companionAPIURL("upload/init"), method: "POST")
         initReq.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        let initPayload: [String: Any] = ["path": apiPath, "size": fileSize, "overwrite": replacing]
+        var initPayload: [String: Any] = ["path": apiPath, "size": fileSize, "overwrite": replacing]
+        if let expectedRevision { initPayload["revision"] = expectedRevision }
         initReq.httpBody = try JSONSerialization.data(withJSONObject: initPayload)
         let (initData, initHTTP) = try await sendData(initReq)
-        try Self.checkHTTP(initHTTP, data: initData)
+        do { try Self.checkHTTP(initHTTP, data: initData) } catch { throw Self.named(error, remotePath) }
         let initInfo = try JSONDecoder().decode(CompanionUploadInitJSON.self, from: initData)
 
         NXDiagnostics.shared.event("upload_begin", total: fileSize)
@@ -1891,6 +1989,9 @@ final class WebDAVSession: @unchecked Sendable {
             ))
         } catch is TransferUncertain {
             throw TransferUncertain()
+        } catch let refused as ReplaceRefused {
+            await abortRemote()
+            throw Self.named(refused, remotePath)
         } catch {
             await abortRemote()
             if meter?.isCancelled == true { throw CancellationError() }

@@ -12,8 +12,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::crypto::{base64_decode, constant_time_eq, generate_hex_id, Sha256};
 use crate::fs_ops::{
-    copy_item, create_dir, list_directory, measure_directory, move_item, mtime_epoch,
-    normalize_logical_path, remove_item, publish_file, resolve_jailed_path, search_files,
+    copy_item, create_dir, is_revision, list_directory, measure_directory, move_item_expecting,
+    mtime_epoch, normalize_logical_path, remove_item, publish_file, resolve_jailed_path,
+    resource_stamp, search_files,
     sha256_file, stat_entry, FsError, UploadManager, DEFAULT_UPLOAD_CHUNK_SIZE,
 };
 use crate::protocol::{
@@ -111,7 +112,11 @@ impl ServerConfig {
 
     /// The Fast Companion features this server offers, as advertised in OPTIONS and `/caps`.
     pub fn feature_list(&self) -> Vec<&'static str> {
-        let mut features = vec!["fast-list", "sha256", "range-download", "chunked-upload", "search", "measure"];
+        let mut features = vec![
+            "fast-list", "sha256", "range-download", "chunked-upload", "search", "measure",
+            // MOVE `X-NX-Dest-Revision` and upload/init `revision` are checked before replacing.
+            "dest-revision",
+        ];
         if self.thumbnails {
             features.push("thumbnail");
         }
@@ -578,21 +583,10 @@ fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
     }
 }
 
-// A new shared path or engine process requires a fresh session.
-fn resource_stamp(path: &std::path::Path, meta: Option<&fs::Metadata>) -> String {
-    static SALT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let salt = SALT.get_or_init(||crate::crypto::generate_hex_id().unwrap_or_default());
-    let mut h = crate::crypto::Sha256::new();
-    h.update(salt.as_bytes());
-    h.update(path.as_os_str().as_encoded_bytes());
-    if let Some(m) = meta {
-        h.update(&m.len().to_le_bytes());
-        h.update(format!("{:?}{:?}",m.modified().ok(),m.created().ok()).as_bytes());
-        #[cfg(unix)]
-        { use std::os::unix::fs::MetadataExt; h.update(&m.ino().to_le_bytes()); }
-    }
-    h.finalize_hex()
-}
+// A new shared path or engine process requires a fresh session (`resource_stamp` in fs_ops).
+
+/// Sent with 409/412 so the app can tell a refusal from other errors without reading the text.
+const REFUSAL_HEADER: &str = "X-NX-Refusal";
 
 /// Returns `Ok((can_keep_alive, payload_bytes))` for keep-alive rotation accounting.
 fn dispatch_request(
@@ -609,7 +603,7 @@ fn dispatch_request(
         let root = config.current_root();
         if pinned != resource_stamp(&root,None) {
             crate::nxlog::event("root_changed",head.header("x-nx-operation").unwrap_or(""),serde_json::json!({}));
-            write_simple_response(writer,409,"Conflict","text/plain",b"Shared folder changed. Reconnect to the PC.",false,&[])?;
+            write_simple_response(writer,409,"Conflict","text/plain",b"Shared folder changed. Reconnect to the PC.",false,&[(REFUSAL_HEADER,"root-changed")])?;
             return Ok((false,0));
         }
         snapshot = ServerConfig { root: Arc::new(RwLock::new(root)), ..config.clone() };
@@ -724,8 +718,22 @@ fn dispatch_request(
                 .header("overwrite")
                 .map(|v| !v.trim().eq_ignore_ascii_case("F"))
                 .unwrap_or(true);
+            // A present but malformed revision is an error, never treated as absent.
+            let dest_revision = head.header("x-nx-dest-revision").map(str::trim);
+            if dest_revision.is_some_and(|v| head.method != "MOVE" || !is_revision(v)) {
+                write_simple_response(
+                    writer,
+                    400,
+                    "Bad Request",
+                    "text/plain; charset=utf-8",
+                    b"Invalid X-NX-Dest-Revision.",
+                    keep_alive,
+                    &[],
+                )?;
+                return Ok((keep_alive, 0));
+            }
             let res = if head.method == "MOVE" {
-                move_item(&config.current_root(), &head.path, &dest_path, overwrite)
+                move_item_expecting(&config.current_root(), &head.path, &dest_path, overwrite, dest_revision)
             } else {
                 copy_item(&config.current_root(), &head.path, &dest_path, overwrite)
             };
@@ -1017,8 +1025,25 @@ fn handle_fast_api(
             }
         };
         let overwrite = matches!(obj.get("overwrite"), Some(JsonVal::Bool(true)));
-        crate::nxlog::event("upload_init",head.header("x-nx-operation").unwrap_or(""),serde_json::json!({"expected":size,"overwrite":overwrite}));
-        match uploads.init_upload(&config.current_root(), path, size, overwrite) {
+        // A present but malformed revision is an error, never treated as absent.
+        let revision = match obj.get("revision") {
+            None => None,
+            Some(JsonVal::Str(v)) if is_revision(v.trim()) => Some(v.trim()),
+            Some(_) => {
+                write_simple_response(
+                    writer,
+                    400,
+                    "Bad Request",
+                    "text/plain; charset=utf-8",
+                    b"Invalid revision.",
+                    keep_alive,
+                    &[],
+                )?;
+                return Ok((keep_alive, 0));
+            }
+        };
+        crate::nxlog::event("upload_init",head.header("x-nx-operation").unwrap_or(""),serde_json::json!({"expected":size,"overwrite":overwrite,"pinned":revision.is_some()}));
+        match uploads.init_upload_expecting(&config.current_root(), path, size, overwrite, revision) {
             Ok(id) => {
                 let json = format!(
                     "{{\"id\":{},\"chunk_size\":{},\"max_streams\":{}}}",
@@ -1743,7 +1768,13 @@ fn write_fs_error(writer: &mut Conn, err: FsError, keep_alive: bool) -> io::Resu
         FsError::NotFound(_) => (404, "Not Found"),
         FsError::Conflict(_) => (409, "Conflict"),
         FsError::BadRequest(_) => (400, "Bad Request"),
+        FsError::PreconditionFailed(_) => (412, "Precondition Failed"),
+        FsError::DestinationChanged(_) => (409, "Conflict"),
         FsError::Io(_) => (500, "Internal Server Error"),
+    };
+    let refusal: &[(&str, &str)] = match &err {
+        FsError::PreconditionFailed(_) | FsError::DestinationChanged(_) => &[(REFUSAL_HEADER, "destination-changed")],
+        _ => &[],
     };
     let os = if let FsError::Io(e)=&err {e.raw_os_error()} else {None};
     crate::nxlog::event("filesystem_error","",serde_json::json!({"status":code,"os":os}));
@@ -1755,7 +1786,7 @@ fn write_fs_error(writer: &mut Conn, err: FsError, keep_alive: bool) -> io::Resu
         "text/plain; charset=utf-8",
         msg.as_bytes(),
         keep_alive,
-        &[],
+        refusal,
     )
 }
 
@@ -2636,6 +2667,231 @@ mod tests {
         // Server must close cleanly right after the final rotated response.
         let mut extra = [0u8; 1];
         assert_eq!(reader.read(&mut extra).unwrap(), 0);
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // NX073-02 S1-S8: Replace is checked against the destination revision the user approved.
+    fn header_value(headers: &str, name: &str) -> Option<String> {
+        headers.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+        })
+    }
+
+    fn head_revision(addr: SocketAddr, auth: (&str, &str), path: &str) -> String {
+        let (code, hdrs, _) = raw_request(addr, "HEAD", path, &[auth], b"");
+        assert_eq!(code, 200, "HEAD {path}");
+        header_value(&hdrs, "X-NX-Revision").expect("X-NX-Revision")
+    }
+
+    fn pinned_move(addr: SocketAddr, auth: (&str, &str), from: &str, to: &str, rev: &str) -> (u16, String) {
+        let dest = format!("http://{addr}{to}");
+        let (code, hdrs, _) = raw_request(addr, "MOVE", from,
+            &[auth, ("Destination", &dest), ("Overwrite", "T"), ("X-NX-Dest-Revision", rev)], b"");
+        (code, hdrs)
+    }
+
+    fn chunked_init(addr: SocketAddr, auth: (&str, &str), body: &str) -> (u16, String, String) {
+        let (code, hdrs, resp) = raw_request(addr, "POST", "/_nx/v1/upload/init", &[auth], body.as_bytes());
+        let id = parse_flat_json_object(&String::from_utf8_lossy(&resp))
+            .and_then(|m| match m.get("id") { Some(JsonVal::Str(s)) => Some(s.clone()), _ => None })
+            .unwrap_or_default();
+        (code, hdrs, id)
+    }
+
+    fn chunked_finish(addr: SocketAddr, auth: (&str, &str), id: &str, bytes: &[u8]) -> (u16, String) {
+        let (code, _, _) = raw_request(addr, "PUT", &format!("/_nx/v1/upload/{id}?offset=0"), &[auth], bytes);
+        assert_eq!(code, 200);
+        let (code, hdrs, _) = raw_request(addr, "POST", &format!("/_nx/v1/upload/{id}/commit"), &[auth], b"{}");
+        (code, hdrs)
+    }
+
+    #[test]
+    fn s1_options_advertises_dest_revision() {
+        let (dir, addr, shutdown) = start_test_server(AuthMode::Token("REV".to_string()), true);
+        let (code, hdrs, _) = raw_request(addr, "OPTIONS", "/", &[("Authorization", "Bearer REV")], b"");
+        assert_eq!(code, 200);
+        let caps = header_value(&hdrs, "X-NewExplorer-Capabilities").unwrap();
+        assert!(caps.split(',').any(|c| c.trim() == "dest-revision"), "{caps}");
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s2_to_s6_pinned_move_replaces_only_the_approved_file() {
+        let (dir, addr, shutdown) = start_test_server(AuthMode::Token("REV".to_string()), true);
+        let auth = ("Authorization", "Bearer REV");
+
+        // S2: unchanged destination is replaced.
+        fs::write(dir.join("test.txt"), b"old").unwrap();
+        fs::write(dir.join(".NX-put-1"), b"new").unwrap();
+        let rev = head_revision(addr, auth, "/test.txt");
+        let (code, _) = pinned_move(addr, auth, "/.NX-put-1", "/test.txt", &rev);
+        assert_eq!(code, 204);
+        assert_eq!(fs::read(dir.join("test.txt")).unwrap(), b"new");
+
+        // S3: edited after approval: 412 with the refusal header, both copies kept.
+        let rev = head_revision(addr, auth, "/test.txt");
+        fs::write(dir.join("test.txt"), b"edited on the PC").unwrap();
+        fs::write(dir.join(".NX-put-2"), b"newer").unwrap();
+        let (code, hdrs) = pinned_move(addr, auth, "/.NX-put-2", "/test.txt", &rev);
+        assert_eq!(code, 412);
+        assert_eq!(header_value(&hdrs, "X-NX-Refusal").as_deref(), Some("destination-changed"));
+        assert_eq!(fs::read(dir.join("test.txt")).unwrap(), b"edited on the PC");
+        assert_eq!(fs::read(dir.join(".NX-put-2")).unwrap(), b"newer");
+
+        // S4: deleted after approval: 412, nothing created at the approved name.
+        let rev = head_revision(addr, auth, "/test.txt");
+        fs::remove_file(dir.join("test.txt")).unwrap();
+        let (code, hdrs) = pinned_move(addr, auth, "/.NX-put-2", "/test.txt", &rev);
+        assert_eq!(code, 412);
+        assert_eq!(header_value(&hdrs, "X-NX-Refusal").as_deref(), Some("destination-changed"));
+        assert!(!dir.join("test.txt").exists());
+
+        // S5: recreated under the same name: 412.
+        fs::write(dir.join("test.txt"), b"same").unwrap();
+        let rev = head_revision(addr, auth, "/test.txt");
+        thread::sleep(Duration::from_millis(20));
+        fs::write(dir.join("test.tmp"), b"same").unwrap();
+        fs::rename(dir.join("test.tmp"), dir.join("test.txt")).unwrap();
+        let (code, _) = pinned_move(addr, auth, "/.NX-put-2", "/test.txt", &rev);
+        assert_eq!(code, 412);
+        assert_eq!(fs::read(dir.join("test.txt")).unwrap(), b"same");
+
+        // S6: malformed revisions are refused with 400, never treated as absent.
+        let rev = head_revision(addr, auth, "/test.txt");
+        for bad in ["", "abc", "not-a-revision-not-a-revision-not-a-revision-not-a-revision-xx"] {
+            let (code, _) = pinned_move(addr, auth, "/.NX-put-2", "/test.txt", bad);
+            assert_eq!(code, 400, "{bad:?}");
+        }
+        let dest = format!("http://{addr}/copy.txt");
+        let (code, _, _) = raw_request(addr, "COPY", "/test.txt",
+            &[auth, ("Destination", &dest), ("X-NX-Dest-Revision", &rev)], b"");
+        assert_eq!(code, 400);
+        assert_eq!(fs::read(dir.join("test.txt")).unwrap(), b"same");
+        assert_eq!(fs::read(dir.join(".NX-put-2")).unwrap(), b"newer");
+
+        // Unpinned MOVE keeps its old behaviour, with no refusal header on a plain conflict.
+        let dest = format!("http://{addr}/test.txt");
+        let (code, hdrs, _) = raw_request(addr, "MOVE", "/.NX-put-2",
+            &[auth, ("Destination", &dest), ("Overwrite", "F")], b"");
+        assert_eq!(code, 409);
+        assert!(header_value(&hdrs, "X-NX-Refusal").is_none());
+        let (code, _, _) = raw_request(addr, "MOVE", "/.NX-put-2",
+            &[auth, ("Destination", &dest), ("Overwrite", "T")], b"");
+        assert_eq!(code, 204);
+        assert_eq!(fs::read(dir.join("test.txt")).unwrap(), b"newer");
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s7_pinned_chunked_upload_is_checked_at_init_and_commit() {
+        let (dir, addr, shutdown) = start_test_server(AuthMode::Token("REV".to_string()), true);
+        let auth = ("Authorization", "Bearer REV");
+
+        fs::write(dir.join("big.bin"), b"old").unwrap();
+        let rev = head_revision(addr, auth, "/big.bin");
+        let (code, _, id) = chunked_init(addr, auth,
+            &format!(r#"{{"path":"/big.bin","size":4,"overwrite":true,"revision":"{rev}"}}"#));
+        assert_eq!(code, 201);
+        assert_eq!(chunked_finish(addr, auth, &id, b"new!").0, 200);
+        assert_eq!(fs::read(dir.join("big.bin")).unwrap(), b"new!");
+
+        // Changed before init: refused before staging.
+        let rev = head_revision(addr, auth, "/big.bin");
+        fs::write(dir.join("big.bin"), b"edited").unwrap();
+        let (code, hdrs, _) = chunked_init(addr, auth,
+            &format!(r#"{{"path":"/big.bin","size":4,"overwrite":true,"revision":"{rev}"}}"#));
+        assert_eq!(code, 412);
+        assert_eq!(header_value(&hdrs, "X-NX-Refusal").as_deref(), Some("destination-changed"));
+
+        // Changed during the upload: refused at commit with the header; PC copy kept.
+        let rev = head_revision(addr, auth, "/big.bin");
+        let (code, _, id) = chunked_init(addr, auth,
+            &format!(r#"{{"path":"/big.bin","size":4,"overwrite":true,"revision":"{rev}"}}"#));
+        assert_eq!(code, 201);
+        fs::write(dir.join("big.bin"), b"edited during upload").unwrap();
+        let (code, hdrs) = chunked_finish(addr, auth, &id, b"new!");
+        assert_eq!(code, 412);
+        assert_eq!(header_value(&hdrs, "X-NX-Refusal").as_deref(), Some("destination-changed"));
+        assert_eq!(fs::read(dir.join("big.bin")).unwrap(), b"edited during upload");
+
+        // Deleted before init: refused, not created.
+        let rev = head_revision(addr, auth, "/big.bin");
+        fs::remove_file(dir.join("big.bin")).unwrap();
+        let (code, _, _) = chunked_init(addr, auth,
+            &format!(r#"{{"path":"/big.bin","size":4,"overwrite":true,"revision":"{rev}"}}"#));
+        assert_eq!(code, 412);
+        assert!(!dir.join("big.bin").exists());
+
+        // Malformed revision values: 400.
+        for bad in [r#""revision":"abc""#, r#""revision":12"#, r#""revision":true"#, r#""revision":"""#] {
+            let (code, _, _) = chunked_init(addr, auth,
+                &format!(r#"{{"path":"/big.bin","size":4,"overwrite":true,{bad}}}"#));
+            assert_eq!(code, 400, "{bad}");
+        }
+        assert!(fs::read_dir(&dir).unwrap().flatten()
+            .all(|e| !e.file_name().to_string_lossy().starts_with(".NX-up-")));
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nx073_03_pinned_init_on_a_file_that_became_a_folder_is_412_unpinned_is_409() {
+        let (dir, addr, shutdown) = start_test_server(AuthMode::Token("REV".to_string()), true);
+        let auth = ("Authorization", "Bearer REV");
+
+        // Pinned: the approved file became a folder before init. 412 with the refusal, nothing staged.
+        fs::write(dir.join("big.bin"), b"old").unwrap();
+        let rev = head_revision(addr, auth, "/big.bin");
+        fs::remove_file(dir.join("big.bin")).unwrap();
+        fs::create_dir(dir.join("big.bin")).unwrap();
+        let (code, hdrs, _) = chunked_init(addr, auth,
+            &format!(r#"{{"path":"/big.bin","size":4,"overwrite":true,"revision":"{rev}"}}"#));
+        assert_eq!(code, 412);
+        assert_eq!(header_value(&hdrs, "X-NX-Refusal").as_deref(), Some("destination-changed"));
+        assert!(dir.join("big.bin").is_dir());
+        assert!(fs::read_dir(&dir).unwrap().flatten()
+            .all(|e| !e.file_name().to_string_lossy().starts_with(".NX-up-")));
+
+        // Unpinned: the original 409 for a folder at the name, without the refusal header.
+        let (code, hdrs, _) = chunked_init(addr, auth, r#"{"path":"/big.bin","size":4,"overwrite":true}"#);
+        assert_eq!(code, 409);
+        assert_eq!(header_value(&hdrs, "X-NX-Refusal"), None);
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s8_older_requests_keep_their_status_and_gain_refusal_headers() {
+        let (dir, addr, shutdown) = start_test_server(AuthMode::Token("REV".to_string()), true);
+        let auth = ("Authorization", "Bearer REV");
+
+        // Unpinned chunked upload whose destination changes: still 409, now with the header.
+        fs::write(dir.join("big.bin"), b"old").unwrap();
+        let (code, _, id) = chunked_init(addr, auth, r#"{"path":"/big.bin","size":4,"overwrite":true}"#);
+        assert_eq!(code, 201);
+        fs::write(dir.join("big.bin"), b"edited during upload").unwrap();
+        let (code, hdrs) = chunked_finish(addr, auth, &id, b"new!");
+        assert_eq!(code, 409);
+        assert_eq!(header_value(&hdrs, "X-NX-Refusal").as_deref(), Some("destination-changed"));
+        assert_eq!(fs::read(dir.join("big.bin")).unwrap(), b"edited during upload");
+
+        // A changed shared folder is labelled separately.
+        let (code, hdrs, _) = raw_request(addr, "DELETE", "/big.bin", &[auth, ("X-NX-Root", "old")], b"");
+        assert_eq!(code, 409);
+        assert_eq!(header_value(&hdrs, "X-NX-Refusal").as_deref(), Some("root-changed"));
 
         shutdown.store(true, Ordering::Relaxed);
         let _ = TcpStream::connect(addr);

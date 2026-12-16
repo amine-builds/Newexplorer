@@ -1,5 +1,15 @@
 # NewExplorer handover
 
+## 2.0.73 development on dev/build73
+
+Carries forward the eight Build 72 commits from `main` at `e6efcaf` through `3a27f88`. The reviewed NX073-03 patch supersedes NX073-02. Do not apply both.
+
+The fast listing lacked a pre-prompt revision. A staged upload overwrote the destination without an identity check, and a chunked upload first sampled it after consent. Build 73 takes a HEAD revision before asking. The Companion advertises `dest-revision`, checks `X-NX-Dest-Revision` on MOVE and checks the chunked revision at init and commit. A changed approved file stops the operation. Keep the phone source on refusal or uncertain publication. Never silently retry with a new revision.
+
+Local preflight passed all six file batch checks and 124 locked Companion tests on Linux. The non-test build flagged two unused legacy helpers. They are now test-only. The suite and non-test build passed again with warnings denied. The Swift parser passed. Check the Actions run for native tests and packaging. Physical device testing is pending.
+
+Test the pair with disposable Copy and Move cases at 1 KiB, 2 MiB minus one byte, exactly 2 MiB and 8 MiB. Edit the PC target during the prompt, disconnect at publication and compare both copies. Include mixed folders, new arrivals, older Companions and both diagnostic exports. Windows metadata can miss a same-size edit with identical times. The last check and rename are separate. Folder backup recovery and editor saves remain separate work.
+
 ## 2.0.72 development on dev/build72
 
 Based on main e6efcaf. Stale pane requests, ambiguous replies and partial copies could affect the wrong files. Build 72 checks request scope and revisions, stages writes, checks archive lengths and improves rollback. Metadata checks cannot detect every concurrent edit. Cross-location remote folder Moves may require manual cleanup. Inspect both ends after a disconnect. There is no automatic recovery across every relaunch.

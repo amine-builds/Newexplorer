@@ -45,6 +45,10 @@ pub enum FsError {
     NotFound(String),
     Conflict(String),
     BadRequest(String),
+    /// A destination revision the client pinned no longer matches (HTTP 412).
+    PreconditionFailed(String),
+    /// The destination of a chunked upload changed before commit (HTTP 409, kept for older apps).
+    DestinationChanged(String),
     Io(io::Error),
 }
 
@@ -65,7 +69,9 @@ impl std::fmt::Display for FsError {
             FsError::Forbidden(m)
             | FsError::NotFound(m)
             | FsError::Conflict(m)
-            | FsError::BadRequest(m) => f.write_str(m),
+            | FsError::BadRequest(m)
+            | FsError::PreconditionFailed(m)
+            | FsError::DestinationChanged(m) => f.write_str(m),
             FsError::Io(e) => write!(f, "{e}"),
         }
     }
@@ -397,14 +403,68 @@ fn remove_path_safe(path: &Path, depth: usize) -> io::Result<()> {
     fs::remove_file(path)
 }
 
-/// Moves or renames an item, respecting `overwrite` and handling Windows/macOS case-only renames
-/// and rollback-safe replacements.
+/// Salted revision of a resolved path and its metadata. A new shared path or engine process
+/// gives a new value, so a client must ask the server for it (HEAD `X-NX-Revision`).
+pub fn resource_stamp(path: &Path, meta: Option<&fs::Metadata>) -> String {
+    static SALT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let salt = SALT.get_or_init(||crate::crypto::generate_hex_id().unwrap_or_default());
+    let mut h = Sha256::new();
+    h.update(salt.as_bytes());
+    h.update(path.as_os_str().as_encoded_bytes());
+    if let Some(m) = meta {
+        h.update(&m.len().to_le_bytes());
+        h.update(format!("{:?}{:?}",m.modified().ok(),m.created().ok()).as_bytes());
+        #[cfg(unix)]
+        { use std::os::unix::fs::MetadataExt; h.update(&m.ino().to_le_bytes()); }
+    }
+    h.finalize_hex()
+}
+
+/// A destination revision sent by the app: exactly 64 hex digits.
+pub fn is_revision(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The destination the user approved for Replace must still be the same file.
+/// A missing, replaced, edited or non-file destination is refused, never treated as new.
+pub fn check_dest_revision(path: &Path, expected: &str) -> Result<fs::Metadata, FsError> {
+    let refused = || FsError::PreconditionFailed(
+        "The destination changed after Replace was chosen. Nothing was replaced.".to_string());
+    let meta = fs::symlink_metadata(path).map_err(|_| refused())?;
+    if !meta.is_file() || !resource_stamp(path, Some(&meta)).eq_ignore_ascii_case(expected) {
+        return Err(refused());
+    }
+    Ok(meta)
+}
+
+/// Exercise legacy, unpinned MOVE requests in the filesystem tests.
+#[cfg(test)]
 pub fn move_item(
     canonical_root: &Path,
     src_logical: &str,
     dst_logical: &str,
     overwrite: bool,
 ) -> Result<bool, FsError> {
+    move_item_expecting(canonical_root, src_logical, dst_logical, overwrite, None)
+}
+
+/// Moves or renames an item. For pinned replacements, verify the approved
+/// destination revision immediately before publishing the staged file.
+pub fn move_item_expecting(
+    canonical_root: &Path,
+    src_logical: &str,
+    dst_logical: &str,
+    overwrite: bool,
+    expected_dest: Option<&str>,
+) -> Result<bool, FsError> {
+    if let Some(rev) = expected_dest {
+        if !is_revision(rev) {
+            return Err(FsError::BadRequest("Invalid destination revision.".to_string()));
+        }
+        if !overwrite {
+            return Err(FsError::BadRequest("A destination revision needs Overwrite: T.".to_string()));
+        }
+    }
     let (src_norm, src_path) = resolve_jailed_path(canonical_root, src_logical)?;
     let (dst_norm, dst_path) = resolve_jailed_path(canonical_root, dst_logical)?;
     if src_norm == "/" || dst_norm == "/" {
@@ -438,6 +498,11 @@ pub fn move_item(
     // Use the exact logical leaf name because fs::canonicalize returns the old on-disk casing on
     // case-insensitive filesystems (macOS APFS / Windows NTFS).
     if src_norm.eq_ignore_ascii_case(&dst_norm) {
+        if expected_dest.is_some() {
+            return Err(FsError::BadRequest(
+                "A destination revision does not apply to a case-only rename.".to_string(),
+            ));
+        }
         let id = generate_hex_id().map_err(FsError::Io)?;
         let temp = dst_parent.join(format!(".NX-case-{id}"));
         crate::pc_files::publish_new(&src_path, &temp)?;
@@ -448,6 +513,11 @@ pub fn move_item(
         return Ok(true);
     }
 
+    if let Some(rev) = expected_dest {
+        check_dest_revision(&dst_path, rev)?;
+        publish_file(&src_path, &target_with_casing, true)?;
+        return Ok(true);
+    }
     let existed = dst_path.exists();
     if existed && !overwrite {
         return Err(FsError::Conflict("Destination already exists.".to_string()));
@@ -519,6 +589,8 @@ pub struct UploadSession {
     pub staged_path: PathBuf,
     pub expected_size: u64,
     original: Option<fs::Metadata>,
+    /// The destination revision the app pinned at init (Replace was approved for that file).
+    expected_dest: Option<String>,
     pub last_activity: Mutex<Instant>,
     /// Single open handle for the staged file, locked only around short disk seek+write slices
     /// (never while waiting on network reads) and dropped before commit/abort rename on Windows.
@@ -545,6 +617,7 @@ impl UploadManager {
         }
     }
 
+    #[cfg(test)]
     pub fn init_upload(
         &self,
         canonical_root: &Path,
@@ -552,6 +625,26 @@ impl UploadManager {
         expected_size: u64,
         overwrite: bool,
     ) -> Result<String, FsError> {
+        self.init_upload_expecting(canonical_root, logical_path, expected_size, overwrite, None)
+    }
+
+    /// For a pinned upload, verify the destination before staging and again at commit.
+    pub fn init_upload_expecting(
+        &self,
+        canonical_root: &Path,
+        logical_path: &str,
+        expected_size: u64,
+        overwrite: bool,
+        expected_dest: Option<&str>,
+    ) -> Result<String, FsError> {
+        if let Some(rev) = expected_dest {
+            if !is_revision(rev) {
+                return Err(FsError::BadRequest("Invalid destination revision.".to_string()));
+            }
+            if !overwrite {
+                return Err(FsError::BadRequest("A destination revision needs overwrite.".to_string()));
+            }
+        }
         self.cleanup_stale();
         let (norm, target_path) = resolve_jailed_path(canonical_root, logical_path)?;
         if norm == "/" {
@@ -560,6 +653,12 @@ impl UploadManager {
         let parent = target_path
             .parent()
             .ok_or_else(|| FsError::Conflict("Missing parent directory.".to_string()))?;
+        // A pinned replace is refused as "destination changed" before any other check, so a file
+        // that became a folder or went away gets the same 412 as one that was edited.
+        let pinned = match expected_dest {
+            Some(rev) => Some(check_dest_revision(&target_path, rev)?),
+            None => None,
+        };
         if !parent.exists() {
             return Err(FsError::Conflict("Parent directory does not exist.".to_string()));
         }
@@ -570,7 +669,11 @@ impl UploadManager {
             return Err(FsError::Conflict("Target path is a directory.".to_string()));
         }
 
-        let original = if overwrite { fs::symlink_metadata(&target_path).ok() } else { None };
+        let original = match pinned {
+            Some(meta) => Some(meta),
+            None if overwrite => fs::symlink_metadata(&target_path).ok(),
+            None => None,
+        };
         let id = generate_hex_id().map_err(FsError::Io)?;
         let staged_path = parent.join(format!(".NX-up-{id}"));
         let file = OpenOptions::new()
@@ -590,6 +693,7 @@ impl UploadManager {
             staged_path,
             expected_size,
             original,
+            expected_dest: expected_dest.map(str::to_string),
             last_activity: Mutex::new(Instant::now()),
             file: Mutex::new(Some(file)),
             io_gate: RwLock::new(true),
@@ -710,10 +814,17 @@ impl UploadManager {
             }
         }
 
+        if let Some(rev) = &session.expected_dest {
+            if let Err(e) = check_dest_revision(&session.target_path, rev) {
+                let _ = fs::remove_file(&session.staged_path);
+                return Err(e);
+            }
+        }
         if let Some(old) = &session.original {
             if !fs::symlink_metadata(&session.target_path).is_ok_and(|m| crate::pc_files::unchanged(old,&m)) {
                 let _=fs::remove_file(&session.staged_path);
-                return Err(FsError::Conflict("The destination changed during upload.".into()));
+                let msg = "The destination changed during upload.".to_string();
+                return Err(if session.expected_dest.is_some() { FsError::PreconditionFailed(msg) } else { FsError::DestinationChanged(msg) });
             }
         }
         if let Err(e) = publish_file(&session.staged_path, &session.target_path, session.original.is_some()) {
@@ -870,5 +981,213 @@ mod tests {
         assert_eq!(fs::read(root.join("big.bin")).unwrap(), expected);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // NX073-02 F1: the destination revision approved for Replace is checked on the PC.
+    fn replace_root() -> (PathBuf, PathBuf) {
+        let tmp = std::env::temp_dir().join(format!("nx-rev-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(&tmp).unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+        (tmp, root)
+    }
+
+    fn stamp_of(root: &Path, name: &str) -> String {
+        let p = root.join(name);
+        resource_stamp(&p, Some(&fs::symlink_metadata(&p).unwrap()))
+    }
+
+    fn no_staged_files(root: &Path) -> bool {
+        fs::read_dir(root).unwrap().flatten()
+            .all(|e| !e.file_name().to_string_lossy().starts_with(".NX-"))
+    }
+
+    #[test]
+    fn f1_move_replaces_only_the_approved_destination() {
+        let (tmp, root) = replace_root();
+        fs::write(root.join("test.txt"), b"old").unwrap();
+        fs::write(root.join(".NX-put-a"), b"new").unwrap();
+        let rev = stamp_of(&root, "test.txt");
+        assert!(move_item_expecting(&root, "/.NX-put-a", "/test.txt", true, Some(&rev)).unwrap());
+        assert_eq!(fs::read(root.join("test.txt")).unwrap(), b"new");
+        assert!(no_staged_files(&root));
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn f1_move_refuses_an_edited_deleted_recreated_or_folder_destination() {
+        let (tmp, root) = replace_root();
+        // Edited after approval.
+        fs::write(root.join("a.txt"), b"old").unwrap();
+        let rev = stamp_of(&root, "a.txt");
+        fs::write(root.join("a.txt"), b"edited on the PC").unwrap();
+        fs::write(root.join(".NX-put-a"), b"new").unwrap();
+        let err = move_item_expecting(&root, "/.NX-put-a", "/a.txt", true, Some(&rev)).unwrap_err();
+        assert!(matches!(err, FsError::PreconditionFailed(_)));
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"edited on the PC");
+        assert_eq!(fs::read(root.join(".NX-put-a")).unwrap(), b"new");
+
+        // Deleted after approval: refused, not created as a new file.
+        fs::write(root.join("b.txt"), b"old").unwrap();
+        let rev = stamp_of(&root, "b.txt");
+        fs::remove_file(root.join("b.txt")).unwrap();
+        fs::write(root.join(".NX-put-b"), b"new").unwrap();
+        let err = move_item_expecting(&root, "/.NX-put-b", "/b.txt", true, Some(&rev)).unwrap_err();
+        assert!(matches!(err, FsError::PreconditionFailed(_)));
+        assert!(!root.join("b.txt").exists());
+        assert!(root.join(".NX-put-b").exists());
+
+        // Recreated with the same bytes under the same name.
+        fs::write(root.join("c.txt"), b"same").unwrap();
+        let rev = stamp_of(&root, "c.txt");
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(root.join("c.tmp"), b"same").unwrap();
+        fs::rename(root.join("c.tmp"), root.join("c.txt")).unwrap();
+        fs::write(root.join(".NX-put-c"), b"new").unwrap();
+        let err = move_item_expecting(&root, "/.NX-put-c", "/c.txt", true, Some(&rev)).unwrap_err();
+        assert!(matches!(err, FsError::PreconditionFailed(_)));
+        assert_eq!(fs::read(root.join("c.txt")).unwrap(), b"same");
+
+        // A folder now stands at the approved name.
+        fs::write(root.join("d"), b"old").unwrap();
+        let rev = stamp_of(&root, "d");
+        fs::remove_file(root.join("d")).unwrap();
+        fs::create_dir(root.join("d")).unwrap();
+        fs::write(root.join(".NX-put-d"), b"new").unwrap();
+        let err = move_item_expecting(&root, "/.NX-put-d", "/d", true, Some(&rev)).unwrap_err();
+        assert!(matches!(err, FsError::PreconditionFailed(_)));
+        assert!(root.join("d").is_dir());
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn f1_malformed_revisions_are_rejected_not_ignored() {
+        let (tmp, root) = replace_root();
+        fs::write(root.join("a.txt"), b"old").unwrap();
+        fs::write(root.join(".NX-put-a"), b"new").unwrap();
+        let good = stamp_of(&root, "a.txt");
+        let bad_values = ["".to_string(), "abc".into(), "zz".into(), "g".repeat(64), "a".repeat(63), "a".repeat(65)];
+        for bad in &bad_values {
+            let err = move_item_expecting(&root, "/.NX-put-a", "/a.txt", true, Some(bad.as_str())).unwrap_err();
+            assert!(matches!(err, FsError::BadRequest(_)), "{bad:?}");
+        }
+        let err = move_item_expecting(&root, "/.NX-put-a", "/a.txt", false, Some(&good)).unwrap_err();
+        assert!(matches!(err, FsError::BadRequest(_)));
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"old");
+        assert!(is_revision(&good));
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn f1_unpinned_move_keeps_its_old_behaviour() {
+        let (tmp, root) = replace_root();
+        fs::write(root.join("a.txt"), b"old").unwrap();
+        fs::write(root.join(".NX-put-a"), b"new").unwrap();
+        assert!(move_item(&root, "/.NX-put-a", "/a.txt", true).unwrap());
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"new");
+        fs::write(root.join(".NX-put-b"), b"two").unwrap();
+        assert!(matches!(move_item(&root, "/.NX-put-b", "/a.txt", false), Err(FsError::Conflict(_))));
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    fn upload_bytes(mgr: &UploadManager, id: &str, bytes: &[u8]) {
+        mgr.write_chunk(id, 0, bytes.len() as u64, |sink| { sink(bytes)?; Ok(bytes.len() as u64) }).unwrap();
+    }
+
+    #[test]
+    fn f1_chunked_upload_checks_the_revision_at_init_and_commit() {
+        let (tmp, root) = replace_root();
+        let mgr = UploadManager::new();
+
+        // Matching revision: replaced.
+        fs::write(root.join("big.bin"), b"old").unwrap();
+        let rev = stamp_of(&root, "big.bin");
+        let id = mgr.init_upload_expecting(&root, "/big.bin", 4, true, Some(&rev)).unwrap();
+        upload_bytes(&mgr, &id, b"new!");
+        mgr.commit_upload(&id, None).unwrap();
+        assert_eq!(fs::read(root.join("big.bin")).unwrap(), b"new!");
+
+        // Changed before init: refused before anything is staged.
+        let rev = stamp_of(&root, "big.bin");
+        fs::write(root.join("big.bin"), b"edited").unwrap();
+        let err = mgr.init_upload_expecting(&root, "/big.bin", 4, true, Some(&rev)).unwrap_err();
+        assert!(matches!(err, FsError::PreconditionFailed(_)));
+        assert!(no_staged_files(&root));
+
+        // Deleted before init: refused, not created.
+        let rev = stamp_of(&root, "big.bin");
+        fs::remove_file(root.join("big.bin")).unwrap();
+        let err = mgr.init_upload_expecting(&root, "/big.bin", 4, true, Some(&rev)).unwrap_err();
+        assert!(matches!(err, FsError::PreconditionFailed(_)));
+        assert!(!root.join("big.bin").exists());
+
+        // Changed during the upload: refused at commit, PC copy and nothing staged left.
+        fs::write(root.join("big.bin"), b"old").unwrap();
+        let rev = stamp_of(&root, "big.bin");
+        let id = mgr.init_upload_expecting(&root, "/big.bin", 4, true, Some(&rev)).unwrap();
+        upload_bytes(&mgr, &id, b"new!");
+        fs::write(root.join("big.bin"), b"edited during upload").unwrap();
+        let err = mgr.commit_upload(&id, None).unwrap_err();
+        assert!(matches!(err, FsError::PreconditionFailed(_)));
+        assert_eq!(fs::read(root.join("big.bin")).unwrap(), b"edited during upload");
+        assert!(no_staged_files(&root));
+
+        // Malformed revision: rejected.
+        assert!(matches!(mgr.init_upload_expecting(&root, "/big.bin", 4, true, Some("nope")),
+            Err(FsError::BadRequest(_))));
+        assert!(matches!(mgr.init_upload_expecting(&root, "/big.bin", 4, false, Some(&rev)),
+            Err(FsError::BadRequest(_))));
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn nx073_03_pinned_init_refuses_a_file_that_became_a_folder_with_412() {
+        let (tmp, root) = replace_root();
+        let mgr = UploadManager::new();
+        fs::write(root.join("big.bin"), b"old").unwrap();
+        let rev = stamp_of(&root, "big.bin");
+        fs::remove_file(root.join("big.bin")).unwrap();
+        fs::create_dir(root.join("big.bin")).unwrap();
+        fs::write(root.join("big.bin").join("inside.txt"), b"keep").unwrap();
+        let err = mgr.init_upload_expecting(&root, "/big.bin", 4, true, Some(&rev)).unwrap_err();
+        assert!(matches!(err, FsError::PreconditionFailed(_)), "{err:?}");
+        assert!(no_staged_files(&root));
+        assert!(root.join("big.bin").is_dir());
+        assert_eq!(fs::read(root.join("big.bin").join("inside.txt")).unwrap(), b"keep");
+        assert!(mgr.sessions.lock().unwrap().is_empty());
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn nx073_03_unpinned_init_keeps_its_original_responses() {
+        let (tmp, root) = replace_root();
+        let mgr = UploadManager::new();
+        // A folder at the name: the same 409 Conflict as before.
+        fs::create_dir(root.join("dir")).unwrap();
+        let err = mgr.init_upload(&root, "/dir", 4, true).unwrap_err();
+        assert!(matches!(err, FsError::Conflict(_)), "{err:?}");
+        // An existing file without overwrite: 409 Conflict as before.
+        fs::write(root.join("a.bin"), b"old").unwrap();
+        let err = mgr.init_upload(&root, "/a.bin", 4, false).unwrap_err();
+        assert!(matches!(err, FsError::Conflict(_)), "{err:?}");
+        // A missing parent: 409 Conflict as before.
+        let err = mgr.init_upload(&root, "/missing/a.bin", 4, true).unwrap_err();
+        assert!(matches!(err, FsError::Conflict(_)), "{err:?}");
+        assert!(no_staged_files(&root));
+        // A plain new file still starts.
+        assert!(mgr.init_upload(&root, "/new.bin", 4, false).is_ok());
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn f1_unpinned_commit_still_refuses_a_changed_destination_with_409() {
+        let (tmp, root) = replace_root();
+        let mgr = UploadManager::new();
+        fs::write(root.join("big.bin"), b"old").unwrap();
+        let id = mgr.init_upload(&root, "/big.bin", 4, true).unwrap();
+        upload_bytes(&mgr, &id, b"new!");
+        fs::write(root.join("big.bin"), b"edited during upload").unwrap();
+        assert!(matches!(mgr.commit_upload(&id, None), Err(FsError::DestinationChanged(_))));
+        assert_eq!(fs::read(root.join("big.bin")).unwrap(), b"edited during upload");
+        fs::remove_dir_all(tmp).unwrap();
     }
 }

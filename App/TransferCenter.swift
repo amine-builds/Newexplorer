@@ -180,6 +180,12 @@ final class TransferCenter: ObservableObject {
         let name: String
         let place: String
         let more: Bool
+        // False when the PC can't check the file, so only Keep both, Skip and Stop are offered.
+        var canReplace = true
+        // Why Replace isn't offered.
+        var note: String?
+        // False on a PC running NewExplorer for a folder or a move within the PC: Replace is chosen one at a time.
+        var canReplaceAll = true
     }
     struct Report {
         // Items handled (done or skipped) before the transfer ended; the rest weren't finished.
@@ -215,6 +221,14 @@ final class TransferCenter: ObservableObject {
     }
     private var answer: CheckedContinuation<ConflictChoice, Never>?
     private var always: ConflictChoice?
+    // Replace all on a PC that checks revisions: what each remaining final name held when it was chosen.
+    // nil when Replace all isn't bound to revisions (other destinations keep their behaviour).
+    private var replaceAllBaseline: [String: ReplaceBaselineState]?
+    // Recorded just before a question that offers Replace all; kept only if Replace all is chosen.
+    private var pendingBaseline: [String: ReplaceBaselineState]?
+    // The listing and revision checks made for earlier questions in this transfer, so later questions
+    // don't repeat them. Never used to change a Replace all that was already chosen.
+    private var baselineMemo = ReplaceBaselineMemo()
     private var meter = TransferMeter()
     private var promptStartedAt: TimeInterval?
     private var pausedDuration: TimeInterval = 0
@@ -270,6 +284,9 @@ final class TransferCenter: ObservableObject {
         NXDiagnostics.shared.event(move ? "move_prepare" : "copy_prepare", id: operation, item: items.count)
         let wakeToken = ScreenWakeLock.shared.acquire()
         always = nil
+        replaceAllBaseline = nil
+        pendingBaseline = nil
+        baselineMemo = ReplaceBaselineMemo()
         promptStartedAt = nil
         pausedDuration = 0
         meter = TransferMeter()
@@ -307,6 +324,8 @@ final class TransferCenter: ObservableObject {
                     try? await Task.sleep(nanoseconds: 300_000_000)
                 }
             }
+            let companion: Bool
+            if case let .webdav(session, _) = destination { companion = session.capabilities.isCompanion } else { companion = false }
             for (index, item) in items.enumerated() {
                 if meter.isCancelled { report.cancelled = true; break }
                 let before = meter.bytes
@@ -314,13 +333,21 @@ final class TransferCenter: ObservableObject {
                 showProgress()
                 let more = index < items.count - 1
                 let place = destination.title
+                // Built only when a question needs it, never for a transfer without clashes.
+                let remaining = { items[(index + 1)...].map { ($0, homes[$0.id] ?? origin) } }
                 let hooks = TransferHooks(meter: meter, resolve: { [weak self] name in
-                    await self?.ask(name, place: place, more: more) ?? .stop
+                    await self?.ask(name, place: place, more: more, companion: companion) ?? .stop
+                }, resolveClash: { [weak self] question in
+                    await self?.askClash(question, place: place, more: more, remaining: remaining, destination: destination) ?? .stop
+                }, approvedRevision: { [weak self] name in
+                    self?.approvedRevision(for: name)
                 })
                 do {
                     let moved = try await NXDiagnostics.$operation.withValue(operation) {
                         try await Transfer.run(item, from: homes[item.id] ?? origin, to: destination, move: move, hooks: hooks)
                     }
+                    // What this item wrote is no longer what the earlier checks saw for its name.
+                    baselineMemo.written(item.id)
                     if moved { report.done += 1 }
                     else { report.skipped += 1 }
                     report.finished = index + 1
@@ -336,7 +363,7 @@ final class TransferCenter: ObservableObject {
                 } catch {
                     NXDiagnostics.shared.event("transfer_error", id: operation, bytes: meter.bytes, total: total ?? -1,
                                                item: index + 1, code: (error as NSError).code)
-                    if error is TransferUncertain { report.failure = error.localizedDescription }
+                    if error is TransferUncertain || error is ReplaceRefused { report.failure = error.localizedDescription }
                     else if meter.isCancelled || error is CancellationError { report.cancelled = true }
                     else { report.failure = error.localizedDescription }
                     break
@@ -388,7 +415,12 @@ final class TransferCenter: ObservableObject {
     }
 
     func choose(_ choice: ConflictChoice, forAll: Bool) {
-        if forAll { always = choice }
+        if forAll {
+            always = choice
+            // Replace all covers only the files recorded before this question, at those revisions.
+            replaceAllBaseline = choice == .replace ? pendingBaseline : nil
+        }
+        pendingBaseline = nil
         endPromptPause()
         prompt = nil
         rate.reset(bytes: meter.bytes, now: ProcessInfo.processInfo.systemUptime)
@@ -404,14 +436,49 @@ final class TransferCenter: ObservableObject {
         }
     }
 
-    private func ask(_ name: String, place: String, more: Bool) async -> ConflictChoice {
-        if let always { return always }
+    private func ask(_ name: String, place: String, more: Bool, companion: Bool) async -> ConflictChoice {
+        // On a PC running NewExplorer, Replace all never answers a folder or a move within the PC, whichever
+        // question it was chosen on: each of these is replaced only after its own Replace.
+        if let always, !(always == .replace && (companion || replaceAllBaseline != nil)) { return always }
+        if meter.isCancelled { return .stop }
+        pendingBaseline = nil
+        return await withCheckedContinuation { continuation in
+            answer = continuation
+            promptStartedAt = ProcessInfo.processInfo.systemUptime
+            prompt = Prompt(name: name, place: place, more: more, canReplaceAll: !companion)
+        }
+    }
+
+    // A file clash on a PC running NewExplorer. Replace all never answers it: a file it approved is
+    // replaced by Transfer at the recorded revision without asking, and anything else is asked again.
+    private func askClash(_ question: ClashQuestion, place: String, more: Bool,
+                          remaining: () -> [(Entry, Location)], destination: Location) async -> ConflictChoice {
+        if let always, always != .replace { return always }
+        if meter.isCancelled { return .stop }
+        pendingBaseline = nil
+        if more && question.replaceUnavailable == nil {
+            var memo = baselineMemo
+            var baseline = await Transfer.replaceBaseline(remaining(), to: destination, meter: meter, memo: &memo)
+            // The file this question is about may be written next, so later questions don't reuse its check.
+            memo.touched(question.name)
+            baselineMemo = memo
+            if meter.isCancelled { return .stop }
+            // This file is written first, so a later item with the same final name can't be approved now.
+            if baseline?[question.name] != nil { baseline?[question.name] = .unverifiable }
+            pendingBaseline = baseline
+        }
         if meter.isCancelled { return .stop }
         return await withCheckedContinuation { continuation in
             answer = continuation
             promptStartedAt = ProcessInfo.processInfo.systemUptime
-            prompt = Prompt(name: name, place: place, more: more)
+            prompt = Prompt(name: question.name, place: place, more: more,
+                            canReplace: question.replaceUnavailable == nil, note: question.replaceUnavailable)
         }
+    }
+
+    private func approvedRevision(for name: String) -> String? {
+        guard always == .replace, case let .file(revision)? = replaceAllBaseline?[name] else { return nil }
+        return revision
     }
 
     private func showProgress() {
@@ -504,17 +571,21 @@ struct ConflictQuestion: ViewModifier {
             isPresented: $center.asking,
             titleVisibility: .visible, presenting: center.prompt
         ) { prompt in
-            Button("Replace") { center.choose(.replace, forAll: false) }
+            if prompt.canReplace { Button("Replace") { center.choose(.replace, forAll: false) } }
             Button("Keep both") { center.choose(.keepBoth, forAll: false) }
             Button("Skip") { center.choose(.skip, forAll: false) }
             if prompt.more {
-                Button("Replace all") { center.choose(.replace, forAll: true) }
+                if prompt.canReplace && prompt.canReplaceAll { Button("Replace all") { center.choose(.replace, forAll: true) } }
                 Button("Keep both for all") { center.choose(.keepBoth, forAll: true) }
                 Button("Skip all") { center.choose(.skip, forAll: true) }
             }
             Button("Stop", role: .cancel) { center.choose(.stop, forAll: false) }
         } message: { prompt in
-            Text("“\(prompt.name)” already exists in \(prompt.place). Replace overwrites it; Keep both adds a number to the new copy.")
+            if let note = prompt.note {
+                Text("“\(prompt.name)” already exists in \(prompt.place). \(note) Keep both adds a number to the new copy.")
+            } else {
+                Text("“\(prompt.name)” already exists in \(prompt.place). Replace overwrites it; Keep both adds a number to the new copy.")
+            }
         }
     }
 }

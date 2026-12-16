@@ -36,6 +36,7 @@ Version 2.0.71 brings together builds 57 to 70.
 
 | Build | Highlights |
 | --- | --- |
+| [2.0.73](CHANGELOG.md#2073-build-73) | Paired test build. If a PC file changes while Replace is open on iPhone, the transfer can stop and keep the source. |
 | [2.0.72](CHANGELOG.md#2072-build-72) | Development build for both apps. Safer transfers, archive checks and diagnostic export. |
 | [2.0.71](CHANGELOG.md#2071-version-2071) | Version 2.0.71: builds 57 to 70 merged into `main` and published as one release |
 | [1.0.70](CHANGELOG.md#1070-build-70) | Windows: globe turns freely like the iPhone's, Compact layout with a Normal/Compact button, 3MF Print panel (printer, plates, bed with 1 cm grid, colors, settings, time and weight when sliced) |
