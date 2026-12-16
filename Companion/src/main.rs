@@ -1,4 +1,4 @@
-//! NewExplorer Companion v2.0.71 — Zero-CLI Wired USB + Fast LAN Companion for NewExplorer.
+//! NewExplorer Companion v2.0.72 — Zero-CLI Wired USB + Fast LAN Companion for NewExplorer.
 //!
 //! Double-click `newexplorer-companion.exe` on Windows (no CMD/PowerShell needed!):
 //!   - Runs quietly in the Windows System Tray and opens a standalone WebView2 desktop window.
@@ -109,16 +109,7 @@ fn detect_hostname() -> String {
 /// where), and only that thread ends. Before, the whole engine stopped without a word.
 fn install_panic_log() {
     std::panic::set_hook(Box::new(|info| {
-        let what = info
-            .payload()
-            .downcast_ref::<&str>()
-            .map(|s| s.to_string())
-            .or_else(|| info.payload().downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "unknown error".to_string());
-        let place = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
-        let thread = std::thread::current();
-        let name = thread.name().unwrap_or("worker");
-        nxlog::log(&format!("Error on {name} thread at {place}: {what}"));
+        nxlog::panic_at(info.location().map(|l| l.line()).unwrap_or(0));
     }));
 }
 
@@ -379,7 +370,9 @@ fn main() {
     let tls = match tls::CompanionTls::load_or_create(&tls::default_dir(&cfg_path)) {
         Ok(t) => Some(Arc::new(t)),
         Err(e) => {
-            eprintln!("warning: HTTPS is off, Wi-Fi uses plain HTTP: {e}");
+            eprintln!("HTTPS setup failed. LAN sharing disabled: {e}");
+            nxlog::log("TLS setup failed. LAN sharing disabled");
+            lan_enabled.store(false, std::sync::atomic::Ordering::SeqCst);
             None
         }
     };
@@ -398,14 +391,14 @@ fn main() {
     };
 
     let dav_port = port.unwrap_or(app_cfg.lan_port);
-    let primary_bind = format!("{bind}:{dav_port}");
+    let primary_bind = if tls.is_none() { format!("127.0.0.1:{dav_port}") } else { format!("{bind}:{dav_port}") };
     let srv = match CompanionServer::bind(&primary_bind, dav_cfg.clone()) {
         Ok(s) => s,
         Err(e) if gui_tray_mode => {
             // In Zero-CLI mode, never fail to launch just because 8088 is in use — fall back to an ephemeral port!
             // The iPhone saved the usual port, so Wi-Fi can't reach this engine until that port is free.
-            nxlog::log(&format!("could not open the Wi-Fi port {primary_bind}: {e}; using a spare port, so the iPhone can't reach this PC over Wi-Fi"));
-            CompanionServer::bind("0.0.0.0:0", dav_cfg).unwrap_or_else(|_| {
+            nxlog::log(&format!("Wi-Fi bind failed: {:?}, using spare port", e.kind()));
+            CompanionServer::bind(if tls.is_none() { "127.0.0.1:0" } else { "0.0.0.0:0" }, dav_cfg).unwrap_or_else(|_| {
                 eprintln!("error: failed to bind WebDAV server: {e}");
                 process::exit(1);
             })
@@ -471,7 +464,7 @@ fn main() {
             Ok(b) => Some(b),
             Err(e) => {
                 eprintln!("warning: could not bind USB dashboard on {ui_bind}: {e}");
-                nxlog::log(&format!("could not open the dashboard port {ui_bind}: {e}"));
+                nxlog::log(&format!("dashboard bind failed: {:?}",e.kind()));
                 None
             }
         }

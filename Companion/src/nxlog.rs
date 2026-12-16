@@ -18,29 +18,110 @@ pub fn path() -> PathBuf {
     crate::config::AppConfig::default_config_path().with_file_name("companion.log")
 }
 
-/// Adds one line, with the time in UTC. Errors are ignored: the log must never stop the engine.
-pub fn log(line: &str) {
+use std::sync::{OnceLock, atomic::{AtomicU64, Ordering}, mpsc};
+use std::time::{Duration, Instant};
+use serde_json::{json,Value};
+
+static LOST: AtomicU64 = AtomicU64::new(0);
+static SEQ: AtomicU64 = AtomicU64::new(0);
+static BOOT: OnceLock<Instant> = OnceLock::new();
+enum Line { Row(Vec<u8>), Flush(mpsc::Sender<()>) }
+fn writer() -> &'static mpsc::SyncSender<Line> {
+    static TX: OnceLock<mpsc::SyncSender<Line>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx,rx) = mpsc::sync_channel(256);
+        let _ = std::thread::Builder::new().name("diagnostics".into()).spawn(move || {
+            for line in rx {
+                match line {
+                    Line::Row(row) => save(&row),
+                    Line::Flush(done) => { let _ = done.send(()); }
+                }
+            }
+        });
+        tx
+    })
+}
+
+fn save(row: &[u8]) {
     let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let file = path();
-    if let Some(dir) = file.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
-    if fs::metadata(&file).map(|m| m.len() > MAX_BYTES).unwrap_or(false) {
-        let _ = fs::rename(&file, file.with_file_name("companion.old.log"));
-    }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&file) {
-        let one_line = line.replace(['\r', '\n'], " ");
-        let _ = writeln!(f, "{} [{}] {}", utc_now(), std::process::id(), one_line);
-    }
+    if append(&path(), row).is_err() { LOST.fetch_add(1, Ordering::Relaxed); }
 }
 
-fn utc_now() -> String {
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let (days, rem) = (secs / 86_400, secs % 86_400);
-    let (y, m, d) = civil_from_days(days as i64);
-    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+fn append(file: &std::path::Path, row: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = file.parent() { fs::create_dir_all(dir)?; }
+    if fs::metadata(file).is_ok_and(|m| m.len() + row.len() as u64 > MAX_BYTES) {
+        fs::rename(file, file.with_file_name("companion.old.log"))?;
+    }
+    OpenOptions::new().append(true).create(true).open(file)?.write_all(row)
 }
 
+pub fn op(s: &str) -> &str {
+    if s.len()==32 && s.bytes().all(|b| b.is_ascii_hexdigit()) { s } else { "" }
+}
+
+fn entry(stage: &str, id: &str, fields: Value) -> Vec<u8> {
+    let boot = BOOT.get_or_init(Instant::now);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let ms = now.as_millis() as u64;
+    let mut buf = json!({"schema":72, "component":"engine","build":env!("CARGO_PKG_VERSION"),
+        "utc_ms":ms,"uptime_ms":boot.elapsed().as_millis() as u64,"pid":std::process::id(),
+        "seq":SEQ.fetch_add(1, Ordering::Relaxed), "dropped":LOST.load(Ordering::Relaxed),
+        "operation":op(id), "stage":stage, "data":fields}).to_string().into_bytes();
+    buf.push(b'\n');
+    buf
+}
+
+// Only fixed stages, numbers and closed enums. Never pass display strings, paths, URLs or errors.
+pub fn event(stage: &'static str, id: &str, fields: Value) {
+    if writer().try_send(Line::Row(entry(stage,id,fields))).is_err() { LOST.fetch_add(1,Ordering::Relaxed); }
+}
+
+pub fn panic_at(line: u32) { save(&entry("panic","",json!({"source_line":line}))); }
+
+// Legacy lifecycle/health messages are assembled at their call sites from constants and counters.
+pub fn log(line: &str) {
+    event("lifecycle","",json!({"detail":line.chars().take(220).collect::<String>()}));
+}
+
+fn safe_line(line: &str) -> bool {
+    if line.len() > 2048 { return false; }
+    let Ok(v) = serde_json::from_str::<Value>(line) else { return false };
+    v["schema"] == 72 && v["utc_ms"].is_u64() && v["seq"].is_u64()
+        && matches!(v["component"].as_str(),Some("engine" | "window"))
+}
+
+pub fn export() -> std::io::Result<PathBuf> {
+    let (tx,rx) = mpsc::channel();
+    writer().try_send(Line::Flush(tx)).map_err(|_|std::io::Error::other("Log busy. Try again."))?;
+    rx.recv_timeout(Duration::from_secs(3)).map_err(|_|std::io::Error::other("Log unavailable."))?;
+    let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let file=path();
+    let mut rows=Vec::new();
+    for name in ["companion.old.log","companion.log","window.old.log","window.log"] {
+        let p=file.with_file_name(name);
+        if fs::metadata(&p).is_ok_and(|m| m.len() <= MAX_BYTES + 4096) {
+            if let Ok(text) = fs::read_to_string(p) {
+                rows.extend(text.lines().filter(|line| safe_line(line)).map(String::from));
+            }
+        }
+    }
+    if rows.is_empty() { return Err(std::io::Error::other("No current diagnostic records available.")); }
+    rows.sort_by_cached_key(|r| serde_json::from_str::<Value>(r).ok().and_then(|v|v["utc_ms"].as_u64()).unwrap_or(0));
+    let result = file.with_file_name("NewExplorer-Diagnostics.jsonl");
+    let stage = file.with_file_name(format!(".diag-{}",crate::crypto::generate_hex_id()?));
+    let mut out=std::fs::File::create_new(&stage)?;
+    let written=(|| {
+        for r in rows { writeln!(out,"{r}")?; }
+        out.sync_all()?;
+        drop(out);
+        fs::rename(&stage,&result)
+    })();
+    if written.is_err() { let _=fs::remove_file(stage); }
+    written?;
+    Ok(result)
+}
+
+#[cfg(test)]
 /// Days since 1970-01-01 to a calendar date (Howard Hinnant's algorithm).
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
@@ -59,6 +140,24 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 mod tests {
     use super::civil_from_days;
 
+    #[test]
+    fn diagnostic_id_and_legacy_filter() {
+        assert!(!super::safe_line("2026-01-01 private/photo.jpg"));
+        let row = super::entry("read","/private/file.jpg",serde_json::json!({"bytes":42}));
+        let line=std::str::from_utf8(&row).unwrap();
+        assert!(!line.contains("private"));
+        assert!(super::safe_line(line));
+        assert_eq!(super::op("abcdef1234567890abcdef1234567890").len(),32);
+    }
+    #[test]
+    fn rotation_is_bounded_twice() {
+        let dir=std::env::temp_dir().join(crate::crypto::generate_hex_id().unwrap());
+        let path=dir.join("companion.log");
+        let row=vec![32;super::MAX_BYTES as usize];
+        for _ in 0..3 { super::append(&path,&row).unwrap(); }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(),2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn dates_come_out_right() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));

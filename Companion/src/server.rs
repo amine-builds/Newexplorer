@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::crypto::{base64_decode, constant_time_eq, generate_hex_id, Sha256};
 use crate::fs_ops::{
     copy_item, create_dir, list_directory, measure_directory, move_item, mtime_epoch,
-    normalize_logical_path, remove_item, replace_atomically, resolve_jailed_path, search_files,
+    normalize_logical_path, remove_item, publish_file, resolve_jailed_path, search_files,
     sha256_file, stat_entry, FsError, UploadManager, DEFAULT_UPLOAD_CHUNK_SIZE,
 };
 use crate::protocol::{
@@ -491,12 +491,8 @@ fn handle_connection(
                 // Build 58: a transfer piece that stops partway is logged, so a stall the iPhone
                 // shows as "Waiting for data…" can be matched with what the PC saw.
                 if head.method == "PUT" || head.header("range").is_some() || head.path.contains("/chunk") {
-                    crate::nxlog::log(&format!(
-                        "Transfer piece stopped after {} ms ({} {}): {e}",
-                        started.elapsed().as_millis(),
-                        head.method,
-                        if head.header("range").is_some() { "range read" } else { "upload" },
-                    ));
+                    crate::nxlog::event("piece_error", head.header("x-nx-operation").unwrap_or(""),
+                        serde_json::json!({"ms":started.elapsed().as_millis() as u64, "range":head.header("range").is_some(),"os":e.raw_os_error(),"kind":format!("{:?}",e.kind())}));
                 }
                 return Err(e);
             }
@@ -582,6 +578,22 @@ fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
     }
 }
 
+// A new shared path or engine process requires a fresh session.
+fn resource_stamp(path: &std::path::Path, meta: Option<&fs::Metadata>) -> String {
+    static SALT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let salt = SALT.get_or_init(||crate::crypto::generate_hex_id().unwrap_or_default());
+    let mut h = crate::crypto::Sha256::new();
+    h.update(salt.as_bytes());
+    h.update(path.as_os_str().as_encoded_bytes());
+    if let Some(m) = meta {
+        h.update(&m.len().to_le_bytes());
+        h.update(format!("{:?}{:?}",m.modified().ok(),m.created().ok()).as_bytes());
+        #[cfg(unix)]
+        { use std::os::unix::fs::MetadataExt; h.update(&m.ino().to_le_bytes()); }
+    }
+    h.finalize_hex()
+}
+
 /// Returns `Ok((can_keep_alive, payload_bytes))` for keep-alive rotation accounting.
 fn dispatch_request(
     head: &HttpRequestHead,
@@ -592,6 +604,17 @@ fn dispatch_request(
     keep_alive: bool,
     from_loopback: bool,
 ) -> io::Result<(bool, u64)> {
+    let snapshot;
+    let config = if let Some(pinned) = head.header("x-nx-root") {
+        let root = config.current_root();
+        if pinned != resource_stamp(&root,None) {
+            crate::nxlog::event("root_changed",head.header("x-nx-operation").unwrap_or(""),serde_json::json!({}));
+            write_simple_response(writer,409,"Conflict","text/plain",b"Shared folder changed. Reconnect to the PC.",false,&[])?;
+            return Ok((false,0));
+        }
+        snapshot = ServerConfig { root: Arc::new(RwLock::new(root)), ..config.clone() };
+        &snapshot
+    } else { config };
     // Fast Companion extensions under `/_nx/v1/`
     if head.path.starts_with("/_nx/v1/") {
         if !config.fast_extensions {
@@ -612,6 +635,7 @@ fn dispatch_request(
     match head.method.as_str() {
         "OPTIONS" => {
             let _ = read_small_body(reader, head);
+            let root_stamp = resource_stamp(&config.current_root(),None);
             let capabilities = config.feature_list().join(",");
             let mut extra: Vec<(&str, &str)> = vec![
                 ("DAV", "1, 2"),
@@ -624,6 +648,7 @@ fn dispatch_request(
             ];
             if config.fast_extensions {
                 extra.push(("X-NewExplorer-Companion", "1"));
+                extra.push(("X-NX-Root", root_stamp.as_str()));
                 extra.push(("X-NewExplorer-Version", COMPANION_VERSION));
                 extra.push(("X-NewExplorer-Capabilities", capabilities.as_str()));
             }
@@ -658,6 +683,14 @@ fn dispatch_request(
         }
         "DELETE" => {
             let _ = read_small_body(reader, head);
+            if let Some(expected) = head.header("x-nx-revision") {
+                let current = resolve_jailed_path(&config.current_root(),&head.path).ok()
+                    .and_then(|(_,p)|fs::symlink_metadata(&p).ok().map(|m|resource_stamp(&p,Some(&m))));
+                if current.as_deref() != Some(expected) {
+                    write_simple_response(writer,412,"Precondition Failed","text/plain",b"Source changed. Original kept.",false,&[])?;
+                    return Ok((false,0));
+                }
+            }
             match remove_item(&config.current_root(), &head.path) {
                 Ok(()) => write_simple_response(
                     writer,
@@ -984,6 +1017,7 @@ fn handle_fast_api(
             }
         };
         let overwrite = matches!(obj.get("overwrite"), Some(JsonVal::Bool(true)));
+        crate::nxlog::event("upload_init",head.header("x-nx-operation").unwrap_or(""),serde_json::json!({"expected":size,"overwrite":overwrite}));
         match uploads.init_upload(&config.current_root(), path, size, overwrite) {
             Ok(id) => {
                 let json = format!(
@@ -1016,7 +1050,13 @@ fn handle_fast_api(
                 Some(JsonVal::Str(s)) => Some(s.clone()),
                 _ => None,
             });
-            match uploads.commit_upload(id, want_sha.as_deref()) {
+            let op = head.header("x-nx-operation").unwrap_or("");
+            let timer=std::time::Instant::now();
+            crate::nxlog::event("commit_hash",op,serde_json::json!({}));
+            let result=uploads.commit_upload(id, want_sha.as_deref());
+            crate::nxlog::event(if result.is_ok() {"committed"} else {"commit_failed"},op,
+                serde_json::json!({"ms":timer.elapsed().as_millis() as u64,"bytes":result.as_ref().ok().map(|r|r.0)}));
+            match result {
                 Ok((size, sha256)) => {
                     let json = format!(
                         "{{\"ok\":true,\"size\":{},\"sha256\":{}}}",
@@ -1094,7 +1134,12 @@ fn handle_fast_api(
 
         if head.method == "DELETE" && !rest.contains('/') {
             let _ = read_small_body(reader, head);
-            let _ = uploads.abort_upload(rest);
+            let cancelled = uploads.abort_upload(rest);
+            crate::nxlog::event(if cancelled {"abort_acknowledged"} else {"abort_unknown"},head.header("x-nx-operation").unwrap_or(""),serde_json::json!({}));
+            if !cancelled {
+                write_simple_response(writer,409,"Conflict","text/plain",b"Upload no longer active. Check the destination.",keep_alive,&[])?;
+                return Ok((keep_alive,0));
+            }
             write_simple_response(
                 writer,
                 204,
@@ -1279,9 +1324,9 @@ fn handle_companion_update(
     }
     if target.relaunch && needs_elevation(&target) {
         // Build 57: installed in Program Files. Windows asks for administrator rights on the PC.
-        crate::nxlog::log(&format!("Update: {version} from the iPhone waits for Yes on the administrator prompt"));
+        crate::nxlog::log("Update waiting for administrator approval");
         let outcome = install_with_elevation(&target, &bytes, &version, &actual, ELEVATION_WAIT);
-        crate::nxlog::log(&format!("Update: administrator prompt answer: {outcome:?}"));
+        crate::nxlog::log("Update approval prompt closed");
         match outcome {
             Elevation::Installed => {}
             Elevation::Declined => {
@@ -1484,6 +1529,11 @@ fn handle_get_or_head(
             return Ok((keep_alive, 0));
         }
     };
+    let revision = resource_stamp(&path,Some(&file.metadata()?));
+    if head.header("x-nx-revision").is_some_and(|v| v != revision) || revision != resource_stamp(&path,Some(&meta)) {
+        write_simple_response(writer,412,"Precondition Failed","text/plain",b"File changed during transfer.",false,&[])?;
+        return Ok((false,0));
+    }
     if start > 0 {
         file.seek(SeekFrom::Start(start))?;
     }
@@ -1494,6 +1544,7 @@ fn handle_get_or_head(
         "{status_line}\r\nDate: {}\r\nLast-Modified: {modified}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: {length}\r\nConnection: {conn_hdr}\r\n",
         format_http_date(SystemTime::now())
     );
+    header_buf.push_str(&format!("X-NX-Revision: {revision}\r\n"));
     if let Some(cr) = content_range_hdr {
         header_buf.push_str(&format!("Content-Range: {cr}\r\n"));
     }
@@ -1606,7 +1657,7 @@ fn handle_webdav_put(
             hasher.update(chunk);
             file.write_all(chunk)
         })?;
-        file.flush()?;
+        file.sync_all()?;
         Ok(written)
     })();
 
@@ -1644,7 +1695,7 @@ fn handle_webdav_put(
         }
     }
 
-    if let Err(e) = replace_atomically(&staged, &target_path) {
+    if let Err(e) = publish_file(&staged, &target_path, overwrite && existed) {
         let _ = fs::remove_file(&staged);
         write_fs_error(writer, e, keep_alive)?;
         return Ok((keep_alive, written));
@@ -1694,6 +1745,8 @@ fn write_fs_error(writer: &mut Conn, err: FsError, keep_alive: bool) -> io::Resu
         FsError::BadRequest(_) => (400, "Bad Request"),
         FsError::Io(_) => (500, "Internal Server Error"),
     };
+    let os = if let FsError::Io(e)=&err {e.raw_os_error()} else {None};
+    crate::nxlog::event("filesystem_error","",serde_json::json!({"status":code,"os":os}));
     let msg = err.to_string();
     write_simple_response(
         writer,
@@ -2371,6 +2424,14 @@ mod tests {
         let xml_str = String::from_utf8(xml).unwrap();
         assert!(xml_str.contains("/Projects/note.txt"));
         assert!(xml_str.contains("<D:getcontentlength>36</D:getcontentlength>"));
+
+        // A changed shared folder or revision must never retarget a read or deletion.
+        assert!(hdrs.contains("X-NX-Root:"));
+        let path = "/Projects/note.txt";
+        assert_eq!(raw_request(addr,"DELETE",path,&[auth,("X-NX-Root","old")],b"").0,409);
+        assert_eq!(raw_request(addr,"DELETE",path,&[auth,("X-NX-Revision","old")],b"").0,412);
+        assert_eq!(raw_request(addr,"GET",path,&[auth,("X-NX-Revision","old"),("Range","bytes=1-2")],b"").0,412);
+        assert_eq!(fs::read(dir.join("Projects/note.txt")).unwrap(),payload);
 
         // Byte-range download
         let (code, hdrs, part) = raw_request(

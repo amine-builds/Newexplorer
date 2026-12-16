@@ -190,7 +190,7 @@ impl PhoneTunnels {
         if store.phones.len() > 8 {
             store.phones.remove(0);
         }
-        crate::nxlog::log(&format!("Trusted iPhone saved: {}", phone.name));
+        crate::nxlog::log("Trusted phone saved");
         store.save();
     }
 
