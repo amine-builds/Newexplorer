@@ -384,6 +384,7 @@ function lockPanels() {
 function phoneStateChanged(was, now) {
   lockPanels();
   const ok = s => s === "wifi" || s === "usb";
+  if (ok(was) && !ok(now)) { FI.epoch++; fiInvalidate(); }
   if (ok(now) && !ok(was)) { phoneReady(); }
 }
 function linkOf(st) { return st.link === "usb" ? "usb" : "wifi"; }
@@ -1497,14 +1498,27 @@ onShow.photos = () => startPhotos();
 /* ================= IPHONE FILES ================= */
 const fiRoot = $("#fiRoot"), fiSearch = $("#fiSearch"), fiSel = $("#fiSel"), fiNew = $("#fiNew"), fiUp = $("#fiUp"), fiZip = $("#fiZip"), fiSave = $("#fiSave");
 const fiBack = $("#fiBack"), fiCrumbs = $("#fiCrumbs"), fiList = $("#fiList"), filePick = $("#filePick");
-const FI = { roots: [], root: "", path: "/", hist: [], items: [], view: [], seq: 0 };
+const FI = { ready: false, scope: "", epoch: 0, roots: [], root: "", path: "/", hist: [], items: [], view: [], seq: 0 };
 const fiJoin = (dir, name) => (dir === "/" ? "/" : dir.replace(/\/+$/, "") + "/") + name;
 const fiParent = p => { const s = p.replace(/\/+$/, ""); const i = s.lastIndexOf("/"); return i <= 0 ? "/" : s.slice(0, i); };
-const fiEntry = e => ({ name: e.name, path: e.path, dir: !!e.is_dir, size: e.size, mtime: e.mtime, note: e.note, phone: true });
+const fiEntry = e => ({ version: e.version || "", name: e.name, path: e.path, dir: !!e.is_dir, size: e.size, mtime: e.mtime, note: e.note, phone: true });
 const VIEW_IMG = new Set(["jpg", "jpeg", "png", "gif", "webp", "bmp"]), VIEW_VID = new Set(["mp4", "m4v", "mov", "webm"]);
+function fiInvalidate() {
+  FI.ready = false; FI.scope = ""; FI.items = []; FI.view = []; FI.seq++;
+  fiList.innerHTML = ""; fiSelUI();
+}
+function fiTarget() {
+  if (!phoneOk() || !FI.ready || !FI.root || !FI.scope) {
+    toast("warn", "Open a writable folder on an updated iPhone first."); return null;
+  }
+  return { root: FI.root, folder: FI.path, scope: FI.scope, epoch: FI.epoch, items: FI.items.slice() };
+}
 async function loadRoots() {
+  fiInvalidate();
+  const epoch = FI.epoch;
   try {
     const r = await api(phone("/_nx_usb/roots"));
+    if (epoch !== FI.epoch) return false;
     FI.roots = (r.roots || []).filter(x => !x.is_photos);
     const keep = FI.root || (UIS.files && UIS.files.root) || "";
     fiRoot.innerHTML = FI.roots.map(x => `<option value="${esc(x.id)}">${esc(x.title)}</option>`).join("");
@@ -1529,16 +1543,17 @@ function fiRender(items, emptyText) {
 }
 async function fiLoad(path, dir = 1, push = false) {
   if (!phoneOk() || !FI.root) return;
-  const my = ++FI.seq, old = FI.path;
+  fiInvalidate();
+  const my = FI.seq, old = FI.path;
   const fade = anim(fiList, [{ opacity: 1, transform: "none" }, { opacity: 0, transform: `translateX(${-14 * dir}px)` }], 120, { fill: "forwards" }).finished;
   try {
     const [r] = await Promise.all([api(phone(`/_nx_usb/files/list?root=${q(FI.root)}&path=${q(path)}`)), fade]);
     if (my !== FI.seq) return;
     if (push && old !== path) FI.hist.push(old);
-    FI.path = path; FI.items = sortItems((r.entries || []).map(fiEntry)); fiSearch.value = "";
+    FI.path = path; FI.scope = r.scope || ""; FI.ready = true; FI.items = sortItems((r.entries || []).map(fiEntry)); fiSearch.value = "";
     fiRender(FI.items); fiCrumbsHTML();
     UIS.files = { root: FI.root, path: FI.path }; persist();
-  } catch (e) { if (my === FI.seq) { if (path !== "/" && !FI.items.length && e.status !== 401) { fiLoad("/", 1, false); return; } phoneFail(e, "Couldn't open that folder"); } }
+  } catch (e) { if (my === FI.seq) { if (path !== "/" && e.status !== 401 && dir === 1 && !push) { fiLoad("/", 1, false); return; } phoneFail(e, "Couldn't open that folder"); } }
   fiList.getAnimations && fiList.getAnimations().forEach(a => a.cancel());
   anim(fiList, [{ opacity: 0, transform: `translateX(${14 * dir}px)` }, { opacity: 1, transform: "none" }], 240);
 }
@@ -1550,6 +1565,7 @@ let fiST = 0;
 fiSearch.addEventListener("input", () => { clearTimeout(fiST); fiST = setTimeout(fiDoSearch, 300); });
 fiSearch.addEventListener("keydown", e => { if (e.key === "Escape") { fiSearch.value = ""; fiRender(FI.items); } });
 async function fiDoSearch() {
+  if (!FI.ready) return;
   const t = fiSearch.value.trim(); if (!t) { fiRender(FI.items); return; }
   if (t.length < 2) { const l = t.toLowerCase(); fiRender(FI.items.filter(i => i.name.toLowerCase().includes(l)), `Nothing here matches “${t}”.`); return; }
   const my = ++FI.seq;
@@ -1562,7 +1578,7 @@ function fiSelUI() {
   fiSel.textContent = s.length ? (s.length === 1 ? "1 selected" : `${s.length} selected`) : "";
   const files = s.length && s.every(x => !x.dir);
   fiSave.disabled = fiZip.disabled = !files || !ok;
-  fiNew.disabled = fiUp.disabled = !ok || !FI.root;
+  fiNew.disabled = fiUp.disabled = !ok || !FI.ready || !FI.scope;
 }
 let fiAnchor;
 fiList.addEventListener("click", e => {
@@ -1588,18 +1604,18 @@ function saveFiles(list) { return saveToPc(list.filter(i => !i.dir).map(fileItem
 fiSave.onclick = () => saveFiles(fiSelItems());
 fiZip.onclick = () => zipToPc(fiSelItems().filter(i => !i.dir).map(fileItem), "files");
 fiNew.onclick = async () => {
-  if (!phoneOk()) return;
+  const dest = fiTarget(); if (!dest) return;
   let name = "New folder", n = 2; const names = new Set(FI.items.map(i => i.name.toLowerCase()));
   while (names.has(name.toLowerCase())) name = `New folder ${n++}`;
   try {
-    await api(phone(`/_nx_usb/files/mkdir?root=${q(FI.root)}&path=${q(fiJoin(FI.path, name))}`), { method: "POST" });
+    await api(phone(`/_nx_usb/files/mkdir?root=${q(dest.root)}&scope=${q(dest.scope)}&path=${q(fiJoin(FI.path, name))}`), { method: "POST" });
     sfx("fFolder"); await fiRefresh();
     const i = FI.view.findIndex(x => x.name === name), row = $(`.row[data-i="${i}"]`, fiList);
     if (row) { row.classList.add("add", "sel"); row.scrollIntoView({ block: "nearest" }); setTimeout(() => fiRename(row), 200); }
   } catch (e) { phoneFail(e, "Couldn't create the folder"); }
 };
 function fiRename(row) {
-  const it = FI.view[+row.dataset.i]; if (!it) return;
+  const root = FI.root, it = FI.view[+row.dataset.i]; if (!FI.ready || !it || !it.version || !row.isConnected) return;
   const nm = row.children[1].firstElementChild, old = it.name, inp = document.createElement("input"); inp.className = "ren"; inp.value = old; inp.setAttribute("aria-label", "New name");
   nm.textContent = ""; nm.appendChild(inp); inp.focus(); const dot = it.dir ? -1 : old.lastIndexOf("."); inp.setSelectionRange(0, dot > 0 ? dot : old.length);
   let done = false;
@@ -1607,19 +1623,29 @@ function fiRename(row) {
     if (done) return; done = true; const v = inp.value.trim(); nm.textContent = ok && v ? v : old;
     if (!(ok && v && v !== old)) return;
     if (/[\\/]/.test(v)) { nm.textContent = old; toast("warn", "A name can't contain / or \\."); return; }
-    try { await api(phone(`/_nx_usb/files/rename?root=${q(FI.root)}&from=${q(it.path)}&to=${q(fiJoin(fiParent(it.path), v))}`), { method: "POST" }); sfx("fRename"); fiRefresh(); }
+    try { await api(phone(`/_nx_usb/files/rename?root=${q(root)}&version=${q(it.version)}&from=${q(it.path)}&to=${q(fiJoin(fiParent(it.path), v))}`), { method: "POST" }); sfx("fRename"); fiRefresh(); }
     catch (e) { nm.textContent = old; phoneFail(e, "Couldn't rename"); }
   };
   inp.addEventListener("keydown", e => { e.stopPropagation(); if (e.key === "Enter") fin(true); if (e.key === "Escape") fin(false); });
   inp.addEventListener("blur", () => fin(true));
 }
 async function fiDelete(items) {
-  if (!items.length) return;
-  const n = items.length === 1 ? `“${items[0].name}”` : `${items.length} items`;
-  if (!(await confirmDlg(`Delete ${n} from the iPhone?`, "It's removed from the iPhone.", "Delete"))) return;
+  if (!items.length || !FI.ready || !phoneOk()) return;
+  if (items.some(it => !it.version || !FI.view.includes(it))) { toast("warn", "Refresh the folder on an updated iPhone first."); return; }
+  const root = FI.root, epoch = FI.epoch, seq = FI.seq;
+  const batch = items.map(({path, version}) => ({path, version}));
+  const n = items.length === 1 ? '“' + items[0].name + '”' : items.length + " items";
+  if (!(await confirmDlg("Delete " + n + " from the iPhone?", "It's removed from the iPhone.", "Delete"))) return;
   let ok = 0;
-  for (const it of items) { try { await api(phone(`/_nx_usb/files/item?root=${q(FI.root)}&path=${q(it.path)}`), { method: "DELETE" }); ok++; } catch (e) { phoneFail(e, `Couldn't delete “${it.name}”`); break; } }
-  if (ok) { sfx("fDelete"); $$(".row.sel", fiList).forEach(removeItem); setTimeout(fiRefresh, 340); }
+  for (const it of batch) {
+    if (epoch !== FI.epoch || !phoneOk()) { toast("warn", "The phone connection changed. Deletion stopped."); break; }
+    try {
+      await api(phone("/_nx_usb/files/item?root=" + q(root) + "&path=" + q(it.path) + "&version=" + q(it.version)), {method: "DELETE"});
+      ok++;
+    } catch (e) { phoneFail(e, "Couldn't delete the selected item"); break; }
+  }
+  if (ok) sfx("fDelete");
+  if (seq === FI.seq && FI.ready) await fiRefresh();
 }
 fiList.addEventListener("contextmenu", e => {
   e.preventDefault(); const r = e.target.closest(".row");
@@ -1659,41 +1685,55 @@ document.addEventListener("keydown", e => {
 });
 
 /* sending to the iPhone: picked files go through the engine (progress, pause, cancel on Home); dropped files upload directly */
-async function sendToIphone(paths) {
-  if (!paths.length) return;
-  if (!phoneOk()) { toast("warn", "Connect your iPhone first."); return; }
-  if (!FI.roots.length) await loadRoots();
-  const root = FI.root || (FI.roots[0] && FI.roots[0].id); if (!root) { toast("warn", "No folders are shared from the iPhone."); return; }
-  const id = await startJob("/_nx_ui/send-to-iphone", { root, folder: FI.root === root ? FI.path : "/", files: paths }, "Couldn't send to the iPhone");
+async function sendToIphone(paths, dest) {
+  if (!paths.length || !phoneOk()) return;
+  if (!dest && !FI.roots.length && await loadRoots()) await fiLoad("/");
+  dest = dest || fiTarget();
+  if (!dest || dest.epoch !== FI.epoch) return;
+  const {root,folder,scope} = dest;
+  const id = await startJob("/_nx_ui/send-to-iphone", {root, folder, scope, files: paths}, "Couldn't send to the iPhone");
   if (id) onJobEnd(id).then(() => { if (cur === "files") fiRefresh(); });
 }
 fiUp.onclick = async () => {
-  if (!phoneOk()) return;
+  const dest = fiTarget(); if (!dest) return;
   if (TAURI && TAURI.dialog) {
     let r; try { r = await TAURI.dialog.open({ multiple: true, title: "Add files to the iPhone" }); } catch (e) { return; }
-    const paths = Array.isArray(r) ? r : r ? [r] : []; if (paths.length) sendToIphone(paths);
-  } else filePick.click();
+    const paths = Array.isArray(r) ? r : r ? [r] : []; if (paths.length) sendToIphone(paths, dest);
+  } else { filePick.destination = dest; filePick.click(); }
 };
-filePick.addEventListener("change", () => { const f = [...filePick.files]; filePick.value = ""; uploadFiles(f); });
+filePick.addEventListener("change", () => { const f = [...filePick.files]; filePick.value = ""; uploadFiles(f, filePick.destination); });
 const fiCard = fiList.closest(".pcard");
 fiCard.addEventListener("dragover", e => { if (!phoneOk() || !e.dataTransfer || ![...e.dataTransfer.types].includes("Files")) return; e.preventDefault(); e.dataTransfer.dropEffect = "copy"; fiCard.classList.add("drop"); });
 fiCard.addEventListener("dragleave", e => { if (!fiCard.contains(e.relatedTarget)) fiCard.classList.remove("drop"); });
 fiCard.addEventListener("drop", e => { fiCard.classList.remove("drop"); if (!phoneOk()) return; e.preventDefault(); uploadFiles([...e.dataTransfer.files]); });
-async function uploadFiles(files) {
-  files = files.filter(f => f && f.size >= 0); if (!files.length || !FI.root) return;
-  const names = new Set(FI.items.map(i => i.name.toLowerCase()));
-  const clash = files.filter(f => names.has(f.name.toLowerCase()));
-  let replace = true;
-  if (clash.length) replace = await confirmDlg(clash.length === 1 ? `Replace “${clash[0].name}” on the iPhone?` : `Replace ${clash.length} files on the iPhone?`, "Files with the same names are already in this folder.", "Replace", "Keep both");
-  const job = Math.random().toString(16).slice(2, 14); let ok = 0;
-  toast("ok", files.length === 1 ? `Sending “${files[0].name}” to the iPhone…` : `Sending ${files.length} files to the iPhone…`);
-  for (let i = 0; i < files.length; i++) {
-    const f = files[i]; let name = f.name;
-    if (!replace && names.has(name.toLowerCase())) { const d = name.lastIndexOf("."); const b = d > 0 ? name.slice(0, d) : name, x = d > 0 ? name.slice(d) : ""; let n = 2; while (names.has(`${b} (${n})${x}`.toLowerCase())) n++; name = `${b} (${n})${x}`; }
-    try { await api(phone(`/_nx_usb/files/upload?root=${q(FI.root)}&path=${q(fiJoin(FI.path, name))}&overwrite=1&job=${job}&index=${i + 1}&count=${files.length}`), { method: "PUT", body: f, type: "application/octet-stream" }); ok++; names.add(name.toLowerCase()); }
-    catch (e) { phoneFail(e, `Couldn't send “${f.name}”`); break; }
+async function uploadFiles(files, dest = fiTarget()) {
+  files = files.filter(f => f && f.size >= 0);
+  if (!files.length || !dest) return;
+  const reserved = new Map(dest.items.map(it => [it.name.toLowerCase(), it]));
+  const job = crypto.randomUUID().replaceAll("-", "");
+  let ok = 0;
+  for (const f of files) {
+    let name = f.name, version = "";
+    const conflict = reserved.get(name.toLowerCase());
+    if (conflict) {
+      if (!conflict.dir && conflict.version && await confirmDlg("Replace “" + name + "” on the iPhone?", "Replace only this file.", "Replace", "Keep both")) {
+        version = conflict.version;
+      } else {
+        const d = name.lastIndexOf("."), b = d > 0 ? name.slice(0,d) : name, ext = name.slice(b.length);
+        let n = 2;
+        do { name = b + " (" + (n++) + ")" + ext; } while (reserved.has(name.toLowerCase()));
+      }
+    }
+    if (!phoneOk() || dest.epoch !== FI.epoch) { toast("warn", "The phone connection changed. Upload stopped."); break; }
+    const query = new URLSearchParams({root:dest.root, path:fiJoin(dest.folder, name), scope:dest.scope, version,
+      overwrite: version ? "1" : "0", job, index:String(ok + 1), count:String(files.length)});
+    try {
+      await api(phone("/_nx_usb/files/upload?" + query.toString().replaceAll("+","%20")), {method:"PUT", body:f, type:"application/octet-stream"});
+      reserved.set(name.toLowerCase(), {}); ok++;
+    } catch (e) { phoneFail(e, "Couldn't send “" + f.name + "”"); break; }
   }
-  if (ok) { sfx(ok === files.length ? "tDone" : "tFail"); toast(ok === files.length ? "ok" : "warn", ok === 1 ? `Sent “${files[0].name}” to the iPhone` : `Sent ${ok} of ${files.length} files to the iPhone`); fiRefresh(); }
+  if (ok) { sfx(ok === files.length ? "tDone" : "tFail"); toast(ok === files.length ? "ok" : "warn", "Sent " + ok + " of " + files.length + " files"); }
+  if (dest.scope === FI.scope && FI.ready) await fiRefresh();
 }
 
 async function startFiles() {
@@ -1812,6 +1852,10 @@ $("#segAppear", sp).addEventListener("change", () => settingsTab("appear"));
 $("#segConn", sp).addEventListener("change", () => settingsTab("conn"));
 $("#segAbout", sp).addEventListener("change", () => settingsTab("about"));
 // Build 67: where companion.log is, and a button that opens its folder with the file selected.
+$("#abExport", sp).addEventListener("click", async () => {
+  try { await api("/_nx_ui/pc/export-logs",{method:"POST"}); toast("ok","Diagnostics saved. Review the selected file before sharing."); }
+  catch(e) { fail(e,"Could not export diagnostics"); }
+});
 $("#abLogs", sp).addEventListener("click", async () => {
   try { await api("/_nx_ui/pc/open-logs", { method: "POST" }); }
   catch (e) { fail(e, "Couldn't open the log folder"); }
@@ -1827,7 +1871,7 @@ $("#abOpen", sp).addEventListener("click", async () => {
 function phoneReady() {
   // A fresh connection may be a different iPhone or a changed library: start Photos and Files over.
   if (PH.ctrl) PH.ctrl.abort(); PH.albums = []; PH.items = []; PH.sel.clear(); PH.seq++; phGrid.innerHTML = ""; phSelUI();
-  FI.roots = []; FI.items = []; FI.hist = []; FI.seq++;
+  FI.epoch++; fiInvalidate(); FI.roots = []; FI.hist = []; FI.root = ""; FI.path = "/";
   if (cur === "photos") startPhotos(); else if (cur === "files") startFiles();
 }
 const _lockPanels = lockPanels;

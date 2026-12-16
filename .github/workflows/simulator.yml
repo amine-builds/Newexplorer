@@ -65,6 +65,8 @@ jobs:
           done
           cat "$RUNNER_TEMP/sftp.log"
           exit 1
+      - name: Check Companion file actions with a simulated phone
+        run: node Scripts/test_file_batches.cjs
       - name: Test and start loopback WebDAV Companion
         run: |
           RUSTFLAGS="-D warnings" cargo test --locked --manifest-path Companion/Cargo.toml
