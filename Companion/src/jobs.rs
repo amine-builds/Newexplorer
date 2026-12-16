@@ -51,6 +51,7 @@ struct Info {
     pause: bool,
     started: Instant,
     finished: Option<Instant>,
+    logged: Instant,
     speed: u64,
     rate_at: Instant,
     rate_bytes: u64,
@@ -64,6 +65,12 @@ pub struct Job {
 }
 
 impl Job {
+    fn trace(&self, stage: &'static str, i: &Info) {
+        crate::nxlog::event(stage,&self.id,serde_json::json!({
+            "kind": i.kind, "item":i.index, "count":i.count, "bytes":i.bytes, "total":i.total,
+            "elapsed_ms":i.started.elapsed().as_millis() as u64, "cancel_requested":i.cancel
+        }));
+    }
     /// Waits while paused; fails once the job was cancelled.
     pub fn checkpoint(&self) -> Result<(), Stop> {
         let mut i = self.info.lock().unwrap();
@@ -96,6 +103,7 @@ impl Job {
         let mut i = self.info.lock().unwrap();
         i.count = count;
         i.total = total;
+        self.trace("planned",&i);
     }
 
     pub fn add_total(&self, more: u64) {
@@ -105,6 +113,10 @@ impl Job {
     pub fn add_bytes(&self, n: u64) {
         let mut i = self.info.lock().unwrap();
         i.bytes += n;
+        if i.logged.elapsed() >= Duration::from_secs(5) {
+            i.logged=Instant::now();
+            self.trace("progress",&i);
+        }
         let dt = i.rate_at.elapsed();
         if dt >= Duration::from_millis(700) {
             let moved = i.bytes.saturating_sub(i.rate_bytes);
@@ -124,6 +136,7 @@ impl Job {
         i.answer = None;
         i.conflict = Some(conflict);
         i.state = "conflict";
+        self.trace("conflict",&i);
         loop {
             if i.cancel {
                 i.conflict = None;
@@ -145,6 +158,7 @@ impl Job {
         i.state = "done";
         i.result = result_json;
         i.finished = Some(Instant::now());
+        self.trace(i.state,&i);
     }
 
     pub fn finish_err(&self, error: &str) {
@@ -156,12 +170,14 @@ impl Job {
             i.error = error.to_string();
         }
         i.finished = Some(Instant::now());
+        self.trace(i.state,&i);
     }
 
     pub fn finish_cancelled(&self) {
         let mut i = self.info.lock().unwrap();
         i.state = "cancelled";
         i.finished = Some(Instant::now());
+        self.trace(i.state,&i);
     }
 
     pub fn is_active(&self) -> bool {
@@ -234,6 +250,7 @@ impl Jobs {
                 pause: false,
                 started: now,
                 finished: None,
+                logged: now,
                 speed: 0,
                 rate_at: now,
                 rate_bytes: 0,
@@ -254,6 +271,7 @@ impl Jobs {
                 break;
             }
         }
+        job.trace("start",&job.info.lock().unwrap());
         list.push(job.clone());
         job
     }
@@ -286,6 +304,7 @@ impl Jobs {
             "dismiss" if i.finished.is_some() => i.seen = true,
             _ => return false,
         }
+        job.trace(match action { "pause"=>"pause","resume"=>"resume","cancel"=>"cancel_requested",_=>"dismiss" },&i);
         drop(i);
         job.cv.notify_all();
         true

@@ -440,9 +440,9 @@ pub fn move_item(
     if src_norm.eq_ignore_ascii_case(&dst_norm) {
         let id = generate_hex_id().map_err(FsError::Io)?;
         let temp = dst_parent.join(format!(".NX-case-{id}"));
-        fs::rename(&src_path, &temp)?;
-        if let Err(e) = fs::rename(&temp, &target_with_casing) {
-            let _ = fs::rename(&temp, &src_path);
+        crate::pc_files::publish_new(&src_path, &temp)?;
+        if let Err(e) = crate::pc_files::publish_new(&temp, &target_with_casing) {
+            let _ = crate::pc_files::publish_new(&temp, &src_path);
             return Err(FsError::from(e));
         }
         return Ok(true);
@@ -452,7 +452,7 @@ pub fn move_item(
     if existed && !overwrite {
         return Err(FsError::Conflict("Destination already exists.".to_string()));
     }
-    replace_atomically(&src_path, &target_with_casing)?;
+    publish_file(&src_path, &target_with_casing, existed && overwrite)?;
     Ok(existed)
 }
 
@@ -487,36 +487,21 @@ pub fn copy_item(
         let _ = fs::remove_file(&staged);
         return Err(FsError::from(e));
     }
-    if let Err(e) = replace_atomically(&staged, &dst_path) {
+    if let Err(e) = publish_file(&staged, &dst_path, existed && overwrite) {
         let _ = fs::remove_file(&staged);
         return Err(e);
     }
     Ok(existed)
 }
 
-/// Atomically moves `staged` to `dst`, preserving any existing `dst` via a temporary backup
-/// if the rename fails (critical for both crash safety and Windows rename semantics).
-pub fn replace_atomically(staged: &Path, dst: &Path) -> Result<(), FsError> {
-    if !dst.exists() {
-        fs::rename(staged, dst)?;
-        return Ok(());
+/// Same-volume replacement must leave the old destination intact on failure.
+pub fn publish_file(staged: &Path, dst: &Path, replacing: bool) -> Result<(), FsError> {
+    if !replacing || !dst.exists() { return crate::pc_files::publish_new(staged,dst).map_err(Into::into); }
+    if !fs::symlink_metadata(staged)?.is_file() || !fs::symlink_metadata(dst)?.is_file() {
+        return Err(FsError::Conflict("Cannot replace a folder. Choose a new name.".into()));
     }
-    let parent = dst
-        .parent()
-        .ok_or_else(|| FsError::BadRequest("Missing parent path.".to_string()))?;
-    let id = generate_hex_id().map_err(FsError::Io)?;
-    let backup = parent.join(format!(".NX-bak-{id}"));
-    fs::rename(dst, &backup)?;
-    match fs::rename(staged, dst) {
-        Ok(()) => {
-            let _ = remove_path_safe(&backup, 0);
-            Ok(())
-        }
-        Err(e) => {
-            let _ = fs::rename(&backup, dst);
-            Err(FsError::from(e))
-        }
-    }
+    fs::rename(staged,dst)?;
+    Ok(())
 }
 
 pub fn mtime_epoch(time: Option<SystemTime>) -> Option<f64> {
@@ -533,7 +518,7 @@ pub struct UploadSession {
     pub target_path: PathBuf,
     pub staged_path: PathBuf,
     pub expected_size: u64,
-    pub overwrite: bool,
+    original: Option<fs::Metadata>,
     pub last_activity: Mutex<Instant>,
     /// Single open handle for the staged file, locked only around short disk seek+write slices
     /// (never while waiting on network reads) and dropped before commit/abort rename on Windows.
@@ -585,6 +570,7 @@ impl UploadManager {
             return Err(FsError::Conflict("Target path is a directory.".to_string()));
         }
 
+        let original = if overwrite { fs::symlink_metadata(&target_path).ok() } else { None };
         let id = generate_hex_id().map_err(FsError::Io)?;
         let staged_path = parent.join(format!(".NX-up-{id}"));
         let file = OpenOptions::new()
@@ -603,7 +589,7 @@ impl UploadManager {
             target_path,
             staged_path,
             expected_size,
-            overwrite,
+            original,
             last_activity: Mutex::new(Instant::now()),
             file: Mutex::new(Some(file)),
             io_gate: RwLock::new(true),
@@ -693,7 +679,10 @@ impl UploadManager {
         // hashing and renaming (required on Windows where open handles block rename/delete).
         let mut active = session.io_gate.write().unwrap();
         *active = false;
+        let synced = session.file.lock().unwrap_or_else(|p|p.into_inner()).as_ref()
+            .ok_or_else(||io::Error::other("Closed upload")).and_then(File::sync_all);
         session.close_file();
+        if let Err(e) = synced { let _ = fs::remove_file(&session.staged_path); return Err(e.into()); }
 
         let (actual_sha, actual_size) = match sha256_file(&session.staged_path) {
             Ok(pair) => pair,
@@ -721,12 +710,13 @@ impl UploadManager {
             }
         }
 
-        if session.target_path.exists() && !session.overwrite {
-            let _ = fs::remove_file(&session.staged_path);
-            return Err(FsError::Conflict("Target file already exists.".to_string()));
+        if let Some(old) = &session.original {
+            if !fs::symlink_metadata(&session.target_path).is_ok_and(|m| crate::pc_files::unchanged(old,&m)) {
+                let _=fs::remove_file(&session.staged_path);
+                return Err(FsError::Conflict("The destination changed during upload.".into()));
+            }
         }
-
-        if let Err(e) = replace_atomically(&session.staged_path, &session.target_path) {
+        if let Err(e) = publish_file(&session.staged_path, &session.target_path, session.original.is_some()) {
             let _ = fs::remove_file(&session.staged_path);
             return Err(e);
         }
@@ -792,6 +782,25 @@ impl Drop for UploadManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_destination_and_lost_move_response_keep_both_payloads() {
+        let tmp=std::env::temp_dir().join(generate_hex_id().unwrap());
+        fs::create_dir_all(&tmp).unwrap();
+        let root=fs::canonicalize(&tmp).unwrap();
+        let mgr=UploadManager::new();
+        let id=mgr.init_upload(&root,"/late",0,true).unwrap();
+        fs::write(root.join("late"),b"keep").unwrap();
+        assert!(mgr.commit_upload(&id,None).is_err());
+        assert_eq!(fs::read(root.join("late")).unwrap(),b"keep");
+        fs::write(root.join("new"),b"new").unwrap();
+        move_item(&root,"/late","/backup",false).unwrap();
+        move_item(&root,"/new","/late",false).unwrap();
+        assert!(move_item(&root,"/backup","/late",false).is_err());
+        assert_eq!(fs::read(root.join("late")).unwrap(),b"new");
+        assert_eq!(fs::read(root.join("backup")).unwrap(),b"keep");
+        fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[test]
     fn path_jail_blocks_traversal_and_resolves_clean_paths() {

@@ -136,6 +136,9 @@ impl Drop for SaveRun {
     fn drop(&mut self) {
         let mut p = self.0.lock().unwrap();
         if p.active() { p.state = if p.cancel { "cancelled" } else { "failed" }; }
+        crate::nxlog::event("save_end",&p.id,serde_json::json!({
+            "state":p.state,"item":p.index,"count":p.count,"bytes":p.bytes,"expected":p.total,"cancel_requested":p.cancel
+        }));
     }
 }
 
@@ -923,6 +926,9 @@ fn handle_ui_connection(
                 }
             }
             if let Some(JsonVal::Bool(share)) = obj.get("lan_enabled") {
+                if *share && cfg.lan_url.starts_with("http://127.0.0.1:") && cfg.lan_fingerprint.is_empty() {
+                    return write_resp(&mut writer, 503,"Unavailable","text/plain",b"Wi-Fi unavailable. Check HTTPS setup and restart Companion.",&[]);
+                }
                 cfg.lan_enabled.store(*share, Ordering::SeqCst);
                 let mut app = cfg.app_config.write().unwrap();
                 app.lan_enabled = *share;
@@ -980,7 +986,7 @@ fn handle_ui_connection(
                     write_resp(&mut writer, 401, "Unauthorized", "application/json; charset=utf-8", b"{\"ok\":false,\"error\":\"Wrong PIN\"}", &[])
                 }
                 Err(e) => {
-                    crate::nxlog::log(&format!("PIN check over {over}: failed after {} ms: {e}", started.elapsed().as_millis()));
+                    crate::nxlog::log(&format!("PIN check over {over}: failed after {} ms", started.elapsed().as_millis()));
                     write_resp(&mut writer, 502, "Bad Gateway", "text/plain; charset=utf-8", e.as_bytes(), &[])
                 }
             }
@@ -1059,7 +1065,7 @@ fn handle_ui_connection(
                     writer.flush()
                 }
                 Err(e) => {
-                    crate::nxlog::log(&format!("picture for the viewer failed: {e}"));
+                    crate::nxlog::log("picture for the viewer failed");
                     let code = if e.contains("HTTP 401") { 401 } else if e.contains("HTTP 404") { 404 } else { 502 };
                     let text = match code {
                         401 => "Enter the PIN from your iPhone again.".to_string(),
@@ -1170,7 +1176,7 @@ fn connect_iphone(cfg: &UsbBridgeConfig, link: IphoneLink) -> Result<UsbStream, 
 
 /// Build 63: notes which kind of iPhone request couldn't reach the iPhone (the path only, never the
 /// query, which can hold file names), at most one line every 5 s with a count of the rest.
-fn note_iphone_failure(target_path: &str) {
+fn note_iphone_failure(_target_path: &str) {
     static LAST: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
     let now = Instant::now();
@@ -1179,12 +1185,12 @@ fn note_iphone_failure(target_path: &str) {
         Some((_, more)) => {
             *last = Some((now, 0));
             drop(last);
-            crate::nxlog::log(&format!("iPhone request failed: {target_path} (and {more} more before it)"));
+            crate::nxlog::log(&format!("iPhone request failed (and {more} more before it)"));
         }
         None => {
             *last = Some((now, 0));
             drop(last);
-            crate::nxlog::log(&format!("iPhone request failed: {target_path}"));
+            crate::nxlog::log("iPhone request failed");
         }
     }
 }
@@ -1227,6 +1233,9 @@ fn proxy_to_iphone(
     let _ = upstream.set_read_timeout(Some(Duration::from_secs(120)));
     let _ = upstream.set_write_timeout(Some(Duration::from_secs(120)));
 
+    if let Some(id)=head.query.get("job") {
+        crate::nxlog::event("phone_proxy",id,serde_json::json!({"transport":link_name(device_id),"expected":head.content_length()}));
+    }
     // Reconstruct raw query string cleanly from parsed query parameters.
     let mut full_target = percent_encode_path(target_path);
     if !head.query.is_empty() {
@@ -1246,6 +1255,7 @@ fn proxy_to_iphone(
     let mut req_hdr = format!("{} {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n", head.method, full_target);
     let forward_headers = [
         "x-nx-pin",
+        "x-nx-operation",
         "authorization",
         "range",
         "content-type",
@@ -1329,7 +1339,7 @@ fn proxy_to_iphone(
                 why = if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) {
                     "nothing arrived for 120 s".into()
                 } else {
-                    format!("{e} ({:?})", e.kind())
+                    format!("{:?}", e.kind())
                 };
                 break;
             }
@@ -1339,7 +1349,7 @@ fn proxy_to_iphone(
     if let Some((got, want)) = watch.short() {
         // A window closing a video or picture early also ends here; the reason tells them apart.
         crate::nxlog::log(&format!(
-            "iPhone answer for {target_path} ended at {} of {} over {}: {why}",
+            "iPhone answer ended at {} of {} over {}: {why}",
             mb(got),
             mb(want),
             link_name(device_id)
@@ -1597,7 +1607,7 @@ fn open_iphone_get_with(
         if code == 401 {
             forget_turned_down_key(cfg, pin);
         }
-        return Err(format!("iPhone returned HTTP {code} for {target}"));
+        return Err(format!("iPhone returned HTTP {code}"));
     }
     let content_length = headers
         .get("content-length")
@@ -1638,15 +1648,18 @@ fn fetch_whole_from_iphone(
     let mut total: Option<u64> = None;
     let mut ctype = String::new();
     let mut last_err = String::new();
+    let op = generate_hex_id().map_err(|e|e.to_string())?;
     for attempt in 1..=4u32 {
         let from = data.len() as u64;
         let range = if from > 0 { format!("Range: bytes={from}-\r\n") } else { String::new() };
+        crate::nxlog::event("viewer_read",&op,serde_json::json!({"attempt":attempt,"offset":from,"transport":link_name(link)}));
+        let range = format!("{range}X-NX-Operation: {op}\r\n");
         let opened = open_iphone_get_with(cfg, link, pin, target, &range, Duration::from_secs(60));
         let (mut rd, len) = match opened {
             Ok(v) => v,
             Err(e) => {
                 crate::nxlog::log(&format!(
-                    "iPhone {what}: try {attempt} over {} couldn't start after {:.1} s: {e}",
+                    "iPhone {what}: try {attempt} over {} couldn't start after {:.1} s",
                     link_name(link),
                     started.elapsed().as_secs_f64()
                 ));
@@ -1683,7 +1696,7 @@ fn fetch_whole_from_iphone(
                 Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
                     break "nothing arrived for 120 s".to_string()
                 }
-                Err(e) => break format!("{e} ({:?})", e.kind()),
+                Err(e) => break format!("{:?}", e.kind()),
             }
         };
         match total {
@@ -1806,6 +1819,9 @@ fn handle_save_from_iphone(
         *slot = Some(progress.clone());
     }
     let _run = SaveRun(progress.clone());
+    let operation = progress.lock().unwrap().id.clone();
+    let fields = format!("X-NX-Operation: {operation}\r\n");
+    crate::nxlog::event("save_start",&operation,serde_json::json!({"count":items.len(),"transport":link_name(device_id)}));
     let telemetry_cfg = cfg.clone();
     let telemetry_pin = pin.to_owned();
     let telemetry_progress = progress.clone();
@@ -1828,7 +1844,8 @@ fn handle_save_from_iphone(
             p.state = "preparing";
         }
         let target = item.iphone_download_target();
-        let (mut upstream, expected_len) = match open_iphone_get(cfg, device_id, pin, &target) {
+        crate::nxlog::event("save_open",&operation,serde_json::json!({"item":index+1}));
+        let (mut upstream, expected_len) = match open_iphone_get_with(cfg, device_id, pin, &target, &fields, IPHONE_ANSWER_WAIT) {
             Ok(pair) => pair,
             Err(e) => {
                 return write_resp(
@@ -1847,9 +1864,10 @@ fn handle_save_from_iphone(
             p.item_start = Instant::now();
             p.state = "copying";
         }
-        let stage_id = generate_hex_id().unwrap_or_else(|_| "tmp".into());
+        crate::nxlog::event("save_read",&operation,serde_json::json!({"expected":expected_len}));
+        let stage_id = generate_hex_id()?;
         let stage_path = dest_dir.join(format!(".NX-usb-save-{stage_id}"));
-        let mut out_file = match File::create(&stage_path) {
+        let mut out_file = match File::create_new(&stage_path) {
             Ok(f) => f,
             Err(e) => {
                 return write_resp(
@@ -1865,6 +1883,7 @@ fn handle_save_from_iphone(
 
         let mut written = 0u64;
         let mut buf = vec![0u8; SPLICE_BUF];
+        let mut sampled = Instant::now();
         let copy_res: io::Result<()> = (|| {
             loop {
                 if progress.lock().unwrap().cancel { return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled")); }
@@ -1885,7 +1904,12 @@ fn handle_save_from_iphone(
                 out_file.write_all(&buf[..n])?;
                 written += n as u64;
                 progress.lock().unwrap().bytes = written;
+                if sampled.elapsed() >= Duration::from_secs(5) {
+                    sampled = Instant::now();
+                    crate::nxlog::event("save_progress",&operation,serde_json::json!({"bytes":written,"expected":expected_len}));
+                }
             }
+            crate::nxlog::event("save_sync",&operation,serde_json::json!({"bytes":written}));
             out_file.sync_all()?;
             if progress.lock().unwrap().cancel { return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled")); }
             Ok(())
@@ -1893,6 +1917,7 @@ fn handle_save_from_iphone(
         drop(out_file);
 
         if let Err(e) = copy_res {
+            crate::nxlog::event("save_error",&operation,serde_json::json!({"os":e.raw_os_error(),"kind":format!("{:?}",e.kind())}));
             let _ = fs::remove_file(&stage_path);
             if progress.lock().unwrap().cancel {
                 return write_resp(writer, 409, "Conflict", "text/plain", b"Save to PC cancelled.", &[]);
@@ -1921,7 +1946,7 @@ fn handle_save_from_iphone(
         }
 
         let final_path = unique_dest_path(&dest_dir, &item.safe_filename());
-        if let Err(e) = fs::rename(&stage_path, &final_path) {
+        if let Err(e) = crate::pc_files::publish_new(&stage_path, &final_path) {
             let _ = fs::remove_file(&stage_path);
             return write_resp(
                 writer,
@@ -1932,6 +1957,7 @@ fn handle_save_from_iphone(
                 &[],
             );
         }
+        crate::nxlog::event("save_committed",&operation,serde_json::json!({"bytes":written,"item":index+1}));
         saved_count += 1;
         total_bytes += written;
     }
@@ -1951,6 +1977,16 @@ fn handle_save_from_iphone(
         json.as_bytes(),
         &[],
     )
+}
+
+fn zip32(n: u64) -> io::Result<u32> {
+    if n >= u32::MAX as u64 { return Err(io::Error::other("ZIP64 is required.")); }
+    Ok(n as u32)
+}
+
+fn require_length(got: u64, want: u64) -> io::Result<()> {
+    if got != want { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Incomplete iPhone file.")); }
+    Ok(())
 }
 
 /// Streams a valid PKWARE Store ZIP (Method 0 + UTF-8 + Data Descriptor) directly over HTTP
@@ -2030,11 +2066,9 @@ fn handle_download_zip(
     let mut buf = vec![0u8; 64 * 1024];
 
     for item in &items {
-        let Ok((mut upstream, expected_len)) =
-            open_iphone_get(cfg, device_id, pin, &item.iphone_download_target())
-        else {
-            continue;
-        };
+        let (mut upstream, expected_len) = open_iphone_get(cfg, device_id, pin, &item.iphone_download_target()).map_err(io::Error::other)?;
+        let expected = expected_len.ok_or_else(|| io::Error::other("Cannot verify ZIP entry length."))?;
+        if expected >= u32::MAX as u64 || cd_entries.len() >= 65534 { return Err(io::Error::other("ZIP64 is required.")); }
         let raw_name = item.safe_filename();
         let unique_name = {
             let count = used_names.entry(raw_name.to_lowercase()).or_insert(0);
@@ -2049,7 +2083,8 @@ fn handle_download_zip(
             }
         };
         let name_bytes = unique_name.into_bytes();
-        let local_offset = cw.written as u32;
+        if name_bytes.len() > u16::MAX as usize { return Err(io::Error::other("ZIP entry name too long.")); }
+        let local_offset = zip32(cw.written)?;
 
         // Local File Header (flags: bit 3 data descriptor + bit 11 UTF-8 = 0x0808, method 0 store).
         let mut lfh = Vec::with_capacity(30 + name_bytes.len());
@@ -2089,7 +2124,8 @@ fn handle_download_zip(
             file_size += n as u64;
         }
         let crc_val = crc.finalize();
-        let size32 = file_size as u32;
+        require_length(file_size, expected)?;
+        let size32 = zip32(file_size)?;
 
         // Data Descriptor (16 bytes).
         let mut dd = Vec::with_capacity(16);
@@ -2108,7 +2144,7 @@ fn handle_download_zip(
     }
 
     // Central Directory + End of Central Directory.
-    let cd_start = cw.written as u32;
+    let cd_start = zip32(cw.written)?;
     let mut cd = Vec::new();
     for e in &cd_entries {
         cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
@@ -2130,7 +2166,7 @@ fn handle_download_zip(
         cd.extend_from_slice(&e.offset.to_le_bytes());
         cd.extend_from_slice(&e.name);
     }
-    let cd_size = cd.len() as u32;
+    let cd_size = zip32(cd.len() as u64)?;
     cw.send(&cd)?;
 
     let mut eocd = Vec::with_capacity(22);
@@ -2290,6 +2326,10 @@ fn start_send_to_iphone(
     let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
     let root = v["root"].as_str().unwrap_or("").to_string();
     let folder = v["folder"].as_str().unwrap_or("/").to_string();
+    let scope = v["scope"].as_str().unwrap_or("").to_string();
+    if scope.len() != 32 || !scope.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return bad("Refresh the iPhone folder before sending files.");
+    }
     let files: Vec<PathBuf> = v["files"].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(PathBuf::from)).collect()).unwrap_or_default();
     if root.is_empty() || files.is_empty() {
         return bad("Nothing was selected.");
@@ -2306,50 +2346,85 @@ fn start_send_to_iphone(
         // Flatten into (pc file, iPhone folder) pairs, creating folders first.
         let mut plan: Vec<(PathBuf, String, u64)> = Vec::new();
         let mut folders: Vec<String> = Vec::new();
-        fn walk(p: &Path, dest: &str, plan: &mut Vec<(PathBuf, String, u64)>, folders: &mut Vec<String>) {
-            let Ok(meta) = fs::metadata(p) else { return };
-            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if meta.is_dir() {
-                let sub = iphone_join(dest, &name);
-                folders.push(sub.clone());
-                if let Ok(rd) = fs::read_dir(p) {
-                    let mut kids: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-                    kids.sort();
-                    for k in kids {
-                        walk(&k, &sub, plan, folders);
-                    }
-                }
-            } else {
-                plan.push((p.to_path_buf(), dest.to_string(), meta.len()));
+        fn walk(p: &Path, dest: &str, plan: &mut Vec<(PathBuf, String, u64)>, folders: &mut Vec<String>, level: usize, job: &crate::jobs::Job) -> Result<(), String> {
+            job.checkpoint().map_err(|_| "Cancelled".to_string())?;
+            let meta = fs::symlink_metadata(p).map_err(|e| e.to_string())?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if meta.file_attributes() & 0x400 != 0 { return Err("Cannot safely follow a reparse point.".into()); }
             }
+            if level > 128 || meta.file_type().is_symlink() { return Err("Cannot safely follow a link or deep folder.".into()); }
+            let name = p.file_name().and_then(|n| n.to_str()).ok_or("Unsupported file name.")?;
+            if meta.is_dir() {
+                let sub = iphone_join(dest, name);
+                folders.push(sub.clone());
+                let mut kids = fs::read_dir(p).map_err(|e| e.to_string())?
+                    .map(|v| v.map(|e| e.path())).collect::<io::Result<Vec<_>>>().map_err(|e| e.to_string())?;
+                kids.sort();
+                for k in kids { walk(&k, &sub, plan, folders, level + 1, job)?; }
+            } else if meta.is_file() {
+                plan.push((p.to_path_buf(), dest.to_string(), meta.len()));
+            } else { return Err("Unsupported file type.".into()); }
+            Ok(())
         }
-        for f in &files {
-            walk(f, &folder, &mut plan, &mut folders);
-        }
-        job.set_totals(plan.len(), plan.iter().map(|p| p.2).sum());
         let res = (|| -> Result<usize, String> {
+            for f in &files { walk(f, &folder, &mut plan, &mut folders, 0, &job)?; }
+            job.set_totals(plan.len(), plan.iter().map(|p| p.2).sum());
+            let depth = |p: &str| p.split('/').filter(|v| !v.is_empty()).count();
+            let guard = |p: &str| format!("&scope={scope}&depth={}", depth(p).saturating_sub(depth(&folder)+1));
             for f in &folders {
                 job.checkpoint().map_err(|_| "Cancelled".to_string())?;
                 let target = format!("/_nx_usb/files/mkdir?root={}&path={}", encode_query_component(&root), encode_query_component(f));
-                let (code, body) = iphone_call(&cfg, link, &pin, "POST", &target)?;
+                let (code, body) = iphone_call(&cfg, link, &pin, "POST", &(target + &guard(f)))?;
                 if !(200..300).contains(&code) && code != 409 {
                     return Err(String::from_utf8_lossy(&body).trim().to_string());
                 }
             }
             let count = plan.len();
+            let mut sent_files = 0;
+            let mut reserved = std::collections::HashSet::new();
             for (i, (path, dest, size)) in plan.iter().enumerate() {
                 job.checkpoint().map_err(|_| "Cancelled".to_string())?;
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 job.set_item(&name, i + 1);
-                let upload_job = generate_hex_id().unwrap_or_default();
-                let target = format!(
-                    "/_nx_usb/files/upload?root={}&path={}&overwrite=1&job={}&index={}&count={}",
-                    encode_query_component(&root),
-                    encode_query_component(&iphone_join(dest, &name)),
-                    upload_job,
-                    i + 1,
-                    count
-                );
+                let upload_job = &job.id;
+                crate::nxlog::event("phone_prepare",&job.id,serde_json::json!({"item":i+1,"bytes":size,"transport":link_name(link)}));
+                let mut candidate = name.clone();
+                let mut suffix = 1;
+                let target = loop {
+                    job.checkpoint().map_err(|_| "Cancelled".to_string())?;
+                    let path = iphone_join(dest, &candidate);
+                    let params = format!("root={}&path={}{}", encode_query_component(&root), encode_query_component(&path), guard(&path));
+                    let (code, body) = iphone_call(&cfg, link, &pin, "GET", &format!("/_nx_usb/files/check?{params}"))?;
+                    if code != 200 { return Err("The destination changed. Refresh the iPhone folder and check both app versions.".into()); }
+                    let stat: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+                    let version = stat["version"].as_str().ok_or("Missing iPhone file version.")?;
+                    if version.is_empty() { reserved.insert(path.to_lowercase()); break Some(format!("{params}&overwrite=0")); }
+                    let choice = if suffix > 1 || reserved.contains(&path.to_lowercase()) { crate::jobs::Choice::KeepBoth } else {
+                        job.ask(crate::jobs::Conflict {
+                            name: name.clone(), dest_dir: dest.clone(), is_dir: false, src_size: *size,
+                            dst_size: stat["size"].as_u64().unwrap_or(0), src_mtime: 0.0, dst_mtime: 0.0,
+                        }).map_err(|_| "Cancelled".to_string())?
+                    };
+                    match choice {
+                        crate::jobs::Choice::Skip => { job.add_bytes(*size); break None; }
+                        crate::jobs::Choice::Replace => {
+                            if stat["folder"].as_bool() != Some(false) { return Err("A file cannot replace a folder.".into()); }
+                            reserved.insert(path.to_lowercase());
+                            break Some(format!("{params}&overwrite=1&version={}",encode_query_component(version)));
+                        }
+                        crate::jobs::Choice::KeepBoth => {
+                            suffix += 1;
+                            candidate = match name.rsplit_once('.') {
+                                Some((stem,ext)) if !stem.is_empty() => format!("{stem} ({suffix}).{ext}"),
+                                _ => format!("{name} ({suffix})"),
+                            };
+                        }
+                    }
+                };
+                let Some(params) = target else { continue };
+                let target = format!("/_nx_usb/files/upload?{params}&job={upload_job}&index={}&count={count}",i+1);
                 let mut s = connect_iphone(&cfg, link)?;
                 let _ = s.set_read_timeout(Some(Duration::from_secs(300)));
                 let _ = s.set_write_timeout(Some(Duration::from_secs(120)));
@@ -2374,13 +2449,16 @@ fn start_send_to_iphone(
                     job.add_bytes(n as u64);
                 }
                 let _ = s.flush();
+                crate::nxlog::event("phone_wait",&job.id,serde_json::json!({"item":i+1,"bytes":sent}));
                 let (code, body) = read_iphone_answer(BufReader::new(s))?;
+                crate::nxlog::event("phone_reply",&job.id,serde_json::json!({"item":i+1,"status":code}));
                 if !(200..300).contains(&code) {
                     let msg = String::from_utf8_lossy(&body).trim().to_string();
                     return Err(if msg.is_empty() { format!("The iPhone refused “{name}” (HTTP {code}).") } else { msg });
                 }
+                sent_files += 1;
             }
-            Ok(count)
+            Ok(sent_files)
         })();
         match res {
             Ok(n) => job.finish_ok(format!("{{\"files\":{n},\"root\":{},\"folder\":{}}}", json_escape(&root), json_escape(&folder))),
@@ -2440,21 +2518,23 @@ fn start_zip_from_iphone(
                 if let Some(l) = len {
                     job.add_total(l);
                 }
-                let src: Box<dyn Read> = match len {
-                    Some(l) => Box::new(upstream.take(l)),
-                    None => Box::new(upstream),
-                };
+                let expected = len.ok_or_else(|| io::Error::other("Cannot verify ZIP entry length."))?;
+                zip32(expected)?;
+                let src = upstream.take(expected);
+                let mut received = 0;
                 let deflate = crate::pc_files::worth_deflating(&name);
                 zip.add_file(&name, Ok(SystemTime::now()), src, deflate, |k| {
                     job.checkpoint().map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "Cancelled"))?;
+                    received += k as u64;
                     job.add_bytes(k as u64);
                     Ok(())
                 })?;
+                require_length(received, expected)?;
                 done += 1;
             }
             let file = zip.finish()?;
             file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-            fs::rename(&stage, &dest)?;
+            crate::pc_files::publish_new(&stage, &dest)?;
             Ok(done)
         })();
         match res {
@@ -2491,7 +2571,15 @@ fn write_resp(
 
 #[cfg(test)]
 mod answer_watch_tests {
-    use super::AnswerWatch;
+    use super::{AnswerWatch,require_length,zip32};
+
+    #[test]
+    fn zip_rejects_truncation_and_overflow() {
+        assert!(require_length(1023,1024).is_err());
+        assert!(require_length(0,0).is_ok());
+        assert!(zip32(1u64 << 32).is_err());
+        assert!(zip32(10).is_ok());
+    }
 
     #[test]
     fn notices_an_answer_that_stops_early() {
