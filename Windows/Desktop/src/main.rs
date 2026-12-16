@@ -86,18 +86,21 @@ fn engine_healthy(port: u16) -> bool {
     text.contains("200 OK") && text.contains("\"ok\":true")
 }
 
-/// Adds a line to the engine's log (%APPDATA%\NewExplorer\companion.log), so a failure to start
-/// shows its cause afterwards.
+// Independent rotation avoids racing the engine writer. Both use UTC milliseconds.
 fn log(line: &str) {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard=LOCK.lock().unwrap_or_else(|p|p.into_inner());
     let Some(appdata) = std::env::var_os("APPDATA") else { return };
-    let dir = PathBuf::from(appdata).join("NewExplorer");
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("companion.log")) {
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let _ = writeln!(f, "unix {secs} [window {}] {line}", std::process::id());
+    let dir=PathBuf::from(appdata).join("NewExplorer");
+    let _=std::fs::create_dir_all(&dir);
+    let path=dir.join("window.log");
+    if std::fs::metadata(&path).is_ok_and(|m|m.len()>1024*1024)
+        && std::fs::rename(&path,dir.join("window.old.log")).is_err() { return; }
+    if let Ok(mut f)=std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let ms=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+        let _=writeln!(f,"{}", serde_json::json!({"schema":72, "component":"window","build":BUILD,
+            "seq":SEQ.fetch_add(1,Ordering::Relaxed), "utc_ms":ms,"pid":std::process::id(),"stage":"watchdog","detail":line}));
     }
 }
 
@@ -232,7 +235,7 @@ fn connect(app: AppHandle, opts: Options) {
                 } else {
                     "The Companion engine didn't start. Restart your PC, or reinstall NewExplorer Companion. Details are in %APPDATA%\\NewExplorer\\companion.log.".to_string()
                 };
-                log(&format!("engine still not answering after 20 s; showed: {text}"));
+                log("engine still not answering after 20 s");
                 let _ = win.eval(&format!("window.nxSplashError&&window.nxSplashError({})", serde_json::Value::from(text)));
                 return;
             }

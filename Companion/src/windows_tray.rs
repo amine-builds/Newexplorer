@@ -211,12 +211,11 @@ mod win {
         match native_app_path() {
             Some(app) => match std::process::Command::new(&app).arg("--ui-url").arg(url).spawn() {
                 Ok(_) => {
-                    crate::nxlog::log(&format!("Window: opened the new window ({})", app.display()));
+                    crate::nxlog::log("Window launched");
                     return;
                 }
                 Err(e) => crate::nxlog::log(&format!(
-                    "Window: the new window ({}) didn't start: {e}. Opening the old window instead.",
-                    app.display()
+                    "Window failed to start: {:?}. Opening the old window instead.",e.kind()
                 )),
             },
             None => crate::nxlog::log(

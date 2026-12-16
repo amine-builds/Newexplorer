@@ -372,7 +372,7 @@ pub fn apply_update_main(args: &[String]) -> i32 {
         Ok(()) => 0,
         Err(code) => code,
     };
-    crate::nxlog::log(&format!("Update: administrator helper for {version} finished with code {code}"));
+    crate::nxlog::log(&format!("Update: administrator helper finished with code {code}"));
     code
 }
 

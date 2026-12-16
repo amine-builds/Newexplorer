@@ -506,7 +506,7 @@ pub fn serve<W: Write>(head: &HttpRequestHead, w: &mut W) -> io::Result<()> {
     let started = Instant::now();
     match read(path, plate) {
         Ok(body) => {
-            crate::nxlog::log(&format!("G-code view: {} ({} bytes) in {} ms", path.display(), body.len(), started.elapsed().as_millis()));
+            crate::nxlog::log(&format!("G-code view: ({} bytes) in {} ms", body.len(), started.elapsed().as_millis()));
             write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n", body.len())?;
             w.write_all(&body)?;
             w.flush()
