@@ -1,5 +1,7 @@
 # Working on NewExplorer
 
+For transfer changes run `node Scripts/test_file_batches.cjs` and the locked Companion tests before native CI. Keep diagnostic events free of paths, credentials and arbitrary error text. Check paired app versions when testing scope or revision changes.
+
 Read HANDOVER.md and inspect the current branch, main and open pull requests before editing. Describe the plan to Amine and wait for his OK before building. Make each build on its own `dev/buildNN` branch from `main`; merge only when Amine says so, then tag it `buildNN` and delete the branch. Record each build's problem, cause and fix in HANDOVER.md and a README version entry. Keep working UI and file behavior unless Amine approves a change. Review the diff and test results before merging.
 
 Trace failures through the production entry point. Preserve files on failure or cancellation, including after relaunch. Use a regression test for each reproducible fix. Reuse Scripts/generate_project.py whenever Swift files or build settings change. End every app and IPA version with its build number (`<major>.<minor>.<build>`, such as `0.15.22` for build `22`), and keep the version, build number, packaging assertions, workflow artifact name and README release history in sync.

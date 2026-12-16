@@ -4,6 +4,14 @@
 
 ## Version history
 
+### 2.0.72 (build 72)
+
+Install both test builds together. Refresh stale listings before retrying an operation. A changed destination can now stop a transfer. A copied remote folder whose contents cannot be verified stays at the source. Check both copies before removing anything.
+
+- Check destination identity, prevent silent overwrites and improve rollback after a partial batch rename.
+- Detect incomplete ZIP data and reject unsupported sizes. Preserve originals when a Move cannot finish safely.
+- After reproducing a problem, use Export diagnostics in the iPhone gear menu and Windows Settings → About. Save both JSONL files, note the time, action and expected result, and review the exports before sharing. Older raw logs can contain personal information.
+
 ### 2.0.71 (version 2.0.71)
 
 Builds 57 to 70 were merged into `main` and published together as version 2.0.71 in both apps, so the version still ends with the build number (iPhone build 71). Beyond build 70, only the version number (2.0.71) and the Windows Settings → About text changed (it now describes the PC explorer, not only the iPhone link); see each build below for what changed.

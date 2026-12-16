@@ -1,5 +1,13 @@
 # NewExplorer handover
 
+## 2.0.72 development on dev/build72
+
+Based on main e6efcaf. Stale pane requests, ambiguous replies and partial copies could affect the wrong files. Build 72 checks request scope and revisions, stages writes, checks archive lengths and improves rollback. Metadata checks cannot detect every concurrent edit. Cross-location remote folder Moves may require manual cleanup. Inspect both ends after a disconnect. There is no automatic recovery across every relaunch.
+
+The apps record structured operation events with IDs and bounded local history. Use the new exports to correlate failures. Abrupt exits can lose queued events. Legacy log files are outside the export.
+
+Run simulator.yml for native results. On disposable data test both directions on Wi-Fi and USB, switch folders during a conflict, cancel and disconnect near completion, compare hashes, verify archive passwords and non-ASCII names, and inspect both diagnostic exports for IDs and private data. Physical tests pending.
+
 ## GitHub account rename on 14 December 2026
 
 Use [amine-builds/Newexplorer](https://github.com/amine-builds/Newexplorer) for Git remotes, release lookups and agent tasks. The [project site](https://amine-builds.github.io/Newexplorer/) keeps the case-sensitive path. The GitHub account ID remains `25528276` and the repository ID remains `1465657482`. When bringing older work forward, preserve the updated links in the docs and release lookup script.
