@@ -3355,6 +3355,53 @@ impl RouteEnv for LiveRoutes<'_> {
     }
 }
 
+/// Build 75 review (FIX-05): how long a caps probe waits on a route that connected but says nothing.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Asks the iPhone on `link` what it is. The probe connection gives up after `PROBE_TIMEOUT` when the
+/// route connected but says nothing, and is closed at once when the job is cancelled, so neither a
+/// bind nor a reroute can hang on a silent iPhone.
+fn probe_route(
+    env: &dyn RouteEnv,
+    link: IphoneLink,
+    phone_id: Option<&str>,
+    pin: &str,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<PhoneCaps> {
+    let open_conn: Mutex<Option<UsbStream>> = Mutex::new(None);
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let asking = scope.spawn(|| {
+            let open = || -> Result<Box<dyn Wire>, String> {
+                let s = env.connect(link, phone_id)?;
+                let _ = s.set_read_timeout(Some(PROBE_TIMEOUT));
+                let _ = s.set_write_timeout(Some(PROBE_TIMEOUT));
+                if let Ok(c) = s.try_clone() {
+                    *open_conn.lock().unwrap_or_else(|p| p.into_inner()) = Some(c);
+                }
+                Ok(Box::new(s))
+            };
+            let caps = phone_caps(&open, pin);
+            done.store(true, Ordering::SeqCst);
+            caps
+        });
+        let mut stopped = false;
+        while !done.load(Ordering::SeqCst) {
+            if stopped || cancelled() {
+                stopped = true;
+                // Closing the connection ends the read at once; a connection opened just after is
+                // closed on the next look.
+                if let Some(c) = open_conn.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                    c.shutdown_both();
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let caps = asking.join().ok().flatten();
+        if stopped { None } else { caps }
+    })
+}
+
 /// What answered on a route the router wants to move to.
 #[derive(Debug, PartialEq)]
 enum RouteCheck {
@@ -3389,8 +3436,7 @@ struct IphoneLinkRouter<'a> {
 impl<'a> IphoneLinkRouter<'a> {
     /// Binds a job to the iPhone on `link`, asking it what it is (`/_nx_usb/caps`).
     fn bind(env: &'a dyn RouteEnv, pin: &str, link: IphoneLink, cancelled: &'a (dyn Fn() -> bool + Sync), job: &str) -> Self {
-        let open = || -> Result<Box<dyn Wire>, String> { env.connect(link, None).map(|s| Box::new(s) as Box<dyn Wire>) };
-        let phone = phone_caps(&open, pin).unwrap_or_default();
+        let phone = probe_route(env, link, None, pin, cancelled).unwrap_or_default();
         Self::known(env, pin, link, phone, cancelled, job)
     }
 
@@ -3468,10 +3514,7 @@ impl<'a> IphoneLinkRouter<'a> {
     }
 
     fn check(&self, link: IphoneLink) -> RouteCheck {
-        let open = || -> Result<Box<dyn Wire>, String> {
-            self.env.connect(link, self.phone_id()).map(|s| Box::new(s) as Box<dyn Wire>)
-        };
-        match phone_caps(&open, &self.pin) {
+        match probe_route(self.env, link, self.phone_id(), &self.pin, self.cancelled) {
             None => RouteCheck::Unreachable,
             Some(caps)
                 if caps.phone_id == self.phone.phone_id
@@ -4317,6 +4360,66 @@ mod tests {
         };
         let env = FakeRoutes { usb_addr, wifi_addr, cable, wifi: AtomicBool::new(true), usb_id: Mutex::new(Some("P1".into())) };
         (phone, env)
+    }
+
+    /// Build 75 review (FIX-05): a route that connects and then says nothing.
+    struct SilentRoutes {
+        wifi_addr: std::net::SocketAddr,
+    }
+
+    impl RouteEnv for SilentRoutes {
+        fn usb(&self) -> Option<(u32, Option<String>)> {
+            None
+        }
+        fn wifi_present(&self, _phone_id: &str) -> bool {
+            true
+        }
+        fn connect(&self, _link: IphoneLink, _phone_id: Option<&str>) -> Result<UsbStream, String> {
+            std::net::TcpStream::connect(self.wifi_addr).map(UsbStream::Tcp).map_err(|e| e.to_string())
+        }
+    }
+
+    fn b75r_silent_routes() -> SilentRoutes {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let wifi_addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let mut held = Vec::new();
+            for conn in listener.incoming().flatten() {
+                held.push(conn); // accepted, never answered
+            }
+        });
+        SilentRoutes { wifi_addr }
+    }
+
+    /// FIX-05: a silent probe gives up after the probe limit instead of hanging, and a Cancel during
+    /// a reroute that is probing a silent route ends it within 2 s.
+    #[test]
+    fn b75r_silent_probe_times_out_and_reroute_honours_cancel() {
+        let env = b75r_silent_routes();
+        let caps = PhoneCaps::parse(B75_CAPS).1;
+        let never = || false;
+        let r = IphoneLinkRouter::known(&env, "1234", IphoneLink::Usb(7), caps.clone(), &never, "");
+        let t = Instant::now();
+        assert_eq!(r.check(IphoneLink::Wifi), RouteCheck::Unreachable);
+        let took = t.elapsed();
+        assert!(took >= PROBE_TIMEOUT - Duration::from_millis(200), "waited the probe limit, took {took:?}");
+        assert!(took < PROBE_TIMEOUT + Duration::from_secs(2), "silent probe gave up, took {took:?}");
+
+        let stop = AtomicBool::new(false);
+        let cancelled = || stop.load(Ordering::SeqCst);
+        let mut r = IphoneLinkRouter::known(&env, "1234", IphoneLink::Usb(7), caps, &cancelled, "");
+        r.grace = Duration::ZERO;
+        r.wait = Duration::from_secs(60);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(300));
+                stop.store(true, Ordering::SeqCst);
+            });
+            let t = Instant::now();
+            let err = r.reroute(0).unwrap_err();
+            assert_eq!(err, SEND_CANCELLED);
+            assert!(t.elapsed() < Duration::from_millis(2300), "Cancel honoured within 2 s, took {:?}", t.elapsed());
+        });
     }
 
     fn b75_quick(mut r: IphoneLinkRouter<'_>) -> IphoneLinkRouter<'_> {
