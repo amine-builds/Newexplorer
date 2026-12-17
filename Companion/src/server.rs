@@ -124,6 +124,9 @@ impl ServerConfig {
             // Build 75 (NX075-04): `GET /_nx/v1/upload/{id}/status`, commits checked for missing bytes and
             // answered from a 10-minute receipt when the answer was lost.
             "upload-v2",
+            // Build 75 (NX075-05): a transfer started on the cable or Wi-Fi carries on over the other one
+            // from where it stopped, while this Companion keeps running (same `X-NX-Root`).
+            "resumable-switch",
         ];
         if self.thumbnails {
             features.push("thumbnail");

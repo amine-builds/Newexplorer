@@ -51,7 +51,8 @@ enum ConnectionIndicator {
         case .sftp: return .sftp
         case let .webdav(session, _):
             guard session.capabilities.isCompanion else { return nil }
-            return route(companionHost: session.baseURL.host)
+            // Build 75 (NX075-05): the route requests go over now, which can be Wi-Fi after the cable came out.
+            return route(companionHost: session.activeHost)
         default: return nil
         }
     }

@@ -53,7 +53,6 @@ pub struct UsbStatusSnapshot {
     /// How the dashboard reaches the iPhone when connected: "usb" or "wifi".
     pub link: &'static str,
     /// Build 75 (NX075-03): who the iPhone app is and what it offers, from `/_nx_usb/ping`.
-    #[allow(dead_code)] // TEMP-NX075-03: read by the senders in NX075-04/05.
     pub phone: PhoneCaps,
 }
 
@@ -91,7 +90,6 @@ impl PhoneCaps {
         (version, PhoneCaps { phone_id: word("phone_id"), server_epoch: word("server_epoch"), features })
     }
 
-    #[allow(dead_code)] // TEMP-NX075-03: read by the senders in NX075-04/05.
     pub fn has(&self, feature: &str) -> bool {
         self.features.iter().any(|f| f == feature)
     }
@@ -1066,7 +1064,7 @@ fn handle_ui_connection(
             };
             let pin = session_pin(&ui, &head, &cfg);
             let target = format!("/_nx_usb/photos/download?id={}&format={format}", encode_query_component(&id));
-            match fetch_whole_from_iphone(&cfg, link, &pin, &target, "photo for the viewer") {
+            match fetch_whole_from_iphone(&cfg, &status, link, &pin, &target, "photo for the viewer") {
                 Ok((bytes, ctype)) => {
                     let mime = if ctype.starts_with("image/") { ctype } else { "image/jpeg".to_string() };
                     write_resp(&mut writer, 200, "OK", &mime, &bytes, &[("Cache-Control", "no-store")])
@@ -1626,7 +1624,18 @@ fn open_iphone_get_meta(
     extra_headers: &str,
     answer_wait: Duration,
 ) -> Result<(BufReader<UsbStream>, AnswerMeta), String> {
-    let mut s = connect_iphone(cfg, device_id)?;
+    get_over(cfg, connect_iphone(cfg, device_id)?, pin, target, extra_headers, answer_wait)
+}
+
+/// Build 75 (NX075-05): `open_iphone_get_meta` on a connection already open (one the router chose).
+fn get_over(
+    cfg: &UsbBridgeConfig,
+    mut s: UsbStream,
+    pin: &str,
+    target: &str,
+    extra_headers: &str,
+    answer_wait: Duration,
+) -> Result<(BufReader<UsbStream>, AnswerMeta), String> {
     // The iPhone answers the request line within seconds when it's reachable; a link that has gone
     // quiet (Wi-Fi dropped, app suspended) must not keep the dashboard waiting for minutes.
     let _ = s.set_read_timeout(Some(answer_wait));
@@ -1817,11 +1826,18 @@ fn mb(n: u64) -> String {
 /// one log line per try that ended early and one when it's done. Never logs the id or a file name.
 fn fetch_whole_from_iphone(
     cfg: &Arc<UsbBridgeConfig>,
+    status: &RwLock<UsbStatusSnapshot>,
     link: IphoneLink,
     pin: &str,
     target: &str,
     what: &str,
 ) -> Result<(Vec<u8>, String), String> {
+    // Build 75 (NX075-05): a read that breaks goes on over the other link to the same iPhone. What the
+    // iPhone offers comes from its last ping, so the viewer asks nothing extra first.
+    let env = LiveRoutes { cfg, status };
+    let phone = status.read().unwrap_or_else(|p| p.into_inner()).phone.clone();
+    let never = || false;
+    let router = IphoneLinkRouter::known(&env, pin, link, phone, &never, "");
     let started = Instant::now();
     let mut data: Vec<u8> = Vec::new();
     let mut total: Option<u64> = None;
@@ -1832,15 +1848,15 @@ fn fetch_whole_from_iphone(
     for attempt in 1..=4u32 {
         let from = data.len() as u64;
         let range = if from > 0 { format!("Range: bytes={from}-\r\n") } else { String::new() };
-        crate::nxlog::event("viewer_read",&op,serde_json::json!({"attempt":attempt,"offset":from,"transport":transport_token(link)}));
+        crate::nxlog::event("viewer_read",&op,serde_json::json!({"attempt":attempt,"offset":from,"transport":transport_token(router.link())}));
         let range = format!("{range}X-NX-Operation: {op}\r\nX-NX-Want-Version: 1\r\n");
-        let opened = open_iphone_get_meta(cfg, link, pin, target, &range, Duration::from_secs(60));
+        let opened = router.open().and_then(|s| get_over(cfg, s, pin, target, &range, Duration::from_secs(60)));
         let (mut rd, meta) = match opened {
             Ok(v) => v,
             Err(e) => {
                 crate::nxlog::log(&format!(
                     "iPhone {what}: try {attempt} over {} couldn't start after {:.1} s",
-                    link_name(link),
+                    link_name(router.link()),
                     started.elapsed().as_secs_f64()
                 ));
                 if e.contains("HTTP 4") {
@@ -2034,6 +2050,10 @@ fn handle_save_from_iphone(
     let _run = SaveRun(progress.clone());
     let operation = progress.lock().unwrap().id.clone();
     let fields = format!("X-NX-Operation: {operation}\r\n");
+    // Build 75 (NX075-05): reads that break go on over the cable or Wi-Fi, from the same iPhone only.
+    let env = LiveRoutes { cfg, status };
+    let save_cancelled = || progress.lock().unwrap_or_else(|p| p.into_inner()).cancel;
+    let router = IphoneLinkRouter::bind(&env, pin, device_id, &save_cancelled, &operation);
     crate::nxlog::event("save_start",&operation,serde_json::json!({"count":items.len(),"transport":transport_token(device_id)}));
     let telemetry_cfg = cfg.clone();
     let telemetry_pin = pin.to_owned();
@@ -2090,7 +2110,7 @@ fn handle_save_from_iphone(
             }
             let range = if written > 0 { format!("Range: bytes={written}-\r\n") } else { String::new() };
             let headers = format!("{fields}X-NX-Want-Version: 1\r\n{range}");
-            let (mut upstream, meta) = match open_iphone_get_meta(cfg, device_id, pin, &target, &headers, IPHONE_ANSWER_WAIT) {
+            let (mut upstream, meta) = match router.open().and_then(|s| get_over(cfg, s, pin, &target, &headers, IPHONE_ANSWER_WAIT)) {
                 Ok(pair) => pair,
                 Err(e) => {
                     if !opened_once || e.contains("HTTP 4") {
@@ -2531,16 +2551,6 @@ fn pairing_qr_svg(cfg: &UsbBridgeConfig) -> Option<String> {
     )
 }
 
-/// One small request to NewExplorer on the iPhone; returns the status code and the body.
-fn iphone_call(cfg: &UsbBridgeConfig, link: IphoneLink, pin: &str, method: &str, target: &str) -> Result<(u16, Vec<u8>), String> {
-    let mut s = connect_iphone(cfg, link)?;
-    let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
-    let _ = s.set_write_timeout(Some(Duration::from_secs(60)));
-    let req = format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-NX-Pin: {pin}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-    read_iphone_answer(BufReader::new(s))
-}
-
 fn read_iphone_answer<R: Read>(mut reader: BufReader<R>) -> Result<(u16, Vec<u8>), String> {
     // Build 74 review: a reply that ends early is an error, never a made-up status, so the caller can
     // check what the iPhone kept instead of guessing. Before, a clean close read as a 502 refusal.
@@ -2771,11 +2781,13 @@ fn wire_call(open: Opener, pin: &str, method: &str, target: &str, extra: &str, b
     read_iphone_answer(BufReader::new(s))
 }
 
-/// True when the iPhone takes uploads in pieces. An older iPhone has no `/_nx_usb/caps`.
-fn phone_takes_pieces(open: Opener, pin: &str) -> bool {
+/// What the iPhone says it is and takes (`/_nx_usb/caps`); empty for an older iPhone without it,
+/// None when it could not be reached.
+fn phone_caps(open: Opener, pin: &str) -> Option<PhoneCaps> {
     match wire_call(open, pin, "GET", "/_nx_usb/caps", "", b"") {
-        Ok((200, body)) => PhoneCaps::parse(&String::from_utf8_lossy(&body)).1.has("upload-v2"),
-        _ => false,
+        Ok((200, body)) => Some(PhoneCaps::parse(&String::from_utf8_lossy(&body)).1),
+        Ok(_) => Some(PhoneCaps::default()),
+        Err(_) => None,
     }
 }
 
@@ -3103,6 +3115,246 @@ fn send_in_pieces(
     }
 }
 
+// MARK: - Build 75 (NX075-05): one iPhone, by cable first, over Wi-Fi when the cable goes
+
+/// How long a cable that stopped answering gets to come back before a transfer moves to Wi-Fi.
+const USB_GRACE: Duration = Duration::from_secs(2);
+/// How long a transfer waits when neither the cable nor Wi-Fi reaches the iPhone.
+const BOTH_DOWN_WAIT: Duration = Duration::from_secs(60);
+
+/// What the router needs from the world: the iPhone on the cable, the iPhones on Wi-Fi, and a
+/// connection to one of them. Tests give their own.
+trait RouteEnv: Sync {
+    /// The iPhone the watcher sees on the cable now, with the id it gave.
+    fn usb(&self) -> Option<(u32, Option<String>)>;
+    /// This iPhone has connections waiting over Wi-Fi.
+    fn wifi_present(&self, phone_id: &str) -> bool;
+    /// A connection to the iPhone; over Wi-Fi, to the iPhone with this id only (when given).
+    fn connect(&self, link: IphoneLink, phone_id: Option<&str>) -> Result<UsbStream, String>;
+}
+
+struct LiveRoutes<'a> {
+    cfg: &'a UsbBridgeConfig,
+    status: &'a RwLock<UsbStatusSnapshot>,
+}
+
+impl RouteEnv for LiveRoutes<'_> {
+    fn usb(&self) -> Option<(u32, Option<String>)> {
+        let st = self.status.read().unwrap_or_else(|p| p.into_inner());
+        if st.state != "connected" || st.link != "usb" {
+            return None;
+        }
+        st.device_id.map(|d| (d, st.phone.phone_id.clone()))
+    }
+
+    fn wifi_present(&self, phone_id: &str) -> bool {
+        self.cfg.phone_tunnels.is_present(phone_id)
+    }
+
+    fn connect(&self, link: IphoneLink, phone_id: Option<&str>) -> Result<UsbStream, String> {
+        match (link, phone_id) {
+            (IphoneLink::Wifi, Some(id)) => self
+                .cfg
+                .phone_tunnels
+                .open_from(id)
+                .map(UsbStream::Tcp)
+                .ok_or_else(|| "Could not reach NewExplorer on the iPhone over Wi-Fi.".to_string()),
+            _ => connect_iphone(self.cfg, link),
+        }
+    }
+}
+
+/// What answered on a route the router wants to move to.
+#[derive(Debug, PartialEq)]
+enum RouteCheck {
+    /// The same iPhone, with the same running server (its uploads are still there).
+    Same,
+    /// Another iPhone, or the same one whose server restarted.
+    Other,
+    Unreachable,
+}
+
+/// Build 75 (NX075-05): keeps one job on one iPhone. It starts on the link the job was given; when
+/// that link stops answering it waits `USB_GRACE` for the cable, then moves to Wi-Fi, and goes back to
+/// the cable as soon as it returns. It moves only to the iPhone with the same id and the same server
+/// start (`server_epoch`), and only when that iPhone says it takes moved transfers (`resumable-switch`).
+/// An older iPhone stays on its first link, as in Build 74.
+struct IphoneLinkRouter<'a> {
+    env: &'a dyn RouteEnv,
+    pin: String,
+    phone: PhoneCaps,
+    switchable: bool,
+    /// The link in use and how many times it changed.
+    now: Mutex<(IphoneLink, u64)>,
+    moving: Mutex<()>,
+    cancelled: &'a (dyn Fn() -> bool + Sync),
+    job: String,
+    grace: Duration,
+    wait: Duration,
+}
+
+impl<'a> IphoneLinkRouter<'a> {
+    /// Binds a job to the iPhone on `link`, asking it what it is (`/_nx_usb/caps`).
+    fn bind(env: &'a dyn RouteEnv, pin: &str, link: IphoneLink, cancelled: &'a (dyn Fn() -> bool + Sync), job: &str) -> Self {
+        let open = || -> Result<Box<dyn Wire>, String> { env.connect(link, None).map(|s| Box::new(s) as Box<dyn Wire>) };
+        let phone = phone_caps(&open, pin).unwrap_or_default();
+        Self::known(env, pin, link, phone, cancelled, job)
+    }
+
+    /// Binds to the iPhone on `link` that said `phone` about itself.
+    fn known(env: &'a dyn RouteEnv, pin: &str, link: IphoneLink, phone: PhoneCaps, cancelled: &'a (dyn Fn() -> bool + Sync), job: &str) -> Self {
+        let switchable = phone.phone_id.is_some() && phone.server_epoch.is_some() && phone.has("resumable-switch");
+        Self {
+            env,
+            pin: pin.to_string(),
+            phone,
+            switchable,
+            now: Mutex::new((link, 0)),
+            moving: Mutex::new(()),
+            cancelled,
+            job: job.to_string(),
+            grace: USB_GRACE,
+            wait: BOTH_DOWN_WAIT,
+        }
+    }
+
+    fn link(&self) -> IphoneLink {
+        self.now.lock().unwrap_or_else(|p| p.into_inner()).0
+    }
+
+    fn phone_id(&self) -> Option<&str> {
+        if self.switchable { self.phone.phone_id.as_deref() } else { None }
+    }
+
+    /// A connection to the bound iPhone. On Wi-Fi it first goes back to the cable when the same iPhone
+    /// is there again; a link that doesn't answer is replaced as described above.
+    fn open(&self) -> Result<UsbStream, String> {
+        let (link, seen) = *self.now.lock().unwrap_or_else(|p| p.into_inner());
+        if self.switchable && link == IphoneLink::Wifi {
+            if let Some(dev) = self.usb_back() {
+                let _moving = self.moving.lock().unwrap_or_else(|p| p.into_inner());
+                if self.check(IphoneLink::Usb(dev)) == RouteCheck::Same {
+                    self.moved(seen, IphoneLink::Usb(dev));
+                }
+            }
+        }
+        let (link, seen) = *self.now.lock().unwrap_or_else(|p| p.into_inner());
+        match self.env.connect(link, self.phone_id()) {
+            Ok(s) => return Ok(s),
+            Err(e) if !self.switchable => return Err(e),
+            Err(_) => {}
+        }
+        self.reroute(seen)?;
+        let link = self.link();
+        self.env.connect(link, self.phone_id())
+    }
+
+    /// One small request to the bound iPhone.
+    fn call(&self, method: &str, target: &str) -> Result<(u16, Vec<u8>), String> {
+        let mut s = self.open()?;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
+        let _ = s.set_write_timeout(Some(Duration::from_secs(60)));
+        let pin = &self.pin;
+        let req = format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-NX-Pin: {pin}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+        read_iphone_answer(BufReader::new(s))
+    }
+
+    /// The same iPhone is on the cable (by the id its ping gave).
+    fn usb_back(&self) -> Option<u32> {
+        let ours = self.phone.phone_id.as_deref()?;
+        match self.env.usb()? {
+            (dev, Some(id)) if id == ours => Some(dev),
+            _ => None,
+        }
+    }
+
+    fn check(&self, link: IphoneLink) -> RouteCheck {
+        let open = || -> Result<Box<dyn Wire>, String> {
+            self.env.connect(link, self.phone_id()).map(|s| Box::new(s) as Box<dyn Wire>)
+        };
+        match phone_caps(&open, &self.pin) {
+            None => RouteCheck::Unreachable,
+            Some(caps)
+                if caps.phone_id == self.phone.phone_id
+                    && caps.server_epoch == self.phone.server_epoch
+                    && caps.has("resumable-switch") =>
+            {
+                RouteCheck::Same
+            }
+            Some(_) => RouteCheck::Other,
+        }
+    }
+
+    fn moved(&self, seen: u64, to: IphoneLink) {
+        let mut now = self.now.lock().unwrap_or_else(|p| p.into_inner());
+        if now.1 != seen {
+            return;
+        }
+        let from = now.0;
+        *now = (to, seen + 1);
+        if from != to {
+            crate::nxlog::event(
+                "route_switched",
+                &self.job,
+                serde_json::json!({"from": transport_token(from), "to": transport_token(to)}),
+            );
+        }
+    }
+
+    /// Finds a link to the same iPhone after `seen`'s link stopped answering.
+    fn reroute(&self, seen: u64) -> Result<(), String> {
+        let _moving = self.moving.lock().unwrap_or_else(|p| p.into_inner());
+        if self.now.lock().unwrap_or_else(|p| p.into_inner()).1 != seen {
+            return Ok(());
+        }
+        let start = Instant::now();
+        let mut told = false;
+        loop {
+            if (self.cancelled)() {
+                return Err(SEND_CANCELLED.into());
+            }
+            let waited = start.elapsed();
+            let mut tries: Vec<IphoneLink> = Vec::new();
+            if let Some(dev) = self.usb_back() {
+                tries.push(IphoneLink::Usb(dev));
+            }
+            if waited >= self.grace && self.phone.phone_id.as_deref().is_some_and(|id| self.env.wifi_present(id)) {
+                tries.push(IphoneLink::Wifi);
+            }
+            for to in tries {
+                match self.check(to) {
+                    RouteCheck::Same => {
+                        self.moved(seen, to);
+                        return Ok(());
+                    }
+                    RouteCheck::Other => {
+                        crate::nxlog::event("route_refused", &self.job, serde_json::json!({"to": transport_token(to)}));
+                        return Err("A different iPhone answered, or NewExplorer restarted on the iPhone, so the transfer was not moved. Nothing was replaced; send it again.".into());
+                    }
+                    RouteCheck::Unreachable => {}
+                }
+            }
+            if waited >= self.grace && !told {
+                told = true;
+                crate::nxlog::event("route_reconnecting", &self.job, serde_json::json!({"from": transport_token(self.link())}));
+            }
+            if waited >= self.grace + self.wait {
+                return Err("NewExplorer on the iPhone could not be reached over the cable or Wi-Fi for 60 seconds.".into());
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// For `send_in_pieces` and other callers that take an opener.
+    fn wire(&self) -> Result<Box<dyn Wire>, String> {
+        let s = self.open()?;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(300)));
+        let _ = s.set_write_timeout(Some(Duration::from_secs(120)));
+        Ok(Box::new(s))
+    }
+}
+
 /// Copies files and folders from this PC into a folder on the iPhone, one file at a time.
 fn start_send_to_iphone(
     body: &[u8],
@@ -3131,7 +3383,13 @@ fn start_send_to_iphone(
     let job = jobs.start("upload", &format!("Sending {what} to your iPhone"));
     let id = job.id.clone();
     let cfg = cfg.clone();
+    let status = status.clone();
     thread::spawn(move || {
+        // Build 75 (NX075-05): the job stays with this iPhone; it starts on the link it was given and
+        // moves between the cable and Wi-Fi only to the same iPhone (see IphoneLinkRouter).
+        let env = LiveRoutes { cfg: &cfg, status: &status };
+        let job_cancelled = || job.cancelled();
+        let router = IphoneLinkRouter::bind(&env, &pin, link, &job_cancelled, &job.id);
         // Flatten into (pc file, iPhone folder) pairs, creating folders first.
         let mut plan: Vec<(PathBuf, String, u64)> = Vec::new();
         let mut folders: Vec<String> = Vec::new();
@@ -3168,7 +3426,7 @@ fn start_send_to_iphone(
             for f in &folders {
                 job.checkpoint().map_err(|_| SEND_CANCELLED.to_string())?;
                 let target = format!("/_nx_usb/files/mkdir?root={}&path={}", encode_query_component(&root), encode_query_component(f));
-                let (code, body) = iphone_call(&cfg, link, &pin, "POST", &(target + &guard(f)))?;
+                let (code, body) = router.call("POST", &(target + &guard(f)))?;
                 if !(200..300).contains(&code) && code != 409 {
                     return Err(String::from_utf8_lossy(&body).trim().to_string());
                 }
@@ -3178,27 +3436,22 @@ fn start_send_to_iphone(
             let mut reserved = std::collections::HashSet::new();
             // Build 75 (NX075-04): an iPhone that takes uploads in pieces gets each file read once, with
             // no read before the first byte; an older one gets the Build 74 upload.
-            let opener = || -> Result<Box<dyn Wire>, String> {
-                let s = connect_iphone(&cfg, link)?;
-                let _ = s.set_read_timeout(Some(Duration::from_secs(300)));
-                let _ = s.set_write_timeout(Some(Duration::from_secs(120)));
-                Ok(Box::new(s))
-            };
-            let in_pieces = phone_takes_pieces(&opener, &pin);
-            crate::nxlog::event("phone_protocol",&job.id,serde_json::json!({"pieces":in_pieces,"transport":transport_token(link)}));
+            let opener = || router.wire();
+            let in_pieces = router.phone.has("upload-v2");
+            crate::nxlog::event("phone_protocol",&job.id,serde_json::json!({"pieces":in_pieces,"switch":router.switchable,"transport":transport_token(router.link())}));
             for (i, (path, dest, size)) in plan.iter().enumerate() {
                 job.checkpoint().map_err(|_| SEND_CANCELLED.to_string())?;
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 job.set_item(&name, i + 1);
                 let upload_job = &job.id;
-                crate::nxlog::event("phone_prepare",&job.id,serde_json::json!({"item":i+1,"bytes":size,"transport":transport_token(link)}));
+                crate::nxlog::event("phone_prepare",&job.id,serde_json::json!({"item":i+1,"bytes":size,"transport":transport_token(router.link())}));
                 let mut candidate = name.clone();
                 let mut suffix = 1;
                 let target = loop {
                     job.checkpoint().map_err(|_| SEND_CANCELLED.to_string())?;
                     let path = iphone_join(dest, &candidate);
                     let params = format!("root={}&path={}{}", encode_query_component(&root), encode_query_component(&path), guard(&path));
-                    let (code, body) = iphone_call(&cfg, link, &pin, "GET", &format!("/_nx_usb/files/check?{params}"))?;
+                    let (code, body) = router.call("GET", &format!("/_nx_usb/files/check?{params}"))?;
                     if code != 200 { return Err("The destination changed. Refresh the iPhone folder and check both app versions.".into()); }
                     let stat: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
                     let version = stat["version"].as_str().ok_or("Missing iPhone file version.")?;
@@ -3268,7 +3521,7 @@ fn start_send_to_iphone(
                     _ => format!("“{name}” changed on this PC before it was sent. Nothing was sent; send it again."),
                 })?;
                 let target = format!("/_nx_usb/files/upload?{params}&job={upload_job}&index={}&count={count}",i+1);
-                let mut s = connect_iphone(&cfg, link)?;
+                let mut s = router.open()?;
                 let _ = s.set_read_timeout(Some(Duration::from_secs(300)));
                 let _ = s.set_write_timeout(Some(Duration::from_secs(120)));
                 let req = format!("PUT {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-NX-Pin: {pin}\r\nContent-Type: application/octet-stream\r\nContent-Length: {size}\r\nX-NX-SHA256: {}\r\nConnection: close\r\n\r\n", snap.sha256);
@@ -3283,7 +3536,7 @@ fn start_send_to_iphone(
                         // The last bytes were not sent, so the iPhone discards what it received.
                         drop(s);
                         if stop == SendStop::Cancelled || job.cancelled() {
-                            let _ = iphone_call(&cfg, link, &pin, "POST", &format!("/_nx_usb/upload-cancel?job={upload_job}"));
+                            let _ = router.call("POST", &format!("/_nx_usb/upload-cancel?job={upload_job}"));
                             return Err(SEND_CANCELLED.into());
                         }
                         crate::nxlog::event("phone_source_changed",&job.id,serde_json::json!({"item":i+1}));
@@ -3304,7 +3557,7 @@ fn start_send_to_iphone(
                     Err(_) => {
                         // The answer was lost, empty or cut off. Check what the iPhone kept before saying
                         // anything, so a sent file isn't reported as failed (and then sent again).
-                        let mut ask = || iphone_call(&cfg, link, &pin, "GET", &format!("/_nx_usb/files/check?{check_params}&digest=1&job={}", job.id));
+                        let mut ask = || router.call("GET", &format!("/_nx_usb/files/check?{check_params}&digest=1&job={}", job.id));
                         let delivery = confirm_delivery(&mut ask, &snap.sha256, 4, Duration::from_millis(1500));
                         let outcome = match delivery { Delivery::Arrived => "arrived", Delivery::NotKept => "not_kept", Delivery::Unknown => "unknown" };
                         crate::nxlog::event("phone_reply_lost",&job.id,serde_json::json!({"item":i+1,"outcome":outcome}));
@@ -3503,6 +3756,10 @@ mod tests {
         grow_on_first_put: Option<PathBuf>,
         drop_commit_answer: bool,
         commit_code: Option<u16>,
+        /// NX075-05: the cable; requests that come by cable get no answer once it is out.
+        cable: Option<Arc<AtomicBool>>,
+        /// NX075-05: the cable comes out while the piece after this many is sent.
+        unplug_after_puts: Option<u32>,
         state: Mutex<FakeState>,
     }
 
@@ -3521,7 +3778,7 @@ mod tests {
     }
 
     impl FakePhone {
-        fn answer(&self, method: &str, target: &str, head: &str, body: Vec<u8>) -> Option<(u16, String)> {
+        fn answer(&self, method: &str, target: &str, head: &str, body: Vec<u8>, via_cable: bool) -> Option<(u16, String)> {
             let (path, query) = target.split_once('?').unwrap_or((target, ""));
             let q = |k: &str| query.split('&').find_map(|p| p.strip_prefix(&format!("{k}=")).map(str::to_string));
             let mut st = self.state.lock().unwrap();
@@ -3538,6 +3795,10 @@ mod tests {
                 ("PUT", "") => {
                     let offset: u64 = q("offset")?.parse().ok()?;
                     st.puts += 1;
+                    if via_cable && self.unplug_after_puts.is_some_and(|n| st.puts > n) {
+                        if let Some(c) = &self.cable { c.store(false, Ordering::SeqCst); }
+                        return None;
+                    }
                     if st.puts == 1 {
                         if let Some(p) = &self.grow_on_first_put {
                             let mut f = fs::OpenOptions::new().append(true).open(p).unwrap();
@@ -3584,6 +3845,12 @@ mod tests {
 
         fn start(self) -> (Arc<Self>, std::net::SocketAddr) {
             let phone = Arc::new(self);
+            let addr = Self::serve(&phone, false);
+            (phone, addr)
+        }
+
+        /// Serves this phone on a new port; `via_cable` marks the port that stands for the cable.
+        fn serve(phone: &Arc<Self>, via_cable: bool) -> std::net::SocketAddr {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let served = phone.clone();
@@ -3607,13 +3874,16 @@ mod tests {
                         let mut parts = first.split_whitespace();
                         let (m, t) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
                         let mut conn = conn;
-                        if let Some((code, text)) = phone.answer(&m, &t, &head, body) {
+                        if via_cable && phone.cable.as_ref().is_some_and(|c| !c.load(Ordering::SeqCst)) {
+                            return;
+                        }
+                        if let Some((code, text)) = phone.answer(&m, &t, &head, body, via_cable) {
                             let _ = write!(conn, "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
                         }
                     });
                 }
             });
-            (phone, addr)
+            addr
         }
     }
 
@@ -3686,8 +3956,156 @@ mod tests {
         let opener = |addr: std::net::SocketAddr| move || -> Result<Box<dyn Wire>, String> {
             std::net::TcpStream::connect(addr).map(|s| Box::new(s) as Box<dyn Wire>).map_err(|e| e.to_string())
         };
-        assert!(!phone_takes_pieces(&opener(old), "1234"));
-        assert!(phone_takes_pieces(&opener(new), "1234"));
+        assert!(!phone_caps(&opener(old), "1234").unwrap().has("upload-v2"));
+        assert!(phone_caps(&opener(new), "1234").unwrap().has("upload-v2"));
+        let nobody = || -> Result<Box<dyn Wire>, String> { Err("unplugged".into()) };
+        assert!(phone_caps(&nobody, "1234").is_none());
+    }
+
+    // Build 75 (NX075-05): the cable and Wi-Fi as the router sees them.
+    struct FakeRoutes {
+        usb_addr: std::net::SocketAddr,
+        wifi_addr: std::net::SocketAddr,
+        cable: Arc<AtomicBool>,
+        wifi: AtomicBool,
+        usb_id: Mutex<Option<String>>,
+    }
+
+    impl RouteEnv for FakeRoutes {
+        fn usb(&self) -> Option<(u32, Option<String>)> {
+            self.cable.load(Ordering::SeqCst).then(|| (7, self.usb_id.lock().unwrap().clone()))
+        }
+        fn wifi_present(&self, _phone_id: &str) -> bool {
+            self.wifi.load(Ordering::SeqCst)
+        }
+        fn connect(&self, link: IphoneLink, _phone_id: Option<&str>) -> Result<UsbStream, String> {
+            let addr = match link {
+                IphoneLink::Usb(_) if self.cable.load(Ordering::SeqCst) => self.usb_addr,
+                IphoneLink::Wifi if self.wifi.load(Ordering::SeqCst) => self.wifi_addr,
+                _ => return Err("not reachable".into()),
+            };
+            std::net::TcpStream::connect(addr).map(UsbStream::Tcp).map_err(|e| e.to_string())
+        }
+    }
+
+    const B75_CAPS: &str = r#"{"version":"2.0.75","phone_id":"P1","server_epoch":"E1","features":["upload-v2","resumable-switch"]}"#;
+
+    /// One phone served on a "cable" port and a "Wi-Fi" port, sharing its uploads.
+    fn b75_two_links(phone: FakePhone, wifi_caps: Option<&str>) -> (Arc<FakePhone>, FakeRoutes) {
+        let cable = phone.cable.clone().unwrap_or_else(|| Arc::new(AtomicBool::new(true)));
+        let phone = Arc::new(phone);
+        let usb_addr = FakePhone::serve(&phone, true);
+        let wifi_addr = match wifi_caps {
+            Some(other) => FakePhone { caps: Some(other.into()), ..Default::default() }.start().1,
+            None => FakePhone::serve(&phone, false),
+        };
+        let env = FakeRoutes { usb_addr, wifi_addr, cable, wifi: AtomicBool::new(true), usb_id: Mutex::new(Some("P1".into())) };
+        (phone, env)
+    }
+
+    fn b75_quick(mut r: IphoneLinkRouter<'_>) -> IphoneLinkRouter<'_> {
+        r.grace = Duration::from_millis(150);
+        r.wait = Duration::from_millis(800);
+        r
+    }
+
+    /// The cable stops answering: after the grace the same iPhone is used over Wi-Fi, and the cable is
+    /// used again as soon as it is back.
+    #[test]
+    fn b75_router_moves_to_wifi_after_grace_and_back_to_the_cable() {
+        let (_, env) = b75_two_links(FakePhone { caps: Some(B75_CAPS.into()), ..Default::default() }, None);
+        let never = || false;
+        let r = b75_quick(IphoneLinkRouter::bind(&env, "1234", IphoneLink::Usb(7), &never, ""));
+        assert!(r.switchable);
+        env.cable.store(false, Ordering::SeqCst);
+        let t = Instant::now();
+        assert!(r.open().is_ok());
+        assert_eq!(r.link(), IphoneLink::Wifi);
+        assert!(t.elapsed() >= Duration::from_millis(150), "waited for the cable first");
+        env.cable.store(true, Ordering::SeqCst);
+        assert!(r.open().is_ok());
+        assert_eq!(r.link(), IphoneLink::Usb(7));
+    }
+
+    /// Wi-Fi answers with another iPhone, or the app restarted (a new server epoch): never moved.
+    #[test]
+    fn b75_router_refuses_another_iphone_or_a_restarted_app() {
+        for other in [
+            r#"{"phone_id":"P2","server_epoch":"E1","features":["resumable-switch"]}"#,
+            r#"{"phone_id":"P1","server_epoch":"E9","features":["resumable-switch"]}"#,
+        ] {
+            let (_, env) = b75_two_links(FakePhone { caps: Some(B75_CAPS.into()), ..Default::default() }, Some(other));
+            let never = || false;
+            let r = b75_quick(IphoneLinkRouter::bind(&env, "1234", IphoneLink::Usb(7), &never, ""));
+            env.cable.store(false, Ordering::SeqCst);
+            let err = r.open().err().unwrap();
+            assert!(err.contains("different iPhone"), "{err}");
+            assert_eq!(r.link(), IphoneLink::Usb(7));
+        }
+        // A different iPhone on the cable is not taken either.
+        let (_, env) = b75_two_links(FakePhone { caps: Some(B75_CAPS.into()), ..Default::default() }, None);
+        let never = || false;
+        let r = b75_quick(IphoneLinkRouter::bind(&env, "1234", IphoneLink::Usb(7), &never, ""));
+        *env.usb_id.lock().unwrap() = Some("P2".into());
+        env.wifi.store(false, Ordering::SeqCst);
+        env.cable.store(false, Ordering::SeqCst);
+        assert!(r.usb_back().is_none());
+    }
+
+    /// Neither link answers: a bounded wait, then a clear error; a cancel ends the wait at once.
+    #[test]
+    fn b75_router_waits_then_fails_and_stops_on_cancel() {
+        let (_, env) = b75_two_links(FakePhone { caps: Some(B75_CAPS.into()), ..Default::default() }, None);
+        let never = || false;
+        let r = b75_quick(IphoneLinkRouter::bind(&env, "1234", IphoneLink::Usb(7), &never, ""));
+        env.cable.store(false, Ordering::SeqCst);
+        env.wifi.store(false, Ordering::SeqCst);
+        let t = Instant::now();
+        assert!(r.open().err().unwrap().contains("60 seconds"));
+        assert!(t.elapsed() >= Duration::from_millis(900));
+
+        let stop = AtomicBool::new(false);
+        let cancelled = || stop.load(Ordering::SeqCst);
+        env.wifi.store(true, Ordering::SeqCst);
+        let r = b75_quick(IphoneLinkRouter::bind(&env, "1234", IphoneLink::Wifi, &cancelled, ""));
+        assert!(r.switchable);
+        env.wifi.store(false, Ordering::SeqCst);
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(r.open().err().unwrap(), SEND_CANCELLED);
+    }
+
+    /// An older iPhone (no "resumable-switch") stays on its first link, as in Build 74.
+    #[test]
+    fn b75_router_keeps_an_older_iphone_on_its_link() {
+        let (_, env) = b75_two_links(FakePhone { caps: Some(r#"{"version":"2.0.74"}"#.into()), ..Default::default() }, None);
+        let never = || false;
+        let r = b75_quick(IphoneLinkRouter::bind(&env, "1234", IphoneLink::Usb(7), &never, ""));
+        assert!(!r.switchable);
+        env.cable.store(false, Ordering::SeqCst);
+        let t = Instant::now();
+        assert!(r.open().is_err());
+        assert!(t.elapsed() < Duration::from_millis(100));
+        assert_eq!(r.link(), IphoneLink::Usb(7));
+    }
+
+    /// The cable comes out in the middle of a file: the rest goes over Wi-Fi to the same iPhone, each
+    /// piece is kept once and the file is committed once.
+    #[test]
+    fn b75_unplug_mid_file_finishes_over_wifi_without_duplicates() {
+        let (path, data) = b75_source("u.bin");
+        let cable = Arc::new(AtomicBool::new(true));
+        let phone = FakePhone { caps: Some(B75_CAPS.into()), cable: Some(cable), unplug_after_puts: Some(1), ..Default::default() };
+        let (phone, env) = b75_two_links(phone, None);
+        let never = || false;
+        let r = b75_quick(IphoneLinkRouter::bind(&env, "1234", IphoneLink::Usb(7), &never, ""));
+        let open = || r.wire();
+        let out = send_in_pieces(&open, "1234", &path, data.len() as u64, "root=r&path=%2Fu.bin", "", &|| false, &|_| true);
+        assert_eq!(out, PieceSend::Kept(201));
+        assert_eq!(r.link(), IphoneLink::Wifi);
+        let st = phone.state.lock().unwrap();
+        assert_eq!(st.data, data);
+        assert!(st.stored.values().all(|n| *n == 1), "{:?}", st.stored);
+        assert_eq!((st.commits, st.deletes), (1, 0));
     }
 
     use crate::server::{AuthMode, CompanionServer, ServerConfig};

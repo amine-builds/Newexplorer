@@ -808,6 +808,15 @@ final class WebDAVSession: @unchecked Sendable {
     private let delegate: WebDAVSessionDelegate
     private let sessionLock = NSLock()
     private var isDisconnected = false
+    /// Build 75 (NX075-05): another session to the same PC and the same shared folder that requests go over
+    /// now, on the cable or on Wi-Fi. Nil: this session's own route. This session's address and key still
+    /// name the PC and the folder; only the way there changes.
+    private var detour: WebDAVSession?
+    /// Earlier detours, kept until this session ends so a request still running on one finishes there.
+    private var retired: [WebDAVSession] = []
+    /// Build 75 (NX075-05): moves this session's transfers between the cable and Wi-Fi. Nil for a plain
+    /// WebDAV server or a Companion that can't carry a transfer over to the other route.
+    let router: CompanionTransportRouter?
 
     private init(baseURL: URL, baseURLString: String, auth: WebDAVAuth,
                  pinnedCertSHA256: String?, displayName: String,
@@ -822,6 +831,8 @@ final class WebDAVSession: @unchecked Sendable {
         self.capabilities = capabilities
         self.urlSession = urlSession
         self.delegate = delegate
+        self.router = capabilities.supportsResumableSwitch && capabilities.peerID != nil && capabilities.rootID != nil
+            ? CompanionTransportRouter() : nil
     }
 
     deinit {
@@ -938,6 +949,68 @@ final class WebDAVSession: @unchecked Sendable {
         return host == "localhost" || host == "::1" || host.hasPrefix("127.")
     }
 
+    // MARK: Build 75 (NX075-05): the route requests go over
+
+    /// The link this session itself was opened on: the cable (a loopback address) or Wi-Fi.
+    var ownLink: CompanionLink { CompanionLink.of(baseURL) }
+
+    /// The link requests go over now.
+    var activeLink: CompanionLink { sessionLock.withLock { (detour ?? self).ownLink } }
+
+    /// The address requests go to now; the connection indicator shows its route.
+    var activeHost: String? { sessionLock.withLock { (detour ?? self).baseURL.host } }
+
+    /// Sends requests over `other` from now on. The router checks first that `other` is the same PC, the
+    /// same run of NewExplorer Companion and the same shared folder. A session on this session's own
+    /// address and key ends the detour.
+    func adoptRoute(_ other: WebDAVSession) {
+        let unused: WebDAVSession? = sessionLock.withLock {
+            guard !isDisconnected else { return other }
+            if let current = detour { retired.append(current) }
+            if other.baseURLString == baseURLString && other.auth == auth {
+                detour = nil
+                return other
+            }
+            detour = other
+            return nil
+        }
+        unused?.disconnect()
+    }
+
+    /// The URLSession and delegate of the route requests go over now, with the request pointed at it.
+    /// Called with `sessionLock` held.
+    private func routedLocked(_ req: URLRequest) -> (URLSession, WebDAVSessionDelegate, URLRequest) {
+        guard let via = detour else { return (urlSession, delegate, req) }
+        return (via.urlSession, via.delegate, Self.pointed(req, to: via.baseURL, auth: via.auth))
+    }
+
+    /// The same request on another route to the same PC: only the scheme, host and port change, and the
+    /// key is that route's. The path stays, since both routes share the same base path.
+    static func pointed(_ req: URLRequest, to route: URL, auth: WebDAVAuth) -> URLRequest {
+        var out = req
+        func moved(_ url: URL) -> URL? {
+            guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+            comps.scheme = route.scheme
+            comps.host = route.host
+            comps.port = route.port
+            return comps.url
+        }
+        if let url = req.url, let to = moved(url) { out.url = to }
+        if let destination = req.value(forHTTPHeaderField: "Destination"),
+           let url = URL(string: destination), let to = moved(url) {
+            out.setValue(to.absoluteString, forHTTPHeaderField: "Destination")
+        }
+        out.setValue(auth.authorizationHeader, forHTTPHeaderField: "Authorization")
+        return out
+    }
+
+    /// A short check that the route requests go over now still answers.
+    func activeRouteAnswers() async -> Bool {
+        let req = makeRequest(url: companionAPIURL("caps"), method: "GET", timeout: 3)
+        guard let (_, http) = try? await sendData(req) else { return false }
+        return (200...299).contains(http.statusCode)
+    }
+
     func publishTransferStatus(_ query: [URLQueryItem]) async {
         guard supportsTransferStatus else { return }
         let url = companionAPIURL("transfer/status", queryItems: query)
@@ -968,10 +1041,11 @@ final class WebDAVSession: @unchecked Sendable {
                 let created: URLSessionDataTask? = autoreleasepool {
                     sessionLock.withLock {
                         guard !isDisconnected else { return nil }
-                        let task = urlSession.dataTask(with: req) { [delegate] data, response, error in
+                        let (wire, wireDelegate, routed) = routedLocked(req)
+                        let task = wire.dataTask(with: routed) { [wireDelegate] data, response, error in
                             autoreleasepool {
                                 if let error {
-                                    if let challenge = delegate.consumeCertificateChallenge() {
+                                    if let challenge = wireDelegate.consumeCertificateChallenge() {
                                         continuation.resume(throwing: challenge)
                                     } else {
                                         continuation.resume(throwing: error)
@@ -1010,10 +1084,11 @@ final class WebDAVSession: @unchecked Sendable {
                 let created: URLSessionUploadTask? = autoreleasepool {
                     sessionLock.withLock {
                         guard !isDisconnected else { return nil }
-                        let task = urlSession.uploadTask(with: req, from: body) { [delegate] data, response, error in
+                        let (wire, wireDelegate, routed) = routedLocked(req)
+                        let task = wire.uploadTask(with: routed, from: body) { [wireDelegate] data, response, error in
                             autoreleasepool {
                                 if let error {
-                                    if let challenge = delegate.consumeCertificateChallenge() {
+                                    if let challenge = wireDelegate.consumeCertificateChallenge() {
                                         continuation.resume(throwing: challenge)
                                     } else {
                                         continuation.resume(throwing: error)
@@ -1326,16 +1401,32 @@ final class WebDAVSession: @unchecked Sendable {
     }
 
     func disconnect() {
-        sessionLock.withLock {
-            guard !isDisconnected else { return }
+        let routes: [WebDAVSession] = sessionLock.withLock {
+            guard !isDisconnected else { return [] }
             isDisconnected = true
             urlSession.invalidateAndCancel()
+            let all = retired + (detour.map { [$0] } ?? [])
+            detour = nil
+            retired = []
+            return all
         }
+        // Outside the lock: each detour has a lock of its own.
+        for route in routes { route.disconnect() }
     }
 
     // MARK: Directory Listing & Metadata
 
     func entries(_ path: String, mode: WebDAVTransportMode? = nil) async throws -> [Entry] {
+        do {
+            return try await entriesOnce(path, mode: mode)
+        } catch let error where Self.mayResume(error) {
+            // Build 75 (NX075-05): a listing is safe to ask for again, once, on the route that answers now.
+            guard try await settleRoute(meter: nil) else { throw error }
+            return try await entriesOnce(path, mode: mode)
+        }
+    }
+
+    private func entriesOnce(_ path: String, mode: WebDAVTransportMode?) async throws -> [Entry] {
         let effective = mode ?? WebDAVSettings.currentMode()
         let norm = Self.normalizePath(path)
         if effective == .auto && capabilities.supportsFastList {
@@ -1686,12 +1777,13 @@ final class WebDAVSession: @unchecked Sendable {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(HTTPURLResponse, Int64), Error>) in
                 let created: URLSessionDataTask? = sessionLock.withLock {
                     guard !isDisconnected else { return nil }
-                    let task = urlSession.dataTask(with: req)
+                    let (wire, wireDelegate, routed) = routedLocked(req)
+                    let task = wire.dataTask(with: routed)
                     taskHolder.set(task)
                     let state = StreamingDownloadState(localURL: localURL, meter: meter) { result in
                         continuation.resume(with: result)
                     }
-                    delegate.registerStreamDownload(taskID: task.taskIdentifier, state: state)
+                    wireDelegate.registerStreamDownload(taskID: task.taskIdentifier, state: state)
                     task.resume()
                     return task
                 }
@@ -1761,6 +1853,8 @@ final class WebDAVSession: @unchecked Sendable {
                                 while let (start, end) = rangeQueue.next() {
                                     try meter?.check()
                                     try Task.checkCancellation()
+                                    // Build 75 (NX075-05): back to the cable at a piece boundary once it returns.
+                                    await self.preferCableRoute()
                                     let expectedLen = Int(end - start + 1)
                                     let (data, _) = try await self.runChunkWithRetry(allowed: 200...206, meter: meter) {
                                         let req = autoreleasepool { () -> URLRequest in
@@ -1803,7 +1897,9 @@ final class WebDAVSession: @unchecked Sendable {
                     }
                     resumes += 1
                     NXDiagnostics.shared.event("range_resume", bytes: Int64(written.count) * chunkSize, total: totalSize, item: resumes)
-                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                    // Build 75 (NX075-05): waits for the cable or Wi-Fi to the same PC; a plain server waits 1 s.
+                    let rerouted = try await settleRoute(meter: meter)
+                    if !rerouted { try await Task.sleep(nanoseconds: 1_000_000_000) }
                     guard (try? await revision(at: path)) == version else {
                         throw ExplorerError("The source changed during download.")
                     }
@@ -1987,10 +2083,11 @@ final class WebDAVSession: @unchecked Sendable {
                 let taskIDHolder = TaskBox<Int>()
                 let created: URLSessionUploadTask? = sessionLock.withLock {
                     guard !isDisconnected else { return nil }
-                    let task = urlSession.uploadTask(with: request, fromFile: fileURL) { [delegate] data, response, error in
+                    let (wire, wireDelegate, routed) = routedLocked(request)
+                    let task = wire.uploadTask(with: routed, fromFile: fileURL) { [wireDelegate] data, response, error in
                         cancelWatcher.get()?.cancel()
                         if let tid = taskIDHolder.get() {
-                            delegate.unregisterUploadProgress(taskID: tid)
+                            wireDelegate.unregisterUploadProgress(taskID: tid)
                         }
                         if let error {
                             continuation.resume(throwing: error)
@@ -2005,7 +2102,7 @@ final class WebDAVSession: @unchecked Sendable {
                     let tid = task.taskIdentifier
                     taskIDHolder.set(tid)
                     taskHolder.set(task)
-                    delegate.registerUploadProgress(taskID: tid) { sent, _ in
+                    wireDelegate.registerUploadProgress(taskID: tid) { sent, _ in
                         if meter?.isCancelled == true {
                             task.cancel()
                             return
@@ -2108,6 +2205,8 @@ final class WebDAVSession: @unchecked Sendable {
                         chunkCount += 1
 
                         inFlight += 1
+                        // Build 75 (NX075-05): back to the cable at a piece boundary once it returns.
+                        await preferCableRoute()
                         group.addTask { [self] in
                             _ = try await self.runChunkWithRetry(meter: meter) {
                                 let req = autoreleasepool { () -> URLRequest in
@@ -2139,6 +2238,8 @@ final class WebDAVSession: @unchecked Sendable {
                     hasher.update(data: chunk)
                     offset += Int64(chunk.count)
                 }
+                // Build 75 (NX075-05): the cable or Wi-Fi to the same PC first; a plain server goes on as before.
+                _ = try await settleRoute(meter: meter)
                 try await sendMissingPieces(uploadID: uploadID, fd: fd, fileSize: fileSize, chunkSize: chunkSize,
                                             meter: meter, broken: broken)
             }
@@ -2158,8 +2259,12 @@ final class WebDAVSession: @unchecked Sendable {
                 NXDiagnostics.shared.event("commit_unknown", total: fileSize, code: (error as NSError).code)
                 // Build 75 (NX075-04): the Companion remembers how the upload ended, so a lost answer is
                 // settled there and the file is never sent or published twice.
-                guard capabilities.supportsUploadV2,
-                      try await confirmCommit(uploadID: uploadID, digest: digestHex) else { throw TransferUncertain() }
+                guard capabilities.supportsUploadV2 else { throw TransferUncertain() }
+                // Build 75 (NX075-05): asks on the route that answers now; the PC can't be asked otherwise.
+                if Self.mayResume(error) {
+                    do { _ = try await settleRoute(meter: meter) } catch { throw TransferUncertain() }
+                }
+                guard try await confirmCommit(uploadID: uploadID, digest: digestHex) else { throw TransferUncertain() }
                 NXDiagnostics.shared.event("committed", bytes: fileSize)
                 return
             }
@@ -2208,32 +2313,48 @@ final class WebDAVSession: @unchecked Sendable {
                                    meter: TransferMeter?, broken: Error) async throws {
         for _ in 0..<3 {
             try meter?.check()
-            guard let status = try? await uploadStatus(uploadID: uploadID), status.state == "open",
-                  status.expected_size == fileSize, let received = status.received else { throw broken }
+            let status: CompanionUploadStatusJSON
+            do {
+                status = try await uploadStatus(uploadID: uploadID)
+            } catch {
+                // Build 75 (NX075-05): the route went away again; ask once the cable or Wi-Fi answers.
+                guard Self.mayResume(error), try await settleRoute(meter: meter) else { throw broken }
+                continue
+            }
+            guard status.state == "open", status.expected_size == fileSize, let received = status.received else { throw broken }
             let missing = received.missing(size: fileSize)
             if missing.isEmpty { return }
-            for span in missing {
-                var at = span.start
-                while at < span.end {
-                    try meter?.check()
-                    let count = Int(min(Int64(chunkSize), span.end - at))
-                    let piece = try Self.preadPOSIX(fd: fd, offset: at, count: count)
-                    let pieceOffset = at
-                    _ = try await runChunkWithRetry(meter: meter) {
-                        let url = self.companionAPIURL("upload/\(uploadID)", queryItems: [
-                            URLQueryItem(name: "offset", value: String(pieceOffset)),
-                        ])
-                        var r = self.makeRequest(url: url, method: "PUT", timeout: Self.pieceIdleTimeout)
-                        r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-                        return try await self.sendUploadChunk(r, body: piece)
-                    }
-                    meter?.add(Int64(count))
-                    at += Int64(count)
-                }
+            do {
+                try await sendPieces(missing, uploadID: uploadID, fd: fd, chunkSize: chunkSize, meter: meter)
+            } catch {
+                guard Self.mayResume(error), try await settleRoute(meter: meter) else { throw error }
             }
         }
         guard let status = try? await uploadStatus(uploadID: uploadID), status.state == "open",
               status.received?.isComplete(size: fileSize) == true else { throw broken }
+    }
+
+    private func sendPieces(_ missing: [USBByteRanges.Span], uploadID: String, fd: Int32, chunkSize: Int,
+                            meter: TransferMeter?) async throws {
+        for span in missing {
+            var at = span.start
+            while at < span.end {
+                try meter?.check()
+                let count = Int(min(Int64(chunkSize), span.end - at))
+                let piece = try Self.preadPOSIX(fd: fd, offset: at, count: count)
+                let pieceOffset = at
+                _ = try await runChunkWithRetry(meter: meter) {
+                    let url = self.companionAPIURL("upload/\(uploadID)", queryItems: [
+                        URLQueryItem(name: "offset", value: String(pieceOffset)),
+                    ])
+                    var r = self.makeRequest(url: url, method: "PUT", timeout: Self.pieceIdleTimeout)
+                    r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+                    return try await self.sendUploadChunk(r, body: piece)
+                }
+                meter?.add(Int64(count))
+                at += Int64(count)
+            }
+        }
     }
 
     /// After a lost commit answer: true when the Companion kept the upload with this digest, false when

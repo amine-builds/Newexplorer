@@ -806,7 +806,12 @@ final class Pane: ObservableObject {
 
 @main
 struct NewexplorerApp: App {
-    init() { NXDiagnostics.shared.event("launch"); NXMetricCollector.shared.start() }
+    init() {
+        NXDiagnostics.shared.event("launch")
+        NXMetricCollector.shared.start()
+        // Build 75 (NX075-05): transfers with a PC may move between the cable and Wi-Fi.
+        CompanionTransportRouter.source = USBCompanionRouteSource()
+    }
     var body: some Scene { WindowGroup { ExplorerView() } }
 }
 

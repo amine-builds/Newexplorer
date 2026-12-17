@@ -519,6 +519,10 @@ final class TransferCenter: ObservableObject {
             timing = "Waiting for your choice"
         } else if meter.isCancelled {
             timing = "Cancelling…"
+        } else if meter.isReconnecting {
+            // Build 75 (NX075-05): the cable or Wi-Fi went away; Cancel still works while it waits.
+            rate.reset(bytes: bytes, now: now)
+            timing = "Reconnecting…"
         } else {
             rate.observe(bytes: bytes, now: now)
             if let total, total > 0, bytes >= total {

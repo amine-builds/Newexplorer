@@ -343,7 +343,9 @@ enum NXDiagnosticsReport {
                     if let number = field as? NSNumber { kept[name] = number; continue }
                     guard let text = field as? String else { continue }
                     if name == "detail" ? isSafeText(text)
-                        : (["kind", "outcome", "transport"].contains(name) && text.utf8.count <= 32
+                        // Build 75 (NX075-05): `from` and `to` name the route a transfer moved between
+                        // ("usb" or "wifi"), under the same rule as `transport`.
+                        : (["kind", "outcome", "transport", "from", "to"].contains(name) && text.utf8.count <= 32
                            && isToken(text, max: 32) && !text.contains(".") && !text.contains("-")) {
                         kept[name] = text
                     }

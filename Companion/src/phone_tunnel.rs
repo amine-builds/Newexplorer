@@ -275,6 +275,22 @@ impl PhoneTunnels {
 
     /// Like `open`, waiting up to `wait` for a free connection while an iPhone is connected.
     pub fn open_within(&self, wait: Duration) -> Option<TcpStream> {
+        self.open_matching(wait, None)
+    }
+
+    /// Build 75 (NX075-05): a connection from this iPhone only (by its id), never from another one,
+    /// so a transfer moved from the cable to Wi-Fi reaches the same iPhone.
+    pub fn open_from(&self, phone_id: &str) -> Option<TcpStream> {
+        self.open_matching(OPEN_WAIT, Some(phone_id))
+    }
+
+    /// Build 75 (NX075-05): this iPhone has connections here now.
+    pub fn is_present(&self, phone_id: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.phones.get(phone_id).is_some_and(|p| p.idle > 0 || p.busy > 0 || p.last_seen.elapsed() < PRESENT_GRACE)
+    }
+
+    fn open_matching(&self, wait: Duration, only: Option<&str>) -> Option<TcpStream> {
         let preferred = self.present_phone().map(|p| p.name);
         let deadline = Instant::now() + wait;
         if self.cooling() {
@@ -284,11 +300,14 @@ impl PhoneTunnels {
             let next = {
                 let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                 let index = loop {
-                    let pick = inner
-                        .waiting
-                        .iter()
-                        .rposition(|w| preferred.as_ref().is_none_or(|name| inner.phones.get(&w.phone).is_some_and(|p| &p.name == name)))
-                        .or_else(|| if inner.waiting.is_empty() { None } else { Some(inner.waiting.len() - 1) });
+                    let pick = match only {
+                        Some(id) => inner.waiting.iter().rposition(|w| w.phone == id),
+                        None => inner
+                            .waiting
+                            .iter()
+                            .rposition(|w| preferred.as_ref().is_none_or(|name| inner.phones.get(&w.phone).is_some_and(|p| &p.name == name)))
+                            .or_else(|| if inner.waiting.is_empty() { None } else { Some(inner.waiting.len() - 1) }),
+                    };
                     if let Some(index) = pick {
                         break index;
                     }
@@ -296,8 +315,9 @@ impl PhoneTunnels {
                     // each one is used. With no iPhone there is nothing to wait for.
                     let phone_here = inner
                         .phones
-                        .values()
-                        .any(|p| p.idle > 0 || p.busy > 0 || p.last_seen.elapsed() < PRESENT_GRACE);
+                        .iter()
+                        .filter(|(id, _)| only.is_none_or(|o| o == id.as_str()))
+                        .any(|(_, p)| p.idle > 0 || p.busy > 0 || p.last_seen.elapsed() < PRESENT_GRACE);
                     let now = Instant::now();
                     if !phone_here || now >= deadline {
                         return None;

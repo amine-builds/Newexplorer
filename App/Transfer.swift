@@ -49,6 +49,14 @@ final class TransferMeter: @unchecked Sendable {
         return local || (parent?.isCancelled == true)
     }
     func check() throws { if isCancelled { throw CancellationError() } }
+    /// Build 75 (NX075-05): the transfer lost its route to the PC and waits for the cable or Wi-Fi to come
+    /// back (at most 60 seconds). Cancel still stops it. Set on this meter and every meter it reports to.
+    private var waitingForRoute = false
+    func setReconnecting(_ on: Bool) {
+        lock.lock(); waitingForRoute = on; lock.unlock()
+        parent?.setReconnecting(on)
+    }
+    var isReconnecting: Bool { lock.lock(); defer { lock.unlock() }; return waitingForRoute }
     // Forwards Cancel without double-counting staging bytes when the upload step reports its own progress.
     func cancellationOnly() -> TransferMeter { TransferMeter(parent: self) }
 }

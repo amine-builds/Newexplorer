@@ -800,7 +800,9 @@ private final class USBHTTPServer: @unchecked Sendable {
     private var epoch = UUID().uuidString
     var serverEpoch: String { lock.withLock { epoch } }
     /// Build 75: what this iPhone's server offers. Each Build 75 item adds its word when it is in place.
-    static let features: [String] = ["upload-v2"]
+    /// Build 75: "resumable-switch" (NX075-05): an upload to this iPhone carries on over the cable or the Wi-Fi
+    /// link from where it stopped, while the app keeps running (same server epoch).
+    static let features: [String] = ["upload-v2", "resumable-switch"]
 
     init(pin: String,
          phoneID: String = "",
@@ -2944,6 +2946,42 @@ final class USBBridgeService: ObservableObject {
         _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
         let raw = UInt32(bytes[0]) << 24 | UInt32(bytes[1]) << 16 | UInt32(bytes[2]) << 8 | UInt32(bytes[3])
         return String(format: "%06u", raw % 1_000_000)
+    }
+}
+
+/// Build 75 (NX075-05): the routes a transfer may move to. The cable when NewExplorer Companion is on it,
+/// and Wi-Fi only to a saved PC that is trusted, whose pinned certificate is the PC's peer id and that has a
+/// Companion key. The router still checks each one before it is used.
+struct USBCompanionRouteSource: CompanionRouteSource {
+    func session(_ link: CompanionLink, peerID: String) async -> WebDAVSession? {
+        switch link {
+        case .usb:
+            return try? await USBBridgeService.shared.makeUSBWebDAVSession()
+        case .wifi:
+            let found: (SavedWebDAVServer, WebDAVAuth)? = await MainActor.run {
+                guard let server = Self.trustedServer(peerID: peerID),
+                      let auth = SavedWebDAVServers.shared.auth(for: server) else { return nil }
+                return (server, auth)
+            }
+            guard let found else { return nil }
+            return try? await WebDAVSession.connect(url: found.0.urlString, auth: found.1,
+                                                    pinnedCertSHA256: found.0.pinnedCertSHA256, displayName: found.0.title)
+        }
+    }
+
+    func trustedOverWiFi(_ session: WebDAVSession) async -> Bool {
+        guard let peer = session.capabilities.peerID,
+              CompanionPeer.same(peer, pinned: session.pinnedCertSHA256) else { return false }
+        return await MainActor.run { Self.trustedServer(peerID: peer) != nil }
+    }
+
+    @MainActor
+    private static func trustedServer(peerID: String) -> SavedWebDAVServer? {
+        TrustedPCs.shared.migrateOnce(SavedWebDAVServers.shared.all)
+        return SavedWebDAVServers.shared.all.first {
+            $0.authKind == .token && CompanionPeer.same(peerID, pinned: $0.pinnedCertSHA256)
+                && TrustedPCs.shared.isTrusted($0)
+        }
     }
 }
 
