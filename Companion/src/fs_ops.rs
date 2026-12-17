@@ -973,19 +973,14 @@ impl UploadManager {
 
     /// Build 75 (NX075-04): commits an upload; a repeated commit of one already published is answered
     /// from its receipt (when the digests agree), so a lost answer never writes the file twice.
+    /// Build 75 review (FIX-03): an upload is always in exactly one of open, committing or ended (in that
+    /// lock order), so `/status` never answers 404 in between and a stop during the commit is honoured.
     pub fn commit_upload(&self, id: &str, expected_sha256: Option<&str>) -> Result<(u64, String), FsError> {
-        let receipt = {
-            let mut ended = self.ended.lock().unwrap_or_else(|p| p.into_inner());
-            ended.retain(|_, e| e.at.elapsed() < UPLOAD_RECEIPT_TTL);
-            ended.get(id).cloned()
-        };
-        if let Some(end) = receipt {
-            let want = expected_sha256.map(str::trim).filter(|w| !w.is_empty());
-            return match (&end.sha256, end.committed) {
-                (Some(sha), true) if want.is_none_or(|w| w.eq_ignore_ascii_case(sha)) => Ok((end.size, sha.clone())),
-                (_, true) => Err(FsError::BadRequest("SHA-256 checksum mismatch on upload commit.".to_string())),
-                _ => Err(FsError::Conflict("This upload was stopped. Nothing was published.".to_string())),
-            };
+        if let Some(answer) = self.answer_from_receipt(id, expected_sha256) {
+            return answer;
+        }
+        if self.committing.lock().unwrap_or_else(|p| p.into_inner()).contains_key(id) {
+            return Err(FsError::Conflict("This upload is being committed. Ask for its status.".to_string()));
         }
         // Missing bytes: the upload stays open so the sender can send them and commit again.
         if let Some(session) = self.sessions.lock().unwrap_or_else(|p| p.into_inner()).get(id) {
@@ -997,13 +992,31 @@ impl UploadManager {
                 )));
             }
         }
-        let result = self.commit_upload_once(id, expected_sha256);
-        match &result {
-            Ok((size, sha)) => self.remember_end(id, true, *size, Some(sha.clone())),
-            Err(FsError::NotFound(_)) => {}
-            Err(_) => self.remember_end(id, false, 0, None),
+        match self.commit_upload_once(id, expected_sha256) {
+            // Another commit finished (or started) in between: answer as that one did.
+            Err(FsError::NotFound(msg)) => match self.answer_from_receipt(id, expected_sha256) {
+                Some(answer) => answer,
+                None if self.committing.lock().unwrap_or_else(|p| p.into_inner()).contains_key(id) => {
+                    Err(FsError::Conflict("This upload is being committed. Ask for its status.".to_string()))
+                }
+                None => Err(FsError::NotFound(msg)),
+            },
+            other => other,
         }
-        result
+    }
+
+    fn answer_from_receipt(&self, id: &str, expected_sha256: Option<&str>) -> Option<Result<(u64, String), FsError>> {
+        let end = {
+            let mut ended = self.ended.lock().unwrap_or_else(|p| p.into_inner());
+            ended.retain(|_, e| e.at.elapsed() < UPLOAD_RECEIPT_TTL);
+            ended.get(id).cloned()
+        }?;
+        let want = expected_sha256.map(str::trim).filter(|w| !w.is_empty());
+        Some(match (&end.sha256, end.committed) {
+            (Some(sha), true) if want.is_none_or(|w| w.eq_ignore_ascii_case(sha)) => Ok((end.size, sha.clone())),
+            (_, true) => Err(FsError::BadRequest("SHA-256 checksum mismatch on upload commit.".to_string())),
+            _ => Err(FsError::Conflict("This upload was stopped. Nothing was published.".to_string())),
+        })
     }
 
     fn commit_upload_once(
@@ -1011,30 +1024,58 @@ impl UploadManager {
         id: &str,
         expected_sha256: Option<&str>,
     ) -> Result<(u64, String), FsError> {
-        let session = {
-            let mut map = self.sessions.lock().unwrap();
-            map.remove(id)
-        }
-        .ok_or_else(|| FsError::NotFound("Upload session not found.".to_string()))?;
-
-        // Wait for any in-flight chunk writes to finish and close the file handle cleanly before
-        // hashing and renaming (required on Windows where open handles block rename/delete).
-        let mut active = session.io_gate.write().unwrap();
-        *active = false;
-        let synced = session.file.lock().unwrap_or_else(|p|p.into_inner()).as_ref()
-            .ok_or_else(||io::Error::other("Closed upload")).and_then(File::sync_all);
-        session.close_file();
-        if let Err(e) = synced { let _ = fs::remove_file(&session.staged_path); return Err(e.into()); }
-
         let cancel = Arc::new(AtomicBool::new(false));
-        self.committing.lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_string(), (cancel.clone(), session.expected_size));
+        // Lock order: sessions, then committing. The upload moves from one to the other with no gap.
+        let session = {
+            let mut map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(session) = map.remove(id) else {
+                return Err(FsError::NotFound("Upload session not found.".to_string()));
+            };
+            self.committing
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(id.to_string(), (cancel.clone(), session.expected_size));
+            session
+        };
         struct Committing<'a>(&'a Mutex<HashMap<String, (Arc<AtomicBool>, u64)>>, &'a str);
         impl Drop for Committing<'_> {
             fn drop(&mut self) { self.0.lock().unwrap_or_else(|p| p.into_inner()).remove(self.1); }
         }
         let _committing = Committing(&self.committing, id);
+        let result = self.publish_upload(&session, &cancel, expected_sha256);
+        // The receipt is written before the upload leaves `committing` (the guard drops after this).
+        match &result {
+            Ok((size, sha)) => self.remember_end(id, true, *size, Some(sha.clone())),
+            Err(_) => self.remember_end(id, false, session.expected_size, None),
+        }
+        result
+    }
 
-        let (actual_sha, actual_size) = match sha256_file_cancellable(&session.staged_path, Some(&cancel)) {
+    fn publish_upload(
+        &self,
+        session: &UploadSession,
+        cancel: &Arc<AtomicBool>,
+        expected_sha256: Option<&str>,
+    ) -> Result<(u64, String), FsError> {
+        let stopped = || -> Result<(u64, String), FsError> {
+            let _ = fs::remove_file(&session.staged_path);
+            Err(FsError::from(io::Error::new(io::ErrorKind::Interrupted, "Upload cancelled.")))
+        };
+        // Wait for any in-flight chunk writes to finish and close the file handle cleanly before
+        // hashing and renaming (required on Windows where open handles block rename/delete).
+        {
+            let mut active = session.io_gate.write().unwrap_or_else(|p| p.into_inner());
+            *active = false;
+        }
+        let synced = session.file.lock().unwrap_or_else(|p|p.into_inner()).as_ref()
+            .ok_or_else(||io::Error::other("Closed upload")).and_then(File::sync_all);
+        session.close_file();
+        if let Err(e) = synced { let _ = fs::remove_file(&session.staged_path); return Err(e.into()); }
+        if cancel.load(Ordering::Relaxed) {
+            return stopped();
+        }
+
+        let (actual_sha, actual_size) = match sha256_file_cancellable(&session.staged_path, Some(cancel)) {
             Ok(pair) => pair,
             Err(e) => {
                 let _ = fs::remove_file(&session.staged_path);
@@ -1074,8 +1115,7 @@ impl UploadManager {
             }
         }
         if cancel.load(Ordering::Relaxed) {
-            let _ = fs::remove_file(&session.staged_path);
-            return Err(FsError::from(io::Error::new(io::ErrorKind::Interrupted, "Upload cancelled.")));
+            return stopped();
         }
         if let Err(e) = publish_file(&session.staged_path, &session.target_path, session.original.is_some()) {
             let _ = fs::remove_file(&session.staged_path);
@@ -1086,12 +1126,14 @@ impl UploadManager {
     }
 
     pub fn abort_upload(&self, id: &str) -> bool {
-        if let Some((flag, _)) = self.committing.lock().unwrap_or_else(|p| p.into_inner()).get(id) {
-            flag.store(true, Ordering::Relaxed);
-            return true;
-        }
+        // Build 75 review (FIX-03): same lock order as the commit (sessions, then committing), so an
+        // upload moving between the two is always found in one of them.
         let session = {
-            let mut map = self.sessions.lock().unwrap();
+            let mut map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((flag, _)) = self.committing.lock().unwrap_or_else(|p| p.into_inner()).get(id) {
+                flag.store(true, Ordering::Relaxed);
+                return true;
+            }
             map.remove(id)
         };
         if let Some(session) = session {
@@ -1206,6 +1248,72 @@ mod tests {
         assert_eq!(r.list(), &[(10, 40)]);
         assert_eq!(r.missing(50), vec![(0, 10), (40, 50)]);
         assert_eq!(ByteRanges::default().missing(0), Vec::<(u64, u64)>::new());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Build 75 review (FIX-03): while a commit hashes and publishes, the status goes open, committing,
+    /// then committed or aborted, with no gap; a stop during the commit publishes nothing; a second
+    /// commit at the same time is a conflict, not "not found".
+    #[test]
+    fn b75r_commit_status_has_no_gaps_and_a_stop_during_commit_wins() {
+        let tmp = std::env::temp_dir().join(format!("nx-b75r-up-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(&tmp).unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+        let mgr = UploadManager::new();
+        const SIZE: u64 = 96 << 20;
+        let block = vec![7u8; 1 << 20];
+        let fill = |id: &str| {
+            for i in 0..(SIZE >> 20) {
+                mgr.write_chunk(id, i << 20, 1 << 20, |sink| { sink(&block)?; Ok(1 << 20) }).unwrap();
+            }
+        };
+        let rank = |st: Option<&str>| match st { Some("open") => 0, Some("committing") => 1, Some(_) => 2, None => 9 };
+
+        // 1. A commit watched from another thread: every answer is a state, never None, never backwards.
+        let id = mgr.init_upload(&root, "/big.bin", SIZE, true).unwrap();
+        fill(&id);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let seen = std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                let mut seen = Vec::new();
+                while !done.load(Ordering::Relaxed) {
+                    seen.push(mgr.upload_status(&id).map(|s| s.state));
+                }
+                seen.push(mgr.upload_status(&id).map(|s| s.state));
+                seen
+            });
+            let second = scope.spawn(|| {
+                // Wait until the first commit is under way, then try a second one.
+                while mgr.upload_status(&id).map(|s| s.state) == Some("open") { std::hint::spin_loop(); }
+                mgr.commit_upload(&id, None)
+            });
+            let first = mgr.commit_upload(&id, None);
+            done.store(true, Ordering::Relaxed);
+            assert!(first.is_ok(), "{first:?}");
+            let second = second.join().unwrap();
+            assert!(matches!(second, Ok(_) | Err(FsError::Conflict(_))), "second commit: {second:?}");
+            watcher.join().unwrap()
+        });
+        assert!(seen.iter().all(|s| s.is_some()), "a gap in the status");
+        assert!(seen.windows(2).all(|w| rank(w[0]) <= rank(w[1])), "status went backwards");
+        assert_eq!(*seen.last().unwrap(), Some("committed"));
+        assert_eq!(fs::metadata(root.join("big.bin")).unwrap().len(), SIZE);
+
+        // 2. A stop while it commits: nothing published, the receipt keeps the real size.
+        let id2 = mgr.init_upload(&root, "/stop.bin", SIZE, true).unwrap();
+        fill(&id2);
+        std::thread::scope(|scope| {
+            let stopper = scope.spawn(|| {
+                while mgr.upload_status(&id2).map(|s| s.state) != Some("committing") { std::hint::spin_loop(); }
+                mgr.abort_upload(&id2)
+            });
+            let result = mgr.commit_upload(&id2, None);
+            assert!(stopper.join().unwrap(), "the stop was not taken during the commit");
+            assert!(result.is_err(), "a stopped upload was published");
+        });
+        assert!(!root.join("stop.bin").exists());
+        let st = mgr.upload_status(&id2).unwrap();
+        assert_eq!((st.state, st.expected_size), ("aborted", SIZE));
         let _ = fs::remove_dir_all(&tmp);
     }
 
