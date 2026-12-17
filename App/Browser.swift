@@ -21,6 +21,32 @@ struct SendTarget: Identifiable {
     let pane: Pane
 }
 
+struct SelectionMenuPlan {
+    let row: Entry
+    let isGroupSelection: Bool
+    let items: [Entry]
+    let sendItems: [Entry]
+    let canCopy: Bool
+    let canCut: Bool
+    let canCompress: Bool
+    let canShare: Bool
+    let canDelete: Bool
+    let showsIndividualInfo: Bool
+    let showsIndividualRename: Bool
+    let deleteTargets: [Entry]
+
+    var count: Int { items.count }
+    var copyTitle: String { "Copy \(count)" }
+    var cutTitle: String { "Cut \(count)" }
+    var compressTitle: String { "Compress \(count)…" }
+    var shareTitle: String { "Share \(count)" }
+    var deleteTitle: String { "Delete \(count)…" }
+    var sendTitle: String {
+        isGroupSelection || sendItems.count > 1 ? "Send \(sendItems.count) to" : "Send to"
+    }
+    var defaultArchiveName: String { Pane.defaultArchiveName(for: items) }
+}
+
 @MainActor
 final class Pane: ObservableObject {
     @Published var location: Location { didSet { updateCompanionPing() } }
@@ -219,6 +245,76 @@ final class Pane: ObservableObject {
     func deleteTargets(forContextRow row: Entry?) -> [Entry] {
         if let row { return [row] }
         return listed.filter { marked.contains($0.id) }
+    }
+    func isSelectable(_ row: Entry) -> Bool { !(isPhotosTop && row.isFolder) }
+    var selectedListedRows: [Entry] { listed.filter { isSelectable($0) && marked.contains($0.id) } }
+    nonisolated static func defaultArchiveName(for rows: [Entry]) -> String {
+        rows.count == 1 ? rows[0].name + ".zip" : "Archive.zip"
+    }
+    func makeShelf(move: Bool) -> Shelf {
+        Shelf(from: location, items: selectedListedRows, move: move, homes: found == nil ? [:] : homes)
+    }
+    // Plans the long-press context menu for a list row or grid cell: selected rows offer group actions with counts;
+    // unselected rows (or when no selection is active) keep single-item actions without altering marked items.
+    func selectionMenuPlan(for row: Entry, hasPlaceRoot: Bool? = nil) -> SelectionMenuPlan {
+        let selected = selectedListedRows
+        let isGroup = selecting && isSelectable(row) && marked.contains(row.id) && selected.contains(where: { $0.id == row.id })
+        let canWriteZipHere: Bool
+        switch location {
+        case .folder:
+            canWriteZipHere = true
+        case let .place(place):
+            canWriteZipHere = hasPlaceRoot ?? Places.shared.hasRoot(place)
+        default:
+            canWriteZipHere = false
+        }
+        if isGroup {
+            let allAvailable = selected.allSatisfy { $0.placeRole != .unavailable }
+            let allRootItems = selected.allSatisfy { ($0.placeRole ?? .rootItem) == .rootItem }
+            let canCopy = !selected.isEmpty && allAvailable
+            let canCut = canCopy && Transfer.canMove(from: location) && allRootItems
+            let canCompress = !selected.isEmpty && found == nil && canWriteZipHere && allRootItems
+            let canShare = !selected.isEmpty && selected.allSatisfy { !$0.isFolder && $0.placeRole != .unavailable }
+            let canDelete = !selected.isEmpty && !location.isFileSelection && !location.isArchive && found == nil && allRootItems
+            return SelectionMenuPlan(
+                row: row,
+                isGroupSelection: true,
+                items: selected,
+                sendItems: selected,
+                canCopy: canCopy,
+                canCut: canCut,
+                canCompress: canCompress,
+                canShare: canShare,
+                canDelete: canDelete,
+                showsIndividualInfo: false,
+                showsIndividualRename: false,
+                deleteTargets: canDelete ? selected : []
+            )
+        }
+        let available = isSelectable(row) && row.placeRole != .unavailable
+        let isRootItem = (row.placeRole ?? .rootItem) == .rootItem
+        let homeFolder = found == nil ? nil : homes[row.id]
+        let inPlaceNonRoot: Bool
+        if case .place = location, let role = row.placeRole, role != .rootItem {
+            inPlaceNonRoot = true
+        } else {
+            inPlaceNonRoot = false
+        }
+        let canDelete = homeFolder == nil && !location.isFileSelection && !location.isArchive && isSelectable(row) && isRootItem
+        return SelectionMenuPlan(
+            row: row,
+            isGroupSelection: false,
+            items: [row],
+            sendItems: available ? [row] : [],
+            canCopy: available,
+            canCut: available && Transfer.canMove(from: location) && isRootItem,
+            canCompress: homeFolder == nil && canWriteZipHere && isRootItem,
+            canShare: !row.isFolder && available,
+            canDelete: canDelete,
+            showsIndividualInfo: row.placeRole != .unavailable,
+            showsIndividualRename: homeFolder == nil && !inPlaceNonRoot && !isPhotos && !location.isFileSelection && !location.isArchive,
+            deleteTargets: canDelete ? [row] : []
+        )
     }
     // iOS gives no sizes for photos, so the Photos list offers the other keys.
     var sortKeys: [SortKey] { isPhotos ? [.name, .date, .kind] : SortKey.allCases }
@@ -1137,8 +1233,7 @@ struct ExplorerView: View {
                         },
                         pick: { pickerShowing = true; picker = FilesPickerRequest(mode: $0, pane: model) },
                         copy: { move in
-                            shelf = Shelf(from: model.location, items: model.listed.filter { model.marked.contains($0.id) }, move: move,
-                                          homes: model.found == nil ? [:] : model.homes)
+                            shelf = model.makeShelf(move: move)
                             transferStatus = nil
                         },
                         paste: { transfer(into: model) },
@@ -1644,6 +1739,11 @@ struct EmptyStateLabel: View {
     }
 }
 
+private struct SharedSelection: Identifiable {
+    let id = UUID()
+    let urls: [URL]
+}
+
 struct PaneView: View {
     @Namespace private var viewerZoom
     @Environment(\.openURL) private var openURL
@@ -1697,8 +1797,8 @@ struct PaneView: View {
     @State private var viewing: ViewerRequest?
     @State private var viewerOutcome: ViewerOutcome?
     @State private var info: InfoRequest?
-    @State private var sharing: SharedFile?
-    @State private var shareTemporary: URL?
+    @State private var sharing: SharedSelection?
+    @State private var shareTemporaries: [URL] = []
     @State private var decrypting: Entry?
     @State private var archivePassword = ""
     @State private var archiveBrowsePassword = ""
@@ -1722,7 +1822,7 @@ struct PaneView: View {
     private var isShare: Bool { if case .share = pane.location { return true }; return false }
     private var isSFTP: Bool { if case .sftp = pane.location { return true }; return false }
     private var isWebDAV: Bool { if case .webdav = pane.location { return true }; return false }
-    private func selectable(_ row: Entry) -> Bool { !(photosTop && row.isFolder) }
+    private func selectable(_ row: Entry) -> Bool { pane.isSelectable(row) }
     private var currentPlace: Place? { if case let .place(place) = pane.location { return place }; return nil }
     // Under a row's name: its note, then for files and photos the date and time, then a file's size.
     private func caption(_ row: Entry) -> String? {
@@ -1732,7 +1832,13 @@ struct PaneView: View {
         if !row.isFolder, !row.isPhoto, let size = row.bytes { parts.append(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
-    private var selectedRows: [Entry] { pane.listed.filter { pane.marked.contains($0.id) } }
+    private var selectedRows: [Entry] { pane.selectedListedRows }
+    private func beginCompressSelected() {
+        let rows = selectedRows
+        guard !rows.isEmpty else { return }
+        zipName = Pane.defaultArchiveName(for: rows)
+        zipNaming = true
+    }
     // The folder a search result is in; nil for rows of this folder.
     private func home(_ row: Entry) -> Location? { pane.found == nil ? nil : pane.homes[row.id] }
     private func base(_ row: Entry) -> Location { home(row) ?? pane.location }
@@ -1770,12 +1876,14 @@ struct PaneView: View {
         (marked(row) ? selectedRows : [row]).filter { selectable($0) && $0.placeRole != .unavailable }
     }
     private func sendTargets(for row: Entry) -> [SendTarget] {
-        guard selectable(row), row.placeRole != .unavailable else { return [] }
-        let folder = sourceFolder(row)
-        let origin = base(row)
+        sendTargets(forRows: [row])
+    }
+    private func sendTargets(forRows rows: [Entry]) -> [SendTarget] {
+        let valid = rows.filter { selectable($0) && $0.placeRole != .unavailable }
+        guard !valid.isEmpty else { return [] }
         return targets.filter { target in
             target.pane.message == nil && !target.pane.busy
-                && SendRule.allows(target.pane.location, sourceFolder: folder, origin: origin)
+                && valid.allSatisfy { SendRule.allows(target.pane.location, sourceFolder: sourceFolder($0), origin: base($0)) }
         }
     }
     private func restoreScroll(using proxy: ScrollViewProxy) {
@@ -2122,9 +2230,7 @@ struct PaneView: View {
                     }
                     if local || currentPlace != nil {
                         Button("Compress selected items…", systemImage: "archivebox") {
-                            let rows = selectedRows
-                            zipName = rows.count == 1 ? rows[0].name + ".zip" : "Archive.zip"
-                            zipNaming = true
+                            beginCompressSelected()
                         }.disabled(selectedRows.isEmpty || pane.found != nil)
                     }
                     if !photoLocation && !pane.location.isFileSelection && !archiveLocation {
@@ -2359,12 +2465,12 @@ struct PaneView: View {
         }
         .sheet(item: $info) { InfoView($0) }
         .sheet(item: $sharing, onDismiss: {
-            if let temporary = shareTemporary {
+            for temporary in shareTemporaries {
                 Files.releaseWorkspace(temporary)
                 try? Files.fm.removeItem(at: temporary)
             }
-            shareTemporary = nil
-        }) { ActivityView(items: [$0.url]).presentationDetents([.medium, .large]) }
+            shareTemporaries.removeAll()
+        }) { ActivityView(items: $0.urls).presentationDetents([.medium, .large]) }
         .alert("Compress selected items", isPresented: $zipNaming) {
             TextField("ZIP name", text: $zipName)
             Button("Cancel", role: .cancel) { }
@@ -2549,12 +2655,18 @@ struct PaneView: View {
         .contextMenu { menu(for: row) } preview: { preview(row) }
         .onDrag { dragItem(for: row) }
     }
-    // The long-press preview: a large thumbnail with the name and details.
+    // The long-press preview: a large thumbnail with the name, details and multi-selection count.
     private func preview(_ row: Entry) -> some View {
-        VStack(spacing: 12) {
+        let plan = pane.selectionMenuPlan(for: row, hasPlaceRoot: currentPlace.map { places.hasRoot($0) })
+        return VStack(spacing: 12) {
             thumbnail(row, side: 220)
             VStack(spacing: 2) {
                 Text(row.name).font(.headline).lineLimit(2).multilineTextAlignment(.center)
+                if plan.isGroupSelection, plan.count > 1 {
+                    Text("\(plan.count) items selected")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Seaglass.accent)
+                }
                 if let caption = caption(row) { Text(caption).font(.caption).foregroundStyle(.secondary) }
             }
         }
@@ -2602,67 +2714,98 @@ struct PaneView: View {
     }
     // The long-press menu of a row or grid cell.
     @ViewBuilder private func menu(for row: Entry) -> some View {
-                let destinations = sendTargets(for: row)
-                let sending = sendRows(for: row)
-                let sendTitle = sending.count > 1 ? "Send \(sending.count) to" : "Send to"
-                if destinations.count == 1, let only = destinations.first {
-                    Button(sendTitle + " " + only.pane.location.addressText, systemImage: "paperplane") { send(sending, only.pane) }
-                } else if destinations.count > 1 {
-                    Menu(sendTitle, systemImage: "paperplane") {
-                        ForEach(destinations) { target in
-                            Button("\(target.label) · \(target.pane.location.addressText)", systemImage: target.pane.location.symbol) {
-                                send(sending, target.pane)
-                            }
+        let plan = pane.selectionMenuPlan(for: row, hasPlaceRoot: currentPlace.map { places.hasRoot($0) })
+        if plan.isGroupSelection {
+            let destinations = sendTargets(forRows: plan.sendItems)
+            if destinations.count == 1, let only = destinations.first {
+                Button(plan.sendTitle + " " + only.pane.location.addressText, systemImage: "paperplane") {
+                    send(plan.sendItems, only.pane)
+                }
+                .disabled(!plan.canCopy)
+            } else if destinations.count > 1 {
+                Menu(plan.sendTitle, systemImage: "paperplane") {
+                    ForEach(destinations) { target in
+                        Button("\(target.label) · \(target.pane.location.addressText)", systemImage: target.pane.location.symbol) {
+                            send(plan.sendItems, target.pane)
                         }
                     }
                 }
-                if !row.isFolder && selectable(row) && row.placeRole != .unavailable {
-                    Button("Share", systemImage: "square.and.arrow.up") { share(row) }
-                }
-                if row.placeRole != .unavailable {
-                    Button("Info", systemImage: "info.circle") { info = MediaInfo.request(for: row, in: base(row)) }
-                }
-                if canEditText(row) {
-                    Button("Edit text", systemImage: "square.and.pencil") { editText(row, base(row)) }
-                }
-                if let folder = home(row) {
-                    Button("Show in folder", systemImage: "folder") { open(folder) }
-                } else if let place = currentPlace, let role = row.placeRole, role != .rootItem {
-                    if role == .savedFolder || role == .unavailable {
-                        Button("Rename in list", systemImage: "pencil") {
-                            if let request = places.aliasRequest(for: row, in: place) { renameAlias(request) }
-                        }
-                        Button("Remove from list", systemImage: "minus.circle", role: .destructive) {
-                            places.remove(row, from: place)
-                        }
-                    }
-                } else if !photoLocation && !pane.location.isFileSelection && !archiveLocation {
-                    Button("Rename", systemImage: "pencil") {
-                        renaming = row
-                    }
-                }
-                if home(row) == nil && !pane.location.isFileSelection && !archiveLocation && selectable(row) && (row.placeRole ?? .rootItem) == .rootItem {
-                    Button("Delete…", systemImage: "trash", role: .destructive) {
-                        deleteTargets = pane.deleteTargets(forContextRow: row)
-                    }
-                }
-                if writesNext(to: row) {
-                    if !row.isFolder && !row.inCloud && SCADDocument.handles(row.name) {
-                        Menu("Export 3D model", systemImage: "cube.transparent") {
-                            ForEach(SCADExportFormat.allCases) { format in
-                                Button(format.menuTitle) { exportSCAD(row, format) }
-                            }
+                .disabled(!plan.canCopy)
+            }
+            Button(plan.copyTitle, systemImage: "doc.on.doc") { copy(false) }
+                .disabled(!plan.canCopy)
+            Button(plan.cutTitle, systemImage: "scissors") { copy(true) }
+                .disabled(!plan.canCut)
+            Button(plan.compressTitle, systemImage: "archivebox") { beginCompressSelected() }
+                .disabled(!plan.canCompress)
+            Button(plan.shareTitle, systemImage: "square.and.arrow.up") { share(plan.items) }
+                .disabled(!plan.canShare || downloading != nil)
+            Button(plan.deleteTitle, systemImage: "trash", role: .destructive) {
+                deleteTargets = plan.deleteTargets
+            }
+            .disabled(!plan.canDelete)
+        } else {
+            let destinations = sendTargets(for: row)
+            let sending = plan.sendItems
+            let sendTitle = plan.sendTitle
+            if destinations.count == 1, let only = destinations.first {
+                Button(sendTitle + " " + only.pane.location.addressText, systemImage: "paperplane") { send(sending, only.pane) }
+            } else if destinations.count > 1 {
+                Menu(sendTitle, systemImage: "paperplane") {
+                    ForEach(destinations) { target in
+                        Button("\(target.label) · \(target.pane.location.addressText)", systemImage: target.pane.location.symbol) {
+                            send(sending, target.pane)
                         }
                     }
-                    if !row.isFolder && (ArchiveTools.isBrowsable(row.name) || row.name.lowercased().hasSuffix(".7z")) {
-                        Button("Extract here", systemImage: "folder.badge.plus") { archive(row, true, "") }
-                    }
-                    if !row.isFolder && ["7z", "zip"].contains((row.name as NSString).pathExtension.lowercased()) {
-                        Button("Extract with password…") { archivePassword = ""; decrypting = row }
-                    }
-                    Button("Create ZIP", systemImage: "archivebox") { archive(row, false, "") }
                 }
-
+            }
+            if plan.canShare {
+                Button("Share", systemImage: "square.and.arrow.up") { share(row) }
+            }
+            if plan.showsIndividualInfo {
+                Button("Info", systemImage: "info.circle") { info = MediaInfo.request(for: row, in: base(row)) }
+            }
+            if canEditText(row) {
+                Button("Edit text", systemImage: "square.and.pencil") { editText(row, base(row)) }
+            }
+            if let folder = home(row) {
+                Button("Show in folder", systemImage: "folder") { open(folder) }
+            } else if let place = currentPlace, let role = row.placeRole, role != .rootItem {
+                if role == .savedFolder || role == .unavailable {
+                    Button("Rename in list", systemImage: "pencil") {
+                        if let request = places.aliasRequest(for: row, in: place) { renameAlias(request) }
+                    }
+                    Button("Remove from list", systemImage: "minus.circle", role: .destructive) {
+                        places.remove(row, from: place)
+                    }
+                }
+            } else if plan.showsIndividualRename {
+                Button("Rename", systemImage: "pencil") {
+                    renaming = row
+                }
+            }
+            if plan.canDelete {
+                Button("Delete…", systemImage: "trash", role: .destructive) {
+                    deleteTargets = pane.deleteTargets(forContextRow: row)
+                }
+            }
+            if writesNext(to: row) {
+                if !row.isFolder && !row.inCloud && SCADDocument.handles(row.name) {
+                    Menu("Export 3D model", systemImage: "cube.transparent") {
+                        ForEach(SCADExportFormat.allCases) { format in
+                            Button(format.menuTitle) { exportSCAD(row, format) }
+                        }
+                    }
+                }
+                if !row.isFolder && (ArchiveTools.isBrowsable(row.name) || row.name.lowercased().hasSuffix(".7z")) {
+                    Button("Extract here", systemImage: "folder.badge.plus") { archive(row, true, "") }
+                }
+                if !row.isFolder && ["7z", "zip"].contains((row.name as NSString).pathExtension.lowercased()) {
+                    Button("Extract with password…") { archivePassword = ""; decrypting = row }
+                }
+                Button("Create ZIP", systemImage: "archivebox") { archive(row, false, "") }
+            }
+        }
     }
     // Kept out of `body`, which is near the type checker's limit.
     private func viewer(_ request: ViewerRequest) -> ViewerView {
@@ -2719,20 +2862,40 @@ struct PaneView: View {
         }
     }
 
-    // Shares the file itself, or a temporary copy for Photos, archive, SFTP and Windows share items.
-    private func share(_ row: Entry) {
-        guard downloading == nil else { return }
+    // Shares the file(s) directly when on disk, or temporary copies for Photos, archive, SFTP, WebDAV and Windows share items.
+    private func share(_ row: Entry) { share([row]) }
+    private func share(_ rows: [Entry]) {
+        guard !rows.isEmpty, downloading == nil else { return }
         let location = pane.location
-        downloading = row.id
+        let homes = pane.found == nil ? [:] : pane.homes
+        downloading = rows[0].id
         Task {
             defer { downloading = nil }
+            var urls: [URL] = []
+            var temporaries: [URL] = []
             do {
-                let (url, temporary) = try await Transfer.localFile(row, from: home(row) ?? location)
-                if let temporary { Files.protectWorkspace(temporary) }
-                shareTemporary = temporary
-                sharing = SharedFile(url: url)
+                for item in rows {
+                    downloading = item.id
+                    let (url, temporary) = try await Transfer.localFile(item, from: homes[item.id] ?? location)
+                    if let temporary {
+                        Files.protectWorkspace(temporary)
+                        temporaries.append(temporary)
+                    }
+                    urls.append(url)
+                }
+                for previous in shareTemporaries {
+                    Files.releaseWorkspace(previous)
+                    try? Files.fm.removeItem(at: previous)
+                }
+                shareTemporaries = temporaries
+                sharing = SharedSelection(urls: urls)
             } catch {
-                pane.info = "Couldn’t share \(row.name). \(error.localizedDescription)"
+                for temporary in temporaries {
+                    Files.releaseWorkspace(temporary)
+                    try? Files.fm.removeItem(at: temporary)
+                }
+                let subject = rows.count == 1 ? rows[0].name : "\(rows.count) items"
+                pane.info = "Couldn’t share \(subject). \(error.localizedDescription)"
             }
         }
     }
