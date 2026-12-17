@@ -68,4 +68,68 @@ async function run(label) {
    }
    console.log('PASS',label,paths);
  }
+ await viewerAbortTests();
 })().catch(e=>{console.error(e);process.exitCode=1});
+
+// Build 75 (NX075-07): the photo viewer aborts what it was loading when another item opens or it closes, asks
+// for the screen-size picture first, falls back to the whole photo on an older iPhone, and asks for the
+// original only on "Load original". Real viewer code, mock window and engine.
+async function viewerAbortTests() {
+ const viewerCode = part('/* viewer: pictures as JPEG', '$("#vClose").onclick =');
+ const viewerMocks = `
+const phone = p => "/api/iphone" + p, q = encodeURIComponent, calls = [], pending = [];
+class ApiError extends Error { constructor(status, message) { super(message); this.status = status; } }
+const el = () => ({ hidden: true, disabled: false, textContent: "", classList: { add() {}, remove() {} }, focus() {}, style: {} });
+const nodes = { "#viewer": el(), "#vName": el(), "#vFull": el(), "#vClose": el(),
+  "#vBody": { clientWidth: 800, clientHeight: 600, kids: [], set innerHTML(v) { this.kids = []; }, get innerHTML() { return ""; },
+    appendChild(n) { this.kids.push(n); n.isConnected = true; }, addEventListener() {} } };
+const $ = (sel) => nodes[sel] || null;
+const FI = { root: "R" };
+const toast = () => {}, requestAnimationFrame = fn => fn(), setTimeout = fn => fn();
+let blobs = 0; const URL = { createObjectURL: () => "blob:" + (++blobs), revokeObjectURL() {} };
+class Image { constructor() { this.style = {}; this.classList = { remove() {} }; } decode() { return Promise.resolve(); } remove() {} }
+function api(path, opt) {
+  calls.push({ path, signal: opt.signal });
+  return new Promise((resolve, reject) => {
+    pending.push({ path, resolve: () => resolve({ blob: async () => "bytes:" + path }), reject });
+    if (opt.signal) opt.signal.addEventListener("abort", () => { const e = new Error("aborted"); e.name = "AbortError"; reject(e); });
+  });
+}
+const settle = () => new Promise(r => tick(r));
+`;
+ const script = `
+(async () => {
+  const A = { id: "A", name: "a.heic" }, B = { id: "B", name: "b.heic" }, C = { id: "C", name: "c.heic" };
+  openViewer(A);
+  await settle();
+  const first = calls.at(-1);
+  if (!first.path.startsWith("/_nx_ui/iphone-photo-preview?id=A&max=2048")) throw Error("preview first: " + first.path);
+  openViewer(B);
+  await settle();
+  if (!first.signal.aborted) throw Error("switching to another photo must abort the previous fetch");
+  const second = calls.at(-1);
+  if (!second.path.startsWith("/_nx_ui/iphone-photo-preview?id=B")) throw Error("B preview: " + second.path);
+  if (calls.some(c => c.path.includes("iphone-photo?id=A"))) throw Error("an aborted preview must not fall back to the whole photo");
+  pending.at(-1).resolve();
+  await settle(); await settle();
+  if (nodes["#vFull"].hidden) throw Error("Load original is offered once the preview shows");
+  const before = calls.length;
+  nodes["#vFull"].onclick();
+  await settle();
+  const full = calls.at(-1);
+  if (calls.length !== before + 1 || full.path !== "/_nx_ui/iphone-photo?id=B&format=jpeg") throw Error("original on request: " + full.path);
+  openViewer(C);
+  await settle();
+  if (!full.signal.aborted) throw Error("opening another photo aborts the original being loaded");
+  const third = pending.at(-1);
+  third.reject(new ApiError(501, "This iPhone sends whole photos only."));
+  await settle(); await settle();
+  const fallback = calls.at(-1);
+  if (fallback.path !== "/_nx_ui/iphone-photo?id=C&format=jpeg") throw Error("older iPhone falls back: " + fallback.path);
+  closeViewer();
+  if (!fallback.signal.aborted) throw Error("closing the viewer aborts the fetch");
+  return calls.map(c => c.path.split("?")[0] + (c.signal.aborted ? " (aborted)" : ""));
+})()`;
+ const outcome = await vm.runInNewContext(viewerMocks + '\n' + viewerCode + '\n' + script, { tick: setImmediate, AbortController, document: { addEventListener() {} } });
+ console.log('PASS viewer-abort', outcome);
+}

@@ -84,6 +84,7 @@ final class ViewerModel: ObservableObject {
     private func content(for entry: Entry) async throws -> PageContent {
         if isPhotos { return try await photoContent(entry) }
         if let streamed = try await streamedMedia(for: entry) { return streamed }
+        if let picture = progressivePicture(for: entry) { return .picture(picture) }
         let url = try await file(for: entry)
         // DXF drawings open in Newexplorer's own drawing viewer; pictures they use are looked for next to them.
         if DXFDrawing.handles(url.lastPathComponent) {
@@ -201,6 +202,48 @@ final class ViewerModel: ObservableObject {
         } catch {
             return nil
         }
+    }
+
+    /// Pictures the viewer shows in three steps (NX075-07). GIFs stay with Quick Look, which animates them.
+    nonisolated static let progressiveExtensions: Set<String> = [
+        "jpg", "jpeg", "jpe", "heic", "heif", "png", "tif", "tiff", "bmp", "webp", "avif", "dng",
+    ]
+
+    /// Build 75 (NX075-07): a picture on a PC or server shows the grid's thumbnail at once, then a screen-size
+    /// picture, then the original only when it's asked for. In a NewExplorer Companion folder the PC makes the
+    /// screen-size picture, so the file isn't sent whole; on a share, an SFTP server or a plain WebDAV
+    /// server the file is read and decoded at screen size, so a 48 MP photo never becomes a full-size bitmap.
+    /// Share, Save, Send and Info use `file(for:)`, the original file as it is.
+    private func progressivePicture(for entry: Entry) -> ProgressivePicture? {
+        guard !entry.isFolder, !closed,
+              Self.progressiveExtensions.contains((entry.name as NSString).pathExtension.lowercased()) else { return nil }
+        let version: String
+        var companion: (session: WebDAVSession, path: String)?
+        switch source {
+        case let .webdav(session, folder):
+            guard let name = try? safeName(entry.name) else { return nil }
+            version = Thumbnail.remoteVersion(session, path: session.child(folder, entry.name), row: entry)
+            if session.capabilities.supportsPreview { companion = (session, session.child(folder, name)) }
+        case .share, .sftp:
+            version = Thumbnail.fetchedVersion(place: source.addressText, row: entry)
+        default:
+            return nil
+        }
+        let found = companion
+        let preview: @MainActor (Int) async throws -> UIImage = { [weak self] side in
+            if let found, let data = try await found.session.preview(atPath: found.path, maxPixels: side) {
+                return try await BoundedImage.decode(data: data, maxPixels: side)
+            }
+            guard let self else { throw CancellationError() }
+            let url = try await self.file(for: entry)
+            return try await BoundedImage.decode(url: url, maxPixels: side)
+        }
+        let original: @MainActor () async throws -> UIImage = { [weak self] in
+            guard let self else { throw CancellationError() }
+            let url = try await self.file(for: entry)
+            return try await BoundedImage.decode(url: url, maxPixels: BoundedImage.originalPixels)
+        }
+        return ProgressivePicture(placeholder: Thumbnail.cached(version: version), preview: preview, original: original)
     }
 
     private func mediaSource(for entry: Entry) throws -> (any RemoteByteSource)? {
@@ -769,6 +812,8 @@ enum PageContent {
     case markdown(PlainTextDocument, String)
     case gcode(PlainTextDocument, GCodeModel, GCodeViewExtras)
     case image(UIImage)
+    /// Build 75 (NX075-07): a remote picture shown thumbnail first, then screen size, then the original.
+    case picture(ProgressivePicture)
     case video(AVPlayerItem)
     /// Build 75 (NX075-06): remote audio or video played through the local proxy, and how to download it
     /// when the format can't be played.
@@ -889,6 +934,12 @@ final class PageController: UIViewController, UIGestureRecognizerDelegate {
             addPullDown(.scrolling)
         case let .image(image):
             let imageController = ZoomImageController(image: image)
+            imageController.close = { [weak self] in self?.close?() }
+            imageController.drag = { [weak self] offset in self?.drag?(offset) }
+            imageController.toggleChrome = { [weak self] in self?.toggleChrome?() }
+            embed(imageController)
+        case let .picture(picture):
+            let imageController = ZoomImageController(picture: picture)
             imageController.close = { [weak self] in self?.close?() }
             imageController.drag = { [weak self] offset in self?.drag?(offset) }
             imageController.toggleChrome = { [weak self] in self?.toggleChrome?() }
@@ -1100,9 +1151,20 @@ final class ZoomImageController: UIViewController, UIScrollViewDelegate, UIGestu
     var close: (() -> Void)?
     var drag: ((CGSize?) -> Void)?
     var toggleChrome: (() -> Void)?
+    // Build 75 (NX075-07): a remote picture loads in steps; nil for a photo that is already whole.
+    private let loader: ProgressiveImageLoader?
+    private let loading = UIActivityIndicatorView(style: .large)
+    private var originalButton: UIButton?
+    private var failureLabel: UILabel?
 
     init(image: UIImage) {
         imageView = UIImageView(image: image)
+        loader = nil
+        super.init(nibName: nil, bundle: nil)
+    }
+    init(picture: ProgressivePicture) {
+        imageView = UIImageView(image: nil)
+        loader = ProgressiveImageLoader(picture)
         super.init(nibName: nil, bundle: nil)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
@@ -1129,6 +1191,95 @@ final class ZoomImageController: UIViewController, UIScrollViewDelegate, UIGestu
         pull.delegate = self
         scroll.addGestureRecognizer(pull)
         pullDown = pull
+        if loader != nil { addProgressiveControls() }
+    }
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        loader?.appear(previewPixels: BoundedImage.previewSide(screen: view.bounds.size, scale: traitCollection.displayScale))
+    }
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        // Swiped away or closed: the screen-size and original reads stop at once.
+        loader?.disappear()
+    }
+    private func addProgressiveControls() {
+        loading.hidesWhenStopped = true
+        loading.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(loading)
+        var config = UIButton.Configuration.gray()
+        config.title = "Original"
+        config.image = UIImage(systemName: "arrow.up.left.and.arrow.down.right")
+        config.imagePadding = 6
+        config.cornerStyle = .capsule
+        config.buttonSize = .small
+        let button = UIButton(configuration: config, primaryAction: UIAction { [weak self] _ in self?.loader?.loadOriginal() })
+        button.accessibilityIdentifier = "viewer-load-original"
+        button.accessibilityLabel = "Load original"
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.isHidden = true
+        view.addSubview(button)
+        originalButton = button
+        NSLayoutConstraint.activate([
+            loading.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            loading.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            button.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            button.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -16),
+        ])
+        loader?.onImage = { [weak self] image, _ in self?.showStep(image) }
+        loader?.onBusy = { [weak self] _, _ in self?.updateProgressiveControls() }
+        loader?.onFailure = { [weak self] message, nothingShown in self?.showProblem(message, nothingShown: nothingShown) }
+    }
+    /// A sharper step replaces the picture without moving it, when it has the same shape.
+    private func showStep(_ image: UIImage) {
+        let previous = imageView.image?.size
+        imageView.image = image
+        failureLabel?.removeFromSuperview()
+        failureLabel = nil
+        if let previous, Self.sameShape(previous, image.size), imageView.bounds.width > 0 {
+            scroll.maximumZoomScale = max(4, image.size.width / imageView.bounds.width, scroll.zoomScale)
+        } else {
+            fit()
+        }
+        updateProgressiveControls()
+    }
+    private func updateProgressiveControls() {
+        guard let loader, let button = originalButton else { return }
+        let hasPicture = imageView.image != nil
+        if (loader.isLoadingPreview || loader.isLoadingOriginal) && loader.tier < .preview && failureLabel == nil {
+            loading.style = hasPicture ? .medium : .large
+            loading.startAnimating()
+        } else {
+            loading.stopAnimating()
+        }
+        button.isHidden = !(loader.tier == .placeholder || loader.tier == .preview) || failureLabel != nil
+        button.isEnabled = !loader.isLoadingOriginal
+        button.configuration?.showsActivityIndicator = loader.isLoadingOriginal
+    }
+    private func showProblem(_ message: String, nothingShown: Bool) {
+        guard nothingShown else {
+            let alert = UIAlertController(title: "Couldn’t load the original", message: message, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            present(alert, animated: true)
+            return
+        }
+        failureLabel?.removeFromSuperview()
+        imageView.image = nil
+        let label = UILabel()
+        label.text = message.isEmpty ? "This item can’t be shown." : message
+        label.numberOfLines = 0
+        label.textAlignment = .center
+        label.textColor = .secondaryLabel
+        label.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(label)
+        NSLayoutConstraint.activate([label.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+                                     label.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
+                                     label.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24)])
+        failureLabel = label
+        updateProgressiveControls()
+    }
+    nonisolated static func sameShape(_ a: CGSize, _ b: CGSize) -> Bool {
+        guard a.width > 0, a.height > 0, b.width > 0, b.height > 0 else { return false }
+        return abs(a.width / a.height - b.width / b.height) < 0.01
     }
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
@@ -1149,7 +1300,11 @@ final class ZoomImageController: UIViewController, UIScrollViewDelegate, UIGestu
         center()
     }
     func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
-    func scrollViewDidZoom(_ scrollView: UIScrollView) { center() }
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        center()
+        // Build 75 (NX075-07): zooming in past 1.5× brings the original.
+        if let loader, ProgressiveImageLoader.wantsOriginal(zoomScale: scroll.zoomScale) { loader.loadOriginal() }
+    }
     private func center() {
         let bounds = scroll.bounds.size
         let content = scroll.contentSize

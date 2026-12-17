@@ -943,7 +943,8 @@ private final class USBHTTPServer: @unchecked Sendable {
     /// Build 75: what this iPhone's server offers. Each Build 75 item adds its word when it is in place.
     /// Build 75: "resumable-switch" (NX075-05): an upload to this iPhone carries on over the cable or the Wi-Fi
     /// link from where it stopped, while the app keeps running (same server epoch).
-    static let features: [String] = ["upload-v2", "resumable-switch"]
+    /// Build 75: "photo-preview" (NX075-07): `/_nx_usb/photos/preview` sends a screen-size picture of a library photo.
+    static let features: [String] = ["upload-v2", "resumable-switch", "photo-preview"]
 
     init(pin: String,
          phoneID: String = "",
@@ -1117,6 +1118,8 @@ private final class USBHTTPServer: @unchecked Sendable {
             handlePhotoItems(fd: fd, req: req)
         case ("GET", "/_nx_usb/photos/thumb"):
             handlePhotoThumb(fd: fd, req: req)
+        case ("GET", "/_nx_usb/photos/preview"):
+            handlePhotoPreview(fd: fd, req: req)
         case ("GET", "/_nx_usb/photos/download"), ("HEAD", "/_nx_usb/photos/download"):
             handlePhotoDownload(fd: fd, req: req, headOnly: req.method == "HEAD")
         case ("GET", "/_nx_usb/files/check"):
@@ -1411,18 +1414,33 @@ private final class USBHTTPServer: @unchecked Sendable {
 
     /// A small JPEG of the photo. With `network` false, only what is saved on this iPhone is used.
     static func photoThumbJPEG(asset: PHAsset, size: Int, network: Bool, timeout: TimeInterval) -> Data? {
+        photoJPEG(asset: asset, size: size, preview: false, network: network, timeout: timeout, alive: nil)
+    }
+
+    /// Build 75 (NX075-07): a screen-size JPEG of a library photo for the PC's viewer, never more than `side`
+    /// pixels on its longer edge. Waiting stops early once `alive` says the PC left.
+    static func photoPreviewJPEG(asset: PHAsset, side: Int, network: Bool, timeout: TimeInterval, alive: @escaping () -> Bool) -> Data? {
+        photoJPEG(asset: asset, size: side, preview: true, network: network, timeout: timeout, alive: alive)
+    }
+
+    /// A picture of a library photo as JPEG: a square-filling thumbnail, or (`preview`) the whole photo fitted in
+    /// `size` × `size`. A request that runs out of time, or whose PC left, is cancelled so Photos stops working on it.
+    private static func photoJPEG(asset: PHAsset, size: Int, preview: Bool, network: Bool, timeout: TimeInterval,
+                                  alive: (() -> Bool)?) -> Data? {
         let box = USBResultBox<Data>()
         let sem = DispatchSemaphore(value: 0)
         let resumed = USBOnceFlag()
         let opts = PHImageRequestOptions()
         opts.deliveryMode = .highQualityFormat
-        opts.resizeMode = .fast
+        // A preview must not come back larger than asked, so it is resized exactly.
+        opts.resizeMode = preview ? .exact : .fast
         opts.isNetworkAccessAllowed = network
         opts.isSynchronous = false
-        PHImageManager.default().requestImage(
+        if preview { opts.version = .current }
+        let requestID = PHImageManager.default().requestImage(
             for: asset,
             targetSize: CGSize(width: size, height: size),
-            contentMode: .aspectFill,
+            contentMode: preview ? .aspectFit : .aspectFill,
             options: opts
         ) { image, info in
             let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) == true
@@ -1430,11 +1448,86 @@ private final class USBHTTPServer: @unchecked Sendable {
             let hasError = info?[PHImageErrorKey] != nil
             if degraded && !cancelled && !hasError && network { return }
             guard resumed.claim() else { return }
-            box.value = image?.jpegData(compressionQuality: 0.78)
+            if preview, let image {
+                box.value = Self.boundedJPEG(image, side: size, quality: 0.85)
+            } else {
+                box.value = image?.jpegData(compressionQuality: 0.78)
+            }
             sem.signal()
         }
-        _ = sem.wait(timeout: .now() + timeout)
+        let deadline = DispatchTime.now() + timeout
+        var finished = false
+        if let alive {
+            // Build 75 (NX075-07): look at the PC every 100 ms, so a photo the window moved past isn't made.
+            while DispatchTime.now() < deadline {
+                if sem.wait(timeout: min(deadline, .now() + 0.1)) == .success { finished = true; break }
+                if !alive() { break }
+            }
+        } else {
+            finished = sem.wait(timeout: deadline) == .success
+        }
+        if !finished {
+            if resumed.claim() {
+                PHImageManager.default().cancelImageRequest(requestID)
+                return nil
+            }
+            // The answer came just now and is being made into a JPEG.
+            _ = sem.wait(timeout: .now() + 2)
+        }
         return box.value
+    }
+
+    /// Build 75 (NX075-07): the picture as JPEG with its longer edge at most `side` pixels, drawn smaller if Photos
+    /// sent it larger.
+    static func boundedJPEG(_ image: UIImage, side: Int, quality: CGFloat) -> Data? {
+        let pixels = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
+        let longest = max(pixels.width, pixels.height)
+        guard longest > CGFloat(side), longest > 0 else { return image.jpegData(compressionQuality: quality) }
+        let factor = CGFloat(side) / longest
+        let target = CGSize(width: max(1, (pixels.width * factor).rounded(.down)), height: max(1, (pixels.height * factor).rounded(.down)))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let drawn = UIGraphicsImageRenderer(size: target, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+        return drawn.jpegData(compressionQuality: quality)
+    }
+
+    /// Build 75 (NX075-07): `GET /_nx_usb/photos/preview?id=…&max=2048`: a library photo fitted in `max` × `max`
+    /// pixels (256 to 2048) as JPEG, for the PC's viewer. Photos makes it from what it keeps on this iPhone first,
+    /// then from iCloud. When the PC closes the connection while it waits (the window moved on), the request is
+    /// cancelled and nothing is sent. The photo itself is never changed.
+    private func handlePhotoPreview(fd: Int32, req: ParsedHTTPRequest) {
+        guard let assetID = req.query["id"], !assetID.isEmpty else {
+            sendText(fd: fd, status: 400, reason: "Bad Request", body: "Missing photo id.")
+            return
+        }
+        let side = max(256, min(Int(req.query["max"] ?? "2048") ?? 2048, 2048))
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [assetID], options: nil).firstObject else {
+            sendText(fd: fd, status: 404, reason: "Not Found", body: "Photo not found.")
+            return
+        }
+        guard asset.mediaType == .image else {
+            sendText(fd: fd, status: 415, reason: "Unsupported Media Type", body: "Only photos have previews.")
+            return
+        }
+        let alive: () -> Bool = { LoopbackSocket.isAlive(fd) }
+        var jpeg = Self.photoPreviewJPEG(asset: asset, side: side, network: false, timeout: 10, alive: alive)
+        if jpeg == nil, alive() {
+            jpeg = Self.photoPreviewJPEG(asset: asset, side: side, network: true, timeout: 30, alive: alive)
+        }
+        guard alive() else {
+            if !NXDiagnostics.operation.isEmpty { NXDiagnostics.shared.event("photo_preview_abandoned") }
+            return
+        }
+        guard let jpeg else {
+            sendText(fd: fd, status: 404, reason: "Not Found", body: "Preview unavailable.")
+            return
+        }
+        sendBytes(fd: fd, status: 200, reason: "OK", contentType: "image/jpeg", data: jpeg, extraHeaders: [
+            "Cache-Control": "private, max-age=300",
+        ])
     }
 
     private func handlePhotoThumb(fd: Int32, req: ParsedHTTPRequest) {

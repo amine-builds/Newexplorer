@@ -1046,11 +1046,16 @@ fn handle_ui_connection(
             let body = cfg.phone_transfers.lock().unwrap().json();
             write_resp(&mut writer, 200, "OK", "application/json", body.as_bytes(), &[("Cache-Control", "no-store")])
         }
-        ("GET", "/_nx_ui/iphone-photo") => {
+        ("GET", "/_nx_ui/iphone-photo") | ("GET", "/_nx_ui/iphone-photo-preview") => {
             // Build 67: a photo from the iPhone's library for the viewer. The engine gets the
             // whole picture first, going on from where it stopped if the link drops (up to 4
             // tries), and logs how each try ended; the window shows it only once it's complete.
+            // Build 75 (NX075-07): `iphone-photo-preview` asks the iPhone for a screen-size picture
+            // (`/_nx_usb/photos/preview`, at most 2048 px), so the window shows a photo without the whole
+            // original. An iPhone without it answers 501 and the window asks for the whole photo. When the
+            // window stops waiting (swipe or close), the read stops too.
             let _ = read_small_body(&mut reader, &head);
+            let preview = head.path == "/_nx_ui/iphone-photo-preview";
             let id = head.query.get("id").cloned().unwrap_or_default();
             let format = match head.query.get("format").map(String::as_str) {
                 Some("original") => "original",
@@ -1062,13 +1067,39 @@ fn handle_ui_connection(
             let Some(link) = current_connected_device(&status) else {
                 return write_resp(&mut writer, 503, "Service Unavailable", "text/plain; charset=utf-8", b"NewExplorer on the iPhone is not connected.", &[]);
             };
-            let pin = session_pin(&ui, &head, &cfg);
-            let target = format!("/_nx_usb/photos/download?id={}&format={format}", encode_query_component(&id));
-            match fetch_whole_from_iphone(&cfg, &status, link, &pin, &target, "photo for the viewer") {
-                Ok((bytes, ctype)) => {
-                    let mime = if ctype.starts_with("image/") { ctype } else { "image/jpeg".to_string() };
-                    write_resp(&mut writer, 200, "OK", &mime, &bytes, &[("Cache-Control", "no-store")])
+            let target = if preview {
+                let offered = status.read().unwrap_or_else(|p| p.into_inner()).phone.has("photo-preview");
+                if !offered {
+                    return write_resp(&mut writer, 501, "Not Implemented", "text/plain; charset=utf-8", b"This iPhone sends whole photos only.", &[]);
                 }
+                let max = head
+                    .query
+                    .get("max")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(crate::thumbs::MAX_PREVIEW_PX)
+                    .clamp(crate::thumbs::MIN_PREVIEW_PX, crate::thumbs::MAX_PREVIEW_PX);
+                format!("/_nx_usb/photos/preview?id={}&max={max}", encode_query_component(&id))
+            } else {
+                format!("/_nx_usb/photos/download?id={}&format={format}", encode_query_component(&id))
+            };
+            let pin = session_pin(&ui, &head, &cfg);
+            let window = writer.try_clone()?;
+            let left = move || window_left(&window);
+            let what = if preview { "photo preview for the viewer" } else { "photo for the viewer" };
+            match fetch_whole_from_iphone(&cfg, &status, link, &pin, &target, what, &left) {
+                Ok((bytes, ctype)) => {
+                    // Build 75 (NX075-07): an original goes with the type the iPhone gave it; a picture for
+                    // the window is always an image.
+                    let mime = if format == "original" && !preview {
+                        if ctype.is_empty() { "application/octet-stream".to_string() } else { ctype }
+                    } else if ctype.starts_with("image/") {
+                        ctype
+                    } else {
+                        "image/jpeg".to_string()
+                    };
+                    write_resp(&mut writer, 200, "OK", &mime, &bytes, &[("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff")])
+                }
+                Err(_) if left() => Ok(()),
                 Err(e) => {
                     let code = if e.contains("HTTP 401") { 401 } else if e.contains("HTTP 404") { 404 } else { 502 };
                     let text = match code {
@@ -1821,6 +1852,22 @@ fn mb(n: u64) -> String {
     }
 }
 
+/// Build 75 (NX075-07): true once the window closed its connection (a swipe or Close aborted the fetch), so a
+/// read for it can stop. Bytes the window sent don't count: only a closed connection does.
+fn window_left(sock: &TcpStream) -> bool {
+    if sock.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let mut probe = [0u8; 1];
+    let left = match sock.peek(&mut probe) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) => !matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted),
+    };
+    let _ = sock.set_nonblocking(false);
+    left
+}
+
 /// Build 67: gets a whole file from the iPhone. When the answer stops before its Content-Length,
 /// it asks again from the byte where it stopped (a Range request), up to 4 tries in all, and writes
 /// one log line per try that ended early and one when it's done. Never logs the id or a file name.
@@ -1831,13 +1878,15 @@ fn fetch_whole_from_iphone(
     pin: &str,
     target: &str,
     what: &str,
+    left: &(dyn Fn() -> bool + Sync),
 ) -> Result<(Vec<u8>, String), String> {
     // Build 75 (NX075-05): a read that breaks goes on over the other link to the same iPhone. What the
     // iPhone offers comes from its last ping, so the viewer asks nothing extra first.
+    // Build 75 (NX075-07): `left` is true once the window stopped waiting; no try starts after that and the
+    // read stops at the next piece, so swiping through photos never piles up reads.
     let env = LiveRoutes { cfg, status };
     let phone = status.read().unwrap_or_else(|p| p.into_inner()).phone.clone();
-    let never = || false;
-    let router = IphoneLinkRouter::known(&env, pin, link, phone, &never, "");
+    let router = IphoneLinkRouter::known(&env, pin, link, phone, left, "");
     let started = Instant::now();
     let mut data: Vec<u8> = Vec::new();
     let mut total: Option<u64> = None;
@@ -1846,6 +1895,10 @@ fn fetch_whole_from_iphone(
     let mut last_err = String::new();
     let op = generate_hex_id().map_err(|e|e.to_string())?;
     for attempt in 1..=4u32 {
+        if left() {
+            crate::nxlog::event("viewer_abandoned",&op,serde_json::json!({"attempt":attempt,"offset":data.len()}));
+            return Err("The viewer stopped waiting.".into());
+        }
         let from = data.len() as u64;
         let range = if from > 0 { format!("Range: bytes={from}-\r\n") } else { String::new() };
         crate::nxlog::event("viewer_read",&op,serde_json::json!({"attempt":attempt,"offset":from,"transport":transport_token(router.link())}));
@@ -1878,7 +1931,8 @@ fn fetch_whole_from_iphone(
                 data.clear();
                 total = t;
                 version = meta.version.clone();
-                ctype = meta.content_type.clone().unwrap_or_else(|| "image/jpeg".into());
+                // Build 75 (NX075-07): the type the iPhone gave, empty when none; the caller decides.
+                ctype = meta.content_type.clone().unwrap_or_default();
             }
             ResumePlan::Discard => {
                 crate::nxlog::event("viewer_discard",&op,serde_json::json!({"attempt":attempt,"status":meta.code}));
@@ -1900,6 +1954,10 @@ fn fetch_whole_from_iphone(
                 // No size given and the limit reached: more is still coming, so it can't be shown.
                 Err(()) => return Err("This photo is too large to show here. Save it to the PC to open it.".into()),
             };
+            if left() {
+                crate::nxlog::event("viewer_abandoned",&op,serde_json::json!({"attempt":attempt,"offset":data.len()}));
+                return Err("The viewer stopped waiting.".into());
+            }
             match rd.read(&mut buf[..want]) {
                 Ok(0) => break "the iPhone closed the connection".to_string(),
                 Ok(n) => {
@@ -3722,6 +3780,32 @@ mod answer_watch_tests {
 mod tests {
     use super::*;
 
+    /// Build 75 (NX075-07): the viewer's read stops once the window closes its connection, and not before:
+    /// an open connection, or one that sent more bytes, is still waiting.
+    #[test]
+    fn b75_window_left_only_when_the_window_closed() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        assert!(!window_left(&server), "an open connection is still waiting");
+        (&client).write_all(b"x").unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!window_left(&server), "bytes from the window don't count as leaving");
+        let mut byte = [0u8; 1];
+        (&server).read_exact(&mut byte).unwrap();
+        drop(client);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !window_left(&server) {
+            assert!(Instant::now() < deadline, "a closed connection is seen within 2 s");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The probe leaves the socket blocking, as the rest of the request expects.
+        let mut buf = [0u8; 1];
+        server.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        assert!(matches!((&server).read(&mut buf), Ok(0)));
+    }
+
     /// Build 75 (NX075-03): the iPhone's ping. A Build 75 app sends its id, its server's epoch and its
     /// features as text (a Build 74 Companion's flat reader still finds the version); /caps sends a list.
     #[test]
@@ -4462,6 +4546,7 @@ mod tests {
             tls: None,
             phone_tunnels: phone_tunnels.clone(),
             peer_id: String::new(),
+            previews: None,
         };
         let dav_srv = CompanionServer::bind("127.0.0.1:0", dav_cfg).unwrap();
         let dav_addr = dav_srv.local_addr();
@@ -4822,6 +4907,7 @@ mod tests {
                 tls: None,
                 phone_tunnels: phone_tunnels.clone(),
                 peer_id: String::new(),
+                previews: None,
             },
         )
         .unwrap();

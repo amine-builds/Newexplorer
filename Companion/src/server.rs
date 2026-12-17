@@ -3,7 +3,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::collections::HashMap;
@@ -106,6 +106,96 @@ pub struct ServerConfig {
     pub phone_tunnels: SharedPhoneTunnels,
     /// Build 75 (NX075-03): who this Companion is (`tls::peer_id`). Empty: not offered.
     pub peer_id: String,
+    /// Build 75 (NX075-07): screen-size pictures for the iPhone viewer at `/_nx/v1/preview`, kept in a
+    /// bounded cache. None where the PC can't make them (then the iPhone downloads the original).
+    pub previews: Option<Arc<PreviewCache>>,
+}
+
+/// Build 75 (NX075-07): how a preview is made. Windows uses the Shell (`thumbs::preview_jpeg`); tests use
+/// their own. It reads the file and returns a JPEG whose longer edge is at most the size given.
+pub type PreviewRenderer = fn(&Path, u32) -> Result<Vec<u8>, ThumbError>;
+
+/// Build 75 (NX075-07): the most bytes of previews kept at once.
+pub const PREVIEW_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Build 75 (NX075-07): previews already made, least recently used dropped first, never more than `limit`
+/// bytes in all. A preview belongs to one version of a file (its path, size and time), so a changed file is
+/// never answered with the old picture.
+pub struct PreviewCache {
+    limit: usize,
+    render: PreviewRenderer,
+    inner: Mutex<PreviewLru>,
+}
+
+#[derive(Default)]
+struct PreviewLru {
+    entries: HashMap<(PathBuf, u64, u128, u32), (u64, Arc<Vec<u8>>)>,
+    bytes: usize,
+    tick: u64,
+}
+
+impl PreviewCache {
+    pub fn new(limit: usize, render: PreviewRenderer) -> Self {
+        Self { limit, render, inner: Mutex::new(PreviewLru::default()) }
+    }
+
+    /// The preview of `full` at `px`, made once per file version. The picture is made outside the lock, so
+    /// two different files never wait for each other.
+    pub fn get_or_render(&self, full: &Path, meta: &fs::Metadata, px: u32) -> Result<Arc<Vec<u8>>, ThumbError> {
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let key = (full.to_path_buf(), meta.len(), modified, px);
+        {
+            let mut lru = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            lru.tick += 1;
+            let tick = lru.tick;
+            if let Some(entry) = lru.entries.get_mut(&key) {
+                entry.0 = tick;
+                return Ok(entry.1.clone());
+            }
+        }
+        let jpeg = Arc::new((self.render)(full, px)?);
+        let mut lru = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if jpeg.len() > self.limit || lru.entries.contains_key(&key) {
+            return Ok(jpeg);
+        }
+        // Older versions of the same file at the same size are no use any more.
+        let stale: Vec<_> = lru
+            .entries
+            .keys()
+            .filter(|k| k.0 == key.0 && k.3 == px)
+            .cloned()
+            .collect();
+        for k in stale {
+            if let Some((_, old)) = lru.entries.remove(&k) {
+                lru.bytes -= old.len();
+            }
+        }
+        while lru.bytes + jpeg.len() > self.limit {
+            let Some(oldest) = lru.entries.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            if let Some((_, old)) = lru.entries.remove(&oldest) {
+                lru.bytes -= old.len();
+            }
+        }
+        lru.tick += 1;
+        let tick = lru.tick;
+        lru.bytes += jpeg.len();
+        lru.entries.insert(key, (tick, jpeg.clone()));
+        Ok(jpeg)
+    }
+
+    /// Bytes kept now, and how many previews.
+    #[cfg(test)]
+    pub fn usage(&self) -> (usize, usize) {
+        let lru = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        (lru.bytes, lru.entries.len())
+    }
 }
 
 impl ServerConfig {
@@ -130,6 +220,10 @@ impl ServerConfig {
         ];
         if self.thumbnails {
             features.push("thumbnail");
+        }
+        // Build 75 (NX075-07): `GET /_nx/v1/preview` makes screen-size pictures for the viewer.
+        if self.previews.is_some() {
+            features.push("preview");
         }
         if self.self_update.is_some() {
             features.push("self-update");
@@ -1010,6 +1104,11 @@ fn handle_fast_api(
         return handle_thumbnail(head, writer, config, keep_alive);
     }
 
+    if head.method == "GET" && sub == "preview" {
+        let _ = read_small_body(reader, head);
+        return handle_preview(head, writer, config, keep_alive);
+    }
+
     if head.method == "POST" && sub == "companion/update" {
         return handle_companion_update(head, reader, writer, config, from_loopback);
     }
@@ -1303,6 +1402,67 @@ fn handle_thumbnail(
                 keep_alive,
                 &[],
             )?;
+            Ok((keep_alive, 0))
+        }
+        Err(other) => {
+            not_found(writer, &other.to_string())?;
+            Ok((keep_alive, 0))
+        }
+    }
+}
+
+/// Build 75 (NX075-07): `GET /_nx/v1/preview?path=…&max=2048`: a picture for the iPhone viewer whose longer
+/// edge is at most `max` (256 to 2048), as JPEG, so a 48 MP photo shows without sending all of it. The file is
+/// only read. 404 means none can be made, and the iPhone then downloads the original as before.
+fn handle_preview(
+    head: &HttpRequestHead,
+    writer: &mut Conn,
+    config: &ServerConfig,
+    keep_alive: bool,
+) -> io::Result<(bool, u64)> {
+    let not_found = |writer: &mut Conn, msg: &str| {
+        write_simple_response(writer, 404, "Not Found", "text/plain; charset=utf-8", msg.as_bytes(), keep_alive, &[])
+    };
+    let target = head.query.get("path").map(|s| s.as_str()).unwrap_or("/");
+    let px = thumbs::clamp_preview_px(head.query.get("max").and_then(|v| v.parse::<u32>().ok()));
+    // The path is checked first, so a path outside the shared folder is refused the same way everywhere.
+    let full = match resolve_jailed_path(&config.current_root(), target) {
+        Ok((_, full)) => full,
+        Err(e) => {
+            write_fs_error(writer, e, keep_alive)?;
+            return Ok((keep_alive, 0));
+        }
+    };
+    let meta = match fs::symlink_metadata(&full) {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => {
+            not_found(writer, "Only files have previews.")?;
+            return Ok((keep_alive, 0));
+        }
+        Err(e) => {
+            write_fs_error(writer, FsError::from(e), keep_alive)?;
+            return Ok((keep_alive, 0));
+        }
+    };
+    let Some(cache) = config.previews.as_ref() else {
+        not_found(writer, "Previews aren't available on this computer.")?;
+        return Ok((keep_alive, 0));
+    };
+    match cache.get_or_render(&full, &meta, px) {
+        Ok(jpeg) => {
+            write_simple_response(
+                writer,
+                200,
+                "OK",
+                "image/jpeg",
+                &jpeg,
+                keep_alive,
+                &[("Cache-Control", "private, max-age=3600"), ("X-NX-Preview-Max", &px.to_string())],
+            )?;
+            Ok((keep_alive, jpeg.len() as u64))
+        }
+        Err(ThumbError::Failed(msg)) => {
+            write_simple_response(writer, 500, "Internal Server Error", "text/plain; charset=utf-8", msg.as_bytes(), keep_alive, &[])?;
             Ok((keep_alive, 0))
         }
         Err(other) => {
@@ -1918,6 +2078,7 @@ mod tests {
             tls: None,
             phone_tunnels: Default::default(),
             peer_id: String::new(),
+            previews: None,
         };
         let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap().with_connection_limit(1);
         let addr = server.local_addr();
@@ -1990,12 +2151,145 @@ mod tests {
             tls: None,
             phone_tunnels: Default::default(),
             peer_id: peer_id.to_string(),
+            previews: None,
         };
         let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap();
         let addr = server.local_addr();
         let flag = server.shutdown_handle();
         thread::spawn(move || { let _ = server.serve(); });
         (addr, flag, shared)
+    }
+
+    static B75_PREVIEW_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static B75_PREVIEW_PX: AtomicUsize = AtomicUsize::new(0);
+
+    /// Stands in for the Shell: records the size asked for and answers with it and the file's bytes.
+    fn b75_fake_preview(path: &Path, px: u32) -> Result<Vec<u8>, ThumbError> {
+        B75_PREVIEW_CALLS.fetch_add(1, Ordering::SeqCst);
+        B75_PREVIEW_PX.store(px as usize, Ordering::SeqCst);
+        let content = fs::read(path).map_err(|e| ThumbError::Failed(e.to_string()))?;
+        let mut out = format!("JPEG:{px}:").into_bytes();
+        out.extend_from_slice(&content);
+        Ok(out)
+    }
+
+    /// Build 75 (NX075-07): `/_nx/v1/preview` is offered only with a cache, never asks for more than 2048 px,
+    /// keeps paths inside the shared folder, answers a second request from the cache and a changed file anew.
+    #[test]
+    fn b75_preview_endpoint_caps_size_jails_paths_and_follows_changes() {
+        let root = std::env::temp_dir().join(format!("nx-b75-preview-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("photo.jpg"), b"one").unwrap();
+        let cfg = ServerConfig {
+            phone_transfers: Default::default(),
+            root: Arc::new(RwLock::new(root.clone())),
+            hostname: "test-pc".to_string(),
+            auth: AuthMode::Anonymous,
+            fast_extensions: true,
+            max_streams: 4,
+            lan_enabled: Arc::new(AtomicBool::new(true)),
+            thumbnails: false,
+            self_update: None,
+            tls: None,
+            phone_tunnels: Default::default(),
+            peer_id: String::new(),
+            previews: Some(Arc::new(PreviewCache::new(PREVIEW_CACHE_BYTES, b75_fake_preview))),
+        };
+        let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap();
+        let addr = server.local_addr();
+        let flag = server.shutdown_handle();
+        thread::spawn(move || { let _ = server.serve(); });
+
+        let (_, headers, _) = raw_request(addr, "OPTIONS", "/", &[], b"");
+        assert!(headers.contains("preview"), "OPTIONS offers preview");
+        let (_, _, caps) = raw_request(addr, "GET", "/_nx/v1/caps", &[], b"");
+        assert!(String::from_utf8_lossy(&caps).contains("\"preview\""));
+
+        let (code, headers, body) = raw_request(addr, "GET", "/_nx/v1/preview?path=/photo.jpg&max=9000", &[], b"");
+        assert_eq!(code, 200);
+        assert!(headers.to_ascii_lowercase().contains("content-type: image/jpeg"));
+        assert!(headers.contains("X-NX-Preview-Max: 2048"));
+        assert_eq!(body, b"JPEG:2048:one");
+        assert_eq!(B75_PREVIEW_PX.load(Ordering::SeqCst), 2048, "never more than 2048 px");
+        let calls = B75_PREVIEW_CALLS.load(Ordering::SeqCst);
+
+        let (code, _, body) = raw_request(addr, "GET", "/_nx/v1/preview?path=/photo.jpg", &[], b"");
+        assert_eq!((code, body.as_slice()), (200, &b"JPEG:2048:one"[..]));
+        assert_eq!(B75_PREVIEW_CALLS.load(Ordering::SeqCst), calls, "the same version comes from the cache");
+
+        let (code, _, body) = raw_request(addr, "GET", "/_nx/v1/preview?path=/photo.jpg&max=10", &[], b"");
+        assert_eq!((code, body.as_slice()), (200, &b"JPEG:256:one"[..]), "a tiny size is raised to 256");
+
+        let before = B75_PREVIEW_CALLS.load(Ordering::SeqCst);
+        for bad in ["/../outside.jpg", "/sub/../../outside.jpg", "/%2e%2e/outside.jpg"] {
+            let (code, _, _) = raw_request(addr, "GET", &format!("/_nx/v1/preview?path={bad}"), &[], b"");
+            assert!(code == 403 || code == 400 || code == 404, "{bad} stays jailed (got {code})");
+        }
+        let (code, _, _) = raw_request(addr, "GET", "/_nx/v1/preview?path=/sub", &[], b"");
+        assert_eq!(code, 404, "folders have no preview");
+        let (code, _, _) = raw_request(addr, "GET", "/_nx/v1/preview?path=/missing.jpg", &[], b"");
+        assert_eq!(code, 404);
+        assert_eq!(B75_PREVIEW_CALLS.load(Ordering::SeqCst), before, "nothing outside or missing is read");
+
+        fs::write(root.join("photo.jpg"), b"two!").unwrap();
+        let (code, _, body) = raw_request(addr, "GET", "/_nx/v1/preview?path=/photo.jpg", &[], b"");
+        assert_eq!((code, body.as_slice()), (200, &b"JPEG:2048:two!"[..]), "a changed file is never answered from the cache");
+        assert_eq!(fs::read(root.join("photo.jpg")).unwrap(), b"two!", "the file itself is untouched");
+
+        flag.store(true, Ordering::SeqCst);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Build 75 (NX075-07): a Companion that can't make previews doesn't offer them and answers 404, so the
+    /// iPhone downloads the original.
+    #[test]
+    fn b75_preview_absent_without_a_cache() {
+        let (dir, addr, shutdown) = start_test_server(AuthMode::Anonymous, true);
+        fs::write(dir.join("p.jpg"), b"x").unwrap();
+        let (_, headers, _) = raw_request(addr, "OPTIONS", "/", &[], b"");
+        assert!(!headers.contains("preview"));
+        let (code, _, _) = raw_request(addr, "GET", "/_nx/v1/preview?path=/p.jpg", &[], b"");
+        assert_eq!(code, 404);
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    static B75_BOUND_CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn b75_fixed_preview(_: &Path, _: u32) -> Result<Vec<u8>, ThumbError> {
+        B75_BOUND_CALLS.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![7u8; 100_000])
+    }
+
+    /// Build 75 (NX075-07): the cache never holds more than its limit, drops the least recently used first,
+    /// and doesn't keep a preview larger than the whole limit.
+    #[test]
+    fn b75_preview_cache_stays_within_its_limit() {
+        let root = std::env::temp_dir().join(format!("nx-b75-lru-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(&root).unwrap();
+        let cache = PreviewCache::new(250_000, b75_fixed_preview);
+        let files: Vec<PathBuf> = (0..5).map(|i| {
+            let p = root.join(format!("{i}.jpg"));
+            fs::write(&p, [i as u8]).unwrap();
+            p
+        }).collect();
+        for f in &files {
+            let meta = fs::metadata(f).unwrap();
+            assert_eq!(cache.get_or_render(f, &meta, 2048).unwrap().len(), 100_000);
+            let (bytes, count) = cache.usage();
+            assert!(bytes <= 250_000 && count <= 2, "{bytes} bytes in {count} previews");
+        }
+        let calls = B75_BOUND_CALLS.load(Ordering::SeqCst);
+        let last = &files[4];
+        cache.get_or_render(last, &fs::metadata(last).unwrap(), 2048).unwrap();
+        assert_eq!(B75_BOUND_CALLS.load(Ordering::SeqCst), calls, "the newest is still kept");
+        let first = &files[0];
+        cache.get_or_render(first, &fs::metadata(first).unwrap(), 2048).unwrap();
+        assert_eq!(B75_BOUND_CALLS.load(Ordering::SeqCst), calls + 1, "the oldest was dropped");
+
+        let tiny = PreviewCache::new(50_000, b75_fixed_preview);
+        tiny.get_or_render(first, &fs::metadata(first).unwrap(), 2048).unwrap();
+        assert_eq!(tiny.usage(), (0, 0), "a preview larger than the limit isn't kept");
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// Build 75 (NX075-03): the PC's id is its certificate's SHA-256 and survives a restart; the folder's id
@@ -2093,6 +2387,7 @@ mod tests {
             tls,
             phone_tunnels: Default::default(),
             peer_id: String::new(),
+            previews: None,
         };
         let server = CompanionServer::bind(bind, cfg).unwrap();
         let addr = server.local_addr();
@@ -2207,6 +2502,7 @@ mod tests {
                 tls: Some(tls),
                 phone_tunnels: tunnels.clone(),
                 peer_id: String::new(),
+                previews: None,
             },
         )
         .unwrap();

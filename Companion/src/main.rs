@@ -389,6 +389,9 @@ fn main() {
         tls: tls.clone(),
         phone_tunnels: phone_tunnels.clone(),
         peer_id: tls::peer_id(tls.as_deref(), &tls::default_dir(&cfg_path)),
+        // Build 75 (NX075-07): screen-size pictures for the iPhone viewer, where the Shell can make them.
+        previews: thumbs::supported()
+            .then(|| Arc::new(server::PreviewCache::new(server::PREVIEW_CACHE_BYTES, thumbs::preview_jpeg))),
     };
 
     let dav_port = port.unwrap_or(app_cfg.lan_port);

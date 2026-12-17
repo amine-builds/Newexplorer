@@ -14,6 +14,10 @@ use std::path::Path;
 pub const MAX_THUMB_PX: u32 = 512;
 pub const MIN_THUMB_PX: u32 = 32;
 const JPEG_QUALITY: u8 = 82;
+/// Build 75 (NX075-07): a screen-size picture for the iPhone viewer (`/_nx/v1/preview`), never larger.
+pub const MAX_PREVIEW_PX: u32 = 2048;
+pub const MIN_PREVIEW_PX: u32 = 256;
+const PREVIEW_QUALITY: u8 = 85;
 
 #[derive(Debug)]
 pub enum ThumbError {
@@ -43,6 +47,26 @@ pub fn supported() -> bool {
 /// Clamp a requested edge length to the supported range.
 pub fn clamp_px(requested: Option<u32>) -> u32 {
     requested.unwrap_or(128).clamp(MIN_THUMB_PX, MAX_THUMB_PX)
+}
+
+/// Build 75 (NX075-07): clamp a requested preview edge; none asked means the largest.
+pub fn clamp_preview_px(requested: Option<u32>) -> u32 {
+    requested.unwrap_or(MAX_PREVIEW_PX).clamp(MIN_PREVIEW_PX, MAX_PREVIEW_PX)
+}
+
+/// Build 75 (NX075-07): a JPEG of `path` that fits in `px` × `px` for the viewer, made by the Shell like the
+/// thumbnails (the file itself is only read). The longer edge never goes past `px`.
+pub fn preview_jpeg(path: &Path, px: u32) -> Result<Vec<u8>, ThumbError> {
+    #[cfg(windows)]
+    {
+        let (width, height, rgb) = win::shell_thumbnail_rgb(path, px)?;
+        Ok(encode_jpeg(&rgb, width, height, PREVIEW_QUALITY))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, px, PREVIEW_QUALITY);
+        Err(ThumbError::Unsupported)
+    }
 }
 
 /// A JPEG thumbnail of `path` that fits in `px` × `px`.
@@ -715,6 +739,10 @@ mod tests {
         assert_eq!(clamp_px(Some(4)), MIN_THUMB_PX);
         assert_eq!(clamp_px(Some(9000)), MAX_THUMB_PX);
         assert_eq!(clamp_px(None), 128);
+        assert_eq!(clamp_preview_px(None), MAX_PREVIEW_PX);
+        assert_eq!(clamp_preview_px(Some(9000)), MAX_PREVIEW_PX);
+        assert_eq!(clamp_preview_px(Some(10)), MIN_PREVIEW_PX);
+        assert_eq!(clamp_preview_px(Some(1200)), 1200);
         assert_eq!(supported(), cfg!(windows));
     }
 }

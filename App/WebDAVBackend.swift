@@ -1528,6 +1528,21 @@ final class WebDAVSession: @unchecked Sendable {
         return data.isEmpty ? nil : data
     }
 
+    /// Build 75 (NX075-07): a screen-size JPEG of a picture, made on the PC (`/_nx/v1/preview`), at most
+    /// `maxPixels` on its longer side (the PC caps it at 2048). nil when this PC has no previews, or none
+    /// for this file, so the viewer reads the file itself instead. Cancelling the task cancels the request.
+    func preview(atPath path: String, maxPixels: Int) async throws -> Data? {
+        guard WebDAVSettings.currentMode() == .auto, capabilities.supportsPreview else { return nil }
+        let url = companionAPIURL("preview", queryItems: [
+            URLQueryItem(name: "path", value: companionPath(Self.normalizePath(path))),
+            URLQueryItem(name: "max", value: String(max(256, min(maxPixels, 2048)))),
+        ])
+        let (data, http) = try await sendData(makeRequest(url: url, method: "GET", timeout: 30))
+        if http.statusCode == 404 || http.statusCode == 501 { return nil }
+        try Self.checkHTTP(http, data: data)
+        return data.isEmpty ? nil : data
+    }
+
     /// Sends a newer NewExplorer Companion to the PC over the USB cable. The PC checks the file (SHA-256,
     /// Windows program, version, never older) before it replaces itself and restarts.
     /// Returns true when the PC said it restarts by itself.

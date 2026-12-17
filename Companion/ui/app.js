@@ -1410,51 +1410,97 @@ phKind.addEventListener("change", () => loadPhotos(true));
 let phST = 0; phSearch.addEventListener("input", () => { clearTimeout(phST); phST = setTimeout(() => loadPhotos(true), 350); });
 
 /* viewer: pictures as JPEG (Windows can't show HEIC in the window), videos as they are */
-const viewer = $("#viewer"), vBody = $("#vBody"), vName = $("#vName"); let vItem = null, vFiles = null;
+const viewer = $("#viewer"), vBody = $("#vBody"), vName = $("#vName"), vFull = $("#vFull"); let vItem = null, vFiles = null;
+/* Build 75 (NX075-07): a library photo shows in three steps: the grid's thumbnail at once, then a screen-size
+   picture from the iPhone (at most 2048 px), then the whole photo only on "Load original" (Save to PC always
+   saves the original). Opening another item or closing aborts whatever is still loading, so nothing piles up. */
+let vAbort = null;
+function stopViewerLoads() { if (vAbort) { vAbort.abort(); vAbort = null; } }
 function openViewer(it, fileItem) {
-  if (!it && !fileItem) return; vItem = it || null; vFiles = fileItem || null;
-  vName.textContent = (it || fileItem).name;
+  if (!it && !fileItem) return; stopViewerLoads(); vItem = it || null; vFiles = fileItem || null;
+  vName.textContent = (it || fileItem).name; vFull.hidden = true; vFull.disabled = false; vFull.textContent = "Load original";
   dropBlob();
   if (it && it.is_video) vBody.innerHTML = `<video controls autoplay src="${phone(`/_nx_usb/photos/download?id=${q(it.id)}&format=original`)}"></video>`;
   // Build 67: a photo comes whole from the engine, which goes on from where the link stopped.
   else if (it) { vBody.innerHTML = '<div class="empty">Loading…</div>'; showLibraryPhoto(it); }
   else if (fileItem.video) vBody.innerHTML = `<video controls autoplay src="${fileItem.url}"></video>`;
   else { vBody.innerHTML = '<div class="empty">Loading…</div>'; showFilePicture(fileItem); }
-  const m = $("img,video", vBody); if (m) m.addEventListener("error", () => { vBody.innerHTML = '<div class="empty">This item can\'t be shown here. Save it to the PC to open it.</div>'; }, { once: true });
+  const m = $("video", vBody); if (m) m.addEventListener("error", () => { vBody.innerHTML = '<div class="empty">This item can\'t be shown here. Save it to the PC to open it.</div>'; }, { once: true });
   viewer.hidden = false; requestAnimationFrame(() => viewer.classList.add("on")); $("#vClose").focus();
 }
 /* pictures from iPhone Files: the engine fetches them the way Save to PC does (build 56) */
 let vBlob = "";
 function dropBlob() { if (vBlob) { URL.revokeObjectURL(vBlob); vBlob = ""; } }
+function viewerNote(text) { const d = document.createElement("div"); d.className = "empty"; d.textContent = text; vBody.innerHTML = ""; vBody.appendChild(d); }
+// The small thumbnail is drawn as large as the photo will be, softened, until a sharper picture arrives.
+function fitUp(img) {
+  const w = img.naturalWidth, h = img.naturalHeight, bw = vBody.clientWidth - 48, bh = vBody.clientHeight - 24;
+  if (!w || !h || bw <= 0 || bh <= 0) return;
+  const k = Math.min(bw / w, bh / h); img.style.width = Math.round(w * k) + "px"; img.style.height = Math.round(h * k) + "px";
+}
+// Shows a picture that arrived, once it is decoded, in place of what is there; false when the viewer moved on.
+async function swapPicture(owner, blob) {
+  const url = URL.createObjectURL(blob), img = new Image(); img.alt = ""; img.src = url;
+  try { await img.decode(); } catch (e) { URL.revokeObjectURL(url); throw new Error("bad picture"); }
+  if (vItem !== owner && vFiles !== owner) { URL.revokeObjectURL(url); return false; }
+  dropBlob(); vBlob = url; vBody.innerHTML = ""; vBody.appendChild(img); return true;
+}
+async function viewerBlob(path, signal) { const r = await api(path, { raw: true, signal }); return r.blob(); }
 async function showLibraryPhoto(it) {
+  const ab = vAbort = new AbortController();
+  // Tier 1: the grid's thumbnail, which the window usually has already.
+  const low = new Image(); low.alt = ""; low.className = "vlow";
+  low.onload = () => { if (vItem === it && low.isConnected) fitUp(low); };
+  low.onerror = () => low.remove();
+  low.src = phone(`/_nx_usb/photos/thumb?id=${q(it.id)}&size=320`);
+  vBody.innerHTML = ""; vBody.appendChild(low);
+  // Tier 2: a screen-size picture. An iPhone without it (501) or a failure falls back to the whole photo.
   try {
-    const r = await api(`/_nx_ui/iphone-photo?id=${q(it.id)}&format=jpeg`, { raw: true }), b = await r.blob();
-    if (vItem !== it) return;
-    vBlob = URL.createObjectURL(b);
-    vBody.innerHTML = ""; const img = new Image(); img.alt = "";
-    img.onerror = () => { if (vItem === it) vBody.innerHTML = '<div class="empty">This photo arrived but can\'t be shown here. Save it to the PC to open it.</div>'; };
-    img.src = vBlob; vBody.appendChild(img);
+    const b = await viewerBlob(`/_nx_ui/iphone-photo-preview?id=${q(it.id)}&max=2048`, ab.signal);
+    if (await swapPicture(it, b)) vFull.hidden = false;
+    return;
   } catch (err) {
-    if (vItem !== it) return;
-    const d = document.createElement("div"); d.className = "empty"; d.textContent = err.message || "This photo couldn't be loaded."; vBody.innerHTML = ""; vBody.appendChild(d);
+    if (err.name === "AbortError" || vItem !== it) return;
+  }
+  await showWholePhoto(it, ab);
+}
+// Tier 3: the whole photo (as JPEG for the window).
+async function showWholePhoto(it, ab) {
+  try {
+    const b = await viewerBlob(`/_nx_ui/iphone-photo?id=${q(it.id)}&format=jpeg`, ab.signal);
+    if (await swapPicture(it, b)) vFull.hidden = true;
+  } catch (err) {
+    if (err.name === "AbortError" || vItem !== it) return;
+    if (err.message === "bad picture") viewerNote("This photo arrived but can't be shown here. Save it to the PC to open it.");
+    else viewerNote(err.message || "This photo couldn't be loaded.");
   }
 }
+vFull.onclick = async () => {
+  const it = vItem; if (!it || !vAbort) return;
+  vFull.disabled = true; vFull.textContent = "Loading…";
+  const ab = vAbort;
+  try {
+    const b = await viewerBlob(`/_nx_ui/iphone-photo?id=${q(it.id)}&format=jpeg`, ab.signal);
+    if (await swapPicture(it, b)) vFull.hidden = true;
+  } catch (err) {
+    if (err.name === "AbortError" || vItem !== it) return;
+    vFull.disabled = false; vFull.textContent = "Load original";
+    toast("warn", err.message === "bad picture" ? "The original can't be shown here. Save it to the PC to open it." : (err.message || "The original couldn't be loaded."));
+  }
+};
 async function showFilePicture(fileItem) {
   dropBlob();
+  const ab = vAbort = new AbortController();
   const e = fileItem.entry, src = `/_nx_ui/iphone-picture?root=${q(FI.root)}&path=${q(e.path)}`;
   try {
-    const r = await api(src, { raw: true }), b = await r.blob();
-    if (vFiles !== fileItem) return;
-    vBlob = URL.createObjectURL(b);
-    vBody.innerHTML = ""; const img = new Image(); img.alt = "";
-    img.onerror = () => { vBody.innerHTML = '<div class="empty">This picture can\'t be shown here. Save it to the PC to open it.</div>'; };
-    img.src = vBlob; vBody.appendChild(img);
+    const b = await viewerBlob(src, ab.signal);
+    await swapPicture(fileItem, b);
   } catch (err) {
-    if (vFiles !== fileItem) return;
-    const d = document.createElement("div"); d.className = "empty"; d.textContent = err.message || "This picture couldn't be loaded."; vBody.innerHTML = ""; vBody.appendChild(d);
+    if (err.name === "AbortError" || vFiles !== fileItem) return;
+    viewerNote(err.message === "bad picture" ? "This picture can't be shown here. Save it to the PC to open it." : (err.message || "This picture couldn't be loaded."));
   }
 }
-function closeViewer() { viewer.classList.remove("on"); const v = $("video", vBody); if (v) v.pause(); setTimeout(() => { viewer.hidden = true; vBody.innerHTML = ""; dropBlob(); }, 200); }
+function closeViewer() { stopViewerLoads(); viewer.classList.remove("on"); const v = $("video", vBody); if (v) v.pause(); setTimeout(() => { viewer.hidden = true; vBody.innerHTML = ""; dropBlob(); }, 200); }
 $("#vClose").onclick = closeViewer;
 // Build 63: a click on the empty space around the picture closes it too.
 vBody.addEventListener("click", e => { if (e.target === vBody) closeViewer(); });
