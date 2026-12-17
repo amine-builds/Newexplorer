@@ -2369,7 +2369,8 @@ final class WebDAVSession: @unchecked Sendable {
                 if Self.mayResume(error) {
                     do { _ = try await settleRoute(meter: meter) } catch { throw TransferUncertain() }
                 }
-                guard try await confirmCommit(uploadID: uploadID, digest: digestHex) else { throw TransferUncertain() }
+                guard try await confirmCommit(uploadID: uploadID, digest: digestHex, size: fileSize,
+                                              commit: commitReq, meter: meter) else { throw TransferUncertain() }
                 NXDiagnostics.shared.event("committed", bytes: fileSize)
                 return
             }
@@ -2462,24 +2463,105 @@ final class WebDAVSession: @unchecked Sendable {
         }
     }
 
-    /// After a lost commit answer: true when the Companion kept the upload with this digest, false when
-    /// it stopped it. Throws `TransferUncertain` when it can't say.
-    private func confirmCommit(uploadID: String, digest: String) async throws -> Bool {
-        for attempt in 0..<4 {
-            if attempt > 0 { try await Task.sleep(nanoseconds: 1_500_000_000) }
-            guard let status = try? await uploadStatus(uploadID: uploadID) else { continue }
-            switch status.state {
-            case "committed":
-                guard status.commit_sha256?.lowercased() == digest else { throw TransferUncertain() }
-                NXDiagnostics.shared.event("commit_confirmed")
-                return true
-            case "aborted":
-                throw ExplorerError("The PC didn't keep the file. It is still on this iPhone.")
-            default:
+    /// After a lost commit answer: true when the Companion kept the upload with this digest. Throws
+    /// `TransferUncertain` when it can't say, and the Companion's refusal when it refused.
+    private func confirmCommit(uploadID: String, digest: String, size: Int64, commit: URLRequest,
+                               meter: TransferMeter?) async throws -> Bool {
+        let kept = try await Self.settleLostCommit(
+            digest: digest, size: size,
+            check: { try meter?.check() },
+            status: {
+                do { return try await self.uploadStatus(uploadID: uploadID) } catch {
+                    if Self.mayResume(error) { _ = try? await self.settleRoute(meter: meter) }
+                    return nil
+                }
+            },
+            recommit: {
+                NXDiagnostics.shared.event("commit_requested", total: size)
+                do {
+                    let (data, http) = try await self.sendData(commit)
+                    try Self.checkHTTP(http, data: data)
+                    guard let info = try? JSONDecoder().decode(CompanionUploadCommitJSON.self, from: data),
+                          info.ok, info.size == size else { throw TransferUncertain() }
+                    return true
+                } catch {
+                    guard Self.mayResume(error) else { throw error }
+                    _ = try? await self.settleRoute(meter: meter)
+                    return nil
+                }
+            })
+        if kept { NXDiagnostics.shared.event("commit_confirmed") }
+        return kept
+    }
+
+    /// Build 75 review (FIX-06): what one look at the upload's status says after a lost commit answer.
+    enum LostCommitStep: Equatable {
+        /// Kept with our digest.
+        case kept
+        /// The Companion stopped the upload.
+        case stopped
+        /// Still hashing and saving: look again.
+        case wait
+        /// Every byte is there but the commit never arrived: send it again (it is idempotent).
+        case recommit
+        /// Anything else: the outcome can't be told.
+        case unknown
+    }
+
+    static func lostCommitStep(_ status: CompanionUploadStatusJSON, digest: String, size: Int64) -> LostCommitStep {
+        switch status.state {
+        case "committed":
+            return status.commit_sha256?.lowercased() == digest.lowercased() ? .kept : .unknown
+        case "aborted":
+            return .stopped
+        case "committing":
+            return .wait
+        case "open":
+            guard status.expected_size == size, status.received?.isComplete(size: size) == true else { return .unknown }
+            return .recommit
+        default:
+            return .unknown
+        }
+    }
+
+    /// Settles a commit whose answer was lost, from the upload's status: "committing" is waited on for up
+    /// to `wait` (a large file takes a while to hash), Cancel is looked at between looks, and a commit that
+    /// never arrived is sent again (at most twice). The file's bytes are never sent again.
+    static func settleLostCommit(digest: String, size: Int64,
+                                 poll: UInt64 = 1_500_000_000, wait: TimeInterval = 120,
+                                 check: () throws -> Void,
+                                 status: () async -> CompanionUploadStatusJSON?,
+                                 recommit: () async throws -> Bool?) async throws -> Bool {
+        let start = ProcessInfo.processInfo.systemUptime
+        var unreachable = 0
+        var resends = 0
+        var first = true
+        while true {
+            if !first { try await Task.sleep(nanoseconds: poll) }
+            first = false
+            try check()
+            try Task.checkCancellation()
+            guard let look = await status() else {
+                unreachable += 1
+                if unreachable >= 4 { throw TransferUncertain() }
                 continue
             }
+            unreachable = 0
+            switch lostCommitStep(look, digest: digest, size: size) {
+            case .kept:
+                return true
+            case .stopped:
+                throw ExplorerError("The PC didn't keep the file. It is still on this iPhone.")
+            case .wait:
+                if ProcessInfo.processInfo.systemUptime - start >= wait { throw TransferUncertain() }
+            case .recommit:
+                guard resends < 2 else { throw TransferUncertain() }
+                resends += 1
+                if let kept = try await recommit() { return kept }
+            case .unknown:
+                throw TransferUncertain()
+            }
         }
-        throw TransferUncertain()
     }
 
     /// Reads `count` bytes at `offset` without moving the file position.

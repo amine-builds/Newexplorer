@@ -891,20 +891,21 @@ enum USBUploadDigest {
         return clean
     }
 
-    static func sha256Hex(of url: URL) throws -> String {
+    static func sha256Hex(of url: URL, onProgress: () -> Void = {}) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hasher = SHA256()
         while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
             hasher.update(data: chunk)
+            onProgress()
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     /// Nil when the staged copy may be published.
-    static func failure(expected: String?, staged: URL) -> USBUploadOutcome.Failure? {
+    static func failure(expected: String?, staged: URL, onProgress: () -> Void = {}) -> USBUploadOutcome.Failure? {
         guard let expected else { return nil }
-        guard let actual = try? sha256Hex(of: staged), actual == expected else {
+        guard let actual = try? sha256Hex(of: staged, onProgress: onProgress), actual == expected else {
             return USBUploadOutcome.Failure(status: 422, reason: "Unprocessable Content",
                                             body: "The file changed or was damaged on the way, so the iPhone kept nothing.")
         }
@@ -2155,11 +2156,28 @@ private final class USBHTTPServer: @unchecked Sendable {
         }
         let started = ProcessInfo.processInfo.systemUptime
         var published = false
+        // Build 75 review (FIX-06): the receipt is kept as soon as the file is published, before the
+        // answer goes out, so a PC that lost the answer finds it over Wi-Fi too. Ended once only.
+        var ended = false
         defer {
-            resumable.finishCommit(session, sha256: published ? sha : nil)
+            if !ended { resumable.finishCommit(session, sha256: published ? sha : nil) }
             finishResumable(session, success: published)
             NXDiagnostics.shared.event(published ? "receive_committed" : "receive_failed", id: session.query["job"] ?? "",
                                        total: session.size, elapsed: ProcessInfo.processInfo.systemUptime - started)
+        }
+        // Build 75 review (MED-03): the banner says "Verifying" and keeps being told about the copy while
+        // a large file is saved and checked, so it (and the screen kept awake) doesn't time out.
+        let progress = session.holds.compactMap { $0 as? USBIncomingUpload }
+        for p in progress {
+            p.verifying()
+            onTransferStatus(p.snapshot())
+        }
+        var lastBeat = ProcessInfo.processInfo.systemUptime
+        let heartbeat = {
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - lastBeat >= 2 else { return }
+            lastBeat = now
+            for p in progress { self.onTransferStatus(p.snapshot()) }
         }
         // Every byte reaches storage first, then the stored copy is read back and checked.
         let syncFD = Darwin.open(session.stage.path, O_WRONLY)
@@ -2170,7 +2188,7 @@ private final class USBHTTPServer: @unchecked Sendable {
             sendText(fd: fd, status: 500, reason: "Internal Server Error", body: "The iPhone could not save the file.")
             return
         }
-        if let failure = USBUploadDigest.failure(expected: sha, staged: session.stage) {
+        if let failure = USBUploadDigest.failure(expected: sha, staged: session.stage, onProgress: heartbeat) {
             NXDiagnostics.shared.event("receive_digest_mismatch", id: session.query["job"] ?? "")
             sendText(fd: fd, status: failure.status, reason: failure.reason, body: failure.body)
             return
@@ -2200,6 +2218,8 @@ private final class USBHTTPServer: @unchecked Sendable {
                 try Files.fm.moveItem(at: session.stage, to: session.destination)
             }
             published = true
+            resumable.finishCommit(session, sha256: sha)
+            ended = true
             sendJSON(fd: fd, status: stillExists ? 200 : 201,
                      object: ["ok": true, "path": session.path, "size": session.size, "sha256": sha])
         } catch {

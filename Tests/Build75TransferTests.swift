@@ -94,6 +94,68 @@ final class Build75TransferTests: XCTestCase {
         XCTAssertTrue(USBResumableUploads.validID("A1-b_2"))
         XCTAssertFalse(USBResumableUploads.validID("../x"))
     }
+
+    // MARK: Build 75 review (FIX-06): a lost commit answer is settled from the status
+
+    private func commitStatus(_ state: String, ranges: [[Int64]] = [[0, 10]], sha: String? = nil) -> CompanionUploadStatusJSON {
+        CompanionUploadStatusJSON(state: state, expected_size: 10, received_ranges: ranges, commit_sha256: sha)
+    }
+
+    func testLostCommitStepReadsTheStatus() {
+        XCTAssertEqual(WebDAVSession.lostCommitStep(commitStatus("committing"), digest: "ab", size: 10), .wait)
+        XCTAssertEqual(WebDAVSession.lostCommitStep(commitStatus("committed", sha: "AB"), digest: "ab", size: 10), .kept)
+        XCTAssertEqual(WebDAVSession.lostCommitStep(commitStatus("committed", sha: "cd"), digest: "ab", size: 10), .unknown)
+        XCTAssertEqual(WebDAVSession.lostCommitStep(commitStatus("aborted"), digest: "ab", size: 10), .stopped)
+        XCTAssertEqual(WebDAVSession.lostCommitStep(commitStatus("open"), digest: "ab", size: 10), .recommit)
+        XCTAssertEqual(WebDAVSession.lostCommitStep(commitStatus("open", ranges: [[0, 9]]), digest: "ab", size: 10), .unknown)
+    }
+
+    /// (a) More than five "committing" looks, then "committed": kept, with no second commit.
+    func testLongCommittingIsWaitedOnThenKept() async throws {
+        var looks = 0
+        var resent = 0
+        let kept = try await WebDAVSession.settleLostCommit(
+            digest: "ab", size: 10, poll: 1_000_000, check: {},
+            status: {
+                looks += 1
+                return looks <= 6 ? self.commitStatus("committing") : self.commitStatus("committed", sha: "ab")
+            },
+            recommit: { resent += 1; return true })
+        XCTAssertTrue(kept)
+        XCTAssertEqual(looks, 7)
+        XCTAssertEqual(resent, 0)
+    }
+
+    /// (b) The commit never arrived: "open" with every byte there sends the commit again (once more when
+    /// that answer is lost too), and no byte of the file is sent again.
+    func testCommitThatNeverArrivedIsSentAgain() async throws {
+        var resent = 0
+        let kept = try await WebDAVSession.settleLostCommit(
+            digest: "ab", size: 10, poll: 1_000_000, check: {},
+            status: { self.commitStatus("open") },
+            recommit: {
+                resent += 1
+                return resent == 1 ? nil : true
+            })
+        XCTAssertTrue(kept)
+        XCTAssertEqual(resent, 2)
+    }
+
+    /// Cancel while the PC is still committing stops the wait.
+    func testCancelWhileCommittingStopsTheWait() async {
+        var looks = 0
+        do {
+            _ = try await WebDAVSession.settleLostCommit(
+                digest: "ab", size: 10, poll: 1_000_000,
+                check: { if looks >= 3 { throw CancellationError() } },
+                status: { looks += 1; return self.commitStatus("committing") },
+                recommit: { XCTFail("not sent again while committing"); return nil })
+            XCTFail("expected a cancel")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+            XCTAssertEqual(looks, 3)
+        }
+    }
 }
 
 private extension Result {
