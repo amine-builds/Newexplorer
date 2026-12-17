@@ -156,6 +156,91 @@ final class Build75TransferTests: XCTestCase {
             XCTAssertEqual(looks, 3)
         }
     }
+
+    // MARK: Build 75 review (FIX-07): steps that are safe to send again move to Wi-Fi when the cable comes out
+
+    private final class RouteBox: @unchecked Sendable {
+        var link = "usb"
+        var tries: [String] = []
+        var settles = 0
+    }
+
+    func testAStepBrokenByTheCableIsSentAgainOnWiFi() async throws {
+        // The same helper covers a file under 4 MiB (GET), the first HEAD of a big download, the staged PUT of
+        // a file under 2 MiB and upload/init.
+        for step in ["small download", "first HEAD", "small upload PUT", "upload/init"] {
+            let box = RouteBox()
+            let answer: String = try await WebDAVSession.againOnNewRoute(
+                hasRouter: true, meter: TransferMeter(),
+                settle: { box.settles += 1; box.link = "wifi"; return true },
+                {
+                    box.tries.append(box.link)
+                    if box.link == "usb" { throw URLError(.networkConnectionLost) }
+                    return "done on \(box.link)"
+                })
+            XCTAssertEqual(answer, "done on wifi", step)
+            XCTAssertEqual(box.tries, ["usb", "wifi"], step)
+            XCTAssertEqual(box.settles, 1, step)
+        }
+    }
+
+    func testCancelARefusalOrAPlainServerIsNotSentAgain() async {
+        let cancelled = TransferMeter()
+        cancelled.cancel()
+        let cases: [(String, Bool, TransferMeter, Error)] = [
+            ("cancel pressed", true, cancelled, URLError(.networkConnectionLost)),
+            ("refused", true, TransferMeter(), ExplorerError("refused")),
+            ("no Companion router", false, TransferMeter(), URLError(.networkConnectionLost)),
+        ]
+        for (name, hasRouter, meter, failure) in cases {
+            let box = RouteBox()
+            do {
+                _ = try await WebDAVSession.againOnNewRoute(
+                    hasRouter: hasRouter, meter: meter,
+                    settle: { box.settles += 1; return true },
+                    { () async throws -> Int in box.tries.append(box.link); throw failure })
+                XCTFail("\(name): should fail")
+            } catch {}
+            XCTAssertEqual(box.tries.count, 1, name)
+            XCTAssertEqual(box.settles, 0, name)
+        }
+    }
+
+    func testNoRouteBackOrTooManyBreaksEndsWithTheError() async {
+        // The route doesn't come back: the original error.
+        let box = RouteBox()
+        do {
+            _ = try await WebDAVSession.againOnNewRoute(
+                hasRouter: true, meter: nil, settle: { box.settles += 1; return false },
+                { () async throws -> Int in box.tries.append("x"); throw URLError(.networkConnectionLost) })
+            XCTFail("should fail")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .networkConnectionLost)
+        } catch { XCTFail("wrong error \(error)") }
+        XCTAssertEqual(box.tries.count, 1)
+        // Every try breaks: two more at most.
+        let again = RouteBox()
+        do {
+            _ = try await WebDAVSession.againOnNewRoute(
+                hasRouter: true, meter: nil, settle: { again.settles += 1; return true },
+                { () async throws -> Int in again.tries.append("x"); throw URLError(.timedOut) })
+            XCTFail("should fail")
+        } catch {}
+        XCTAssertEqual(again.tries.count, 3)
+        XCTAssertEqual(again.settles, 2)
+    }
+
+    func testResumedPiecesLookForTheCableBeforeEachPiece() async throws {
+        let box = RouteBox()
+        let spans = [USBByteRanges.Span(start: 0, end: 10), USBByteRanges.Span(start: 20, end: 25)]
+        try await WebDAVSession.walkPieces(spans, chunkSize: 4, check: {},
+                                           beforePiece: { box.tries.append("prefer cable") },
+                                           send: { offset, count in box.tries.append("piece \(offset)+\(count)") })
+        XCTAssertEqual(box.tries, [
+            "prefer cable", "piece 0+4", "prefer cable", "piece 4+4", "prefer cable", "piece 8+2",
+            "prefer cable", "piece 20+4", "prefer cable", "piece 24+1",
+        ])
+    }
 }
 
 private extension Result {

@@ -250,6 +250,9 @@ private final class StreamingDownloadState: @unchecked Sendable {
         }
     }
 
+    /// Bytes this attempt wrote and counted (build 75 review, FIX-07: taken off the bar when it is sent again).
+    var written: Int64 { lock.withLock { bytesWritten } }
+
     func receiveData(_ data: Data) -> Bool {
         lock.withLock {
             guard failed == nil, !finished, fileDescriptor >= 0 else { return false }
@@ -1883,11 +1886,41 @@ final class WebDAVSession: @unchecked Sendable {
     private func downloadStreaming(atPath path: String, to localURL: URL,
                                    meter: TransferMeter?,
                                    trace: (@Sendable (String) -> Void)?) async throws {
+        // Build 75 review (FIX-07): a file under 4 MiB whose cable came out mid-way is asked for again on
+        // Wi-Fi to the same PC, from the start, instead of failing. A GET is safe to send again.
+        try await againOnNewRoute(meter: meter) {
+            try await self.downloadStreamingOnce(atPath: path, to: localURL, meter: meter, trace: trace)
+        }
+    }
+
+    private func downloadStreamingOnce(atPath path: String, to localURL: URL,
+                                       meter: TransferMeter?,
+                                       trace: (@Sendable (String) -> Void)?) async throws {
         let started = ProcessInfo.processInfo.systemUptime
         let url = itemURL(forPath: path)
         let req = makeRequest(url: url, method: "GET", timeout: 120)
         let taskHolder = TaskBox<URLSessionDataTask>()
-        let (response, bytesWritten) = try await withTaskCancellationHandler {
+        let stateHolder = TaskBox<StreamingDownloadState>()
+        let outcome: (HTTPURLResponse, Int64)
+        do {
+            outcome = try await streamDownload(req, to: localURL, meter: meter, task: taskHolder, state: stateHolder)
+        } catch {
+            // What this attempt counted comes off the bar, so a second attempt doesn't count it twice.
+            if let written = stateHolder.get()?.written, written > 0 { meter?.add(-written, transferred: false) }
+            throw error
+        }
+        let (response, bytesWritten) = outcome
+        let elapsed = max(ProcessInfo.processInfo.systemUptime - started, 0.0001)
+        if response.expectedContentLength >= 0 && bytesWritten != response.expectedContentLength {
+            throw ExplorerError("Incomplete download. The source has been kept.")
+        }
+        trace?(String(format: "engine=webdav-standard (1 stream), bytes=%lld, total=%.3fs", bytesWritten, elapsed))
+    }
+
+    private func streamDownload(_ req: URLRequest, to localURL: URL, meter: TransferMeter?,
+                                task taskHolder: TaskBox<URLSessionDataTask>,
+                                state stateHolder: TaskBox<StreamingDownloadState>) async throws -> (HTTPURLResponse, Int64) {
+        try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(HTTPURLResponse, Int64), Error>) in
                 let created: URLSessionDataTask? = sessionLock.withLock {
                     guard !isDisconnected else { return nil }
@@ -1897,6 +1930,7 @@ final class WebDAVSession: @unchecked Sendable {
                     let state = StreamingDownloadState(localURL: localURL, meter: meter) { result in
                         continuation.resume(with: result)
                     }
+                    stateHolder.set(state)
                     wireDelegate.registerStreamDownload(taskID: task.taskIdentifier, state: state)
                     task.resume()
                     return task
@@ -1912,18 +1946,14 @@ final class WebDAVSession: @unchecked Sendable {
         } onCancel: {
             taskHolder.get()?.cancel()
         }
-        let elapsed = max(ProcessInfo.processInfo.systemUptime - started, 0.0001)
-        if response.expectedContentLength >= 0 && bytesWritten != response.expectedContentLength {
-            throw ExplorerError("Incomplete download. The source has been kept.")
-        }
-        trace?(String(format: "engine=webdav-standard (1 stream), bytes=%lld, total=%.3fs", bytesWritten, elapsed))
     }
 
     private func downloadParallel(atPath path: String, to localURL: URL, totalSize: Int64,
                                   meter: TransferMeter?,
                                   trace: (@Sendable (String) -> Void)?) async throws {
         let started = ProcessInfo.processInfo.systemUptime
-        let version = try await revision(at: path)
+        // Build 75 review (FIX-07): the first HEAD also waits for Wi-Fi when the cable came out between files.
+        let version = try await againOnNewRoute(meter: meter) { try await self.revision(at: path) }
         NXDiagnostics.shared.event("range_begin", total: totalSize)
         let streamCount = max(2, min(capabilities.maxStreams, 6))
         let minChunk = 1_048_576
@@ -2150,10 +2180,17 @@ final class WebDAVSession: @unchecked Sendable {
         }
 
         let counter = ByteCounter()
+        let putReq = req
         do {
-            let (data, http) = try await uploadFileStream(req, fromFile: localURL, meter: meter) { sent in
-                meter?.add(counter.delta(to: sent))
+            let put = {
+                try await self.uploadFileStream(putReq, fromFile: localURL, meter: meter) { sent in
+                    meter?.add(counter.delta(to: sent))
+                }
             }
+            // Build 75 review (FIX-07): the PUT to the hidden staging name is safe to send again on Wi-Fi when
+            // the cable came out (the counter keeps the bar from counting it twice). A PUT straight to the
+            // final name is not, and the MOVE below never is: a lost MOVE answer stays "not sure".
+            let (data, http) = try await (useStaged ? againOnNewRoute(meter: meter, put) : put())
             try Self.checkHTTP(http, data: data)
             try meter?.check()
             if useStaged && expectedRevision == nil && !reportsUnknownMove {
@@ -2264,7 +2301,10 @@ final class WebDAVSession: @unchecked Sendable {
         var initPayload: [String: Any] = ["path": apiPath, "size": fileSize, "overwrite": replacing]
         if let expectedRevision { initPayload["revision"] = expectedRevision }
         initReq.httpBody = try JSONSerialization.data(withJSONObject: initPayload)
-        let (initData, initHTTP) = try await sendData(initReq)
+        // Build 75 review (FIX-07): upload/init only opens a session, so it is asked again on Wi-Fi when the
+        // cable came out between files; a session left behind by a lost answer expires on the PC.
+        let initRequest = initReq
+        let (initData, initHTTP) = try await againOnNewRoute(meter: meter) { try await self.sendData(initRequest) }
         do { try Self.checkHTTP(initHTTP, data: initData) } catch { throw Self.named(error, remotePath) }
         let initInfo = try JSONDecoder().decode(CompanionUploadInitJSON.self, from: initData)
 
@@ -2454,25 +2494,66 @@ final class WebDAVSession: @unchecked Sendable {
 
     private func sendPieces(_ missing: [USBByteRanges.Span], uploadID: String, fd: Int32, chunkSize: Int,
                             meter: TransferMeter?) async throws {
+        try await Self.walkPieces(missing, chunkSize: chunkSize, check: { try meter?.check() },
+                                  // Build 75 review (FIX-07): a resumed upload goes back to the cable once it returns.
+                                  beforePiece: { await self.preferCableRoute() },
+                                  send: { pieceOffset, count in
+            let piece = try Self.preadPOSIX(fd: fd, offset: pieceOffset, count: count)
+            _ = try await self.runChunkWithRetry(meter: meter) {
+                let url = self.companionAPIURL("upload/\(uploadID)", queryItems: [
+                    URLQueryItem(name: "offset", value: String(pieceOffset)),
+                ])
+                var r = self.makeRequest(url: url, method: "PUT", timeout: Self.pieceIdleTimeout)
+                r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+                return try await self.sendUploadChunk(r, body: piece)
+            }
+            meter?.add(Int64(count))
+        })
+    }
+
+    /// Build 75 review (FIX-07): the pieces of `missing`, `chunkSize` at most each, in order. `beforePiece`
+    /// runs before every piece (a resumed upload switches back to the cable there).
+    static func walkPieces(_ missing: [USBByteRanges.Span], chunkSize: Int,
+                           check: () throws -> Void,
+                           beforePiece: () async -> Void,
+                           send: (_ offset: Int64, _ count: Int) async throws -> Void) async throws {
+        let size = Int64(max(1, chunkSize))
         for span in missing {
             var at = span.start
             while at < span.end {
-                try meter?.check()
-                let count = Int(min(Int64(chunkSize), span.end - at))
-                let piece = try Self.preadPOSIX(fd: fd, offset: at, count: count)
-                let pieceOffset = at
-                _ = try await runChunkWithRetry(meter: meter) {
-                    let url = self.companionAPIURL("upload/\(uploadID)", queryItems: [
-                        URLQueryItem(name: "offset", value: String(pieceOffset)),
-                    ])
-                    var r = self.makeRequest(url: url, method: "PUT", timeout: Self.pieceIdleTimeout)
-                    r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-                    return try await self.sendUploadChunk(r, body: piece)
-                }
-                meter?.add(Int64(count))
+                try check()
+                let count = Int(min(size, span.end - at))
+                await beforePiece()
+                try await send(at, count)
                 at += Int64(count)
             }
         }
+    }
+
+    /// Build 75 review (FIX-07): runs a step that is safe to send again (a GET or HEAD, the PUT to a staging
+    /// name, upload/init). When the route to a Companion broke, it waits for the cable or Wi-Fi to the same
+    /// PC (`settle`) and sends the step again, at most `times` more. Cancel, a refusal, a plain server and
+    /// any other error end it as before.
+    static func againOnNewRoute<T>(times: Int = 2, hasRouter: Bool, meter: TransferMeter?,
+                                   settle: () async throws -> Bool,
+                                   _ step: () async throws -> T) async throws -> T {
+        var left = times
+        while true {
+            do {
+                return try await step()
+            } catch {
+                guard hasRouter, left > 0, mayResume(error), meter?.isCancelled != true, !Task.isCancelled else {
+                    throw error
+                }
+                left -= 1
+                guard try await settle() else { throw error }
+            }
+        }
+    }
+
+    private func againOnNewRoute<T>(meter: TransferMeter?, _ step: () async throws -> T) async throws -> T {
+        try await Self.againOnNewRoute(hasRouter: router != nil, meter: meter,
+                                       settle: { try await self.settleRoute(meter: meter) }, step)
     }
 
     /// After a lost commit answer: true when the Companion kept the upload with this digest. Throws
