@@ -1417,10 +1417,13 @@ const viewer = $("#viewer"), vBody = $("#vBody"), vName = $("#vName"), vFull = $
 /* Build 75 (NX075-07): a library photo shows in three steps: the grid's thumbnail at once, then a screen-size
    picture from the iPhone (at most 2048 px), then the whole photo only on "Load original" (Save to PC always
    saves the original). Opening another item or closing aborts whatever is still loading, so nothing piles up. */
-let vAbort = null;
+let vAbort = null, vCloseT = 0;
 function stopViewerLoads() { if (vAbort) { vAbort.abort(); vAbort = null; } }
 function openViewer(it, fileItem) {
-  if (!it && !fileItem) return; stopViewerLoads(); vItem = it || null; vFiles = fileItem || null;
+  if (!it && !fileItem) return; stopViewerLoads();
+  // Build 75 review (MED-08): a close still finishing must not hide this viewer or drop its picture.
+  if (vCloseT) { clearTimeout(vCloseT); vCloseT = 0; }
+  vItem = it || null; vFiles = fileItem || null;
   vName.textContent = (it || fileItem).name; vFull.hidden = true; vFull.disabled = false; vFull.textContent = "Load original";
   dropBlob();
   if (it && it.is_video) vBody.innerHTML = `<video controls autoplay src="${phone(`/_nx_usb/photos/download?id=${q(it.id)}&format=original`)}"></video>`;
@@ -1503,7 +1506,13 @@ async function showFilePicture(fileItem) {
     viewerNote(err.message === "bad picture" ? "This picture can't be shown here. Save it to the PC to open it." : (err.message || "This picture couldn't be loaded."));
   }
 }
-function closeViewer() { stopViewerLoads(); viewer.classList.remove("on"); const v = $("video", vBody); if (v) v.pause(); setTimeout(() => { viewer.hidden = true; vBody.innerHTML = ""; dropBlob(); }, 200); }
+// Build 75 review (MED-08): closing forgets the item, so a picture still decoding is dropped, not kept.
+function closeViewer() {
+  stopViewerLoads(); vItem = null; vFiles = null; viewer.classList.remove("on");
+  const v = $("video", vBody); if (v) v.pause();
+  if (vCloseT) clearTimeout(vCloseT);
+  vCloseT = setTimeout(() => { vCloseT = 0; viewer.hidden = true; vBody.innerHTML = ""; dropBlob(); }, 200);
+}
 $("#vClose").onclick = closeViewer;
 // Build 63: a click on the empty space around the picture closes it too.
 vBody.addEventListener("click", e => { if (e.target === vBody) closeViewer(); });

@@ -85,8 +85,13 @@ const nodes = { "#viewer": el(), "#vName": el(), "#vFull": el(), "#vClose": el()
     appendChild(n) { this.kids.push(n); n.isConnected = true; }, addEventListener() {} } };
 const $ = (sel) => nodes[sel] || null;
 const FI = { root: "R" };
-const toast = () => {}, requestAnimationFrame = fn => fn(), setTimeout = fn => fn();
-let blobs = 0; const URL = { createObjectURL: () => "blob:" + (++blobs), revokeObjectURL() {} };
+const toast = () => {}, requestAnimationFrame = fn => fn();
+let tid = 0; const timers = new Map();
+const setTimeout = (fn, ms) => { if (!ms) { fn(); return 0; } timers.set(++tid, fn); return tid; };
+const clearTimeout = id => { timers.delete(id); };
+const runTimers = () => { const due = [...timers.values()]; timers.clear(); due.forEach(f => f()); };
+let blobs = 0; const revoked = new Set();
+const URL = { createObjectURL: () => "blob:" + (++blobs), revokeObjectURL(u) { revoked.add(u); } };
 class Image { constructor() { this.style = {}; this.classList = { remove() {} }; } decode() { return Promise.resolve(); } remove() {} }
 function api(path, opt) {
   calls.push({ path, signal: opt.signal });
@@ -128,6 +133,27 @@ const settle = () => new Promise(r => tick(r));
   if (fallback.path !== "/_nx_ui/iphone-photo?id=C&format=jpeg") throw Error("older iPhone falls back: " + fallback.path);
   closeViewer();
   if (!fallback.signal.aborted) throw Error("closing the viewer aborts the fetch");
+  runTimers();
+
+  // Build 75 review (MED-08): reopening within the close's 200 ms keeps the new viewer and its picture.
+  const F1 = { name: "1.jpg", entry: { path: "/1.jpg" } }, F2 = { name: "2.jpg", entry: { path: "/2.jpg" } };
+  openViewer(null, F1); await settle();
+  pending.at(-1).resolve(); await settle(); await settle();
+  closeViewer();
+  openViewer(null, F2); await settle();
+  pending.at(-1).resolve(); await settle(); await settle();
+  const shown = "blob:" + blobs;
+  runTimers();
+  if (nodes["#viewer"].hidden) throw Error("an earlier close must not hide the viewer opened after it");
+  if (revoked.has(shown)) throw Error("an earlier close must not drop the new picture");
+
+  // Closing while a picture is still on its way: it is dropped when it arrives, never kept.
+  const F3 = { name: "3.jpg", entry: { path: "/3.jpg" } };
+  openViewer(null, F3); await settle();
+  pending.at(-1).resolve();
+  closeViewer(); runTimers();
+  await settle(); await settle(); await settle();
+  for (let i = 1; i <= blobs; i++) if (!revoked.has("blob:" + i)) throw Error("blob left behind: blob:" + i);
   return calls.map(c => c.path.split("?")[0] + (c.signal.aborted ? " (aborted)" : ""));
 })()`;
  const outcome = await vm.runInNewContext(viewerMocks + '\n' + viewerCode + '\n' + script, { tick: setImmediate, AbortController, document: { addEventListener() {} } });
