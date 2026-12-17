@@ -4,6 +4,21 @@
 
 ## Version history
 
+### 2.0.75 (build 75)
+
+Install both test builds together. Not released yet: held for review.
+
+- Copies between the iPhone and the PC go on where they stopped after a cut, in both directions, and a lost final answer never makes a second copy.
+- Pull the USB cable during a copy and it carries on over Wi-Fi to the same PC, then goes back to the cable when you plug it in again.
+- Large copies start sooner and finish faster: no full read of the file before the first byte, faster checks at the end, fewer reconnects.
+- Cancel stops a copy within about a second and a half.
+- Videos and music on the PC, an SMB share or an SFTP server start playing at once and can be seeked without downloading the whole file. Nothing is kept on the iPhone.
+- Photos on the PC or a server show a quick preview first, then the full picture when you zoom in or tap Original. The PC window does the same with iPhone photos.
+- The screen stays awake only while a copy is running. Progress says Preparing, Transferring (USB or Wi-Fi), Reconnecting or Verifying, and you get a notification when a copy ends while you're in another app.
+- The connection icon at the top: a grey broken chain when nothing is connected, a plug with a small badge for USB, Wi-Fi, SMB, SFTP or the PC browsing your iPhone, a number when several are connected, and amber when a cable is in but the PC app isn't linked.
+- Share diagnostics report is also in each pane's ⋯ menu. On the PC, Settings > About > Log file > Export diagnostics works even when there's nothing recorded yet.
+- For testers: `Scripts/benchmark_b75.py` measures copies with throwaway files and reads the times from a diagnostics report.
+
 ### 2.0.74 (build 74)
 
 Install both test builds together. The PC app can now send its diagnostics to the iPhone.

@@ -102,7 +102,7 @@ class Handler(BaseHTTPRequestHandler):
         if length:
             self.rfile.read(length)
         if u.path == "/_nx_usb/ping":
-            return self.send(200, {"app": "NewExplorer", "version": "2.0.74", "requires_pin": True})
+            return self.send(200, {"app": "NewExplorer", "version": "2.0.75", "requires_pin": True})
         if self.headers.get("x-nx-pin") != PIN:
             return self.send(401, b"Bad PIN", "text/plain")
         if u.path == "/_nx_usb/roots":
