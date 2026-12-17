@@ -2356,19 +2356,31 @@ fn iphone_call(cfg: &UsbBridgeConfig, link: IphoneLink, pin: &str, method: &str,
 }
 
 fn read_iphone_answer<R: Read>(mut reader: BufReader<R>) -> Result<(u16, Vec<u8>), String> {
+    // Build 74 review: a reply that ends early is an error, never a made-up status, so the caller can
+    // check what the iPhone kept instead of guessing. Before, a clean close read as a 502 refusal.
     let mut line = String::new();
-    reader.read_line(&mut line).map_err(|e| e.to_string())?;
-    let code = line.split_whitespace().nth(1).and_then(|c| c.parse::<u16>().ok()).unwrap_or(502);
+    let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Err("The iPhone closed the connection without answering.".into());
+    }
+    let mut parts = line.split_whitespace();
+    let code = match (parts.next(), parts.next().and_then(|c| c.parse::<u16>().ok())) {
+        (Some(v), Some(c)) if v.starts_with("HTTP/") && (100..600).contains(&c) => c,
+        _ => return Err("The iPhone's answer could not be read.".into()),
+    };
     let mut len: Option<usize> = None;
     loop {
         let mut h = String::new();
         let n = reader.read_line(&mut h).map_err(|e| e.to_string())?;
-        if n == 0 || h == "\r\n" || h == "\n" {
+        if n == 0 {
+            return Err("The iPhone's answer was cut off.".into());
+        }
+        if h == "\r\n" || h == "\n" {
             break;
         }
         if let Some((k, v)) = h.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
-                len = v.trim().parse().ok();
+                len = Some(v.trim().parse().map_err(|_| "The iPhone's answer could not be read.".to_string())?);
             }
         }
     }
@@ -2376,13 +2388,51 @@ fn read_iphone_answer<R: Read>(mut reader: BufReader<R>) -> Result<(u16, Vec<u8>
     match len {
         Some(n) => {
             body.resize(n.min(1 << 20), 0);
-            reader.read_exact(&mut body).map_err(|e| e.to_string())?;
+            reader.read_exact(&mut body).map_err(|_| "The iPhone's answer was cut off.".to_string())?;
         }
         None => {
             let _ = reader.take(1 << 20).read_to_end(&mut body);
         }
     }
     Ok((code, body))
+}
+
+/// What a check after a lost answer showed about a file sent to the iPhone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    /// The file there has exactly the bytes that were sent.
+    Arrived,
+    /// The file there is missing or has other bytes.
+    NotKept,
+    /// The check could not be made or read, for example on an older iPhone app.
+    Unknown,
+}
+
+fn judge_delivery(probe: &Result<(u16, Vec<u8>), String>, sent_sha256: &str) -> Delivery {
+    let Ok((200, body)) = probe else { return Delivery::Unknown };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else { return Delivery::Unknown };
+    match (v["sha256"].as_str(), v["version"].as_str()) {
+        (Some(d), _) if d.eq_ignore_ascii_case(sent_sha256) => Delivery::Arrived,
+        (Some(d), _) if d.len() == 64 => Delivery::NotKept,
+        // No file at the name: whatever was sent was not kept.
+        (None, Some("")) => Delivery::NotKept,
+        _ => Delivery::Unknown,
+    }
+}
+
+/// Asks a few times, because the iPhone may still be checking and saving the file when the answer is lost.
+fn confirm_delivery(ask: &mut dyn FnMut() -> Result<(u16, Vec<u8>), String>, sent_sha256: &str, tries: usize, pause: Duration) -> Delivery {
+    let mut last = Delivery::Unknown;
+    for attempt in 0..tries.max(1) {
+        if attempt > 0 {
+            thread::sleep(pause);
+        }
+        last = judge_delivery(&ask(), sent_sha256);
+        if last == Delivery::Arrived {
+            break;
+        }
+    }
+    last
 }
 
 fn iphone_join(folder: &str, name: &str) -> String {
@@ -2471,7 +2521,9 @@ fn stream_checked<R: Read, W: Write>(
         }
         out.write_all(&buf[..n]).map_err(|_| SendStop::Write)?;
         sent += n as u64;
-        if !progress(n as u64) { return Err(SendStop::Cancelled); }
+        // Build 74 review: once the last byte is out, a Cancel is too late; the iPhone decides, and the
+        // caller reads its answer instead of reporting a cancel for a file that may have been kept.
+        if !progress(n as u64) && sent < snap.len { return Err(SendStop::Cancelled); }
     }
     Ok(sent)
 }
@@ -2621,20 +2673,24 @@ fn start_send_to_iphone(
                     }
                 };
                 let _ = s.flush();
+                if job.cancelled() {
+                    crate::nxlog::event("phone_cancel_too_late",&job.id,serde_json::json!({"item":i+1}));
+                }
                 crate::nxlog::event("phone_wait",&job.id,serde_json::json!({"item":i+1,"bytes":sent}));
                 let (code, body) = match read_iphone_answer(BufReader::new(s)) {
                     Ok(answer) => answer,
                     Err(_) => {
-                        // The answer was lost. Ask whether the file arrived whole, so a sent file
-                        // isn't reported as failed (and then sent again as a duplicate).
-                        let probe = iphone_call(&cfg, link, &pin, "GET", &format!("/_nx_usb/files/check?{check_params}&digest=1"));
-                        let arrived = matches!(&probe, Ok((200, b)) if serde_json::from_slice::<serde_json::Value>(b)
-                            .ok().and_then(|v| v["sha256"].as_str().map(|d| d == snap.sha256)).unwrap_or(false));
-                        crate::nxlog::event("phone_reply_lost",&job.id,serde_json::json!({"item":i+1,"arrived":arrived}));
-                        if !arrived {
-                            return Err(format!("The iPhone stopped answering while saving “{name}”. Check the iPhone folder before sending it again."));
+                        // The answer was lost, empty or cut off. Check what the iPhone kept before saying
+                        // anything, so a sent file isn't reported as failed (and then sent again).
+                        let mut ask = || iphone_call(&cfg, link, &pin, "GET", &format!("/_nx_usb/files/check?{check_params}&digest=1"));
+                        let delivery = confirm_delivery(&mut ask, &snap.sha256, 4, Duration::from_millis(1500));
+                        let outcome = match delivery { Delivery::Arrived => "arrived", Delivery::NotKept => "not_kept", Delivery::Unknown => "unknown" };
+                        crate::nxlog::event("phone_reply_lost",&job.id,serde_json::json!({"item":i+1,"outcome":outcome}));
+                        match delivery {
+                            Delivery::Arrived => (201, Vec::new()),
+                            Delivery::NotKept => return Err(format!("“{name}” didn't arrive on the iPhone. It is still on this PC; send it again.")),
+                            Delivery::Unknown => return Err(format!("NewExplorer couldn't confirm whether “{name}” was saved on the iPhone. It is still on this PC. Check the iPhone folder before sending it again.")),
                         }
-                        (201, Vec::new())
                     }
                 };
                 crate::nxlog::event("phone_reply",&job.id,serde_json::json!({"item":i+1,"status":code}));
@@ -2889,6 +2945,78 @@ mod tests {
         assert_eq!(stream_checked(&mut &big[..], &mut out, &snap2, &|| true, &mut |_| false).unwrap_err(), SendStop::Cancelled);
         fs::remove_dir_all(dir).unwrap();
         fs::remove_dir_all(dir2).unwrap();
+    }
+
+    // Build 74 review, finding 3: a lost, empty or cut-off final answer.
+    fn answer_from(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
+        read_iphone_answer(BufReader::new(raw))
+    }
+
+    #[test]
+    fn an_empty_or_cut_off_answer_is_an_error_and_never_a_refusal() {
+        assert!(answer_from(b"").is_err(), "closed before the status line");
+        assert!(answer_from(b"HTTP/1.1 20").is_err(), "status line cut off");
+        assert!(answer_from(b"garbage\r\n\r\n").is_err(), "not an HTTP answer");
+        assert!(answer_from(b"HTTP/1.1 201 Created\r\nContent-Length: 4\r\n").is_err(), "headers cut off");
+        assert!(answer_from(b"HTTP/1.1 201 Created\r\nContent-Length: 10\r\n\r\n{\"ok\"").is_err(), "body cut off");
+        assert!(answer_from(b"HTTP/1.1 201 Created\r\nContent-Length: x\r\n\r\n").is_err(), "bad length");
+    }
+
+    #[test]
+    fn a_whole_answer_and_a_genuine_refusal_are_read_as_sent() {
+        assert_eq!(answer_from(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok"), Ok((201, b"ok".to_vec())));
+        assert_eq!(answer_from(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 4\r\n\r\nNope"), Ok((412, b"Nope".to_vec())));
+        assert_eq!(answer_from(b"HTTP/1.1 422 Unprocessable\r\n\r\nchanged"), Ok((422, b"changed".to_vec())));
+        assert_eq!(answer_from(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"), Ok((502, Vec::new())));
+    }
+
+    #[test]
+    fn delivery_is_judged_only_from_the_iphone_check() {
+        let sent = "a".repeat(64);
+        let ok = |body: &str| -> Result<(u16, Vec<u8>), String> { Ok((200, body.as_bytes().to_vec())) };
+        assert_eq!(judge_delivery(&ok(&format!("{{\"version\":\"v\",\"sha256\":\"{}\"}}", "A".repeat(64))), &sent), Delivery::Arrived);
+        // Published before the disconnect but the old file is still there: not kept.
+        assert_eq!(judge_delivery(&ok(&format!("{{\"version\":\"v\",\"sha256\":\"{}\"}}", "b".repeat(64))), &sent), Delivery::NotKept);
+        // Disconnected before publish of a new file: nothing at the name.
+        assert_eq!(judge_delivery(&ok("{\"version\":\"\",\"folder\":false,\"size\":0}"), &sent), Delivery::NotKept);
+        // An older iPhone app that gives no digest, a refusal, a lost connection or an unreadable answer.
+        assert_eq!(judge_delivery(&ok("{\"version\":\"v\",\"folder\":false}"), &sent), Delivery::Unknown);
+        assert_eq!(judge_delivery(&Ok((409, b"Conflict".to_vec())), &sent), Delivery::Unknown);
+        assert_eq!(judge_delivery(&Err("down".into()), &sent), Delivery::Unknown);
+        assert_eq!(judge_delivery(&ok("not json"), &sent), Delivery::Unknown);
+    }
+
+    #[test]
+    fn delivery_is_asked_again_while_the_iphone_may_still_be_saving() {
+        let sent = "c".repeat(64);
+        let answers = [
+            Ok((200, b"{\"version\":\"\"}".to_vec())),
+            Err("busy".to_string()),
+            Ok((200, format!("{{\"version\":\"v\",\"sha256\":\"{sent}\"}}").into_bytes())),
+        ];
+        let mut calls = 0;
+        let mut ask = || { calls += 1; answers[(calls - 1).min(2)].clone() };
+        assert_eq!(confirm_delivery(&mut ask, &sent, 4, Duration::from_millis(1)), Delivery::Arrived);
+        assert_eq!(calls, 3);
+        let mut never = || -> Result<(u16, Vec<u8>), String> { Err("down".into()) };
+        assert_eq!(confirm_delivery(&mut never, &sent, 3, Duration::from_millis(1)), Delivery::Unknown);
+    }
+
+    #[test]
+    fn a_cancel_during_the_last_write_is_too_late_to_report_as_a_cancel() {
+        let data = vec![3u8; (1 << 20) + 9];
+        let (dir, file) = send_fixture(&data);
+        let snap = snapshot_source(&file, data.len() as u64, &|| false).unwrap();
+        let mut out = Vec::new();
+        let mut calls = 0;
+        // Cancel is pressed while the last chunk is written: every byte is already out.
+        let result = stream_checked(&mut &data[..], &mut out, &snap, &|| true, &mut |_| { calls += 1; calls < 2 });
+        assert_eq!(result, Ok(data.len() as u64));
+        assert_eq!(out, data);
+        // A cancel before the last chunk still stops the send.
+        let mut out = Vec::new();
+        assert_eq!(stream_checked(&mut &data[..], &mut out, &snap, &|| true, &mut |_| false), Err(SendStop::Cancelled));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
