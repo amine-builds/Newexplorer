@@ -247,14 +247,38 @@ impl Drop for SaveRun {
 
 // A separate connection reports the receiver's real byte count to the phone.
 // Never block the data-transfer thread on UI telemetry; older phones may return 404.
-fn report_save_progress(cfg: Arc<UsbBridgeConfig>, device: IphoneLink, pin: String, progress: Arc<Mutex<SaveProgress>>) {
+/// Build 75 review (MED-03): the link the save is on now, with the iPhone's id for Wi-Fi, so the
+/// progress the iPhone shows (and its screen kept awake) follows the save to Wi-Fi and back.
+type SharedLink = Arc<Mutex<(IphoneLink, Option<String>)>>;
+
+fn report_save_progress(cfg: Arc<UsbBridgeConfig>, link: SharedLink, pin: String, progress: Arc<Mutex<SaveProgress>>) {
+    let connect = || {
+        let (link, id) = link.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        match (link, id) {
+            (IphoneLink::Wifi, Some(id)) => cfg
+                .phone_tunnels
+                .open_from(&id)
+                .map(UsbStream::Tcp)
+                .ok_or_else(|| "Could not reach NewExplorer on the iPhone over Wi-Fi.".to_string()),
+            (link, _) => connect_iphone(&cfg, link),
+        }
+    };
+    report_progress_over(&connect, &pin, &progress, Duration::from_millis(500));
+}
+
+fn report_progress_over(
+    connect: &dyn Fn() -> Result<UsbStream, String>,
+    pin: &str,
+    progress: &Mutex<SaveProgress>,
+    every: Duration,
+) {
     loop {
         let (target, active) = {
             let p = progress.lock().unwrap();
             (p.report_target(), p.active())
         };
         let result = (|| -> io::Result<u16> {
-            let mut stream = connect_iphone(&cfg, device).map_err(io::Error::other)?;
+            let mut stream = connect().map_err(io::Error::other)?;
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
             write!(stream, "POST {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-NX-Pin: {pin}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
@@ -264,7 +288,7 @@ fn report_save_progress(cfg: Arc<UsbBridgeConfig>, device: IphoneLink, pin: Stri
             Ok(line.split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(502))
         })();
         if matches!(result, Ok(401 | 404)) || !active { return; }
-        thread::sleep(Duration::from_millis(500));
+        thread::sleep(every);
     }
 }
 
@@ -2242,7 +2266,9 @@ fn handle_save_from_iphone(
     let telemetry_cfg = cfg.clone();
     let telemetry_pin = pin.to_owned();
     let telemetry_progress = progress.clone();
-    thread::spawn(move || report_save_progress(telemetry_cfg, device_id, telemetry_pin, telemetry_progress));
+    let save_link: SharedLink = Arc::new(Mutex::new((router.link(), router.phone_id().map(str::to_string))));
+    let telemetry_link = save_link.clone();
+    thread::spawn(move || report_save_progress(telemetry_cfg, telemetry_link, telemetry_pin, telemetry_progress));
     let dest_dir = cfg.shared_root.read().unwrap().clone();
     let mut saved_count = 0usize;
     let mut total_bytes = 0u64;
@@ -2299,7 +2325,10 @@ fn handle_save_from_iphone(
             let range = if written > 0 { format!("Range: bytes={written}-\r\n") } else { String::new() };
             let headers = format!("{fields}X-NX-Want-Version: 1\r\n{range}");
             let (mut upstream, meta) = match router.open().and_then(|s| get_over(cfg, s, pin, &target, &headers, IPHONE_ANSWER_WAIT)) {
-                Ok(pair) => pair,
+                Ok(pair) => {
+                    *save_link.lock().unwrap_or_else(|p| p.into_inner()) = (router.link(), router.phone_id().map(str::to_string));
+                    pair
+                }
                 Err(e) => {
                     // Build 75 review (MED-07): a Cancel while the route is found is a cancel (409), and
                     // the staged file is closed before it is removed (below), which Windows needs.
@@ -4634,6 +4663,45 @@ mod tests {
         r.grace = Duration::from_millis(150);
         r.wait = Duration::from_millis(800);
         r
+    }
+
+    /// MED-03: the Save to PC progress follows the save when it moves to Wi-Fi, so the iPhone keeps
+    /// showing it (and keeps its screen awake) instead of timing it out.
+    #[test]
+    fn b75r_save_progress_follows_the_route() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let wifi = listener.local_addr().unwrap();
+        let got = Arc::new(AtomicUsize::new(0));
+        let seen = got.clone();
+        thread::spawn(move || {
+            for conn in listener.incoming().flatten() {
+                let mut r = BufReader::new(conn.try_clone().unwrap());
+                let mut first = String::new();
+                let _ = r.read_line(&mut first);
+                if first.starts_with("POST /_nx_usb/transfer-status?") { seen.fetch_add(1, Ordering::SeqCst); }
+                let mut c = conn;
+                let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let on_wifi = Arc::new(AtomicBool::new(false));
+        let route = on_wifi.clone();
+        let connect = move || -> Result<UsbStream, String> {
+            if route.load(Ordering::SeqCst) { std::net::TcpStream::connect(wifi).map(UsbStream::Tcp).map_err(|e| e.to_string()) }
+            else { Err("cable gone".into()) }
+        };
+        let progress = Arc::new(Mutex::new(SaveProgress {
+            id: "s1".into(), started_ms: 0, name: "a.bin".into(), index: 1, count: 1, bytes: 0,
+            total: None, item_start: Instant::now(), rate_base: 0, state: "copying", cancel: false,
+        }));
+        let p = progress.clone();
+        let reporter = thread::spawn(move || report_progress_over(&connect, "1234", &p, Duration::from_millis(20)));
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(got.load(Ordering::SeqCst), 0, "nothing reaches the iPhone while its route is gone");
+        on_wifi.store(true, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(200));
+        assert!(got.load(Ordering::SeqCst) >= 2, "progress goes on over the new route");
+        progress.lock().unwrap().state = "done";
+        reporter.join().unwrap();
     }
 
     /// MED-07 (a): Cancel while the route is being found is a cancel, never a 502.
