@@ -123,7 +123,8 @@ fn clean_line(line: &str) -> Option<String> {
                         Value::Null | Value::Bool(_) | Value::Number(_) => true,
                         Value::String(t) if k == "detail" => safe_text(t),
                         // Only the fields that hold a closed set of words may be text.
-                        Value::String(t) => matches!(k.as_str(), "kind" | "outcome" | "transport")
+                        // Build 75 review (FIX-13): `from` and `to` carry the route words of route events.
+                        Value::String(t) => matches!(k.as_str(), "kind" | "outcome" | "transport" | "from" | "to")
                             && t.len() <= 32 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
                         _ => false,
                     };
@@ -187,6 +188,8 @@ fn write_export(log: &std::path::Path, rows: &[String]) -> std::io::Result<PathB
     let result = log.with_file_name("NewExplorer-Diagnostics.jsonl");
     let stage = log.with_file_name(format!(".diag-{}", crate::crypto::generate_hex_id()?));
     let written = (|| {
+        // Build 75 review (MED-06): on a fresh install the log folder may not exist yet.
+        if let Some(dir) = log.parent() { fs::create_dir_all(dir)?; }
         let mut out = std::fs::File::create_new(&stage)?;
         for r in rows { writeln!(out, "{r}")?; }
         out.sync_all()?;
@@ -307,6 +310,29 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(".diag-")).count();
         assert_eq!(staged, 0);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn b75r_route_events_keep_from_and_to_through_the_export() {
+        let dir = std::env::temp_dir().join(crate::crypto::generate_hex_id().unwrap()).join("NewExplorer");
+        // MED-06: the folder does not exist yet, as on a fresh install.
+        assert!(!dir.exists());
+        let log = dir.join("companion.log");
+        let file = super::write_export(&log, &[]).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+
+        let switched = r#"{"schema":72,"component":"engine","utc_ms":1,"seq":0,"stage":"route_switched","data":{"from":"usb","to":"wifi","switches":1}}"#;
+        let refused = r#"{"schema":72,"component":"engine","utc_ms":2,"seq":1,"stage":"route_refused","data":{"to":"C:/Users/amine"}}"#;
+        let waiting = r#"{"schema":72,"component":"engine","utc_ms":3,"seq":2,"stage":"route_reconnecting","data":{"from":"wifi"}}"#;
+        std::fs::write(&log, format!("{switched}\n{refused}\n{waiting}\n")).unwrap();
+        let rows = super::read_rows(&log);
+        let text = std::fs::read_to_string(super::write_export(&log, &rows).unwrap()).unwrap();
+        let parsed: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(parsed[0]["data"], serde_json::json!({"from":"usb","to":"wifi","switches":1}));
+        assert_eq!(parsed[1]["data"], serde_json::json!({}), "a path is never a route word");
+        assert_eq!(parsed[2]["data"], serde_json::json!({"from":"wifi"}));
+        assert!(!text.contains("amine"));
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
     #[test]
