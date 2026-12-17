@@ -4,12 +4,47 @@ import XCTest
 /// Build 74: the plug indicator shows not connected, USB, Wi-Fi through Companion, SMB or SFTP over SSH.
 @MainActor
 final class ConnectionIndicatorTests: XCTestCase {
-    func testNothingOpenShowsAGreyPlug() {
+    /// Build 75 (NX075-11), Amine's decision: option B, broken chain for not connected.
+    func testNothingConnectedIsAGreyBrokenChainWithNoBadge() {
         let routes = ConnectionIndicator.routes(usbConnected: false, wifiLinkReady: false, paneRoutes: [nil, nil])
         XCTAssertEqual(routes, [])
-        XCTAssertEqual(ConnectionIndicator.symbol(routes), "powerplug")
-        XCTAssertEqual(ConnectionIndicator.tag(routes), "None")
+        XCTAssertEqual(ConnectionIndicator.look(routes), .brokenChain)
+        XCTAssertEqual(ConnectionIndicator.look(routes).tint, .grey)
         XCTAssertEqual(ConnectionIndicator.label(routes), "Not connected")
+    }
+
+    func testEachConnectedCaseIsTheGreenPlugWithItsBadge() {
+        let cases: [([ConnectionRoute], Bool, ConnectionIndicator.Badge)] = [
+            ([.usb], false, .symbol("cable.connector.horizontal")),
+            ([.companionWiFi], false, .symbol("wifi")),
+            ([.companionWiFi], true, .symbol("laptopcomputer.and.iphone")),
+            ([.smb], false, .symbol("network")),
+            ([.sftp], false, .symbol("lock.shield")),
+            ([.usb, .smb], false, .count(2)),
+            ([.usb, .companionWiFi, .smb, .sftp], false, .count(4)),
+        ]
+        for (routes, browsing, badge) in cases {
+            XCTAssertEqual(ConnectionIndicator.look(routes, pcBrowsing: browsing), .plug(badge, .green), "\(routes)")
+        }
+        XCTAssertEqual(ConnectionIndicator.baseSymbol, "powerplug")
+    }
+
+    func testACableWithoutCompanionIsTheAmberPlugWithTheCableBadge() {
+        XCTAssertTrue(ConnectionIndicator.cableOnly(usbModeOn: true, companionLinked: false, powerConnected: true))
+        XCTAssertFalse(ConnectionIndicator.cableOnly(usbModeOn: false, companionLinked: false, powerConnected: true))
+        XCTAssertFalse(ConnectionIndicator.cableOnly(usbModeOn: true, companionLinked: true, powerConnected: true))
+        XCTAssertFalse(ConnectionIndicator.cableOnly(usbModeOn: true, companionLinked: false, powerConnected: false))
+
+        XCTAssertEqual(ConnectionIndicator.look([], cableOnly: true), .plug(.symbol("cable.connector.horizontal"), .amber))
+        XCTAssertEqual(ConnectionIndicator.label([], cableOnly: true), "Cable in, PC Companion not linked")
+        // A route that is up wins over the cable-only state.
+        XCTAssertEqual(ConnectionIndicator.look([.smb], cableOnly: true), .plug(.symbol("network"), .green))
+    }
+
+    func testTheBrokenChainIsATemplateImage() {
+        XCTAssertEqual(BrokenChainIcon.image.renderingMode, .alwaysTemplate)
+        XCTAssertEqual(BrokenChainIcon.image.size, CGSize(width: 24, height: 24))
+        XCTAssertFalse(BrokenChainIcon.path().isEmpty)
     }
 
     func testEachOfTheFourRoutesShowsItsOwnIconAndWord() {

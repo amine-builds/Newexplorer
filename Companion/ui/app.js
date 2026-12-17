@@ -1902,8 +1902,17 @@ $("#segConn", sp).addEventListener("change", () => settingsTab("conn"));
 $("#segAbout", sp).addEventListener("change", () => settingsTab("about"));
 // Build 67: where companion.log is, and a button that opens its folder with the file selected.
 $("#abExport", sp).addEventListener("click", async () => {
-  try { await api("/_nx_ui/pc/export-logs",{method:"POST"}); toast("ok","Diagnostics saved. Review the selected file before sharing."); }
+  // Build 75 (NX075-11): one export at a time, and the answer says whether any records were saved.
+  const btn = $("#abExport", sp);
+  if (btn.disabled) return;
+  btn.disabled = true;
+  try {
+    const r = await api("/_nx_ui/pc/export-logs",{method:"POST"});
+    if (r && r.records === 0) toast("ok","No diagnostic records yet. An empty file was saved and selected.");
+    else toast("ok","Diagnostics saved. Review the selected file before sharing.");
+  }
   catch(e) { fail(e,"Could not export diagnostics"); }
+  finally { btn.disabled = false; }
 });
 $("#abLogs", sp).addEventListener("click", async () => {
   try { await api("/_nx_ui/pc/open-logs", { method: "POST" }); }

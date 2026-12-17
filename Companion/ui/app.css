@@ -513,6 +513,11 @@ html.noanim *,html.noanim *::before,html.noanim *::after{transition:none!importa
 .qr{width:180px;height:180px;border-radius:18px;background:#fff;padding:10px;box-shadow:inset 0 0 0 1px rgba(18,34,59,.06)}
 .qr img{width:100%;height:100%}
 .path{font-size:13px;color:#485c76;word-break:break-all}
+/* Build 75 (NX075-11): the Log file row's two buttons sit together beside the path and wrap below it when narrow. */
+.logacts{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+.logacts .btn{height:38px;white-space:nowrap}
+html.compact .logacts .btn{height:30px}
+@media (max-width:720px){.mrow:has(.logacts){grid-template-columns:minmax(0,1fr)}.logacts{justify-content:flex-start}}
 
 /* build 56: the sidebar pill shows a running transfer */
 .pill-tr{position:relative;overflow:hidden;cursor:pointer;background:rgba(0,122,255,.09)!important;color:#0a4fa8!important}

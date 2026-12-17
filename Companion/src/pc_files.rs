@@ -1556,8 +1556,9 @@ pub fn route(head: &HttpRequestHead, body: &[u8], jobs: &SharedJobs) -> Reply {
         }
         // Build 67: Settings > About shows where companion.log is and opens its folder.
         ("GET", "log-path") => Reply::json(json!({ "path": crate::nxlog::path().display().to_string() })),
+        // Build 75 (NX075-11): the answer says how many records were saved, so the window can tell an empty export apart.
         ("POST", "export-logs") => match crate::nxlog::export() {
-            Ok(file) => ok(open_item(&file, true)),
+            Ok((file, records)) => ok(open_item(&file, true).map(|_| json!({ "ok": true, "records": records }))),
             Err(e) => io_reply(e,"Cannot export diagnostics"),
         },
         ("POST", "open-logs") => {

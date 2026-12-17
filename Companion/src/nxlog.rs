@@ -172,21 +172,28 @@ pub fn export_text() -> std::io::Result<String> {
     Ok(text)
 }
 
-pub fn export() -> std::io::Result<PathBuf> {
+/// Build 75 (NX075-11): Settings > About > Log file > Export diagnostics. Writes the cleaned records to
+/// `NewExplorer-Diagnostics.jsonl` beside the log and returns it with the record count. With nothing saved
+/// yet the file is still written, empty, so the export never fails just for being early.
+pub fn export() -> std::io::Result<(PathBuf, usize)> {
     let rows = rows()?;
-    if rows.is_empty() { return Err(std::io::Error::other("No current diagnostic records available.")); }
     let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let file=path();
-    let result = file.with_file_name("NewExplorer-Diagnostics.jsonl");
-    let stage = file.with_file_name(format!(".diag-{}",crate::crypto::generate_hex_id()?));
-    let mut out=std::fs::File::create_new(&stage)?;
-    let written=(|| {
-        for r in rows { writeln!(out,"{r}")?; }
+    let file = write_export(&path(), &rows)?;
+    Ok((file, rows.len()))
+}
+
+/// Writes through a staged file and a rename, so a failed export leaves neither a partial report nor the stage.
+fn write_export(log: &std::path::Path, rows: &[String]) -> std::io::Result<PathBuf> {
+    let result = log.with_file_name("NewExplorer-Diagnostics.jsonl");
+    let stage = log.with_file_name(format!(".diag-{}", crate::crypto::generate_hex_id()?));
+    let written = (|| {
+        let mut out = std::fs::File::create_new(&stage)?;
+        for r in rows { writeln!(out, "{r}")?; }
         out.sync_all()?;
         drop(out);
-        fs::rename(&stage,&result)
+        fs::rename(&stage, &result)
     })();
-    if written.is_err() { let _=fs::remove_file(stage); }
+    if written.is_err() { let _ = fs::remove_file(&stage); }
     written?;
     Ok(result)
 }
@@ -266,6 +273,40 @@ mod tests {
         assert!(super::clean_line(r#"{"schema":72,"component":"iphone","utc_ms":5,"seq":1}"#).is_none());
         assert!(!super::safe_text("bound to 192.168.1.20:8443"));
         assert!(super::safe_text("PIN check over USB: accepted in 12 ms"));
+    }
+
+    /// Build 75 (NX075-11): the Settings export keeps the route words and drops paths, user names,
+    /// addresses and secrets, with records and with none.
+    #[test]
+    fn b75_settings_export_keeps_routes_and_drops_private_text() {
+        let dir = std::env::temp_dir().join(crate::crypto::generate_hex_id().unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("companion.log");
+
+        // No records yet: a valid, empty report and no staged file left behind.
+        let empty = super::read_rows(&log);
+        let file = super::write_export(&log, &empty).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+
+        let usb = r#"{"schema":72,"component":"engine","utc_ms":1,"seq":0,"stage":"route_switch","data":{"transport":"usb","item":1,"host":"amine-pc"}}"#;
+        let wifi = r#"{"schema":72,"component":"window","utc_ms":2,"seq":1,"stage":"route_switch","data":{"transport":"wifi","code":2,"ip":"192.168.1.20"}}"#;
+        let leaky = r#"{"schema":72,"component":"engine","utc_ms":3,"seq":2,"stage":"pin","user":"amine","token":"abc","data":{"detail":"saved C:/Users/amine/photo.jpg","password":"hunter2","transport":"C:/x"}}"#;
+        std::fs::write(&log, format!("{usb}\n{leaky}\nC:/Users/amine/secret.txt\n")).unwrap();
+        std::fs::write(dir.join("window.log"), format!("{wifi}\n")).unwrap();
+        let rows = super::read_rows(&log);
+        let file = super::write_export(&log, &rows).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        let parsed: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0]["data"]["transport"], "usb");
+        assert_eq!(parsed[1]["data"]["transport"], "wifi");
+        for private in ["amine", "192.168", "hunter2", "C:", "Users", "token", "password", "secret"] {
+            assert!(!text.contains(private), "{private} leaked: {text}");
+        }
+        let staged = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".diag-")).count();
+        assert_eq!(staged, 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

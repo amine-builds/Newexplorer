@@ -40,6 +40,18 @@ final class LocationChoiceTests: XCTestCase {
         XCTAssertTrue(waitUntilHittable(app.images["connection-status"]), app.debugDescription)
     }
 
+    /// Build 75 (NX075-11): the diagnostics report can be shared from each pane's 3-dot menu.
+    func testPaneMenuOffersTheDiagnosticsReport() {
+        let app = XCUIApplication()
+        app.launch()
+        let options = app.buttons.matching(NSPredicate(format: "label == %@", "Pane options")).firstMatch
+        XCTAssertTrue(options.waitForExistence(timeout: 15), app.debugDescription)
+        options.tap()
+        let export = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "pane-export-diagnostics-")).firstMatch
+        XCTAssertTrue(export.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertEqual(export.label, "Share diagnostics report…")
+    }
+
     private func waitUntilHittable(_ element: XCUIElement, timeout: TimeInterval = 5) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         repeat {

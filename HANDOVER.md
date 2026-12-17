@@ -1,5 +1,28 @@
 # NewExplorer handover
 
+## 2.0.75 development on dev/build75
+
+Made from `dev/build74` at `b9d938ce3d6730cc1399e0a8d4ed51514b5cc2e8` on Amine's word (17 Dec 2026), following Neon's Build 75 brief. `main` stays at `v2.0.71`. Held locally for Neon's review: not pushed, no PR, no CI.
+
+### Connection indicator and diagnostics export (NX075-11)
+
+Icon: Amine's decision, option B with a broken chain for not connected. The plug is shown only when something is connected, with a small round badge in its bottom corner for the route, and no word beside it. The brief's "Option A" wording is superseded by Amine's own words on 17 Dec 2026.
+
+| Case | Icon | Badge | Colour | VoiceOver label |
+| --- | --- | --- | --- | --- |
+| Nothing connected | broken chain (drawn, `BrokenChainIcon`) | none | grey (secondary) | Not connected |
+| USB Cable Mode on, a cable in, PC Companion not linked | `powerplug` | `cable.connector.horizontal` | amber (orange) | Cable in, PC Companion not linked |
+| USB with Companion | `powerplug` | `cable.connector.horizontal` | green | Connected: USB (to PC name) |
+| Wi-Fi through Companion | `powerplug` | `wifi` | green | Connected: Wi-Fi through Companion to PC name |
+| PC browsing this iPhone (only route Wi-Fi through Companion) | `powerplug` | `laptopcomputer.and.iphone` | green | Connected: Wi-Fi through Companion, PC name is browsing this iPhone |
+| Wi-Fi through SMB | `powerplug` | `network` | green | Connected: Wi-Fi through SMB |
+| SFTP over SSH | `powerplug` | `lock.shield` | green | Connected: SFTP over SSH |
+| Two or more links at once | `powerplug` | the number (2 to 9, then 9+) | green | Connected: each route in order |
+
+The icon stays one accessible image with the identifier `connection-status`. The PC Connection sheet's own status icon is unchanged. Limit: iOS can't tell a PC cable from a charger, so the amber state shows for any power cable while USB Cable Mode is on and the PC isn't linked. The broken chain is drawn in code because no broken-chain SF Symbol can be relied on for iOS 18.
+
+Diagnostics export: "Share diagnostics report…" is now also in each pane's 3-dot menu (`pane-export-diagnostics-A`/`-B`), the same ZIP as the gear menu, which keeps `export-diagnostics`. On the PC, Settings > About > Log file keeps Export diagnostics beside the log path and Open log folder, in a button group that wraps below the path in a narrow window and follows Compact sizes. With no records yet it saves an empty `NewExplorer-Diagnostics.jsonl` and says so, instead of an error. The export keeps `transport` (`usb`, `wifi`) and drops paths, user names, host names, addresses and secrets (`b75_settings_export_keeps_routes_and_drops_private_text`).
+
 ## 2.0.74 development on dev/build74
 
 Made from `dev/build73` at `0d981d6` on Amine's word (Build 73 is still unmerged). Claude took the Build 74 lead from ChatGPT on 17 Dec 2026 and kept the earlier work as submitted:

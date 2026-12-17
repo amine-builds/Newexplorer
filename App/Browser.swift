@@ -903,6 +903,20 @@ struct ExplorerView: View {
         }
     }
 
+    /// Build 75 (NX075-11): USB Cable Mode is on and a power cable is in, but the PC Companion isn't linked.
+    /// Battery monitoring is on only while USB Cable Mode runs. iOS can't tell a PC from a charger.
+    private func cableInWithoutCompanion() -> Bool {
+        let device = UIDevice.current
+        guard usbBridge.isRunning else {
+            if device.isBatteryMonitoringEnabled { device.isBatteryMonitoringEnabled = false }
+            return false
+        }
+        if !device.isBatteryMonitoringEnabled { device.isBatteryMonitoringEnabled = true }
+        let powered = device.batteryState == .charging || device.batteryState == .full
+        return ConnectionIndicator.cableOnly(usbModeOn: true, companionLinked: usbBridge.connectedPeer != nil,
+                                             powerConnected: powered)
+    }
+
     private func connectionRoutes() -> [ConnectionRoute] {
         let panes: [Pane] = [first, second] + tabs.entries.map(\.pane)
         return ConnectionIndicator.routes(usbConnected: usbBridge.connectedPeer != nil,
@@ -924,7 +938,8 @@ struct ExplorerView: View {
                     TimelineView(.periodic(from: .now, by: 3)) { context in
                         let browsing = usbBridge.lastActivity.map { context.date.timeIntervalSince($0) < 8 } ?? false
                         ConnectionIndicatorBadge(routes: connectionRoutes(), pcBrowsing: browsing,
-                                                 usbPeer: usbBridge.connectedPeer?.pcName, wifiPC: usbBridge.wifiLinkPCName)
+                                                 usbPeer: usbBridge.connectedPeer?.pcName, wifiPC: usbBridge.wifiLinkPCName,
+                                                 cableOnly: cableInWithoutCompanion())
                     }
                     Button { tabMode.toggle() } label: {
                         Image(systemName: tabMode ? "rectangle.split.1x2" : "rectangle.on.rectangle")
@@ -1282,6 +1297,7 @@ struct ExplorerView: View {
                             webdavSpeed = WebDAVSpeedRequest(session: session, path: path)
                         },
                         openUSB: { showingUSB = true },
+                        shareDiagnostics: { shareDiagnosticsReport() },
                         renameAlias: { request in
                             pendingFolderAliases.append(request)
                             presentFolderAliases()
@@ -1821,6 +1837,8 @@ struct PaneView: View {
     let testSpeed: (Share, String) -> Void
     let testWebDAVSpeed: (WebDAVSession, String) -> Void
     let openUSB: () -> Void
+    /// Build 75 (NX075-11): the same diagnostics report as the gear menu, from this pane's 3-dot menu.
+    let shareDiagnostics: () -> Void
     let renameAlias: (FolderAliasRequest) -> Void
     let pick: (FilesPickerMode) -> Void
     // true for Cut, false for Copy.
@@ -2311,6 +2329,9 @@ struct PaneView: View {
                     if local || currentPlace != nil {
                         Button("Find duplicates and empty folders", systemImage: "magnifyingglass") { scan() }
                     }
+                    Divider()
+                    Button("Share diagnostics report…", systemImage: "stethoscope") { shareDiagnostics() }
+                        .accessibilityIdentifier("pane-export-diagnostics-" + label)
                 } label: { Image(systemName: "ellipsis.circle") }.accessibilityLabel("Pane options")
             }.padding(.horizontal, 10).padding(.vertical, 8)
             .background(Seaglass.accent.opacity(0.055))
