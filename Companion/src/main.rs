@@ -388,6 +388,7 @@ fn main() {
         self_update: self_update_target.clone(),
         tls: tls.clone(),
         phone_tunnels: phone_tunnels.clone(),
+        peer_id: tls::peer_id(tls.as_deref(), &tls::default_dir(&cfg_path)),
     };
 
     let dav_port = port.unwrap_or(app_cfg.lan_port);

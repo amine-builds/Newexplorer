@@ -14,7 +14,7 @@ use crate::crypto::{base64_decode, constant_time_eq, generate_hex_id, Sha256};
 use crate::fs_ops::{
     copy_item, create_dir, is_revision, list_directory, measure_directory, move_item_expecting,
     mtime_epoch, normalize_logical_path, remove_item, publish_file, resolve_jailed_path,
-    resource_stamp, search_files,
+    resource_stamp, search_files, stable_root_id,
     sha256_file, stat_entry, FsError, UploadManager, DEFAULT_UPLOAD_CHUNK_SIZE,
 };
 use crate::protocol::{
@@ -104,6 +104,8 @@ pub struct ServerConfig {
     pub tls: Option<Arc<CompanionTls>>,
     /// Connections the iPhone leaves here so the dashboard can reach it over Wi-Fi.
     pub phone_tunnels: SharedPhoneTunnels,
+    /// Build 75 (NX075-03): who this Companion is (`tls::peer_id`). Empty: not offered.
+    pub peer_id: String,
 }
 
 impl ServerConfig {
@@ -633,6 +635,7 @@ fn dispatch_request(
         "OPTIONS" => {
             let _ = read_small_body(reader, head);
             let root_stamp = resource_stamp(&config.current_root(),None);
+            let root_id = stable_root_id(&config.current_root());
             let capabilities = config.feature_list().join(",");
             let mut extra: Vec<(&str, &str)> = vec![
                 ("DAV", "1, 2"),
@@ -648,6 +651,11 @@ fn dispatch_request(
                 extra.push(("X-NX-Root", root_stamp.as_str()));
                 extra.push(("X-NewExplorer-Version", COMPANION_VERSION));
                 extra.push(("X-NewExplorer-Capabilities", capabilities.as_str()));
+                // Build 75 (NX075-03): stable ids beside the per-process X-NX-Root stamp.
+                if !config.peer_id.is_empty() {
+                    extra.push(("X-NX-Peer-Id", config.peer_id.as_str()));
+                }
+                extra.push(("X-NX-Root-Id", root_id.as_str()));
             }
             write_simple_response(writer, 200, "OK", "text/plain", b"", keep_alive, &extra)?;
             Ok((keep_alive, 0))
@@ -796,10 +804,12 @@ fn handle_fast_api(
             .collect::<Vec<_>>()
             .join(",");
         let body = format!(
-            "{{\"protocol\":1,\"version\":{},\"hostname\":{},\"root_name\":{},\"max_streams\":{},\"chunk_size\":{},\"features\":[{}]}}",
+            "{{\"protocol\":1,\"version\":{},\"hostname\":{},\"root_name\":{},\"peer_id\":{},\"root_id\":{},\"max_streams\":{},\"chunk_size\":{},\"features\":[{}]}}",
             json_escape(COMPANION_VERSION),
             json_escape(&config.hostname),
             json_escape(&config.current_root_name()),
+            if config.peer_id.is_empty() { "null".to_string() } else { json_escape(&config.peer_id) },
+            json_escape(&stable_root_id(&config.current_root())),
             config.max_streams,
             DEFAULT_UPLOAD_CHUNK_SIZE,
             features
@@ -1886,6 +1896,7 @@ mod tests {
             self_update: None,
             tls: None,
             phone_tunnels: Default::default(),
+            peer_id: String::new(),
         };
         let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap().with_connection_limit(1);
         let addr = server.local_addr();
@@ -1929,6 +1940,105 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn b75_ask(addr: SocketAddr, request: &str) -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(request.as_bytes()).unwrap();
+        let mut text = String::new();
+        let _ = s.read_to_string(&mut text);
+        text
+    }
+
+    fn b75_header(reply: &str, name: &str) -> Option<String> {
+        reply.split("\r\n\r\n").next().unwrap_or("").lines()
+            .find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()))
+    }
+
+    fn b75_serve(root: &std::path::Path, peer_id: &str) -> (SocketAddr, Arc<AtomicBool>, Arc<RwLock<PathBuf>>) {
+        let shared = Arc::new(RwLock::new(root.to_path_buf()));
+        let cfg = ServerConfig {
+            phone_transfers: Default::default(),
+            root: shared.clone(),
+            hostname: "SAME-NAME-PC".to_string(),
+            auth: AuthMode::Anonymous,
+            fast_extensions: true,
+            max_streams: 4,
+            lan_enabled: Arc::new(AtomicBool::new(true)),
+            thumbnails: false,
+            self_update: None,
+            tls: None,
+            phone_tunnels: Default::default(),
+            peer_id: peer_id.to_string(),
+        };
+        let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap();
+        let addr = server.local_addr();
+        let flag = server.shutdown_handle();
+        thread::spawn(move || { let _ = server.serve(); });
+        (addr, flag, shared)
+    }
+
+    /// Build 75 (NX075-03): the PC's id is its certificate's SHA-256 and survives a restart; the folder's id
+    /// survives a restart and changes with the folder; both are in OPTIONS and /caps beside X-NX-Root.
+    #[test]
+    fn b75_peer_and_root_ids_are_stable_and_offered() {
+        let base = std::env::temp_dir().join(format!("nx-b75-peer-{}", generate_hex_id().unwrap()));
+        let conf = base.join("conf");
+        let folder_a = base.join("A");
+        let folder_b = base.join("B");
+        fs::create_dir_all(&folder_a).unwrap();
+        fs::create_dir_all(&folder_b).unwrap();
+
+        let tls = CompanionTls::load_or_create(&conf).unwrap();
+        let peer = crate::tls::peer_id(Some(&tls), &conf);
+        assert_eq!(peer.len(), 64);
+        assert!(peer.bytes().all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b)), "{peer}");
+        assert_eq!(peer, tls.fingerprint().replace(':', ""), "the iPhone's pin without colons");
+        let again = CompanionTls::load_or_create(&conf).unwrap();
+        assert_eq!(crate::tls::peer_id(Some(&again), &conf), peer, "same certificate after a restart");
+
+        // No HTTPS: a kept random id, the same after a restart, never the certificate's.
+        let plain = crate::tls::peer_id(None, &base.join("plain"));
+        assert_eq!(plain.len(), 64);
+        assert_eq!(crate::tls::peer_id(None, &base.join("plain")), plain);
+        assert_ne!(plain, peer);
+
+        let (addr, flag, shared) = b75_serve(&folder_a, &peer);
+        let options = b75_ask(addr, "OPTIONS / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        assert_eq!(b75_header(&options, "X-NX-Peer-Id").as_deref(), Some(peer.as_str()), "{options}");
+        let root_a = b75_header(&options, "X-NX-Root-Id").expect("root id");
+        assert_eq!(root_a.len(), 64);
+        assert!(b75_header(&options, "X-NX-Root").is_some(), "the old stamp stays");
+        let caps = b75_ask(addr, "GET /_nx/v1/caps HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        let body: serde_json::Value = serde_json::from_str(caps.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["peer_id"], peer.as_str());
+        assert_eq!(body["root_id"], root_a.as_str());
+
+        // The user picks another folder: another id.
+        *shared.write().unwrap() = folder_b.clone();
+        let options_b = b75_ask(addr, "OPTIONS / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        let root_b = b75_header(&options_b, "X-NX-Root-Id").unwrap();
+        assert_ne!(root_b, root_a);
+        flag.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+
+        // A restarted Companion on the first folder: the same ids as before.
+        let (addr2, flag2, _) = b75_serve(&folder_a, &peer);
+        let restarted = b75_ask(addr2, "OPTIONS / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        assert_eq!(b75_header(&restarted, "X-NX-Root-Id").as_deref(), Some(root_a.as_str()));
+        assert_eq!(b75_header(&restarted, "X-NX-Peer-Id").as_deref(), Some(peer.as_str()));
+        assert_eq!(stable_root_id(&folder_a.join(".").join("..").join("A")), root_a, "one folder, one id");
+        flag2.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr2);
+
+        // An older-style Companion with no id leaves the header out (the iPhone treats it as old).
+        let (addr3, flag3, _) = b75_serve(&folder_a, "");
+        let none = b75_ask(addr3, "OPTIONS / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        assert!(b75_header(&none, "X-NX-Peer-Id").is_none());
+        flag3.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr3);
+        let _ = fs::remove_dir_all(&base);
+    }
+
     fn start_configured_server(
         bind: &str,
         auth: AuthMode,
@@ -1961,6 +2071,7 @@ mod tests {
             self_update,
             tls,
             phone_tunnels: Default::default(),
+            peer_id: String::new(),
         };
         let server = CompanionServer::bind(bind, cfg).unwrap();
         let addr = server.local_addr();
@@ -2074,6 +2185,7 @@ mod tests {
                 self_update: None,
                 tls: Some(tls),
                 phone_tunnels: tunnels.clone(),
+                peer_id: String::new(),
             },
         )
         .unwrap();

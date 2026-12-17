@@ -136,11 +136,22 @@ struct OperationScope: Codable, Hashable {
         OperationScope(kind: "smb", host: server.host.lowercased(), port: 0, user: server.user.lowercased(),
                        path: server.name.lowercased() + ":" + Share.pathKey(path))
     }
-    /// The server, its shared root (a Companion's root stamp) and the folder, so a record is only ever
-    /// settled against the same PC folder it was made in.
+    /// The server, its shared root and the folder, so a record is only ever settled against the same PC
+    /// folder it was made in.
     static func webDAV(_ session: WebDAVSession, _ path: String) -> OperationScope {
-        OperationScope(kind: "webdav", host: session.baseURLString.lowercased(), port: 0,
-                       user: session.capabilities.rootStamp ?? "", path: WebDAVSession.normalizePath(path))
+        webDAV(baseURLString: session.baseURLString, capabilities: session.capabilities, path: path)
+    }
+
+    /// Build 75 (NX075-03): a Companion that gives its peer and root ids is known by them, so a record
+    /// made over the cable is found over Wi-Fi, after a restart or on a new port, and never on another PC
+    /// or folder. Plain WebDAV keeps its address; an older Companion keeps Build 74's address and root stamp.
+    static func webDAV(baseURLString: String, capabilities caps: WebDAVCapabilities, path: String) -> OperationScope {
+        let folder = WebDAVSession.normalizePath(path)
+        if caps.isCompanion, let peer = CompanionPeer.normalized(caps.peerID), let root = CompanionPeer.normalized(caps.rootID) {
+            return OperationScope(kind: "webdav", host: "nx-peer:" + peer, port: 0, user: root, path: folder)
+        }
+        return OperationScope(kind: "webdav", host: baseURLString.lowercased(), port: 0,
+                              user: caps.isCompanion ? (caps.rootStamp ?? "") : "", path: folder)
     }
     var localURL: URL? {
         guard kind == "local" else { return nil }

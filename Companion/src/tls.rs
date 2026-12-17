@@ -17,6 +17,7 @@ use crate::crypto::Sha256;
 
 const CERT_FILE: &str = "companion-tls-cert.der";
 const KEY_FILE: &str = "companion-tls-key.der";
+const PEER_ID_FILE: &str = "peer-id.txt";
 
 /// The first byte of a TLS connection (a handshake record).
 pub(crate) const TLS_HANDSHAKE: u8 = 0x16;
@@ -69,6 +70,12 @@ impl CompanionTls {
         &self.fingerprint
     }
 
+    /// Build 75 (NX075-03): the certificate's SHA-256 as 64 upper-case hex digits, the iPhone's pin
+    /// without its colons. The iPhone matches it to the PC it trusts, never the PC's name.
+    pub fn peer_id(&self) -> String {
+        self.fingerprint.replace(':', "")
+    }
+
     pub(crate) fn accept(&self, stream: TcpStream) -> io::Result<Conn> {
         let conn = ServerConnection::new(self.config.clone())
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
@@ -79,6 +86,32 @@ impl CompanionTls {
 /// The folder the certificate is kept in: next to the settings file.
 pub fn default_dir(config_path: &Path) -> PathBuf {
     config_path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Build 75 (NX075-03): who this Companion is. With HTTPS it is the certificate's SHA-256. Without it
+/// (Wi-Fi sharing is then off) a random id kept in `peer-id.txt` beside the settings, which can never
+/// match a pin, so it is never taken for a PC trusted over Wi-Fi. Empty when neither can be had: the
+/// iPhone then treats this Companion as an older one and never switches routes with it.
+pub fn peer_id(tls: Option<&CompanionTls>, dir: &Path) -> String {
+    if let Some(t) = tls {
+        return t.peer_id();
+    }
+    let path = dir.join(PEER_ID_FILE);
+    if let Ok(text) = fs::read_to_string(&path) {
+        let id = text.trim().to_ascii_uppercase();
+        if id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return id;
+        }
+    }
+    let mut raw = [0u8; 32];
+    if crate::crypto::fill_random(&mut raw).is_err() {
+        return String::new();
+    }
+    let id = crate::crypto::to_hex(&raw).to_ascii_uppercase();
+    if fs::create_dir_all(dir).and_then(|_| fs::write(&path, &id)).is_err() {
+        return String::new();
+    }
+    id
 }
 
 pub(crate) fn fingerprint(der: &[u8]) -> String {

@@ -162,6 +162,8 @@ pub(crate) const VISITOR_GRACE: Duration = Duration::from_secs(40);
 /// An iPhone that can be reached over Wi-Fi now.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PresentPhone {
+    /// Build 75 (NX075-03): the iPhone's own id (`X-NX-Phone-Id`), the same one it gives over the cable.
+    pub id: String,
     pub name: String,
     pub version: String,
 }
@@ -249,10 +251,10 @@ impl PhoneTunnels {
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner
             .phones
-            .values()
-            .filter(|p| p.idle > 0 || p.busy > 0 || p.last_seen.elapsed() < PRESENT_GRACE)
-            .max_by_key(|p| p.last_seen)
-            .map(|p| PresentPhone { name: p.name.clone(), version: p.version.clone() })
+            .iter()
+            .filter(|(_, p)| p.idle > 0 || p.busy > 0 || p.last_seen.elapsed() < PRESENT_GRACE)
+            .max_by_key(|(_, p)| p.last_seen)
+            .map(|(id, p)| PresentPhone { id: id.clone(), name: p.name.clone(), version: p.version.clone() })
     }
 
     /// How many iPhones are connected over Wi-Fi.

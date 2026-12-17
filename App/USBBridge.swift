@@ -762,6 +762,18 @@ enum USBPhotoVersion {
     }
 }
 
+/// Build 75 (NX075-03): what `/_nx_usb/ping` and `/_nx_usb/caps` say about this iPhone.
+enum USBPhoneIdentity {
+    static func payload(version: String, phoneID: String, epoch: String,
+                        features: [String], asList: Bool) -> [String: Any] {
+        var payload: [String: Any] = ["app": "NewExplorer", "version": version, "requires_pin": true,
+                                      "server_epoch": epoch]
+        if !phoneID.isEmpty { payload["phone_id"] = phoneID }
+        payload["features"] = asList ? features as Any : features.joined(separator: ",") as Any
+        return payload
+    }
+}
+
 private final class USBHTTPServer: @unchecked Sendable {
     private let uploadLock = NSLock()
     private var uploads: [String: USBIncomingUpload] = [:]
@@ -780,12 +792,22 @@ private final class USBHTTPServer: @unchecked Sendable {
 
     private(set) var port: UInt16 = 0
 
+    /// Build 75 (NX075-03): this iPhone's own id, the same one it sends over Wi-Fi (`X-NX-Phone-Id`).
+    let phoneID: String
+    /// Build 75 (NX075-03): new each time the server starts, so the PC knows an upload it began here is gone.
+    private var epoch = UUID().uuidString
+    var serverEpoch: String { lock.withLock { epoch } }
+    /// Build 75: what this iPhone's server offers. Each Build 75 item adds its word when it is in place.
+    static let features: [String] = []
+
     init(pin: String,
+         phoneID: String = "",
          paneProvider: @escaping @MainActor () -> [USBPaneFolderSnapshot],
          onActivity: @escaping @Sendable () -> Void,
          onPinRotated: @escaping @Sendable (String) -> Void,
          onTransferStatus: @escaping @Sendable (USBPCTransferSnapshot) -> Void) {
         self.pin = pin
+        self.phoneID = phoneID
         self.paneProvider = paneProvider
         self.onActivity = onActivity
         self.onPinRotated = onPinRotated
@@ -827,6 +849,7 @@ private final class USBHTTPServer: @unchecked Sendable {
             running = true
             exitSem = sem
             port = actualPort
+            epoch = UUID().uuidString
         }
         Thread.detachNewThread { [weak self] in
             defer {
@@ -895,10 +918,13 @@ private final class USBHTTPServer: @unchecked Sendable {
     private func serve(_ fd: Int32, req: ParsedHTTPRequest) {
 
         // 1. Unauthenticated minimal health probe (reveals zero user data).
-        if req.method == "GET" && req.path == "/_nx_usb/ping" {
-            let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.74"
-            let payload: [String: Any] = ["app": "NewExplorer", "version": ver, "requires_pin": true]
-            sendJSON(fd: fd, status: 200, object: payload)
+        // Build 75 (NX075-03): it also says which iPhone this is (a random id made by this app, on a server
+        // that only listens on the iPhone itself) and what it offers. In the ping `features` is text, so
+        // a Build 74 Companion's flat reader still finds the version; `/_nx_usb/caps` gives a list.
+        if req.method == "GET" && (req.path == "/_nx_usb/ping" || req.path == "/_nx_usb/caps") {
+            sendJSON(fd: fd, status: 200, object: USBPhoneIdentity.payload(
+                version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.75",
+                phoneID: phoneID, epoch: serverEpoch, features: Self.features, asList: req.path == "/_nx_usb/caps"))
             return
         }
 
@@ -2345,7 +2371,7 @@ final class USBBridgeService: ObservableObject {
         let gen = httpGeneration
         let pin = Self.generateSixDigitPin()
 
-        let http = USBHTTPServer(pin: pin, paneProvider: { [weak self] in
+        let http = USBHTTPServer(pin: pin, phoneID: PhoneWiFiLinkIdentity.current().id, paneProvider: { [weak self] in
             self?.paneProvider() ?? []
         }, onActivity: { [weak self] in
             Task { @MainActor [weak self] in
@@ -2587,17 +2613,16 @@ final class USBBridgeService: ObservableObject {
     }
 
     /// Build 58: a trusted PC on the cable gets this iPhone's key, so its dashboard needs no PIN.
-    /// The PC is matched by name (the saved PC's title holds the PC's name), or it's the only trusted PC.
+    /// Build 75 (NX075-03): the PC is the saved PC whose pinned certificate is the Companion's peer id.
+    /// Only a Companion that gives no peer id is matched by name, or as the only trusted PC.
     func sendTrustKeyOverUSB() async {
         guard let peer = connectedPeer else { return }
         TrustedPCs.shared.migrateOnce(SavedWebDAVServers.shared.all)
         let trusted = wifiLinkCandidates.filter { TrustedPCs.shared.isTrusted($0) }
-        let name = peer.pcName.lowercased()
-        let match = trusted.first { $0.title.lowercased().contains(name) || name.contains($0.title.lowercased()) }
-            ?? (trusted.count == 1 ? trusted.first : nil)
-        guard let server = match, let key = TrustedPCs.shared.key(for: server),
-              let session = try? await makeUSBWebDAVSession() else { return }
+        guard !trusted.isEmpty, let session = try? await makeUSBWebDAVSession() else { return }
         defer { session.disconnect() }
+        guard let server = CompanionPeer.trustedMatch(peerID: session.capabilities.peerID, pcName: peer.pcName, trusted: trusted),
+              let key = TrustedPCs.shared.key(for: server) else { return }
         do {
             try await session.sendPhoneKey(key, identity: .current())
         } catch {

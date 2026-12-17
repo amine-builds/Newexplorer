@@ -52,6 +52,49 @@ pub struct UsbStatusSnapshot {
     pub iphone_version: Option<String>,
     /// How the dashboard reaches the iPhone when connected: "usb" or "wifi".
     pub link: &'static str,
+    /// Build 75 (NX075-03): who the iPhone app is and what it offers, from `/_nx_usb/ping`.
+    #[allow(dead_code)] // TEMP-NX075-03: read by the senders in NX075-04/05.
+    pub phone: PhoneCaps,
+}
+
+/// Build 75 (NX075-03): what the iPhone app says about itself. An older app sends none of it, and
+/// the PC then never moves a transfer between the cable and Wi-Fi.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PhoneCaps {
+    /// The iPhone's own id, the same one it sends over Wi-Fi (`X-NX-Phone-Id`).
+    pub phone_id: Option<String>,
+    /// New each time the iPhone's server starts: an upload it was holding is gone after a change.
+    pub server_epoch: Option<String>,
+    pub features: Vec<String>,
+}
+
+impl PhoneCaps {
+    /// Reads `/_nx_usb/ping` or `/_nx_usb/caps`. `features` may be a list or a comma-separated text
+    /// (the ping keeps it as text so a Build 74 Companion still reads the version).
+    pub fn parse(body: &str) -> (Option<String>, PhoneCaps) {
+        let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(body) else {
+            return (None, PhoneCaps::default());
+        };
+        let word = |key: &str| {
+            obj.get(key).and_then(|v| v.as_str()).map(str::trim)
+                .filter(|v| !v.is_empty() && v.len() <= 128 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+                .map(str::to_string)
+        };
+        let mut features: Vec<String> = match obj.get("features") {
+            Some(serde_json::Value::Array(list)) => list.iter().filter_map(|v| v.as_str()).map(str::to_string).collect(),
+            Some(serde_json::Value::String(text)) => text.split(',').map(str::to_string).collect(),
+            _ => Vec::new(),
+        };
+        features = features.into_iter().map(|f| f.trim().to_ascii_lowercase()).filter(|f| !f.is_empty() && f.len() <= 64).collect();
+        features.dedup();
+        let version = obj.get("version").and_then(|v| v.as_str()).map(str::to_string);
+        (version, PhoneCaps { phone_id: word("phone_id"), server_epoch: word("server_epoch"), features })
+    }
+
+    #[allow(dead_code)] // TEMP-NX075-03: read by the senders in NX075-04/05.
+    pub fn has(&self, feature: &str) -> bool {
+        self.features.iter().any(|f| f == feature)
+    }
 }
 
 impl Default for UsbStatusSnapshot {
@@ -63,6 +106,7 @@ impl Default for UsbStatusSnapshot {
             device_serial: None,
             iphone_version: None,
             link: "usb",
+            phone: PhoneCaps::default(),
         }
     }
 }
@@ -289,7 +333,7 @@ pub fn is_existing_instance_running(ui_port: u16) -> bool {
 
 // MARK: - USB Device Watcher & Reverse Tunnel Pool
 
-fn probe_iphone_ping(transport: &UsbTransport, device_id: u32) -> Option<String> {
+fn probe_iphone_ping(transport: &UsbTransport, device_id: u32) -> Option<(String, PhoneCaps)> {
     let mut s = connect_device_port(transport, device_id, DEFAULT_IPHONE_USB_PORT).ok()?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(4)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(4)));
@@ -303,12 +347,8 @@ fn probe_iphone_ping(transport: &UsbTransport, device_id: u32) -> Option<String>
         return None;
     }
     let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-    if let Some(obj) = parse_flat_json_object(body) {
-        if let Some(JsonVal::Str(ver)) = obj.get("version") {
-            return Some(ver.clone());
-        }
-    }
-    Some("1.0".to_string())
+    let (version, phone) = PhoneCaps::parse(body);
+    Some((version.unwrap_or_else(|| "1.0".to_string()), phone))
 }
 
 fn usb_watcher_loop(
@@ -333,6 +373,7 @@ fn usb_watcher_loop(
                     device_serial: None,
                     iphone_version: None,
                     link: "usb",
+                    phone: PhoneCaps::default(),
                 }
             }
             Err(_) => {
@@ -344,6 +385,7 @@ fn usb_watcher_loop(
                     device_serial: None,
                     iphone_version: None,
                     link: "usb",
+                    phone: PhoneCaps::default(),
                 }
             }
             Ok(devices) if devices.is_empty() => {
@@ -355,13 +397,14 @@ fn usb_watcher_loop(
                     device_serial: None,
                     iphone_version: None,
                     link: "usb",
+                    phone: PhoneCaps::default(),
                 }
             }
             Ok(devices) => {
                 // Prefer the first attached USB device that answers /_nx_usb/ping.
                 let mut found: Option<UsbStatusSnapshot> = None;
                 for dev in &devices {
-                    if let Some(ver) = probe_iphone_ping(&cfg.transport, dev.device_id) {
+                    if let Some((ver, phone)) = probe_iphone_ping(&cfg.transport, dev.device_id) {
                         found = Some(UsbStatusSnapshot {
                             state: "connected".to_string(),
                             detail: format!("NewExplorer {ver} over USB"),
@@ -369,6 +412,7 @@ fn usb_watcher_loop(
                             device_serial: Some(dev.serial.clone()),
                             iphone_version: Some(ver),
                             link: "usb",
+                            phone,
                         });
                         break;
                     }
@@ -394,6 +438,7 @@ fn usb_watcher_loop(
                         device_serial: Some(devices[0].serial.clone()),
                         iphone_version: None,
                         link: "usb",
+                        phone: PhoneCaps::default(),
                     }
                 }
             }
@@ -408,6 +453,7 @@ fn usb_watcher_loop(
                     device_serial: None,
                     iphone_version: Some(phone.version),
                     link: "wifi",
+                    phone: PhoneCaps { phone_id: Some(phone.id), ..PhoneCaps::default() },
                 },
                 None => next,
             }
@@ -2956,6 +3002,33 @@ mod answer_watch_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build 75 (NX075-03): the iPhone's ping. A Build 75 app sends its id, its server's epoch and its
+    /// features as text (a Build 74 Companion's flat reader still finds the version); /caps sends a list.
+    #[test]
+    fn b75_phone_caps_read_from_ping_and_caps() {
+        let ping = r#"{"ok":true,"version":"2.0.75","phone_id":"3F2A-11","server_epoch":"e1","features":"upload-v2,resumable-switch,photo-preview"}"#;
+        let (version, caps) = PhoneCaps::parse(ping);
+        assert_eq!(version.as_deref(), Some("2.0.75"));
+        assert_eq!(caps.phone_id.as_deref(), Some("3F2A-11"));
+        assert_eq!(caps.server_epoch.as_deref(), Some("e1"));
+        assert!(caps.has("upload-v2") && caps.has("resumable-switch") && caps.has("photo-preview"));
+        // The Build 74 reader still reads this ping.
+        assert!(matches!(crate::protocol::parse_flat_json_object(ping).and_then(|o| o.get("version").cloned()),
+                         Some(crate::protocol::JsonVal::Str(v)) if v == "2.0.75"));
+
+        let (_, listed) = PhoneCaps::parse(r#"{"version":"2.0.75","phone_id":"A","features":["Upload-V2"]}"#);
+        assert!(listed.has("upload-v2"));
+
+        // An older iPhone: no id, no features, so no switching.
+        let (old_version, old) = PhoneCaps::parse(r#"{"ok":true,"version":"2.0.74"}"#);
+        assert_eq!(old_version.as_deref(), Some("2.0.74"));
+        assert_eq!(old, PhoneCaps::default());
+        // A strange id is not taken.
+        let (_, odd) = PhoneCaps::parse(r#"{"phone_id":"a b/../c"}"#);
+        assert!(odd.phone_id.is_none());
+        assert_eq!(PhoneCaps::parse("not json"), (None, PhoneCaps::default()));
+    }
     use crate::server::{AuthMode, CompanionServer, ServerConfig};
 
     // Build 74 (NX074-06): USB photo retries.
@@ -3309,6 +3382,7 @@ mod tests {
             self_update: None,
             tls: None,
             phone_tunnels: phone_tunnels.clone(),
+            peer_id: String::new(),
         };
         let dav_srv = CompanionServer::bind("127.0.0.1:0", dav_cfg).unwrap();
         let dav_addr = dav_srv.local_addr();
@@ -3668,6 +3742,7 @@ mod tests {
                 self_update: None,
                 tls: None,
                 phone_tunnels: phone_tunnels.clone(),
+                peer_id: String::new(),
             },
         )
         .unwrap();

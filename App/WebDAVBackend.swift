@@ -140,6 +140,17 @@ struct WebDAVCapabilities: Sendable, Equatable {
     var supportsDestRevision: Bool = false
     /// Build 74: the PC hands its diagnostic records to the iPhone's report (`/_nx/v1/diagnostics`).
     var supportsDiagnostics: Bool = false
+    /// Build 75 (NX075-03): which PC this is: its certificate's SHA-256, 64 upper-case hex digits
+    /// (`X-NX-Peer-Id`). The same over the cable and over Wi-Fi. Nil from an older Companion.
+    var peerID: String? = nil
+    /// Build 75 (NX075-03): which shared folder, the same after a restart (`X-NX-Root-Id`), unlike `rootStamp`.
+    var rootID: String? = nil
+    /// Build 75: the PC can carry on a transfer on another route (cable or Wi-Fi) from where it stopped.
+    var supportsResumableSwitch: Bool = false
+    /// Build 75: resumable chunked uploads with a status and a commit receipt.
+    var supportsUploadV2: Bool = false
+    /// Build 75: screen-size picture previews (`/_nx/v1/preview`).
+    var supportsPreview: Bool = false
 
     var summaryText: String {
         if isCompanion {
@@ -147,6 +158,39 @@ struct WebDAVCapabilities: Sendable, Equatable {
             return "NewExplorer Companion\(ver) · \(maxStreams)-stream fast mode"
         }
         return "Standard WebDAV (RFC 4918)"
+    }
+}
+
+/// Build 75 (NX075-03): which PC a Companion is. Its peer id is its certificate's SHA-256, the value the
+/// iPhone already pins (written there with colons), so two PCs are told apart by their keys, never by
+/// their names: two PCs called the same are two peers.
+enum CompanionPeer {
+    /// 64 upper-case hex digits, with any colons taken out, or nil.
+    static func normalized(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let raw = value.replacingOccurrences(of: ":", with: "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard raw.count == 64, raw.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+        return raw
+    }
+
+    /// The Companion's peer id is this saved PC's pin, byte for byte once the colons are out.
+    static func same(_ peerID: String?, pinned: String?) -> Bool {
+        guard let a = normalized(peerID), let b = normalized(pinned) else { return false }
+        return a == b
+    }
+
+    /// The trusted PC on the other end of the cable. A Companion that gives its peer id is matched only
+    /// by it: no pin equal to it, no PC. An older Companion (no peer id) is matched the Build 58 way, by
+    /// name or as the only trusted PC; that match is never used to move a transfer between routes.
+    static func trustedMatch(peerID: String?, pcName: String, trusted: [SavedWebDAVServer]) -> SavedWebDAVServer? {
+        if let peerID {
+            guard normalized(peerID) != nil else { return nil }
+            return trusted.first { same(peerID, pinned: $0.pinnedCertSHA256) }
+        }
+        let name = pcName.lowercased()
+        guard !name.isEmpty else { return trusted.count == 1 ? trusted.first : nil }
+        return trusted.first { $0.title.lowercased().contains(name) || name.contains($0.title.lowercased()) }
+            ?? (trusted.count == 1 ? trusted.first : nil)
     }
 }
 
@@ -649,10 +693,13 @@ private struct CompanionCapsJSON: Decodable {
     let max_streams: Int?
     let chunk_size: Int?
     let features: [String]?
+    /// Build 75 (NX075-03).
+    let peer_id: String?
+    let root_id: String?
 
     private enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol"
-        case version, hostname, root_name, max_streams, chunk_size, features
+        case version, hostname, root_name, max_streams, chunk_size, features, peer_id, root_id
     }
 }
 
@@ -1181,6 +1228,11 @@ final class WebDAVSession: @unchecked Sendable {
             caps.supportsSelfUpdate = set.contains("self-update")
             caps.supportsDestRevision = set.contains("dest-revision")
             caps.supportsDiagnostics = set.contains("diagnostics")
+            caps.supportsResumableSwitch = set.contains("resumable-switch")
+            caps.supportsUploadV2 = set.contains("upload-v2")
+            caps.supportsPreview = set.contains("preview")
+            caps.peerID = CompanionPeer.normalized(optResp.value(forHTTPHeaderField: "X-NX-Peer-Id"))
+            caps.rootID = CompanionPeer.normalized(optResp.value(forHTTPHeaderField: "X-NX-Root-Id"))
             caps.maxStreams = 4
 
             // Query /_nx/v1/caps for exact stream count, chunk size, hostname, and root name.
@@ -1203,6 +1255,16 @@ final class WebDAVSession: @unchecked Sendable {
                     if let features = parsed.features.map({ Set($0.map { $0.lowercased() }) }) {
                         caps.supportsThumbnails = caps.supportsThumbnails || features.contains("thumbnail")
                         caps.supportsSelfUpdate = caps.supportsSelfUpdate || features.contains("self-update")
+                        caps.supportsResumableSwitch = caps.supportsResumableSwitch || features.contains("resumable-switch")
+                        caps.supportsUploadV2 = caps.supportsUploadV2 || features.contains("upload-v2")
+                        caps.supportsPreview = caps.supportsPreview || features.contains("preview")
+                    }
+                    // OPTIONS and /caps must agree; when they don't, neither is trusted.
+                    if let id = parsed.peer_id.flatMap(CompanionPeer.normalized) {
+                        if caps.peerID == nil { caps.peerID = id } else if caps.peerID != id { caps.peerID = nil }
+                    }
+                    if let id = parsed.root_id.flatMap(CompanionPeer.normalized) {
+                        if caps.rootID == nil { caps.rootID = id } else if caps.rootID != id { caps.rootID = nil }
                     }
                 }
             }

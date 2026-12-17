@@ -430,6 +430,54 @@ pub fn resource_stamp(path: &Path, meta: Option<&fs::Metadata>) -> String {
     h.finalize_hex()
 }
 
+/// Build 75 (NX075-03): which shared folder this is, the same after the PC or the Companion restarts.
+/// Unlike `resource_stamp` it has no per-process salt: the canonical path and the disk it is on, so another
+/// folder, or the same path on another disk, gives another id. 64 upper-case hex digits.
+pub fn stable_root_id(path: &Path) -> String {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut h = Sha256::new();
+    h.update(b"nx-root-id-v1\0");
+    h.update(canonical.as_os_str().as_encoded_bytes());
+    h.update(b"\0");
+    h.update(&volume_id(&canonical).to_le_bytes());
+    h.finalize_hex().to_ascii_uppercase()
+}
+
+#[cfg(unix)]
+fn volume_id(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).map(|m| m.dev()).unwrap_or(0)
+}
+
+/// The volume serial number of the disk the folder is on (0 when Windows can't say).
+#[cfg(windows)]
+fn volume_id(path: &Path) -> u64 {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetVolumePathNameW(file: *const u16, out: *mut u16, out_len: u32) -> i32;
+        fn GetVolumeInformationW(root: *const u16, name: *mut u16, name_len: u32, serial: *mut u32, max_comp: *mut u32, flags: *mut u32, fs: *mut u16, fs_len: u32) -> i32;
+    }
+    // `canonicalize` gives `\\?\C:\...` or `\\?\UNC\server\share\...`; ask with the plain form.
+    let raw = path.as_os_str().to_string_lossy();
+    let plain = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") { format!(r"\\{rest}") }
+        else { raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string() };
+    let wide: Vec<u16> = std::ffi::OsStr::new(&plain).encode_wide().chain(std::iter::once(0)).collect();
+    let mut root = [0u16; 1024];
+    if unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+        return 0;
+    }
+    let mut serial: u32 = 0;
+    let ok = unsafe {
+        GetVolumeInformationW(root.as_ptr(), std::ptr::null_mut(), 0, &mut serial, std::ptr::null_mut(),
+                              std::ptr::null_mut(), std::ptr::null_mut(), 0)
+    };
+    if ok == 0 { 0 } else { serial as u64 }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn volume_id(_path: &Path) -> u64 { 0 }
+
 /// A destination revision sent by the app: exactly 64 hex digits.
 pub fn is_revision(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
