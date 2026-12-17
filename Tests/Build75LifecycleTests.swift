@@ -211,4 +211,29 @@ final class Build75LifecycleTests: XCTestCase {
         XCTAssertTrue(records.contains("\"stage\":\"background_unavailable\""))
         XCTAssertTrue(records.contains("\"stage\":\"background_expired\""))
     }
+
+    // Build 75 review (MED-09): the ended grace period is held until the notification is posted, 1.5 s at most.
+    func testTheGracePeriodWaitsForTheNotificationOnlyBriefly() async {
+        var ends = 0
+        let quick = Task<Void, Never> { }
+        BackgroundTransfer.whenPosted(quick, hold: 5) { ends += 1 }
+        for _ in 0..<100 where ends == 0 { try? await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(ends, 1, "a posted notification lets the grace period end at once")
+
+        ends = 0
+        let stuck = Task<Void, Never> { try? await Task.sleep(nanoseconds: 30_000_000_000) }
+        let started = Date()
+        BackgroundTransfer.whenPosted(stuck, hold: 0.2) { ends += 1 }
+        for _ in 0..<200 where ends == 0 { try? await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(ends, 1, "a notification that never posts does not keep the app awake")
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1.5)
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(ends, 1, "the grace period is ended once only")
+        stuck.cancel()
+
+        ends = 0
+        BackgroundTransfer.whenPosted(nil, hold: 5) { ends += 1 }
+        XCTAssertEqual(ends, 1)
+        XCTAssertEqual(BackgroundTransfer.notificationHold, 1.5)
+    }
 }

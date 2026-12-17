@@ -68,6 +68,9 @@ final class TransferNotifications {
     private let defaults: UserDefaults
     private let inForeground: @MainActor () -> Bool
     private var asking = false
+    /// Build 75 review (MED-09): the notification being handed to iOS, so the background time can be held
+    /// until it is.
+    private(set) var posting: Task<Void, Never>?
 
     init(center: TransferNotificationCenter = SystemTransferNotificationCenter(),
          defaults: UserDefaults = .standard,
@@ -96,7 +99,7 @@ final class TransferNotifications {
             return
         }
         let center = self.center
-        Task {
+        posting = Task {
             guard await center.isAuthorized() else { return }
             await center.post(identifier: "transfer-" + UUID().uuidString, content: content)
         }

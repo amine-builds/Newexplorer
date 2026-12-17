@@ -131,13 +131,19 @@ final class BackgroundTransfer {
     private var shownSubtitle = ""
     private var lastRetitle: TimeInterval = 0
     private var grace: UIBackgroundTaskIdentifier = .invalid
+    /// Build 75 review (MED-09): the notification still being handed to iOS when the grace period ends.
+    private let pendingNotification: (@MainActor () -> Task<Void, Never>?)?
+    /// The longest the ended grace period is held for that notification.
+    static let notificationHold: TimeInterval = 1.5
 
     init(scheduler: ContinuedTaskScheduler = SystemContinuedTaskScheduler(),
          identifierPrefix: String? = BackgroundTransfer.appIdentifierPrefix,
-         useGracePeriod: Bool = true) {
+         useGracePeriod: Bool = true,
+         pendingNotification: (@MainActor () -> Task<Void, Never>?)? = nil) {
         self.scheduler = scheduler
         self.prefix = identifierPrefix
         self.useGracePeriod = useGracePeriod
+        self.pendingNotification = pendingNotification
     }
 
     /// True while the system holds a task for the current transfer (submitted or running).
@@ -262,13 +268,53 @@ final class BackgroundTransfer {
             NXDiagnostics.shared.event("background_expired", code: 2)
             onGraceEnd = nil
             told()
+            // Build 75 review (MED-09): the grace period ends once iOS has the notification (1.5 s at most),
+            // so the app isn't suspended before it is posted.
+            let id = grace
+            grace = .invalid
+            guard id != .invalid else { return }
+            let work = pendingNotification?() ?? TransferNotifications.shared.posting
+            Self.whenPosted(work, hold: Self.notificationHold) {
+                UIApplication.shared.endBackgroundTask(id)
+            }
+            return
         }
         endGracePeriod()
+    }
+
+    /// Runs `end` once, when `work` finishes or `hold` seconds pass, whichever comes first (at once with no work).
+    static func whenPosted(_ work: Task<Void, Never>?, hold: TimeInterval,
+                           _ end: @escaping @MainActor () -> Void) {
+        guard let work else {
+            end()
+            return
+        }
+        let once = ResumeOnceFlag()
+        Task { @MainActor in
+            await work.value
+            if once.first() { end() }
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(hold * 1_000_000_000))
+            if once.first() { end() }
+        }
     }
 
     private func endGracePeriod() {
         guard grace != .invalid else { return }
         UIApplication.shared.endBackgroundTask(grace)
         grace = .invalid
+    }
+}
+
+/// True the first time it is asked, false after.
+private final class ResumeOnceFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    func first() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if done { return false }
+        done = true
+        return true
     }
 }
