@@ -129,7 +129,12 @@ def _sha(path: Path) -> str:
 
 
 def verify(manifest_path: Path, received: Path) -> dict:
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise SystemExit(f"verify: {manifest_path.name} is missing or not a benchmark manifest")
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), dict):
+        raise SystemExit(f"verify: {manifest_path.name} is not a benchmark manifest")
     want = manifest["files"]
     result = {"pass": [], "mismatch": [], "missing": [], "extra": [], "copies": []}
     for rel, info in sorted(want.items()):
@@ -171,6 +176,8 @@ def _rows_from_text(text: str, source: str) -> list[dict]:
         for key in ("prep_ms", "xfer_ms", "final_ms", "total_ms", "bytes", "switches", "thermal_start", "thermal_end"):
             value = fields.get(key)
             rec[key] = value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+        if rec["total_ms"] is None or rec["bytes"] is None:
+            continue  # an incomplete record is not a run
         rows.append(rec)
     return rows
 
@@ -178,6 +185,10 @@ def _rows_from_text(text: str, source: str) -> list[dict]:
 def load(paths: list[Path]) -> tuple[list[dict], list[dict]]:
     rows, thermal = [], []
     for path in paths:
+        if not path.is_file():
+            raise SystemExit(f"parse: {path.name} is not a file")
+        if path.suffix.lower() == ".zip" and not zipfile.is_zipfile(path):
+            raise SystemExit(f"parse: {path.name} is not a readable ZIP")
         if zipfile.is_zipfile(path):
             with zipfile.ZipFile(path) as z:
                 for name in z.namelist():
@@ -357,6 +368,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res["ok"] else 1
     elif args.cmd == "parse":
         rows, _ = load(args.files)
+        if not rows:
+            print("parse: no complete transfer_timing records found", file=sys.stderr)
+            return 1
         if args.json:
             print(json.dumps({"runs": rows, "summary": summarize(rows)}, indent=1))
         else:
@@ -373,4 +387,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("interrupted: nothing partial was left behind", file=sys.stderr)
+        sys.exit(130)
