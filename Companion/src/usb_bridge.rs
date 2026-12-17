@@ -1663,9 +1663,12 @@ enum ResumePlan {
 }
 
 fn plan_resume(have: u64, total: Option<u64>, version: Option<&str>, meta: &AnswerMeta) -> ResumePlan {
+    // Build 74 review: every number in the answer must agree. A Content-Range must run from its start to
+    // the last byte of the file, inside the file, and a Content-Length, when given, must be its length.
+    let length_fits = |len: u64| meta.content_length.is_none_or(|l| l == len);
     let whole = |m: &AnswerMeta| match (m.code, m.range) {
-        (200, _) => Some(m.content_length),
-        (206, Some((0, end, t))) if end + 1 == t => Some(Some(t)),
+        (200, None) => Some(m.content_length),
+        (206, Some((0, end, t))) if t > 0 && end + 1 == t && length_fits(t) => Some(Some(t)),
         _ => None,
     };
     if have == 0 {
@@ -1680,11 +1683,43 @@ fn plan_resume(have: u64, total: Option<u64>, version: Option<&str>, meta: &Answ
         _ => false,
     };
     match meta.range {
-        Some((start, _, t)) if meta.code == 206 && start == have && Some(t) == total && same_export => ResumePlan::Append(total),
+        Some((start, end, t))
+            if meta.code == 206
+                && start == have
+                && start <= end
+                && end + 1 == t
+                && Some(t) == total
+                && length_fits(end - start + 1)
+                && same_export =>
+        {
+            ResumePlan::Append(total)
+        }
         _ => match whole(meta) {
             Some(t) => ResumePlan::Restart(t),
             None => ResumePlan::Discard,
         },
+    }
+}
+
+/// Whether the bytes are the export that `version` names. The iPhone's version is the first 32 hex
+/// digits of the export's SHA-256. None when there is no version to check against (older iPhone app).
+fn version_matches(data: &[u8], version: Option<&str>) -> Option<bool> {
+    let v = version?;
+    if v.len() != 32 || !v.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    hash.update(data);
+    Some(hash.finalize_hex()[..32].eq_ignore_ascii_case(v))
+}
+
+/// How many more bytes to read: up to the end of the file when its size is known, and never past the
+/// viewer's memory limit when it isn't.
+fn read_budget(have: u64, total: Option<u64>, buf: usize) -> Result<usize, ()> {
+    match total {
+        Some(t) => Ok(t.saturating_sub(have).min(buf as u64) as usize),
+        None if have >= VIEWER_MAX_BYTES => Err(()),
+        None => Ok((VIEWER_MAX_BYTES - have).min(buf as u64) as usize),
     }
 }
 
@@ -1772,7 +1807,13 @@ fn fetch_whole_from_iphone(
         }
         let mut buf = vec![0u8; 256 * 1024];
         let why = loop {
-            match rd.read(&mut buf) {
+            let want = match read_budget(data.len() as u64, total, buf.len()) {
+                Ok(0) => break String::new(),
+                Ok(n) => n,
+                // No size given and the limit reached: more is still coming, so it can't be shown.
+                Err(()) => return Err("This photo is too large to show here. Save it to the PC to open it.".into()),
+            };
+            match rd.read(&mut buf[..want]) {
                 Ok(0) => break "the iPhone closed the connection".to_string(),
                 Ok(n) => {
                     data.extend_from_slice(&buf[..n]);
@@ -1787,6 +1828,19 @@ fn fetch_whole_from_iphone(
                 Err(e) => break format!("{:?}", e.kind()),
             }
         };
+        let complete = match total {
+            Some(t) => data.len() as u64 >= t,
+            None => why == "the iPhone closed the connection" && !data.is_empty(),
+        };
+        // Build 74 review: a finished read must be the export the iPhone named, byte for byte.
+        if complete && version_matches(&data, version.as_deref()) == Some(false) {
+            crate::nxlog::event("viewer_digest_mismatch",&op,serde_json::json!({"attempt":attempt}));
+            data.clear();
+            total = None;
+            version = None;
+            last_err = "the photo arrived damaged".into();
+            continue;
+        }
         match total {
             Some(t) if data.len() as u64 >= t => {
                 data.truncate(t as usize);
@@ -2872,6 +2926,82 @@ mod tests {
         assert_eq!(plan_resume(400, Some(1000), Some("v1"), &answer(206, 1000, Some((0, 999, 1000)), Some("v2"))), ResumePlan::Restart(Some(1000)));
         // A first answer that is only a part can't be used.
         assert_eq!(plan_resume(0, None, None, &answer(206, 10, Some((5, 14, 100)), Some("v1"))), ResumePlan::Discard);
+    }
+
+    // Build 74 review, finding 5: the whole range must agree before anything is appended.
+    #[test]
+    fn photo_resume_refuses_a_range_that_does_not_add_up() {
+        let fits = answer(206, 600, Some((400, 999, 1000)), Some("v1"));
+        assert_eq!(plan_resume(400, Some(1000), Some("v1"), &fits), ResumePlan::Append(Some(1000)));
+        // Reversed range.
+        assert_eq!(plan_resume(400, Some(1000), Some("v1"), &answer(206, 600, Some((400, 300, 1000)), Some("v1"))), ResumePlan::Discard);
+        // Ends past the file, or stops short of its end.
+        assert_eq!(plan_resume(400, Some(1000), Some("v1"), &answer(206, 700, Some((400, 1099, 1000)), Some("v1"))), ResumePlan::Discard);
+        assert_eq!(plan_resume(400, Some(1000), Some("v1"), &answer(206, 100, Some((400, 499, 1000)), Some("v1"))), ResumePlan::Discard);
+        // Content-Length that disagrees with the range.
+        assert_eq!(plan_resume(400, Some(1000), Some("v1"), &answer(206, 599, Some((400, 999, 1000)), Some("v1"))), ResumePlan::Discard);
+        assert_eq!(plan_resume(400, Some(1000), Some("v1"), &answer(206, 9999, Some((400, 999, 1000)), Some("v1"))), ResumePlan::Discard);
+        // No Content-Length: the range alone bounds the read.
+        let mut no_len = fits.clone();
+        no_len.content_length = None;
+        assert_eq!(plan_resume(400, Some(1000), Some("v1"), &no_len), ResumePlan::Append(Some(1000)));
+        // A whole 206 whose length disagrees is not whole; a 200 with a range header is not trusted.
+        assert_eq!(plan_resume(0, None, None, &answer(206, 999, Some((0, 999, 1000)), Some("v1"))), ResumePlan::Discard);
+        assert_eq!(plan_resume(0, None, None, &answer(200, 1000, Some((0, 999, 1000)), Some("v1"))), ResumePlan::Discard);
+        assert_eq!(plan_resume(0, None, None, &answer(206, 0, Some((0, 0, 0)), None)), ResumePlan::Discard);
+    }
+
+    #[test]
+    fn photo_reads_stop_at_the_size_and_the_memory_limit() {
+        assert_eq!(read_budget(0, Some(1000), 256), Ok(256));
+        assert_eq!(read_budget(900, Some(1000), 256), Ok(100));
+        assert_eq!(read_budget(1000, Some(1000), 256), Ok(0));
+        // No size given: read up to the limit, then stop with an error instead of growing.
+        assert_eq!(read_budget(VIEWER_MAX_BYTES - 10, None, 256), Ok(10));
+        assert_eq!(read_budget(VIEWER_MAX_BYTES, None, 256), Err(()));
+    }
+
+    #[test]
+    fn photo_bytes_are_checked_against_the_named_export() {
+        let data = b"photo bytes";
+        let mut h = Sha256::new();
+        h.update(data);
+        let full = h.finalize_hex();
+        assert_eq!(version_matches(data, Some(&full[..32])), Some(true));
+        assert_eq!(version_matches(&data[..5], Some(&full[..32])), Some(false));
+        assert_eq!(version_matches(data, Some(&full[..32].to_ascii_uppercase())), Some(true));
+        // No version, or one that isn't a digest prefix: nothing to check.
+        assert_eq!(version_matches(data, None), None);
+        assert_eq!(version_matches(data, Some("v1")), None);
+    }
+
+    /// Repeated cuts and a changed export, played against a fixture: the result is the fixture's bytes.
+    #[test]
+    fn photo_resume_over_repeated_cuts_ends_with_the_fixture() {
+        let fixture: Vec<u8> = (0..10_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let mut h = Sha256::new();
+        h.update(&fixture);
+        let v = h.finalize_hex()[..32].to_string();
+        let mut data: Vec<u8> = Vec::new();
+        let mut total = None;
+        let mut version: Option<String> = None;
+        // First try: whole answer, cut after 3000 bytes.
+        let first = answer(200, 10_000, None, Some(&v));
+        if let ResumePlan::Restart(t) = plan_resume(0, total, None, &first) { total = t; version = first.version.clone(); }
+        data.extend_from_slice(&fixture[..3000]);
+        // Second try: another export answers; nothing of it is appended.
+        let other = answer(206, 7000, Some((3000, 9999, 10_000)), Some("ffffffffffffffffffffffffffffffff"));
+        assert_eq!(plan_resume(3000, total, version.as_deref(), &other), ResumePlan::Discard);
+        // Third try: the right part, cut again at 6500.
+        let rest = answer(206, 7000, Some((3000, 9999, 10_000)), Some(&v));
+        assert_eq!(plan_resume(3000, total, version.as_deref(), &rest), ResumePlan::Append(Some(10_000)));
+        data.extend_from_slice(&fixture[3000..6500]);
+        // Fourth try: the rest.
+        let last = answer(206, 3500, Some((6500, 9999, 10_000)), Some(&v));
+        assert_eq!(plan_resume(6500, total, version.as_deref(), &last), ResumePlan::Append(Some(10_000)));
+        data.extend_from_slice(&fixture[6500..]);
+        assert_eq!(data, fixture);
+        assert_eq!(version_matches(&data, version.as_deref()), Some(true));
     }
 
     #[test]
