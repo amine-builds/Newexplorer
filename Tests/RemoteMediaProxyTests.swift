@@ -58,26 +58,67 @@ final class RemoteMediaProxyTests: XCTestCase {
         }
     }
 
+    /// Build 75 review (MED-02): one ephemeral session for the whole test, ended in tearDown.
+    private var session: URLSession!
+
+    override func setUp() {
+        super.setUp()
+        session = URLSession(configuration: .ephemeral)
+    }
+
+    override func tearDown() {
+        session.invalidateAndCancel()
+        session = nil
+        super.tearDown()
+    }
+
     private func get(_ url: URL, method: String = "GET", range: String? = nil) async throws -> (Data, HTTPURLResponse) {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         req.httpMethod = method
         if let range { req.setValue(range, forHTTPHeaderField: "Range") }
-        let (data, response) = try await URLSession(configuration: .ephemeral).data(for: req)
+        let (data, response) = try await session.data(for: req)
         return (data, response as! HTTPURLResponse)
+    }
+
+    /// One request on a socket of its own, read to the end: what came back and how the socket ended.
+    private func raw(_ url: URL, method: String, range: String?) async -> (data: Data, error: NWError?) {
+        let connection = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: UInt16(url.port!))!, using: .tcp)
+        connection.start(queue: .global())
+        var request = "\(method) \(url.path) HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        if let range { request += "Range: \(range)\r\n" }
+        request += "\r\n"
+        connection.send(content: Data(request.utf8), completion: .idempotent)
+        var all = Data()
+        var failure: NWError?
+        while true {
+            let (data, complete, error): (Data?, Bool, NWError?) = await withCheckedContinuation { continuation in
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, complete, error in
+                    continuation.resume(returning: (data, complete, error))
+                }
+            }
+            if let data { all.append(data) }
+            if let error { failure = error; break }
+            if complete { break }
+        }
+        connection.cancel()
+        return (all, failure)
     }
 
     private func expected(_ offset: Int64, _ count: Int) -> Data {
         Data((0..<count).map { VirtualSource.byte(at: offset + Int64($0)) })
     }
 
-    private func temporaryFileCount() -> Int {
+    /// Build 75 review (MED-02): the files in the shared temporary folder, so a test can look for new ones
+    /// of its own without counting what other tests or the system put there.
+    private func temporaryFiles() -> Set<String> {
         let dir = FileManager.default.temporaryDirectory
-        return (FileManager.default.enumerator(at: dir, includingPropertiesForKeys: nil)?.allObjects.count) ?? 0
+        let all = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: nil)?.allObjects as? [URL] ?? []
+        return Set(all.map(\.path))
     }
 
     // (a) An 8 GiB file: HEAD, the first 64 KiB and the end, within 32 MiB of memory and no disk.
     func testEightGiBFileIsServedByRangeWithinTheMemoryCap() async throws {
-        let filesBefore = temporaryFileCount()
+        let filesBefore = temporaryFiles()
         let source = VirtualSource(size: Self.eightGiB)
         let proxy = RemoteMediaProxy()
         let url = try await proxy.url(for: source, name: "Holiday film.mp4")
@@ -109,7 +150,13 @@ final class RemoteMediaProxyTests: XCTestCase {
 
         let peak = await proxy.cache.peakBytes
         XCTAssertLessThanOrEqual(peak, BoundedBlockCache.defaultCapacity)
-        XCTAssertEqual(temporaryFileCount(), filesBefore, "The proxy must not write to disk.")
+        // Only files the proxy could have made count: named after the video, its address or the proxy.
+        let token = String(url.path.split(separator: "/")[0])
+        let newFiles = temporaryFiles().subtracting(filesBefore).filter { path in
+            let name = (path as NSString).lastPathComponent.lowercased()
+            return name.contains("holiday") || name.contains(token) || name.contains("proxy") || name.hasSuffix(".mp4")
+        }
+        XCTAssertEqual(newFiles, [], "The proxy must not write to disk.")
         await proxy.stop()
     }
 
@@ -223,6 +270,74 @@ final class RemoteMediaProxyTests: XCTestCase {
         XCTAssertEqual(wrongItem.statusCode, 404)
         let (_, post) = try await get(url, method: "POST")
         XCTAssertEqual(post.statusCode, 405)
+        await proxy.stop()
+    }
+
+    // Build 75 review (FIX-09): every answer ends with a clean close, so a run of player probes never sees a
+    // lost connection or a cut body.
+    func testRepeatedProbesEndCleanlyWithNoLostConnection() async throws {
+        let size: Int64 = 3 * 1024 * 1024 + 17
+        let source = VirtualSource(size: size)
+        let proxy = RemoteMediaProxy()
+        let url = try await proxy.url(for: source, name: "probe.mp4")
+        var lost = 0
+        for round in 0..<20 {
+            do {
+                let (_, head) = try await get(url, method: "HEAD")
+                XCTAssertEqual(head.statusCode, 200, "round \(round)")
+                let (two, first) = try await get(url, range: "bytes=0-1")
+                XCTAssertEqual(first.statusCode, 206)
+                XCTAssertEqual(two, expected(0, 2))
+                let (tail, last) = try await get(url, range: "bytes=-4096")
+                XCTAssertEqual(last.statusCode, 206)
+                XCTAssertEqual(tail, expected(size - 4096, 4096))
+            } catch let error as URLError where error.code == .networkConnectionLost {
+                lost += 1
+            }
+        }
+        XCTAssertEqual(lost, 0, "no answer may end with a lost connection")
+        // On a bare socket: the body arrives whole and the proxy's side ends with a close, not a reset.
+        for range in ["bytes=0-1", "bytes=-4096", "bytes=1048570-1048581"] {
+            let (data, error) = await raw(url, method: "GET", range: range)
+            XCTAssertNil(error, "\(range) ended with an error")
+            let text = String(decoding: data.prefix(512), as: UTF8.self)
+            XCTAssertTrue(text.hasPrefix("HTTP/1.1 206"), range)
+            let marker = Data("\r\n\r\n".utf8)
+            let body = data.range(of: marker).map { data.subdata(in: $0.upperBound..<data.endIndex) } ?? Data()
+            let length = Int(text.components(separatedBy: "Content-Length: ").dropFirst().first?
+                .components(separatedBy: "\r\n").first ?? "") ?? -1
+            XCTAssertEqual(body.count, length, "\(range): the whole body arrived")
+        }
+        let (_, headError) = await raw(url, method: "HEAD", range: nil)
+        XCTAssertNil(headError)
+        await proxy.stop()
+    }
+
+    // Build 75 review (FIX-11): a neighbour page probing item B never cancels the read item A is waiting on.
+    func testAProbeOnAnotherItemDoesNotCancelTheReadInProgress() async throws {
+        let playing = VirtualSource(size: 10 * 1024 * 1024)
+        let neighbour = VirtualSource(size: 6 * 1024 * 1024)
+        let proxy = RemoteMediaProxy()
+        let urlA = try await proxy.url(for: playing, name: "on screen.mp4")
+        let urlB = try await proxy.url(for: neighbour, name: "next.mp4")
+        let started = expectation(description: "A's read started")
+        playing.block(started: started)
+        let readA = Task { try? await self.get(urlA, range: "bytes=0-65535") }
+        await fulfillment(of: [started], timeout: 5)
+
+        let (_, probe) = try await get(urlB, method: "HEAD")
+        XCTAssertEqual(probe.statusCode, 200)
+        let (two, first) = try await get(urlB, range: "bytes=0-1")
+        XCTAssertEqual(first.statusCode, 206)
+        XCTAssertEqual(two, expected(0, 2))
+        try await Task.sleep(nanoseconds: 300_000_000)
+
+        XCTAssertNil(playing.cancelled, "the read for the video on screen was cancelled by the neighbour's probe")
+        let loading = await proxy.cache.loadingCount
+        XCTAssertEqual(loading, 1, "A's block is still loading")
+        let peak = await proxy.cache.peakBytes
+        XCTAssertLessThanOrEqual(peak, BoundedBlockCache.defaultCapacity)
+        readA.cancel()
         await proxy.stop()
     }
 

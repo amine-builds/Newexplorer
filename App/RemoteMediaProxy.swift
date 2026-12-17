@@ -164,16 +164,14 @@ actor BoundedBlockCache {
         storedBytes = 0
     }
 
-    /// Drops one file's blocks, when the player leaves it.
-    func drop(item: String) {
+    /// Drops one file's kept blocks, when the player moves to another file. Build 75 review (FIX-11): reads
+    /// still running for it are left alone; whoever waits for them gets them, and a closed connection
+    /// still cancels its own read. The cap holds either way, since loading blocks count against it.
+    func dropKept(item: String) {
         for key in order where key.item == item {
             storedBytes -= blocks.removeValue(forKey: key)?.count ?? 0
         }
         order.removeAll { $0.item == item }
-        for (key, entry) in loading where key.item == item {
-            entry.task.cancel()
-            loading.removeValue(forKey: key)
-        }
     }
 
     /// The viewer closed: every load is cancelled and nothing more is read.
@@ -331,6 +329,9 @@ actor RemoteMediaProxy {
     private var stopped = false
     private var memoryWarning: NSObjectProtocol?
     private let queue = DispatchQueue(label: "newexplorer.remote-media-proxy")
+    /// Build 75 review (FIX-09): how long a finished answer waits for the player to close its side after
+    /// the proxy closed its own, before the connection is cancelled.
+    static let finishDrain: UInt64 = 1_000_000_000
 
     init(capacity: Int = BoundedBlockCache.defaultCapacity) {
         var bytes = [UInt8](repeating: 0, count: 16)
@@ -381,6 +382,18 @@ actor RemoteMediaProxy {
         await cache.close()
     }
 
+    /// Build 75 review (MED-10): a proxy let go without `stop()` still closes its listener, its connections
+    /// and its memory-warning observer.
+    deinit {
+        starting?.cancel()
+        listener?.cancel()
+        for entry in serving.values {
+            entry.task.cancel()
+            entry.connection.cancel()
+        }
+        if let memoryWarning { NotificationCenter.default.removeObserver(memoryWarning) }
+    }
+
     /// For the tests: how many requests are being answered now.
     var openConnections: Int { serving.count }
 
@@ -429,7 +442,16 @@ actor RemoteMediaProxy {
 
     private static func start(_ listener: NWListener, on queue: DispatchQueue) async throws -> UInt16 {
         let once = ResumeOnce()
-        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UInt16, Error>) in
+        // Build 75 review (MED-10): a cancelled start cancels the listener, which ends the wait below.
+        return try await withTaskCancellationHandler {
+            try await waitForReady(listener, on: queue, once: once)
+        } onCancel: {
+            listener.cancel()
+        }
+    }
+
+    private static func waitForReady(_ listener: NWListener, on queue: DispatchQueue, once: ResumeOnce) async throws -> UInt16 {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UInt16, Error>) in
             listener.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
@@ -482,8 +504,10 @@ actor RemoteMediaProxy {
         guard let item = items[key] else { return nil }
         if playing != key {
             if let previous = playing {
+                // Build 75 review (FIX-11): only blocks nobody reads now; a neighbour page's probe never cuts
+                // the reads of the video on screen.
                 let cache = self.cache
-                Task { await cache.drop(item: previous) }
+                Task { await cache.dropKept(item: previous) }
             }
             playing = key
         }
@@ -501,20 +525,40 @@ actor RemoteMediaProxy {
 
     // MARK: Answering one request
 
+    /// Build 75 review (FIX-09): a complete answer ends with the proxy's FIN, and the connection is cancelled
+    /// only once the player closed its side or `finishDrain` passed, so the last bytes are never cut by a
+    /// reset. An answer that broke off is cancelled at once.
     private static func serve(_ connection: NWConnection, proxy: RemoteMediaProxy) async {
-        defer { connection.cancel() }
+        if await answer(connection, proxy: proxy) {
+            await finish(connection)
+        }
+        connection.cancel()
+    }
+
+    /// Closes the proxy's side and gives the player a moment to read to the end. The player closing its side
+    /// cancels this task (see `accept`), which ends the wait early.
+    private static func finish(_ connection: NWConnection) async {
+        guard !Task.isCancelled else { return }
+        let sent: Bool = await withCheckedContinuation { continuation in
+            connection.send(content: nil, contentContext: .finalMessage, isComplete: true,
+                            completion: .contentProcessed { error in continuation.resume(returning: error == nil) })
+        }
+        guard sent else { return }
+        try? await Task.sleep(nanoseconds: finishDrain)
+    }
+
+    /// Answers one request. True when the whole answer went out (a status answer counts), false when it
+    /// broke off or the request was cancelled.
+    private static func answer(_ connection: NWConnection, proxy: RemoteMediaProxy) async -> Bool {
         guard let head = try? await readHead(connection), let request = MediaProxyRequest(head: head) else {
-            try? await send(connection, status(400, "Bad Request"))
-            return
+            return (try? await send(connection, status(400, "Bad Request"))) != nil
         }
         watchForClose(connection)
         guard request.method == "GET" || request.method == "HEAD" else {
-            try? await send(connection, status(405, "Method Not Allowed", extra: "Allow: GET, HEAD\r\n"))
-            return
+            return (try? await send(connection, status(405, "Method Not Allowed", extra: "Allow: GET, HEAD\r\n"))) != nil
         }
         guard let found = await proxy.item(for: request.path) else {
-            try? await send(connection, status(404, "Not Found"))
-            return
+            return (try? await send(connection, status(404, "Not Found"))) != nil
         }
         let key = found.key
         let item = found.item
@@ -522,8 +566,7 @@ actor RemoteMediaProxy {
         do {
             info = try await item.open()
         } catch {
-            try? await send(connection, status(for: error))
-            return
+            return (try? await send(connection, status(for: error))) != nil
         }
         let size = info.size
         let mime = item.mime
@@ -533,8 +576,7 @@ actor RemoteMediaProxy {
         var partial = false
         switch range {
         case .unsatisfiable:
-            try? await send(connection, status(416, "Range Not Satisfiable", extra: "Content-Range: bytes */\(size)\r\n"))
-            return
+            return (try? await send(connection, status(416, "Range Not Satisfiable", extra: "Content-Range: bytes */\(size)\r\n"))) != nil
         case let .part(from, to):
             start = from
             end = to
@@ -551,8 +593,7 @@ actor RemoteMediaProxy {
             return Data(text.utf8)
         }
         if request.method == "HEAD" || length == 0 {
-            try? await send(connection, header())
-            return
+            return (try? await send(connection, header())) != nil
         }
         let blockSize = Int64(BoundedBlockCache.blockSize)
         var index = start / blockSize
@@ -561,8 +602,8 @@ actor RemoteMediaProxy {
         do {
             data = try await block(index, key: key, item: item, info: info, proxy: proxy)
         } catch {
-            try? await send(connection, status(for: error))
-            return
+            if error is CancellationError { return false }
+            return (try? await send(connection, status(for: error))) != nil
         }
         do {
             try await send(connection, header())
@@ -571,16 +612,17 @@ actor RemoteMediaProxy {
                 let blockStart = index * blockSize
                 let from = Int(cursor - blockStart)
                 let to = Int(min(end + 1, blockStart + Int64(data.count)) - blockStart)
-                guard from < to else { return }
+                // Nothing more to send before the end: the answer is short, so it broke off.
+                guard from < to else { return false }
                 try await send(connection, data.subdata(in: (data.startIndex + from)..<(data.startIndex + to)))
                 cursor = blockStart + Int64(to)
-                if cursor > end { return }
+                if cursor > end { return true }
                 index += 1
                 // A failure here cuts the answer short, which the player reports; stale bytes are never sent.
                 data = try await block(index, key: key, item: item, info: info, proxy: proxy)
             }
         } catch {
-            return
+            return false
         }
     }
 
