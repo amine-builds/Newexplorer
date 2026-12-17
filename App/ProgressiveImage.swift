@@ -13,6 +13,9 @@ struct ProgressivePicture {
     let placeholder: UIImage?
     let preview: @MainActor (_ maxPixels: Int) async throws -> UIImage
     let original: @MainActor () async throws -> UIImage
+    /// Build 75 review (MED-10): the screen-size step reads the whole file (a share, an SFTP server, a plain
+    /// WebDAV server), so a failed step isn't followed at once by the original, which would read it again.
+    var previewReadsWholeFile = false
 }
 
 /// Decodes pictures at a bounded size, off the main thread, so the full-size bitmap is never made.
@@ -95,6 +98,12 @@ final class ProgressiveImageLoader {
         self.picture = picture
     }
 
+    /// Build 75 review (MED-10): a loader let go of with the page stops its reads.
+    deinit {
+        previewTask?.cancel()
+        originalTask?.cancel()
+    }
+
     var isLoadingPreview: Bool { previewTask != nil }
     var isLoadingOriginal: Bool { originalTask != nil }
 
@@ -126,6 +135,13 @@ final class ProgressiveImageLoader {
                 self.previewTask = nil
                 // No screen-size step (an older PC, or the PC couldn't draw it): the original instead.
                 if error is CancellationError { self.reportBusy(); return }
+                // Build 75 review (MED-10): the step already read the whole file; the Original button can
+                // still try again.
+                if self.picture.previewReadsWholeFile {
+                    self.reportBusy()
+                    self.onFailure?(error.localizedDescription, self.tier < .preview)
+                    return
+                }
                 self.startOriginal()
             }
         }

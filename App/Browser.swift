@@ -905,16 +905,20 @@ struct ExplorerView: View {
 
     /// Build 75 (NX075-11): USB Cable Mode is on and a power cable is in, but the PC Companion isn't linked.
     /// Battery monitoring is on only while USB Cable Mode runs. iOS can't tell a PC from a charger.
+    /// Build 75 review (MED-10): this only reads; `syncBatteryMonitoring` turns monitoring on and off outside `body`.
     private func cableInWithoutCompanion() -> Bool {
         let device = UIDevice.current
-        guard usbBridge.isRunning else {
-            if device.isBatteryMonitoringEnabled { device.isBatteryMonitoringEnabled = false }
-            return false
-        }
-        if !device.isBatteryMonitoringEnabled { device.isBatteryMonitoringEnabled = true }
+        guard usbBridge.isRunning, device.isBatteryMonitoringEnabled else { return false }
         let powered = device.batteryState == .charging || device.batteryState == .full
         return ConnectionIndicator.cableOnly(usbModeOn: true, companionLinked: usbBridge.connectedPeer != nil,
                                              powerConnected: powered)
+    }
+
+    /// Build 75 review (MED-10): battery monitoring follows USB Cable Mode. Set from onAppear, onChange and
+    /// onDisappear, never while SwiftUI computes `body`.
+    private func syncBatteryMonitoring(_ on: Bool) {
+        let device = UIDevice.current
+        if device.isBatteryMonitoringEnabled != on { device.isBatteryMonitoringEnabled = on }
     }
 
     private func connectionRoutes() -> [ConnectionRoute] {
@@ -941,6 +945,9 @@ struct ExplorerView: View {
                                                  usbPeer: usbBridge.connectedPeer?.pcName, wifiPC: usbBridge.wifiLinkPCName,
                                                  cableOnly: cableInWithoutCompanion())
                     }
+                    .onAppear { syncBatteryMonitoring(usbBridge.isRunning) }
+                    .onChange(of: usbBridge.isRunning) { _, running in syncBatteryMonitoring(running) }
+                    .onDisappear { syncBatteryMonitoring(false) }
                     Button { tabMode.toggle() } label: {
                         Image(systemName: tabMode ? "rectangle.split.1x2" : "rectangle.on.rectangle")
                             .frame(minWidth: 44, minHeight: 44)

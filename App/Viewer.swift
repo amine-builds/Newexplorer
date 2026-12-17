@@ -252,7 +252,8 @@ final class ViewerModel: ObservableObject {
             let url = try await self.file(for: entry)
             return try await BoundedImage.decode(url: url, maxPixels: BoundedImage.originalPixels)
         }
-        return ProgressivePicture(placeholder: Thumbnail.cached(version: version), preview: preview, original: original)
+        return ProgressivePicture(placeholder: Thumbnail.cached(version: version), preview: preview, original: original,
+                                  previewReadsWholeFile: found == nil)
     }
 
     private func mediaSource(for entry: Entry) throws -> (any RemoteByteSource)? {

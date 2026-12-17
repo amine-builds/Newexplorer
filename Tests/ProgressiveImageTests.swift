@@ -140,6 +140,36 @@ final class ProgressiveImageTests: XCTestCase {
         XCTAssertTrue(failures.isEmpty)
     }
 
+    /// Build 75 review (MED-10): on a share, an SFTP server or a plain WebDAV server the screen-size step
+    /// already read the whole file, so its failure doesn't read the file a second time for the original.
+    func testAFailedStepThatReadTheWholeFileIsNotReadAgain() async {
+        let probe = Probe()
+        var failures: [String] = []
+        var nothingShown: [Bool] = []
+        let loader = ProgressiveImageLoader(ProgressivePicture(
+            placeholder: nil,
+            preview: { _ in throw ExplorerError("The connection was lost.") },
+            original: {
+                probe.originalStarted += 1
+                return Self.picture(width: 400, height: 300)
+            },
+            previewReadsWholeFile: true))
+        loader.onFailure = { message, empty in
+            failures.append(message)
+            nothingShown.append(empty)
+        }
+        loader.appear(previewPixels: 2048)
+        await waitUntil { !failures.isEmpty }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(probe.originalStarted, 0, "the file is not read a second time")
+        XCTAssertEqual(failures, ["The connection was lost."])
+        XCTAssertEqual(nothingShown, [true])
+        // The Original button still tries again.
+        loader.loadOriginal()
+        await waitUntil { loader.tier == .original }
+        XCTAssertEqual(probe.originalStarted, 1)
+    }
+
     func testBoundedDecodeStaysWithinItsCap() throws {
         let big = Self.picture(width: 3000, height: 2000)
         let data = try XCTUnwrap(big.pngData())

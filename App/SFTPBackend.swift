@@ -346,7 +346,8 @@ final class SFTPSession: @unchecked Sendable {
         } catch {
             // Do not reconnect on normal SFTP status errors (like permission denied / not found).
             if case SFTPError.errorStatus = error { throw error }
-            if error is SFTPMessage.Status || error is ExplorerError { throw error }
+            // Build 75 review (MED-10): a media answer (not streamable, file changed) isn't a broken SSH link.
+            if error is SFTPMessage.Status || error is ExplorerError || error is RemoteMediaError { throw error }
             let fresh = try await reconnect()
             return try await body(fresh)
         }
