@@ -97,6 +97,23 @@ final class Build75TransferTests: XCTestCase {
         XCTAssertTrue(uploads.drainAll().isEmpty)
     }
 
+    // Build 75 review (MED-05): the Companion's stat gives the same millisecond date as its fast list, so a
+    // recorded original is proven and recovery leaves no Recovered- copy.
+    func testCompanionStatKeepsTheListsMillisecondDate() throws {
+        let json = Data(#"{"name":"a.bin","path":"/a.bin","is_dir":false,"size":10,"mtime":1765000000.123,"sha256":null}"#.utf8)
+        let entry = try WebDAVSession.entry(fromStat: json, name: "a.bin")
+        XCTAssertEqual(entry.name, "a.bin")
+        XCTAssertFalse(entry.isFolder)
+        let listed = ItemIdentity(isFolder: false, size: 10, modified: 1765000000.123)
+        XCTAssertTrue(ItemIdentity(entry: entry).proves(listed))
+        let wholeSecond = ItemIdentity(isFolder: false, size: 10, modified: 1765000000)
+        XCTAssertFalse(wholeSecond.proves(listed), "the PROPFIND date this replaces could not prove it")
+
+        let folder = try WebDAVSession.entry(fromStat: Data(#"{"name":"d","path":"/d","is_dir":true,"size":0,"mtime":null,"sha256":null}"#.utf8), name: "d")
+        XCTAssertTrue(folder.isFolder)
+        XCTAssertNil(folder.bytes)
+    }
+
     func testIdleUploadsAreDroppedAndTheOpenCountIsCapped() {
         var now = Date(timeIntervalSince1970: 1_000)
         let uploads = USBResumableUploads(clock: { now })

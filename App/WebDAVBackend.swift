@@ -1486,6 +1486,16 @@ final class WebDAVSession: @unchecked Sendable {
     /// answers 404. Build 74 review: used by recovery to find a recorded backup or stage.
     func item(atPath path: String) async throws -> Entry? {
         let norm = Self.normalizePath(path)
+        // Build 75 review (MED-05): where listings come from the Companion's fast list (dates to the
+        // millisecond), the item comes from its stat too, so recovery compares like with like and can
+        // prove a backup is the original.
+        if capabilities.isCompanion, capabilities.supportsFastList, WebDAVSettings.currentMode() == .auto {
+            let url = companionAPIURL("stat", queryItems: [URLQueryItem(name: "path", value: companionPath(norm))])
+            let (data, http) = try await sendData(makeRequest(url: url, method: "GET"))
+            if http.statusCode == 404 { return nil }
+            try Self.checkHTTP(http, data: data)
+            return try Self.entry(fromStat: data, name: (norm as NSString).lastPathComponent)
+        }
         var req = makeRequest(url: itemURL(forPath: norm), method: "PROPFIND")
         req.setValue("0", forHTTPHeaderField: "Depth")
         req.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
@@ -1503,6 +1513,14 @@ final class WebDAVSession: @unchecked Sendable {
         if http.statusCode == 404 { return nil }
         try Self.checkHTTP(http, data: data, allowed: 200...299)
         return try WebDAVXMLParser.parseItem(data: data, name: (norm as NSString).lastPathComponent)
+    }
+
+    /// One item from the Companion's `/_nx/v1/stat` answer, with the same fields a fast-list row gives.
+    static func entry(fromStat data: Data, name: String) throws -> Entry {
+        let row = try JSONDecoder().decode(CompanionStatJSON.self, from: data)
+        return Entry(id: name, name: name, isFolder: row.is_dir,
+                     bytes: row.is_dir ? nil : row.size,
+                     date: row.mtime.map { Date(timeIntervalSince1970: $0) })
     }
 
     func fileSize(atPath path: String) async throws -> Int64? {
