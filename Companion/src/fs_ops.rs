@@ -642,7 +642,99 @@ pub struct UploadManager {
     sessions: Mutex<HashMap<String, std::sync::Arc<UploadSession>>>,
     /// Build 75 (NX075-02): uploads being hashed and published. An abort meanwhile sets the flag, and
     /// the commit deletes the staged file and leaves the destination as it was.
-    committing: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Build 75 (NX075-04): with the upload's size, for its status.
+    committing: Mutex<HashMap<String, (Arc<AtomicBool>, u64)>>,
+    /// Build 75 (NX075-04): how recent uploads ended, kept for `UPLOAD_RECEIPT_TTL`. A committed one is
+    /// its receipt: a commit whose answer was lost is confirmed from here, never written twice.
+    ended: Mutex<HashMap<String, UploadEnd>>,
+}
+
+/// Build 75 (NX075-04): how long the end of an upload is remembered.
+pub const UPLOAD_RECEIPT_TTL: Duration = Duration::from_secs(600);
+const MAX_UPLOAD_RECEIPTS: usize = 512;
+
+#[derive(Clone, Debug)]
+struct UploadEnd {
+    committed: bool,
+    size: u64,
+    sha256: Option<String>,
+    at: Instant,
+}
+
+/// Build 75 (NX075-04): the byte ranges a receiver has written, sorted and merged, as `[start, end)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ByteRanges(Vec<(u64, u64)>);
+
+impl ByteRanges {
+    pub fn add(&mut self, start: u64, end: u64) {
+        if end <= start {
+            return;
+        }
+        self.0.push((start, end));
+        self.0.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(self.0.len());
+        for &(a, b) in &self.0 {
+            match merged.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        self.0 = merged;
+    }
+
+    pub fn list(&self) -> &[(u64, u64)] {
+        &self.0
+    }
+
+    pub fn covered(&self) -> u64 {
+        self.0.iter().map(|(a, b)| b - a).sum()
+    }
+
+    /// Every byte of a file of `size` bytes is here.
+    pub fn is_complete(&self, size: u64) -> bool {
+        size == 0 || self.0 == [(0, size)]
+    }
+
+    /// The ranges of a file of `size` bytes still to send.
+    pub fn missing(&self, size: u64) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        let mut at = 0u64;
+        for &(a, b) in &self.0 {
+            if a >= size {
+                break;
+            }
+            if a > at {
+                out.push((at, a));
+            }
+            at = at.max(b);
+        }
+        if at < size {
+            out.push((at, size));
+        }
+        out
+    }
+}
+
+/// Build 75 (NX075-04): where an upload stands, as `GET /_nx/v1/upload/{id}/status` gives it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UploadStatus {
+    /// "open", "committing", "committed" or "aborted".
+    pub state: &'static str,
+    pub expected_size: u64,
+    pub received: ByteRanges,
+    pub commit_sha256: Option<String>,
+}
+
+impl UploadStatus {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "state": self.state,
+            "expected_size": self.expected_size,
+            "received_ranges": self.received.list().iter().map(|(a, b)| [*a, *b]).collect::<Vec<_>>(),
+            "confirmed_bytes": self.received.covered(),
+            "commit_sha256": self.commit_sha256,
+        })
+    }
 }
 
 pub struct UploadSession {
@@ -659,6 +751,8 @@ pub struct UploadSession {
     /// Shared lock held for reading during chunk writes, and exclusively during commit/abort
     /// so zero Windows file handles remain open when renaming or deleting `staged_path`.
     pub io_gate: RwLock<bool>,
+    /// Build 75 (NX075-04): the bytes written so far, counted only once a write succeeded.
+    received: Mutex<ByteRanges>,
 }
 
 impl UploadSession {
@@ -676,6 +770,7 @@ impl UploadManager {
         Self {
             sessions: Mutex::new(HashMap::new()),
             committing: Mutex::new(HashMap::new()),
+            ended: Mutex::new(HashMap::new()),
         }
     }
 
@@ -759,6 +854,7 @@ impl UploadManager {
             last_activity: Mutex::new(Instant::now()),
             file: Mutex::new(Some(file)),
             io_gate: RwLock::new(true),
+            received: Mutex::new(ByteRanges::default()),
         });
 
         let mut map = self.sessions.lock().unwrap();
@@ -827,10 +923,90 @@ impl UploadManager {
         if let Ok(mut ts) = session.last_activity.lock() {
             *ts = Instant::now();
         }
+        // Build 75 (NX075-04): only bytes that reached the file count as received.
+        let reached = written.min(chunk_len);
+        session.received.lock().unwrap_or_else(|p| p.into_inner()).add(offset, offset + reached);
         Ok(written)
     }
 
-    pub fn commit_upload(
+    /// Build 75 (NX075-04): where an upload stands. None: this Companion never had it, or forgot it.
+    pub fn upload_status(&self, id: &str) -> Option<UploadStatus> {
+        if let Some(session) = self.sessions.lock().unwrap_or_else(|p| p.into_inner()).get(id) {
+            return Some(UploadStatus {
+                state: "open",
+                expected_size: session.expected_size,
+                received: session.received.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+                commit_sha256: None,
+            });
+        }
+        if let Some((_, size)) = self.committing.lock().unwrap_or_else(|p| p.into_inner()).get(id) {
+            let mut all = ByteRanges::default();
+            all.add(0, *size);
+            return Some(UploadStatus { state: "committing", expected_size: *size, received: all, commit_sha256: None });
+        }
+        let mut ended = self.ended.lock().unwrap_or_else(|p| p.into_inner());
+        ended.retain(|_, e| e.at.elapsed() < UPLOAD_RECEIPT_TTL);
+        ended.get(id).map(|e| {
+            let mut got = ByteRanges::default();
+            if e.committed {
+                got.add(0, e.size);
+            }
+            UploadStatus {
+                state: if e.committed { "committed" } else { "aborted" },
+                expected_size: e.size,
+                received: got,
+                commit_sha256: e.sha256.clone(),
+            }
+        })
+    }
+
+    fn remember_end(&self, id: &str, committed: bool, size: u64, sha256: Option<String>) {
+        let mut ended = self.ended.lock().unwrap_or_else(|p| p.into_inner());
+        ended.retain(|_, e| e.at.elapsed() < UPLOAD_RECEIPT_TTL);
+        if ended.len() >= MAX_UPLOAD_RECEIPTS {
+            if let Some(oldest) = ended.iter().min_by_key(|(_, e)| e.at).map(|(k, _)| k.clone()) {
+                ended.remove(&oldest);
+            }
+        }
+        ended.insert(id.to_string(), UploadEnd { committed, size, sha256, at: Instant::now() });
+    }
+
+    /// Build 75 (NX075-04): commits an upload; a repeated commit of one already published is answered
+    /// from its receipt (when the digests agree), so a lost answer never writes the file twice.
+    pub fn commit_upload(&self, id: &str, expected_sha256: Option<&str>) -> Result<(u64, String), FsError> {
+        let receipt = {
+            let mut ended = self.ended.lock().unwrap_or_else(|p| p.into_inner());
+            ended.retain(|_, e| e.at.elapsed() < UPLOAD_RECEIPT_TTL);
+            ended.get(id).cloned()
+        };
+        if let Some(end) = receipt {
+            let want = expected_sha256.map(str::trim).filter(|w| !w.is_empty());
+            return match (&end.sha256, end.committed) {
+                (Some(sha), true) if want.is_none_or(|w| w.eq_ignore_ascii_case(sha)) => Ok((end.size, sha.clone())),
+                (_, true) => Err(FsError::BadRequest("SHA-256 checksum mismatch on upload commit.".to_string())),
+                _ => Err(FsError::Conflict("This upload was stopped. Nothing was published.".to_string())),
+            };
+        }
+        // Missing bytes: the upload stays open so the sender can send them and commit again.
+        if let Some(session) = self.sessions.lock().unwrap_or_else(|p| p.into_inner()).get(id) {
+            let got = session.received.lock().unwrap_or_else(|p| p.into_inner());
+            if !got.is_complete(session.expected_size) {
+                return Err(FsError::Conflict(format!(
+                    "Upload is missing {} byte(s). Send them, then commit again.",
+                    session.expected_size.saturating_sub(got.covered())
+                )));
+            }
+        }
+        let result = self.commit_upload_once(id, expected_sha256);
+        match &result {
+            Ok((size, sha)) => self.remember_end(id, true, *size, Some(sha.clone())),
+            Err(FsError::NotFound(_)) => {}
+            Err(_) => self.remember_end(id, false, 0, None),
+        }
+        result
+    }
+
+    fn commit_upload_once(
         &self,
         id: &str,
         expected_sha256: Option<&str>,
@@ -851,8 +1027,8 @@ impl UploadManager {
         if let Err(e) = synced { let _ = fs::remove_file(&session.staged_path); return Err(e.into()); }
 
         let cancel = Arc::new(AtomicBool::new(false));
-        self.committing.lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_string(), cancel.clone());
-        struct Committing<'a>(&'a Mutex<HashMap<String, Arc<AtomicBool>>>, &'a str);
+        self.committing.lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_string(), (cancel.clone(), session.expected_size));
+        struct Committing<'a>(&'a Mutex<HashMap<String, (Arc<AtomicBool>, u64)>>, &'a str);
         impl Drop for Committing<'_> {
             fn drop(&mut self) { self.0.lock().unwrap_or_else(|p| p.into_inner()).remove(self.1); }
         }
@@ -910,7 +1086,7 @@ impl UploadManager {
     }
 
     pub fn abort_upload(&self, id: &str) -> bool {
-        if let Some(flag) = self.committing.lock().unwrap_or_else(|p| p.into_inner()).get(id) {
+        if let Some((flag, _)) = self.committing.lock().unwrap_or_else(|p| p.into_inner()).get(id) {
             flag.store(true, Ordering::Relaxed);
             return true;
         }
@@ -923,6 +1099,7 @@ impl UploadManager {
             *active = false;
             session.close_file();
             let _ = fs::remove_file(&session.staged_path);
+            self.remember_end(id, false, session.expected_size, None);
             true
         } else {
             false
@@ -971,6 +1148,66 @@ impl Drop for UploadManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build 75 (NX075-04): an upload missing bytes stays open and says what it lacks; a repeated
+    /// commit is answered from its receipt; a stopped upload never publishes.
+    #[test]
+    fn b75_upload_status_ranges_and_commit_receipts() {
+        let tmp = std::env::temp_dir().join(format!("nx-b75-up-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(&tmp).unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+        let mgr = UploadManager::new();
+        let data: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        let mut h = Sha256::new();
+        h.update(&data);
+        let sha = h.finalize_hex();
+
+        let id = mgr.init_upload(&root, "/r.bin", data.len() as u64, true).unwrap();
+        mgr.write_chunk(&id, 12_000, 8_000, |sink| { sink(&data[12_000..])?; Ok(8_000) }).unwrap();
+        let st = mgr.upload_status(&id).unwrap();
+        assert_eq!(st.state, "open");
+        assert_eq!(st.received.list(), &[(12_000, 20_000)]);
+        assert_eq!(st.received.missing(20_000), vec![(0, 12_000)]);
+        assert_eq!(st.to_json()["received_ranges"], serde_json::json!([[12_000, 20_000]]));
+
+        // Missing bytes: a conflict, and the upload stays open.
+        assert!(matches!(mgr.commit_upload(&id, Some(&sha)), Err(FsError::Conflict(_))));
+        assert_eq!(mgr.upload_status(&id).unwrap().state, "open");
+        assert!(!root.join("r.bin").exists());
+
+        mgr.write_chunk(&id, 0, 12_000, |sink| { sink(&data[..12_000])?; Ok(12_000) }).unwrap();
+        assert!(mgr.upload_status(&id).unwrap().received.is_complete(20_000));
+        assert_eq!(mgr.commit_upload(&id, Some(&sha)).unwrap(), (20_000, sha.clone()));
+        assert_eq!(fs::read(root.join("r.bin")).unwrap(), data);
+
+        // The same commit again: the receipt, nothing written twice. Another digest: refused.
+        fs::write(root.join("r.bin"), b"changed after").unwrap();
+        assert_eq!(mgr.commit_upload(&id, Some(&sha.to_lowercase())).unwrap(), (20_000, sha.clone()));
+        assert_eq!(fs::read(root.join("r.bin")).unwrap(), b"changed after");
+        assert!(mgr.commit_upload(&id, Some(&"0".repeat(64))).is_err());
+        let done = mgr.upload_status(&id).unwrap();
+        assert_eq!(done.state, "committed");
+        assert_eq!(done.commit_sha256.as_deref(), Some(sha.as_str()));
+        assert!(done.received.is_complete(20_000));
+
+        // A stopped upload: aborted in its status, and a later commit publishes nothing.
+        let id2 = mgr.init_upload(&root, "/s.bin", 10, true).unwrap();
+        mgr.write_chunk(&id2, 0, 10, |sink| { sink(&[1u8; 10])?; Ok(10) }).unwrap();
+        assert!(mgr.abort_upload(&id2));
+        assert_eq!(mgr.upload_status(&id2).unwrap().state, "aborted");
+        assert!(matches!(mgr.commit_upload(&id2, None), Err(FsError::Conflict(_))));
+        assert!(!root.join("s.bin").exists());
+        assert!(mgr.upload_status("never-seen").is_none());
+
+        let mut r = ByteRanges::default();
+        r.add(10, 20);
+        r.add(30, 40);
+        r.add(15, 32);
+        assert_eq!(r.list(), &[(10, 40)]);
+        assert_eq!(r.missing(50), vec![(0, 10), (40, 50)]);
+        assert_eq!(ByteRanges::default().missing(0), Vec::<(u64, u64)>::new());
+        let _ = fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn b75_sha256_file_stops_when_cancelled() {

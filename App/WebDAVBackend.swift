@@ -769,6 +769,16 @@ private struct CompanionUploadCommitJSON: Decodable {
     let sha256: String
 }
 
+/// Build 75 (NX075-04): `GET /_nx/v1/upload/{id}/status`.
+struct CompanionUploadStatusJSON: Decodable {
+    let state: String
+    let expected_size: Int64
+    let received_ranges: [[Int64]]
+    let commit_sha256: String?
+
+    var received: USBByteRanges? { USBByteRanges(json: received_ranges) }
+}
+
 // MARK: - WebDAV Benchmark Result
 
 struct WebDAVBenchmarkResult: Sendable {
@@ -1735,48 +1745,69 @@ final class WebDAVSession: @unchecked Sendable {
             ranges.append((cursor, end))
             cursor = end + 1
         }
-        let rangeQueue = RangeQueue(ranges)
         let chunkCount = ranges.count
+        // Build 75 (NX075-04): the pieces already written to the `.part` file. After a broken connection only
+        // the rest is asked for, once the PC shows the file is still the same version.
+        let written = RangeLedger()
+        var resumes = 0
 
         do {
-            try await withThrowingTaskGroup(of: Void.self) { group in
-                for _ in 0..<min(streamCount, chunkCount) {
-                    group.addTask { [self] in
-                        while let (start, end) = rangeQueue.next() {
-                            try meter?.check()
-                            try Task.checkCancellation()
-                            let expectedLen = Int(end - start + 1)
-                            let (data, _) = try await self.runChunkWithRetry(allowed: 200...206, meter: meter) {
-                                let req = autoreleasepool { () -> URLRequest in
-                                    // Build 58: a piece that gets no data for 12 s is dropped and asked for
-                                    // again (it used to wait 35 s, shown as "Waiting for data…").
-                                    var r = self.makeRequest(url: url, method: "GET", timeout: Self.pieceIdleTimeout)
-                                    if let version { r.setValue(version, forHTTPHeaderField: "X-NX-Revision") }
-                                    r.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
-                                    return r
-                                }
-                                let (chunkData, http) = try await self.sendData(req)
-                                if (200...206).contains(http.statusCode) {
-                                    guard http.statusCode == 206,
-                                          http.value(forHTTPHeaderField: "Content-Range") == "bytes \(start)-\(end)/\(totalSize)",
-                                          version == nil || http.value(forHTTPHeaderField: "X-NX-Revision") == version else {
-                                        throw ExplorerError("The requested range or file changed. No file was published.")
+            while true {
+                let rangeQueue = RangeQueue(ranges.filter { !written.contains($0.0) })
+                do {
+                    try await withThrowingTaskGroup(of: Void.self) { group in
+                        for _ in 0..<min(streamCount, chunkCount) {
+                            group.addTask { [self] in
+                                while let (start, end) = rangeQueue.next() {
+                                    try meter?.check()
+                                    try Task.checkCancellation()
+                                    let expectedLen = Int(end - start + 1)
+                                    let (data, _) = try await self.runChunkWithRetry(allowed: 200...206, meter: meter) {
+                                        let req = autoreleasepool { () -> URLRequest in
+                                            // Build 58: a piece that gets no data for 12 s is dropped and asked for
+                                            // again (it used to wait 35 s, shown as "Waiting for data…").
+                                            var r = self.makeRequest(url: url, method: "GET", timeout: Self.pieceIdleTimeout)
+                                            if let version { r.setValue(version, forHTTPHeaderField: "X-NX-Revision") }
+                                            r.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+                                            return r
+                                        }
+                                        let (chunkData, http) = try await self.sendData(req)
+                                        if (200...206).contains(http.statusCode) {
+                                            guard http.statusCode == 206,
+                                                  http.value(forHTTPHeaderField: "Content-Range") == "bytes \(start)-\(end)/\(totalSize)",
+                                                  version == nil || http.value(forHTTPHeaderField: "X-NX-Revision") == version else {
+                                                throw ExplorerError("The requested range or file changed. No file was published.")
+                                            }
+                                        }
+                                        if (200...206).contains(http.statusCode) && chunkData.count != expectedLen {
+                                            throw URLError(.networkConnectionLost)
+                                        }
+                                        return (chunkData, http)
                                     }
+                                    guard data.count == expectedLen else {
+                                        throw ExplorerError("Incomplete byte range from server (got \(data.count), expected \(expectedLen)).")
+                                    }
+                                    try Self.pwriteAll(fd: fd, data: data, offset: start)
+                                    written.insert(start)
+                                    meter?.add(Int64(data.count))
                                 }
-                                if (200...206).contains(http.statusCode) && chunkData.count != expectedLen {
-                                    throw URLError(.networkConnectionLost)
-                                }
-                                return (chunkData, http)
                             }
-                            guard data.count == expectedLen else {
-                                throw ExplorerError("Incomplete byte range from server (got \(data.count), expected \(expectedLen)).")
-                            }
-                            try Self.pwriteAll(fd: fd, data: data, offset: start)
-                            meter?.add(Int64(data.count))
                         }
+                        try await group.waitForAll()
+                    }
+                    break
+                } catch {
+                    // Only a broken connection is resumed, and only when the PC names the file's version.
+                    guard let version, resumes < 2, Self.mayResume(error), meter?.isCancelled != true, !Task.isCancelled else {
+                        throw error
+                    }
+                    resumes += 1
+                    NXDiagnostics.shared.event("range_resume", bytes: Int64(written.count) * chunkSize, total: totalSize, item: resumes)
+                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                    guard (try? await revision(at: path)) == version else {
+                        throw ExplorerError("The source changed during download.")
                     }
                 }
-                try await group.waitForAll()
             }
             if let version {
                 guard try await revision(at: path) == version else { throw ExplorerError("The source changed during download.") }
@@ -2046,49 +2077,70 @@ final class WebDAVSession: @unchecked Sendable {
             defer { Darwin.close(fd) }
             var hasher = SHA256()
             var chunkCount = 0
+            var offset: Int64 = 0
+            // Build 75 (NX075-04): a pass that breaks is not the end. The rest of the file is still read for
+            // its hash, and the Companion's status says which pieces to send again.
+            var broken: Error?
 
-            try await withThrowingTaskGroup(of: Void.self) { group in
-                var offset: Int64 = 0
-                var inFlight = 0
+            do {
+                try await withThrowingTaskGroup(of: Void.self) { group in
+                    var inFlight = 0
+                    while offset < fileSize {
+                        try meter?.check()
+                        try Task.checkCancellation()
+
+                        // Wait for a worker slot BEFORE reading the next chunk so RAM stays bounded at
+                        // maxStreams * chunkSize (<= 16 MiB) even for 10+ GB uploads.
+                        if inFlight >= maxStreams {
+                            try await group.next()
+                            inFlight -= 1
+                        }
+
+                        let toRead = Int(min(Int64(chunkSize), fileSize - offset))
+                        let chunk = try Self.readPOSIXChunk(fd: fd, maxBytes: toRead)
+                        guard !chunk.isEmpty else {
+                            throw ExplorerError("Unexpected end of local file during upload.")
+                        }
+                        hasher.update(data: chunk)
+                        let chunkOffset = offset
+                        let chunkBytes = Int64(chunk.count)
+                        offset += chunkBytes
+                        chunkCount += 1
+
+                        inFlight += 1
+                        group.addTask { [self] in
+                            _ = try await self.runChunkWithRetry(meter: meter) {
+                                let req = autoreleasepool { () -> URLRequest in
+                                    let url = self.companionAPIURL("upload/\(uploadID)", queryItems: [
+                                        URLQueryItem(name: "offset", value: String(chunkOffset)),
+                                    ])
+                                    var r = self.makeRequest(url: url, method: "PUT", timeout: Self.pieceIdleTimeout)
+                                    r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+                                    return r
+                                }
+                                return try await self.sendUploadChunk(req, body: chunk)
+                            }
+                            meter?.add(chunkBytes)
+                        }
+                    }
+                    try await group.waitForAll()
+                }
+            } catch {
+                guard capabilities.supportsUploadV2, Self.mayResume(error), meter?.isCancelled != true,
+                      !Task.isCancelled else { throw error }
+                broken = error
+                NXDiagnostics.shared.event("upload_resume", bytes: offset, total: fileSize)
+            }
+            if let broken {
                 while offset < fileSize {
                     try meter?.check()
-                    try Task.checkCancellation()
-
-                    // Wait for a worker slot BEFORE reading the next chunk so RAM stays bounded at
-                    // maxStreams * chunkSize (<= 16 MiB) even for 10+ GB uploads.
-                    if inFlight >= maxStreams {
-                        try await group.next()
-                        inFlight -= 1
-                    }
-
-                    let toRead = Int(min(Int64(chunkSize), fileSize - offset))
-                    let chunk = try Self.readPOSIXChunk(fd: fd, maxBytes: toRead)
-                    guard !chunk.isEmpty else {
-                        throw ExplorerError("Unexpected end of local file during upload.")
-                    }
+                    let chunk = try Self.readPOSIXChunk(fd: fd, maxBytes: Int(min(Int64(chunkSize), fileSize - offset)))
+                    guard !chunk.isEmpty else { throw ExplorerError("Unexpected end of local file during upload.") }
                     hasher.update(data: chunk)
-                    let chunkOffset = offset
-                    let chunkBytes = Int64(chunk.count)
-                    offset += chunkBytes
-                    chunkCount += 1
-
-                    inFlight += 1
-                    group.addTask { [self] in
-                        _ = try await self.runChunkWithRetry(meter: meter) {
-                            let req = autoreleasepool { () -> URLRequest in
-                                let url = self.companionAPIURL("upload/\(uploadID)", queryItems: [
-                                    URLQueryItem(name: "offset", value: String(chunkOffset)),
-                                ])
-                                var r = self.makeRequest(url: url, method: "PUT", timeout: Self.pieceIdleTimeout)
-                                r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-                                return r
-                            }
-                            return try await self.sendUploadChunk(req, body: chunk)
-                        }
-                        meter?.add(chunkBytes)
-                    }
+                    offset += Int64(chunk.count)
                 }
-                try await group.waitForAll()
+                try await sendMissingPieces(uploadID: uploadID, fd: fd, fileSize: fileSize, chunkSize: chunkSize,
+                                            meter: meter, broken: broken)
             }
 
             try meter?.check()
@@ -2104,7 +2156,12 @@ final class WebDAVSession: @unchecked Sendable {
             do { (commitData, commitHTTP) = try await sendData(commitReq) }
             catch {
                 NXDiagnostics.shared.event("commit_unknown", total: fileSize, code: (error as NSError).code)
-                throw TransferUncertain()
+                // Build 75 (NX075-04): the Companion remembers how the upload ended, so a lost answer is
+                // settled there and the file is never sent or published twice.
+                guard capabilities.supportsUploadV2,
+                      try await confirmCommit(uploadID: uploadID, digest: digestHex) else { throw TransferUncertain() }
+                NXDiagnostics.shared.event("committed", bytes: fileSize)
+                return
             }
             try Self.checkHTTP(commitHTTP, data: commitData)
             guard let commitInfo = try? JSONDecoder().decode(CompanionUploadCommitJSON.self, from: commitData),
@@ -2126,6 +2183,98 @@ final class WebDAVSession: @unchecked Sendable {
             if meter?.isCancelled == true { throw CancellationError() }
             throw error
         }
+    }
+
+    /// Build 75 (NX075-04): a broken connection or a piece that timed out can be resumed; a refusal can't.
+    static func mayResume(_ error: Error) -> Bool {
+        if error is CancellationError || error is ReplaceRefused { return false }
+        if let url = error as? URLError {
+            return [.networkConnectionLost, .timedOut, .notConnectedToInternet, .cannotConnectToHost,
+                    .cannotFindHost, .dnsLookupFailed, .secureConnectionFailed].contains(url.code)
+        }
+        return (error as NSError).domain == NSPOSIXErrorDomain
+    }
+
+    private func uploadStatus(uploadID: String) async throws -> CompanionUploadStatusJSON {
+        let req = makeRequest(url: companionAPIURL("upload/\(uploadID)/status"), method: "GET")
+        let (data, http) = try await sendData(req)
+        try Self.checkHTTP(http, data: data)
+        return try JSONDecoder().decode(CompanionUploadStatusJSON.self, from: data)
+    }
+
+    /// Sends only the pieces the Companion says it is missing, up to three rounds. The pass's own error
+    /// is thrown when the Companion can't say.
+    private func sendMissingPieces(uploadID: String, fd: Int32, fileSize: Int64, chunkSize: Int,
+                                   meter: TransferMeter?, broken: Error) async throws {
+        for _ in 0..<3 {
+            try meter?.check()
+            guard let status = try? await uploadStatus(uploadID: uploadID), status.state == "open",
+                  status.expected_size == fileSize, let received = status.received else { throw broken }
+            let missing = received.missing(size: fileSize)
+            if missing.isEmpty { return }
+            for span in missing {
+                var at = span.start
+                while at < span.end {
+                    try meter?.check()
+                    let count = Int(min(Int64(chunkSize), span.end - at))
+                    let piece = try Self.preadPOSIX(fd: fd, offset: at, count: count)
+                    let pieceOffset = at
+                    _ = try await runChunkWithRetry(meter: meter) {
+                        let url = self.companionAPIURL("upload/\(uploadID)", queryItems: [
+                            URLQueryItem(name: "offset", value: String(pieceOffset)),
+                        ])
+                        var r = self.makeRequest(url: url, method: "PUT", timeout: Self.pieceIdleTimeout)
+                        r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+                        return try await self.sendUploadChunk(r, body: piece)
+                    }
+                    meter?.add(Int64(count))
+                    at += Int64(count)
+                }
+            }
+        }
+        guard let status = try? await uploadStatus(uploadID: uploadID), status.state == "open",
+              status.received?.isComplete(size: fileSize) == true else { throw broken }
+    }
+
+    /// After a lost commit answer: true when the Companion kept the upload with this digest, false when
+    /// it stopped it. Throws `TransferUncertain` when it can't say.
+    private func confirmCommit(uploadID: String, digest: String) async throws -> Bool {
+        for attempt in 0..<4 {
+            if attempt > 0 { try await Task.sleep(nanoseconds: 1_500_000_000) }
+            guard let status = try? await uploadStatus(uploadID: uploadID) else { continue }
+            switch status.state {
+            case "committed":
+                guard status.commit_sha256?.lowercased() == digest else { throw TransferUncertain() }
+                NXDiagnostics.shared.event("commit_confirmed")
+                return true
+            case "aborted":
+                throw ExplorerError("The PC didn't keep the file. It is still on this iPhone.")
+            default:
+                continue
+            }
+        }
+        throw TransferUncertain()
+    }
+
+    /// Reads `count` bytes at `offset` without moving the file position.
+    static func preadPOSIX(fd: Int32, offset: Int64, count: Int) throws -> Data {
+        var data = Data(count: count)
+        let got = try data.withUnsafeMutableBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return 0 }
+            var total = 0
+            while total < count {
+                let n = Darwin.pread(fd, base.advanced(by: total), count - total, off_t(offset) + off_t(total))
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                if n == 0 { break }
+                total += n
+            }
+            return total
+        }
+        guard got == count else { throw ExplorerError("The file on this iPhone got shorter during the upload.") }
+        return data
     }
 
     // MARK: Bidirectional WebDAV / Companion Speed Benchmark
@@ -2203,6 +2352,15 @@ private final class RangeQueue: @unchecked Sendable {
             return item
         }
     }
+}
+
+/// Build 75 (NX075-04): the starts of the byte ranges a download has written.
+private final class RangeLedger: @unchecked Sendable {
+    private let lock = NSLock()
+    private var starts = Set<Int64>()
+    func insert(_ start: Int64) { lock.withLock { _ = starts.insert(start) } }
+    func contains(_ start: Int64) -> Bool { lock.withLock { starts.contains(start) } }
+    var count: Int { lock.withLock { starts.count } }
 }
 
 private final class TaskBox<T>: @unchecked Sendable {

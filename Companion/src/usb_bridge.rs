@@ -2058,26 +2058,6 @@ fn handle_save_from_iphone(
         }
         let target = item.iphone_download_target();
         crate::nxlog::event("save_open",&operation,serde_json::json!({"item":index+1}));
-        let (mut upstream, expected_len) = match open_iphone_get_with(cfg, device_id, pin, &target, &fields, IPHONE_ANSWER_WAIT) {
-            Ok(pair) => pair,
-            Err(e) => {
-                return write_resp(
-                    writer,
-                    502,
-                    "Bad Gateway",
-                    "text/plain; charset=utf-8",
-                    e.as_bytes(),
-                    &[],
-                );
-            }
-        };
-        {
-            let mut p = progress.lock().unwrap();
-            p.total = expected_len;
-            p.item_start = Instant::now();
-            p.state = "copying";
-        }
-        crate::nxlog::event("save_read",&operation,serde_json::json!({"expected":expected_len}));
         let stage_id = generate_hex_id()?;
         let stage_path = dest_dir.join(format!(".NX-usb-save-{stage_id}"));
         let mut out_file = match File::create_new(&stage_path) {
@@ -2094,39 +2074,120 @@ fn handle_save_from_iphone(
             }
         };
 
+        // Build 75 (NX075-04): a read that breaks goes on from the byte where it stopped, but only when the
+        // iPhone shows it is the same version of the file; otherwise it starts over. Up to 4 tries in all.
         let mut written = 0u64;
+        let mut expected_len: Option<u64> = None;
+        let mut version: Option<String> = None;
         let mut buf = vec![0u8; SPLICE_BUF];
         let mut sampled = Instant::now();
-        let copy_res: io::Result<()> = (|| {
-            loop {
-                if progress.lock().unwrap().cancel { return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled")); }
-                let to_read = match expected_len {
-                    Some(exp) => {
-                        let rem = exp.saturating_sub(written);
-                        if rem == 0 {
-                            break;
-                        }
-                        buf.len().min(rem as usize)
+        let mut opened_once = false;
+        let mut copy_res: io::Result<()> = Err(io::Error::other("no answer"));
+        for attempt in 1..=4u32 {
+            if progress.lock().unwrap().cancel {
+                copy_res = Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+                break;
+            }
+            let range = if written > 0 { format!("Range: bytes={written}-\r\n") } else { String::new() };
+            let headers = format!("{fields}X-NX-Want-Version: 1\r\n{range}");
+            let (mut upstream, meta) = match open_iphone_get_meta(cfg, device_id, pin, &target, &headers, IPHONE_ANSWER_WAIT) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    if !opened_once || e.contains("HTTP 4") {
+                        let _ = fs::remove_file(&stage_path);
+                        return write_resp(writer, 502, "Bad Gateway", "text/plain; charset=utf-8", e.as_bytes(), &[]);
                     }
-                    None => buf.len(),
-                };
-                let n = upstream.read(&mut buf[..to_read])?;
-                if n == 0 {
-                    break;
+                    copy_res = Err(io::Error::other(e));
+                    thread::sleep(Duration::from_millis(400));
+                    continue;
                 }
-                out_file.write_all(&buf[..n])?;
-                written += n as u64;
-                progress.lock().unwrap().bytes = written;
-                if sampled.elapsed() >= Duration::from_secs(5) {
-                    sampled = Instant::now();
-                    crate::nxlog::event("save_progress",&operation,serde_json::json!({"bytes":written,"expected":expected_len}));
+            };
+            opened_once = true;
+            match plan_resume(written, expected_len, version.as_deref(), &meta) {
+                ResumePlan::Append(_) => {
+                    crate::nxlog::event("save_resume",&operation,serde_json::json!({"attempt":attempt,"offset":written}));
+                }
+                ResumePlan::Restart(t) => {
+                    if written > 0 {
+                        crate::nxlog::event("save_restart",&operation,serde_json::json!({"attempt":attempt,"status":meta.code}));
+                    }
+                    written = 0;
+                    expected_len = t;
+                    version = meta.version.clone();
+                    if let Err(e) = out_file.set_len(0).and_then(|_| { use std::io::Seek; out_file.seek(io::SeekFrom::Start(0)).map(|_| ()) }) {
+                        copy_res = Err(e);
+                        break;
+                    }
+                }
+                ResumePlan::Discard => {
+                    // A part that doesn't fit what was read: start over from the first byte.
+                    crate::nxlog::event("save_discard",&operation,serde_json::json!({"attempt":attempt,"status":meta.code}));
+                    written = 0;
+                    expected_len = None;
+                    version = None;
+                    if let Err(e) = out_file.set_len(0).and_then(|_| { use std::io::Seek; out_file.seek(io::SeekFrom::Start(0)).map(|_| ()) }) {
+                        copy_res = Err(e);
+                        break;
+                    }
+                    copy_res = Err(io::Error::other("the iPhone sent a part that didn't fit"));
+                    continue;
                 }
             }
+            {
+                let mut p = progress.lock().unwrap();
+                p.total = expected_len;
+                p.bytes = written;
+                p.state = "copying";
+            }
+            crate::nxlog::event("save_read",&operation,serde_json::json!({"expected":expected_len,"offset":written}));
+            copy_res = (|| {
+                loop {
+                    if progress.lock().unwrap().cancel { return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled")); }
+                    let to_read = match expected_len {
+                        Some(exp) => {
+                            let rem = exp.saturating_sub(written);
+                            if rem == 0 {
+                                break;
+                            }
+                            buf.len().min(rem as usize)
+                        }
+                        None => buf.len(),
+                    };
+                    let n = upstream.read(&mut buf[..to_read])?;
+                    if n == 0 {
+                        break;
+                    }
+                    out_file.write_all(&buf[..n])?;
+                    written += n as u64;
+                    progress.lock().unwrap().bytes = written;
+                    if sampled.elapsed() >= Duration::from_secs(5) {
+                        sampled = Instant::now();
+                        crate::nxlog::event("save_progress",&operation,serde_json::json!({"bytes":written,"expected":expected_len}));
+                    }
+                }
+                if expected_len.is_some_and(|exp| written != exp) {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Incomplete file received over USB."));
+                }
+                Ok(())
+            })();
+            match &copy_res {
+                Ok(()) => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
+                // Without a known size the rest can't be asked for.
+                Err(_) if expected_len.is_none() => break,
+                Err(e) => {
+                    crate::nxlog::event("save_broken",&operation,serde_json::json!({"attempt":attempt,"bytes":written,"kind":format!("{:?}",e.kind())}));
+                    thread::sleep(Duration::from_millis(400));
+                }
+            }
+        }
+        if copy_res.is_ok() {
             crate::nxlog::event("save_sync",&operation,serde_json::json!({"bytes":written}));
-            out_file.sync_all()?;
-            if progress.lock().unwrap().cancel { return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled")); }
-            Ok(())
-        })();
+            copy_res = out_file.sync_all();
+            if copy_res.is_ok() && progress.lock().unwrap().cancel {
+                copy_res = Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+            }
+        }
         drop(out_file);
 
         if let Err(e) = copy_res {
@@ -2681,6 +2742,367 @@ fn send_end(res: Result<usize, String>, confirmed: usize) -> SendEnd {
     }
 }
 
+// MARK: - Build 75 (NX075-04): uploads to the iPhone in pieces
+
+/// The size of one piece sent to the iPhone.
+const V2_PIECE: usize = 4 << 20;
+/// Pieces sent at once, each on its own connection.
+const V2_LANES: usize = 4;
+/// Rounds of sending what the iPhone says is still missing.
+const V2_ROUNDS: usize = 3;
+
+/// A connection to the iPhone's server, by cable, over Wi-Fi or (in tests) to a stand-in.
+trait Wire: Read + Write + Send {}
+impl<T: Read + Write + Send> Wire for T {}
+type Opener<'a> = &'a (dyn Fn() -> Result<Box<dyn Wire>, String> + Sync);
+
+/// One request to the iPhone with optional extra header lines and a body; returns the status and body.
+fn wire_call(open: Opener, pin: &str, method: &str, target: &str, extra: &str, body: &[u8]) -> Result<(u16, Vec<u8>), String> {
+    let mut s = open()?;
+    let head = format!(
+        "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-NX-Pin: {pin}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    s.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
+    if !body.is_empty() {
+        s.write_all(body).map_err(|e| e.to_string())?;
+    }
+    s.flush().map_err(|e| e.to_string())?;
+    read_iphone_answer(BufReader::new(s))
+}
+
+/// True when the iPhone takes uploads in pieces. An older iPhone has no `/_nx_usb/caps`.
+fn phone_takes_pieces(open: Opener, pin: &str) -> bool {
+    match wire_call(open, pin, "GET", "/_nx_usb/caps", "", b"") {
+        Ok((200, body)) => PhoneCaps::parse(&String::from_utf8_lossy(&body)).1.has("upload-v2"),
+        _ => false,
+    }
+}
+
+/// Build 75 (NX075-04): which file an open handle is, with its size and times, so a change to the
+/// file or a swap at its path is seen before the iPhone is asked to keep it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    volume: u64,
+    index: u64,
+    len: u64,
+    written: u64,
+    changed: u64,
+}
+
+#[cfg(unix)]
+fn file_identity(f: &File) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let m = f.metadata().ok()?;
+    let at = |s: i64, ns: i64| (s as u64).wrapping_mul(1_000_000_000).wrapping_add(ns as u64);
+    Some(FileIdentity { volume: m.dev(), index: m.ino(), len: m.len(), written: at(m.mtime(), m.mtime_nsec()), changed: at(m.ctime(), m.ctime_nsec()) })
+}
+
+#[cfg(windows)]
+fn file_identity(f: &File) -> Option<FileIdentity> {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FileTime { low: u32, high: u32 }
+    // BY_HANDLE_FILE_INFORMATION
+    #[repr(C)]
+    struct HandleInfo {
+        attributes: u32,
+        created: FileTime,
+        accessed: FileTime,
+        written: FileTime,
+        volume_serial: u32,
+        size_high: u32,
+        size_low: u32,
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(file: *mut std::ffi::c_void, info: *mut HandleInfo) -> i32;
+    }
+    let mut info = std::mem::MaybeUninit::<HandleInfo>::zeroed();
+    if unsafe { GetFileInformationByHandle(f.as_raw_handle() as *mut std::ffi::c_void, info.as_mut_ptr()) } == 0 {
+        return None;
+    }
+    let i = unsafe { info.assume_init() };
+    let wide = |hi: u32, lo: u32| ((hi as u64) << 32) | lo as u64;
+    Some(FileIdentity {
+        volume: i.volume_serial as u64,
+        index: wide(i.index_high, i.index_low),
+        len: wide(i.size_high, i.size_low),
+        written: wide(i.written.high, i.written.low),
+        changed: wide(i.created.high, i.created.low),
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_identity(f: &File) -> Option<FileIdentity> {
+    let m = f.metadata().ok()?;
+    let written = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos() as u64;
+    Some(FileIdentity { volume: 0, index: 0, len: m.len(), written, changed: 0 })
+}
+
+/// The file at `path` is still the one open as `held`, unchanged.
+fn same_file(held: &File, path: &Path, first: &FileIdentity) -> bool {
+    file_identity(held).as_ref() == Some(first)
+        && File::open(path).ok().and_then(|f| file_identity(&f)).as_ref() == Some(first)
+}
+
+/// What the iPhone says about an upload: its state, size, the bytes it has and, once kept, the digest.
+fn parse_piece_status(body: &[u8]) -> Option<(String, u64, crate::fs_ops::ByteRanges, Option<String>)> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let mut got = crate::fs_ops::ByteRanges::default();
+    for r in v["received_ranges"].as_array()? {
+        got.add(r.get(0)?.as_u64()?, r.get(1)?.as_u64()?);
+    }
+    Some((v["state"].as_str()?.to_string(), v["expected_size"].as_u64()?, got, v["commit_sha256"].as_str().map(str::to_string)))
+}
+
+/// Why sending pieces stopped.
+#[derive(Debug, PartialEq)]
+enum PieceStop {
+    Cancelled,
+    /// The source got shorter, longer or could not be read.
+    Source,
+}
+
+/// Sends pieces on up to `V2_LANES` connections at once. `next` reads the next piece (None at the end).
+/// A piece the iPhone didn't take only stops this pass; the iPhone's status says what to send again.
+/// `took` sees each piece the iPhone confirmed and returns false to stop (a cancel).
+fn send_pieces(
+    open: Opener,
+    pin: &str,
+    id: &str,
+    next: &mut dyn FnMut() -> Result<Option<(u64, Vec<u8>)>, PieceStop>,
+    took: &(dyn Fn(u64) -> bool + Sync),
+) -> Result<(), PieceStop> {
+    let stop = AtomicBool::new(false);
+    let cancelled = AtomicBool::new(false);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Vec<u8>)>(V2_LANES);
+    let rx = Mutex::new(rx);
+    thread::scope(|scope| {
+        for _ in 0..V2_LANES {
+            scope.spawn(|| loop {
+                let piece = rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
+                let Ok((offset, data)) = piece else { break };
+                if stop.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let target = format!("/_nx_usb/upload/{id}?offset={offset}");
+                match wire_call(open, pin, "PUT", &target, "Content-Type: application/octet-stream\r\n", &data) {
+                    Ok((200, _)) => {
+                        if !took(data.len() as u64) {
+                            cancelled.store(true, Ordering::Relaxed);
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    _ => stop.store(true, Ordering::Relaxed),
+                }
+            });
+        }
+        let mut result = Ok(());
+        while !stop.load(Ordering::Relaxed) {
+            match next() {
+                Ok(Some(piece)) => {
+                    if tx.send(piece).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    stop.store(true, Ordering::Relaxed);
+                    result = Err(e);
+                }
+            }
+        }
+        drop(tx);
+        result
+    })?;
+    if cancelled.load(Ordering::Relaxed) { Err(PieceStop::Cancelled) } else { Ok(()) }
+}
+
+/// Reads a file once, front to back, in pieces, hashing every byte.
+struct OnePass<'a> {
+    file: &'a mut File,
+    hash: Sha256,
+    read: u64,
+    size: u64,
+}
+
+impl OnePass<'_> {
+    /// The next piece, or None once exactly `size` bytes were read. A file that is shorter or longer
+    /// than it was is a changed source.
+    fn next_piece(&mut self) -> Result<Option<(u64, Vec<u8>)>, PieceStop> {
+        let want = ((self.size - self.read) as usize).min(V2_PIECE);
+        if want == 0 {
+            let mut one = [0u8; 1];
+            return match self.file.read(&mut one) { Ok(0) => Ok(None), _ => Err(PieceStop::Source) };
+        }
+        let mut buf = vec![0u8; want];
+        let mut got = 0;
+        while got < want {
+            match self.file.read(&mut buf[got..]) {
+                Ok(0) => return Err(PieceStop::Source),
+                Ok(n) => got += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return Err(PieceStop::Source),
+            }
+        }
+        self.hash.update(&buf);
+        let at = self.read;
+        self.read += want as u64;
+        Ok(Some((at, buf)))
+    }
+}
+
+/// How sending one file in pieces ended.
+#[derive(Debug, PartialEq)]
+enum PieceSend {
+    /// Kept by the iPhone: the HTTP status of the commit (or 200 when confirmed from its status).
+    Kept(u16),
+    /// The iPhone refused it with this status and message; nothing was kept.
+    Refused(u16, String),
+    Cancelled,
+    /// The file changed, shrank or grew while it was read; nothing was kept.
+    SourceChanged,
+    /// The connection broke and the iPhone's status could not be read.
+    Lost,
+    /// The commit's answer was lost and the iPhone's status didn't say whether it kept the file.
+    Uncertain,
+}
+
+/// Build 75 (NX075-04): sends one file to the iPhone in pieces. The file is opened once and read once,
+/// hashing as it goes (no read before the first byte); the iPhone keeps it only after every piece is
+/// in, its own copy is read back and matches that hash, and the destination is still what was approved.
+/// `params` is the query of the legacy upload (root, path, scope, overwrite, version).
+fn send_in_pieces(
+    open: Opener,
+    pin: &str,
+    path: &Path,
+    size: u64,
+    params: &str,
+    progress_query: &str,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    took: &(dyn Fn(u64) -> bool + Sync),
+) -> PieceSend {
+    let Ok(mut f) = File::open(path) else { return PieceSend::SourceChanged };
+    let Some(first) = file_identity(&f) else { return PieceSend::SourceChanged };
+    if first.len != size {
+        return PieceSend::SourceChanged;
+    }
+    let id = match wire_call(open, pin, "POST", &format!("/_nx_usb/upload/init?{params}&size={size}{progress_query}"), "", b"") {
+        Ok((code, body)) if (200..300).contains(&code) => {
+            match serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v["id"].as_str().map(str::to_string)) {
+                Some(id) if id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') => id,
+                _ => return PieceSend::Refused(code, "The iPhone's answer could not be read.".into()),
+            }
+        }
+        Ok((code, body)) => return PieceSend::Refused(code, String::from_utf8_lossy(&body).trim().to_string()),
+        Err(_) => return PieceSend::Lost,
+    };
+    let drop_upload = || { let _ = wire_call(open, pin, "DELETE", &format!("/_nx_usb/upload/{id}"), "", b""); };
+
+    // One pass over the file: each piece is hashed as it is read and sent.
+    let mut reader = OnePass { file: &mut f, hash: Sha256::new(), read: 0, size };
+    let pass = send_pieces(open, pin, &id, &mut || {
+        if cancelled() { return Err(PieceStop::Cancelled); }
+        reader.next_piece()
+    }, took);
+    let fail = |stop: PieceStop| {
+        drop_upload();
+        match stop { PieceStop::Cancelled => PieceSend::Cancelled, PieceStop::Source => PieceSend::SourceChanged }
+    };
+    if let Err(stop) = pass {
+        return fail(stop);
+    }
+    // A broken pass leaves the file partly read; finish reading it for the hash, sending nothing.
+    loop {
+        if cancelled() { return fail(PieceStop::Cancelled); }
+        match reader.next_piece() {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(stop) => return fail(stop),
+        }
+    }
+    let OnePass { hash, .. } = reader;
+    let sha = hash.finalize_hex();
+    if !same_file(&f, path, &first) {
+        return fail(PieceStop::Source);
+    }
+
+    // Send again only what the iPhone says is missing, read from the same open file.
+    let mut complete = false;
+    for _ in 0..=V2_ROUNDS {
+        if cancelled() { return fail(PieceStop::Cancelled); }
+        let status = match wire_call(open, pin, "GET", &format!("/_nx_usb/upload/{id}/status"), "", b"") {
+            Ok((200, body)) => parse_piece_status(&body),
+            Ok((code, body)) => return PieceSend::Refused(code, String::from_utf8_lossy(&body).trim().to_string()),
+            Err(_) => return PieceSend::Lost,
+        };
+        let Some((state, expected, got, _)) = status else { return PieceSend::Lost };
+        if state != "open" || expected != size {
+            return PieceSend::Refused(409, "The iPhone stopped this upload. Nothing was kept.".into());
+        }
+        let missing = got.missing(size);
+        if missing.is_empty() {
+            complete = true;
+            break;
+        }
+        let mut pieces = missing.into_iter().flat_map(|(a, b)| {
+            (a..b).step_by(V2_PIECE).map(move |s| (s, (s + V2_PIECE as u64).min(b)))
+        });
+        let mut again = || -> Result<Option<(u64, Vec<u8>)>, PieceStop> {
+            if cancelled() { return Err(PieceStop::Cancelled); }
+            let Some((a, b)) = pieces.next() else { return Ok(None) };
+            let mut buf = vec![0u8; (b - a) as usize];
+            use std::io::Seek;
+            f.seek(io::SeekFrom::Start(a)).map_err(|_| PieceStop::Source)?;
+            f.read_exact(&mut buf).map_err(|_| PieceStop::Source)?;
+            Ok(Some((a, buf)))
+        };
+        if let Err(stop) = send_pieces(open, pin, &id, &mut again, took) {
+            return fail(stop);
+        }
+        if !same_file(&f, path, &first) {
+            return fail(PieceStop::Source);
+        }
+    }
+    if !complete {
+        drop_upload();
+        return PieceSend::Lost;
+    }
+    if cancelled() {
+        return fail(PieceStop::Cancelled);
+    }
+    if !same_file(&f, path, &first) {
+        return fail(PieceStop::Source);
+    }
+
+    // Commit. A lost answer is settled from the iPhone's status, never by sending the file again.
+    match wire_call(open, pin, "POST", &format!("/_nx_usb/upload/{id}/commit"), &format!("X-NX-SHA256: {sha}\r\n"), b"") {
+        Ok((code, _)) if (200..300).contains(&code) => PieceSend::Kept(code),
+        Ok((code, body)) => PieceSend::Refused(code, String::from_utf8_lossy(&body).trim().to_string()),
+        Err(_) => {
+            for attempt in 0..4 {
+                if attempt > 0 {
+                    thread::sleep(Duration::from_millis(1500));
+                }
+                let Ok((200, body)) = wire_call(open, pin, "GET", &format!("/_nx_usb/upload/{id}/status"), "", b"") else { continue };
+                match parse_piece_status(&body) {
+                    Some((state, _, _, Some(d))) if state == "committed" && d.eq_ignore_ascii_case(&sha) => return PieceSend::Kept(200),
+                    Some((state, _, _, _)) if state == "aborted" => {
+                        return PieceSend::Refused(409, "The iPhone didn't keep the file.".into())
+                    }
+                    _ => {}
+                }
+            }
+            PieceSend::Uncertain
+        }
+    }
+}
+
 /// Copies files and folders from this PC into a folder on the iPhone, one file at a time.
 fn start_send_to_iphone(
     body: &[u8],
@@ -2754,6 +3176,16 @@ fn start_send_to_iphone(
             let count = plan.len();
             let mut sent_files = 0;
             let mut reserved = std::collections::HashSet::new();
+            // Build 75 (NX075-04): an iPhone that takes uploads in pieces gets each file read once, with
+            // no read before the first byte; an older one gets the Build 74 upload.
+            let opener = || -> Result<Box<dyn Wire>, String> {
+                let s = connect_iphone(&cfg, link)?;
+                let _ = s.set_read_timeout(Some(Duration::from_secs(300)));
+                let _ = s.set_write_timeout(Some(Duration::from_secs(120)));
+                Ok(Box::new(s))
+            };
+            let in_pieces = phone_takes_pieces(&opener, &pin);
+            crate::nxlog::event("phone_protocol",&job.id,serde_json::json!({"pieces":in_pieces,"transport":transport_token(link)}));
             for (i, (path, dest, size)) in plan.iter().enumerate() {
                 job.checkpoint().map_err(|_| SEND_CANCELLED.to_string())?;
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -2794,6 +3226,40 @@ fn start_send_to_iphone(
                     }
                 };
                 let Some((params, check_params)) = target else { continue };
+                if in_pieces {
+                    let cancelled = || job.cancelled();
+                    let took = |n: u64| { job.add_bytes(n); job.checkpoint().is_ok() };
+                    let progress_query = format!("&job={upload_job}&index={}&count={count}", i + 1);
+                    let outcome = send_in_pieces(&opener, &pin, path, *size, &params, &progress_query, &cancelled, &took);
+                    let (word, code) = match &outcome {
+                        PieceSend::Kept(c) => ("kept", *c),
+                        PieceSend::Refused(c, _) => ("refused", *c),
+                        PieceSend::Cancelled => ("cancelled", 0),
+                        PieceSend::SourceChanged => ("source_changed", 0),
+                        PieceSend::Lost => ("lost", 0),
+                        PieceSend::Uncertain => ("uncertain", 0),
+                    };
+                    crate::nxlog::event("phone_reply",&job.id,serde_json::json!({"item":i+1,"status":code,"outcome":word}));
+                    match outcome {
+                        PieceSend::Kept(_) => {}
+                        PieceSend::Refused(code, msg) => {
+                            return Err(if msg.is_empty() { format!("The iPhone refused “{name}” (HTTP {code}).") } else { msg });
+                        }
+                        PieceSend::Cancelled => return Err(SEND_CANCELLED.into()),
+                        PieceSend::SourceChanged => {
+                            return Err(format!("“{name}” changed on this PC while it was being sent, so the iPhone kept nothing. Send it again."));
+                        }
+                        PieceSend::Lost => {
+                            return Err(format!("The connection to the iPhone was lost. “{name}” was not kept there and is still on this PC; send it again."));
+                        }
+                        PieceSend::Uncertain => {
+                            return Err(format!("NewExplorer couldn't confirm whether “{name}” was saved on the iPhone. It is still on this PC. Check the iPhone folder before sending it again."));
+                        }
+                    }
+                    sent_files += 1;
+                    confirmed.set(sent_files);
+                    continue;
+                }
                 // Build 74 (NX074-05): fingerprint the file first; the iPhone keeps it only with these bytes.
                 let cancelled = || job.cancelled();
                 let snap = snapshot_source(path, *size, &cancelled).map_err(|stop| match stop {
@@ -3029,6 +3495,201 @@ mod tests {
         assert!(odd.phone_id.is_none());
         assert_eq!(PhoneCaps::parse("not json"), (None, PhoneCaps::default()));
     }
+    // Build 75 (NX075-04): a small stand-in for the iPhone's /_nx_usb/upload/* receiver.
+    #[derive(Default)]
+    struct FakePhone {
+        caps: Option<String>,
+        fail_first_put_at_or_above: Option<u64>,
+        grow_on_first_put: Option<PathBuf>,
+        drop_commit_answer: bool,
+        commit_code: Option<u16>,
+        state: Mutex<FakeState>,
+    }
+
+    #[derive(Default)]
+    struct FakeState {
+        size: u64,
+        data: Vec<u8>,
+        got: crate::fs_ops::ByteRanges,
+        stored: HashMap<u64, u32>,
+        failed: std::collections::HashSet<u64>,
+        puts: u32,
+        commits: u32,
+        deletes: u32,
+        ended: Option<&'static str>,
+        sha: Option<String>,
+    }
+
+    impl FakePhone {
+        fn answer(&self, method: &str, target: &str, head: &str, body: Vec<u8>) -> Option<(u16, String)> {
+            let (path, query) = target.split_once('?').unwrap_or((target, ""));
+            let q = |k: &str| query.split('&').find_map(|p| p.strip_prefix(&format!("{k}=")).map(str::to_string));
+            let mut st = self.state.lock().unwrap();
+            if path == "/_nx_usb/caps" {
+                return Some(match &self.caps { Some(c) => (200, c.clone()), None => (404, "{}".into()) });
+            }
+            if path == "/_nx_usb/upload/init" {
+                st.size = q("size")?.parse().ok()?;
+                st.data = vec![0u8; st.size as usize];
+                return Some((201, format!(r#"{{"id":"up1","expected_size":{}}}"#, st.size)));
+            }
+            let rest = path.strip_prefix("/_nx_usb/upload/up1")?;
+            match (method, rest) {
+                ("PUT", "") => {
+                    let offset: u64 = q("offset")?.parse().ok()?;
+                    st.puts += 1;
+                    if st.puts == 1 {
+                        if let Some(p) = &self.grow_on_first_put {
+                            let mut f = fs::OpenOptions::new().append(true).open(p).unwrap();
+                            f.write_all(b"more").unwrap();
+                        }
+                    }
+                    if self.fail_first_put_at_or_above.is_some_and(|t| offset >= t) && st.failed.insert(offset) {
+                        return Some((500, "{}".into()));
+                    }
+                    let end = offset + body.len() as u64;
+                    if end > st.size { return Some((416, "{}".into())); }
+                    st.data[offset as usize..end as usize].copy_from_slice(&body);
+                    st.got.add(offset, end);
+                    *st.stored.entry(offset).or_default() += 1;
+                    Some((200, format!(r#"{{"ok":true,"written":{}}}"#, body.len())))
+                }
+                ("GET", "/status") => {
+                    let ranges: Vec<[u64; 2]> = st.got.list().iter().map(|(a, b)| [*a, *b]).collect();
+                    let v = serde_json::json!({"state": st.ended.unwrap_or("open"), "expected_size": st.size,
+                                               "received_ranges": ranges, "commit_sha256": st.sha});
+                    Some((200, v.to_string()))
+                }
+                ("POST", "/commit") => {
+                    st.commits += 1;
+                    if let Some(code) = self.commit_code { return Some((code, "The file changed on the iPhone.".into())); }
+                    let want = head.lines().find_map(|l| l.strip_prefix("X-NX-SHA256: ")).unwrap_or("").trim().to_string();
+                    let mut h = Sha256::new();
+                    h.update(&st.data);
+                    let sha = h.finalize_hex();
+                    if !st.got.is_complete(st.size) || !sha.eq_ignore_ascii_case(&want) { return Some((422, "{}".into())); }
+                    st.ended = Some("committed");
+                    st.sha = Some(sha);
+                    if self.drop_commit_answer { return None; }
+                    Some((201, r#"{"ok":true}"#.into()))
+                }
+                ("DELETE", "") => {
+                    st.deletes += 1;
+                    st.ended = Some("aborted");
+                    Some((200, "{}".into()))
+                }
+                _ => Some((404, "{}".into())),
+            }
+        }
+
+        fn start(self) -> (Arc<Self>, std::net::SocketAddr) {
+            let phone = Arc::new(self);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let served = phone.clone();
+            thread::spawn(move || {
+                for conn in listener.incoming().flatten() {
+                    let phone = served.clone();
+                    thread::spawn(move || {
+                        let mut r = BufReader::new(conn.try_clone().unwrap());
+                        let mut first = String::new();
+                        if r.read_line(&mut first).unwrap_or(0) == 0 { return; }
+                        let mut head = String::new();
+                        let mut len = 0usize;
+                        loop {
+                            let mut l = String::new();
+                            if r.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" { break; }
+                            if let Some(v) = l.strip_prefix("Content-Length: ") { len = v.trim().parse().unwrap_or(0); }
+                            head.push_str(&l);
+                        }
+                        let mut body = vec![0u8; len];
+                        if r.read_exact(&mut body).is_err() { return; }
+                        let mut parts = first.split_whitespace();
+                        let (m, t) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
+                        let mut conn = conn;
+                        if let Some((code, text)) = phone.answer(&m, &t, &head, body) {
+                            let _ = write!(conn, "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+                        }
+                    });
+                }
+            });
+            (phone, addr)
+        }
+    }
+
+    fn b75_source(name: &str) -> (PathBuf, Vec<u8>) {
+        let dir = std::env::temp_dir().join(format!("nx-b75-v2-{}", crate::crypto::generate_hex_id().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let data: Vec<u8> = (0..(9 * 1024 * 1024 + 123) as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let path = dir.join(name);
+        fs::write(&path, &data).unwrap();
+        (path, data)
+    }
+
+    fn b75_send(addr: std::net::SocketAddr, path: &Path, size: u64) -> PieceSend {
+        let open = move || -> Result<Box<dyn Wire>, String> {
+            std::net::TcpStream::connect(addr).map(|s| Box::new(s) as Box<dyn Wire>).map_err(|e| e.to_string())
+        };
+        send_in_pieces(&open, "1234", path, size, "root=r&path=%2Fa.bin", "", &|| false, &|_| true)
+    }
+
+    /// Pieces lost on the first pass are sent again from the iPhone's status, each kept once.
+    #[test]
+    fn b75_pieces_resume_from_status_and_store_each_once() {
+        let (path, data) = b75_source("a.bin");
+        let (phone, addr) = FakePhone { fail_first_put_at_or_above: Some(V2_PIECE as u64), ..Default::default() }.start();
+        assert_eq!(b75_send(addr, &path, data.len() as u64), PieceSend::Kept(201));
+        let st = phone.state.lock().unwrap();
+        assert_eq!(st.data, data);
+        assert_eq!(st.stored.len(), 3);
+        assert!(st.stored.values().all(|n| *n == 1), "each piece kept once: {:?}", st.stored);
+        assert!(!st.failed.is_empty());
+        assert_eq!((st.commits, st.deletes), (1, 0));
+    }
+
+    /// The commit was kept but its answer was lost: the status settles it, with no second commit.
+    #[test]
+    fn b75_lost_commit_answer_is_confirmed_from_status() {
+        let (path, data) = b75_source("b.bin");
+        let (phone, addr) = FakePhone { drop_commit_answer: true, ..Default::default() }.start();
+        assert_eq!(b75_send(addr, &path, data.len() as u64), PieceSend::Kept(200));
+        let st = phone.state.lock().unwrap();
+        assert_eq!((st.commits, st.deletes), (1, 0));
+        assert_eq!(st.data, data);
+    }
+
+    /// The file grows while it is sent: nothing is committed and the upload is dropped.
+    #[test]
+    fn b75_changed_source_is_never_committed() {
+        let (path, data) = b75_source("c.bin");
+        let (phone, addr) = FakePhone { grow_on_first_put: Some(path.clone()), ..Default::default() }.start();
+        assert_eq!(b75_send(addr, &path, data.len() as u64), PieceSend::SourceChanged);
+        let st = phone.state.lock().unwrap();
+        assert_eq!((st.commits, st.deletes), (0, 1));
+    }
+
+    /// The iPhone refuses the commit (its file changed since it was checked): refused, nothing kept.
+    #[test]
+    fn b75_refused_commit_is_reported() {
+        let (path, data) = b75_source("d.bin");
+        let (phone, addr) = FakePhone { commit_code: Some(412), ..Default::default() }.start();
+        assert!(matches!(b75_send(addr, &path, data.len() as u64), PieceSend::Refused(412, _)));
+        assert_eq!(fs::read(&path).unwrap(), data);
+        assert_eq!(phone.state.lock().unwrap().commits, 1);
+    }
+
+    /// Pieces are used only when the iPhone says it takes them; an older iPhone gets the old way.
+    #[test]
+    fn b75_pieces_only_for_an_iphone_that_takes_them() {
+        let (_, old) = FakePhone::default().start();
+        let (_, new) = FakePhone { caps: Some(r#"{"version":"2.0.75","features":["upload-v2"]}"#.into()), ..Default::default() }.start();
+        let opener = |addr: std::net::SocketAddr| move || -> Result<Box<dyn Wire>, String> {
+            std::net::TcpStream::connect(addr).map(|s| Box::new(s) as Box<dyn Wire>).map_err(|e| e.to_string())
+        };
+        assert!(!phone_takes_pieces(&opener(old), "1234"));
+        assert!(phone_takes_pieces(&opener(new), "1234"));
+    }
+
     use crate::server::{AuthMode, CompanionServer, ServerConfig};
 
     // Build 74 (NX074-06): USB photo retries.

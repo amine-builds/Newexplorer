@@ -777,6 +777,8 @@ enum USBPhoneIdentity {
 private final class USBHTTPServer: @unchecked Sendable {
     private let uploadLock = NSLock()
     private var uploads: [String: USBIncomingUpload] = [:]
+    /// Build 75 (NX075-04): uploads from the PC sent in pieces.
+    private let resumable = USBResumableUploads()
     /// After this many different wrong PINs the iPhone makes a new PIN (the same wrong PIN sent again counts once).
     static let maxDifferentWrongPins = 10
 
@@ -798,7 +800,7 @@ private final class USBHTTPServer: @unchecked Sendable {
     private var epoch = UUID().uuidString
     var serverEpoch: String { lock.withLock { epoch } }
     /// Build 75: what this iPhone's server offers. Each Build 75 item adds its word when it is in place.
-    static let features: [String] = []
+    static let features: [String] = ["upload-v2"]
 
     init(pin: String,
          phoneID: String = "",
@@ -946,6 +948,12 @@ private final class USBHTTPServer: @unchecked Sendable {
         // 3. WebDAV over USB (`/dav` or `/dav/...`).
         if isDAV {
             handleWebDAV(fd: fd, req: req)
+            return
+        }
+
+        // Build 75 (NX075-04): uploads sent in pieces.
+        if req.path.hasPrefix("/_nx_usb/upload/") {
+            handleResumableUpload(fd: fd, req: req)
             return
         }
 
@@ -1379,9 +1387,13 @@ private final class USBHTTPServer: @unchecked Sendable {
     }
 
     private func validateScope(_ req: ParsedHTTPRequest, target: URL) throws {
-        guard let scope = req.query["scope"] else { return } // legacy create or DAV
+        try validateScope(query: req.query, target: target)
+    }
+
+    private func validateScope(query: [String: String], target: URL) throws {
+        guard let scope = query["scope"] else { return } // legacy create or DAV
         var parent = target.deletingLastPathComponent()
-        let depth = Int(req.query["depth"] ?? "0") ?? -1
+        let depth = Int(query["depth"] ?? "0") ?? -1
         guard (0...128).contains(depth) else { throw ExplorerError("Invalid folder depth.") }
         for _ in 0..<depth { parent.deleteLastPathComponent() }
         guard try stamp(parent, folder: true) == scope else {
@@ -1535,8 +1547,12 @@ private final class USBHTTPServer: @unchecked Sendable {
                 sendText(fd: fd, status: 400, reason: "Bad Request", body: "Cannot download a virtual root.")
                 return
             }
+            // Build 75 (NX075-04): names this version of the file, so a Save to PC that broke goes on from
+            // where it stopped only while the file is unchanged.
+            var extra: [String: String] = [:]
+            if req.header("x-nx-want-version") == "1", let version = try? stamp(url) { extra["X-NX-Version"] = version }
             withExtendedLifetime(keep) {
-                streamLocalFile(fd: fd, url: url, req: req, headOnly: headOnly, asAttachment: asAttachment)
+                streamLocalFile(fd: fd, url: url, req: req, headOnly: headOnly, asAttachment: asAttachment, extraHeaders: extra)
             }
         } catch {
             sendText(fd: fd, status: 404, reason: "Not Found", body: error.localizedDescription)
@@ -1670,6 +1686,254 @@ private final class USBHTTPServer: @unchecked Sendable {
             sendJSON(fd: fd, status: existed ? 200 : 201, object: ["ok": true, "path": norm])
         } catch {
             sendText(fd: fd, status: 400, reason: "Bad Request", body: error.localizedDescription)
+        }
+    }
+
+    // MARK: Build 75 (NX075-04) uploads in pieces
+
+    /// `POST /_nx_usb/upload/init`, `PUT /_nx_usb/upload/{id}?offset=`, `GET /_nx_usb/upload/{id}/status`,
+    /// `POST /_nx_usb/upload/{id}/commit` and `DELETE /_nx_usb/upload/{id}`.
+    private func handleResumableUpload(fd: Int32, req: ParsedHTTPRequest) {
+        let rest = req.path.dropFirst("/_nx_usb/upload/".count).split(separator: "/", omittingEmptySubsequences: false)
+        if req.method == "POST" && rest == ["init"] {
+            resumableInit(fd: fd, req: req)
+            return
+        }
+        guard let first = rest.first, USBResumableUploads.validID(String(first)) else {
+            sendText(fd: fd, status: 404, reason: "Not Found", body: "Not Found")
+            return
+        }
+        let id = String(first)
+        switch (req.method, rest.count == 2 ? String(rest[1]) : (rest.count == 1 ? "" : "?")) {
+        case ("PUT", ""):
+            resumableWrite(fd: fd, req: req, id: id)
+        case ("GET", "status"):
+            guard let status = resumable.status(id: id) else {
+                sendText(fd: fd, status: 404, reason: "Not Found", body: "This iPhone has no such upload.")
+                return
+            }
+            sendJSON(fd: fd, status: 200, object: status.json)
+        case ("POST", "commit"):
+            resumableCommit(fd: fd, req: req, id: id)
+        case ("DELETE", ""):
+            if let stopped = resumable.abort(id: id) {
+                if stopped.closed { finishResumable(stopped.session, success: false) }
+                sendJSON(fd: fd, status: 200, object: ["ok": true])
+            } else {
+                sendText(fd: fd, status: 404, reason: "Not Found", body: "This iPhone has no such upload.")
+            }
+        default:
+            sendText(fd: fd, status: 404, reason: "Not Found", body: "Not Found")
+        }
+    }
+
+    private func resumableInit(fd: Int32, req: ParsedHTTPRequest) {
+        let path = req.query["path"] ?? "/"
+        guard let size = req.query["size"].flatMap(Int64.init), size >= 0 else {
+            sendText(fd: fd, status: 400, reason: "Bad Request", body: "The upload needs its size.")
+            return
+        }
+        let overwrite = req.query["overwrite"] == "1" || req.query["overwrite"]?.lowercased() == "true"
+        do {
+            let target = try resolveTarget(rootID: req.query["root"] ?? "app_files", logicalPath: path)
+            guard case let .local(destURL, keep, norm) = target, norm != "/" else {
+                sendText(fd: fd, status: 403, reason: "Forbidden", body: "Choose a target file path inside a writable folder.")
+                return
+            }
+            try validateScope(req, target: destURL)
+            let parentDir = destURL.deletingLastPathComponent()
+            var isDir: ObjCBool = false
+            guard Files.fm.fileExists(atPath: parentDir.path, isDirectory: &isDir), isDir.boolValue else {
+                sendText(fd: fd, status: 409, reason: "Conflict", body: "Parent folder does not exist.")
+                return
+            }
+            var isFolder: ObjCBool = false
+            let existed = Files.fm.fileExists(atPath: destURL.path, isDirectory: &isFolder)
+            if isFolder.boolValue {
+                sendText(fd: fd, status: 409, reason: "Conflict", body: "A file cannot replace a folder.")
+                return
+            }
+            // The same approval as a whole-file upload: a replace names the version the user approved.
+            let approved = existed ? try stamp(destURL) : nil
+            if existed && (!overwrite || req.query["version"] != approved) {
+                sendText(fd: fd, status: 412, reason: "Precondition Failed", body: "Destination file already exists.")
+                return
+            }
+            let id = UUID().uuidString
+            let stageURL = parentDir.appendingPathComponent(".NX-usb-up-\(id)")
+            let stageFD = Darwin.open(stageURL.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+            guard stageFD >= 0 else {
+                sendText(fd: fd, status: 500, reason: "Internal Server Error", body: "Could not create staged upload file.")
+                return
+            }
+            Darwin.close(stageFD)
+            var holds: [AnyObject] = []
+            if let keep { holds.append(keep) }
+            if let progress = USBIncomingUpload(query: req.query, name: (norm as NSString).lastPathComponent, total: size),
+               let job = req.query["job"] {
+                uploadLock.withLock {
+                    uploads = uploads.filter { $0.value.snapshot().active }
+                    uploads[job] = progress
+                }
+                onTransferStatus(progress.snapshot())
+                holds.append(progress)
+            }
+            var kept = req.query
+            kept["path"] = norm
+            let session = USBResumableUploads.Session(id: id, stage: stageURL, destination: destURL, path: norm, size: size,
+                                                      overwrite: overwrite, approved: approved, query: kept, holds: holds)
+            let (opened, dropped) = resumable.open(session)
+            for old in dropped { finishResumable(old, success: false) }
+            guard opened else {
+                finishResumable(session, success: false)
+                sendText(fd: fd, status: 503, reason: "Service Unavailable", body: "Too many uploads are open. Try again shortly.")
+                return
+            }
+            NXDiagnostics.shared.event("receive_start", id: req.query["job"] ?? "", total: size)
+            sendJSON(fd: fd, status: 201, object: ["id": id, "expected_size": size])
+        } catch {
+            sendText(fd: fd, status: 409, reason: "Conflict", body: error.localizedDescription)
+        }
+    }
+
+    private func resumableWrite(fd: Int32, req: ParsedHTTPRequest, id: String) {
+        guard !req.isChunked, let length = req.contentLength,
+              let offset = req.query["offset"].flatMap(Int64.init) else {
+            sendText(fd: fd, status: 411, reason: "Length Required", body: "A piece needs its offset and length.")
+            return
+        }
+        let session: USBResumableUploads.Session
+        switch resumable.beginWrite(id: id, offset: offset, length: length) {
+        case .success(let s): session = s
+        case .failure(.unknown):
+            sendText(fd: fd, status: 404, reason: "Not Found", body: "This iPhone has no such upload.")
+            return
+        case .failure(.outOfRange):
+            sendText(fd: fd, status: 416, reason: "Range Not Satisfiable", body: "The piece is outside the file.")
+            return
+        case .failure(.busy):
+            sendText(fd: fd, status: 409, reason: "Conflict", body: "This upload is being finished or was stopped.")
+            return
+        }
+        var written: Int64 = 0
+        defer {
+            resumable.endWrite(session, offset: offset, written: written)
+            if resumable.closeIfStopped(session) { finishResumable(session, success: false) }
+        }
+        let progress = session.holds.lazy.compactMap { $0 as? USBIncomingUpload }.first
+        let outFD = Darwin.open(session.stage.path, O_WRONLY)
+        guard outFD >= 0 else {
+            sendText(fd: fd, status: 500, reason: "Internal Server Error", body: "The staged upload is gone.")
+            return
+        }
+        defer { Darwin.close(outFD) }
+        guard Darwin.lseek(outFD, off_t(offset), SEEK_SET) == off_t(offset) else {
+            sendText(fd: fd, status: 500, reason: "Internal Server Error", body: "Could not write the piece.")
+            return
+        }
+        if req.header("expect")?.lowercased().contains("100-continue") == true {
+            _ = LoopbackSocket.writeAll(fd: fd, data: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8))
+        }
+        let ok = streamRequestBodyToFD(clientFD: fd, req: req, outFD: outFD, onWrite: { count in
+            written += Int64(count)
+            if let progress, progress.advance(count) { onTransferStatus(progress.snapshot()) }
+            return progress?.isCancelled != true && !resumable.shouldStop(session)
+        })
+        guard ok, written == length else {
+            sendText(fd: fd, status: 400, reason: "Bad Request", body: "Incomplete piece. Ask for the status and send the rest.")
+            return
+        }
+        sendJSON(fd: fd, status: 200, object: ["ok": true, "written": written])
+    }
+
+    private func resumableCommit(fd: Int32, req: ParsedHTTPRequest, id: String) {
+        guard let sha = try? USBUploadDigest.expected(req.header(USBUploadDigest.header)) else {
+            sendText(fd: fd, status: 400, reason: "Bad Request", body: "A commit needs the file's SHA-256.")
+            return
+        }
+        let session: USBResumableUploads.Session
+        switch resumable.beginCommit(id: id, sha256: sha) {
+        case let .receipt(size, digest):
+            sendJSON(fd: fd, status: 200, object: ["ok": true, "size": size, "sha256": digest, "receipt": true])
+            return
+        case .mismatch:
+            sendText(fd: fd, status: 422, reason: "Unprocessable Content", body: "This upload was published with other bytes.")
+            return
+        case .stopped:
+            sendText(fd: fd, status: 409, reason: "Conflict", body: "This upload was stopped. Nothing was published.")
+            return
+        case .missing(let count):
+            sendText(fd: fd, status: 409, reason: "Conflict", body: "The upload is missing \(count) byte(s). Send them, then commit again.")
+            return
+        case .busy:
+            sendText(fd: fd, status: 409, reason: "Conflict", body: "A piece is still being written.")
+            return
+        case .unknown:
+            sendText(fd: fd, status: 404, reason: "Not Found", body: "This iPhone has no such upload.")
+            return
+        case .proceed(let s):
+            session = s
+        }
+        let started = ProcessInfo.processInfo.systemUptime
+        var published = false
+        defer {
+            resumable.finishCommit(session, sha256: published ? sha : nil)
+            finishResumable(session, success: published)
+            NXDiagnostics.shared.event(published ? "receive_committed" : "receive_failed", id: session.query["job"] ?? "",
+                                       total: session.size, elapsed: ProcessInfo.processInfo.systemUptime - started)
+        }
+        // Every byte reaches storage first, then the stored copy is read back and checked.
+        let syncFD = Darwin.open(session.stage.path, O_WRONLY)
+        let synced = syncFD >= 0 && Darwin.fsync(syncFD) == 0
+        if syncFD >= 0 { Darwin.close(syncFD) }
+        guard synced else {
+            NXDiagnostics.shared.event("receive_sync_failed", id: session.query["job"] ?? "", code: Int(errno))
+            sendText(fd: fd, status: 500, reason: "Internal Server Error", body: "The iPhone could not save the file.")
+            return
+        }
+        if let failure = USBUploadDigest.failure(expected: sha, staged: session.stage) {
+            NXDiagnostics.shared.event("receive_digest_mismatch", id: session.query["job"] ?? "")
+            sendText(fd: fd, status: failure.status, reason: failure.reason, body: failure.body)
+            return
+        }
+        let cancelled = session.holds.contains { ($0 as? USBIncomingUpload)?.isCancelled == true }
+        guard !resumable.shouldStop(session), !cancelled else {
+            sendText(fd: fd, status: 409, reason: "Conflict", body: "Upload cancelled.")
+            return
+        }
+        do {
+            // The destination must still be what the user approved.
+            try validateScope(query: session.query, target: session.destination)
+            var nowFolder: ObjCBool = false
+            let stillExists = Files.fm.fileExists(atPath: session.destination.path, isDirectory: &nowFolder)
+            let current = stillExists ? try stamp(session.destination) : nil
+            guard !nowFolder.boolValue, current == session.approved else {
+                sendText(fd: fd, status: 412, reason: "Precondition Failed", body: "The destination changed. Nothing was replaced.")
+                return
+            }
+            if stillExists {
+                guard session.overwrite else {
+                    sendText(fd: fd, status: 412, reason: "Precondition Failed", body: "Destination file already exists.")
+                    return
+                }
+                try Files.place(session.stage, at: session.destination, replacing: true)
+            } else {
+                try Files.fm.moveItem(at: session.stage, to: session.destination)
+            }
+            published = true
+            sendJSON(fd: fd, status: stillExists ? 200 : 201,
+                     object: ["ok": true, "path": session.path, "size": session.size, "sha256": sha])
+        } catch {
+            sendText(fd: fd, status: 412, reason: "Precondition Failed", body: error.localizedDescription)
+        }
+    }
+
+    /// Deletes what is left of a staged upload and closes its progress line.
+    private func finishResumable(_ session: USBResumableUploads.Session, success: Bool) {
+        if !success { try? Files.fm.removeItem(at: session.stage) }
+        for case let progress as USBIncomingUpload in session.holds {
+            progress.finish(success: success)
+            onTransferStatus(progress.snapshot())
         }
     }
 

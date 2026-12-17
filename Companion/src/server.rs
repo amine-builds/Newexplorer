@@ -121,6 +121,9 @@ impl ServerConfig {
             "dest-revision",
             // Build 74: `GET /_nx/v1/diagnostics` hands the PC's diagnostic records to the iPhone's report.
             "diagnostics",
+            // Build 75 (NX075-04): `GET /_nx/v1/upload/{id}/status`, commits checked for missing bytes and
+            // answered from a 10-minute receipt when the answer was lost.
+            "upload-v2",
         ];
         if self.thumbnails {
             features.push("thumbnail");
@@ -1093,6 +1096,21 @@ fn handle_fast_api(
     }
 
     if let Some(rest) = sub.strip_prefix("upload/") {
+        // Build 75 (NX075-04): what this Companion has of an upload, so a sender that lost its route or
+        // the commit's answer sends only what is missing, or learns that the file is already published.
+        if head.method == "GET" && rest.ends_with("/status") {
+            let _ = read_small_body(reader, head);
+            let id = &rest[..rest.len() - "/status".len()];
+            match uploads.upload_status(id) {
+                Some(status) => {
+                    let body = status.to_json().to_string();
+                    write_simple_response(writer, 200, "OK", "application/json; charset=utf-8", body.as_bytes(), keep_alive, &[])?;
+                }
+                None => write_simple_response(writer, 404, "Not Found", "text/plain; charset=utf-8",
+                                              b"No such upload here.", keep_alive, &[])?,
+            }
+            return Ok((keep_alive, 0));
+        }
         if head.method == "POST" && rest.ends_with("/commit") {
             let id = &rest[..rest.len() - "/commit".len()];
             let body = read_small_body(reader, head)?;
