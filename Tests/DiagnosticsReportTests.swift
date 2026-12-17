@@ -63,7 +63,7 @@ final class DiagnosticsReportTests: XCTestCase {
 
     func testReportWithPCRecordsAndCrashes() throws {
         let iphone = Data("{\"schema\":72,\"stage\":\"launch\"}\n{\"schema\":72,\"stage\":\"export_requested\"}\n".utf8)
-        let pc = Data("{\"schema\":72,\"component\":\"engine\",\"stage\":\"start\"}\nC:/private/photo.jpg\n{\"schema\":71}\n".utf8)
+        let pc = Data("{\"schema\":72,\"component\":\"engine\",\"utc_ms\":1,\"seq\":0,\"stage\":\"start\"}\nC:/private/photo.jpg\n{\"schema\":71}\n".utf8)
         let crash = Data("{\"hangDiagnostics\":[{\"hangDuration\":\"3 sec\"}]}".utf8)
         let connections = NXConnectionFacts(routes: [.usb], usbCable: true, wifiLink: false, pcBrowsing: false,
                                             companionVersions: ["2.0.74"])
@@ -122,5 +122,39 @@ final class DiagnosticsReportTests: XCTestCase {
         let date = Calendar.current.date(from: parts)!
         XCTAssertEqual(NXDiagnosticsReport.fileName(version: "2.0.74", now: date), "NewExplorer-Diagnostics-2.0.74-20261217-1405.zip")
         XCTAssertEqual(NXDiagnosticsReport.fileName(version: "development", now: date), "NewExplorer-Diagnostics-dev-20261217-1405.zip")
+    }
+
+    // Build 74 review: a PC line that passes the schema check still brings only known fields.
+    func testPCRecordsKeepOnlyKnownFieldsOfTheRightType() throws {
+        let line = """
+        {"schema":72,"component":"engine","build":"2.0.74","utc_ms":5,"seq":1,"stage":"phone_reply",        "operation":"abcdef1234567890abcdef1234567890","path":"C:/Users/amine/photo.jpg","note":"secret",        "data":{"item":1,"status":201,"name":"photo.jpg","where":"C:/x","list":[1],"outcome":"arrived",        "kind":"NotFound","item_name":"photo","detail":"start v2.0.74"}}
+        {"schema":72,"component":"window","utc_ms":5,"seq":2,"stage":"watchdog","operation":"../x","pid":"9",        "detail":"bound to 192.168.1.20:8443"}
+        {"schema":72,"component":"iphone","utc_ms":5,"seq":3,"stage":"x"}
+        {"schema":72,"component":"engine","utc_ms":"5","seq":4,"stage":"x"}
+        """
+        let clean = NXDiagnosticsReport.cleanPCRecords(Data(line.utf8))
+        let rows = try clean.split(separator: 10).map { try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0)) as? [String: Any]) }
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(Set(rows[0].keys), ["schema", "component", "build", "utc_ms", "seq", "stage", "operation", "data"])
+        let data = try XCTUnwrap(rows[0]["data"] as? [String: Any])
+        XCTAssertEqual(Set(data.keys), ["item", "status", "outcome", "kind", "detail"])
+        XCTAssertEqual(Set(rows[1].keys), ["schema", "component", "utc_ms", "seq", "stage"])
+        let text = try XCTUnwrap(String(data: clean, encoding: .utf8))
+        for leak in ["photo", "secret", "C:", "192.168", "../"] { XCTAssertFalse(text.contains(leak), leak) }
+    }
+
+    // Build 74 review: recording an event never holds up the caller, even when many arrive at once.
+    func testRecordingEventsStaysCheapForTheCaller() async throws {
+        let folder = temp()
+        let events = NXDiagnostics(directory: folder, limit: 64 * 1024)
+        let started = Date()
+        for i in 0..<5_000 { events.event("overhead", item: i) }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1.0)
+        let saved = try await events.records()
+        XCTAssertGreaterThan(NXDiagnosticsReport.lineCount(saved), 0)
+        let size = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey])
+            .reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+        XCTAssertLessThanOrEqual(size, 2 * 64 * 1024)
+        try? FileManager.default.removeItem(at: folder)
     }
 }

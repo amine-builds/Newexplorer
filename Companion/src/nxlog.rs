@@ -83,11 +83,60 @@ pub fn log(line: &str) {
     event("lifecycle","",json!({"detail":line.chars().take(220).collect::<String>()}));
 }
 
-fn safe_line(line: &str) -> bool {
-    if line.len() > 2048 { return false; }
-    let Ok(v) = serde_json::from_str::<Value>(line) else { return false };
-    v["schema"] == 72 && v["utc_ms"].is_u64() && v["seq"].is_u64()
-        && matches!(v["component"].as_str(),Some("engine" | "window"))
+fn safe_line(line: &str) -> bool { clean_line(line).is_some() }
+
+fn token(s: &str, max: usize) -> bool {
+    s.len() <= max && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// Short text written by this program from constants and counters (lifecycle and watchdog lines).
+/// Anything that could be a path, an address or an account is refused.
+fn safe_text(s: &str) -> bool {
+    if s.len() > 220 || !s.bytes().all(|b| (0x20..0x7f).contains(&b)) || s.contains(['/', '\\', '@', '"']) {
+        return false;
+    }
+    // Four groups of digits joined by dots read as an address.
+    !s.split(|c: char| !(c.is_ascii_digit() || c == '.')).any(|w| w.split('.').filter(|p| !p.is_empty()).count() >= 4)
+}
+
+/// Build 74 review: a record leaves the PC only as a copy rebuilt from known fields, each checked for
+/// its type, so a line that passes the schema check can't carry anything extra.
+fn clean_line(line: &str) -> Option<String> {
+    if line.len() > 2048 { return None; }
+    let v = serde_json::from_str::<Value>(line).ok()?;
+    let o = v.as_object()?;
+    if o.get("schema")? != 72 || !o.get("utc_ms")?.is_u64() || !o.get("seq")?.is_u64() { return None; }
+    let mut out = serde_json::Map::new();
+    for (key, value) in o {
+        let keep = match key.as_str() {
+            "schema" | "utc_ms" | "uptime_ms" | "pid" | "seq" | "dropped" => value.is_u64(),
+            "component" => matches!(value.as_str(), Some("engine" | "window")),
+            "build" => value.as_str().is_some_and(|b| b.len() <= 20 && b.bytes().all(|c| c.is_ascii_digit() || c == b'.')),
+            "operation" => value.as_str().is_some_and(|id| op(id) == id),
+            "stage" => value.as_str().is_some_and(|st| !st.is_empty() && token(st, 48)),
+            "detail" => value.as_str().is_some_and(safe_text),
+            "data" => {
+                let mut data = serde_json::Map::new();
+                for (k, x) in value.as_object()? {
+                    let fits = token(k, 32) && match x {
+                        Value::Null | Value::Bool(_) | Value::Number(_) => true,
+                        Value::String(t) if k == "detail" => safe_text(t),
+                        // Only the fields that hold a closed set of words may be text.
+                        Value::String(t) => matches!(k.as_str(), "kind" | "outcome" | "transport")
+                            && t.len() <= 32 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                        _ => false,
+                    };
+                    if fits { data.insert(k.clone(), x.clone()); }
+                }
+                out.insert(key.clone(), Value::Object(data));
+                continue;
+            }
+            _ => false,
+        };
+        if keep { out.insert(key.clone(), value.clone()); }
+    }
+    if !matches!(out.get("component").and_then(Value::as_str), Some("engine" | "window")) { return None; }
+    Some(Value::Object(out).to_string())
 }
 
 /// Build 74: the saved records, oldest first, after the writer has flushed. Only lines that pass
@@ -106,7 +155,7 @@ fn read_rows(file: &std::path::Path) -> Vec<String> {
         let p=file.with_file_name(name);
         if fs::metadata(&p).is_ok_and(|m| m.len() <= MAX_BYTES + 4096) {
             if let Ok(text) = fs::read_to_string(p) {
-                rows.extend(text.lines().filter(|line| safe_line(line)).map(String::from));
+                rows.extend(text.lines().filter_map(clean_line));
             }
         }
     }
@@ -187,8 +236,35 @@ mod tests {
         std::fs::write(dir.join("companion.log"),format!("{late}\nC:/private/photo.jpg\n")).unwrap();
         std::fs::write(dir.join("window.log"),format!("{early}\n")).unwrap();
         let rows=super::read_rows(&dir.join("companion.log"));
-        assert_eq!(rows,vec![early.to_string(),late.to_string()]);
+        let parsed: Vec<serde_json::Value> = rows.iter().map(|r| serde_json::from_str(r).unwrap()).collect();
+        let want: Vec<serde_json::Value> = [early, late].iter().map(|r| serde_json::from_str(r).unwrap()).collect();
+        assert_eq!(parsed, want);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn exported_records_keep_only_known_fields() {
+        let line = r#"{"schema":72,"component":"engine","build":"2.0.74","utc_ms":5,"seq":1,"stage":"phone_reply","operation":"abcdef1234567890abcdef1234567890","path":"C:/Users/amine/photo.jpg","note":"secret","data":{"item":1,"status":201,"name":"photo.jpg","where":"C:/x","list":[1],"outcome":"arrived","kind":"NotFound","item_name":"photo","detail":"start v2.0.74"}}"#;
+        let clean = super::clean_line(line).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&clean).unwrap();
+        assert!(v.get("path").is_none() && v.get("note").is_none());
+        assert_eq!(v["operation"], "abcdef1234567890abcdef1234567890");
+        assert_eq!(v["data"], serde_json::json!({"item":1,"status":201,"outcome":"arrived","kind":"NotFound","detail":"start v2.0.74"}));
+        assert!(!clean.contains("photo") && !clean.contains("secret") && !clean.contains("C:"));
+        // A wrong type, a made-up operation or a path in a detail is dropped, not passed on.
+        let odd = r#"{"schema":72,"component":"window","utc_ms":5,"seq":1,"stage":"watchdog","operation":"../x","pid":"9","detail":"opened \\\\server\\share"}"#;
+        let v: serde_json::Value = serde_json::from_str(&super::clean_line(odd).unwrap()).unwrap();
+        assert!(v.get("operation").is_none() && v.get("pid").is_none() && v.get("detail").is_none());
+        assert!(super::clean_line(r#"{"schema":72,"component":"iphone","utc_ms":5,"seq":1}"#).is_none());
+        assert!(!super::safe_text("bound to 192.168.1.20:8443"));
+        assert!(super::safe_text("PIN check over USB: accepted in 12 ms"));
+    }
+
+    #[test]
+    fn writing_a_record_stays_cheap() {
+        let started = std::time::Instant::now();
+        for i in 0..20_000 { let _ = super::entry("overhead", "", serde_json::json!({"item": i})); }
+        // About 50 microseconds a record at most, even on a slow CI machine.
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
     }
     #[test]
     fn dates_come_out_right() {

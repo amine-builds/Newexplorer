@@ -781,6 +781,9 @@ final class Pane: ObservableObject {
         defer { if generation == ticket { busy = false } }
         do {
             let result = try await fetch()
+            if case .photos = location {
+                NXDiagnostics.shared.event("photos_pane_refreshed", item: result.count, code: generation == ticket ? 1 : 0)
+            }
             if generation == ticket {
                 rows = result
                 if let restoreScrollTo, listed.contains(where: { $0.id == restoreScrollTo.rowID }) {
@@ -867,14 +870,19 @@ struct ExplorerView: View {
         sessions = sessions.filter { WebDAVSession.isLoopbackHost($0.baseURL.host) }
             + sessions.filter { !WebDAVSession.isLoopbackHost($0.baseURL.host) }
         let browsing = usbBridge.lastActivity.map { Date().timeIntervalSince($0) < 8 } ?? false
-        let connections = NXConnectionFacts(routes: connectionRoutes(), usbCable: usbBridge.connectedPeer != nil,
-                                            wifiLink: usbBridge.wifiLinkReady, pcBrowsing: browsing,
-                                            companionVersions: sessions.map(\.capabilities.companionVersion))
+        let routes = connectionRoutes()
         let usbConnected = usbBridge.connectedPeer != nil
-        NXDiagnostics.shared.event("export_requested", item: connections.routes.count)
+        let wifiLink = usbBridge.wifiLinkReady
+        NXDiagnostics.shared.event("export_requested", item: routes.count)
         Task {
             var companion = sessions.first
             if companion == nil, usbConnected { companion = try? await usbBridge.makeUSBWebDAVSession() }
+            // Build 74 review: versions are read after the USB session is made, so a report shared with
+            // no PC pane open still names the PC's version.
+            var versions = sessions.map(\.capabilities.companionVersion)
+            if let companion, !sessions.contains(where: { $0 === companion }) { versions.append(companion.capabilities.companionVersion) }
+            let connections = NXConnectionFacts(routes: routes, usbCable: usbConnected, wifiLink: wifiLink,
+                                                pcBrowsing: browsing, companionVersions: versions)
             let device = await NXDeviceFacts.collect()
             do {
                 let url = try await NXDiagnosticsReport.make(device: device, connections: connections, companion: companion)

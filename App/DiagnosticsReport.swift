@@ -283,13 +283,75 @@ enum NXDiagnosticsReport {
     static func lineCount(_ data: Data) -> Int { data.split(separator: 10).count }
 
     /// Only PC lines that are JSON objects with schema 72 are kept, the same rule the PC uses.
+    /// Build 74 review: each kept line is rebuilt from the fields the PC is known to write, each checked
+    /// for its type, so a line that passes the schema check can't bring anything else into the report.
     static func cleanPCRecords(_ data: Data) -> Data {
         var out = Data()
         for line in data.split(separator: 10) where line.count <= 2048 {
             guard let object = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
-                  (object["schema"] as? Int) == 72 else { continue }
-            out.append(contentsOf: line)
+                  let clean = cleanPCRecord(object),
+                  let encoded = try? JSONSerialization.data(withJSONObject: clean, options: [.sortedKeys]) else { continue }
+            out.append(encoded)
             out.append(10)
+        }
+        return out
+    }
+
+    static func wholeNumber(_ value: Any?) -> Bool {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return false }
+        return number.doubleValue >= 0 && number.doubleValue == number.doubleValue.rounded(.towardZero)
+    }
+
+    static func isToken(_ text: String, max: Int) -> Bool {
+        text.utf8.count <= max && text.utf8.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 95 || $0 == 46 || $0 == 45
+        }
+    }
+
+    /// Short text the PC writes from constants and counters. Anything that could be a path, an
+    /// address or an account is refused.
+    static func isSafeText(_ text: String) -> Bool {
+        guard text.utf8.count <= 220, text.utf8.allSatisfy({ (32..<127).contains($0) }),
+              !text.contains(where: { "/\\@\"".contains($0) }) else { return false }
+        let words = text.split(whereSeparator: { !($0.isASCII && ($0.isNumber || $0 == ".")) })
+        return !words.contains { $0.split(separator: ".").count >= 4 }
+    }
+
+    static func cleanPCRecord(_ object: [String: Any]) -> [String: Any]? {
+        guard (object["schema"] as? Int) == 72, wholeNumber(object["utc_ms"]), wholeNumber(object["seq"]),
+              let component = object["component"] as? String, component == "engine" || component == "window" else { return nil }
+        var out: [String: Any] = [:]
+        for (key, value) in object {
+            switch key {
+            case "schema", "utc_ms", "uptime_ms", "pid", "seq", "dropped":
+                if wholeNumber(value) { out[key] = value }
+            case "component":
+                out[key] = component
+            case "build":
+                if let build = value as? String, NXConnectionFacts.version(build) == build { out[key] = build }
+            case "operation":
+                if let id = value as? String, id.isEmpty || NXDiagnostics.validID(id) { out[key] = id }
+            case "stage":
+                if let stage = value as? String, !stage.isEmpty, isToken(stage, max: 48) { out[key] = stage }
+            case "detail":
+                if let text = value as? String, isSafeText(text) { out[key] = text }
+            case "data":
+                guard let fields = value as? [String: Any] else { continue }
+                var kept: [String: Any] = [:]
+                for (name, field) in fields where isToken(name, max: 32) {
+                    if field is NSNull { kept[name] = field; continue }
+                    if let number = field as? NSNumber { kept[name] = number; continue }
+                    guard let text = field as? String else { continue }
+                    if name == "detail" ? isSafeText(text)
+                        : (["kind", "outcome", "transport"].contains(name) && text.utf8.count <= 32
+                           && isToken(text, max: 32) && !text.contains(".") && !text.contains("-")) {
+                        kept[name] = text
+                    }
+                }
+                out[key] = kept
+            default:
+                continue
+            }
         }
         return out
     }

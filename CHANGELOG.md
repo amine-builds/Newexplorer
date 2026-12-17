@@ -17,7 +17,15 @@ Install both test builds together. The PC app can now send its diagnostics to th
 - Send to iPhone checks every file. If a file changes on the PC while it's being sent, the iPhone keeps nothing and the PC asks you to send it again. If the connection drops at the very end, the PC checks whether the file arrived before calling it a failure, so you don't end up with a second copy.
 - A photo opened in the PC viewer that stops halfway over USB or Wi-Fi now goes on only with the rest of the same picture, or starts over. It is never shown with pieces of two exports.
 
-Use disposable files for testing. Recovery over the Companion and a list of recovered items are not in this build.
+Review fixes:
+
+- A folder backup is removed after recovery only when nothing inside it changed. Uploads from the PC, moves over USB, WebDAV and SFTP replaces now keep a record too, so a stop between the two renames is undone at the next start.
+- When the iPhone's last answer to a Send is lost, the PC checks what the iPhone kept and says sent, not kept or not confirmed. The file stays on the PC.
+- The remote editor compares the file's contents before saving over it. On a server that gives no dates, Save offers a copy.
+- A photo retry joins only the exact rest of the same picture and checks the whole picture at the end.
+- The diagnostics report names the PC version even with no PC pane open, and keeps only known fields from the PC's records.
+
+Use disposable files for testing. A list of recovered items is not in this build.
 
 ### 2.0.73 (build 73)
 

@@ -2736,7 +2736,7 @@ fn start_send_to_iphone(
                     Err(_) => {
                         // The answer was lost, empty or cut off. Check what the iPhone kept before saying
                         // anything, so a sent file isn't reported as failed (and then sent again).
-                        let mut ask = || iphone_call(&cfg, link, &pin, "GET", &format!("/_nx_usb/files/check?{check_params}&digest=1"));
+                        let mut ask = || iphone_call(&cfg, link, &pin, "GET", &format!("/_nx_usb/files/check?{check_params}&digest=1&job={}", job.id));
                         let delivery = confirm_delivery(&mut ask, &snap.sha256, 4, Duration::from_millis(1500));
                         let outcome = match delivery { Delivery::Arrived => "arrived", Delivery::NotKept => "not_kept", Delivery::Unknown => "unknown" };
                         crate::nxlog::event("phone_reply_lost",&job.id,serde_json::json!({"item":i+1,"outcome":outcome}));

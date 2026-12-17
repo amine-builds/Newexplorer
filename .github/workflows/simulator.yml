@@ -120,6 +120,11 @@ jobs:
           failed = {f["testIdentifierString"] for f in result.get("testFailures", [])}
           for test in sorted(failed & reported):
               print("::warning::" + test + " failed in the simulator; it does not block the build.")
+          # Build 74 review: the system Files picker is Apple's; when it stays open in the simulator the
+          # test records an expected failure. That is reported on its own, apart from app failures.
+          if result.get("expectedFailures", 0):
+              print("::notice::System Files picker stayed open in the simulator (expected failure in "
+                    "LocationChoiceTests/testSystemFilesPickerDeliversSingleFile, Apple picker, not app code).")
           assert failed <= reported, ("Failed tests", sorted(failed - reported))
           assert result["skippedTests"] == 0, result
           import pathlib, re
@@ -127,6 +132,15 @@ jobs:
           assert result["passedTests"] + result.get("expectedFailures", 0) + len(failed) >= expected, result
           assert os.environ["STATUS"] == "0" or failed, ("Tests stopped without a failed test", result)
           '
+      - name: Photos trace
+        if: always()
+        run: |
+          # Build 74 review: the app's own records for the Photos folders (numbers only), to tell a slow
+          # fixture import, missing access, sorting or a list that never finished apart.
+          data=$(xcrun simctl get_app_container "$SIMULATOR_ID" com.example.newexplorer data 2>/dev/null) || exit 0
+          for f in "$data/Library/Application Support/Diagnostics/previous.jsonl" "$data/Library/Application Support/Diagnostics/recent.jsonl"; do
+            [ -f "$f" ] && grep -E '"stage":"photos_' "$f" | tail -40 || true
+          done
       - name: Save simulator results
         if: always() && hashFiles('SimulatorTests.xcresult/Info.plist') != ''
         uses: actions/upload-artifact@v4

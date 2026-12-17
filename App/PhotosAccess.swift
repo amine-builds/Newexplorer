@@ -68,6 +68,7 @@ enum PhotoFolder: Hashable {
 enum PhotosAccess {
     static func authorize() async throws {
         let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        NXDiagnostics.shared.event("photos_authorized", code: status.rawValue)
         guard status == .authorized || status == .limited else {
             throw ExplorerError("Allow access to Photos in Settings to browse your library.")
         }
@@ -158,8 +159,22 @@ enum PhotosAccess {
 
     // Lists a folder in date order straight from Photos, so a page is right for the whole folder.
     // Without a limit the whole folder is listed, which sorting by name and searching need.
+    /// A number for the folder in diagnostic records, which hold no album names.
+    static func traceCode(_ folder: PhotoFolder) -> Int {
+        switch folder {
+        case .all: return 1
+        case .pictures: return 2
+        case .videos: return 3
+        case .screenshots: return 4
+        case .others: return 5
+        case .album: return 6
+        }
+    }
+
     static func list(_ folder: PhotoFolder, limit: Int? = 150, oldestFirst: Bool = false) async throws -> [Entry] {
         try await authorize()
+        let started = ProcessInfo.processInfo.systemUptime
+        NXDiagnostics.shared.event("photos_list_start", item: limit ?? -1, code: traceCode(folder))
         return await Task.detached {
             let options = PHFetchOptions()
             options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: oldestFirst)]
@@ -188,7 +203,9 @@ enum PhotosAccess {
                 assets = PHAsset.fetchAssets(in: album, options: options)
             }
             var entries: [Entry] = []
+            var scanned = 0
             assets.enumerateObjects { asset, _, stop in
+                scanned += 1
                 if let keep, !keep(asset) { return }
                 if let main = originals(asset).first {
                     entries.append(Entry(id: asset.localIdentifier, name: main.originalFilename,
@@ -196,6 +213,11 @@ enum PhotosAccess {
                 }
                 if let limit, entries.count >= limit { stop.pointee = true }
             }
+            // Build 74 review: how many images were looked at and kept, and how long it took, so a
+            // Photos folder that stays loading can be traced (fixture import, access, sorting, listing).
+            NXDiagnostics.shared.event("photos_list_done", bytes: Int64(scanned), total: Int64(assets.count),
+                                       item: entries.count, code: traceCode(folder),
+                                       elapsed: ProcessInfo.processInfo.systemUptime - started)
             return entries
         }.value
     }
