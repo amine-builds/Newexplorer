@@ -19,6 +19,14 @@ Install both test builds together. Not released yet: held for review.
 - Share diagnostics report is also in each pane's ⋯ menu. On the PC, Settings > About > Log file > Export diagnostics works even when there's nothing recorded yet.
 - For testers: `Scripts/benchmark_b75.py` measures copies with throwaway files and reads the times from a diagnostics report.
 
+Review fixes before the first push:
+
+- Over Wi-Fi after the cable comes out, copies no longer pause on every piece, and short copies and the start of a copy switch route too.
+- A lost final answer is checked again instead of failing, and Cancel during the last step always wins.
+- Remote videos keep playing in full screen and when you swipe past the next one, and a stream error says what went wrong with Try Again.
+- On the PC, a stuck Wi-Fi tunnel or route check no longer hangs, and diagnostics export works on a fresh install.
+- Recovery on the PC no longer leaves Recovered- copies for files it can prove, and stopping USB mode leaves no hidden files.
+
 ### 2.0.74 (build 74)
 
 Install both test builds together. The PC app can now send its diagnostics to the iPhone.
