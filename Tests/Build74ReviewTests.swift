@@ -14,7 +14,7 @@ final class Build74ReviewTests: XCTestCase {
             [USBPaneFolderSnapshot(id: "pane_a", title: "Pane A", url: scratch, grant: FolderGrant(scratch))]
         }
         try bridge.start(iphonePort: 0, reversePort: 0)
-        return (bridge.iphonePort, bridge.pairingPin)
+        return (Int(bridge.iphonePort), bridge.pairingPin)
     }
 
     @MainActor private func stopBridge() {
@@ -43,7 +43,7 @@ final class Build74ReviewTests: XCTestCase {
 
         let status = try await put(port, pin, "/a.txt", "new version")
         XCTAssertEqual(status, 200)
-        XCTAssertEqual(try String(contentsOf: scratch.appendingPathComponent("a.txt")), "new version")
+        XCTAssertEqual(try String(contentsOf: scratch.appendingPathComponent("a.txt"), encoding: .utf8), "new version")
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: scratch.path).filter { $0.hasPrefix(".NX-") }, [])
         let scope = OperationScope.local(scratch)
         XCTAssertFalse(OperationRecovery.shared.records().contains { $0.scope == scope })
@@ -67,7 +67,7 @@ final class Build74ReviewTests: XCTestCase {
         let next = OperationRecovery(directory: OperationRecovery.shared.directory)
         try next.recoverLocal(in: scratch)
         try OperationRecovery(directory: OperationRecovery.shared.directory).recoverLocal(in: scratch)
-        XCTAssertEqual(try String(contentsOf: scratch.appendingPathComponent("a.txt")), "old")
+        XCTAssertEqual(try String(contentsOf: scratch.appendingPathComponent("a.txt"), encoding: .utf8), "old")
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: scratch.path).filter { !$0.hasPrefix(".NX-usb-") }, ["a.txt"])
     }
 }

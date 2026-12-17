@@ -83,6 +83,7 @@ pub fn log(line: &str) {
     event("lifecycle","",json!({"detail":line.chars().take(220).collect::<String>()}));
 }
 
+#[cfg(test)]
 fn safe_line(line: &str) -> bool { clean_line(line).is_some() }
 
 fn token(s: &str, max: usize) -> bool {
@@ -140,7 +141,7 @@ fn clean_line(line: &str) -> Option<String> {
 }
 
 /// Build 74: the saved records, oldest first, after the writer has flushed. Only lines that pass
-/// `safe_line` (schema 72, engine or window) are kept, so nothing older or malformed leaves the PC.
+/// `clean_line` (schema 72, engine or window, known fields only) are kept, so nothing older or malformed leaves the PC.
 pub fn rows() -> std::io::Result<Vec<String>> {
     let (tx,rx) = mpsc::channel();
     writer().try_send(Line::Flush(tx)).map_err(|_|std::io::Error::other("Log busy. Try again."))?;
