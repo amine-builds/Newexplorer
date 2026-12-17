@@ -1567,6 +1567,7 @@ struct ExplorerView: View {
                 await remote.open()
                 do {
                     try await session.downloadFile(atPath: remotePath, to: local, knownSize: row.bytes)
+                    await remote.downloaded(local)
                 } catch {
                     Files.releaseWorkspace(ws)
                     try? Files.fm.removeItem(at: ws)
@@ -1596,6 +1597,7 @@ struct ExplorerView: View {
                 await remote.open()
                 do {
                     try await session.downloadFile(atPath: remotePath, to: local)
+                    await remote.downloaded(local)
                 } catch {
                     Files.releaseWorkspace(ws)
                     try? Files.fm.removeItem(at: ws)

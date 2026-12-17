@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // Build 74 (NX074-04): a text file opened from a PC or a server is checked again before Save.
@@ -32,29 +33,29 @@ struct RemoteFileChanged: LocalizedError, Equatable {
 }
 
 enum RemoteEdit {
-    /// Dates from listings can lose sub-second precision on the way.
-    static let dateTolerance: TimeInterval = 1
-
     /// Throws `RemoteFileChanged` unless `now` is the same file the editor opened.
+    /// Build 74 review: a listing stamp needs both a size and a date, and the dates must fall in the same
+    /// whole second (listings keep only seconds). Equal stamps are then confirmed by the file's contents
+    /// in `RemoteTextTarget.save`, because an edit of the same length in the same second looks identical.
     static func check(name: String, opened: RemoteFileStamp?, now: RemoteFileStamp) throws {
         if now == .missing { throw RemoteFileChanged(name: name, reason: .deleted) }
         switch (opened, now) {
         case let (.revision(a)?, .revision(b)):
             guard a == b else { throw RemoteFileChanged(name: name, reason: .changed) }
         case let (.listed(bytes1, date1)?, .listed(bytes2, date2)):
-            // Without a size or a date there is nothing to compare.
-            guard bytes1 != nil || date1 != nil else { throw RemoteFileChanged(name: name, reason: .unknown) }
-            guard bytes1 == bytes2 else { throw RemoteFileChanged(name: name, reason: .changed) }
-            switch (date1, date2) {
-            case (nil, nil): break
-            case let (d1?, d2?):
-                guard abs(d1.timeIntervalSince(d2)) <= dateTolerance else { throw RemoteFileChanged(name: name, reason: .changed) }
-            default:
-                throw RemoteFileChanged(name: name, reason: .changed)
-            }
+            guard let bytes1, let date1 else { throw RemoteFileChanged(name: name, reason: .unknown) }
+            guard let bytes2, let date2 else { throw RemoteFileChanged(name: name, reason: .unknown) }
+            guard bytes1 == bytes2, second(date1) == second(date2) else { throw RemoteFileChanged(name: name, reason: .changed) }
         default:
             throw RemoteFileChanged(name: name, reason: .unknown)
         }
+    }
+
+    private static func second(_ date: Date) -> Int64 { Int64(floor(date.timeIntervalSince1970)) }
+
+    /// SHA-256 of a file, for the editor's size limit.
+    static func digest(of url: URL) throws -> String {
+        SHA256.hash(data: try Data(contentsOf: url)).map { String(format: "%02x", $0) }.joined()
     }
 
     /// The stamp of `name` in a folder listing.
@@ -89,19 +90,25 @@ actor RemoteTextTarget {
     private let replace: @Sendable (URL, RemoteFileStamp) async throws -> Void
     private let listNames: @Sendable () async throws -> Set<String>
     private let uploadNew: @Sendable (URL, String) async throws -> Void
+    /// Downloads the file as it is now. Used where the stamp is only a listing's size and date.
+    private let fetch: (@Sendable (URL) async throws -> Void)?
     private var opened: RemoteFileStamp?
+    /// SHA-256 of what the editor opened, or of what it last saved.
+    private var openedDigest: String?
 
     init(name: String, folder: String,
          probe: @escaping @Sendable () async throws -> RemoteFileStamp,
          replace: @escaping @Sendable (URL, RemoteFileStamp) async throws -> Void,
          listNames: @escaping @Sendable () async throws -> Set<String>,
-         uploadNew: @escaping @Sendable (URL, String) async throws -> Void) {
+         uploadNew: @escaping @Sendable (URL, String) async throws -> Void,
+         fetch: (@Sendable (URL) async throws -> Void)? = nil) {
         self.name = name
         self.folder = folder
         self.probe = probe
         self.replace = replace
         self.listNames = listNames
         self.uploadNew = uploadNew
+        self.fetch = fetch
     }
 
     /// Takes the stamp. Call it before the file is downloaded, so a change during the download
@@ -113,10 +120,30 @@ actor RemoteTextTarget {
 
     var openedStamp: RemoteFileStamp? { opened }
 
+    /// Call after the download: notes the contents the editor starts from, and forgets the stamp if the
+    /// file changed while it was downloading (Save then offers only a copy).
+    func downloaded(_ url: URL) async {
+        openedDigest = try? RemoteEdit.digest(of: url)
+        guard let opened else { return }
+        let after = try? await probe()
+        if after != opened { self.opened = nil }
+    }
+
     /// Replaces the remote file with `url` only if it is still the file that was opened.
     func save(_ url: URL) async throws {
         let now = try await probe()
         try RemoteEdit.check(name: name, opened: opened, now: now)
+        if case .listed = now {
+            // Same size and second: confirm with the contents, since that is all a listing can tell.
+            guard let fetch, let openedDigest else { throw RemoteFileChanged(name: name, reason: .unknown) }
+            let folder = try Files.workspace()
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let current = folder.appendingPathComponent("current")
+            do { try await fetch(current) } catch { throw RemoteFileChanged(name: name, reason: .unknown) }
+            guard (try? RemoteEdit.digest(of: current)) == openedDigest else { throw RemoteFileChanged(name: name, reason: .changed) }
+            // The size and date must still be the ones checked, or something wrote while it was compared.
+            guard (try? await probe()) == now else { throw RemoteFileChanged(name: name, reason: .changed) }
+        }
         do {
             try await replace(url, now)
         } catch is ReplaceRefused {
@@ -124,6 +151,7 @@ actor RemoteTextTarget {
         }
         opened = try? await probe()
         if opened == .missing { opened = nil }
+        openedDigest = try? RemoteEdit.digest(of: url)
     }
 
     /// Uploads `url` next to the original under a free "(edited)" name and returns that name.
@@ -158,7 +186,8 @@ actor RemoteTextTarget {
             listNames: { Set(try await session.entries(folder).map(\.name)) },
             uploadNew: { url, copy in
                 try await session.uploadFile(at: url, toPath: session.child(folder, copy), replacing: false)
-            })
+            },
+            fetch: { url in try await session.downloadFile(atPath: path, to: url) })
     }
 
     static func sftp(session: SFTPSession, folder: String, name: String) -> RemoteTextTarget {
@@ -170,6 +199,7 @@ actor RemoteTextTarget {
             listNames: { Set(try await session.entries(folder).map(\.name)) },
             uploadNew: { url, copy in
                 try await session.uploadFile(at: url, toPath: session.child(folder, copy), replacing: false)
-            })
+            },
+            fetch: { url in try await session.downloadFile(atPath: path, to: url) })
     }
 }

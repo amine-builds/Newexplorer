@@ -250,6 +250,7 @@ final class ViewerModel: ObservableObject {
                 try await withTaskCancellationHandler {
                     try await Transfer.downloadSFTP(entry, session: session, from: path, to: target, meter: meter)
                 } onCancel: { meter.cancel() }
+                await remoteTargets[entry.id]?.downloaded(target)
                 url = target
             case let .webdav(session, path):
                 let folder = try workspace().appendingPathComponent(UUID().uuidString)
@@ -263,6 +264,7 @@ final class ViewerModel: ObservableObject {
                 try await withTaskCancellationHandler {
                     try await Transfer.downloadWebDAV(entry, session: session, from: path, to: target, meter: meter)
                 } onCancel: { meter.cancel() }
+                await remoteTargets[entry.id]?.downloaded(target)
                 url = target
             default:
                 guard let local = source.fileURL(for: entry) else { throw ExplorerError("“\(entry.name)” can’t be opened here.") }

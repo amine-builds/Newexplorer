@@ -13,19 +13,32 @@ private final class FakeRemote: @unchecked Sendable {
     var replaced: [String] = []
     var copies: [String] = []
     var listFails = false
+    /// Every write keeps the same date, like edits within one second on a server that lists whole seconds.
+    var sameSecond = false
+    /// The server lists no dates.
+    var noDates = false
+    /// Called after every probe, to change the file at a chosen moment.
+    var afterProbe: (() -> Void)?
 
     func stamp(_ name: String, exact: Bool) throws -> RemoteFileStamp {
-        lock.lock(); defer { lock.unlock() }
-        if listFails { throw ExplorerError("offline") }
-        guard let file = files[name] else { return .missing }
-        if exact { return .revision("r\(file.revision)") }
-        return .listed(bytes: Int64(file.text.utf8.count), date: Date(timeIntervalSince1970: TimeInterval(1_000 + file.revision * 60)))
+        let result: RemoteFileStamp = try lock.withLock {
+            if listFails { throw ExplorerError("offline") }
+            guard let file = files[name] else { return .missing }
+            if exact { return .revision("r\(file.revision)") }
+            let date = noDates ? nil : Date(timeIntervalSince1970: TimeInterval(1_000 + (sameSecond ? 0 : file.revision * 60)) + 0.25)
+            return .listed(bytes: Int64(file.text.utf8.count), date: date)
+        }
+        let hook = lock.withLock { afterProbe }
+        hook?()
+        return result
     }
     func write(_ name: String, _ text: String) {
-        lock.lock(); defer { lock.unlock() }
-        let next = (files[name]?.revision ?? 0) + 1
-        files[name] = (text, next)
+        lock.withLock {
+            let next = (files[name]?.revision ?? 0) + 1
+            files[name] = (text, next)
+        }
     }
+    func text(_ name: String) -> String? { lock.withLock { files[name]?.text } }
 
     func target(_ name: String, exact: Bool) -> RemoteTextTarget {
         RemoteTextTarget(
@@ -37,25 +50,37 @@ private final class FakeRemote: @unchecked Sendable {
                     throw ReplaceRefused(name: name)
                 }
                 self.write(name, try String(contentsOf: url, encoding: .utf8))
-                self.lock.lock(); self.replaced.append(name); self.lock.unlock()
+                self.lock.withLock { self.replaced.append(name) }
             },
-            listNames: { self.lock.lock(); defer { self.lock.unlock() }; return Set(self.files.keys) },
+            listNames: { self.lock.withLock { Set(self.files.keys) } },
             uploadNew: { url, copy in
-                self.lock.lock()
-                let exists = self.files[copy] != nil
-                self.lock.unlock()
-                if exists { throw ExplorerError("exists") }
+                if self.lock.withLock({ self.files[copy] != nil }) { throw ExplorerError("exists") }
                 self.write(copy, try String(contentsOf: url, encoding: .utf8))
-                self.lock.lock(); self.copies.append(copy); self.lock.unlock()
+                self.lock.withLock { self.copies.append(copy) }
+            },
+            fetch: { url in
+                guard let text = self.text(name) else { throw ExplorerError("missing") }
+                try text.write(to: url, atomically: true, encoding: .utf8)
             })
+    }
+
+    /// Opens the way the app does: stamp, download, then note what was downloaded.
+    func open(_ name: String, exact: Bool) async throws -> RemoteTextTarget {
+        let target = self.target(name, exact: exact)
+        await target.open()
+        let copy = FileManager.default.temporaryDirectory.appendingPathComponent("b74-open-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: copy) }
+        try (text(name) ?? "").write(to: copy, atomically: true, encoding: .utf8)
+        await target.downloaded(copy)
+        return target
     }
 }
 
 private final class Counter: @unchecked Sendable {
     private let lock = NSLock()
     private var count = 0
-    func add() { lock.lock(); count += 1; lock.unlock() }
-    var value: Int { lock.lock(); defer { lock.unlock() }; return count }
+    func add() { lock.withLock { count += 1 } }
+    var value: Int { lock.withLock { count } }
 }
 
 final class Build74Tests: XCTestCase {
@@ -84,10 +109,13 @@ final class Build74Tests: XCTestCase {
         }
     }
 
-    func testListedStampAllowsOneSecondOfDateRounding() throws {
+    /// Build 74 review, finding 4: dates must fall in the same whole second; a second apart is a change.
+    func testListedStampNeedsTheSameSecond() throws {
         let date = Date(timeIntervalSince1970: 1_700_000_000.4)
         XCTAssertNoThrow(try RemoteEdit.check(name: "a", opened: .listed(bytes: 10, date: date),
-                                              now: .listed(bytes: 10, date: date.addingTimeInterval(0.9))))
+                                              now: .listed(bytes: 10, date: Date(timeIntervalSince1970: 1_700_000_000.9))))
+        XCTAssertThrowsError(try RemoteEdit.check(name: "a", opened: .listed(bytes: 10, date: date),
+                                                  now: .listed(bytes: 10, date: date.addingTimeInterval(0.9))))
         XCTAssertThrowsError(try RemoteEdit.check(name: "a", opened: .listed(bytes: 10, date: date),
                                                   now: .listed(bytes: 10, date: date.addingTimeInterval(5))))
         XCTAssertThrowsError(try RemoteEdit.check(name: "a", opened: .listed(bytes: 10, date: date),
@@ -100,6 +128,15 @@ final class Build74Tests: XCTestCase {
         }
         XCTAssertThrowsError(try RemoteEdit.check(name: "a", opened: .listed(bytes: nil, date: nil),
                                                   now: .listed(bytes: nil, date: nil))) {
+            XCTAssertEqual(($0 as? RemoteFileChanged)?.reason, .unknown)
+        }
+        // Build 74 review: a size alone, with no dates, no longer counts as the same file.
+        XCTAssertThrowsError(try RemoteEdit.check(name: "a", opened: .listed(bytes: 10, date: nil),
+                                                  now: .listed(bytes: 10, date: nil))) {
+            XCTAssertEqual(($0 as? RemoteFileChanged)?.reason, .unknown)
+        }
+        XCTAssertThrowsError(try RemoteEdit.check(name: "a", opened: .listed(bytes: 10, date: Date()),
+                                                  now: .listed(bytes: 10, date: nil))) {
             XCTAssertEqual(($0 as? RemoteFileChanged)?.reason, .unknown)
         }
     }
@@ -126,8 +163,7 @@ final class Build74Tests: XCTestCase {
         for exact in [true, false] {
             let remote = FakeRemote()
             remote.write("a.txt", "one")
-            let target = remote.target("a.txt", exact: exact)
-            await target.open()
+            let target = try await remote.open("a.txt", exact: exact)
             try await target.save(try edited("two"))
             try await target.save(try edited("three"))
             XCTAssertEqual(remote.files["a.txt"]?.text, "three", "exact: \(exact)")
@@ -139,8 +175,7 @@ final class Build74Tests: XCTestCase {
         for exact in [true, false] {
             let remote = FakeRemote()
             remote.write("a.txt", "one")
-            let target = remote.target("a.txt", exact: exact)
-            await target.open()
+            let target = try await remote.open("a.txt", exact: exact)
             remote.write("a.txt", "someone else's change")
             do {
                 try await target.save(try edited("mine"))
@@ -156,9 +191,8 @@ final class Build74Tests: XCTestCase {
     func testDeletedFileIsNotRecreated() async throws {
         let remote = FakeRemote()
         remote.write("a.txt", "one")
-        let target = remote.target("a.txt", exact: true)
-        await target.open()
-        remote.lock.lock(); remote.files["a.txt"] = nil; remote.lock.unlock()
+        let target = try await remote.open("a.txt", exact: true)
+        remote.lock.withLock { remote.files["a.txt"] = nil }
         do {
             try await target.save(try edited("mine"))
             XCTFail("recreated a deleted file")
@@ -191,8 +225,7 @@ final class Build74Tests: XCTestCase {
         let remote = FakeRemote()
         remote.write("a.txt", "one")
         remote.write("a (edited).txt", "first copy")
-        let target = remote.target("a.txt", exact: true)
-        await target.open()
+        let target = try await remote.open("a.txt", exact: true)
         remote.write("a.txt", "changed")
         let copy = try await target.saveCopy(try edited("mine"))
         XCTAssertEqual(copy, "a (edited 2).txt")
@@ -217,6 +250,94 @@ final class Build74Tests: XCTestCase {
             XCTAssertEqual(changed.reason, .changed)
         }
         XCTAssertEqual(probes.value, 2)
+    }
+
+    // MARK: Build 74 review, finding 4
+
+    /// Someone saves an edit of the same length within the same second: the listing can't tell, the
+    /// contents can.
+    func testAnEqualLengthEditInTheSameSecondIsNotSavedOver() async throws {
+        let remote = FakeRemote()
+        remote.sameSecond = true
+        remote.write("a.txt", "abc")
+        let target = try await remote.open("a.txt", exact: false)
+        remote.write("a.txt", "xyz")
+        do {
+            try await target.save(try edited("mine"))
+            XCTFail("saved over a changed file")
+        } catch let changed as RemoteFileChanged {
+            XCTAssertEqual(changed.reason, .changed)
+        }
+        XCTAssertEqual(remote.text("a.txt"), "xyz")
+        let copy = try await target.saveCopy(try edited("mine"))
+        XCTAssertEqual(remote.text(copy), "mine")
+    }
+
+    func testAServerWithoutDatesOnlyAllowsACopy() async throws {
+        let remote = FakeRemote()
+        remote.noDates = true
+        remote.write("a.txt", "abc")
+        let target = try await remote.open("a.txt", exact: false)
+        do {
+            try await target.save(try edited("mine"))
+            XCTFail("saved on size alone")
+        } catch let changed as RemoteFileChanged {
+            XCTAssertEqual(changed.reason, .unknown)
+        }
+        XCTAssertEqual(remote.text("a.txt"), "abc")
+    }
+
+    func testADeletedAndRecreatedFileWithOtherContentsIsNotSavedOver() async throws {
+        let remote = FakeRemote()
+        remote.sameSecond = true
+        remote.write("a.txt", "abc")
+        let target = try await remote.open("a.txt", exact: false)
+        remote.lock.withLock { remote.files["a.txt"] = nil }
+        remote.write("a.txt", "def")
+        do {
+            try await target.save(try edited("mine"))
+            XCTFail("saved over a recreated file")
+        } catch let changed as RemoteFileChanged {
+            XCTAssertEqual(changed.reason, .changed)
+        }
+        XCTAssertEqual(remote.text("a.txt"), "def")
+    }
+
+    /// The file changes while it downloads: the editor never had a trustworthy starting point.
+    func testAFileThatChangedDuringTheDownloadOnlyAllowsACopy() async throws {
+        let remote = FakeRemote()
+        remote.write("a.txt", "abc")
+        let target = remote.target("a.txt", exact: false)
+        await target.open()
+        remote.write("a.txt", "abcd")
+        await target.downloaded(try edited("abc"))
+        do {
+            try await target.save(try edited("mine"))
+            XCTFail("saved without a trustworthy start")
+        } catch let changed as RemoteFileChanged {
+            XCTAssertEqual(changed.reason, .unknown)
+        }
+    }
+
+    /// A write that lands while the contents are compared is caught by the stamp taken after the compare.
+    func testAChangeWhileTheContentsAreComparedIsNotSavedOver() async throws {
+        let remote = FakeRemote()
+        remote.write("a.txt", "abc")
+        let target = try await remote.open("a.txt", exact: false)
+        let probes = Counter()
+        remote.lock.withLock {
+            remote.afterProbe = {
+                probes.add()
+                if probes.value == 1 { remote.write("a.txt", "abcdef") }
+            }
+        }
+        do {
+            try await target.save(try edited("mine"))
+            XCTFail("saved over a change made during the check")
+        } catch let changed as RemoteFileChanged {
+            XCTAssertEqual(changed.reason, .changed)
+        }
+        XCTAssertEqual(remote.text("a.txt"), "abcdef")
     }
 
     func testEditorRequestCarriesTheCopyAction() {
