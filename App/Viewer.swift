@@ -178,8 +178,17 @@ final class ViewerModel: ObservableObject {
     /// downloaded first. A server or engine that can't read part of a file falls back to the download below,
     /// which also reports a missing file as before.
     private func streamedMedia(for entry: Entry) async throws -> PageContent? {
-        guard !entry.isFolder, !closed,
-              let type = UTType(filenameExtension: (entry.name as NSString).pathExtension),
+        guard !entry.isFolder, !closed else { return nil }
+        let ext = (entry.name as NSString).pathExtension.lowercased()
+        // Build 75 review (FIX-12): MKV, DTS, AVI, WMV, FLV and WebM can't be played here, so a remote one
+        // shows the message and Save to iPhone at once instead of being downloaded whole first.
+        if StreamProblem.unplayableExtensions.contains(ext), try mediaSource(for: entry) != nil {
+            return .unplayable({ [weak self] in
+                guard let self else { throw CancellationError() }
+                return try await self.file(for: entry)
+            })
+        }
+        guard let type = UTType(filenameExtension: ext),
               type.conforms(to: .audiovisualContent),
               let source = try mediaSource(for: entry) else { return nil }
         let proxy: RemoteMediaProxy
@@ -818,13 +827,84 @@ enum PageContent {
     /// Build 75 (NX075-06): remote audio or video played through the local proxy, and how to download it
     /// when the format can't be played.
     case stream(URL, () async throws -> URL)
+    /// Build 75 review (FIX-12): a remote file in a format the player can't open, with how to download it.
+    case unplayable(() async throws -> URL)
     case drawing(DXFDrawing, URL?)
     case scad(SCADPagePayload)
     case model(Model3DContent, URL?)
     case failure(String)
 }
 
-final class PageController: UIViewController, UIGestureRecognizerDelegate {
+/// Build 75 review (FIX-12): why a streamed file stopped. Only a format the player can't decode is
+/// "unsupported"; a changed file and a broken connection say so and can be opened again.
+enum StreamProblem: Equatable {
+    /// The file changed on the server while it played (the proxy's 409).
+    case changed
+    /// The connection or the server failed (5xx, a network error, or anything not known to be the format).
+    case retry
+    /// The player can't decode this format.
+    case unsupported
+
+    /// Containers and codecs AVPlayer doesn't play.
+    static let unplayableExtensions: Set<String> = ["mkv", "dts", "avi", "wmv", "flv", "webm"]
+
+    /// AVFoundation errors that mean the format itself can't be played.
+    static let formatCodes: Set<Int> = [
+        AVError.Code.fileFormatNotRecognized.rawValue, AVError.Code.failedToParse.rawValue,
+        AVError.Code.decoderNotFound.rawValue, AVError.Code.decodeFailed.rawValue,
+        AVError.Code.operationNotSupportedForAsset.rawValue, AVError.Code.formatUnsupported.rawValue,
+    ]
+
+    /// Reads the player item's last error-log status (an HTTP status, or a code with "HTTP 409" in its
+    /// comment) and its error, including the errors it wraps.
+    static func classify(status: Int?, comment: String?, error: Error?) -> StreamProblem {
+        var http = status.flatMap { (100...599).contains($0) ? $0 : nil }
+        if http == nil, let comment, let match = comment.range(of: #"HTTP (\d{3})"#, options: .regularExpression) {
+            http = Int(comment[match].dropFirst(5))
+        }
+        if http == 409 { return .changed }
+        if let http, http >= 500 { return .retry }
+        var next = error.map { $0 as NSError }
+        var depth = 0
+        while let current = next, depth < 6 {
+            if current.domain == NSURLErrorDomain || current.domain == NSPOSIXErrorDomain { return .retry }
+            if current.domain == AVFoundationErrorDomain, formatCodes.contains(current.code) { return .unsupported }
+            next = current.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+        return .retry
+    }
+
+    /// Build 75 review (FIX-10): where a streamed file opens again; nothing for a time that isn't a real one.
+    static func resumePoint(_ at: CMTime?) -> CMTime? {
+        guard let at, at.isValid, at.isNumeric, at > .zero else { return nil }
+        return at
+    }
+}
+
+/// Build 75 review (FIX-10): a streamed page lets go of its item when it is left, but not while its video
+/// is full screen (that presentation also makes the page disappear).
+struct StreamPageState: Equatable {
+    private(set) var fullScreen = false
+    private(set) var visible = false
+
+    mutating func beginFullScreen() { fullScreen = true }
+    mutating func endFullScreen() { fullScreen = false }
+    mutating func appeared() { visible = true }
+
+    /// The page disappeared: true when the player should pause and let go of its item.
+    mutating func disappeared() -> Bool {
+        guard !fullScreen else { return false }
+        visible = false
+        return true
+    }
+
+    /// Build 75 review (FIX-11): the item is made only for a page on screen, so a page loaded ahead of a
+    /// swipe doesn't start reading.
+    var attachesNow: Bool { visible || fullScreen }
+}
+
+final class PageController: UIViewController, UIGestureRecognizerDelegate, AVPlayerViewControllerDelegate {
     let index: Int
     // How many files the viewer has, and how to move to a neighbour; set by the pager.
     var count = 1
@@ -843,6 +923,8 @@ final class PageController: UIViewController, UIGestureRecognizerDelegate {
     private var streamWatch: NSKeyValueObservation?
     private var streamResume: CMTime?
     private var streamUnsupported = false
+    private var streamState = StreamPageState()
+    private var streamProblemView: UIView?
     private let spinner = UIActivityIndicatorView(style: .large)
     // Pull down to go back to the folder, for videos, documents and text as well as photos (build 44).
     private var pullDown: UIPanGestureRecognizer?
@@ -879,24 +961,48 @@ final class PageController: UIViewController, UIGestureRecognizerDelegate {
     }
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        streamState.appeared()
         if spinner.superview != nil && task == nil { startLoading() }
-        // A streamed file let go of its connections when the page was left; it opens again where it was.
-        if let url = streamURL, !streamUnsupported, let player, player.currentItem == nil {
-            player.replaceCurrentItem(with: watched(AVPlayerItem(url: url)))
-            if let at = streamResume { player.seek(to: at) }
-        }
+        // A streamed file let go of its connections when the page was left, or wasn't opened while the page
+        // waited beside the one on screen; it opens now, where it was.
+        attachStreamIfNeeded()
     }
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        // Build 75 review (FIX-10): full screen also makes the page disappear; the video keeps playing then.
+        guard streamState.disappeared() else { return }
         // Build 75 (NX075-06): the player closes its connections, so the proxy cancels the reads for it.
         if streamURL != nil, let player {
-            streamResume = player.currentTime()
+            if player.currentItem != nil { streamResume = player.currentTime() }
             streamWatch = nil
             player.replaceCurrentItem(with: nil)
         }
         guard cancelWhenHidden else { return }
         task?.cancel()
         task = nil
+    }
+
+    /// Opens the streamed item for a page on screen that has none, where it was left.
+    private func attachStreamIfNeeded() {
+        guard let url = streamURL, !streamUnsupported, streamState.attachesNow,
+              let player, player.currentItem == nil else { return }
+        player.replaceCurrentItem(with: watched(AVPlayerItem(url: url)))
+        // Build 75 review (FIX-10): only a real time is sought to.
+        if let at = StreamProblem.resumePoint(streamResume) { player.seek(to: at) }
+    }
+
+    // Build 75 review (FIX-10): full screen keeps the item and keeps playing.
+    func playerViewController(_ playerViewController: AVPlayerViewController,
+                              willBeginFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator) {
+        streamState.beginFullScreen()
+    }
+    func playerViewController(_ playerViewController: AVPlayerViewController,
+                              willEndFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator) {
+        coordinator.animate(alongsideTransition: nil) { [weak self] context in
+            // A cancelled exit stays full screen.
+            guard let self, !context.isCancelled else { return }
+            self.streamState.endFullScreen()
+        }
     }
     private func startLoading() {
         spinner.startAnimating()
@@ -911,6 +1017,8 @@ final class PageController: UIViewController, UIGestureRecognizerDelegate {
     deinit { task?.cancel() }
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        // Build 75 review (FIX-10): not when the video goes full screen.
+        guard !streamState.fullScreen else { return }
         player?.pause()
     }
 
@@ -965,11 +1073,18 @@ final class PageController: UIViewController, UIGestureRecognizerDelegate {
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
             try? AVAudioSession.sharedInstance().setActive(true)
             let controller = AVPlayerViewController()
-            let player = AVPlayer(playerItem: watched(AVPlayerItem(url: url)))
+            controller.delegate = self
+            // Build 75 review (FIX-11): the item is made when the page is on screen (now, or in viewWillAppear),
+            // so a page the pager loaded ahead doesn't start reading.
+            let player = AVPlayer()
             controller.player = player
             self.player = player
             embed(controller)
             addPullDown(.still)
+            attachStreamIfNeeded()
+        case let .unplayable(save):
+            streamSave = save
+            showUnsupported()
         case let .failure(message):
             let label = UILabel()
             label.text = message.isEmpty ? "This item can’t be shown." : message
@@ -1054,13 +1169,81 @@ final class PageController: UIViewController, UIGestureRecognizerDelegate {
         return otherGestureRecognizer.view is UIScrollView
     }
 
-    /// Watches a streamed item: a format the player can't play shows the unsupported message.
+    /// Watches a streamed item. Build 75 review (FIX-12): only a format the player can't play shows the
+    /// unsupported message; a changed file or a broken connection says so and offers to open it again.
     private func watched(_ item: AVPlayerItem) -> AVPlayerItem {
         streamWatch = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             guard item.status == .failed else { return }
-            DispatchQueue.main.async { self?.showUnsupported() }
+            let last = item.errorLog()?.events.last
+            let problem = StreamProblem.classify(status: last?.errorStatusCode, comment: last?.errorComment, error: item.error)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                NXDiagnostics.shared.event("stream_failed", code: problem == .changed ? 409 : problem == .retry ? 502 : 415)
+                switch problem {
+                case .unsupported: self.showUnsupported()
+                case .changed: self.showStreamProblem(RemoteMediaError.revisionChanged.errorDescription
+                                                      ?? "The file changed on the server while it was playing. Open it again.")
+                case .retry: self.showStreamProblem("The video stopped because the connection to the server was lost.")
+                }
+            }
         }
         return item
+    }
+
+    /// Build 75 review (FIX-12): a stream that stopped for a reason other than its format. Nothing is
+    /// latched: Try Again opens the file afresh (a changed file is read at its new version).
+    private func showStreamProblem(_ message: String) {
+        guard !streamUnsupported, streamProblemView == nil else { return }
+        if let player, player.currentItem != nil { streamResume = player.currentTime() }
+        streamWatch = nil
+        player?.replaceCurrentItem(with: nil)
+        player = nil
+        streamURL = nil
+        clearChildren()
+        let label = UILabel()
+        label.text = message
+        label.numberOfLines = 0
+        label.textAlignment = .center
+        label.textColor = .secondaryLabel
+        var again = UIButton.Configuration.borderedProminent()
+        again.title = "Try Again"
+        let retry = UIButton(configuration: again, primaryAction: UIAction { [weak self] _ in self?.reloadStream() })
+        retry.accessibilityIdentifier = "viewer-stream-try-again"
+        var keep = UIButton.Configuration.bordered()
+        keep.title = "Save to iPhone"
+        let save = UIButton(configuration: keep, primaryAction: UIAction { [weak self] _ in self?.saveToPhone() })
+        save.accessibilityIdentifier = "viewer-save-to-iphone"
+        let stack = UIStackView(arrangedSubviews: [label, retry, save])
+        stack.axis = .vertical
+        stack.spacing = 16
+        stack.alignment = .center
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(stack)
+        NSLayoutConstraint.activate([stack.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+                                     stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
+                                     stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24)])
+        streamProblemView = stack
+    }
+
+    /// Loads the page again, as when it first opened.
+    private func reloadStream() {
+        streamProblemView?.removeFromSuperview()
+        streamProblemView = nil
+        task?.cancel()
+        task = nil
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(spinner)
+        NSLayoutConstraint.activate([spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+                                     spinner.centerYAnchor.constraint(equalTo: view.centerYAnchor)])
+        startLoading()
+    }
+
+    private func clearChildren() {
+        for child in children {
+            child.willMove(toParent: nil)
+            child.view.removeFromSuperview()
+            child.removeFromParent()
+        }
     }
 
     /// Build 75 (NX075-06): MKV, DTS and other formats AVPlayer can't play get a clear message and a way to
@@ -1071,11 +1254,9 @@ final class PageController: UIViewController, UIGestureRecognizerDelegate {
         streamWatch = nil
         player?.replaceCurrentItem(with: nil)
         player = nil
-        for child in children {
-            child.willMove(toParent: nil)
-            child.view.removeFromSuperview()
-            child.removeFromParent()
-        }
+        streamProblemView?.removeFromSuperview()
+        streamProblemView = nil
+        clearChildren()
         let label = UILabel()
         label.text = "This video or audio format can’t be played here. Save it to the iPhone to open it in another app."
         label.numberOfLines = 0
