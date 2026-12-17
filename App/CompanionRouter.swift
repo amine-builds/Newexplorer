@@ -101,7 +101,14 @@ actor CompanionTransportRouter {
     let grace: TimeInterval
     let wait: TimeInterval
     let pause: UInt64
-    private var settling: Task<Void, Error>?
+    private var settling: Task<Void, Never>?
+    /// Build 75 review (FIX-08): every transfer waiting on the current settle, with its meter. One that
+    /// leaves (Cancel) never stops the others; the settle stops only when none is left.
+    private var waiters: [Int: TransferMeter?] = [:]
+    private var nextWaiter = 0
+    private var settleRound = 0
+    private var outcomes: [Int: Result<Void, Error>] = [:]
+    private var reconnectingShown = false
     private var lastCableLook: TimeInterval = -.infinity
     /// Build 75 review (FIX-01): a look for the cable is under way.
     private var lookingForCable = false
@@ -131,17 +138,55 @@ actor CompanionTransportRouter {
     /// After a broken connection: returns once requests go over a route that answers, on the same link or
     /// the other. Waits up to the grace for the cable, then tries Wi-Fi, then waits up to 60 seconds for
     /// either. Throws when another PC or a restarted Companion answers, when nothing answers in time, or on
-    /// Cancel. Transfers that break together share one wait.
+    /// Cancel. Transfers that break together share one wait; each can leave it on its own Cancel.
     func settle(_ target: CompanionRouteTarget, meter: TransferMeter?) async throws {
-        let task: Task<Void, Error>
-        if let running = settling {
-            task = running
-        } else {
-            task = Task { try await self.reroute(target, meter: meter) }
-            settling = task
+        let id = nextWaiter
+        nextWaiter += 1
+        waiters.updateValue(meter, forKey: id)
+        if reconnectingShown { meter?.setReconnecting(true) }
+        if settling == nil {
+            settleRound += 1
+            let round = settleRound
+            settling = Task { [weak self] in
+                guard let self else { return }
+                let outcome: Result<Void, Error>
+                do {
+                    try await self.reroute(target)
+                    outcome = .success(())
+                } catch {
+                    outcome = .failure(error)
+                }
+                await self.finish(round, outcome)
+            }
         }
-        defer { if settling == task { settling = nil } }
-        try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+        let round = settleRound
+        defer { leave(id, round: round) }
+        while true {
+            if let outcome = outcomes[round] { return try outcome.get() }
+            try meter?.check()
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+    }
+
+    private func leave(_ id: Int, round: Int) {
+        if let meter = waiters.removeValue(forKey: id) { meter?.setReconnecting(false) }
+        if waiters.isEmpty { outcomes = outcomes.filter { $0.key > round } }
+    }
+
+    private func finish(_ round: Int, _ outcome: Result<Void, Error>) {
+        outcomes[round] = outcome
+        settling = nil
+        reconnectingShown = false
+        for meter in waiters.values { meter?.setReconnecting(false) }
+    }
+
+    /// The transfers still waiting; a cancelled one is let go here too.
+    private func stillWaiting() -> Bool {
+        for (id, meter) in waiters where meter?.isCancelled == true {
+            waiters.removeValue(forKey: id)
+            meter?.setReconnecting(false)
+        }
+        return !waiters.isEmpty
     }
 
     /// True at most once every `cableLookInterval`, counted from the end of the last look, never while
@@ -172,13 +217,12 @@ actor CompanionTransportRouter {
         }
     }
 
-    private func reroute(_ target: CompanionRouteTarget, meter: TransferMeter?) async throws {
+    private func reroute(_ target: CompanionRouteTarget) async throws {
         let started = ProcessInfo.processInfo.systemUptime
         let from = target.activeLink()
         var told = false
-        defer { meter?.setReconnecting(false) }
         while true {
-            try meter?.check()
+            guard stillWaiting() else { throw CancellationError() }
             try Task.checkCancellation()
             let waited = ProcessInfo.processInfo.systemUptime - started
             if await target.answers() { return }
@@ -199,7 +243,8 @@ actor CompanionTransportRouter {
             }
             if waited >= grace && !told {
                 told = true
-                meter?.setReconnecting(true)
+                reconnectingShown = true
+                for meter in waiters.values { meter?.setReconnecting(true) }
                 NXDiagnostics.shared.event("route_reconnecting", code: from.recordNumber)
             }
             if waited >= grace + wait { throw ExplorerError(Self.lostMessage) }

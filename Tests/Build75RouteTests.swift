@@ -190,6 +190,30 @@ final class Build75RouteTests: XCTestCase {
         XCTAssertEqual(fake.adopted.filter { $0 == .wifi }.count, 1)
     }
 
+    /// Build 75 review (FIX-08): two transfers wait on one settle; Cancel on the first lets the second go
+    /// on waiting, both rows show Reconnecting, and the second carries on when Wi-Fi answers.
+    func testCancellingOneWaiterDoesNotStopTheOther() async throws {
+        let fake = FakeRoute(facts(.usb))
+        let router = CompanionTransportRouter(grace: 0.05, wait: 30, pause: 10_000_000)
+        let first = TransferMeter()
+        let second = TransferMeter()
+        let one = Task { try await router.settle(fake.target, meter: first) }
+        let two = Task { try await router.settle(fake.target, meter: second) }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertTrue(first.isReconnecting)
+        XCTAssertTrue(second.isReconnecting)
+        first.cancel()
+        let oneResult = await one.result
+        XCTAssertThrowsError(try oneResult.get()) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertFalse(first.isReconnecting)
+        XCTAssertTrue(second.isReconnecting, "the other transfer still waits")
+        fake.offer(.wifi, facts(.wifi))
+        try await two.value
+        XCTAssertEqual(fake.link, .wifi)
+        XCTAssertEqual(fake.adopted, [.wifi])
+        XCTAssertFalse(second.isReconnecting)
+    }
+
     func testReconnectingReachesTheTransferRow() {
         let row = TransferMeter()
         let step = row.cancellationOnly()
