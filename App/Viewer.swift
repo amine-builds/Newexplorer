@@ -30,6 +30,8 @@ final class ViewerModel: ObservableObject {
     @Published private(set) var downloadedIDs = Set<String>()
     private var scratch: URL?
     private var prepared: [String: URL] = [:]
+    /// Build 74: remote text files that can be edited, with the state they had when downloaded.
+    private var remoteTargets: [String: RemoteTextTarget] = [:]
     private var inFlight: [String: Task<URL, Error>] = [:]
     private var activeMeters: [String: TransferMeter] = [:]
     private var closed = false
@@ -240,6 +242,11 @@ final class ViewerModel: ObservableObject {
                 let folder = try workspace().appendingPathComponent(UUID().uuidString)
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 let target = folder.appendingPathComponent(try safeName(entry.name))
+                if Self.mayEditRemotely(entry) {
+                    let remote = RemoteTextTarget.sftp(session: session, folder: path, name: try safeName(entry.name))
+                    await remote.open()
+                    remoteTargets[entry.id] = remote
+                }
                 try await withTaskCancellationHandler {
                     try await Transfer.downloadSFTP(entry, session: session, from: path, to: target, meter: meter)
                 } onCancel: { meter.cancel() }
@@ -248,6 +255,11 @@ final class ViewerModel: ObservableObject {
                 let folder = try workspace().appendingPathComponent(UUID().uuidString)
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 let target = folder.appendingPathComponent(try safeName(entry.name))
+                if Self.mayEditRemotely(entry) {
+                    let remote = RemoteTextTarget.webDAV(session: session, folder: path, name: try safeName(entry.name))
+                    await remote.open()
+                    remoteTargets[entry.id] = remote
+                }
                 try await withTaskCancellationHandler {
                     try await Transfer.downloadWebDAV(entry, session: session, from: path, to: target, meter: meter)
                 } onCancel: { meter.cancel() }
@@ -314,23 +326,17 @@ final class ViewerModel: ObservableObject {
         }
     }
 
-    func remoteEditTarget(for entry: Entry) -> (url: URL, remoteSave: (URL) async throws -> Void)? {
-        guard !entry.isFolder, PlainTextFile.canEdit(entry.name),
-              (entry.bytes ?? 0) <= Int64(PlainTextFile.maxBytes),
-              let localURL = prepared[entry.id] else { return nil }
-        if case let .sftp(session, path) = source {
-            let remotePath = session.child(path, entry.name)
-            return (localURL, { updatedURL in
-                try await session.uploadFile(at: updatedURL, toPath: remotePath, replacing: true)
-            })
+    private static func mayEditRemotely(_ entry: Entry) -> Bool {
+        !entry.isFolder && PlainTextFile.canEdit(entry.name) && (entry.bytes ?? 0) <= Int64(PlainTextFile.maxBytes)
+    }
+
+    func remoteEditTarget(for entry: Entry) -> (url: URL, remote: RemoteTextTarget)? {
+        guard Self.mayEditRemotely(entry), let localURL = prepared[entry.id],
+              let remote = remoteTargets[entry.id] else { return nil }
+        switch source {
+        case .sftp, .webdav: return (localURL, remote)
+        default: return nil
         }
-        if case let .webdav(session, path) = source {
-            let remotePath = session.child(path, entry.name)
-            return (localURL, { updatedURL in
-                try await session.uploadFile(at: updatedURL, toPath: remotePath, replacing: true)
-            })
-        }
-        return nil
     }
 
     func markEdited(_ entry: Entry) {
@@ -443,8 +449,7 @@ struct ViewerView: View {
                         } else if let remote = model.remoteEditTarget(for: entry) {
                             let current = entry
                             Button {
-                                editing = TextEditorRequest(url: remote.url, keep: nil, displayName: current.name,
-                                                            remoteSave: remote.remoteSave) {
+                                editing = TextEditorRequest(url: remote.url, displayName: current.name, remote: remote.remote) {
                                     model.markEdited(current)
                                 }
                             } label: { Image(systemName: "square.and.pencil") }

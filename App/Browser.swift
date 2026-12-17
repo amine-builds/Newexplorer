@@ -1562,6 +1562,9 @@ struct ExplorerView: View {
                 Files.protectWorkspace(ws)
                 let local = ws.appendingPathComponent(try safeName(row.name))
                 let remotePath = session.child(path, try safeName(row.name))
+                // Build 74: note the file's state before downloading, so Save can tell if it changed.
+                let remote = RemoteTextTarget.webDAV(session: session, folder: path, name: try safeName(row.name))
+                await remote.open()
                 do {
                     try await session.downloadFile(atPath: remotePath, to: local, knownSize: row.bytes)
                 } catch {
@@ -1570,9 +1573,7 @@ struct ExplorerView: View {
                     throw error
                 }
                 remoteEditWorkspace = ws
-                editingFile = TextEditorRequest(url: local, keep: nil, displayName: row.name, remoteSave: { updatedURL in
-                    try await session.uploadFile(at: updatedURL, toPath: remotePath, replacing: true)
-                }, onSaved: {
+                editingFile = TextEditorRequest(url: local, displayName: row.name, remote: remote, onSaved: {
                     Task { await reloadPanes(showing: [location]) }
                 })
             } catch {
@@ -1590,6 +1591,9 @@ struct ExplorerView: View {
                 Files.protectWorkspace(ws)
                 let local = ws.appendingPathComponent(try safeName(row.name))
                 let remotePath = session.child(path, try safeName(row.name))
+                // Build 74: note the file's state before downloading, so Save can tell if it changed.
+                let remote = RemoteTextTarget.sftp(session: session, folder: path, name: try safeName(row.name))
+                await remote.open()
                 do {
                     try await session.downloadFile(atPath: remotePath, to: local)
                 } catch {
@@ -1598,9 +1602,7 @@ struct ExplorerView: View {
                     throw error
                 }
                 remoteEditWorkspace = ws
-                editingFile = TextEditorRequest(url: local, keep: nil, displayName: row.name, remoteSave: { updatedURL in
-                    try await session.uploadFile(at: updatedURL, toPath: remotePath, replacing: true)
-                }, onSaved: {
+                editingFile = TextEditorRequest(url: local, displayName: row.name, remote: remote, onSaved: {
                     Task { await reloadPanes(showing: [location]) }
                 })
             } catch {
