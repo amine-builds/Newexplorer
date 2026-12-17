@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -17,6 +18,10 @@ struct ItemIdentity: Codable, Equatable {
     var size: Int64?
     var modified: Double?
     var inode: UInt64?
+    /// Build 74 review: for a local folder, a fingerprint of everything inside it (names, file numbers,
+    /// sizes and dates). A folder keeps its file number and date when a file inside it is edited, so
+    /// without this a changed folder could pass as the original. Nil in records from before.
+    var contents: String?
 
     enum Match { case same, different, unknown }
 
@@ -36,6 +41,7 @@ struct ItemIdentity: Codable, Equatable {
             if abs(a - b) > 0.001 { return .different }
             compared = true
         }
+        if let a = contents, let b = other.contents, a != b { return .different }
         return compared ? .same : .unknown
     }
 
@@ -45,16 +51,18 @@ struct ItemIdentity: Codable, Equatable {
     /// edited in place, so it says nothing about the contents. Recovery deletes only on this.
     func proves(_ other: ItemIdentity) -> Bool {
         guard compare(other) == .same else { return false }
+        // A folder is proven only with the same file number and the same contents on both sides.
+        if isFolder { return inode != nil && other.inode != nil && contents != nil && contents == other.contents }
         if inode != nil, other.inode != nil { return true }
-        guard !isFolder, !other.isFolder else { return false }
         return size != nil && other.size != nil && modified != nil && other.modified != nil
     }
 
-    init(isFolder: Bool, size: Int64? = nil, modified: Double? = nil, inode: UInt64? = nil) {
+    init(isFolder: Bool, size: Int64? = nil, modified: Double? = nil, inode: UInt64? = nil, contents: String? = nil) {
         self.isFolder = isFolder
         self.size = size
         self.modified = modified
         self.inode = inode
+        self.contents = contents
     }
 
     init(entry: Entry) {
@@ -64,13 +72,36 @@ struct ItemIdentity: Codable, Equatable {
 
     /// A local item keeps its file number, size and date when it is renamed in the same folder.
     /// A folder's date changes with its contents, so only its file number is kept.
-    static func local(_ url: URL) throws -> ItemIdentity {
+    /// `deep` adds a folder's contents fingerprint; listings take it only for the items a record names.
+    static func local(_ url: URL, deep: Bool = true) throws -> ItemIdentity {
         let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
         let folder = (attributes[.type] as? FileAttributeType) == .typeDirectory
         let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value
         let size = folder ? nil : (attributes[.size] as? NSNumber)?.int64Value
         let modified = folder ? nil : (attributes[.modificationDate] as? Date)?.timeIntervalSince1970
-        return ItemIdentity(isFolder: folder, size: size, modified: modified, inode: inode)
+        let contents = folder && deep ? try? contentsFingerprint(url) : nil
+        return ItemIdentity(isFolder: folder, size: size, modified: modified, inode: inode, contents: contents)
+    }
+
+    /// Every item inside a folder, at any depth: relative path, kind, file number, size and date (to the
+    /// nanosecond the file system keeps). Links are listed, never followed. Any change inside changes it.
+    static func contentsFingerprint(_ folder: URL) throws -> String {
+        var lines: [String] = []
+        func walk(_ url: URL, _ relative: String, _ depth: Int) throws {
+            guard depth <= 128 else { throw ExplorerError("The folder is too deep to check.") }
+            for name in try FileManager.default.contentsOfDirectory(atPath: url.path).sorted() {
+                let child = url.appendingPathComponent(name)
+                let path = relative.isEmpty ? name : relative + "/" + name
+                var info = stat()
+                guard lstat(child.path, &info) == 0 else { throw ExplorerError("A file inside the folder could not be read.") }
+                let kind = info.st_mode & S_IFMT
+                let time = "\(info.st_mtimespec.tv_sec).\(info.st_mtimespec.tv_nsec)"
+                lines.append("\(path)|\(kind)|\(info.st_ino)|\(info.st_size)|\(time)")
+                if kind == S_IFDIR { try walk(child, path, depth + 1) }
+            }
+        }
+        try walk(folder, "", 0)
+        return SHA256.hash(data: Data(lines.joined(separator: "\n").utf8)).map { String(format: "%02x", $0) }.joined()
     }
 }
 
@@ -141,6 +172,13 @@ struct OperationRecord: Codable, Equatable {
         OperationRecord(id: UUID(), kind: .rename, scope: scope, launch: launch, created: Date(), committed: false,
                         name: "", backup: "", stage: nil, original: nil, incoming: nil, steps: steps)
     }
+    /// Every name the record is about: its hidden names and the names they stand for.
+    var namedItems: Set<String> {
+        switch kind {
+        case .replace: return Set(hiddenNames + [name])
+        case .rename: return Set(steps.flatMap { [$0.original, $0.hidden, $0.target] })
+        }
+    }
     /// The hidden names this record may have left behind.
     var hiddenNames: [String] {
         switch kind {
@@ -189,9 +227,12 @@ struct LocalOperationDirectory: OperationDirectory {
     var caseSensitive: Bool {
         (try? url.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?.volumeSupportsCaseSensitiveNames ?? false
     }
-    func listedItems() throws -> [OperationItem] {
+    /// `deep` names the items whose folder contents are fingerprinted, the ones a record is about.
+    /// Nil fingerprints every folder.
+    func listedItems(deep: Set<String>? = nil) throws -> [OperationItem] {
         try FileManager.default.contentsOfDirectory(atPath: url.path).compactMap { name in
-            guard let identity = try? ItemIdentity.local(url.appendingPathComponent(name)) else { return nil }
+            let isDeep = deep.map { set in set.contains { $0.caseInsensitiveCompare(name) == .orderedSame } } ?? true
+            guard let identity = try? ItemIdentity.local(url.appendingPathComponent(name), deep: isDeep) else { return nil }
             return OperationItem(name: name, identity: identity)
         }
     }
@@ -356,7 +397,7 @@ final class OperationRecovery: @unchecked Sendable {
         let local = LocalOperationDirectory(url: folder)
         var outcomes: [RecoveryOutcome] = []
         for record in claimed {
-            let plan = Self.plan(record, items: try local.listedItems(), caseSensitive: local.caseSensitive)
+            let plan = Self.plan(record, items: try local.listedItems(deep: record.namedItems), caseSensitive: local.caseSensitive)
             for action in plan.actions { try local.perform(action) }
             try? FileManager.default.removeItem(at: file(record.id))
             outcomes += plan.outcomes
@@ -411,7 +452,7 @@ final class OperationRecovery: @unchecked Sendable {
     func settleLocal(_ record: OperationRecord, in folder: URL) -> Bool {
         let local = LocalOperationDirectory(url: folder)
         do {
-            let plan = Self.plan(record, items: try local.listedItems(), caseSensitive: local.caseSensitive)
+            let plan = Self.plan(record, items: try local.listedItems(deep: record.namedItems), caseSensitive: local.caseSensitive)
             for action in plan.actions { try local.perform(action) }
             report(plan.outcomes)
             finish(record.id)

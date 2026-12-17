@@ -91,6 +91,54 @@ final class OperationRecoveryTests: XCTestCase {
         }
     }
 
+    /// Build 74 review, finding 1: a folder keeps its file number when something inside it changes, for
+    /// example a file still open in another app that is saved after the backup was made. That backup must
+    /// not be deleted as the untouched original, on the first recovery or on a later one.
+    func testALocalFolderBackupEditedAfterTheMoveIsKeptOverTwoRecoveryPasses() throws {
+        for point in ["replace.after-publish", "replace.after-commit", "replace.before-cleanup"] {
+            let root = try folder(), elsewhere = try folder(), journal = try folder()
+            let final = root.appendingPathComponent("Pack"), item = elsewhere.appendingPathComponent("Pack")
+            for url in [final, item] { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false) }
+            try Data("old inside".utf8).write(to: final.appendingPathComponent("a.txt"))
+            try Data("new inside!".utf8).write(to: item.appendingPathComponent("a.txt"))
+            // A handle opened on the original child before the replace, like an app editing it.
+            let handle = try FileHandle(forWritingTo: final.appendingPathComponent("a.txt"))
+            defer { try? handle.close() }
+
+            XCTAssertThrowsError(try Files.place(item, at: final, replacing: true, recovery: interrupting(journal, at: point)),
+                                 point) { XCTAssertTrue($0 is OperationRecovery.Interrupted, point) }
+            // The edit lands in the hidden backup through the handle, after the move.
+            try handle.seekToEnd()
+            try handle.write(contentsOf: Data(" and edited later".utf8))
+            try handle.close()
+
+            for _ in 0..<2 { try relaunch(journal).recoverLocal(in: root) }
+
+            let kept = try names(root).filter { $0.hasPrefix("Recovered-") }
+            XCTAssertEqual(kept.count, 1, point)
+            XCTAssertEqual(Set(try names(root)), Set(["Pack"] + kept), point)
+            XCTAssertEqual(try String(contentsOf: final.appendingPathComponent("a.txt")), "new inside!", point)
+            if let name = kept.first {
+                XCTAssertEqual(try String(contentsOf: root.appendingPathComponent(name).appendingPathComponent("a.txt")),
+                               "old inside and edited later", point)
+            }
+            XCTAssertEqual(records(journal), [], point)
+        }
+    }
+
+    func testAnUnchangedLocalFolderBackupIsStillRemoved() throws {
+        let root = try folder()
+        let pack = root.appendingPathComponent("Pack")
+        try FileManager.default.createDirectory(at: pack.appendingPathComponent("inner"), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: pack.appendingPathComponent("inner/b.txt"))
+        let before = try ItemIdentity.local(pack)
+        XCTAssertNotNil(before.contents)
+        XCTAssertTrue(before.proves(try ItemIdentity.local(pack)))
+        // A change two levels down is seen.
+        try Data("xy".utf8).write(to: pack.appendingPathComponent("inner/b.txt"))
+        XCTAssertFalse(before.proves(try ItemIdentity.local(pack)))
+    }
+
     func testLocalReplaceWithoutRoomForTheRecordChangesNothing() throws {
         let root = try folder(), elsewhere = try folder(), journal = try folder()
         let final = root.appendingPathComponent("report.txt"), item = elsewhere.appendingPathComponent("report.txt")
@@ -515,7 +563,11 @@ final class OperationRecoveryTests: XCTestCase {
         // Revision 3: a folder's date alone never proves it is unchanged.
         XCTAssertFalse(ItemIdentity(isFolder: true, modified: 200).proves(ItemIdentity(isFolder: true, modified: 200)))
         XCTAssertFalse(ItemIdentity(isFolder: true).proves(ItemIdentity(isFolder: true)))
-        XCTAssertTrue(ItemIdentity(isFolder: true, inode: 7).proves(ItemIdentity(isFolder: true, inode: 7)))
+        // Build 74 review: a folder's file number alone no longer proves it; its contents must match too.
+        XCTAssertFalse(ItemIdentity(isFolder: true, inode: 7).proves(ItemIdentity(isFolder: true, inode: 7)))
+        XCTAssertTrue(ItemIdentity(isFolder: true, inode: 7, contents: "a").proves(ItemIdentity(isFolder: true, inode: 7, contents: "a")))
+        XCTAssertFalse(ItemIdentity(isFolder: true, inode: 7, contents: "a").proves(ItemIdentity(isFolder: true, inode: 7, contents: "b")))
+        XCTAssertFalse(ItemIdentity(isFolder: true, inode: 7, contents: "a").proves(ItemIdentity(isFolder: true, inode: 7)))
     }
 
     func testALostReplyAfterTheServerMovedTheOriginalKeepsTheRecord() async throws {
