@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 
 /// Build 74: the plug indicator at the top of the screen shows one of five states:
 /// not connected, USB (Companion over the cable), Wi-Fi through Companion, Wi-Fi through SMB, or SFTP over SSH.
@@ -92,5 +93,30 @@ enum ConnectionIndicator {
             }
         }
         return "Connected: " + parts.joined(separator: ", ")
+    }
+}
+
+
+/// The plug and its word at the top of the screen. The icon stays the one accessible element,
+/// so UI tests still find the image "connection-status".
+struct ConnectionIndicatorBadge: View {
+    let routes: [ConnectionRoute]
+    let pcBrowsing: Bool
+    let usbPeer: String?
+    let wifiPC: String?
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: ConnectionIndicator.symbol(routes, pcBrowsing: pcBrowsing))
+                .accessibilityLabel(ConnectionIndicator.label(routes, usbPeer: usbPeer, wifiPC: wifiPC, pcBrowsing: pcBrowsing))
+                .accessibilityIdentifier("connection-status")
+            Text(ConnectionIndicator.tag(routes))
+                .font(.caption2.weight(.semibold))
+                .lineLimit(1)
+                .fixedSize()
+                .accessibilityHidden(true)
+        }
+        .foregroundStyle(routes.isEmpty ? Color.secondary : Color.green)
+        .frame(minWidth: 32, minHeight: 44)
     }
 }
