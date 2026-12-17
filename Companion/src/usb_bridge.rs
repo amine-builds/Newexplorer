@@ -1234,7 +1234,7 @@ fn proxy_to_iphone(
     let _ = upstream.set_write_timeout(Some(Duration::from_secs(120)));
 
     if let Some(id)=head.query.get("job") {
-        crate::nxlog::event("phone_proxy",id,serde_json::json!({"transport":link_name(device_id),"expected":head.content_length()}));
+        crate::nxlog::event("phone_proxy",id,serde_json::json!({"transport":transport_token(device_id),"expected":head.content_length()}));
     }
     // Reconstruct raw query string cleanly from parsed query parameters.
     let mut full_target = percent_encode_path(target_path);
@@ -1632,6 +1632,8 @@ struct AnswerMeta {
     range: Option<(u64, u64, u64)>,
     /// X-NX-Version: which export of the photo these bytes come from.
     version: Option<String>,
+    /// Build 75 (B74-5): the picture's real type, such as image/png or image/heic.
+    content_type: Option<String>,
 }
 
 impl AnswerMeta {
@@ -1647,8 +1649,21 @@ impl AnswerMeta {
             content_length: headers.get("content-length").and_then(|v| v.parse::<u64>().ok()),
             range,
             version: headers.get("x-nx-version").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
+            content_type: headers.get("content-type").and_then(|v| media_type(v)),
         }
     }
+}
+
+/// An image or video type from a Content-Type header, lower case and without parameters, or None when
+/// the header names anything else. The viewer only ever shows pictures and videos.
+fn media_type(value: &str) -> Option<String> {
+    let t = value.split(';').next()?.trim().to_ascii_lowercase();
+    let (kind, sub) = t.split_once('/')?;
+    let ok = matches!(kind, "image" | "video")
+        && !sub.is_empty()
+        && t.len() <= 64
+        && sub.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'+' | b'-'));
+    ok.then_some(t)
 }
 
 /// How a read that already holds `have` bytes goes on with a new answer.
@@ -1668,7 +1683,7 @@ fn plan_resume(have: u64, total: Option<u64>, version: Option<&str>, meta: &Answ
     let length_fits = |len: u64| meta.content_length.is_none_or(|l| l == len);
     let whole = |m: &AnswerMeta| match (m.code, m.range) {
         (200, None) => Some(m.content_length),
-        (206, Some((0, end, t))) if t > 0 && end + 1 == t && length_fits(t) => Some(Some(t)),
+        (206, Some((0, end, t))) if t > 0 && end.checked_add(1) == Some(t) && length_fits(t) => Some(Some(t)),
         _ => None,
     };
     if have == 0 {
@@ -1687,9 +1702,9 @@ fn plan_resume(have: u64, total: Option<u64>, version: Option<&str>, meta: &Answ
             if meta.code == 206
                 && start == have
                 && start <= end
-                && end + 1 == t
+                && end.checked_add(1) == Some(t)
                 && Some(t) == total
-                && length_fits(end - start + 1)
+                && end.checked_sub(start).and_then(|d| d.checked_add(1)).is_some_and(length_fits)
                 && same_export =>
         {
             ResumePlan::Append(total)
@@ -1726,6 +1741,15 @@ fn read_budget(have: u64, total: Option<u64>, buf: usize) -> Result<usize, ()> {
 /// Largest picture the viewer holds in memory.
 const VIEWER_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Build 75 (B74-7): the transport as a diagnostics token. "Wi-Fi" has a dash, which the exported-log
+/// check drops, so events carry "usb" or "wifi" and the human log lines keep `link_name`.
+fn transport_token(link: IphoneLink) -> &'static str {
+    match link {
+        IphoneLink::Usb(_) => "usb",
+        IphoneLink::Wifi => "wifi",
+    }
+}
+
 fn link_name(link: IphoneLink) -> &'static str {
     match link {
         IphoneLink::Usb(_) => "USB",
@@ -1761,7 +1785,7 @@ fn fetch_whole_from_iphone(
     for attempt in 1..=4u32 {
         let from = data.len() as u64;
         let range = if from > 0 { format!("Range: bytes={from}-\r\n") } else { String::new() };
-        crate::nxlog::event("viewer_read",&op,serde_json::json!({"attempt":attempt,"offset":from,"transport":link_name(link)}));
+        crate::nxlog::event("viewer_read",&op,serde_json::json!({"attempt":attempt,"offset":from,"transport":transport_token(link)}));
         let range = format!("{range}X-NX-Operation: {op}\r\nX-NX-Want-Version: 1\r\n");
         let opened = open_iphone_get_meta(cfg, link, pin, target, &range, Duration::from_secs(60));
         let (mut rd, meta) = match opened {
@@ -1791,7 +1815,7 @@ fn fetch_whole_from_iphone(
                 data.clear();
                 total = t;
                 version = meta.version.clone();
-                ctype = "image/jpeg".into();
+                ctype = meta.content_type.clone().unwrap_or_else(|| "image/jpeg".into());
             }
             ResumePlan::Discard => {
                 crate::nxlog::event("viewer_discard",&op,serde_json::json!({"attempt":attempt,"status":meta.code}));
@@ -1963,7 +1987,7 @@ fn handle_save_from_iphone(
     let _run = SaveRun(progress.clone());
     let operation = progress.lock().unwrap().id.clone();
     let fields = format!("X-NX-Operation: {operation}\r\n");
-    crate::nxlog::event("save_start",&operation,serde_json::json!({"count":items.len(),"transport":link_name(device_id)}));
+    crate::nxlog::event("save_start",&operation,serde_json::json!({"count":items.len(),"transport":transport_token(device_id)}));
     let telemetry_cfg = cfg.clone();
     let telemetry_pin = pin.to_owned();
     let telemetry_progress = progress.clone();
@@ -2445,7 +2469,9 @@ fn read_iphone_answer<R: Read>(mut reader: BufReader<R>) -> Result<(u16, Vec<u8>
             reader.read_exact(&mut body).map_err(|_| "The iPhone's answer was cut off.".to_string())?;
         }
         None => {
-            let _ = reader.take(1 << 20).read_to_end(&mut body);
+            // Build 75 (B74-4): without a length the body runs to the close; a read error there means
+            // the answer was cut off, never an empty success.
+            reader.take(1 << 20).read_to_end(&mut body).map_err(|_| "The iPhone's answer was cut off.".to_string())?;
         }
     }
     Ok((code, body))
@@ -2582,6 +2608,32 @@ fn stream_checked<R: Read, W: Write>(
     Ok(sent)
 }
 
+/// The error text a send uses for a plain cancel by the user.
+const SEND_CANCELLED: &str = "Cancelled";
+
+/// How a send to the iPhone ended, as the job reports it.
+#[derive(Debug, PartialEq)]
+enum SendEnd {
+    Done(usize),
+    /// Cancelled before any file reached the iPhone.
+    Cancelled,
+    /// Cancelled after this many files reached the iPhone: not a clean cancel.
+    CancelledAfter(usize),
+    /// Any other end, including a cancel that came too late to stop a file whose arrival is unknown.
+    Failed(String),
+}
+
+/// Build 75 (B74-3): only a plain cancel with nothing delivered is reported as cancelled. A lost or
+/// refused answer stays an error even when the user pressed Cancel meanwhile.
+fn send_end(res: Result<usize, String>, confirmed: usize) -> SendEnd {
+    match res {
+        Ok(n) => SendEnd::Done(n),
+        Err(e) if e == SEND_CANCELLED && confirmed == 0 => SendEnd::Cancelled,
+        Err(e) if e == SEND_CANCELLED => SendEnd::CancelledAfter(confirmed),
+        Err(e) => SendEnd::Failed(e),
+    }
+}
+
 /// Copies files and folders from this PC into a folder on the iPhone, one file at a time.
 fn start_send_to_iphone(
     body: &[u8],
@@ -2615,7 +2667,7 @@ fn start_send_to_iphone(
         let mut plan: Vec<(PathBuf, String, u64)> = Vec::new();
         let mut folders: Vec<String> = Vec::new();
         fn walk(p: &Path, dest: &str, plan: &mut Vec<(PathBuf, String, u64)>, folders: &mut Vec<String>, level: usize, job: &crate::jobs::Job) -> Result<(), String> {
-            job.checkpoint().map_err(|_| "Cancelled".to_string())?;
+            job.checkpoint().map_err(|_| SEND_CANCELLED.to_string())?;
             let meta = fs::symlink_metadata(p).map_err(|e| e.to_string())?;
             #[cfg(windows)]
             {
@@ -2636,13 +2688,16 @@ fn start_send_to_iphone(
             } else { return Err("Unsupported file type.".into()); }
             Ok(())
         }
+        // Build 75 (B74-3): files the iPhone confirmed, so a cancel after some of them is never reported as
+        // a clean cancel.
+        let confirmed = std::cell::Cell::new(0usize);
         let res = (|| -> Result<usize, String> {
             for f in &files { walk(f, &folder, &mut plan, &mut folders, 0, &job)?; }
             job.set_totals(plan.len(), plan.iter().map(|p| p.2).sum());
             let depth = |p: &str| p.split('/').filter(|v| !v.is_empty()).count();
             let guard = |p: &str| format!("&scope={scope}&depth={}", depth(p).saturating_sub(depth(&folder)+1));
             for f in &folders {
-                job.checkpoint().map_err(|_| "Cancelled".to_string())?;
+                job.checkpoint().map_err(|_| SEND_CANCELLED.to_string())?;
                 let target = format!("/_nx_usb/files/mkdir?root={}&path={}", encode_query_component(&root), encode_query_component(f));
                 let (code, body) = iphone_call(&cfg, link, &pin, "POST", &(target + &guard(f)))?;
                 if !(200..300).contains(&code) && code != 409 {
@@ -2653,15 +2708,15 @@ fn start_send_to_iphone(
             let mut sent_files = 0;
             let mut reserved = std::collections::HashSet::new();
             for (i, (path, dest, size)) in plan.iter().enumerate() {
-                job.checkpoint().map_err(|_| "Cancelled".to_string())?;
+                job.checkpoint().map_err(|_| SEND_CANCELLED.to_string())?;
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 job.set_item(&name, i + 1);
                 let upload_job = &job.id;
-                crate::nxlog::event("phone_prepare",&job.id,serde_json::json!({"item":i+1,"bytes":size,"transport":link_name(link)}));
+                crate::nxlog::event("phone_prepare",&job.id,serde_json::json!({"item":i+1,"bytes":size,"transport":transport_token(link)}));
                 let mut candidate = name.clone();
                 let mut suffix = 1;
                 let target = loop {
-                    job.checkpoint().map_err(|_| "Cancelled".to_string())?;
+                    job.checkpoint().map_err(|_| SEND_CANCELLED.to_string())?;
                     let path = iphone_join(dest, &candidate);
                     let params = format!("root={}&path={}{}", encode_query_component(&root), encode_query_component(&path), guard(&path));
                     let (code, body) = iphone_call(&cfg, link, &pin, "GET", &format!("/_nx_usb/files/check?{params}"))?;
@@ -2673,7 +2728,7 @@ fn start_send_to_iphone(
                         job.ask(crate::jobs::Conflict {
                             name: name.clone(), dest_dir: dest.clone(), is_dir: false, src_size: *size,
                             dst_size: stat["size"].as_u64().unwrap_or(0), src_mtime: 0.0, dst_mtime: 0.0,
-                        }).map_err(|_| "Cancelled".to_string())?
+                        }).map_err(|_| SEND_CANCELLED.to_string())?
                     };
                     match choice {
                         crate::jobs::Choice::Skip => { job.add_bytes(*size); break None; }
@@ -2695,7 +2750,7 @@ fn start_send_to_iphone(
                 // Build 74 (NX074-05): fingerprint the file first; the iPhone keeps it only with these bytes.
                 let cancelled = || job.cancelled();
                 let snap = snapshot_source(path, *size, &cancelled).map_err(|stop| match stop {
-                    SendStop::Cancelled => "Cancelled".to_string(),
+                    SendStop::Cancelled => SEND_CANCELLED.to_string(),
                     SendStop::Shorter => format!("“{name}” got shorter while it was being sent."),
                     _ => format!("“{name}” changed on this PC before it was sent. Nothing was sent; send it again."),
                 })?;
@@ -2716,7 +2771,7 @@ fn start_send_to_iphone(
                         drop(s);
                         if stop == SendStop::Cancelled || job.cancelled() {
                             let _ = iphone_call(&cfg, link, &pin, "POST", &format!("/_nx_usb/upload-cancel?job={upload_job}"));
-                            return Err("Cancelled".into());
+                            return Err(SEND_CANCELLED.into());
                         }
                         crate::nxlog::event("phone_source_changed",&job.id,serde_json::json!({"item":i+1}));
                         return Err(match stop {
@@ -2753,13 +2808,18 @@ fn start_send_to_iphone(
                     return Err(if msg.is_empty() { format!("The iPhone refused “{name}” (HTTP {code}).") } else { msg });
                 }
                 sent_files += 1;
+                confirmed.set(sent_files);
             }
             Ok(sent_files)
         })();
-        match res {
-            Ok(n) => job.finish_ok(format!("{{\"files\":{n},\"root\":{},\"folder\":{}}}", json_escape(&root), json_escape(&folder))),
-            Err(_) if job.cancelled() => job.finish_cancelled(),
-            Err(e) => job.finish_err(&e),
+        match send_end(res, confirmed.get()) {
+            SendEnd::Done(n) => job.finish_ok(format!("{{\"files\":{n},\"root\":{},\"folder\":{}}}", json_escape(&root), json_escape(&folder))),
+            SendEnd::Cancelled => job.finish_cancelled(),
+            SendEnd::CancelledAfter(n) => {
+                crate::nxlog::event("phone_cancel_partial",&job.id,serde_json::json!({"item":n}));
+                job.finish_err(&format!("Stopped after {n} file{} reached the iPhone. Those are kept there; the rest were not sent.", if n == 1 { "" } else { "s" }));
+            }
+            SendEnd::Failed(e) => job.finish_err(&e),
         }
     });
     started(&id)
@@ -2899,7 +2959,7 @@ mod tests {
 
     // Build 74 (NX074-06): USB photo retries.
     fn answer(code: u16, len: u64, range: Option<(u64, u64, u64)>, version: Option<&str>) -> AnswerMeta {
-        AnswerMeta { code, content_length: Some(len), range, version: version.map(str::to_string) }
+        AnswerMeta { code, content_length: Some(len), range, version: version.map(str::to_string), content_type: None }
     }
 
     #[test]
@@ -3750,5 +3810,43 @@ mod tests {
             .expect("one-column body rule");
         let rule = &WEB_UI_HTML[start..start + WEB_UI_HTML[start..].find('}').unwrap()];
         assert!(rule.contains("align-items: stretch"), "{rule}");
+    }
+
+    // Build 75 (NX075-01, B74-3/B74-5): regression tests for the Build 74 review findings.
+    #[test]
+    fn b75_send_end_keeps_a_late_cancel_honest() {
+        assert!(matches!(send_end(Ok(3), 3), SendEnd::Done(3)));
+        assert!(matches!(send_end(Err(SEND_CANCELLED.into()), 0), SendEnd::Cancelled));
+        assert!(matches!(send_end(Err(SEND_CANCELLED.into()), 2), SendEnd::CancelledAfter(2)));
+        // A refused or lost answer stays an error, even after Cancel was pressed.
+        assert!(matches!(send_end(Err("The iPhone's answer was cut off.".into()), 0), SendEnd::Failed(_)));
+    }
+
+    #[test]
+    fn b75_plan_resume_survives_the_largest_numbers() {
+        let edge = answer(206, 1, Some((0, u64::MAX, u64::MAX)), Some("v1"));
+        assert_eq!(plan_resume(0, None, Some("v1"), &edge), ResumePlan::Discard);
+        let tail = answer(206, 1, Some((u64::MAX, u64::MAX, u64::MAX)), Some("v1"));
+        assert_eq!(plan_resume(5, Some(u64::MAX), Some("v1"), &tail), ResumePlan::Discard);
+    }
+
+    #[test]
+    fn b75_media_type_keeps_only_picture_and_video_types() {
+        assert_eq!(media_type("image/PNG; charset=binary"), Some("image/png".into()));
+        assert_eq!(media_type("image/heic"), Some("image/heic".into()));
+        assert_eq!(media_type("video/quicktime"), Some("video/quicktime".into()));
+        assert_eq!(media_type("text/html"), None);
+        assert_eq!(media_type("image/"), None);
+        assert_eq!(media_type("image/png\r\nX-Evil: 1"), None);
+        let mut h = HashMap::new();
+        h.insert("content-type".to_string(), "image/png".to_string());
+        h.insert("content-length".to_string(), "10".to_string());
+        assert_eq!(AnswerMeta::from_headers(200, &h).content_type.as_deref(), Some("image/png"));
+    }
+
+    #[test]
+    fn b75_transport_token_is_a_closed_word() {
+        assert_eq!(transport_token(IphoneLink::Wifi), "wifi");
+        assert_eq!(transport_token(IphoneLink::Usb(1)), "usb");
     }
 }

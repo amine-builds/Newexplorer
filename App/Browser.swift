@@ -876,7 +876,12 @@ struct ExplorerView: View {
         NXDiagnostics.shared.event("export_requested", item: routes.count)
         Task {
             var companion = sessions.first
-            if companion == nil, usbConnected { companion = try? await usbBridge.makeUSBWebDAVSession() }
+            var made: WebDAVSession?
+            if companion == nil, usbConnected { made = try? await usbBridge.makeUSBWebDAVSession() }
+            // Build 75 (B74-7): no pane and no cable, but the paired Wi-Fi link is up: ask that PC.
+            if companion == nil, made == nil, wifiLink { made = try? await usbBridge.makeWiFiLinkWebDAVSession() }
+            if companion == nil { companion = made }
+            defer { made?.disconnect() }
             // Build 74 review: versions are read after the USB session is made, so a report shared with
             // no PC pane open still names the PC's version.
             var versions = sessions.map(\.capabilities.companionVersion)

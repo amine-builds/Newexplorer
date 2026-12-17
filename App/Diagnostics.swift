@@ -5,6 +5,13 @@ import Foundation
 final class NXDiagnostics: @unchecked Sendable {
     static let shared = NXDiagnostics()
     @TaskLocal static var operation = ""
+    /// Build 75 (B74-7): `Task.detached` drops task-local values, so events from file work done off the
+    /// caller's task lost their operation ID. This starts the detached task with the caller's ID.
+    static func detached<T: Sendable>(priority: TaskPriority? = nil,
+                                      _ body: @escaping @Sendable () throws -> T) -> Task<T, Error> {
+        let id = operation
+        return Task.detached(priority: priority) { try $operation.withValue(id) { try body() } }
+    }
     static func newID() -> String { UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() }
     static func validID(_ id: String) -> Bool {
         id.utf8.count == 32 && id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) || (65...70).contains($0) }

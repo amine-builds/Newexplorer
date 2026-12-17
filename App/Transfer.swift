@@ -161,7 +161,7 @@ enum Transfer {
             } else { simple = false }
             if !simple {
                 let meter = hooks.meter
-                snapshot = try await Task.detached { try Files.moveSnapshot(source, meter: meter) }.value
+                snapshot = try await NXDiagnostics.detached { try Files.moveSnapshot(source, meter: meter) }.value
             }
         }
         if move, !entry.isFolder, case let .webdav(session, parent) = origin {
@@ -231,11 +231,11 @@ enum Transfer {
             switch origin {
             case .folder, .place:
                 guard let url = origin.fileURL(for: item),
-                      let size = try? await Task.detached(operation: { try withExtendedLifetime(origin) { try Files.measure(url, meter: meter) } }).value
+                      let size = try? await NXDiagnostics.detached({ try withExtendedLifetime(origin) { try Files.measure(url, meter: meter) } }).value
                 else { return nil }
                 total += size.bytes
             case let .archive(ref, _):
-                guard let items = try? await Task.detached(operation: { try ref.items() }).value else { return nil }
+                guard let items = try? await NXDiagnostics.detached({ try ref.items() }).value else { return nil }
                 total += items.filter { !$0.isFolder && $0.path.hasPrefix(item.id + "/") }.reduce(0) { $0 + $1.size }
             default:
                 return nil
@@ -277,7 +277,7 @@ enum Transfer {
             let snapshot = original
             let fast = move && Files.sameVolume(source, folder) && Files.storageArea(source) == Files.storageArea(folder)
             let size = entry.bytes ?? 0
-            try await Task.detached {
+            try await NXDiagnostics.detached {
                 try withExtendedLifetime(origin) {
                     if inCloud { try? Files.fm.startDownloadingUbiquitousItem(at: source) }
                     if fast {
@@ -298,7 +298,7 @@ enum Transfer {
         let staging = try Files.staging(in: folder)
         defer { try? Files.fm.removeItem(at: staging) }
         let produced = try await produce(entry, from: origin, into: staging, as: name, meter: meter)
-        try await Task.detached { try Files.publish(produced, into: folder, as: name, replacing: replacing) }.value
+        try await NXDiagnostics.detached { try Files.publish(produced, into: folder, as: name, replacing: replacing) }.value
         if move { try await removeSource(entry, origin, meter: hooks.meter) }
         return true
     }
@@ -373,7 +373,7 @@ enum Transfer {
         } else if shouldConvertHEIC {
             let exported = try await produce(entry, from: origin, into: temporary, as: rawName, meter: hooks.meter.cancellationOnly())
             let jpegURL = temporary.appendingPathComponent(name)
-            try await Task.detached(priority: .userInitiated) {
+            try await NXDiagnostics.detached(priority: .userInitiated) {
                 try PhotosAccess.convertHEICToJPEG(exported, to: jpegURL)
             }.value
             try? Files.fm.removeItem(at: exported)
@@ -732,7 +732,7 @@ enum Transfer {
         case .folder, .selectedFiles, .place:
             guard let url = origin.fileURL(for: entry) else { throw ExplorerError("Select this file again in Files.") }
             let inCloud = entry.inCloud
-            try await Task.detached {
+            try await NXDiagnostics.detached {
                 try withExtendedLifetime(origin) {
                     // A coordinated read waits for iCloud to download the file.
                     if inCloud { try? Files.fm.startDownloadingUbiquitousItem(at: url) }
@@ -757,7 +757,7 @@ enum Transfer {
             meter.add(Int64((try? exported.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0))
             return try rename(exported, to: output)
         case let .archive(ref, _):
-            let unpacked = try await Task.detached { try ArchiveTools.unpack(entry, from: ref, into: folder, meter: meter) }.value
+            let unpacked = try await NXDiagnostics.detached { try ArchiveTools.unpack(entry, from: ref, into: folder, meter: meter) }.value
             return try rename(unpacked, to: output)
         }
     }
@@ -795,12 +795,12 @@ enum Transfer {
         default:
             guard let source = diskSource(entry, origin) else { return }
             guard let snapshot = original else { throw ExplorerError("Unable to verify the move. The original was kept.") }
-            try await Task.detached { try withExtendedLifetime(origin) { try Files.remove(source, ifUnchanged: snapshot, meter: meter) } }.value
+            try await NXDiagnostics.detached { try withExtendedLifetime(origin) { try Files.remove(source, ifUnchanged: snapshot, meter: meter) } }.value
         }
     }
 
     private static func download(_ url: URL, keep: Location) async throws {
-        try await Task.detached {
+        try await NXDiagnostics.detached {
             try withExtendedLifetime(keep) {
                 try? Files.fm.startDownloadingUbiquitousItem(at: url)
                 try Files.read(url) { _ in }
@@ -849,7 +849,7 @@ enum Transfer {
         let rawName = url.lastPathComponent
         if let realName = Directory.cloudStubName(rawName) {
             let realURL = url.deletingLastPathComponent().appendingPathComponent(realName)
-            try await Task.detached {
+            try await NXDiagnostics.detached {
                 try? Files.fm.startDownloadingUbiquitousItem(at: realURL)
                 try Files.read(realURL) { _ in }
             }.value
@@ -921,7 +921,7 @@ enum Transfer {
             }
         } else if info.isRegularFile == true {
             if info.ubiquitousItemDownloadingStatus == .notDownloaded {
-                try await Task.detached {
+                try await NXDiagnostics.detached {
                     try? Files.fm.startDownloadingUbiquitousItem(at: url)
                     try Files.read(url) { _ in }
                 }.value
@@ -956,7 +956,7 @@ enum Transfer {
         let rawName = url.lastPathComponent
         if let realName = Directory.cloudStubName(rawName) {
             let realURL = url.deletingLastPathComponent().appendingPathComponent(realName)
-            try await Task.detached {
+            try await NXDiagnostics.detached {
                 try? Files.fm.startDownloadingUbiquitousItem(at: realURL)
                 try Files.read(realURL) { _ in }
             }.value
@@ -1030,7 +1030,7 @@ enum Transfer {
             }
         } else if info.isRegularFile == true {
             if info.ubiquitousItemDownloadingStatus == .notDownloaded {
-                try await Task.detached {
+                try await NXDiagnostics.detached {
                     try? Files.fm.startDownloadingUbiquitousItem(at: url)
                     try Files.read(url) { _ in }
                 }.value
@@ -1155,7 +1155,7 @@ enum Transfer {
             try meter.check()
             let seconds = try await read(size, index + 1)
             try meter.check()
-            let actual = try await Task.detached { try benchmarkDigest(at: target, meter: meter) }.value
+            let actual = try await NXDiagnostics.detached { try benchmarkDigest(at: target, meter: meter) }.value
             guard expected == actual else { throw ExplorerError("SHA-256 verification failed on download \(index + 1) (\(size.rawValue)).") }
             try Files.fm.removeItem(at: target)
             samples.append(BenchmarkRead(size: size, seconds: seconds))
@@ -1172,7 +1172,7 @@ enum Transfer {
         let target = directory.appendingPathComponent("download.bin")
         let engine = server.backend.activeEngine
         await phase("Preparing random test data…")
-        let expected = try await Task.detached { try benchmarkPayload(at: source, bytes: bytes, meter: meter) }.value
+        let expected = try await NXDiagnostics.detached { try benchmarkPayload(at: source, bytes: bytes, meter: meter) }.value
         try meter.check()
         let remote = SMBDirectory(server: server, path: path)
         return try await ShareRecovery.shared.withBenchmarkStage(in: ShareFolder(server, path), remote: remote) { stage in
@@ -1207,7 +1207,7 @@ enum Transfer {
         let rawName = url.lastPathComponent
         if let realName = Directory.cloudStubName(rawName) {
             let realURL = url.deletingLastPathComponent().appendingPathComponent(realName)
-            try await Task.detached {
+            try await NXDiagnostics.detached {
                 try? Files.fm.startDownloadingUbiquitousItem(at: realURL)
                 try Files.read(realURL) { _ in }
             }.value
@@ -1234,7 +1234,7 @@ enum Transfer {
             }
         } else if info.isRegularFile == true {
             if info.ubiquitousItemDownloadingStatus == .notDownloaded {
-                try await Task.detached {
+                try await NXDiagnostics.detached {
                     try? Files.fm.startDownloadingUbiquitousItem(at: url)
                     try Files.read(url) { _ in }
                 }.value

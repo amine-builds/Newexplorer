@@ -104,6 +104,8 @@ enum FileActions {
             }
             return nil
         case let .webdav(session, path):
+            _ = try? await OperationRecovery.shared.recover(in: .webDAV(session, path),
+                                                            directory: WebDAVOperationDirectory(session: session, path: path))
             switch action {
             case let .createFolder(name):
                 try await session.createDirectory(atPath: session.child(path, try safeName(name)))

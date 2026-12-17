@@ -86,7 +86,15 @@ struct ItemIdentity: Codable, Equatable {
     /// Every item inside a folder, at any depth: relative path, kind, file number, size and date (to the
     /// nanosecond the file system keeps). Links are listed, never followed. Any change inside changes it.
     static func contentsFingerprint(_ folder: URL) throws -> String {
-        var lines: [String] = []
+        // Build 75: each line goes straight into the hash, so a large folder never holds every line in memory.
+        // The bytes hashed are the same as Build 74's joined lines, so records written by Build 74 still match.
+        var hasher = SHA256()
+        var first = true
+        func add(_ line: String) {
+            if !first { hasher.update(data: Data("\n".utf8)) }
+            first = false
+            hasher.update(data: Data(line.utf8))
+        }
         func walk(_ url: URL, _ relative: String, _ depth: Int) throws {
             guard depth <= 128 else { throw ExplorerError("The folder is too deep to check.") }
             for name in try FileManager.default.contentsOfDirectory(atPath: url.path).sorted() {
@@ -96,12 +104,12 @@ struct ItemIdentity: Codable, Equatable {
                 guard lstat(child.path, &info) == 0 else { throw ExplorerError("A file inside the folder could not be read.") }
                 let kind = info.st_mode & S_IFMT
                 let time = "\(info.st_mtimespec.tv_sec).\(info.st_mtimespec.tv_nsec)"
-                lines.append("\(path)|\(kind)|\(info.st_ino)|\(info.st_size)|\(time)")
+                add("\(path)|\(kind)|\(info.st_ino)|\(info.st_size)|\(time)")
                 if kind == S_IFDIR { try walk(child, path, depth + 1) }
             }
         }
         try walk(folder, "", 0)
-        return SHA256.hash(data: Data(lines.joined(separator: "\n").utf8)).map { String(format: "%02x", $0) }.joined()
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }
 
@@ -284,6 +292,8 @@ struct LocalOperationDirectory: OperationDirectory {
         }
     }
     func items() async throws -> [OperationItem] { try listedItems() }
+    /// Build 75: only the named items' folders are fingerprinted, so an unrelated deep sibling is never walked.
+    func items(naming names: Set<String>) async throws -> [OperationItem] { try listedItems(deep: names) }
     func rename(_ from: String, to: String) async throws { try perform(.rename(from, to)) }
     func remove(_ name: String, isFolder: Bool) async throws { try perform(.remove(name, isFolder: isFolder)) }
 }

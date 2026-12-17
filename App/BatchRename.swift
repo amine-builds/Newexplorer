@@ -141,7 +141,7 @@ enum BatchRenameExecutor {
         if let folder {
             // Earlier interrupted changes in this folder are settled first.
             try await recovery.recover(in: folder.scope, directory: folder.directory)
-            let listed = try await folder.directory.items()
+            let listed = try await folder.directory.items(naming: Set(changes.map { $0.entry.name }))
             let steps = changes.map { item in
                 OperationRecord.RenameStep(original: item.entry.name, hidden: ".NX-rename-\(UUID().uuidString)",
                                            target: item.target,

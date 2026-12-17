@@ -1705,18 +1705,12 @@ private final class USBHTTPServer: @unchecked Sendable {
                 sendJSON(fd: fd, status: 200, object: ["ok": true])
                 return
             }
-            // Case-only rename on APFS: two-phase rename via temp name preserving requested leaf casing.
+            // Case-only rename on APFS. Build 75: the shared recorded rename, so a crash between the two
+            // steps puts the item back under its name on the next listing instead of leaving a hidden copy.
             if srcNorm.caseInsensitiveCompare(dstNorm) == .orderedSame {
                 let desiredLeaf = (dstNorm as NSString).lastPathComponent
                 let exactDst = dstURL.deletingLastPathComponent().appendingPathComponent(desiredLeaf)
-                let tmpURL = dstURL.deletingLastPathComponent().appendingPathComponent(".NX-case-\(UUID().uuidString)")
-                try Files.fm.moveItem(at: srcURL, to: tmpURL)
-                do {
-                    try Files.fm.moveItem(at: tmpURL, to: exactDst)
-                } catch {
-                    try? Files.fm.moveItem(at: tmpURL, to: srcURL)
-                    throw error
-                }
+                try FileActions.renameLocal(from: srcURL, to: exactDst)
                 sendJSON(fd: fd, status: 200, object: ["ok": true])
                 return
             }
@@ -2568,6 +2562,19 @@ final class USBBridgeService: ObservableObject {
             auth: .token(peer.token),
             displayName: "\(peer.pcName) (USB)"
         )
+    }
+
+    /// Build 75 (B74-7): a session to the PC the Wi-Fi link goes to, so a diagnostics report shared with
+    /// no PC pane open and no cable still holds the PC's sanitized log. Same pinned certificate as the link.
+    func makeWiFiLinkWebDAVSession() async throws -> WebDAVSession {
+        guard wifiLinkReady else { throw ExplorerError("The Wi-Fi link to the PC is not connected.") }
+        let candidates = wifiLinkCandidates
+        guard let server = candidates.first(where: { $0.id == USBSettings.shared.wifiLinkServerID }) ?? candidates.first,
+              let auth = SavedWebDAVServers.shared.auth(for: server) else {
+            throw ExplorerError("The PC for the Wi-Fi link is not saved on this iPhone.")
+        }
+        return try await WebDAVSession.connect(url: server.urlString, auth: auth,
+                                               pinnedCertSHA256: server.pinnedCertSHA256, displayName: server.title)
     }
 
     /// Asks the PC Companion at the other end of the cable for its version.

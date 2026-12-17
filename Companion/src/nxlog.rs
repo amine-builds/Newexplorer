@@ -220,6 +220,14 @@ mod tests {
         assert_eq!(super::op("abcdef1234567890abcdef1234567890").len(),32);
     }
     #[test]
+    fn b75_clean_line_keeps_the_transport_word() {
+        let usb=r#"{"schema":72,"component":"engine","utc_ms":1,"seq":1,"stage":"phone_send","data":{"transport":"usb"}}"#;
+        let old=r#"{"schema":72,"component":"engine","utc_ms":1,"seq":2,"stage":"phone_send","data":{"transport":"Wi-Fi"}}"#;
+        assert!(super::clean_line(usb).unwrap().contains(r#""transport":"usb""#));
+        // Build 74 wrote the human name, which the export dropped.
+        assert!(!super::clean_line(old).unwrap().contains("transport"));
+    }
+    #[test]
     fn rotation_is_bounded_twice() {
         let dir=std::env::temp_dir().join(crate::crypto::generate_hex_id().unwrap());
         let path=dir.join("companion.log");

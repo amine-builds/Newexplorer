@@ -421,7 +421,11 @@ enum Directory {
             _ = try? await OperationRecovery.shared.recover(in: .sftp(session, path),
                                                             directory: SFTPOperationDirectory(session: session, path: path))
             items = try await session.entries(path)
-        case let .webdav(session, path): items = try await session.entries(path)
+        case let .webdav(session, path):
+            // Build 75: a Companion or WebDAV folder settles its interrupted replaces when it opens, like SFTP.
+            _ = try? await OperationRecovery.shared.recover(in: .webDAV(session, path),
+                                                            directory: WebDAVOperationDirectory(session: session, path: path))
+            items = try await session.entries(path)
         case let .selectedFiles(grants):
             items = grants.map { grant in
                 let info = try? grant.url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .ubiquitousItemDownloadingStatusKey])
