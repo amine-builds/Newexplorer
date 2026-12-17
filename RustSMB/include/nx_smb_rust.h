@@ -62,6 +62,21 @@ int32_t nx_smb_file_size(NxSmbClient *client,
                          char *err_buf,
                          size_t err_len);
 
+/// Build 75 NX075-06: reads one byte range for media streaming. Returns 0 on
+/// success (writing the count read, the file size and the modified time in
+/// 100 ns ticks) or POSIX errno. A read past the end writes 0 bytes.
+int32_t nx_smb_read_range(NxSmbClient *client,
+                          const char *path,
+                          int64_t offset,
+                          int64_t length,
+                          uint8_t *out_buf,
+                          size_t out_cap,
+                          int64_t *out_read,
+                          int64_t *out_size,
+                          uint64_t *out_modified,
+                          char *err_buf,
+                          size_t err_len);
+
 /// Creates a directory at path inside the connected share.
 int32_t nx_smb_create_dir(NxSmbClient *client,
                           const char *path,

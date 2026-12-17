@@ -15,6 +15,8 @@ pub type NxSmbProgressCb = Option<extern "C" fn(i64, i64, *mut c_void) -> bool>;
 
 static ENGINE_VERSION: &[u8] = b"smb2 0.43.4\0";
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+/// Largest single range the media player may ask for (Build 75 NX075-06).
+const MAX_RANGE_READ: u64 = 8 * 1024 * 1024;
 
 fn runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| {
@@ -424,6 +426,65 @@ impl NxSmbClient {
             Err(err) => return Err((error_to_errno(&err), err.to_string())),
         };
         Ok(info.size.min(i64::MAX as u64) as i64)
+    }
+
+    /// Build 75 NX075-06: reads one byte range for the media player, without
+    /// downloading the whole file. The share lock is held only while the file
+    /// is opened, so listings in other panes keep working while a video plays.
+    /// Returns the bytes, the file size and the modified time (100 ns ticks),
+    /// which the player uses to notice that the file changed under it.
+    async fn read_range(
+        &self,
+        path: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<(Vec<u8>, u64, u64), (i32, String)> {
+        if length > MAX_RANGE_READ {
+            return Err((libc::EINVAL, "Range read is too large.".to_string()));
+        }
+        let rel = normalize_smb_path(path);
+        let reader = {
+            let mut state = self.state.lock().await;
+            self.ensure_connected_share(&mut state).await?;
+            let first = {
+                let SessionState { client, tree, .. } = &mut *state;
+                client
+                    .as_mut()
+                    .unwrap()
+                    .open_file_reader(tree.as_ref().unwrap(), &rel)
+                    .await
+            };
+            match first {
+                Ok(reader) => reader,
+                Err(err) if is_connection_error(&err) => {
+                    self.force_reconnect_share(&mut state).await?;
+                    let SessionState { client, tree, .. } = &mut *state;
+                    client
+                        .as_mut()
+                        .unwrap()
+                        .open_file_reader(tree.as_ref().unwrap(), &rel)
+                        .await
+                        .map_err(|e| (error_to_errno(&e), e.to_string()))?
+                }
+                Err(err) => return Err((error_to_errno(&err), err.to_string())),
+            }
+        };
+        // Lock released: the reader owns its own tree and pinned connection.
+        let size = reader.size();
+        let modified = reader.info().modified.0;
+        let bytes = if offset >= size || length == 0 {
+            Vec::new()
+        } else {
+            match reader.read_at(offset, length).await {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    let _ = reader.close().await;
+                    return Err((error_to_errno(&err), err.to_string()));
+                }
+            }
+        };
+        let _ = reader.close().await;
+        Ok((bytes, size, modified))
     }
 
     async fn create_dir(&self, path: &str) -> Result<(), (i32, String)> {
@@ -952,6 +1013,54 @@ pub extern "C" fn nx_smb_file_size(
         let handle = unsafe { &*client };
         let size = runtime().block_on(handle.file_size(path_str))?;
         unsafe { *out_size = size };
+        Ok(())
+    })
+}
+
+/// Build 75 NX075-06: reads `length` bytes at `offset` into `out_buf`
+/// (capacity `out_cap`). Writes the count read, the file size and the
+/// modified time (100 ns ticks). A read past the end returns 0 bytes.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nx_smb_read_range(
+    client: *mut NxSmbClient,
+    path: *const c_char,
+    offset: i64,
+    length: i64,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_read: *mut i64,
+    out_size: *mut i64,
+    out_modified: *mut u64,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    run_ffi(err_buf, err_len, || {
+        if client.is_null()
+            || out_read.is_null()
+            || out_size.is_null()
+            || out_modified.is_null()
+            || offset < 0
+            || length < 0
+            || (length > 0 && out_buf.is_null())
+            || (length as u64) > out_cap as u64
+        {
+            return Err((libc::EINVAL, "Invalid arguments to read_range.".to_string()));
+        }
+        let path_str = unsafe { read_cstr(path) }
+            .ok_or_else(|| (libc::EINVAL, "Missing path.".to_string()))?;
+        let handle = unsafe { &*client };
+        let (bytes, size, modified) =
+            runtime().block_on(handle.read_range(path_str, offset as u64, length as u64))?;
+        let count = bytes.len().min(out_cap);
+        if count > 0 {
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, count) };
+        }
+        unsafe {
+            *out_read = count as i64;
+            *out_size = size.min(i64::MAX as u64) as i64;
+            *out_modified = modified;
+        }
         Ok(())
     })
 }

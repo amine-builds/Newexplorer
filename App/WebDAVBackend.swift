@@ -1738,6 +1738,93 @@ final class WebDAVSession: @unchecked Sendable {
         try Self.checkHTTP(http, data: data)
     }
 
+    // MARK: Build 75 NX075-06: byte ranges for the media player
+
+    /// The file's size and version for the media player. A server that doesn't take byte ranges
+    /// throws `notSupported`, and the viewer downloads the file as before.
+    func mediaInfo(atPath path: String) async throws -> (size: Int64, revision: String) {
+        let url = itemURL(forPath: path)
+        let (data, http) = try await sendMediaRequest { self.makeRequest(url: url, method: "HEAD", timeout: 15) }
+        try Self.checkHTTP(http, data: data)
+        let ranges = http.value(forHTTPHeaderField: "Accept-Ranges")?.lowercased().contains("bytes") == true
+        guard capabilities.supportsRangeDownload || ranges,
+              let raw = http.value(forHTTPHeaderField: "Content-Length"), let size = Int64(raw), size >= 0 else {
+            throw RemoteMediaError.notSupported
+        }
+        return (size, Self.mediaRevision(http) ?? "size:\(size)")
+    }
+
+    /// One byte range for the media player. A piece from another version of the file is refused
+    /// (`revisionChanged`), so two versions are never spliced together.
+    func readRange(atPath path: String, offset: Int64, length: Int, revision: String) async throws -> RemoteChunk {
+        guard offset >= 0, length > 0 else { throw RemoteMediaError.badRange }
+        let url = itemURL(forPath: path)
+        let last = offset + Int64(length) - 1
+        let (data, http) = try await sendMediaRequest {
+            var req = self.makeRequest(url: url, method: "GET", timeout: Self.pieceIdleTimeout)
+            req.setValue("bytes=\(offset)-\(last)", forHTTPHeaderField: "Range")
+            if Self.isRevision(revision) { req.setValue(revision, forHTTPHeaderField: "X-NX-Revision") }
+            return req
+        }
+        switch http.statusCode {
+        case 206:
+            guard let range = Self.contentRange(http), range.start == offset,
+                  range.end >= range.start, Int64(data.count) == range.end - range.start + 1 else {
+                throw URLError(.networkConnectionLost)
+            }
+            if let now = Self.mediaRevision(http), now != revision { throw RemoteMediaError.revisionChanged }
+            if revision.hasPrefix("size:"), revision != "size:\(range.total)" { throw RemoteMediaError.revisionChanged }
+            return RemoteChunk(data: data, size: range.total, revision: revision)
+        case 416:
+            // Past the end: nothing to read. The size the server names is kept.
+            let total = Self.contentRange(http)?.total ?? offset
+            return RemoteChunk(data: Data(), size: total, revision: revision)
+        case 409, 412:
+            throw RemoteMediaError.revisionChanged
+        case 200:
+            // The server sent the whole file instead of the range asked for.
+            throw RemoteMediaError.notSupported
+        default:
+            try Self.checkHTTP(http, data: data)
+            throw RemoteMediaError.notSupported
+        }
+    }
+
+    /// A media request over the route in use. On a Companion with both routes, a broken link waits for the
+    /// cable or Wi-Fi to the same PC (NX075-05) and asks once more; anything else fails as it is.
+    private func sendMediaRequest(_ build: () -> URLRequest) async throws -> (Data, HTTPURLResponse) {
+        do {
+            return try await sendData(build())
+        } catch {
+            guard router != nil, !Task.isCancelled, Self.mayResume(error) else { throw error }
+            guard try await settleRoute(meter: nil) else { throw error }
+            return try await sendData(build())
+        }
+    }
+
+    /// The file's version as the server names it: the Companion's revision, else the ETag or the modified time.
+    static func mediaRevision(_ http: HTTPURLResponse) -> String? {
+        for key in ["X-NX-Revision", "ETag", "Last-Modified"] {
+            if let value = http.value(forHTTPHeaderField: key)?.trimmingCharacters(in: .whitespaces), !value.isEmpty {
+                return value
+            }
+        }
+        return nil
+    }
+
+    /// `Content-Range: bytes 0-99/1000` or `bytes */1000` (start and end are -1 for the second).
+    static func contentRange(_ http: HTTPURLResponse) -> (start: Int64, end: Int64, total: Int64)? {
+        guard let raw = http.value(forHTTPHeaderField: "Content-Range")?.trimmingCharacters(in: .whitespaces),
+              raw.lowercased().hasPrefix("bytes ") else { return nil }
+        let body = raw.dropFirst(6)
+        let parts = body.split(separator: "/", maxSplits: 1)
+        guard parts.count == 2, let total = Int64(parts[1]), total >= 0 else { return nil }
+        if parts[0] == "*" { return (-1, -1, total) }
+        let bounds = parts[0].split(separator: "-", maxSplits: 1)
+        guard bounds.count == 2, let start = Int64(bounds[0]), let end = Int64(bounds[1]) else { return nil }
+        return (start, end, total)
+    }
+
     // MARK: Streaming & Parallel Fast Downloads
 
     func downloadFile(atPath path: String, to localURL: URL,

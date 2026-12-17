@@ -1,4 +1,5 @@
 import CryptoKit
+import AVFoundation
 import Darwin
 import Foundation
 import Photos
@@ -101,6 +102,146 @@ private func usbRunThrowingAsyncBlocking<T>(_ work: @escaping () async throws ->
     }
     sem.wait()
     return try box.value!.get()
+}
+
+// MARK: - Build 75 (NX075-06): video files for the PC's player
+
+/// Videos the PC plays from the iPhone's Photos. A video Photos keeps on the iPhone, unedited, is served
+/// from that file with nothing copied. Any other video is exported once and kept for the PC's next byte
+/// ranges: at most 2 videos and 512 MiB, removed after 5 minutes unused, on a memory warning, or when a
+/// newer export needs the room. A file being sent is never removed under it.
+final class PhotoAssetExportCache: @unchecked Sendable {
+    static let shared = PhotoAssetExportCache()
+    static let maxFiles = 2
+    static let maxBytes: Int64 = 512 * 1024 * 1024
+    static let idleSeconds: TimeInterval = 300
+
+    struct Lease {
+        let key: String
+        let url: URL
+    }
+
+    private struct Kept {
+        let folder: URL?
+        let url: URL
+        let bytes: Int64
+        var used: Date
+        var leases: Int
+    }
+
+    private let lock = NSLock()
+    /// One export at a time, so ranges asked for together wait for the same export.
+    private let exportLock = NSLock()
+    private var kept: [String: Kept] = [:]
+    private var memoryWarning: NSObjectProtocol?
+
+    private init() {
+        memoryWarning = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.sweep(all: true)
+        }
+    }
+
+    /// The video's file, held until `release`. `export` writes a copy into the folder it is given.
+    func lease(_ asset: PHAsset, export: (URL) throws -> URL) throws -> Lease {
+        let stamp = asset.modificationDate?.timeIntervalSince1970 ?? 0
+        let key = "\(asset.localIdentifier)|\(stamp)"
+        exportLock.lock()
+        defer { exportLock.unlock() }
+        sweep(all: false)
+        if let hit = take(key) { return hit }
+        if let resident = Self.residentFile(asset) {
+            return keep(key, Kept(folder: nil, url: resident, bytes: 0, used: Date(), leases: 1))
+        }
+        let folder = try Files.workspace()
+        Files.protectWorkspace(folder)
+        do {
+            let url = try export(folder)
+            let bytes = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            return keep(key, Kept(folder: folder, url: url, bytes: bytes, used: Date(), leases: 1))
+        } catch {
+            Files.releaseWorkspace(folder)
+            try? Files.fm.removeItem(at: folder)
+            throw error
+        }
+    }
+
+    func release(_ lease: Lease) {
+        lock.lock()
+        if var item = kept[lease.key] {
+            item.leases = max(0, item.leases - 1)
+            item.used = Date()
+            kept[lease.key] = item
+        }
+        lock.unlock()
+        sweep(all: false)
+    }
+
+    /// For the tests: how many videos are kept and their bytes on disk.
+    var usage: (files: Int, bytes: Int64) {
+        lock.lock(); defer { lock.unlock() }
+        return (kept.count, kept.values.reduce(0) { $0 + $1.bytes })
+    }
+
+    private func take(_ key: String) -> Lease? {
+        lock.lock(); defer { lock.unlock() }
+        guard var item = kept[key], Files.fm.fileExists(atPath: item.url.path) else { return nil }
+        item.leases += 1
+        item.used = Date()
+        kept[key] = item
+        return Lease(key: key, url: item.url)
+    }
+
+    private func keep(_ key: String, _ item: Kept) -> Lease {
+        lock.lock()
+        kept[key] = item
+        lock.unlock()
+        sweep(all: false)
+        return Lease(key: key, url: item.url)
+    }
+
+    /// Removes unused copies: all of them, or those idle too long and the oldest past the limits.
+    private func sweep(all: Bool) {
+        var removed: [Kept] = []
+        lock.lock()
+        let now = Date()
+        for (key, item) in kept where item.leases == 0 && (all || now.timeIntervalSince(item.used) > Self.idleSeconds) {
+            removed.append(item)
+            kept.removeValue(forKey: key)
+        }
+        func over() -> Bool {
+            kept.count > Self.maxFiles || kept.values.reduce(0) { $0 + $1.bytes } > Self.maxBytes
+        }
+        while over(), let oldest = kept.filter({ $0.value.leases == 0 }).min(by: { $0.value.used < $1.value.used }) {
+            removed.append(oldest.value)
+            kept.removeValue(forKey: oldest.key)
+        }
+        lock.unlock()
+        for item in removed {
+            guard let folder = item.folder else { continue }
+            Files.releaseWorkspace(folder)
+            try? Files.fm.removeItem(at: folder)
+        }
+    }
+
+    /// The video's own file in Photos, when it is on the iPhone and not edited (Photos gives an edited or
+    /// slow-motion video as a composition instead of a file).
+    private static func residentFile(_ asset: PHAsset) -> URL? {
+        let options = PHVideoRequestOptions()
+        options.isNetworkAccessAllowed = false
+        options.version = .current
+        options.deliveryMode = .highQualityFormat
+        let found = USBResultBox<URL>()
+        let done = DispatchSemaphore(value: 0)
+        PHImageManager.default().requestAVAsset(forVideo: asset, options: options) { avAsset, _, _ in
+            if let url = (avAsset as? AVURLAsset)?.url, url.isFileURL, Files.fm.isReadableFile(atPath: url.path) {
+                found.value = url
+            }
+            done.signal()
+        }
+        guard done.wait(timeout: .now() + 10) == .success else { return nil }
+        return found.value
+    }
 }
 
 // MARK: - POSIX Loopback Socket Primitives (127.0.0.1 only, never exposed to Wi-Fi)
@@ -1331,6 +1472,28 @@ private final class USBHTTPServer: @unchecked Sendable {
         let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [assetID], options: nil)
         guard let asset = fetched.firstObject else {
             sendText(fd: fd, status: 404, reason: "Not Found", body: "Photo not found.")
+            return
+        }
+
+        // Build 75 (NX075-06): a video the PC plays asks for many byte ranges. It is served from the file
+        // Photos keeps on the iPhone, or exported once and kept for the next ranges, never once per range.
+        if asset.mediaType == .video {
+            do {
+                let lease = try PhotoAssetExportCache.shared.lease(asset) { folder in
+                    let entry = Entry(id: asset.localIdentifier, name: asset.localIdentifier, isFolder: false,
+                                      bytes: nil, date: asset.creationDate, isPhoto: true)
+                    if !NXDiagnostics.operation.isEmpty { NXDiagnostics.shared.event("photo_export") }
+                    return try usbRunThrowingAsyncBlocking { try await PhotosAccess.export(entry, into: folder) }
+                }
+                defer { PhotoAssetExportCache.shared.release(lease) }
+                var headers: [String: String] = [:]
+                if req.header("x-nx-want-version") == "1" {
+                    headers["X-NX-Version"] = try USBPhotoVersion.of(lease.url)
+                }
+                streamLocalFile(fd: fd, url: lease.url, req: req, headOnly: headOnly, asAttachment: asAttachment, extraHeaders: headers)
+            } catch {
+                sendText(fd: fd, status: 500, reason: "Internal Server Error", body: error.localizedDescription)
+            }
             return
         }
 

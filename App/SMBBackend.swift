@@ -86,11 +86,17 @@ protocol SMBBackend: AnyObject, Sendable {
                     trace: (@Sendable (String) -> Void)?,
                     progress: @Sendable @escaping (_ bytes: Int64) -> Bool) async throws
     func openTransferSession() async throws -> (backend: any SMBBackend, owned: Bool)
+    /// Build 75 NX075-06: one byte range for the media player, without downloading the whole file.
+    func readRange(atPath path: String, offset: Int64, length: Int) async throws -> RemoteChunk
 }
 
 extension SMBBackend {
     func openTransferSession() async throws -> (backend: any SMBBackend, owned: Bool) {
         (self, false)
+    }
+    /// Engines that can't read one range say so; the viewer then downloads the file as before.
+    func readRange(atPath path: String, offset: Int64, length: Int) async throws -> RemoteChunk {
+        throw RemoteMediaError.notSupported
     }
 }
 
@@ -425,6 +431,13 @@ final class SwitchableSMBBackend: SMBBackend, @unchecked Sendable {
 
     func fileSize(atPath path: String) async throws -> Int64? {
         try await activeBackend().fileSize(atPath: path)
+    }
+
+    /// Build 75 NX075-06: ranges are read by the Rust engine whichever engine is chosen, because only it
+    /// reads one range of a file without downloading the rest. It connects to the same share on first use.
+    func readRange(atPath path: String, offset: Int64, length: Int) async throws -> RemoteChunk {
+        try await state.ensureConnected(isRust: true, backend: rust)
+        return try await rust.readRange(atPath: path, offset: offset, length: length)
     }
 
     func createDirectory(atPath path: String) async throws {

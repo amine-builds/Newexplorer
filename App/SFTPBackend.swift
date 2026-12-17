@@ -425,6 +425,33 @@ final class SFTPSession: @unchecked Sendable {
         try await removeRecursive(atPath: path, isFolder: entry.isFolder)
     }
 
+    /// Build 75 NX075-06: one byte range for the media player, without downloading the whole file.
+    /// The version is the size and the modified time, so a file replaced during playback is noticed.
+    func readRange(atPath remotePath: String, offset: Int64, length: Int) async throws -> RemoteChunk {
+        guard offset >= 0, length >= 0 else { throw RemoteMediaError.badRange }
+        return try await withClient { client in
+            try await client.withFile(filePath: remotePath, flags: .read) { file -> RemoteChunk in
+                let attributes = try await file.readAttributes()
+                guard let rawSize = attributes.size else { throw RemoteMediaError.notSupported }
+                let size = Int64(min(rawSize, UInt64(Int64.max)))
+                let stamp = attributes.accessModificationTime?.modificationTime.timeIntervalSince1970 ?? 0
+                let end = min(UInt64(offset) + UInt64(length), UInt64(size))
+                var cursor = UInt64(offset)
+                var data = Data()
+                // Servers answer one read with at most a few hundred KiB, so a range takes several reads.
+                while cursor < end {
+                    try Task.checkCancellation()
+                    let want = UInt32(min(end - cursor, 262_144))
+                    let buffer = try await file.read(from: cursor, length: want)
+                    guard buffer.readableBytes > 0 else { break }
+                    data.append(contentsOf: buffer.readableBytesView)
+                    cursor += UInt64(buffer.readableBytes)
+                }
+                return RemoteChunk(data: data, size: size, revision: "sftp:\(size):\(stamp)")
+            }
+        }
+    }
+
     func downloadFile(atPath remotePath: String, to output: URL, meter: TransferMeter = TransferMeter()) async throws {
         try meter.check()
         try await withClient { client in

@@ -182,6 +182,30 @@ final class RustSMB2Backend: SMBBackend, @unchecked Sendable {
         }
     }
 
+    /// Build 75 NX075-06: one byte range for the media player. The version is the size and the
+    /// modified time, so a file replaced during playback is noticed.
+    func readRange(atPath path: String, offset: Int64, length: Int) async throws -> RemoteChunk {
+        guard offset >= 0, length >= 0 else { throw RemoteMediaError.badRange }
+        let box = handle
+        return try await Self.runBlocking {
+            var buffer = [UInt8](repeating: 0, count: length)
+            var read: Int64 = 0
+            var size: Int64 = 0
+            var modified: UInt64 = 0
+            var errBuf = [CChar](repeating: 0, count: 512)
+            let capacity = buffer.count
+            let code = path.withCString { p in
+                buffer.withUnsafeMutableBufferPointer { out in
+                    nx_smb_read_range(box.raw, p, offset, Int64(length), out.baseAddress, capacity,
+                                      &read, &size, &modified, &errBuf, errBuf.count)
+                }
+            }
+            guard code == 0 else { throw Self.mapError(code: code, buffer: errBuf) }
+            let count = Int(max(0, min(read, Int64(capacity))))
+            return RemoteChunk(data: Data(buffer.prefix(count)), size: size, revision: "smb:\(size):\(modified)")
+        }
+    }
+
     func createDirectory(atPath path: String) async throws {
         let box = handle
         try await Self.runBlocking {

@@ -35,6 +35,8 @@ final class ViewerModel: ObservableObject {
     private var inFlight: [String: Task<URL, Error>] = [:]
     private var activeMeters: [String: TransferMeter] = [:]
     private var closed = false
+    /// Build 75 (NX075-06): the local server remote audio and video play through, made on first use.
+    private var mediaProxy: RemoteMediaProxy?
 
     init(_ request: ViewerRequest) {
         items = request.items
@@ -81,6 +83,7 @@ final class ViewerModel: ObservableObject {
 
     private func content(for entry: Entry) async throws -> PageContent {
         if isPhotos { return try await photoContent(entry) }
+        if let streamed = try await streamedMedia(for: entry) { return streamed }
         let url = try await file(for: entry)
         // DXF drawings open in Newexplorer's own drawing viewer; pictures they use are looked for next to them.
         if DXFDrawing.handles(url.lastPathComponent) {
@@ -167,6 +170,51 @@ final class ViewerModel: ObservableObject {
             return .text(doc, PlainTextFile.isMonospaced(url.lastPathComponent), url.lastPathComponent)
         }
         return .file(url)
+    }
+
+    /// Build 75 (NX075-06): remote audio and video play through a local proxy that reads only the parts the
+    /// player asks for, so a file larger than the iPhone's free space still plays and seeks, and nothing is
+    /// downloaded first. A server or engine that can't read part of a file falls back to the download below,
+    /// which also reports a missing file as before.
+    private func streamedMedia(for entry: Entry) async throws -> PageContent? {
+        guard !entry.isFolder, !closed,
+              let type = UTType(filenameExtension: (entry.name as NSString).pathExtension),
+              type.conforms(to: .audiovisualContent),
+              let source = try mediaSource(for: entry) else { return nil }
+        let proxy: RemoteMediaProxy
+        if let existing = mediaProxy {
+            proxy = existing
+        } else {
+            proxy = RemoteMediaProxy()
+            mediaProxy = proxy
+        }
+        do {
+            let url = try await proxy.url(for: source, name: entry.name)
+            try Task.checkCancellation()
+            let save: () async throws -> URL = { [weak self] in
+                guard let self else { throw CancellationError() }
+                return try await self.file(for: entry)
+            }
+            return .stream(url, save)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return nil
+        }
+    }
+
+    private func mediaSource(for entry: Entry) throws -> (any RemoteByteSource)? {
+        let name = try safeName(entry.name)
+        switch source {
+        case let .share(server, path):
+            return SMBByteSource(backend: server.backend, path: server.child(path, name))
+        case let .sftp(session, path):
+            return SFTPByteSource(session: session, path: session.child(path, name))
+        case let .webdav(session, path):
+            return WebDAVByteSource(session: session, path: session.child(path, name))
+        default:
+            return nil
+        }
     }
 
     // Photos show as Photos shows them: the edited version, and a Live Photo as its still image.
@@ -364,6 +412,11 @@ final class ViewerModel: ObservableObject {
     // once the queue is empty, because a Send from the viewer copies the prepared file.
     func cleanup(deferringRemovalTo transfers: TransferCenter? = nil) {
         closed = true
+        // Build 75 (NX075-06): every range still being read for the player is cancelled now.
+        if let proxy = mediaProxy {
+            mediaProxy = nil
+            Task { await proxy.stop() }
+        }
         for meter in activeMeters.values { meter.cancel() }
         activeMeters.removeAll()
         let pending = Array(inFlight.values)
@@ -717,6 +770,9 @@ enum PageContent {
     case gcode(PlainTextDocument, GCodeModel, GCodeViewExtras)
     case image(UIImage)
     case video(AVPlayerItem)
+    /// Build 75 (NX075-06): remote audio or video played through the local proxy, and how to download it
+    /// when the format can't be played.
+    case stream(URL, () async throws -> URL)
     case drawing(DXFDrawing, URL?)
     case scad(SCADPagePayload)
     case model(Model3DContent, URL?)
@@ -736,6 +792,12 @@ final class PageController: UIViewController, UIGestureRecognizerDelegate {
     private var task: Task<Void, Never>?
     private var player: AVPlayer?
     private var previewSource: QuickLookSource?
+    // Build 75 (NX075-06): a streamed file, where it was when the page was left, and the unsupported state.
+    private var streamURL: URL?
+    private var streamSave: (() async throws -> URL)?
+    private var streamWatch: NSKeyValueObservation?
+    private var streamResume: CMTime?
+    private var streamUnsupported = false
     private let spinner = UIActivityIndicatorView(style: .large)
     // Pull down to go back to the folder, for videos, documents and text as well as photos (build 44).
     private var pullDown: UIPanGestureRecognizer?
@@ -773,9 +835,20 @@ final class PageController: UIViewController, UIGestureRecognizerDelegate {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         if spinner.superview != nil && task == nil { startLoading() }
+        // A streamed file let go of its connections when the page was left; it opens again where it was.
+        if let url = streamURL, !streamUnsupported, let player, player.currentItem == nil {
+            player.replaceCurrentItem(with: watched(AVPlayerItem(url: url)))
+            if let at = streamResume { player.seek(to: at) }
+        }
     }
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        // Build 75 (NX075-06): the player closes its connections, so the proxy cancels the reads for it.
+        if streamURL != nil, let player {
+            streamResume = player.currentTime()
+            streamWatch = nil
+            player.replaceCurrentItem(with: nil)
+        }
         guard cancelWhenHidden else { return }
         task?.cancel()
         task = nil
@@ -831,6 +904,17 @@ final class PageController: UIViewController, UIGestureRecognizerDelegate {
             try? AVAudioSession.sharedInstance().setActive(true)
             let controller = AVPlayerViewController()
             let player = AVPlayer(playerItem: item)
+            controller.player = player
+            self.player = player
+            embed(controller)
+            addPullDown(.still)
+        case let .stream(url, save):
+            streamURL = url
+            streamSave = save
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try? AVAudioSession.sharedInstance().setActive(true)
+            let controller = AVPlayerViewController()
+            let player = AVPlayer(playerItem: watched(AVPlayerItem(url: url)))
             controller.player = player
             self.player = player
             embed(controller)
@@ -917,6 +1001,76 @@ final class PageController: UIViewController, UIGestureRecognizerDelegate {
                            shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
         guard let pull = pullDown, gestureRecognizer === pull else { return false }
         return otherGestureRecognizer.view is UIScrollView
+    }
+
+    /// Watches a streamed item: a format the player can't play shows the unsupported message.
+    private func watched(_ item: AVPlayerItem) -> AVPlayerItem {
+        streamWatch = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            guard item.status == .failed else { return }
+            DispatchQueue.main.async { self?.showUnsupported() }
+        }
+        return item
+    }
+
+    /// Build 75 (NX075-06): MKV, DTS and other formats AVPlayer can't play get a clear message and a way to
+    /// keep the file on the iPhone, to open it in another app.
+    private func showUnsupported() {
+        guard !streamUnsupported else { return }
+        streamUnsupported = true
+        streamWatch = nil
+        player?.replaceCurrentItem(with: nil)
+        player = nil
+        for child in children {
+            child.willMove(toParent: nil)
+            child.view.removeFromSuperview()
+            child.removeFromParent()
+        }
+        let label = UILabel()
+        label.text = "This video or audio format can’t be played here. Save it to the iPhone to open it in another app."
+        label.numberOfLines = 0
+        label.textAlignment = .center
+        label.textColor = .secondaryLabel
+        var config = UIButton.Configuration.borderedProminent()
+        config.title = "Save to iPhone"
+        let button = UIButton(configuration: config, primaryAction: UIAction { [weak self] _ in self?.saveToPhone() })
+        button.accessibilityIdentifier = "viewer-save-to-iphone"
+        let stack = UIStackView(arrangedSubviews: [label, button])
+        stack.axis = .vertical
+        stack.spacing = 16
+        stack.alignment = .center
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(stack)
+        NSLayoutConstraint.activate([stack.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+                                     stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
+                                     stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24)])
+    }
+
+    /// Downloads the file as the viewer did before Build 75, then offers to save it in Files.
+    private func saveToPhone() {
+        guard let save = streamSave else { return }
+        // Its own indicator: the page's loading spinner being shown again would reload the page.
+        let saving = UIActivityIndicatorView(style: .medium)
+        saving.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(saving)
+        NSLayoutConstraint.activate([saving.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+                                     saving.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -32)])
+        saving.startAnimating()
+        Task { [weak self] in
+            let result: Result<URL, Error>
+            do { result = .success(try await save()) } catch { result = .failure(error) }
+            saving.stopAnimating()
+            saving.removeFromSuperview()
+            guard let self else { return }
+            switch result {
+            case let .success(url):
+                self.present(UIDocumentPickerViewController(forExporting: [url], asCopy: true), animated: true)
+            case let .failure(error):
+                guard !(error is CancellationError) else { return }
+                let alert = UIAlertController(title: "Couldn’t save", message: error.localizedDescription, preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: "OK", style: .default))
+                self.present(alert, animated: true)
+            }
+        }
     }
 
     private func embed(_ child: UIViewController) {
