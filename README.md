@@ -36,6 +36,7 @@ Version 2.0.71 brings together builds 57 to 70.
 
 | Build | Highlights |
 | --- | --- |
+| [2.0.74](CHANGELOG.md#2074-build-74) | Paired test build. Crash recovery for interrupted file operations, one menu for several selected files, and a connection indicator for USB, Wi-Fi, SMB and SFTP. |
 | [2.0.73](CHANGELOG.md#2073-build-73) | Paired test build. If a PC file changes while Replace is open on iPhone, the transfer can stop and keep the source. |
 | [2.0.72](CHANGELOG.md#2072-build-72) | Development build for both apps. Safer transfers, archive checks and diagnostic export. |
 | [2.0.71](CHANGELOG.md#2071-version-2071) | Version 2.0.71: builds 57 to 70 merged into `main` and published as one release |

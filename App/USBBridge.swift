@@ -854,7 +854,7 @@ private final class USBHTTPServer: @unchecked Sendable {
 
         // 1. Unauthenticated minimal health probe (reveals zero user data).
         if req.method == "GET" && req.path == "/_nx_usb/ping" {
-            let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.73"
+            let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.74"
             let payload: [String: Any] = ["app": "NewExplorer", "version": ver, "requires_pin": true]
             sendJSON(fd: fd, status: 200, object: payload)
             return

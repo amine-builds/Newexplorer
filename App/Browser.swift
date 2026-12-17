@@ -864,18 +864,29 @@ struct ExplorerView: View {
                     Spacer()
                     if working { ProgressView() }
                     // Build 58: only shows how the PC is connected. PC Connection opens from the location menu.
+                    // Build 74: five states: not connected, USB, Wi-Fi through Companion, SMB, SFTP over SSH.
                     TimelineView(.periodic(from: .now, by: 3)) { context in
                         let browsing = usbBridge.lastActivity.map { context.date.timeIntervalSince($0) < 8 } ?? false
-                        Image(systemName: USBBridgeStatusText.icon(usbConnected: usbBridge.connectedPeer != nil,
-                                                                   wifiReady: usbBridge.wifiLinkReady,
-                                                                   pcBrowsing: browsing))
-                            .foregroundStyle(usbBridge.connectedPeer != nil || usbBridge.wifiLinkReady ? .green : .secondary)
-                            .frame(minWidth: 32, minHeight: 44)
-                            .accessibilityLabel(USBBridgeStatusText.connectionLabel(usbPeer: usbBridge.connectedPeer?.pcName,
-                                                                                     wifiReady: usbBridge.wifiLinkReady,
-                                                                                     wifiPC: usbBridge.wifiLinkPCName,
-                                                                                     pcBrowsing: browsing))
-                            .accessibilityIdentifier("connection-status")
+                        let routes = ConnectionIndicator.routes(usbConnected: usbBridge.connectedPeer != nil,
+                                                                wifiLinkReady: usbBridge.wifiLinkReady,
+                                                                paneRoutes: ([first, second] + tabs.entries.map(\.pane))
+                                                                    .map { ConnectionIndicator.route(for: $0.location) })
+                        HStack(spacing: 3) {
+                            // The icon stays the one accessible element, so UI tests still find the image "connection-status".
+                            Image(systemName: ConnectionIndicator.symbol(routes, pcBrowsing: browsing))
+                                .accessibilityLabel(ConnectionIndicator.label(routes,
+                                                                              usbPeer: usbBridge.connectedPeer?.pcName,
+                                                                              wifiPC: usbBridge.wifiLinkPCName,
+                                                                              pcBrowsing: browsing))
+                                .accessibilityIdentifier("connection-status")
+                            Text(ConnectionIndicator.tag(routes))
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize()
+                                .accessibilityHidden(true)
+                        }
+                        .foregroundStyle(routes.isEmpty ? .secondary : .green)
+                        .frame(minWidth: 32, minHeight: 44)
                     }
                     Button { tabMode.toggle() } label: {
                         Image(systemName: tabMode ? "rectangle.split.1x2" : "rectangle.on.rectangle")

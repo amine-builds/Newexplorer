@@ -1,5 +1,19 @@
 # NewExplorer handover
 
+## 2.0.74 development on dev/build74
+
+Made from `dev/build73` at `0d981d6` on Amine's word (Build 73 is still unmerged). Claude took the Build 74 lead from ChatGPT on 17 Dec 2026 and kept the earlier work as submitted:
+
+| Change | Source | Patch SHA-256 |
+| --- | --- | --- |
+| Multi-selection menu for list and grid | NX074-02 r2 (Carbon r1, Codex one-line `nonisolated` fix) | `c1ade8b4657feaf6b54e1d679207fd4509b66847b8ee2bfd76e915ec42177e4e` |
+| Crash recovery for interrupted file operations | NX074-01 r3 (Claude) | `4925d02f7f1a5396e3c6c150e268bdf3f2c511569de52e7561513c18f0da3e9b` |
+| Five-state connection indicator | Amine's request on 17 Dec 2026 | in this branch |
+
+Problem and cause: an interrupted replace, backup or batch rename could leave hidden `.NX-` items with no way back, because nothing recorded the step in progress. Recovery now writes a journal before anything moves and settles it at the next start, keeping anything it cannot prove under a visible `Recovered-` name. A folder is never proven unchanged by its date alone. The menu patch failed native type checking in review because a main-actor helper was called from a plain getter; r2 marks the pure helper `nonisolated`. The plug icon only knew the USB cable and the Companion Wi-Fi link, so SMB and SFTP panes looked disconnected. It now shows none, USB, Wi-Fi (Companion), SMB or SFTP, with a count when more than one is open.
+
+Checks so far: both patches applied unchanged on a clean `0d981d6`; the batch checks passed locally. Native tests, packaging and physical tests come from the Actions run. Still open: no independent review of either patch, WebDAV/Companion recovery, a recovery list in the browser, NX074-04 to 07D on hold. Next check: on device, interrupt a Replace and a batch rename, relaunch and compare both copies; open USB, Companion Wi-Fi, SMB and SFTP panes in turn and read the indicator in both appearances and a narrow layout.
+
 ## 2.0.73 development on dev/build73
 
 Carries forward the eight Build 72 commits from `main` at `e6efcaf` through `3a27f88`. The reviewed NX073-03 patch supersedes NX073-02. Do not apply both.

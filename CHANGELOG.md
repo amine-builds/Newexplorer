@@ -4,6 +4,16 @@
 
 ## Version history
 
+### 2.0.74 (build 74)
+
+Install both test builds together. The PC app only changes its version number.
+
+- After a crash or a forced quit during Replace, Move or batch rename, the next start puts files back. Anything it can't prove is safe stays visible under a `Recovered-` name instead of being deleted.
+- With several files selected, long press on one of them to Send, Copy, Cut, Compress, Share or Delete the whole group, in list and grid. Delete still asks first, and Info and Rename stay for one file.
+- The plug at the top shows how you are connected: none, USB, Wi-Fi through Companion, SMB or SFTP. With more than one open, it shows the first and a count, such as "USB +1".
+
+Use disposable files for testing. Recovery over the Companion and a list of recovered items are not in this build.
+
 ### 2.0.73 (build 73)
 
 Use the iPhone app and Windows Companion together. Earlier builds could overwrite a PC edit made while the iPhone was asking whether to replace a file. On a Move, the iPhone could then delete its own copy.
