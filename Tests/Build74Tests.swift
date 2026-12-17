@@ -247,4 +247,15 @@ final class Build74Tests: XCTestCase {
         let wrong = String(repeating: "0", count: 64)
         XCTAssertEqual(USBUploadDigest.failure(expected: wrong, staged: staged)?.status, 422)
     }
+
+    // MARK: USB photo retries (NX074-06), iPhone side
+
+    func testPhotoVersionNamesTheExactBytes() throws {
+        let a = try edited("photo bytes")
+        let b = try edited("photo bytes")
+        let c = try edited("photo bytez")
+        XCTAssertEqual(try USBPhotoVersion.of(a), try USBPhotoVersion.of(b))
+        XCTAssertNotEqual(try USBPhotoVersion.of(a), try USBPhotoVersion.of(c))
+        XCTAssertEqual(try USBPhotoVersion.of(a).count, 32)
+    }
 }
