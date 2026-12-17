@@ -35,8 +35,9 @@ pub const COMPANION_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Rotate persistent HTTP/1.1 connections periodically so no single `usbmuxd` or TCP socket
 /// accumulates gigabytes of state without refreshing onto a clean channel.
-pub(crate) const MAX_KEEPALIVE_REQUESTS: u64 = 32;
-pub(crate) const MAX_KEEPALIVE_BYTES: u64 = 128 * 1024 * 1024;
+/// Build 75 (NX075-02): 512 requests and 1 GiB, so a batch of small files reuses one connection.
+pub(crate) const MAX_KEEPALIVE_REQUESTS: u64 = 512;
+pub(crate) const MAX_KEEPALIVE_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub enum AuthMode {

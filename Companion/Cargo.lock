@@ -1492,6 +1492,7 @@ dependencies = [
  "flate2",
  "qrcode",
  "rcgen",
+ "ring",
  "rustls",
  "serde_json",
  "sevenz-rust2",

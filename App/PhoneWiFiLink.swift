@@ -99,6 +99,8 @@ final class PhoneWiFiLink: @unchecked Sendable {
     /// Connections the PC is using for a request right now.
     private var busy = Set<Int>()
     private var connections: [Int: [NWConnection]] = [:]
+    /// Build 75: how many directions of each exchange have ended (2 = done).
+    private var endedDirections: [Int: Int] = [:]
     private var nextID = 0
     private var failures = 0
     private var lastState: PhoneWiFiLinkState = .off
@@ -134,8 +136,9 @@ final class PhoneWiFiLink: @unchecked Sendable {
             self.stopped = true
             self.leaveReady?.cancel()
             self.leaveReady = nil
-            for list in self.connections.values { list.forEach { $0.cancel() } }
+            for list in self.connections.values { list.forEach { $0.stateUpdateHandler = nil; $0.cancel() } }
             self.connections.removeAll()
+            self.endedDirections.removeAll()
             self.waiting.removeAll()
             self.busy.removeAll()
             self.lastState = .off
@@ -331,11 +334,32 @@ final class PhoneWiFiLink: @unchecked Sendable {
         }
     }
 
+    /// Build 75 (NX075-02, F-07): closes one direction only. Before, the iPhone's answer ending cancelled
+    /// both connections at once, which could cut off bytes still on their way to the PC. Now the exchange
+    /// ends when both directions have ended, or `postFinDrain` after the iPhone's answer ended, so the
+    /// PC has time to take the last bytes. An error still ends it at once.
     private func closeWrite(id: Int, to: NWConnection, endsExchange: Bool) {
-        to.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
-            if endsExchange { self?.drop(id: id) }
+        to.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] error in
+            guard let self else { return }
+            guard error == nil, self.connections[id] != nil else {
+                self.drop(id: id)
+                return
+            }
+            let ended = (self.endedDirections[id] ?? 0) + 1
+            self.endedDirections[id] = ended
+            if ended >= 2 {
+                self.drop(id: id)
+            } else if endsExchange {
+                self.queue.asyncAfter(deadline: .now() + Self.postFinDrain) { [weak self] in
+                    guard let self, self.connections[id] != nil else { return }
+                    self.drop(id: id)
+                }
+            }
         })
     }
+
+    /// How long the PC gets to finish after the iPhone's answer ended.
+    static let postFinDrain: TimeInterval = 2
 
     /// Closes a connection (and its exchange) without opening another.
     private func drop(id: Int) {
@@ -344,6 +368,7 @@ final class PhoneWiFiLink: @unchecked Sendable {
             let wasBusy = self.busy.remove(id) != nil
             self.connections[id]?.forEach { $0.stateUpdateHandler = nil; $0.cancel() }
             self.connections[id] = nil
+            self.endedDirections[id] = nil
             if wasWaiting || wasBusy { self.publishReady() }
         }
     }

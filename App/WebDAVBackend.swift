@@ -708,6 +708,14 @@ struct ReplaceRefused: LocalizedError, Equatable {
     }
 }
 
+/// Build 75 (NX075-02): HTTP 409 or 412 with no refusal header, which is how a server (the Companion
+/// included) says the name is already there. Typed, so a transfer that used a listing kept from earlier
+/// in its batch can list the folder again and ask. The text is the same as before.
+struct NameTakenOnServer: LocalizedError, Equatable {
+    var message = "That name already exists on the server."
+    var errorDescription: String? { message }
+}
+
 private struct CompanionUploadCommitJSON: Decodable {
     let ok: Bool
     let size: Int64
@@ -1086,9 +1094,9 @@ final class WebDAVSession: @unchecked Sendable {
         case 404:
             return ExplorerError("Item not found on server (404).")
         case 409:
-            return ExplorerError(body.isEmpty ? "Conflict on server (409). That name may already exist." : body)
+            return NameTakenOnServer(message: body.isEmpty ? "Conflict on server (409). That name may already exist." : body)
         case 412:
-            return ExplorerError("That name already exists on the server.")
+            return NameTakenOnServer()
         default:
             return ExplorerError(body.isEmpty ? "WebDAV server returned HTTP \(response.statusCode)." : "HTTP \(response.statusCode): \(body)")
         }
@@ -1803,6 +1811,15 @@ final class WebDAVSession: @unchecked Sendable {
     }
 
     /// Gives a refusal from the PC the name of the file it was about.
+    /// Build 75 (NX075-02, F-08): clean-up after a failed or cancelled transfer. Cancel now cancels the
+    /// transfer's task, and a request made from a cancelled task would be cancelled before it is sent, so
+    /// the clean-up runs on its own task. After Cancel the transfer doesn't wait for it; after any other
+    /// failure it does, as before.
+    static func cleanUp(_ work: @escaping @Sendable () async -> Void) async {
+        let task = Task.detached(operation: work)
+        if !Task.isCancelled { await task.value }
+    }
+
     private static func named(_ error: Error, _ remotePath: String) -> Error {
         guard let refused = error as? ReplaceRefused, refused.name == nil else { return error }
         return ReplaceRefused(name: (normalizePath(remotePath) as NSString).lastPathComponent)
@@ -1857,7 +1874,7 @@ final class WebDAVSession: @unchecked Sendable {
             trace?(String(format: "engine=webdav-standard (1 stream), bytes=%lld, total=%.3fs", fileSize, elapsed))
         } catch {
             if useStaged {
-                try? await remove(atPath: stagePath)
+                await Self.cleanUp { [self] in try? await self.remove(atPath: stagePath) }
             }
             if let challenge = delegate.consumeCertificateChallenge() { throw challenge }
             // A refusal or an unknown result is reported as such, even if Cancel was pressed meanwhile.
@@ -1956,7 +1973,7 @@ final class WebDAVSession: @unchecked Sendable {
 
         let abortRemote: () async -> Void = {
             let delReq = self.makeRequest(url: self.companionAPIURL("upload/\(uploadID)"), method: "DELETE")
-            _ = try? await self.sendData(delReq)
+            await Self.cleanUp { [self] in _ = try? await self.sendData(delReq) }
         }
 
         do {

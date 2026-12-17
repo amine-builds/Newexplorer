@@ -256,6 +256,13 @@ final class TransferCenter: ObservableObject {
     private var items: [Entry] = []
     private var position = 0
     private var total: Int64?
+    /// Build 75 (NX075-02, F-08): the running transfer, so Cancel stops the network request in flight
+    /// at once instead of waiting for the current chunk to finish.
+    private var activeTask: Task<Void, Never>?
+    /// Build 75 (F-09): each item's planned size once all are measured, and the bytes of the items
+    /// finished before the current one.
+    private var plannedSizes: [Int64?]?
+    private var finishedBytes: Int64 = 0
     private var rate = TransferRate()
     private var verb = ""
     private var diagnosticID = ""
@@ -305,16 +312,28 @@ final class TransferCenter: ObservableObject {
         // Keeps going outside the app; Stop in the system's progress view cancels like the Cancel button.
         BackgroundTransfer.shared.begin(title: title) { [weak self] in self?.cancel(origin: .system) }
         TransferLiveActivity.shared.begin(verb: verb, title: items.count == 1 ? "\(verb) \(items[0].name)" : "\(verb) \(items.count) items")
-        Task {
+        activeTask = Task {
             defer { ScreenWakeLock.shared.release(wakeToken) }
             var report = Report()
-            var sizes: [Int64?] = []
-            for item in items {
-                if meter.isCancelled { break }
-                sizes.append(await Transfer.plannedBytes([item], from: homes[item.id] ?? origin, meter: meter))
+            // Build 75 (NX075-02, F-09): sizes are measured beside the transfer, not before it, so a batch
+            // of small files starts at once. The total appears when every size is known.
+            plannedSizes = nil
+            finishedBytes = 0
+            let listings = DestinationListings()
+            let planning = Task { [items, homes, origin] () -> [Int64?] in
+                var planned: [Int64?] = []
+                for item in items {
+                    if meter.isCancelled || Task.isCancelled { return [] }
+                    planned.append(await Transfer.plannedBytes([item], from: homes[item.id] ?? origin, meter: meter))
+                }
+                return planned
             }
-            if sizes.count == items.count && sizes.allSatisfy({ $0 != nil }) {
-                total = sizes.compactMap { $0 }.reduce(0, +)
+            let planWatcher = Task { [weak self] in
+                let planned = await planning.value
+                guard let self, !Task.isCancelled, planned.count == items.count, planned.allSatisfy({ $0 != nil }) else { return }
+                self.plannedSizes = planned
+                let rest = planned[min(self.position, planned.count)...].compactMap { $0 }.reduce(0, +)
+                self.total = max(self.meter.bytes, self.finishedBytes + rest)
             }
             let startedAt = ProcessInfo.processInfo.systemUptime
             rate.reset(bytes: meter.bytes, now: startedAt)
@@ -329,6 +348,7 @@ final class TransferCenter: ObservableObject {
             for (index, item) in items.enumerated() {
                 if meter.isCancelled { report.cancelled = true; break }
                 let before = meter.bytes
+                finishedBytes = before
                 position = index
                 showProgress()
                 let more = index < items.count - 1
@@ -341,7 +361,7 @@ final class TransferCenter: ObservableObject {
                     await self?.askClash(question, place: place, more: more, remaining: remaining, destination: destination) ?? .stop
                 }, approvedRevision: { [weak self] name in
                     self?.approvedRevision(for: name)
-                })
+                }, listings: listings)
                 do {
                     let moved = try await NXDiagnostics.$operation.withValue(operation) {
                         try await Transfer.run(item, from: homes[item.id] ?? origin, to: destination, move: move, hooks: hooks)
@@ -353,7 +373,7 @@ final class TransferCenter: ObservableObject {
                     report.finished = index + 1
                     // Skipped items and metadata-only moves do not contribute transferred bytes.
                     // Remove their untransferred planned bytes from the remaining work.
-                    if let planned = sizes[index], let known = total {
+                    if let planned = plannedSizes?[index], let known = total {
                         total = max(meter.bytes, known - planned + (meter.bytes - before))
                     }
                 } catch is TransferStopped {
@@ -375,6 +395,8 @@ final class TransferCenter: ObservableObject {
                 }
             }
             ticker.cancel()
+            planning.cancel()
+            planWatcher.cancel()
             endPromptPause()
             report.bytes = meter.transferredBytes
             report.elapsed = max(ProcessInfo.processInfo.systemUptime - startedAt - pausedDuration, 0)
@@ -411,6 +433,7 @@ final class TransferCenter: ObservableObject {
             for job in pending { job.removed() }
         }
         meter.cancel()
+        activeTask?.cancel()
         choose(.stop, forAll: false)
     }
 

@@ -5,7 +5,8 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::crypto::{generate_hex_id, Sha256};
@@ -221,11 +222,20 @@ pub fn stat_entry(canonical_root: &Path, logical: &str) -> Result<FsEntry, FsErr
 }
 
 pub fn sha256_file(path: &Path) -> io::Result<(String, u64)> {
+    sha256_file_cancellable(path, None)
+}
+
+/// Build 75 (NX075-02): 1 MiB reads, and a cancel flag checked between reads so an aborted commit
+/// stops hashing at once instead of reading a multi-GiB file to the end.
+pub fn sha256_file_cancellable(path: &Path, cancelled: Option<&AtomicBool>) -> io::Result<(String, u64)> {
     let mut f = File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut buf = vec![0u8; 1024 * 1024];
     let mut total = 0u64;
     loop {
+        if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Upload cancelled."));
+        }
         let n = f.read(&mut buf)?;
         if n == 0 {
             break;
@@ -582,6 +592,9 @@ pub fn mtime_epoch(time: Option<SystemTime>) -> Option<f64> {
 /// Manages active parallel chunked uploads (`/_nx/v1/upload/*`).
 pub struct UploadManager {
     sessions: Mutex<HashMap<String, std::sync::Arc<UploadSession>>>,
+    /// Build 75 (NX075-02): uploads being hashed and published. An abort meanwhile sets the flag, and
+    /// the commit deletes the staged file and leaves the destination as it was.
+    committing: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
 pub struct UploadSession {
@@ -614,6 +627,7 @@ impl UploadManager {
     pub fn new() -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            committing: Mutex::new(HashMap::new()),
         }
     }
 
@@ -788,7 +802,15 @@ impl UploadManager {
         session.close_file();
         if let Err(e) = synced { let _ = fs::remove_file(&session.staged_path); return Err(e.into()); }
 
-        let (actual_sha, actual_size) = match sha256_file(&session.staged_path) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.committing.lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_string(), cancel.clone());
+        struct Committing<'a>(&'a Mutex<HashMap<String, Arc<AtomicBool>>>, &'a str);
+        impl Drop for Committing<'_> {
+            fn drop(&mut self) { self.0.lock().unwrap_or_else(|p| p.into_inner()).remove(self.1); }
+        }
+        let _committing = Committing(&self.committing, id);
+
+        let (actual_sha, actual_size) = match sha256_file_cancellable(&session.staged_path, Some(&cancel)) {
             Ok(pair) => pair,
             Err(e) => {
                 let _ = fs::remove_file(&session.staged_path);
@@ -827,6 +849,10 @@ impl UploadManager {
                 return Err(if session.expected_dest.is_some() { FsError::PreconditionFailed(msg) } else { FsError::DestinationChanged(msg) });
             }
         }
+        if cancel.load(Ordering::Relaxed) {
+            let _ = fs::remove_file(&session.staged_path);
+            return Err(FsError::from(io::Error::new(io::ErrorKind::Interrupted, "Upload cancelled.")));
+        }
         if let Err(e) = publish_file(&session.staged_path, &session.target_path, session.original.is_some()) {
             let _ = fs::remove_file(&session.staged_path);
             return Err(e);
@@ -836,6 +862,10 @@ impl UploadManager {
     }
 
     pub fn abort_upload(&self, id: &str) -> bool {
+        if let Some(flag) = self.committing.lock().unwrap_or_else(|p| p.into_inner()).get(id) {
+            flag.store(true, Ordering::Relaxed);
+            return true;
+        }
         let session = {
             let mut map = self.sessions.lock().unwrap();
             map.remove(id)
@@ -893,6 +923,23 @@ impl Drop for UploadManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn b75_sha256_file_stops_when_cancelled() {
+        let dir = std::env::temp_dir().join(crate::crypto::generate_hex_id().unwrap());
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.bin");
+        fs::write(&path, vec![7u8; 3 * 1024 * 1024 + 5]).unwrap();
+        let (hex, n) = sha256_file(&path).unwrap();
+        assert_eq!(n, 3 * 1024 * 1024 + 5);
+        let mut h = Sha256::new();
+        h.update(&vec![7u8; 3 * 1024 * 1024 + 5]);
+        assert_eq!(hex, h.finalize_hex());
+        let stop = AtomicBool::new(true);
+        let err = sha256_file_cancellable(&path, Some(&stop)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_late_destination_and_lost_move_response_keep_both_payloads() {

@@ -75,6 +75,48 @@ struct TransferHooks {
     // Replace all: the revision this final name had when Replace all was chosen, or nil when the name
     // wasn't approved then. Never refreshed after the choice.
     var approvedRevision: (@MainActor (String) -> String?)?
+    // Build 75 (NX075-02, F-09): one listing of each Companion destination folder per transfer.
+    var listings: DestinationListings?
+}
+
+/// A name in a destination folder, as the transfer needs it.
+struct ListedName: Sendable, Equatable {
+    let name: String
+    let isFolder: Bool
+}
+
+/// Build 75 (NX075-02, F-09): the destination folders a transfer has listed. A batch of 500 files into
+/// one Companion folder lists it once, and each name written is added, instead of 500 listings.
+/// Only Companion folders use it: their uploads never replace by accident (create-only unless the
+/// person chose Replace), so a name added by someone else meanwhile is refused, never overwritten,
+/// and the transfer then lists the folder again and asks.
+actor DestinationListings {
+    private var folders: [String: [ListedName]] = [:]
+    private(set) var listCount = 0
+
+    static func key(_ session: WebDAVSession, _ path: String) -> String {
+        "\(ObjectIdentifier(session).hashValue)|\(WebDAVSession.normalizePath(path))"
+    }
+    func rows(_ key: String) -> [ListedName]? { folders[key] }
+    func store(_ key: String, _ rows: [ListedName]) {
+        listCount += 1
+        folders[key] = rows
+    }
+    func add(_ key: String, _ row: ListedName) {
+        guard var rows = folders[key] else { return }
+        rows.removeAll { $0.name == row.name }
+        rows.append(row)
+        folders[key] = rows
+    }
+    func forget(_ key: String) { folders[key] = nil }
+}
+
+/// Set once a transfer step has written to the destination, so it is never repeated.
+final class WriteMark: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var written: Bool { lock.lock(); defer { lock.unlock() }; return value }
+    func mark() { lock.lock(); value = true; lock.unlock() }
 }
 
 // A name clash in a folder on the PC.
@@ -491,19 +533,56 @@ enum Transfer {
     }
 
     private static func toWebDAV(_ entry: Entry, from origin: Location, session: WebDAVSession, path: String, move: Bool, hooks: TransferHooks) async throws -> Bool {
+        guard let listings = hooks.listings, session.capabilities.isCompanion else {
+            let rows = try await session.entries(path).map { ListedName(name: $0.name, isFolder: $0.isFolder) }
+            return try await toWebDAVOnce(entry, from: origin, session: session, path: path, move: move, hooks: hooks,
+                                          existingRows: rows, mark: WriteMark()).done
+        }
+        let key = DestinationListings.key(session, path)
+        func listed(fresh: Bool) async throws -> [ListedName] {
+            if !fresh, let rows = await listings.rows(key) { return rows }
+            let rows = try await session.entries(path).map { ListedName(name: $0.name, isFolder: $0.isFolder) }
+            await listings.store(key, rows)
+            return rows
+        }
+        let cached = await listings.rows(key) != nil
+        let mark = WriteMark()
+        do {
+            let result = try await toWebDAVOnce(entry, from: origin, session: session, path: path, move: move, hooks: hooks,
+                                                existingRows: try await listed(fresh: false), mark: mark)
+            if let written = result.written { await listings.add(key, written) }
+            return result.done
+        } catch {
+            // A listing kept from earlier in the batch may be out of date: when the PC refused the name and
+            // nothing was written, list the folder again and try once more, so the new name gets its question.
+            guard cached, !mark.written, !hooks.meter.isCancelled, error is NameTakenOnServer else {
+                await listings.forget(key)
+                throw error
+            }
+            await listings.forget(key)
+            NXDiagnostics.shared.event("listing_refreshed")
+            let result = try await toWebDAVOnce(entry, from: origin, session: session, path: path, move: move, hooks: hooks,
+                                                existingRows: try await listed(fresh: true), mark: mark)
+            if let written = result.written { await listings.add(key, written) }
+            return result.done
+        }
+    }
+
+    private static func toWebDAVOnce(_ entry: Entry, from origin: Location, session: WebDAVSession, path: String, move: Bool,
+                                     hooks: TransferHooks, existingRows: [ListedName],
+                                     mark: WriteMark) async throws -> (done: Bool, written: ListedName?) {
         let wanted = try safeName(try await finalName(entry, from: origin))
         var sameServerItem: String?
         if case let .webdav(sourceSession, sourcePath) = origin, sourceSession.sameServer(as: session) {
             let here = session.child(sourcePath, try safeName(entry.name))
             if move {
-                if WebDAVSession.samePath(sourcePath, path) { return false }
+                if WebDAVSession.samePath(sourcePath, path) { return (false, nil) }
                 if WebDAVSession.samePath(path, here) || WebDAVSession.isInside(path, here) {
                     throw ExplorerError("A folder can’t be moved into itself.")
                 }
             }
             sameServerItem = here
         }
-        let existingRows = try await session.entries(path)
         let existing = Set(existingRows.map(\.name))
         func taken(_ candidate: String) -> Bool { existing.contains(candidate) }
         var name = wanted
@@ -555,7 +634,7 @@ enum Transfer {
                     replacing = true
                     approved = current
                 case .keepBoth: name = Files.uniqueName(wanted, isFolder: entry.isFolder, taken: taken)
-                case .skip: return false
+                case .skip: return (false, nil)
                 case .stop: throw TransferStopped()
                 }
             }
@@ -570,7 +649,7 @@ enum Transfer {
                 }
                 replacing = true
             case .keepBoth: name = Files.uniqueName(wanted, isFolder: entry.isFolder, taken: taken)
-            case .skip: return false
+            case .skip: return (false, nil)
             case .stop: throw TransferStopped()
             }
         }
@@ -578,7 +657,7 @@ enum Transfer {
         let approvedRevision = replacing ? approved : nil
         let finalPath = session.child(path, name)
         if replacing, let sameServerItem {
-            if WebDAVSession.samePath(sameServerItem, finalPath) { return false }
+            if WebDAVSession.samePath(sameServerItem, finalPath) { return (false, nil) }
             if WebDAVSession.isInside(sameServerItem, finalPath) {
                 throw ExplorerError("“\(name)” can’t be replaced by an item that is inside it.")
             }
@@ -602,6 +681,7 @@ enum Transfer {
                                                      incoming: incoming, launch: recovery.launch)
                 try recovery.begin(record)
                 let backup = session.child(path, record.backup)
+                mark.mark()
                 do {
                     try await session.rename(at: finalPath, to: backup, overwrite: false)
                 } catch {
@@ -627,10 +707,11 @@ enum Transfer {
                     recovery.release(record.id)
                 }
             } else {
+                mark.mark()
                 try await session.rename(at: sameServerItem, to: finalPath, overwrite: false)
             }
             hooks.meter.add(entry.bytes ?? 0, transferred: false)
-            return true
+            return (true, ListedName(name: name, isFolder: entry.isFolder))
         }
         let temporary = try Files.workspace()
         defer { try? Files.fm.removeItem(at: temporary) }
@@ -641,12 +722,16 @@ enum Transfer {
         } else {
             local = try await produce(entry, from: origin, into: temporary, as: name, meter: hooks.meter.cancellationOnly())
         }
+        // A folder upload writes as it goes, so it is never repeated. A file upload to the Companion is staged
+        // and published only whole, so a file the PC refused because its name was taken can be tried again.
+        if entry.isFolder { mark.mark() }
         try await withExtendedLifetimeAsync(origin) {
             try await uploadWebDAV(local, session: session, path: finalPath, replacing: replacing, meter: hooks.meter,
                                    expectedRevision: approvedRevision)
         }
+        mark.mark()
         if move { try await removeSource(entry, origin, meter: hooks.meter) }
-        return true
+        return (true, ListedName(name: name, isFolder: entry.isFolder))
     }
 
     // The destination revisions for Replace all, recorded before a question that offers it.

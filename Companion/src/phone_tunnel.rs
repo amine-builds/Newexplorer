@@ -544,8 +544,17 @@ fn local_pair() -> io::Result<(TcpStream, TcpStream)> {
     }
 }
 
-/// Passes bytes both ways until either side is done. Both sockets are read without waiting, and
+/// Build 75: how long the PC may keep sending after the iPhone finished its side.
+const POST_FIN_DRAIN: Duration = Duration::from_secs(2);
+
+/// Passes bytes both ways until both sides are done. Both sockets are read without waiting, and
 /// written with waiting, so a full buffer on one side slows the other instead of losing data.
+/// Build 75 (NX075-02, F-10): when neither side has anything, the thread waits on the kernel for
+/// either socket to become readable (`poll`, or `WSAPoll` on Windows) instead of sleeping, so a byte
+/// that arrives is passed on within microseconds. A TLS connection's buffered plaintext is always read
+/// before waiting, because a read returns it without touching the socket.
+/// When one side finishes sending, the other side's writing half is closed (`Shutdown::Write`) and the
+/// answer still in flight keeps flowing until that side finishes too.
 fn pump(conn: &mut Conn, local: TcpStream) {
     conn.with_socket(|sock| {
         let _ = sock.set_read_timeout(None);
@@ -559,30 +568,39 @@ fn pump(conn: &mut Conn, local: TcpStream) {
     let mut local_writer = local;
     let mut buf = vec![0u8; 64 * 1024];
     let mut pc_done = false;
-    let mut nap = 0u64;
+    let mut phone_done = false;
     let mut last_move = Instant::now();
-    loop {
+    while !(pc_done && phone_done) {
         // Nothing left to wait for, or a connection nobody is using any more.
         let quiet = last_move.elapsed();
-        if (pc_done && quiet > Duration::from_secs(120)) || quiet > Duration::from_secs(600) {
+        // After the iPhone finishes, the PC gets a short drain to finish too; before Build 75 the tunnel
+        // ended at once, and a PC that keeps its end open must not hold this thread for minutes.
+        if (phone_done && quiet > POST_FIN_DRAIN) || (pc_done && quiet > Duration::from_secs(120)) || quiet > Duration::from_secs(600) {
             break;
         }
         let mut moved = false;
 
         // iPhone -> PC
-        conn.with_socket(|sock| sock.set_nonblocking(true)).ok();
-        let from_phone = conn.read(&mut buf);
-        conn.with_socket(|sock| sock.set_nonblocking(false)).ok();
-        match from_phone {
-            Ok(0) => break,
-            Ok(n) => {
-                if local_writer.write_all(&buf[..n]).is_err() {
-                    break;
+        if !phone_done {
+            conn.with_socket(|sock| sock.set_nonblocking(true)).ok();
+            let from_phone = conn.read(&mut buf);
+            conn.with_socket(|sock| sock.set_nonblocking(false)).ok();
+            match from_phone {
+                Ok(0) => {
+                    // The iPhone finished: the PC side reads to its end, and may still be sending.
+                    phone_done = true;
+                    let _ = local_writer.shutdown(Shutdown::Write);
+                    moved = true;
                 }
-                moved = true;
+                Ok(n) => {
+                    if local_writer.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                    moved = true;
+                }
+                Err(e) if is_wait(&e) => {}
+                Err(_) => break,
             }
-            Err(e) if is_wait(&e) => {}
-            Err(_) => break,
         }
 
         // PC -> iPhone
@@ -591,9 +609,14 @@ fn pump(conn: &mut Conn, local: TcpStream) {
             let from_pc = local_reader.read(&mut buf);
             let _ = local_reader.set_nonblocking(false);
             match from_pc {
-                // The PC finished sending; keep passing the iPhone's answer until it closes.
-                Ok(0) => pc_done = true,
+                // The PC finished sending: tell the iPhone, and keep passing its answer until it closes.
+                Ok(0) => {
+                    pc_done = true;
+                    conn.close_write();
+                    moved = true;
+                }
                 Ok(n) => {
+                    // The iPhone may have finished sending and still be reading: keep passing.
                     if conn.write_all(&buf[..n]).and_then(|()| conn.flush()).is_err() {
                         break;
                     }
@@ -605,14 +628,108 @@ fn pump(conn: &mut Conn, local: TcpStream) {
         }
 
         if moved {
-            nap = 0;
             last_move = Instant::now();
-        } else {
-            nap = (nap + 1).min(4);
-            thread::sleep(Duration::from_millis(nap));
+            continue;
+        }
+        // Wait for either socket, at most a second so the quiet limits above are checked.
+        let phone_sock = if phone_done { None } else { Some(conn.with_socket(raw_socket)) };
+        let pc_sock = if pc_done { None } else { Some(raw_socket(&local_reader)) };
+        if wait_readable(phone_sock, pc_sock, 1000).is_err() {
+            break;
         }
     }
-    let _ = local_writer.shutdown(Shutdown::Both);
+    let _ = local_writer.shutdown(Shutdown::Write);
+}
+
+#[cfg(unix)]
+type RawSock = std::os::fd::RawFd;
+#[cfg(windows)]
+type RawSock = std::os::windows::io::RawSocket;
+
+fn raw_socket(sock: &TcpStream) -> RawSock {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        sock.as_raw_fd()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        sock.as_raw_socket()
+    }
+}
+
+/// Waits until one of the sockets can be read (data, end of stream or an error) or `timeout_ms`
+/// passes. Returns early with nothing to do when both are None.
+fn wait_readable(a: Option<RawSock>, b: Option<RawSock>, timeout_ms: i32) -> io::Result<()> {
+    let socks: Vec<RawSock> = [a, b].into_iter().flatten().collect();
+    if socks.is_empty() {
+        return Ok(());
+    }
+    sys_poll::wait(&socks, timeout_ms)
+}
+
+#[cfg(unix)]
+mod sys_poll {
+    use std::io;
+    use std::os::raw::{c_int, c_short};
+
+    #[repr(C)]
+    struct PollFd {
+        fd: c_int,
+        events: c_short,
+        revents: c_short,
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    type Nfds = std::os::raw::c_ulong;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    type Nfds = std::os::raw::c_uint;
+    const POLLIN: c_short = 0x1;
+
+    extern "C" {
+        fn poll(fds: *mut PollFd, nfds: Nfds, timeout: c_int) -> c_int;
+    }
+
+    pub(super) fn wait(socks: &[super::RawSock], timeout_ms: i32) -> io::Result<()> {
+        let mut fds: Vec<PollFd> = socks.iter().map(|&fd| PollFd { fd, events: POLLIN, revents: 0 }).collect();
+        // SAFETY: `fds` is a valid array of `fds.len()` pollfd records for the whole call.
+        let rc = unsafe { poll(fds.as_mut_ptr(), fds.len() as Nfds, timeout_ms) };
+        if rc < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted { return Ok(()); }
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod sys_poll {
+    use std::io;
+
+    #[repr(C)]
+    struct WsaPollFd {
+        fd: usize,
+        events: i16,
+        revents: i16,
+    }
+    /// POLLRDNORM | POLLRDBAND, which is POLLIN in winsock2.h.
+    const POLLIN: i16 = 0x0300;
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAPoll(fdarray: *mut WsaPollFd, fds: u32, timeout: i32) -> i32;
+    }
+
+    pub(super) fn wait(socks: &[super::RawSock], timeout_ms: i32) -> io::Result<()> {
+        let mut fds: Vec<WsaPollFd> = socks.iter().map(|&s| WsaPollFd { fd: s as usize, events: POLLIN, revents: 0 }).collect();
+        // SAFETY: `fds` is a valid array of `fds.len()` WSAPOLLFD records for the whole call.
+        let rc = unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, timeout_ms) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 fn is_wait(e: &io::Error) -> bool {
@@ -694,6 +811,52 @@ mod tests {
         parker.join().unwrap();
         // Used tunnels aren't reused.
         assert!(tunnels.open_within(Duration::from_millis(200)).is_none());
+    }
+
+    /// Build 75 (NX075-02, F-10): the PC sends a large body and closes its writing half; the answer,
+    /// written only after the iPhone's server has read every byte, still arrives whole, with no sleeps.
+    #[test]
+    fn b75_half_close_delivers_every_byte_both_ways() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut s, _) = server.accept().unwrap();
+            let mut got = Vec::new();
+            s.read_to_end(&mut got).unwrap();
+            let sum: u64 = got.iter().map(|b| *b as u64).sum();
+            let reply: Vec<u8> = (0..4_000_000u32).map(|i| (i % 239) as u8).collect();
+            s.write_all(format!("{}:{}\n", got.len(), sum).as_bytes()).unwrap();
+            s.write_all(&reply).unwrap();
+        });
+        let tunnels = PhoneTunnels::new();
+        let parker = fake_phone_tunnel(tunnels.clone(), addr, phone("p3", "Half-close phone"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tunnels.present_count() == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let mut s = tunnels.open().expect("tunnel opens");
+        let body: Vec<u8> = (0..5_000_000u32).map(|i| (i % 253) as u8).collect();
+        let expected_sum: u64 = body.iter().map(|b| *b as u64).sum();
+        let started = Instant::now();
+        s.write_all(&body).unwrap();
+        s.shutdown(Shutdown::Write).unwrap();
+        let mut back = Vec::new();
+        s.read_to_end(&mut back).unwrap();
+        let head_end = back.iter().position(|b| *b == b'\n').unwrap();
+        assert_eq!(std::str::from_utf8(&back[..head_end]).unwrap(), format!("{}:{}", body.len(), expected_sum));
+        let rest = &back[head_end + 1..];
+        assert_eq!(rest.len(), 4_000_000);
+        assert!(rest.iter().enumerate().all(|(i, b)| *b == (i % 239) as u8));
+        assert!(started.elapsed() < Duration::from_secs(20));
+        parker.join().unwrap();
+    }
+
+    #[test]
+    fn b75_pump_never_sleeps() {
+        let src = include_str!("phone_tunnel.rs");
+        let start = src.find("fn pump(").unwrap();
+        let end = start + src[start..].find("\nfn is_wait").unwrap();
+        assert!(!src[start..end].contains(&["thread", "::sleep"].concat()));
     }
 
     #[test]

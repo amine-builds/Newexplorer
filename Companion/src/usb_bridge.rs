@@ -40,7 +40,8 @@ use crate::usbmux::{
 
 const WEB_UI_HTML: &str = include_str!("web_ui.html");
 const REVERSE_POOL_SIZE: usize = 6;
-const SPLICE_BUF: usize = 128 * 1024;
+/// Build 75 (NX075-02): 256 KiB per splice read.
+const SPLICE_BUF: usize = 256 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct UsbStatusSnapshot {

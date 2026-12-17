@@ -1269,8 +1269,9 @@ final class Build73Tests: XCTestCase {
         XCTAssertEqual(seen.report?.done, 20)
         XCTAssertTrue(asked.names.isEmpty)
         XCTAssertEqual(rig.server.heads, 0, "no revision check without a clash")
-        // One listing per item, as in Build 72; none for Replace all.
-        XCTAssertEqual(rig.server.listings - listingsBefore, 20)
+        // Build 75 (NX075-02, F-09): one listing for the whole batch (Build 72 to 74 listed once per item);
+        // none for Replace all.
+        XCTAssertEqual(rig.server.listings - listingsBefore, 1)
     }
 
     @MainActor func testN3bRepeatedQuestionsDoNotRepeatTheChecks() async throws {
@@ -1302,8 +1303,8 @@ final class Build73Tests: XCTestCase {
         // Each clash checks its own file once (6); Replace all checks the other names once in total (5),
         // not again for every question (which was 5 + 4 + 3 + 2 + 1).
         XCTAssertEqual(rig.server.heads - headsBefore, 11)
-        // One listing per item (6) and one for Replace all (1), not one per question.
-        XCTAssertEqual(rig.server.listings - listingsBefore, 7)
+        // Build 75: one listing for the batch (1) and one for Replace all (1), not one per item or question.
+        XCTAssertEqual(rig.server.listings - listingsBefore, 2)
     }
 
     @MainActor func testN4LostFinalReplyIsUncertainOnlyForCompanionTransfers() async throws {
@@ -1352,5 +1353,57 @@ final class Build73Tests: XCTestCase {
             }
             XCTAssertTrue(Files.fm.fileExists(atPath: rig.source("y.txt").path))
         }
+    }
+}
+
+// MARK: Build 75 (NX075-02): one listing per batch, refreshed when the PC says a name is taken; Cancel
+// stops the request in flight.
+extension Build73Tests {
+    @MainActor func testB75AStaleBatchListingIsRefreshedAndTheNewNameIsAsked() async throws {
+        let rig = try await makeRig()
+        defer { rig.close() }
+        let names = ["s1.txt", "s2.txt", "s3.txt"]
+        for name in names { try Data("new \(name)".utf8).write(to: rig.source(name)) }
+        // s3.txt appears on the PC after the batch listed the folder.
+        rig.server.onPut = { [server = rig.server] in
+            if server.read("/s3.txt") == nil { server.write("/s3.txt", Data("arrived".utf8)) }
+        }
+        let center = TransferCenter()
+        let seen = Seen(), asked = Recorder()
+        let finished = expectation(description: "batch finished")
+        let watch = start(center, names.map { Self.entry($0, 10) }, from: .local(rig.local),
+                          to: .webdav(rig.session, "/"), move: false, seen: seen, asked: asked, finished: finished)
+        defer { watch.cancel() }
+        let prompt = try await waitForPrompt(center)
+        XCTAssertEqual(prompt.name, "s3.txt")
+        center.choose(.skip, forAll: false)
+        await fulfillment(of: [finished], timeout: 60)
+        XCTAssertEqual(seen.report?.done, 2)
+        XCTAssertEqual(seen.report?.skipped, 1)
+        XCTAssertEqual(rig.server.read("/s3.txt"), Data("arrived".utf8), "the new arrival is never overwritten")
+    }
+
+    @MainActor func testB75CancelStopsTheRequestInFlightQuickly() async throws {
+        let rig = try await makeRig()
+        defer { rig.close() }
+        let size = 8_388_608
+        try Self.payload(size).write(to: rig.source("big.bin"))
+        let inFlight = expectation(description: "upload reached the PC")
+        inFlight.assertForOverFulfill = false
+        // The PC holds its answer to the first upload piece for 5 s.
+        rig.server.onPut = { inFlight.fulfill(); Thread.sleep(forTimeInterval: 5) }
+        let center = TransferCenter()
+        let seen = Seen(), asked = Recorder()
+        let finished = expectation(description: "batch finished")
+        let watch = start(center, [Self.entry("big.bin", size)], from: .local(rig.local),
+                          to: .webdav(rig.session, "/"), move: false, seen: seen, asked: asked, finished: finished)
+        defer { watch.cancel() }
+        await fulfillment(of: [inFlight], timeout: 30)
+        let cancelledAt = Date()
+        center.cancel()
+        await fulfillment(of: [finished], timeout: 10)
+        XCTAssertLessThan(Date().timeIntervalSince(cancelledAt), 1.5)
+        XCTAssertTrue(seen.report?.cancelled == true || seen.report?.failure != nil)
+        XCTAssertNil(rig.server.read("/big.bin"))
     }
 }

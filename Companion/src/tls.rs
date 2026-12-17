@@ -124,6 +124,21 @@ impl Conn {
         }
     }
 
+    /// Build 75 (NX075-02): closes only the writing half, so the other side still sends its answer.
+    /// TLS sends close_notify; the connection can still be read after it.
+    pub(crate) fn close_write(&self) {
+        match self {
+            Conn::Plain(s) => {
+                let _ = s.shutdown(std::net::Shutdown::Write);
+            }
+            Conn::Tls(s) => {
+                let mut s = s.borrow_mut();
+                s.conn.send_close_notify();
+                let _ = s.flush();
+            }
+        }
+    }
+
     /// Ends a TLS connection properly; a plain one just closes.
     pub(crate) fn finish(&self) {
         if let Conn::Tls(s) = self {
