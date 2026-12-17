@@ -13,6 +13,10 @@ Install both test builds together. The PC app can now send its diagnostics to th
 - The plug at the top shows how you are connected: none, USB, Wi-Fi through Companion, SMB or SFTP. With more than one open, it shows the first and a count, such as "USB +1".
 - In the gear menu, Share diagnostics report makes one ZIP to send when something goes wrong: the app's records, the iPhone model, iOS version, free space, battery, heat and network kind, the crash and freeze reports iOS gives the app, the open connections and, with Companion connected, the PC's records. You choose where it goes in the share sheet. It holds no file names, paths, addresses or passwords.
 
+- Editing a text file on a PC, an SFTP server or a WebDAV server: if someone changed or deleted it while you had it open, Save doesn't overwrite it. Your edits stay, and you can save them as a copy next to it, such as "notes (edited).txt".
+- Send to iPhone checks every file. If a file changes on the PC while it's being sent, the iPhone keeps nothing and the PC asks you to send it again. If the connection drops at the very end, the PC checks whether the file arrived before calling it a failure, so you don't end up with a second copy.
+- A photo opened in the PC viewer that stops halfway over USB or Wi-Fi now goes on only with the rest of the same picture, or starts over. It is never shown with pieces of two exports.
+
 Use disposable files for testing. Recovery over the Companion and a list of recovered items are not in this build.
 
 ### 2.0.73 (build 73)
