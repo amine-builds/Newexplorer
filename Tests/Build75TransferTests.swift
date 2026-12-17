@@ -79,6 +79,24 @@ final class Build75TransferTests: XCTestCase {
         XCTAssertFalse(uploads.open(session("b", size: 10, now: now)).opened, "an ended id is never reused")
     }
 
+    // Build 75 review (MED-04): stopping the server closes every upload, so no staged copy is left behind.
+    func testStoppingTheServerClosesEveryUpload() {
+        let now = Date(timeIntervalSince1970: 1_000)
+        let uploads = USBResumableUploads(clock: { now })
+        XCTAssertTrue(uploads.open(session("idle", size: 10, now: now)).opened)
+        XCTAssertTrue(uploads.open(session("writing", size: 10, now: now)).opened)
+        guard case .success(let w) = uploads.beginWrite(id: "writing", offset: 0, length: 10) else { return XCTFail("write") }
+
+        let closed = uploads.drainAll()
+        XCTAssertEqual(closed.map(\.id), ["idle"], "the upload being written closes when its piece ends")
+        XCTAssertEqual(uploads.status(id: "idle")?.state, "aborted")
+        XCTAssertTrue(uploads.shouldStop(w))
+        uploads.endWrite(w, offset: 0, written: 10)
+        XCTAssertTrue(uploads.closeIfStopped(w))
+        guard case .stopped = uploads.beginCommit(id: "writing", sha256: "AB") else { return XCTFail("stopped") }
+        XCTAssertTrue(uploads.drainAll().isEmpty)
+    }
+
     func testIdleUploadsAreDroppedAndTheOpenCountIsCapped() {
         var now = Date(timeIntervalSince1970: 1_000)
         let uploads = USBResumableUploads(clock: { now })

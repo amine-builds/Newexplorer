@@ -1059,6 +1059,8 @@ private final class USBHTTPServer: @unchecked Sendable {
             return old
         }
         _ = sem?.wait(timeout: .now() + 0.5)
+        // Build 75 review (MED-04): no hidden staged copy is left behind when the server stops.
+        for session in resumable.drainAll() { finishResumable(session, success: false) }
     }
 
     private func isRunning() -> Bool {
@@ -2024,6 +2026,8 @@ private final class USBHTTPServer: @unchecked Sendable {
             resumableCommit(fd: fd, req: req, id: id)
         case ("DELETE", ""):
             if let stopped = resumable.abort(id: id) {
+                // Build 75 review (MED-04): the PC's cancel shows as Cancelled, not Failed.
+                for case let progress as USBIncomingUpload in stopped.session.holds { _ = progress.cancel() }
                 if stopped.closed { finishResumable(stopped.session, success: false) }
                 sendJSON(fd: fd, status: 200, object: ["ok": true])
             } else {
@@ -3747,13 +3751,13 @@ struct USBModeSheet: View {
 
     private var statusSubtitle: String {
         if bridge.connectedPeer != nil {
-            return "Wired USB-C active · Wi-Fi not required · Screen stays awake"
+            return "Wired USB-C active · Wi-Fi not required · Screen stays awake while copying"
         }
         if bridge.isRunning {
-            return "Listening on USB (loopback only) · Screen stays awake while active"
+            return "Listening on USB (loopback only) · Screen stays awake while copying"
         }
         if bridge.wifiLinkActive {
-            return "Wi-Fi only · USB is off · Screen stays awake while connected"
+            return "Wi-Fi only · USB is off · Screen stays awake while copying"
         }
         return "Connect your iPhone and Windows PC with a USB-C cable."
     }

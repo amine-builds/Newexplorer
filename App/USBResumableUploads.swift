@@ -258,6 +258,23 @@ final class USBResumableUploads: @unchecked Sendable {
         }
     }
 
+    /// Build 75 review (MED-04): stops every upload when the server stops. Returns the ones closed now, whose
+    /// staged copies the caller deletes; one still being written or committed closes when that ends.
+    func drainAll() -> [Session] {
+        lock.withLock {
+            var closed: [Session] = []
+            let now = clock()
+            for (id, s) in sessions {
+                s.abortRequested = true
+                guard !s.committing, s.writers == 0 else { continue }
+                sessions[id] = nil
+                remember(id, committed: false, size: s.size, sha256: nil, now: now)
+                closed.append(s)
+            }
+            return closed
+        }
+    }
+
     /// Closes an upload stopped while a piece was being written, once that write has ended.
     func closeIfStopped(_ session: Session) -> Bool {
         lock.withLock {
