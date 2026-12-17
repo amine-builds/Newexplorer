@@ -32,12 +32,27 @@ final class TransferMeter: @unchecked Sendable {
     private var done: Int64 = 0
     private var movedBytes: Int64 = 0
     private var stopped = false
+    /// Build 75 (NX075-09): when the first and the last payload byte went through (system uptime), and how
+    /// many times the transfer waited for its route to come back, for the `transfer_timing` record.
+    private var firstAt: TimeInterval?
+    private var lastAt: TimeInterval?
+    private var waits = 0
     init(parent: TransferMeter? = nil) { self.parent = parent }
-    func add(_ bytes: Int64, transferred: Bool = true) {
+    func add(_ bytes: Int64, transferred: Bool = true, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         lock.lock()
         done += bytes
-        if transferred { movedBytes += bytes }
+        if transferred {
+            movedBytes += bytes
+            if bytes > 0 {
+                if firstAt == nil { firstAt = now }
+                lastAt = now
+            }
+        }
         lock.unlock()
+    }
+    var byteTimes: (first: TimeInterval?, last: TimeInterval?, waits: Int) {
+        lock.lock(); defer { lock.unlock() }
+        return (firstAt, lastAt, waits)
     }
     var bytes: Int64 { lock.lock(); defer { lock.unlock() }; return done }
     var transferredBytes: Int64 { lock.lock(); defer { lock.unlock() }; return movedBytes }
@@ -53,7 +68,10 @@ final class TransferMeter: @unchecked Sendable {
     /// back (at most 60 seconds). Cancel still stops it. Set on this meter and every meter it reports to.
     private var waitingForRoute = false
     func setReconnecting(_ on: Bool) {
-        lock.lock(); waitingForRoute = on; lock.unlock()
+        lock.lock()
+        if on && !waitingForRoute { waits += 1 }
+        waitingForRoute = on
+        lock.unlock()
         parent?.setReconnecting(on)
     }
     var isReconnecting: Bool { lock.lock(); defer { lock.unlock() }; return waitingForRoute }

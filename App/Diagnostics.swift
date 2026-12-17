@@ -35,6 +35,22 @@ final class NXDiagnostics: @unchecked Sendable {
 
     func event(_ stage: StaticString, id: String = NXDiagnostics.operation, bytes: Int64 = -1,
                total: Int64 = -1, item: Int = 0, code: Int = 0, elapsed: Double = 0) {
+        write(stage, id: id, fields: ["bytes": bytes, "total": total, "item": item, "code": code,
+                                      "elapsed_ms": Int64(elapsed * 1000)])
+    }
+
+    /// Build 75 (NX075-09): one record per transfer for the benchmark: the time to the first payload byte,
+    /// the copy, the final commit and the total, the bytes, the route, route waits and the heat state
+    /// (`ProcessInfo.ThermalState` 0 to 3) at the start and the end. Numbers and fixed words only.
+    func timing(_ t: NXTransferTiming, id: String) {
+        write("transfer_timing", id: id, fields: [
+            "kind": t.kind.rawValue, "outcome": t.outcome.rawValue, "transport": t.transport.rawValue,
+            "prep_ms": t.prepMs, "xfer_ms": t.xferMs, "final_ms": t.finalMs, "total_ms": t.totalMs,
+            "bytes": t.bytes, "switches": t.switches, "thermal_start": t.thermalStart, "thermal_end": t.thermalEnd,
+        ])
+    }
+
+    private func write(_ stage: StaticString, id: String, fields: [String: Any]) {
         guard slots.wait(timeout: .now()) == .success else {
             lock.withLock { lost += 1 }
             return
@@ -44,12 +60,12 @@ final class NXDiagnostics: @unchecked Sendable {
         queue.async { [self] in
             defer { slots.signal() }
             seq += 1
-            let row: [String: Any] = [
+            var row: [String: Any] = [
                 "schema": 72, "component": "iphone", "build": build, "utc_ms": timestamp, "uptime_ms": uptime,
                 "pid": ProcessInfo.processInfo.processIdentifier, "seq": seq, "dropped": lock.withLock { lost },
-                "operation": Self.validID(id) ? id : "", "stage": stage.description, "bytes": bytes,
-                "total": total, "item": item, "code": code, "elapsed_ms": Int64(elapsed * 1000)
+                "operation": Self.validID(id) ? id : "", "stage": stage.description
             ]
+            row.merge(fields) { kept, _ in kept }
             do {
                 var data = try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys])
                 data.append(10)
@@ -98,5 +114,36 @@ final class NXDiagnostics: @unchecked Sendable {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try output.write(to: url, options: .atomic)
         return url
+    }
+}
+
+/// Build 75 (NX075-09): what the `transfer_timing` record holds. Fixed words only, never a name or address.
+struct NXTransferTiming: Equatable {
+    enum Kind: String { case toPC = "to_pc", toIPhone = "to_iphone", local }
+    enum Outcome: String { case done, cancelled, failed }
+    enum Transport: String { case usb, wifi, smb, sftp, local }
+
+    var kind: Kind
+    var outcome: Outcome
+    var transport: Transport
+    var prepMs: Int64
+    var xferMs: Int64
+    var finalMs: Int64
+    var totalMs: Int64
+    var bytes: Int64
+    var switches: Int
+    var thermalStart: Int
+    var thermalEnd: Int
+
+    /// Start to first byte, first to last byte, last byte to the end. With no byte it is all preparation.
+    /// Pauses for a conflict question are left out of the total and taken from the copy time.
+    static func split(start: TimeInterval, first: TimeInterval?, last: TimeInterval?, end: TimeInterval,
+                      paused: TimeInterval = 0) -> (prep: Int64, xfer: Int64, final: Int64, total: Int64) {
+        let ms = { (seconds: TimeInterval) in Int64((max(seconds, 0) * 1000).rounded()) }
+        let total = ms(end - start - paused)
+        guard let first, let last else { return (total, 0, 0, total) }
+        let prep = min(ms(first - start), total)
+        let xfer = min(ms(last - first - paused), total - prep)
+        return (prep, xfer, total - prep - xfer, total)
     }
 }

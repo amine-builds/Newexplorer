@@ -387,6 +387,7 @@ final class TransferCenter: ObservableObject {
             }
             let startedAt = ProcessInfo.processInfo.systemUptime
             self.startedAt = startedAt
+            let thermalStart = ProcessInfo.processInfo.thermalState.rawValue
             rate.reset(bytes: meter.bytes, now: startedAt)
             let ticker = Task { [weak self] in
                 while !Task.isCancelled {
@@ -459,6 +460,16 @@ final class TransferCenter: ObservableObject {
             companionProgress?.submit(name: items[min(position, items.count - 1)].name, index: position + 1, count: items.count, bytes: meter.bytes, total: total, speed: nil, state: terminal, force: true)
             NXDiagnostics.shared.event(terminal == "done" ? "done" : (terminal == "cancelled" ? "cancelled" : "failed"),
                                        id: operation, bytes: report.bytes, total: total ?? -1, item: report.done, elapsed: report.elapsed)
+            // Build 75 (NX075-09): the benchmark's record of this transfer.
+            let marks = meter.byteTimes
+            let parts = NXTransferTiming.split(start: startedAt, first: marks.first, last: marks.last,
+                                               end: ProcessInfo.processInfo.systemUptime, paused: pausedDuration)
+            let route = Self.timingRoute(origin: origin, destination: destination, link: routeLink())
+            NXDiagnostics.shared.timing(NXTransferTiming(
+                kind: route.kind, outcome: terminal == "done" ? .done : (terminal == "cancelled" ? .cancelled : .failed),
+                transport: route.transport, prepMs: parts.prep, xferMs: parts.xfer, finalMs: parts.final,
+                totalMs: parts.total, bytes: report.bytes, switches: marks.waits, thermalStart: thermalStart,
+                thermalEnd: ProcessInfo.processInfo.thermalState.rawValue), id: operation)
             companionProgress = nil
             running = false
             timing = ""
@@ -630,6 +641,33 @@ final class TransferCenter: ObservableObject {
             line += " · " + TransferRate.etaText(eta) + " remaining"
         }
         return line
+    }
+
+    /// Build 75 (NX075-09): the direction and route for the `transfer_timing` record. A remote destination
+    /// counts as `to_pc`, a remote source as `to_iphone`; a Companion route is the cable or Wi-Fi at the end.
+    nonisolated static func timingRoute(origin: Location, destination: Location, link: CompanionLink?)
+        -> (kind: NXTransferTiming.Kind, transport: NXTransferTiming.Transport) {
+        func transport(_ place: Location) -> NXTransferTiming.Transport? {
+            if case let .webdav(session, _) = place, session.capabilities.isCompanion {
+                switch link {
+                case .usb: return .usb
+                case .wifi: return .wifi
+                case nil: return ConnectionIndicator.route(for: place) == .usb ? .usb : .wifi
+                }
+            }
+            switch ConnectionIndicator.route(for: place) {
+            case .smb: return .smb
+            case .sftp: return .sftp
+            case .usb: return .usb
+            case .companionWiFi: return .wifi
+            case nil:
+                if case .webdav = place { return .wifi }
+                return nil
+            }
+        }
+        if let route = transport(destination) { return (.toPC, route) }
+        if let route = transport(origin) { return (.toIPhone, route) }
+        return (.local, .local)
     }
 
     /// The route of a transfer with a Companion PC at one end: the cable or Wi-Fi, as it is now.
