@@ -538,6 +538,18 @@ final class WebDAVXMLParser: NSObject, XMLParserDelegate {
         return entries
     }
 
+    /// The single item a Depth 0 lookup answers for, under the name that was asked for.
+    static func parseItem(data: Data, name: String) throws -> Entry? {
+        let delegate = WebDAVXMLParser()
+        let parser = XMLParser(data: data)
+        parser.shouldProcessNamespaces = true
+        parser.delegate = delegate
+        guard parser.parse() else { throw ExplorerError("Could not read the WebDAV answer.") }
+        guard delegate.responses.count == 1, let row = delegate.responses.first, !row.href.isEmpty else { return nil }
+        return Entry(id: name, name: name, isFolder: row.isCollection,
+                     bytes: row.isCollection ? nil : row.contentLength, date: row.modified)
+    }
+
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
                 qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
         let local = elementName.lowercased()
@@ -1282,6 +1294,29 @@ final class WebDAVSession: @unchecked Sendable {
         let (data, http) = try await sendData(req)
         try Self.checkHTTP(http, data: data, allowed: 200...299)
         return try WebDAVXMLParser.parse(data: data, requestedPath: norm, basePath: basePath)
+    }
+
+    /// One item by its path, including a hidden `.NX-` name that listings leave out. Nil when the server
+    /// answers 404. Build 74 review: used by recovery to find a recorded backup or stage.
+    func item(atPath path: String) async throws -> Entry? {
+        let norm = Self.normalizePath(path)
+        var req = makeRequest(url: itemURL(forPath: norm), method: "PROPFIND")
+        req.setValue("0", forHTTPHeaderField: "Depth")
+        req.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Data("""
+        <?xml version="1.0" encoding="utf-8"?>
+        <D:propfind xmlns:D="DAV:">
+          <D:prop>
+            <D:getcontentlength/>
+            <D:getlastmodified/>
+            <D:resourcetype/>
+          </D:prop>
+        </D:propfind>
+        """.utf8)
+        let (data, http) = try await sendData(req)
+        if http.statusCode == 404 { return nil }
+        try Self.checkHTTP(http, data: data, allowed: 200...299)
+        return try WebDAVXMLParser.parseItem(data: data, name: (norm as NSString).lastPathComponent)
     }
 
     func fileSize(atPath path: String) async throws -> Int64? {

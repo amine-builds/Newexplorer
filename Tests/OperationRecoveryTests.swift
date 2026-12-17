@@ -361,6 +361,81 @@ final class OperationRecoveryTests: XCTestCase {
     }
 
     private let scope = OperationScope(kind: "sftp", host: "pc", port: 22, user: "amine", path: "/Docs")
+    /// Build 74 review: a WebDAV or Companion listing hides `.NX-` names; only a lookup by name sees them.
+    private final class HidingFolder: OperationDirectory, @unchecked Sendable {
+        let inner: FakeFolder
+        var lookups: [String] = []
+        init(_ inner: FakeFolder) { self.inner = inner }
+        var caseSensitive: Bool { true }
+        func items() async throws -> [OperationItem] { try await inner.items().filter { !$0.name.hasPrefix(".NX-") } }
+        func items(naming names: Set<String>) async throws -> [OperationItem] {
+            let all = try await inner.items()
+            lookups += names.filter { $0.hasPrefix(".NX-") }.sorted()
+            return all.filter { !$0.name.hasPrefix(".NX-") || names.contains($0.name) }
+        }
+        func rename(_ from: String, to: String) async throws { try await inner.rename(from, to: to) }
+        func remove(_ name: String, isFolder: Bool) async throws { try await inner.remove(name, isFolder: isFolder) }
+    }
+    private let davScope = OperationScope(kind: "webdav", host: "https://192.168.1.20:8443/", port: 0, user: "root-a", path: "/Docs")
+
+    func testAWebDAVBackupHiddenFromTheListingIsRestoredByName() async throws {
+        let journal = try folder()
+        let old = ItemIdentity(isFolder: false, size: 3, modified: 100), new = ItemIdentity(isFolder: false, size: 5, modified: 200)
+        let record = OperationRecord.replace(in: davScope, name: "a.txt", backupPrefix: ".NX-bak-", original: old, incoming: new,
+                                             launch: UUID())
+        try pending(journal, record)
+        // Terminated between the two MOVEs: the original is only under its hidden name.
+        let remote = HidingFolder(FakeFolder([record.backup: (old, "old"), "b.txt": (new, "other")]))
+        let first = try await relaunch(journal).recover(in: davScope, directory: remote)
+        let second = try await relaunch(journal).recover(in: davScope, directory: remote)
+        XCTAssertEqual(first, [.restored("a.txt")])
+        XCTAssertEqual(second, [])
+        XCTAssertEqual(remote.inner.files["a.txt"]?.text, "old")
+        XCTAssertTrue(remote.lookups.contains(record.backup))
+        XCTAssertEqual(records(journal), [])
+    }
+
+    func testAWebDAVFolderBackupAfterPublishIsKeptBecauseADateCantProveIt() async throws {
+        let journal = try folder()
+        let old = ItemIdentity(isFolder: true, modified: 100), new = ItemIdentity(isFolder: true, modified: 200)
+        var record = OperationRecord.replace(in: davScope, name: "Pack", backupPrefix: ".NX-bak-", stage: ".NX-dir-1",
+                                             original: old, incoming: new, launch: UUID())
+        record.committed = true
+        try pending(journal, record)
+        let remote = HidingFolder(FakeFolder([record.backup: remoteFolder(date: 100, child: "old"),
+                                              "Pack": remoteFolder(date: 200, child: "new")]))
+        let first = try await relaunch(journal).recover(in: davScope, directory: remote)
+        let second = try await relaunch(journal).recover(in: davScope, directory: remote)
+        XCTAssertEqual(second, [])
+        guard case let .kept(name, recovered)? = first.first, first.count == 1 else { return XCTFail("\(first)") }
+        XCTAssertEqual(name, "Pack")
+        XCTAssertEqual(remote.inner.files[recovered]?.text, "child.txt=old")
+        XCTAssertEqual(remote.inner.files["Pack"]?.text, "child.txt=new")
+    }
+
+    func testARecordIsOnlySettledInTheFolderAndServerItWasMadeIn() async throws {
+        let journal = try folder()
+        let old = ItemIdentity(isFolder: false, size: 3, modified: 100)
+        let record = OperationRecord.replace(in: davScope, name: "a.txt", backupPrefix: ".NX-bak-", original: old, incoming: nil,
+                                             launch: UUID())
+        try pending(journal, record)
+        let remote = HidingFolder(FakeFolder([record.backup: (old, "old")]))
+        let elsewhere = [
+            OperationScope(kind: "webdav", host: "https://192.168.1.21:8443/", port: 0, user: "root-a", path: "/Docs"),
+            OperationScope(kind: "webdav", host: "https://192.168.1.20:8443/", port: 0, user: "root-b", path: "/Docs"),
+            OperationScope(kind: "webdav", host: "https://192.168.1.20:8443/", port: 0, user: "root-a", path: "/Docs/Sub"),
+            OperationScope(kind: "sftp", host: "https://192.168.1.20:8443/", port: 0, user: "root-a", path: "/Docs"),
+        ]
+        for other in elsewhere {
+            let outcome = try await relaunch(journal).recover(in: other, directory: remote)
+            XCTAssertEqual(outcome, [], "\(other)")
+        }
+        XCTAssertEqual(records(journal).count, 1)
+        XCTAssertNil(remote.inner.files["a.txt"])
+        let home = try await relaunch(journal).recover(in: davScope, directory: remote)
+        XCTAssertEqual(home, [.restored("a.txt")])
+    }
+
 
     private func pending(_ journal: URL, _ record: OperationRecord) throws {
         let recovery = relaunch(journal)

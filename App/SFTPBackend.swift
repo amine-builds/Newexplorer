@@ -495,8 +495,27 @@ final class SFTPSession: @unchecked Sendable {
 
     func uploadSingleFile(_ localURL: URL, toDirectory directory: String, as name: String, replacing: Bool, meter: TransferMeter) async throws {
         let target = child(directory, try safeName(name))
-        let temporary = child(directory, ".NX-" + UUID().uuidString)
+        let temporaryName = ".NX-" + UUID().uuidString
+        let temporary = child(directory, temporaryName)
+        // Build 74 review: a replace is recorded before the original moves aside, like a folder replace, so a
+        // termination between the two renames is finished or undone later instead of stranding a hidden copy.
+        let recovery = OperationRecovery.shared
+        let place = SFTPOperationDirectory(session: self, path: directory)
+        var record: OperationRecord?
+        if replacing {
+            try await recovery.recover(in: .sftp(self, directory), directory: place)
+            if let original = try await place.items().first(where: { $0.name == name }) {
+                let made = OperationRecord.replace(in: .sftp(self, directory), name: name, backupPrefix: ".NX-bak-",
+                                                   stage: temporaryName, original: original.identity, incoming: nil,
+                                                   launch: recovery.launch)
+                try recovery.begin(made)
+                record = made
+            }
+        }
+        var movedAside = false
         try await withClient { client in
+            // A reconnect retries this body; once the original may have moved, only recovery decides.
+            if movedAside { throw ExplorerError("The connection was lost while “\(name)” was replaced. Reopen the folder to check it.") }
             let remote = try await client.openFile(filePath: temporary, flags: [.write, .create, .forceCreate])
             do {
                 let reader = try FileHandle(forReadingFrom: localURL)
@@ -506,25 +525,42 @@ final class SFTPSession: @unchecked Sendable {
                 }
                 try await remote.close()
                 try meter.check()
-                if replacing {
-                    let backup = child(directory, ".NX-bak-" + UUID().uuidString)
-                    var backedUp = false
-                    if (try? await client.rename(at: target, to: backup)) != nil {
-                        backedUp = true
-                    }
+                if replacing, var current = record {
+                    current.incoming = try await place.items().first { $0.name == temporaryName }?.identity
+                    try recovery.update(current)
+                    record = current
+                    let backup = child(directory, current.backup)
+                    movedAside = true
+                    try await client.rename(at: target, to: backup)
                     do {
                         try await client.rename(at: temporary, to: target)
-                        if backedUp { try? await client.remove(at: backup) }
                     } catch {
-                        if backedUp { try? await client.rename(at: backup, to: target) }
+                        // The rename may have happened with its reply lost; recovery keeps what it can't prove.
+                        try? await client.rename(at: backup, to: target)
                         throw error
                     }
+                    recovery.commit(&current)
+                    if (try? await client.remove(at: backup)) != nil {
+                        recovery.finish(current.id)
+                    } else {
+                        recovery.release(current.id)
+                    }
+                } else if replacing {
+                    // Nothing to replace was there when the record would have been made.
+                    try await client.rename(at: temporary, to: target)
                 } else {
                     try await client.rename(at: temporary, to: target)
                 }
             } catch {
                 try? await remote.close()
-                try? await client.remove(at: temporary)
+                if let record, movedAside {
+                    // Recovery restores the original or keeps both copies when it can't prove which is which.
+                    if recovery.isPending(record.id) { _ = await recovery.settle(record, directory: place) }
+                } else {
+                    // Nothing moved: the partial upload is ours and is removed.
+                    try? await client.remove(at: temporary)
+                    if let record { recovery.finish(record.id) }
+                }
                 throw error
             }
         }

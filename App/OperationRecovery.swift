@@ -128,6 +128,12 @@ struct OperationScope: Codable, Hashable {
         OperationScope(kind: "smb", host: server.host.lowercased(), port: 0, user: server.user.lowercased(),
                        path: server.name.lowercased() + ":" + Share.pathKey(path))
     }
+    /// The server, its shared root (a Companion's root stamp) and the folder, so a record is only ever
+    /// settled against the same PC folder it was made in.
+    static func webDAV(_ session: WebDAVSession, _ path: String) -> OperationScope {
+        OperationScope(kind: "webdav", host: session.baseURLString.lowercased(), port: 0,
+                       user: session.capabilities.rootStamp ?? "", path: WebDAVSession.normalizePath(path))
+    }
     var localURL: URL? {
         guard kind == "local" else { return nil }
         let full = path.hasPrefix("~") ? NSHomeDirectory() + String(path.dropFirst()) : path
@@ -218,8 +224,40 @@ struct RecoveryPlan: Equatable {
 protocol OperationDirectory {
     var caseSensitive: Bool { get }
     func items() async throws -> [OperationItem]
+    /// The folder's items, with the named ones looked up one by one when the listing hides them.
+    func items(naming names: Set<String>) async throws -> [OperationItem]
     func rename(_ from: String, to: String) async throws
     func remove(_ name: String, isFolder: Bool) async throws
+}
+
+extension OperationDirectory {
+    func items(naming names: Set<String>) async throws -> [OperationItem] { try await items() }
+}
+
+/// Build 74 review: a WebDAV or Companion folder. Both listings hide `.NX-` names, so the hidden names a
+/// record is about are looked up one by one. A folder there has only a date, so a folder backup is never
+/// proven unchanged and is kept under a visible name.
+struct WebDAVOperationDirectory: OperationDirectory {
+    let session: WebDAVSession
+    let path: String
+    var caseSensitive: Bool { true }
+    func items() async throws -> [OperationItem] { try await items(naming: []) }
+    func items(naming names: Set<String>) async throws -> [OperationItem] {
+        var result = try await session.entries(path).map { OperationItem(name: $0.name, identity: ItemIdentity(entry: $0)) }
+        let listed = Set(result.map(\.name))
+        for name in names.sorted() where !listed.contains(name) {
+            if let entry = try await session.item(atPath: session.child(path, name)) {
+                result.append(OperationItem(name: name, identity: ItemIdentity(entry: entry)))
+            }
+        }
+        return result
+    }
+    func rename(_ from: String, to: String) async throws {
+        try await session.rename(at: session.child(path, from), to: session.child(path, to), overwrite: false)
+    }
+    func remove(_ name: String, isFolder: Bool) async throws {
+        try await session.remove(atPath: session.child(path, name))
+    }
 }
 
 struct LocalOperationDirectory: OperationDirectory {
@@ -433,7 +471,7 @@ final class OperationRecovery: @unchecked Sendable {
         defer { lock.withLock { for record in claimed { active.remove(record.id) } } }
         var outcomes: [RecoveryOutcome] = []
         for record in claimed {
-            let plan = Self.plan(record, items: try await remote.items(), caseSensitive: remote.caseSensitive)
+            let plan = Self.plan(record, items: try await remote.items(naming: record.namedItems), caseSensitive: remote.caseSensitive)
             for action in plan.actions {
                 switch action {
                 case let .rename(from, to): try await remote.rename(from, to: to)
@@ -464,7 +502,7 @@ final class OperationRecovery: @unchecked Sendable {
     }
     func settle(_ record: OperationRecord, directory remote: any OperationDirectory) async -> Bool {
         do {
-            let plan = Self.plan(record, items: try await remote.items(), caseSensitive: remote.caseSensitive)
+            let plan = Self.plan(record, items: try await remote.items(naming: record.namedItems), caseSensitive: remote.caseSensitive)
             for action in plan.actions {
                 switch action {
                 case let .rename(from, to): try await remote.rename(from, to: to)
@@ -601,8 +639,8 @@ final class OperationRecovery: @unchecked Sendable {
 
     // MARK: Locations
 
-    /// The folder behind a location, when recovery can list its hidden items.
-    /// WebDAV and Companion listings hide `.NX-` names, so they have no recovery yet.
+    /// The folder behind a location, for recovery. WebDAV and Companion listings hide `.NX-` names, so
+    /// their recovery looks each recorded hidden name up directly.
     static func directory(for location: Location) async -> (scope: OperationScope, directory: any OperationDirectory)? {
         switch location {
         case let .folder(_, url): return (.local(url), LocalOperationDirectory(url: url))
@@ -611,6 +649,7 @@ final class OperationRecovery: @unchecked Sendable {
             return (.local(root.url), LocalOperationDirectory(url: root.url))
         case let .sftp(session, path): return (.sftp(session, path), SFTPOperationDirectory(session: session, path: path))
         case let .share(server, path): return (.share(server, path), SMBOperationDirectory(server: server, path: path))
+        case let .webdav(session, path): return (.webDAV(session, path), WebDAVOperationDirectory(session: session, path: path))
         default: return nil
         }
     }

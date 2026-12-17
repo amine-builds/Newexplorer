@@ -1628,20 +1628,10 @@ private final class USBHTTPServer: @unchecked Sendable {
                     sendText(fd: fd, status: 412, reason: "Precondition Failed", body: "Destination file already exists.")
                     return
                 }
-                let backupURL = parentDir.appendingPathComponent(".NX-bak-\(UUID().uuidString)")
+                // Build 74 review: the same recorded replace as on this iPhone, so a crash between moving the
+                // original aside and publishing the upload is finished or undone at the next launch.
                 do {
-                    try Files.fm.moveItem(at: destURL, to: backupURL)
-                    do {
-                        guard (try backupURL.resourceValues(forKeys: [.isRegularFileKey])).isRegularFile == true else {
-                            throw ExplorerError("A file cannot replace a folder.")
-                        }
-                        try Files.fm.moveItem(at: stageURL, to: destURL)
-                        try? Files.fm.removeItem(at: backupURL)
-                    } catch {
-                        try? Files.fm.moveItem(at: backupURL, to: destURL)
-                        try? Files.fm.removeItem(at: stageURL)
-                        throw error
-                    }
+                    try Files.place(stageURL, at: destURL, replacing: true)
                 } catch {
                     try? Files.fm.removeItem(at: stageURL)
                     throw error
@@ -1736,15 +1726,8 @@ private final class USBHTTPServer: @unchecked Sendable {
                 return
             }
             if existed {
-                let backup = dstURL.deletingLastPathComponent().appendingPathComponent(".NX-bak-\(UUID().uuidString)")
-                try Files.fm.moveItem(at: dstURL, to: backup)
-                do {
-                    try Files.fm.moveItem(at: srcURL, to: dstURL)
-                    try? Files.fm.removeItem(at: backup)
-                } catch {
-                    try? Files.fm.moveItem(at: backup, to: dstURL)
-                    throw error
-                }
+                // Build 74 review: recorded like every other replace, so a crash can't leave only a hidden copy.
+                try Files.place(srcURL, at: dstURL, replacing: true)
             } else {
                 try Files.fm.moveItem(at: srcURL, to: dstURL)
             }

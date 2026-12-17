@@ -586,19 +586,45 @@ enum Transfer {
         if move, let sameServerItem {
             try hooks.meter.check()
             if replacing {
-                let backup = session.child(path, ".NX-bak-" + UUID().uuidString)
-                try await session.rename(at: finalPath, to: backup, overwrite: false)
+                // Build 74 review: recorded before the original moves aside, so a termination between the two
+                // MOVEs is settled later, and a backup that can't be proven the original is kept visible.
+                let recovery = OperationRecovery.shared
+                let directory = WebDAVOperationDirectory(session: session, path: path)
+                let scope = OperationScope.webDAV(session, path)
+                try await recovery.recover(in: scope, directory: directory)
+                let before = try await directory.items()
+                let sourceParent = (WebDAVSession.normalizePath(sameServerItem) as NSString).deletingLastPathComponent
+                let sourceName = (WebDAVSession.normalizePath(sameServerItem) as NSString).lastPathComponent
+                let incoming = try? await WebDAVOperationDirectory(session: session, path: sourceParent.isEmpty ? "/" : sourceParent)
+                    .items().first { $0.name == sourceName }?.identity
+                var record = OperationRecord.replace(in: scope, name: name, backupPrefix: ".NX-bak-",
+                                                     original: before.first { $0.name == name }?.identity,
+                                                     incoming: incoming, launch: recovery.launch)
+                try recovery.begin(record)
+                let backup = session.child(path, record.backup)
+                do {
+                    try await session.rename(at: finalPath, to: backup, overwrite: false)
+                } catch {
+                    _ = await recovery.settle(record, directory: directory)
+                    throw error
+                }
                 do {
                     try await session.rename(at: sameServerItem, to: finalPath, overwrite: false)
-                    try? await session.remove(atPath: backup)
                 } catch {
                     // The MOVE might have committed before its acknowledgement was lost.
-                    do { try await session.rename(at: backup, to: finalPath, overwrite: false) }
-                    catch {
+                    if (try? await session.rename(at: backup, to: finalPath, overwrite: false)) == nil {
                         NXDiagnostics.shared.event("move_unknown_backup_kept")
+                        if !(await recovery.settle(record, directory: directory)) { recovery.release(record.id) }
                         throw TransferUncertain()
                     }
+                    recovery.finish(record.id)
                     throw error
+                }
+                recovery.commit(&record)
+                if (try? await session.remove(atPath: backup)) != nil {
+                    recovery.finish(record.id)
+                } else {
+                    recovery.release(record.id)
                 }
             } else {
                 try await session.rename(at: sameServerItem, to: finalPath, overwrite: false)
@@ -946,21 +972,46 @@ enum Transfer {
         if info.isDirectory == true {
             if expectedRevision != nil { throw ExplorerError("A file and folder cannot replace one another.") }
             if replacing && isRoot {
-                let parent = (WebDAVSession.normalizePath(path) as NSString).deletingLastPathComponent
-                let stage = session.child(parent.isEmpty ? "/" : parent, ".NX-dir-" + UUID().uuidString)
-                let backup = session.child(parent.isEmpty ? "/" : parent, ".NX-bak-" + UUID().uuidString)
-                try await uploadWebDAV(url, session: session, path: stage, replacing: false, meter: meter, isRoot: false)
-                try await session.rename(at: path, to: backup, overwrite: false)
+                let rawParent = (WebDAVSession.normalizePath(path) as NSString).deletingLastPathComponent
+                let parent = rawParent.isEmpty ? "/" : rawParent
+                let name = (WebDAVSession.normalizePath(path) as NSString).lastPathComponent
+                let stageName = ".NX-dir-" + UUID().uuidString
+                let stage = session.child(parent, stageName)
+                // Build 74 review: recorded before the upload, like SFTP, so an interrupted stage or backup is
+                // settled after a relaunch. A folder there has only a date, so recovery keeps what it can't prove.
+                let recovery = OperationRecovery.shared
+                let directory = WebDAVOperationDirectory(session: session, path: parent)
+                let scope = OperationScope.webDAV(session, parent)
+                try await recovery.recover(in: scope, directory: directory)
+                let before = try await directory.items()
+                var record = OperationRecord.replace(in: scope, name: name, backupPrefix: ".NX-bak-", stage: stageName,
+                                                     original: before.first { $0.name == name }?.identity,
+                                                     incoming: nil, launch: recovery.launch)
+                try recovery.begin(record)
+                let backup = session.child(parent, record.backup)
+                do {
+                    try await uploadWebDAV(url, session: session, path: stage, replacing: false, meter: meter, isRoot: false)
+                    try await session.rename(at: path, to: backup, overwrite: false)
+                } catch {
+                    _ = await recovery.settle(record, directory: directory)
+                    throw error
+                }
                 do {
                     try await session.rename(at: stage, to: path, overwrite: false)
-                    try? await session.remove(atPath: backup)
                 } catch {
-                    do { try await session.rename(at: backup, to: path, overwrite: false) }
-                    catch {
+                    if (try? await session.rename(at: backup, to: path, overwrite: false)) == nil {
                         NXDiagnostics.shared.event("folder_unknown_backup_kept")
+                        if !(await recovery.settle(record, directory: directory)) { recovery.release(record.id) }
                         throw TransferUncertain()
                     }
+                    _ = await recovery.settle(record, directory: directory)
                     throw error
+                }
+                recovery.commit(&record)
+                if (try? await session.remove(atPath: backup)) != nil {
+                    recovery.finish(record.id)
+                } else {
+                    recovery.release(record.id)
                 }
                 return
             }
