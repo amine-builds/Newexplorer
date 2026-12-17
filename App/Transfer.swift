@@ -57,6 +57,13 @@ final class TransferMeter: @unchecked Sendable {
         parent?.setReconnecting(on)
     }
     var isReconnecting: Bool { lock.lock(); defer { lock.unlock() }; return waitingForRoute }
+    /// Build 75 (NX075-08): the PC is checking the file it received (SHA-256) before keeping it.
+    private var checking = false
+    func setVerifying(_ on: Bool) {
+        lock.lock(); checking = on; lock.unlock()
+        parent?.setVerifying(on)
+    }
+    var isVerifying: Bool { lock.lock(); defer { lock.unlock() }; return checking }
     // Forwards Cancel without double-counting staging bytes when the upload step reports its own progress.
     func cancellationOnly() -> TransferMeter { TransferMeter(parent: self) }
 }

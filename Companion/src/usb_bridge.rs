@@ -150,15 +150,29 @@ struct SaveProgress {
     bytes: u64,
     total: Option<u64>,
     item_start: Instant,
+    /// Build 75 (NX075-08): bytes already there when the speed was last measured from zero.
+    rate_base: u64,
     state: &'static str,
     cancel: bool,
 }
 
 impl SaveProgress {
-    fn active(&self) -> bool { matches!(self.state, "preparing" | "copying") }
+    /// Build 75 (NX075-08): "reconnecting" (a read broke and goes on) and "verifying" (the file is being
+    /// written to disk before it is kept) are running phases too.
+    fn active(&self) -> bool { matches!(self.state, "preparing" | "copying" | "reconnecting" | "verifying") }
     fn speed(&self) -> u64 {
+        if self.state != "copying" { return 0; }
         let seconds = self.item_start.elapsed().as_secs_f64();
-        if seconds < 0.25 { 0 } else { (self.bytes as f64 / seconds) as u64 }
+        if seconds < 0.25 { 0 } else { (self.bytes.saturating_sub(self.rate_base) as f64 / seconds) as u64 }
+    }
+    /// Build 75 (NX075-08): moves to a phase. Bytes start flowing again after "preparing" or
+    /// "reconnecting", so the speed (and the time left from it) is measured afresh from that moment.
+    fn set_phase(&mut self, phase: &'static str) {
+        if phase == "copying" && self.state != "copying" {
+            self.item_start = Instant::now();
+            self.rate_base = self.bytes;
+        }
+        self.state = phase;
     }
     fn json(&self) -> String {
         format!("{{\"id\":{},\"name\":{},\"index\":{},\"count\":{},\"bytes\":{},\"total\":{},\"speed\":{},\"state\":{},\"cancel_requested\":{}}}",
@@ -2096,7 +2110,7 @@ fn handle_save_from_iphone(
         id: generate_hex_id()?,
         started_ms: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
         name: items[0].safe_filename(), index: 1, count: items.len(), bytes: 0,
-        total: None, item_start: Instant::now(), state: "preparing", cancel: false,
+        total: None, item_start: Instant::now(), rate_base: 0, state: "preparing", cancel: false,
     }));
     {
         let mut slot = ui.save.lock().unwrap();
@@ -2132,6 +2146,7 @@ fn handle_save_from_iphone(
             p.bytes = 0;
             p.total = None;
             p.item_start = Instant::now();
+            p.rate_base = 0;
             p.state = "preparing";
         }
         let target = item.iphone_download_target();
@@ -2215,7 +2230,7 @@ fn handle_save_from_iphone(
                 let mut p = progress.lock().unwrap();
                 p.total = expected_len;
                 p.bytes = written;
-                p.state = "copying";
+                p.set_phase("copying");
             }
             crate::nxlog::event("save_read",&operation,serde_json::json!({"expected":expected_len,"offset":written}));
             copy_res = (|| {
@@ -2255,12 +2270,14 @@ fn handle_save_from_iphone(
                 Err(_) if expected_len.is_none() => break,
                 Err(e) => {
                     crate::nxlog::event("save_broken",&operation,serde_json::json!({"attempt":attempt,"bytes":written,"kind":format!("{:?}",e.kind())}));
+                    progress.lock().unwrap().set_phase("reconnecting");
                     thread::sleep(Duration::from_millis(400));
                 }
             }
         }
         if copy_res.is_ok() {
             crate::nxlog::event("save_sync",&operation,serde_json::json!({"bytes":written}));
+            progress.lock().unwrap().set_phase("verifying");
             copy_res = out_file.sync_all();
             if copy_res.is_ok() && progress.lock().unwrap().cancel {
                 copy_res = Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
@@ -3779,6 +3796,36 @@ mod answer_watch_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build 75 (NX075-08): a broken read shows "reconnecting", then the speed is measured afresh once
+    /// bytes flow again, so the time left isn't dragged down by the pause; every phase counts as running.
+    #[test]
+    fn b75_save_phases_reset_the_speed_after_reconnecting() {
+        let mut p = SaveProgress {
+            id: "a".into(), started_ms: 0, name: "f".into(), index: 1, count: 1, bytes: 0, total: Some(100),
+            item_start: Instant::now(), rate_base: 0, state: "preparing", cancel: false,
+        };
+        assert!(p.active());
+        assert_eq!(p.speed(), 0, "no speed while preparing");
+        p.set_phase("copying");
+        p.bytes = 61;
+        p.item_start = Instant::now() - Duration::from_secs(10);
+        assert_eq!(p.speed(), 6);
+        p.set_phase("reconnecting");
+        assert!(p.active());
+        assert_eq!(p.speed(), 0, "no speed while reconnecting");
+        assert!(p.report_target().contains("state=reconnecting"));
+        p.set_phase("copying");
+        assert_eq!(p.rate_base, 61, "the speed restarts from the bytes already there");
+        assert_eq!(p.speed(), 0, "too soon to measure after the pause");
+        p.bytes = 82;
+        p.item_start = Instant::now() - Duration::from_secs(2);
+        assert_eq!(p.speed(), 10, "measured only from the bytes after the pause");
+        p.set_phase("verifying");
+        assert!(p.active());
+        assert!(p.json().contains("\"state\":\"verifying\""));
+        drop(SaveRun(Arc::new(Mutex::new(p))));
+    }
 
     /// Build 75 (NX075-07): the viewer's read stops once the window closes its connection, and not before:
     /// an open connection, or one that sent more bytes, is still waiting.

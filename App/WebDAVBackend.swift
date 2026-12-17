@@ -2354,6 +2354,9 @@ final class WebDAVSession: @unchecked Sendable {
             commitReq.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
             commitReq.httpBody = try JSONSerialization.data(withJSONObject: ["sha256": digestHex])
             NXDiagnostics.shared.event("commit_requested", total: fileSize)
+            // Build 75 (NX075-08): the bar says "Verifying…" while the PC checks the file.
+            meter?.setVerifying(true)
+            defer { meter?.setVerifying(false) }
             let commitData: Data
             let commitHTTP: HTTPURLResponse
             do { (commitData, commitHTTP) = try await sendData(commitReq) }

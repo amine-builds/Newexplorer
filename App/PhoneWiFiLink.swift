@@ -102,6 +102,12 @@ final class PhoneWiFiLink: @unchecked Sendable {
     /// Build 75: how many directions of each exchange have ended (2 = done).
     private var endedDirections: [Int: Int] = [:]
     private var nextID = 0
+    /// Build 75 (NX075-08): which lane each connection belongs to, so a pause can give the lane back later.
+    private var laneOf: [Int: Int] = [:]
+    /// Build 75 (NX075-08, F-14): in the background with nothing to send, no connection waits at the PC and
+    /// no lane reconnects; the lanes that would have opened open again on `resume()`.
+    private var paused = false
+    private var pausedLanes = Set<Int>()
     private var failures = 0
     private var lastState: PhoneWiFiLinkState = .off
     /// Pending switch away from `.ready` when every connection closed at once (build 56).
@@ -139,12 +145,48 @@ final class PhoneWiFiLink: @unchecked Sendable {
             for list in self.connections.values { list.forEach { $0.stateUpdateHandler = nil; $0.cancel() } }
             self.connections.removeAll()
             self.endedDirections.removeAll()
+            self.laneOf.removeAll()
+            self.pausedLanes.removeAll()
             self.waiting.removeAll()
             self.busy.removeAll()
             self.lastState = .off
             self.onState(.off)
         }
     }
+
+    /// Build 75 (NX075-08, F-14): the app went to the background with no transfer running. The connections
+    /// waiting at the PC close and no lane reconnects, so the iPhone isn't kept busy retrying; a connection
+    /// already serving the PC finishes first.
+    func pause() {
+        queue.async {
+            guard !self.stopped, !self.paused else { return }
+            self.paused = true
+            for id in self.waiting {
+                if let lane = self.laneOf[id] { self.pausedLanes.insert(lane) }
+                self.connections[id]?.forEach { $0.stateUpdateHandler = nil; $0.cancel() }
+                self.connections[id] = nil
+                self.laneOf[id] = nil
+            }
+            self.waiting.removeAll()
+            NXDiagnostics.shared.event("wifi_paused", item: self.pausedLanes.count)
+        }
+    }
+
+    /// Back in the foreground: every paused lane opens again at once.
+    func resume() {
+        queue.async {
+            guard !self.stopped, self.paused else { return }
+            self.paused = false
+            self.failures = 0
+            let lanes = self.pausedLanes.sorted()
+            self.pausedLanes.removeAll()
+            NXDiagnostics.shared.event("wifi_resumed", item: lanes.count)
+            for (index, lane) in lanes.enumerated() { self.open(lane: lane, after: Double(index) * 0.1) }
+        }
+    }
+
+    /// Whether the link is paused (for tests).
+    func isPaused() -> Bool { queue.sync { paused } }
 
     // MARK: Request
 
@@ -207,8 +249,13 @@ final class PhoneWiFiLink: @unchecked Sendable {
     private func open(lane: Int, after delay: Double) {
         queue.asyncAfter(deadline: .now() + delay) {
             guard !self.stopped, let port = NWEndpoint.Port(rawValue: self.target.port) else { return }
+            if self.paused {
+                self.pausedLanes.insert(lane)
+                return
+            }
             self.nextID += 1
             let id = self.nextID
+            self.laneOf[id] = lane
             let conn = NWConnection(host: NWEndpoint.Host(self.target.host), port: port, using: self.parameters())
             self.connections[id] = [conn]
             conn.stateUpdateHandler = { [weak self] state in
@@ -253,6 +300,12 @@ final class PhoneWiFiLink: @unchecked Sendable {
                 return
             }
             self.failures = 0
+            // Paused while this connection was being made: it doesn't wait at the PC.
+            if self.paused {
+                self.pausedLanes.insert(lane)
+                self.drop(id: id)
+                return
+            }
             self.waiting.insert(id)
             self.publishReady()
             self.waitForGo(lane: lane, id: id, conn: conn, early: Data(head[end.upperBound...]))
@@ -369,6 +422,7 @@ final class PhoneWiFiLink: @unchecked Sendable {
             self.connections[id]?.forEach { $0.stateUpdateHandler = nil; $0.cancel() }
             self.connections[id] = nil
             self.endedDirections[id] = nil
+            self.laneOf[id] = nil
             if wasWaiting || wasBusy { self.publishReady() }
         }
     }

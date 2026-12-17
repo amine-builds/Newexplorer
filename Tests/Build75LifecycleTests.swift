@@ -1,0 +1,214 @@
+import Foundation
+import XCTest
+@testable import Newexplorer
+
+/// Build 75 (NX075-08): screen lock, phases and ETA, notifications and background diagnostics.
+@MainActor
+final class Build75LifecycleTests: XCTestCase {
+    private func wakeLock() -> ScreenWakeLock {
+        let defaults = UserDefaults(suiteName: "B75-wake-" + UUID().uuidString)!
+        return ScreenWakeLock(defaults: defaults, applyIdleTimer: { _ in })
+    }
+
+    private func snapshot(_ state: String) -> USBPCTransferSnapshot {
+        USBPCTransferSnapshot(query: ["id": "job1", "started": "1", "index": "1", "count": "2", "bytes": "10",
+                                     "speed": "5", "state": state])!
+    }
+
+    // MARK: Screen lock
+
+    func testAnIdleBridgeLetsTheScreenLockAndACopyKeepsItAwake() {
+        let lock = wakeLock()
+        let bridge = USBBridgeService(wakeLock: lock)
+        XCTAssertEqual(lock.activeCount, 0, "an idle link holds no wake token")
+        XCTAssertFalse(lock.isKeepingAwake)
+
+        bridge.receiveTransferStatusForTests(snapshot("preparing"))
+        XCTAssertEqual(lock.activeCount, 1)
+        bridge.receiveTransferStatusForTests(snapshot("copying"))
+        bridge.receiveTransferStatusForTests(snapshot("reconnecting"))
+        bridge.receiveTransferStatusForTests(snapshot("verifying"))
+        XCTAssertEqual(lock.activeCount, 1, "one token for the whole copy, whatever its phase")
+        XCTAssertTrue(lock.isKeepingAwake)
+
+        bridge.receiveTransferStatusForTests(snapshot("done"))
+        XCTAssertEqual(lock.activeCount, 0, "released as soon as the copy ends")
+        bridge.receiveTransferStatusForTests(snapshot("copying"))
+        bridge.receiveTransferStatusForTests(nil)
+        XCTAssertEqual(lock.activeCount, 0, "released when the report expires")
+        XCTAssertFalse(bridge.holdsWakeToken)
+    }
+
+    func testTheWakeHolderNeverHoldsMoreThanOneToken() {
+        let lock = wakeLock()
+        let holder = TransferWakeHolder(lock: lock)
+        holder.update(active: true)
+        holder.update(active: true)
+        XCTAssertEqual(lock.activeCount, 1)
+        holder.update(active: false)
+        holder.update(active: false)
+        XCTAssertEqual(lock.activeCount, 0)
+    }
+
+    func testTheNewPhasesAreRunningStatesWithTheirOwnText() {
+        for state in ["preparing", "copying", "reconnecting", "verifying"] {
+            XCTAssertTrue(snapshot(state).active, state)
+        }
+        XCTAssertEqual(snapshot("reconnecting").phaseText, "Reconnecting…")
+        XCTAssertEqual(snapshot("verifying").phaseText, "Verifying…")
+        XCTAssertNil(snapshot("copying").phaseText)
+        XCTAssertFalse(snapshot("done").active)
+        XCTAssertNil(USBPCTransferSnapshot(query: ["id": "x", "started": "1", "index": "1", "count": "1", "bytes": "0",
+                                                   "speed": "0", "state": "paused-by-someone"]))
+    }
+
+    // MARK: Phases and ETA
+
+    func testPhaseTextAndOrder() {
+        XCTAssertEqual(TransferPhase.of(bytes: 0, reconnecting: false, verifying: false, link: .usb), .preparing)
+        XCTAssertEqual(TransferPhase.of(bytes: 5, reconnecting: false, verifying: false, link: .usb).text, "Transferring (USB)")
+        XCTAssertEqual(TransferPhase.of(bytes: 5, reconnecting: false, verifying: false, link: .wifi).text, "Transferring (Wi-Fi)")
+        XCTAssertEqual(TransferPhase.of(bytes: 5, reconnecting: false, verifying: false, link: nil).text, "Transferring")
+        XCTAssertEqual(TransferPhase.of(bytes: 5, reconnecting: true, verifying: true, link: .usb), .reconnecting)
+        XCTAssertEqual(TransferPhase.of(bytes: 5, reconnecting: false, verifying: true, link: .usb).text, "Verifying…")
+        XCTAssertEqual(TransferPhase.preparing.text, "Preparing…")
+    }
+
+    func testTheRateStartsAfreshAfterAReconnectPause() {
+        var rate = TransferRate()
+        rate.reset(bytes: 0, now: 0)
+        var phase = TransferPhase.transferring(.wifi)
+        // 10 MB/s for 4 seconds.
+        for second in 1...4 {
+            phase = TransferCenter.advance(from: phase, to: .transferring(.wifi), rate: &rate,
+                                           bytes: Int64(second) * 10_000_000, now: TimeInterval(second))
+            rate.observe(bytes: Int64(second) * 10_000_000, now: TimeInterval(second))
+        }
+        XCTAssertEqual(rate.bytesPerSecond ?? 0, 10_000_000, accuracy: 1)
+        // The cable is pulled: 30 seconds of Reconnecting…, no bytes.
+        phase = TransferCenter.advance(from: phase, to: .reconnecting, rate: &rate, bytes: 40_000_000, now: 5)
+        rate.reset(bytes: 40_000_000, now: 34)
+        // Bytes flow again over Wi-Fi at 10 MB/s: the speed isn't dragged down by the pause.
+        phase = TransferCenter.advance(from: phase, to: .transferring(.wifi), rate: &rate, bytes: 40_000_000, now: 35)
+        XCTAssertNil(rate.bytesPerSecond, "measured afresh after Reconnecting…")
+        for second in 1...3 {
+            rate.observe(bytes: 40_000_000 + Int64(second) * 10_000_000, now: 35 + TimeInterval(second))
+        }
+        XCTAssertEqual(rate.bytesPerSecond ?? 0, 10_000_000, accuracy: 1)
+        let eta = rate.remaining(bytes: 70_000_000, total: 100_000_000) ?? 0
+        XCTAssertEqual(eta, 3, accuracy: 0.5)
+        XCTAssertEqual(phase, .transferring(.wifi))
+    }
+
+    func testTheMeterSaysVerifyingToItsParent() {
+        let parent = TransferMeter()
+        let child = TransferMeter(parent: parent)
+        child.setVerifying(true)
+        XCTAssertTrue(parent.isVerifying)
+        child.setVerifying(false)
+        XCTAssertFalse(parent.isVerifying)
+    }
+
+    // MARK: Notifications
+
+    private final class FakeCenter: TransferNotificationCenter {
+        var allowed = true
+        var asked = 0
+        var posted: [TransferNotificationContent] = []
+        func requestAuthorization() async -> Bool { asked += 1; return allowed }
+        func isAuthorized() async -> Bool { allowed }
+        func post(identifier: String, content: TransferNotificationContent) async { posted.append(content) }
+    }
+
+    private func settle() async {
+        for _ in 0..<10 { await Task.yield() }
+    }
+
+    func testNotificationsCarryNoNamesAndNeverPostInTheApp() async {
+        let center = FakeCenter()
+        let defaults = UserDefaults(suiteName: "B75-notify-" + UUID().uuidString)!
+        var foreground = true
+        let notifications = TransferNotifications(center: center, defaults: defaults, inForeground: { foreground })
+
+        notifications.transferEnded(.done, move: false, finished: 3, count: 3, bytes: 1_000_000)
+        await settle()
+        XCTAssertTrue(center.posted.isEmpty, "nothing is posted while NewExplorer is open")
+
+        foreground = false
+        notifications.transferEnded(.done, move: true, finished: 3, count: 3, bytes: 1_000_000)
+        notifications.transferEnded(.cancelled, move: false, finished: 1, count: 3, bytes: 10)
+        await settle()
+        XCTAssertEqual(center.posted.count, 1, "a cancel the person made isn't posted")
+        XCTAssertEqual(center.posted.first?.title, "Move finished")
+
+        center.allowed = false
+        notifications.transferEnded(.failed, move: false, finished: 1, count: 3, bytes: 10)
+        await settle()
+        XCTAssertEqual(center.posted.count, 1, "a refused permission posts nothing")
+
+        let outcomes: [TransferNotificationOutcome] = [.done, .failed, .uncertain, .backgroundStopped, .backgroundPaused]
+        for outcome in outcomes {
+            for move in [false, true] {
+                let content = TransferNotifications.content(outcome, move: move, finished: 1, count: 2, bytes: 5_000)
+                let text = (content?.title ?? "") + " " + (content?.body ?? "")
+                XCTAssertNotNil(content)
+                for leak in ["/", "\\", ".jpg", "Holiday", "DESKTOP", "192.168", "smb:", "sftp:"] {
+                    XCTAssertFalse(text.contains(leak), "\(outcome) shows \(leak)")
+                }
+            }
+        }
+    }
+
+    func testPermissionIsAskedOnceOnlyAfterAFewSecondsInTheApp() async {
+        let center = FakeCenter()
+        let defaults = UserDefaults(suiteName: "B75-ask-" + UUID().uuidString)!
+        var foreground = false
+        let notifications = TransferNotifications(center: center, defaults: defaults, inForeground: { foreground })
+        notifications.transferRunning(for: 10)
+        await settle()
+        XCTAssertEqual(center.asked, 0, "never asked from the background")
+        foreground = true
+        notifications.transferRunning(for: 1)
+        await settle()
+        XCTAssertEqual(center.asked, 0, "a short transfer doesn't ask")
+        notifications.transferRunning(for: 4)
+        notifications.transferRunning(for: 5)
+        await settle()
+        XCTAssertEqual(center.asked, 1)
+        let again = TransferNotifications(center: center, defaults: defaults, inForeground: { true })
+        again.transferRunning(for: 60)
+        await settle()
+        XCTAssertEqual(center.asked, 1, "asked once, ever")
+    }
+
+    func testHowAFinishedTransferIsTold() {
+        var report = TransferCenter.Report()
+        XCTAssertEqual(TransferCenter.notificationOutcome(report, stoppedBy: nil), .done)
+        report.cancelled = true
+        XCTAssertEqual(TransferCenter.notificationOutcome(report, stoppedBy: .user), .cancelled)
+        XCTAssertEqual(TransferCenter.notificationOutcome(report, stoppedBy: .system), .backgroundStopped)
+        report = TransferCenter.Report()
+        report.failure = "x"
+        XCTAssertEqual(TransferCenter.notificationOutcome(report, stoppedBy: nil), .failed)
+        report.uncertain = true
+        XCTAssertEqual(TransferCenter.notificationOutcome(report, stoppedBy: nil), .uncertain)
+    }
+
+    // MARK: Background diagnostics
+
+    func testABuildThatCantAskForAContinuedTaskSaysSo() async throws {
+        let background = BackgroundTransfer(identifierPrefix: nil, useGracePeriod: false)
+        var told = 0
+        background.begin(title: "Copying…", onExpire: {}, onGraceEnd: { told += 1 })
+        XCTAssertFalse(background.isHoldingTask)
+        // With no continued task, the end of the grace period is told once.
+        background.graceRanOut()
+        background.graceRanOut()
+        XCTAssertEqual(told, 1)
+        background.end(success: true)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let records = String(decoding: try await NXDiagnostics.shared.records(), as: UTF8.self)
+        XCTAssertTrue(records.contains("\"stage\":\"background_unavailable\""))
+        XCTAssertTrue(records.contains("\"stage\":\"background_expired\""))
+    }
+}

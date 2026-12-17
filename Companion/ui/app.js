@@ -449,7 +449,9 @@ const trTpl = [...trSec.children].slice(1).map(r => r.outerHTML);
 const TRM = new Map(); // key -> row
 const FILE_KINDS = new Set(["copy", "move", "extract", "dupes"]);
 function groupOf(t) { if (t.src === "job" && (FILE_KINDS.has(t.kind) || (t.kind === "zip" && !/iPhone/.test(t.label)))) return "file"; return "tr"; }
-function normState(s) { return s === "preparing" || s === "copying" ? "running" : s; }
+// Build 75 (NX075-08): the phases of a running save are all "running"; the phase itself is shown in the row.
+const PHASES = { preparing: "Preparing…", reconnecting: "Reconnecting…", verifying: "Verifying…" };
+function normState(s) { return s === "preparing" || s === "copying" || s === "reconnecting" || s === "verifying" ? "running" : s; }
 const ACTIVE = new Set(["running", "paused", "conflict"]);
 function trTitle(t) {
   if (t.src === "job") return t.label || t.name;
@@ -465,6 +467,7 @@ function statText(t) {
   if (t.state === "failed") return "Failed" + (t.error ? " · " + t.error : "");
   if (t.state === "cancelled") return "Cancelled";
   const parts = [];
+  if (PHASES[t.phase]) parts.push(PHASES[t.phase]);
   if (t.count > 3 && t.src === "job") parts.push(`${Math.max(0, t.index - 1)} of ${t.count}`); else if (t.total > 0) parts.push(p + "%");
   if (t.speed > 0) { parts.push(fmtSpeed(t.speed)); if (t.total > t.bytes) { const s = Math.round((t.total - t.bytes) / t.speed); parts.push(s < 60 ? `${Math.max(1, s)} s left` : `${Math.round(s / 60)} min left`); } }
   return parts.join(" · ") || "Starting…";
@@ -574,8 +577,8 @@ async function pollTransfers() {
   try {
     const [j, s, p] = await Promise.all([api("/_nx_ui/jobs"), api("/_nx_ui/transfer").catch(() => null), api("/_nx_ui/phone-transfers").catch(() => [])]);
     for (const x of j.jobs || []) list.push({ key: "j" + x.id, src: "job", id: x.id, kind: x.kind, label: x.label, name: x.name, index: x.index, count: x.count, bytes: x.bytes, total: x.total, speed: x.speed, state: x.state, error: x.error, result: x.result, conflict: x.conflict });
-    if (s && s.id && s.state !== "idle") list.push({ key: "s" + s.id, src: "save", id: s.id, kind: "save", name: s.name, index: s.index, count: s.count, bytes: s.bytes, total: s.total || 0, speed: s.speed, state: normState(s.state) });
-    for (const x of Array.isArray(p) ? p : []) list.push({ key: "p" + x.id, src: "phone", id: x.id, kind: "phone", name: x.name, direction: x.direction, index: x.index, count: x.count, bytes: x.bytes, total: x.total || 0, speed: x.speed, state: normState(x.state) });
+    if (s && s.id && s.state !== "idle") list.push({ key: "s" + s.id, src: "save", id: s.id, kind: "save", name: s.name, index: s.index, count: s.count, bytes: s.bytes, total: s.total || 0, speed: s.speed, phase: s.state, state: normState(s.state) });
+    for (const x of Array.isArray(p) ? p : []) list.push({ key: "p" + x.id, src: "phone", id: x.id, kind: "phone", name: x.name, direction: x.direction, index: x.index, count: x.count, bytes: x.bytes, total: x.total || 0, speed: x.speed, phase: x.state, state: normState(x.state) });
     ingest(list);
   } catch (e) {}
   const busy = list.some(t => ACTIVE.has(t.state)); if (busy) lastActive = Date.now();

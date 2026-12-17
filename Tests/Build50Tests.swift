@@ -153,4 +153,43 @@ final class Build50Tests: XCTestCase {
         XCTAssertTrue(states.withLock { seen.value.contains { if case .ready = $0 { return true } else { return false } } })
         link.stop()
     }
+
+    /// Build 75 (NX075-08, F-14): in the background with nothing to send, no connection waits at the PC and
+    /// none is opened again; back in the app, every lane opens again.
+    func testAPausedLinkClosesItsWaitingConnectionsAndOpensThemAgainOnResume() throws {
+        let opened = NSLock()
+        let count = Box(0)
+        let pc = try LoopbackListener { conn in
+            receive(conn, until: Data("\r\n\r\n".utf8)) { _ in
+                opened.withLock { count.value += 1 }
+                conn.send(content: Data("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".utf8), completion: .contentProcessed { _ in })
+            }
+        }
+        try pc.start()
+        var lanTarget = PhoneWiFiLinkTarget(host: "127.0.0.1", port: pc.port, token: "TOKEN-1",
+                                            pinnedSHA256: "", pcName: "TEST-PC")
+        lanTarget.plainLoopbackForTests = true
+        let link = PhoneWiFiLink(target: lanTarget, identity: identity, localPort: 9, slots: 2) { _ in }
+        link.start()
+        func waitUntil(_ condition: () -> Bool) {
+            let deadline = Date().addingTimeInterval(5)
+            while !condition(), Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
+        }
+        waitUntil { link.waitingCount() == 2 }
+        XCTAssertEqual(link.waitingCount(), 2)
+
+        link.pause()
+        waitUntil { link.waitingCount() == 0 }
+        XCTAssertTrue(link.isPaused())
+        XCTAssertEqual(link.waitingCount(), 0, "no connection waits at the PC while paused")
+        let before = opened.withLock { count.value }
+        Thread.sleep(forTimeInterval: 1)
+        XCTAssertEqual(opened.withLock { count.value }, before, "a paused link doesn't reconnect")
+
+        link.resume()
+        waitUntil { link.waitingCount() == 2 }
+        XCTAssertFalse(link.isPaused())
+        XCTAssertEqual(link.waitingCount(), 2, "both lanes open again on resume")
+        link.stop()
+    }
 }

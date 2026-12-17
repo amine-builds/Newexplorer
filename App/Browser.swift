@@ -1045,9 +1045,20 @@ struct ExplorerView: View {
         .tint(Seaglass.accent)
         .modifier(BackgroundPhotoPicker(isPresented: $choosingBackground))
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background { expireUndo() }
-            // Build 58: back in the app, the link to a trusted PC starts again by itself.
-            if phase == .active { usbBridge.startTrustedLinkIfPossible() }
+            if phase == .background {
+                expireUndo()
+                // Build 75 (NX075-08, F-14): with nothing copying, the idle Wi-Fi link pauses in the background.
+                usbBridge.enterBackground(busy: transfers.running || working)
+            }
+            if phase == .active {
+                usbBridge.enterForeground()
+                // Build 58: back in the app, the link to a trusted PC starts again by itself.
+                usbBridge.startTrustedLinkIfPossible()
+            }
+        }
+        .onChange(of: transfers.running) { _, isRunning in
+            // Build 75 (NX075-08): a copy that ends in the background lets the idle link pause then.
+            if !isRunning, usbBridge.inBackground { usbBridge.enterBackground(busy: working) }
         }
         .onChange(of: working) { _, isWorking in
             if isWorking {

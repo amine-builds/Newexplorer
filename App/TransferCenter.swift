@@ -171,6 +171,35 @@ private final class CompanionProgressReporter {
     }
 }
 
+/// Build 75 (NX075-08): what a running transfer is doing, shown before the speed and time left.
+enum TransferPhase: Equatable {
+    case preparing
+    case transferring(CompanionLink?)
+    case reconnecting
+    case verifying
+
+    var text: String {
+        switch self {
+        case .preparing: return "Preparing…"
+        case .transferring(.usb?): return "Transferring (USB)"
+        case .transferring(.wifi?): return "Transferring (Wi-Fi)"
+        case .transferring(nil): return "Transferring"
+        case .reconnecting: return "Reconnecting…"
+        case .verifying: return "Verifying…"
+        }
+    }
+
+    /// Bytes start flowing again after these, so the speed is measured afresh.
+    var restartsRate: Bool { self == .preparing || self == .reconnecting }
+
+    static func of(bytes: Int64, reconnecting: Bool, verifying: Bool, link: CompanionLink?) -> TransferPhase {
+        if reconnecting { return .reconnecting }
+        if verifying { return .verifying }
+        if bytes <= 0 { return .preparing }
+        return .transferring(link)
+    }
+}
+
 @MainActor
 final class TransferCenter: ObservableObject {
     private let logger = Logger(subsystem: "NewExplorer", category: "Transfer")
@@ -195,6 +224,8 @@ final class TransferCenter: ObservableObject {
         var cancelled = false
         var stopped = false
         var failure: String?
+        /// Build 75 (NX075-08): the last item may or may not have been written (TransferUncertain).
+        var uncertain = false
         var bytes: Int64 = 0
         var elapsed: TimeInterval = 0
 
@@ -268,6 +299,17 @@ final class TransferCenter: ObservableObject {
     private var diagnosticID = ""
     private var lastSample: TimeInterval = 0
     private var companionProgress: CompanionProgressReporter?
+    /// Build 75 (NX075-08): the phase last shown, the route the bytes take and how the transfer was stopped.
+    private(set) var phase: TransferPhase = .preparing
+    private var routeLink: @MainActor () -> CompanionLink? = { nil }
+    private var startedAt: TimeInterval = 0
+    private var stoppedBy: CancelOrigin?
+    private var notifyProgress = (finished: 0, count: 0)
+    private let notifications: TransferNotifications
+
+    init(notifications: TransferNotifications? = nil) {
+        self.notifications = notifications ?? .shared
+    }
 
     // homes gives the folder of items found by a search inside subfolders; other items come from origin.
     func start(_ items: [Entry], from origin: Location, homes: [String: Location] = [:], to destination: Location, move: Bool,
@@ -304,13 +346,21 @@ final class TransferCenter: ObservableObject {
         title = "\(verb)…"
         detail = ""
         fraction = nil
-        timing = "Calculating size…"
+        timing = TransferPhase.preparing.text
+        phase = .preparing
+        stoppedBy = nil
+        notifyProgress = (0, items.count)
+        routeLink = Self.routeLink(origin: origin, destination: destination)
         rate = TransferRate()
         let meter = self.meter
         companionProgress = CompanionProgressReporter(origin: origin, homes: homes, destination: destination)
         companionProgress?.submit(name: items[0].name, index: 1, count: items.count, bytes: 0, total: nil, speed: nil, state: "preparing", force: true)
         // Keeps going outside the app; Stop in the system's progress view cancels like the Cancel button.
-        BackgroundTransfer.shared.begin(title: title) { [weak self] in self?.cancel(origin: .system) }
+        BackgroundTransfer.shared.begin(title: title, onExpire: { [weak self] in self?.cancel(origin: .system) },
+                                        onGraceEnd: { [weak self] in
+            guard let self, self.running else { return }
+            self.notifications.backgroundTimeEnded(finished: self.notifyProgress.finished, count: self.notifyProgress.count)
+        })
         TransferLiveActivity.shared.begin(verb: verb, title: items.count == 1 ? "\(verb) \(items[0].name)" : "\(verb) \(items.count) items")
         activeTask = Task {
             defer { ScreenWakeLock.shared.release(wakeToken) }
@@ -336,6 +386,7 @@ final class TransferCenter: ObservableObject {
                 self.total = max(self.meter.bytes, self.finishedBytes + rest)
             }
             let startedAt = ProcessInfo.processInfo.systemUptime
+            self.startedAt = startedAt
             rate.reset(bytes: meter.bytes, now: startedAt)
             let ticker = Task { [weak self] in
                 while !Task.isCancelled {
@@ -350,6 +401,7 @@ final class TransferCenter: ObservableObject {
                 let before = meter.bytes
                 finishedBytes = before
                 position = index
+                meter.setVerifying(false)
                 showProgress()
                 let more = index < items.count - 1
                 let place = destination.title
@@ -371,6 +423,7 @@ final class TransferCenter: ObservableObject {
                     if moved { report.done += 1 }
                     else { report.skipped += 1 }
                     report.finished = index + 1
+                    notifyProgress.finished = index + 1
                     // Skipped items and metadata-only moves do not contribute transferred bytes.
                     // Remove their untransferred planned bytes from the remaining work.
                     if let planned = plannedSizes?[index], let known = total {
@@ -383,7 +436,8 @@ final class TransferCenter: ObservableObject {
                 } catch {
                     NXDiagnostics.shared.event("transfer_error", id: operation, bytes: meter.bytes, total: total ?? -1,
                                                item: index + 1, code: (error as NSError).code)
-                    if error is TransferUncertain || error is ReplaceRefused { report.failure = error.localizedDescription }
+                    if error is TransferUncertain { report.failure = error.localizedDescription; report.uncertain = true }
+                    else if error is ReplaceRefused { report.failure = error.localizedDescription }
                     else if meter.isCancelled || error is CancellationError { report.cancelled = true }
                     else { report.failure = error.localizedDescription }
                     break
@@ -408,6 +462,8 @@ final class TransferCenter: ObservableObject {
             companionProgress = nil
             running = false
             timing = ""
+            notifications.transferEnded(Self.notificationOutcome(report, stoppedBy: stoppedBy), move: move,
+                                        finished: report.finished, count: items.count, bytes: report.bytes)
             finished(report)
             if !running && !waiting.isEmpty { waiting.removeFirst().begin() }
             if !running {
@@ -425,6 +481,11 @@ final class TransferCenter: ObservableObject {
     func cancel(origin: CancelOrigin = .user) {
         guard running else { return }
         NXDiagnostics.shared.event("cancel_requested", id: diagnosticID, bytes: meter.bytes, total: total ?? -1)
+        if stoppedBy == nil { stoppedBy = origin }
+        if origin == .system {
+            // Build 75 (NX075-08): iOS (or the Stop button outside the app) ended the transfer.
+            NXDiagnostics.shared.event("background_expired", id: diagnosticID, bytes: meter.bytes, total: total ?? -1, code: 3)
+        }
         logger.notice("Cancellation requested: \(origin.rawValue, privacy: .public)")
         if origin == .system {
             // Do not immediately start more background work after the OS stopped this job.
@@ -519,24 +580,21 @@ final class TransferCenter: ObservableObject {
             timing = "Waiting for your choice"
         } else if meter.isCancelled {
             timing = "Cancelling…"
-        } else if meter.isReconnecting {
-            // Build 75 (NX075-05): the cable or Wi-Fi went away; Cancel still works while it waits.
-            rate.reset(bytes: bytes, now: now)
-            timing = "Reconnecting…"
         } else {
-            rate.observe(bytes: bytes, now: now)
-            if let total, total > 0, bytes >= total {
-                timing = "Finishing…"
-            } else if rate.stalled {
-                timing = "Waiting for data…"
-            } else if let speed = rate.bytesPerSecond {
-                timing = TransferRate.speedText(speed)
-                if let eta = rate.remaining(bytes: bytes, total: total) {
-                    timing += " · " + TransferRate.etaText(eta) + " remaining"
-                }
+            // Build 75 (NX075-08): Preparing…, Transferring (USB / Wi-Fi), Reconnecting… or Verifying….
+            let next = TransferPhase.of(bytes: bytes, reconnecting: meter.isReconnecting,
+                                        verifying: meter.isVerifying, link: routeLink())
+            phase = Self.advance(from: phase, to: next, rate: &rate, bytes: bytes, now: now)
+            if case .transferring = phase {
+                timing = phase.text + " · " + Self.speedLine(rate: &rate, bytes: bytes, total: total, now: now)
             } else {
-                timing = "Measuring speed…"
+                // Build 75 (NX075-05): the cable or Wi-Fi went away; Cancel still works while it waits.
+                if phase == .reconnecting { rate.reset(bytes: bytes, now: now) }
+                timing = phase.text
             }
+        }
+        if running, now - startedAt > TransferNotifications.askAfter {
+            notifications.transferRunning(for: now - startedAt)
         }
         let size = { (value: Int64) in ByteCountFormatter.string(fromByteCount: value, countStyle: .file) }
         if let total, total > 0 {
@@ -551,6 +609,45 @@ final class TransferCenter: ObservableObject {
         BackgroundTransfer.shared.update(title: title, subtitle: [detail, timing].filter { !$0.isEmpty }.joined(separator: " · "),
                                          fraction: fraction)
         TransferLiveActivity.shared.update(title: title, detail: detail, timing: timing, fraction: fraction)
+    }
+
+    /// Build 75 (NX075-08): leaving Preparing… or Reconnecting… starts the speed afresh, so the time left
+    /// isn't pulled down by the wait.
+    static func advance(from old: TransferPhase, to new: TransferPhase, rate: inout TransferRate,
+                        bytes: Int64, now: TimeInterval) -> TransferPhase {
+        if old.restartsRate, case .transferring = new { rate.reset(bytes: bytes, now: now) }
+        return new
+    }
+
+    /// The speed and the time left while bytes flow.
+    static func speedLine(rate: inout TransferRate, bytes: Int64, total: Int64?, now: TimeInterval) -> String {
+        rate.observe(bytes: bytes, now: now)
+        if let total, total > 0, bytes >= total { return "Finishing…" }
+        if rate.stalled { return "Waiting for data…" }
+        guard let speed = rate.bytesPerSecond else { return "Measuring speed…" }
+        var line = TransferRate.speedText(speed)
+        if let eta = rate.remaining(bytes: bytes, total: total) {
+            line += " · " + TransferRate.etaText(eta) + " remaining"
+        }
+        return line
+    }
+
+    /// The route of a transfer with a Companion PC at one end: the cable or Wi-Fi, as it is now.
+    static func routeLink(origin: Location, destination: Location) -> @MainActor () -> CompanionLink? {
+        for place in [destination, origin] {
+            if case let .webdav(session, _) = place, session.capabilities.isCompanion {
+                return { [weak session] in session?.activeLink }
+            }
+        }
+        return { nil }
+    }
+
+    /// Build 75 (NX075-08): how a finished transfer is told outside the app.
+    static func notificationOutcome(_ report: Report, stoppedBy: CancelOrigin?) -> TransferNotificationOutcome {
+        if report.cancelled || report.stopped { return stoppedBy == .system ? .backgroundStopped : .cancelled }
+        if report.uncertain { return .uncertain }
+        if report.failure != nil { return .failed }
+        return .done
     }
 }
 

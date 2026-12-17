@@ -732,7 +732,19 @@ struct USBPCTransferSnapshot: Sendable, Equatable {
     let state: String
     let direction: String
 
-    var active: Bool { state == "preparing" || state == "copying" }
+    /// Build 75 (NX075-08): "reconnecting" and "verifying" are running phases too.
+    var active: Bool { Self.runningStates.contains(state) }
+    nonisolated static let runningStates: Set<String> = ["preparing", "copying", "reconnecting", "verifying"]
+
+    /// Build 75 (NX075-08): the phase the bar shows, or nil while bytes are being copied.
+    var phaseText: String? {
+        switch state {
+        case "preparing": return "Preparing…"
+        case "reconnecting": return "Reconnecting…"
+        case "verifying": return "Verifying…"
+        default: return nil
+        }
+    }
     var fraction: Double? {
         guard let total, total > 0 else { return nil }
         return min(1, max(0, Double(bytes) / Double(total)))
@@ -745,7 +757,7 @@ struct USBPCTransferSnapshot: Sendable, Equatable {
               let count = query["count"].flatMap(Int.init), index > 0, index <= count,
               let bytes = query["bytes"].flatMap(Int64.init), bytes >= 0,
               let speed = query["speed"].flatMap(Int64.init), speed >= 0,
-              let state = query["state"], ["preparing", "copying", "done", "failed", "cancelled"].contains(state)
+              let state = query["state"], Self.runningStates.union(["done", "failed", "cancelled"]).contains(state)
         else { return nil }
         self.id = id
         self.started = started
@@ -781,7 +793,8 @@ struct USBPCTransferBar: View {
             let total = snapshot.total.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "—"
             let percent = snapshot.fraction.map { String(format: " · %.0f%%", $0 * 100) } ?? ""
             let speed = String(format: " · %.2f MB/s", Double(snapshot.speed) / 1_000_000)
-            Text("\(snapshot.index)/\(snapshot.count) · \(bytes) / \(total)" + percent + (snapshot.active ? speed : " · " + snapshot.state.capitalized))
+            let live = snapshot.phaseText.map { " · " + $0 } ?? speed
+            Text("\(snapshot.index)/\(snapshot.count) · \(bytes) / \(total)" + percent + (snapshot.active ? live : " · " + snapshot.state.capitalized))
                 .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
         }
         .padding(.horizontal, 12).padding(.vertical, 6)
@@ -821,7 +834,7 @@ private final class USBIncomingUpload: @unchecked Sendable {
     var isCancelled: Bool { lock.withLock { cancelled } }
     func cancel() -> Bool {
         lock.withLock {
-            guard state == "copying" else { return false }
+            guard state == "copying" || state == "verifying" else { return false }
             cancelled = true
             return true
         }
@@ -848,6 +861,10 @@ private final class USBIncomingUpload: @unchecked Sendable {
     }
     func finish(success: Bool) {
         lock.withLock { state = success ? "done" : cancelled ? "cancelled" : "failed" }
+    }
+    /// Build 75 (NX075-08): every byte has arrived; the copy is being written to disk and checked.
+    func verifying() {
+        lock.withLock { if state == "copying" { state = "verifying" } }
     }
 }
 
@@ -1900,6 +1917,10 @@ private final class USBHTTPServer: @unchecked Sendable {
                 if let upload, upload.advance(count) { onTransferStatus(upload.snapshot()) }
                 return upload?.isCancelled != true
             })
+            if writeOk, let upload {
+                upload.verifying()
+                onTransferStatus(upload.snapshot())
+            }
             let syncOk = Darwin.fsync(outFD) == 0
             if !syncOk { NXDiagnostics.shared.event("receive_sync_failed", id: operation, code: Int(errno)) }
             Darwin.close(outFD)
@@ -2839,6 +2860,26 @@ private final class USBOnceFlag: @unchecked Sendable {
 
 // MARK: - USB Bridge Service Singleton (Coordinates Both Directions + ScreenWakeLock)
 
+/// Build 75 (NX075-08): holds one screen wake token while a copy runs and none otherwise.
+@MainActor
+final class TransferWakeHolder {
+    private let lock: ScreenWakeLock
+    private var token: UUID?
+
+    init(lock: ScreenWakeLock) { self.lock = lock }
+
+    var isHolding: Bool { token != nil }
+
+    func update(active: Bool) {
+        if active, token == nil {
+            token = lock.acquire()
+        } else if !active, let held = token {
+            lock.release(held)
+            token = nil
+        }
+    }
+}
+
 @MainActor
 final class USBBridgeService: ObservableObject {
     static let shared = USBBridgeService()
@@ -2862,7 +2903,10 @@ final class USBBridgeService: ObservableObject {
     @Published private(set) var peerCanSelfUpdate = false
     @Published private(set) var companionUpdateBusy = false
     @Published private(set) var companionUpdateMessage: String?
-    @Published private(set) var pcTransfer: USBPCTransferSnapshot?
+    @Published private(set) var pcTransfer: USBPCTransferSnapshot? {
+        // Build 75 (NX075-08): the screen stays awake only while the PC is copying to or from this iPhone.
+        didSet { transferWake.update(active: pcTransfer?.active == true) }
+    }
     private var pcTransferExpiry: Task<Void, Never>?
     /// The Wi-Fi link to the PC (to a trusted PC), while it runs.
     @Published private(set) var wifiLinkState: PhoneWiFiLinkState = .off
@@ -2871,10 +2915,22 @@ final class USBBridgeService: ObservableObject {
 
     private var httpServer: USBHTTPServer?
     private var reverseTunnel: USBReverseTunnel?
-    private var wakeToken: UUID?
+    private let transferWake: TransferWakeHolder
+    /// Build 75 (NX075-08): the app is in the background, so an idle Wi-Fi link stays paused.
+    private(set) var inBackground = false
     private var generation: UInt64 = 0
     private var httpGeneration: UInt64 = 0
     private var paneProvider: @MainActor () -> [USBPaneFolderSnapshot] = { [] }
+
+    /// Build 75 (NX075-08): tests pass their own wake lock, so the real screen is never touched.
+    init(wakeLock: ScreenWakeLock? = nil) {
+        transferWake = TransferWakeHolder(lock: wakeLock ?? .shared)
+    }
+
+    /// Build 75 (NX075-08): for tests, takes a PC copy's progress report as the local server would.
+    func receiveTransferStatusForTests(_ snapshot: USBPCTransferSnapshot?) {
+        pcTransfer = snapshot
+    }
 
     var formattedPin: String {
         guard pairingPin.count == 6 else { return pairingPin }
@@ -2930,8 +2986,8 @@ final class USBBridgeService: ObservableObject {
         pairingPin = pin
         pinRotatedAfterWrongTries = false
         iphonePort = http.port
-        // The screen stays awake while the PC can reach this iPhone, over the cable or Wi-Fi.
-        wakeToken = ScreenWakeLock.shared.acquire()
+        // Build 75 (NX075-08): no wake token here any more. An idle link lets the screen lock as usual;
+        // `pcTransfer` holds one only while a copy runs.
     }
 
     /// Stops the local server once neither the cable nor Wi-Fi needs it.
@@ -2940,10 +2996,6 @@ final class USBBridgeService: ObservableObject {
         httpGeneration &+= 1
         httpServer?.stop()
         httpServer = nil
-        if let token = wakeToken {
-            ScreenWakeLock.shared.release(token)
-            wakeToken = nil
-        }
         iphonePort = 0
         pinRotatedAfterWrongTries = false
         pcTransferExpiry?.cancel()
@@ -3033,7 +3085,25 @@ final class USBBridgeService: ObservableObject {
         wifiLinkPCName = target.pcName
         wifiLinkState = .connecting
         link.start()
+        if inBackground && pcTransfer?.active != true { link.pause() }
     }
+
+    /// Build 75 (NX075-08, F-14): in the background with nothing copying, the Wi-Fi link stops keeping
+    /// connections open to the PC, so iOS isn't asked to reconnect again and again.
+    func enterBackground(busy: Bool) {
+        inBackground = true
+        guard !busy, pcTransfer?.active != true else { return }
+        wifiLink?.pause()
+    }
+
+    /// Build 75 (NX075-08): back in the app, the Wi-Fi link opens its connections again at once.
+    func enterForeground() {
+        inBackground = false
+        wifiLink?.resume()
+    }
+
+    /// Build 75 (NX075-08): for tests, the number of wake tokens this service holds.
+    var holdsWakeToken: Bool { transferWake.isHolding }
 
     /// Build 58: when a trusted PC is saved, the link to it starts by itself (app start, back to
     /// the app, trust turned on), only while this iPhone is on Wi-Fi. A PC that isn't trusted

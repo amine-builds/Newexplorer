@@ -41,7 +41,7 @@ final class TransferLiveActivity {
         guard activity == nil, !BackgroundTransfer.shared.isHoldingTask,
               ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         pacer = LiveActivityPacer()
-        let state = TransferActivityAttributes.ContentState(title: title, detail: "", timing: "Calculating size…", fraction: nil, outcome: nil)
+        let state = TransferActivityAttributes.ContentState(title: title, detail: "", timing: TransferPhase.preparing.text, fraction: nil, outcome: nil)
         _ = pacer.shouldSend(state, now: ProcessInfo.processInfo.systemUptime)
         do {
             activity = try Activity.request(attributes: TransferActivityAttributes(verb: verb),
