@@ -2289,6 +2289,8 @@ fn handle_save_from_iphone(
         let mut sampled = Instant::now();
         let mut opened_once = false;
         let mut copy_res: io::Result<()> = Err(io::Error::other("no answer"));
+        let mut open_failed: Option<String> = None;
+        let mut cancelled_on_route = false;
         for attempt in 1..=4u32 {
             if progress.lock().unwrap().cancel {
                 copy_res = Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
@@ -2299,9 +2301,20 @@ fn handle_save_from_iphone(
             let (mut upstream, meta) = match router.open().and_then(|s| get_over(cfg, s, pin, &target, &headers, IPHONE_ANSWER_WAIT)) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    if !opened_once || e.contains("HTTP 4") {
-                        let _ = fs::remove_file(&stage_path);
-                        return write_resp(writer, 502, "Bad Gateway", "text/plain; charset=utf-8", e.as_bytes(), &[]);
+                    // Build 75 review (MED-07): a Cancel while the route is found is a cancel (409), and
+                    // the staged file is closed before it is removed (below), which Windows needs.
+                    match save_open_failed(&e, progress.lock().unwrap().cancel, opened_once) {
+                        SaveOpen::Cancelled => {
+                            cancelled_on_route = true;
+                            copy_res = Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+                            break;
+                        }
+                        SaveOpen::Fail => {
+                            open_failed = Some(e.clone());
+                            copy_res = Err(io::Error::other(e));
+                            break;
+                        }
+                        SaveOpen::Retry => {}
                     }
                     copy_res = Err(io::Error::other(e));
                     thread::sleep(Duration::from_millis(400));
@@ -2402,9 +2415,12 @@ fn handle_save_from_iphone(
         if let Err(e) = copy_res {
             crate::nxlog::event("save_error",&operation,serde_json::json!({"os":e.raw_os_error(),"kind":format!("{:?}",e.kind())}));
             let _ = fs::remove_file(&stage_path);
-            if progress.lock().unwrap().cancel {
+            if progress.lock().unwrap().cancel || cancelled_on_route {
                 timing.outcome = "cancelled";
                 return write_resp(writer, 409, "Conflict", "text/plain", b"Save to PC cancelled.", &[]);
+            }
+            if let Some(why) = open_failed {
+                return write_resp(writer, 502, "Bad Gateway", "text/plain; charset=utf-8", why.as_bytes(), &[]);
             }
             return write_resp(
                 writer,
@@ -2462,6 +2478,28 @@ fn handle_save_from_iphone(
         json.as_bytes(),
         &[],
     )
+}
+
+/// Build 75 review (MED-07): what a Save to PC does when the iPhone could not be asked for the file.
+/// Every outcome leaves the loop the same way, so the staged file is closed before it is removed.
+#[derive(Debug, PartialEq)]
+enum SaveOpen {
+    /// The person pressed Cancel (also while the route was being found): answered 409, not 502.
+    Cancelled,
+    /// Never reached, or the iPhone refused: answered 502 with the reason.
+    Fail,
+    /// Reached before; try again from the byte where it stopped.
+    Retry,
+}
+
+fn save_open_failed(e: &str, cancel: bool, opened_once: bool) -> SaveOpen {
+    if cancel || e == SEND_CANCELLED {
+        SaveOpen::Cancelled
+    } else if !opened_once || e.contains("HTTP 4") {
+        SaveOpen::Fail
+    } else {
+        SaveOpen::Retry
+    }
 }
 
 fn zip32(n: u64) -> io::Result<u32> {
@@ -3575,15 +3613,37 @@ impl<'a> IphoneLinkRouter<'a> {
         self.env.connect(link, self.phone_id())
     }
 
-    /// One small request to the bound iPhone.
+    /// One small request to the bound iPhone. Build 75 review (MED-07): a request that can safely be
+    /// asked twice (a look, a folder made, a stop) and broke after its connection opened is asked
+    /// once more on the route the router finds, so a cable pulled mid-request doesn't fail the job.
     fn call(&self, method: &str, target: &str) -> Result<(u16, Vec<u8>), String> {
-        let mut s = self.open()?;
+        let s = self.open()?;
+        let seen = self.now.lock().unwrap_or_else(|p| p.into_inner()).1;
+        match self.ask(s, method, target) {
+            Ok(answer) => Ok(answer),
+            Err(e) if !self.switchable || !Self::idempotent(method, target) || (self.cancelled)() => Err(e),
+            Err(_) => {
+                self.reroute(seen)?;
+                let s = self.open()?;
+                self.ask(s, method, target)
+            }
+        }
+    }
+
+    fn ask(&self, mut s: UsbStream, method: &str, target: &str) -> Result<(u16, Vec<u8>), String> {
         let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
         let _ = s.set_write_timeout(Some(Duration::from_secs(60)));
         let pin = &self.pin;
         let req = format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-NX-Pin: {pin}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
         read_iphone_answer(BufReader::new(s))
+    }
+
+    /// Requests that change nothing when asked twice.
+    fn idempotent(method: &str, target: &str) -> bool {
+        method == "GET"
+            || (method == "POST"
+                && (target.starts_with("/_nx_usb/files/mkdir?") || target.starts_with("/_nx_usb/upload-cancel?")))
     }
 
     /// The same iPhone is on the cable (by the id its ping gave).
@@ -4201,6 +4261,8 @@ mod tests {
         committing_polls: u32,
         /// FIX-06: the first commit never reaches the iPhone (no answer, nothing done).
         lose_first_commit: bool,
+        /// MED-07: the cable comes out while a request for this path is answered by cable.
+        unplug_on: Option<&'static str>,
         /// NX075-05: the cable; requests that come by cable get no answer once it is out.
         cable: Option<Arc<AtomicBool>>,
         /// NX075-05: the cable comes out while the piece after this many is sent.
@@ -4229,6 +4291,13 @@ mod tests {
             let (path, query) = target.split_once('?').unwrap_or((target, ""));
             let q = |k: &str| query.split('&').find_map(|p| p.strip_prefix(&format!("{k}=")).map(str::to_string));
             let mut st = self.state.lock().unwrap();
+            if via_cable && self.unplug_on == Some(path) {
+                if let Some(c) = &self.cable { c.store(false, Ordering::SeqCst); }
+                return None;
+            }
+            if path == "/_nx_usb/files/check" {
+                return Some((200, r#"{"version":""}"#.into()));
+            }
             if path == "/_nx_usb/caps" {
                 return Some(match &self.caps { Some(c) => (200, c.clone()), None => (404, "{}".into()) });
             }
@@ -4565,6 +4634,33 @@ mod tests {
         r.grace = Duration::from_millis(150);
         r.wait = Duration::from_millis(800);
         r
+    }
+
+    /// MED-07 (a): Cancel while the route is being found is a cancel, never a 502.
+    #[test]
+    fn b75r_save_cancelled_while_finding_the_route_is_a_cancel() {
+        assert_eq!(save_open_failed(SEND_CANCELLED, false, false), SaveOpen::Cancelled);
+        assert_eq!(save_open_failed("NewExplorer on the iPhone could not be reached", true, true), SaveOpen::Cancelled);
+        assert_eq!(save_open_failed("NewExplorer on the iPhone could not be reached", false, false), SaveOpen::Fail);
+        assert_eq!(save_open_failed("HTTP 404", false, true), SaveOpen::Fail);
+        assert_eq!(save_open_failed("broken pipe", false, true), SaveOpen::Retry);
+    }
+
+    /// MED-07 (b): the cable comes out while a look at the iPhone is answered; the look is asked again
+    /// over Wi-Fi instead of failing the job. A request that is not safe to repeat is not asked again.
+    #[test]
+    fn b75r_safe_request_broken_mid_way_is_asked_again_on_the_new_route() {
+        let cable = Arc::new(AtomicBool::new(true));
+        let phone = FakePhone { caps: Some(B75_CAPS.into()), cable: Some(cable.clone()), unplug_on: Some("/_nx_usb/files/check"), ..Default::default() };
+        let (_, env) = b75_two_links(phone, None);
+        let never = || false;
+        let r = b75_quick(IphoneLinkRouter::bind(&env, "1234", IphoneLink::Usb(7), &never, ""));
+        let (code, body) = r.call("GET", "/_nx_usb/files/check?root=r&path=%2Fa").unwrap();
+        assert_eq!((code, String::from_utf8_lossy(&body).into_owned()), (200, r#"{"version":""}"#.to_string()));
+        assert_eq!(r.link(), IphoneLink::Wifi);
+        assert!(IphoneLinkRouter::idempotent("POST", "/_nx_usb/files/mkdir?root=r&path=%2Fa"));
+        assert!(!IphoneLinkRouter::idempotent("POST", "/_nx_usb/upload/up1/commit"));
+        assert!(!IphoneLinkRouter::idempotent("PUT", "/_nx_usb/upload?x"));
     }
 
     /// The cable stops answering: after the grace the same iPhone is used over Wi-Fi, and the cable is
