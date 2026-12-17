@@ -120,7 +120,7 @@ jobs:
           failed = {f["testIdentifierString"] for f in result.get("testFailures", [])}
           for test in sorted(failed & reported):
               print("::warning::" + test + " failed in the simulator; it does not block the build.")
-          # Build 74 review: the system Files picker is Apple's; when it stays open in the simulator the
+          # Build 74 review: the system Files picker belongs to iOS. When it stays open in the simulator the
           # test records an expected failure. That is reported on its own, apart from app failures.
           if result.get("expectedFailures", 0):
               print("::notice::System Files picker stayed open in the simulator (expected failure in "

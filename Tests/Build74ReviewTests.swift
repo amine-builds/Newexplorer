@@ -23,13 +23,20 @@ final class Build74ReviewTests: XCTestCase {
         OperationRecovery.shared.checkpoint = nil
     }
 
+    /// The PC's own order: ask the iPhone for the file's version, then replace that version only.
     private func put(_ port: Int, _ pin: String, _ path: String, _ body: String) async throws -> Int {
-        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/_nx_usb/files/upload?root=pane_a&path=\(path)&overwrite=1")!)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        var check = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/_nx_usb/files/check?root=pane_a&path=\(path)")!)
+        check.setValue(pin, forHTTPHeaderField: "X-NX-Pin")
+        let (answer, _) = try await session.data(for: check)
+        let facts = try XCTUnwrap(JSONSerialization.jsonObject(with: answer) as? [String: Any])
+        let version = try XCTUnwrap(facts["version"] as? String)
+        let query = version.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/_nx_usb/files/upload?root=pane_a&path=\(path)&overwrite=1&version=\(query)")!)
         request.httpMethod = "PUT"
         request.setValue(pin, forHTTPHeaderField: "X-NX-Pin")
         request.httpBody = Data(body.utf8)
-        let session = URLSession(configuration: .ephemeral)
-        defer { session.invalidateAndCancel() }
         let (_, response) = try await session.data(for: request)
         return (response as? HTTPURLResponse)?.statusCode ?? 0
     }
