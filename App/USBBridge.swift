@@ -720,6 +720,40 @@ enum USBUploadOutcome {
     }
 }
 
+/// Build 74 (NX074-05): the PC sends the SHA-256 of the file it means to send. The iPhone publishes
+/// the received copy only if it has exactly those bytes; otherwise the copy is discarded.
+enum USBUploadDigest {
+    static let header = "x-nx-sha256"
+
+    /// A digest the PC sent, or nil when it sent none (an older Companion). A malformed one is refused.
+    static func expected(_ value: String?) throws -> String? {
+        guard let value else { return nil }
+        let clean = value.trimmingCharacters(in: .whitespaces).lowercased()
+        guard clean.count == 64, clean.allSatisfy({ $0.isHexDigit }) else { throw ExplorerError("The PC sent a bad file check.") }
+        return clean
+    }
+
+    static func sha256Hex(of url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Nil when the staged copy may be published.
+    static func failure(expected: String?, staged: URL) -> USBUploadOutcome.Failure? {
+        guard let expected else { return nil }
+        guard let actual = try? sha256Hex(of: staged), actual == expected else {
+            return USBUploadOutcome.Failure(status: 422, reason: "Unprocessable Content",
+                                            body: "The file changed or was damaged on the way, so the iPhone kept nothing.")
+        }
+        return nil
+    }
+}
+
 private final class USBHTTPServer: @unchecked Sendable {
     private let uploadLock = NSLock()
     private var uploads: [String: USBIncomingUpload] = [:]
@@ -1325,7 +1359,12 @@ private final class USBHTTPServer: @unchecked Sendable {
             let exists = Files.fm.fileExists(atPath: url.path, isDirectory: &dir)
             let size = (try? Files.fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
             let revision = exists ? try stamp(url) : ""
-            sendJSON(fd: fd, status: 200, object: ["version": revision, "folder": dir.boolValue, "size": size])
+            var answer: [String: Any] = ["version": revision, "folder": dir.boolValue, "size": size]
+            // Build 74: after a lost answer the PC asks whether the file it sent arrived whole.
+            if req.query["digest"] == "1", exists, !dir.boolValue {
+                answer["sha256"] = try USBUploadDigest.sha256Hex(of: url)
+            }
+            sendJSON(fd: fd, status: 200, object: answer)
         } catch { sendText(fd: fd, status: 409, reason: "Conflict", body: error.localizedDescription) }
     }
 
@@ -1526,6 +1565,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                 return
             }
             let approved = existed ? try stamp(destURL) : nil
+            let expectedDigest = try USBUploadDigest.expected(req.header(USBUploadDigest.header))
             let dav = req.path.hasPrefix("/dav/")
             if existed && (!overwrite || (!dav && req.query["version"] != approved)) {
                 sendText(fd: fd, status: 412, reason: "Precondition Failed", body: "Destination file already exists.")
@@ -1549,9 +1589,11 @@ private final class USBHTTPServer: @unchecked Sendable {
             let syncOk = Darwin.fsync(outFD) == 0
             if !syncOk { NXDiagnostics.shared.event("receive_sync_failed", id: operation, code: Int(errno)) }
             Darwin.close(outFD)
-            if let failure = USBUploadOutcome.failure(cancelled: upload?.isCancelled == true, written: writeOk, synced: syncOk) {
+            if let failure = USBUploadOutcome.failure(cancelled: upload?.isCancelled == true, written: writeOk, synced: syncOk)
+                ?? USBUploadDigest.failure(expected: expectedDigest, staged: stageURL) {
                 // Nothing is kept. A cancel from the PC is reported as a cancel, not as a broken upload.
                 try? Files.fm.removeItem(at: stageURL)
+                if failure.status == 422 { NXDiagnostics.shared.event("receive_digest_mismatch", id: operation) }
                 sendText(fd: fd, status: failure.status, reason: failure.reason, body: failure.body)
                 return
             }

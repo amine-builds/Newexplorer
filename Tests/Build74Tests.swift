@@ -226,4 +226,25 @@ final class Build74Tests: XCTestCase {
         XCTAssertNotNil(request.remoteSaveCopy)
         XCTAssertNil(TextEditorRequest(url: URL(fileURLWithPath: "/tmp/a.txt"), keep: nil) {}.remoteSaveCopy)
     }
+
+    // MARK: Safe Send to iPhone (NX074-05), iPhone side
+
+    func testDigestHeaderIsOptionalButMustBeWellFormed() throws {
+        XCTAssertNil(try USBUploadDigest.expected(nil))
+        let good = String(repeating: "AB", count: 32)
+        XCTAssertEqual(try USBUploadDigest.expected(" \(good) "), good.lowercased())
+        XCTAssertThrowsError(try USBUploadDigest.expected("abc"))
+        XCTAssertThrowsError(try USBUploadDigest.expected(String(repeating: "zz", count: 32)))
+    }
+
+    func testStagedCopyIsPublishedOnlyWithTheAnnouncedBytes() throws {
+        let staged = try edited("hello")
+        // SHA-256 of "hello".
+        let right = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        XCTAssertEqual(try USBUploadDigest.sha256Hex(of: staged), right)
+        XCTAssertNil(USBUploadDigest.failure(expected: right, staged: staged))
+        XCTAssertNil(USBUploadDigest.failure(expected: nil, staged: staged))
+        let wrong = String(repeating: "0", count: 64)
+        XCTAssertEqual(USBUploadDigest.failure(expected: wrong, staged: staged)?.status, 422)
+    }
 }

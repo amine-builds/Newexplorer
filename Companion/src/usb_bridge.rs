@@ -26,7 +26,7 @@ use crate::config::{
     is_autostart_enabled, list_pc_roots, list_pc_subdirs, set_autostart_enabled,
     strip_verbatim_prefix, AppConfig,
 };
-use crate::crypto::{base64_encode, constant_time_eq, generate_hex_id, Crc32};
+use crate::crypto::{base64_encode, constant_time_eq, generate_hex_id, Crc32, Sha256};
 use crate::protocol::{
     json_escape, parse_flat_json_object, percent_encode_path, read_request_head, read_small_body,
     stream_request_body, HttpRequestHead, JsonVal,
@@ -2314,6 +2314,80 @@ fn started(id: &str) -> crate::pc_files::Reply {
     crate::pc_files::Reply { code: 200, content_type: "application/json; charset=utf-8", body: format!("{{\"id\":{}}}", json_escape(id)).into_bytes() }
 }
 
+/// Build 74 (NX074-05): a PC file as it was when its fingerprint was taken, before sending.
+#[derive(Clone, Debug, PartialEq)]
+struct SourceSnapshot {
+    len: u64,
+    modified: Option<SystemTime>,
+    sha256: String,
+}
+
+/// Why a checked send stopped before the iPhone could keep the file.
+#[derive(Debug, PartialEq)]
+enum SendStop {
+    Cancelled,
+    Shorter,
+    Changed,
+    Write,
+}
+
+fn source_stat(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()))
+}
+
+/// Reads the first `len` bytes of the file once to fingerprint them.
+fn snapshot_source(path: &Path, len: u64, cancelled: &dyn Fn() -> bool) -> Result<SourceSnapshot, SendStop> {
+    let before = source_stat(path).ok_or(SendStop::Changed)?;
+    let mut f = fs::File::open(path).map_err(|_| SendStop::Changed)?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut done = 0u64;
+    while done < len {
+        if cancelled() { return Err(SendStop::Cancelled); }
+        let want = ((len - done) as usize).min(buf.len());
+        let n = f.read(&mut buf[..want]).map_err(|_| SendStop::Changed)?;
+        if n == 0 { return Err(SendStop::Shorter); }
+        hash.update(&buf[..n]);
+        done += n as u64;
+    }
+    if before.0 != len || source_stat(path) != Some(before) { return Err(SendStop::Changed); }
+    Ok(SourceSnapshot { len, modified: before.1, sha256: hash.finalize_hex() })
+}
+
+/// Sends `snap.len` bytes from `src` to `out`. The last chunk is held back until every byte read
+/// matches the fingerprint and `still_same()` says the file wasn't touched, so the iPhone never
+/// receives a whole file that differs from the one fingerprinted. `progress` sees each chunk sent
+/// and stops the send when it returns false.
+fn stream_checked<R: Read, W: Write>(
+    src: &mut R,
+    out: &mut W,
+    snap: &SourceSnapshot,
+    still_same: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(u64) -> bool,
+) -> Result<u64, SendStop> {
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut sent = 0u64;
+    let verify = |hash: Sha256| hash.finalize_hex() == snap.sha256 && still_same();
+    if snap.len == 0 {
+        return if verify(hash) { Ok(0) } else { Err(SendStop::Changed) };
+    }
+    while sent < snap.len {
+        let want = ((snap.len - sent) as usize).min(buf.len());
+        let n = src.read(&mut buf[..want]).map_err(|_| SendStop::Changed)?;
+        if n == 0 { return Err(SendStop::Shorter); }
+        hash.update(&buf[..n]);
+        if sent + n as u64 == snap.len {
+            let finished = std::mem::replace(&mut hash, Sha256::new());
+            if !verify(finished) { return Err(SendStop::Changed); }
+        }
+        out.write_all(&buf[..n]).map_err(|_| SendStop::Write)?;
+        sent += n as u64;
+        if !progress(n as u64) { return Err(SendStop::Cancelled); }
+    }
+    Ok(sent)
+}
+
 /// Copies files and folders from this PC into a folder on the iPhone, one file at a time.
 fn start_send_to_iphone(
     body: &[u8],
@@ -2400,7 +2474,7 @@ fn start_send_to_iphone(
                     if code != 200 { return Err("The destination changed. Refresh the iPhone folder and check both app versions.".into()); }
                     let stat: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
                     let version = stat["version"].as_str().ok_or("Missing iPhone file version.")?;
-                    if version.is_empty() { reserved.insert(path.to_lowercase()); break Some(format!("{params}&overwrite=0")); }
+                    if version.is_empty() { reserved.insert(path.to_lowercase()); break Some((format!("{params}&overwrite=0"), params)); }
                     let choice = if suffix > 1 || reserved.contains(&path.to_lowercase()) { crate::jobs::Choice::KeepBoth } else {
                         job.ask(crate::jobs::Conflict {
                             name: name.clone(), dest_dir: dest.clone(), is_dir: false, src_size: *size,
@@ -2412,7 +2486,7 @@ fn start_send_to_iphone(
                         crate::jobs::Choice::Replace => {
                             if stat["folder"].as_bool() != Some(false) { return Err("A file cannot replace a folder.".into()); }
                             reserved.insert(path.to_lowercase());
-                            break Some(format!("{params}&overwrite=1&version={}",encode_query_component(version)));
+                            break Some((format!("{params}&overwrite=1&version={}",encode_query_component(version)), params.clone()));
                         }
                         crate::jobs::Choice::KeepBoth => {
                             suffix += 1;
@@ -2423,34 +2497,58 @@ fn start_send_to_iphone(
                         }
                     }
                 };
-                let Some(params) = target else { continue };
+                let Some((params, check_params)) = target else { continue };
+                // Build 74 (NX074-05): fingerprint the file first; the iPhone keeps it only with these bytes.
+                let cancelled = || job.cancelled();
+                let snap = snapshot_source(path, *size, &cancelled).map_err(|stop| match stop {
+                    SendStop::Cancelled => "Cancelled".to_string(),
+                    SendStop::Shorter => format!("“{name}” got shorter while it was being sent."),
+                    _ => format!("“{name}” changed on this PC before it was sent. Nothing was sent; send it again."),
+                })?;
                 let target = format!("/_nx_usb/files/upload?{params}&job={upload_job}&index={}&count={count}",i+1);
                 let mut s = connect_iphone(&cfg, link)?;
                 let _ = s.set_read_timeout(Some(Duration::from_secs(300)));
                 let _ = s.set_write_timeout(Some(Duration::from_secs(120)));
-                let req = format!("PUT {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-NX-Pin: {pin}\r\nContent-Type: application/octet-stream\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n");
+                let req = format!("PUT {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-NX-Pin: {pin}\r\nContent-Type: application/octet-stream\r\nContent-Length: {size}\r\nX-NX-SHA256: {}\r\nConnection: close\r\n\r\n", snap.sha256);
                 s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
                 let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
-                let mut buf = vec![0u8; 1 << 20];
-                let mut sent = 0u64;
-                while sent < *size {
-                    if job.checkpoint().is_err() {
+                let still_same = || source_stat(path) == Some((snap.len, snap.modified));
+                let mut progress = |n: u64| { job.add_bytes(n); job.checkpoint().is_ok() };
+                let streamed = stream_checked(&mut f, &mut s, &snap, &still_same, &mut progress);
+                let sent = match streamed {
+                    Ok(sent) => sent,
+                    Err(stop) => {
+                        // The last bytes were not sent, so the iPhone discards what it received.
                         drop(s);
-                        let _ = iphone_call(&cfg, link, &pin, "POST", &format!("/_nx_usb/upload-cancel?job={upload_job}"));
-                        return Err("Cancelled".into());
+                        if stop == SendStop::Cancelled || job.cancelled() {
+                            let _ = iphone_call(&cfg, link, &pin, "POST", &format!("/_nx_usb/upload-cancel?job={upload_job}"));
+                            return Err("Cancelled".into());
+                        }
+                        crate::nxlog::event("phone_source_changed",&job.id,serde_json::json!({"item":i+1}));
+                        return Err(match stop {
+                            SendStop::Shorter => format!("“{name}” got shorter while it was being sent."),
+                            SendStop::Write => "The iPhone stopped answering.".to_string(),
+                            _ => format!("“{name}” changed on this PC while it was being sent, so the iPhone kept nothing. Send it again."),
+                        });
                     }
-                    let want = ((*size - sent) as usize).min(buf.len());
-                    let n = f.read(&mut buf[..want]).map_err(|e| e.to_string())?;
-                    if n == 0 {
-                        return Err(format!("“{name}” got shorter while it was being sent."));
-                    }
-                    s.write_all(&buf[..n]).map_err(|_| "The iPhone stopped answering.".to_string())?;
-                    sent += n as u64;
-                    job.add_bytes(n as u64);
-                }
+                };
                 let _ = s.flush();
                 crate::nxlog::event("phone_wait",&job.id,serde_json::json!({"item":i+1,"bytes":sent}));
-                let (code, body) = read_iphone_answer(BufReader::new(s))?;
+                let (code, body) = match read_iphone_answer(BufReader::new(s)) {
+                    Ok(answer) => answer,
+                    Err(_) => {
+                        // The answer was lost. Ask whether the file arrived whole, so a sent file
+                        // isn't reported as failed (and then sent again as a duplicate).
+                        let probe = iphone_call(&cfg, link, &pin, "GET", &format!("/_nx_usb/files/check?{check_params}&digest=1"));
+                        let arrived = matches!(&probe, Ok((200, b)) if serde_json::from_slice::<serde_json::Value>(b)
+                            .ok().and_then(|v| v["sha256"].as_str().map(|d| d == snap.sha256)).unwrap_or(false));
+                        crate::nxlog::event("phone_reply_lost",&job.id,serde_json::json!({"item":i+1,"arrived":arrived}));
+                        if !arrived {
+                            return Err(format!("The iPhone stopped answering while saving “{name}”. Check the iPhone folder before sending it again."));
+                        }
+                        (201, Vec::new())
+                    }
+                };
                 crate::nxlog::event("phone_reply",&job.id,serde_json::json!({"item":i+1,"status":code}));
                 if !(200..300).contains(&code) {
                     let msg = String::from_utf8_lossy(&body).trim().to_string();
@@ -2600,6 +2698,78 @@ mod answer_watch_tests {
 mod tests {
     use super::*;
     use crate::server::{AuthMode, CompanionServer, ServerConfig};
+
+    // Build 74 (NX074-05): safe Send to iPhone.
+    fn send_fixture(bytes: &[u8]) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("nx-send-test-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.bin");
+        fs::write(&file, bytes).unwrap();
+        (dir, file)
+    }
+
+    #[test]
+    fn checked_send_delivers_every_byte_of_an_unchanged_file() {
+        let data: Vec<u8> = (0..(3 << 20) + 17).map(|i| (i % 251) as u8).collect();
+        let (dir, file) = send_fixture(&data);
+        let snap = snapshot_source(&file, data.len() as u64, &|| false).unwrap();
+        let mut expected = Sha256::new();
+        expected.update(&data);
+        assert_eq!(snap.sha256, expected.finalize_hex());
+        let mut out = Vec::new();
+        let mut seen = 0u64;
+        let sent = stream_checked(&mut fs::File::open(&file).unwrap(), &mut out, &snap, &|| true, &mut |n| { seen += n; true }).unwrap();
+        assert_eq!((sent, seen), (data.len() as u64, data.len() as u64));
+        assert_eq!(out, data);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn checked_send_holds_back_the_last_bytes_when_the_file_changed() {
+        let data = vec![7u8; (2 << 20) + 5];
+        let (dir, file) = send_fixture(&data);
+        let snap = snapshot_source(&file, data.len() as u64, &|| false).unwrap();
+        // Same length, different bytes: the iPhone must not receive a whole file.
+        let mut changed = data.clone();
+        changed[100] = 8;
+        let mut out = Vec::new();
+        let stop = stream_checked(&mut &changed[..], &mut out, &snap, &|| true, &mut |_| true).unwrap_err();
+        assert_eq!(stop, SendStop::Changed);
+        assert!(out.len() < data.len(), "the last chunk was sent");
+        // Same bytes but the file was touched on the PC after the fingerprint.
+        let mut out = Vec::new();
+        assert_eq!(stream_checked(&mut &data[..], &mut out, &snap, &|| false, &mut |_| true).unwrap_err(), SendStop::Changed);
+        assert!(out.len() < data.len());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn checked_send_stops_on_a_shorter_file_and_on_cancel() {
+        let data = vec![1u8; 4096];
+        let (dir, file) = send_fixture(&data);
+        let snap = snapshot_source(&file, data.len() as u64, &|| false).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(stream_checked(&mut &data[..100], &mut out, &snap, &|| true, &mut |_| true).unwrap_err(), SendStop::Shorter);
+        assert_eq!(snapshot_source(&file, 9999, &|| false).unwrap_err(), SendStop::Shorter);
+        assert_eq!(snapshot_source(&file, 4096, &|| true).unwrap_err(), SendStop::Cancelled);
+        let big = vec![2u8; (2 << 20) + 1];
+        let (dir2, file2) = send_fixture(&big);
+        let snap2 = snapshot_source(&file2, big.len() as u64, &|| false).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(stream_checked(&mut &big[..], &mut out, &snap2, &|| true, &mut |_| false).unwrap_err(), SendStop::Cancelled);
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(dir2).unwrap();
+    }
+
+    #[test]
+    fn checked_send_of_an_empty_file() {
+        let (dir, file) = send_fixture(b"");
+        let snap = snapshot_source(&file, 0, &|| false).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(stream_checked(&mut &b""[..], &mut out, &snap, &|| true, &mut |_| true), Ok(0));
+        assert_eq!(stream_checked(&mut &b""[..], &mut out, &snap, &|| false, &mut |_| true), Err(SendStop::Changed));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn http_call(
         addr: SocketAddr,
