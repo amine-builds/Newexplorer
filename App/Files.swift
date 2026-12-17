@@ -212,19 +212,59 @@ enum Files {
         }
     }
     // Moves a finished item to its final name. An item it replaces is kept aside until the move succeeds.
-    static func place(_ item: URL, at final: URL, replacing: Bool) throws {
+    // Build 74: the replacement is recorded before the original moves, so a relaunch can finish or undo it.
+    static func place(_ item: URL, at final: URL, replacing: Bool, recovery: OperationRecovery = .shared) throws {
+        let folder = final.deletingLastPathComponent()
+        recovery.recoverLocalQuietly(in: folder)
         guard fm.fileExists(atPath: final.path) else { try fm.moveItem(at: item, to: final); return }
         guard replacing else { throw ExplorerError("“\(final.lastPathComponent)” already exists. Choose a different folder.") }
         let oldKind = try final.resourceValues(forKeys: [.isDirectoryKey]).isDirectory
         let newKind = try item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory
         guard let oldKind, let newKind, oldKind == newKind else { throw ExplorerError("A file and folder cannot replace one another.") }
-        let aside = final.deletingLastPathComponent().appendingPathComponent(".NX-old-" + UUID().uuidString)
-        try fm.moveItem(at: final, to: aside)
-        do { try fm.moveItem(at: item, to: final) } catch {
-            try? fm.moveItem(at: aside, to: final)
+        var record = OperationRecord.replace(in: .local(folder), name: final.lastPathComponent, backupPrefix: ".NX-old-",
+                                             original: try ItemIdentity.local(final), incoming: try ItemIdentity.local(item),
+                                             launch: recovery.launch)
+        // Without room for the record nothing moves.
+        try recovery.begin(record)
+        let aside = folder.appendingPathComponent(record.backup)
+        do {
+            try recovery.pass("replace.before-backup")
+            try fm.moveItem(at: final, to: aside)
+        } catch {
+            if error is OperationRecovery.Interrupted { recovery.release(record.id) } else { recovery.finish(record.id) }
             throw error
         }
-        try? fm.removeItem(at: aside)
+        do {
+            try recovery.pass("replace.after-backup")
+            try recovery.pass("replace.before-publish")
+            try fm.moveItem(at: item, to: final)
+        } catch {
+            if error is OperationRecovery.Interrupted { recovery.release(record.id); throw error }
+            if !fm.fileExists(atPath: final.path) { try? fm.moveItem(at: aside, to: final) }
+            if !recovery.settleLocal(record, in: folder) {
+                throw ExplorerError("“\(final.lastPathComponent)” could not be replaced. Its original is kept; reopen this folder to finish recovery.")
+            }
+            throw error
+        }
+        do {
+            try recovery.pass("replace.after-publish")
+            recovery.commit(&record)
+            try recovery.pass("replace.after-commit")
+            try recovery.pass("replace.before-cleanup")
+        } catch {
+            recovery.release(record.id)
+            throw error
+        }
+        if (try? fm.removeItem(at: aside)) == nil {
+            // The replacement is published; the backup is removed by the next recovery.
+            recovery.release(record.id)
+            return
+        }
+        do { try recovery.pass("replace.after-cleanup") } catch {
+            recovery.release(record.id)
+            throw error
+        }
+        recovery.finish(record.id)
     }
     // Copies straight into a hidden folder inside the destination, then gives it its final name.
     static func copy(_ source: URL, into folder: URL, as name: String, replacing: Bool, meter: TransferMeter?) throws {

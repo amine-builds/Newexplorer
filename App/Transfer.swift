@@ -438,14 +438,35 @@ enum Transfer {
         if move, let sameServerItem {
             try hooks.meter.check()
             if replacing {
-                let backup = session.child(path, ".NX-bak-" + UUID().uuidString)
-                try await session.rename(at: finalPath, to: backup)
+                // Build 74: the replacement is recorded before the original moves aside.
+                let recovery = OperationRecovery.shared
+                let directory = SFTPOperationDirectory(session: session, path: path)
+                try await recovery.recover(in: .sftp(session, path), directory: directory)
+                var record = OperationRecord.replace(
+                    in: .sftp(session, path), name: name, backupPrefix: ".NX-bak-",
+                    original: existingRows.first { $0.name == name }.map { ItemIdentity(entry: $0) },
+                    incoming: ItemIdentity(entry: entry), launch: recovery.launch)
+                try recovery.begin(record)
+                let backup = session.child(path, record.backup)
+                do { try await session.rename(at: finalPath, to: backup) } catch {
+                    // The server may have moved the original even though its reply was lost. The record is
+                    // settled from a fresh listing, and kept for the next listing if that can't be read.
+                    _ = await recovery.settle(record, directory: directory)
+                    throw error
+                }
                 do {
                     try await session.rename(at: sameServerItem, to: finalPath)
-                    try? await session.removeRecursive(atPath: backup, isFolder: entry.isFolder)
                 } catch {
                     try? await session.rename(at: backup, to: finalPath)
+                    _ = await recovery.settle(record, directory: directory)
                     throw error
+                }
+                recovery.commit(&record)
+                if (try? await session.removeRecursive(atPath: backup, isFolder: entry.isFolder)) != nil {
+                    recovery.finish(record.id)
+                } else {
+                    // The next recovery in this folder removes the identified backup.
+                    recovery.release(record.id)
                 }
             } else {
                 try await session.rename(at: sameServerItem, to: finalPath)
@@ -817,17 +838,45 @@ enum Transfer {
         if info.isDirectory == true {
             if replacing && isRoot {
                 let parent = (SFTPSession.normalizePath(path) as NSString).deletingLastPathComponent
-                let stage = session.child(parent, ".NX-dir-" + UUID().uuidString)
-                let backup = session.child(parent, ".NX-bak-" + UUID().uuidString)
-                try await uploadSFTP(url, session: session, path: stage, replacing: false, meter: meter, isRoot: false)
-                try await session.rename(at: path, to: backup)
+                let name = (SFTPSession.normalizePath(path) as NSString).lastPathComponent
+                let stageName = ".NX-dir-" + UUID().uuidString
+                let stage = session.child(parent, stageName)
+                // Build 74: recorded before the upload, so an interrupted stage or backup is settled after a relaunch.
+                let recovery = OperationRecovery.shared
+                let directory = SFTPOperationDirectory(session: session, path: parent)
+                try await recovery.recover(in: .sftp(session, parent), directory: directory)
+                let before = try await directory.items()
+                var record = OperationRecord.replace(in: .sftp(session, parent), name: name, backupPrefix: ".NX-bak-",
+                                                     stage: stageName,
+                                                     original: before.first { $0.name == name }?.identity,
+                                                     incoming: nil, launch: recovery.launch)
+                try recovery.begin(record)
+                let backup = session.child(parent, record.backup)
+                do {
+                    try await uploadSFTP(url, session: session, path: stage, replacing: false, meter: meter, isRoot: false)
+                    record.incoming = try await directory.items().first { $0.name == stageName }?.identity
+                    try recovery.update(record)
+                    try await session.rename(at: path, to: backup)
+                } catch {
+                    // The stage is not deleted here: after an uncertain failure nothing proves what it holds.
+                    // Recovery restores the original if it was moved and keeps the stage under a visible name.
+                    _ = await recovery.settle(record, directory: directory)
+                    throw error
+                }
                 do {
                     try await session.rename(at: stage, to: path)
-                    try? await session.removeRecursive(atPath: backup, isFolder: true)
                 } catch {
+                    // The rename may have happened with its reply lost. Only renames are tried here; recovery
+                    // keeps whatever it can't prove under a visible name.
                     try? await session.rename(at: backup, to: path)
-                    try? await session.removeRecursive(atPath: stage, isFolder: true)
+                    _ = await recovery.settle(record, directory: directory)
                     throw error
+                }
+                recovery.commit(&record)
+                if (try? await session.removeRecursive(atPath: backup, isFolder: true)) != nil {
+                    recovery.finish(record.id)
+                } else {
+                    recovery.release(record.id)
                 }
                 return
             }

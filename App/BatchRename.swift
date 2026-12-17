@@ -129,27 +129,59 @@ struct BatchRenamePlan {
 
 enum BatchRenameExecutor {
     // Two-phase collision-free rename so cycles (a -> b, b -> a) and shifts (1 -> 2, 2 -> 3) succeed safely.
-    static func execute(_ pairs: [(entry: Entry, target: String)], at location: Location) async throws -> Int {
+    // Build 74: where the folder's hidden items can be listed, every step is recorded before the first
+    // rename, so a relaunch puts each item back under its original name.
+    static func execute(_ pairs: [(entry: Entry, target: String)], at location: Location,
+                        recovery: OperationRecovery = .shared) async throws -> Int {
         let changes = pairs.filter { $0.entry.name != $0.target }
         guard !changes.isEmpty else { return 0 }
+
+        let folder = await OperationRecovery.directory(for: location)
+        var record: OperationRecord?
+        if let folder {
+            // Earlier interrupted changes in this folder are settled first.
+            try await recovery.recover(in: folder.scope, directory: folder.directory)
+            let listed = try await folder.directory.items()
+            let steps = changes.map { item in
+                OperationRecord.RenameStep(original: item.entry.name, hidden: ".NX-rename-\(UUID().uuidString)",
+                                           target: item.target,
+                                           identity: listed.first { $0.name == item.entry.name }?.identity)
+            }
+            let started = OperationRecord.rename(in: folder.scope, steps: steps, launch: recovery.launch)
+            // Without room for the record nothing is renamed.
+            try recovery.begin(started)
+            record = started
+        }
 
         var published = 0
         var staged: [(original: Entry, tempName: String, target: String)] = []
         do {
-            for item in changes {
-                let tempName = ".NX-rename-\(UUID().uuidString)"
+            for (index, item) in changes.enumerated() {
+                let tempName = record?.steps[index].hidden ?? ".NX-rename-\(UUID().uuidString)"
+                try recovery.pass("rename.before-hide.\(index)")
                 try await FileActions.perform(.rename(item.entry, tempName), at: location)
                 staged.append((original: item.entry, tempName: tempName, target: item.target))
+                try recovery.pass("rename.after-hide.\(index)")
             }
-            for item in staged {
+            for (index, item) in staged.enumerated() {
                 let tempEntry = Entry(id: item.tempName, name: item.tempName, isFolder: item.original.isFolder,
                                       bytes: item.original.bytes, date: item.original.date,
                                       placeRole: item.original.placeRole)
+                try recovery.pass("rename.before-publish.\(index)")
                 try await FileActions.perform(.rename(tempEntry, item.target), at: location)
                 published += 1
+                try recovery.pass("rename.after-publish.\(index)")
+            }
+            if var finished = record {
+                recovery.commit(&finished)
+                recovery.finish(finished.id)
             }
             return changes.count
         } catch {
+            if error is OperationRecovery.Interrupted {
+                if let record { recovery.release(record.id) }
+                throw error
+            }
             // Vacate all final names before restoring the originals, including cycles.
             var incomplete = false
             for item in staged.prefix(published).reversed() {
@@ -165,8 +197,15 @@ enum BatchRenameExecutor {
                 do { try await FileActions.perform(.rename(tempEntry, item.original.name), at: location) }
                 catch { incomplete = true }
             }
+            if let record, let folder {
+                // The record settles whatever the rollback left; if the folder can't be reached it stays for later.
+                incomplete = !(await recovery.settle(record, directory: folder.directory))
+            }
             if incomplete {
                 NXDiagnostics.shared.event("rename_recovery_needed", item: published)
+                if record != nil {
+                    throw ExplorerError("Rename stopped. Some items need recovery. Reopen this folder to put them back.")
+                }
                 throw ExplorerError("Rename stopped. Some items need recovery. Keep all .NX-rename- files.")
             }
             throw error

@@ -37,6 +37,8 @@ enum FileActions {
             try await Task.detached {
                 try withExtendedLifetime(grant) {
                     try Files.write(folder) { parent in
+                        // Build 74: finish or undo earlier interrupted changes here before a new one.
+                        OperationRecovery.shared.recoverLocalQuietly(in: parent)
                         switch action {
                         case let .createFolder(name):
                             try Files.fm.createDirectory(at: parent.appendingPathComponent(try safeName(name)), withIntermediateDirectories: false)
@@ -74,6 +76,8 @@ enum FileActions {
             }
             return nil
         case let .sftp(session, path):
+            _ = try? await OperationRecovery.shared.recover(in: .sftp(session, path),
+                                                            directory: SFTPOperationDirectory(session: session, path: path))
             switch action {
             case let .createFolder(name):
                 try await session.createDirectory(atPath: session.child(path, try safeName(name)))
@@ -160,17 +164,41 @@ enum FileActions {
         }
     }
 
-    static func renameLocal(from old: URL, to new: URL) throws {
+    static func renameLocal(from old: URL, to new: URL, recovery: OperationRecovery = .shared) throws {
         if old.path == new.path { return }
         if Files.fm.fileExists(atPath: new.path) {
             guard sameFile(old, new) else { throw ExplorerError("That name already exists.") }
             if Darwin.rename(old.path, new.path) == 0 { return }
-            let temp = old.deletingLastPathComponent().appendingPathComponent(".NX-rename-" + UUID().uuidString)
-            try Files.fm.moveItem(at: old, to: temp)
-            do { try Files.fm.moveItem(at: temp, to: new) } catch {
-                try? Files.fm.moveItem(at: temp, to: old)
+            // Build 74: the hidden step is recorded first, so a relaunch puts the item back under a name.
+            let folder = old.deletingLastPathComponent()
+            let step = OperationRecord.RenameStep(original: old.lastPathComponent, hidden: ".NX-rename-" + UUID().uuidString,
+                                                  target: new.lastPathComponent, identity: try? ItemIdentity.local(old))
+            var record = OperationRecord.rename(in: .local(folder), steps: [step], launch: recovery.launch)
+            try recovery.begin(record)
+            let temp = folder.appendingPathComponent(step.hidden)
+            do {
+                try recovery.pass("rename.before-hide.0")
+                try Files.fm.moveItem(at: old, to: temp)
+            } catch {
+                if error is OperationRecovery.Interrupted { recovery.release(record.id) } else { recovery.finish(record.id) }
                 throw error
             }
+            do {
+                try recovery.pass("rename.after-hide.0")
+                try recovery.pass("rename.before-publish.0")
+                try Files.fm.moveItem(at: temp, to: new)
+            } catch {
+                if error is OperationRecovery.Interrupted { recovery.release(record.id); throw error }
+                try? Files.fm.moveItem(at: temp, to: old)
+                _ = recovery.settleLocal(record, in: folder)
+                throw error
+            }
+            do { try recovery.pass("rename.after-publish.0") } catch {
+                recovery.release(record.id)
+                throw error
+            }
+            recovery.commit(&record)
+            recovery.finish(record.id)
             return
         }
         try Files.fm.moveItem(at: old, to: new)
