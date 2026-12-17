@@ -108,6 +108,10 @@ final class PhoneWiFiLink: @unchecked Sendable {
     /// no lane reconnects; the lanes that would have opened open again on `resume()`.
     private var paused = false
     private var pausedLanes = Set<Int>()
+    /// Build 75 review (FIX-08): goes up on every pause and resume. A lane's open timer carries the value it
+    /// was set with, so a timer set before a pause or a resume does nothing when it fires; the lane is opened
+    /// by `resume()` instead, and never twice.
+    private var pauseGeneration = 0
     private var failures = 0
     private var lastState: PhoneWiFiLinkState = .off
     /// Pending switch away from `.ready` when every connection closed at once (build 56).
@@ -161,13 +165,18 @@ final class PhoneWiFiLink: @unchecked Sendable {
         queue.async {
             guard !self.stopped, !self.paused else { return }
             self.paused = true
-            for id in self.waiting {
-                if let lane = self.laneOf[id] { self.pausedLanes.insert(lane) }
+            self.pauseGeneration += 1
+            // Build 75 review (FIX-08): every connection that isn't serving the PC closes, the ones still being
+            // made included, and every lane is given back. Each lane has exactly one such connection or open
+            // timer (a busy connection's lane already opened its replacement), so all lanes open again on resume.
+            for id in Array(self.connections.keys) where !self.busy.contains(id) {
                 self.connections[id]?.forEach { $0.stateUpdateHandler = nil; $0.cancel() }
                 self.connections[id] = nil
+                self.endedDirections[id] = nil
                 self.laneOf[id] = nil
             }
             self.waiting.removeAll()
+            self.pausedLanes = Set(0..<self.slots)
             NXDiagnostics.shared.event("wifi_paused", item: self.pausedLanes.count)
         }
     }
@@ -177,6 +186,7 @@ final class PhoneWiFiLink: @unchecked Sendable {
         queue.async {
             guard !self.stopped, self.paused else { return }
             self.paused = false
+            self.pauseGeneration += 1
             self.failures = 0
             let lanes = self.pausedLanes.sorted()
             self.pausedLanes.removeAll()
@@ -187,6 +197,9 @@ final class PhoneWiFiLink: @unchecked Sendable {
 
     /// Whether the link is paused (for tests).
     func isPaused() -> Bool { queue.sync { paused } }
+
+    /// Connections that aren't serving the PC: waiting at it or still being made (for tests). Never more than `slots`.
+    func laneConnectionCount() -> Int { queue.sync { connections.keys.filter { !busy.contains($0) }.count } }
 
     // MARK: Request
 
@@ -247,8 +260,11 @@ final class PhoneWiFiLink: @unchecked Sendable {
     }
 
     private func open(lane: Int, after delay: Double) {
+        let generation = pauseGeneration
         queue.asyncAfter(deadline: .now() + delay) {
             guard !self.stopped, let port = NWEndpoint.Port(rawValue: self.target.port) else { return }
+            // Set before a pause or a resume: that pause gave the lane back and the resume opens it.
+            guard generation == self.pauseGeneration else { return }
             if self.paused {
                 self.pausedLanes.insert(lane)
                 return
@@ -281,7 +297,8 @@ final class PhoneWiFiLink: @unchecked Sendable {
 
     private func readHead(lane: Int, id: Int, conn: NWConnection, head: Data) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 1024) { [weak self] data, _, done, error in
-            guard let self, !self.stopped else { return }
+            // Build 75 review (FIX-08): a connection closed by a pause reports an error here; it opens nothing.
+            guard let self, !self.stopped, self.connections[id] != nil else { return }
             var head = head
             if let data { head.append(data) }
             guard let end = head.range(of: Data("\r\n\r\n".utf8)) else {
@@ -318,7 +335,8 @@ final class PhoneWiFiLink: @unchecked Sendable {
             return
         }
         conn.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self] data, _, _, _ in
-            guard let self, !self.stopped else { return }
+            // Build 75 review (FIX-08): a connection closed by a pause ends here without opening another.
+            guard let self, !self.stopped, self.connections[id] != nil else { return }
             guard let first = data?.first else {
                 // The PC closed a connection it didn't need (it closes unused ones after a while).
                 self.drop(id: id)
@@ -367,6 +385,11 @@ final class PhoneWiFiLink: @unchecked Sendable {
         from.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] data, _, done, error in
             guard let self else { return }
             let over = done || error != nil
+            // Build 75 review (MED-09): an error ends the exchange at once; nothing more is passed either way.
+            if error != nil, data?.isEmpty ?? true {
+                self.drop(id: id)
+                return
+            }
             guard let data, !data.isEmpty else {
                 if over {
                     self.closeWrite(id: id, to: to, endsExchange: endsExchange || error != nil)
@@ -375,8 +398,9 @@ final class PhoneWiFiLink: @unchecked Sendable {
                 }
                 return
             }
-            to.send(content: data, completion: .contentProcessed { sendError in
-                if sendError != nil {
+            to.send(content: data, completion: .contentProcessed { [weak self] sendError in
+                guard let self else { return }
+                if sendError != nil || error != nil {
                     self.drop(id: id)
                 } else if over {
                     self.closeWrite(id: id, to: to, endsExchange: endsExchange)

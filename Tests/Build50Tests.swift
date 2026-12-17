@@ -192,4 +192,44 @@ final class Build50Tests: XCTestCase {
         XCTAssertEqual(link.waitingCount(), 2, "both lanes open again on resume")
         link.stop()
     }
+
+    /// Build 75 review (FIX-08): a pause and a resume in quick succession, while connections are still being
+    /// made, never leave a lane open twice. Before, an open timer set before the pause fired after the
+    /// resume, and a connection cancelled by the pause opened its lane again.
+    func testAQuickPauseAndResumeNeverOpensMoreLanesThanSlots() throws {
+        let pc = try LoopbackListener { conn in
+            receive(conn, until: Data("\r\n\r\n".utf8)) { _ in
+                conn.send(content: Data("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".utf8), completion: .contentProcessed { _ in })
+            }
+        }
+        try pc.start()
+        var lanTarget = PhoneWiFiLinkTarget(host: "127.0.0.1", port: pc.port, token: "TOKEN-1",
+                                            pinnedSHA256: "", pcName: "TEST-PC")
+        lanTarget.plainLoopbackForTests = true
+        let slots = 3
+        let link = PhoneWiFiLink(target: lanTarget, identity: identity, localPort: 9, slots: slots) { _ in }
+        link.start()
+        var most = 0
+        // Starts pausing while the lanes are still opening (they open 0.1 s apart).
+        for round in 0..<6 {
+            link.pause()
+            Thread.sleep(forTimeInterval: round.isMultiple(of: 2) ? 0.02 : 0.15)
+            link.resume()
+            Thread.sleep(forTimeInterval: 0.05)
+            most = max(most, link.laneConnectionCount())
+        }
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
+            most = max(most, link.laneConnectionCount())
+            if link.waitingCount() == slots { break }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        // Old timers may still fire; give them time, then look again.
+        Thread.sleep(forTimeInterval: 0.6)
+        most = max(most, link.laneConnectionCount())
+        XCTAssertLessThanOrEqual(most, slots, "never more lane connections than slots")
+        XCTAssertEqual(link.waitingCount(), slots, "every lane is open again after the last resume")
+        XCTAssertEqual(link.laneConnectionCount(), slots)
+        link.stop()
+    }
 }
