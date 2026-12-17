@@ -90,12 +90,17 @@ fn safe_line(line: &str) -> bool {
         && matches!(v["component"].as_str(),Some("engine" | "window"))
 }
 
-pub fn export() -> std::io::Result<PathBuf> {
+/// Build 74: the saved records, oldest first, after the writer has flushed. Only lines that pass
+/// `safe_line` (schema 72, engine or window) are kept, so nothing older or malformed leaves the PC.
+pub fn rows() -> std::io::Result<Vec<String>> {
     let (tx,rx) = mpsc::channel();
     writer().try_send(Line::Flush(tx)).map_err(|_|std::io::Error::other("Log busy. Try again."))?;
     rx.recv_timeout(Duration::from_secs(3)).map_err(|_|std::io::Error::other("Log unavailable."))?;
     let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let file=path();
+    Ok(read_rows(&path()))
+}
+
+fn read_rows(file: &std::path::Path) -> Vec<String> {
     let mut rows=Vec::new();
     for name in ["companion.old.log","companion.log","window.old.log","window.log"] {
         let p=file.with_file_name(name);
@@ -105,8 +110,23 @@ pub fn export() -> std::io::Result<PathBuf> {
             }
         }
     }
-    if rows.is_empty() { return Err(std::io::Error::other("No current diagnostic records available.")); }
     rows.sort_by_cached_key(|r| serde_json::from_str::<Value>(r).ok().and_then(|v|v["utc_ms"].as_u64()).unwrap_or(0));
+    rows
+}
+
+/// Build 74: the same records as one JSONL text, for the iPhone's diagnostics report
+/// (`GET /_nx/v1/diagnostics`). Empty when nothing is saved yet.
+pub fn export_text() -> std::io::Result<String> {
+    let mut text = String::new();
+    for r in rows()? { text.push_str(&r); text.push('\n'); }
+    Ok(text)
+}
+
+pub fn export() -> std::io::Result<PathBuf> {
+    let rows = rows()?;
+    if rows.is_empty() { return Err(std::io::Error::other("No current diagnostic records available.")); }
+    let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let file=path();
     let result = file.with_file_name("NewExplorer-Diagnostics.jsonl");
     let stage = file.with_file_name(format!(".diag-{}",crate::crypto::generate_hex_id()?));
     let mut out=std::fs::File::create_new(&stage)?;
@@ -156,6 +176,18 @@ mod tests {
         let row=vec![32;super::MAX_BYTES as usize];
         for _ in 0..3 { super::append(&path,&row).unwrap(); }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(),2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn read_rows_keeps_only_safe_lines_in_time_order() {
+        let dir=std::env::temp_dir().join(crate::crypto::generate_hex_id().unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+        let late=r#"{"schema":72,"component":"engine","utc_ms":20,"seq":1,"stage":"b"}"#;
+        let early=r#"{"schema":72,"component":"window","utc_ms":10,"seq":0,"stage":"a"}"#;
+        std::fs::write(dir.join("companion.log"),format!("{late}\nC:/private/photo.jpg\n")).unwrap();
+        std::fs::write(dir.join("window.log"),format!("{early}\n")).unwrap();
+        let rows=super::read_rows(&dir.join("companion.log"));
+        assert_eq!(rows,vec![early.to_string(),late.to_string()]);
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]

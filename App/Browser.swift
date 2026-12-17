@@ -803,7 +803,7 @@ final class Pane: ObservableObject {
 
 @main
 struct NewexplorerApp: App {
-    init() { NXDiagnostics.shared.event("launch") }
+    init() { NXDiagnostics.shared.event("launch"); NXMetricCollector.shared.start() }
     var body: some Scene { WindowGroup { ExplorerView() } }
 }
 
@@ -855,6 +855,36 @@ struct ExplorerView: View {
     @State private var panesStarted = false
 
     // Build 74: every route that is open now, from the cable, the Wi-Fi link and each pane's location.
+    /// Build 74: one ZIP with the iPhone's records, device facts, crash and freeze reports, the open
+    /// connections and, when Companion is connected, the PC's records. The share sheet lets the user look first.
+    private func shareDiagnosticsReport() {
+        let panes: [Pane] = [first, second] + tabs.entries.map(\.pane)
+        var sessions: [WebDAVSession] = []
+        for pane in panes {
+            if case let .webdav(session, _) = pane.location, session.capabilities.isCompanion { sessions.append(session) }
+        }
+        // The USB cable first, since it is the steadier route.
+        sessions = sessions.filter { WebDAVSession.isLoopbackHost($0.baseURL.host) }
+            + sessions.filter { !WebDAVSession.isLoopbackHost($0.baseURL.host) }
+        let browsing = usbBridge.lastActivity.map { Date().timeIntervalSince($0) < 8 } ?? false
+        let connections = NXConnectionFacts(routes: connectionRoutes(), usbCable: usbBridge.connectedPeer != nil,
+                                            wifiLink: usbBridge.wifiLinkReady, pcBrowsing: browsing,
+                                            companionVersions: sessions.map(\.capabilities.companionVersion))
+        let usbConnected = usbBridge.connectedPeer != nil
+        NXDiagnostics.shared.event("export_requested", item: connections.routes.count)
+        Task {
+            var companion = sessions.first
+            if companion == nil, usbConnected { companion = try? await usbBridge.makeUSBWebDAVSession() }
+            let device = await NXDeviceFacts.collect()
+            do {
+                let url = try await NXDiagnosticsReport.make(device: device, connections: connections, companion: companion)
+                diagnosticsFile = SharedFile(url: url)
+            } catch {
+                notice = "Could not make the diagnostics report. Check storage and try again."
+            }
+        }
+    }
+
     private func connectionRoutes() -> [ConnectionRoute] {
         let panes: [Pane] = [first, second] + tabs.entries.map(\.pane)
         return ConnectionIndicator.routes(usbConnected: usbBridge.connectedPeer != nil,
@@ -904,13 +934,8 @@ struct ExplorerView: View {
                             }
                         }
                         .accessibilityIdentifier("background-menu")
-                        Button("Export diagnostics…") {
-                            Task {
-                                NXDiagnostics.shared.event("export_requested")
-                                do { diagnosticsFile = SharedFile(url: try await NXDiagnostics.shared.export()) }
-                                catch { notice = "Could not save diagnostics. Check storage and try again." }
-                            }
-                        }.accessibilityIdentifier("export-diagnostics")
+                        Button("Share diagnostics report…") { shareDiagnosticsReport() }
+                            .accessibilityIdentifier("export-diagnostics")
                         Button("Quick SFTP transfer…") { showingSFTP = true }
                         Button("Clear temporary transfer files") {
                             working = true

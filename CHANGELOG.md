@@ -6,11 +6,12 @@
 
 ### 2.0.74 (build 74)
 
-Install both test builds together. The PC app only changes its version number.
+Install both test builds together. The PC app can now send its diagnostics to the iPhone.
 
 - After a crash or a forced quit during Replace, Move or batch rename, the next start puts files back. Anything it can't prove is safe stays visible under a `Recovered-` name instead of being deleted.
 - With several files selected, long press on one of them to Send, Copy, Cut, Compress, Share or Delete the whole group, in list and grid. Delete still asks first, and Info and Rename stay for one file.
 - The plug at the top shows how you are connected: none, USB, Wi-Fi through Companion, SMB or SFTP. With more than one open, it shows the first and a count, such as "USB +1".
+- In the gear menu, Share diagnostics report makes one ZIP to send when something goes wrong: the app's records, the iPhone model, iOS version, free space, battery, heat and network kind, the crash and freeze reports iOS gives the app, the open connections and, with Companion connected, the PC's records. You choose where it goes in the share sheet. It holds no file names, paths, addresses or passwords.
 
 Use disposable files for testing. Recovery over the Companion and a list of recovered items are not in this build.
 

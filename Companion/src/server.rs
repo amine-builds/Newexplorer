@@ -116,6 +116,8 @@ impl ServerConfig {
             "fast-list", "sha256", "range-download", "chunked-upload", "search", "measure",
             // MOVE `X-NX-Dest-Revision` and upload/init `revision` are checked before replacing.
             "dest-revision",
+            // Build 74: `GET /_nx/v1/diagnostics` hands the PC's diagnostic records to the iPhone's report.
+            "diagnostics",
         ];
         if self.thumbnails {
             features.push("thumbnail");
@@ -810,6 +812,19 @@ fn handle_fast_api(
             keep_alive,
             &[],
         )?;
+        return Ok((keep_alive, 0));
+    }
+
+    if head.method == "GET" && sub == "diagnostics" {
+        let _ = read_small_body(reader, head);
+        // Same records as the PC's own export: fixed stages and numbers only, no paths or names.
+        match crate::nxlog::export_text() {
+            Ok(text) => write_simple_response(writer, 200, "OK", "application/x-ndjson; charset=utf-8",
+                text.as_bytes(), keep_alive, &[])?,
+            Err(_) => write_simple_response(writer, 503, "Service Unavailable", "application/json",
+                b"{\"error\":\"diagnostics unavailable\"}", keep_alive, &[])?,
+        }
+        crate::nxlog::event("diagnostics_sent", "", serde_json::json!({}));
         return Ok((keep_alive, 0));
     }
 
@@ -2716,6 +2731,27 @@ mod tests {
         assert_eq!(code, 200);
         let caps = header_value(&hdrs, "X-NewExplorer-Capabilities").unwrap();
         assert!(caps.split(',').any(|c| c.trim() == "dest-revision"), "{caps}");
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diagnostics_endpoint_is_advertised_and_needs_the_key() {
+        let (dir, addr, shutdown) = start_test_server(AuthMode::Token("DIAG".to_string()), true);
+        let (code, hdrs, _) = raw_request(addr, "OPTIONS", "/", &[("Authorization", "Bearer DIAG")], b"");
+        assert_eq!(code, 200);
+        let caps = header_value(&hdrs, "X-NewExplorer-Capabilities").unwrap();
+        assert!(caps.split(',').any(|c| c.trim() == "diagnostics"), "{caps}");
+        let (code, _, _) = raw_request(addr, "GET", "/_nx/v1/diagnostics", &[], b"");
+        assert_eq!(code, 401);
+        let (code, hdrs, body) = raw_request(addr, "GET", "/_nx/v1/diagnostics", &[("Authorization", "Bearer DIAG")], b"");
+        assert_eq!(code, 200);
+        assert!(header_value(&hdrs, "Content-Type").unwrap().starts_with("application/x-ndjson"));
+        for line in String::from_utf8(body).unwrap().lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(v["schema"], 72);
+        }
         shutdown.store(true, Ordering::Relaxed);
         let _ = TcpStream::connect(addr);
         let _ = fs::remove_dir_all(&dir);

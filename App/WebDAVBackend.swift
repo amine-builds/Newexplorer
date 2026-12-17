@@ -138,6 +138,8 @@ struct WebDAVCapabilities: Sendable, Equatable {
     /// The PC refuses a Replace when the file changed after it was approved (`dest-revision`:
     /// MOVE `X-NX-Dest-Revision` and upload/init `revision`). Older Companions don't offer it.
     var supportsDestRevision: Bool = false
+    /// Build 74: the PC hands its diagnostic records to the iPhone's report (`/_nx/v1/diagnostics`).
+    var supportsDiagnostics: Bool = false
 
     var summaryText: String {
         if isCompanion {
@@ -1158,6 +1160,7 @@ final class WebDAVSession: @unchecked Sendable {
             caps.supportsThumbnails = set.contains("thumbnail")
             caps.supportsSelfUpdate = set.contains("self-update")
             caps.supportsDestRevision = set.contains("dest-revision")
+            caps.supportsDiagnostics = set.contains("diagnostics")
             caps.maxStreams = 4
 
             // Query /_nx/v1/caps for exact stream count, chunk size, hostname, and root name.
@@ -1347,6 +1350,18 @@ final class WebDAVSession: @unchecked Sendable {
         guard http.statusCode == 202 else { throw Self.httpError(for: http, data: data) }
         let reply = try? JSONDecoder().decode(CompanionUpdateReplyJSON.self, from: data)
         return reply?.restarting ?? true
+    }
+
+    /// Build 74: the PC's diagnostic records (JSONL) for the iPhone's diagnostics report.
+    /// Only a Companion that advertises `diagnostics` is asked; older ones are left alone.
+    func companionDiagnostics() async throws -> Data {
+        guard capabilities.isCompanion, capabilities.supportsDiagnostics else {
+            throw ExplorerError("This PC's Companion can't send diagnostics.")
+        }
+        let req = makeRequest(url: companionAPIURL("diagnostics"), method: "GET", timeout: 20)
+        let (data, http) = try await sendData(req)
+        guard http.statusCode == 200 else { throw Self.httpError(for: http, data: data) }
+        return data
     }
 
     func measure(atPath path: String) async throws -> Files.Measure {

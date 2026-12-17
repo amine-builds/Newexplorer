@@ -64,7 +64,8 @@ final class NXDiagnostics: @unchecked Sendable {
         }
     }
 
-    func export() async throws -> URL {
+    /// Build 74: the saved records (previous then recent), one JSON object per line. Empty when nothing is saved.
+    func records() async throws -> Data {
         try await withCheckedThrowingContinuation { continuation in
             queue.async { [self] in
                 do {
@@ -77,12 +78,18 @@ final class NXDiagnostics: @unchecked Sendable {
                             output.append(10)
                         }
                     }
-                    guard !output.isEmpty else { throw CocoaError(.fileReadUnknown) }
-                    let url = dir.appendingPathComponent("NewExplorer-iPhone-Diagnostics.jsonl")
-                    try output.write(to: url, options: .atomic)
-                    continuation.resume(returning: url)
+                    continuation.resume(returning: output)
                 } catch { continuation.resume(throwing: error) }
             }
         }
+    }
+
+    func export() async throws -> URL {
+        let output = try await records()
+        guard !output.isEmpty else { throw CocoaError(.fileReadUnknown) }
+        let url = dir.appendingPathComponent("NewExplorer-iPhone-Diagnostics.jsonl")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try output.write(to: url, options: .atomic)
+        return url
     }
 }
