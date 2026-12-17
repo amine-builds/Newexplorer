@@ -1568,6 +1568,17 @@ fn open_iphone_get_with(
     extra_headers: &str,
     answer_wait: Duration,
 ) -> Result<(BufReader<UsbStream>, Option<u64>), String> {
+    open_iphone_get_meta(cfg, device_id, pin, target, extra_headers, answer_wait).map(|(r, m)| (r, m.content_length))
+}
+
+fn open_iphone_get_meta(
+    cfg: &Arc<UsbBridgeConfig>,
+    device_id: IphoneLink,
+    pin: &str,
+    target: &str,
+    extra_headers: &str,
+    answer_wait: Duration,
+) -> Result<(BufReader<UsbStream>, AnswerMeta), String> {
     let mut s = connect_iphone(cfg, device_id)?;
     // The iPhone answers the request line within seconds when it's reachable; a link that has gone
     // quiet (Wi-Fi dropped, app suspended) must not keep the dashboard waiting for minutes.
@@ -1609,10 +1620,72 @@ fn open_iphone_get_with(
         }
         return Err(format!("iPhone returned HTTP {code}"));
     }
-    let content_length = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<u64>().ok());
-    Ok((reader, content_length))
+    Ok((reader, AnswerMeta::from_headers(code, &headers)))
+}
+
+/// What the iPhone said about the body it is sending (Build 74, NX074-06).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct AnswerMeta {
+    code: u16,
+    content_length: Option<u64>,
+    /// Content-Range "bytes start-end/total".
+    range: Option<(u64, u64, u64)>,
+    /// X-NX-Version: which export of the photo these bytes come from.
+    version: Option<String>,
+}
+
+impl AnswerMeta {
+    fn from_headers(code: u16, headers: &HashMap<String, String>) -> Self {
+        let range = headers.get("content-range").and_then(|v| {
+            let rest = v.trim().strip_prefix("bytes ")?;
+            let (span, total) = rest.split_once('/')?;
+            let (a, b) = span.split_once('-')?;
+            Some((a.trim().parse().ok()?, b.trim().parse().ok()?, total.trim().parse().ok()?))
+        });
+        AnswerMeta {
+            code,
+            content_length: headers.get("content-length").and_then(|v| v.parse::<u64>().ok()),
+            range,
+            version: headers.get("x-nx-version").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
+        }
+    }
+}
+
+/// How a read that already holds `have` bytes goes on with a new answer.
+#[derive(Debug, PartialEq)]
+enum ResumePlan {
+    /// The answer is the rest of the same file: append it. Holds the total size.
+    Append(Option<u64>),
+    /// The answer is the whole file from its first byte: drop what was read and keep this.
+    Restart(Option<u64>),
+    /// The answer can't be joined to what was read and isn't the whole file: drop both and try again.
+    Discard,
+}
+
+fn plan_resume(have: u64, total: Option<u64>, version: Option<&str>, meta: &AnswerMeta) -> ResumePlan {
+    let whole = |m: &AnswerMeta| match (m.code, m.range) {
+        (200, _) => Some(m.content_length),
+        (206, Some((0, end, t))) if end + 1 == t => Some(Some(t)),
+        _ => None,
+    };
+    if have == 0 {
+        return match whole(meta) {
+            Some(t) => ResumePlan::Restart(t),
+            None => ResumePlan::Discard,
+        };
+    }
+    let same_export = match (version, meta.version.as_deref()) {
+        (Some(a), Some(b)) => a == b,
+        // Without a version on both sides, the pieces can't be proven to match.
+        _ => false,
+    };
+    match meta.range {
+        Some((start, _, t)) if meta.code == 206 && start == have && Some(t) == total && same_export => ResumePlan::Append(total),
+        _ => match whole(meta) {
+            Some(t) => ResumePlan::Restart(t),
+            None => ResumePlan::Discard,
+        },
+    }
 }
 
 /// Largest picture the viewer holds in memory.
@@ -1646,6 +1719,7 @@ fn fetch_whole_from_iphone(
     let started = Instant::now();
     let mut data: Vec<u8> = Vec::new();
     let mut total: Option<u64> = None;
+    let mut version: Option<String> = None;
     let mut ctype = String::new();
     let mut last_err = String::new();
     let op = generate_hex_id().map_err(|e|e.to_string())?;
@@ -1653,9 +1727,9 @@ fn fetch_whole_from_iphone(
         let from = data.len() as u64;
         let range = if from > 0 { format!("Range: bytes={from}-\r\n") } else { String::new() };
         crate::nxlog::event("viewer_read",&op,serde_json::json!({"attempt":attempt,"offset":from,"transport":link_name(link)}));
-        let range = format!("{range}X-NX-Operation: {op}\r\n");
-        let opened = open_iphone_get_with(cfg, link, pin, target, &range, Duration::from_secs(60));
-        let (mut rd, len) = match opened {
+        let range = format!("{range}X-NX-Operation: {op}\r\nX-NX-Want-Version: 1\r\n");
+        let opened = open_iphone_get_meta(cfg, link, pin, target, &range, Duration::from_secs(60));
+        let (mut rd, meta) = match opened {
             Ok(v) => v,
             Err(e) => {
                 crate::nxlog::log(&format!(
@@ -1671,13 +1745,27 @@ fn fetch_whole_from_iphone(
                 continue;
             }
         };
-        if from == 0 {
-            total = len;
-            ctype = "image/jpeg".into();
-        } else if len.map(|n| n + from) != total {
-            // The iPhone sent the whole file again instead of the rest: start over with it.
-            data.clear();
-            total = len;
+        // Build 74 (NX074-06): append only the right part of the same export; a whole answer starts
+        // over, anything else is dropped. A 200 body is never added to bytes already read.
+        match plan_resume(from, total, version.as_deref(), &meta) {
+            ResumePlan::Append(_) => {}
+            ResumePlan::Restart(t) => {
+                if from > 0 {
+                    crate::nxlog::event("viewer_restart",&op,serde_json::json!({"attempt":attempt,"status":meta.code}));
+                }
+                data.clear();
+                total = t;
+                version = meta.version.clone();
+                ctype = "image/jpeg".into();
+            }
+            ResumePlan::Discard => {
+                crate::nxlog::event("viewer_discard",&op,serde_json::json!({"attempt":attempt,"status":meta.code}));
+                data.clear();
+                total = None;
+                version = None;
+                last_err = "the iPhone sent a part that didn't fit".into();
+                continue;
+            }
         }
         if total.unwrap_or(0) > VIEWER_MAX_BYTES {
             return Err("This photo is too large to show here. Save it to the PC to open it.".into());
@@ -2698,6 +2786,48 @@ mod answer_watch_tests {
 mod tests {
     use super::*;
     use crate::server::{AuthMode, CompanionServer, ServerConfig};
+
+    // Build 74 (NX074-06): USB photo retries.
+    fn answer(code: u16, len: u64, range: Option<(u64, u64, u64)>, version: Option<&str>) -> AnswerMeta {
+        AnswerMeta { code, content_length: Some(len), range, version: version.map(str::to_string) }
+    }
+
+    #[test]
+    fn photo_resume_appends_only_the_right_part_of_the_same_export() {
+        let rest = answer(206, 600, Some((400, 999, 1000)), Some("v1"));
+        assert_eq!(plan_resume(400, Some(1000), Some("v1"), &rest), ResumePlan::Append(Some(1000)));
+        // Another export of the photo: never joined to the first.
+        let other = answer(206, 600, Some((400, 999, 1000)), Some("v2"));
+        assert_eq!(plan_resume(400, Some(1000), Some("v1"), &other), ResumePlan::Discard);
+        // Wrong start or another total.
+        assert_eq!(plan_resume(400, Some(1000), Some("v1"), &answer(206, 500, Some((500, 999, 1000)), Some("v1"))), ResumePlan::Discard);
+        assert_eq!(plan_resume(400, Some(1000), Some("v1"), &answer(206, 800, Some((400, 1199, 1200)), Some("v1"))), ResumePlan::Discard);
+        // No version from an older iPhone app: can't prove the pieces match.
+        assert_eq!(plan_resume(400, Some(1000), None, &answer(206, 600, Some((400, 999, 1000)), None)), ResumePlan::Discard);
+    }
+
+    #[test]
+    fn photo_resume_never_appends_a_whole_file_to_partial_bytes() {
+        // The iPhone ignored the Range and sent the whole photo again (200): start over with it.
+        let whole = answer(200, 1000, None, Some("v1"));
+        assert_eq!(plan_resume(400, Some(1000), Some("v1"), &whole), ResumePlan::Restart(Some(1000)));
+        assert_eq!(plan_resume(0, None, None, &whole), ResumePlan::Restart(Some(1000)));
+        // A 206 that covers the whole file counts as whole.
+        assert_eq!(plan_resume(400, Some(1000), Some("v1"), &answer(206, 1000, Some((0, 999, 1000)), Some("v2"))), ResumePlan::Restart(Some(1000)));
+        // A first answer that is only a part can't be used.
+        assert_eq!(plan_resume(0, None, None, &answer(206, 10, Some((5, 14, 100)), Some("v1"))), ResumePlan::Discard);
+    }
+
+    #[test]
+    fn answer_meta_reads_content_range_and_version() {
+        let mut h = HashMap::new();
+        h.insert("content-length".to_string(), "600".to_string());
+        h.insert("content-range".to_string(), "bytes 400-999/1000".to_string());
+        h.insert("x-nx-version".to_string(), " abc ".to_string());
+        assert_eq!(AnswerMeta::from_headers(206, &h), answer(206, 600, Some((400, 999, 1000)), Some("abc")));
+        h.insert("content-range".to_string(), "bytes */1000".to_string());
+        assert_eq!(AnswerMeta::from_headers(206, &h).range, None);
+    }
 
     // Build 74 (NX074-05): safe Send to iPhone.
     fn send_fixture(bytes: &[u8]) -> (PathBuf, PathBuf) {

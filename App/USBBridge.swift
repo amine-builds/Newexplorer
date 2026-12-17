@@ -754,6 +754,14 @@ enum USBUploadDigest {
     }
 }
 
+/// Build 74 (NX074-06): names the exact bytes of an exported photo, so a resumed read on the PC
+/// can tell whether the rest comes from the same export.
+enum USBPhotoVersion {
+    static func of(_ url: URL) throws -> String {
+        String(try USBUploadDigest.sha256Hex(of: url).prefix(32))
+    }
+}
+
 private final class USBHTTPServer: @unchecked Sendable {
     private let uploadLock = NSLock()
     private var uploads: [String: USBIncomingUpload] = [:]
@@ -1315,7 +1323,13 @@ private final class USBHTTPServer: @unchecked Sendable {
                     fileURL = jpgURL
                 }
             }
-            streamLocalFile(fd: fd, url: fileURL, req: req, headOnly: headOnly, asAttachment: asAttachment)
+            // Build 74 (NX074-06): each try exports the photo again, so the PC can ask which bytes it got
+            // and never joins pieces of two different exports.
+            var headers: [String: String] = [:]
+            if req.header("x-nx-want-version") == "1" {
+                headers["X-NX-Version"] = try USBPhotoVersion.of(fileURL)
+            }
+            streamLocalFile(fd: fd, url: fileURL, req: req, headOnly: headOnly, asAttachment: asAttachment, extraHeaders: headers)
         } catch {
             sendText(fd: fd, status: 500, reason: "Internal Server Error", body: error.localizedDescription)
         }
@@ -2055,7 +2069,8 @@ private final class USBHTTPServer: @unchecked Sendable {
         return true
     }
 
-    private func streamLocalFile(fd: Int32, url: URL, req: ParsedHTTPRequest, headOnly: Bool, asAttachment: Bool) {
+    private func streamLocalFile(fd: Int32, url: URL, req: ParsedHTTPRequest, headOnly: Bool, asAttachment: Bool,
+                                 extraHeaders: [String: String] = [:]) {
         var isDir: ObjCBool = false
         guard Files.fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
             sendText(fd: fd, status: 404, reason: "Not Found", body: "File not found.")
@@ -2079,7 +2094,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         var end: Int64 = max(totalSize - 1, 0)
         var status = 200
         var reason = "OK"
-        var extra: [String: String] = ["Accept-Ranges": "bytes"]
+        var extra: [String: String] = extraHeaders.merging(["Accept-Ranges": "bytes"]) { _, own in own }
 
         if asAttachment {
             let safeDisp = url.lastPathComponent.replacingOccurrences(of: "\"", with: "_")

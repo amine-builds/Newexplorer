@@ -3,6 +3,7 @@
 Run: python Scripts/mock_iphone.py <port> <pin>. It answers the routes the Companion window uses with
 made-up photos and files. Pictures are drawn with Pillow; nothing here is real data.
 """
+import hashlib
 import io
 import json
 import random
@@ -130,6 +131,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, picture(q.get("id", ""), 320), "image/jpeg")
         if u.path == "/_nx_usb/photos/download":
             body = picture(q.get("id", ""), 1600)
+            # Build 74: the version names these exact bytes, so a resumed read can be checked.
+            version = hashlib.sha256(body).hexdigest()[:32]
             rng = self.headers.get("range", "")
             if rng.startswith("bytes=") and rng[6:].rstrip("-").isdigit():
                 start = int(rng[6:].rstrip("-"))
@@ -137,6 +140,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "image/jpeg")
                 self.send_header("Content-Length", str(len(body) - start))
                 self.send_header("Content-Range", f"bytes {start}-{len(body) - 1}/{len(body)}")
+                self.send_header("X-NX-Version", version)
                 self.end_headers()
                 self.wfile.write(body[start:])
                 return
@@ -147,6 +151,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_response(200)
                 self.send_header("Content-Type", "image/jpeg")
                 self.send_header("Content-Length", str(len(body)))
+                self.send_header("X-NX-Version", version)
                 self.end_headers()
                 self.wfile.write(body[: len(body) // 2])
                 self.wfile.flush()
