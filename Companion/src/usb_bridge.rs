@@ -3284,24 +3284,106 @@ fn send_in_pieces(
     }
 
     // Commit. A lost answer is settled from the iPhone's status, never by sending the file again.
-    match wire_call(open, pin, "POST", &format!("/_nx_usb/upload/{id}/commit"), &format!("X-NX-SHA256: {sha}\r\n"), b"") {
+    let commit = || wire_call(open, pin, "POST", &format!("/_nx_usb/upload/{id}/commit"), &format!("X-NX-SHA256: {sha}\r\n"), b"");
+    match commit() {
         Ok((code, _)) if (200..300).contains(&code) => PieceSend::Kept(code),
         Ok((code, body)) => PieceSend::Refused(code, String::from_utf8_lossy(&body).trim().to_string()),
         Err(_) => {
-            for attempt in 0..4 {
-                if attempt > 0 {
-                    thread::sleep(Duration::from_millis(1500));
+            let status = || match wire_call(open, pin, "GET", &format!("/_nx_usb/upload/{id}/status"), "", b"") {
+                Ok((200, body)) => parse_piece_status(&body),
+                _ => None,
+            };
+            let again = || {
+                if !same_file(&f, path, &first) {
+                    return Err(PieceStop::Source);
                 }
-                let Ok((200, body)) = wire_call(open, pin, "GET", &format!("/_nx_usb/upload/{id}/status"), "", b"") else { continue };
-                match parse_piece_status(&body) {
-                    Some((state, _, _, Some(d))) if state == "committed" && d.eq_ignore_ascii_case(&sha) => return PieceSend::Kept(200),
-                    Some((state, _, _, _)) if state == "aborted" => {
-                        return PieceSend::Refused(409, "The iPhone didn't keep the file.".into())
-                    }
-                    _ => {}
+                Ok(commit().ok().map(|(c, b)| (c, String::from_utf8_lossy(&b).trim().to_string())))
+            };
+            match settle_lost_commit(&status, &again, &sha, size, cancelled, COMMIT_POLL, COMMIT_WAIT) {
+                Settled::Kept(code) => PieceSend::Kept(code),
+                Settled::Refused(code, text) => PieceSend::Refused(code, text),
+                Settled::Stop(stop) => fail(stop),
+                Settled::Uncertain => PieceSend::Uncertain,
+            }
+        }
+    }
+}
+
+/// Build 75 review (FIX-06): how often a lost commit answer is looked up, and how long the iPhone
+/// may stay "committing" (hashing and saving a large file) before the answer counts as unknown.
+#[cfg(not(test))]
+const COMMIT_POLL: Duration = Duration::from_millis(1500);
+#[cfg(test)]
+const COMMIT_POLL: Duration = Duration::from_millis(30);
+#[cfg(not(test))]
+const COMMIT_WAIT: Duration = Duration::from_secs(120);
+#[cfg(test)]
+const COMMIT_WAIT: Duration = Duration::from_secs(3);
+/// Looks in a row that may fail to reach the iPhone before the answer counts as unknown.
+const COMMIT_UNREACHABLE_LOOKS: u32 = 4;
+/// Times the commit may be sent again when the iPhone says it never got it.
+const COMMIT_RESENDS: u32 = 2;
+
+#[derive(Debug, PartialEq)]
+enum Settled {
+    Kept(u16),
+    Refused(u16, String),
+    Stop(PieceStop),
+    Uncertain,
+}
+
+/// Settles a commit whose answer was lost, from the iPhone's upload status:
+/// "committing" is waited on (up to `wait`, Cancel looked at between looks); "committed" with our hash
+/// is kept; "aborted" is refused; "open" with every byte there means the commit never arrived, so it
+/// is sent again (the caller checks the file first); the file's bytes are never sent again.
+fn settle_lost_commit(
+    status: &dyn Fn() -> Option<(String, u64, crate::fs_ops::ByteRanges, Option<String>)>,
+    again: &dyn Fn() -> Result<Option<(u16, String)>, PieceStop>,
+    sha: &str,
+    size: u64,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    poll: Duration,
+    wait: Duration,
+) -> Settled {
+    let start = Instant::now();
+    let mut unreachable = 0u32;
+    let mut resends = 0u32;
+    let mut first = true;
+    loop {
+        if !first {
+            thread::sleep(poll);
+        }
+        first = false;
+        if cancelled() {
+            return Settled::Stop(PieceStop::Cancelled);
+        }
+        let Some((state, expected, got, digest)) = status() else {
+            unreachable += 1;
+            if unreachable >= COMMIT_UNREACHABLE_LOOKS {
+                return Settled::Uncertain;
+            }
+            continue;
+        };
+        unreachable = 0;
+        match state.as_str() {
+            "committed" if digest.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(sha)) => return Settled::Kept(200),
+            "committed" => return Settled::Uncertain,
+            "aborted" => return Settled::Refused(409, "The iPhone didn't keep the file.".into()),
+            "committing" => {
+                if start.elapsed() >= wait {
+                    return Settled::Uncertain;
                 }
             }
-            PieceSend::Uncertain
+            "open" if expected == size && got.missing(size).is_empty() && resends < COMMIT_RESENDS => {
+                resends += 1;
+                match again() {
+                    Ok(Some((code, _))) if (200..300).contains(&code) => return Settled::Kept(code),
+                    Ok(Some((code, text))) => return Settled::Refused(code, text),
+                    Ok(None) => {} // that answer was lost too: look again
+                    Err(stop) => return Settled::Stop(stop),
+                }
+            }
+            _ => return Settled::Uncertain,
         }
     }
 }
@@ -4115,6 +4197,10 @@ mod tests {
         grow_on_first_put: Option<PathBuf>,
         drop_commit_answer: bool,
         commit_code: Option<u16>,
+        /// FIX-06: after the commit, the status says "committing" for this many looks.
+        committing_polls: u32,
+        /// FIX-06: the first commit never reaches the iPhone (no answer, nothing done).
+        lose_first_commit: bool,
         /// NX075-05: the cable; requests that come by cable get no answer once it is out.
         cable: Option<Arc<AtomicBool>>,
         /// NX075-05: the cable comes out while the piece after this many is sent.
@@ -4134,6 +4220,8 @@ mod tests {
         deletes: u32,
         ended: Option<&'static str>,
         sha: Option<String>,
+        committing_left: u32,
+        committing_seen: u32,
     }
 
     impl FakePhone {
@@ -4175,6 +4263,12 @@ mod tests {
                     Some((200, format!(r#"{{"ok":true,"written":{}}}"#, body.len())))
                 }
                 ("GET", "/status") => {
+                    if st.committing_left > 0 {
+                        st.committing_left -= 1;
+                        st.committing_seen += 1;
+                        let v = serde_json::json!({"state": "committing", "expected_size": st.size, "received_ranges": [[0, st.size]]});
+                        return Some((200, v.to_string()));
+                    }
                     let ranges: Vec<[u64; 2]> = st.got.list().iter().map(|(a, b)| [*a, *b]).collect();
                     let v = serde_json::json!({"state": st.ended.unwrap_or("open"), "expected_size": st.size,
                                                "received_ranges": ranges, "commit_sha256": st.sha});
@@ -4182,6 +4276,7 @@ mod tests {
                 }
                 ("POST", "/commit") => {
                     st.commits += 1;
+                    if self.lose_first_commit && st.commits == 1 { return None; }
                     if let Some(code) = self.commit_code { return Some((code, "The file changed on the iPhone.".into())); }
                     let want = head.lines().find_map(|l| l.strip_prefix("X-NX-SHA256: ")).unwrap_or("").trim().to_string();
                     let mut h = Sha256::new();
@@ -4190,6 +4285,7 @@ mod tests {
                     if !st.got.is_complete(st.size) || !sha.eq_ignore_ascii_case(&want) { return Some((422, "{}".into())); }
                     st.ended = Some("committed");
                     st.sha = Some(sha);
+                    st.committing_left = self.committing_polls;
                     if self.drop_commit_answer { return None; }
                     Some((201, r#"{"ok":true}"#.into()))
                 }
@@ -4285,6 +4381,49 @@ mod tests {
         let st = phone.state.lock().unwrap();
         assert_eq!((st.commits, st.deletes), (1, 0));
         assert_eq!(st.data, data);
+    }
+
+    /// FIX-06 (a): the commit answer is lost while the iPhone is still hashing and saving; the PC
+    /// keeps looking while it says "committing" (more than the old 4 looks) and then sees it kept.
+    #[test]
+    fn b75r_long_committing_is_waited_on_then_kept() {
+        let (path, data) = b75_source("f6a.bin");
+        let (phone, addr) = FakePhone { drop_commit_answer: true, committing_polls: 7, ..Default::default() }.start();
+        assert_eq!(b75_send(addr, &path, data.len() as u64), PieceSend::Kept(200));
+        let st = phone.state.lock().unwrap();
+        assert!(st.committing_seen >= 5, "looked while committing: {}", st.committing_seen);
+        assert_eq!((st.commits, st.deletes), (1, 0));
+        assert_eq!(st.data, data);
+    }
+
+    /// FIX-06 (b): the commit never reached the iPhone; its status says "open" with every byte there,
+    /// so the commit is sent again (no piece is sent twice) and the file is kept.
+    #[test]
+    fn b75r_commit_that_never_arrived_is_sent_again() {
+        let (path, data) = b75_source("f6b.bin");
+        let (phone, addr) = FakePhone { lose_first_commit: true, ..Default::default() }.start();
+        assert_eq!(b75_send(addr, &path, data.len() as u64), PieceSend::Kept(201));
+        let st = phone.state.lock().unwrap();
+        assert_eq!((st.commits, st.deletes), (2, 0));
+        assert!(st.stored.values().all(|n| *n == 1), "no piece sent twice: {:?}", st.stored);
+        assert_eq!(st.data, data);
+    }
+
+    /// FIX-06: Cancel while the iPhone is still committing stops the wait (and asks it to drop the upload).
+    #[test]
+    fn b75r_cancel_while_committing_stops_the_wait() {
+        let looks = std::sync::atomic::AtomicU32::new(0);
+        let status = || {
+            looks.fetch_add(1, Ordering::SeqCst);
+            Some(("committing".to_string(), 10, crate::fs_ops::ByteRanges::default(), None))
+        };
+        let again = || -> Result<Option<(u16, String)>, PieceStop> { panic!("not sent again while committing") };
+        let stop = AtomicBool::new(false);
+        let cancelled = || { if looks.load(Ordering::SeqCst) >= 3 { stop.store(true, Ordering::SeqCst); } stop.load(Ordering::SeqCst) };
+        let t = Instant::now();
+        let out = settle_lost_commit(&status, &again, "x", 10, &cancelled, Duration::from_millis(10), Duration::from_secs(120));
+        assert_eq!(out, Settled::Stop(PieceStop::Cancelled));
+        assert!(t.elapsed() < Duration::from_secs(1));
     }
 
     /// The file grows while it is sent: nothing is committed and the upload is dropped.
