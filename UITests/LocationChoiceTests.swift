@@ -44,12 +44,15 @@ final class LocationChoiceTests: XCTestCase {
     func testPaneMenuOffersTheDiagnosticsReport() {
         let app = XCUIApplication()
         app.launch()
-        let options = app.buttons.matching(NSPredicate(format: "label == %@", "Pane options")).firstMatch
+        // Build 75 review (MED-01): pane A's own menu button, tapped once it can take the tap. The item is
+        // matched by its label, since a SwiftUI Menu doesn't always pass its items' identifiers on.
+        let options = app.buttons["pane-options-A"]
         XCTAssertTrue(options.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(waitUntilHittable(options, timeout: 10), app.debugDescription)
         options.tap()
-        let export = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "pane-export-diagnostics-")).firstMatch
+        let export = app.buttons.matching(NSPredicate(format: "label == %@", "Share diagnostics report…")).firstMatch
         XCTAssertTrue(export.waitForExistence(timeout: 5), app.debugDescription)
-        XCTAssertEqual(export.label, "Share diagnostics report…")
+        XCTAssertTrue(waitUntilHittable(export), app.debugDescription)
     }
 
     private func waitUntilHittable(_ element: XCUIElement, timeout: TimeInterval = 5) -> Bool {

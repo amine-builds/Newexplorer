@@ -2333,6 +2333,8 @@ struct PaneView: View {
                     Button("Share diagnostics report…", systemImage: "stethoscope") { shareDiagnostics() }
                         .accessibilityIdentifier("pane-export-diagnostics-" + label)
                 } label: { Image(systemName: "ellipsis.circle") }.accessibilityLabel("Pane options")
+                    // Build 75 review (MED-01): the menu button itself carries the pane, for UI tests.
+                    .accessibilityIdentifier("pane-options-" + label)
             }.padding(.horizontal, 10).padding(.vertical, 8)
             .background(Seaglass.accent.opacity(0.055))
             Divider()
