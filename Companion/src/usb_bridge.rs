@@ -409,6 +409,59 @@ fn probe_iphone_ping(transport: &UsbTransport, device_id: u32) -> Option<(String
     Some((version.unwrap_or_else(|| "1.0".to_string()), phone))
 }
 
+/// Build 75 review (FIX-04): what the iPhone connected over Wi-Fi offers, asked again every
+/// `WIFI_CAPS_REFRESH` (its server epoch changes when the app restarts).
+const WIFI_CAPS_REFRESH: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+struct WifiCaps {
+    known: Option<(String, PhoneCaps, Instant)>,
+}
+
+impl WifiCaps {
+    /// The caps for the iPhone with tunnel id `id`. `probe` asks it (None when it could not be reached);
+    /// an answer from another iPhone is never taken for this one.
+    fn for_phone(&mut self, id: &str, now: Instant, probe: impl FnOnce() -> Option<PhoneCaps>) -> PhoneCaps {
+        if let Some((known_id, caps, at)) = &self.known {
+            if known_id == id && now.saturating_duration_since(*at) < WIFI_CAPS_REFRESH {
+                return caps.clone();
+            }
+        }
+        let fresh = probe().filter(|c| c.phone_id.as_deref().is_none_or(|p| p == id));
+        let caps = match fresh {
+            Some(mut caps) => {
+                caps.phone_id = Some(id.to_string());
+                caps
+            }
+            // Not reached this time: keep what this same iPhone said before, and ask again next round.
+            None => match &self.known {
+                Some((known_id, caps, _)) if known_id == id => return caps.clone(),
+                _ => PhoneCaps { phone_id: Some(id.to_string()), ..PhoneCaps::default() },
+            },
+        };
+        self.known = Some((id.to_string(), caps.clone(), now));
+        caps
+    }
+}
+
+/// Asks `/_nx_usb/caps` through a connection from `open` (the Wi-Fi tunnel), 4 s at most each way.
+fn probe_caps_over(open: impl FnOnce() -> Option<TcpStream>) -> Option<PhoneCaps> {
+    let mut s = open()?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(4)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(4)));
+    s.write_all(b"GET /_nx_usb/caps HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").ok()?;
+    s.flush().ok()?;
+    let mut resp = Vec::new();
+    let _ = s.take(64 * 1024).read_to_end(&mut resp);
+    let text = String::from_utf8_lossy(&resp);
+    let status = text.lines().next()?;
+    if !status.starts_with("HTTP/1.") || !status.contains(" 200") {
+        return None;
+    }
+    let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    Some(PhoneCaps::parse(body).1)
+}
+
 fn usb_watcher_loop(
     cfg: Arc<UsbBridgeConfig>,
     status: Arc<RwLock<UsbStatusSnapshot>>,
@@ -419,6 +472,7 @@ fn usb_watcher_loop(
         UsbTransport::Usbmuxd => 1200,
     };
     let mut consecutive_ping_misses: u8 = 0;
+    let mut wifi_caps = WifiCaps::default();
     while !shutdown.load(Ordering::Relaxed) {
         let prev = status.read().unwrap().clone();
         let next = match list_usb_devices(&cfg.transport) {
@@ -511,7 +565,11 @@ fn usb_watcher_loop(
                     device_serial: None,
                     iphone_version: Some(phone.version),
                     link: "wifi",
-                    phone: PhoneCaps { phone_id: Some(phone.id), ..PhoneCaps::default() },
+                    // Build 75 review (FIX-04): what this iPhone offers, asked over Wi-Fi too, so photo
+                    // previews and moving back onto the cable work when it is connected over Wi-Fi.
+                    phone: wifi_caps.for_phone(&phone.id, Instant::now(), || {
+                        probe_caps_over(|| cfg.phone_tunnels.open_from(&phone.id))
+                    }),
                 },
                 None => next,
             }
@@ -3866,6 +3924,47 @@ mod answer_watch_tests {
 
 #[cfg(test)]
 mod tests {
+
+    /// Build 75 review (FIX-04): an iPhone connected only over Wi-Fi gets its real caps (photo previews,
+    /// moving onto the cable, server epoch), kept for a while, never borrowed from another iPhone.
+    #[test]
+    fn b75r_wifi_phone_gets_its_caps() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fake = thread::spawn(move || {
+            let mut asked = Vec::new();
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut head = [0u8; 512];
+                let n = s.read(&mut head).unwrap();
+                asked.push(String::from_utf8_lossy(&head[..n]).lines().next().unwrap_or("").to_string());
+                let body = r#"{"ok":true,"version":"2.0.75","phone_id":"PHONE-A","server_epoch":"e1","features":["upload-v2","resumable-switch","photo-preview"]}"#;
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+            asked
+        });
+        let open = || TcpStream::connect(addr).ok();
+        let mut cache = WifiCaps::default();
+        let t0 = Instant::now();
+        let caps = cache.for_phone("PHONE-A", t0, || probe_caps_over(open));
+        assert!(caps.has("photo-preview") && caps.has("resumable-switch"), "{caps:?}");
+        assert_eq!((caps.phone_id.as_deref(), caps.server_epoch.as_deref()), (Some("PHONE-A"), Some("e1")));
+        // The router can now move this Wi-Fi transfer onto the cable.
+        let switchable = caps.phone_id.is_some() && caps.server_epoch.is_some() && caps.has("resumable-switch");
+        assert!(switchable);
+        // Within the refresh time: no new question.
+        let again = cache.for_phone("PHONE-A", t0 + Duration::from_secs(5), || panic!("asked again too soon"));
+        assert_eq!(again, caps);
+        // Not reachable on the next refresh: the same iPhone keeps what it said.
+        let later = cache.for_phone("PHONE-A", t0 + WIFI_CAPS_REFRESH, || None);
+        assert_eq!(later, caps);
+        // Another iPhone never takes PHONE-A's answer.
+        let other = cache.for_phone("PHONE-B", t0 + WIFI_CAPS_REFRESH, || probe_caps_over(open));
+        assert_eq!(other, PhoneCaps { phone_id: Some("PHONE-B".into()), ..PhoneCaps::default() });
+        assert_eq!(fake.join().unwrap(), vec!["GET /_nx_usb/caps HTTP/1.1"; 2]);
+        // Nothing listening: no caps, no wait.
+        assert_eq!(probe_caps_over(|| None), None);
+    }
     use super::*;
 
     /// Build 75 (NX075-08): a broken read shows "reconnecting", then the speed is measured afresh once
