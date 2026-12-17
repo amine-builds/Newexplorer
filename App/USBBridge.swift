@@ -459,6 +459,26 @@ private final class USBReverseTunnel: @unchecked Sendable {
         }
     }
 
+    /// Build 75 review (FIX-01): how many waiting connections from the PC are still alive. Dead ones
+    /// (the cable came out) are closed; with none left and none in use, the PC counts as gone.
+    func liveStandby() -> Int {
+        var dead: [Int32] = []
+        condition.lock()
+        idlePool.removeAll { fd in
+            if LoopbackSocket.isAlive(fd) { return false }
+            dead.append(fd)
+            return true
+        }
+        let count = idlePool.count
+        let gone = running && count == 0 && activeFDs.isEmpty && peerInfo != nil
+        if gone { peerInfo = nil }
+        let peer = peerInfo
+        condition.unlock()
+        for fd in dead { Darwin.close(fd) }
+        if gone || !dead.isEmpty { onPeerChange(peer, count) }
+        return count
+    }
+
     func stop() {
         condition.lock()
         running = false
@@ -592,6 +612,7 @@ private final class USBReverseTunnel: @unchecked Sendable {
             var currentPeer: USBPeerInfo?
             var dead: [Int32] = []
             var shouldExit = false
+            var cleared = false
 
             condition.lock()
             if !running {
@@ -607,6 +628,11 @@ private final class USBReverseTunnel: @unchecked Sendable {
                     }
                 }
                 remaining = idlePool.count
+                // Build 75 review (FIX-01): every waiting connection died and none is in use: the cable is out.
+                if candidate == nil, !dead.isEmpty, idlePool.isEmpty, activeFDs.isEmpty, peerInfo != nil {
+                    peerInfo = nil
+                    cleared = true
+                }
                 currentPeer = peerInfo
                 if candidate == nil {
                     if Date() >= deadline {
@@ -619,6 +645,7 @@ private final class USBReverseTunnel: @unchecked Sendable {
             condition.unlock()
 
             for d in dead { Darwin.close(d) }
+            if cleared { onPeerChange(nil, 0) }
             if let fd = candidate {
                 onPeerChange(currentPeer, remaining)
                 var goByte: UInt8 = 0x01
@@ -2915,6 +2942,18 @@ final class USBBridgeService: ObservableObject {
     @Published private(set) var localProxyPort: UInt16 = 0
     @Published private(set) var connectedPeer: USBPeerInfo?
     @Published private(set) var standbyStreams = 0
+    /// Build 75 review (FIX-01): the running tunnel, readable off the main actor.
+    private final class TunnelBox: @unchecked Sendable {
+        let lock = NSLock()
+        var tunnel: USBReverseTunnel?
+    }
+    private nonisolated static let liveTunnel = TunnelBox()
+
+    /// True when the PC has at least one live connection waiting on the cable. Cheap, off the main actor.
+    nonisolated static func cableStandbyLive() -> Bool {
+        guard let tunnel = liveTunnel.lock.withLock({ liveTunnel.tunnel }) else { return false }
+        return tunnel.liveStandby() > 0
+    }
     @Published private(set) var lastError: String?
     @Published private(set) var lastActivity: Date?
     /// The NewExplorer Companion version on the PC at the other end of the cable, once known.
@@ -3056,6 +3095,7 @@ final class USBBridgeService: ObservableObject {
         }
 
         reverseTunnel = rev
+        Self.liveTunnel.lock.withLock { Self.liveTunnel.tunnel = rev }
         reversePort = rev.reversePort
         localProxyPort = rev.localProxyPort
         isRunning = true
@@ -3157,6 +3197,7 @@ final class USBBridgeService: ObservableObject {
     /// Stops USB Cable Mode. The Wi-Fi link keeps running if its switch is on.
     func stop() {
         generation &+= 1
+        Self.liveTunnel.lock.withLock { Self.liveTunnel.tunnel = nil }
         reverseTunnel?.stop()
         reverseTunnel = nil
         isRunning = false
@@ -3299,9 +3340,14 @@ final class USBBridgeService: ObservableObject {
 /// and Wi-Fi only to a saved PC that is trusted, whose pinned certificate is the PC's peer id and that has a
 /// Companion key. The router still checks each one before it is used.
 struct USBCompanionRouteSource: CompanionRouteSource {
+    /// Build 75 review (FIX-01): the PC has a live connection waiting on the cable. Without one the cable
+    /// is not tried at all, so a pulled cable costs nothing instead of an 8-second wait per look.
+    var cableStandbyLive: @Sendable () -> Bool = { USBBridgeService.cableStandbyLive() }
+
     func session(_ link: CompanionLink, peerID: String) async -> WebDAVSession? {
         switch link {
         case .usb:
+            guard cableStandbyLive() else { return nil }
             return try? await USBBridgeService.shared.makeUSBWebDAVSession()
         case .wifi:
             let found: (SavedWebDAVServer, WebDAVAuth)? = await MainActor.run {

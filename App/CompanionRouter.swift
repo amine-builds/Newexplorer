@@ -103,6 +103,8 @@ actor CompanionTransportRouter {
     let pause: UInt64
     private var settling: Task<Void, Error>?
     private var lastCableLook: TimeInterval = -.infinity
+    /// Build 75 review (FIX-01): a look for the cable is under way.
+    private var lookingForCable = false
 
     init(grace: TimeInterval = CompanionTransportRouter.usbGrace, wait: TimeInterval = CompanionTransportRouter.bothDownWait,
          pause: UInt64 = 250_000_000) {
@@ -142,11 +144,20 @@ actor CompanionTransportRouter {
         try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
     }
 
-    /// True at most once every `cableLookInterval`, and not while a route is being settled.
+    /// True at most once every `cableLookInterval`, counted from the end of the last look, never while
+    /// another look runs, and not while a route is being settled. A true answer is closed with
+    /// `cableLookDone`, so a slow look is not started again by the next piece.
     func mayLookForCable(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
-        guard settling == nil, now - lastCableLook >= Self.cableLookInterval else { return false }
+        guard settling == nil, !lookingForCable, now - lastCableLook >= Self.cableLookInterval else { return false }
+        lookingForCable = true
         lastCableLook = now
         return true
+    }
+
+    /// Build 75 review (FIX-01): the look for the cable ended; the next one waits from now.
+    func cableLookDone(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lookingForCable = false
+        lastCableLook = max(lastCableLook, now)
     }
 
     /// At a piece boundary, on Wi-Fi: goes back to the cable when it is the same PC again.
@@ -235,5 +246,6 @@ extension WebDAVSession {
         guard let router, activeLink == .wifi, let source = CompanionTransportRouter.source,
               await router.mayLookForCable() else { return }
         await router.preferCable(await routeTarget(source: source))
+        await router.cableLookDone()
     }
 }

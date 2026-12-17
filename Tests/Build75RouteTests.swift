@@ -97,11 +97,44 @@ final class Build75RouteTests: XCTestCase {
     func testLookingForTheCableIsLimited() async {
         let router = quickRouter()
         let first = await router.mayLookForCable(now: 100)
+        await router.cableLookDone(now: 100)
         let soon = await router.mayLookForCable(now: 101)
         let later = await router.mayLookForCable(now: 100 + CompanionTransportRouter.cableLookInterval)
         XCTAssertTrue(first)
         XCTAssertFalse(soon)
         XCTAssertTrue(later)
+    }
+
+    /// Build 75 review (FIX-01): a slow look for the cable (8 s on a dead cable) is not started again by the
+    /// next piece; the next look waits the full interval from the end of the slow one.
+    func testASlowCableLookIsNotRepeatedUntilTheIntervalAfterItEnds() async {
+        let router = quickRouter()
+        let first = await router.mayLookForCable(now: 100)
+        let whileLooking = await router.mayLookForCable(now: 106)
+        await router.cableLookDone(now: 108)
+        let justAfter = await router.mayLookForCable(now: 110)
+        let later = await router.mayLookForCable(now: 108 + CompanionTransportRouter.cableLookInterval)
+        XCTAssertTrue(first)
+        XCTAssertFalse(whileLooking, "never two looks at once")
+        XCTAssertFalse(justAfter, "the interval counts from the end of the slow look")
+        XCTAssertTrue(later)
+    }
+
+    /// Build 75 review (FIX-01): with no live connection from the PC waiting on the cable, the cable is not
+    /// tried at all (no 8-second wait), and a broken piece goes straight to the route settle.
+    func testNoLiveCableConnectionMeansNoCableTry() async {
+        let source = USBCompanionRouteSource(cableStandbyLive: { false })
+        let started = Date()
+        let session = await source.session(.usb, peerID: peer)
+        XCTAssertNil(session)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 0.5)
+
+        let lost = URLError(.networkConnectionLost)
+        XCTAssertTrue(WebDAVSession.cableIsOut(hasRouter: true, link: .usb, error: lost, standbyLive: { false }))
+        XCTAssertFalse(WebDAVSession.cableIsOut(hasRouter: true, link: .usb, error: lost, standbyLive: { true }))
+        XCTAssertFalse(WebDAVSession.cableIsOut(hasRouter: true, link: .wifi, error: lost, standbyLive: { false }))
+        XCTAssertFalse(WebDAVSession.cableIsOut(hasRouter: false, link: .usb, error: lost, standbyLive: { false }))
+        XCTAssertFalse(WebDAVSession.cableIsOut(hasRouter: true, link: .usb, error: CancellationError(), standbyLive: { false }))
     }
 
     func testAnotherPCOrARestartedCompanionStopsTheTransfer() async {

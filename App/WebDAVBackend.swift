@@ -1143,6 +1143,12 @@ final class WebDAVSession: @unchecked Sendable {
         return false
     }
 
+    /// Build 75 review (FIX-01): a broken piece on a movable session whose cable has no live connection
+    /// left: retrying on the cable only waits; the caller moves the transfer instead.
+    static func cableIsOut(hasRouter: Bool, link: CompanionLink, error: Error, standbyLive: () -> Bool) -> Bool {
+        hasRouter && link == .usb && mayResume(error) && !standbyLive()
+    }
+
     /// Build 58: how long a piece of a parallel transfer may go without data before it is retried.
     static let pieceIdleTimeout: TimeInterval = 12
 
@@ -1176,6 +1182,12 @@ final class WebDAVSession: @unchecked Sendable {
                     throw CancellationError()
                 }
                 let disconnected = sessionLock.withLock { isDisconnected }
+                // Build 75 review (FIX-01): the cable is out (the PC has no live connection waiting on it),
+                // so the piece goes straight to the route settle instead of three tries on a dead cable.
+                if Self.cableIsOut(hasRouter: router != nil, link: activeLink, error: error,
+                                   standbyLive: { USBBridgeService.cableStandbyLive() }) {
+                    throw error
+                }
                 if (error as? URLError)?.code == .timedOut {
                     NSLog("NewExplorer: a transfer piece got no data for %.0f s (try %d), asking for it again", Self.pieceIdleTimeout, attempt)
                 }
