@@ -4,108 +4,47 @@
 
 ## Version history
 
+Builds 72–76 are development snapshots. The published prerelease is [2.0.71](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71). Use matching iPhone and Windows builds for paired features.
+
 ### 2.0.76 (build 76)
 
-Install both test builds together. Build 76 is in CI on `dev/build76`.
-
-- iPhone viewer — Swipe between local PNG and JPEG stills in a folder using the photo pager. Zoom in to pan a picture. Animated and unsupported files keep Quick Look.
-
-- Settings > Testing on the iPhone and the PC: recent copies with their phases, route and result, Share diagnostics report, and Clear history.
-- Benchmarks copy throwaway test files over USB or Wi-Fi in either direction, check every file, and remove them when the test ends or stops. Your own folders are never used.
-- Auto optimize tries piece sizes and connection counts, confirms the best one against your current setting, and recommends it only when it is clearly faster. Nothing changes until you press Apply.
-- Advanced lets you choose the piece size (1, 2 or 4 MB, or Adaptive) and connections (2 or 4) for each PC, route, direction and number of files, test it, apply it or reset it. Restore Build 75 defaults is always there, and copies use the Build 75 settings until you change them.
-- The connection icon is one clear symbol for each state, a broken chain when nothing is connected, and a tap shows each connection and PC Connection. The PC Connection screen shows the same broken chain; no plug anywhere.
-- Trusting a PC now needs Approve on the PC with the same 6-digit code on both screens. Revoke or Disconnect on either side takes effect at once.
-- Benchmark records say which engine, route history and settings each copy used, and count each copy once.
-
-Review fixes before the first push:
-
-- Each trusted iPhone gets its own key to the PC share, and revoking one iPhone cuts off only that iPhone, at once, including copies and downloads already running. Over the cable, the iPhone must be paired or enter the PIN.
-- Other WebDAV apps on your network no longer reach the PC share with the shared password unless you turn on "Allow other WebDAV apps (shared password)" in the PC app. It is off at first.
-- Two devices with the same name show a short ID so you can tell them apart. Pictures from a PC are cleared from the iPhone when you stop trusting it.
-- If Windows can't read the saved device keys for a while, they are kept instead of being lost on the next save. A revoke that Windows couldn't save says so honestly.
-- Cancel request no longer stops Trust this PC from asking again while the PC is out of reach.
-- The PC Testing tab shows speeds and verdicts again, newest runs first, asks before Clear, and shows what Apply will change before it does.
-- Apply checks the setting first and saves it in one step; a setting tested with another app version must be tested again.
-- Auto optimize leaves out unstable settings and runs on a hot iPhone, and a hiccup in the current setting's run no longer rules out a candidate.
-- Recovering an upload after a cut stays inside the memory limit.
-- Turning Advanced off keeps your saved settings; Restore Build 75 defaults removes them.
-- The PC window's header buttons wrap in a narrow window.
-
-CI fixes after the push: two simulator UI tests set up again (a hidden test folder and page swipes away from the screen edge). No app change.
+- Compare the six digits on both screens and approve the iPhone on the PC. Each trusted iPhone has a separate key. Disconnect temporarily or revoke trust on either device. Short IDs distinguish devices with the same name.
+- Other WebDAV apps need the separate shared-password option, which starts off. After upgrading, confirm trust again if prompted.
+- Tap the connection symbol for details. In Settings → Testing, inspect recent transfers, share a diagnostics report, or clear history. Benchmarks use temporary files and check the copied bytes.
+- Auto optimize compares combinations with the current settings. Review the recommendation before applying it. Advanced offers 1, 2 or 4 MiB pieces and 2 or 4 connections where supported. Adaptive adjusts the piece size between files in a batch.
+- Turning Advanced off keeps saved settings. Restore Build 75 defaults removes them. Applying a new setting affects subsequent transfers.
+- Swipe between supported local JPEG and PNG images in a folder. Zoom to pan. Animated images and unsupported stills keep their single-file viewer. Windows header buttons wrap in narrow windows.
 
 ### 2.0.75 (build 75)
 
-Install both test builds together. Not released yet: held for review.
-
-- Copies between the iPhone and the PC go on where they stopped after a cut, in both directions, and a lost final answer never makes a second copy.
-- Pull the USB cable during a copy and it carries on over Wi-Fi to the same PC, then goes back to the cable when you plug it in again.
-- Large copies start sooner and finish faster: no full read of the file before the first byte, faster checks at the end, fewer reconnects.
-- Cancel stops a copy within about a second and a half.
-- Videos and music on the PC, an SMB share or an SFTP server start playing at once and can be seeked without downloading the whole file. Nothing is kept on the iPhone.
-- Photos on the PC or a server show a quick preview first, then the full picture when you zoom in or tap Original. The PC window does the same with iPhone photos.
-- The screen stays awake only while a copy is running. Progress says Preparing, Transferring (USB or Wi-Fi), Reconnecting or Verifying, and you get a notification when a copy ends while you're in another app.
-- The connection icon at the top: a grey broken chain when nothing is connected, a plug with a small badge for USB, Wi-Fi, SMB, SFTP or the PC browsing your iPhone, a number when several are connected, and amber when a cable is in but the PC app isn't linked.
-- Share diagnostics report is also in each pane's ⋯ menu. On the PC, Settings > About > Log file > Export diagnostics works even when there's nothing recorded yet.
-- For testers: `Scripts/benchmark_b75.py` measures copies with throwaway files and reads the times from a diagnostics report.
-
-Review fixes before the first push:
-
-- Over Wi-Fi after the cable comes out, copies no longer pause on every piece, and short copies and the start of a copy switch route too.
-- A lost final answer is checked again instead of failing, and Cancel during the last step always wins.
-- Remote videos keep playing in full screen and when you swipe past the next one, and a stream error says what went wrong with Try Again.
-- On the PC, a stuck Wi-Fi tunnel or route check no longer hangs, and diagnostics export works on a fresh install.
-- Recovery on the PC no longer leaves Recovered- copies for files it can prove, and stopping USB mode leaves no hidden files.
+- Interrupted transfers can resume missing portions in either direction. A lost final reply can be checked against the completed transfer before trying again.
+- Compatible transfers can switch from USB to Wi-Fi and back on the same trusted PC and share. Progress distinguishes preparation, transfer, reconnection and verification.
+- Eligible uploads calculate the source checksum as data is read, reducing the wait before the first bytes are sent. The receiver still verifies the copy.
+- Play and seek supported media on Companion, SMB and SFTP without first saving the entire file. Preview remote pictures before requesting the original.
+- The screen stays awake during active copies. The connection indicator shows the active link.
 
 ### 2.0.74 (build 74)
 
-Install both test builds together. The PC app can now send its diagnostics to the iPhone.
-
-- After a crash or a forced quit during Replace, Move or batch rename, the next start puts files back. Anything it can't prove is safe stays visible under a `Recovered-` name instead of being deleted.
-- With several files selected, long press on one of them to Send, Copy, Cut, Compress, Share or Delete the whole group, in list and grid. Delete still asks first, and Info and Rename stay for one file.
-- The plug at the top shows how you are connected: none, USB, Wi-Fi through Companion, SMB or SFTP. With more than one open, it shows the first and a count, such as "USB +1".
-- In the gear menu, Share diagnostics report makes one ZIP to send when something goes wrong: the app's records, the iPhone model, iOS version, free space, battery, heat and network kind, the crash and freeze reports iOS gives the app, the open connections and, with Companion connected, the PC's records. You choose where it goes in the share sheet. It holds no file names, paths, addresses or passwords.
-
-- Editing a text file on a PC, an SFTP server or a WebDAV server: if someone changed or deleted it while you had it open, Save doesn't overwrite it. Your edits stay, and you can save them as a copy next to it, such as "notes (edited).txt".
-- Send to iPhone checks every file. If a file changes on the PC while it's being sent, the iPhone keeps nothing and the PC asks you to send it again. If the connection drops at the very end, the PC checks whether the file arrived before calling it a failure, so you don't end up with a second copy.
-- A photo opened in the PC viewer that stops halfway over USB or Wi-Fi now goes on only with the rest of the same picture, or starts over. It is never shown with pieces of two exports.
-
-Review fixes:
-
-- A folder backup is removed after recovery only when nothing inside it changed. Uploads from the PC, moves over USB, WebDAV and SFTP replaces now keep a record too, so a stop between the two renames is undone at the next start.
-- When the iPhone's last answer to a Send is lost, the PC checks what the iPhone kept and says sent, not kept or not confirmed. The file stays on the PC.
-- The remote editor compares the file's contents before saving over it. On a server that gives no dates, Save offers a copy.
-- A photo retry joins only the exact rest of the same picture and checks the whole picture at the end.
-- The diagnostics report names the PC version even with no PC pane open, and keeps only known fields from the PC's records.
-
-Use disposable files for testing. A list of recovered items is not in this build.
+- After interruption, recovery checks replacements, moves and batch renames. Where recovery cannot safely discard a backup, look for a `Recovered-` item before deleting anything.
+- Long-press a selected item to act on the group in either list or grid view. Swipe deletion still targets one row.
+- Remote text saves check for outside changes. PC sends check for changed source files and report uncertain delivery. Interrupted picture downloads check that the resumed bytes belong to the same picture.
+- The connection indicator distinguishes USB, Companion Wi-Fi, SMB and SFTP. The iPhone can include Companion records and both versions in a shared diagnostic report.
 
 ### 2.0.73 (build 73)
 
-Use the iPhone app and Windows Companion together. Earlier builds could overwrite a PC edit made while the iPhone was asking whether to replace a file. On a Move, the iPhone could then delete its own copy.
-
-- Both upload methods now check the PC file against the version recorded before the prompt. If the check fails, the iPhone keeps the source. Check both locations before retrying after a lost final reply.
-- Replace All records individual file revisions. New conflicts need a decision. Folders and moves within the PC ask separately. Cancel stops further revision checks.
-- If the Companion cannot verify a file, choose Keep Both, Skip or Stop. Update the PC app to enable protected Replace. Third-party WebDAV and editor saves keep their existing behavior.
-
-Use disposable files for testing. A same-size edit with unchanged timestamps can escape detection on Windows, and a narrow race remains between the final check and rename. Folder recovery and remote text editing are outside this change.
+- Before replacing a PC file, both iPhone upload methods check the file revision captured before the Replace prompt. If it changed or disappeared, the operation stops and keeps the source.
+- Replace All records each file separately. A new conflict needs another decision. If the PC cannot confirm a revision, choose Keep Both, Skip or Stop.
+- A same-size edit with identical timestamps can escape this check. Another program can still change the destination between the last check and replacement.
 
 ### 2.0.72 (build 72)
 
-Install both test builds together. Refresh stale listings before retrying an operation. A changed destination can now stop a transfer. A copied remote folder whose contents cannot be verified stays at the source. Check both copies before removing anything.
-
-- Check destination identity, prevent silent overwrites and improve rollback after a partial batch rename.
-- Detect incomplete ZIP data and reject unsupported sizes. Preserve originals when a Move cannot finish safely.
-- After reproducing a problem, use Export diagnostics in the iPhone gear menu and Windows Settings → About. Save both JSONL files, note the time, action and expected result, and review the exports before sharing. Older raw logs can contain personal information.
+- Detect changed destinations, keep the original when a move cannot finish safely, and roll back more partial batch renames.
+- Reject incomplete ZIP data and unsupported sizes. Export diagnostic events on each device for troubleshooting.
 
 ### 2.0.71 (version 2.0.71)
 
-Builds 57 to 70 were merged into `main` and published together as version 2.0.71 in both apps, so the version still ends with the build number (iPhone build 71). Beyond build 70, only the version number (2.0.71) and the Windows Settings → About text changed (it now describes the PC explorer, not only the iPhone link); see each build below for what changed.
-
-- iPhone: the glass look with your own background, Trust this PC, simpler connections and settings, grid size, search for words in pictures, section cut through a selected part with solid cut faces, Measure on a cut model.
-- Windows: viewer, archives as folders, ISO inside the app, 3D view with Measure, Section cut and Parts, OpenSCAD with the Customizer and export, G-code and DXF, the 3MF Print panel, Sort by, compare folders, find duplicates, the Compact layout, and a steadier engine with a log you can open from Settings → About.
-
-Build 56 (1.0.56) was merged into `main` on 13 Dec 2026, bringing in builds 36 to 56. Each of those builds is kept as a git tag (`build36`, `build37`, `build39`, `build40` … `build56`).
+- iPhone adds customizable backgrounds, adjustable grids, text search in pictures, simpler PC pairing and section cuts through selected model parts.
+- Windows Companion works independently with two panes, archive browsing, file previews, 3D measurement and section cuts, OpenSCAD, G-code, DXF, folder comparison and duplicate search.
 
 ### 1.0.70 (build 70)
 
