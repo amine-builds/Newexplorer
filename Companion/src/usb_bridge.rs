@@ -3506,6 +3506,42 @@ impl RouteEnv for LiveRoutes<'_> {
 
 /// Build 75 review (FIX-05): how long a caps probe waits on a route that connected but says nothing.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Build 75 CI fix: on Windows, shutting a socket down from another thread does not end a read already
+/// waiting on it, so the probe reads in short slices and looks for a Cancel between them.
+const PROBE_SLICE: Duration = Duration::from_millis(100);
+
+/// The probe connection: reads in `PROBE_SLICE` steps until data, `stop`, or the probe limit.
+struct ProbeWire {
+    s: UsbStream,
+    stop: Arc<AtomicBool>,
+    deadline: Instant,
+}
+
+impl Read for ProbeWire {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.stop.load(Ordering::SeqCst) {
+                return Err(io::Error::other("probe cancelled"));
+            }
+            if Instant::now() >= self.deadline {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "probe timed out"));
+            }
+            match self.s.read(buf) {
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => continue,
+                other => return other,
+            }
+        }
+    }
+}
+
+impl Write for ProbeWire {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.s.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.s.flush()
+    }
+}
 
 /// Asks the iPhone on `link` what it is. The probe connection gives up after `PROBE_TIMEOUT` when the
 /// route connected but says nothing, and is closed at once when the job is cancelled, so neither a
@@ -3519,16 +3555,17 @@ fn probe_route(
 ) -> Option<PhoneCaps> {
     let open_conn: Mutex<Option<UsbStream>> = Mutex::new(None);
     let done = AtomicBool::new(false);
+    let stop = Arc::new(AtomicBool::new(false));
     thread::scope(|scope| {
         let asking = scope.spawn(|| {
             let open = || -> Result<Box<dyn Wire>, String> {
                 let s = env.connect(link, phone_id)?;
-                let _ = s.set_read_timeout(Some(PROBE_TIMEOUT));
+                let _ = s.set_read_timeout(Some(PROBE_SLICE));
                 let _ = s.set_write_timeout(Some(PROBE_TIMEOUT));
                 if let Ok(c) = s.try_clone() {
                     *open_conn.lock().unwrap_or_else(|p| p.into_inner()) = Some(c);
                 }
-                Ok(Box::new(s))
+                Ok(Box::new(ProbeWire { s, stop: stop.clone(), deadline: Instant::now() + PROBE_TIMEOUT }))
             };
             let caps = phone_caps(&open, pin);
             done.store(true, Ordering::SeqCst);
@@ -3538,6 +3575,7 @@ fn probe_route(
         while !done.load(Ordering::SeqCst) {
             if stopped || cancelled() {
                 stopped = true;
+                stop.store(true, Ordering::SeqCst);
                 // Closing the connection ends the read at once; a connection opened just after is
                 // closed on the next look.
                 if let Some(c) = open_conn.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
