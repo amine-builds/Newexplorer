@@ -51,7 +51,7 @@ final class RemoteMediaProxyTests: XCTestCase {
             }
             let count = Int(max(0, min(Int64(length), size - offset)))
             var data = Data(count: count)
-            data.withUnsafeMutableBytes { raw in
+            data.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
                 for i in 0..<count { raw[i] = Self.byte(at: offset + Int64(i)) }
             }
             return RemoteChunk(data: data, size: size, revision: now)
