@@ -131,9 +131,16 @@ struct NXTuneLimits: Equatable, Sendable {
         default:
             if !chunks.contains(profile.chunk) { return "That piece size isn't a choice for this PC." }
         }
-        let peak = resolvedChunk(profile, adaptiveTop: chunks.max() ?? defaultChunk) * resolvedWorkers(profile)
+        let peak = Self.peak(chunk: resolvedChunk(profile, adaptiveTop: chunks.max() ?? defaultChunk),
+                             workers: resolvedWorkers(profile))
         if peak > Self.budgetBytes { return "These settings need more memory than transfers may use." }
         return nil
+    }
+
+    /// Build 76 review (B76-15): the most a setting can hold at once. Each connection's piece and its copy
+    /// on the way out, and the next piece being read: the same count as the Companion (`Limits::peak`).
+    static func peak(chunk: Int, workers: Int) -> Int {
+        chunk * (2 * workers + 1)
     }
 
     func resolvedWorkers(_ p: NXTuneProfile) -> Int { p.workers == 0 ? defaultWorkers : p.workers }

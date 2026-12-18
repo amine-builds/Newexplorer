@@ -235,4 +235,37 @@ final class Build76TuningTests: XCTestCase {
         XCTAssertNil(opt.next())
         XCTAssertEqual(opt.ending, .stopped)
     }
+
+    // MARK: Build 76 review (B76-15): memory
+
+    func testPeakCountsEveryPieceInFlightLikeThePC() {
+        XCTAssertEqual(NXTuneLimits.peak(chunk: 4 * mib, workers: 4), 36 * mib, "same as Limits::peak on the PC")
+        // An engine default of 8 MiB with 4 connections fits chunk × workers (32 MiB) but not the real peak (72 MiB).
+        let l = NXTuneLimits(engine: .upload, defaultChunk: 8 * mib, defaultWorkers: 6, chunks: NXTuneLimits.offeredChunks,
+                             workers: [2, 4], fixedReason: nil)
+        XCTAssertNotNil(l.refusal(NXTuneProfile(chunk: 0, workers: 4), workload: .one))
+        XCTAssertNil(l.refusal(NXTuneProfile(chunk: 4 * mib, workers: 4), workload: .one), "36 MiB fits in 64 MiB")
+        XCTAssertNil(l.refusal(.standard, workload: .one), "the Build 75 values are never refused")
+    }
+
+    func testReadingTheRestForTheHashAfterABreakIsHeldInTheBudget() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("nx-b7615-\(UUID().uuidString).bin")
+        try Data(repeating: 7, count: 3 * mib + 5).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let fd = open(url.path, O_RDONLY)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { close(fd) }
+        _ = lseek(fd, off_t(mib), SEEK_SET)
+
+        let job = NXTuneJob(peer: nil, route: .usb, workload: .one, peerBuild: nil, trial: nil)
+        let plan = NXTunePlan(chunk: mib, workers: 2, budgeted: false, source: "default", job: job, engine: .upload)
+        let before = NXByteBudget.shared.stats.used
+        var hashed = 0
+        let end = try await WebDAVSession.hashRest(fd: fd, from: Int64(mib), size: Int64(3 * mib + 5), chunk: mib, plan: plan,
+                                                   check: {}, update: { hashed += $0.count })
+        XCTAssertEqual(end, Int64(3 * mib + 5))
+        XCTAssertEqual(hashed, 2 * mib + 5)
+        XCTAssertEqual(job.memoryPeak, mib, "each piece was held while it was read, one at a time")
+        XCTAssertEqual(NXByteBudget.shared.stats.used, before, "and given back")
+    }
 }

@@ -2231,6 +2231,25 @@ final class WebDAVSession: @unchecked Sendable {
 
     /// Reads up to `maxBytes` via pure POSIX `Darwin.read` into a directly owned `malloc` buffer
     /// (zero Objective-C `NSFileHandle` / `NSData` autorelease accumulation across multi-GB loops).
+    /// Build 76 review (B76-15): reads the file on from `offset` to `size` for its hash after a broken upload,
+    /// one piece at a time, each piece held in `plan`'s memory budget while it is read and hashed. Returns the
+    /// new offset (`size`).
+    static func hashRest(fd: Int32, from offset: Int64, size: Int64, chunk: Int, plan: NXTunePlan,
+                         check: () throws -> Void, update: (Data) -> Void) async throws -> Int64 {
+        var offset = offset
+        while offset < size {
+            try check()
+            let toRead = Int(min(Int64(chunk), size - offset))
+            let held = try await plan.hold(toRead)
+            defer { plan.release(held) }
+            let data = try readPOSIXChunk(fd: fd, maxBytes: toRead)
+            guard !data.isEmpty else { throw ExplorerError("Unexpected end of local file during upload.") }
+            update(data)
+            offset += Int64(data.count)
+        }
+        return offset
+    }
+
     static func readPOSIXChunk(fd: Int32, maxBytes: Int) throws -> Data {
         guard maxBytes > 0 else { return Data() }
         guard let ptr = Darwin.malloc(maxBytes) else {
@@ -2553,17 +2572,13 @@ final class WebDAVSession: @unchecked Sendable {
                 NXDiagnostics.shared.event("upload_resume", bytes: offset, total: fileSize)
             }
             if let broken {
-                while offset < fileSize {
-                    try meter?.check()
-                    let chunk = try Self.readPOSIXChunk(fd: fd, maxBytes: Int(min(Int64(chunkSize), fileSize - offset)))
-                    guard !chunk.isEmpty else { throw ExplorerError("Unexpected end of local file during upload.") }
-                    hasher.update(data: chunk)
-                    offset += Int64(chunk.count)
-                }
+                // Build 76 review (B76-15): the rest of the file is read for its hash inside the same budget.
+                offset = try await Self.hashRest(fd: fd, from: offset, size: fileSize, chunk: chunkSize, plan: plan,
+                                                 check: { try meter?.check() }, update: { hasher.update(data: $0) })
                 // Build 75 (NX075-05): the cable or Wi-Fi to the same PC first; a plain server goes on as before.
                 _ = try await settleRoute(meter: meter)
                 try await sendMissingPieces(uploadID: uploadID, fd: fd, fileSize: fileSize, chunkSize: chunkSize,
-                                            meter: meter, broken: broken)
+                                            meter: meter, broken: broken, plan: plan)
             }
 
             try meter?.check()
@@ -2592,6 +2607,8 @@ final class WebDAVSession: @unchecked Sendable {
                 guard try await confirmCommit(uploadID: uploadID, digest: digestHex, size: fileSize,
                                               commit: commitReq, meter: meter) else { throw TransferUncertain() }
                 NXDiagnostics.shared.event("committed", bytes: fileSize)
+                // Build 76 review (B76-15): the file arrived, but only after a lost answer: Adaptive hears of it.
+                plan.finished(bytes: fileSize, seconds: max(ProcessInfo.processInfo.systemUptime - started, 0.0001), trouble: true)
                 return
             }
             try Self.checkHTTP(commitHTTP, data: commitData)
@@ -2637,7 +2654,7 @@ final class WebDAVSession: @unchecked Sendable {
     /// Sends only the pieces the Companion says it is missing, up to three rounds. The pass's own error
     /// is thrown when the Companion can't say.
     private func sendMissingPieces(uploadID: String, fd: Int32, fileSize: Int64, chunkSize: Int,
-                                   meter: TransferMeter?, broken: Error) async throws {
+                                   meter: TransferMeter?, broken: Error, plan: NXTunePlan) async throws {
         for _ in 0..<3 {
             try meter?.check()
             let status: CompanionUploadStatusJSON
@@ -2652,7 +2669,7 @@ final class WebDAVSession: @unchecked Sendable {
             let missing = received.missing(size: fileSize)
             if missing.isEmpty { return }
             do {
-                try await sendPieces(missing, uploadID: uploadID, fd: fd, chunkSize: chunkSize, meter: meter)
+                try await sendPieces(missing, uploadID: uploadID, fd: fd, chunkSize: chunkSize, meter: meter, plan: plan)
             } catch {
                 guard Self.mayResume(error), try await settleRoute(meter: meter) else { throw error }
             }
@@ -2662,11 +2679,14 @@ final class WebDAVSession: @unchecked Sendable {
     }
 
     private func sendPieces(_ missing: [USBByteRanges.Span], uploadID: String, fd: Int32, chunkSize: Int,
-                            meter: TransferMeter?) async throws {
+                            meter: TransferMeter?, plan: NXTunePlan) async throws {
         try await Self.walkPieces(missing, chunkSize: chunkSize, check: { try meter?.check() },
                                   // Build 75 review (FIX-07): a resumed upload goes back to the cable once it returns.
                                   beforePiece: { await self.preferCableRoute() },
                                   send: { pieceOffset, count in
+            // Build 76 review (B76-15): a piece sent again is held in the same memory budget as the first try.
+            let held = try await plan.hold(count)
+            defer { plan.release(held) }
             let piece = try Self.preadPOSIX(fd: fd, offset: pieceOffset, count: count)
             // Build 76 (NX076-01): a piece the PC didn't get is sent a second time.
             NXRunFacts.shared.retried(bytes: Int64(count))
