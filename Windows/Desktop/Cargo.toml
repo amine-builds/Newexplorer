@@ -1,6 +1,6 @@
 [package]
 name = "newexplorer-companion-desktop"
-version = "2.0.75"
+version = "2.0.76"
 edition = "2021"
 description = "NewExplorer Companion window for Windows"
 publish = false

@@ -20,3 +20,5 @@ For SMB benchmark changes, use random bounded payloads, measure directions separ
 For SMB timing changes, verify the pinned AMSMB2 patch and compare same-direction whole-run timings with the independent LAN peer.
 
 For SMB read-size comparisons, use the same payload and session, verify each pass separately, and compare whole-download times. Record the actual returned size because SMB credits can shorten a read.
+
+For transfer tuning (Build 76), keep the Build 75 values exactly when Advanced is off or a setting is the default, and keep each app the owner of the settings for the copies it starts. Benchmarks use only app-owned test folders with random files and SHA-256 manifests; never point them at a share or a user folder, never follow links, and leave a run that changed route, retried or waited for memory out of any recommendation.

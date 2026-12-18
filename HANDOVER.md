@@ -1,5 +1,40 @@
 # NewExplorer handover
 
+## 2.0.76 development on dev/build76
+
+Made from `dev/build75` at `c6c4010307ef8cd43d23bae482654d7b974b7066` on Amine's word (18 Dec 2026), following the Build 76 revision 2 plan (NX076-01 to NX076-09). `main` stays at `v2.0.71`. Held locally for Neon's review: not pushed, no PR, no CI. The Build 75 transfer values are unchanged unless Advanced is turned on and a setting is applied.
+
+| Item | Problem | Cause | Fix | Tests |
+| --- | --- | --- | --- | --- |
+| NX076-01 | Benchmark numbers mixed different runs: a copy counted twice, switches counted reconnect waits, a one-piece copy showed no copy time, extra files passed. | The timing record had no engine, route history or settings, and the parser grouped only by build. | Both apps record engine, initiator, route history, route changes and waits apart, retries, chunk and workers, peer build and whether every file was hash-checked; the copy phase starts when the first byte leaves. `benchmark_b75.py` dedupes runs, groups by the full context, rejects extra files and never tunes from Build 73-75 rows. | `Build76BenchmarkTests`, Companion timing tests, `benchmark_b75.py selftest` |
+| NX076-02 | Two simulator UI tests keep failing: `testPhotoFoldersViewerSwipeInfoSendAndArchives` and `testSystemFilesPickerDeliversSingleFile`. | Traced in code, not confirmed (no Apple tools here, and CI logs aren't readable from this session). See "UI test failures" below. | No app or test change until a cause is confirmed. Pending native checks listed below. | none added |
+| NX076-03 | No way to measure or change transfer settings from either app. | | Settings > Testing on both apps: Logs & diagnostics, Benchmarks, Auto optimize, Advanced/Manual, and a visible Restore Build 75 defaults. Advanced is off on install and upgrade; nothing runs or tunes by itself. Each app owns the settings of the copies it starts. | Companion `testing` tests, tab smoke test, `Build76TuningTests` |
+| NX076-04 | Benchmarks needed throwaway files that never touch the user's folders. | | Random incompressible test files with SHA-256 manifests in folders each app owns (PC: `%APPDATA%\NewExplorer\bench`; iPhone: Caches/NXBench), bound to the session, root and peer. Free space and byte limits are checked, links and reparse points are refused, and stop, disconnect, expiry and restart remove them. Each copy is checked file by file; extra, missing or changed files fail. Quick, confirmation and full workloads. | Companion `bench` tests, `Build76TuningTests` |
+| NX076-05 | Chunk size and workers were fixed. | | Per PC, route, direction, engine and number of files: 1, 2 or 4 MiB pieces and 2 or 4 connections (only what the peer offers), plus the exact Build 75 values. Adaptive pieces change only between files (three good files up, one bad file down, two-file pause). One byte budget for pieces in flight (PC 192 MiB, iPhone 64 MiB). A job keeps its settings from start to end. SMB and SFTP are not tuned. | Companion `tuning` tests, `Build76TuningTests` |
+| NX076-06 | No safe way to pick a better setting. | | Auto optimize: distinct settings screened once (a left-out run once more), the best two confirmed in at least 3 interleaved pairs against the current one. Recommended only when the median gain is above max(5%, noise) and most pairs are faster; route changes, retries, memory waits, stops and unfinished runs are left out with their reason; a mismatch stops it. Nothing changes until Apply. | Companion `optimize` tests, `Build76TuningTests` |
+| NX076-07 | Version 2.0.76 / build 76 in every manifest, packaging check, workflow artifact name and doc. | | | `generate_project.py` |
+| NX076-08 | The status icon showed a plug. | | One line icon per state (broken chain when nothing is connected, no plug) inside a 44 pt button; a tap shows each route with its device and PC Connection. | `LocationChoiceTests/testConnectionStatusOpensTheDetailsAndPCConnection` |
+| NX076-09 | One side could trust the other without the other's approval. | Build 58 trust was one-sided. | Trust needs Approve on the PC with the same 6-digit code on both screens; revoke and disconnect take effect at once on both sides. Build 58-75 trust becomes "awaiting confirmation". | `Build76TrustTests`, Companion trust tests |
+
+### How the Testing screen works (NX076-03 to 06)
+
+- The iPhone tests against the PC it reaches: the cable first, then the paired Wi-Fi link, then a PC open in a pane. Each test opens its own session on one route; a session that serves a test never changes route, and the test stops if the route changes.
+- PC to iPhone: the PC makes the files (`POST /_nx/v1/bench/open` with a workload), the iPhone downloads them with the normal range engine into Caches/NXBench and checks them. iPhone to PC: the iPhone makes the files and uploads them with the normal chunked engine; the PC lists them (`GET bench/<id>/manifest?folder=`) and empties the folder after each run. Requests carry `X-NX-Bench`, which the PC serves only from that test's folder, never the share.
+- PC-started tests use `/_nx_usb/bench/*` on the iPhone (feature `bench-v1`), with a byte limit on each test folder.
+- Apply turns Advanced on and saves the setting for that PC, route, direction, engine and number of files. A setting saved for another app or PC version is not used until tested again. Turning Advanced off or Restore Build 75 defaults removes every setting.
+
+### UI test failures (NX076-02)
+
+- `testPhotoFoldersViewerSwipeInfoSendAndArchives` waits 45 s for a second photo in Photos > Others. CI adds the two fixture PNGs with `simctl addmedia` just before the tests. The app lists Others once and has no `PHPhotoLibraryChangeObserver`, so a photo whose import finishes after that list is not shown until the folder is opened again. Likely cause, not confirmed. The viewer, Send, Info and ZIP steps after it never run when it stops there.
+- `testSystemFilesPickerDeliversSingleFile`: the system Files picker stays open after the pick in the simulator (Apple's picker); the test already records that as an expected failure and retries with a fresh launch. No app defect found in the pick handling.
+- Pending native checks: read the "Photos trace" step of the next CI run (`photos_list_done` total against kept for code 5); if total is 1 the import was late and the fix is a library change refresh plus a regression test; if total is 2 and kept is 1, `isCameraShot` misreads a PNG. Then split the viewer and archive checks into their own test so an earlier stop can't hide them.
+
+### Review notes (Build 76)
+
+- Checks here: Companion `RUSTFLAGS="-D warnings" cargo test --locked`, `node --check Companion/ui/app.js`, `node Scripts/test_file_batches.cjs`, `python3 -B Scripts/benchmark_b75.py selftest`, `git diff --check`, and a tree-sitter Swift syntax comparison with the base (no new syntax errors). No Swift compiler, Xcode or Windows here: Swift code, Windows-only code (DPAPI) and UI tests are not compiled or run yet.
+- Open for Amine or Neon: the PC header still uses a plug for "not connected" (Build 53/58 tests); the PC share is still authorized by the shared LAN token and the USB greeting; Save to PC isn't tunable; a test runs only on the route that is active; connections stay fixed during a job (adaptive changes only the piece size); the iPhone's budget is 64 MiB.
+- Next check (after review and Amine's word to push): CI; on the iPhone 17 Pro Max and the MSI Katana, open Testing on both, run a quick benchmark both ways over USB and Wi-Fi, run Auto optimize and Apply, copy a folder with the setting, then Restore Build 75 defaults and copy again; pull the cable during a test; pair from scratch and revoke from each side.
+
 ## 2.0.75 development on dev/build75
 
 Made from `dev/build74` at `b9d938ce3d6730cc1399e0a8d4ed51514b5cc2e8` on Amine's word (17 Dec 2026), following Neon's Build 75 brief. `main` stays at `v2.0.71`. Held locally for Neon's review: not pushed, no PR, no CI.
