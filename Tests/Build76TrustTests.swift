@@ -12,6 +12,7 @@ final class Build76TrustTests: XCTestCase {
         for suite in suites { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
         suites.removeAll()
         TrustedPCKeys.shared.set([])
+        TrustedPCGrants.shared.set([:])
         super.tearDown()
     }
 
@@ -262,5 +263,80 @@ final class Build76TrustTests: XCTestCase {
         XCTAssertTrue(caption(.declined).contains("declined"))
         XCTAssertTrue(PCTrustCaption.text(record: nil, pcName: "MSI", onWiFi: true, linkPC: false, linkState: .off)
             .hasPrefix("Not trusted"))
+    }
+
+    // MARK: Build 76 review (B76-03): this iPhone's own grant to the PC's folder
+
+    private let grantA = String(repeating: "a1", count: 32)
+    private let grantB = String(repeating: "b2", count: 32)
+
+    func testTheApprovedAnswerCarriesThisIPhonesGrant() throws {
+        let http = try XCTUnwrap(HTTPURLResponse(url: URL(string: "https://pc.local/_nx/v1/pairing")!, statusCode: 200,
+                                                 httpVersion: "HTTP/1.1", headerFields: nil))
+        let answer = try WebDAVSession.pairingAnswer(http, data: Data(#"{"state":"approved","share_grant":"\#(grantA)"}"#.utf8))
+        XCTAssertEqual(answer.grant, grantA)
+        // Anything that isn't 64 lower-case hex digits is ignored.
+        let odd = try WebDAVSession.pairingAnswer(http, data: Data(#"{"state":"approved","share_grant":"NOT-A-GRANT"}"#.utf8))
+        XCTAssertNil(odd.grant)
+        XCTAssertNil(TrustedPCGrants.valid(grantA.uppercased()))
+    }
+
+    func testTheGrantIsKeptWhileTrustedAndGoesWithRevokeEitherSide() throws {
+        let keys = MemoryKeyStore()
+        let trust = TrustedPCs(defaults: try freshDefaults(), keys: keys)
+        let server = pc(randomFingerprint())
+        let record = try XCTUnwrap(trust.beginPairing(for: server))
+        XCTAssertTrue(trust.apply(PairingAnswer(state: .approved, grant: grantA), fingerprint: record.fingerprint, pairingID: record.pairingID))
+        XCTAssertEqual(trust.grant(forFingerprint: record.fingerprint), grantA)
+        XCTAssertEqual(TrustedPCGrants.shared.grant(for: record.fingerprint), grantA)
+        // A PC paired before grants existed gives one at the next check: kept, nothing else changes.
+        XCTAssertTrue(trust.apply(PairingAnswer(state: .approved, grant: grantB), fingerprint: record.fingerprint, pairingID: record.pairingID))
+        XCTAssertEqual(trust.grant(forFingerprint: record.fingerprint), grantB)
+        XCTAssertFalse(trust.apply(PairingAnswer(state: .approved, grant: grantB), fingerprint: record.fingerprint, pairingID: record.pairingID))
+        // Revoked on the PC: the grant goes.
+        XCTAssertTrue(trust.apply(PairingAnswer(state: .revoked), fingerprint: record.fingerprint, pairingID: record.pairingID))
+        XCTAssertNil(trust.grant(forFingerprint: record.fingerprint))
+        XCTAssertNil(TrustedPCGrants.shared.grant(for: record.fingerprint))
+        XCTAssertNil(keys.get(account: record.grantAccount))
+
+        // Revoked here: the grant goes at once, before the PC is told.
+        let other = pc(randomFingerprint(), "192.168.1.30", name: "Desk")
+        let second = try XCTUnwrap(trust.beginPairing(for: other))
+        XCTAssertTrue(trust.apply(PairingAnswer(state: .approved, grant: grantA), fingerprint: second.fingerprint, pairingID: second.pairingID))
+        trust.revoke(other)
+        XCTAssertNil(TrustedPCGrants.shared.grant(for: second.fingerprint))
+        XCTAssertNil(keys.get(account: second.grantAccount))
+    }
+
+    func testTheUSBGreetingGivesTheFingerprintAndCableSession() throws {
+        let name = Data("MSI".utf8).base64EncodedString()
+        let fp = String(repeating: "AB", count: 32)
+        let v1 = try XCTUnwrap(USBPeerInfo.parseGreeting("NX-REV 1 \(name) PASS"))
+        XCTAssertEqual(v1.pcName, "MSI")
+        XCTAssertNil(v1.fingerprint)
+        XCTAssertEqual(v1.shareToken, "PASS")
+        let v2 = try XCTUnwrap(USBPeerInfo.parseGreeting("NX-REV 2 \(name) PASS \(fp) \(grantB)"))
+        XCTAssertEqual(v2.fingerprint, fp)
+        XCTAssertEqual(v2.session, grantB)
+        XCTAssertEqual(v2.shareToken, grantB, "cable session when this iPhone has no grant for the PC")
+        TrustedPCGrants.shared.set([fp: grantA])
+        XCTAssertEqual(v2.shareToken, grantA, "this iPhone's own grant first")
+        let bare = try XCTUnwrap(USBPeerInfo.parseGreeting("NX-REV 2 \(name) PASS - -"))
+        XCTAssertNil(bare.fingerprint)
+        XCTAssertNil(bare.session)
+        XCTAssertEqual(bare.shareToken, "PASS")
+        XCTAssertNil(USBPeerInfo.parseGreeting("NX-REV 3 \(name) PASS - -"))
+        XCTAssertNil(USBPeerInfo.parseGreeting("NX-REV 2 \(name) PASS"))
+    }
+
+    func testThePCsShareRefusalsAreExplained() throws {
+        func error(_ status: Int, _ share: String) throws -> String {
+            let http = try XCTUnwrap(HTTPURLResponse(url: URL(string: "https://pc.local/doc.txt")!, statusCode: status,
+                                                     httpVersion: "HTTP/1.1", headerFields: [WebDAVSession.shareHeader: share]))
+            return WebDAVSession.httpError(for: http, data: nil).localizedDescription
+        }
+        XCTAssertEqual(try error(403, "pair"), WebDAVSession.sharePairMessage)
+        XCTAssertEqual(try error(401, "check"), WebDAVSession.shareCheckMessage)
+        XCTAssertTrue(try error(401, "").contains("401"))
     }
 }

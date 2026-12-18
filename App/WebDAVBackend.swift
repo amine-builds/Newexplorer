@@ -488,7 +488,20 @@ final class SavedWebDAVServers: ObservableObject {
         return stored
     }
 
+    /// How to open this server's files. Build 76 review (B76-03): a NewExplorer Companion this iPhone is
+    /// paired with is opened with this iPhone's own grant; the saved Wi-Fi password then only pairs.
     func auth(for server: SavedWebDAVServer) -> WebDAVAuth? {
+        if server.isCompanion, server.authKind == .token,
+           let fp = TrustedPCs.fingerprint(of: server),
+           let grant = TrustedPCGrants.shared.grant(for: fp) {
+            return .token(grant)
+        }
+        return savedAuth(for: server)
+    }
+
+    /// The password or token saved for this server, as typed or scanned. Pairing with the PC, the Wi-Fi
+    /// link and editing the server use it; opening files uses `auth(for:)`.
+    func savedAuth(for server: SavedWebDAVServer) -> WebDAVAuth? {
         switch server.authKind {
         case .none:
             return WebDAVAuth.none
@@ -1262,6 +1275,11 @@ final class WebDAVSession: @unchecked Sendable {
             .trimmingCharacters(in: .whitespaces).lowercased()
     }
 
+    /// Build 76 review (B76-03): how the PC says why it refused the share.
+    static let shareHeader = "X-NX-Share"
+    static let sharePairMessage = "This PC opens its shared folder only for iPhones it approved. Open PC Connection, tap Trust this PC and approve it in NewExplorer Companion on the PC."
+    static let shareCheckMessage = "This PC no longer accepts this iPhone. Open PC Connection to see whether the PC revoked or disconnected it."
+
     static func httpError(for response: HTTPURLResponse, data: Data? = nil) -> Error {
         let body = data.flatMap { String(data: $0, encoding: .utf8) }?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1272,8 +1290,19 @@ final class WebDAVSession: @unchecked Sendable {
         }
         switch response.statusCode {
         case 401:
+            // B76-03: the PC no longer takes this iPhone's grant (revoked, disconnected or replaced there):
+            // ask it how the pairing stands, so Trust this PC shows it.
+            if response.value(forHTTPHeaderField: shareHeader)?.lowercased() == "check" {
+                Task { @MainActor in await USBBridgeService.shared.syncTrust() }
+                return ExplorerError(shareCheckMessage)
+            }
             return ExplorerError("Authentication failed (401). Check your token or username and password.")
         case 403:
+            if response.value(forHTTPHeaderField: shareHeader)?.lowercased() == "pair" {
+                // A PC paired before it gave grants: fetch this iPhone's grant if it has one now.
+                Task { @MainActor in await USBBridgeService.shared.syncTrust() }
+                return ExplorerError(sharePairMessage)
+            }
             return ExplorerError(body.isEmpty ? "Access denied by server (403)." : body)
         case 404:
             return ExplorerError("Item not found on server (404).")
@@ -1653,13 +1682,18 @@ final class WebDAVSession: @unchecked Sendable {
     /// The PC's answer about a pairing: 200 pending or approved, 403 revoked or declined, 404 unknown here,
     /// 409 a Companion that wants an update. Anything else is an error, and nothing changes.
     static func pairingAnswer(_ http: HTTPURLResponse, data: Data) throws -> PairingAnswer {
-        struct Reply: Decodable { var state: String?; var code: String?; var paused: Bool? }
+        struct Reply: Decodable {
+            var state: String?; var code: String?; var paused: Bool?
+            // B76-03: this iPhone's own grant to the share, given while approved.
+            var share_grant: String?
+        }
         let reply = try? JSONDecoder().decode(Reply.self, from: data)
         switch http.statusCode {
         case 200:
             switch reply?.state {
             case "pending": return PairingAnswer(state: .pending, code: reply?.code)
-            case "approved": return PairingAnswer(state: .approved, paused: reply?.paused ?? false)
+            case "approved": return PairingAnswer(state: .approved, paused: reply?.paused ?? false,
+                                                  grant: TrustedPCGrants.valid(reply?.share_grant))
             case "revoked": return PairingAnswer(state: .revoked)
             default: throw Self.httpError(for: http, data: data)
             }
@@ -3261,7 +3295,7 @@ struct WebDAVConnectionSheet: View {
         authKind = item.authKind
         username = item.username
         displayName = item.displayName ?? ""
-        if let stored = saved.auth(for: item) {
+        if let stored = saved.savedAuth(for: item) {
             switch stored {
             case .none: token = ""; password = ""
             case let .token(t): token = t; password = ""
@@ -3288,13 +3322,17 @@ struct WebDAVConnectionSheet: View {
             $0.urlString.caseInsensitiveCompare(currentURL.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame
         }?.pinnedCertSHA256
         let pin = trustFingerprint ?? existingPin
+        // B76-03: a PC this iPhone is paired with opens its folder with this iPhone's own grant; the
+        // password typed here is what gets saved.
+        let grant = authKind == .token ? pin.flatMap { TrustedPCGrants.shared.grant(for: $0) } : nil
+        let connectAuth: WebDAVAuth = grant.map { .token($0) } ?? auth
 
         connectTask = Task {
             defer { busy = false }
             do {
                 let session = try await WebDAVSession.connect(
                     url: currentURL,
-                    auth: auth,
+                    auth: connectAuth,
                     pinnedCertSHA256: pin,
                     displayName: customName.isEmpty ? nil : customName
                 )

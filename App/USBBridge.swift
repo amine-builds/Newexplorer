@@ -405,7 +405,43 @@ private enum LoopbackSocket {
 
 struct USBPeerInfo: Sendable, Equatable {
     let pcName: String
+    /// The PC's shared Wi-Fi password. Build 76 review (B76-03): alone it only lets this iPhone pair.
     let token: String
+    /// The PC's certificate fingerprint (64 hex digits), so a paired iPhone uses its own grant. Nil from
+    /// a Companion before the review fix, or one without HTTPS.
+    var fingerprint: String? = nil
+    /// A grant for this cable session, made by the PC while its window is unlocked with this iPhone's PIN.
+    var session: String? = nil
+
+    /// What opens the PC's shared folder over the cable: this iPhone's own grant for the PC, else the
+    /// cable session, else the shared password (which the PC may take only for pairing).
+    var shareToken: String {
+        if let fp = fingerprint, let grant = TrustedPCGrants.shared.grant(for: fp) { return grant }
+        return session ?? token
+    }
+
+    /// Reads the PC's first line: `NX-REV 1 <name, base64> <token>` (before the Build 76 review fix) or
+    /// `NX-REV 2 <name, base64> <token> <fingerprint or -> <cable session or ->`. Nil when it's neither.
+    static func parseGreeting(_ text: String) -> USBPeerInfo? {
+        let parts = text.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+        guard parts.first == "NX-REV",
+              (parts.count == 4 && parts[1] == "1") || (parts.count == 6 && parts[1] == "2") else { return nil }
+        let pcName: String
+        if let decoded = Data(base64Encoded: parts[2]),
+           let nameStr = String(data: decoded, encoding: .utf8),
+           !nameStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            pcName = nameStr
+        } else {
+            pcName = "Windows PC"
+        }
+        var info = USBPeerInfo(pcName: pcName, token: parts[3])
+        if parts.count == 6 {
+            let fp = TrustedPCs.normalized(parts[4])
+            info.fingerprint = fp.isEmpty ? nil : fp
+            info.session = TrustedPCGrants.valid(parts[5])
+        }
+        return info
+    }
 }
 
 private final class USBReverseTunnel: @unchecked Sendable {
@@ -542,7 +578,7 @@ private final class USBReverseTunnel: @unchecked Sendable {
 
     private func handleIncomingReverse(_ fd: Int32) {
         LoopbackSocket.configureAccepted(fd, timeoutSeconds: 10)
-        // Read 1-line greeting: "NX-REV 1 <pc_name_b64> <token>\r\n"
+        // Read 1-line greeting: "NX-REV 2 <pc_name_b64> <token> <fingerprint|-> <session|->\r\n" (or NX-REV 1)
         var line = Data()
         var byte: UInt8 = 0
         while line.count < 1024 {
@@ -558,24 +594,13 @@ private final class USBReverseTunnel: @unchecked Sendable {
             Darwin.close(fd)
             return
         }
-        let parts = text.split(separator: " ", omittingEmptySubsequences: true)
-        guard parts.count == 4, parts[0] == "NX-REV", parts[1] == "1" else {
+        guard let info = USBPeerInfo.parseGreeting(text) else {
             Darwin.close(fd)
             return
         }
-        let pcName: String
-        if let decoded = Data(base64Encoded: String(parts[2])),
-           let nameStr = String(data: decoded, encoding: .utf8),
-           !nameStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            pcName = nameStr
-        } else {
-            pcName = "Windows PC"
-        }
-        let token = String(parts[3])
         // Clear handshake timeout while sitting idle in standby pool; active timeout is applied on splice.
         LoopbackSocket.configureAccepted(fd, timeoutSeconds: 0)
 
-        let info = USBPeerInfo(pcName: pcName, token: token)
         var dropped: [Int32] = []
         condition.lock()
         let count: Int
@@ -3236,7 +3261,8 @@ final class USBBridgeService: ObservableObject {
         let candidates = wifiLinkCandidates
         let server = candidates.first { $0.id == settings.wifiLinkServerID } ?? candidates.first
         var target: PhoneWiFiLinkTarget?
-        if settings.wifiLink, let server, case let .token(token)? = SavedWebDAVServers.shared.auth(for: server) {
+        // B76-03: the link to the PC uses the saved Wi-Fi password, which the PC takes for the link.
+        if settings.wifiLink, let server, case let .token(token)? = SavedWebDAVServers.shared.savedAuth(for: server) {
             target = PhoneWiFiLinkTarget(server: server, token: token)
         }
         if let current = wifiLink, current.target == target, httpServer != nil { return }
@@ -3360,7 +3386,9 @@ final class USBBridgeService: ObservableObject {
     }
 
     /// Opens a full Fast Companion WebDAVSession routed directly over the Reverse USB Tunnel!
-    func makeUSBWebDAVSession() async throws -> WebDAVSession {
+    /// Build 76 review (B76-03): with this iPhone's own grant or the cable session; `pairing` uses the
+    /// PC's shared password, which the PC takes for pairing calls.
+    func makeUSBWebDAVSession(pairing: Bool = false) async throws -> WebDAVSession {
         guard isRunning, localProxyPort > 0 else {
             throw ExplorerError("Start USB Cable Mode first.")
         }
@@ -3369,7 +3397,7 @@ final class USBBridgeService: ObservableObject {
         }
         return try await WebDAVSession.connect(
             url: "http://127.0.0.1:\(localProxyPort)",
-            auth: .token(peer.token),
+            auth: .token(pairing ? peer.token : peer.shareToken),
             displayName: "\(peer.pcName) (USB)"
         )
     }
@@ -3403,13 +3431,14 @@ final class USBBridgeService: ObservableObject {
     /// A connection to the PC with this certificate, for its pairing: over the cable when that PC is on
     /// it, else over Wi-Fi with its saved token and certificate. Nil when it can't be reached now.
     func trustSession(for fingerprint: String) async -> WebDAVSession? {
-        if connectedPeer != nil, let usb = try? await makeUSBWebDAVSession() {
+        // B76-03: pairing calls use the PC's shared password, which works even when a grant was revoked.
+        if connectedPeer != nil, let usb = try? await makeUSBWebDAVSession(pairing: true) {
             if CompanionPeer.same(usb.capabilities.peerID, pinned: fingerprint) { return usb }
             usb.disconnect()
         }
         guard WiFiStatus.shared.isOnWiFi,
               let server = wifiLinkCandidates.first(where: { TrustedPCs.fingerprint(of: $0) == fingerprint }),
-              let auth = SavedWebDAVServers.shared.auth(for: server) else { return nil }
+              let auth = SavedWebDAVServers.shared.savedAuth(for: server) else { return nil }
         guard let session = try? await WebDAVSession.connect(url: server.urlString, auth: auth,
                                                               pinnedCertSHA256: server.pinnedCertSHA256, displayName: server.title)
         else { return nil }
