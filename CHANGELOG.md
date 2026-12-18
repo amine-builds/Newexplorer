@@ -30,6 +30,8 @@ Review fixes before the first push:
 - Turning Advanced off keeps your saved settings; Restore Build 75 defaults removes them.
 - The PC window's header buttons wrap in a narrow window.
 
+CI fixes after the push: two simulator UI tests set up again (a hidden test folder and page swipes away from the screen edge). No app change.
+
 ### 2.0.75 (build 75)
 
 Install both test builds together. Not released yet: held for review.

@@ -339,7 +339,7 @@ final class LocationChoiceTests: XCTestCase {
     }
 
     // Build 76 review (B76-16): the viewer, Info, ZIP, selection and swipe-back checks on two fixed PNG files that
-    // Scripts/prepare_picker_test.sh puts in App files > Viewer Fixture. They need no Photos access.
+    // Scripts/prepare_picker_test.sh puts in App files > .nx-viewer-fixture (hidden). They need no Photos access.
     func testViewerSwipeInfoZipAndSelectionOnAppFiles() throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["FILES_FIXTURE"] == "1", "Requires the simulator fixture files")
         continueAfterFailure = false
@@ -354,10 +354,14 @@ final class LocationChoiceTests: XCTestCase {
             app.buttons["App files"].firstMatch.tap()
         }
         XCTAssertTrue(location("A", is: "App files", in: app).waitForExistence(timeout: 10), app.debugDescription)
-        let folder = app.buttons["item-A-Viewer Fixture"]
+        // Build 76 CI fix: the fixture folder is hidden, so App files still looks empty for the empty-pane test.
+        let fixture = ".nx-viewer-fixture"
+        step("Show hidden files")
+        showHiddenFiles(inPaneAbove: app.buttons["Pane B location"], in: app)
+        let folder = app.buttons["item-A-" + fixture]
         XCTAssertTrue(folder.waitForExistence(timeout: 10), app.debugDescription)
         folder.tap()
-        XCTAssertTrue(location("A", is: "Viewer Fixture", in: app).waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(location("A", is: fixture, in: app).waitForExistence(timeout: 10), app.debugDescription)
         let files = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "item-A-nx-view-"))
         XCTAssertTrue(files.element(boundBy: 1).waitForExistence(timeout: 10), app.debugDescription)
         let first = files.element(boundBy: 0), firstName = String(first.identifier.dropFirst("item-A-".count))
@@ -367,9 +371,10 @@ final class LocationChoiceTests: XCTestCase {
         step("Open a file in the viewer")
         openViewer(first, in: app)
         XCTAssertTrue(app.navigationBars.staticTexts[firstName].waitForExistence(timeout: 15), app.debugDescription)
-        app.swipeLeft()
+        // Build 76 CI fix: drags that start away from the left edge, since a swipe from the edge closes the viewer.
+        pageSwipe(toNext: true, in: app)
         XCTAssertTrue(app.navigationBars.staticTexts[next].waitForExistence(timeout: 10), app.debugDescription)
-        app.swipeRight()
+        pageSwipe(toNext: false, in: app)
         XCTAssertTrue(app.navigationBars.staticTexts[firstName].waitForExistence(timeout: 10), app.debugDescription)
 
         // Info shows the file and image data.
@@ -404,7 +409,7 @@ final class LocationChoiceTests: XCTestCase {
         XCTAssertTrue(app.navigationBars.staticTexts[firstName].waitForExistence(timeout: 15), app.debugDescription)
         app.buttons["viewer-close"].tap()
         app.buttons.matching(NSPredicate(format: "label == %@", "Parent folder")).element(boundBy: 0).tap()
-        XCTAssertTrue(location("A", is: "Viewer Fixture", in: app).waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(location("A", is: fixture, in: app).waitForExistence(timeout: 10), app.debugDescription)
 
         // Selection starts off; the switch shows the circles and a tap then ticks the row.
         step("Selection switch")
@@ -426,7 +431,7 @@ final class LocationChoiceTests: XCTestCase {
         XCTAssertTrue(app.navigationBars.staticTexts[firstName].waitForExistence(timeout: 15), app.debugDescription)
         swipeBack(in: app)
         XCTAssertTrue(waitUntilGone(app.buttons["viewer-close"], timeout: 10), app.debugDescription)
-        XCTAssertTrue(location("A", is: "Viewer Fixture", in: app).waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(location("A", is: fixture, in: app).waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertTrue(row.waitForExistence(timeout: 10), app.debugDescription)
 
     }
@@ -448,6 +453,31 @@ final class LocationChoiceTests: XCTestCase {
             }
         } while Date() < deadline
         return row.exists
+    }
+
+    // Build 76 CI fix: turns on Show hidden files in the upper pane. An empty list offers the button itself;
+    // otherwise it is a switch in the pane's own menu, opened by a tap on the button's centre (Build 75 CI fix).
+    private func showHiddenFiles(inPaneAbove lowerHeader: XCUIElement, in app: XCUIApplication) {
+        let label = NSPredicate(format: "label == %@", "Show hidden files")
+        let inList = app.buttons.matching(label).allElementsBoundByIndex.first {
+            $0.isHittable && $0.frame.maxY <= lowerHeader.frame.minY
+        }
+        if let inList { inList.tap(); return }
+        let options = app.buttons["pane-options-A"]
+        XCTAssertTrue(options.waitForExistence(timeout: 15), app.debugDescription)
+        let frame = options.frame
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()
+        var item = app.buttons.matching(label).firstMatch
+        if !item.waitForExistence(timeout: 5) { item = app.switches.matching(label).firstMatch }
+        XCTAssertTrue(item.waitForExistence(timeout: 5), app.debugDescription)
+        item.tap()
+    }
+
+    // Moves the viewer one page by a quick drag across the middle of the screen, well clear of the left edge.
+    private func pageSwipe(toNext: Bool, in app: XCUIApplication) {
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: toNext ? 0.85 : 0.2, dy: 0.5))
+        let end = app.coordinate(withNormalizedOffset: CGVector(dx: toNext ? 0.15 : 0.9, dy: 0.5))
+        start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
     }
 
     // Drags from the very left edge of the screen towards the middle, like the system back swipe.

@@ -2,7 +2,7 @@
 
 ## 2.0.76 development on dev/build76
 
-Made from `dev/build75` at `c6c4010307ef8cd43d23bae482654d7b974b7066` on Amine's word (18 Dec 2026), following the Build 76 revision 2 plan (NX076-01 to NX076-09). `main` stays at `v2.0.71`. Held locally for Neon's review (Pass 2 after the B76 review fixes): not pushed, no PR, no CI. The Build 75 transfer values are unchanged unless Advanced is turned on and a setting is applied.
+Made from `dev/build75` at `c6c4010307ef8cd43d23bae482654d7b974b7066` on Amine's word (18 Dec 2026), following the Build 76 revision 2 plan (NX076-01 to NX076-09). `main` stays at `v2.0.71`. Neon's Pass 2 found `dc492d6` ready; Amine said to push and run CI on 18 Dec 2026 (13:54 UTC). Pushed to `dev/build76`: no PR, no merge, no tag. The Build 75 transfer values are unchanged unless Advanced is turned on and a setting is applied.
 
 | Item | Problem | Cause | Fix | Tests |
 | --- | --- | --- | --- | --- |
@@ -44,6 +44,15 @@ Neon put `03aa07f` on HOLD with 18 findings. Amine approved the fix plan with Ne
 Moved to Build 77 (Amine, 18 Dec 2026): separate transport-only and local-storage benchmarks (NX076-04); adaptive connection counts and a 6-connection / 8 MiB headroom step; measuring the 64 MiB iPhone budget on the device (NX076-05).
 
 Deviations from the plan and from Neon's adjustments are listed in the Pass-2 review packet.
+
+### CI fixes after the push (18 Dec 2026)
+
+The first CI run (`50309554633`, on `dc492d6`) passed both Windows jobs and built the iPhone app with Xcode 16.4. Two blocking UI tests failed, so no IPA was made. Both came from the B76-16 test setup, not from app code. Amine said "Fix and push" (14:41 UTC).
+
+| Problem | Cause | Fix | Commit |
+| --- | --- | --- | --- |
+| `testEmptyPanesOfferLocationsAndRequestPhotoAccessOnDemand`: the location choices were missing. | `prepare_picker_test.sh` put the B76-16 fixture folder "Viewer Fixture" in App files. The choices show only while App files lists nothing, so they never appeared. | The fixture folder is `.nx-viewer-fixture`. Its name starts with a dot, so it is hidden and App files still lists nothing on first launch. | this CI fix commit |
+| `testViewerSwipeInfoZipAndSelectionOnAppFiles`: the viewer closed during the page swipes. | XCTest's `swipeRight()` can start at the screen's left edge, where a swipe closes the viewer (the B76-16 swipe-back gesture). | The test turns on Show hidden files to open the fixture folder, and moves between pages with quick drags across the middle of the screen. | this CI fix commit |
 
 ### How the Testing screen works (NX076-03 to 06)
 
