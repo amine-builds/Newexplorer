@@ -1144,7 +1144,7 @@ struct ExplorerView: View {
         }
         .sheet(isPresented: $showingSFTP, onDismiss: { Task { await reloadPanes(showing: [.appFiles]) } }) { SFTPBrowser() }
         .sheet(isPresented: $showingTesting) {
-            NXTestingView(model: NXPhoneTesting(findTarget: { await testingTarget() }, busy: { transfers.running }),
+            NXTestingView(findTarget: { await testingTarget() }, busy: { transfers.running },
                           shareDiagnostics: { shareDiagnosticsReport() })
         }
         .sheet(item: $picker, onDismiss: {

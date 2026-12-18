@@ -21,7 +21,7 @@ Made from `dev/build75` at `c6c4010307ef8cd43d23bae482654d7b974b7066` on Amine's
 - The iPhone tests against the PC it reaches: the cable first, then the paired Wi-Fi link, then a PC open in a pane. Each test opens its own session on one route; a session that serves a test never changes route, and the test stops if the route changes.
 - PC to iPhone: the PC makes the files (`POST /_nx/v1/bench/open` with a workload), the iPhone downloads them with the normal range engine into Caches/NXBench and checks them. iPhone to PC: the iPhone makes the files and uploads them with the normal chunked engine; the PC lists them (`GET bench/<id>/manifest?folder=`) and empties the folder after each run. Requests carry `X-NX-Bench`, which the PC serves only from that test's folder, never the share.
 - PC-started tests use `/_nx_usb/bench/*` on the iPhone (feature `bench-v1`), with a byte limit on each test folder.
-- Apply turns Advanced on and saves the setting for that PC, route, direction, engine and number of files. A setting saved for another app or PC version is not used until tested again. Turning Advanced off or Restore Build 75 defaults removes every setting.
+- Apply turns Advanced on and saves the setting for that PC, route, direction, engine and number of files. A setting saved for another app or PC version is not used until tested again. Turning Advanced off uses the Build 75 defaults and keeps the saved settings on both apps; Restore Build 75 defaults removes them (Amine, review B76-14).
 
 ### UI test failures (NX076-02)
 

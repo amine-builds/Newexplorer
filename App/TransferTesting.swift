@@ -127,10 +127,10 @@ final class NXPhoneTesting: ObservableObject {
 
     private var task: Task<Void, Never>?
     private let historyKey = "nx.benchHistory.v1"
-    private let findTarget: () async -> NXTestTarget?
-    private let busy: () -> Bool
+    private let findTarget: @MainActor () async -> NXTestTarget?
+    private let busy: @MainActor () -> Bool
 
-    init(findTarget: @escaping () async -> NXTestTarget?, busy: @escaping () -> Bool) {
+    init(findTarget: @escaping @MainActor () async -> NXTestTarget?, busy: @escaping @MainActor () -> Bool) {
         self.findTarget = findTarget
         self.busy = busy
         if let data = UserDefaults.standard.data(forKey: historyKey),
@@ -660,7 +660,7 @@ extension NXPhoneTesting {
 
 struct NXTestingView: View {
     @StateObject private var model: NXPhoneTesting
-    let shareDiagnostics: () -> Void
+    let shareDiagnostics: @MainActor () -> Void
     @Environment(\.dismiss) private var dismiss
 
     @State private var benchEngine: NXTuneEngine = .upload
@@ -670,8 +670,11 @@ struct NXTestingView: View {
     @State private var confirmClear = false
     @State private var confirmFull = false
 
-    init(model: @autoclosure @escaping () -> NXPhoneTesting, shareDiagnostics: @escaping () -> Void) {
-        _model = StateObject(wrappedValue: model())
+    /// Build 76 review (B76-02): the model is made here, once for the view's life, from plain closures (no
+    /// autoclosure); SwiftUI keeps the first one, like the viewer's model in Viewer.swift.
+    init(findTarget: @escaping @MainActor () async -> NXTestTarget?, busy: @escaping @MainActor () -> Bool,
+         shareDiagnostics: @escaping @MainActor () -> Void) {
+        _model = StateObject(wrappedValue: NXPhoneTesting(findTarget: findTarget, busy: busy))
         self.shareDiagnostics = shareDiagnostics
     }
 

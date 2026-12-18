@@ -239,7 +239,10 @@ enum NXBenchFiles {
             while left > 0 {
                 if stop() { throw CancellationError() }
                 let n = Int(min(left, Int64(block.count)))
-                let status = block.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, n, $0.baseAddress!) }
+                // B76-02: the closure's type is written out, so Swift picks the raw-buffer overload.
+                let status = block.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) -> Int32 in
+                    SecRandomCopyBytes(kSecRandomDefault, n, raw.baseAddress!)
+                }
                 guard status == errSecSuccess else { throw ExplorerError("Random test data couldn't be made.") }
                 let piece = block.prefix(n)
                 hasher.update(data: piece)
