@@ -950,7 +950,7 @@ fn handle_ui_connection(
     if head.path.starts_with("/api/iphone/") || head.path == "/api/iphone" {
         let suffix = head.path.strip_prefix("/api/iphone").unwrap_or("/");
         let target_path = if suffix.is_empty() { "/" } else { suffix };
-        let pin = ui.pin.read().unwrap().clone().or_else(|| cfg.phone_tunnels.trusted_key());
+        let pin = ui.pin.read().unwrap().clone().or_else(|| connected_key(&cfg, &status));
         return proxy_to_iphone(&head, target_path, &mut reader, &mut writer, &cfg, &status, false, pin.as_deref());
     }
     if head.path.starts_with("/iphone/dav") {
@@ -1027,13 +1027,13 @@ fn handle_ui_connection(
     }
     if head.method == "POST" && head.path == "/_nx_ui/send-to-iphone" {
         let body = read_small_body(&mut reader, &head)?;
-        let pin = session_pin(&ui, &head, &cfg);
+        let pin = session_pin(&ui, &head, &cfg, &status);
         let r = start_send_to_iphone(&body, &cfg, &status, pin, &ui.jobs);
         return write_reply(&mut writer, r);
     }
     if head.method == "POST" && head.path == "/_nx_ui/zip-from-iphone" {
         let body = read_small_body(&mut reader, &head)?;
-        let pin = session_pin(&ui, &head, &cfg);
+        let pin = session_pin(&ui, &head, &cfg, &status);
         let r = start_zip_from_iphone(&body, &cfg, &status, pin, &ui.jobs);
         return write_reply(&mut writer, r);
     }
@@ -1093,7 +1093,7 @@ fn handle_ui_connection(
                 json_escape(&cfg.lan_token),
                 json_escape(&cfg.lan_fingerprint),
                 if cfg.lan_enabled.load(Ordering::Relaxed) { "true" } else { "false" },
-                if ui.pin.read().unwrap().is_some() || cfg.phone_tunnels.trusted_key().is_some() { "true" } else { "false" },
+                if ui.pin.read().unwrap().is_some() || connected_key(&cfg, &status).is_some() { "true" } else { "false" },
                 json_escape(st.link),
                 cfg.phone_tunnels.present_count(),
                 cfg.phone_tunnels
@@ -1270,6 +1270,37 @@ fn handle_ui_connection(
             *ui.pin.write().unwrap() = None;
             write_resp(&mut writer, 200, "OK", "application/json; charset=utf-8", b"{\"ok\":true}", &[])
         }
+        ("GET", "/_nx_ui/trust") => {
+            // Build 76 (NX076-09): the trusted devices for Settings → Connections. Never a key.
+            let _ = read_small_body(&mut reader, &head);
+            let body = trust_list_json(&cfg, &status);
+            write_resp(&mut writer, 200, "OK", "application/json; charset=utf-8", body.as_bytes(), &[("Cache-Control", "no-store")])
+        }
+        ("POST", "/_nx_ui/trust") => {
+            // Build 76 (NX076-09): Approve, Decline, Revoke, Disconnect, Connect or Forget, only from the
+            // Companion window on this PC (the session cookie), never over the network.
+            let body = read_small_body(&mut reader, &head)?;
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let action = v["action"].as_str().unwrap_or("");
+            let pairing = v["pairing_id"].as_str().unwrap_or("");
+            match cfg.phone_tunnels.change_trust(action, pairing) {
+                Ok(()) => {
+                    if matches!(action, "revoke" | "disconnect") {
+                        // The session ends with it: a PIN typed for this session is cleared too.
+                        *ui.pin.write().unwrap() = None;
+                    }
+                    let body = trust_list_json(&cfg, &status);
+                    write_resp(&mut writer, 200, "OK", "application/json; charset=utf-8", body.as_bytes(), &[])
+                }
+                Err(e) => {
+                    if matches!(action, "revoke" | "disconnect") {
+                        *ui.pin.write().unwrap() = None;
+                    }
+                    let body = serde_json::json!({ "ok": false, "error": e.message() }).to_string();
+                    write_resp(&mut writer, 409, "Conflict", "application/json; charset=utf-8", body.as_bytes(), &[])
+                }
+            }
+        }
         ("GET", "/_nx_ui/phone-transfers") => {
             let _ = read_small_body(&mut reader, &head);
             let body = cfg.phone_transfers.lock().unwrap().json();
@@ -1311,7 +1342,7 @@ fn handle_ui_connection(
             } else {
                 format!("/_nx_usb/photos/download?id={}&format={format}", encode_query_component(&id))
             };
-            let pin = session_pin(&ui, &head, &cfg);
+            let pin = session_pin(&ui, &head, &cfg, &status);
             let window = writer.try_clone()?;
             let left = move || window_left(&window);
             let what = if preview { "photo preview for the viewer" } else { "photo for the viewer" };
@@ -1352,7 +1383,7 @@ fn handle_ui_connection(
             let Some(device_id) = current_connected_device(&status) else {
                 return write_resp(&mut writer, 503, "Service Unavailable", "text/plain; charset=utf-8", b"NewExplorer on the iPhone is not connected.", &[]);
             };
-            let pin = session_pin(&ui, &head, &cfg);
+            let pin = session_pin(&ui, &head, &cfg, &status);
             let target = format!(
                 "/_nx_usb/files/download?root={}&path={}",
                 encode_query_component(&root),
@@ -1405,11 +1436,11 @@ fn handle_ui_connection(
             }
         }
         ("POST", "/_nx_ui/save-from-iphone") => {
-            let pin = session_pin(&ui, &head, &cfg);
+            let pin = session_pin(&ui, &head, &cfg, &status);
             handle_save_from_iphone(&head, &mut reader, &mut writer, &cfg, &status, &pin, &ui)
         }
         ("POST", "/_nx_ui/download-zip") => {
-            let pin = session_pin(&ui, &head, &cfg);
+            let pin = session_pin(&ui, &head, &cfg, &status);
             handle_download_zip(&head, &mut reader, &mut writer, &cfg, &status, &pin)
         }
         _ => {
@@ -1426,23 +1457,66 @@ fn handle_ui_connection(
     }
 }
 
-/// The PIN the dashboard unlocked with, or one sent by a script on this PC, else the key of an
-/// iPhone that trusts this PC (build 58), so a trusted iPhone needs no PIN.
-fn session_pin(ui: &UiSession, head: &HttpRequestHead, cfg: &UsbBridgeConfig) -> String {
+/// The PIN the dashboard unlocked with, or one sent by a script on this PC, else the key of the
+/// connected iPhone when it is paired with this PC (Build 76: approved on both sides), so a trusted
+/// iPhone needs no PIN.
+fn session_pin(ui: &UiSession, head: &HttpRequestHead, cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbStatusSnapshot>>) -> String {
     ui.pin
         .read()
         .unwrap()
         .clone()
         .or_else(|| head.header("x-nx-pin").map(|p| p.trim().to_string()))
-        .or_else(|| cfg.phone_tunnels.trusted_key())
+        .or_else(|| connected_key(cfg, status))
         .unwrap_or_default()
 }
 
-/// When the iPhone turns down a trusted key, it no longer trusts this PC: forget the key.
+/// Build 76 (NX076-09): the key of the iPhone connected now, by its own id (from the cable's
+/// `/_nx_usb/ping`, or the Wi-Fi link's), and only when this PC approved its pairing. Before Build 76
+/// the PC sent the last saved key to whichever iPhone was connected.
+fn connected_key(cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbStatusSnapshot>>) -> Option<String> {
+    let id = {
+        let st = status.read().unwrap_or_else(|p| p.into_inner());
+        if st.state != "connected" {
+            return None;
+        }
+        match (st.link, st.phone.phone_id.clone()) {
+            (_, Some(id)) => Some(id),
+            ("wifi", None) => cfg.phone_tunnels.present_phone().map(|p| p.id),
+            _ => None,
+        }
+    }?;
+    cfg.phone_tunnels.key_for(&id)
+}
+
+/// Build 76 (NX076-09): the trusted devices as the window shows them, with which one is connected now.
+fn trust_list_json(cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbStatusSnapshot>>) -> String {
+    let (devices, notice) = cfg.phone_tunnels.trusted_devices();
+    let usb_id = {
+        let st = status.read().unwrap_or_else(|p| p.into_inner());
+        if st.state == "connected" { st.phone.phone_id.clone() } else { None }
+    };
+    let rows: Vec<serde_json::Value> = devices
+        .iter()
+        .map(|d| {
+            let connected = usb_id.as_deref() == Some(d.phone_id.as_str()) || cfg.phone_tunnels.is_present(&d.phone_id);
+            serde_json::json!({
+                "pairing_id": d.pairing_id,
+                "name": d.name,
+                "state": d.state.word(),
+                "revoked_by": match d.revoked_by { Some(crate::trust::RevokedBy::ThisPc) => "pc", Some(crate::trust::RevokedBy::Phone) => "phone", None => "" },
+                "peer_confirmed": d.peer_confirmed,
+                "paused": d.paused,
+                "code": d.code,
+                "connected": connected,
+            })
+        })
+        .collect();
+    serde_json::json!({ "devices": rows, "notice": notice }).to_string()
+}
+
+/// When the iPhone turns down a key, it no longer trusts this PC: the pairing ends here too.
 fn forget_turned_down_key(cfg: &UsbBridgeConfig, pin: &str) {
-    if cfg.phone_tunnels.trusted_key().as_deref() == Some(pin) {
-        cfg.phone_tunnels.forget_key(pin);
-    }
+    cfg.phone_tunnels.key_turned_down(pin);
 }
 
 /// How to reach NewExplorer's server on the iPhone right now.
@@ -2339,7 +2413,7 @@ fn handle_save_from_iphone(
     let fields = format!("X-NX-Operation: {operation}\r\n");
     // Build 75 (NX075-05): reads that break go on over the cable or Wi-Fi, from the same iPhone only.
     let env = LiveRoutes { cfg, status };
-    let save_cancelled = || progress.lock().unwrap_or_else(|p| p.into_inner()).cancel;
+    let save_cancelled = || progress.lock().unwrap_or_else(|p| p.into_inner()).cancel || cfg.phone_tunnels.key_withdrawn(pin);
     let mut router = IphoneLinkRouter::bind(&env, pin, device_id, &save_cancelled, &operation);
     router.peer_build = env.status.read().ok().and_then(|st| st.iphone_version.as_deref().and_then(build_number));
     crate::nxlog::event("save_start",&operation,serde_json::json!({"count":items.len(),"transport":transport_token(device_id)}));
@@ -3970,7 +4044,9 @@ fn start_send_to_iphone(
         // Build 75 (NX075-05): the job stays with this iPhone; it starts on the link it was given and
         // moves between the cable and Wi-Fi only to the same iPhone (see IphoneLinkRouter).
         let env = LiveRoutes { cfg: &cfg, status: &status };
-        let job_cancelled = || job.cancelled();
+        // Build 76 (NX076-09): a revoked or disconnected pairing stops the job before anything else
+        // is published; what the iPhone already confirmed stays and is reported.
+        let job_cancelled = || job.cancelled() || cfg.phone_tunnels.key_withdrawn(&pin);
         let mut router = IphoneLinkRouter::bind(&env, &pin, link, &job_cancelled, &job.id);
         router.peer_build = status.read().ok().and_then(|st| st.iphone_version.as_deref().and_then(build_number));
         // Flatten into (pc file, iPhone folder) pairs, creating folders first.
@@ -4065,7 +4141,7 @@ fn start_send_to_iphone(
                 };
                 let Some((params, check_params)) = target else { continue };
                 if in_pieces {
-                    let cancelled = || job.cancelled();
+                    let cancelled = || job.cancelled() || cfg.phone_tunnels.key_withdrawn(&pin);
                     let took = |n: u64| {
                         let mut c = clock.lock().unwrap_or_else(|p| p.into_inner());
                         if n == 0 { c.sending(); return true; }
@@ -4107,7 +4183,7 @@ fn start_send_to_iphone(
                     continue;
                 }
                 // Build 74 (NX074-05): fingerprint the file first; the iPhone keeps it only with these bytes.
-                let cancelled = || job.cancelled();
+                let cancelled = || job.cancelled() || cfg.phone_tunnels.key_withdrawn(&pin);
                 let snap = snapshot_source(path, *size, &cancelled).map_err(|stop| match stop {
                     SendStop::Cancelled => SEND_CANCELLED.to_string(),
                     SendStop::Shorter => format!("“{name}” got shorter while it was being sent."),
@@ -5918,22 +5994,66 @@ mod tests {
             assert!(String::from_utf8_lossy(&body).contains("App files"));
         }
 
-        // Build 58, Trust this PC: with no PIN typed, the key the iPhone handed over is used.
+        // Build 76 (NX076-09), Trust this PC: the key the iPhone hands over is only a request. It is
+        // used, with no PIN typed, only after Approve in the Companion window.
         let (code, _) = http_call(ui_addr, "DELETE", "/_nx_ui/pin", &[session], b"");
         assert!((200..300).contains(&code), "{code}");
         let (_, body) = http_call(ui_addr, "GET", "/_nx_ui/status", &[session], b"");
         assert!(String::from_utf8_lossy(&body).contains("\"pin_set\":false"));
-        let mut s = TcpStream::connect(dav_addr).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        s.write_all(format!("POST /_nx/v1/phone-key HTTP/1.1\r\nHost: pc\r\nAuthorization: Bearer WIFITOK\r\nX-NX-Phone-Id: test-phone\r\nX-NX-Phone-Name: Test%20iPhone\r\nX-NX-Phone-Key: {TRUST_KEY}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
-        let mut answer = String::new();
-        let _ = BufReader::new(s).read_line(&mut answer);
-        assert!(answer.starts_with("HTTP/1.1 204"), "{answer}");
+        let offer = |pairing: &str| {
+            let mut s = TcpStream::connect(dav_addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let pairing_line = if pairing.is_empty() { String::new() } else { format!("X-NX-Pairing-Id: {pairing}\r\n") };
+            s.write_all(format!("POST /_nx/v1/phone-key HTTP/1.1\r\nHost: pc\r\nAuthorization: Bearer WIFITOK\r\nX-NX-Phone-Id: test-phone\r\nX-NX-Phone-Name: Test%20iPhone\r\nX-NX-Phone-Key: {TRUST_KEY}\r\n{pairing_line}Content-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+            let mut answer = String::new();
+            let _ = BufReader::new(s).read_to_string(&mut answer);
+            answer
+        };
+        // A Build 58-75 iPhone (no pairing id) is told to update; its key is never kept.
+        assert!(offer("").starts_with("HTTP/1.1 409"));
+        let pairing = "pair-test-0000000000000001";
+        let answer = offer(pairing);
+        assert!(answer.starts_with("HTTP/1.1 200") && answer.contains("\"state\":\"pending\""), "{answer}");
+        let (_, body) = http_call(ui_addr, "GET", "/_nx_ui/status", &[session], b"");
+        assert!(String::from_utf8_lossy(&body).contains("\"pin_set\":false"), "a request alone is no grant");
+        let (code, _) = http_call(ui_addr, "GET", "/api/iphone/_nx_usb/roots", &[session], b"");
+        assert_eq!(code, 401);
+        let (_, body) = http_call(ui_addr, "GET", "/_nx_ui/trust", &[session], b"");
+        let list = String::from_utf8_lossy(&body).to_string();
+        assert!(list.contains("\"state\":\"pending\"") && list.contains("\"connected\":true") && !list.contains(TRUST_KEY), "{list}");
+        // A request from the network can't approve; only the window can.
+        let (code, _) = http_call(ui_addr, "POST", "/_nx_ui/trust", &[], format!("{{\"action\":\"approve\",\"pairing_id\":\"{pairing}\"}}").as_bytes());
+        assert_eq!(code, 403);
+        let (code, _) = http_call(ui_addr, "POST", "/_nx_ui/trust", &[session], format!("{{\"action\":\"approve\",\"pairing_id\":\"{pairing}\"}}").as_bytes());
+        assert_eq!(code, 200);
         let (_, body) = http_call(ui_addr, "GET", "/_nx_ui/status", &[session], b"");
         assert!(String::from_utf8_lossy(&body).contains("\"pin_set\":true"));
         let (code, body) = http_call(ui_addr, "GET", "/api/iphone/_nx_usb/roots", &[session], b"");
         assert_eq!(code, 200);
         assert!(String::from_utf8_lossy(&body).contains("App files"));
+
+        // Revoked in the window: the key is no longer sent, and the iPhone's Wi-Fi links are turned away
+        // until it has asked how its pairing stands.
+        let (code, _) = http_call(ui_addr, "POST", "/_nx_ui/trust", &[session], format!("{{\"action\":\"revoke\",\"pairing_id\":\"{pairing}\"}}").as_bytes());
+        assert_eq!(code, 200);
+        let (_, body) = http_call(ui_addr, "GET", "/_nx_ui/status", &[session], b"");
+        assert!(String::from_utf8_lossy(&body).contains("\"pin_set\":false"));
+        let (code, _) = http_call(ui_addr, "GET", "/api/iphone/_nx_usb/roots", &[session], b"");
+        assert_ne!(code, 200);
+        let mut s = TcpStream::connect(dav_addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(b"POST /_nx/v1/phone-tunnel HTTP/1.1\r\nHost: pc\r\nAuthorization: Bearer WIFITOK\r\nX-NX-Phone-Id: test-phone\r\nContent-Length: 0\r\n\r\n").unwrap();
+        let mut answer = String::new();
+        let _ = BufReader::new(s).read_to_string(&mut answer);
+        assert!(answer.starts_with("HTTP/1.1 403") && answer.contains("X-NX-Pairing: check"), "{answer}");
+        let mut s = TcpStream::connect(dav_addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(format!("GET /_nx/v1/pairing HTTP/1.1\r\nHost: pc\r\nAuthorization: Bearer WIFITOK\r\nX-NX-Pairing-Id: {pairing}\r\nX-NX-Phone-Key: {TRUST_KEY}\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+        let mut answer = String::new();
+        let _ = BufReader::new(s).read_to_string(&mut answer);
+        assert!(answer.starts_with("HTTP/1.1 403") && answer.contains("\"state\":\"revoked\""), "{answer}");
+        // The same request can't pair again.
+        assert!(offer(pairing).starts_with("HTTP/1.1 403"));
 
         stop.store(true, Ordering::SeqCst);
         dav_stop.store(true, Ordering::SeqCst);

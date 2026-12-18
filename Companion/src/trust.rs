@@ -1,0 +1,1033 @@
+//! Build 76 (NX076-09): the iPhones this PC trusts, approved on both sides.
+//!
+//! An iPhone asks to pair with `POST /_nx/v1/phone-key`, giving a new pairing id and a new key. The
+//! PC keeps the request as **pending**: the key is never used until someone presses Approve in the
+//! Companion window, after checking that the six-digit code there is the one the iPhone shows. The
+//! code is worked out on both sides from the pairing id, the key and this PC's certificate.
+//!
+//! Either side can revoke. The PC stops using the key at once and keeps the revocation across a
+//! restart; the iPhone learns of it the next time it asks (`/_nx/v1/pairing`, with its key as proof).
+//! A revoked or declined pairing and its key are kept as hashes ("tombstones"), so neither can pair
+//! again: pairing again always needs a new request and a new approval.
+//!
+//! The public list (names, states) and the keys are saved apart. Keys are protected with Windows'
+//! per-user data protection (DPAPI). When the keys can't be protected or read back, nothing is
+//! trusted (fail closed): an approval that can't be saved is undone.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+
+use crate::crypto::{constant_time_eq, to_hex, Sha256};
+
+/// Most devices kept, in every state together.
+pub const MAX_DEVICES: usize = 16;
+/// Most pairing requests waiting for an answer; the oldest is dropped for a newer one.
+pub const MAX_PENDING: usize = 4;
+/// Most tombstones kept (two per revoked pairing: its id and its key).
+const MAX_TOMBSTONES: usize = 256;
+/// The file beside the settings.
+pub const FILE_NAME: &str = "trusted-devices.json";
+/// The Build 58-75 file, with keys in plain text. Read once, turned into "awaiting confirmation"
+/// entries without keys, then deleted.
+pub const LEGACY_FILE_NAME: &str = "trusted-phones.json";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairState {
+    /// Asked by the iPhone; waits for Approve or Decline on this PC.
+    Pending,
+    /// Approved on both sides: the key replaces the PIN.
+    Approved,
+    /// Trusted by an earlier version (Build 58-75), which didn't ask this PC. Never used; the iPhone
+    /// must pair again.
+    Legacy,
+    /// Revoked here or on the iPhone.
+    Revoked,
+}
+
+impl PairState {
+    pub fn word(self) -> &'static str {
+        match self {
+            PairState::Pending => "pending",
+            PairState::Approved => "approved",
+            PairState::Legacy => "legacy",
+            PairState::Revoked => "revoked",
+        }
+    }
+
+    fn parse(word: &str) -> Option<PairState> {
+        match word {
+            "pending" => Some(PairState::Pending),
+            "approved" => Some(PairState::Approved),
+            "legacy" => Some(PairState::Legacy),
+            "revoked" => Some(PairState::Revoked),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevokedBy {
+    ThisPc,
+    Phone,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Device {
+    pub pairing_id: String,
+    pub phone_id: String,
+    pub name: String,
+    pub state: PairState,
+    pub revoked_by: Option<RevokedBy>,
+    /// The iPhone knows of the revocation (it revoked, or it asked and was told).
+    pub peer_confirmed: bool,
+    /// "Disconnect": no Wi-Fi links from this iPhone and its key isn't used until "Connect".
+    pub paused: bool,
+    /// Kept only while it's needed: approved, pending, or revoked here until the iPhone is told.
+    key: Option<String>,
+}
+
+/// What the window shows for one device. Never holds a key.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceView {
+    pub pairing_id: String,
+    pub phone_id: String,
+    pub name: String,
+    pub state: PairState,
+    pub revoked_by: Option<RevokedBy>,
+    pub peer_confirmed: bool,
+    pub paused: bool,
+    /// The matching code, only while the request waits for an answer.
+    pub code: Option<String>,
+}
+
+/// What the iPhone is told about its own pairing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PeerView {
+    Pending { code: String },
+    Approved { paused: bool },
+    Revoked,
+    /// This PC doesn't know the pairing (never asked, forgotten, or its keys couldn't be read).
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrustError {
+    /// The pairing or key was revoked or declined before, or doesn't match.
+    Refused,
+    /// No such pairing.
+    Unknown,
+    /// Not in a state that allows this.
+    Invalid,
+    /// Too many devices; remove one first.
+    Full,
+    /// The keys couldn't be saved safely, so nothing changed.
+    NotSaved,
+}
+
+impl TrustError {
+    pub fn message(self) -> &'static str {
+        match self {
+            TrustError::Refused => "This pairing was revoked or declined. Start pairing again on the iPhone.",
+            TrustError::Unknown => "This device is no longer listed. Refresh the list.",
+            TrustError::Invalid => "That can't be done for this device now.",
+            TrustError::Full => "Too many devices are listed. Forget one you no longer use first.",
+            TrustError::NotSaved => "Windows couldn't keep the device keys safely, so nothing was changed.",
+        }
+    }
+}
+
+/// Keeps the keys unreadable to other Windows accounts.
+pub trait Protector: Send + Sync {
+    fn protect(&self, plain: &[u8]) -> Option<Vec<u8>>;
+    fn unprotect(&self, blob: &[u8]) -> Option<Vec<u8>>;
+}
+
+/// Windows' per-user data protection. Off Windows there is none, so no key is ever saved.
+pub struct SystemProtector;
+
+impl Protector for SystemProtector {
+    fn protect(&self, plain: &[u8]) -> Option<Vec<u8>> {
+        #[cfg(windows)]
+        {
+            dpapi::protect(plain)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = plain;
+            None
+        }
+    }
+
+    fn unprotect(&self, blob: &[u8]) -> Option<Vec<u8>> {
+        #[cfg(windows)]
+        {
+            dpapi::unprotect(blob)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = blob;
+            None
+        }
+    }
+}
+
+/// The six digits both sides show for one pairing: SHA-256 of the pairing id, the key and the PC's
+/// certificate fingerprint (64 upper-case hex digits, no colons), first four bytes, modulo a million.
+pub fn pairing_code(pairing_id: &str, key: &str, fingerprint: &str) -> String {
+    let fp: String = fingerprint.chars().filter(|c| *c != ':').collect::<String>().to_ascii_uppercase();
+    let mut h = Sha256::new();
+    h.update(format!("NX76-pair|{pairing_id}|{key}|{fp}").as_bytes());
+    let d = h.finalize();
+    let n = u32::from_be_bytes([d[0], d[1], d[2], d[3]]) % 1_000_000;
+    format!("{n:06}")
+}
+
+/// A pairing id as the iPhone sends it: 16 to 64 letters, digits or `-`.
+pub fn clean_pairing_id(raw: Option<&str>) -> Option<String> {
+    let id = raw?.trim();
+    let ok = (16..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    ok.then(|| id.to_string())
+}
+
+fn tomb(kind: &str, value: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(format!("NX76-tomb|{kind}|{value}").as_bytes());
+    h.finalize_hex()
+}
+
+fn same_key(a: &str, b: &str) -> bool {
+    constant_time_eq(a.as_bytes(), b.as_bytes())
+}
+
+fn from_hex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+pub struct TrustStore {
+    path: Option<PathBuf>,
+    protector: Box<dyn Protector>,
+    /// This PC's certificate fingerprint, for the matching code.
+    fingerprint: String,
+    devices: Vec<Device>,
+    tombstones: Vec<String>,
+    /// A problem the window should show, such as keys that couldn't be read back.
+    pub notice: Option<&'static str>,
+}
+
+impl Default for TrustStore {
+    fn default() -> Self {
+        TrustStore::in_memory("")
+    }
+}
+
+impl TrustStore {
+    /// A list that is never saved (tests, and a PC without a settings folder).
+    pub fn in_memory(fingerprint: &str) -> TrustStore {
+        TrustStore {
+            path: None,
+            protector: Box::new(SystemProtector),
+            fingerprint: fingerprint.to_string(),
+            devices: Vec::new(),
+            tombstones: Vec::new(),
+            notice: None,
+        }
+    }
+
+    /// Reads `trusted-devices.json` in `dir`, and turns a Build 58-75 `trusted-phones.json` there into
+    /// entries awaiting confirmation (its plain-text keys are never used, and the file is deleted
+    /// once the new list is saved).
+    pub fn load(dir: &Path, fingerprint: &str, protector: Box<dyn Protector>) -> TrustStore {
+        let path = dir.join(FILE_NAME);
+        let mut store = TrustStore {
+            path: Some(path.clone()),
+            protector,
+            fingerprint: fingerprint.to_string(),
+            devices: Vec::new(),
+            tombstones: Vec::new(),
+            notice: None,
+        };
+        if let Some(v) = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+            store.read_saved(&v);
+        }
+        let legacy = dir.join(LEGACY_FILE_NAME);
+        if let Some(v) = std::fs::read(&legacy).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+            store.read_legacy(&v);
+            if store.save().is_ok() {
+                let _ = std::fs::remove_file(&legacy);
+            }
+        }
+        store
+    }
+
+    fn read_saved(&mut self, v: &Value) {
+        let secrets: Option<serde_json::Map<String, Value>> = match v["secrets"].as_str() {
+            None | Some("") => Some(serde_json::Map::new()),
+            Some(hex) => from_hex(hex)
+                .and_then(|blob| self.protector.unprotect(&blob))
+                .and_then(|plain| serde_json::from_slice::<Value>(&plain).ok())
+                .and_then(|v| v.as_object().cloned()),
+        };
+        if secrets.is_none() {
+            self.notice = Some("The saved device keys couldn't be read on this Windows account. Pair the iPhones again.");
+        }
+        let secrets = secrets.unwrap_or_default();
+        self.tombstones = v["tombstones"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|t| t.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        for d in v["devices"].as_array().cloned().unwrap_or_default() {
+            let (Some(pairing_id), Some(phone_id), Some(state)) = (
+                d["pairing_id"].as_str().map(str::to_string),
+                d["phone_id"].as_str().map(str::to_string),
+                d["state"].as_str().and_then(PairState::parse),
+            ) else {
+                continue;
+            };
+            let key = secrets
+                .get(&pairing_id)
+                .and_then(|k| crate::phone_tunnel::clean_key(k.as_str()));
+            let revoked_by = match d["revoked_by"].as_str() {
+                Some("pc") => Some(RevokedBy::ThisPc),
+                Some("phone") => Some(RevokedBy::Phone),
+                _ => None,
+            };
+            let mut device = Device {
+                pairing_id,
+                phone_id,
+                name: d["name"].as_str().unwrap_or("iPhone").to_string(),
+                state,
+                revoked_by,
+                peer_confirmed: d["peer_confirmed"].as_bool().unwrap_or(false),
+                paused: d["paused"].as_bool().unwrap_or(false),
+                key,
+            };
+            match device.state {
+                // Fail closed: an approval whose key is gone is never used.
+                PairState::Approved if device.key.is_none() => device.state = PairState::Legacy,
+                // A request without its key can't be answered; it is dropped.
+                PairState::Pending if device.key.is_none() => continue,
+                PairState::Legacy => device.key = None,
+                // Without the key the iPhone can't be told; it learns when its key is turned down.
+                PairState::Revoked if device.key.is_none() => device.peer_confirmed = true,
+                _ => {}
+            }
+            if self.devices.len() < MAX_DEVICES {
+                self.devices.push(device);
+            }
+        }
+    }
+
+    fn read_legacy(&mut self, v: &Value) {
+        for p in v["phones"].as_array().cloned().unwrap_or_default() {
+            let Some(phone_id) = p["id"].as_str().map(str::to_string) else { continue };
+            if let Some(old) = crate::phone_tunnel::clean_key(p["key"].as_str()) {
+                self.add_tomb(tomb("key", &old));
+            }
+            if self.devices.iter().any(|d| d.phone_id == phone_id) || self.devices.len() >= MAX_DEVICES {
+                continue;
+            }
+            self.devices.push(Device {
+                pairing_id: format!("legacy-{}", &tomb("legacy", &phone_id)[..24]),
+                phone_id,
+                name: p["name"].as_str().unwrap_or("iPhone").to_string(),
+                state: PairState::Legacy,
+                revoked_by: None,
+                peer_confirmed: true,
+                paused: false,
+                key: None,
+            });
+        }
+    }
+
+    /// Saves the list, with the keys protected apart from it. With keys to keep and no way to protect
+    /// them, nothing is written and the caller undoes its change.
+    pub fn save(&self) -> Result<(), TrustError> {
+        let Some(path) = &self.path else { return Ok(()) };
+        let mut secrets = serde_json::Map::new();
+        for d in &self.devices {
+            if let Some(k) = &d.key {
+                secrets.insert(d.pairing_id.clone(), Value::String(k.clone()));
+            }
+        }
+        let secret_hex = if secrets.is_empty() {
+            String::new()
+        } else {
+            let plain = Value::Object(secrets).to_string();
+            let blob = self.protector.protect(plain.as_bytes()).ok_or(TrustError::NotSaved)?;
+            to_hex(&blob)
+        };
+        let devices: Vec<Value> = self
+            .devices
+            .iter()
+            .map(|d| {
+                json!({
+                    "pairing_id": d.pairing_id,
+                    "phone_id": d.phone_id,
+                    "name": d.name,
+                    "state": d.state.word(),
+                    "revoked_by": match d.revoked_by { Some(RevokedBy::ThisPc) => "pc", Some(RevokedBy::Phone) => "phone", None => "" },
+                    "peer_confirmed": d.peer_confirmed,
+                    "paused": d.paused,
+                })
+            })
+            .collect();
+        let body = json!({ "version": 1, "devices": devices, "tombstones": self.tombstones, "secrets": secret_hex }).to_string();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|_| TrustError::NotSaved)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, body).map_err(|_| TrustError::NotSaved)?;
+        std::fs::rename(&tmp, path).map_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+            TrustError::NotSaved
+        })
+    }
+
+    fn add_tomb(&mut self, t: String) {
+        if !self.tombstones.contains(&t) {
+            self.tombstones.push(t);
+        }
+        while self.tombstones.len() > MAX_TOMBSTONES {
+            self.tombstones.remove(0);
+        }
+    }
+
+    fn bury(&mut self, pairing_id: &str, key: Option<&str>) {
+        self.add_tomb(tomb("pairing", pairing_id));
+        if let Some(k) = key {
+            self.add_tomb(tomb("key", k));
+        }
+    }
+
+    fn buried(&self, kind: &str, value: &str) -> bool {
+        let t = tomb(kind, value);
+        self.tombstones.iter().any(|x| x == &t)
+    }
+
+    fn find(&self, pairing_id: &str) -> Option<usize> {
+        self.devices.iter().position(|d| d.pairing_id == pairing_id)
+    }
+
+    /// The device holding this pairing, when `key` is its key.
+    fn proven(&self, pairing_id: &str, key: &str) -> Option<usize> {
+        let i = self.find(pairing_id)?;
+        self.devices[i].key.as_deref().filter(|k| same_key(k, key)).map(|_| i)
+    }
+
+    fn code_of(&self, d: &Device) -> Option<String> {
+        d.key.as_deref().map(|k| pairing_code(&d.pairing_id, k, &self.fingerprint))
+    }
+
+    /// Runs `change`; when the result can't be saved, puts everything back (fail closed).
+    fn commit<T>(&mut self, change: impl FnOnce(&mut Self) -> Result<T, TrustError>) -> Result<T, TrustError> {
+        let devices = self.devices.clone();
+        let tombstones = self.tombstones.clone();
+        let out = change(self)?;
+        if let Err(e) = self.save() {
+            self.devices = devices;
+            self.tombstones = tombstones;
+            return Err(e);
+        }
+        Ok(out)
+    }
+
+    /// The iPhone asks to pair. Kept as pending; nothing is trusted by this.
+    pub fn offer(&mut self, pairing_id: &str, phone_id: &str, name: &str, key: &str) -> Result<PeerView, TrustError> {
+        if self.buried("pairing", pairing_id) || self.buried("key", key) {
+            return Err(TrustError::Refused);
+        }
+        if let Some(i) = self.find(pairing_id) {
+            // The same request again (a lost answer) gets the same answer; any other key is refused.
+            let d = &self.devices[i];
+            if d.key.as_deref().is_none_or(|k| !same_key(k, key)) || d.phone_id != phone_id {
+                return Err(TrustError::Refused);
+            }
+            return Ok(match d.state {
+                PairState::Pending => PeerView::Pending { code: self.code_of(d).unwrap_or_default() },
+                PairState::Approved => PeerView::Approved { paused: d.paused },
+                _ => return Err(TrustError::Refused),
+            });
+        }
+        if self.devices.iter().any(|d| d.key.as_deref().is_some_and(|k| same_key(k, key))) {
+            return Err(TrustError::Refused);
+        }
+        // A newer request from the same iPhone replaces its older one.
+        self.devices.retain(|d| !(d.state == PairState::Pending && d.phone_id == phone_id));
+        while self.devices.iter().filter(|d| d.state == PairState::Pending).count() >= MAX_PENDING {
+            let oldest = self.devices.iter().position(|d| d.state == PairState::Pending).unwrap_or(0);
+            self.devices.remove(oldest);
+        }
+        if self.devices.len() >= MAX_DEVICES {
+            // Make room by dropping the oldest entry that grants nothing and needs nothing more.
+            match self.devices.iter().position(|d| d.state == PairState::Revoked && d.peer_confirmed || d.state == PairState::Legacy) {
+                Some(i) => {
+                    let gone = self.devices.remove(i);
+                    self.add_tomb(tomb("pairing", &gone.pairing_id));
+                }
+                None => return Err(TrustError::Full),
+            }
+        }
+        let device = Device {
+            pairing_id: pairing_id.to_string(),
+            phone_id: phone_id.to_string(),
+            name: name.to_string(),
+            state: PairState::Pending,
+            revoked_by: None,
+            peer_confirmed: false,
+            paused: false,
+            key: Some(key.to_string()),
+        };
+        let code = self.code_of(&device).unwrap_or_default();
+        self.devices.push(device);
+        // A request isn't a grant: when it can't be saved it still waits here until the window closes,
+        // and Approve then fails closed.
+        let _ = self.save();
+        Ok(PeerView::Pending { code })
+    }
+
+    /// Approve on this PC. Any earlier pairing of the same iPhone is replaced and its key buried.
+    pub fn approve(&mut self, pairing_id: &str) -> Result<(), TrustError> {
+        let i = self.find(pairing_id).ok_or(TrustError::Unknown)?;
+        if self.devices[i].state != PairState::Pending || self.devices[i].key.is_none() {
+            return Err(TrustError::Invalid);
+        }
+        let phone_id = self.devices[i].phone_id.clone();
+        self.commit(|s| {
+            let old: Vec<Device> = s
+                .devices
+                .iter()
+                .filter(|d| d.phone_id == phone_id && d.pairing_id != pairing_id && matches!(d.state, PairState::Approved | PairState::Legacy))
+                .cloned()
+                .collect();
+            for d in &old {
+                s.bury(&d.pairing_id, d.key.as_deref());
+            }
+            s.devices.retain(|d| !old.iter().any(|o| o.pairing_id == d.pairing_id));
+            let i = s.find(pairing_id).ok_or(TrustError::Unknown)?;
+            s.devices[i].state = PairState::Approved;
+            s.devices[i].paused = false;
+            Ok(())
+        })
+    }
+
+    /// Decline on this PC: the request and its key never pair.
+    pub fn decline(&mut self, pairing_id: &str) -> Result<(), TrustError> {
+        let i = self.find(pairing_id).ok_or(TrustError::Unknown)?;
+        if self.devices[i].state != PairState::Pending {
+            return Err(TrustError::Invalid);
+        }
+        let gone = self.devices.remove(i);
+        self.bury(&gone.pairing_id, gone.key.as_deref());
+        // Declining only takes away; it holds in memory even when it can't be saved.
+        self.save()
+    }
+
+    /// Revoke on this PC. Takes effect at once, whether or not it can be saved; the key is kept only to
+    /// tell the iPhone, never to reach it.
+    pub fn revoke(&mut self, pairing_id: &str) -> Result<(), TrustError> {
+        let i = self.find(pairing_id).ok_or(TrustError::Unknown)?;
+        let d = &mut self.devices[i];
+        match d.state {
+            PairState::Revoked => return Ok(()),
+            PairState::Pending => return self.decline(pairing_id),
+            PairState::Approved | PairState::Legacy => {}
+        }
+        d.state = PairState::Revoked;
+        d.revoked_by = Some(RevokedBy::ThisPc);
+        d.paused = false;
+        d.peer_confirmed = d.key.is_none();
+        let key = d.key.clone();
+        let pid = d.pairing_id.clone();
+        self.bury(&pid, key.as_deref());
+        self.save()
+    }
+
+    /// The iPhone revoked this pairing and proved it with the key. Always ends the pairing here.
+    pub fn phone_revoked(&mut self, pairing_id: &str, key: &str) -> bool {
+        let Some(i) = self.proven(pairing_id, key) else { return false };
+        let d = &mut self.devices[i];
+        if d.state == PairState::Pending {
+            let gone = self.devices.remove(i);
+            self.bury(&gone.pairing_id, gone.key.as_deref());
+        } else {
+            if d.state != PairState::Revoked {
+                d.revoked_by = Some(RevokedBy::Phone);
+            }
+            d.state = PairState::Revoked;
+            d.paused = false;
+            d.peer_confirmed = true;
+            d.key = None;
+            let pid = d.pairing_id.clone();
+            self.bury(&pid, Some(key));
+        }
+        let _ = self.save();
+        true
+    }
+
+    /// The iPhone turned this key down (it no longer trusts this PC): the pairing ends here too.
+    pub fn turned_down(&mut self, key: &str) -> bool {
+        let Some(i) = self.devices.iter().position(|d| d.state == PairState::Approved && d.key.as_deref().is_some_and(|k| same_key(k, key))) else {
+            return false;
+        };
+        let pid = self.devices[i].pairing_id.clone();
+        self.phone_revoked(&pid, key)
+    }
+
+    /// What the iPhone is told about its own pairing. Telling it of a revocation counts as its
+    /// confirmation, and the key is then dropped.
+    pub fn status(&mut self, pairing_id: &str, key: &str) -> PeerView {
+        let Some(i) = self.proven(pairing_id, key) else {
+            return if self.buried("pairing", pairing_id) { PeerView::Revoked } else { PeerView::Unknown };
+        };
+        let d = &mut self.devices[i];
+        match d.state {
+            PairState::Pending => {
+                let code = pairing_code(&d.pairing_id, key, &self.fingerprint);
+                PeerView::Pending { code }
+            }
+            PairState::Approved => PeerView::Approved { paused: d.paused },
+            PairState::Legacy => PeerView::Unknown,
+            PairState::Revoked => {
+                if !d.peer_confirmed {
+                    d.peer_confirmed = true;
+                    d.key = None;
+                    let _ = self.save();
+                }
+                PeerView::Revoked
+            }
+        }
+    }
+
+    /// "Disconnect" (true) or "Connect" (false) for an approved device. The pairing stays.
+    pub fn set_paused(&mut self, pairing_id: &str, paused: bool) -> Result<(), TrustError> {
+        let i = self.find(pairing_id).ok_or(TrustError::Unknown)?;
+        if self.devices[i].state != PairState::Approved {
+            return Err(TrustError::Invalid);
+        }
+        if paused {
+            // Pausing only takes away, so it holds even when it can't be saved.
+            self.devices[i].paused = true;
+            return self.save();
+        }
+        self.commit(|s| {
+            s.devices[i].paused = false;
+            Ok(())
+        })
+    }
+
+    /// Removes a revoked, declined or legacy entry from the list. An approved one must be revoked first.
+    pub fn forget(&mut self, pairing_id: &str) -> Result<(), TrustError> {
+        let i = self.find(pairing_id).ok_or(TrustError::Unknown)?;
+        match self.devices[i].state {
+            PairState::Approved => Err(TrustError::Invalid),
+            PairState::Pending => self.decline(pairing_id),
+            PairState::Revoked | PairState::Legacy => {
+                let gone = self.devices.remove(i);
+                self.bury(&gone.pairing_id, gone.key.as_deref());
+                self.save()
+            }
+        }
+    }
+
+    /// The key to send to this iPhone in place of the PIN: only an approved, connected pairing of
+    /// this iPhone, never another iPhone's and never the last one used.
+    pub fn key_for(&self, phone_id: &str) -> Option<String> {
+        self.devices
+            .iter()
+            .find(|d| d.phone_id == phone_id && d.state == PairState::Approved && !d.paused)
+            .and_then(|d| d.key.clone())
+    }
+
+    /// True while `key` still belongs to an approved, connected pairing. A typed PIN is never a key.
+    pub fn key_in_use(&self, key: &str) -> bool {
+        self.devices
+            .iter()
+            .any(|d| d.state == PairState::Approved && !d.paused && d.key.as_deref().is_some_and(|k| same_key(k, key)))
+    }
+
+    /// True when this iPhone was disconnected here, or revoked here and not yet told: its Wi-Fi links
+    /// are turned away (it then asks `/_nx/v1/pairing` with its key).
+    pub fn turned_away(&self, phone_id: &str) -> Option<&'static str> {
+        let latest = self.devices.iter().rev().find(|d| d.phone_id == phone_id)?;
+        match latest.state {
+            PairState::Approved if latest.paused => Some("paused"),
+            PairState::Revoked if !latest.peer_confirmed => Some("check"),
+            _ => None,
+        }
+    }
+
+    pub fn phone_of(&self, pairing_id: &str) -> Option<String> {
+        self.find(pairing_id).map(|i| self.devices[i].phone_id.clone())
+    }
+
+    pub fn list(&self) -> Vec<DeviceView> {
+        self.devices
+            .iter()
+            .map(|d| DeviceView {
+                pairing_id: d.pairing_id.clone(),
+                phone_id: d.phone_id.clone(),
+                name: d.name.clone(),
+                state: d.state,
+                revoked_by: d.revoked_by,
+                peer_confirmed: d.peer_confirmed,
+                paused: d.paused,
+                code: if d.state == PairState::Pending { self.code_of(d) } else { None },
+            })
+            .collect()
+    }
+}
+
+/// Windows' per-user data protection (`CryptProtectData`), so another Windows account on this PC
+/// can't read the keys. Compiled everywhere so it is type-checked; called only on Windows.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod dpapi {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb: u32,
+        pb: *mut u8,
+    }
+
+    #[cfg_attr(windows, link(name = "crypt32"))]
+    extern "system" {
+        fn CryptProtectData(
+            data_in: *const DataBlob,
+            description: *const u16,
+            entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt: *mut c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            data_in: *const DataBlob,
+            description: *mut *mut u16,
+            entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt: *mut c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[cfg_attr(windows, link(name = "kernel32"))]
+    extern "system" {
+        fn LocalFree(mem: *mut c_void) -> *mut c_void;
+    }
+
+    /// Never show a Windows prompt.
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    /// Ties the protected keys to this use, so another program's protected data isn't taken for them.
+    const ENTROPY: &[u8] = b"NewExplorer Companion trusted devices v1";
+
+    fn blob(bytes: &[u8]) -> Option<DataBlob> {
+        Some(DataBlob { cb: u32::try_from(bytes.len()).ok()?, pb: bytes.as_ptr() as *mut u8 })
+    }
+
+    fn take(ok: i32, out: DataBlob) -> Option<Vec<u8>> {
+        if ok == 0 || out.pb.is_null() {
+            return None;
+        }
+        // SAFETY: on success Windows hands back `cb` bytes at `pb`, freed with LocalFree.
+        let bytes = unsafe { std::slice::from_raw_parts(out.pb, out.cb as usize).to_vec() };
+        unsafe { LocalFree(out.pb as *mut c_void) };
+        Some(bytes)
+    }
+
+    pub fn protect(plain: &[u8]) -> Option<Vec<u8>> {
+        let input = blob(plain)?;
+        let entropy = blob(ENTROPY)?;
+        let mut out = DataBlob { cb: 0, pb: ptr::null_mut() };
+        // SAFETY: every pointer is valid for the call; `out` is filled by Windows.
+        let ok = unsafe {
+            CryptProtectData(&input, ptr::null(), &entropy, ptr::null_mut(), ptr::null_mut(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        };
+        take(ok, out)
+    }
+
+    pub fn unprotect(protected: &[u8]) -> Option<Vec<u8>> {
+        let input = blob(protected)?;
+        let entropy = blob(ENTROPY)?;
+        let mut out = DataBlob { cb: 0, pb: ptr::null_mut() };
+        // SAFETY: as above.
+        let ok = unsafe {
+            CryptUnprotectData(&input, ptr::null_mut(), &entropy, ptr::null_mut(), ptr::null_mut(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        };
+        take(ok, out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    /// Stands in for DPAPI: reversible, and can be made to fail.
+    struct TestProtector(Arc<AtomicBool>);
+    impl Protector for TestProtector {
+        fn protect(&self, plain: &[u8]) -> Option<Vec<u8>> {
+            if self.0.load(Ordering::SeqCst) { None } else { Some(plain.iter().map(|b| b ^ 0x5a).collect()) }
+        }
+        fn unprotect(&self, blob: &[u8]) -> Option<Vec<u8>> {
+            if self.0.load(Ordering::SeqCst) { None } else { Some(blob.iter().map(|b| b ^ 0x5a).collect()) }
+        }
+    }
+
+    const FP: &str = "AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89";
+    const PID_A: &str = "pair-a-000000000000000000000001";
+    const PID_A2: &str = "pair-a-000000000000000000000002";
+    const PID_B: &str = "pair-b-000000000000000000000001";
+
+    fn key(c: char) -> String {
+        std::iter::repeat(c).take(43).collect()
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nx76-trust-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn store(dir: &Path, fail: &Arc<AtomicBool>) -> TrustStore {
+        TrustStore::load(dir, FP, Box::new(TestProtector(fail.clone())))
+    }
+
+    #[test]
+    fn b76_code_is_the_same_on_both_sides_and_tied_to_the_certificate() {
+        let a = pairing_code(PID_A, &key('k'), FP);
+        assert_eq!(a.len(), 6);
+        assert!(a.chars().all(|c| c.is_ascii_digit()));
+        // Colons and case don't matter; the certificate, the key and the pairing id do.
+        assert_eq!(a, pairing_code(PID_A, &key('k'), &FP.replace(':', "").to_lowercase()));
+        assert_ne!(a, pairing_code(PID_A, &key('k'), &FP.replace("AB", "AC")));
+        assert_ne!(a, pairing_code(PID_A, &key('j'), FP));
+        assert_ne!(a, pairing_code(PID_A2, &key('k'), FP));
+        // The same value the iPhone works out (Tests/Build76TrustTests.swift checks this vector).
+        assert_eq!(pairing_code("0123456789abcdef0123", "0123456789abcdefghijklmnopqrstuvwxyzABCDEFG", &"0".repeat(64)), "595457");
+        assert!(clean_pairing_id(Some(PID_A)).is_some());
+        assert!(clean_pairing_id(Some("short")).is_none());
+        assert!(clean_pairing_id(Some("pair/with/slashes/0000000")).is_none());
+    }
+
+    #[test]
+    fn b76_a_request_is_never_a_grant_until_approved_here() {
+        let mut s = TrustStore::in_memory(FP);
+        let v = s.offer(PID_A, "A", "iPhone", &key('a')).unwrap();
+        let PeerView::Pending { code } = v else { panic!("{v:?}") };
+        assert_eq!(code, pairing_code(PID_A, &key('a'), FP));
+        assert_eq!(s.key_for("A"), None);
+        assert!(!s.key_in_use(&key('a')));
+        assert_eq!(s.list()[0].code.as_deref(), Some(code.as_str()));
+        // A repeated request (lost answer) gets the same answer; another key under it is refused.
+        assert_eq!(s.offer(PID_A, "A", "iPhone", &key('a')), Ok(PeerView::Pending { code: code.clone() }));
+        assert_eq!(s.offer(PID_A, "A", "iPhone", &key('x')), Err(TrustError::Refused));
+        assert_eq!(s.offer(PID_A, "B", "iPhone", &key('a')), Err(TrustError::Refused));
+        s.approve(PID_A).unwrap();
+        assert_eq!(s.key_for("A"), Some(key('a')));
+        assert_eq!(s.status(PID_A, &key('a')), PeerView::Approved { paused: false });
+        assert_eq!(s.list()[0].code, None);
+        // The wrong key proves nothing.
+        assert_eq!(s.status(PID_A, &key('z')), PeerView::Unknown);
+    }
+
+    #[test]
+    fn b76_identical_names_are_kept_apart_and_another_phone_id_gets_nothing() {
+        let mut s = TrustStore::in_memory(FP);
+        s.offer(PID_A, "A", "iPhone", &key('a')).unwrap();
+        s.offer(PID_B, "B", "iPhone", &key('b')).unwrap();
+        s.approve(PID_A).unwrap();
+        s.approve(PID_B).unwrap();
+        assert_eq!(s.key_for("A"), Some(key('a')));
+        assert_eq!(s.key_for("B"), Some(key('b')));
+        assert_eq!(s.key_for("C"), None);
+        s.revoke(PID_A).unwrap();
+        assert_eq!(s.key_for("A"), None);
+        assert!(!s.key_in_use(&key('a')));
+        // B is untouched.
+        assert_eq!(s.key_for("B"), Some(key('b')));
+        assert!(s.key_in_use(&key('b')));
+    }
+
+    #[test]
+    fn b76_decline_and_revoke_never_pair_again_from_old_requests() {
+        let mut s = TrustStore::in_memory(FP);
+        s.offer(PID_A, "A", "iPhone", &key('a')).unwrap();
+        s.decline(PID_A).unwrap();
+        assert!(s.list().is_empty());
+        assert_eq!(s.offer(PID_A, "A", "iPhone", &key('a')), Err(TrustError::Refused));
+        assert_eq!(s.offer(PID_A2, "A", "iPhone", &key('a')), Err(TrustError::Refused));
+        assert_eq!(s.status(PID_A, &key('a')), PeerView::Revoked);
+
+        // Approved, then revoked here: the iPhone is told once, with its key as proof.
+        s.offer(PID_A2, "A", "iPhone", &key('c')).unwrap();
+        s.approve(PID_A2).unwrap();
+        s.revoke(PID_A2).unwrap();
+        assert_eq!(s.turned_away("A"), Some("check"));
+        let row = &s.list()[0];
+        assert_eq!((row.state, row.revoked_by, row.peer_confirmed), (PairState::Revoked, Some(RevokedBy::ThisPc), false));
+        assert_eq!(s.offer(PID_A2, "A", "iPhone", &key('c')), Err(TrustError::Refused));
+        assert_eq!(s.status(PID_A2, &key('c')), PeerView::Revoked);
+        assert!(s.list()[0].peer_confirmed);
+        assert_eq!(s.turned_away("A"), None);
+        // The key is gone now; the pairing is still known as revoked.
+        assert_eq!(s.status(PID_A2, &key('c')), PeerView::Revoked);
+        // An approved pairing must be revoked before it can be forgotten.
+        s.offer("pair-a-000000000000000000000003", "A", "iPhone", &key('d')).unwrap();
+        s.approve("pair-a-000000000000000000000003").unwrap();
+        assert_eq!(s.forget("pair-a-000000000000000000000003"), Err(TrustError::Invalid));
+        s.forget(PID_A2).unwrap();
+        assert_eq!(s.offer(PID_A2, "A", "iPhone", &key('c')), Err(TrustError::Refused));
+    }
+
+    #[test]
+    fn b76_the_iphone_revokes_with_proof_and_a_turned_down_key_ends_the_pairing() {
+        let mut s = TrustStore::in_memory(FP);
+        s.offer(PID_A, "A", "iPhone", &key('a')).unwrap();
+        s.approve(PID_A).unwrap();
+        assert!(!s.phone_revoked(PID_A, &key('z')));
+        assert_eq!(s.key_for("A"), Some(key('a')));
+        assert!(s.phone_revoked(PID_A, &key('a')));
+        assert_eq!(s.key_for("A"), None);
+        let row = &s.list()[0];
+        assert_eq!((row.state, row.revoked_by, row.peer_confirmed), (PairState::Revoked, Some(RevokedBy::Phone), true));
+
+        s.offer(PID_B, "B", "iPhone", &key('b')).unwrap();
+        s.approve(PID_B).unwrap();
+        assert!(!s.turned_down(&key('q')));
+        assert!(s.turned_down(&key('b')));
+        assert_eq!(s.key_for("B"), None);
+    }
+
+    #[test]
+    fn b76_a_new_pairing_is_safe_from_a_late_revocation_of_the_old_one() {
+        let mut s = TrustStore::in_memory(FP);
+        s.offer(PID_A, "A", "iPhone", &key('a')).unwrap();
+        s.approve(PID_A).unwrap();
+        s.offer(PID_A2, "A", "iPhone", &key('c')).unwrap();
+        // The old pairing keeps working until the new one is approved.
+        assert_eq!(s.key_for("A"), Some(key('a')));
+        s.approve(PID_A2).unwrap();
+        assert_eq!(s.key_for("A"), Some(key('c')));
+        // A delayed revocation of the old pairing, even with its real key, changes nothing now.
+        assert!(!s.phone_revoked(PID_A, &key('a')));
+        assert_eq!(s.key_for("A"), Some(key('c')));
+        assert_eq!(s.offer(PID_A, "A", "iPhone", &key('a')), Err(TrustError::Refused));
+    }
+
+    #[test]
+    fn b76_disconnect_keeps_the_pairing_and_stops_using_it() {
+        let mut s = TrustStore::in_memory(FP);
+        s.offer(PID_A, "A", "iPhone", &key('a')).unwrap();
+        s.approve(PID_A).unwrap();
+        s.set_paused(PID_A, true).unwrap();
+        assert_eq!(s.key_for("A"), None);
+        assert!(!s.key_in_use(&key('a')));
+        assert_eq!(s.turned_away("A"), Some("paused"));
+        assert_eq!(s.status(PID_A, &key('a')), PeerView::Approved { paused: true });
+        s.set_paused(PID_A, false).unwrap();
+        assert_eq!(s.key_for("A"), Some(key('a')));
+        assert_eq!(s.turned_away("A"), None);
+    }
+
+    #[test]
+    fn b76_keys_are_saved_protected_and_revocation_survives_a_restart() {
+        let dir = temp_dir("restart");
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut s = store(&dir, &fail);
+        s.offer(PID_A, "A", "iPhone A", &key('a')).unwrap();
+        s.approve(PID_A).unwrap();
+        s.offer(PID_B, "B", "iPhone B", &key('b')).unwrap();
+        s.approve(PID_B).unwrap();
+        s.revoke(PID_A).unwrap();
+        let text = std::fs::read_to_string(dir.join(FILE_NAME)).unwrap();
+        // The public list never holds a key in plain text.
+        assert!(!text.contains(&key('a')) && !text.contains(&key('b')), "{text}");
+
+        let mut again = store(&dir, &fail);
+        assert_eq!(again.key_for("A"), None);
+        assert_eq!(again.key_for("B"), Some(key('b')));
+        assert_eq!(again.offer(PID_A, "A", "iPhone A", &key('a')), Err(TrustError::Refused));
+        // The iPhone is still told after the restart.
+        assert_eq!(again.status(PID_A, &key('a')), PeerView::Revoked);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b76_fail_closed_when_keys_cant_be_protected_or_read() {
+        let dir = temp_dir("failclosed");
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut s = store(&dir, &fail);
+        s.offer(PID_A, "A", "iPhone", &key('a')).unwrap();
+        s.approve(PID_A).unwrap();
+        s.offer(PID_B, "B", "iPhone", &key('b')).unwrap();
+        // Windows can't protect the keys: the approval is undone, nothing is trusted.
+        fail.store(true, Ordering::SeqCst);
+        assert_eq!(s.approve(PID_B), Err(TrustError::NotSaved));
+        assert_eq!(s.key_for("B"), None);
+        assert_eq!(s.list().iter().find(|d| d.pairing_id == PID_B).unwrap().state, PairState::Pending);
+        // A revocation holds at once even when it can't be saved.
+        assert_eq!(s.revoke(PID_A), Err(TrustError::NotSaved));
+        assert_eq!(s.key_for("A"), None);
+        // Keys that can't be read back (another Windows account) are never used.
+        fail.store(false, Ordering::SeqCst);
+        let mut fresh = store(&dir, &Arc::new(AtomicBool::new(false)));
+        fresh.offer("pair-c-000000000000000000000001", "C", "iPhone", &key('c')).unwrap();
+        fresh.approve("pair-c-000000000000000000000001").unwrap();
+        let locked = store(&dir, &Arc::new(AtomicBool::new(true)));
+        assert_eq!(locked.key_for("C"), None);
+        assert!(locked.notice.is_some());
+        assert_eq!(locked.list().iter().find(|d| d.phone_id == "C").unwrap().state, PairState::Legacy);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b76_build75_keys_become_awaiting_confirmation_and_never_reenroll() {
+        let dir = temp_dir("legacy");
+        let old = key('o');
+        std::fs::write(
+            dir.join(LEGACY_FILE_NAME),
+            json!({"phones":[{"id":"A","name":"iPhone A","key":old}]}).to_string(),
+        )
+        .unwrap();
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut s = store(&dir, &fail);
+        let rows = s.list();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].state, rows[0].name.as_str()), (PairState::Legacy, "iPhone A"));
+        assert_eq!(s.key_for("A"), None);
+        // The plain-text file is gone, and its key can't pair again.
+        assert!(!dir.join(LEGACY_FILE_NAME).exists());
+        assert!(!std::fs::read_to_string(dir.join(FILE_NAME)).unwrap().contains(&old));
+        assert_eq!(s.offer(PID_A, "A", "iPhone A", &old), Err(TrustError::Refused));
+        // A new request with a new key pairs normally and replaces the legacy entry.
+        s.offer(PID_A, "A", "iPhone A", &key('n')).unwrap();
+        s.approve(PID_A).unwrap();
+        assert_eq!(s.list().len(), 1);
+        assert_eq!(s.key_for("A"), Some(key('n')));
+        // Loading again doesn't bring the legacy entry back.
+        let again = store(&dir, &fail);
+        assert_eq!(again.list().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b76_requests_are_bounded() {
+        let mut s = TrustStore::in_memory(FP);
+        for n in 0..(MAX_PENDING + 3) {
+            s.offer(&format!("pair-x-{n:024}"), &format!("P{n}"), "iPhone", &format!("{}{n:03}", "k".repeat(40))).unwrap();
+        }
+        assert_eq!(s.list().iter().filter(|d| d.state == PairState::Pending).count(), MAX_PENDING);
+        // A newer request from the same iPhone replaces its older one.
+        s.offer("pair-y-000000000000000000000001", "Q", "iPhone", &key('1')).unwrap();
+        s.offer("pair-y-000000000000000000000002", "Q", "iPhone", &key('2')).unwrap();
+        assert_eq!(s.list().iter().filter(|d| d.phone_id == "Q").count(), 1);
+    }
+}

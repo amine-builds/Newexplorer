@@ -34,6 +34,7 @@ mod server;
 mod thumbs;
 mod filethumbs;
 mod tls;
+mod trust;
 mod usb_bridge;
 mod usbmux;
 mod windows_tray;
@@ -365,7 +366,6 @@ fn main() {
     };
     let phone_transfers: server::SharedPhoneTransfers = Default::default();
     let phone_tunnels = phone_tunnel::PhoneTunnels::new();
-    phone_tunnels.use_key_store(tls::default_dir(&cfg_path).join("trusted-phones.json"));
     // HTTPS for Wi-Fi, with a certificate kept beside the settings so its fingerprint stays the same.
     let tls = match tls::CompanionTls::load_or_create(&tls::default_dir(&cfg_path)) {
         Ok(t) => Some(Arc::new(t)),
@@ -423,6 +423,9 @@ fn main() {
     let scheme = if tls.is_some() { "https" } else { "http" };
     let lan_url = format!("{scheme}://{display_ip}:{}", actual_dav_addr.port());
     let lan_fingerprint = tls.as_ref().map(|t| t.fingerprint().to_string()).unwrap_or_default();
+    // Build 76 (NX076-09): the trusted iPhones, approved on both sides, with their keys protected for
+    // this Windows account. A Build 58-75 list is turned into entries that wait for a new pairing.
+    phone_tunnels.use_trust_store(&tls::default_dir(&cfg_path), &lan_fingerprint);
     let local_dav_connect = format!("127.0.0.1:{}", actual_dav_addr.port())
         .parse()
         .unwrap();

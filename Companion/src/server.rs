@@ -526,8 +526,10 @@ fn handle_connection(
         }
 
         if head.method == "POST" && head.path == "/_nx/v1/phone-key" {
-            // "Trust this PC" (build 58): the iPhone hands this PC its key, so the dashboard can
-            // reach it without the pairing PIN. Sent with the token, over HTTPS or the USB tunnel.
+            // Build 76 (NX076-09): the iPhone asks to pair, with a new pairing id and key. The PC keeps
+            // the request as pending and shows the matching code; nothing is trusted until someone
+            // approves it in the Companion window. An iPhone that sends no pairing id (Build 58-75)
+            // is told to update, and its key is never saved.
             let _ = read_small_body(&mut reader, &head);
             let info = phone_tunnel::phone_info(
                 head.header("x-nx-phone-id"),
@@ -539,14 +541,43 @@ fn handle_connection(
                 i
             })
             .filter(|i| i.key.is_some());
-            let (code, reason, body): (u16, &str, &[u8]) = match info {
-                Some(info) => {
-                    config.phone_tunnels.remember_key(&info);
-                    (204, "No Content", b"")
-                }
-                None => (400, "Bad Request", b"The phone's id and key are needed."),
+            let pairing = crate::trust::clean_pairing_id(head.header("x-nx-pairing-id"));
+            let (code, reason, body) = match (info, pairing) {
+                (Some(info), Some(pairing)) => pairing_answer(config.phone_tunnels.offer_pairing(&pairing, &info)),
+                (Some(_), None) => (409, "Conflict", "Update NewExplorer on the iPhone to pair with this PC.".to_string()),
+                _ => (400, "Bad Request", "The phone's id, pairing and key are needed.".to_string()),
             };
-            write_simple_response(&mut writer, code, reason, "text/plain; charset=utf-8", body, keep_alive, &[])?;
+            let ctype = if body.starts_with('{') { "application/json" } else { "text/plain; charset=utf-8" };
+            write_simple_response(&mut writer, code, reason, ctype, body.as_bytes(), keep_alive, &[])?;
+            if !keep_alive {
+                break;
+            }
+            continue;
+        }
+
+        if (head.method == "GET" || head.method == "POST")
+            && (head.path == "/_nx/v1/pairing" || head.path == "/_nx/v1/pairing/revoke")
+        {
+            // Build 76 (NX076-09): the iPhone asks how its pairing stands, or revokes it. Either needs
+            // its key for that pairing as proof, so nobody else can read or end it.
+            let _ = read_small_body(&mut reader, &head);
+            let pairing = crate::trust::clean_pairing_id(head.header("x-nx-pairing-id"));
+            let key = phone_tunnel::clean_key(head.header("x-nx-phone-key"));
+            let (code, reason, body) = match (pairing, key) {
+                (Some(pairing), Some(key)) if head.path == "/_nx/v1/pairing" => {
+                    pairing_answer(Ok(config.phone_tunnels.pairing_status(&pairing, &key)))
+                }
+                (Some(pairing), Some(key)) if head.method == "POST" => {
+                    if config.phone_tunnels.phone_revoked(&pairing, &key) {
+                        (200, "OK", serde_json::json!({"state": "revoked"}).to_string())
+                    } else {
+                        // Unknown here: there is nothing left to revoke on this PC.
+                        pairing_answer(Ok(config.phone_tunnels.pairing_status(&pairing, &key)))
+                    }
+                }
+                _ => (400, "Bad Request", "{\"state\":\"invalid\"}".to_string()),
+            };
+            write_simple_response(&mut writer, code, reason, "application/json", body.as_bytes(), keep_alive, &[])?;
             if !keep_alive {
                 break;
             }
@@ -567,6 +598,20 @@ fn handle_connection(
                 i.key = phone_tunnel::clean_key(head.header("x-nx-phone-key"));
                 i
             });
+            // Build 76 (NX076-09): an iPhone disconnected in the Companion window, or revoked here and
+            // not yet told, is turned away; it then asks `/_nx/v1/pairing` with its key.
+            if let Some(why) = info.as_ref().and_then(|i| config.phone_tunnels.turned_away(&i.id)) {
+                let _ = write_simple_response(
+                    &mut writer,
+                    403,
+                    "Forbidden",
+                    "text/plain; charset=utf-8",
+                    b"This PC turned the Wi-Fi link away.",
+                    false,
+                    &[("X-NX-Pairing", why)],
+                );
+                break;
+            }
             let Some(info) = info.filter(|_| (is_tls || from_loopback) && reader.buffer().is_empty()) else {
                 let _ = write_simple_response(
                     &mut writer,
@@ -614,6 +659,20 @@ fn handle_connection(
     }
     writer.finish();
     Ok(())
+}
+
+/// Build 76 (NX076-09): what the iPhone is told about its pairing, as JSON. The code is shown only while
+/// the request waits for an answer; a key is never sent back.
+fn pairing_answer(view: Result<crate::trust::PeerView, crate::trust::TrustError>) -> (u16, &'static str, String) {
+    use crate::trust::{PeerView, TrustError};
+    match view {
+        Ok(PeerView::Pending { code }) => (200, "OK", serde_json::json!({"state": "pending", "code": code}).to_string()),
+        Ok(PeerView::Approved { paused }) => (200, "OK", serde_json::json!({"state": "approved", "paused": paused}).to_string()),
+        Ok(PeerView::Revoked) | Err(TrustError::Refused) => (403, "Forbidden", serde_json::json!({"state": "revoked"}).to_string()),
+        Ok(PeerView::Unknown) => (404, "Not Found", serde_json::json!({"state": "unknown"}).to_string()),
+        Err(TrustError::Full) => (507, "Insufficient Storage", "Too many devices are listed on the PC.".to_string()),
+        Err(_) => (500, "Internal Server Error", "The PC couldn't save this pairing.".to_string()),
+    }
 }
 
 fn is_authorized(head: &HttpRequestHead, mode: &AuthMode) -> bool {

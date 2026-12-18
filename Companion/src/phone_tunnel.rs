@@ -13,13 +13,13 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::tls::Conn;
+use crate::trust::{DeviceView, PeerView, TrustError, TrustStore};
 
 /// A waiting connection is closed after this long unused; the iPhone opens a fresh one.
 pub(crate) const IDLE_LIMIT: Duration = Duration::from_secs(50);
@@ -57,57 +57,6 @@ pub struct PhoneInfo {
     pub key: Option<String>,
 }
 
-/// An iPhone that trusts this PC: the key it sent over its Wi-Fi link or `POST /_nx/v1/phone-key`.
-#[derive(Clone, Debug, PartialEq)]
-struct TrustedPhone {
-    id: String,
-    name: String,
-    key: String,
-}
-
-/// The trusted iPhones, newest last, kept in `trusted-phones.json` beside the settings.
-#[derive(Default)]
-struct KeyStore {
-    path: Option<PathBuf>,
-    phones: Vec<TrustedPhone>,
-}
-
-impl KeyStore {
-    fn load(path: PathBuf) -> KeyStore {
-        let phones = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| v.get("phones").and_then(|p| p.as_array()).cloned())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|p| {
-                let id = p.get("id")?.as_str()?.to_string();
-                let key = clean_key(p.get("key")?.as_str())?;
-                let name = p.get("name").and_then(|n| n.as_str()).unwrap_or("iPhone").to_string();
-                Some(TrustedPhone { id, name, key })
-            })
-            .collect();
-        KeyStore { path: Some(path), phones }
-    }
-
-    fn save(&self) {
-        let Some(path) = &self.path else { return };
-        let list: Vec<serde_json::Value> = self
-            .phones
-            .iter()
-            .map(|p| serde_json::json!({ "id": p.id, "name": p.name, "key": p.key }))
-            .collect();
-        let body = serde_json::json!({ "phones": list }).to_string();
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, body).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
-    }
-}
-
 /// A key as the iPhone sends it: 32 to 128 letters, digits, `-` or `_`.
 pub fn clean_key(raw: Option<&str>) -> Option<String> {
     let key = raw?.trim();
@@ -140,6 +89,9 @@ struct Inner {
     stale_streak: u32,
     /// Build 63: after several failures in a row, requests fail at once until then.
     cool_until: Option<Instant>,
+    /// Build 76 (NX076-09): waiting connections ended by a revocation or Disconnect, already
+    /// taken off the counts.
+    cut: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -150,8 +102,8 @@ pub struct PhoneTunnels {
     /// Devices on Wi-Fi that browsed this PC (NewExplorer's Browse PC), by address, with the time
     /// of their last request, so the dashboard can show that the iPhone is connected.
     visitors: Mutex<HashMap<IpAddr, Instant>>,
-    /// iPhones that trust this PC, so the dashboard needs no PIN for them.
-    keys: Mutex<KeyStore>,
+    /// Build 76 (NX076-09): the iPhones this PC trusts, approved on both sides.
+    trust: Mutex<TrustStore>,
 }
 
 /// How long after its last request a device still shows as browsing this PC over Wi-Fi.
@@ -173,58 +125,124 @@ impl PhoneTunnels {
         Arc::new(Self::default())
     }
 
-    /// Keeps trusted iPhones' keys in `path` from now on, starting with the ones saved there.
-    pub fn use_key_store(&self, path: PathBuf) {
-        *self.keys.lock().unwrap_or_else(|p| p.into_inner()) = KeyStore::load(path);
+    /// Build 76 (NX076-09): keeps the trusted iPhones in `dir` from now on, starting with the ones
+    /// saved there. `fingerprint` is this PC's certificate, for the matching code.
+    pub fn use_trust_store(&self, dir: &std::path::Path, fingerprint: &str) {
+        let store = TrustStore::load(dir, fingerprint, Box::new(crate::trust::SystemProtector));
+        if let Some(notice) = store.notice {
+            crate::nxlog::log(notice);
+        }
+        *self.trust() = store;
     }
 
-    /// Notes the key an iPhone sent; saved only when it's new or changed.
-    pub fn remember_key(&self, phone: &PhoneInfo) {
-        let Some(key) = phone.key.clone() else { return };
-        let mut store = self.keys.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(i) = store.phones.iter().position(|p| p.id == phone.id) {
-            if store.phones[i].key == key && store.phones[i].name == phone.name {
-                return;
+    /// For tests: a store with a known certificate fingerprint, never saved.
+    #[cfg(test)]
+    pub fn use_trust_in_memory(&self, fingerprint: &str) {
+        *self.trust() = TrustStore::in_memory(fingerprint);
+    }
+
+    fn trust(&self) -> std::sync::MutexGuard<'_, TrustStore> {
+        self.trust.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The iPhone asks to pair (`POST /_nx/v1/phone-key`). Kept as pending; nothing is trusted by it.
+    pub fn offer_pairing(&self, pairing_id: &str, phone: &PhoneInfo) -> Result<PeerView, TrustError> {
+        let key = phone.key.as_deref().ok_or(TrustError::Invalid)?;
+        let out = self.trust().offer(pairing_id, &phone.id, &phone.name, key);
+        if matches!(out, Ok(PeerView::Pending { .. })) {
+            crate::nxlog::log("An iPhone asked to pair; waiting for approval in the Companion window");
+        }
+        out
+    }
+
+    /// What the iPhone is told about its own pairing, with its key as proof.
+    pub fn pairing_status(&self, pairing_id: &str, key: &str) -> PeerView {
+        self.trust().status(pairing_id, key)
+    }
+
+    /// The iPhone revoked its pairing (with its key as proof): its links here end now.
+    pub fn phone_revoked(&self, pairing_id: &str, key: &str) -> bool {
+        let phone = self.trust().phone_of(pairing_id);
+        let done = self.trust().phone_revoked(pairing_id, key);
+        if done {
+            crate::nxlog::log("An iPhone revoked its trust in this PC");
+            if let Some(phone) = phone {
+                self.cut_phone(&phone);
             }
-            store.phones.remove(i);
         }
-        store.phones.push(TrustedPhone { id: phone.id.clone(), name: phone.name.clone(), key });
-        if store.phones.len() > 8 {
-            store.phones.remove(0);
-        }
-        crate::nxlog::log("Trusted phone saved");
-        store.save();
+        done
     }
 
-    /// The key to send to the iPhone in place of the PIN: the one of the iPhone connected over
-    /// Wi-Fi now, else the iPhone that trusted this PC most recently.
-    pub fn trusted_key(&self) -> Option<String> {
-        let present = {
-            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            inner
-                .phones
-                .iter()
-                .filter(|(_, p)| p.idle > 0 || p.busy > 0 || p.last_seen.elapsed() < PRESENT_GRACE)
-                .max_by_key(|(_, p)| p.last_seen)
-                .map(|(id, _)| id.clone())
+    /// A change made in the Companion window: approve, decline, revoke, disconnect, connect or forget.
+    pub fn change_trust(&self, action: &str, pairing_id: &str) -> Result<(), TrustError> {
+        let phone = self.trust().phone_of(pairing_id).ok_or(TrustError::Unknown)?;
+        let out = {
+            let mut t = self.trust();
+            match action {
+                "approve" => t.approve(pairing_id),
+                "decline" => t.decline(pairing_id),
+                "revoke" => t.revoke(pairing_id),
+                "disconnect" => t.set_paused(pairing_id, true),
+                "connect" => t.set_paused(pairing_id, false),
+                "forget" => t.forget(pairing_id),
+                _ => Err(TrustError::Invalid),
+            }
         };
-        let store = self.keys.lock().unwrap_or_else(|p| p.into_inner());
-        present
-            .and_then(|id| store.phones.iter().find(|p| p.id == id))
-            .or_else(|| store.phones.last())
-            .map(|p| p.key.clone())
+        // Revoking or disconnecting takes effect at once, even when it couldn't be saved.
+        if matches!(action, "revoke" | "disconnect") {
+            self.cut_phone(&phone);
+        }
+        crate::nxlog::log(&format!("Trusted devices: {action} {}", if out.is_ok() { "done" } else { "failed" }));
+        out
     }
 
-    /// The iPhone turned down this key (it no longer trusts this PC): forget it, so the dashboard
-    /// asks for the PIN again.
-    pub fn forget_key(&self, key: &str) {
-        let mut store = self.keys.lock().unwrap_or_else(|p| p.into_inner());
-        let before = store.phones.len();
-        store.phones.retain(|p| p.key != key);
-        if store.phones.len() != before {
+    /// The trusted devices, for the Companion window. Never holds a key.
+    pub fn trusted_devices(&self) -> (Vec<DeviceView>, Option<&'static str>) {
+        let t = self.trust();
+        (t.list(), t.notice)
+    }
+
+    /// The key to send in place of the PIN to the iPhone with this id: only an approved, connected
+    /// pairing of that iPhone. Never another iPhone's, and never the last one used.
+    pub fn key_for(&self, phone_id: &str) -> Option<String> {
+        self.trust().key_for(phone_id)
+    }
+
+    /// True when `pin` is a key that no longer belongs to an approved, connected pairing, so work that
+    /// started with it stops before it changes anything else. A typed PIN is never withdrawn.
+    pub fn key_withdrawn(&self, pin: &str) -> bool {
+        clean_key(Some(pin)).is_some() && !self.trust().key_in_use(pin)
+    }
+
+    /// The iPhone turned this key down (it no longer trusts this PC): the pairing ends here too, so
+    /// the dashboard asks for the PIN again.
+    pub fn key_turned_down(&self, key: &str) {
+        if self.trust().turned_down(key) {
             crate::nxlog::log("A trusted iPhone turned down its key; the PIN is needed again");
-            store.save();
         }
+    }
+
+    /// Why this iPhone's Wi-Fi links are turned away now: "paused" (Disconnect in the window) or
+    /// "check" (revoked here; it should ask `/_nx/v1/pairing`).
+    pub fn turned_away(&self, phone_id: &str) -> Option<&'static str> {
+        self.trust().turned_away(phone_id)
+    }
+
+    /// Ends this iPhone's waiting Wi-Fi connections, so nothing more goes through them.
+    fn cut_phone(&self, phone_id: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut cut = Vec::new();
+        inner.waiting.retain(|w| {
+            let mine = w.phone == phone_id;
+            if mine {
+                cut.push(w.tunnel);
+            }
+            !mine
+        });
+        if let Some(p) = inner.phones.get_mut(phone_id) {
+            p.idle = p.idle.saturating_sub(cut.len());
+        }
+        inner.cut.extend(cut);
     }
 
     /// Notes an accepted request from another device on the network.
@@ -402,10 +420,6 @@ impl PhoneTunnels {
         if entry.idle >= MAX_IDLE_PER_PHONE {
             return None;
         }
-        drop(inner);
-        self.remember_key(phone);
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let entry = inner.phones.get_mut(&phone.id)?;
         entry.name = phone.name.clone();
         entry.version = phone.version.clone();
         entry.idle += 1;
@@ -423,6 +437,11 @@ impl PhoneTunnels {
     /// the meantime, it was counted as busy by then.
     fn dropped(&self, tunnel: u64, phone: &str) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(i) = inner.cut.iter().position(|t| *t == tunnel) {
+            inner.cut.remove(i);
+            Self::forget_gone(&mut inner);
+            return;
+        }
         let was_waiting = match inner.waiting.iter().position(|w| w.tunnel == tunnel) {
             Some(index) => {
                 inner.waiting.remove(index);
@@ -1036,31 +1055,77 @@ mod tests {
         assert_eq!(tunnels.recent_visitors(), vec![b]);
     }
 
+    /// Build 76 (NX076-09): a pairing request grants nothing; revoking iPhone A ends A's waiting links
+    /// and its key at once, while iPhone B, with the same name, keeps working.
     #[test]
-    fn trusted_keys_are_kept_used_and_forgotten() {
-        let dir = std::env::temp_dir().join(format!("nx-keys-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("trusted-phones.json");
+    fn b76_revoking_one_iphone_ends_only_its_links_and_its_key() {
         let tunnels = PhoneTunnels::new();
-        tunnels.use_key_store(path.clone());
-        assert_eq!(tunnels.trusted_key(), None);
+        tunnels.use_trust_in_memory("AB:CD");
         let key_a = "a".repeat(43);
         let key_b = "b".repeat(43);
-        tunnels.remember_key(&PhoneInfo { key: Some(key_a.clone()), ..phone("A", "iPhone A") });
-        tunnels.remember_key(&PhoneInfo { key: Some(key_b.clone()), ..phone("B", "iPhone B") });
-        assert_eq!(tunnels.trusted_key().as_deref(), Some(key_b.as_str()));
-        // Kept across a restart.
-        let again = PhoneTunnels::new();
-        again.use_key_store(path.clone());
-        assert_eq!(again.trusted_key().as_deref(), Some(key_b.as_str()));
-        again.forget_key(&key_b);
-        assert_eq!(again.trusted_key().as_deref(), Some(key_a.as_str()));
-        let third = PhoneTunnels::new();
-        third.use_key_store(path);
-        assert_eq!(third.trusted_key().as_deref(), Some(key_a.as_str()));
+        let pa = PhoneInfo { key: Some(key_a.clone()), ..phone("A", "iPhone") };
+        let pb = PhoneInfo { key: Some(key_b.clone()), ..phone("B", "iPhone") };
+        let (pid_a, pid_b) = ("pair-a-000000000000000000000001", "pair-b-000000000000000000000001");
+        assert!(matches!(tunnels.offer_pairing(pid_a, &pa), Ok(PeerView::Pending { .. })));
+        assert!(matches!(tunnels.offer_pairing(pid_b, &pb), Ok(PeerView::Pending { .. })));
+        assert_eq!(tunnels.key_for("A"), None);
+        assert!(tunnels.key_withdrawn(&key_a));
+        tunnels.change_trust("approve", pid_a).unwrap();
+        tunnels.change_trust("approve", pid_b).unwrap();
+        assert_eq!(tunnels.key_for("A").as_deref(), Some(key_a.as_str()));
+
+        let (tunnel_a, asks_a) = tunnels.register(&pa).unwrap();
+        let (_tunnel_b, asks_b) = tunnels.register(&pb).unwrap();
+        assert_eq!(tunnels.present_count(), 2);
+        tunnels.change_trust("revoke", pid_a).unwrap();
+        assert_eq!(tunnels.key_for("A"), None);
+        assert!(tunnels.key_withdrawn(&key_a));
+        assert_eq!(tunnels.turned_away("A"), Some("check"));
+        // A's waiting link is ended (its thread sees the channel close); B's still waits.
+        assert!(matches!(asks_a.recv_timeout(Duration::from_millis(200)), Err(RecvTimeoutError::Disconnected)));
+        assert!(matches!(asks_b.recv_timeout(Duration::from_millis(50)), Err(RecvTimeoutError::Timeout)));
+        tunnels.dropped(tunnel_a, "A");
+        {
+            let inner = tunnels.inner.lock().unwrap();
+            assert_eq!(inner.phones.get("A").map(|p| (p.idle, p.busy)), Some((0, 0)));
+            assert_eq!(inner.phones.get("B").map(|p| (p.idle, p.busy)), Some((1, 0)));
+            assert!(inner.cut.is_empty());
+        }
+        assert_eq!(tunnels.key_for("B").as_deref(), Some(key_b.as_str()));
+        assert!(!tunnels.key_withdrawn(&key_b));
+        // A typed PIN is never taken for a withdrawn key.
+        assert!(!tunnels.key_withdrawn("2468"));
+        // The iPhone asks with its key and is told; the PC then stops turning it away.
+        assert_eq!(tunnels.pairing_status(pid_a, &key_a), PeerView::Revoked);
+        assert_eq!(tunnels.turned_away("A"), None);
+        // B revokes from its side with its key; a wrong key does nothing.
+        assert!(!tunnels.phone_revoked(pid_b, &key_a));
+        assert!(tunnels.phone_revoked(pid_b, &key_b));
+        assert_eq!(tunnels.key_for("B"), None);
         assert!(clean_key(Some("short")).is_none());
         assert!(clean_key(Some(&format!("{}!", "a".repeat(40)))).is_none());
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Build 76 (NX076-09): Disconnect keeps the pairing, stops using it and turns its links away.
+    #[test]
+    fn b76_disconnect_turns_links_away_until_connect() {
+        let tunnels = PhoneTunnels::new();
+        tunnels.use_trust_in_memory("AB:CD");
+        let key = "c".repeat(43);
+        let pa = PhoneInfo { key: Some(key.clone()), ..phone("A", "iPhone") };
+        let pid = "pair-a-000000000000000000000009";
+        tunnels.offer_pairing(pid, &pa).unwrap();
+        tunnels.change_trust("approve", pid).unwrap();
+        let (_t, asks) = tunnels.register(&pa).unwrap();
+        tunnels.change_trust("disconnect", pid).unwrap();
+        assert!(matches!(asks.recv_timeout(Duration::from_millis(200)), Err(RecvTimeoutError::Disconnected)));
+        assert_eq!(tunnels.turned_away("A"), Some("paused"));
+        assert_eq!(tunnels.key_for("A"), None);
+        assert_eq!(tunnels.pairing_status(pid, &key), PeerView::Approved { paused: true });
+        tunnels.change_trust("connect", pid).unwrap();
+        assert_eq!(tunnels.turned_away("A"), None);
+        assert_eq!(tunnels.key_for("A").as_deref(), Some(key.as_str()));
+        assert_eq!(tunnels.change_trust("approve", "pair-unknown-0000000000000"), Err(TrustError::Unknown));
     }
 
     #[test]
