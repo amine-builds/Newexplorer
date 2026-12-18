@@ -54,7 +54,7 @@ final class NXDiagnostics: @unchecked Sendable {
             "waits": t.waits, "thermal_start": t.thermalStart, "thermal_end": t.thermalEnd,
             "engine": t.facts.engine, "initiator": "iphone", "route_seq": t.facts.routeSeq,
             "retries": t.facts.retries, "retry_bytes": t.facts.retryBytes, "files": t.facts.files,
-            "verified": t.outcome == .done && t.facts.verified, "profile": t.facts.profile, "adaptive": false,
+            "verified": t.outcome == .done && t.facts.verified, "profile": t.facts.profile, "adaptive": t.facts.profile == "adaptive",
             "chunk_req": t.facts.chunk, "chunk_eff": t.facts.chunk, "workers_req": t.facts.workers,
             "workers_eff": t.facts.workers,
         ]
@@ -116,6 +116,30 @@ final class NXDiagnostics: @unchecked Sendable {
                     }
                     continuation.resume(returning: output)
                 } catch { continuation.resume(throwing: error) }
+            }
+        }
+    }
+
+    /// Build 76 (NX076-03): the last transfer timing records, newest first, for the Testing screen. Only the
+    /// record's own fixed words and numbers are kept.
+    func recentTimings(limit: Int = 20) async -> [[String: Any]] {
+        guard let data = try? await records() else { return [] }
+        var out: [[String: Any]] = []
+        for line in data.split(separator: 10).reversed() {
+            guard let row = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any],
+                  row["stage"] as? String == "transfer_timing" else { continue }
+            out.append(row)
+            if out.count >= limit { break }
+        }
+        return out
+    }
+
+    /// Build 76 (NX076-03): Clear history on the Testing screen removes the saved records.
+    func clearHistory() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async { [self] in
+                for url in [previous, active] { try? FileManager.default.removeItem(at: url) }
+                continuation.resume()
             }
         }
     }
@@ -231,6 +255,13 @@ final class NXRunFacts: @unchecked Sendable {
             f.chunk = chunk
             f.workers = workers
         }
+    }
+
+    /// Build 76 (NX076-05): the transfer used a saved or tested setting ("manual", "optimized", "trial" or
+    /// "adaptive") instead of the Build 75 values.
+    func profile(_ word: String, id: String = NXDiagnostics.operation) {
+        guard ["manual", "optimized", "trial", "adaptive"].contains(word) else { return }
+        change(id) { f in f.profile = word }
     }
 
     /// The transfer moved to another route ("usb" or "wifi").

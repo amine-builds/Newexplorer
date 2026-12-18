@@ -811,6 +811,8 @@ struct NewexplorerApp: App {
         NXMetricCollector.shared.start()
         // Build 75 (NX075-05): transfers with a PC may move between the cable and Wi-Fi.
         CompanionTransportRouter.source = USBCompanionRouteSource()
+        // Build 76 (NX076-04): test files a crash or a forced quit left behind are removed at start.
+        NXBench.sweepAtStart()
     }
     var body: some Scene { WindowGroup { ExplorerView() } }
 }
@@ -824,6 +826,8 @@ struct ExplorerView: View {
     @ObservedObject private var wakeLock = ScreenWakeLock.shared
     @State private var workingWakeToken: UUID?
     @State private var showingSFTP = false
+    /// Build 76 (NX076-03): Settings > Testing.
+    @State private var showingTesting = false
     @State private var showingUSB = false
     @State private var diagnosticsFile: SharedFile?
     @State private var choosingBackground = false
@@ -861,6 +865,19 @@ struct ExplorerView: View {
     @State private var undoOffer: UndoOffer?
     @ObservedObject private var shortcuts = ShortcutRequests.shared
     @State private var panesStarted = false
+
+    /// Build 76 (NX076-03): the PC the Testing screen tests against: the cable, the Wi-Fi link, then a pane.
+    private func testingTarget() async -> NXTestTarget? {
+        let panes: [Pane] = [first, second] + tabs.entries.map(\.pane)
+        var sessions: [WebDAVSession] = []
+        for pane in panes {
+            if case let .webdav(session, _) = pane.location, session.capabilities.isCompanion { sessions.append(session) }
+        }
+        let bridge = usbBridge
+        let usb: (() async throws -> WebDAVSession)? = bridge.connectedPeer != nil ? { try await bridge.makeUSBWebDAVSession() } : nil
+        let wifi: (() async throws -> WebDAVSession)? = bridge.wifiLinkReady ? { try await bridge.makeWiFiLinkWebDAVSession() } : nil
+        return await NXPhoneTesting.findTarget(usb: usb, wifiLink: wifi, panes: sessions)
+    }
 
     // Build 74: every route that is open now, from the cable, the Wi-Fi link and each pane's location.
     /// Build 74: one ZIP with the iPhone's records, device facts, crash and freeze reports, the open
@@ -989,6 +1006,8 @@ struct ExplorerView: View {
                         Button("Share diagnostics report…") { shareDiagnosticsReport() }
                             .accessibilityIdentifier("export-diagnostics")
                         Button("Quick SFTP transfer…") { showingSFTP = true }
+                        Button("Testing…", systemImage: "gauge.with.dots.needle.33percent") { showingTesting = true }
+                            .accessibilityIdentifier("testing-screen")
                         Button("Clear temporary transfer files") {
                             working = true
                             Task {
@@ -1124,6 +1143,10 @@ struct ExplorerView: View {
             for tab in tabs.entries { await tab.pane.start() }
         }
         .sheet(isPresented: $showingSFTP, onDismiss: { Task { await reloadPanes(showing: [.appFiles]) } }) { SFTPBrowser() }
+        .sheet(isPresented: $showingTesting) {
+            NXTestingView(model: NXPhoneTesting(findTarget: { await testingTarget() }, busy: { transfers.running }),
+                          shareDiagnostics: { shareDiagnosticsReport() })
+        }
         .sheet(item: $picker, onDismiss: {
             pickerShowing = false
             presentFolderAliases()

@@ -997,7 +997,9 @@ private final class USBHTTPServer: @unchecked Sendable {
     /// Build 75: "resumable-switch" (NX075-05): an upload to this iPhone carries on over the cable or the Wi-Fi
     /// link from where it stopped, while the app keeps running (same server epoch).
     /// Build 75: "photo-preview" (NX075-07): `/_nx_usb/photos/preview` sends a screen-size picture of a library photo.
-    static let features: [String] = ["upload-v2", "resumable-switch", "photo-preview"]
+    /// Build 76: "bench-v1" (NX076-04): the PC's Testing tab copies into a hidden test folder this app owns
+    /// (`/_nx_usb/bench/*`), never into a shared folder.
+    static let features: [String] = ["upload-v2", "resumable-switch", "photo-preview", "bench-v1"]
 
     init(pin: String,
          phoneID: String = "",
@@ -1158,6 +1160,12 @@ private final class USBHTTPServer: @unchecked Sendable {
             return
         }
 
+        // Build 76 (NX076-04): the PC's Testing tab, in this app's own hidden test folders.
+        if req.path == "/_nx_usb/bench" || req.path.hasPrefix("/_nx_usb/bench/") {
+            handleBench(fd: fd, req: req)
+            return
+        }
+
         // 4. Structured USB REST API (`/_nx_usb/...`).
         switch (req.method, req.path) {
         case ("POST", "/_nx_usb/transfer-status"):
@@ -1212,6 +1220,72 @@ private final class USBHTTPServer: @unchecked Sendable {
         }
     }
 
+    // MARK: Build 76 (NX076-04): tests the PC starts
+
+    /// `POST bench/open?bytes=N` opens a test session ({session}); `POST bench/{s}/trial` makes an empty
+    /// trial folder ({folder, scope}); `GET bench/{s}/manifest?folder=` lists it ({files, staging});
+    /// `DELETE bench/{s}/trial?folder=` removes it; `DELETE bench/{s}` closes the session and its folder.
+    /// Answers carry short fixed reasons only, never a path.
+    private func handleBench(fd: Int32, req: ParsedHTTPRequest) {
+        func refuse(_ status: Int, _ reason: String, _ why: String) {
+            let data = (try? JSONSerialization.data(withJSONObject: ["error": why])) ?? Data("{}".utf8)
+            sendBytes(fd: fd, status: status, reason: reason, contentType: "application/json; charset=utf-8", data: data)
+        }
+        let rest = req.path.dropFirst("/_nx_usb/bench".count).split(separator: "/").map(String.init)
+        if req.method == "POST", rest == ["open"] {
+            guard let bytes = req.query["bytes"].flatMap({ Int64($0) }) else {
+                refuse(400, "Bad Request", "The test needs its size.")
+                return
+            }
+            do {
+                let session = try NXUSBBench.shared.open(bytes: bytes)
+                sendJSON(fd: fd, status: 201, object: ["session": session])
+            } catch {
+                refuse(409, "Conflict", (error as? ExplorerError)?.errorDescription ?? "The test couldn't start.")
+            }
+            return
+        }
+        guard let id = rest.first, NXBench.validID(id), NXUSBBench.shared.root(id) != nil else {
+            refuse(404, "Not Found", "This test isn't open on the iPhone.")
+            return
+        }
+        let action = rest.dropFirst().joined(separator: "/")
+        let folder = req.query["folder"] ?? ""
+        switch (req.method, action) {
+        case ("POST", "trial"):
+            do {
+                let made = try NXUSBBench.shared.trial(id)
+                let scope = try stamp(made.url, folder: true)
+                sendJSON(fd: fd, status: 201, object: ["folder": made.folder, "scope": scope])
+            } catch {
+                refuse(409, "Conflict", "The test folder couldn't be made.")
+            }
+        case ("GET", "manifest"):
+            guard let url = NXUSBBench.shared.trialURL(id, folder: folder) else {
+                refuse(409, "Conflict", "That isn't a test folder.")
+                return
+            }
+            do {
+                let listed = try NXBenchFiles.scan(url)
+                sendJSON(fd: fd, status: 200, object: ["files": listed.files.map { $0.json }, "staging": listed.other])
+            } catch {
+                refuse(409, "Conflict", "The test folder couldn't be read.")
+            }
+        case ("DELETE", "trial"):
+            if NXUSBBench.shared.removeTrial(id, folder: folder) {
+                sendJSON(fd: fd, status: 200, object: ["ok": true])
+            } else {
+                refuse(409, "Conflict", "That isn't a test folder.")
+            }
+        case ("DELETE", ""):
+            NXUSBBench.shared.close(id)
+            sendJSON(fd: fd, status: 200, object: ["ok": true])
+        default:
+            refuse(404, "Not Found", "Unknown test request.")
+        }
+    }
+
+
     // MARK: Roots & Path Resolution
 
     private enum ResolvedRoot {
@@ -1260,6 +1334,11 @@ private final class USBHTTPServer: @unchecked Sendable {
             guard policy.shareICloudDrive else { return nil }
             return .place(.iCloudDrive, title: "iCloud Drive")
         default:
+            // Build 76 (NX076-04): an open test's hidden folder. It is never listed with the shared places.
+            if let bench = NXUSBBench.session(ofRoot: rootID) {
+                guard let url = NXUSBBench.shared.root(bench) else { return nil }
+                return .folder(url: url, grant: nil, title: "Test")
+            }
             let provider = paneProvider
             let panes = usbRunAsyncBlocking { await MainActor.run { provider() } }
             if let matched = panes.first(where: { $0.id == rootID }) {
@@ -1883,6 +1962,13 @@ private final class USBHTTPServer: @unchecked Sendable {
         } else {
             overwrite = req.header("overwrite")?.uppercased() != "F"
         }
+        // Build 76 (NX076-04): a test copy counts against its session's limit and the free space.
+        if let bench = NXUSBBench.session(ofRoot: rootID) {
+            guard !overwrite, let length = req.contentLength, NXUSBBench.shared.reserve(bench, bytes: length) else {
+                sendText(fd: fd, status: 507, reason: "Insufficient Storage", body: "The test is out of room.")
+                return
+            }
+        }
         performStagedUpload(fd: fd, req: req, rootID: rootID, logicalPath: path, overwrite: overwrite)
     }
 
@@ -2074,6 +2160,13 @@ private final class USBHTTPServer: @unchecked Sendable {
             if isFolder.boolValue {
                 sendText(fd: fd, status: 409, reason: "Conflict", body: "A file cannot replace a folder.")
                 return
+            }
+            // Build 76 (NX076-04): a test copy counts against its session's limit and the free space.
+            if let bench = NXUSBBench.session(ofRoot: req.query["root"] ?? "") {
+                guard !existed, NXUSBBench.shared.reserve(bench, bytes: size) else {
+                    sendText(fd: fd, status: 507, reason: "Insufficient Storage", body: "The test is out of room.")
+                    return
+                }
             }
             // The same approval as a whole-file upload: a replace names the version the user approved.
             let approved = existed ? try stamp(destURL) : nil

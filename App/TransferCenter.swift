@@ -392,6 +392,15 @@ final class TransferCenter: ObservableObject {
             let startRoute = Self.timingRoute(origin: origin, destination: destination, link: routeLink())
             NXRunFacts.shared.begin(operation, route: startRoute.transport.rawValue,
                                     peerBuild: Self.peerBuild(origin: origin, destination: destination))
+            // Build 76 (NX076-05): this job's tuning snapshot. Without Advanced, or with no setting saved for
+            // this PC, route, direction and workload, every file runs with the Build 75 values.
+            for place in [destination, origin] {
+                if case let .webdav(session, _) = place,
+                   let job = NXTuning.job(session: session, link: routeLink(), items: items) {
+                    NXTuning.begin(operation, job: job)
+                    break
+                }
+            }
             rate.reset(bytes: meter.bytes, now: startedAt)
             let ticker = Task { [weak self] in
                 while !Task.isCancelled {
@@ -477,6 +486,7 @@ final class TransferCenter: ObservableObject {
                 totalMs: parts.total, bytes: report.bytes, waits: marks.waits, thermalStart: thermalStart,
                 thermalEnd: ProcessInfo.processInfo.thermalState.rawValue,
                 facts: Self.facts(NXRunFacts.shared.finish(operation), transport: route.transport)), id: operation)
+            NXTuning.end(operation)
             companionProgress = nil
             running = false
             timing = ""

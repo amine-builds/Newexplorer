@@ -154,6 +154,8 @@ struct WebDAVCapabilities: Sendable, Equatable {
     var supportsUploadV2: Bool = false
     /// Build 75: screen-size picture previews (`/_nx/v1/preview`).
     var supportsPreview: Bool = false
+    /// Build 76 (NX076-04): test sessions in a folder the PC owns (`/_nx/v1/bench/*`), for the Testing screen.
+    var supportsBench: Bool = false
 
     var summaryText: String {
         if isCompanion {
@@ -823,6 +825,10 @@ final class WebDAVSession: @unchecked Sendable {
     /// Build 75 (NX075-05): moves this session's transfers between the cable and Wi-Fi. Nil for a plain
     /// WebDAV server or a Companion that can't carry a transfer over to the other route.
     let router: CompanionTransportRouter?
+    /// Build 76 (NX076-04): the PC test a session made for the Testing screen serves (`X-NX-Bench`). Its
+    /// requests reach only that test's folder on the PC, never the shared folder. Nil for every other session.
+    private var benchID: String?
+    private let benchLock = NSLock()
 
     private init(baseURL: URL, baseURLString: String, auth: WebDAVAuth,
                  pinnedCertSHA256: String?, displayName: String,
@@ -1027,10 +1033,33 @@ final class WebDAVSession: @unchecked Sendable {
         _ = try? await sendData(req)
     }
 
+    /// Build 76 (NX076-04): from now on this session's requests go to the PC test `id`. Only for a session
+    /// the Testing screen made for itself; it never moves to another route.
+    func serveBench(_ id: String) {
+        benchLock.withLock { benchID = id }
+    }
+
+    var servesBench: Bool { benchLock.withLock { benchID != nil } }
+
+    /// Build 76 (NX076-04): a request to the PC's test endpoints (`/_nx/v1/bench/...`), which never carries
+    /// `X-NX-Bench`. Returns the status and the body.
+    func benchControl(_ method: String, _ sub: String, query: [URLQueryItem] = [],
+                      json: [String: Any]? = nil) async throws -> (Int, Data) {
+        var req = makeRequest(url: companionAPIURL(sub, queryItems: query), method: method)
+        req.setValue(nil, forHTTPHeaderField: "X-NX-Bench")
+        if let json {
+            req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: json)
+        }
+        let (data, http) = try await sendData(req)
+        return (http.statusCode, data)
+    }
+
     private func makeRequest(url: URL, method: String, timeout: TimeInterval = 30) -> URLRequest {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.httpMethod = method
         if let root = capabilities.rootStamp { req.setValue(root, forHTTPHeaderField: "X-NX-Root") }
+        if let bench = benchLock.withLock({ benchID }) { req.setValue(bench, forHTTPHeaderField: "X-NX-Bench") }
         if capabilities.isCompanion, !NXDiagnostics.operation.isEmpty {
             req.setValue(NXDiagnostics.operation, forHTTPHeaderField: "X-NX-Operation")
         }
@@ -1340,6 +1369,7 @@ final class WebDAVSession: @unchecked Sendable {
             caps.supportsResumableSwitch = set.contains("resumable-switch")
             caps.supportsUploadV2 = set.contains("upload-v2")
             caps.supportsPreview = set.contains("preview")
+            caps.supportsBench = set.contains("bench-v1")
             caps.peerID = CompanionPeer.normalized(optResp.value(forHTTPHeaderField: "X-NX-Peer-Id"))
             caps.rootID = CompanionPeer.normalized(optResp.value(forHTTPHeaderField: "X-NX-Root-Id"))
             caps.maxStreams = 4
@@ -1367,6 +1397,7 @@ final class WebDAVSession: @unchecked Sendable {
                         caps.supportsResumableSwitch = caps.supportsResumableSwitch || features.contains("resumable-switch")
                         caps.supportsUploadV2 = caps.supportsUploadV2 || features.contains("upload-v2")
                         caps.supportsPreview = caps.supportsPreview || features.contains("preview")
+                        caps.supportsBench = caps.supportsBench || features.contains("bench-v1")
                     }
                     // OPTIONS and /caps must agree; when they don't, neither is trusted.
                     if let id = parsed.peer_id.flatMap(CompanionPeer.normalized) {
@@ -2025,10 +2056,13 @@ final class WebDAVSession: @unchecked Sendable {
         // Build 75 review (FIX-07): the first HEAD also waits for Wi-Fi when the cable came out between files.
         let version = try await againOnNewRoute(meter: meter) { try await self.revision(at: path) }
         NXDiagnostics.shared.event("range_begin", total: totalSize)
-        let streamCount = max(2, min(capabilities.maxStreams, 6))
         let minChunk = 1_048_576
         let maxChunk = 4_194_304
-        let clampedChunk = max(minChunk, min(capabilities.chunkSize, maxChunk))
+        // Build 76 (NX076-05): the Build 75 values below, unless Advanced or a test chose others for this job.
+        let plan = NXTuning.plan(.download, defaultChunk: max(minChunk, min(capabilities.chunkSize, maxChunk)),
+                                 defaultWorkers: max(2, min(capabilities.maxStreams, 6)), maxStreams: capabilities.maxStreams)
+        let streamCount = plan.workers
+        let clampedChunk = plan.chunk
         let chunkSize = Int64(clampedChunk)
         let url = itemURL(forPath: path)
         NXRunFacts.shared.engine(.downloadRanges, chunk: clampedChunk, workers: streamCount)
@@ -2071,6 +2105,9 @@ final class WebDAVSession: @unchecked Sendable {
                                     // Build 75 (NX075-05): back to the cable at a piece boundary once it returns.
                                     await self.preferCableRoute()
                                     let expectedLen = Int(end - start + 1)
+                                    // Build 76 (NX076-05): one memory budget for every piece in flight.
+                                    let held = try await plan.hold(expectedLen)
+                                    defer { plan.release(held) }
                                     // Build 76 (NX076-01): the copy phase starts when the first range is asked for.
                                     meter?.sending()
                                     let (data, _) = try await self.runChunkWithRetry(allowed: 200...206,
@@ -2130,6 +2167,7 @@ final class WebDAVSession: @unchecked Sendable {
             guard Darwin.fsync(fd) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             Darwin.close(fd)
             let elapsed = max(ProcessInfo.processInfo.systemUptime - started, 0.0001)
+            plan.finished(bytes: totalSize, seconds: elapsed, trouble: resumes > 0)
             trace?(String(
                 format: "engine=webdav-companion (%d streams, %d chunks), chunk=%lld, bytes=%lld, total=%.3fs",
                 min(streamCount, chunkCount), chunkCount, chunkSize, totalSize, elapsed
@@ -2391,8 +2429,13 @@ final class WebDAVSession: @unchecked Sendable {
         let uploadID = initInfo.id
         let minUploadChunk = 524_288
         let maxUploadChunk = 8_388_608
-        let chunkSize = max(minUploadChunk, min(initInfo.chunk_size, maxUploadChunk))
-        let maxStreams = max(1, min(initInfo.max_streams ?? capabilities.maxStreams, 6))
+        // Build 76 (NX076-05): the Build 75 values below, unless Advanced or a test chose others for this job.
+        // The PC takes a piece of any length at any offset inside the file, so 1, 2 and 4 MiB all fit.
+        let serverStreams = initInfo.max_streams ?? capabilities.maxStreams
+        let plan = NXTuning.plan(.upload, defaultChunk: max(minUploadChunk, min(initInfo.chunk_size, maxUploadChunk)),
+                                 defaultWorkers: max(1, min(serverStreams, 6)), maxStreams: serverStreams)
+        let chunkSize = plan.chunk
+        let maxStreams = plan.workers
         NXRunFacts.shared.engine(.uploadChunked, chunk: chunkSize, workers: maxStreams)
 
         let abortRemote: () async -> Void = {
@@ -2428,8 +2471,15 @@ final class WebDAVSession: @unchecked Sendable {
                         }
 
                         let toRead = Int(min(Int64(chunkSize), fileSize - offset))
-                        let chunk = try Self.readPOSIXChunk(fd: fd, maxBytes: toRead)
+                        // Build 76 (NX076-05): one memory budget for every piece in flight.
+                        let held = try await plan.hold(toRead)
+                        let chunk: Data
+                        do { chunk = try Self.readPOSIXChunk(fd: fd, maxBytes: toRead) } catch {
+                            plan.release(held)
+                            throw error
+                        }
                         guard !chunk.isEmpty else {
+                            plan.release(held)
                             throw ExplorerError("Unexpected end of local file during upload.")
                         }
                         hasher.update(data: chunk)
@@ -2445,6 +2495,7 @@ final class WebDAVSession: @unchecked Sendable {
                         // the PC confirms it, so a file of one piece has a real copy time.
                         meter?.sending()
                         group.addTask { [self] in
+                            defer { plan.release(held) }
                             _ = try await self.runChunkWithRetry(pieceBytes: chunkBytes, meter: meter) {
                                 let req = autoreleasepool { () -> URLRequest in
                                     let url = self.companionAPIURL("upload/\(uploadID)", queryItems: [
@@ -2515,6 +2566,7 @@ final class WebDAVSession: @unchecked Sendable {
             NXDiagnostics.shared.event("committed", bytes: fileSize)
 
             let elapsed = max(ProcessInfo.processInfo.systemUptime - started, 0.0001)
+            plan.finished(bytes: fileSize, seconds: elapsed, trouble: broken != nil)
             trace?(String(
                 format: "engine=webdav-companion (%d streams, %d chunks), chunk=%d, bytes=%lld, sha256=ok, total=%.3fs",
                 min(maxStreams, max(chunkCount, 1)), chunkCount, chunkSize, fileSize, elapsed
