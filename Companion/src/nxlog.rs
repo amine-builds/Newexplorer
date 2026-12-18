@@ -124,7 +124,10 @@ fn clean_line(line: &str) -> Option<String> {
                         Value::String(t) if k == "detail" => safe_text(t),
                         // Only the fields that hold a closed set of words may be text.
                         // Build 75 review (FIX-13): `from` and `to` carry the route words of route events.
-                        Value::String(t) => matches!(k.as_str(), "kind" | "outcome" | "transport" | "from" | "to")
+                        // Build 76 (NX076-01): the timing record's engine, initiator, route history,
+                        // workload and profile are words too, and its run and trial ids are random hex.
+                        Value::String(t) => matches!(k.as_str(), "kind" | "outcome" | "transport" | "from" | "to"
+                                | "engine" | "initiator" | "route_seq" | "workload" | "profile" | "run" | "trial")
                             && t.len() <= 32 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
                         _ => false,
                     };
@@ -236,6 +239,21 @@ mod tests {
         assert!(super::clean_line(usb).unwrap().contains(r#""transport":"usb""#));
         // Build 74 wrote the human name, which the export dropped.
         assert!(!super::clean_line(old).unwrap().contains("transport"));
+    }
+    /// Build 76 (NX076-01): the timing record's context words survive the export; a path or a
+    /// sentence in the same fields does not.
+    #[test]
+    fn b76_clean_line_keeps_timing_context_words_only() {
+        let good=r#"{"schema":72,"component":"engine","utc_ms":1,"seq":1,"stage":"transfer_timing","data":{"engine":"pc_upload_v2","initiator":"pc","route_seq":"usb_wifi_usb","run":"0123456789abcdef0123456789abcdef","profile":"default","timing_v":2,"verified":true}}"#;
+        let line=super::clean_line(good).unwrap();
+        for word in [r#""engine":"pc_upload_v2""#, r#""initiator":"pc""#, r#""route_seq":"usb_wifi_usb""#,
+                     r#""run":"0123456789abcdef0123456789abcdef""#, r#""profile":"default""#, r#""timing_v":2"#, r#""verified":true"#] {
+            assert!(line.contains(word), "{word} missing from {line}");
+        }
+        let bad=r#"{"schema":72,"component":"engine","utc_ms":1,"seq":2,"stage":"transfer_timing","data":{"engine":"C:/Users/me/a.bin","workload":"my holiday photos","run":"x"}}"#;
+        let line=super::clean_line(bad).unwrap();
+        assert!(!line.contains("Users") && !line.contains("holiday"), "{line}");
+        assert!(line.contains(r#""run":"x""#), "a short word is allowed; the parser ignores ids that aren't hex");
     }
     #[test]
     fn rotation_is_bounded_twice() {

@@ -190,16 +190,60 @@ impl SaveProgress {
 // A guard makes every early error path terminal, including socket and disk failures.
 /// Build 75 (NX075-09): when one transfer job started, sent its first and last payload byte and ended,
 /// so the benchmark can split preparation, the copy and the final commit. Numbers only.
+/// Build 76 (NX076-01): the first byte is when sending starts (`sending`), not when the first piece is
+/// confirmed, so a job of one piece no longer shows a copy phase of zero; `bytes` in the record is the
+/// payload the job completed once each (`kept`), never a piece counted twice.
 pub(crate) struct PhaseClock {
     start: Instant,
     first: Option<Instant>,
     last: Option<Instant>,
     bytes: u64,
+    kept: u64,
+    files: u64,
+    retries: u64,
+    retry_bytes: u64,
+}
+
+/// Build 76 (NX076-01): the route history of one job, as the timing record reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RouteStats {
+    /// The route at the end.
+    pub transport: &'static str,
+    /// Every route the job used, in order, joined with `_` (for example `usb_wifi_usb`).
+    pub seq: String,
+    /// How many times the job moved between routes.
+    pub changes: u32,
+    /// How many times it waited for a route to come back (on the same route or another).
+    pub waits: u32,
+}
+
+/// Build 76 (NX076-01): what a `transfer_timing` record says about the run besides its clock.
+pub(crate) struct TimingFacts {
+    /// `to_pc` or `to_iphone`.
+    pub kind: &'static str,
+    pub outcome: &'static str,
+    /// The transfer engine, for example `pc_upload_v2`.
+    pub engine: &'static str,
+    /// Which side started the job: `pc` or `iphone`.
+    pub initiator: &'static str,
+    pub route: RouteStats,
+    /// The received bytes were checked against the sender's hash before they were kept.
+    pub verified: bool,
+    /// The other side's build number, when it said.
+    pub peer_build: Option<u64>,
+    pub chunk: u64,
+    pub workers: u64,
 }
 
 impl PhaseClock {
     pub(crate) fn new() -> Self { Self::starting(Instant::now()) }
-    fn starting(start: Instant) -> Self { Self { start, first: None, last: None, bytes: 0 } }
+    fn starting(start: Instant) -> Self {
+        Self { start, first: None, last: None, bytes: 0, kept: 0, files: 0, retries: 0, retry_bytes: 0 }
+    }
+
+    /// The first payload byte is leaving now (a piece or a stream starts). Only the first call counts.
+    pub(crate) fn sending(&mut self) { self.sending_at(Instant::now()) }
+    fn sending_at(&mut self, now: Instant) { self.first.get_or_insert(now); }
 
     /// `n` payload bytes went through now.
     pub(crate) fn took(&mut self, n: u64) { self.took_at(n, Instant::now()) }
@@ -210,6 +254,12 @@ impl PhaseClock {
         self.bytes += n;
     }
 
+    /// One file of `n` bytes is complete and kept at the destination.
+    pub(crate) fn kept(&mut self, n: u64) { self.kept += n; self.files += 1; }
+
+    /// `n` bytes had to be asked for or sent a second time.
+    pub(crate) fn retried(&mut self, n: u64) { self.retries += 1; self.retry_bytes += n; }
+
     /// `prep_ms` start to first byte, `xfer_ms` first to last byte, `final_ms` last byte to the end,
     /// `total_ms` their sum. With no payload byte everything counts as preparation.
     fn split(&self, end: Instant) -> (u64, u64, u64, u64) {
@@ -217,21 +267,58 @@ impl PhaseClock {
         let total = ms(self.start, end);
         match (self.first, self.last) {
             (Some(first), Some(last)) => {
-                let (prep, xfer) = (ms(self.start, first), ms(first, last));
+                let (prep, xfer) = (ms(self.start, first), ms(first, last.max(first)));
                 (prep, xfer, total.saturating_sub(prep + xfer), total)
             }
             _ => (total, 0, 0, total),
         }
     }
 
-    /// The `transfer_timing` record: `kind` is `to_pc` or `to_iphone`, `transport` the route at the end.
-    pub(crate) fn record(&self, job: &str, kind: &'static str, outcome: &'static str, transport: &'static str, switches: u32) {
-        let (prep, xfer, fin, total) = self.split(Instant::now());
-        crate::nxlog::event("transfer_timing", job, serde_json::json!({
-            "kind": kind, "outcome": outcome, "transport": transport, "switches": switches, "bytes": self.bytes,
-            "prep_ms": prep, "xfer_ms": xfer, "final_ms": fin, "total_ms": total,
-        }));
+    /// The `transfer_timing` record, written once when the job ends however it ends.
+    pub(crate) fn record(&self, job: &str, facts: &TimingFacts) {
+        crate::nxlog::event("transfer_timing", job, self.fields(job, facts, Instant::now()));
     }
+
+    fn fields(&self, job: &str, facts: &TimingFacts, end: Instant) -> serde_json::Value {
+        let (prep, xfer, fin, total) = self.split(end);
+        let mut v = serde_json::json!({
+            "timing_v": 2,
+            "kind": facts.kind, "outcome": facts.outcome, "transport": facts.route.transport,
+            "engine": facts.engine, "initiator": facts.initiator, "route_seq": facts.route.seq,
+            "route_changes": facts.route.changes, "switches": facts.route.changes, "waits": facts.route.waits,
+            "bytes": self.kept, "files": self.files, "retries": self.retries, "retry_bytes": self.retry_bytes,
+            "prep_ms": prep, "xfer_ms": xfer, "final_ms": fin, "total_ms": total,
+            "verified": facts.verified && facts.outcome == "done", "profile": "default", "adaptive": false,
+            "chunk_req": facts.chunk, "chunk_eff": facts.chunk, "workers_req": facts.workers, "workers_eff": facts.workers,
+        });
+        // The job's own random id doubles as the run id; anything that isn't one is left out.
+        if !crate::nxlog::op(job).is_empty() {
+            v["run"] = serde_json::Value::from(job.to_ascii_lowercase());
+        }
+        if let Some(b) = facts.peer_build {
+            v["peer_build"] = serde_json::Value::from(b);
+        }
+        v
+    }
+}
+
+/// Build 76 (NX076-01): the build number at the end of a version such as `2.0.76`.
+pub(crate) fn build_number(version: &str) -> Option<u64> {
+    let last = version.trim().rsplit('.').next()?;
+    if last.is_empty() || last.len() > 6 { return None; }
+    last.parse().ok()
+}
+
+/// Build 76 (NX076-01): the most routes a record lists; a longer history ends in `more`.
+const ROUTE_SEQ_MAX: usize = 5;
+
+fn route_seq(route: &[&'static str]) -> String {
+    if route.len() <= ROUTE_SEQ_MAX + 1 {
+        return route.join("_");
+    }
+    let mut head: Vec<&str> = route[..ROUTE_SEQ_MAX].to_vec();
+    head.push("more");
+    head.join("_")
 }
 
 struct SaveRun(Arc<Mutex<SaveProgress>>);
@@ -2253,13 +2340,21 @@ fn handle_save_from_iphone(
     // Build 75 (NX075-05): reads that break go on over the cable or Wi-Fi, from the same iPhone only.
     let env = LiveRoutes { cfg, status };
     let save_cancelled = || progress.lock().unwrap_or_else(|p| p.into_inner()).cancel;
-    let router = IphoneLinkRouter::bind(&env, pin, device_id, &save_cancelled, &operation);
+    let mut router = IphoneLinkRouter::bind(&env, pin, device_id, &save_cancelled, &operation);
+    router.peer_build = env.status.read().ok().and_then(|st| st.iphone_version.as_deref().and_then(build_number));
     crate::nxlog::event("save_start",&operation,serde_json::json!({"count":items.len(),"transport":transport_token(device_id)}));
     // Build 75 (NX075-09): one `transfer_timing` record when the job ends, however it ends.
+    // Build 76 (NX076-01): the record names the engine and the whole route history. The saved file is
+    // checked for its length (and the export's version when a read resumes), not for a hash, so it is
+    // not marked verified.
     struct SaveTiming<'r, 'e> { clock: PhaseClock, outcome: &'static str, job: String, router: &'r IphoneLinkRouter<'e> }
     impl Drop for SaveTiming<'_, '_> {
         fn drop(&mut self) {
-            self.clock.record(&self.job, "to_pc", self.outcome, transport_token(self.router.link()), self.router.switches());
+            self.clock.record(&self.job, &TimingFacts {
+                kind: "to_pc", outcome: self.outcome, engine: "pc_save_stream", initiator: "pc",
+                route: self.router.stats(), verified: false, peer_build: self.router.peer_build,
+                chunk: SPLICE_BUF as u64, workers: 1,
+            });
         }
     }
     let mut timing = SaveTiming { clock: PhaseClock::new(), outcome: "failed", job: operation.clone(), router: &router };
@@ -2351,6 +2446,10 @@ fn handle_save_from_iphone(
                 }
             };
             opened_once = true;
+            if attempt > 1 {
+                // Build 76 (NX076-01): asked again after a break. Bytes thrown away are added below.
+                timing.clock.retried(0);
+            }
             match plan_resume(written, expected_len, version.as_deref(), &meta) {
                 ResumePlan::Append(_) => {
                     crate::nxlog::event("save_resume",&operation,serde_json::json!({"attempt":attempt,"offset":written}));
@@ -2358,6 +2457,7 @@ fn handle_save_from_iphone(
                 ResumePlan::Restart(t) => {
                     if written > 0 {
                         crate::nxlog::event("save_restart",&operation,serde_json::json!({"attempt":attempt,"status":meta.code}));
+                        timing.clock.retry_bytes += written;
                     }
                     written = 0;
                     expected_len = t;
@@ -2370,6 +2470,7 @@ fn handle_save_from_iphone(
                 ResumePlan::Discard => {
                     // A part that doesn't fit what was read: start over from the first byte.
                     crate::nxlog::event("save_discard",&operation,serde_json::json!({"attempt":attempt,"status":meta.code}));
+                    timing.clock.retry_bytes += written;
                     written = 0;
                     expected_len = None;
                     version = None;
@@ -2487,6 +2588,7 @@ fn handle_save_from_iphone(
             );
         }
         crate::nxlog::event("save_committed",&operation,serde_json::json!({"bytes":written,"item":index+1}));
+        timing.clock.kept(written);
         saved_count += 1;
         total_bytes += written;
     }
@@ -3141,6 +3243,8 @@ enum PieceStop {
 /// Sends pieces on up to `V2_LANES` connections at once. `next` reads the next piece (None at the end).
 /// A piece the iPhone didn't take only stops this pass; the iPhone's status says what to send again.
 /// `took` sees each piece the iPhone confirmed and returns false to stop (a cancel).
+/// Build 76 (NX076-01): `took(0)` says a piece is starting to leave, so the timing starts the copy
+/// phase when the first byte goes out; its answer is ignored.
 fn send_pieces(
     open: Opener,
     pin: &str,
@@ -3161,6 +3265,7 @@ fn send_pieces(
                     continue;
                 }
                 let target = format!("/_nx_usb/upload/{id}?offset={offset}");
+                let _ = took(0);
                 match wire_call(open, pin, "PUT", &target, "Content-Type: application/octet-stream\r\n", &data) {
                     Ok((200, _)) => {
                         if !took(data.len() as u64) {
@@ -3247,6 +3352,8 @@ enum PieceSend {
 /// hashing as it goes (no read before the first byte); the iPhone keeps it only after every piece is
 /// in, its own copy is read back and matches that hash, and the destination is still what was approved.
 /// `params` is the query of the legacy upload (root, path, scope, overwrite, version).
+/// Build 76 (NX076-01): `resent` sees each piece sent a second time, with its length.
+#[allow(clippy::too_many_arguments)]
 fn send_in_pieces(
     open: Opener,
     pin: &str,
@@ -3256,6 +3363,7 @@ fn send_in_pieces(
     progress_query: &str,
     cancelled: &(dyn Fn() -> bool + Sync),
     took: &(dyn Fn(u64) -> bool + Sync),
+    resent: &mut dyn FnMut(u64),
 ) -> PieceSend {
     let Ok(mut f) = File::open(path) else { return PieceSend::SourceChanged };
     let Some(first) = file_identity(&f) else { return PieceSend::SourceChanged };
@@ -3330,6 +3438,7 @@ fn send_in_pieces(
             use std::io::Seek;
             f.seek(io::SeekFrom::Start(a)).map_err(|_| PieceStop::Source)?;
             f.read_exact(&mut buf).map_err(|_| PieceStop::Source)?;
+            resent(b - a);
             Ok(Some((a, buf)))
         };
         if let Err(stop) = send_pieces(open, pin, &id, &mut again, took) {
@@ -3613,6 +3722,11 @@ struct IphoneLinkRouter<'a> {
     now: Mutex<(IphoneLink, u64)>,
     /// Build 75 (NX075-09): how many times the job moved between the cable and Wi-Fi.
     switches: std::sync::atomic::AtomicU32,
+    /// Build 76 (NX076-01): every route the job used, in order, and how often it waited for one.
+    route: Mutex<Vec<&'static str>>,
+    waits: std::sync::atomic::AtomicU32,
+    /// Build 76 (NX076-01): the iPhone app's build number, for the timing record.
+    peer_build: Option<u64>,
     moving: Mutex<()>,
     cancelled: &'a (dyn Fn() -> bool + Sync),
     job: String,
@@ -3637,6 +3751,9 @@ impl<'a> IphoneLinkRouter<'a> {
             switchable,
             now: Mutex::new((link, 0)),
             switches: std::sync::atomic::AtomicU32::new(0),
+            route: Mutex::new(vec![transport_token(link)]),
+            waits: std::sync::atomic::AtomicU32::new(0),
+            peer_build: None,
             moving: Mutex::new(()),
             cancelled,
             job: job.to_string(),
@@ -3651,6 +3768,17 @@ impl<'a> IphoneLinkRouter<'a> {
 
     fn switches(&self) -> u32 {
         self.switches.load(Ordering::Relaxed)
+    }
+
+    /// Build 76 (NX076-01): the route history for the timing record.
+    fn stats(&self) -> RouteStats {
+        let route = self.route.lock().unwrap_or_else(|p| p.into_inner());
+        RouteStats {
+            transport: transport_token(self.link()),
+            seq: route_seq(&route),
+            changes: self.switches(),
+            waits: self.waits.load(Ordering::Relaxed),
+        }
     }
 
     fn phone_id(&self) -> Option<&str> {
@@ -3745,6 +3873,7 @@ impl<'a> IphoneLinkRouter<'a> {
         *now = (to, seen + 1);
         if from != to {
             self.switches.fetch_add(1, Ordering::Relaxed);
+            self.route.lock().unwrap_or_else(|p| p.into_inner()).push(transport_token(to));
             crate::nxlog::event(
                 "route_switched",
                 &self.job,
@@ -3759,6 +3888,8 @@ impl<'a> IphoneLinkRouter<'a> {
         if self.now.lock().unwrap_or_else(|p| p.into_inner()).1 != seen {
             return Ok(());
         }
+        // Build 76 (NX076-01): a run that had to find its route again never informs tuning.
+        self.waits.fetch_add(1, Ordering::Relaxed);
         let start = Instant::now();
         let mut told = false;
         loop {
@@ -3840,7 +3971,8 @@ fn start_send_to_iphone(
         // moves between the cable and Wi-Fi only to the same iPhone (see IphoneLinkRouter).
         let env = LiveRoutes { cfg: &cfg, status: &status };
         let job_cancelled = || job.cancelled();
-        let router = IphoneLinkRouter::bind(&env, &pin, link, &job_cancelled, &job.id);
+        let mut router = IphoneLinkRouter::bind(&env, &pin, link, &job_cancelled, &job.id);
+        router.peer_build = status.read().ok().and_then(|st| st.iphone_version.as_deref().and_then(build_number));
         // Flatten into (pc file, iPhone folder) pairs, creating folders first.
         let mut plan: Vec<(PathBuf, String, u64)> = Vec::new();
         let mut folders: Vec<String> = Vec::new();
@@ -3934,9 +4066,17 @@ fn start_send_to_iphone(
                 let Some((params, check_params)) = target else { continue };
                 if in_pieces {
                     let cancelled = || job.cancelled();
-                    let took = |n: u64| { job.add_bytes(n); clock.lock().unwrap_or_else(|p| p.into_inner()).took(n); job.checkpoint().is_ok() };
+                    let took = |n: u64| {
+                        let mut c = clock.lock().unwrap_or_else(|p| p.into_inner());
+                        if n == 0 { c.sending(); return true; }
+                        job.add_bytes(n);
+                        c.took(n);
+                        drop(c);
+                        job.checkpoint().is_ok()
+                    };
+                    let mut resent = |n: u64| clock.lock().unwrap_or_else(|p| p.into_inner()).retried(n);
                     let progress_query = format!("&job={upload_job}&index={}&count={count}", i + 1);
-                    let outcome = send_in_pieces(&opener, &pin, path, *size, &params, &progress_query, &cancelled, &took);
+                    let outcome = send_in_pieces(&opener, &pin, path, *size, &params, &progress_query, &cancelled, &took, &mut resent);
                     let (word, code) = match &outcome {
                         PieceSend::Kept(c) => ("kept", *c),
                         PieceSend::Refused(c, _) => ("refused", *c),
@@ -3947,7 +4087,7 @@ fn start_send_to_iphone(
                     };
                     crate::nxlog::event("phone_reply",&job.id,serde_json::json!({"item":i+1,"status":code,"outcome":word}));
                     match outcome {
-                        PieceSend::Kept(_) => {}
+                        PieceSend::Kept(_) => clock.lock().unwrap_or_else(|p| p.into_inner()).kept(*size),
                         PieceSend::Refused(code, msg) => {
                             return Err(if msg.is_empty() { format!("The iPhone refused “{name}” (HTTP {code}).") } else { msg });
                         }
@@ -3982,6 +4122,7 @@ fn start_send_to_iphone(
                 let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
                 let still_same = || source_stat(path) == Some((snap.len, snap.modified));
                 let mut progress = |n: u64| { job.add_bytes(n); clock.lock().unwrap_or_else(|p| p.into_inner()).took(n); job.checkpoint().is_ok() };
+                clock.lock().unwrap_or_else(|p| p.into_inner()).sending();
                 let streamed = stream_checked(&mut f, &mut s, &snap, &still_same, &mut progress);
                 let sent = match streamed {
                     Ok(sent) => sent,
@@ -4026,6 +4167,7 @@ fn start_send_to_iphone(
                     let msg = String::from_utf8_lossy(&body).trim().to_string();
                     return Err(if msg.is_empty() { format!("The iPhone refused “{name}” (HTTP {code}).") } else { msg });
                 }
+                clock.lock().unwrap_or_else(|p| p.into_inner()).kept(*size);
                 sent_files += 1;
                 confirmed.set(sent_files);
             }
@@ -4033,7 +4175,17 @@ fn start_send_to_iphone(
         })();
         let end = send_end(res, confirmed.get());
         let outcome = match &end { SendEnd::Done(_) => "done", SendEnd::Cancelled | SendEnd::CancelledAfter(_) => "cancelled", SendEnd::Failed(_) => "failed" };
-        clock.lock().unwrap_or_else(|p| p.into_inner()).record(&job.id, "to_iphone", outcome, transport_token(router.link()), router.switches());
+        // Build 76 (NX076-01): both upload engines have the iPhone check the whole file's SHA-256 before
+        // it keeps it, so a completed job is verified.
+        let (engine, chunk, workers) = if router.phone.has("upload-v2") {
+            ("pc_upload_v2", V2_PIECE as u64, V2_LANES as u64)
+        } else {
+            ("pc_upload_v1", 1u64 << 20, 1)
+        };
+        clock.lock().unwrap_or_else(|p| p.into_inner()).record(&job.id, &TimingFacts {
+            kind: "to_iphone", outcome, engine, initiator: "pc", route: router.stats(), verified: true,
+            peer_build: router.peer_build, chunk, workers,
+        });
         match end {
             SendEnd::Done(n) => job.finish_ok(format!("{{\"files\":{n},\"root\":{},\"folder\":{}}}", json_escape(&root), json_escape(&folder))),
             SendEnd::Cancelled => job.finish_cancelled(),
@@ -4234,6 +4386,75 @@ mod tests {
         assert_eq!(c.split(t0 + Duration::from_millis(1600)), (250, 1000, 350, 1600));
         let (p, x, f, t) = c.split(t0 + Duration::from_millis(1600));
         assert_eq!(p + x + f, t);
+    }
+
+    /// Build 76 (NX076-01): a job of one piece has a real copy phase, from the moment the piece starts
+    /// to leave until it is confirmed, instead of zero (first and last byte were both the confirmation).
+    #[test]
+    fn b76_one_piece_has_a_copy_phase_from_the_first_byte_sent() {
+        let t0 = Instant::now();
+        let mut c = PhaseClock::starting(t0);
+        c.sending_at(t0 + Duration::from_millis(40));
+        c.sending_at(t0 + Duration::from_millis(60)); // a second lane starting changes nothing
+        c.took_at(4 << 20, t0 + Duration::from_millis(540));
+        assert_eq!(c.split(t0 + Duration::from_millis(600)), (40, 500, 60, 600));
+        // With no confirmed byte the whole job is still preparation.
+        let mut d = PhaseClock::starting(t0);
+        d.sending_at(t0 + Duration::from_millis(40));
+        assert_eq!(d.split(t0 + Duration::from_millis(600)), (600, 0, 0, 600));
+    }
+
+    /// Build 76 (NX076-01): the record carries the context the parser groups by; `bytes` is the payload
+    /// completed once, not every confirmed piece; retries and their bytes are counted apart; a short
+    /// last piece counts its real length.
+    #[test]
+    fn b76_timing_record_has_context_and_unique_bytes() {
+        let t0 = Instant::now();
+        let mut c = PhaseClock::starting(t0);
+        let size = (4u64 << 20) + 17; // one full piece and a 17-byte tail
+        c.sending_at(t0);
+        c.took_at(4 << 20, t0 + Duration::from_millis(100));
+        c.retried(4 << 20); // the iPhone said the first piece was missing
+        c.took_at(4 << 20, t0 + Duration::from_millis(200));
+        c.took_at(17, t0 + Duration::from_millis(210));
+        c.kept(size);
+        let facts = TimingFacts {
+            kind: "to_iphone", outcome: "done", engine: "pc_upload_v2", initiator: "pc",
+            route: RouteStats { transport: "usb", seq: "usb_wifi_usb".into(), changes: 2, waits: 1 },
+            verified: true, peer_build: Some(76), chunk: V2_PIECE as u64, workers: V2_LANES as u64,
+        };
+        let v = c.fields("0123456789ABCDEF0123456789abcdef", &facts, t0 + Duration::from_millis(250));
+        assert_eq!(v["timing_v"], 2);
+        assert_eq!(v["bytes"], size);
+        assert_eq!(v["files"], 1);
+        assert_eq!((v["retries"].as_u64(), v["retry_bytes"].as_u64()), (Some(1), Some(4 << 20)));
+        assert_eq!((v["route_seq"].as_str(), v["route_changes"].as_u64(), v["switches"].as_u64(), v["waits"].as_u64()),
+                   (Some("usb_wifi_usb"), Some(2), Some(2), Some(1)));
+        assert_eq!(v["run"], "0123456789abcdef0123456789abcdef");
+        assert_eq!((v["engine"].as_str(), v["initiator"].as_str(), v["peer_build"].as_u64()), (Some("pc_upload_v2"), Some("pc"), Some(76)));
+        assert_eq!((v["prep_ms"].as_u64(), v["xfer_ms"].as_u64(), v["final_ms"].as_u64(), v["total_ms"].as_u64()),
+                   (Some(0), Some(210), Some(40), Some(250)));
+        assert_eq!(v["verified"], true);
+        // A job that didn't finish is never marked verified, and an id that isn't random hex is left out.
+        let failed = TimingFacts { outcome: "failed", ..facts };
+        let v = c.fields("not-an-id", &failed, t0 + Duration::from_millis(250));
+        assert_eq!(v["verified"], false);
+        assert!(v.get("run").is_none());
+    }
+
+    /// Build 76 (NX076-01): route history words and build numbers.
+    #[test]
+    fn b76_route_history_and_build_number() {
+        assert_eq!(route_seq(&["usb"]), "usb");
+        assert_eq!(route_seq(&["usb", "wifi", "usb"]), "usb_wifi_usb");
+        let long = ["usb", "wifi", "usb", "wifi", "usb", "wifi", "usb", "wifi"];
+        let seq = route_seq(&long);
+        assert_eq!(seq, "usb_wifi_usb_wifi_usb_more");
+        assert!(seq.len() <= 32);
+        assert_eq!(build_number("2.0.76"), Some(76));
+        assert_eq!(build_number("1.0"), Some(0));
+        assert_eq!(build_number("2.0.x"), None);
+        assert_eq!(build_number(""), None);
     }
 
     #[test]
@@ -4491,7 +4712,7 @@ mod tests {
         let open = move || -> Result<Box<dyn Wire>, String> {
             std::net::TcpStream::connect(addr).map(|s| Box::new(s) as Box<dyn Wire>).map_err(|e| e.to_string())
         };
-        send_in_pieces(&open, "1234", path, size, "root=r&path=%2Fa.bin", "", &|| false, &|_| true)
+        send_in_pieces(&open, "1234", path, size, "root=r&path=%2Fa.bin", "", &|| false, &|_| true, &mut |_| {})
     }
 
     /// Pieces lost on the first pass are sent again from the iPhone's status, each kept once.
@@ -4785,6 +5006,8 @@ mod tests {
         env.cable.store(true, Ordering::SeqCst);
         assert!(r.open().is_ok());
         assert_eq!(r.link(), IphoneLink::Usb(7));
+        // Build 76 (NX076-01): the record keeps the whole history, not only where the job ended.
+        assert_eq!(r.stats(), RouteStats { transport: "usb", seq: "usb_wifi_usb".into(), changes: 2, waits: 1 });
     }
 
     /// Wi-Fi answers with another iPhone, or the app restarted (a new server epoch): never moved.
@@ -4859,7 +5082,7 @@ mod tests {
         let never = || false;
         let r = b75_quick(IphoneLinkRouter::bind(&env, "1234", IphoneLink::Usb(7), &never, ""));
         let open = || r.wire();
-        let out = send_in_pieces(&open, "1234", &path, data.len() as u64, "root=r&path=%2Fu.bin", "", &|| false, &|_| true);
+        let out = send_in_pieces(&open, "1234", &path, data.len() as u64, "root=r&path=%2Fu.bin", "", &|| false, &|_| true, &mut |_| {});
         assert_eq!(out, PieceSend::Kept(201));
         assert_eq!(r.link(), IphoneLink::Wifi);
         let st = phone.state.lock().unwrap();
