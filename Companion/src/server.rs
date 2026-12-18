@@ -220,6 +220,9 @@ impl ServerConfig {
             // Build 76 (NX076-09): pairing needs Approve on this PC (`/_nx/v1/phone-key` with a pairing id,
             // `/_nx/v1/pairing`, `/_nx/v1/pairing/revoke`). An iPhone asks to trust only a PC that offers it.
             "pairing-v2",
+            // Build 76 (NX076-04): `/_nx/v1/bench/*` test sessions in a folder this PC owns, used with the
+            // `X-NX-Bench` header by the iPhone's Testing tab. Never the shared folder.
+            "bench-v1",
         ];
         if self.thumbnails {
             features.push("thumbnail");
@@ -755,6 +758,16 @@ fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
 /// Sent with 409/412 so the app can tell a refusal from other errors without reading the text.
 const REFUSAL_HEADER: &str = "X-NX-Refusal";
 
+/// Build 76 (NX076-04): what a request with `X-NX-Bench` may do: list, read, write and remove inside
+/// the test's folder, the way the copy engines do. Settings, pairing, updates and the test endpoints
+/// themselves are refused.
+fn bench_request_allowed(head: &HttpRequestHead) -> bool {
+    let Some(sub) = head.path.strip_prefix("/_nx/v1/") else {
+        return matches!(head.method.as_str(), "OPTIONS" | "PROPFIND" | "GET" | "HEAD" | "PUT" | "MKCOL" | "DELETE");
+    };
+    matches!(sub, "caps" | "list" | "stat" | "transfer/status") || sub.starts_with("upload/")
+}
+
 /// Returns `Ok((can_keep_alive, payload_bytes))` for keep-alive rotation accounting.
 fn dispatch_request(
     head: &HttpRequestHead,
@@ -766,7 +779,32 @@ fn dispatch_request(
     from_loopback: bool,
 ) -> io::Result<(bool, u64)> {
     let snapshot;
-    let config = if let Some(pinned) = head.header("x-nx-root") {
+    let config = if let Some(session) = head.header("x-nx-bench") {
+        // Build 76 (NX076-04): a test request is served from that test's own folder, only for the
+        // iPhone that holds this share (its X-NX-Root must be this share's) and never for settings.
+        let root = config.current_root();
+        if head.header("x-nx-root") != Some(resource_stamp(&root,None).as_str()) {
+            write_simple_response(writer,409,"Conflict","text/plain",b"Shared folder changed. Reconnect to the PC.",false,&[(REFUSAL_HEADER,"root-changed")])?;
+            return Ok((false,0));
+        }
+        if !bench_request_allowed(head) {
+            write_simple_response(writer,403,"Forbidden","text/plain",b"Not part of a test.",false,&[])?;
+            return Ok((false,0));
+        }
+        let Some(dir) = crate::bench::sessions().root(session) else {
+            write_simple_response(writer,404,"Not Found","text/plain",b"This test isn't open on the PC.",false,&[(REFUSAL_HEADER,"bench-closed")])?;
+            return Ok((false,0));
+        };
+        if head.method == "PUT" && !head.path.starts_with("/_nx/") {
+            let fits = head.content_length().is_some_and(|n| crate::bench::sessions().reserve(session, n));
+            if !fits {
+                write_simple_response(writer,507,"Insufficient Storage","text/plain",b"The test is larger than it said.",false,&[])?;
+                return Ok((false,0));
+            }
+        }
+        snapshot = ServerConfig { root: Arc::new(RwLock::new(dir)), ..config.clone() };
+        &snapshot
+    } else if let Some(pinned) = head.header("x-nx-root") {
         let root = config.current_root();
         if pinned != resource_stamp(&root,None) {
             crate::nxlog::event("root_changed",head.header("x-nx-operation").unwrap_or(""),serde_json::json!({}));
@@ -938,6 +976,64 @@ fn dispatch_request(
     }
 }
 
+/// Build 76 (NX076-04): the iPhone's test sessions on this PC.
+/// `POST bench/open` `{"direction":"receive","workload":ID}` (this PC writes that payload for the
+/// iPhone to download) or `{"direction":"send","bytes":N}` (an empty folder the iPhone uploads up to N
+/// bytes into); `GET bench/{id}` its state (and the payload's manifest once ready);
+/// `GET bench/{id}/manifest?folder=` the files there now; `POST bench/{id}/clear`; `DELETE bench/{id}`.
+/// Answers never hold a path.
+fn handle_bench(method: &str, sub: &str, query: &HashMap<String, String>, body: &[u8]) -> (u16, String) {
+    use crate::bench::{self, Sessions};
+    let sessions = bench::sessions();
+    let err = |code: u16, why: &str| (code, serde_json::json!({ "error": why }).to_string());
+    let rest = sub.strip_prefix("bench").unwrap_or("").trim_start_matches('/');
+    if method == "POST" && rest == "open" {
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else { return err(400, "Invalid JSON body.") };
+        let opened = match v["direction"].as_str() {
+            Some("receive") => match v["workload"].as_str().and_then(bench::spec) {
+                Some(spec) => sessions.open(Some(spec), 0),
+                None => return err(400, "Unknown workload."),
+            },
+            Some("send") => match v["bytes"].as_u64() {
+                Some(n) => sessions.open(None, n),
+                None => return err(400, "Missing bytes."),
+            },
+            _ => return err(400, "Unknown direction."),
+        };
+        return match opened {
+            Ok((id, state)) => {
+                let mut out = Sessions::state_json(&state);
+                out["id"] = serde_json::json!(id);
+                (201, out.to_string())
+            }
+            Err(why) => err(409, &why),
+        };
+    }
+    let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
+    if !bench::valid_id(id) {
+        return err(404, "This test isn't open on the PC.");
+    }
+    match (method, action) {
+        ("GET", "") => match sessions.state(id) {
+            Some(state) => (200, Sessions::state_json(&state).to_string()),
+            None => err(404, "This test isn't open on the PC."),
+        },
+        ("GET", "manifest") => match sessions.scan(id, query.get("folder").map(String::as_str).filter(|f| !f.is_empty())) {
+            Ok((files, staging)) => (200, serde_json::json!({ "files": bench::manifest_json(&files), "staging": staging }).to_string()),
+            Err(why) => err(409, &why),
+        },
+        ("POST", "clear") => match sessions.clear(id) {
+            Ok(()) => (200, "{}".into()),
+            Err(why) => err(409, &why),
+        },
+        ("DELETE", "") => {
+            sessions.close(id);
+            (200, "{}".into())
+        }
+        _ => err(404, "Unknown test request."),
+    }
+}
+
 fn handle_fast_api(
     head: &HttpRequestHead,
     reader: &mut BufReader<Conn>,
@@ -985,6 +1081,14 @@ fn handle_fast_api(
             keep_alive,
             &[],
         )?;
+        return Ok((keep_alive, 0));
+    }
+
+    if sub == "bench" || sub.starts_with("bench/") {
+        let body = read_small_body(reader, head)?;
+        let (code, text) = handle_bench(&head.method, sub, &head.query, &body);
+        let reason = match code { 200 => "OK", 201 => "Created", 400 => "Bad Request", 404 => "Not Found", 409 => "Conflict", 507 => "Insufficient Storage", _ => "Error" };
+        write_simple_response(writer, code, reason, "application/json; charset=utf-8", text.as_bytes(), keep_alive, &[])?;
         return Ok((keep_alive, 0));
     }
 
@@ -1235,6 +1339,13 @@ fn handle_fast_api(
                 return Ok((keep_alive, 0));
             }
         };
+        if let Some(session) = head.header("x-nx-bench") {
+            if overwrite || !crate::bench::sessions().reserve(session, size) {
+                write_simple_response(writer, 507, "Insufficient Storage", "text/plain; charset=utf-8",
+                    b"The test is larger than it said.", keep_alive, &[])?;
+                return Ok((keep_alive, 0));
+            }
+        }
         crate::nxlog::event("upload_init",head.header("x-nx-operation").unwrap_or(""),serde_json::json!({"expected":size,"overwrite":overwrite,"pinned":revision.is_some()}));
         match uploads.init_upload_expecting(&config.current_root(), path, size, overwrite, revision) {
             Ok(id) => {
@@ -3422,6 +3533,66 @@ mod tests {
         let (code, hdrs, _) = raw_request(addr, "DELETE", "/big.bin", &[auth, ("X-NX-Root", "old")], b"");
         assert_eq!(code, 409);
         assert_eq!(header_value(&hdrs, "X-NX-Refusal").as_deref(), Some("root-changed"));
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Build 76 (NX076-04): a test session is a folder this PC owns. Requests with `X-NX-Bench` reach
+    /// only it, only with this share's X-NX-Root, only within the size declared, and never settings.
+    #[test]
+    fn b76_bench_sessions_are_separate_from_the_share() {
+        let (dir, addr, shutdown) = start_test_server(AuthMode::Token("BENCH".to_string()), true);
+        let auth = ("Authorization", "Bearer BENCH");
+        let bench_dir = crate::bench::base().expect("test sessions folder");
+        fs::write(dir.join("secret.txt"), b"user file").unwrap();
+
+        let (code, hdrs, _) = raw_request(addr, "OPTIONS", "/", &[auth], b"");
+        assert_eq!(code, 200);
+        let caps = header_value(&hdrs, "X-NewExplorer-Capabilities").unwrap();
+        assert!(caps.split(',').any(|c| c.trim() == "bench-v1"), "{caps}");
+        let stamp = header_value(&hdrs, "X-NX-Root").unwrap();
+
+        // Opening needs the key.
+        assert_eq!(raw_request(addr, "POST", "/_nx/v1/bench/open", &[], br#"{"direction":"send","bytes":10000}"#).0, 401);
+        let (code, _, body) = raw_request(addr, "POST", "/_nx/v1/bench/open", &[auth], br#"{"direction":"send","bytes":10000}"#);
+        assert_eq!(code, 201);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let id = v["id"].as_str().unwrap().to_string();
+        assert_eq!(v["state"], "ready");
+        assert!(!String::from_utf8_lossy(&body).contains(&*bench_dir.to_string_lossy()), "no path in answers");
+        let bench = ("X-NX-Bench", id.as_str());
+        let root = ("X-NX-Root", stamp.as_str());
+
+        // A test upload lands in the test folder, never in the share.
+        assert_eq!(raw_request(addr, "PUT", "/f0000.bin", &[auth, bench, root], &[7u8; 4000]).0, 201);
+        assert!(!dir.join("f0000.bin").exists());
+        assert!(bench_dir.join(&id).join("f0000.bin").exists());
+        // Without this share's X-NX-Root, past the size declared, or for settings: refused.
+        assert_eq!(raw_request(addr, "PUT", "/f0001.bin", &[auth, bench], &[7u8; 10]).0, 409);
+        assert_eq!(raw_request(addr, "PUT", "/f0001.bin", &[auth, bench, root], &[7u8; 7000]).0, 507);
+        assert_eq!(raw_request(addr, "POST", "/_nx/v1/upload/init", &[auth, bench, root], br#"{"path":"/f9.bin","size":7000}"#).0, 507);
+        assert_eq!(raw_request(addr, "POST", "/_nx/v1/companion/update", &[auth, bench, root], b"x").0, 403);
+        assert_eq!(raw_request(addr, "POST", "/_nx/v1/bench/open", &[auth, bench, root], b"{}").0, 403);
+        // The share's files can't be read through a test.
+        assert_eq!(raw_request(addr, "GET", "/secret.txt", &[auth, bench, root], b"").0, 404);
+
+        // What the test folder holds, by relative path, length and digest.
+        let (code, _, body) = raw_request(addr, "GET", &format!("/_nx/v1/bench/{id}/manifest"), &[auth], b"");
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let files = crate::bench::manifest_from_json(&v["files"]).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!((files[0].path.as_str(), files[0].len), ("f0000.bin", 4000));
+        assert_eq!(raw_request(addr, "GET", &format!("/_nx/v1/bench/{id}/manifest?folder=..%2Fx"), &[auth], b"").0, 409);
+
+        // Closing removes the folder; the session is gone.
+        assert_eq!(raw_request(addr, "DELETE", &format!("/_nx/v1/bench/{id}"), &[auth], b"").0, 200);
+        assert!(!bench_dir.join(&id).exists());
+        assert_eq!(raw_request(addr, "PUT", "/f0002.bin", &[auth, bench, root], &[1u8; 5]).0, 404);
+        assert_eq!(raw_request(addr, "GET", "/_nx/v1/bench/0123456789abcdef0123456789abcdef", &[auth], b"").0, 404);
+        assert_eq!(fs::read(dir.join("secret.txt")).unwrap(), b"user file");
 
         shutdown.store(true, Ordering::Relaxed);
         let _ = TcpStream::connect(addr);

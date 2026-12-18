@@ -17,8 +17,10 @@ mod crypto;
 mod fs_ops;
 mod jobs;
 mod nxlog;
+mod optimize;
 mod ocr;
 mod archive;
+mod bench;
 mod iso9660;
 mod viewer;
 mod model3d;
@@ -35,6 +37,8 @@ mod thumbs;
 mod filethumbs;
 mod tls;
 mod trust;
+mod testing;
+mod tuning;
 mod usb_bridge;
 mod usbmux;
 mod windows_tray;
@@ -426,6 +430,12 @@ fn main() {
     // Build 76 (NX076-09): the trusted iPhones, approved on both sides, with their keys protected for
     // this Windows account. A Build 58-75 list is turned into entries that wait for a new pairing.
     phone_tunnels.use_trust_store(&tls::default_dir(&cfg_path), &lan_fingerprint);
+    // Build 76 (NX076-05): the Testing tab's transfer settings; with Advanced off (the default) copies
+    // run with the Build 75 values.
+    tuning::init(&tls::default_dir(&cfg_path));
+    // Build 76 (NX076-04): test sessions live beside the settings; a crash's leftovers are removed now.
+    bench::init(&tls::default_dir(&cfg_path));
+    testing::init(&tls::default_dir(&cfg_path));
     let local_dav_connect = format!("127.0.0.1:{}", actual_dav_addr.port())
         .parse()
         .unwrap();
