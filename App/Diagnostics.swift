@@ -42,12 +42,25 @@ final class NXDiagnostics: @unchecked Sendable {
     /// Build 75 (NX075-09): one record per transfer for the benchmark: the time to the first payload byte,
     /// the copy, the final commit and the total, the bytes, the route, route waits and the heat state
     /// (`ProcessInfo.ThermalState` 0 to 3) at the start and the end. Numbers and fixed words only.
+    /// Build 76 (NX076-01): version 2 of the record adds the context the parser groups by (engine, who
+    /// started it, the whole route history, retries, settings, the PC's build) and says whether every file
+    /// was checked by hash. `switches` is the number of route changes, never the reconnect waits.
     func timing(_ t: NXTransferTiming, id: String) {
-        write("transfer_timing", id: id, fields: [
+        var fields: [String: Any] = [
+            "timing_v": 2,
             "kind": t.kind.rawValue, "outcome": t.outcome.rawValue, "transport": t.transport.rawValue,
             "prep_ms": t.prepMs, "xfer_ms": t.xferMs, "final_ms": t.finalMs, "total_ms": t.totalMs,
-            "bytes": t.bytes, "switches": t.switches, "thermal_start": t.thermalStart, "thermal_end": t.thermalEnd,
-        ])
+            "bytes": t.bytes, "switches": t.facts.routeChanges, "route_changes": t.facts.routeChanges,
+            "waits": t.waits, "thermal_start": t.thermalStart, "thermal_end": t.thermalEnd,
+            "engine": t.facts.engine, "initiator": "iphone", "route_seq": t.facts.routeSeq,
+            "retries": t.facts.retries, "retry_bytes": t.facts.retryBytes, "files": t.facts.files,
+            "verified": t.outcome == .done && t.facts.verified, "profile": t.facts.profile, "adaptive": false,
+            "chunk_req": t.facts.chunk, "chunk_eff": t.facts.chunk, "workers_req": t.facts.workers,
+            "workers_eff": t.facts.workers,
+        ]
+        if Self.validID(id) { fields["run"] = id.lowercased() }
+        if let peer = t.facts.peerBuild { fields["peer_build"] = peer }
+        write("transfer_timing", id: id, fields: fields)
     }
 
     private func write(_ stage: StaticString, id: String, fields: [String: Any]) {
@@ -131,9 +144,12 @@ struct NXTransferTiming: Equatable {
     var finalMs: Int64
     var totalMs: Int64
     var bytes: Int64
-    var switches: Int
+    /// Build 76 (NX076-01): how many times the transfer waited for its route to come back.
+    var waits: Int
     var thermalStart: Int
     var thermalEnd: Int
+    /// Build 76 (NX076-01): what the transfer did, collected while it ran.
+    var facts: NXRunFacts.Facts = .init()
 
     /// Start to first byte, first to last byte, last byte to the end. With no byte it is all preparation.
     /// Pauses for a conflict question are left out of the total and taken from the copy time.
@@ -145,5 +161,97 @@ struct NXTransferTiming: Equatable {
         let prep = min(ms(first - start), total)
         let xfer = min(ms(last - first - paused), total - prep)
         return (prep, xfer, total - prep - xfer, total)
+    }
+}
+
+/// Build 76 (NX076-01): what one transfer did, collected while it runs, keyed by its operation ID, so the
+/// timing record can say which engine moved the bytes, every route it used, what was sent twice and
+/// whether every file was checked by hash. Fixed words and numbers only.
+final class NXRunFacts: @unchecked Sendable {
+    static let shared = NXRunFacts()
+
+    enum Engine: String {
+        case uploadChunked = "phone_upload_chunked", uploadSingle = "phone_upload_single"
+        case downloadRanges = "phone_download_ranges", downloadSingle = "phone_download_single"
+        case smb, sftp, local
+    }
+
+    struct Facts: Equatable {
+        var engines: [String] = []
+        var route: [String] = []
+        var retries = 0
+        var retryBytes: Int64 = 0
+        var files = 0
+        var checked = 0
+        var unchecked = 0
+        var chunk = 0
+        var workers = 0
+        var peerBuild: Int?
+        var profile = "default"
+
+        /// One engine name, or `mixed` when files of one job went different ways.
+        var engine: String {
+            let set = Set(engines)
+            return set.count == 1 ? set.first! : (set.isEmpty ? "unknown" : "mixed")
+        }
+        /// Every route in order, joined with `_`; a long history ends in `more`.
+        var routeSeq: String {
+            route.count <= 6 ? route.joined(separator: "_") : (route.prefix(5) + ["more"]).joined(separator: "_")
+        }
+        var routeChanges: Int { max(route.count - 1, 0) }
+        /// Every completed file was checked against its SHA-256 before it was kept.
+        var verified: Bool { files > 0 && checked == files && unchecked == 0 }
+    }
+
+    private let lock = NSLock()
+    private var runs: [String: Facts] = [:]
+
+    private func change(_ id: String, _ body: (inout Facts) -> Void) {
+        guard NXDiagnostics.validID(id) else { return }
+        lock.withLock {
+            // A transfer that never called `begin` (a preview, a single read) isn't tracked.
+            guard var facts = runs[id] else { return }
+            body(&facts)
+            runs[id] = facts
+        }
+    }
+
+    func begin(_ id: String, route: String, peerBuild: Int?) {
+        guard NXDiagnostics.validID(id) else { return }
+        lock.withLock {
+            if runs.count > 32 { runs.removeAll() }
+            runs[id] = Facts(route: [route], peerBuild: peerBuild)
+        }
+    }
+
+    func engine(_ engine: Engine, chunk: Int, workers: Int, id: String = NXDiagnostics.operation) {
+        change(id) { f in
+            f.engines.append(engine.rawValue)
+            if f.engines.count > 64 { f.engines.removeFirst() }
+            f.chunk = chunk
+            f.workers = workers
+        }
+    }
+
+    /// The transfer moved to another route ("usb" or "wifi").
+    func route(_ to: String, id: String = NXDiagnostics.operation) {
+        change(id) { f in if f.route.last != to { f.route.append(to) } }
+    }
+
+    /// A piece of `bytes` was asked for or sent again.
+    func retried(bytes: Int64, id: String = NXDiagnostics.operation) {
+        change(id) { f in f.retries += 1; f.retryBytes += max(bytes, 0) }
+    }
+
+    /// One file finished; `checked` when its SHA-256 was compared before it was kept.
+    func fileDone(checked: Bool, id: String = NXDiagnostics.operation) {
+        change(id) { f in
+            f.files += 1
+            if checked { f.checked += 1 } else { f.unchecked += 1 }
+        }
+    }
+
+    func finish(_ id: String) -> Facts {
+        lock.withLock { runs.removeValue(forKey: id) ?? Facts() }
     }
 }

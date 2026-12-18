@@ -1155,9 +1155,12 @@ final class WebDAVSession: @unchecked Sendable {
     /// Build 58: how long a piece of a parallel transfer may go without data before it is retried.
     static let pieceIdleTimeout: TimeInterval = 12
 
+    /// Build 76 (NX076-01): `pieceBytes` is the piece's length, counted in the timing record each time
+    /// the piece has to be asked for or sent again.
     private func runChunkWithRetry(
         allowed: ClosedRange<Int> = 200...299,
         maxAttempts: Int = 4,
+        pieceBytes: Int64 = 0,
         meter: TransferMeter?,
         operation: () async throws -> (Data, HTTPURLResponse)
     ) async throws -> (Data, HTTPURLResponse) {
@@ -1175,6 +1178,7 @@ final class WebDAVSession: @unchecked Sendable {
                 let err = Self.httpError(for: http, data: data)
                 if attempt < maxAttempts && Self.shouldRetryChunkStatus(http.statusCode) {
                     NXDiagnostics.shared.event("retry_http", item: attempt, code: http.statusCode)
+                    NXRunFacts.shared.retried(bytes: pieceBytes)
                     let delay = backoffsNs[min(attempt - 1, backoffsNs.count - 1)]
                     try await Task.sleep(nanoseconds: delay)
                     continue
@@ -1196,6 +1200,7 @@ final class WebDAVSession: @unchecked Sendable {
                 }
                 if !disconnected && attempt < maxAttempts && Self.shouldRetryChunkError(error) {
                     NXDiagnostics.shared.event("retry_io", item: attempt, code: (error as NSError).code)
+                    NXRunFacts.shared.retried(bytes: pieceBytes)
                     let delay = backoffsNs[min(attempt - 1, backoffsNs.count - 1)]
                     try await Task.sleep(nanoseconds: delay)
                     continue
@@ -1897,8 +1902,11 @@ final class WebDAVSession: @unchecked Sendable {
            size >= parallelThreshold {
             try await downloadParallel(atPath: path, to: localURL, totalSize: size, meter: meter, trace: trace)
         } else {
+            NXRunFacts.shared.engine(.downloadSingle, chunk: 0, workers: 1)
             try await downloadStreaming(atPath: path, to: localURL, meter: meter, trace: trace)
         }
+        // Build 76 (NX076-01): a download is checked for its length and version, not by hash.
+        NXRunFacts.shared.fileDone(checked: false)
     }
 
     private func downloadStreaming(atPath path: String, to localURL: URL,
@@ -1979,6 +1987,7 @@ final class WebDAVSession: @unchecked Sendable {
         let clampedChunk = max(minChunk, min(capabilities.chunkSize, maxChunk))
         let chunkSize = Int64(clampedChunk)
         let url = itemURL(forPath: path)
+        NXRunFacts.shared.engine(.downloadRanges, chunk: clampedChunk, workers: streamCount)
 
         let fd = Darwin.open(localURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
         guard fd >= 0 else {
@@ -2018,7 +2027,10 @@ final class WebDAVSession: @unchecked Sendable {
                                     // Build 75 (NX075-05): back to the cable at a piece boundary once it returns.
                                     await self.preferCableRoute()
                                     let expectedLen = Int(end - start + 1)
-                                    let (data, _) = try await self.runChunkWithRetry(allowed: 200...206, meter: meter) {
+                                    // Build 76 (NX076-01): the copy phase starts when the first range is asked for.
+                                    meter?.sending()
+                                    let (data, _) = try await self.runChunkWithRetry(allowed: 200...206,
+                                                                                     pieceBytes: Int64(expectedLen), meter: meter) {
                                         let req = autoreleasepool { () -> URLRequest in
                                             // Build 58: a piece that gets no data for 12 s is dropped and asked for
                                             // again (it used to wait 35 s, shown as "Waiting for data…").
@@ -2058,6 +2070,7 @@ final class WebDAVSession: @unchecked Sendable {
                         throw error
                     }
                     resumes += 1
+                    NXRunFacts.shared.retried(bytes: 0)
                     NXDiagnostics.shared.event("range_resume", bytes: Int64(written.count) * chunkSize, total: totalSize, item: resumes)
                     // Build 75 (NX075-05): waits for the cable or Wi-Fi to the same PC; a plain server waits 1 s.
                     let rerouted = try await settleRoute(meter: meter)
@@ -2153,11 +2166,15 @@ final class WebDAVSession: @unchecked Sendable {
            fileSize >= parallelThreshold {
             try await uploadChunkedParallel(at: localURL, toPath: remotePath, fileSize: fileSize, replacing: replacing,
                                             expectedRevision: expectedRevision, meter: meter, trace: trace)
+            // Build 76 (NX076-01): the PC compared the whole file's SHA-256 before it kept it.
+            NXRunFacts.shared.fileDone(checked: true)
         } else {
+            NXRunFacts.shared.engine(.uploadSingle, chunk: 0, workers: 1)
             try await uploadStandardStreaming(at: localURL, toPath: remotePath, fileSize: fileSize, replacing: replacing,
                                               expectedRevision: expectedRevision,
                                               reportsUnknownMove: reportsUnknownMove && capabilities.isCompanion,
                                               meter: meter, trace: trace)
+            NXRunFacts.shared.fileDone(checked: false)
         }
     }
 
@@ -2332,6 +2349,7 @@ final class WebDAVSession: @unchecked Sendable {
         let maxUploadChunk = 8_388_608
         let chunkSize = max(minUploadChunk, min(initInfo.chunk_size, maxUploadChunk))
         let maxStreams = max(1, min(initInfo.max_streams ?? capabilities.maxStreams, 6))
+        NXRunFacts.shared.engine(.uploadChunked, chunk: chunkSize, workers: maxStreams)
 
         let abortRemote: () async -> Void = {
             let delReq = self.makeRequest(url: self.companionAPIURL("upload/\(uploadID)"), method: "DELETE")
@@ -2379,8 +2397,11 @@ final class WebDAVSession: @unchecked Sendable {
                         inFlight += 1
                         // Build 75 (NX075-05): back to the cable at a piece boundary once it returns.
                         await preferCableRoute()
+                        // Build 76 (NX076-01): the copy phase starts when the first piece leaves, not when
+                        // the PC confirms it, so a file of one piece has a real copy time.
+                        meter?.sending()
                         group.addTask { [self] in
-                            _ = try await self.runChunkWithRetry(meter: meter) {
+                            _ = try await self.runChunkWithRetry(pieceBytes: chunkBytes, meter: meter) {
                                 let req = autoreleasepool { () -> URLRequest in
                                     let url = self.companionAPIURL("upload/\(uploadID)", queryItems: [
                                         URLQueryItem(name: "offset", value: String(chunkOffset)),
@@ -2517,7 +2538,9 @@ final class WebDAVSession: @unchecked Sendable {
                                   beforePiece: { await self.preferCableRoute() },
                                   send: { pieceOffset, count in
             let piece = try Self.preadPOSIX(fd: fd, offset: pieceOffset, count: count)
-            _ = try await self.runChunkWithRetry(meter: meter) {
+            // Build 76 (NX076-01): a piece the PC didn't get is sent a second time.
+            NXRunFacts.shared.retried(bytes: Int64(count))
+            _ = try await self.runChunkWithRetry(pieceBytes: Int64(count), meter: meter) {
                 let url = self.companionAPIURL("upload/\(uploadID)", queryItems: [
                     URLQueryItem(name: "offset", value: String(pieceOffset)),
                 ])

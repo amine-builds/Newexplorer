@@ -212,6 +212,7 @@ actor CompanionTransportRouter {
         if Self.check(target.facts, cable.facts) == .same {
             cable.adopt()
             NXDiagnostics.shared.event("route_switched", item: CompanionLink.usb.recordNumber, code: CompanionLink.wifi.recordNumber)
+            NXRunFacts.shared.route(CompanionLink.usb.rawValue)
         } else {
             cable.drop()
         }
@@ -239,6 +240,8 @@ actor CompanionTransportRouter {
                 next.adopt()
                 NXDiagnostics.shared.event("route_switched", item: link.recordNumber, code: from.recordNumber,
                                            elapsed: waited)
+                // Build 76 (NX076-01): the route history of the transfer, for its timing record.
+                NXRunFacts.shared.route(link.rawValue)
                 return
             }
             if waited >= grace && !told {

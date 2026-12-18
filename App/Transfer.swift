@@ -50,6 +50,14 @@ final class TransferMeter: @unchecked Sendable {
         }
         lock.unlock()
     }
+    /// Build 76 (NX076-01): the first payload byte is leaving now (a piece is sent before its answer
+    /// adds its bytes). Only the first call counts; it reaches the meter the transfer reports to.
+    func sending(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lock.lock()
+        if firstAt == nil { firstAt = now }
+        lock.unlock()
+        parent?.sending(now: now)
+    }
     var byteTimes: (first: TimeInterval?, last: TimeInterval?, waits: Int) {
         lock.lock(); defer { lock.unlock() }
         return (firstAt, lastAt, waits)

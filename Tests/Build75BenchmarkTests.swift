@@ -50,7 +50,7 @@ final class Build75BenchmarkTests: XCTestCase {
         let diag = NXDiagnostics(directory: root, limit: 64 * 1024)
         let op = NXDiagnostics.newID()
         diag.timing(NXTransferTiming(kind: .toPC, outcome: .done, transport: .usb, prepMs: 12, xferMs: 3400,
-                                     finalMs: 800, totalMs: 4212, bytes: 4_294_967_296, switches: 1,
+                                     finalMs: 800, totalMs: 4212, bytes: 4_294_967_296, waits: 1,
                                      thermalStart: 0, thermalEnd: 2), id: op)
         let data = try await diag.records()
         let line = try XCTUnwrap(data.split(separator: 10).first)
@@ -64,7 +64,9 @@ final class Build75BenchmarkTests: XCTestCase {
         for key in ["prep_ms", "xfer_ms", "final_ms", "total_ms", "switches", "thermal_start", "thermal_end"] {
             XCTAssertNotNil(row[key] as? NSNumber, key)
         }
-        let words = Set(["schema", "component", "build", "operation", "stage", "kind", "transport", "outcome"])
+        // Build 76 (NX076-01): the context words of version 2 and the run id (the operation ID again).
+        let words = Set(["schema", "component", "build", "operation", "stage", "kind", "transport", "outcome",
+                         "engine", "initiator", "route_seq", "profile", "run"])
         for (key, value) in row where value is String { XCTAssertTrue(words.contains(key), key) }
     }
 }

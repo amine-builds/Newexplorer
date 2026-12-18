@@ -388,6 +388,10 @@ final class TransferCenter: ObservableObject {
             let startedAt = ProcessInfo.processInfo.systemUptime
             self.startedAt = startedAt
             let thermalStart = ProcessInfo.processInfo.thermalState.rawValue
+            // Build 76 (NX076-01): collects the engine, routes, retries and checks of this transfer.
+            let startRoute = Self.timingRoute(origin: origin, destination: destination, link: routeLink())
+            NXRunFacts.shared.begin(operation, route: startRoute.transport.rawValue,
+                                    peerBuild: Self.peerBuild(origin: origin, destination: destination))
             rate.reset(bytes: meter.bytes, now: startedAt)
             let ticker = Task { [weak self] in
                 while !Task.isCancelled {
@@ -465,11 +469,14 @@ final class TransferCenter: ObservableObject {
             let parts = NXTransferTiming.split(start: startedAt, first: marks.first, last: marks.last,
                                                end: ProcessInfo.processInfo.systemUptime, paused: pausedDuration)
             let route = Self.timingRoute(origin: origin, destination: destination, link: routeLink())
+            // Build 76 (NX076-01): `switches` counted the reconnect waits before; now the waits and the
+            // route changes are recorded apart, with the whole route history.
             NXDiagnostics.shared.timing(NXTransferTiming(
                 kind: route.kind, outcome: terminal == "done" ? .done : (terminal == "cancelled" ? .cancelled : .failed),
                 transport: route.transport, prepMs: parts.prep, xferMs: parts.xfer, finalMs: parts.final,
-                totalMs: parts.total, bytes: report.bytes, switches: marks.waits, thermalStart: thermalStart,
-                thermalEnd: ProcessInfo.processInfo.thermalState.rawValue), id: operation)
+                totalMs: parts.total, bytes: report.bytes, waits: marks.waits, thermalStart: thermalStart,
+                thermalEnd: ProcessInfo.processInfo.thermalState.rawValue,
+                facts: Self.facts(NXRunFacts.shared.finish(operation), transport: route.transport)), id: operation)
             companionProgress = nil
             running = false
             timing = ""
@@ -668,6 +675,26 @@ final class TransferCenter: ObservableObject {
         if let route = transport(destination) { return (.toPC, route) }
         if let route = transport(origin) { return (.toIPhone, route) }
         return (.local, .local)
+    }
+
+    /// Build 76 (NX076-01): a transfer that never reached the PC's own engines (SMB, SFTP or a copy on
+    /// the iPhone) is named after its route.
+    nonisolated static func facts(_ facts: NXRunFacts.Facts, transport: NXTransferTiming.Transport) -> NXRunFacts.Facts {
+        var facts = facts
+        if facts.engines.isEmpty, [.smb, .sftp, .local].contains(transport) { facts.engines = [transport.rawValue] }
+        return facts
+    }
+
+    /// Build 76 (NX076-01): the Companion's build number (the end of its version), when one end is a Companion.
+    nonisolated static func peerBuild(origin: Location, destination: Location) -> Int? {
+        for place in [destination, origin] {
+            if case let .webdav(session, _) = place, session.capabilities.isCompanion,
+               let version = session.capabilities.companionVersion,
+               let last = version.split(separator: ".").last, last.count <= 6 {
+                return Int(last)
+            }
+        }
+        return nil
     }
 
     /// The route of a transfer with a Companion PC at one end: the cable or Wi-Fi, as it is now.
