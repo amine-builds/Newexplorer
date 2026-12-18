@@ -86,6 +86,22 @@ final class ViewerModel: ObservableObject {
         if let streamed = try await streamedMedia(for: entry) { return streamed }
         if let picture = progressivePicture(for: entry) { return .picture(picture) }
         let url = try await file(for: entry)
+        // In a folder with neighbours, use the same swipe and zoom handling as Photos.
+        // A one-item preview still gets Quick Look, as do unsupported or animated images.
+        if items.count > 1, case .folder = source,
+           ["png", "jpg", "jpeg", "jpe"].contains(url.pathExtension.lowercased()) {
+            try Task.checkCancellation()
+            let still = await Task.detached(priority: .userInitiated) {
+                try? Files.read(url) { BoundedImage.localStill($0) }
+            }.value
+            try Task.checkCancellation()
+            if let still {
+                if !still.needsOriginal { return .image(still.preview) }
+                return .picture(ProgressivePicture(placeholder: nil, preview: { _ in still.preview }, original: {
+                    try await BoundedImage.decode(url: url, maxPixels: BoundedImage.originalPixels)
+                }))
+            }
+        }
         // DXF drawings open in Newexplorer's own drawing viewer; pictures they use are looked for next to them.
         if DXFDrawing.handles(url.lastPathComponent) {
             let drawing = try await Task.detached(priority: .userInitiated) { try DXFDrawing.load(url) }.value
@@ -1322,10 +1338,19 @@ final class QuickLookSource: NSObject, QLPreviewControllerDataSource {
     func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem { url as NSURL }
 }
 
+// At fit size the outer page controller owns horizontal drags. Let UIKit handle
+// pinches and taps as usual, and let the image take pans once zoomed in.
+private final class PhotoScrollView: UIScrollView {
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === panGestureRecognizer, zoomScale <= minimumZoomScale { return false }
+        return super.gestureRecognizerShouldBegin(gestureRecognizer)
+    }
+}
+
 // A photo that fits the screen, zooms with two fingers and double-tap, and pages when not zoomed.
 // A single tap hides or shows the viewer's bars; pulling the photo down (when not zoomed) goes back to the folder.
 final class ZoomImageController: UIViewController, UIScrollViewDelegate, UIGestureRecognizerDelegate {
-    private let scroll = UIScrollView()
+    private let scroll = PhotoScrollView()
     private let imageView: UIImageView
     private var laidOutSize = CGSize.zero
     private let feedback = ThresholdFeedback()
@@ -1356,6 +1381,7 @@ final class ZoomImageController: UIViewController, UIScrollViewDelegate, UIGestu
         scroll.frame = view.bounds
         scroll.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         scroll.delegate = self
+        scroll.accessibilityIdentifier = "viewer-photo"
         scroll.showsHorizontalScrollIndicator = false
         scroll.showsVerticalScrollIndicator = false
         scroll.contentInsetAdjustmentBehavior = .never

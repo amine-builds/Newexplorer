@@ -53,7 +53,15 @@ The first CI run (`50309554633`, on `dc492d6`) passed both Windows jobs and buil
 | --- | --- | --- | --- |
 | `testEmptyPanesOfferLocationsAndRequestPhotoAccessOnDemand`: the location choices were missing. | `prepare_picker_test.sh` put the B76-16 fixture folder "Viewer Fixture" in App files. The choices show only while App files lists nothing, so they never appeared. | The fixture folder is `.nx-viewer-fixture`. Its name starts with a dot, so it is hidden and App files still lists nothing on first launch. | `0061e96` |
 | `testViewerSwipeInfoZipAndSelectionOnAppFiles`: the viewer closed during the page swipes. | XCTest's `swipeRight()` can start at the screen's left edge, where a swipe closes the viewer (the B76-16 swipe-back gesture). | The test turns on Show hidden files to open the fixture folder, and moves between pages with quick drags across the middle of the screen. | `0061e96` |
-| Same test, second run (`50318303390`): the drag to the next file worked, the drag back did not. The empty-pane test passed. | The pager ignores a drag while the last page turn is still settling, and the drag back came right after it. | Each page drag waits a second first and is tried up to 3 times until the expected file's title shows. Amine said "Commit and push" (15:59 UTC). | this CI fix commit |
+| Same test, second run (`50318303390`): the drag to the next file worked, the drag back did not. The empty-pane test passed. | The second drag followed the first. A settling delay was suspected but did not resolve the next run. | Each page drag waits a second first and is tried up to 3 times until the expected file's title shows. Amine said "Commit and push" (15:59 UTC). | `129ade6` |
+
+### Local picture paging after CI run 50332905932
+
+Both Windows jobs passed. The iPhone run at `129ade6` passed 574 tests and failed the viewer UI test. All three drag snapshots still show nx-view-1.png. The local PNG path used a one-item Quick Look controller with two additional scroll views in another process inside NewExplorer's own pager. The test never reached Info or ZIP. A longer settle delay did not fix it.
+
+In folders with neighbouring files, decode single-frame PNG and JPEG images up to 8192 pixels on their long side with the existing bounded photo viewer. At fit size the outer pager owns drags. Zoomed images keep their own pan gestures. A preview is at most 2048 pixels, with a larger original available on demand. Single-item, animated, unsupported and failed previews retain Quick Look. Original file actions and transfer settings are unchanged.
+
+Two ProgressiveImageTests cover the local page controller and bounded decode. The UI test requires one drag in each direction, checks the exact dimensions and retains Info, ZIP, selection and edge dismissal. Check the new simulator result and IPA, then verify zoom, drag and edge dismissal on device. No workflow exception was added.
 
 ### How the Testing screen works (NX076-03 to 06)
 
@@ -70,7 +78,7 @@ The first CI run (`50309554633`, on `dc492d6`) passed both Windows jobs and buil
   - `photos_list_done` absent: the list hung or was starved; look at `splitCounts()` running beside `list(.others)`.
   - `photos_list_done` with total 1: the second import arrived late; the fix is a library change refresh plus a regression test.
   - `photos_list_done` with total 2 and kept 1: `isCameraShot` misreads a PNG.
-- Review B76-16, done: the viewer, Info, long-press Info, Create ZIP, ZIP browsing, selection switch and swipe-back checks run in `testViewerSwipeInfoZipAndSelectionOnAppFiles` on two fixed PNG files that `Scripts/prepare_picker_test.sh` puts in App files > Viewer Fixture. It needs no Photos access, so a Photos stop can't hide a viewer or archive regression, and it blocks the build when it fails. The Photos test keeps the Photos folders and the Send from Photos to App files, and stays a non-blocking warning.
+- Review B76-16, done: the viewer, Info, long-press Info, Create ZIP, ZIP browsing, selection switch and swipe-back checks run in `testViewerSwipeInfoZipAndSelectionOnAppFiles` on two fixed PNG files that `Scripts/prepare_picker_test.sh` puts in App files > .nx-viewer-fixture. It needs no Photos access, so a Photos stop can't hide a viewer or archive regression, and it blocks the build when it fails. The Photos test keeps the Photos folders and the Send from Photos to App files, and stays a non-blocking warning.
 
 ### Review notes (Build 76)
 

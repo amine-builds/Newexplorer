@@ -47,6 +47,21 @@ enum BoundedImage {
         return image(source, maxPixels: maxPixels)
     }
 
+    // A local page should not put Quick Look's own pager inside our pager. Only take
+    // stills we can decode at full resolution, preserving animated and multi-image files.
+    static func localStill(_ url: URL) -> (preview: UIImage, needsOriginal: Bool)? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetCount(source) == 1,
+              let type = CGImageSourceGetType(source),
+              (type as String) == "public.png" || (type as String) == "public.jpeg",
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0, max(width, height) <= originalPixels,
+              let preview = image(source, maxPixels: previewPixels) else { return nil }
+        return (preview, max(width, height) > previewPixels)
+    }
+
     private static func image(_ source: CGImageSource, maxPixels: Int) -> UIImage? {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,

@@ -192,6 +192,42 @@ final class ProgressiveImageTests: XCTestCase {
         XCTAssertFalse(ZoomImageController.sameShape(.zero, CGSize(width: 10, height: 10)))
     }
 
+    func testLocalPNGWithNeighboursUsesThePhotoPager() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let names = ["first.png", "second.png"]
+        for name in names {
+            let data = try XCTUnwrap(Self.picture(width: 96, height: 64).pngData())
+            try data.write(to: folder.appendingPathComponent(name))
+        }
+        let rows = try Directory.localEntries(folder)
+        XCTAssertEqual(rows.count, 2)
+        let model = ViewerModel(ViewerRequest(items: rows, start: 0, source: .local(folder), outcome: ViewerOutcome()))
+        defer { model.cleanup() }
+        for index in rows.indices {
+            let page = model.page(index)
+            page.loadViewIfNeeded()
+            await waitUntil { !page.children.isEmpty }
+            let photo = try XCTUnwrap(page.children.first as? ZoomImageController)
+            let scroll = try XCTUnwrap(photo.view.subviews.compactMap { $0 as? UIScrollView }.first)
+            XCTAssertEqual(scroll.accessibilityIdentifier, "viewer-photo")
+            XCTAssertFalse(scroll.gestureRecognizerShouldBegin(scroll.panGestureRecognizer))
+        }
+    }
+
+    func testLocalStillUsesBoundedPreviewAndRejectsInvalidImages() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let data = try XCTUnwrap(Self.picture(width: BoundedImage.previewPixels + 64, height: 128).pngData())
+        try data.write(to: url)
+        let picture = try XCTUnwrap(BoundedImage.localStill(url))
+        XCTAssertTrue(picture.needsOriginal)
+        XCTAssertLessThanOrEqual(picture.preview.size.width, CGFloat(BoundedImage.previewPixels))
+        try Data("invalid".utf8).write(to: url)
+        XCTAssertNil(BoundedImage.localStill(url))
+    }
+
     func testThumbnailVersionsAreTheGridsKeys() {
         let date = Date(timeIntervalSince1970: 1_700_000_000)
         let row = Entry(id: "IMG_1.HEIC", name: "IMG_1.HEIC", isFolder: false, bytes: 1234, date: date)

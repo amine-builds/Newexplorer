@@ -371,16 +371,22 @@ final class LocationChoiceTests: XCTestCase {
         step("Open a file in the viewer")
         openViewer(first, in: app)
         XCTAssertTrue(app.navigationBars.staticTexts[firstName].waitForExistence(timeout: 15), app.debugDescription)
-        // Build 76 CI fix: drags that start away from the left edge, since a swipe from the edge closes the viewer.
+        // Each direction must work in one gesture. An edge swipe is checked separately below.
         XCTAssertTrue(pageSwipe(toNext: true, until: next, in: app), app.debugDescription)
         XCTAssertTrue(pageSwipe(toNext: false, until: firstName, in: app), app.debugDescription)
 
         // Info shows the file and image data.
         step("Viewer Info")
         app.buttons["viewer-info"].tap()
-        XCTAssertTrue(app.staticTexts["Dimensions"].waitForExistence(timeout: 15), app.debugDescription)
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", " × ")).firstMatch.exists, app.debugDescription)
-        XCTAssertTrue(app.staticTexts["Size"].exists, app.debugDescription)
+        let size = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "Size")).firstMatch
+        XCTAssertTrue(size.waitForExistence(timeout: 15), app.debugDescription)
+        // The Info sheet starts at medium height. Reveal the Image section if it is below the fold.
+        let dimensions = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "Dimensions")).firstMatch
+        if !dimensions.exists { size.swipeUp() }
+        XCTAssertTrue(dimensions.waitForExistence(timeout: 5), app.debugDescription)
+        let expected = firstName == "nx-view-1.png" ? "96 × 64" : "64 × 48"
+        let value = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", expected)).firstMatch
+        XCTAssertTrue(value.exists || (dimensions.value as? String) == expected, app.debugDescription)
         app.buttons["info-done"].tap()
         app.buttons["viewer-close"].tap()
 
@@ -389,7 +395,7 @@ final class LocationChoiceTests: XCTestCase {
         let row = app.buttons["item-A-" + firstName]
         XCTAssertTrue(row.waitForExistence(timeout: 10), app.debugDescription)
         menuItem("Info", on: row, in: app).tap()
-        XCTAssertTrue(app.staticTexts["Size"].waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(size.waitForExistence(timeout: 15), app.debugDescription)
         app.buttons["info-done"].tap()
 
         // A ZIP opens like a folder; a file inside opens in the viewer; up leaves the archive.
@@ -471,20 +477,13 @@ final class LocationChoiceTests: XCTestCase {
         item.tap()
     }
 
-    // Moves the viewer one page by a quick drag across the middle of the screen, well clear of the left edge,
-    // until the page titled `name` shows. Build 76 CI fix 2: the pager ignores a drag while the last page turn
-    // is still settling, so each try first waits a second, and a missed drag is tried again (3 tries).
+    // Keep the drag clear of the dismissal edge. Check the navigation title rather than
+    // matching a file row behind the viewer. A failed transition must fail the test.
     private func pageSwipe(toNext: Bool, until name: String, in app: XCUIApplication) -> Bool {
-        let title = app.navigationBars.staticTexts[name]
-        for attempt in 1...3 {
-            RunLoop.current.run(until: Date().addingTimeInterval(1))
-            let start = app.coordinate(withNormalizedOffset: CGVector(dx: toNext ? 0.85 : 0.25, dy: 0.5))
-            let end = app.coordinate(withNormalizedOffset: CGVector(dx: toNext ? 0.15 : 0.95, dy: 0.5))
-            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
-            if title.waitForExistence(timeout: 5) { return true }
-            XCTContext.runActivity(named: "Page \(name) not shown, attempt \(attempt)") { _ in }
-        }
-        return title.exists
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: toNext ? 0.83 : 0.17, dy: 0.5))
+        let end = app.coordinate(withNormalizedOffset: CGVector(dx: toNext ? 0.17 : 0.83, dy: 0.5))
+        start.press(forDuration: 0.05, thenDragTo: end)
+        return app.navigationBars.staticTexts[name].waitForExistence(timeout: 5)
     }
 
     // Drags from the very left edge of the screen towards the middle, like the system back swipe.

@@ -6,7 +6,9 @@
 
 ### 2.0.76 (build 76)
 
-Install both test builds together. Not released yet: held for review.
+Install both test builds together. Build 76 is in CI on `dev/build76`.
+
+- iPhone viewer — Swipe between local PNG and JPEG stills in a folder using the photo pager. Zoom in to pan a picture. Animated and unsupported files keep Quick Look.
 
 - Settings > Testing on the iPhone and the PC: recent copies with their phases, route and result, Share diagnostics report, and Clear history.
 - Benchmarks copy throwaway test files over USB or Wi-Fi in either direction, check every file, and remove them when the test ends or stops. Your own folders are never used.
