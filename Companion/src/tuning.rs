@@ -373,6 +373,18 @@ pub const ADAPT_COOLDOWN: u32 = 2;
 pub const ADAPT_SLOWER: f64 = 0.75;
 
 impl Adaptive {
+    /// Build 76 (B76-08): where an adaptive job starts. The middle size, never the largest when there
+    /// are two or more, so a healthy batch can step up as well as down (1, 2, 4 MiB starts at 2 MiB).
+    pub fn start_for(sizes: &[u64]) -> u64 {
+        let mut s = sizes.to_vec();
+        s.sort_unstable();
+        s.dedup();
+        match s.len() {
+            0 => 0,
+            n => s[(n - 1) / 2],
+        }
+    }
+
     /// Starts at `start` (or the closest size below it).
     pub fn new(mut sizes: Vec<u64>, start: u64) -> Adaptive {
         sizes.sort_unstable();
@@ -532,11 +544,31 @@ pub fn budget() -> &'static ByteBudget {
 
 // MARK: - Saved profiles
 
+/// This Companion's version. A profile saved by another version is not used (B76-07).
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// One saved profile, with the iPhone build and Companion version it was saved with (B76-07). It is
+/// used only while both are the same; after either side is updated the copy runs with the Build 75
+/// values until the setting is tested and applied again.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub profile: Profile,
+    pub source: &'static str,
+    pub peer_build: Option<u64>,
+    pub app_version: String,
+}
+
+impl Entry {
+    pub fn current_for(&self, peer_build: Option<u64>) -> bool {
+        peer_build.is_some() && self.peer_build == peer_build && self.app_version == APP_VERSION
+    }
+}
+
 /// The saved settings: Advanced on or off and one profile per scope.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Saved {
     pub advanced: bool,
-    pub profiles: BTreeMap<String, (Profile, &'static str)>,
+    pub profiles: BTreeMap<String, Entry>,
 }
 
 impl Saved {
@@ -544,13 +576,15 @@ impl Saved {
         let profiles: serde_json::Map<String, Value> = self
             .profiles
             .iter()
-            .map(|(k, (p, source))| {
-                let mut v = p.to_json();
-                v["source"] = json!(source);
+            .map(|(k, e)| {
+                let mut v = e.profile.to_json();
+                v["source"] = json!(e.source);
+                v["peer_build"] = json!(e.peer_build);
+                v["app_version"] = json!(e.app_version);
                 (k.clone(), v)
             })
             .collect();
-        json!({"v": 1, "advanced": self.advanced, "profiles": profiles})
+        json!({"v": 2, "advanced": self.advanced, "profiles": profiles})
     }
 
     /// Reads the file; a profile that can't be read or whose scope isn't valid is left out.
@@ -561,7 +595,14 @@ impl Saved {
                 let source = match p["source"].as_str() { Some("optimized") => "optimized", _ => "manual" };
                 if let (Some(_), Some(profile)) = (Scope::parse(k), Profile::from_json(p)) {
                     if !profile.is_default() {
-                        out.profiles.insert(k.clone(), (profile, source));
+                        // A Build 76 file before B76-07 has no versions: kept, but never used as is.
+                        let entry = Entry {
+                            profile,
+                            source,
+                            peer_build: p["peer_build"].as_u64(),
+                            app_version: p["app_version"].as_str().filter(|v| v.len() <= 32 && v.chars().all(|c| c.is_ascii_digit() || c == '.')).unwrap_or("").to_string(),
+                        };
+                        out.profiles.insert(k.clone(), entry);
                     }
                 }
             }
@@ -597,23 +638,33 @@ impl Store {
         self.saved.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    /// The values a job in `scope` starts with.
-    pub fn snapshot(&self, scope: &Scope, limits: &Limits) -> Snapshot {
-        let saved = self.saved();
+    /// The values a job in `scope` starts with, for an iPhone running `peer_build`.
+    pub fn snapshot(&self, scope: &Scope, limits: &Limits, peer_build: Option<u64>) -> Snapshot {
+        Self::snapshot_of(&self.saved(), scope, limits, peer_build)
+    }
+
+    fn snapshot_of(saved: &Saved, scope: &Scope, limits: &Limits, peer_build: Option<u64>) -> Snapshot {
         if !saved.advanced {
             return Snapshot::defaults(limits);
         }
         match saved.profiles.get(&scope.key()) {
-            Some((p, source)) => Snapshot::resolve(limits, *p, source),
+            // B76-07: saved for another iPhone build or Companion version: Build 75 until tested again.
+            Some(e) if !e.current_for(peer_build) => {
+                let mut d = Snapshot::defaults(limits);
+                d.revalidated = true;
+                d
+            }
+            Some(e) => Snapshot::resolve(limits, e.profile, e.source),
             None => Snapshot::defaults(limits),
         }
     }
 
-    /// Changes the saved settings with `change` and writes them; nothing changes when writing fails.
-    fn update(&self, change: impl FnOnce(&mut Saved)) -> Result<Saved, String> {
+    /// Changes the saved settings with `change` and writes them; nothing changes when `change` refuses
+    /// or writing fails.
+    fn update(&self, change: impl FnOnce(&mut Saved) -> Result<(), String>) -> Result<Saved, String> {
         let mut saved = self.saved.lock().unwrap_or_else(|p| p.into_inner());
         let mut next = saved.clone();
-        change(&mut next);
+        change(&mut next)?;
         if let Some(path) = &self.path {
             let body = serde_json::to_vec_pretty(&next.to_json()).map_err(|e| e.to_string())?;
             write_atomically(path, &body).map_err(|_| "The settings couldn't be saved.".to_string())?;
@@ -622,36 +673,77 @@ impl Store {
         Ok(next)
     }
 
+    /// Turning Advanced off keeps the saved profiles (copies use Build 75 while it is off); only
+    /// Restore Build 75 defaults removes them.
     pub fn set_advanced(&self, on: bool) -> Result<Saved, String> {
-        self.update(|s| s.advanced = on)
+        self.update(|s| {
+            s.advanced = on;
+            Ok(())
+        })
     }
 
-    /// Saves `profile` for `scope` after checking it against `limits`. A default profile removes it.
-    pub fn apply(&self, scope: &Scope, limits: &Limits, profile: Profile, source: &'static str) -> Result<Saved, String> {
+    fn checked_entry(scope: &Scope, limits: &Limits, peer_build: Option<u64>, profile: Profile, source: &'static str) -> Result<Entry, String> {
         if !valid_peer(&scope.peer) {
             return Err("This iPhone has no id to keep settings for.".into());
         }
-        check_profile(limits, profile)?;
+        check_profile(limits, profile, scope.workload)?;
+        if !profile.is_default() && peer_build.is_none() {
+            return Err("Update NewExplorer on the iPhone to keep settings for it.".into());
+        }
+        Ok(Entry { profile, source, peer_build, app_version: APP_VERSION.to_string() })
+    }
+
+    /// Saves `profile` for `scope` after checking it against `limits`. A default profile removes it.
+    pub fn apply(&self, scope: &Scope, limits: &Limits, peer_build: Option<u64>, profile: Profile, source: &'static str) -> Result<Saved, String> {
+        let entry = Self::checked_entry(scope, limits, peer_build, profile, source)?;
         let key = scope.key();
         self.update(|s| {
             if profile.is_default() {
                 s.profiles.remove(&key);
             } else {
-                s.profiles.insert(key, (profile, source));
+                s.profiles.insert(key, entry);
             }
+            Ok(())
+        })
+    }
+
+    /// B76-06: applies a recommendation in one write, or not at all. Checked under the same lock as the
+    /// write: the setting in use for `scope` must still be `baseline` (with Advanced as it is now).
+    /// Then the profile is saved and Advanced turned on together.
+    pub fn apply_and_enable(&self, scope: &Scope, limits: &Limits, peer_build: Option<u64>, baseline: Profile, profile: Profile, source: &'static str) -> Result<Saved, String> {
+        let entry = Self::checked_entry(scope, limits, peer_build, profile, source)?;
+        let key = scope.key();
+        self.update(|s| {
+            if Self::snapshot_of(s, scope, limits, peer_build).as_profile() != baseline {
+                return Err("The settings changed since the test. Run Auto optimize again.".into());
+            }
+            if profile.is_default() {
+                s.profiles.remove(&key);
+            } else {
+                s.profiles.insert(key, entry);
+            }
+            s.advanced = true;
+            Ok(())
         })
     }
 
     /// Restore Build 75 defaults: Advanced off and every profile removed. Works with no iPhone connected.
     pub fn restore_defaults(&self) -> Result<Saved, String> {
-        self.update(|s| *s = Saved::default())
+        self.update(|s| {
+            *s = Saved::default();
+            Ok(())
+        })
     }
 }
 
-/// A profile `limits` can't take is refused with the reason.
-pub fn check_profile(limits: &Limits, profile: Profile) -> Result<(), String> {
+/// A profile `limits` can't take for `workload` is refused with the reason.
+pub fn check_profile(limits: &Limits, profile: Profile, workload: Workload) -> Result<(), String> {
     if profile.is_default() {
         return Ok(());
+    }
+    // B76-08: Adaptive changes size only between files, so one file can't use it.
+    if profile.chunk == ChunkChoice::Adaptive && workload == Workload::One {
+        return Err("Adaptive changes the piece size between files, so it isn't a choice for one file.".into());
     }
     if let Some(why) = limits.fixed_reason {
         return Err(why.to_string());
@@ -718,25 +810,25 @@ mod tests {
     fn advanced_off_is_build_75_whatever_is_saved() {
         let store = Store::in_memory();
         let p = Profile { chunk: ChunkChoice::Fixed(MIB), workers: WorkerChoice::Fixed(2) };
-        store.apply(&scope(), &v2(), p, "manual").unwrap();
-        let s = store.snapshot(&scope(), &v2());
+        store.apply(&scope(), &v2(), Some(76), p, "manual").unwrap();
+        let s = store.snapshot(&scope(), &v2(), Some(76));
         assert_eq!((s.chunk, s.workers, s.profile, s.budgeted), (4 * MIB, 4, "default", false));
         store.set_advanced(true).unwrap();
-        let s = store.snapshot(&scope(), &v2());
+        let s = store.snapshot(&scope(), &v2(), Some(76));
         assert_eq!((s.chunk, s.workers, s.profile, s.budgeted), (MIB, 2, "manual", true));
         // Another route, workload or iPhone keeps the defaults.
         let mut other = scope();
         other.route = Route::Wifi;
-        assert_eq!(store.snapshot(&other, &v2()).profile, "default");
+        assert_eq!(store.snapshot(&other, &v2(), Some(76)).profile, "default");
         other = scope();
         other.workload = Workload::One;
-        assert_eq!(store.snapshot(&other, &v2()).profile, "default");
+        assert_eq!(store.snapshot(&other, &v2(), Some(76)).profile, "default");
         other = scope();
         other.peer = "PHONE-2".into();
-        assert_eq!(store.snapshot(&other, &v2()).profile, "default");
+        assert_eq!(store.snapshot(&other, &v2(), Some(76)).profile, "default");
         // Turning Advanced off restores the defaults without losing the profile.
         store.set_advanced(false).unwrap();
-        assert_eq!(store.snapshot(&scope(), &v2()).profile, "default");
+        assert_eq!(store.snapshot(&scope(), &v2(), Some(76)).profile, "default");
     }
 
     #[test]
@@ -746,15 +838,15 @@ mod tests {
         assert_eq!(l.workers, vec![2, 4]);
         assert!(l.not_offered.iter().any(|(w, _)| w.contains("8 MiB")));
         let bad = Profile { chunk: ChunkChoice::Fixed(8 * MIB), workers: WorkerChoice::Default };
-        assert!(check_profile(&l, bad).is_err());
+        assert!(check_profile(&l, bad, Workload::Batch).is_err());
         let bad = Profile { chunk: ChunkChoice::Default, workers: WorkerChoice::Fixed(6) };
-        assert!(check_profile(&l, bad).is_err());
+        assert!(check_profile(&l, bad, Workload::Batch).is_err());
         let bad = Profile { chunk: ChunkChoice::Fixed(3 * MIB), workers: WorkerChoice::Default };
-        assert!(Store::in_memory().apply(&scope(), &l, bad, "manual").is_err());
+        assert!(Store::in_memory().apply(&scope(), &l, Some(76), bad, "manual").is_err());
         // An older iPhone without pieces has nothing to tune.
         let old = limits_for(ENGINE_PC_UPLOAD_V2, &|_| false);
         assert!(!old.tunable() && old.chunks.is_empty() && old.workers.is_empty());
-        assert!(check_profile(&old, Profile { chunk: ChunkChoice::Fixed(MIB), workers: WorkerChoice::Default }).is_err());
+        assert!(check_profile(&old, Profile { chunk: ChunkChoice::Fixed(MIB), workers: WorkerChoice::Default }, Workload::Batch).is_err());
         assert!(!limits_for(ENGINE_PC_SAVE_STREAM, &|_| true).tunable());
     }
 
@@ -786,10 +878,10 @@ mod tests {
         let store = Store::open(&dir);
         store.set_advanced(true).unwrap();
         let p = Profile { chunk: ChunkChoice::Adaptive, workers: WorkerChoice::Fixed(2) };
-        store.apply(&scope(), &v2(), p, "optimized").unwrap();
+        store.apply(&scope(), &v2(), Some(76), p, "optimized").unwrap();
         let again = Store::open(&dir);
         assert_eq!(again.saved(), store.saved());
-        let s = again.snapshot(&scope(), &v2());
+        let s = again.snapshot(&scope(), &v2(), Some(76));
         assert_eq!((s.profile, s.workers, s.adaptive.clone()), ("optimized", 2, Some(vec![MIB, 2 * MIB, 4 * MIB])));
         again.restore_defaults().unwrap();
         let fresh = Store::open(&dir);
@@ -895,8 +987,86 @@ mod tests {
         l.chunks.push(64 * MIB);
         l.workers.push(16);
         let p = Profile { chunk: ChunkChoice::Fixed(64 * MIB), workers: WorkerChoice::Fixed(16) };
-        assert!(check_profile(&l, p).is_err());
+        assert!(check_profile(&l, p, Workload::Batch).is_err());
         let s = Snapshot::resolve(&l, p, "manual");
         assert_eq!((s.chunk, s.workers, s.revalidated), (4 * MIB, 4, true));
+    }
+
+    #[test]
+    fn b76_07_a_profile_is_used_only_with_the_builds_it_was_saved_with() {
+        let store = Store::in_memory();
+        let p = Profile { chunk: ChunkChoice::Fixed(MIB), workers: WorkerChoice::Fixed(2) };
+        store.apply(&scope(), &v2(), Some(76), p, "manual").unwrap();
+        store.set_advanced(true).unwrap();
+        assert_eq!(store.snapshot(&scope(), &v2(), Some(76)).profile, "manual");
+        // The iPhone was updated: Build 75 values, marked as checked again, the profile kept.
+        let s = store.snapshot(&scope(), &v2(), Some(77));
+        assert_eq!((s.chunk, s.workers, s.profile, s.revalidated), (4 * MIB, 4, "default", true));
+        assert!(store.snapshot(&scope(), &v2(), None).revalidated);
+        assert_eq!(store.saved().profiles.len(), 1);
+        // A profile saved by another Companion version is not used either.
+        let mut saved = store.saved();
+        saved.profiles.values_mut().for_each(|e| e.app_version = "2.0.75".into());
+        let read = Saved::from_json(&saved.to_json());
+        assert_eq!(Store::snapshot_of(&read, &scope(), &v2(), Some(76)).profile, "default");
+        // A Build 76 file written before versions were kept reads, but is not used.
+        let old = json!({"advanced": true, "profiles": {scope().key(): {"chunk": MIB, "workers": 2, "source": "manual"}}});
+        let read = Saved::from_json(&old);
+        assert_eq!(read.profiles.len(), 1);
+        assert!(Store::snapshot_of(&read, &scope(), &v2(), Some(76)).revalidated);
+        // A tuned profile can't be saved for an iPhone that didn't say its build.
+        assert!(store.apply(&scope(), &v2(), None, p, "manual").is_err());
+    }
+
+    #[test]
+    fn b76_06_apply_and_enable_is_one_checked_write() {
+        let store = Store::in_memory();
+        let old = Profile { chunk: ChunkChoice::Fixed(2 * MIB), workers: WorkerChoice::Fixed(2) };
+        let rec = Profile { chunk: ChunkChoice::Fixed(MIB), workers: WorkerChoice::Fixed(4) };
+        // A manual profile saved, then Advanced turned off: the test ran against Build 75.
+        store.set_advanced(true).unwrap();
+        store.apply(&scope(), &v2(), Some(76), old, "manual").unwrap();
+        store.set_advanced(false).unwrap();
+        store.apply_and_enable(&scope(), &v2(), Some(76), Profile::DEFAULT, rec, "optimized").unwrap();
+        let saved = store.saved();
+        assert!(saved.advanced);
+        assert_eq!(store.snapshot(&scope(), &v2(), Some(76)).as_profile(), rec);
+        // A stale baseline changes nothing at all, Advanced included.
+        let store = Store::in_memory();
+        store.set_advanced(true).unwrap();
+        store.apply(&scope(), &v2(), Some(76), old, "manual").unwrap();
+        store.set_advanced(false).unwrap();
+        let before = store.saved();
+        assert!(store.apply_and_enable(&scope(), &v2(), Some(76), old, rec, "optimized").is_err());
+        assert_eq!(store.saved(), before);
+        assert!(!store.saved().advanced);
+        // An invalid profile changes nothing either.
+        let bad = Profile { chunk: ChunkChoice::Fixed(8 * MIB), workers: WorkerChoice::Default };
+        assert!(store.apply_and_enable(&scope(), &v2(), Some(76), Profile::DEFAULT, bad, "optimized").is_err());
+        assert_eq!(store.saved(), before);
+    }
+
+    #[test]
+    fn b76_08_adaptive_starts_below_the_top_and_is_refused_for_one_file() {
+        assert_eq!(Adaptive::start_for(&[MIB, 2 * MIB, 4 * MIB]), 2 * MIB);
+        assert_eq!(Adaptive::start_for(&[4 * MIB, MIB]), MIB);
+        let sizes = v2().chunks;
+        let mut a = Adaptive::new(sizes.clone(), Adaptive::start_for(&sizes));
+        assert!(a.current() < *sizes.last().unwrap());
+        // Six healthy, eligible files: it steps up once and never changes during a file.
+        let file = 64 * MIB;
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            seen.push(a.current());
+            a.observe(file, 1.0, false, false);
+        }
+        assert_eq!(a.changes, 1, "{seen:?}");
+        assert_eq!(a.current(), 4 * MIB);
+        let adaptive = Profile { chunk: ChunkChoice::Adaptive, workers: WorkerChoice::Fixed(2) };
+        assert!(check_profile(&v2(), adaptive, Workload::One).is_err());
+        assert!(check_profile(&v2(), adaptive, Workload::Batch).is_ok());
+        let mut one = scope();
+        one.workload = Workload::One;
+        assert!(Store::in_memory().apply(&one, &v2(), Some(76), adaptive, "manual").is_err());
     }
 }

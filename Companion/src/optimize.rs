@@ -14,6 +14,11 @@
 //!
 //! A run whose route changed, or that resent pieces, waited for memory, was throttled, interrupted or
 //! incomplete is left out, with its reason shown. A failed check of the copied files stops everything.
+//!
+//! Build 76 review fixes: a candidate whose own confirmation runs were left out twice is unstable and
+//! is not recommended, however fast its other pairs were (B76-09); a left-out run of the current setting
+//! costs that pair only. Adaptive is recommended only when its piece size really changed during the
+//! runs (B76-08). A run with no measured time is left out with a reason.
 
 use serde_json::{json, Value};
 
@@ -26,6 +31,10 @@ pub const PAIRS: usize = 3;
 pub const MAX_PAIRS: usize = 5;
 /// Finalists taken from screening.
 pub const FINALISTS: usize = 2;
+/// Left-out confirmation runs of a finalist's own setting that make it unstable (B76-09).
+pub const UNSTABLE_AFTER: u32 = 2;
+/// Left-out confirmation runs, of either side, after which a finalist is judged on the pairs it has.
+pub const MAX_MISSES: u32 = MAX_PAIRS as u32;
 
 /// What a setting does with this workload: the piece size each file is really sent in ("whole" when
 /// every file fits in one piece) and the connections it really uses.
@@ -66,8 +75,9 @@ pub fn candidates(limits: &Limits, current: Profile, largest: u64, files: usize)
 /// How one run ended.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outcome {
-    /// Every file arrived and matched: bytes checked and the whole run's seconds.
-    Done { bytes: u64, secs: f64 },
+    /// Every file arrived and matched: bytes checked, the whole run's seconds, and whether an
+    /// adaptive piece size changed during it.
+    Done { bytes: u64, secs: f64, adapted: bool },
     /// Not counted, with the reason shown to the user.
     Excluded(String),
     /// A copied file was missing, extra or different. Stops the optimization.
@@ -77,7 +87,7 @@ pub enum Outcome {
 impl Outcome {
     pub fn score(&self) -> Option<f64> {
         match self {
-            Outcome::Done { bytes, secs } if *secs > 0.0 && *bytes > 0 => Some(*bytes as f64 / secs),
+            Outcome::Done { bytes, secs, .. } if *secs > 0.0 && *bytes > 0 => Some(*bytes as f64 / secs),
             _ => None,
         }
     }
@@ -111,6 +121,9 @@ pub struct Verdict {
     pub noise: f64,
     pub faster: usize,
     pub recommend: bool,
+    /// Why it isn't recommended although its numbers might say so (unstable, or Adaptive that never
+    /// changed size).
+    pub why: Option<String>,
 }
 
 pub fn judge(pairs: &[(f64, f64)]) -> Verdict {
@@ -121,7 +134,7 @@ pub fn judge(pairs: &[(f64, f64)]) -> Verdict {
     let noise = relative_mad(&base).max(relative_mad(&cand));
     let faster = pairs.iter().filter(|(a, b)| b > a).count();
     let recommend = pairs.len() >= PAIRS && median_gain > MIN_GAIN.max(noise) && faster * 2 > pairs.len();
-    Verdict { pairs: pairs.len(), median_gain, noise, faster, recommend }
+    Verdict { pairs: pairs.len(), median_gain, noise, faster, recommend, why: None }
 }
 
 impl Verdict {
@@ -129,7 +142,17 @@ impl Verdict {
     fn close(&self) -> bool {
         !self.recommend && self.median_gain > MIN_GAIN
     }
+
+    fn refused(mut self, why: &str) -> Verdict {
+        self.recommend = false;
+        self.why = Some(why.to_string());
+        self
+    }
 }
+
+pub const UNSTABLE: &str = "Unstable: runs of this setting had to be left out, so it isn't recommended.";
+pub const NEVER_ADAPTED: &str = "Adaptive never changed the piece size in these runs, so it isn't recommended.";
+pub const NO_TIME: &str = "No time was measured for this run.";
 
 /// One run the optimizer wants next.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -144,6 +167,7 @@ struct Screened {
     tries: u32,
     score: Option<f64>,
     excluded: Vec<String>,
+    adapted: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -153,9 +177,31 @@ struct Finalist {
     /// The half of the pair already run, waiting for its other half.
     half: Option<(bool, f64)>,
     target: usize,
-    misses: u32,
+    /// Left-out runs: of the finalist's own setting, and of the current setting (B76-09).
+    candidate_misses: u32,
+    baseline_misses: u32,
     excluded: Vec<String>,
+    /// An adaptive piece size changed in at least one of this setting's runs.
+    adapted: bool,
     verdict: Option<Verdict>,
+}
+
+impl Finalist {
+    fn misses(&self) -> u32 {
+        self.candidate_misses + self.baseline_misses
+    }
+
+    /// The verdict on the pairs so far, refused when the setting was unstable or Adaptive never adapted.
+    fn decide(&self) -> Verdict {
+        let v = judge(&self.pairs);
+        if self.candidate_misses >= UNSTABLE_AFTER {
+            v.refused(UNSTABLE)
+        } else if self.profile.chunk == crate::tuning::ChunkChoice::Adaptive && !self.adapted {
+            v.refused(NEVER_ADAPTED)
+        } else {
+            v
+        }
+    }
 }
 
 /// Where the optimization ended.
@@ -181,18 +227,20 @@ pub struct Optimizer {
     runs: u32,
 }
 
-/// How many runs it may take, at least and at most, for the preview before Start.
+/// How many runs it may take, at least and at most, for the preview before Start (B76-09: the most it
+/// can really run). Screening: up to two runs per setting. Each finalist: up to [`MAX_PAIRS`] whole
+/// pairs, plus up to [`MAX_MISSES`] left-out runs, each of which can also cost the good half of its pair.
 pub fn budget(candidates: usize) -> (u32, u32) {
     let screen = candidates as u32;
     let finalists = FINALISTS.min(candidates.saturating_sub(1)) as u32;
-    (screen, screen * 2 + finalists * MAX_PAIRS as u32 * 2 * 2)
+    (screen, screen * 2 + finalists * (2 * MAX_PAIRS as u32 + 2 * MAX_MISSES))
 }
 
 impl Optimizer {
     pub fn new(current: Profile, candidates: Vec<Profile>) -> Optimizer {
-        let mut screen: Vec<Screened> = candidates.into_iter().map(|profile| Screened { profile, tries: 0, score: None, excluded: Vec::new() }).collect();
+        let mut screen: Vec<Screened> = candidates.into_iter().map(|profile| Screened { profile, tries: 0, score: None, excluded: Vec::new(), adapted: false }).collect();
         if !screen.iter().any(|s| s.profile == current) {
-            screen.insert(0, Screened { profile: current, tries: 0, score: None, excluded: Vec::new() });
+            screen.insert(0, Screened { profile: current, tries: 0, score: None, excluded: Vec::new(), adapted: false });
         }
         Optimizer { current, screen, finals: Vec::new(), confirming: false, ending: None, runs: 0 }
     }
@@ -214,7 +262,7 @@ impl Optimizer {
         let mut better: Vec<&Screened> = self.screen.iter().filter(|s| s.profile != self.current && s.score.is_some_and(|x| x > base)).collect();
         better.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
         self.finals = better.into_iter().take(FINALISTS)
-            .map(|s| Finalist { profile: s.profile, pairs: Vec::new(), half: None, target: PAIRS, misses: 0, excluded: Vec::new(), verdict: None })
+            .map(|s| Finalist { profile: s.profile, pairs: Vec::new(), half: None, target: PAIRS, candidate_misses: 0, baseline_misses: 0, excluded: Vec::new(), adapted: s.adapted, verdict: None })
             .collect();
         if self.finals.is_empty() {
             self.ending = Some(Ending::Keep("Nothing was faster than the current setting in the quick runs.".into()));
@@ -255,6 +303,12 @@ impl Optimizer {
     /// The outcome of the run [`Optimizer::next`] gave.
     pub fn record(&mut self, step: Step, outcome: Outcome) {
         self.runs += 1;
+        // A finished run with no measured time can't be scored: left out, with its reason.
+        let outcome = match outcome {
+            Outcome::Done { .. } if outcome.score().is_none() => Outcome::Excluded(NO_TIME.into()),
+            o => o,
+        };
+        let adapted = matches!(outcome, Outcome::Done { adapted: true, .. });
         if outcome == Outcome::IntegrityFailed {
             self.ending = Some(Ending::Failed("A copied test file didn't match, so nothing is recommended. Your settings are unchanged.".into()));
             return;
@@ -264,7 +318,10 @@ impl Optimizer {
                 s.tries += 1;
                 match &outcome {
                     Outcome::Excluded(why) => s.excluded.push(why.clone()),
-                    o => s.score = o.score(),
+                    o => {
+                        s.score = o.score();
+                        s.adapted |= adapted;
+                    }
                 }
             }
             return;
@@ -274,30 +331,41 @@ impl Optimizer {
         let is_current = step.profile == current;
         match (outcome.score(), &outcome) {
             (None, o) => {
-                // A pair with a left-out half is dropped and run again, a few times at most.
+                // A pair with a left-out half is dropped and run again, a few times at most. Left-out
+                // runs of the candidate's own setting make it unstable; the current setting's cost
+                // only that pair.
                 if let Outcome::Excluded(why) = o {
-                    f.excluded.push(why.clone());
+                    f.excluded.push(if is_current { format!("Current setting: {why}") } else { why.clone() });
                 }
                 f.half = None;
-                f.misses += 1;
-                if f.misses > MAX_PAIRS as u32 {
-                    f.verdict = Some(judge(&f.pairs));
+                if is_current {
+                    f.baseline_misses += 1;
+                } else {
+                    f.candidate_misses += 1;
+                }
+                if f.candidate_misses >= UNSTABLE_AFTER || f.misses() >= MAX_MISSES {
+                    f.verdict = Some(f.decide());
                 }
             }
-            (Some(score), _) => match f.half.take() {
-                None => f.half = Some((is_current, score)),
-                Some((ran_current, other)) => {
-                    f.pairs.push(if ran_current { (other, score) } else { (score, other) });
-                    if f.pairs.len() >= f.target {
-                        let v = judge(&f.pairs);
-                        if v.close() && f.pairs.len() < MAX_PAIRS {
-                            f.target = f.pairs.len() + 1;
-                        } else {
-                            f.verdict = Some(v);
+            (Some(score), _) => {
+                if !is_current {
+                    f.adapted |= adapted;
+                }
+                match f.half.take() {
+                    None => f.half = Some((is_current, score)),
+                    Some((ran_current, other)) => {
+                        f.pairs.push(if ran_current { (other, score) } else { (score, other) });
+                        if f.pairs.len() >= f.target {
+                            let v = f.decide();
+                            if v.close() && v.why.is_none() && f.pairs.len() < MAX_PAIRS {
+                                f.target = f.pairs.len() + 1;
+                            } else {
+                                f.verdict = Some(v);
+                            }
                         }
                     }
                 }
-            },
+            }
         }
     }
 
@@ -327,13 +395,14 @@ impl Optimizer {
     pub fn to_json(&self, limits: &Limits, largest: u64) -> Value {
         let screen: Vec<Value> = self.screen.iter().map(|s| json!({
             "profile": s.profile.to_json(), "effective": effective(limits, s.profile, largest),
-            "current": s.profile == self.current, "score": s.score, "excluded": s.excluded,
+            "current": s.profile == self.current, "score": s.score, "excluded": s.excluded, "adapted": s.adapted,
         })).collect();
         let finals: Vec<Value> = self.finals.iter().map(|f| json!({
             "profile": f.profile.to_json(), "effective": effective(limits, f.profile, largest),
             "pairs": f.pairs.iter().map(|(a, b)| json!([a, b])).collect::<Vec<_>>(),
             "excluded": f.excluded,
-            "verdict": f.verdict.as_ref().map(|v| json!({"pairs": v.pairs, "median_gain": v.median_gain, "noise": v.noise, "faster": v.faster, "recommend": v.recommend})),
+            "adapted": f.adapted,
+            "verdict": f.verdict.as_ref().map(|v| json!({"pairs": v.pairs, "median_gain": v.median_gain, "noise": v.noise, "faster": v.faster, "recommend": v.recommend, "why": v.why})),
         })).collect();
         let ending = match &self.ending {
             None => json!({"state": "running"}),
@@ -372,7 +441,7 @@ mod tests {
     }
 
     fn done(mb_s: f64) -> Outcome {
-        Outcome::Done { bytes: 512 * MIB, secs: 512.0 / mb_s }
+        Outcome::Done { bytes: 512 * MIB, secs: 512.0 / mb_s, adapted: false }
     }
 
     #[test]
@@ -485,6 +554,108 @@ mod tests {
         opt.stop();
         assert_eq!(opt.next(), None);
         assert_eq!(opt.ending(), Some(&Ending::Stopped));
-        assert_eq!(budget(8), (8, 16 + 2 * MAX_PAIRS as u32 * 4));
+        assert_eq!(budget(8), (8, 16 + 2 * (2 * MAX_PAIRS as u32 + 2 * MAX_MISSES)));
+    }
+
+    #[test]
+    fn b76_09_an_unstable_candidate_is_not_recommended_but_a_baseline_hiccup_is_forgiven() {
+        // The candidate is 30% faster whenever it runs, but two of its own confirmation runs are left out.
+        let mut opt = Optimizer::new(Profile::DEFAULT, vec![Profile::DEFAULT, fixed(2, 4)]);
+        let mut cand_confirm = 0;
+        while let Some(step) = opt.next() {
+            let out = if step.profile == fixed(2, 4) && step.confirm {
+                cand_confirm += 1;
+                if cand_confirm == 2 || cand_confirm == 4 { Outcome::Excluded("Some pieces had to be sent again.".into()) } else { done(130.0) }
+            } else {
+                done(if step.profile == Profile::DEFAULT { 100.0 } else { 130.0 })
+            };
+            opt.record(step, out);
+        }
+        assert!(matches!(opt.ending(), Some(Ending::Keep(_))), "{:?}", opt.ending());
+        let v = opt.to_json(&v2(), 16 * MIB);
+        assert_eq!(v["finalists"][0]["verdict"]["why"], UNSTABLE);
+        assert_eq!(v["finalists"][0]["verdict"]["recommend"], false);
+        // The same candidate with two left-out runs of the current setting is still recommended.
+        let mut opt = Optimizer::new(Profile::DEFAULT, vec![Profile::DEFAULT, fixed(2, 4)]);
+        let mut base_confirm = 0;
+        while let Some(step) = opt.next() {
+            let out = if step.profile == Profile::DEFAULT && step.confirm {
+                base_confirm += 1;
+                if base_confirm == 1 || base_confirm == 3 { Outcome::Excluded("The route changed.".into()) } else { done(100.0) }
+            } else {
+                done(if step.profile == Profile::DEFAULT { 100.0 } else { 130.0 })
+            };
+            opt.record(step, out);
+        }
+        assert!(matches!(opt.ending(), Some(Ending::Recommend { .. })), "{:?}", opt.ending());
+        let v = opt.to_json(&v2(), 16 * MIB);
+        assert_eq!(v["finalists"][0]["excluded"][0], "Current setting: The route changed.");
+    }
+
+    #[test]
+    fn b76_09_a_run_with_no_time_is_left_out_with_a_reason() {
+        let mut opt = Optimizer::new(Profile::DEFAULT, vec![Profile::DEFAULT, fixed(2, 4)]);
+        let s = opt.next().unwrap();
+        opt.record(s, Outcome::Done { bytes: MIB, secs: 0.0, adapted: false });
+        let v = opt.to_json(&v2(), 16 * MIB);
+        assert_eq!(v["screen"][0]["excluded"][0], NO_TIME);
+        assert!(v["screen"][0]["score"].is_null());
+        // It gets its one retry.
+        assert_eq!(opt.next().unwrap().profile, Profile::DEFAULT);
+    }
+
+    #[test]
+    fn b76_09_the_preview_budget_is_never_exceeded() {
+        // Every pattern of left-out runs (a cheap pseudo-random walk) stays within budget().
+        for seed in 0..400u64 {
+            let l = v2();
+            let cands = candidates(&l, Profile::DEFAULT, 16 * MIB, 32);
+            let (_, max) = budget(cands.len());
+            let mut opt = Optimizer::new(Profile::DEFAULT, cands);
+            let x = std::cell::Cell::new(seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407));
+            let n = drive(&mut opt, &|p, _| {
+                x.set(x.get().wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407));
+                if (x.get() >> 33) % 3 == 0 { return Outcome::Excluded("Left out.".into()) }
+                done(if p == fixed(1, 4) { 140.0 } else if p == fixed(2, 4) { 135.0 } else { 100.0 })
+            });
+            assert!(n <= max, "seed {seed}: {n} runs, budget {max}");
+        }
+    }
+
+    #[test]
+    fn b76_08_adaptive_is_recommended_only_when_it_adapted() {
+        let adaptive = Profile { chunk: ChunkChoice::Adaptive, workers: WorkerChoice::Fixed(4) };
+        for adapted in [false, true] {
+            let mut opt = Optimizer::new(Profile::DEFAULT, vec![Profile::DEFAULT, adaptive]);
+            drive(&mut opt, &|p, _| if p == adaptive {
+                Outcome::Done { bytes: 512 * MIB, secs: 512.0 / 120.0, adapted }
+            } else {
+                done(100.0)
+            });
+            if adapted {
+                assert!(matches!(opt.ending(), Some(Ending::Recommend { .. })), "{:?}", opt.ending());
+            } else {
+                assert!(matches!(opt.ending(), Some(Ending::Keep(_))), "{:?}", opt.ending());
+                assert_eq!(opt.to_json(&v2(), 16 * MIB)["finalists"][0]["verdict"]["why"], NEVER_ADAPTED);
+            }
+        }
+    }
+
+    #[test]
+    fn b76_04_the_tab_payload_is_the_real_shape() {
+        // Written for Scripts/test_testing_tab.cjs: the real JSON the Testing tab reads. Clean rows have
+        // `excluded: []`; a retried row lists its reasons.
+        let mut opt = Optimizer::new(Profile::DEFAULT, vec![Profile::DEFAULT, fixed(2, 4)]);
+        drive(&mut opt, &|p, n| {
+            if p == fixed(2, 4) && n == 2 { return Outcome::Excluded("The route changed.".into()) }
+            done(if p == Profile::DEFAULT { 100.0 } else { 125.0 })
+        });
+        let v = opt.to_json(&v2(), 16 * MIB);
+        assert_eq!(v["screen"][0]["excluded"], json!([]));
+        assert_eq!(v["screen"][1]["excluded"], json!(["The route changed."]));
+        assert!(v["screen"][1]["score"].as_f64().is_some());
+        if let Ok(path) = std::env::var("NX_WRITE_OPTIMIZE_SAMPLE") {
+            std::fs::write(path, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+        }
     }
 }

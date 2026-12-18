@@ -4136,6 +4136,8 @@ pub(crate) struct TrialReport {
     pub switches: u32,
     pub waits: u32,
     pub pressure: u32,
+    /// Times an adaptive piece size changed between files (B76-08).
+    pub adapt_changes: u32,
 }
 
 /// Copies files and folders from this PC into a folder on the iPhone, one file at a time.
@@ -4255,7 +4257,8 @@ fn spawn_send_to_iphone(
             // Testing tab changes the next job, never this one.
             *snapshot.lock().unwrap_or_else(|p| p.into_inner()) = job_snapshot(&router, plan.len(), &options);
             let snap = snapshot.lock().unwrap_or_else(|p| p.into_inner()).clone();
-            let mut adapt = snap.adaptive.clone().map(|sizes| crate::tuning::Adaptive::new(sizes, snap.chunk));
+            // B76-08: an adaptive job starts below its largest size, so it can go up as well as down.
+            let mut adapt = snap.adaptive.clone().map(|sizes| { let start = crate::tuning::Adaptive::start_for(&sizes); crate::tuning::Adaptive::new(sizes, start) });
             for (i, (path, dest, size)) in plan.iter().enumerate() {
                 job.checkpoint().map_err(|_| SEND_CANCELLED.to_string())?;
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -4459,6 +4462,7 @@ fn spawn_send_to_iphone(
             let _ = tx.send(TrialReport {
                 outcome, total_ms: c.split(Instant::now()).3, kept: c.kept, retries: c.retries,
                 switches: route.changes, waits: route.waits, pressure: pressure_count,
+                adapt_changes: changes.load(Ordering::Relaxed),
             });
         }
         drop(c);
@@ -4488,7 +4492,7 @@ fn job_snapshot(router: &IphoneLinkRouter, files: usize, options: &SendOptions) 
     };
     let route = match router.link() { IphoneLink::Usb(_) => Route::Usb, IphoneLink::Wifi => Route::Wifi };
     let scope = Scope { peer: peer.to_string(), route, direction: "send", engine: ENGINE_PC_UPLOAD_V2, workload: Workload::of(files) };
-    crate::tuning::store().snapshot(&scope, &limits)
+    crate::tuning::store().snapshot(&scope, &limits, router.peer_build)
 }
 
 /// Adds `size` to the list of piece sizes used, unless it is the last one there.
@@ -4545,6 +4549,7 @@ impl crate::testing::Runner for LiveRunner {
         let link = self.link()?;
         let st = self.status.read().map_err(|_| "Connect your iPhone first.".to_string())?;
         let phone = st.phone.clone();
+        let peer_build = st.iphone_version.as_deref().and_then(build_number);
         drop(st);
         if !phone.has("bench-v1") {
             return Err("Update NewExplorer on the iPhone to run tests from this PC.".into());
@@ -4552,7 +4557,7 @@ impl crate::testing::Runner for LiveRunner {
         let peer = phone.phone_id.clone().filter(|p| crate::tuning::valid_peer(p)).ok_or("This iPhone has no id to keep settings for.")?;
         let route = match link { IphoneLink::Usb(_) => crate::tuning::Route::Usb, IphoneLink::Wifi => crate::tuning::Route::Wifi };
         let limits = crate::tuning::limits_for(crate::tuning::ENGINE_PC_UPLOAD_V2, &|f| phone.has(f));
-        Ok(crate::testing::Target { peer, route, limits })
+        Ok(crate::testing::Target { peer, route, limits, peer_build })
     }
 
     fn base(&self) -> Option<PathBuf> {
@@ -4606,8 +4611,13 @@ impl crate::testing::Runner for LiveRunner {
             return crate::testing::TrialRun { outcome: Outcome::IntegrityFailed, bytes: 0, secs };
         };
         let verdict = crate::bench::verify(&payload.manifest, &got, listed["staging"].as_u64().unwrap_or(0) as usize);
+        // B76-09: the iPhone's thermal state at the end of the run (0 nominal … 3 critical); an iPhone
+        // that reports none is older and its run counts as before.
+        let hot = listed["thermal"].as_u64().is_some_and(|t| t >= THERMAL_SERIOUS);
         let outcome = if !verdict.ok() {
             Outcome::IntegrityFailed
+        } else if hot {
+            Outcome::Excluded(HOT_IPHONE.into())
         } else if r.switches > 0 {
             Outcome::Excluded("The connection changed during the run.".into())
         } else if r.retries > 0 {
@@ -4617,7 +4627,7 @@ impl crate::testing::Runner for LiveRunner {
         } else if r.waits > 0 {
             Outcome::Excluded("The connection paused during the run.".into())
         } else {
-            Outcome::Done { bytes: verdict.bytes, secs }
+            Outcome::Done { bytes: verdict.bytes, secs, adapted: r.adapt_changes > 0 }
         };
         crate::testing::TrialRun { outcome, bytes: verdict.bytes, secs }
     }
@@ -4626,6 +4636,10 @@ impl crate::testing::Runner for LiveRunner {
         let _ = self.call("DELETE", &format!("/_nx_usb/bench/{session}"));
     }
 }
+
+/// iOS `ProcessInfo.ThermalState.serious`: the iPhone slows itself down from here (B76-09).
+const THERMAL_SERIOUS: u64 = 2;
+const HOT_IPHONE: &str = "The iPhone was hot, so it may have slowed itself down.";
 
 /// Reads `chunk` and `workers` the way the tab sends them; None when either is unreadable.
 fn testing_profile(v: &serde_json::Value) -> Option<crate::tuning::Profile> {
@@ -4656,10 +4670,11 @@ fn handle_testing(method: &str, path: &str, body: &[u8], runner: Arc<LiveRunner>
             let target_json = match &target {
                 Ok(t) => {
                     let current = |w: Workload| {
-                        let snap = store().snapshot(&t.scope(w), &t.limits);
-                        let source = saved.profiles.get(&t.scope(w).key()).map(|p| p.1).unwrap_or("default");
-                        serde_json::json!({"profile": snap.as_profile().to_json(), "source": if saved.advanced { source } else { "default" },
-                                           "saved": saved.profiles.get(&t.scope(w).key()).map(|p| p.0.to_json()), "fell_back": snap.revalidated})
+                        let snap = store().snapshot(&t.scope(w), &t.limits, t.peer_build);
+                        let entry = saved.profiles.get(&t.scope(w).key());
+                        let source = if snap.tuned() { entry.map(|e| e.source).unwrap_or("default") } else { "default" };
+                        serde_json::json!({"profile": snap.as_profile().to_json(), "source": source,
+                                           "saved": entry.map(|e| e.profile.to_json()), "fell_back": snap.revalidated})
                     };
                     serde_json::json!({"ok": true, "route": t.route.word(), "limits": t.limits.to_json(),
                                        "one": current(Workload::One), "batch": current(Workload::Batch)})
@@ -4712,7 +4727,7 @@ fn handle_testing(method: &str, path: &str, body: &[u8], runner: Arc<LiveRunner>
             }
             let profile = if path.ends_with("/reset") { Some(Profile::DEFAULT) } else { testing_profile(&v) };
             let Some(profile) = profile else { return bad("Choose a piece size and connections.") };
-            match store().apply(&t.scope(w), &t.limits, profile, "manual") { Ok(_) => done(), Err(e) => refuse(e) }
+            match store().apply(&t.scope(w), &t.limits, t.peer_build, profile, "manual") { Ok(_) => done(), Err(e) => refuse(e) }
         }
         ("POST", "/_nx_ui/testing/bench") => {
             let Some(route) = testing_route(&v) else { return bad("Choose USB or Wi-Fi.") };
@@ -4734,9 +4749,8 @@ fn handle_testing(method: &str, path: &str, body: &[u8], runner: Arc<LiveRunner>
         ("POST", "/_nx_ui/testing/stop") => { testing.stop(); done() }
         ("POST", "/_nx_ui/testing/optimize/apply") => {
             let Ok(t) = target else { return refuse("Connect the iPhone this recommendation is for.".into()) };
-            if !store().saved().advanced {
-                if let Err(e) = store().set_advanced(true) { return refuse(e); }
-            }
+            // B76-06: the recommendation is checked first; then it is saved and Advanced turned on in
+            // one write. A refused Apply changes nothing.
             match testing.apply_recommendation(v["id"].as_str().unwrap_or(""), &t) { Ok(()) => done(), Err(e) => refuse(e) }
         }
         ("POST", "/_nx_ui/testing/optimize/discard") => { testing.discard_recommendation(); done() }

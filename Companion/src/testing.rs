@@ -28,6 +28,8 @@ pub struct Target {
     pub peer: String,
     pub route: Route,
     pub limits: Limits,
+    /// The iPhone app's build; saved settings belong to it (B76-07).
+    pub peer_build: Option<u64>,
 }
 
 impl Target {
@@ -78,6 +80,8 @@ struct Recommendation {
     limits: Limits,
     /// The setting the runs were compared with; Apply refuses if it changed since.
     baseline: Profile,
+    /// The iPhone build the runs were made with; Apply refuses after an update (B76-07).
+    peer_build: Option<u64>,
     profile: Profile,
     gain: f64,
 }
@@ -231,8 +235,8 @@ impl Testing {
     pub fn start_bench(self: &Arc<Self>, runner: Arc<dyn Runner>, workload: &str, route: Route, profile: Option<Profile>) -> Result<String, String> {
         let (spec, target) = self.check_start(&*runner, workload, route)?;
         let scope = target.scope(spec.workload());
-        let profile = profile.unwrap_or_else(|| crate::tuning::store().snapshot(&scope, &target.limits).as_profile());
-        crate::tuning::check_profile(&target.limits, profile)?;
+        let profile = profile.unwrap_or_else(|| crate::tuning::store().snapshot(&scope, &target.limits, target.peer_build).as_profile());
+        crate::tuning::check_profile(&target.limits, profile, spec.workload())?;
         let (id, stop) = self.begin_run("bench")?;
         let me = self.clone();
         let run_id = id.clone();
@@ -267,7 +271,7 @@ impl Testing {
         e["secs"] = json!(run.secs);
         e["bytes"] = json!(run.bytes);
         match run.outcome {
-            Outcome::Done { bytes, secs } => {
+            Outcome::Done { bytes, secs, .. } => {
                 e["result"] = json!("done");
                 e["mb_s"] = json!(speed(bytes, secs));
             }
@@ -290,7 +294,7 @@ impl Testing {
             return Err("Auto optimize starts with a quick workload.".into());
         }
         let scope = target.scope(spec.workload());
-        let current = crate::tuning::store().snapshot(&scope, &target.limits).as_profile();
+        let current = crate::tuning::store().snapshot(&scope, &target.limits, target.peer_build).as_profile();
         let (id, stop) = self.begin_run("optimize")?;
         let me = self.clone();
         let run_id = id.clone();
@@ -372,7 +376,7 @@ impl Testing {
                 e["result"] = json!("recommend");
                 e["recommended"] = json!(profile_words(profile));
                 e["gain"] = json!(verdict.median_gain);
-                let rec = Recommendation { id: id.to_string(), scope, limits: target.limits.clone(), baseline: current, profile: *profile, gain: verdict.median_gain };
+                let rec = Recommendation { id: id.to_string(), scope, limits: target.limits.clone(), baseline: current, peer_build: target.peer_build, profile: *profile, gain: verdict.median_gain };
                 self.lock().recommendation = Some(rec);
             }
             Some(Ending::Keep(why)) => {
@@ -391,8 +395,9 @@ impl Testing {
         e
     }
 
-    /// Applies the recommendation, at once and whole, for the next copy. Refused when it is stale: the
-    /// setting it was compared with is no longer the one in use, or another iPhone or route is in use.
+    /// Applies the recommendation, at once and whole, for the next copy, and turns Advanced on in the
+    /// same write (B76-06). Refused, changing nothing, when it is stale: the setting it was compared with
+    /// is no longer the one in use, another iPhone, route or iPhone build is in use, or a test runs.
     pub fn apply_recommendation(&self, id: &str, target: &Target) -> Result<(), String> {
         let rec = self.lock().recommendation.clone().ok_or("There's no recommendation to apply.")?;
         if rec.id != id {
@@ -404,11 +409,10 @@ impl Testing {
         if target.peer != rec.scope.peer || target.route != rec.scope.route || target.limits != rec.limits {
             return Err("A different iPhone or connection is in use now. Run Auto optimize again.".into());
         }
-        let now = crate::tuning::store().snapshot(&rec.scope, &rec.limits).as_profile();
-        if now != rec.baseline {
-            return Err("The settings changed since the test. Run Auto optimize again.".into());
+        if target.peer_build != rec.peer_build {
+            return Err("NewExplorer on the iPhone was updated since the test. Run Auto optimize again.".into());
         }
-        crate::tuning::store().apply(&rec.scope, &rec.limits, rec.profile, "optimized")?;
+        crate::tuning::store().apply_and_enable(&rec.scope, &rec.limits, rec.peer_build, rec.baseline, rec.profile, "optimized")?;
         self.lock().recommendation = None;
         Ok(())
     }
@@ -453,11 +457,12 @@ mod tests {
         sessions: Mutex<Vec<String>>,
         trials: Mutex<Vec<(Profile, u64)>>,
         broken: bool,
+        build: Mutex<u64>,
     }
 
     impl Runner for FakeRunner {
         fn target(&self) -> Result<Target, String> {
-            Ok(Target { peer: "PHONE-A".into(), route: self.route, limits: limits_for(ENGINE_PC_UPLOAD_V2, &|f| f == "upload-v2") })
+            Ok(Target { peer: "PHONE-A".into(), route: self.route, limits: limits_for(ENGINE_PC_UPLOAD_V2, &|f| f == "upload-v2"), peer_build: Some(*self.build.lock().unwrap()) })
         }
         fn base(&self) -> Option<PathBuf> {
             Some(self.base.clone())
@@ -473,7 +478,8 @@ mod tests {
                 return TrialRun { outcome: Outcome::IntegrityFailed, bytes: 0, secs: 1.0 };
             }
             let secs = payload.spec.total() as f64 / if profile == self.fast { 130e6 } else { 100e6 };
-            TrialRun { outcome: Outcome::Done { bytes: payload.spec.total(), secs }, bytes: payload.spec.total(), secs }
+            let adapted = profile.chunk == crate::tuning::ChunkChoice::Adaptive;
+            TrialRun { outcome: Outcome::Done { bytes: payload.spec.total(), secs, adapted }, bytes: payload.spec.total(), secs }
         }
         fn end(&self, _s: &str) {
             self.sessions.lock().unwrap().push("closed".into());
@@ -483,7 +489,7 @@ mod tests {
     fn runner(name: &str, fast: Profile, broken: bool) -> Arc<FakeRunner> {
         let base = std::env::temp_dir().join(format!("nx-testing-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        Arc::new(FakeRunner { base, route: Route::Usb, fast, sessions: Mutex::new(Vec::new()), trials: Mutex::new(Vec::new()), broken })
+        Arc::new(FakeRunner { base, route: Route::Usb, fast, sessions: Mutex::new(Vec::new()), trials: Mutex::new(Vec::new()), broken, build: Mutex::new(76) })
     }
 
     fn wait(t: &Testing) {
@@ -557,14 +563,18 @@ mod tests {
         let target = r.target().unwrap();
         let scope = target.scope(Workload::Batch);
         let store = crate::tuning::store();
-        assert_eq!(store.snapshot(&scope, &target.limits).as_profile(), Profile::DEFAULT);
-        // A different route or an old id is refused; the right one applies.
+        assert_eq!(store.snapshot(&scope, &target.limits, target.peer_build).as_profile(), Profile::DEFAULT);
+        // A different route, iPhone build or an old id is refused, and changes nothing (Advanced stays off).
         let other = Target { route: Route::Wifi, ..target.clone() };
         assert!(t.apply_recommendation(&rec_id, &other).is_err());
+        let updated = Target { peer_build: Some(77), ..target.clone() };
+        assert!(t.apply_recommendation(&rec_id, &updated).unwrap_err().contains("updated"));
         assert!(t.apply_recommendation("0", &target).is_err());
-        store.set_advanced(true).unwrap();
+        assert!(!store.saved().advanced);
+        // The right one applies and turns Advanced on in the same write.
         t.apply_recommendation(&rec_id, &target).unwrap();
-        assert_eq!(store.snapshot(&scope, &target.limits).as_profile(), two_mb());
+        assert!(store.saved().advanced);
+        assert_eq!(store.snapshot(&scope, &target.limits, target.peer_build).as_profile(), two_mb());
         // Once applied it is gone; a second Apply is refused.
         assert!(t.apply_recommendation(&rec_id, &target).is_err());
         store.restore_defaults().unwrap();
