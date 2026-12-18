@@ -48,6 +48,11 @@ def main():
     expect("Scripts/generate_project.py", one("Scripts/generate_project.py", r"build_number = '([^']+)'"), "build number")
     expect("Scripts/package_ipa.py", one("Scripts/package_ipa.py", r'info\["CFBundleShortVersionString"\] == "([^"]+)"'), "version")
     expect("Scripts/package_ipa.py", one("Scripts/package_ipa.py", r'info\["CFBundleVersion"\] == "([^"]+)"'), "build number")
+    # Review B76-01 (Neon's Pass-1 note): the lockfiles' own package entries and the iPhone's fallback
+    # version for the cable greeting. (The "2.0.76 or later" minimums for pairing are a floor, not this field.)
+    expect("Companion/Cargo.lock", one("Companion/Cargo.lock", r'^name = "newexplorer-companion"\nversion = "([^"]+)"'), "version")
+    expect("Windows/Desktop/Cargo.lock", one("Windows/Desktop/Cargo.lock", r'^name = "newexplorer-companion-desktop"\nversion = "([^"]+)"'), "version")
+    expect("App/USBBridge.swift", one("App/USBBridge.swift", r'"CFBundleShortVersionString"\) as\? String \?\? "(2\.0\.\d+)"'), "version")
     # Artifact names in the simulator workflow carry the version.
     expect(".github/workflows/simulator.yml", one(".github/workflows/simulator.yml", r"v(2\.0\.\d+)"), "version")
     # The newest CHANGELOG entry and the newest README history row.
