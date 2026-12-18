@@ -22,3 +22,7 @@ For SMB timing changes, verify the pinned AMSMB2 patch and compare same-directio
 For SMB read-size comparisons, use the same payload and session, verify each pass separately, and compare whole-download times. Record the actual returned size because SMB credits can shorten a read.
 
 For transfer tuning (Build 76), keep the Build 75 values exactly when Advanced is off or a setting is the default, and keep each app the owner of the settings for the copies it starts. Benchmarks use only app-owned test folders with random files and SHA-256 manifests; never point them at a share or a user folder, never follow links, and leave a run that changed route, retried or waited for memory out of any recommendation.
+
+Run `python3 Scripts/check_version.py` after any version change; it compares every version field and must pass before a review packet or a push.
+
+For PC share access (Build 76), authorize each iPhone by its own share grant, never by the shared LAN password alone; the shared password reaches the share only when "Allow other WebDAV apps" is on. Check revocation inside long transfers, not only when a request starts. Match iPhones by phone id, never by name. Keep `from_loopback` only for PC-local endpoints such as self-update.

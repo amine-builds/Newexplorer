@@ -16,6 +16,20 @@ Install both test builds together. Not released yet: held for review.
 - Trusting a PC now needs Approve on the PC with the same 6-digit code on both screens. Revoke or Disconnect on either side takes effect at once.
 - Benchmark records say which engine, route history and settings each copy used, and count each copy once.
 
+Review fixes before the first push:
+
+- Each trusted iPhone gets its own key to the PC share, and revoking one iPhone cuts off only that iPhone, at once, including copies and downloads already running. Over the cable, the iPhone must be paired or enter the PIN.
+- Other WebDAV apps on your network no longer reach the PC share with the shared password unless you turn on "Allow other WebDAV apps (shared password)" in the PC app. It is off at first.
+- Two devices with the same name show a short ID so you can tell them apart. Pictures from a PC are cleared from the iPhone when you stop trusting it.
+- If Windows can't read the saved device keys for a while, they are kept instead of being lost on the next save. A revoke that Windows couldn't save says so honestly.
+- Cancel request no longer stops Trust this PC from asking again while the PC is out of reach.
+- The PC Testing tab shows speeds and verdicts again, newest runs first, asks before Clear, and shows what Apply will change before it does.
+- Apply checks the setting first and saves it in one step; a setting tested with another app version must be tested again.
+- Auto optimize leaves out unstable settings and runs on a hot iPhone, and a hiccup in the current setting's run no longer rules out a candidate.
+- Recovering an upload after a cut stays inside the memory limit.
+- Turning Advanced off keeps your saved settings; Restore Build 75 defaults removes them.
+- The PC window's header buttons wrap in a narrow window.
+
 ### 2.0.75 (build 75)
 
 Install both test builds together. Not released yet: held for review.
