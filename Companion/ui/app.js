@@ -1935,13 +1935,21 @@ function trustRender(j) {
   const sig = JSON.stringify(j); if (sig === trustSig) return; trustSig = sig;
   trustNote.hidden = !j.notice; trustNote.textContent = j.notice || "";
   const devs = j.devices || [];
-  if (!devs.length) { trustList.innerHTML = `<div class="mrow"><div class="nm"><small>No iPhone is trusted yet. On the iPhone, open PC Connection and choose Trust this PC.</small></div><span></span></div>`; return; }
+  // Build 76 review (B76-17): this PC's own ID, which the iPhone shows beside a PC name that two PCs share.
+  const ours = shortId((ST && ST.lan_fingerprint) || "");
+  const own = ours ? `<div class="mrow"><div class="nm"><small>This PC's ID: ${esc(ours)}. An iPhone shows it beside this PC's name when two PCs have the same name.</small></div><span></span></div>` : "";
+  if (!devs.length) { trustList.innerHTML = `<div class="mrow"><div class="nm"><small>No iPhone is trusted yet. On the iPhone, open PC Connection and choose Trust this PC.</small></div><span></span></div>` + own; return; }
+  const named = n => devs.filter(x => (x.name || "iPhone").toLowerCase() === n.toLowerCase()).length;
   trustList.innerHTML = devs.map(d => {
     const st = (TRUST_STATE[d.state] || (() => d.state))(d), btns = (TRUST_BTNS[d.state] || (() => []))(d);
     const code = d.state === "pending" && d.code ? `<b class="tcode">${esc(d.code)}</b>` : "";
-    return `<div class="mrow"><div class="nm">${esc(d.name || "iPhone")}${d.connected ? ' <span class="tlive">connected</span>' : ""}<small>${esc(st)}</small>${code}</div><div class="logacts">${btns.map(([a, l, c]) => `<button class="btn ${c}" data-act="${a}" data-pid="${esc(d.pairing_id)}" style="height: 38px">${esc(l)}</button>`).join("")}</div></div>`;
-  }).join("");
+    // Two iPhones with the same name each show their ID, which the iPhone shows in its PC Connection.
+    const tag = d.short_id && named(d.name || "iPhone") > 1 ? ` <span class="tid">· ID ${esc(d.short_id)}</span>` : "";
+    return `<div class="mrow"><div class="nm">${esc(d.name || "iPhone")}${tag}${d.connected ? ' <span class="tlive">connected</span>' : ""}<small>${esc(st)}</small>${code}</div><div class="logacts">${btns.map(([a, l, c]) => `<button class="btn ${c}" data-act="${a}" data-pid="${esc(d.pairing_id)}" style="height: 38px">${esc(l)}</button>`).join("")}</div></div>`;
+  }).join("") + own;
 }
+// Build 76 review (B76-17): the same short ID as the Companion's `trust::short_id`.
+function shortId(stable) { return String(stable).replace(/[^A-Za-z0-9]/g, "").slice(0, 4).toUpperCase(); }
 async function trustLoad() {
   if (trustBusy) return;
   try { trustRender(await api("/_nx_ui/trust")); } catch (e) {}
@@ -1964,7 +1972,12 @@ trustList.addEventListener("click", async e => {
     const said = { approve: `${name} is trusted`, decline: "Request declined", revoke: `Trust for ${name} revoked`, disconnect: `${name} disconnected`, connect: `${name} can connect again`, forget: `${name} forgotten` }[act];
     if (said) toast("ok", said);
   } catch (err) { fail(err, "Couldn't change trust"); trustSig = ""; }
-  finally { trustBusy = false; b.disabled = false; trustLoad(); }
+  finally {
+    trustBusy = false; b.disabled = false; trustLoad();
+    // Build 76 review (B76-17): revoking or disconnecting the iPhone in use closes a picture of it in the
+    // viewer, also when the change holds but couldn't be saved.
+    if ((act === "revoke" || act === "disconnect") && d.connected && (vItem || vFiles)) closeViewer();
+  }
 });
 setInterval(() => { if (cur === "settings" && $("#paneConn", sp).classList.contains("cur") && !document.hidden) trustLoad(); }, 3000);
 onShow.settings = () => { if ($("#paneConn", sp).classList.contains("cur")) trustLoad(); if ($("#paneTest", sp).classList.contains("cur")) { testLoad(); testRecent(); } };

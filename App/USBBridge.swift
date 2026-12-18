@@ -200,6 +200,9 @@ final class PhotoAssetExportCache: @unchecked Sendable {
         return Lease(key: key, url: item.url)
     }
 
+    /// Build 76 review (B76-17): every copy no PC is reading now, when trust in a PC ends.
+    func dropUnused() { sweep(all: true) }
+
     /// Removes unused copies: all of them, or those idle too long and the oldest past the limits.
     private func sweep(all: Bool) {
         var removed: [Kept] = []
@@ -3758,8 +3761,12 @@ enum PCTrustCaption {
         case .legacy:
             return "Trusted by an earlier version · awaiting confirmation. Trust now needs both sides: choose Trust this PC, then approve it on the PC."
         case .revokedHere:
+            if record.cancelledRequest {
+                return "Request cancelled here. The PC is told when it can be reached. Trust this PC asks again."
+            }
             return "Revoked here · confirmation pending. The PC is told when it can be reached; nothing is accepted from it meanwhile."
         case .revoked:
+            if record.cancelledRequest { return "Request cancelled. Trust this PC asks again." }
             return record.revokedBy == "pc" ? "Revoked on the PC. Trust this PC asks again." : "Revoked here. Trust this PC asks again."
         case .declined:
             return "The PC declined. Trust this PC asks again."
@@ -4067,7 +4074,7 @@ struct USBModeSheet: View {
         .accessibilityIdentifier("usb-wifi-link-scan")
         Text(candidates.isEmpty
              ? "Open NewExplorer Companion on the PC and scan the QR code on its Home page."
-             : "A trusted PC reaches this iPhone with no PIN, over the cable or through an encrypted Wi-Fi connection this iPhone makes to it. Trust needs both sides: ask here, then approve on the PC when it shows the same code. Keep NewExplorer open.")
+             : "A trusted PC reaches this iPhone with no PIN, over the cable or through an encrypted Wi-Fi connection this iPhone makes to it. Trust needs both sides: ask here, then approve on the PC when it shows the same code. Keep NewExplorer open. This iPhone's ID: \(NXShortID.of(PhoneWiFiLinkIdentity.current().id)), which the PC shows beside this iPhone's name when two iPhones have the same name.")
             .font(.footnote)
             .foregroundStyle(.secondary)
     }
@@ -4075,8 +4082,12 @@ struct USBModeSheet: View {
     @ViewBuilder
     private func trustRow(_ server: SavedWebDAVServer) -> some View {
         let record = trusted.record(for: server)
+        // Build 76 review (B76-17): two PCs with the same name each show their ID, which the PC shows in
+        // Settings → Connections.
+        let tag = NXShortID.tag(name: server.title, id: TrustedPCs.fingerprint(of: server) ?? "",
+                                names: bridge.wifiLinkCandidates.map(\.title))
         VStack(alignment: .leading, spacing: 6) {
-            Text(server.title)
+            Text(tag.map { "\(server.title) · \($0)" } ?? server.title)
             Text(trustCaption(for: server))
                 .font(.footnote)
                 .foregroundStyle(linkFailed(for: server) || record?.pcPaused == true ? .orange : .secondary)
@@ -4101,7 +4112,7 @@ struct USBModeSheet: View {
                         .accessibilityIdentifier("pc-trust-check")
                     Button("Cancel request", role: .destructive) { bridge.revokeTrust(server) }
                         .accessibilityIdentifier("pc-trust-cancel")
-                case .revokedHere?:
+                case .revokedHere? where record?.cancelledRequest != true:
                     Button("Forget", role: .destructive) { forget(server) }
                         .accessibilityIdentifier("pc-trust-forget")
                 default:

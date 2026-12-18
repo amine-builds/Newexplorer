@@ -1621,6 +1621,8 @@ fn trust_list_json(cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbStatusSnapshot>
             serde_json::json!({
                 "pairing_id": d.pairing_id,
                 "name": d.name,
+                // Build 76 review (B76-17): told apart from another device with the same name.
+                "short_id": crate::trust::short_id(&d.phone_id),
                 "state": d.state.word(),
                 "revoked_by": match d.revoked_by { Some(crate::trust::RevokedBy::ThisPc) => "pc", Some(crate::trust::RevokedBy::Phone) => "phone", None => "" },
                 "peer_confirmed": d.peer_confirmed,

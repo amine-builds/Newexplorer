@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import UIKit
 @testable import Newexplorer
 
 /// Build 76 (NX076-09): two-sided trust on the iPhone. A PC is trusted only after this iPhone asks and the
@@ -416,5 +417,54 @@ final class Build76TrustTests: XCTestCase {
         // A PIN's check (and a key still trusted) always holds.
         var watch = NXAccessWatch { true }
         for _ in 0..<8 { XCTAssertFalse(watch.ended(after: NXAccessWatch.every)) }
+    }
+
+    // MARK: Build 76 review (B76-17)
+
+    func testTwoDevicesWithTheSameNameEachShowTheirShortID() {
+        XCTAssertEqual(NXShortID.of("3f2a9c01-0000-4000-8000-000000000000"), "3F2A", "the same as the Companion")
+        XCTAssertEqual(NXShortID.of("AB:12:CD:34"), "AB12")
+        XCTAssertEqual(NXShortID.tag(name: "MSI", id: "AB:12", names: ["MSI", "msi", "Office"]), "ID AB12")
+        XCTAssertNil(NXShortID.tag(name: "Office", id: "CD:34", names: ["MSI", "msi", "Office"]), "a unique name needs no ID")
+    }
+
+    func testEndingTrustDropsThePicturesKeptFromPCs() throws {
+        let trust = TrustedPCs(defaults: try freshDefaults(), keys: MemoryKeyStore())
+        let server = pc(randomFingerprint())
+        _ = try trustedPairing(trust, server)
+        let key = "remote|https://192.168.1.20:8443|/a.jpg|1|2|80"
+        ThumbnailCache.shared.store(UIImage(), key)
+        XCTAssertTrue(ThumbnailCache.shared.contains(key))
+        trust.revoke(server)
+        XCTAssertFalse(ThumbnailCache.shared.contains(key), "revoking here")
+
+        let other = pc(randomFingerprint())
+        let record = try trustedPairing(trust, other)
+        ThumbnailCache.shared.store(UIImage(), key)
+        XCTAssertTrue(trust.apply(PairingAnswer(state: .revoked), fingerprint: record.fingerprint, pairingID: record.pairingID))
+        XCTAssertFalse(ThumbnailCache.shared.contains(key), "revoked on the PC")
+    }
+
+    func testACancelledRequestDoesNotStopAskingAgainBeforeThePCIsReached() throws {
+        let keys = MemoryKeyStore()
+        let trust = TrustedPCs(defaults: try freshDefaults(), keys: keys)
+        let server = pc(randomFingerprint())
+        let first = try XCTUnwrap(trust.beginPairing(for: server))
+        trust.revoke(server)
+        let cancelled = try XCTUnwrap(trust.record(for: server))
+        XCTAssertEqual(cancelled.state, .revokedHere)
+        XCTAssertTrue(cancelled.cancelledRequest)
+        XCTAssertTrue(PCTrustCaption.text(record: cancelled, pcName: "MSI", onWiFi: true, linkPC: false, linkState: .off)
+            .hasPrefix("Request cancelled here"))
+        // Asked again while the PC can't be told: a new pairing replaces the cancelled one and its key.
+        let second = try XCTUnwrap(trust.beginPairing(for: server))
+        XCTAssertNotEqual(second.pairingID, first.pairingID)
+        XCTAssertEqual(trust.record(for: server)?.state, .pending)
+        XCTAssertNil(keys.get(account: first.keyAccount))
+        // A revoked trust still waits for the PC to be told.
+        XCTAssertTrue(trust.apply(PairingAnswer(state: .approved), fingerprint: second.fingerprint, pairingID: second.pairingID))
+        trust.revoke(server)
+        XCTAssertFalse(trust.record(for: server)?.cancelledRequest ?? true)
+        XCTAssertNil(trust.beginPairing(for: server))
     }
 }

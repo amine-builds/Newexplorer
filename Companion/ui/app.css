@@ -523,6 +523,7 @@ html.noanim *,html.noanim *::before,html.noanim *::after{transition:none!importa
 /* Build 76 (NX076-09): trusted devices */
 #trustList .tcode{display:inline-block;margin-top:6px;font:600 20px/1.2 ui-monospace,Consolas,monospace;letter-spacing:.12em}
 #trustList .tlive{font-size:11px;font-weight:500;color:#1f8f3a;margin-left:6px}
+#trustList .tid{font-size:11px;font-weight:500;opacity:.7;margin-left:4px}
 #trustCard .mrow+#trustList .mrow,#trustList .mrow+.mrow{border-top:1px solid rgba(18,34,59,.06)}
 .logacts .btn{height:38px;white-space:nowrap}
 html.compact .logacts .btn{height:30px}

@@ -115,6 +115,22 @@ enum PCTrustState: String, Codable, Sendable {
     case declined
 }
 
+/// Build 76 review (B76-17): a short, stable ID shown beside a device name that another listed device also
+/// has: the first four letters or digits of its id, in capitals (a PC's certificate fingerprint, this
+/// iPhone's id). The same as the Companion's `trust::short_id`, so both sides show the same ID.
+enum NXShortID {
+    static func of(_ stable: String) -> String {
+        String(stable.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.prefix(4)).uppercased()
+    }
+
+    /// "ID AB12" when another name in `names` is the same, ignoring case; nil when the name is unique.
+    static func tag(name: String, id: String, names: [String]) -> String? {
+        let same = names.filter { $0.caseInsensitiveCompare(name) == .orderedSame }.count
+        let short = of(id)
+        return same > 1 && !short.isEmpty ? "ID " + short : nil
+    }
+}
+
 /// Build 76 (NX076-09): this iPhone's pairing with one PC. Public; the key is in the Keychain.
 struct PCTrustRecord: Codable, Equatable, Sendable {
     /// The PC's certificate SHA-256: 64 upper-case hex digits, no colons.
@@ -130,6 +146,9 @@ struct PCTrustRecord: Codable, Equatable, Sendable {
     var disconnected: Bool = false
     /// Disconnect on the PC: the PC doesn't use the pairing until Connect there.
     var pcPaused: Bool = false
+
+    /// Build 76 review (B76-17): "Cancel request" on a pairing the PC never approved.
+    var cancelledRequest: Bool { revokedBy == "request" }
 
     var keyAccount: String { "pair:" + pairingID }
     /// Build 76 review (B76-03): where this pairing's share grant is kept in the Keychain.
@@ -238,7 +257,9 @@ final class TrustedPCs: ObservableObject {
     @discardableResult
     func beginPairing(for server: SavedWebDAVServer) -> PCTrustRecord? {
         guard let fp = Self.fingerprint(of: server) else { return nil }
-        if let old = records[fp], old.state == .trusted || old.state == .revokedHere { return nil }
+        // Build 76 review (B76-17): a request cancelled here never trusted anything, so asking again replaces
+        // it even before the PC is told; the PC drops an older request of this iPhone when the new one arrives.
+        if let old = records[fp], old.state == .trusted || (old.state == .revokedHere && !old.cancelledRequest) { return nil }
         let record = PCTrustRecord(fingerprint: fp, name: server.title, pairingID: Self.newPairingID(), state: .pending)
         guard keys.set(Self.newKey(), account: record.keyAccount), keys.get(account: record.keyAccount) != nil else {
             NSLog("Trust this PC: the key couldn't be saved in the Keychain")
@@ -284,6 +305,7 @@ final class TrustedPCs: ObservableObject {
             r.revokedBy = "pc"
             r.disconnected = false
             r.pcPaused = false
+            Self.clearPreviews()
         case (.revokedHere, .revoked), (.revokedHere, .unknown):
             // The PC knows (or never had it): the revocation is settled and the key goes.
             keys.remove(account: r.keyAccount)
@@ -307,6 +329,7 @@ final class TrustedPCs: ObservableObject {
     /// to tell the PC; a pairing from an earlier version has nothing to tell and ends here.
     func revoke(_ server: SavedWebDAVServer) {
         guard let fp = Self.fingerprint(of: server), var r = records[fp] else { return }
+        let wasPending = r.state == .pending
         switch r.state {
         case .trusted, .pending:
             r.state = .revokedHere
@@ -317,7 +340,9 @@ final class TrustedPCs: ObservableObject {
         case .revokedHere, .revoked, .declined:
             return
         }
-        r.revokedBy = "phone"
+        // B76-17: "Cancel request" is told apart, so Trust this PC can ask again before the PC is reached.
+        r.revokedBy = wasPending ? "request" : "phone"
+        if !wasPending { Self.clearPreviews() }
         r.disconnected = false
         r.pcPaused = false
         records[fp] = r
@@ -347,6 +372,14 @@ final class TrustedPCs: ObservableObject {
         records[fp] = nil
         save()
         publishKeys()
+        Self.clearPreviews()
+    }
+
+    /// Build 76 review (B76-17): when trust in a PC ends, the pictures kept from PCs are dropped (thumbnails in
+    /// memory) and so are the copies of this iPhone's videos kept for a PC's player.
+    static func clearPreviews() {
+        ThumbnailCache.shared.removeAll()
+        PhotoAssetExportCache.shared.dropUnused()
     }
 
     /// The trusted PC among the saved ones: the one the Wi-Fi link last used, else the first.

@@ -88,6 +88,9 @@ pub struct Device {
     /// Build 76 review (B76-03): this iPhone's own grant to the PC share, made by this PC when it is
     /// approved. Only an approved, connected pairing's grant opens the share; revoking ends it at once.
     grant: Option<String>,
+    /// Build 76 review (B76-17): approved on disk, but its key couldn't be read on this start. It is used
+    /// as awaiting confirmation here and saved as approved, so its key works again once Windows can read it.
+    unread: bool,
 }
 
 /// What the window shows for one device. Never holds a key.
@@ -126,6 +129,8 @@ pub enum TrustError {
     Full,
     /// The keys couldn't be saved safely, so nothing changed.
     NotSaved,
+    /// Build 76 review (B76-17): a revocation, disconnect or decline holds now, but couldn't be saved.
+    HeldNotSaved,
 }
 
 impl TrustError {
@@ -136,6 +141,7 @@ impl TrustError {
             TrustError::Invalid => "That can't be done for this device now.",
             TrustError::Full => "Too many devices are listed. Forget one you no longer use first.",
             TrustError::NotSaved => "Windows couldn't keep the device keys safely, so nothing was changed.",
+            TrustError::HeldNotSaved => "Done for now, but Windows couldn't save the change. If this iPhone shows as trusted again after the Companion restarts, do it again.",
         }
     }
 }
@@ -216,6 +222,22 @@ fn new_grant() -> Option<String> {
     Some(to_hex(&raw))
 }
 
+/// Build 76 review (B76-17): a short, stable ID shown beside a device name that another listed device
+/// also has: the first four letters or digits of its id, in capitals (an iPhone's id, a PC's certificate
+/// fingerprint). The iPhone shows its own ID and this PC's the same way.
+pub fn short_id(stable: &str) -> String {
+    stable.chars().filter(char::is_ascii_alphanumeric).take(4).collect::<String>().to_ascii_uppercase()
+}
+
+/// Build 76 review (B76-17): the most unreadable key blobs kept from earlier starts.
+const MAX_HELD: usize = 4;
+
+/// Build 76 review (B76-17): a change that only takes away holds in memory even when it can't be saved,
+/// and the window says so instead of "nothing was changed".
+fn held_not_saved(e: TrustError) -> TrustError {
+    if e == TrustError::NotSaved { TrustError::HeldNotSaved } else { e }
+}
+
 /// Build 76 review (B76-03): who a share grant belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantOwner {
@@ -239,6 +261,10 @@ pub struct TrustStore {
     tombstones: Vec<String>,
     /// A problem the window should show, such as keys that couldn't be read back.
     pub notice: Option<&'static str>,
+    /// Build 76 review (B76-17): saved key blobs this Windows account couldn't read, kept as they are
+    /// and written back on every save until no entry needs them, so a passing read failure never
+    /// destroys the keys.
+    held: Vec<String>,
 }
 
 impl Default for TrustStore {
@@ -257,6 +283,7 @@ impl TrustStore {
             devices: Vec::new(),
             tombstones: Vec::new(),
             notice: None,
+            held: Vec::new(),
         }
     }
 
@@ -272,6 +299,7 @@ impl TrustStore {
             devices: Vec::new(),
             tombstones: Vec::new(),
             notice: None,
+            held: Vec::new(),
         };
         if let Some(v) = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
             store.read_saved(&v);
@@ -287,17 +315,28 @@ impl TrustStore {
     }
 
     fn read_saved(&mut self, v: &Value) {
-        let secrets: Option<serde_json::Map<String, Value>> = match v["secrets"].as_str() {
-            None | Some("") => Some(serde_json::Map::new()),
-            Some(hex) => from_hex(hex)
+        // Build 76 review (B76-17): blobs held from an earlier start first, then the newest; a blob this
+        // account can't read is kept as it is, never dropped.
+        let mut blobs: Vec<String> = v["secrets_held"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|b| b.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        blobs.extend(v["secrets"].as_str().map(str::to_string));
+        let mut secrets = serde_json::Map::new();
+        for hex in blobs.into_iter().filter(|h| !h.is_empty()) {
+            let read = from_hex(&hex)
                 .and_then(|blob| self.protector.unprotect(&blob))
                 .and_then(|plain| serde_json::from_slice::<Value>(&plain).ok())
-                .and_then(|v| v.as_object().cloned()),
-        };
-        if secrets.is_none() {
-            self.notice = Some("The saved device keys couldn't be read on this Windows account. Pair the iPhones again.");
+                .and_then(|v| v.as_object().cloned());
+            match read {
+                Some(map) => secrets.extend(map),
+                None if self.held.len() < MAX_HELD && !self.held.contains(&hex) => self.held.push(hex),
+                None => {}
+            }
         }
-        let secrets = secrets.unwrap_or_default();
+        if !self.held.is_empty() {
+            self.notice = Some("The saved device keys couldn't be read on this Windows account. They are kept, and work again if Windows can read them later. To use an iPhone now, pair it again.");
+        }
         self.tombstones = v["tombstones"]
             .as_array()
             .map(|a| a.iter().filter_map(|t| t.as_str().map(str::to_string)).collect())
@@ -331,10 +370,15 @@ impl TrustStore {
                 paused: d["paused"].as_bool().unwrap_or(false),
                 key,
                 grant,
+                unread: false,
             };
             match device.state {
-                // Fail closed: an approval whose key is gone is never used.
-                PairState::Approved if device.key.is_none() => device.state = PairState::Legacy,
+                // Fail closed: an approval whose key is gone is never used. When its key is only unreadable
+                // now, it is kept as approved on disk (B76-17).
+                PairState::Approved if device.key.is_none() => {
+                    device.unread = !self.held.is_empty();
+                    device.state = PairState::Legacy;
+                }
                 // A request without its key can't be answered; it is dropped.
                 PairState::Pending if device.key.is_none() => continue,
                 PairState::Legacy => {
@@ -370,6 +414,7 @@ impl TrustStore {
                 paused: false,
                 key: None,
                 grant: None,
+                unread: false,
             });
         }
     }
@@ -386,6 +431,12 @@ impl TrustStore {
                 secrets.insert(d.pairing_id.clone(), json!({ "key": d.key, "grant": grant }));
             }
         }
+        // B76-17: unreadable blobs stay on disk while an entry still waits for them.
+        let held: Vec<&String> = if self.devices.iter().any(|d| d.unread && d.state == PairState::Legacy) {
+            self.held.iter().collect()
+        } else {
+            Vec::new()
+        };
         let secret_hex = if secrets.is_empty() {
             String::new()
         } else {
@@ -397,18 +448,24 @@ impl TrustStore {
             .devices
             .iter()
             .map(|d| {
+                // B76-17: an approval whose key couldn't be read on this start stays approved on disk.
+                let state = if d.unread && d.state == PairState::Legacy && !held.is_empty() { PairState::Approved } else { d.state };
                 json!({
                     "pairing_id": d.pairing_id,
                     "phone_id": d.phone_id,
                     "name": d.name,
-                    "state": d.state.word(),
+                    "state": state.word(),
                     "revoked_by": match d.revoked_by { Some(RevokedBy::ThisPc) => "pc", Some(RevokedBy::Phone) => "phone", None => "" },
                     "peer_confirmed": d.peer_confirmed,
                     "paused": d.paused,
                 })
             })
             .collect();
-        let body = json!({ "version": 1, "devices": devices, "tombstones": self.tombstones, "secrets": secret_hex }).to_string();
+        let mut body = json!({ "version": 1, "devices": devices, "tombstones": self.tombstones, "secrets": secret_hex });
+        if !held.is_empty() {
+            body["secrets_held"] = json!(held);
+        }
+        let body = body.to_string();
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|_| TrustError::NotSaved)?;
         }
@@ -514,6 +571,7 @@ impl TrustStore {
             paused: false,
             key: Some(key.to_string()),
             grant: None,
+            unread: false,
         };
         let code = self.code_of(&device).unwrap_or_default();
         self.devices.push(device);
@@ -559,7 +617,7 @@ impl TrustStore {
         let gone = self.devices.remove(i);
         self.bury(&gone.pairing_id, gone.key.as_deref());
         // Declining only takes away; it holds in memory even when it can't be saved.
-        self.save()
+        self.save().map_err(held_not_saved)
     }
 
     /// Revoke on this PC. Takes effect at once, whether or not it can be saved; the key is kept only to
@@ -577,10 +635,11 @@ impl TrustStore {
         d.paused = false;
         d.grant = None;
         d.peer_confirmed = d.key.is_none();
+        d.unread = false;
         let key = d.key.clone();
         let pid = d.pairing_id.clone();
         self.bury(&pid, key.as_deref());
-        self.save()
+        self.save().map_err(held_not_saved)
     }
 
     /// The iPhone revoked this pairing and proved it with the key. Always ends the pairing here.
@@ -649,7 +708,7 @@ impl TrustStore {
         if paused {
             // Pausing only takes away, so it holds even when it can't be saved.
             self.devices[i].paused = true;
-            return self.save();
+            return self.save().map_err(held_not_saved);
         }
         self.commit(|s| {
             s.devices[i].paused = false;
@@ -1092,7 +1151,7 @@ mod tests {
         assert_eq!(s.key_for("B"), None);
         assert_eq!(s.list().iter().find(|d| d.pairing_id == PID_B).unwrap().state, PairState::Pending);
         // A revocation holds at once even when it can't be saved.
-        assert_eq!(s.revoke(PID_A), Err(TrustError::NotSaved));
+        assert_eq!(s.revoke(PID_A), Err(TrustError::HeldNotSaved));
         assert_eq!(s.key_for("A"), None);
         // Keys that can't be read back (another Windows account) are never used.
         fail.store(false, Ordering::SeqCst);
@@ -1104,6 +1163,48 @@ mod tests {
         assert!(locked.notice.is_some());
         assert_eq!(locked.list().iter().find(|d| d.phone_id == "C").unwrap().state, PairState::Legacy);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b76_17_keys_windows_cant_read_now_are_never_wiped_by_the_next_save() {
+        let dir = temp_dir("heldkeys");
+        let ok = Arc::new(AtomicBool::new(false));
+        let mut s = store(&dir, &ok);
+        s.offer(PID_A, "A", "iPhone", &key('a')).unwrap();
+        s.approve(PID_A).unwrap();
+        // A start where Windows can't read the keys: fail closed, and any save keeps the blob.
+        let locked = store(&dir, &Arc::new(AtomicBool::new(true)));
+        assert_eq!(locked.key_for("A"), None);
+        assert_eq!(locked.list()[0].state, PairState::Legacy);
+        locked.save().unwrap();
+        let text = std::fs::read_to_string(dir.join(FILE_NAME)).unwrap();
+        assert!(text.contains("secrets_held"), "{text}");
+        // Windows reads them again on the next start: the pairing works as before.
+        let back = store(&dir, &ok);
+        assert_eq!(back.key_for("A"), Some(key('a')));
+        assert!(back.notice.is_none());
+        // Revoking the unread entry ends it for good, and the held blob goes once nothing waits for it.
+        let mut locked = store(&dir, &Arc::new(AtomicBool::new(true)));
+        assert_eq!(locked.revoke(PID_A), Ok(()));
+        let text = std::fs::read_to_string(dir.join(FILE_NAME)).unwrap();
+        assert!(!text.contains("secrets_held"), "{text}");
+        let after = store(&dir, &ok);
+        assert_eq!(after.key_for("A"), None);
+        assert_eq!(after.list()[0].state, PairState::Revoked);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b76_17_short_id_matches_the_iphone() {
+        assert_eq!(short_id("3f2a9c01-0000-4000-8000-000000000000"), "3F2A");
+        assert_eq!(short_id("AB:12:CD:34"), "AB12");
+        assert_eq!(short_id(""), "");
+    }
+
+    #[test]
+    fn b76_17_a_revoke_that_couldnt_be_saved_says_it_holds_for_now() {
+        assert!(TrustError::HeldNotSaved.message().starts_with("Done for now"));
+        assert!(!TrustError::HeldNotSaved.message().contains("nothing was changed"));
     }
 
     #[test]

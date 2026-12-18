@@ -254,6 +254,13 @@ final class ThumbnailCache {
     func image(_ key: String) -> UIImage? { images.object(forKey: key as NSString) }
     func store(_ image: UIImage, _ key: String) { images.setObject(image, forKey: key as NSString) }
     func isMissing(_ key: String) -> Bool { missing.contains(key) }
+    /// Build 76 review (B76-17): everything, when trust in a PC ends.
+    func removeAll() {
+        images.removeAllObjects()
+        missing.removeAll()
+    }
+    /// Build 76 review (B76-17): for tests, whether any picture is kept for `key`.
+    func contains(_ key: String) -> Bool { image(key) != nil }
     func markMissing(_ key: String) {
         if missing.count >= 5000 { missing.removeAll() }
         missing.insert(key)
