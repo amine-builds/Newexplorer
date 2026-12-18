@@ -51,8 +51,9 @@ The first CI run (`50309554633`, on `dc492d6`) passed both Windows jobs and buil
 
 | Problem | Cause | Fix | Commit |
 | --- | --- | --- | --- |
-| `testEmptyPanesOfferLocationsAndRequestPhotoAccessOnDemand`: the location choices were missing. | `prepare_picker_test.sh` put the B76-16 fixture folder "Viewer Fixture" in App files. The choices show only while App files lists nothing, so they never appeared. | The fixture folder is `.nx-viewer-fixture`. Its name starts with a dot, so it is hidden and App files still lists nothing on first launch. | this CI fix commit |
-| `testViewerSwipeInfoZipAndSelectionOnAppFiles`: the viewer closed during the page swipes. | XCTest's `swipeRight()` can start at the screen's left edge, where a swipe closes the viewer (the B76-16 swipe-back gesture). | The test turns on Show hidden files to open the fixture folder, and moves between pages with quick drags across the middle of the screen. | this CI fix commit |
+| `testEmptyPanesOfferLocationsAndRequestPhotoAccessOnDemand`: the location choices were missing. | `prepare_picker_test.sh` put the B76-16 fixture folder "Viewer Fixture" in App files. The choices show only while App files lists nothing, so they never appeared. | The fixture folder is `.nx-viewer-fixture`. Its name starts with a dot, so it is hidden and App files still lists nothing on first launch. | `0061e96` |
+| `testViewerSwipeInfoZipAndSelectionOnAppFiles`: the viewer closed during the page swipes. | XCTest's `swipeRight()` can start at the screen's left edge, where a swipe closes the viewer (the B76-16 swipe-back gesture). | The test turns on Show hidden files to open the fixture folder, and moves between pages with quick drags across the middle of the screen. | `0061e96` |
+| Same test, second run (`50318303390`): the drag to the next file worked, the drag back did not. The empty-pane test passed. | The pager ignores a drag while the last page turn is still settling, and the drag back came right after it. | Each page drag waits a second first and is tried up to 3 times until the expected file's title shows. Amine said "Commit and push" (15:59 UTC). | this CI fix commit |
 
 ### How the Testing screen works (NX076-03 to 06)
 

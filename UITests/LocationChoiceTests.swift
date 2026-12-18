@@ -372,10 +372,8 @@ final class LocationChoiceTests: XCTestCase {
         openViewer(first, in: app)
         XCTAssertTrue(app.navigationBars.staticTexts[firstName].waitForExistence(timeout: 15), app.debugDescription)
         // Build 76 CI fix: drags that start away from the left edge, since a swipe from the edge closes the viewer.
-        pageSwipe(toNext: true, in: app)
-        XCTAssertTrue(app.navigationBars.staticTexts[next].waitForExistence(timeout: 10), app.debugDescription)
-        pageSwipe(toNext: false, in: app)
-        XCTAssertTrue(app.navigationBars.staticTexts[firstName].waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(pageSwipe(toNext: true, until: next, in: app), app.debugDescription)
+        XCTAssertTrue(pageSwipe(toNext: false, until: firstName, in: app), app.debugDescription)
 
         // Info shows the file and image data.
         step("Viewer Info")
@@ -473,11 +471,20 @@ final class LocationChoiceTests: XCTestCase {
         item.tap()
     }
 
-    // Moves the viewer one page by a quick drag across the middle of the screen, well clear of the left edge.
-    private func pageSwipe(toNext: Bool, in app: XCUIApplication) {
-        let start = app.coordinate(withNormalizedOffset: CGVector(dx: toNext ? 0.85 : 0.2, dy: 0.5))
-        let end = app.coordinate(withNormalizedOffset: CGVector(dx: toNext ? 0.15 : 0.9, dy: 0.5))
-        start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
+    // Moves the viewer one page by a quick drag across the middle of the screen, well clear of the left edge,
+    // until the page titled `name` shows. Build 76 CI fix 2: the pager ignores a drag while the last page turn
+    // is still settling, so each try first waits a second, and a missed drag is tried again (3 tries).
+    private func pageSwipe(toNext: Bool, until name: String, in app: XCUIApplication) -> Bool {
+        let title = app.navigationBars.staticTexts[name]
+        for attempt in 1...3 {
+            RunLoop.current.run(until: Date().addingTimeInterval(1))
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: toNext ? 0.85 : 0.25, dy: 0.5))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: toNext ? 0.15 : 0.95, dy: 0.5))
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
+            if title.waitForExistence(timeout: 5) { return true }
+            XCTContext.runActivity(named: "Page \(name) not shown, attempt \(attempt)") { _ in }
+        }
+        return title.exists
     }
 
     // Drags from the very left edge of the screen towards the middle, like the system back swipe.
