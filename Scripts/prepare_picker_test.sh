@@ -34,3 +34,12 @@ png(os.path.join(sys.argv[1], "nx-photo.png"), 96, 64, [30, 160, 170])
 png(os.path.join(sys.argv[1], "nx-photo-2.png"), 64, 48, [230, 120, 40])
 PNG
 xcrun simctl addmedia "$device" "$photos_dir/nx-photo.png" "$photos_dir/nx-photo-2.png"
+
+# Build 76 review (B76-16): two fixed PNG files in NewExplorer's own App files for the viewer, Info, ZIP and
+# selection test, so it never waits on Photos. Installing the built app first gives it its data folder; the
+# test run installs the same build over it and keeps the data.
+xcrun simctl install "$device" "$source_app"
+app_data=$(xcrun simctl get_app_container "$device" com.example.newexplorer data)
+mkdir -p "$app_data/Documents/Viewer Fixture"
+cp "$photos_dir/nx-photo.png" "$app_data/Documents/Viewer Fixture/nx-view-1.png"
+cp "$photos_dir/nx-photo-2.png" "$app_data/Documents/Viewer Fixture/nx-view-2.png"

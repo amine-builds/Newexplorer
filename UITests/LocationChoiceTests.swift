@@ -261,7 +261,9 @@ final class LocationChoiceTests: XCTestCase {
         XCTAssertTrue(app.buttons["item-A-root-file.txt"].waitForExistence(timeout: 10), app.debugDescription)
     }
 
-    func testPhotoFoldersViewerSwipeInfoSendAndArchives() throws {
+    func testPhotoFoldersAndSendToAppFiles() throws {
+        // Build 76 review (B76-16): only Photos and the Send from Photos to App files. The viewer, Info, ZIP and
+        // selection checks run in testViewerSwipeInfoZipAndSelectionOnAppFiles, so a slow Photos list can't hide them.
         try XCTSkipUnless(ProcessInfo.processInfo.environment["FILES_FIXTURE"] == "1", "Requires the simulator fixture photos")
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -311,22 +313,9 @@ final class LocationChoiceTests: XCTestCase {
         XCTAssertFalse(inPictures.contains("item-B-" + name), "\(inPictures)")
         XCTAssertFalse(inPictures.contains("item-B-" + next), "\(inPictures)")
 
-        // The viewer swipes to the next photo and back.
         step("Open a photo in the viewer")
         openViewer(photos.element(boundBy: 0), in: app)
         XCTAssertTrue(app.navigationBars.staticTexts[name].waitForExistence(timeout: 15), app.debugDescription)
-        app.swipeLeft()
-        XCTAssertTrue(app.navigationBars.staticTexts[next].waitForExistence(timeout: 10), app.debugDescription)
-        app.swipeRight()
-        XCTAssertTrue(app.navigationBars.staticTexts[name].waitForExistence(timeout: 10), app.debugDescription)
-
-        // Info shows the file and image data.
-        step("Viewer Info")
-        app.buttons["viewer-info"].tap()
-        XCTAssertTrue(app.staticTexts["Dimensions"].waitForExistence(timeout: 15), app.debugDescription)
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", " × ")).firstMatch.exists, app.debugDescription)
-        XCTAssertTrue(app.staticTexts["Size"].exists, app.debugDescription)
-        app.buttons["info-done"].tap()
 
         // Send copies the photo into pane A.
         step("Send to pane A")
@@ -347,53 +336,99 @@ final class LocationChoiceTests: XCTestCase {
         openViewer(copied, in: app)
         XCTAssertFalse(app.buttons["viewer-send"].exists, app.debugDescription)
         app.buttons["viewer-close"].tap()
+    }
+
+    // Build 76 review (B76-16): the viewer, Info, ZIP, selection and swipe-back checks on two fixed PNG files that
+    // Scripts/prepare_picker_test.sh puts in App files > Viewer Fixture. They need no Photos access.
+    func testViewerSwipeInfoZipAndSelectionOnAppFiles() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["FILES_FIXTURE"] == "1", "Requires the simulator fixture files")
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+
+        let paneA = app.buttons["Pane A location"]
+        XCTAssertTrue(paneA.waitForExistence(timeout: 15))
+        settle(paneA)
+        if (paneA.value as? String) != "App files" {
+            paneA.tap()
+            app.buttons["App files"].firstMatch.tap()
+        }
+        XCTAssertTrue(location("A", is: "App files", in: app).waitForExistence(timeout: 10), app.debugDescription)
+        let folder = app.buttons["item-A-Viewer Fixture"]
+        XCTAssertTrue(folder.waitForExistence(timeout: 10), app.debugDescription)
+        folder.tap()
+        XCTAssertTrue(location("A", is: "Viewer Fixture", in: app).waitForExistence(timeout: 10), app.debugDescription)
+        let files = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "item-A-nx-view-"))
+        XCTAssertTrue(files.element(boundBy: 1).waitForExistence(timeout: 10), app.debugDescription)
+        let first = files.element(boundBy: 0), firstName = String(first.identifier.dropFirst("item-A-".count))
+        let next = String(files.element(boundBy: 1).identifier.dropFirst("item-A-".count))
+
+        // The viewer swipes to the next file and back.
+        step("Open a file in the viewer")
+        openViewer(first, in: app)
+        XCTAssertTrue(app.navigationBars.staticTexts[firstName].waitForExistence(timeout: 15), app.debugDescription)
+        app.swipeLeft()
+        XCTAssertTrue(app.navigationBars.staticTexts[next].waitForExistence(timeout: 10), app.debugDescription)
+        app.swipeRight()
+        XCTAssertTrue(app.navigationBars.staticTexts[firstName].waitForExistence(timeout: 10), app.debugDescription)
+
+        // Info shows the file and image data.
+        step("Viewer Info")
+        app.buttons["viewer-info"].tap()
+        XCTAssertTrue(app.staticTexts["Dimensions"].waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", " × ")).firstMatch.exists, app.debugDescription)
+        XCTAssertTrue(app.staticTexts["Size"].exists, app.debugDescription)
+        app.buttons["info-done"].tap()
+        app.buttons["viewer-close"].tap()
 
         // Long-press Info shows the file's data without opening it.
         step("Long-press Info")
-        XCTAssertTrue(copied.waitForExistence(timeout: 10), app.debugDescription)
-        menuItem("Info", on: copied, in: app).tap()
+        let row = app.buttons["item-A-" + firstName]
+        XCTAssertTrue(row.waitForExistence(timeout: 10), app.debugDescription)
+        menuItem("Info", on: row, in: app).tap()
         XCTAssertTrue(app.staticTexts["Size"].waitForExistence(timeout: 15), app.debugDescription)
         app.buttons["info-done"].tap()
 
         // A ZIP opens like a folder; a file inside opens in the viewer; up leaves the archive.
         step("Create ZIP")
-        XCTAssertTrue(copied.waitForExistence(timeout: 10), app.debugDescription)
-        menuItem("Create ZIP", on: copied, in: app).tap()
-        let zip = app.buttons["item-A-" + name + ".zip"]
+        XCTAssertTrue(row.waitForExistence(timeout: 10), app.debugDescription)
+        menuItem("Create ZIP", on: row, in: app).tap()
+        let zip = app.buttons["item-A-" + firstName + ".zip"]
         XCTAssertTrue(zip.waitForExistence(timeout: 15), app.debugDescription)
         zip.tap()
-        XCTAssertTrue(location("A", is: name + ".zip", in: app).waitForExistence(timeout: 10), app.debugDescription)
-        let packed = app.buttons["item-A-" + name]
+        XCTAssertTrue(location("A", is: firstName + ".zip", in: app).waitForExistence(timeout: 10), app.debugDescription)
+        let packed = app.buttons["item-A-" + firstName]
         XCTAssertTrue(packed.waitForExistence(timeout: 10), app.debugDescription)
         step("Open a file inside the ZIP")
         openViewer(packed, in: app)
-        XCTAssertTrue(app.navigationBars.staticTexts[name].waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(app.navigationBars.staticTexts[firstName].waitForExistence(timeout: 15), app.debugDescription)
         app.buttons["viewer-close"].tap()
         app.buttons.matching(NSPredicate(format: "label == %@", "Parent folder")).element(boundBy: 0).tap()
-        XCTAssertTrue(location("A", is: "App files", in: app).waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(location("A", is: "Viewer Fixture", in: app).waitForExistence(timeout: 10), app.debugDescription)
 
         // Selection starts off; the switch shows the circles and a tap then ticks the row.
         step("Selection switch")
-        XCTAssertTrue(copied.waitForExistence(timeout: 10), app.debugDescription)
-        XCTAssertFalse(app.buttons["Select \(name)"].exists)
+        XCTAssertTrue(row.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(app.buttons["Select \(firstName)"].exists)
         app.buttons["select-mode-A"].tap()
-        XCTAssertTrue(app.buttons["Select \(name)"].waitForExistence(timeout: 5), app.debugDescription)
-        copied.tap()
+        XCTAssertTrue(app.buttons["Select \(firstName)"].waitForExistence(timeout: 5), app.debugDescription)
+        row.tap()
         let copyOne = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Copy 1")).firstMatch
         XCTAssertTrue(copyOne.waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertTrue(app.buttons["cut-A"].isEnabled, app.debugDescription)
         app.buttons["select-mode-A"].tap()
-        XCTAssertFalse(app.buttons["Select \(name)"].exists)
+        XCTAssertFalse(app.buttons["Select \(firstName)"].exists)
         XCTAssertFalse(copyOne.exists)
 
         // A swipe in from the left edge closes the viewer and leaves pane A in the file's folder.
         step("Swipe back from the viewer")
-        openViewer(copied, in: app)
-        XCTAssertTrue(app.navigationBars.staticTexts[name].waitForExistence(timeout: 15), app.debugDescription)
+        openViewer(row, in: app)
+        XCTAssertTrue(app.navigationBars.staticTexts[firstName].waitForExistence(timeout: 15), app.debugDescription)
         swipeBack(in: app)
         XCTAssertTrue(waitUntilGone(app.buttons["viewer-close"], timeout: 10), app.debugDescription)
-        XCTAssertTrue(location("A", is: "App files", in: app).waitForExistence(timeout: 5), app.debugDescription)
-        XCTAssertTrue(copied.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(location("A", is: "Viewer Fixture", in: app).waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(row.waitForExistence(timeout: 10), app.debugDescription)
+
     }
 
     // Lists show only the rows in view: scrolls the list under a pane's header until the row appears,

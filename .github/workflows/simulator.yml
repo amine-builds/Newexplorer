@@ -114,7 +114,7 @@ jobs:
           import json, os, sys
           result = json.load(sys.stdin)
           # Timing-flaky on the GitHub Mac runner (Amine chose warnings, build 54).
-          reported = {"LocationChoiceTests/testPhotoFoldersViewerSwipeInfoSendAndArchives()",
+          reported = {"LocationChoiceTests/testPhotoFoldersAndSendToAppFiles()",
                       "LocationChoiceTests/testFolderPickerReturnsExternalDownloadsToPaneBAndReopensAfterRelaunch()",
                       "ActionLineTests/testWaitingActionsStartInOrder()"}
           failed = {f["testIdentifierString"] for f in result.get("testFailures", [])}
