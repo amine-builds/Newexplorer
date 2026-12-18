@@ -411,12 +411,13 @@ async function pollStatus() {
   const first = !ST; const prev = ST; ST = st;
   const present = st.usb_state === "connected";
   if (first) {
-    swLan.checked = !!st.lan_enabled; swAuto.checked = !!st.autostart;
+    swLan.checked = !!st.lan_enabled; swAuto.checked = !!st.autostart; swShared.checked = !!st.allow_shared_webdav;
     setConn(!present ? (sharing(st) ? "share" : "off") : !st.pin_set ? "lock" : linkOf(st));
     everConnected = present; connInfo(); return;
   }
   if (prev.lan_enabled !== st.lan_enabled) swLan.checked = !!st.lan_enabled;
   if (prev.autostart !== st.autostart) swAuto.checked = !!st.autostart;
+  if (prev.allow_shared_webdav !== st.allow_shared_webdav) swShared.checked = !!st.allow_shared_webdav;
   if (prev.shared_root !== st.shared_root || prev.lan_url !== st.lan_url) connInfo();
   if (present) {
     everConnected = true;
@@ -435,13 +436,15 @@ async function pollStatus() {
     lostT = setTimeout(() => { if (conn === "warn") setConn(sharing(ST) ? "share" : "off", ["disconnected"]); }, 8000);
   }
 }
-const swLan = $("#swLan"), swAuto = $("#swAuto");
+const swLan = $("#swLan"), swAuto = $("#swAuto"), swShared = $("#swShared");
 async function setCfg(sw, key) {
   try { await api("/_nx_ui/config", { method: "POST", json: { [key]: sw.checked } }); if (ST) ST[key] = sw.checked; }
   catch (e) { sw.checked = !sw.checked; fail(e, "Couldn't change that setting"); }
 }
 swLan.addEventListener("change", () => setCfg(swLan, "lan_enabled"));
 swAuto.addEventListener("change", () => setCfg(swAuto, "autostart"));
+// Build 76 review (B76-03): off by default; on lets other WebDAV apps use the Wi-Fi password.
+swShared.addEventListener("change", () => setCfg(swShared, "allow_shared_webdav"));
 
 
 /* ================= FORMATTING ================= */

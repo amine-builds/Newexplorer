@@ -85,6 +85,9 @@ pub struct Device {
     pub paused: bool,
     /// Kept only while it's needed: approved, pending, or revoked here until the iPhone is told.
     key: Option<String>,
+    /// Build 76 review (B76-03): this iPhone's own grant to the PC share, made by this PC when it is
+    /// approved. Only an approved, connected pairing's grant opens the share; revoking ends it at once.
+    grant: Option<String>,
 }
 
 /// What the window shows for one device. Never holds a key.
@@ -200,6 +203,26 @@ fn same_key(a: &str, b: &str) -> bool {
     constant_time_eq(a.as_bytes(), b.as_bytes())
 }
 
+/// Build 76 review (B76-03): a grant as this PC makes it: 64 lower-case hex digits (32 random bytes).
+pub fn clean_grant(raw: &str) -> Option<String> {
+    let g = raw.trim();
+    (g.len() == 64 && g.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then(|| g.to_string())
+}
+
+/// A new share grant, from the system's random source. None when there is no randomness (fail closed).
+fn new_grant() -> Option<String> {
+    let mut raw = [0u8; 32];
+    crate::crypto::fill_random(&mut raw).ok()?;
+    Some(to_hex(&raw))
+}
+
+/// Build 76 review (B76-03): who a share grant belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrantOwner {
+    pub pairing_id: String,
+    pub phone_id: String,
+}
+
 fn from_hex(s: &str) -> Option<Vec<u8>> {
     if s.len() % 2 != 0 {
         return None;
@@ -287,9 +310,12 @@ impl TrustStore {
             ) else {
                 continue;
             };
-            let key = secrets
-                .get(&pairing_id)
-                .and_then(|k| crate::phone_tunnel::clean_key(k.as_str()));
+            // Build 76 (03aa07f) kept the key alone; from the B76 review on, the key and the share grant.
+            let saved = secrets.get(&pairing_id);
+            let key = saved
+                .and_then(|k| k.as_str().or_else(|| k["key"].as_str()))
+                .and_then(|k| crate::phone_tunnel::clean_key(Some(k)));
+            let grant = saved.and_then(|k| k["grant"].as_str()).and_then(clean_grant);
             let revoked_by = match d["revoked_by"].as_str() {
                 Some("pc") => Some(RevokedBy::ThisPc),
                 Some("phone") => Some(RevokedBy::Phone),
@@ -304,13 +330,17 @@ impl TrustStore {
                 peer_confirmed: d["peer_confirmed"].as_bool().unwrap_or(false),
                 paused: d["paused"].as_bool().unwrap_or(false),
                 key,
+                grant,
             };
             match device.state {
                 // Fail closed: an approval whose key is gone is never used.
                 PairState::Approved if device.key.is_none() => device.state = PairState::Legacy,
                 // A request without its key can't be answered; it is dropped.
                 PairState::Pending if device.key.is_none() => continue,
-                PairState::Legacy => device.key = None,
+                PairState::Legacy => {
+                    device.key = None;
+                    device.grant = None;
+                }
                 // Without the key the iPhone can't be told; it learns when its key is turned down.
                 PairState::Revoked if device.key.is_none() => device.peer_confirmed = true,
                 _ => {}
@@ -339,6 +369,7 @@ impl TrustStore {
                 peer_confirmed: true,
                 paused: false,
                 key: None,
+                grant: None,
             });
         }
     }
@@ -349,8 +380,10 @@ impl TrustStore {
         let Some(path) = &self.path else { return Ok(()) };
         let mut secrets = serde_json::Map::new();
         for d in &self.devices {
-            if let Some(k) = &d.key {
-                secrets.insert(d.pairing_id.clone(), Value::String(k.clone()));
+            if d.key.is_some() || d.grant.is_some() {
+                // A grant is kept only beside an approved pairing (see `grant_owner`).
+                let grant = d.grant.as_ref().filter(|_| d.state == PairState::Approved);
+                secrets.insert(d.pairing_id.clone(), json!({ "key": d.key, "grant": grant }));
             }
         }
         let secret_hex = if secrets.is_empty() {
@@ -480,6 +513,7 @@ impl TrustStore {
             peer_confirmed: false,
             paused: false,
             key: Some(key.to_string()),
+            grant: None,
         };
         let code = self.code_of(&device).unwrap_or_default();
         self.devices.push(device);
@@ -510,6 +544,8 @@ impl TrustStore {
             let i = s.find(pairing_id).ok_or(TrustError::Unknown)?;
             s.devices[i].state = PairState::Approved;
             s.devices[i].paused = false;
+            // B76-03: this iPhone's own grant to the share, never another iPhone's or the shared password.
+            s.devices[i].grant = Some(new_grant().ok_or(TrustError::NotSaved)?);
             Ok(())
         })
     }
@@ -539,6 +575,7 @@ impl TrustStore {
         d.state = PairState::Revoked;
         d.revoked_by = Some(RevokedBy::ThisPc);
         d.paused = false;
+        d.grant = None;
         d.peer_confirmed = d.key.is_none();
         let key = d.key.clone();
         let pid = d.pairing_id.clone();
@@ -561,6 +598,7 @@ impl TrustStore {
             d.paused = false;
             d.peer_confirmed = true;
             d.key = None;
+            d.grant = None;
             let pid = d.pairing_id.clone();
             self.bury(&pid, Some(key));
         }
@@ -658,6 +696,58 @@ impl TrustStore {
             PairState::Revoked if !latest.peer_confirmed => Some("check"),
             _ => None,
         }
+    }
+
+    /// Build 76 review (B76-03): the share grant the iPhone is given with "approved", proven by its key.
+    /// A pairing approved before grants existed gets one now. None unless approved here.
+    pub fn share_grant(&mut self, pairing_id: &str, key: &str) -> Option<String> {
+        let i = self.proven(pairing_id, key)?;
+        if self.devices[i].state != PairState::Approved {
+            return None;
+        }
+        if self.devices[i].grant.is_none() {
+            let made = new_grant()?;
+            self.devices[i].grant = Some(made);
+            if self.save().is_err() {
+                // Fail closed: a grant that isn't kept would stop working after a restart.
+                self.devices[i].grant = None;
+                return None;
+            }
+        }
+        self.devices[i].grant.clone()
+    }
+
+    /// Build 76 review (B76-03): the approved, connected pairing that `presented` is the share grant of.
+    /// Every grant is compared, in constant time, so the answer takes as long whichever one matches.
+    pub fn grant_owner(&self, presented: &str) -> Option<GrantOwner> {
+        let presented = presented.trim();
+        let mut owner = None;
+        for d in &self.devices {
+            let Some(g) = d.grant.as_deref() else { continue };
+            if constant_time_eq(g.as_bytes(), presented.as_bytes()) && d.state == PairState::Approved && !d.paused {
+                owner = Some(GrantOwner { pairing_id: d.pairing_id.clone(), phone_id: d.phone_id.clone() });
+            }
+        }
+        owner
+    }
+
+    /// Build 76 review (B76-03): true while `grant` still opens the share for this pairing (checked again
+    /// during long downloads and before an upload is published).
+    pub fn grant_live(&self, pairing_id: &str, grant: &str) -> bool {
+        self.grant_owner(grant).is_some_and(|o| o.pairing_id == pairing_id)
+    }
+
+    /// Build 76 review (B76-03): the iPhone with this id may use the cable to the share: its newest
+    /// pairing is approved and connected here.
+    pub fn approved_phone(&self, phone_id: &str) -> bool {
+        self.devices.iter().rev().find(|d| d.phone_id == phone_id)
+            .is_some_and(|d| d.state == PairState::Approved && !d.paused)
+    }
+
+    /// Build 76 review (B76-03): this iPhone's newest pairing was revoked or is disconnected here.
+    pub fn phone_shut_out(&self, phone_id: &str) -> bool {
+        self.devices.iter().rev().find(|d| d.phone_id == phone_id)
+            .is_some_and(|d| d.state == PairState::Revoked || (d.state == PairState::Approved && d.paused))
     }
 
     pub fn phone_of(&self, pairing_id: &str) -> Option<String> {
@@ -1029,5 +1119,44 @@ mod tests {
         s.offer("pair-y-000000000000000000000001", "Q", "iPhone", &key('1')).unwrap();
         s.offer("pair-y-000000000000000000000002", "Q", "iPhone", &key('2')).unwrap();
         assert_eq!(s.list().iter().filter(|d| d.phone_id == "Q").count(), 1);
+    }
+
+    /// Build 76 review (B76-03): each approved pairing has its own share grant, kept protected across a
+    /// restart, never in the public list, and gone with Revoke; a paused pairing's grant stops working.
+    #[test]
+    fn b76_03_share_grants_are_per_pairing_saved_and_end_with_revoke() {
+        let dir = temp_dir("grants");
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut s = store(&dir, &fail);
+        s.offer(PID_A, "A", "iPhone", &key('a')).unwrap();
+        assert_eq!(s.share_grant(PID_A, &key('a')), None, "no grant before Approve");
+        s.approve(PID_A).unwrap();
+        s.offer(PID_B, "B", "iPhone", &key('b')).unwrap();
+        s.approve(PID_B).unwrap();
+        let ga = s.share_grant(PID_A, &key('a')).unwrap();
+        let gb = s.share_grant(PID_B, &key('b')).unwrap();
+        assert_ne!(ga, gb);
+        assert_eq!(s.share_grant(PID_A, &key('b')), None, "the key is the proof");
+        assert_eq!(s.share_grant(PID_A, &key('a')).as_deref(), Some(ga.as_str()), "the same grant each time");
+        assert_eq!(s.grant_owner(&ga).map(|o| o.phone_id), Some("A".to_string()));
+        assert!(s.approved_phone("A") && !s.phone_shut_out("A"));
+        let text = std::fs::read_to_string(dir.join(FILE_NAME)).unwrap();
+        assert!(!text.contains(&ga) && !text.contains(&gb), "{text}");
+
+        let mut again = store(&dir, &fail);
+        assert_eq!(again.share_grant(PID_A, &key('a')).as_deref(), Some(ga.as_str()), "kept across a restart");
+        again.set_paused(PID_B, true).unwrap();
+        assert!(again.grant_owner(&gb).is_none() && !again.grant_live(PID_B, &gb));
+        assert!(again.phone_shut_out("B"));
+        again.set_paused(PID_B, false).unwrap();
+        assert!(again.grant_live(PID_B, &gb));
+        again.revoke(PID_A).unwrap();
+        assert!(again.grant_owner(&ga).is_none() && !again.grant_live(PID_A, &ga));
+        assert!(again.phone_shut_out("A") && !again.approved_phone("A"));
+        let third = store(&dir, &fail);
+        assert!(third.grant_owner(&ga).is_none(), "revoked stays revoked after a restart");
+        assert!(third.grant_live(PID_B, &gb));
+        assert!(clean_grant(&ga).is_some() && clean_grant("not-a-grant").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

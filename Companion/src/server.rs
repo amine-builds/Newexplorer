@@ -109,7 +109,34 @@ pub struct ServerConfig {
     /// Build 75 (NX075-07): screen-size pictures for the iPhone viewer at `/_nx/v1/preview`, kept in a
     /// bounded cache. None where the PC can't make them (then the iPhone downloads the original).
     pub previews: Option<Arc<PreviewCache>>,
+    /// Build 76 review (B76-03): "Allow other WebDAV apps (shared password)". Off: the shared password
+    /// (`lan_token`) only reaches pairing; each NewExplorer iPhone uses its own grant. On: the shared
+    /// password opens the share too, for other WebDAV apps.
+    pub shared_password: Arc<AtomicBool>,
+    /// Build 76 review (B76-03): what the request being served may reach (set for each request).
+    pub gate: Gate,
 }
+
+/// Build 76 review (B76-03): what one request may reach, and on whose behalf.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Gate {
+    /// No password set (`--allow-anonymous`) or a user name and password set on the command line.
+    #[default]
+    Open,
+    /// The shared password while "Allow other WebDAV apps (shared password)" is on.
+    Shared,
+    /// One iPhone's own grant, given when this PC approved its pairing.
+    Grant { pairing_id: String, grant: String },
+    /// The cable session of an iPhone that isn't paired, while the Companion window is unlocked with
+    /// its PIN. Only over the cable (loopback).
+    UsbSession(String),
+    /// The shared password while the switch is off: pairing and the Companion's description only.
+    PairingOnly,
+}
+
+/// Build 76 review (B76-03): sent with a refusal so NewExplorer can say why: "pair" (pair this iPhone
+/// first) or "check" (this iPhone's grant no longer opens the share: ask `/_nx/v1/pairing`).
+pub const SHARE_HEADER: &str = "X-NX-Share";
 
 /// Build 75 (NX075-07): how a preview is made. Windows uses the Shell (`thumbs::preview_jpeg`); tests use
 /// their own. It reads the file and returns a JPEG whose longer edge is at most the size given.
@@ -199,6 +226,18 @@ impl PreviewCache {
 }
 
 impl ServerConfig {
+    /// Build 76 review (B76-03): true while the request's access still holds. Checked again during
+    /// long downloads and right before an upload or a PUT is published.
+    pub(crate) fn access_live(&self) -> bool {
+        match &self.gate {
+            Gate::Open => true,
+            Gate::Shared => self.shared_password.load(Ordering::Relaxed),
+            Gate::Grant { pairing_id, grant } => self.phone_tunnels.grant_live(pairing_id, grant),
+            Gate::UsbSession(grant) => self.phone_tunnels.usb_session_live(grant),
+            Gate::PairingOnly => false,
+        }
+    }
+
     pub fn current_root(&self) -> PathBuf {
         self.root.read().unwrap().clone()
     }
@@ -503,18 +542,23 @@ fn handle_connection(
             && requests_served < MAX_KEEPALIVE_REQUESTS
             && bytes_transferred.saturating_add(req_body_len) < MAX_KEEPALIVE_BYTES;
 
-        if !is_authorized(&head, &config.auth) {
+        let Some(gate) = authorize(&head, &config, from_loopback) else {
             // Drain small unauthenticated bodies or close connection cleanly.
             let www_auth = match &config.auth {
                 AuthMode::Token(_) => "Basic realm=\"NewExplorer Companion\", charset=\"UTF-8\"",
                 AuthMode::Basic { .. } => "Basic realm=\"NewExplorer Companion\", charset=\"UTF-8\"",
                 AuthMode::Anonymous => "",
             };
-            let extra = if www_auth.is_empty() {
+            let mut extra = if www_auth.is_empty() {
                 vec![]
             } else {
                 vec![("WWW-Authenticate", www_auth)]
             };
+            // B76-03: a grant this PC no longer accepts (revoked, disconnected or replaced): the iPhone
+            // asks `/_nx/v1/pairing` how it stands.
+            if presented_secrets(&head).iter().any(|g| crate::trust::clean_grant(g).is_some()) {
+                extra.push((SHARE_HEADER, "check"));
+            }
             let _ = write_simple_response(
                 &mut writer,
                 401,
@@ -525,7 +569,7 @@ fn handle_connection(
                 &extra,
             );
             break;
-        }
+        };
 
         if let Some(ip) = peer_ip.filter(|_| !from_loopback) {
             config.phone_tunnels.visited(ip);
@@ -571,7 +615,18 @@ fn handle_connection(
             let key = phone_tunnel::clean_key(head.header("x-nx-phone-key"));
             let (code, reason, body) = match (pairing, key) {
                 (Some(pairing), Some(key)) if head.path == "/_nx/v1/pairing" => {
-                    pairing_answer(Ok(config.phone_tunnels.pairing_status(&pairing, &key)))
+                    let view = config.phone_tunnels.pairing_status(&pairing, &key);
+                    // B76-03: an approved iPhone is given its own grant to the share, with its key as
+                    // proof, over HTTPS or the cable only (plain Wi-Fi is refused above).
+                    let grant = matches!(view, crate::trust::PeerView::Approved { .. })
+                        .then(|| config.phone_tunnels.share_grant(&pairing, &key))
+                        .flatten();
+                    let (code, reason, mut body) = pairing_answer(Ok(view));
+                    if let (Some(grant), Ok(mut json)) = (grant, serde_json::from_str::<serde_json::Value>(&body)) {
+                        json["share_grant"] = serde_json::Value::String(grant);
+                        body = json.to_string();
+                    }
+                    (code, reason, body)
                 }
                 (Some(pairing), Some(key)) if head.method == "POST" => {
                     if config.phone_tunnels.phone_revoked(&pairing, &key) {
@@ -637,12 +692,29 @@ fn handle_connection(
             return Ok(());
         }
 
+        // B76-03: with the shared password and the switch off, only the Companion's description is
+        // served; the share needs this iPhone's own grant (pair it first) or the switch on.
+        let described = head.method == "OPTIONS" || (head.method == "GET" && head.path == "/_nx/v1/caps");
+        if gate == Gate::PairingOnly && !described {
+            let _ = write_simple_response(
+                &mut writer,
+                403,
+                "Forbidden",
+                "text/plain; charset=utf-8",
+                b"Pair this iPhone with the PC first (Trust this PC in NewExplorer). Other WebDAV apps need \"Allow other WebDAV apps (shared password)\" on in NewExplorer Companion.",
+                false,
+                &[(SHARE_HEADER, "pair")],
+            );
+            break;
+        }
+        let request_config = ServerConfig { gate, ..(*config).clone() };
+
         let started = std::time::Instant::now();
         let (cont, payload_bytes) = match dispatch_request(
             &head,
             &mut reader,
             &mut writer,
-            &config,
+            &request_config,
             &uploads,
             keep_alive,
             from_loopback,
@@ -678,6 +750,54 @@ fn pairing_answer(view: Result<crate::trust::PeerView, crate::trust::TrustError>
         Ok(PeerView::Unknown) => (404, "Not Found", serde_json::json!({"state": "unknown"}).to_string()),
         Err(TrustError::Full) => (507, "Insufficient Storage", "Too many devices are listed on the PC.".to_string()),
         Err(_) => (500, "Internal Server Error", "The PC couldn't save this pairing.".to_string()),
+    }
+}
+
+/// Build 76 review (B76-03): the secrets a request presents: a bearer token, a Basic password or
+/// `X-NewExplorer-Token`.
+fn presented_secrets(head: &HttpRequestHead) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(auth) = head.header("authorization") {
+        if let Some(bearer) = strip_prefix_ignore_ascii_case(auth.trim(), "bearer ") {
+            out.push(bearer.trim().to_string());
+        }
+        if let Some(b64) = strip_prefix_ignore_ascii_case(auth.trim(), "basic ") {
+            if let Some(pair) = base64_decode(b64.trim()).and_then(|d| String::from_utf8(d).ok()) {
+                if let Some((_user, pass)) = pair.split_once(':') {
+                    out.push(pass.to_string());
+                }
+            }
+        }
+    }
+    if let Some(hdr) = head.header("x-newexplorer-token") {
+        out.push(hdr.trim().to_string());
+    }
+    out
+}
+
+/// Build 76 review (B76-03): what this request may reach, or None (401). An iPhone's own grant opens
+/// the share while its pairing is approved and connected; the cable session's grant only over the
+/// cable; the shared password only pairing, unless "Allow other WebDAV apps (shared password)" is on.
+fn authorize(head: &HttpRequestHead, config: &ServerConfig, from_loopback: bool) -> Option<Gate> {
+    match &config.auth {
+        AuthMode::Anonymous => Some(Gate::Open),
+        AuthMode::Basic { .. } => is_authorized(head, &config.auth).then_some(Gate::Open),
+        AuthMode::Token(expected) => {
+            let given = presented_secrets(head);
+            for g in &given {
+                if let Some(owner) = config.phone_tunnels.grant_owner(g) {
+                    return Some(Gate::Grant { pairing_id: owner.pairing_id, grant: g.clone() });
+                }
+            }
+            if from_loopback {
+                if let Some(g) = given.iter().find(|g| config.phone_tunnels.usb_session_live(g)) {
+                    return Some(Gate::UsbSession(g.clone()));
+                }
+            }
+            given.iter().any(|g| token_matches(g, expected)).then(|| {
+                if config.shared_password.load(Ordering::Relaxed) { Gate::Shared } else { Gate::PairingOnly }
+            })
+        }
     }
 }
 
@@ -1397,7 +1517,8 @@ fn handle_fast_api(
             let op = head.header("x-nx-operation").unwrap_or("");
             let timer=std::time::Instant::now();
             crate::nxlog::event("commit_hash",op,serde_json::json!({}));
-            let result=uploads.commit_upload(id, want_sha.as_deref());
+            // B76-03: published only while the sender's access still holds.
+            let result=uploads.commit_upload_if(id, want_sha.as_deref(), &|| config.access_live());
             crate::nxlog::event(if result.is_ok() {"committed"} else {"commit_failed"},op,
                 serde_json::json!({"ms":timer.elapsed().as_millis() as u64,"bytes":result.as_ref().ok().map(|r|r.0)}));
             match result {
@@ -1963,7 +2084,14 @@ fn handle_get_or_head(
 
     let mut buf = vec![0u8; 256 * 1024];
     let mut remaining = length;
+    let mut pieces: u32 = 0;
     while remaining > 0 {
+        // Build 76 review (B76-03): a revocation or Disconnect ends a download in progress (every 4 MiB).
+        pieces = pieces.wrapping_add(1);
+        if pieces % 16 == 0 && !config.access_live() {
+            crate::nxlog::event("access_withdrawn", head.header("x-nx-operation").unwrap_or(""), serde_json::json!({"sent": length - remaining}));
+            return Ok((false, length.saturating_sub(remaining)));
+        }
         let to_read = (remaining as usize).min(buf.len());
         let n = file.read(&mut buf[..to_read])?;
         if n == 0 {
@@ -2100,6 +2228,12 @@ fn handle_webdav_put(
         }
     }
 
+    // Build 76 review (B76-03): a revocation or Disconnect during the upload leaves nothing published.
+    if !config.access_live() {
+        let _ = fs::remove_file(&staged);
+        write_fs_error(writer, FsError::Forbidden(crate::fs_ops::WITHDRAWN.to_string()), false)?;
+        return Ok((false, written));
+    }
     if let Err(e) = publish_file(&staged, &target_path, overwrite && existed) {
         let _ = fs::remove_file(&staged);
         write_fs_error(writer, e, keep_alive)?;
@@ -2252,6 +2386,8 @@ mod tests {
             phone_tunnels: Default::default(),
             peer_id: String::new(),
             previews: None,
+            shared_password: Arc::new(AtomicBool::new(true)),
+            gate: Gate::Open,
         };
         let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap().with_connection_limit(1);
         let addr = server.local_addr();
@@ -2325,6 +2461,8 @@ mod tests {
             phone_tunnels: Default::default(),
             peer_id: peer_id.to_string(),
             previews: None,
+            shared_password: Arc::new(AtomicBool::new(true)),
+            gate: Gate::Open,
         };
         let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap();
         let addr = server.local_addr();
@@ -2367,6 +2505,8 @@ mod tests {
             phone_tunnels: Default::default(),
             peer_id: String::new(),
             previews: Some(Arc::new(PreviewCache::new(PREVIEW_CACHE_BYTES, b75_fake_preview))),
+            shared_password: Arc::new(AtomicBool::new(true)),
+            gate: Gate::Open,
         };
         let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap();
         let addr = server.local_addr();
@@ -2561,6 +2701,8 @@ mod tests {
             phone_tunnels: Default::default(),
             peer_id: String::new(),
             previews: None,
+            shared_password: Arc::new(AtomicBool::new(true)),
+            gate: Gate::Open,
         };
         let server = CompanionServer::bind(bind, cfg).unwrap();
         let addr = server.local_addr();
@@ -2676,6 +2818,8 @@ mod tests {
                 phone_tunnels: tunnels.clone(),
                 peer_id: String::new(),
                 previews: None,
+                shared_password: Arc::new(AtomicBool::new(true)),
+                gate: Gate::Open,
             },
         )
         .unwrap();
@@ -3597,5 +3741,212 @@ mod tests {
         shutdown.store(true, Ordering::Relaxed);
         let _ = TcpStream::connect(addr);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Build 76 review (B76-03): a server with the Wi-Fi password `LANPASS`, HTTPS, the trust store in
+    /// memory and "Allow other WebDAV apps (shared password)" as given.
+    fn start_gated_server(shared: bool) -> (PathBuf, SocketAddr, Arc<AtomicBool>, SharedPhoneTunnels, Arc<AtomicBool>, String, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("nx-gate-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let tls_dir = std::env::temp_dir().join(format!("nx-gate-tls-{}", generate_hex_id().unwrap()));
+        let tls = Arc::new(CompanionTls::load_or_create(&tls_dir).unwrap());
+        let fingerprint = tls.fingerprint().to_string();
+        let tunnels: SharedPhoneTunnels = Default::default();
+        tunnels.use_trust_in_memory(&fingerprint);
+        let switch = Arc::new(AtomicBool::new(shared));
+        let cfg = ServerConfig {
+            phone_transfers: Default::default(),
+            root: Arc::new(RwLock::new(dir.clone())),
+            hostname: "test-pc".to_string(),
+            auth: AuthMode::Token("LANPASS".to_string()),
+            fast_extensions: true,
+            max_streams: 4,
+            lan_enabled: Arc::new(AtomicBool::new(true)),
+            thumbnails: false,
+            self_update: None,
+            tls: Some(tls),
+            phone_tunnels: tunnels.clone(),
+            peer_id: String::new(),
+            previews: None,
+            shared_password: switch.clone(),
+            gate: Gate::Open,
+        };
+        let server = CompanionServer::bind("0.0.0.0:0", cfg).unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], server.local_addr().port()));
+        let flag = server.shutdown_handle();
+        thread::spawn(move || {
+            let _ = server.serve();
+        });
+        (dir, addr, flag, tunnels, switch, fingerprint, tls_dir)
+    }
+
+    /// Pairs a phone named "iPhone" with this id and key, approves it on the PC and returns its grant.
+    fn pair_and_approve(addr: SocketAddr, tunnels: &SharedPhoneTunnels, phone_id: &str, key: &str, pairing: &str) -> String {
+        let lan = ("Authorization", "Bearer LANPASS");
+        let (code, _, _) = raw_request(addr, "POST", "/_nx/v1/phone-key", &[lan,
+            ("X-NX-Phone-Id", phone_id), ("X-NX-Phone-Name", "iPhone"), ("X-NX-Phone-Version", "2.0.76"),
+            ("X-NX-Phone-Key", key), ("X-NX-Pairing-Id", pairing)], b"");
+        assert_eq!(code, 200);
+        // Before Approve there is no grant.
+        let (_, _, body) = raw_request(addr, "GET", "/_nx/v1/pairing", &[lan, ("X-NX-Phone-Key", key), ("X-NX-Pairing-Id", pairing)], b"");
+        assert!(!String::from_utf8_lossy(&body).contains("share_grant"));
+        tunnels.change_trust("approve", pairing).unwrap();
+        let (code, _, body) = raw_request(addr, "GET", "/_nx/v1/pairing", &[lan, ("X-NX-Phone-Key", key), ("X-NX-Pairing-Id", pairing)], b"");
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let grant = v["share_grant"].as_str().expect("approved: grant given").to_string();
+        assert!(crate::trust::clean_grant(&grant).is_some());
+        // Another key for the same pairing gets nothing.
+        let other = "z".repeat(43);
+        let (_, _, body) = raw_request(addr, "GET", "/_nx/v1/pairing", &[lan, ("X-NX-Phone-Key", &other), ("X-NX-Pairing-Id", pairing)], b"");
+        assert!(!String::from_utf8_lossy(&body).contains(&grant));
+        grant
+    }
+
+    fn tls_status(addr: SocketAddr, fingerprint: &str, method: &str, path: &str, bearer: &str) -> String {
+        let req = format!("{method} {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {bearer}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let answer = tls_request(addr, fingerprint, req.as_bytes()).unwrap();
+        answer.lines().next().unwrap_or("").to_string()
+    }
+
+    /// Build 76 review (B76-03): two iPhones with the same name each get their own grant. Revoking one
+    /// ends its every way into the share, over the cable (plain loopback) and HTTPS, and nothing else;
+    /// the shared Wi-Fi password only lets an iPhone pair while "Allow other WebDAV apps" is off.
+    #[test]
+    fn b76_03_revoking_one_iphone_ends_its_share_access_only() {
+        let (dir, addr, shutdown, tunnels, switch, fp, tls_dir) = start_gated_server(false);
+        fs::write(dir.join("doc.txt"), b"hello").unwrap();
+        let grant_a = pair_and_approve(addr, &tunnels, "PHONE-A", &"a".repeat(43), "pair-a-000000000000000000000001");
+        let grant_b = pair_and_approve(addr, &tunnels, "PHONE-B", &"b".repeat(43), "pair-b-000000000000000000000001");
+        assert_ne!(grant_a, grant_b);
+        let ba = format!("Bearer {grant_a}");
+        let bb = format!("Bearer {grant_b}");
+        let a = ("Authorization", ba.as_str());
+        let b = ("Authorization", bb.as_str());
+
+        // Each grant opens the share.
+        assert_eq!(raw_request(addr, "GET", "/doc.txt", &[a], b"").0, 200);
+        assert_eq!(raw_request(addr, "PUT", "/a.txt", &[a], b"from A").0, 201);
+        assert_eq!(raw_request(addr, "MKCOL", "/folder-a", &[a], b"").0, 201);
+        assert_eq!(raw_request(addr, "GET", "/doc.txt", &[b], b"").0, 200);
+        assert!(tls_status(addr, &fp, "GET", "/doc.txt", &grant_a).contains(" 200 "));
+
+        // The shared password with the switch off: pairing and the description only.
+        let lan = ("Authorization", "Bearer LANPASS");
+        let (code, hdrs, _) = raw_request(addr, "GET", "/doc.txt", &[lan], b"");
+        assert_eq!(code, 403);
+        assert!(hdrs.contains("X-NX-Share: pair"), "{hdrs}");
+        assert_eq!(raw_request(addr, "PUT", "/x.txt", &[lan], b"x").0, 403);
+        assert_eq!(raw_request(addr, "POST", "/_nx/v1/bench/open", &[lan], br#"{"direction":"send","bytes":10000}"#).0, 403);
+        assert_eq!(raw_request(addr, "OPTIONS", "/", &[lan], b"").0, 200);
+        assert_eq!(raw_request(addr, "GET", "/_nx/v1/caps", &[lan], b"").0, 200);
+        assert!(!dir.join("x.txt").exists());
+        // Switched on in the Companion window: other WebDAV apps work with it again.
+        switch.store(true, Ordering::SeqCst);
+        assert_eq!(raw_request(addr, "GET", "/doc.txt", &[lan], b"").0, 200);
+        switch.store(false, Ordering::SeqCst);
+
+        // Revoke A on the PC.
+        tunnels.change_trust("revoke", "pair-a-000000000000000000000001").unwrap();
+        for (method, path, body) in [
+            ("GET", "/doc.txt", &b""[..]),
+            ("PUT", "/a2.txt", &b"late"[..]),
+            ("DELETE", "/a.txt", &b""[..]),
+            ("MKCOL", "/folder-a2", &b""[..]),
+            ("PROPFIND", "/", &b""[..]),
+            ("POST", "/_nx/v1/upload/init", &br#"{"path":"/u.bin","size":10}"#[..]),
+            ("POST", "/_nx/v1/bench/open", &br#"{"direction":"send","bytes":10000}"#[..]),
+        ] {
+            let (code, hdrs, _) = raw_request(addr, method, path, &[a], body);
+            assert_eq!(code, 401, "{method} {path} after revoke");
+            assert!(hdrs.contains("X-NX-Share: check"), "{hdrs}");
+            assert!(tls_status(addr, &fp, method, path, &grant_a).contains(" 401 "), "{method} {path} over HTTPS");
+        }
+        assert!(dir.join("a.txt").exists() && !dir.join("a2.txt").exists() && !dir.join("folder-a2").exists());
+        // B is untouched.
+        assert_eq!(raw_request(addr, "GET", "/doc.txt", &[b], b"").0, 200);
+        assert!(tls_status(addr, &fp, "GET", "/doc.txt", &grant_b).contains(" 200 "));
+        // A, paired again later, gets a new grant; the old one stays dead.
+        let grant_a2 = pair_and_approve(addr, &tunnels, "PHONE-A", &"c".repeat(43), "pair-a-000000000000000000000002");
+        assert_ne!(grant_a2, grant_a);
+        assert_eq!(raw_request(addr, "GET", "/doc.txt", &[a], b"").0, 401);
+        // Disconnect (pause) ends it too, Connect brings it back.
+        tunnels.change_trust("disconnect", "pair-b-000000000000000000000001").unwrap();
+        assert_eq!(raw_request(addr, "GET", "/doc.txt", &[b], b"").0, 401);
+        tunnels.change_trust("connect", "pair-b-000000000000000000000001").unwrap();
+        assert_eq!(raw_request(addr, "GET", "/doc.txt", &[b], b"").0, 200);
+
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(addr);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&tls_dir);
+    }
+
+    /// Build 76 review (B76-03): a download that started before Revoke stops within a few MiB.
+    #[test]
+    fn b76_03_a_download_stops_when_its_iphone_is_revoked() {
+        let (dir, addr, shutdown, tunnels, _switch, _fp, tls_dir) = start_gated_server(false);
+        let size: usize = 96 * 1024 * 1024;
+        fs::write(dir.join("big.bin"), vec![5u8; size]).unwrap();
+        let grant = pair_and_approve(addr, &tunnels, "PHONE-A", &"a".repeat(43), "pair-a-000000000000000000000001");
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        s.write_all(format!("GET /big.bin HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {grant}\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+        let mut first = vec![0u8; 1024 * 1024];
+        s.read_exact(&mut first).unwrap();
+        assert!(String::from_utf8_lossy(&first[..64]).starts_with("HTTP/1.1 200"));
+        tunnels.change_trust("revoke", "pair-a-000000000000000000000001").unwrap();
+        let mut rest = Vec::new();
+        let _ = s.read_to_end(&mut rest);
+        let got = first.len() + rest.len();
+        assert!(got < size / 2, "stopped early, got {got} of {size}");
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(addr);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&tls_dir);
+    }
+
+    /// Build 76 review (B76-03): an iPhone that isn't paired reaches the share over the cable only while
+    /// the Companion window is unlocked with its PIN, and only from loopback (the cable).
+    #[test]
+    fn b76_03_cable_session_needs_the_pin_and_the_cable() {
+        let (dir, addr, shutdown, tunnels, _switch, fp, tls_dir) = start_gated_server(false);
+        fs::write(dir.join("doc.txt"), b"hello").unwrap();
+        // On the cable but the window isn't unlocked: no session.
+        assert_eq!(tunnels.sync_usb_session(Some("PHONE-C")), None);
+        tunnels.set_usb_unlocked(Some("PHONE-C".to_string()));
+        // Unlocked for another phone than the one on the cable: none either.
+        assert_eq!(tunnels.sync_usb_session(Some("PHONE-D")), None);
+        let session = tunnels.sync_usb_session(Some("PHONE-C")).expect("session while unlocked");
+        assert_eq!(tunnels.sync_usb_session(Some("PHONE-C")).as_deref(), Some(session.as_str()), "kept while true");
+        let bearer = format!("Bearer {session}");
+        assert_eq!(raw_request(addr, "GET", "/doc.txt", &[("Authorization", bearer.as_str())], b"").0, 200);
+        if let Some(ip) = network_ip() {
+            // Not over Wi-Fi, even over HTTPS.
+            let wifi = SocketAddr::new(ip, addr.port());
+            assert!(tls_status(wifi, &fp, "GET", "/doc.txt", &session).contains(" 401 "));
+        }
+        // Unplugged: it ends, and plugging in again makes a new one.
+        assert_eq!(tunnels.sync_usb_session(None), None);
+        assert_eq!(raw_request(addr, "GET", "/doc.txt", &[("Authorization", bearer.as_str())], b"").0, 401);
+        let again = tunnels.sync_usb_session(Some("PHONE-C")).unwrap();
+        assert_ne!(again, session);
+        // PIN cleared: it ends at once.
+        tunnels.set_usb_unlocked(None);
+        let bearer = format!("Bearer {again}");
+        assert_eq!(raw_request(addr, "GET", "/doc.txt", &[("Authorization", bearer.as_str())], b"").0, 401);
+        // A paired iPhone uses its own grant, never a cable session.
+        let grant = pair_and_approve(addr, &tunnels, "PHONE-C", &"c".repeat(43), "pair-c-000000000000000000000001");
+        tunnels.set_usb_unlocked(Some("PHONE-C".to_string()));
+        assert_eq!(tunnels.sync_usb_session(Some("PHONE-C")), None);
+        let bearer = format!("Bearer {grant}");
+        assert_eq!(raw_request(addr, "GET", "/doc.txt", &[("Authorization", bearer.as_str())], b"").0, 200);
+        // Revoked here: no cable session for it either.
+        tunnels.change_trust("revoke", "pair-c-000000000000000000000001").unwrap();
+        assert_eq!(tunnels.sync_usb_session(Some("PHONE-C")), None);
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(addr);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&tls_dir);
     }
 }

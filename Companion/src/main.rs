@@ -293,6 +293,8 @@ fn main() {
             lan_token: token
                 .clone()
                 .unwrap_or_else(|| generate_pairing_token().unwrap_or_else(|_| "NEWEXPLORER".into())),
+            // Command-line servers (CI tests, scripts) are run with a password chosen for them.
+            allow_shared_webdav: true,
         }
     };
 
@@ -361,6 +363,9 @@ fn main() {
     let shared_root = Arc::new(RwLock::new(canonical.clone()));
     // "Share over Wi-Fi" from the saved settings; command-line servers always share.
     let lan_enabled = Arc::new(AtomicBool::new(!gui_tray_mode || app_cfg.lan_enabled));
+    // Build 76 review (B76-03): "Allow other WebDAV apps (shared password)", off unless turned on in the
+    // Companion window. Command-line servers are started with their password on purpose and keep it.
+    let shared_password = Arc::new(AtomicBool::new(!gui_tray_mode || app_cfg.allow_shared_webdav));
     let self_update_target = match update_test_target {
         Some(path) => Some(SelfUpdateTarget {
             exe_path: path,
@@ -396,6 +401,8 @@ fn main() {
         // Build 75 (NX075-07): screen-size pictures for the iPhone viewer, where the Shell can make them.
         previews: thumbs::supported()
             .then(|| Arc::new(server::PreviewCache::new(server::PREVIEW_CACHE_BYTES, thumbs::preview_jpeg))),
+        shared_password: shared_password.clone(),
+        gate: server::Gate::Open,
     };
 
     let dav_port = port.unwrap_or(app_cfg.lan_port);
@@ -475,6 +482,7 @@ fn main() {
             lan_token: reverse_token.clone(),
             lan_fingerprint: lan_fingerprint.clone(),
             lan_enabled: lan_enabled.clone(),
+            shared_password: shared_password.clone(),
             phone_tunnels: phone_tunnels.clone(),
         };
         match UsbBridge::start(&ui_bind, bridge_cfg) {

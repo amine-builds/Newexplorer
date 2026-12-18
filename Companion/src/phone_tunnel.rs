@@ -104,6 +104,18 @@ pub struct PhoneTunnels {
     visitors: Mutex<HashMap<IpAddr, Instant>>,
     /// Build 76 (NX076-09): the iPhones this PC trusts, approved on both sides.
     trust: Mutex<TrustStore>,
+    /// Build 76 review (B76-03): the grant for one cable session of an iPhone that isn't paired, made
+    /// only while the Companion window is unlocked with that iPhone's PIN. It works only over the cable
+    /// and ends when the PIN is cleared, the iPhone leaves the cable or another one is plugged in.
+    usb_session: Mutex<Option<UsbSession>>,
+    /// Build 76 review (B76-03): the iPhone whose PIN the Companion window was unlocked with over the cable.
+    usb_unlocked: Mutex<Option<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct UsbSession {
+    phone_id: String,
+    grant: String,
 }
 
 /// How long after its last request a device still shows as browsing this PC over Wi-Fi.
@@ -194,6 +206,73 @@ impl PhoneTunnels {
         }
         crate::nxlog::log(&format!("Trusted devices: {action} {}", if out.is_ok() { "done" } else { "failed" }));
         out
+    }
+
+    /// Build 76 review (B76-03): the share grant given with "approved" (`/_nx/v1/pairing`).
+    pub fn share_grant(&self, pairing_id: &str, key: &str) -> Option<String> {
+        self.trust().share_grant(pairing_id, key)
+    }
+
+    /// Build 76 review (B76-03): the approved, connected pairing whose share grant this is.
+    pub fn grant_owner(&self, presented: &str) -> Option<crate::trust::GrantOwner> {
+        crate::trust::clean_grant(presented)?;
+        self.trust().grant_owner(presented)
+    }
+
+    /// Build 76 review (B76-03): true while this grant still opens the share for its pairing.
+    pub fn grant_live(&self, pairing_id: &str, grant: &str) -> bool {
+        self.trust().grant_live(pairing_id, grant)
+    }
+
+    /// Build 76 review (B76-03): keeps the cable session's grant in step with the Companion window. With
+    /// `phone` (an iPhone on the cable, not paired here, while the window is unlocked with its PIN) the
+    /// same grant is kept for as long as that stays true; anything else ends it. Returns the grant.
+    pub fn sync_usb_session(&self, phone: Option<&str>) -> Option<String> {
+        let unlocked = self.usb_unlocked.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let mut slot = self.usb_session.lock().unwrap_or_else(|p| p.into_inner());
+        // A paired iPhone uses its own grant; one revoked or disconnected here gets no cable session.
+        let wanted = phone.filter(|id| {
+            let t = self.trust();
+            !id.is_empty() && unlocked.as_deref() == Some(*id) && !t.approved_phone(id) && !t.phone_shut_out(id)
+        });
+        match (wanted, slot.as_ref()) {
+            (None, _) => {
+                *slot = None;
+                None
+            }
+            (Some(id), Some(s)) if s.phone_id == id => Some(s.grant.clone()),
+            (Some(id), _) => {
+                let mut raw = [0u8; 32];
+                *slot = crate::crypto::fill_random(&mut raw)
+                    .ok()
+                    .map(|_| UsbSession { phone_id: id.to_string(), grant: crate::crypto::to_hex(&raw) });
+                slot.as_ref().map(|s| s.grant.clone())
+            }
+        }
+    }
+
+    /// Build 76 review (B76-03): the Companion window was unlocked with the PIN of `phone` on the cable,
+    /// or the PIN was cleared (`None`). The cable session follows at the next `sync_usb_session`.
+    pub fn set_usb_unlocked(&self, phone: Option<String>) {
+        *self.usb_unlocked.lock().unwrap_or_else(|p| p.into_inner()) = phone;
+        if self.usb_unlocked.lock().unwrap_or_else(|p| p.into_inner()).is_none() {
+            *self.usb_session.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+
+    /// Build 76 review (B76-03): the cable session's grant now, if there is one.
+    pub fn usb_session_grant(&self) -> Option<String> {
+        self.usb_session.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|s| s.grant.clone())
+    }
+
+    /// Build 76 review (B76-03): true when `presented` is the cable session's grant now.
+    pub fn usb_session_live(&self, presented: &str) -> bool {
+        let presented = presented.trim();
+        self.usb_session
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|s| crate::crypto::constant_time_eq(s.grant.as_bytes(), presented.as_bytes()))
     }
 
     /// The trusted devices, for the Companion window. Never holds a key.

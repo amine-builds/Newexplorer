@@ -9,7 +9,7 @@
 //!
 //! Direction 2 (iPhone -> Laptop):
 //!   - Maintains a hot pool of standby USB connections to iPhone reverse port 27890.
-//!   - Sends `NX-REV 1 <hostname_b64> <token>\r\n`; when iPhone sends trigger byte `0x01`,
+//!   - Sends `NX-REV 2 <hostname_b64> <token> <fingerprint or -> <cable session or ->\r\n`; when iPhone sends trigger byte `0x01`,
 //!     connects to our local Fast Companion WebDAV server and splices TCP bytes bidirectionally.
 
 use std::collections::HashMap;
@@ -124,6 +124,9 @@ pub struct UsbBridgeConfig {
     pub lan_fingerprint: String,
     /// "Share over Wi-Fi", shared with the Fast Companion server (see `ServerConfig::lan_enabled`).
     pub lan_enabled: Arc<AtomicBool>,
+    /// Build 76 review (B76-03): "Allow other WebDAV apps (shared password)", shared with the server
+    /// (see `ServerConfig::shared_password`). Off: the Wi-Fi password only lets an iPhone pair.
+    pub shared_password: Arc<AtomicBool>,
     /// Connections the iPhone left at the Wi-Fi server ("Let my PC browse over Wi-Fi").
     pub phone_tunnels: SharedPhoneTunnels,
 }
@@ -739,6 +742,10 @@ fn usb_watcher_loop(
         } else {
             next
         };
+        // Build 76 review (B76-03): a cable session for an iPhone that isn't paired lasts only while it
+        // stays on the cable and the window stays unlocked with its PIN.
+        let on_cable = (next.state == "connected" && next.link == "usb").then(|| next.phone.phone_id.clone()).flatten();
+        cfg.phone_tunnels.sync_usb_session(on_cable.as_deref());
         *status.write().unwrap() = next;
         thread::sleep(Duration::from_millis(poll_ms));
     }
@@ -779,8 +786,7 @@ fn reverse_worker_loop(
             continue;
         };
 
-        let host_b64 = base64_encode(cfg.hostname.as_bytes());
-        let greeting = format!("NX-REV 1 {host_b64} {}\r\n", cfg.reverse_token);
+        let greeting = reverse_greeting(&cfg);
         if usb_stream.write_all(greeting.as_bytes()).is_err() || usb_stream.flush().is_err() {
             thread::sleep(Duration::from_millis(retry_ms));
             continue;
@@ -807,6 +813,11 @@ fn reverse_worker_loop(
                     if e.kind() == io::ErrorKind::WouldBlock
                         || e.kind() == io::ErrorKind::TimedOut =>
                 {
+                    // Build 76 review (B76-03): a cable session started or ended, so this waiting
+                    // connection carries an old greeting. Close it; the iPhone takes the new one.
+                    if reverse_greeting(&cfg) != greeting {
+                        break;
+                    }
                     continue;
                 }
                 Err(_) => break,
@@ -844,6 +855,17 @@ fn reverse_worker_loop(
             });
         }
     }
+}
+
+/// The first line on each reverse connection. Build 76 review (B76-03): `NX-REV 2 <pc name, base64>
+/// <Wi-Fi password> <certificate fingerprint or -> <cable session grant or ->`. The password alone only
+/// lets the iPhone pair; a paired iPhone uses its own grant for this fingerprint, and one that isn't
+/// paired uses the cable session made while the Companion window is unlocked with its PIN.
+fn reverse_greeting(cfg: &UsbBridgeConfig) -> String {
+    let host_b64 = base64_encode(cfg.hostname.as_bytes());
+    let fingerprint = if cfg.lan_fingerprint.is_empty() { "-".to_string() } else { cfg.lan_fingerprint.clone() };
+    let session = cfg.phone_tunnels.usb_session_grant().unwrap_or_else(|| "-".to_string());
+    format!("NX-REV 2 {host_b64} {} {fingerprint} {session}\r\n", cfg.reverse_token)
 }
 
 fn splice_usb_and_tcp(mut usb_r: UsbStream, mut tcp_w: TcpStream) {
@@ -1131,7 +1153,7 @@ fn handle_ui_connection(
             let root = strip_verbatim_prefix(&cfg.shared_root.read().unwrap());
             let rev = reverse_ready.load(Ordering::Relaxed);
             let body = format!(
-                "{{\"version\":{},\"iphone_version\":{},\"hostname\":{},\"usb_state\":{},\"usb_detail\":{},\"device_serial\":{},\"reverse_ready\":{},\"shared_root\":{},\"autostart\":{},\"lan_url\":{},\"lan_token\":{},\"lan_fingerprint\":{},\"lan_enabled\":{},\"pin_set\":{},\"link\":{},\"wifi_phones\":{},\"wifi_visitors\":[{}]}}",
+                "{{\"version\":{},\"iphone_version\":{},\"hostname\":{},\"usb_state\":{},\"usb_detail\":{},\"device_serial\":{},\"reverse_ready\":{},\"shared_root\":{},\"autostart\":{},\"lan_url\":{},\"lan_token\":{},\"lan_fingerprint\":{},\"lan_enabled\":{},\"allow_shared_webdav\":{},\"pin_set\":{},\"link\":{},\"wifi_phones\":{},\"wifi_visitors\":[{}]}}",
                 json_escape(COMPANION_VERSION),
                 st.iphone_version
                     .as_deref()
@@ -1151,6 +1173,7 @@ fn handle_ui_connection(
                 json_escape(&cfg.lan_token),
                 json_escape(&cfg.lan_fingerprint),
                 if cfg.lan_enabled.load(Ordering::Relaxed) { "true" } else { "false" },
+                if cfg.shared_password.load(Ordering::Relaxed) { "true" } else { "false" },
                 if ui.pin.read().unwrap().is_some() || connected_key(&cfg, &status).is_some() { "true" } else { "false" },
                 json_escape(st.link),
                 cfg.phone_tunnels.present_count(),
@@ -1268,6 +1291,15 @@ fn handle_ui_connection(
                     let _ = app.save(p);
                 }
             }
+            if let Some(JsonVal::Bool(allow)) = obj.get("allow_shared_webdav") {
+                // Build 76 review (B76-03): other WebDAV apps may use the Wi-Fi password only while on.
+                cfg.shared_password.store(*allow, Ordering::SeqCst);
+                let mut app = cfg.app_config.write().unwrap();
+                app.allow_shared_webdav = *allow;
+                if let Some(ref p) = cfg.config_path {
+                    let _ = app.save(p);
+                }
+            }
             if let Some(JsonVal::Bool(enable)) = obj.get("autostart") {
                 if let Err(e) = set_autostart_enabled(*enable) {
                     return write_resp(
@@ -1310,11 +1342,17 @@ fn handle_ui_connection(
                 Ok(_) => {
                     crate::nxlog::log(&format!("PIN check over {over}: accepted in {} ms", started.elapsed().as_millis()));
                     *ui.pin.write().unwrap() = Some(pin);
+                    let cable_phone = match device_id {
+                        IphoneLink::Usb(_) => status.read().unwrap_or_else(|p| p.into_inner()).phone.phone_id.clone(),
+                        IphoneLink::Wifi => None,
+                    };
+                    cfg.phone_tunnels.set_usb_unlocked(cable_phone);
                     write_resp(&mut writer, 200, "OK", "application/json; charset=utf-8", b"{\"ok\":true}", &[])
                 }
                 Err(e) if e.contains("HTTP 401") => {
                     crate::nxlog::log(&format!("PIN check over {over}: wrong PIN"));
                     *ui.pin.write().unwrap() = None;
+                    cfg.phone_tunnels.set_usb_unlocked(None);
                     write_resp(&mut writer, 401, "Unauthorized", "application/json; charset=utf-8", b"{\"ok\":false,\"error\":\"Wrong PIN\"}", &[])
                 }
                 Err(e) => {
@@ -1326,6 +1364,7 @@ fn handle_ui_connection(
         ("DELETE", "/_nx_ui/pin") => {
             let _ = read_small_body(&mut reader, &head);
             *ui.pin.write().unwrap() = None;
+            cfg.phone_tunnels.set_usb_unlocked(None);
             write_resp(&mut writer, 200, "OK", "application/json; charset=utf-8", b"{\"ok\":true}", &[])
         }
         ("GET", "/_nx_ui/trust") => {
@@ -1346,6 +1385,7 @@ fn handle_ui_connection(
                     if matches!(action, "revoke" | "disconnect") {
                         // The session ends with it: a PIN typed for this session is cleared too.
                         *ui.pin.write().unwrap() = None;
+                        cfg.phone_tunnels.set_usb_unlocked(None);
                     }
                     let body = trust_list_json(&cfg, &status);
                     write_resp(&mut writer, 200, "OK", "application/json; charset=utf-8", body.as_bytes(), &[])
@@ -1353,6 +1393,7 @@ fn handle_ui_connection(
                 Err(e) => {
                     if matches!(action, "revoke" | "disconnect") {
                         *ui.pin.write().unwrap() = None;
+                        cfg.phone_tunnels.set_usb_unlocked(None);
                     }
                     let body = serde_json::json!({ "ok": false, "error": e.message() }).to_string();
                     write_resp(&mut writer, 409, "Conflict", "application/json; charset=utf-8", body.as_bytes(), &[])
@@ -6177,6 +6218,8 @@ mod tests {
             phone_tunnels: phone_tunnels.clone(),
             peer_id: String::new(),
             previews: None,
+            shared_password: Arc::new(AtomicBool::new(true)),
+            gate: crate::server::Gate::Open,
         };
         let dav_srv = CompanionServer::bind("127.0.0.1:0", dav_cfg).unwrap();
         let dav_addr = dav_srv.local_addr();
@@ -6252,6 +6295,7 @@ mod tests {
         let app_cfg = Arc::new(RwLock::new(AppConfig {
             shared_root: dir.clone(),
             lan_enabled: true,
+            allow_shared_webdav: false,
             lan_port: dav_addr.port(),
             ui_port: 0,
             lan_token: "REVTOK".to_string(),
@@ -6275,6 +6319,7 @@ mod tests {
                 lan_token: "REVTOK".to_string(),
                 lan_fingerprint: String::new(),
                 lan_enabled: lan_switch.clone(),
+                shared_password: Arc::new(AtomicBool::new(true)),
                 phone_tunnels: phone_tunnels.clone(),
             },
         )
@@ -6296,8 +6341,9 @@ mod tests {
         let mut greet_reader = BufReader::new(rev_conn.try_clone().unwrap());
         let mut greeting = String::new();
         greet_reader.read_line(&mut greeting).unwrap();
-        assert!(greeting.starts_with("NX-REV 1 "));
-        assert!(greeting.trim_end().ends_with(" REVTOK"));
+        assert!(greeting.starts_with("NX-REV 2 "));
+        // B76-03: password, then no certificate and no cable session in this test.
+        assert!(greeting.trim_end().ends_with(" REVTOK - -"));
 
         // Trigger the reverse tunnel (0x01) and fetch /pc-file.txt over the spliced reverse pipe!
         rev_conn.write_all(&[0x01]).unwrap();
@@ -6318,7 +6364,7 @@ mod tests {
         let mut reader2 = BufReader::new(rev_conn2.try_clone().unwrap());
         let mut g2 = String::new();
         reader2.read_line(&mut g2).unwrap();
-        assert!(g2.starts_with("NX-REV 1 "));
+        assert!(g2.starts_with("NX-REV 2 "));
         rev_conn2.write_all(&[0x01]).unwrap();
         for i in 1..=crate::server::MAX_KEEPALIVE_REQUESTS {
             rev_conn2
@@ -6447,6 +6493,11 @@ mod tests {
         assert!(!lan_switch.load(Ordering::SeqCst));
         let (_, st_body) = http_call(ui_addr, "GET", "/_nx_ui/status", &[session], b"");
         assert!(String::from_utf8_lossy(&st_body).contains("\"lan_enabled\":false"));
+        // B76-03: "Allow other WebDAV apps (shared password)" is switched the same way.
+        let (code, _) = http_call(ui_addr, "POST", "/_nx_ui/config", &[session, ("Content-Type", "application/json")], br#"{"allow_shared_webdav":false}"#);
+        assert_eq!(code, 200);
+        let (_, st_body) = http_call(ui_addr, "GET", "/_nx_ui/status", &[session], b"");
+        assert!(String::from_utf8_lossy(&st_body).contains("\"allow_shared_webdav\":false"));
 
         // Verify /_nx_ui/health and /_nx_ui/status.
         assert!(is_existing_instance_running(ui_addr.port()));
@@ -6538,6 +6589,8 @@ mod tests {
                 phone_tunnels: phone_tunnels.clone(),
                 peer_id: String::new(),
                 previews: None,
+                shared_password: Arc::new(AtomicBool::new(true)),
+                gate: crate::server::Gate::Open,
             },
         )
         .unwrap();
@@ -6590,6 +6643,7 @@ mod tests {
                 app_config: Arc::new(RwLock::new(AppConfig {
                     shared_root: dir.clone(),
                     lan_enabled: true,
+                    allow_shared_webdav: false,
                     lan_port: dav_addr.port(),
                     ui_port: 0,
                     lan_token: "WIFITOK".to_string(),
@@ -6598,6 +6652,7 @@ mod tests {
                 lan_token: "WIFITOK".to_string(),
                 lan_fingerprint: String::new(),
                 lan_enabled: lan_switch,
+                shared_password: Arc::new(AtomicBool::new(true)),
                 phone_tunnels: phone_tunnels.clone(),
             },
         )

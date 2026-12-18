@@ -16,6 +16,8 @@ pub struct AppConfig {
     pub lan_port: u16,
     pub ui_port: u16,
     pub lan_token: String,
+    /// Build 76 review (B76-03): "Allow other WebDAV apps (shared password)". Off unless turned on.
+    pub allow_shared_webdav: bool,
 }
 
 impl AppConfig {
@@ -82,12 +84,15 @@ impl AppConfig {
                     Some(JsonVal::Str(s)) if !s.trim().is_empty() => s.clone(),
                     _ => generate_pairing_token().unwrap_or_else(|_| "NEWEXPLORER".to_string()),
                 };
+                // Build 76 review (B76-03): off unless it was turned on in the Companion window.
+                let allow_shared_webdav = matches!(obj.get("allow_shared_webdav"), Some(JsonVal::Bool(true)));
                 return Self {
                     shared_root: root,
                     lan_enabled,
                     lan_port,
                     ui_port,
                     lan_token,
+                    allow_shared_webdav,
                 };
             }
         }
@@ -97,6 +102,7 @@ impl AppConfig {
             lan_port: 8088,
             ui_port: 8089,
             lan_token: generate_pairing_token().unwrap_or_else(|_| "NEWEXPLORER".to_string()),
+            allow_shared_webdav: false,
         };
         let _ = cfg.save(path);
         cfg
@@ -110,12 +116,13 @@ impl AppConfig {
         }
         let clean_root = strip_verbatim_prefix(&self.shared_root);
         let json = format!(
-            "{{\n  \"shared_root\": {},\n  \"lan_enabled\": {},\n  \"lan_port\": {},\n  \"ui_port\": {},\n  \"lan_token\": {}\n}}\n",
+            "{{\n  \"shared_root\": {},\n  \"lan_enabled\": {},\n  \"lan_port\": {},\n  \"ui_port\": {},\n  \"lan_token\": {},\n  \"allow_shared_webdav\": {}\n}}\n",
             json_escape(&clean_root),
             if self.lan_enabled { "true" } else { "false" },
             self.lan_port,
             self.ui_port,
-            json_escape(&self.lan_token)
+            json_escape(&self.lan_token),
+            if self.allow_shared_webdav { "true" } else { "false" }
         );
         fs::write(path, json)
     }
@@ -360,12 +367,18 @@ mod tests {
             lan_port: 9088,
             ui_port: 9089,
             lan_token: "ABCD-1234-EFGH".to_string(),
+            allow_shared_webdav: true,
         };
         cfg.save(&cfg_file).unwrap();
 
         let loaded = AppConfig::load_or_create(&cfg_file);
         assert_eq!(loaded.shared_root, sub);
         assert!(!loaded.lan_enabled);
+        // B76-03: the switch is kept; a file without it (Build 75) reads as off.
+        assert!(loaded.allow_shared_webdav);
+        fs::write(&cfg_file, "{\"lan_token\":\"ABCD-1234-EFGH\"}").unwrap();
+        assert!(!AppConfig::load_or_create(&cfg_file).allow_shared_webdav);
+        cfg.save(&cfg_file).unwrap();
         assert_eq!(loaded.lan_port, 9088);
         assert_eq!(loaded.ui_port, 9089);
         assert_eq!(loaded.lan_token, "ABCD-1234-EFGH");

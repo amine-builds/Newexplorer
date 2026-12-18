@@ -14,6 +14,8 @@ use crate::crypto::{generate_hex_id, Sha256};
 pub const DEFAULT_UPLOAD_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 pub const MAX_UPLOAD_SESSIONS: usize = 64;
 const STALE_UPLOAD_TTL: Duration = Duration::from_secs(3600);
+/// Build 76 review (B76-03): why a commit or a download stopped after the sender's access was withdrawn.
+pub const WITHDRAWN: &str = "This iPhone's access to the PC was withdrawn. Nothing was published.";
 
 #[derive(Debug, Clone)]
 pub struct FsEntry {
@@ -975,7 +977,15 @@ impl UploadManager {
     /// from its receipt (when the digests agree), so a lost answer never writes the file twice.
     /// Build 75 review (FIX-03): an upload is always in exactly one of open, committing or ended (in that
     /// lock order), so `/status` never answers 404 in between and a stop during the commit is honoured.
+    #[cfg(test)]
     pub fn commit_upload(&self, id: &str, expected_sha256: Option<&str>) -> Result<(u64, String), FsError> {
+        self.commit_upload_if(id, expected_sha256, &|| true)
+    }
+
+    /// Build 76 review (B76-03): `commit_upload`, publishing only while `allowed()` holds (the sender's
+    /// access to the share was not withdrawn meanwhile). It is asked again right before the file is
+    /// published, after the long checksum, so a revocation that wins the race leaves nothing published.
+    pub fn commit_upload_if(&self, id: &str, expected_sha256: Option<&str>, allowed: &dyn Fn() -> bool) -> Result<(u64, String), FsError> {
         if let Some(answer) = self.answer_from_receipt(id, expected_sha256) {
             return answer;
         }
@@ -992,7 +1002,10 @@ impl UploadManager {
                 )));
             }
         }
-        match self.commit_upload_once(id, expected_sha256) {
+        if !allowed() {
+            return Err(FsError::Forbidden(WITHDRAWN.to_string()));
+        }
+        match self.commit_upload_once(id, expected_sha256, allowed) {
             // Another commit finished (or started) in between: answer as that one did.
             Err(FsError::NotFound(msg)) => match self.answer_from_receipt(id, expected_sha256) {
                 Some(answer) => answer,
@@ -1023,6 +1036,7 @@ impl UploadManager {
         &self,
         id: &str,
         expected_sha256: Option<&str>,
+        allowed: &dyn Fn() -> bool,
     ) -> Result<(u64, String), FsError> {
         let cancel = Arc::new(AtomicBool::new(false));
         // Lock order: sessions, then committing. The upload moves from one to the other with no gap.
@@ -1042,7 +1056,7 @@ impl UploadManager {
             fn drop(&mut self) { self.0.lock().unwrap_or_else(|p| p.into_inner()).remove(self.1); }
         }
         let _committing = Committing(&self.committing, id);
-        let result = self.publish_upload(&session, &cancel, expected_sha256);
+        let result = self.publish_upload(&session, &cancel, expected_sha256, allowed);
         // The receipt is written before the upload leaves `committing` (the guard drops after this).
         match &result {
             Ok((size, sha)) => self.remember_end(id, true, *size, Some(sha.clone())),
@@ -1056,6 +1070,7 @@ impl UploadManager {
         session: &UploadSession,
         cancel: &Arc<AtomicBool>,
         expected_sha256: Option<&str>,
+        allowed: &dyn Fn() -> bool,
     ) -> Result<(u64, String), FsError> {
         let stopped = || -> Result<(u64, String), FsError> {
             let _ = fs::remove_file(&session.staged_path);
@@ -1101,6 +1116,11 @@ impl UploadManager {
             }
         }
 
+        // Build 76 review (B76-03): asked again after the checksum, just before anything is published.
+        if !allowed() {
+            let _ = fs::remove_file(&session.staged_path);
+            return Err(FsError::Forbidden(WITHDRAWN.to_string()));
+        }
         if let Some(rev) = &session.expected_dest {
             if let Err(e) = check_dest_revision(&session.target_path, rev) {
                 let _ = fs::remove_file(&session.staged_path);
@@ -1628,6 +1648,38 @@ mod tests {
         fs::write(root.join("big.bin"), b"edited during upload").unwrap();
         assert!(matches!(mgr.commit_upload(&id, None), Err(FsError::DestinationChanged(_))));
         assert_eq!(fs::read(root.join("big.bin")).unwrap(), b"edited during upload");
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// Build 76 review (B76-03): an upload whose iPhone loses access publishes nothing, whether access
+    /// ends before the commit starts or while the file is being checked.
+    #[test]
+    fn b76_03_commit_after_access_ends_publishes_nothing() {
+        let tmp = std::env::temp_dir().join(format!("nx-b76-03-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(&tmp).unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+        let mgr = UploadManager::new();
+        let data = vec![9u8; 50_000];
+
+        let id = mgr.init_upload(&root, "/before.bin", data.len() as u64, true).unwrap();
+        mgr.write_chunk(&id, 0, 50_000, |sink| { sink(&data)?; Ok(50_000) }).unwrap();
+        assert!(matches!(mgr.commit_upload_if(&id, None, &|| false), Err(FsError::Forbidden(m)) if m == WITHDRAWN));
+        assert!(!root.join("before.bin").exists());
+
+        // Allowed when the commit starts, withdrawn by the time hashing ends.
+        let id = mgr.init_upload(&root, "/during.bin", data.len() as u64, true).unwrap();
+        mgr.write_chunk(&id, 0, 50_000, |sink| { sink(&data)?; Ok(50_000) }).unwrap();
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let allowed = || asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+        assert!(matches!(mgr.commit_upload_if(&id, None, &allowed), Err(FsError::Forbidden(_))));
+        assert!(asked.load(std::sync::atomic::Ordering::SeqCst) >= 2, "checked again after hashing");
+        assert!(!root.join("during.bin").exists());
+
+        // Still allowed: published as before.
+        let id = mgr.init_upload(&root, "/kept.bin", data.len() as u64, true).unwrap();
+        mgr.write_chunk(&id, 0, 50_000, |sink| { sink(&data)?; Ok(50_000) }).unwrap();
+        assert!(mgr.commit_upload_if(&id, None, &|| true).is_ok());
+        assert_eq!(fs::read(root.join("kept.bin")).unwrap(), data);
         fs::remove_dir_all(tmp).unwrap();
     }
 }
