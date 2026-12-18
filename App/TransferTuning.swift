@@ -19,6 +19,11 @@ enum NXTuneRoute: String, Codable, CaseIterable, Sendable {
 enum NXTuneWorkload: String, Codable, CaseIterable, Sendable {
     case one, batch
     var title: String { self == .one ? "One file" : "Several files" }
+
+    /// One file, or several files or a folder.
+    static func of(_ items: [Entry]) -> NXTuneWorkload {
+        items.count > 1 || items.contains(where: { $0.isFolder }) ? .batch : .one
+    }
 }
 
 /// The two iPhone engines that send a file in pieces. The raw values are the engine names of the timing
@@ -182,21 +187,41 @@ final class NXTuneStore: @unchecked Sendable {
         }
     }
 
-    /// Writes the change as one value, so a setting is never half saved.
+    /// Writes the change as one value, so a setting is never half saved. A change that throws writes nothing.
     @discardableResult
-    private func update(_ change: (inout Saved) -> Void) -> Saved {
-        lock.withLock {
+    private func update(_ change: (inout Saved) throws -> Void) rethrows -> Saved {
+        try lock.withLock {
             var saved = (defaults.data(forKey: Self.key)).flatMap { try? JSONDecoder().decode(Saved.self, from: $0) } ?? Saved()
-            change(&saved)
+            try change(&saved)
             if let data = try? JSONEncoder().encode(saved) { defaults.set(data, forKey: Self.key) }
             return saved
         }
     }
 
-    /// Turning Advanced off restores the Build 75 defaults.
+    /// B76-14 (Amine's decision): Advanced off makes every copy use the Build 75 values and keeps the saved
+    /// settings, which come back when Advanced is turned on again. Only Restore Build 75 defaults removes them.
     func setAdvanced(_ on: Bool) {
-        update { s in
-            if on { s.advanced = true } else { s = Saved() }
+        update { $0.advanced = on }
+    }
+
+    /// B76-06 (iPhone): applies a recommendation in one write: the setting in use for `scope` must still be
+    /// `baseline` (what the test compared against), then the profile is saved and Advanced turned on
+    /// together. A refusal changes nothing.
+    func applyAndEnable(_ profile: NXTuneProfile, baseline: NXTuneProfile, scope: NXTuneScope, limits: NXTuneLimits,
+                        source: String, peerBuild: Int?) throws {
+        guard NXTuneScope.validPeer(scope.peer) else { throw ExplorerError("This PC has no id to keep settings for.") }
+        if let why = limits.refusal(profile, workload: scope.workload) { throw ExplorerError(why) }
+        try update { s in
+            guard Self.pick(s, scope, limits: limits, peerBuild: peerBuild).profile == baseline else {
+                throw ExplorerError("The settings changed since the test. Run Auto optimize again.")
+            }
+            if profile.isDefault {
+                s.profiles.removeValue(forKey: scope.key)
+            } else {
+                s.profiles[scope.key] = Entry(profile: profile, source: source == "optimized" ? "optimized" : "manual",
+                                              peerBuild: peerBuild, appVersion: Self.appVersion)
+            }
+            s.advanced = true
         }
     }
 
@@ -225,9 +250,12 @@ final class NXTuneStore: @unchecked Sendable {
 
     /// The setting a job in `scope` starts with, and why it fell back to the default when it did.
     func lookup(_ scope: NXTuneScope, limits: NXTuneLimits, peerBuild: Int?) -> (profile: NXTuneProfile, source: String, fellBack: String?) {
-        let saved = saved()
+        Self.pick(saved(), scope, limits: limits, peerBuild: peerBuild)
+    }
+
+    static func pick(_ saved: Saved, _ scope: NXTuneScope, limits: NXTuneLimits, peerBuild: Int?) -> (profile: NXTuneProfile, source: String, fellBack: String?) {
         guard saved.advanced, let entry = saved.profiles[scope.key] else { return (.standard, "default", nil) }
-        if entry.peerBuild != peerBuild || entry.appVersion != Self.appVersion {
+        if entry.peerBuild != peerBuild || entry.appVersion != appVersion {
             return (.standard, "default", "Saved for another version. Test again to use it.")
         }
         if let why = limits.refusal(entry.profile, workload: scope.workload) {
@@ -300,6 +328,13 @@ struct NXAdaptive: Sendable {
     private var good = 0
     private var cooldown = 0
     private(set) var changes = 0
+
+    /// B76-08: the size an adaptive job starts at, the middle of the offered sizes (2 MiB of 1, 2 and
+    /// 4 MiB), so it can go up as well as down.
+    static func start(for sizes: [Int]) -> Int {
+        let s = Array(Set(sizes)).sorted()
+        return s.isEmpty ? 0 : s[(s.count - 1) / 2]
+    }
 
     init(sizes: [Int], start: Int) {
         var s = Array(Set(sizes)).sorted()
@@ -386,11 +421,14 @@ final class NXTunePlan: @unchecked Sendable {
         } else {
             NXByteBudget.shared.charge(bytes)
         }
+        // B76-13: the job's own memory peak, for `mem_peak` in the timing record.
+        if let peak = job?.held(bytes) { NXRunFacts.shared.memory(peak: peak) }
         return bytes
     }
 
     func release(_ bytes: Int) {
         NXByteBudget.shared.release(bytes)
+        job?.released(bytes)
     }
 
     /// After a file arrived whole: feeds Adaptive and the job's facts.
@@ -414,6 +452,21 @@ final class NXTuneJob: @unchecked Sendable {
     private var adaptive: [NXTuneEngine: NXAdaptive] = [:]
     private(set) var pressureFiles = 0
     private(set) var troubleFiles = 0
+    private var holding = 0
+    private(set) var memoryPeak = 0
+
+    /// B76-13: `bytes` more are held by this job's pieces; returns the job's peak so far.
+    func held(_ bytes: Int) -> Int {
+        lock.withLock {
+            holding += bytes
+            memoryPeak = max(memoryPeak, holding)
+            return memoryPeak
+        }
+    }
+
+    func released(_ bytes: Int) {
+        lock.withLock { holding = max(holding - bytes, 0) }
+    }
 
     init(peer: String?, route: NXTuneRoute, workload: NXTuneWorkload, peerBuild: Int?, trial: NXTuneProfile?) {
         self.peer = peer
@@ -448,7 +501,7 @@ final class NXTuneJob: @unchecked Sendable {
         if profile.isAdaptive {
             chunk = lock.withLock {
                 if adaptive[engine] == nil {
-                    adaptive[engine] = NXAdaptive(sizes: limits.chunks, start: limits.defaultChunk)
+                    adaptive[engine] = NXAdaptive(sizes: limits.chunks, start: NXAdaptive.start(for: limits.chunks))
                 }
                 return adaptive[engine]!.current
             }
@@ -457,7 +510,12 @@ final class NXTuneJob: @unchecked Sendable {
         }
         let plan = NXTunePlan(chunk: chunk, workers: limits.resolvedWorkers(profile), budgeted: true,
                               source: chosen.source, job: self, engine: engine)
-        NXRunFacts.shared.profile(profile.isAdaptive ? "adaptive" : chosen.source)
+        // B76-13: the source ("manual", "optimized", "trial") is kept; adaptive is recorded beside it, with
+        // the setting asked for and the one used.
+        NXRunFacts.shared.profile(chosen.source)
+        NXRunFacts.shared.requested(chunk: profile.isAdaptive ? 0 : (profile.chunk == 0 ? limits.defaultChunk : profile.chunk),
+                                    workers: limits.resolvedWorkers(profile), adaptive: profile.isAdaptive,
+                                    trial: chosen.source == "trial")
         return plan
     }
 
@@ -513,7 +571,7 @@ enum NXTuning {
         let caps = session.capabilities
         guard caps.isCompanion else { return nil }
         let route: NXTuneRoute = (link ?? session.activeLink) == .usb ? .usb : .wifi
-        let workload: NXTuneWorkload = items.count > 1 || items.contains(where: { $0.isFolder }) ? .batch : .one
+        let workload = NXTuneWorkload.of(items)
         return NXTuneJob(peer: caps.peerID.flatMap { NXTuneScope.validPeer($0) ? $0 : nil }, route: route, workload: workload,
                          peerBuild: peerBuild(caps), trial: trial)
     }

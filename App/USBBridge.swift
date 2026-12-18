@@ -1268,7 +1268,9 @@ private final class USBHTTPServer: @unchecked Sendable {
             }
             do {
                 let listed = try NXBenchFiles.scan(url)
-                sendJSON(fd: fd, status: 200, object: ["files": listed.files.map { $0.json }, "staging": listed.other])
+                // B76-09: the iPhone's heat state (0 nominal … 3 critical); the PC leaves a hot run out.
+                sendJSON(fd: fd, status: 200, object: ["files": listed.files.map { $0.json }, "staging": listed.other,
+                                                       "thermal": ProcessInfo.processInfo.thermalState.rawValue])
             } catch {
                 refuse(409, "Conflict", "The test folder couldn't be read.")
             }

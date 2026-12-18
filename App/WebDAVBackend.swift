@@ -2137,7 +2137,7 @@ final class WebDAVSession: @unchecked Sendable {
                                         throw ExplorerError("Incomplete byte range from server (got \(data.count), expected \(expectedLen)).")
                                     }
                                     try Self.pwriteAll(fd: fd, data: data, offset: start)
-                                    written.insert(start)
+                                    written.insert(start, length: Int64(data.count))
                                     meter?.add(Int64(data.count))
                                 }
                             }
@@ -2152,7 +2152,7 @@ final class WebDAVSession: @unchecked Sendable {
                     }
                     resumes += 1
                     NXRunFacts.shared.retried(bytes: 0)
-                    NXDiagnostics.shared.event("range_resume", bytes: Int64(written.count) * chunkSize, total: totalSize, item: resumes)
+                    NXDiagnostics.shared.event("range_resume", bytes: written.bytes, total: totalSize, item: resumes)
                     // Build 75 (NX075-05): waits for the cable or Wi-Fi to the same PC; a plain server waits 1 s.
                     let rerouted = try await settleRoute(meter: meter)
                     if !rerouted { try await Task.sleep(nanoseconds: 1_000_000_000) }
@@ -2893,12 +2893,19 @@ private final class RangeQueue: @unchecked Sendable {
 }
 
 /// Build 75 (NX075-04): the starts of the byte ranges a download has written.
-private final class RangeLedger: @unchecked Sendable {
+/// The pieces of a ranged download already in the `.part` file. B76-13: it also adds up their real
+/// lengths, so a short last piece is never counted as a whole one.
+final class RangeLedger: @unchecked Sendable {
     private let lock = NSLock()
     private var starts = Set<Int64>()
-    func insert(_ start: Int64) { lock.withLock { _ = starts.insert(start) } }
+    private var total: Int64 = 0
+    func insert(_ start: Int64, length: Int64) {
+        lock.withLock { if starts.insert(start).inserted { total += max(length, 0) } }
+    }
     func contains(_ start: Int64) -> Bool { lock.withLock { starts.contains(start) } }
     var count: Int { lock.withLock { starts.count } }
+    /// The bytes written so far.
+    var bytes: Int64 { lock.withLock { total } }
 }
 
 private final class TaskBox<T>: @unchecked Sendable {

@@ -380,6 +380,14 @@ enum NXOptimize {
     static let pairs = 3
     static let maxPairs = 5
     static let finalists = 2
+    /// B76-09: left-out runs of a finalist's own setting after which it is unstable and not recommended.
+    static let unstableAfter = 2
+    /// Left-out confirmation runs, of either side, after which a finalist is judged on the pairs it has.
+    static let maxMisses = maxPairs
+
+    static let unstable = "Unstable: runs of this setting had to be left out, so it isn't recommended."
+    static let neverAdapted = "Adaptive never changed the piece size in these runs, so it isn't recommended."
+    static let noTime = "No time was measured for this run."
 
     /// What a setting really does with this workload: the piece size each file is sent in ("whole" when
     /// every file fits in one piece) and the connections it really uses.
@@ -400,9 +408,10 @@ enum NXOptimize {
         return all.filter { seen.insert(effective(limits, $0, largest: largest)).inserted }
     }
 
+    /// The fewest and most runs an optimization can take (B76-09: a true upper bound, the same as the PC's).
     static func budget(_ candidates: Int) -> (min: Int, max: Int) {
         let finals = min(finalists, max(candidates - 1, 0))
-        return (candidates, candidates * 2 + finals * maxPairs * 2 * 2)
+        return (candidates, candidates * 2 + finals * (2 * maxPairs + 2 * maxMisses))
     }
 
     static func median(_ v: [Double]) -> Double {
@@ -423,7 +432,16 @@ enum NXOptimize {
         var noise: Double
         var faster: Int
         var recommend: Bool
+        /// Why a setting was refused whatever its speed (unstable, or Adaptive that never adapted).
+        var why: String? = nil
         var close: Bool { !recommend && medianGain > NXOptimize.minGain }
+
+        func refused(_ reason: String) -> Verdict {
+            var v = self
+            v.recommend = false
+            v.why = reason
+            return v
+        }
     }
 
     /// Pairs of (current score, candidate score).
@@ -437,13 +455,19 @@ enum NXOptimize {
     }
 
     enum Outcome: Equatable, Sendable {
-        case done(bytes: Int64, secs: Double)
+        /// `adapted`: an adaptive piece size changed at least once in this run (B76-08).
+        case done(bytes: Int64, secs: Double, adapted: Bool = false)
         case excluded(String)
         case integrityFailed
 
         var score: Double? {
-            if case let .done(bytes, secs) = self, secs > 0, bytes > 0 { return Double(bytes) / secs }
+            if case let .done(bytes, secs, _) = self, secs > 0, bytes > 0 { return Double(bytes) / secs }
             return nil
+        }
+
+        var adapted: Bool {
+            if case let .done(_, _, adapted) = self { return adapted }
+            return false
         }
     }
 
@@ -464,6 +488,7 @@ enum NXOptimize {
         var tries = 0
         var score: Double?
         var excluded: [String] = []
+        var adapted = false
     }
 
     struct Finalist: Sendable {
@@ -471,9 +496,24 @@ enum NXOptimize {
         var pairs: [(Double, Double)] = []
         var half: (ranCurrent: Bool, score: Double)?
         var target = NXOptimize.pairs
-        var misses = 0
+        /// B76-09: left-out runs of the finalist's own setting, and of the current setting, counted apart,
+        /// so a hiccup of the current setting never disqualifies the candidate.
+        var candidateMisses = 0
+        var baselineMisses = 0
         var excluded: [String] = []
+        /// An adaptive piece size changed in at least one of this setting's runs.
+        var adapted = false
         var verdict: Verdict?
+
+        var misses: Int { candidateMisses + baselineMisses }
+
+        /// The verdict on the pairs so far, refused when the setting was unstable or Adaptive never adapted.
+        func decide() -> Verdict {
+            let v = NXOptimize.judge(pairs)
+            if candidateMisses >= NXOptimize.unstableAfter { return v.refused(NXOptimize.unstable) }
+            if profile.isAdaptive && !adapted { return v.refused(NXOptimize.neverAdapted) }
+            return v
+        }
     }
 
     /// Ask `next` for a run, do it, give its outcome to `record`, until `next` returns nil; `ending` says
@@ -528,6 +568,9 @@ enum NXOptimize {
 
         mutating func record(_ step: Step, _ outcome: Outcome) {
             runs += 1
+            // A finished run with no measured time can't be scored: left out, with its reason.
+            var outcome = outcome
+            if case .done = outcome, outcome.score == nil { outcome = .excluded(NXOptimize.noTime) }
             if outcome == .integrityFailed {
                 ending = .failed("A copied test file didn't match, so nothing is recommended. Your settings are unchanged.")
                 return
@@ -535,19 +578,29 @@ enum NXOptimize {
             if !step.confirm {
                 if let i = screen.firstIndex(where: { $0.profile == step.profile && $0.score == nil }) {
                     screen[i].tries += 1
-                    if case let .excluded(why) = outcome { screen[i].excluded.append(why) } else { screen[i].score = outcome.score }
+                    if case let .excluded(why) = outcome {
+                        screen[i].excluded.append(why)
+                    } else {
+                        screen[i].score = outcome.score
+                        screen[i].adapted = screen[i].adapted || outcome.adapted
+                    }
                 }
                 return
             }
             guard let i = finals.firstIndex(where: { $0.verdict == nil }) else { return }
             let isCurrent = step.profile == current
             guard let score = outcome.score else {
-                if case let .excluded(why) = outcome { finals[i].excluded.append(why) }
+                // A pair with a left-out half is dropped and run again, a few times at most. Left-out runs of
+                // the candidate's own setting make it unstable; the current setting's cost only that pair.
+                if case let .excluded(why) = outcome { finals[i].excluded.append(isCurrent ? "Current setting: \(why)" : why) }
                 finals[i].half = nil
-                finals[i].misses += 1
-                if finals[i].misses > NXOptimize.maxPairs { finals[i].verdict = NXOptimize.judge(finals[i].pairs) }
+                if isCurrent { finals[i].baselineMisses += 1 } else { finals[i].candidateMisses += 1 }
+                if finals[i].candidateMisses >= NXOptimize.unstableAfter || finals[i].misses >= NXOptimize.maxMisses {
+                    finals[i].verdict = finals[i].decide()
+                }
                 return
             }
+            if !isCurrent { finals[i].adapted = finals[i].adapted || outcome.adapted }
             guard let half = finals[i].half else {
                 finals[i].half = (isCurrent, score)
                 return
@@ -555,8 +608,8 @@ enum NXOptimize {
             finals[i].half = nil
             finals[i].pairs.append(half.ranCurrent ? (half.score, score) : (score, half.score))
             if finals[i].pairs.count >= finals[i].target {
-                let v = NXOptimize.judge(finals[i].pairs)
-                if v.close && finals[i].pairs.count < NXOptimize.maxPairs {
+                let v = finals[i].decide()
+                if v.close && v.why == nil && finals[i].pairs.count < NXOptimize.maxPairs {
                     finals[i].target = finals[i].pairs.count + 1
                 } else {
                     finals[i].verdict = v

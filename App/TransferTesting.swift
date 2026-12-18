@@ -17,6 +17,16 @@ struct NXBenchRecord: Codable, Identifiable, Equatable {
     /// MB/s of checked bytes over the whole run, when it counted.
     var rate: Double?
     var note: String
+
+    /// B76-14: Auto optimize runs are kept in the same list.
+    var isOptimize: Bool { workload == "optimize_one" || workload == "optimize_batch" }
+    var workloadTitle: String {
+        switch workload {
+        case "optimize_one": return NXTuneWorkload.one.title
+        case "optimize_batch": return NXTuneWorkload.batch.title
+        default: return NXBenchSpec.named(workload)?.title ?? workload
+        }
+    }
 }
 
 /// A row of the recent transfers list, read from the timing records.
@@ -30,7 +40,7 @@ struct NXRecentRun: Identifiable {
         let bytes = (row["bytes"] as? NSNumber)?.int64Value ?? 0
         let ms = (row["total_ms"] as? NSNumber)?.doubleValue ?? 0
         let direction = kind == "to_pc" ? "To PC" : (kind == "to_iphone" ? "To iPhone" : "On iPhone")
-        let rate = ms > 0 ? String(format: " · %.1f MB/s", Double(bytes) / 1_048_576 / (ms / 1000)) : ""
+        let rate = ms > 0 ? String(format: " · %.1f MB/s", Double(bytes) / 1_000_000 / (ms / 1000)) : ""
         line = "\(direction) · \(outcome)\(rate)"
         let route = row["route_seq"] as? String ?? (row["transport"] as? String ?? "")
         let engine = row["engine"] as? String ?? ""
@@ -111,7 +121,8 @@ final class NXPhoneTesting: ObservableObject {
     @Published private(set) var optimizer: NXOptimize.Optimizer?
     @Published private(set) var optimizeLimits: NXTuneLimits?
     @Published private(set) var optimizeLargest: Int64 = 0
-    @Published private(set) var recommendation: (profile: NXTuneProfile, scope: NXTuneScope, peerBuild: Int?, gain: Double)?
+    /// B76-14: `baseline` is the setting the test compared against. Apply refuses if it changed since.
+    @Published private(set) var recommendation: (profile: NXTuneProfile, baseline: NXTuneProfile, scope: NXTuneScope, peerBuild: Int?, gain: Double)?
     @Published var notice: String?
 
     private var task: Task<Void, Never>?
@@ -228,7 +239,7 @@ final class NXPhoneTesting: ObservableObject {
                 let (outcome, _) = await self.trial(context!, target: target, profile: setting)
                 self.lastResult = Self.describe(outcome, setting: setting)
                 self.remember(NXBenchRecord(engine: engine, workload: spec.id, route: target.route, setting: setting.title,
-                                            rate: outcome.score.map { $0 / 1_048_576 }, note: Self.note(outcome)))
+                                            rate: outcome.score.map { $0 / 1_000_000 }, note: Self.note(outcome)))
             } catch {
                 self.lastResult = Task.isCancelled ? "Stopped. The test files were removed." : Self.safe(error)
             }
@@ -292,7 +303,7 @@ final class NXPhoneTesting: ObservableObject {
             self.optimizer = opt
             switch opt.ending {
             case let .recommend(profile, verdict)?:
-                self.recommendation = (profile, scope, peerBuild, verdict.medianGain)
+                self.recommendation = (profile, current, scope, peerBuild, verdict.medianGain)
                 self.lastResult = String(format: "%@ was %.0f%% faster in %d of %d pairs. Nothing changed yet.",
                                          profile.title, verdict.medianGain * 100, verdict.faster, verdict.pairs)
             case let .keep(why)?: self.lastResult = why
@@ -300,12 +311,17 @@ final class NXPhoneTesting: ObservableObject {
             case .stopped?: self.lastResult = "Stopped. Your settings are unchanged and the test files were removed."
             case nil: if self.lastResult.isEmpty { self.lastResult = "Your settings are unchanged." }
             }
+            // B76-14: an Auto optimize run is kept in the history too, with its outcome in fixed words.
+            if let record = Self.optimizeRecord(opt.ending, engine: engine, workload: workload, route: target.route) {
+                self.remember(record)
+            }
             for ctx in [screenCtx, confirmCtx].compactMap({ $0 }) { await self.close(ctx) }
             await self.refresh()
         }
     }
 
-    /// Saves the recommendation, if it still belongs to this PC, route and version. Turns Advanced on.
+    /// Saves the recommendation, if it still belongs to this PC, route and version and the setting in use is
+    /// still the one it was compared against. The profile and Advanced are saved together (B76-14).
     func applyRecommendation() {
         guard let rec = recommendation, let target else { return }
         guard target.scope(rec.scope.engine, rec.scope.workload) == rec.scope, target.peerBuild == rec.peerBuild else {
@@ -314,15 +330,36 @@ final class NXPhoneTesting: ObservableObject {
             return
         }
         do {
-            try NXTuneStore.shared.apply(rec.profile, scope: rec.scope, limits: target.limits(rec.scope.engine),
-                                         source: "optimized", peerBuild: rec.peerBuild)
-            NXTuneStore.shared.setAdvanced(true)
-            notice = "Applied. The next transfer uses it; a running one keeps its settings."
+            try NXTuneStore.shared.applyAndEnable(rec.profile, baseline: rec.baseline, scope: rec.scope,
+                                                  limits: target.limits(rec.scope.engine), source: "optimized",
+                                                  peerBuild: rec.peerBuild)
+            notice = "Applied and Advanced turned on. The next transfer uses it; a running one keeps its settings."
             recommendation = nil
         } catch {
             notice = error.localizedDescription
+            recommendation = nil
         }
         saved = NXTuneStore.shared.saved()
+    }
+
+    /// The history row for an Auto optimize run. A stopped run or one that never started leaves none.
+    nonisolated static func optimizeRecord(_ ending: NXOptimize.Ending?, engine: NXTuneEngine, workload: NXTuneWorkload,
+                                           route: NXTuneRoute) -> NXBenchRecord? {
+        let kind = workload == .one ? "optimize_one" : "optimize_batch"
+        switch ending {
+        case let .recommend(profile, verdict)?:
+            return NXBenchRecord(engine: engine, workload: kind, route: route, setting: profile.title, rate: nil,
+                                 note: String(format: "Recommended, %.0f%% faster in %d of %d pairs",
+                                              verdict.medianGain * 100, verdict.faster, verdict.pairs))
+        case .keep?:
+            return NXBenchRecord(engine: engine, workload: kind, route: route, setting: "Current setting", rate: nil,
+                                 note: "Kept current setting")
+        case .failed?:
+            return NXBenchRecord(engine: engine, workload: kind, route: route, setting: "Current setting", rate: nil,
+                                 note: "Failed")
+        case .stopped?, nil:
+            return nil
+        }
     }
 
     func discardRecommendation() {
@@ -426,9 +463,13 @@ final class NXPhoneTesting: ObservableObject {
                             peerBuild: target.peerBuild, trial: profile)
         NXTuning.begin(op, job: job)
         NXRunFacts.shared.begin(op, route: target.route.rawValue, peerBuild: target.peerBuild)
+        // B76-05: the speed test's workload id, the word the benchmark parser groups by.
+        NXRunFacts.shared.workload(context.spec.id, id: op)
         let thermalStart = ProcessInfo.processInfo.thermalState.rawValue
         let started = ProcessInfo.processInfo.systemUptime
         let trialDir = context.local.appendingPathComponent(folder, isDirectory: true)
+        // B76-09/13: one meter for the whole trial, so its route waits and first/last byte are known.
+        let meter = TransferMeter()
         var failure: Error?
         do {
             try await NXDiagnostics.$operation.withValue(op) {
@@ -438,7 +479,8 @@ final class NXPhoneTesting: ObservableObject {
                     for f in context.spec.folderNames { try await session.createDirectory(atPath: "/\(folder)/\(f)") }
                     for e in context.manifest {
                         try Task.checkCancellation()
-                        try await session.uploadFile(at: src.appendingPathComponent(e.path), toPath: "/\(folder)/\(e.path)", replacing: false)
+                        try await session.uploadFile(at: src.appendingPathComponent(e.path), toPath: "/\(folder)/\(e.path)", replacing: false,
+                                                     meter: meter)
                     }
                 } else {
                     try FileManager.default.createDirectory(at: trialDir, withIntermediateDirectories: true)
@@ -447,23 +489,28 @@ final class NXPhoneTesting: ObservableObject {
                     }
                     for e in context.manifest {
                         try Task.checkCancellation()
-                        try await session.downloadFile(atPath: "/" + e.path, to: trialDir.appendingPathComponent(e.path), knownSize: e.len)
+                        try await session.downloadFile(atPath: "/" + e.path, to: trialDir.appendingPathComponent(e.path), knownSize: e.len,
+                                                       meter: meter)
                     }
                 }
             }
         } catch {
             failure = error
         }
-        let secs = ProcessInfo.processInfo.systemUptime - started
-        let facts = NXRunFacts.shared.finish(op)
+        let ended = ProcessInfo.processInfo.systemUptime
+        let secs = ended - started
+        let times = meter.byteTimes
+        let thermalEnd = ProcessInfo.processInfo.thermalState.rawValue
         NXTuning.end(op)
 
         var outcome: NXOptimize.Outcome
         var checkedBytes: Int64 = 0
+        var verifiedOK = false
+        let peek = NXRunFacts.shared.peek(op)
         if Task.isCancelled {
             outcome = .excluded("Stopped.")
         } else if failure != nil {
-            outcome = .excluded(facts.routeChanges > 0 ? "The connection changed during the run." : "The copy didn't finish.")
+            outcome = .excluded(peek.routeChanges > 0 ? "The connection changed during the run." : "The copy didn't finish.")
         } else {
             // Exactly the expected files, each with its length and SHA-256.
             var verdict: NXBenchVerdict?
@@ -484,29 +531,52 @@ final class NXPhoneTesting: ObservableObject {
             }
             if let verdict {
                 checkedBytes = verdict.bytes
-                if !verdict.ok { outcome = .integrityFailed }
-                else if facts.routeChanges > 0 { outcome = .excluded("The connection changed during the run.") }
-                else if facts.retries > 0 { outcome = .excluded("Some pieces had to be sent again.") }
-                else if job.pressureFiles > 0 { outcome = .excluded("It waited for memory.") }
-                else { outcome = .done(bytes: verdict.bytes, secs: secs) }
+                verifiedOK = verdict.ok
+                outcome = Self.judgeTrial(verdict: verdict, routeChanges: peek.routeChanges, retries: peek.retries,
+                                          pressure: job.pressureFiles, waits: times.waits,
+                                          thermal: max(thermalStart, thermalEnd), secs: secs,
+                                          adapted: job.adaptiveChanges > 0)
             } else {
                 outcome = .excluded("The copy couldn't be checked.")
             }
         }
+        NXRunFacts.shared.trialDone(trial: context.pcID, adaptChanges: job.adaptiveChanges, memPeak: job.memoryPeak,
+                                    verified: verifiedOK, id: op)
+        let facts = NXRunFacts.shared.finish(op)
         // The trial's files go before the next run starts.
         if context.engine == .upload {
             await WebDAVSession.cleanUp { _ = try? await session.benchControl("POST", "bench/\(context.pcID)/clear") }
         } else {
             try? FileManager.default.removeItem(at: trialDir)
         }
-        let ms = Int64((secs * 1000).rounded())
+        // B76-13: the real phases (to the first byte, the copy, the check and clean-up after the last byte).
+        let phases = NXTransferTiming.split(start: started, first: times.first, last: times.last, end: ended)
         NXDiagnostics.shared.timing(NXTransferTiming(
             kind: context.engine == .upload ? .toPC : .toIPhone,
             outcome: outcome.score != nil ? .done : (Task.isCancelled ? .cancelled : .failed),
-            transport: target.route == .usb ? .usb : .wifi, prepMs: 0, xferMs: ms, finalMs: 0, totalMs: ms,
-            bytes: checkedBytes, waits: 0, thermalStart: thermalStart,
-            thermalEnd: ProcessInfo.processInfo.thermalState.rawValue, facts: facts), id: op)
+            transport: target.route == .usb ? .usb : .wifi, prepMs: phases.prep, xferMs: phases.xfer,
+            finalMs: phases.final, totalMs: phases.total,
+            bytes: checkedBytes, waits: times.waits, thermalStart: thermalStart,
+            thermalEnd: thermalEnd, facts: facts), id: op)
         return (outcome, secs)
+    }
+
+    /// iOS `ProcessInfo.ThermalState.serious`: the iPhone slows itself down from here (B76-09).
+    nonisolated static let thermalSerious = 2
+
+    /// B76-09: how a checked trial counts. A file that doesn't match stops the optimizer; a run that
+    /// changed route, sent pieces again, waited for memory or for its route, ran hot or has no time is
+    /// left out with its reason.
+    nonisolated static func judgeTrial(verdict: NXBenchVerdict, routeChanges: Int, retries: Int, pressure: Int, waits: Int,
+                           thermal: Int, secs: Double, adapted: Bool) -> NXOptimize.Outcome {
+        if !verdict.ok { return .integrityFailed }
+        if routeChanges > 0 { return .excluded("The connection changed during the run.") }
+        if retries > 0 { return .excluded("Some pieces had to be sent again.") }
+        if pressure > 0 { return .excluded("It waited for memory.") }
+        if waits > 0 { return .excluded("The connection paused during the run.") }
+        if thermal >= thermalSerious { return .excluded("The iPhone was hot, so it may have slowed itself down.") }
+        if !(secs > 0) { return .excluded(NXOptimize.noTime) }
+        return .done(bytes: verdict.bytes, secs: secs, adapted: adapted)
     }
 
     /// Off the main thread, and stopped with the test (the same task, so Stop reaches it).
@@ -522,9 +592,11 @@ final class NXPhoneTesting: ObservableObject {
 
     static func describe(_ outcome: NXOptimize.Outcome, setting: NXTuneProfile) -> String {
         switch outcome {
-        case let .done(bytes, secs):
+        case let .done(bytes, secs, _):
+            // B76-14: MB/s is 1,000,000 bytes a second everywhere (the PC, the history, here); no time, no speed.
+            guard secs > 0 else { return "\(setting.title): \(NXBench.bytesText(bytes)) checked, no time measured." }
             return String(format: "%@: %.1f MB/s, %@ checked in %.1f s.", setting.title,
-                          Double(bytes) / 1_048_576 / secs, NXBench.bytesText(bytes), secs)
+                          Double(bytes) / 1_000_000 / secs, NXBench.bytesText(bytes), secs)
         case let .excluded(why): return "Not counted: \(why)"
         case .integrityFailed: return "A copied test file didn't match. Nothing was changed."
         }
@@ -715,8 +787,8 @@ struct NXTestingView: View {
             }
             ForEach(model.history.prefix(10)) { r in
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(r.rate.map { String(format: "%.1f MB/s", $0) } ?? "Not counted")
-                    Text("\(r.engine.title) · \(NXBenchSpec.named(r.workload)?.title ?? r.workload) · \(r.route.title) · \(r.setting) · \(r.note)")
+                    Text(r.rate.map { String(format: "%.1f MB/s", $0) } ?? (r.isOptimize ? "Auto optimize" : "Not counted"))
+                    Text("\(r.engine.title) · \(r.workloadTitle) · \(r.route.title) · \(r.setting) · \(r.note)")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -757,7 +829,7 @@ struct NXTestingView: View {
             if let opt = model.optimizer, let limits = model.optimizeLimits {
                 ForEach(Array(opt.screen.enumerated()), id: \.offset) { _, s in
                     LabeledContent(s.profile == opt.current ? "\(s.profile.title) (current)" : s.profile.title,
-                                   value: s.score.map { String(format: "%.1f MB/s", $0 / 1_048_576) }
+                                   value: s.score.map { String(format: "%.1f MB/s", $0 / 1_000_000) }
                                        ?? (s.excluded.last.map { "Not counted: \($0)" } ?? (s.tries == 0 ? "Waiting" : "No result")))
                         .font(.footnote)
                 }
@@ -772,6 +844,8 @@ struct NXTestingView: View {
             }
             if let rec = model.recommendation {
                 Text(String(format: "Recommended: %@ (%.0f%% faster).", rec.profile.title, rec.gain * 100))
+                Text("Apply saves it and turns Advanced on. Other settings you applied before are used again too.")
+                    .font(.footnote).foregroundStyle(.secondary)
                 Button("Apply", systemImage: "checkmark.circle") { model.applyRecommendation() }
                     .accessibilityIdentifier("testing-apply-recommendation")
                 Button("Keep my settings") { model.discardRecommendation() }
@@ -804,7 +878,7 @@ struct NXTestingView: View {
         } header: {
             Text("Advanced")
         } footer: {
-            Text("Settings are kept for this PC, route, direction and number of files. A new setting is used from the next transfer; a running one keeps its settings. Turning Advanced off restores the Build 75 defaults.")
+            Text("Settings are kept for this PC, route, direction and number of files. A new setting is used from the next transfer; a running one keeps its settings. Turning Advanced off uses the Build 75 defaults and keeps your saved settings for later. \"Restore Build 75 defaults\" removes them.")
         }
     }
 }
@@ -824,8 +898,15 @@ private struct NXManualRow: View {
         let now = model.current(engine, workload)
         let choice = NXTuneProfile(chunk: chunk, workers: workers)
         let refusal = limits.refusal(choice, workload: workload)
+        let preview = model.recommendation.flatMap { rec -> NXTuneProfile? in
+            rec.scope.engine == engine && rec.scope.workload == workload ? rec.profile : nil
+        }
         DisclosureGroup("\(engine.title) · \(workload.title)") {
             LabeledContent("Using", value: "\(now.profile.title) (\(now.source))")
+            if let preview {
+                Text("Preview: \(preview.title) from Auto optimize, not applied yet.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             if let fell = now.fellBack { Text(fell).font(.footnote).foregroundStyle(.secondary) }
             LabeledContent("Build 75 default", value: "\(NXBench.bytesText(Int64(limits.defaultChunk))) pieces, \(limits.defaultWorkers) connections")
             LabeledContent("Memory for pieces", value: NXBench.bytesText(Int64(NXTuneLimits.budgetBytes)))
@@ -862,8 +943,19 @@ private struct NXManualRow: View {
         .onAppear {
             guard !loaded else { return }
             loaded = true
-            chunk = now.profile.chunk
-            workers = now.profile.workers
+            let start = preview ?? now.profile
+            chunk = start.chunk
+            workers = start.workers
+        }
+        // B76-14: the pickers follow what is saved after Apply, Reset or Restore, and preselect a recommendation.
+        .onChange(of: now.profile) { _, profile in
+            chunk = profile.chunk
+            workers = profile.workers
+        }
+        .onChange(of: preview) { _, profile in
+            guard let profile else { return }
+            chunk = profile.chunk
+            workers = profile.workers
         }
     }
 }

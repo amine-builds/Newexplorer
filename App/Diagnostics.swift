@@ -54,10 +54,16 @@ final class NXDiagnostics: @unchecked Sendable {
             "waits": t.waits, "thermal_start": t.thermalStart, "thermal_end": t.thermalEnd,
             "engine": t.facts.engine, "initiator": "iphone", "route_seq": t.facts.routeSeq,
             "retries": t.facts.retries, "retry_bytes": t.facts.retryBytes, "files": t.facts.files,
-            "verified": t.outcome == .done && t.facts.verified, "profile": t.facts.profile, "adaptive": t.facts.profile == "adaptive",
-            "chunk_req": t.facts.chunk, "chunk_eff": t.facts.chunk, "workers_req": t.facts.workers,
-            "workers_eff": t.facts.workers,
+            "verified": t.outcome == .done && t.facts.verified, "profile": t.facts.profile, "adaptive": t.facts.adaptive,
+            // B76-13: asked for (0 = Build 75 value, shown as the value used) and used, apart.
+            "chunk_req": t.facts.chunkReq == 0 ? t.facts.chunk : t.facts.chunkReq, "chunk_eff": t.facts.chunk,
+            "workers_req": t.facts.workersReq == 0 ? t.facts.workers : t.facts.workersReq, "workers_eff": t.facts.workers,
+            // B76-05: the workload the parser groups by.
+            "workload": t.facts.workload,
         ]
+        if t.facts.adaptive { fields["adapt_changes"] = t.facts.adaptChanges }
+        if t.facts.memPeak > 0 { fields["mem_peak"] = t.facts.memPeak }
+        if let trial = t.facts.trial { fields["trial"] = trial }
         if Self.validID(id) { fields["run"] = id.lowercased() }
         if let peer = t.facts.peerBuild { fields["peer_build"] = peer }
         write("transfer_timing", id: id, fields: fields)
@@ -212,6 +218,18 @@ final class NXRunFacts: @unchecked Sendable {
         var workers = 0
         var peerBuild: Int?
         var profile = "default"
+        /// B76-05: `one`, `batch` or a speed test's workload id (`screen_one` …). Fixed words only.
+        var workload = "?"
+        /// B76-13: what the setting asked for (0 = the Build 75 value), adaptive pieces, the speed test this
+        /// run was, and the most memory its pieces held at once.
+        var chunkReq = 0
+        var workersReq = 0
+        var adaptive = false
+        var adaptChanges = 0
+        var trial: String?
+        var memPeak = 0
+        /// A speed test checked every file against its manifest (length and SHA-256).
+        var manifestVerified = false
 
         /// One engine name, or `mixed` when files of one job went different ways.
         var engine: String {
@@ -224,7 +242,12 @@ final class NXRunFacts: @unchecked Sendable {
         }
         var routeChanges: Int { max(route.count - 1, 0) }
         /// Every completed file was checked against its SHA-256 before it was kept.
-        var verified: Bool { files > 0 && checked == files && unchecked == 0 }
+        var verified: Bool { manifestVerified || (files > 0 && checked == files && unchecked == 0) }
+    }
+
+    /// The workload words a record may carry: `one`, `batch` and the speed tests' ids.
+    static func validWorkload(_ word: String) -> Bool {
+        (1...24).contains(word.utf8.count) && word.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 95 }
     }
 
     private let lock = NSLock()
@@ -257,11 +280,43 @@ final class NXRunFacts: @unchecked Sendable {
         }
     }
 
-    /// Build 76 (NX076-05): the transfer used a saved or tested setting ("manual", "optimized", "trial" or
-    /// "adaptive") instead of the Build 75 values.
+    /// Build 76 (NX076-05): the transfer used a saved or tested setting ("manual", "optimized" or "trial")
+    /// instead of the Build 75 values. B76-13: adaptive pieces are recorded apart (`requested`), so the
+    /// source is never lost.
     func profile(_ word: String, id: String = NXDiagnostics.operation) {
-        guard ["manual", "optimized", "trial", "adaptive"].contains(word) else { return }
+        guard ["manual", "optimized", "trial"].contains(word) else { return }
         change(id) { f in f.profile = word }
+    }
+
+    /// B76-13: the setting asked for (0 = the Build 75 value) and whether its pieces are adaptive.
+    func requested(chunk: Int, workers: Int, adaptive: Bool, trial: Bool, id: String = NXDiagnostics.operation) {
+        change(id) { f in
+            f.chunkReq = max(chunk, 0)
+            f.workersReq = max(workers, 0)
+            f.adaptive = f.adaptive || adaptive
+        }
+    }
+
+    /// B76-05: which workload this transfer was.
+    func workload(_ word: String, id: String = NXDiagnostics.operation) {
+        guard Self.validWorkload(word) else { return }
+        change(id) { f in f.workload = word }
+    }
+
+    /// B76-13: a speed test's own facts: its trial id, adaptive changes, the memory peak and whether the
+    /// manifest check passed.
+    func trialDone(trial: String?, adaptChanges: Int, memPeak: Int, verified: Bool, id: String) {
+        change(id) { f in
+            if let trial, NXDiagnostics.validID(trial) { f.trial = trial.lowercased() }
+            f.adaptChanges = max(adaptChanges, 0)
+            f.memPeak = max(f.memPeak, memPeak)
+            f.manifestVerified = verified
+        }
+    }
+
+    /// B76-13: the most memory this transfer's pieces held at once.
+    func memory(peak: Int, id: String = NXDiagnostics.operation) {
+        change(id) { f in f.memPeak = max(f.memPeak, peak) }
     }
 
     /// The transfer moved to another route ("usb" or "wifi").
@@ -280,6 +335,11 @@ final class NXRunFacts: @unchecked Sendable {
             f.files += 1
             if checked { f.checked += 1 } else { f.unchecked += 1 }
         }
+    }
+
+    /// What a transfer has collected so far, without ending it.
+    func peek(_ id: String) -> Facts {
+        lock.withLock { runs[id] ?? Facts() }
     }
 
     func finish(_ id: String) -> Facts {

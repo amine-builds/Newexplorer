@@ -77,16 +77,20 @@ final class Build76TuningTests: XCTestCase {
         XCTAssertEqual(store.lookup(wifi, limits: limits(), peerBuild: 76).profile, .standard, "kept per route")
     }
 
-    func testTurningAdvancedOffAndRestoreRemoveEverything() throws {
+    /// B76-14 (Amine's decision): Advanced off keeps the saved settings for later; only Restore removes them.
+    func testTurningAdvancedOffKeepsSettingsAndRestoreRemovesEverything() throws {
         let store = freshStore()
         let scope = NXTuneScope(peer: "PC-1", route: .wifi, engine: .download, workload: .one)
+        let profile = NXTuneProfile(chunk: mib, workers: 2)
         store.setAdvanced(true)
-        try store.apply(NXTuneProfile(chunk: mib, workers: 2), scope: scope, limits: limits(.download), source: "optimized", peerBuild: 76)
+        try store.apply(profile, scope: scope, limits: limits(.download), source: "optimized", peerBuild: 76)
         XCTAssertEqual(store.saved().profiles.count, 1)
         store.setAdvanced(false)
-        XCTAssertEqual(store.saved(), NXTuneStore.Saved())
+        XCTAssertFalse(store.saved().advanced)
+        XCTAssertEqual(store.saved().profiles.count, 1, "kept while Advanced is off")
+        XCTAssertEqual(store.lookup(scope, limits: limits(.download), peerBuild: 76).profile, .standard, "but not used")
         store.setAdvanced(true)
-        try store.apply(NXTuneProfile(chunk: mib, workers: 2), scope: scope, limits: limits(.download), source: "manual", peerBuild: 76)
+        XCTAssertEqual(store.lookup(scope, limits: limits(.download), peerBuild: 76).profile, profile, "used again")
         store.restoreDefaults()
         XCTAssertEqual(store.saved(), NXTuneStore.Saved())
     }

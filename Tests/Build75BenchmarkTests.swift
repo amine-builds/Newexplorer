@@ -66,7 +66,7 @@ final class Build75BenchmarkTests: XCTestCase {
         }
         // Build 76 (NX076-01): the context words of version 2 and the run id (the operation ID again).
         let words = Set(["schema", "component", "build", "operation", "stage", "kind", "transport", "outcome",
-                         "engine", "initiator", "route_seq", "profile", "run"])
+                         "engine", "initiator", "route_seq", "profile", "run", "workload", "trial"])
         for (key, value) in row where value is String { XCTAssertTrue(words.contains(key), key) }
     }
 }
