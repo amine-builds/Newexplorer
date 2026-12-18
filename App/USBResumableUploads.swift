@@ -117,7 +117,7 @@ final class USBResumableUploads: @unchecked Sendable {
         }
     }
 
-    enum Refusal: Equatable {
+    enum Refusal: Error, Equatable {
         case unknown, outOfRange, busy
     }
 

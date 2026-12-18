@@ -37,6 +37,8 @@ protocol TransferNotificationCenter: AnyObject {
 
 @MainActor
 final class SystemTransferNotificationCenter: TransferNotificationCenter {
+    /// Build 75 CI fix: made with nothing to guard, so it can be a default argument outside the main actor.
+    nonisolated init() {}
     func requestAuthorization() async -> Bool {
         (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) ?? false
     }
