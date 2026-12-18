@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build 75 (NX075-09): repeatable transfer benchmark helper.
+"""Build 75 (NX075-09), Build 76 (NX076-01): repeatable transfer benchmark helper.
 
 Runs on the PC. It never reads, changes or deletes anything outside the `.NX-bench-*` folders it makes.
 
@@ -9,11 +9,14 @@ Runs on the PC. It never reads, changes or deletes anything outside the `.NX-ben
             (Ctrl+C, a full disk) leaves nothing half made: the partial folder is removed on the way out,
             and `cleanup` removes one left by a killed process.
   verify    Checks a received folder against a manifest: every file present with the same SHA-256,
-            nothing missing, and no extra copies such as `name (2).bin`.
+            nothing missing, and no extra file at all (a `name (2).bin` copy or any other name).
   parse     Reads `transfer_timing` records from exported diagnostics (the iPhone ZIP, its
             `iphone-events.jsonl` / `pc-companion.jsonl`, or the PC's `NewExplorer-Diagnostics.jsonl`)
-            and prints prep, transfer, final and total times with effective and wire MB/s, plus the
-            median and range for each direction and route.
+            and prints prep, transfer, final and total times with effective MB/s (completed payload bytes
+            over the whole measured time). Build 76 records are grouped by their full context (both builds,
+            engine, initiator, direction, route history, workload and settings); each run counts once
+            across repeated exports and both ends; conflicting copies are rejected; Build 73 to 75 records
+            are shown as legacy and never count toward tuning.
   cleanup   Removes `.NX-bench-*` folders directly inside a folder, only those that carry the marker
             file this script writes.
   selftest  Runs the above on small payloads in a temporary folder.
@@ -153,11 +156,39 @@ def verify(manifest_path: Path, received: Path) -> dict:
         if rel in known:
             continue
         (result["copies"] if COPY_SUFFIX.search(p.name) else result["extra"]).append(rel)
-    result["ok"] = not (result["mismatch"] or result["missing"] or result["copies"])
+    # Build 76 (NX076-01): the destination must hold exactly the payload set. An extra file (a duplicate
+    # under any name) fails the check as much as a "(2)" copy does.
+    result["ok"] = not (result["mismatch"] or result["missing"] or result["copies"] or result["extra"])
     return result
 
 
 # ---------------------------------------------------------------- parse
+
+# Build 76 (NX076-01): records carry `timing_v` 2 with the context a fair comparison needs. Rows without
+# it (Builds 73 to 75) stay readable but are labelled legacy, their missing context shows as "?", and
+# they never count toward tuning.
+TEXT_FIELDS = ("kind", "outcome", "transport", "engine", "initiator", "route_seq", "workload", "profile", "run", "trial")
+NUMBER_FIELDS = ("prep_ms", "xfer_ms", "final_ms", "total_ms", "bytes", "switches", "route_changes", "waits",
+                 "retries", "retry_bytes", "files", "chunk_req", "chunk_eff", "workers_req", "workers_eff",
+                 "peer_build", "mem_peak", "thermal_start", "thermal_end", "timing_v")
+FLAG_FIELDS = ("verified", "adaptive")
+OPAQUE_ID = re.compile(r"^[0-9a-f]{8,64}$")
+
+
+def _number(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _build_number(value) -> str:
+    """The build number from a version such as "2.0.76" or "development"; "?" when unknown."""
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return str(value)
+    if isinstance(value, str):
+        last = value.rsplit(".", 1)[-1]
+        if last.isdigit():
+            return last
+    return "?"
+
 
 def _rows_from_text(text: str, source: str) -> list[dict]:
     rows = []
@@ -169,17 +200,137 @@ def _rows_from_text(text: str, source: str) -> list[dict]:
         if not isinstance(row, dict) or row.get("stage") != "transfer_timing":
             continue
         fields = row.get("data") if isinstance(row.get("data"), dict) else row  # the PC nests its fields
-        rec = {"source": source, "component": row.get("component", "?"), "operation": row.get("operation", ""),
-               "utc_ms": row.get("utc_ms", 0)}
-        for key in ("kind", "outcome", "transport"):
-            rec[key] = str(fields.get(key, "?"))
-        for key in ("prep_ms", "xfer_ms", "final_ms", "total_ms", "bytes", "switches", "thermal_start", "thermal_end"):
+        rec = {"source": source, "component": str(row.get("component", "?")), "operation": row.get("operation", ""),
+               "utc_ms": row.get("utc_ms", 0), "seq": row.get("seq"), "pid": row.get("pid"),
+               "build": _build_number(row.get("build"))}
+        for key in TEXT_FIELDS:
             value = fields.get(key)
-            rec[key] = value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+            rec[key] = str(value) if isinstance(value, str) and value else "?"
+        for key in NUMBER_FIELDS:
+            rec[key] = _number(fields.get(key))
+        for key in FLAG_FIELDS:
+            value = fields.get(key)
+            rec[key] = value if isinstance(value, bool) else None
+        rec["peer_build"] = _build_number(rec["peer_build"]) if rec["peer_build"] else "?"
+        rec["legacy"] = rec["timing_v"] is None or rec["timing_v"] < 2
+        # Only opaque ids are used to match records, never a name or a path.
+        for key in ("run", "trial"):
+            if not OPAQUE_ID.match(rec[key]):
+                rec[key] = "?"
+        if not OPAQUE_ID.match(str(rec["operation"] or "")):
+            rec["operation"] = ""
         if rec["total_ms"] is None or rec["bytes"] is None:
             continue  # an incomplete record is not a run
         rows.append(rec)
     return rows
+
+
+def _identity(r: dict) -> tuple:
+    """One record, however many exports carry it. A record without its full position in the log
+    (older or hand-made files) is matched by its whole content instead, so two different rows that
+    merely lack a position are never mistaken for one."""
+    if r["pid"] is None or r["seq"] is None or r["utc_ms"] is None:
+        return ("content",) + _content(r)
+    return (r["component"], r["pid"], r["seq"], r["utc_ms"], r["operation"])
+
+
+def _content(r: dict) -> tuple:
+    return tuple((k, r[k]) for k in sorted(r) if k != "source")
+
+
+def _logical_key(r: dict) -> tuple:
+    """One logical run: by its run id for Build 76 records (both ends share it), else by the record."""
+    if not r["legacy"] and r["run"] != "?":
+        return ("run", r["run"], r["trial"])
+    return ("record",) + _identity(r)
+
+
+def _initiator_component(r: dict) -> str:
+    return {"iphone": "iphone", "pc": "engine"}.get(r["initiator"], "")
+
+
+def dedupe(rows: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Counts each logical run once across repeated exports and both endpoints. Two different records
+    claiming the same record or the same run from the same side are a conflict: both are rejected."""
+    seen: dict[tuple, dict] = {}
+    conflicts: dict[tuple, dict] = {}
+    for r in rows:
+        ident = _identity(r)
+        if ident in conflicts:
+            continue
+        kept = seen.get(ident)
+        if kept is None:
+            seen[ident] = r
+        elif _content(kept) != _content(r):
+            conflicts[ident] = r
+            del seen[ident]
+    runs: dict[tuple, list[dict]] = {}
+    for r in seen.values():
+        runs.setdefault(_logical_key(r), []).append(r)
+    out, rejected = [], [dict(r, reject="conflicting copies of one record") for r in conflicts.values()]
+    for key, items in runs.items():
+        if len(items) == 1:
+            out.append(items[0])
+            continue
+        by_side: dict[str, list[dict]] = {}
+        for r in items:
+            by_side.setdefault(r["component"], []).append(r)
+        if any(len(v) > 1 for v in by_side.values()):
+            rejected += [dict(r, reject="one run recorded twice by the same side") for r in items]
+            continue
+        lead = next((r for r in items if r["component"] == _initiator_component(r)), None)
+        if lead is None or len({(r["engine"], r["kind"], r["initiator"]) for r in items}) != 1:
+            rejected += [dict(r, reject="the two ends disagree about this run") for r in items]
+            continue
+        lead = dict(lead)
+        lead["peer_record"] = next(r for r in items if r is not lead and r["component"] != lead["component"])
+        out.append(lead)
+    out.sort(key=lambda r: r["utc_ms"] or 0)
+    return out, rejected
+
+
+def route_label(r: dict) -> str:
+    """The route a run used. A run that changed route is labelled with its whole sequence."""
+    if r["legacy"]:
+        return r["transport"]
+    changes = r["route_changes"] or 0
+    if changes:
+        return "switched:" + r["route_seq"]
+    return r["transport"]
+
+
+def exclusion(r: dict) -> str | None:
+    """Why a run can't inform tuning, or None when it can."""
+    if r["legacy"]:
+        return "legacy record without context"
+    if r["outcome"] != "done":
+        return "not completed"
+    if r["verified"] is not True:
+        return "not verified"
+    if (r["route_changes"] or 0) > 0:
+        return "route changed"
+    if (r["waits"] or 0) > 0:
+        return "waited for a reconnect"
+    if (r["retries"] or 0) > 0 or (r["retry_bytes"] or 0) > 0:
+        return "retried"
+    if (r["thermal_end"] or 0) >= 2 or (r["thermal_start"] or 0) >= 2:
+        return "device was hot"
+    if not r["total_ms"]:
+        return "no elapsed time"
+    if "?" in (r["engine"], r["initiator"], r["workload"]):
+        return "missing context"
+    return None
+
+
+def context(r: dict) -> tuple:
+    """Runs are compared only with runs of the same context: never across builds, engines, directions,
+    workloads, profiles or switched routes."""
+    return (r["component"], r["build"], r["peer_build"], r["engine"], r["initiator"], r["kind"], route_label(r),
+            r["workload"], r["profile"], r["chunk_eff"], r["workers_eff"], r["adaptive"], r["legacy"])
+
+
+CONTEXT_KEYS = ("component", "build", "peer_build", "engine", "initiator", "kind", "route", "workload", "profile",
+                "chunk_eff", "workers_eff", "adaptive", "legacy")
 
 
 def load(paths: list[Path]) -> tuple[list[dict], list[dict]]:
@@ -207,42 +358,66 @@ def load(paths: list[Path]) -> tuple[list[dict], list[dict]]:
 
 
 def _mbps(bytes_: int | None, ms: int | None) -> float | None:
+    """MB/s of completed payload bytes over a measured elapsed time; None when either is unknown or zero."""
     if not bytes_ or not ms:
         return None
     return bytes_ / 1e6 / (ms / 1000)
 
 
 def summarize(rows: list[dict]) -> list[dict]:
+    """Groups by full context after de-duplication. Each line says how many runs could inform tuning."""
+    runs, rejected = dedupe(rows)
     groups: dict[tuple, list[dict]] = {}
-    for r in rows:
+    for r in runs:
         if r["outcome"] == "done":
-            groups.setdefault((r["component"], r["kind"], r["transport"]), []).append(r)
+            groups.setdefault(context(r), []).append(r)
     out = []
-    for (component, kind, transport), items in sorted(groups.items()):
-        line = {"component": component, "kind": kind, "transport": transport, "runs": len(items)}
-        for key in ("prep_ms", "xfer_ms", "final_ms", "total_ms"):
-            values = [i[key] for i in items if i[key] is not None]
+    for key, items in sorted(groups.items(), key=lambda kv: tuple(str(x) for x in kv[0])):
+        line = dict(zip(CONTEXT_KEYS, key))
+        line["runs"] = len(items)
+        eligible = [i for i in items if exclusion(i) is None]
+        line["eligible"] = len(eligible)
+        reasons: dict[str, int] = {}
+        for i in items:
+            why = exclusion(i)
+            if why:
+                reasons[why] = reasons.get(why, 0) + 1
+        if reasons:
+            line["excluded"] = reasons
+        for k in ("prep_ms", "xfer_ms", "final_ms", "total_ms"):
+            values = [i[k] for i in items if i[k] is not None]
             if values:
-                line[key] = {"median": statistics.median(values), "min": min(values), "max": max(values)}
+                line[k] = {"median": statistics.median(values), "min": min(values), "max": max(values)}
         eff = [m for m in (_mbps(i["bytes"], i["total_ms"]) for i in items) if m]
-        wire = [m for m in (_mbps(i["bytes"], i["xfer_ms"]) for i in items) if m]
         if eff:
             line["effective_mbps"] = {"median": statistics.median(eff), "min": min(eff), "max": max(eff)}
-        if wire:
-            line["wire_mbps"] = {"median": statistics.median(wire), "min": min(wire), "max": max(wire)}
+        # The copy phase only, from the first byte sent to the last one confirmed. Not a link speed.
+        phase = [m for m in (_mbps(i["bytes"], i["xfer_ms"]) for i in items if not i["legacy"]) if m]
+        if phase:
+            line["copy_phase_mbps"] = {"median": statistics.median(phase), "min": min(phase), "max": max(phase)}
         out.append(line)
     return out
 
 
+def rejected_summary(rows: list[dict]) -> dict:
+    """How many records were rejected as conflicting, and why. Kept apart from the groups."""
+    _, rejected = dedupe(rows)
+    return {"rejected": len(rejected), "reasons": sorted({r["reject"] for r in rejected})}
+
+
 def print_table(rows: list[dict]) -> None:
-    head = f"{'component':9} {'kind':9} {'route':5} {'outcome':9} {'bytes':>13} {'prep':>8} {'xfer':>9} {'final':>8} {'total':>9} {'eff MB/s':>9} {'wire MB/s':>9} {'sw':>3} {'heat':>5}"
+    runs, rejected = dedupe(rows)
+    head = (f"{'component':9} {'build':>5} {'engine':22} {'init':6} {'kind':9} {'route':18} {'outcome':9} "
+            f"{'bytes':>13} {'total':>9} {'eff MB/s':>9} {'chg':>3} {'wait':>4} {'retry':>5} note")
     print(head)
-    for r in rows:
-        eff, wire = _mbps(r["bytes"], r["total_ms"]), _mbps(r["bytes"], r["xfer_ms"])
-        heat = "" if r["thermal_start"] is None else f"{r['thermal_start']}>{r['thermal_end']}"
-        print(f"{r['component']:9} {r['kind']:9} {r['transport']:5} {r['outcome']:9} {r['bytes'] or 0:>13} "
-              f"{r['prep_ms'] or 0:>8} {r['xfer_ms'] or 0:>9} {r['final_ms'] or 0:>8} {r['total_ms'] or 0:>9} "
-              f"{(eff or 0):>9.1f} {(wire or 0):>9.1f} {r['switches'] or 0:>3} {heat:>5}")
+    for r in runs:
+        eff = _mbps(r["bytes"], r["total_ms"])
+        note = exclusion(r) or "eligible"
+        print(f"{r['component']:9} {r['build']:>5} {r['engine']:22} {r['initiator']:6} {r['kind']:9} "
+              f"{route_label(r):18} {r['outcome']:9} {r['bytes'] or 0:>13} {r['total_ms'] or 0:>9} "
+              f"{(eff or 0):>9.1f} {r['route_changes'] or 0:>3} {r['waits'] or 0:>4} {r['retries'] or 0:>5} {note}")
+    for r in rejected:
+        print(f"REJECTED {r['component']} {r['operation'] or '-'}: {r['reject']}")
 
 
 # ---------------------------------------------------------------- cleanup
@@ -329,8 +504,87 @@ def selftest() -> None:
         assert [r["component"] for r in rows] == ["iphone", "engine"]
         summary = summarize(rows)
         eng = next(s for s in summary if s["component"] == "engine")
-        assert eng["effective_mbps"]["median"] == 2.0 and eng["wire_mbps"]["median"] == 4.0
+        assert eng["effective_mbps"]["median"] == 2.0 and eng["eligible"] == 0  # legacy rows never tune
+        assert eng["excluded"] == {"legacy record without context": 1}
+    regression()
     print("selftest PASS")
+
+
+def _v2(run: str, **over) -> dict:
+    """A Build 76 record as the iPhone writes it (fields at the top level)."""
+    row = {"schema": 72, "component": "iphone", "build": "2.0.76", "utc_ms": 10, "pid": 7, "seq": 1,
+           "operation": run, "stage": "transfer_timing", "timing_v": 2, "kind": "to_pc", "outcome": "done",
+           "transport": "usb", "engine": "phone_upload_chunked", "initiator": "iphone", "route_seq": "usb",
+           "route_changes": 0, "waits": 0, "retries": 0, "retry_bytes": 0, "workload": "a_large",
+           "profile": "default", "chunk_eff": 4194304, "workers_eff": 4, "adaptive": False, "verified": True,
+           "peer_build": 76, "run": run, "trial": "0" * 8, "bytes": 100_000_000, "prep_ms": 10, "xfer_ms": 900,
+           "final_ms": 90, "total_ms": 1000, "files": 1}
+    row.update(over)
+    return row
+
+
+def _parse_lines(rows: list[dict], name: str = "t.jsonl") -> list[dict]:
+    return _rows_from_text("".join(json.dumps(r) + "\n" for r in rows), name)
+
+
+def regression() -> None:
+    """Build 76 (NX076-01): the gaps the Build 75 probe found, and the cases the plan lists."""
+    run_a, run_b, run_c = "a" * 32, "b" * 32, "c" * 32
+    # Two contexts (different builds and route histories) are never merged into one median.
+    legacy = [{"schema": 72, "component": "iphone", "build": b, "utc_ms": i, "pid": 1, "seq": i,
+               "operation": "", "stage": "transfer_timing", "kind": "copy", "outcome": "done",
+               "transport": "wifi", "switches": sw, "bytes": size, "total_ms": 1000}
+              for i, (b, sw, size) in enumerate([("2.0.75", 0, 100_000_000), ("2.0.74", 1, 20_000_000)])]
+    once = summarize(_parse_lines(legacy))
+    assert len(once) == 2 and all(g["runs"] == 1 for g in once), once
+    # Importing the same export twice counts each run once.
+    twice = summarize(_parse_lines(legacy) + _parse_lines(legacy, "again.jsonl"))
+    assert [g["runs"] for g in twice] == [1, 1], twice
+    # Both endpoints record the same logical run: it counts once, from the side that started it.
+    pc_side = {"schema": 72, "component": "engine", "build": "2.0.76", "utc_ms": 11, "pid": 9, "seq": 4,
+               "operation": run_a, "stage": "transfer_timing",
+               "data": {k: v for k, v in _v2(run_a).items() if k not in ("schema", "component", "build", "utc_ms",
+                                                                          "pid", "seq", "operation", "stage")}}
+    both = dedupe(_parse_lines([_v2(run_a), pc_side]))
+    assert len(both[0]) == 1 and both[0][0]["component"] == "iphone" and not both[1], both
+    # A changed build is its own group.
+    builds = summarize(_parse_lines([_v2(run_a), _v2(run_b, build="2.0.75", seq=2, utc_ms=20)]))
+    assert sorted(g["build"] for g in builds) == ["75", "76"]
+    # A wait on the same route, and a USB -> Wi-Fi -> USB run, never tune, even when they end on USB.
+    waited = _v2(run_b, waits=1, seq=2, utc_ms=20)
+    switched = _v2(run_c, route_seq="usb_wifi_usb", route_changes=2, seq=3, utc_ms=30)
+    groups = summarize(_parse_lines([_v2(run_a), waited, switched]))
+    clean = next(g for g in groups if g["route"] == "usb")
+    assert clean["runs"] == 2 and clean["eligible"] == 1 and clean["excluded"] == {"waited for a reconnect": 1}
+    sw = next(g for g in groups if g["route"] == "switched:usb_wifi_usb")
+    assert sw["eligible"] == 0 and sw["excluded"] == {"route changed": 1}
+    # Zero duration gives no speed instead of infinity or a crash.
+    zero = summarize(_parse_lines([_v2(run_a, total_ms=0, xfer_ms=0)]))
+    assert "effective_mbps" not in zero[0] and zero[0]["eligible"] == 0
+    # A single piece and a short last piece count the bytes really moved.
+    tail = summarize(_parse_lines([_v2(run_a, bytes=4_194_304 + 17, total_ms=1000)]))
+    assert abs(tail[0]["effective_mbps"]["median"] - (4_194_321 / 1e6)) < 1e-9
+    # A retried run is kept for inspection and never tunes.
+    retried = summarize(_parse_lines([_v2(run_a, retries=1, retry_bytes=4_194_304)]))
+    assert retried[0]["eligible"] == 0 and retried[0]["excluded"] == {"retried": 1}
+    # Two different records claiming to be the same record are both rejected.
+    conflict = dedupe(_parse_lines([_v2(run_a)]) + _parse_lines([_v2(run_a, total_ms=500)], "edited.jsonl"))
+    assert not conflict[0] and len(conflict[1]) == 1
+    # Ids that are not opaque (a path, a name) are never used to match records.
+    named = _parse_lines([_v2("/Users/amine/big.mov")])
+    assert named[0]["run"] == "?" and named[0]["operation"] == ""
+    # An unexpected extra file under any name fails the payload check.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        ws = generate(root, large=4096, count=4, small=512, folders=2)
+        dest = root / "received"
+        dest.mkdir()
+        for letter in ("A", "B"):
+            shutil.copytree(ws / letter, dest / letter)
+        assert verify(ws / MANIFEST, dest)["ok"]
+        shutil.copyfile(dest / "A" / "large.bin", dest / "A" / "duplicate.bin")
+        res = verify(ws / MANIFEST, dest)
+        assert not res["ok"] and res["extra"] == ["A/duplicate.bin"], res
 
 
 # ---------------------------------------------------------------- main
@@ -361,7 +615,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "verify":
         res = verify(args.manifest, args.dir)
         print(json.dumps({k: (v if isinstance(v, bool) else len(v)) for k, v in res.items()}))
-        for key in ("mismatch", "missing", "copies"):
+        for key in ("mismatch", "missing", "copies", "extra"):
             for rel in res[key]:
                 print(f"{key.upper()}: {rel}")
         print("PASS" if res["ok"] else "FAIL")
@@ -372,12 +626,14 @@ def main(argv: list[str] | None = None) -> int:
             print("parse: no complete transfer_timing records found", file=sys.stderr)
             return 1
         if args.json:
-            print(json.dumps({"runs": rows, "summary": summarize(rows)}, indent=1))
+            runs, rejected = dedupe(rows)
+            print(json.dumps({"runs": runs, "rejected": rejected, "summary": summarize(rows)}, indent=1))
         else:
             print_table(rows)
             print()
             for s in summarize(rows):
                 print(json.dumps(s))
+            print(json.dumps(rejected_summary(rows)))
     elif args.cmd == "cleanup":
         for name in cleanup(args.root):
             print(f"removed {name}")
