@@ -1380,10 +1380,17 @@ fn handle_ui_connection(
             let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
             let action = v["action"].as_str().unwrap_or("");
             let pairing = v["pairing_id"].as_str().unwrap_or("");
+            // Build 76 review (B76-11): a PIN typed for another iPhone stays when this one is revoked.
+            let ends_pin = matches!(action, "revoke" | "disconnect")
+                && pin_is_for(
+                    cfg.phone_tunnels.phone_of_pairing(pairing).as_deref(),
+                    connected_phone_id(&cfg, &status).as_deref(),
+                    cfg.phone_tunnels.usb_unlocked_phone().as_deref(),
+                );
             match cfg.phone_tunnels.change_trust(action, pairing) {
                 Ok(()) => {
-                    if matches!(action, "revoke" | "disconnect") {
-                        // The session ends with it: a PIN typed for this session is cleared too.
+                    if ends_pin {
+                        // The session ends with it: a PIN typed for this iPhone's session is cleared too.
                         *ui.pin.write().unwrap() = None;
                         cfg.phone_tunnels.set_usb_unlocked(None);
                     }
@@ -1391,7 +1398,7 @@ fn handle_ui_connection(
                     write_resp(&mut writer, 200, "OK", "application/json; charset=utf-8", body.as_bytes(), &[])
                 }
                 Err(e) => {
-                    if matches!(action, "revoke" | "disconnect") {
+                    if ends_pin {
                         *ui.pin.write().unwrap() = None;
                         cfg.phone_tunnels.set_usb_unlocked(None);
                     }
@@ -1573,18 +1580,31 @@ fn session_pin(ui: &UiSession, head: &HttpRequestHead, cfg: &UsbBridgeConfig, st
 /// `/_nx_usb/ping`, or the Wi-Fi link's), and only when this PC approved its pairing. Before Build 76
 /// the PC sent the last saved key to whichever iPhone was connected.
 fn connected_key(cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbStatusSnapshot>>) -> Option<String> {
-    let id = {
-        let st = status.read().unwrap_or_else(|p| p.into_inner());
-        if st.state != "connected" {
-            return None;
-        }
-        match (st.link, st.phone.phone_id.clone()) {
-            (_, Some(id)) => Some(id),
-            ("wifi", None) => cfg.phone_tunnels.present_phone().map(|p| p.id),
-            _ => None,
-        }
-    }?;
+    let id = connected_phone_id(cfg, status)?;
     cfg.phone_tunnels.key_for(&id)
+}
+
+/// The iPhone the window is connected to now, by its id.
+fn connected_phone_id(cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbStatusSnapshot>>) -> Option<String> {
+    let st = status.read().unwrap_or_else(|p| p.into_inner());
+    if st.state != "connected" {
+        return None;
+    }
+    match (st.link, st.phone.phone_id.clone()) {
+        (_, Some(id)) => Some(id),
+        ("wifi", None) => cfg.phone_tunnels.present_phone().map(|p| p.id),
+        _ => None,
+    }
+}
+
+/// Build 76 review (B76-11): a PIN typed in the window belongs to the iPhone connected now (or the one it
+/// was unlocked for over the cable). Revoking or disconnecting another iPhone leaves it. When it can't be
+/// told whose PIN it is (an unknown pairing, no iPhone connected), the PIN ends, to be safe.
+fn pin_is_for(revoked: Option<&str>, connected: Option<&str>, unlocked: Option<&str>) -> bool {
+    match (revoked, connected, unlocked) {
+        (None, _, _) | (_, None, None) => true,
+        (Some(id), _, _) => connected == Some(id) || unlocked == Some(id),
+    }
 }
 
 /// Build 76 (NX076-09): the trusted devices as the window shows them, with which one is connected now.
@@ -1790,6 +1810,8 @@ fn proxy_to_iphone(
     let mut first = true;
     // Build 67: counts the answer's body so a download that stops early leaves a log line.
     let mut watch = AnswerWatch::default();
+    // Build 76 review (B76-11): a download that started with a trusted iPhone's key stops when it is revoked.
+    let mut access = AccessWatch::new(&cfg.phone_tunnels, pin_override);
     let why: String;
     loop {
         match upstream.read(&mut buf) {
@@ -1806,6 +1828,10 @@ fn proxy_to_iphone(
                             forget_turned_down_key(cfg, pin);
                         }
                     }
+                }
+                if access.ended(n) {
+                    why = "this iPhone's access to this PC ended".into();
+                    break;
                 }
                 if let Err(e) = client_writer.write_all(&buf[..n]) {
                     why = format!("the window stopped reading ({:?})", e.kind());
@@ -1834,6 +1860,37 @@ fn proxy_to_iphone(
         ));
     }
     Ok(())
+}
+
+/// Build 76 review (B76-11): how often a stream from the iPhone checks that its key is still trusted.
+const ACCESS_CHECK_BYTES: u64 = 1024 * 1024;
+
+/// Build 76 review (B76-11): the message a stream ends with when its iPhone was revoked or disconnected.
+const ACCESS_ENDED: &str = "This iPhone's access to this PC ended.";
+
+/// Build 76 review (B76-11): checks, once per MiB passed, whether the key a stream started with was revoked
+/// or disconnected since. A typed PIN is never withdrawn, so a PIN stream is never stopped by it.
+struct AccessWatch<'a> {
+    tunnels: &'a crate::phone_tunnel::PhoneTunnels,
+    pin: Option<&'a str>,
+    since: u64,
+}
+
+impl<'a> AccessWatch<'a> {
+    fn new(tunnels: &'a crate::phone_tunnel::PhoneTunnels, pin: Option<&'a str>) -> Self {
+        AccessWatch { tunnels, pin, since: 0 }
+    }
+
+    /// True when the stream must stop: `n` more bytes went by and the key is no longer trusted.
+    fn ended(&mut self, n: usize) -> bool {
+        let Some(pin) = self.pin else { return false };
+        self.since += n as u64;
+        if self.since < ACCESS_CHECK_BYTES {
+            return false;
+        }
+        self.since = 0;
+        self.tunnels.key_withdrawn(pin)
+    }
 }
 
 /// Build 67: follows an HTTP answer passing through the proxy: its Content-Length and how much of
@@ -2892,6 +2949,8 @@ fn handle_download_zip(
     let mut cd_entries: Vec<CdEntry> = Vec::new();
     let mut used_names: HashMap<String, usize> = HashMap::new();
     let mut buf = vec![0u8; 64 * 1024];
+    // Build 76 review (B76-11): the ZIP stops when the iPhone it comes from is revoked or disconnected.
+    let mut access = AccessWatch::new(&cfg.phone_tunnels, Some(pin));
 
     for item in &items {
         let (mut upstream, expected_len) = open_iphone_get(cfg, device_id, pin, &item.iphone_download_target()).map_err(io::Error::other)?;
@@ -2946,6 +3005,9 @@ fn handle_download_zip(
             let n = upstream.read(&mut buf[..to_read])?;
             if n == 0 {
                 break;
+            }
+            if access.ended(n) {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, ACCESS_ENDED));
             }
             crc.update(&buf[..n]);
             cw.send(&buf[..n])?;
@@ -4870,8 +4932,13 @@ fn start_zip_from_iphone(
                 let src = upstream.take(expected);
                 let mut received = 0;
                 let deflate = crate::pc_files::worth_deflating(&name);
+                // Build 76 review (B76-11): the ZIP stops when the iPhone is revoked or disconnected.
+                let mut access = AccessWatch::new(&cfg.phone_tunnels, Some(&pin));
                 zip.add_file(&name, Ok(SystemTime::now()), src, deflate, |k| {
                     job.checkpoint().map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "Cancelled"))?;
+                    if access.ended(k) {
+                        return Err(io::Error::new(io::ErrorKind::PermissionDenied, ACCESS_ENDED));
+                    }
                     received += k as u64;
                     job.add_bytes(k as u64);
                     Ok(())
@@ -4918,7 +4985,41 @@ fn write_resp(
 
 #[cfg(test)]
 mod answer_watch_tests {
-    use super::{AnswerWatch,require_length,zip32};
+    use super::{pin_is_for, AccessWatch, AnswerWatch, ACCESS_CHECK_BYTES, require_length, zip32};
+
+    #[test]
+    fn b76_11_revoking_another_iphone_keeps_the_pin() {
+        // The PIN belongs to the iPhone connected now, or the one the window was unlocked for over the cable.
+        assert!(!pin_is_for(Some("A"), Some("B"), None));
+        assert!(!pin_is_for(Some("A"), None, Some("B")));
+        assert!(pin_is_for(Some("A"), Some("A"), None));
+        assert!(pin_is_for(Some("A"), Some("B"), Some("A")));
+        // Can't tell whose it is: it ends, to be safe.
+        assert!(pin_is_for(None, Some("B"), None));
+        assert!(pin_is_for(Some("A"), None, None));
+    }
+
+    #[test]
+    fn b76_11_a_stream_stops_once_its_key_is_withdrawn() {
+        let tunnels = crate::phone_tunnel::PhoneTunnels::new();
+        tunnels.use_trust_in_memory("AB:CD");
+        let key = "k".repeat(43);
+        let pa = crate::phone_tunnel::PhoneInfo { id: "A".into(), name: "iPhone".into(), version: "2.0.76".into(), key: Some(key.clone()) };
+        let pid = "pair-a-000000000000000000000021";
+        tunnels.offer_pairing(pid, &pa).unwrap();
+        tunnels.change_trust("approve", pid).unwrap();
+        let mut watch = AccessWatch::new(&tunnels, Some(&key));
+        assert!(!watch.ended(ACCESS_CHECK_BYTES as usize));
+        tunnels.change_trust("revoke", pid).unwrap();
+        // Checked once per MiB: the next MiB stops it.
+        assert!(!watch.ended(1));
+        assert!(watch.ended(ACCESS_CHECK_BYTES as usize));
+        // A typed PIN, or no PIN, is never stopped by it.
+        let mut pin = AccessWatch::new(&tunnels, Some("2468"));
+        assert!(!pin.ended(4 * ACCESS_CHECK_BYTES as usize));
+        let mut none = AccessWatch::new(&tunnels, None);
+        assert!(!none.ended(4 * ACCESS_CHECK_BYTES as usize));
+    }
 
     #[test]
     fn zip_rejects_truncation_and_overflow() {

@@ -2863,6 +2863,9 @@ private final class USBHTTPServer: @unchecked Sendable {
         let buf = UnsafeMutableRawPointer.allocate(byteCount: bufSize, alignment: 16)
         defer { buf.deallocate() }
         var remaining = sendLen
+        // Build 76 review (B76-11): a file or photo sent with a PC's pairing key stops when this iPhone revokes
+        // or disconnects that PC, even partway (files/download, photos/download and every other route here).
+        var access = NXAccessWatch(Self.credentialCheck(req))
         let began = ProcessInfo.processInfo.systemUptime
         if !NXDiagnostics.operation.isEmpty { NXDiagnostics.shared.event("send_start", total: sendLen, code: status) }
         defer {
@@ -2879,6 +2882,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                 break
             }
             if n == 0 { break }
+            if access.ended(after: n) { break }
             if !LoopbackSocket.writeAll(fd: fd, bytes: buf, count: n) { break }
             remaining -= Int64(n)
         }
@@ -3685,6 +3689,27 @@ struct USBCompanionRouteSource: CompanionRouteSource {
             $0.authKind == .token && CompanionPeer.same(peerID, pinned: $0.pinnedCertSHA256)
                 && TrustedPCs.shared.allowsRoute($0)
         }
+    }
+}
+
+/// Build 76 review (B76-11): checks, once per MiB sent, whether the credential a download started with still
+/// holds. A PIN always holds (it is checked when the request starts); a PC's pairing key stops holding when
+/// this iPhone revokes or disconnects that PC, and the download ends there.
+struct NXAccessWatch {
+    static let every = 1 << 20
+    private let allowed: () -> Bool
+    private var since = 0
+
+    init(_ allowed: @escaping () -> Bool) {
+        self.allowed = allowed
+    }
+
+    /// True when the download must stop: `n` more bytes are ready and the credential no longer holds.
+    mutating func ended(after n: Int) -> Bool {
+        since += n
+        guard since >= Self.every else { return false }
+        since = 0
+        return !allowed()
     }
 }
 

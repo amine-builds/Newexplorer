@@ -399,4 +399,22 @@ final class Build76TrustTests: XCTestCase {
         XCTAssertFalse(USBBridgeService.keepsWiFiLink(sameTarget: false, serverRunning: true, heldByPC: false, pcPaused: false))
         XCTAssertFalse(USBBridgeService.keepsWiFiLink(sameTarget: true, serverRunning: false, heldByPC: false, pcPaused: false))
     }
+
+    // MARK: Build 76 review (B76-11): downloads stop when the PC's access ends
+
+    func testADownloadStopsOnceThePCsKeyIsWithdrawn() {
+        var allowed = true
+        var watch = NXAccessWatch { allowed }
+        XCTAssertFalse(watch.ended(after: NXAccessWatch.every))
+        allowed = false
+        // Checked once per MiB: the next MiB stops it.
+        XCTAssertFalse(watch.ended(after: 1))
+        XCTAssertTrue(watch.ended(after: NXAccessWatch.every))
+    }
+
+    func testADownloadWhoseCredentialHoldsIsNeverStopped() {
+        // A PIN's check (and a key still trusted) always holds.
+        var watch = NXAccessWatch { true }
+        for _ in 0..<8 { XCTAssertFalse(watch.ended(after: NXAccessWatch.every)) }
+    }
 }

@@ -680,6 +680,14 @@ impl TrustStore {
             .and_then(|d| d.key.clone())
     }
 
+    /// Build 76 review (B76-11): the iPhone an approved pairing's key belongs to.
+    pub fn owner_of_key(&self, key: &str) -> Option<String> {
+        self.devices
+            .iter()
+            .find(|d| d.state == PairState::Approved && d.key.as_deref().is_some_and(|k| same_key(k, key)))
+            .map(|d| d.phone_id.clone())
+    }
+
     /// True while `key` still belongs to an approved, connected pairing. A typed PIN is never a key.
     pub fn key_in_use(&self, key: &str) -> bool {
         self.devices
@@ -689,8 +697,10 @@ impl TrustStore {
 
     /// True when this iPhone was disconnected here, or revoked here and not yet told: its Wi-Fi links
     /// are turned away (it then asks `/_nx/v1/pairing` with its key).
+    /// Build 76 review (B76-11): a newer request still waiting for Approve doesn't hide an older pairing
+    /// that was disconnected or revoked here; the newest pairing that isn't a request decides.
     pub fn turned_away(&self, phone_id: &str) -> Option<&'static str> {
-        let latest = self.devices.iter().rev().find(|d| d.phone_id == phone_id)?;
+        let latest = self.devices.iter().rev().find(|d| d.phone_id == phone_id && d.state != PairState::Pending)?;
         match latest.state {
             PairState::Approved if latest.paused => Some("paused"),
             PairState::Revoked if !latest.peer_confirmed => Some("check"),
@@ -1010,6 +1020,24 @@ mod tests {
         assert!(!s.phone_revoked(PID_A, &key('a')));
         assert_eq!(s.key_for("A"), Some(key('c')));
         assert_eq!(s.offer(PID_A, "A", "iPhone", &key('a')), Err(TrustError::Refused));
+    }
+
+    /// Build 76 review (B76-11): a newer request waiting for Approve doesn't hide a Disconnect or a revocation
+    /// of the iPhone's earlier pairing; once the new pairing is approved, it decides.
+    #[test]
+    fn b76_11_a_new_request_doesnt_hide_a_disconnect_or_a_revocation() {
+        let mut s = TrustStore::in_memory(FP);
+        s.offer(PID_A, "A", "iPhone", &key('a')).unwrap();
+        s.approve(PID_A).unwrap();
+        assert_eq!(s.owner_of_key(&key('a')).as_deref(), Some("A"));
+        assert_eq!(s.owner_of_key(&key('z')), None);
+        s.set_paused(PID_A, true).unwrap();
+        s.offer(PID_A2, "A", "iPhone", &key('c')).unwrap();
+        assert_eq!(s.turned_away("A"), Some("paused"));
+        s.revoke(PID_A).unwrap();
+        assert_eq!(s.turned_away("A"), Some("check"));
+        s.approve(PID_A2).unwrap();
+        assert_eq!(s.turned_away("A"), None);
     }
 
     #[test]
