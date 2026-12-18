@@ -961,11 +961,12 @@ enum USBPhoneIdentity {
 }
 
 /// Build 76 (NX076-08): which authenticated requests count as the PC browsing this iPhone. The PIN check
-/// (`/_nx_usb/roots`), capability probes and transfer status are not browsing.
+/// (`/_nx_usb/roots`), capability probes, transfer status and the PC's speed tests (`/_nx_usb/bench/*`,
+/// B76-18) are not browsing.
 enum USBBrowsingActivity {
     static let quiet: Set<String> = ["/_nx_usb/ping", "/_nx_usb/caps", "/_nx_usb/roots", "/_nx_usb/transfer-status",
                                      "/_nx_usb/upload-status", "/_nx_usb/upload-cancel"]
-    static func counts(path: String) -> Bool { !quiet.contains(path) }
+    static func counts(path: String) -> Bool { !quiet.contains(path) && path != "/_nx_usb/bench" && !path.hasPrefix("/_nx_usb/bench/") }
 }
 
 private final class USBHTTPServer: @unchecked Sendable {
