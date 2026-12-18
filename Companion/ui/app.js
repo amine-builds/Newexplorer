@@ -1964,23 +1964,26 @@ trustList.addEventListener("click", async e => {
   finally { trustBusy = false; b.disabled = false; trustLoad(); }
 });
 setInterval(() => { if (cur === "settings" && $("#paneConn", sp).classList.contains("cur") && !document.hidden) trustLoad(); }, 3000);
-onShow.settings = () => { if ($("#paneConn", sp).classList.contains("cur")) trustLoad(); };
+onShow.settings = () => { if ($("#paneConn", sp).classList.contains("cur")) trustLoad(); if ($("#paneTest", sp).classList.contains("cur")) { testLoad(); testRecent(); } };
 
 // Build 60: Connections first, then Appearance, Sounds and About.
-const SEG = { conn: "#paneConn", appear: "#paneAppear", sounds: "#paneSounds", about: "#paneAbout" };
+const SEG = { conn: "#paneConn", appear: "#paneAppear", sounds: "#paneSounds", about: "#paneAbout", test: "#paneTest" };
 function settingsTab(which, quiet) {
   $("#segConn", sp).checked = which === "conn"; $("#segAppear", sp).checked = which === "appear";
   $("#segSounds", sp).checked = which === "sounds"; $("#segAbout", sp).checked = which === "about";
+  $("#segTest", sp).checked = which === "test";
   for (const k in SEG) $(SEG[k], sp).classList.toggle("cur", k === which);
   if (which === "conn" || which === "about") connInfo();
   if (which === "conn") trustLoad();
   if (which === "about") logInfo();
+  if (which === "test") { testLoad(); testRecent(); }
   if (!quiet) sfx("tabSwitch");
 }
 $("#segSounds", sp).addEventListener("change", () => settingsTab("sounds"));
 $("#segAppear", sp).addEventListener("change", () => settingsTab("appear"));
 $("#segConn", sp).addEventListener("change", () => settingsTab("conn"));
 $("#segAbout", sp).addEventListener("change", () => settingsTab("about"));
+$("#segTest", sp).addEventListener("change", () => settingsTab("test"));
 // Build 67: where companion.log is, and a button that opens its folder with the file selected.
 $("#abExport", sp).addEventListener("click", async () => {
   // Build 75 (NX075-11): one export at a time, and the answer says whether any records were saved.
@@ -1999,6 +2002,159 @@ $("#abLogs", sp).addEventListener("click", async () => {
   try { await api("/_nx_ui/pc/open-logs", { method: "POST" }); }
   catch (e) { fail(e, "Couldn't open the log folder"); }
 });
+/* Build 76 (NX076-03): Settings > Testing. This PC owns only the copies it sends to the iPhone
+   (pc_upload_v2); the iPhone's own copies are tested in its Testing tab. Advanced is off on install and
+   upgrade, nothing runs by itself, and an applied setting is used from the next copy on. */
+const tEl = id => $("#" + id, sp);
+const TST = { j: null, busy: false, wasRunning: false, sig: "" };
+const MIB = 1048576;
+function tMiB(n) { return (n / MIB) + " MiB"; }
+function tChunk(c, lim) { return c === "default" ? `${tMiB(lim.default_chunk)} (Build 75)` : c === "adaptive" ? "Adaptive" : typeof c === "number" ? tMiB(c) : "?"; }
+function tWorkers(w, lim) { return w === "default" ? `${lim.default_workers} connections (Build 75)` : `${w} connections`; }
+function tProfile(p, lim) { return p ? `${tChunk(p.chunk, lim)} · ${tWorkers(p.workers, lim)}` : "Build 75 settings"; }
+function tWhen(secs) { if (!secs) return ""; const d = new Date(secs * 1000); return d.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + " " + d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }); }
+function tRouteWord(r) { return r === "usb" ? "USB" : r === "wifi" ? "Wi-Fi" : (r || ""); }
+function tPct(x) { return (x >= 0 ? "+" : "") + (x * 100).toFixed(1) + "%"; }
+function tTable(head, rows) { return `<table><tr>${head.map(h => `<th>${esc(h)}</th>`).join("")}</tr>${rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join("")}</tr>`).join("")}</table>`; }
+function tWork(id) { return ((TST.j && TST.j.workloads) || []).find(w => w.id === id); }
+function tLim() { const t = TST.j && TST.j.target; return t && t.ok ? t.limits : null; }
+
+async function testLoad() {
+  try { TST.j = await api("/_nx_ui/testing"); testRender(); }
+  catch (e) { tEl("tOwner").textContent = "The Companion engine isn't answering."; }
+}
+async function testRecent() {
+  try {
+    const r = await api("/_nx_ui/testing/recent");
+    const rows = (r.recent || []).map(x => {
+      const d = x.data || {};
+      const ok = d.outcome === "done" && d.verified;
+      return [esc(tWhen((x.at_ms || 0) / 1000)), esc(`${d.kind || ""} · ${d.initiator === "iphone" ? "iPhone" : "PC"}`), esc(String(d.route_seq || d.transport || "").replace(/_/g, " → ").replace(/usb/g, "USB").replace(/wifi/g, "Wi-Fi")),
+        esc(`${d.prep_ms || 0} / ${d.xfer_ms || 0} / ${d.final_ms || 0} ms`), esc(fmtSize(d.bytes || 0)),
+        esc(`${d.chunk_eff ? tMiB(d.chunk_eff) : "-"} × ${d.workers_eff || "-"}${d.adaptive ? " adaptive" : ""}`),
+        `<span class="${ok ? "tok" : d.outcome === "done" ? "tmid" : "tbad"}">${esc(d.outcome || "")}${d.retries ? ` · ${d.retries} retries` : ""}</span>`];
+    });
+    tEl("tRecent").innerHTML = rows.length ? `<div class="cap">Recent copies</div>` + tTable(["When", "Copy", "Route", "Prepare / transfer / finish", "Size", "Setting", "Result"], rows) : `<p class="note">No copies recorded yet.</p>`;
+  } catch (e) { tEl("tRecent").innerHTML = `<p class="note">Recent copies can't be read right now.</p>`; }
+}
+
+function testRender() {
+  const j = TST.j; if (!j) return;
+  const t = j.target || {}, lim = tLim(), runs = j.runs || {}, running = runs.running;
+  tEl("tAdv").checked = !!j.advanced;
+  tEl("tOwner").textContent = t.ok ? `This PC tunes copies it sends to the iPhone over ${tRouteWord(t.route)}. ${j.saved_count ? j.saved_count + " applied setting" + (j.saved_count > 1 ? "s" : "") + " saved." : "No applied settings."}` : (t.why || "Connect the iPhone to test.");
+  tEl("tNotHere").innerHTML = (j.not_here || []).map(n => `<div class="mrow2"><div class="nm">${n.engine === "iphone" ? "Copies the iPhone starts" : "Save to PC"}<small>${esc(n.why)}</small></div><span></span></div>`).join("");
+  tEl("tVers").textContent = `Companion ${(ST && ST.version) || NATIVE.build || ""}${ST && ST.iphone_version ? ` · iPhone app ${ST.iphone_version}` : " · iPhone app not connected"}`;
+
+  // Benchmark choices: every workload, the full Build 75 ones marked.
+  const works = j.workloads || [];
+  const wsel = tEl("tWork"), wsig = works.map(w => w.id).join();
+  if (wsel.dataset.sig !== wsig) {
+    wsel.innerHTML = works.map(w => `<option value="${esc(w.id)}">${esc(w.title)} · ${esc(fmtSize(w.bytes))}${w.stage === "full" ? " (full Build 75 workload)" : ""}</option>`).join("");
+    wsel.dataset.sig = wsig;
+    const osel = tEl("tOptWork");
+    osel.innerHTML = works.filter(w => w.stage === "screen").map(w => `<option value="${esc(w.id)}">${esc(w.title)}</option>`).join("");
+  }
+  if (t.ok && !running && tEl("tRoute").dataset.set !== t.route) { tEl("tRoute").value = t.route; tEl("tRoute").dataset.set = t.route; }
+  const w = tWork(wsel.value);
+  tEl("tBenchEst").textContent = w ? `Sends ${fmtSize(w.bytes)} in ${w.files} file${w.files > 1 ? "s" : ""}${w.folders ? ` across ${w.folders} folders` : ""}. Needs ${fmtSize(w.space)} free on each device, and keeps 2 GB free.` : "";
+
+  // Run state.
+  const can = t.ok && !running;
+  tEl("tStart").disabled = !can; tEl("tOpt").disabled = !can; tEl("tStop").disabled = !running;
+  tEl("tRunNm").firstChild.textContent = running ? (running.kind === "optimize" ? "Auto optimize running" : "Benchmark running") : "Ready";
+  tEl("tRunSub").textContent = running ? running.doing : "Send to iPhone, started on this PC.";
+  const last = runs.last;
+  tEl("tLast").innerHTML = last ? `<div class="cap">Last result</div>` + tTable(["When", "Test", "Route", "Workload", "Setting", "Result", "Speed"], [tHistRow(last, lim)]) : "";
+  const hist = (runs.history || []).slice(-10).reverse();
+  tEl("tHist").innerHTML = hist.length ? `<div class="cap">Tests run from this tab</div>` + tTable(["When", "Test", "Route", "Workload", "Setting", "Result", "Speed"], hist.map(h => tHistRow(h, lim))) : "";
+
+  // Auto optimize: what it will cost, then each setting's result.
+  const ow = tWork(tEl("tOptWork").value), cw = ow && tWork(ow.confirm), ob = j.optimize_budget;
+  if (ow && cw && ob) {
+    const b = ow.workload === "batch" ? ob.batch : ob.one, n = b[0], max = b[1];
+    const conf = Math.max(0, max - 2 * n);
+    tEl("tOptEst").textContent = `${n} settings to compare. Between ${n} and ${max} runs: one quick run of ${fmtSize(ow.bytes)} per setting (a second if the first isn't usable), then up to ${conf} confirmation runs of ${fmtSize(cw.bytes)}. From ${fmtSize(n * ow.bytes)} to ${fmtSize(2 * n * ow.bytes + conf * cw.bytes)} of test data. Needs ${fmtSize(ow.space)} free on each device.`;
+  } else tEl("tOptEst").textContent = t.ok ? "" : "Connect the iPhone to see what Auto optimize would run.";
+  const o = runs.optimize;
+  if (o && lim) {
+    const rows = (o.screen || []).map(r => [esc(r.effective) + (r.current ? " (current)" : ""), esc(tProfile(r.profile, lim)), r.excluded ? `<span class="why">${esc(r.excluded)}</span>` : esc(r.score ? (r.score / 1e6).toFixed(1) + " MB/s" : "…")]);
+    const fins = (o.finalists || []).map(f => [esc(tProfile(f.profile, lim)), esc(String((f.pairs || []).length)), f.verdict ? esc(`${tPct(f.verdict.median_gain)} (noise ${(f.verdict.noise * 100).toFixed(1)}%), faster in ${f.verdict.faster} of ${f.verdict.pairs}`) : "…", f.excluded ? `<span class="why">${esc(f.excluded)}</span>` : (f.verdict ? (f.verdict.recommend ? `<span class="tok">Better</span>` : "Not better enough") : "")]);
+    const e = o.ending || {};
+    const end = e.state === "recommend" ? `<p class="note tok">Recommended: ${esc(tProfile(e.profile, lim))}, ${esc(tPct(e.median_gain))} against the current setting.</p>`
+      : e.state === "keep" ? `<p class="note">Keeping the current setting: ${esc(e.why)}</p>` : e.state === "failed" ? `<p class="note tbad">Stopped: ${esc(e.why)}</p>` : e.state === "stopped" ? `<p class="note">Stopped. Nothing changed.</p>` : "";
+    tEl("tOptRes").innerHTML = `<div class="cap">Quick runs (current: ${esc(tProfile(o.current, lim))})</div>` + tTable(["Effective", "Setting", "Result"], rows) + (fins.length ? `<div class="cap">Confirmation pairs</div>` + tTable(["Setting", "Pairs", "Median gain", "Verdict"], fins) : "") + end;
+  } else tEl("tOptRes").innerHTML = "";
+  const rec = runs.recommendation;
+  tEl("tRec").hidden = !rec;
+  if (rec && lim) {
+    tEl("tRecNm").innerHTML = `Recommended for ${esc(rec.workload === "batch" ? "batches" : "one large file")} over ${esc(tRouteWord(rec.route))}<small>${esc(tProfile(rec.profile, lim))} instead of ${esc(tProfile(rec.baseline, lim))}, ${esc(tPct(rec.gain))}. ${j.advanced ? "Apply uses it from the next copy." : "Apply turns Advanced on and uses it from the next copy."}</small>`;
+  }
+
+  // Advanced and manual: one row per workload with every supported choice.
+  tEl("tManCard").classList.toggle("off", !j.advanced);
+  tEl("tManSub").textContent = j.advanced ? "Choose a setting for each workload, try it with a benchmark, then apply it. Reset goes back to Build 75 for that workload." : "Advanced is off, so copies use Build 75 settings. You can still try a setting; turn Advanced on to apply one.";
+  if (!lim) { tEl("tMan").innerHTML = ""; tEl("tLimits").textContent = t.ok ? "" : (t.why || ""); tEl("tNotOff").innerHTML = ""; return; }
+  const bud = j.budget || {};
+  tEl("tLimits").textContent = `Build 75: ${tMiB(lim.default_chunk)} pieces on ${lim.default_workers} connections, up to ${fmtSize(lim.default_peak)} in memory. Shared limit for tuned copies ${fmtSize(bud.cap || lim.budget)}; in use ${fmtSize(bud.used || 0)}, highest ${fmtSize(bud.high || 0)}, ${bud.waits || 0} waits for memory.`;
+  const sig = JSON.stringify([t.one, t.batch, j.advanced, lim, !!running]);
+  if (sig !== TST.sig) {
+    TST.sig = sig;
+    tEl("tMan").innerHTML = ["one", "batch"].map(wk => {
+      const cur = t[wk] || {}, p = (cur.saved && j.advanced) ? cur.saved : (cur.profile || { chunk: "default", workers: "default" });
+      const chunks = ["default", ...lim.chunks, ...(lim.adaptive && wk === "batch" ? ["adaptive"] : [])];
+      const workers = ["default", ...lim.workers];
+      const src = cur.source === "optimized" ? "applied from Auto optimize" : cur.source === "manual" ? "applied by hand" : "Build 75";
+      const note = cur.fell_back ? " The saved setting no longer fits this iPhone, so Build 75 is used." : "";
+      return `<div class="tman" data-wk="${wk}"><div class="nm">${wk === "batch" ? "Batches of files" : "One large file"}<small>Now: ${esc(tProfile(cur.profile, lim))} (${esc(src)}).${esc(note)} Piece size can be fixed or adaptive${wk === "one" ? " (adaptive changes only between files, so one file uses a fixed size)" : ""}; connections are fixed.</small></div>
+        <div class="tctl"><select class="field" data-k="chunk" aria-label="Piece size">${chunks.map(c => `<option value="${c}"${String(c) === String(p.chunk) ? " selected" : ""}>${esc(tChunk(c, lim))}</option>`).join("")}</select>
+        <select class="field" data-k="workers" aria-label="Connections">${workers.map(c => `<option value="${c}"${String(c) === String(p.workers) ? " selected" : ""}>${esc(tWorkers(c, lim))}</option>`).join("")}</select>
+        <button class="btn gray" data-act="try" style="height:38px"${running ? " disabled" : ""}>Try</button><button class="btn green" data-act="apply" style="height:38px"${j.advanced ? "" : " disabled"}>Apply</button><button class="btn gray" data-act="reset" style="height:38px"${j.advanced ? "" : " disabled"}>Reset</button></div></div>`;
+    }).join("");
+    tEl("tNotOff").innerHTML = (lim.not_offered || []).map(n => `<div class="mrow2"><div class="nm">${esc(n.what)}<small>${esc(n.why)}</small></div><span></span></div>`).join("") + (lim.fixed_reason ? `<div class="mrow2"><div class="nm">Fixed<small>${esc(lim.fixed_reason)}</small></div><span></span></div>` : "")
+      + `<div class="mrow2"><div class="nm">Adaptive connections<small>Not offered: the number of connections stays fixed for a whole copy.</small></div><span></span></div>`;
+  }
+}
+function tHistRow(h, lim) {
+  const res = h.result === "done" ? `<span class="tok">Done</span>` : h.result === "inconclusive" ? `<span class="tmid">Inconclusive</span>` : h.result === "stopped" ? "Stopped" : `<span class="tbad">${esc(h.result || "")}</span>`;
+  const work = tWork(h.workload);
+  return [esc(tWhen(h.at)), esc(h.kind === "optimize" ? "Auto optimize" : "Benchmark"), esc(tRouteWord(h.route)), esc(work ? work.title : h.workload || ""),
+    esc(lim ? tProfile(h.profile, lim) : ""), res + (h.why ? ` <span class="why">${esc(h.why)}</span>` : ""), esc(h.mb_s ? h.mb_s.toFixed(1) + " MB/s" : "")];
+}
+function tManValue(row, k) { const v = $(`[data-k="${k}"]`, row).value; return v === "default" || v === "adaptive" ? v : +v; }
+async function tPost(path, json, ok) {
+  if (TST.busy) return; TST.busy = true;
+  try { await api("/_nx_ui/testing" + path, { method: "POST", json: json || {} }); if (ok) toast("ok", ok); }
+  catch (e) { fail(e, "Couldn't do that"); }
+  finally { TST.busy = false; TST.sig = ""; testLoad(); }
+}
+tEl("tAdv").addEventListener("change", e => tPost("/advanced", { on: e.target.checked }, e.target.checked ? "Advanced on: applied settings are used from the next copy" : "Advanced off: copies use Build 75 settings"));
+tEl("tRestore").addEventListener("click", () => tPost("/restore", {}, "Build 75 defaults restored"));
+tEl("tStart").addEventListener("click", () => tPost("/bench", { route: tEl("tRoute").value, workload: tEl("tWork").value }));
+tEl("tStop").addEventListener("click", () => tPost("/stop", {}, "Stopping. The test files are being removed."));
+tEl("tOpt").addEventListener("click", () => tPost("/optimize", { route: tEl("tRoute").value, workload: tEl("tOptWork").value }));
+tEl("tRecApply").addEventListener("click", () => { const r = TST.j && TST.j.runs && TST.j.runs.recommendation; if (r) tPost("/optimize/apply", { id: r.id }, "Applied. The next copy uses it."); });
+tEl("tRecDrop").addEventListener("click", () => tPost("/optimize/discard", {}, "Recommendation discarded"));
+tEl("tClear").addEventListener("click", () => tPost("/history/clear", {}, "Test history cleared"));
+tEl("tExport").addEventListener("click", () => $("#abExport", sp).click());
+tEl("tWork").addEventListener("change", testRender);
+tEl("tOptWork").addEventListener("change", testRender);
+tEl("tMan").addEventListener("click", e => {
+  const b = e.target.closest("button[data-act]"); if (!b) return;
+  const row = b.closest(".tman"), wk = row.dataset.wk, chunk = tManValue(row, "chunk"), workers = tManValue(row, "workers");
+  if (b.dataset.act === "reset") return tPost("/reset", { workload: wk }, "Back to Build 75 for this workload");
+  if (b.dataset.act === "apply") return tPost("/apply", { workload: wk, chunk, workers }, "Applied. The next copy uses it.");
+  const quick = ((TST.j && TST.j.workloads) || []).find(w => w.stage === "screen" && w.workload === wk);
+  if (quick) tPost("/bench", { route: tEl("tRoute").value, workload: quick.id, chunk, workers });
+});
+setInterval(() => {
+  if (cur !== "settings" || document.hidden || !$("#paneTest", sp).classList.contains("cur")) return;
+  const running = !!(TST.j && TST.j.runs && TST.j.runs.running);
+  if (running || (TST.tick = (TST.tick || 0) + 1) % 4 === 0) testLoad();
+  if (TST.wasRunning && !running) testRecent();
+  TST.wasRunning = running;
+}, 1000);
+
 function logInfo() { api("/_nx_ui/pc/log-path").then(r => { if (r && r.path) $("#abLog", sp).textContent = r.path; }).catch(() => {}); }
 $("#abOpen", sp).addEventListener("click", async () => {
   try { await api("/_nx_ui/open-repo", { method: "POST" }); }

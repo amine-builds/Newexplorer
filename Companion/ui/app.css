@@ -412,6 +412,7 @@ html.web .drag,html.web .caps{display:none}
 #segAppear:checked~.pill{transform:translateX(112px)}
 #segSounds:checked~.pill{transform:translateX(224px)}
 #segAbout:checked~.pill{transform:translateX(336px)}
+#segTest:checked~.pill{transform:translateX(448px)}
 .about p{margin:0;font-size:14px;line-height:1.5;color:#485c76}
 .set{display:flex;flex-direction:column;gap:16px;padding-bottom:24px}
 .sgrp{padding:0!important;overflow:hidden}
@@ -800,6 +801,7 @@ html.compact .seg label,html.compact .seg .pill{width:84px;height:24px;font-size
 html.compact #segTabs:checked~.pill,html.compact #segAppear:checked~.pill,html.compact #aLayC:checked~.pill{transform:translateX(84px)}
 html.compact #segSounds:checked~.pill{transform:translateX(168px)}
 html.compact #segAbout:checked~.pill{transform:translateX(252px)}
+html.compact #segTest:checked~.pill{transform:translateX(336px)}
 html.compact .card{border-radius:12px!important}
 html.compact .pane{border-radius:12px!important}
 html.compact section.card:not(.pane):not(.mcard){padding:8px 10px!important;gap:8px!important}
@@ -856,3 +858,19 @@ html.compact .grid{gap:6px!important}
 .pcv .m3prow{display:flex;align-items:center;gap:8px;padding:2px 0}
 .pcv .m3prow small{margin-left:auto;color:#8a96a8;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:130px}
 .pcv .m3sw{width:12px;height:12px;border-radius:50%;flex:none;box-shadow:0 0 0 1px rgba(18,34,59,.2);display:inline-block}
+
+/* Build 76 (NX076-03): Settings > Testing */
+.tctl{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+.tctl select.field{height:38px;min-width:150px;padding:0 10px;border-radius:10px}
+.tlist{padding:0 22px}
+.tlist:empty{display:none}
+.tlist table{width:100%;border-collapse:collapse;font-size:12px;margin:4px 0 10px}
+.tlist th{text-align:left;font-weight:600;color:#485c76;padding:4px 6px;border-bottom:1px solid rgba(18,34,59,.08)}
+.tlist td{padding:4px 6px;border-bottom:1px solid rgba(18,34,59,.05);vertical-align:top}
+.tlist .cap{font-size:12px;font-weight:600;margin:8px 0 2px}
+.tlist .why{color:#8a4b00}
+.tok{color:#1b7f3b}.tbad{color:#b3261e}.tmid{color:#8a4b00}
+.tman{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;align-items:center;padding:8px 22px;border-top:1px solid rgba(18,34,59,.06)}
+.tman .nm{font-size:14px;font-weight:500}.tman .nm small{display:block;font-size:12px;color:#485c76;font-weight:400;margin-top:2px}
+#tManCard.off .tman select,#tManCard.off .tman button{opacity:.5}
+html.compact .tctl select.field{height:30px}

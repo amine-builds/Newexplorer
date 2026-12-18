@@ -4685,6 +4685,17 @@ fn handle_testing(method: &str, path: &str, body: &[u8], runner: Arc<LiveRunner>
                 }),
             }))
         }
+        // Recent copies from the cleaned log (numbers and closed words only), newest first.
+        ("GET", "/_nx_ui/testing/recent") => {
+            let rows = crate::nxlog::rows().unwrap_or_default();
+            let recent: Vec<serde_json::Value> = rows.iter().rev()
+                .filter_map(|r| serde_json::from_str::<serde_json::Value>(r).ok())
+                .filter(|v| v["stage"] == "transfer_timing" && v["component"] == "engine")
+                .take(20)
+                .map(|v| serde_json::json!({"at_ms": v["utc_ms"], "build": v["build"], "data": v["data"]}))
+                .collect();
+            Reply::json(serde_json::json!({"recent": recent}))
+        }
         ("POST", "/_nx_ui/testing/advanced") => match v["on"].as_bool() {
             Some(on) => match store().set_advanced(on) { Ok(_) => done(), Err(e) => refuse(e) },
             None => bad("Say on or off."),

@@ -194,8 +194,8 @@
 <div id="fiCrumbs" style="display: flex; align-items: center; gap: 4px; font-size: 13px; flex-grow: 1; min-width: 0; overflow: hidden; white-space: nowrap; margin-left: 6px"></div></div>
 <div class="rhead" aria-hidden="true"><span>Name</span><span class="rc rdate">Date modified</span><span class="rc rtype">Type</span><span class="rc rsize">Size</span></div><div class="list scroll-y" id="fiList" style="flex:1;min-height:0"></div></div></section></main></div><div class="pg" data-pg="settings"><main class="scroll-y" style="flex-grow: 1; min-width: 0; box-sizing: border-box; padding: 36px 48px; display: flex; flex-direction: column; gap: 22px">
 <div class="rise" data-tauri-drag-region style="display: flex; align-items: flex-end; justify-content: space-between; gap: 20px">
-  <div><h1 style="margin: 0; font-size: 32px; font-weight: 700; letter-spacing: -0.02em">Settings</h1><p style="margin: 6px 0 0; font-size: 15px; color: #6E6E73">The connection, how the window looks, sounds, and about the app.</p></div>
-  <div class="seg seg2"><input type="radio" name="sview" id="segConn" checked><label for="segConn">Connections</label><input type="radio" name="sview" id="segAppear"><label for="segAppear">Appearance</label><input type="radio" name="sview" id="segSounds"><label for="segSounds">Sounds</label><input type="radio" name="sview" id="segAbout"><label for="segAbout">About</label><span class="pill"></span></div>
+  <div><h1 style="margin: 0; font-size: 32px; font-weight: 700; letter-spacing: -0.02em">Settings</h1><p style="margin: 6px 0 0; font-size: 15px; color: #6E6E73">The connection, how the window looks, sounds, about the app, and transfer testing.</p></div>
+  <div class="seg seg2"><input type="radio" name="sview" id="segConn" checked><label for="segConn">Connections</label><input type="radio" name="sview" id="segAppear"><label for="segAppear">Appearance</label><input type="radio" name="sview" id="segSounds"><label for="segSounds">Sounds</label><input type="radio" name="sview" id="segAbout"><label for="segAbout">About</label><input type="radio" name="sview" id="segTest"><label for="segTest">Testing</label><span class="pill"></span></div>
 </div>
 <div class="spane" id="paneSounds">
   <section class="card mcard">
@@ -232,6 +232,35 @@
   <section class="card mcard" id="trustCard">
     <div class="mrow"><div class="nm">Trusted devices<small>An iPhone you approve here can reach this PC without a PIN. Revoke ends that trust on both sides.</small><div class="path" id="trustNote" hidden></div></div><span></span></div>
     <div id="trustList"></div>
+  </section>
+</div>
+<div class="spane" id="paneTest">
+  <section class="card mcard">
+    <div class="mrow"><div class="nm">Advanced transfer settings<small>Off: every copy uses the Build 75 settings. On: copies this PC sends to the iPhone use the settings you applied below. A change applies to the next copy; a copy in progress keeps its settings.</small><div class="path" id="tOwner"></div></div><label class="sw"><input type="checkbox" id="tAdv"><span></span></label></div>
+    <div class="mrow"><div class="nm">Restore Build 75 defaults<small>Turns Advanced off and removes every applied setting on this PC. Works without the iPhone.</small></div><button class="btn gray" id="tRestore" style="height: 38px">Restore Build 75 defaults</button></div>
+    <div id="tNotHere"></div>
+  </section>
+  <section class="card mcard">
+    <div class="mrow"><div class="nm">Logs and diagnostics<small>Recent copies with their phases and route, and the tests run from this tab. Export saves cleaned records only: no paths, names or keys.</small><div class="path" id="tVers"></div></div><div class="logacts"><button class="btn gray" id="tExport">Export diagnostics</button><button class="btn gray" id="tClear">Clear test history</button></div></div>
+    <div class="tlist" id="tRecent"></div>
+    <div class="tlist" id="tHist"></div>
+  </section>
+  <section class="card mcard">
+    <div class="mrow"><div class="nm">Benchmark<small>Copies random test files from this PC to a hidden test folder in NewExplorer on the iPhone, checks every file, then removes them. Your files and folders are never used.</small><div class="path" id="tBenchEst"></div></div><span></span></div>
+    <div class="mrow2"><div class="nm">Route and workload<small>A test runs only on the route in use now and stops if the route changes.</small></div><div class="tctl"><select class="field" id="tRoute" aria-label="Route"><option value="usb">USB cable</option><option value="wifi">Wi-Fi</option></select><select class="field" id="tWork" aria-label="Workload"></select></div></div>
+    <div class="mrow2"><div class="nm" id="tRunNm">Ready<small id="tRunSub">Send to iPhone, started on this PC.</small></div><div class="tctl"><button class="btn green" id="tStart" style="height: 38px">Start</button><button class="btn gray" id="tStop" style="height: 38px" disabled>Stop</button></div></div>
+    <div class="tlist" id="tLast"></div>
+  </section>
+  <section class="card mcard">
+    <div class="mrow"><div class="nm">Auto optimize<small>Tries each supported piece size and connection count, then compares the best ones with the current setting in alternating runs. Nothing changes until you press Apply.</small><div class="path" id="tOptEst"></div></div><span></span></div>
+    <div class="mrow2"><div class="nm">Workload<small>Starts with a quick run of each setting; the finalists are confirmed with a longer workload.</small></div><div class="tctl"><select class="field" id="tOptWork" aria-label="Workload to optimize"></select><button class="btn green" id="tOpt" style="height: 38px">Start</button></div></div>
+    <div class="tlist" id="tOptRes"></div>
+    <div class="mrow2" id="tRec" hidden><div class="nm" id="tRecNm"></div><div class="tctl"><button class="btn green" id="tRecApply" style="height: 38px">Apply</button><button class="btn gray" id="tRecDrop" style="height: 38px">Discard</button></div></div>
+  </section>
+  <section class="card mcard" id="tManCard">
+    <div class="mrow"><div class="nm">Advanced and manual<small id="tManSub">Choose a setting for each workload, try it, then apply it.</small><div class="path" id="tLimits"></div></div><span></span></div>
+    <div id="tMan"></div>
+    <div id="tNotOff"></div>
   </section>
 </div>
 <div class="spane" id="paneAbout">
