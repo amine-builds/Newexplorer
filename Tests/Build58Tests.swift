@@ -133,18 +133,19 @@ final class Build58Tests: XCTestCase {
         XCTAssertFalse(keys.matches(key))
     }
 
-    func testTheWiFiLinkRequestCarriesTheTrustKeyOnlyWhenTrusted() {
-        var target = PhoneWiFiLinkTarget(host: "192.168.1.20", port: 8443, token: "TOKEN-1",
+    /// Build 76 (NX076-09): the Wi-Fi link carries no key. The PC uses the key of a pairing both sides
+    /// approved; Build 58-75 sent it here, which the PC no longer saves.
+    func testTheWiFiLinkRequestNeverCarriesAKey() {
+        let target = PhoneWiFiLinkTarget(host: "192.168.1.20", port: 8443, token: "TOKEN-1",
                                          pinnedSHA256: "AB:CD", pcName: "MSI")
-        let identity = PhoneWiFiLinkIdentity(id: "A1", name: "iPhone", version: "1.0.58")
-        let plain = String(decoding: PhoneWiFiLink.tunnelRequest(target: target, identity: identity), as: UTF8.self)
-        XCTAssertFalse(plain.contains("X-NX-Phone-Key"))
-        target.trustKey = "trustkey-0123456789abcdefghijklmnopqrstuv"
-        let trusted = String(decoding: PhoneWiFiLink.tunnelRequest(target: target, identity: identity), as: UTF8.self)
-        XCTAssertTrue(trusted.contains("X-NX-Phone-Key: trustkey-0123456789abcdefghijklmnopqrstuv\r\n"))
+        let identity = PhoneWiFiLinkIdentity(id: "A1", name: "iPhone", version: "2.0.76")
+        let request = String(decoding: PhoneWiFiLink.tunnelRequest(target: target, identity: identity), as: UTF8.self)
+        XCTAssertFalse(request.contains("X-NX-Phone-Key"))
+        XCTAssertTrue(request.contains("X-NX-Phone-Id: A1\r\n"))
     }
 
-    @MainActor func testSavedPCsAreTrustedOnceAndTrustFollowsTheCertificate() throws {
+    /// Build 76 (NX076-09): trust needs the PC's approval, and it follows the certificate.
+    @MainActor func testTrustNeedsThePCsApprovalAndFollowsTheCertificate() throws {
         let suite = "Build58Trust.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -153,12 +154,23 @@ final class Build58Tests: XCTestCase {
                                    displayName: "MSI", pinnedCertSHA256: fp, isCompanion: true)
         let plainWebDAV = SavedWebDAVServer(urlString: "http://nas.local:8080", authKind: .basic, username: "a")
         let trust = TrustedPCs(defaults: defaults, keys: MemoryKeyStore())
-        defer { trust.setTrusted(false, for: pc) }
+        defer { trust.revoke(pc) }
 
-        trust.migrateOnce([pc, plainWebDAV])
+        // Saved, not trusted: nothing is trusted by itself.
+        XCTAssertFalse(trust.isTrusted(pc))
+        XCTAssertNil(trust.beginPairing(for: plainWebDAV))
+        let record = try XCTUnwrap(trust.beginPairing(for: pc))
+        XCTAssertEqual(record.state, .pending)
+        XCTAssertFalse(trust.isTrusted(pc))
+        XCTAssertNil(trust.key(for: pc))
+        let cred = try XCTUnwrap(trust.credentials(for: record.fingerprint))
+        XCTAssertFalse(TrustedPCKeys.shared.matches(cred.key), "a pending key is never accepted")
+        XCTAssertNotNil(trust.code(for: pc))
+
+        XCTAssertTrue(trust.apply(PairingAnswer(state: .approved), fingerprint: record.fingerprint, pairingID: record.pairingID))
         XCTAssertTrue(trust.isTrusted(pc))
-        XCTAssertFalse(trust.isTrusted(plainWebDAV))
         let key = try XCTUnwrap(trust.key(for: pc))
+        XCTAssertEqual(key, cred.key)
         XCTAssertTrue(TrustedPCKeys.shared.matches(key))
 
         // The PC got a new IP address: still the same certificate, so still trusted, same key.
@@ -167,13 +179,11 @@ final class Build58Tests: XCTestCase {
         XCTAssertTrue(trust.isTrusted(moved))
         XCTAssertEqual(trust.key(for: moved), key)
 
-        // Turned off: the key is gone, and the upgrade doesn't trust it again.
-        trust.setTrusted(false, for: pc)
+        // Revoked here: at once nothing is accepted from it, and it isn't the link's PC any more.
+        trust.revoke(pc)
         XCTAssertFalse(trust.isTrusted(pc))
         XCTAssertNil(trust.key(for: pc))
         XCTAssertFalse(TrustedPCKeys.shared.matches(key))
-        trust.migrateOnce([pc])
-        XCTAssertFalse(trust.isTrusted(pc))
         XCTAssertEqual(trust.preferredServer(in: [pc], lastUsedID: pc.id), nil)
     }
 
@@ -243,10 +253,19 @@ final class Build58Tests: XCTestCase {
 }
 
 /// The trusted PCs' keys kept in memory, so the test doesn't depend on the simulator's Keychain.
+/// Build 76: `failSets` makes every save fail, like a Keychain that refuses.
 final class MemoryKeyStore: TrustKeyStoring, @unchecked Sendable {
     private let lock = NSLock()
     private var items: [String: String] = [:]
+    var failSets = false
+    var accounts: [String] { lock.withLock { Array(items.keys) } }
     func get(account: String) -> String? { lock.withLock { items[account] } }
-    @discardableResult func set(_ secret: String, account: String) -> Bool { lock.withLock { items[account] = secret }; return true }
+    @discardableResult func set(_ secret: String, account: String) -> Bool {
+        lock.withLock {
+            if failSets { return false }
+            items[account] = secret
+            return true
+        }
+    }
     func remove(account: String) { lock.withLock { items[account] = nil } }
 }

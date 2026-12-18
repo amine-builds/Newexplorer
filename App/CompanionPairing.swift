@@ -78,12 +78,10 @@ enum CompanionPairing {
             isCompanion: session.capabilities.isCompanion
         )
         saved.remember(record, auth: auth)
-        // Build 58: a PC added with its QR code is trusted, so it needs no PIN and the Wi-Fi link
-        // to it starts by itself.
+        // Build 76 (NX076-09): adding a PC with its QR code no longer trusts it (Build 58 did). It becomes
+        // the PC for the Wi-Fi link; "Trust this PC" in PC Connection asks, and someone approves it on the PC.
         if PhoneWiFiLinkTarget.eligible(record) {
-            TrustedPCs.shared.setTrusted(true, for: record)
             USBSettings.shared.wifiLinkServerID = record.id
-            USBBridgeService.shared.startTrustedLinkIfPossible()
         }
         return session
     }

@@ -12,7 +12,8 @@ import UIKit
 // Companion's token, and only to the certificate saved when the PC was added). When the PC's
 // dashboard needs the iPhone, it sends "G" on one of them; the iPhone connects that connection to
 // its own loopback server, answers "K", and passes the bytes through unchanged. Nothing listens on
-// Wi-Fi. The PC needs the pairing PIN, unless this iPhone trusts it (build 58, `X-NX-Phone-Key`).
+// Wi-Fi. The PC needs the pairing PIN, unless both sides approved a pairing (build 76): the PC then
+// sends that pairing's key in place of the PIN. The link itself carries no key.
 
 /// Where the Wi-Fi link goes: a NewExplorer Companion saved in NewExplorer over https.
 struct PhoneWiFiLinkTarget: Sendable, Equatable {
@@ -22,8 +23,6 @@ struct PhoneWiFiLinkTarget: Sendable, Equatable {
     /// SHA-256 of the PC's certificate, as saved when it was added ("AB:CD:…").
     var pinnedSHA256: String
     var pcName: String
-    /// Build 58: this iPhone's key for a trusted PC, sent so the PC needs no PIN.
-    var trustKey: String? = nil
     /// Plain TCP, for tests against this iPhone's own loopback only.
     var plainLoopbackForTests = false
 
@@ -91,6 +90,9 @@ final class PhoneWiFiLink: @unchecked Sendable {
     private let localPort: UInt16
     private let slots: Int
     private let onState: @Sendable (PhoneWiFiLinkState) -> Void
+    /// Build 76 (NX076-09): the PC turned the link away because of this iPhone's pairing: "paused"
+    /// (Disconnect on the PC) or "check" (ask the PC how the pairing stands).
+    private let onPairing: (@Sendable (String) -> Void)?
     private let queue = DispatchQueue(label: "newexplorer.wifi-link")
 
     // Touched only on `queue`.
@@ -113,6 +115,8 @@ final class PhoneWiFiLink: @unchecked Sendable {
     /// by `resume()` instead, and never twice.
     private var pauseGeneration = 0
     private var failures = 0
+    /// Build 76 (NX076-09): the PC said Disconnect. No lane opens again until the link is started anew.
+    private var heldByPC = false
     private var lastState: PhoneWiFiLinkState = .off
     /// Pending switch away from `.ready` when every connection closed at once (build 56).
     private var leaveReady: DispatchWorkItem?
@@ -124,11 +128,13 @@ final class PhoneWiFiLink: @unchecked Sendable {
 
     init(target: PhoneWiFiLinkTarget, identity: PhoneWiFiLinkIdentity, localPort: UInt16,
          slots: Int = PhoneWiFiLink.defaultSlots,
+         onPairing: (@Sendable (String) -> Void)? = nil,
          onState: @escaping @Sendable (PhoneWiFiLinkState) -> Void) {
         self.target = target
         self.identity = identity
         self.localPort = localPort
         self.slots = max(1, slots)
+        self.onPairing = onPairing
         self.onState = onState
     }
 
@@ -214,7 +220,6 @@ final class PhoneWiFiLink: @unchecked Sendable {
             + "X-NX-Phone-Id: \(enc(identity.id))\r\n"
             + "X-NX-Phone-Name: \(enc(identity.name))\r\n"
             + "X-NX-Phone-Version: \(enc(identity.version))\r\n"
-            + (target.trustKey.map { "X-NX-Phone-Key: \($0)\r\n" } ?? "")
             + "Content-Length: 0\r\n\r\n"
         return Data(text.utf8)
     }
@@ -222,6 +227,19 @@ final class PhoneWiFiLink: @unchecked Sendable {
     /// SHA-256 of a certificate in the "AB:CD:…" form NewExplorer saves.
     static func fingerprint(of der: Data) -> String {
         SHA256.hash(data: der).map { String(format: "%02X", $0) }.joined(separator: ":")
+    }
+
+    /// Build 76 (NX076-09): why the PC turned the link away for this iPhone's pairing (`X-NX-Pairing`),
+    /// "paused" or "check", from the answer's head. Nil when it didn't say.
+    static func pairingHold(ofHead head: Data) -> String? {
+        guard let text = String(data: head, encoding: .utf8) else { return nil }
+        for line in text.split(separator: "\r\n").dropFirst() {
+            let parts = line.split(separator: ":", maxSplits: 1)
+            guard parts.count == 2, parts[0].trimmingCharacters(in: .whitespaces).lowercased() == "x-nx-pairing" else { continue }
+            let value = parts[1].trimmingCharacters(in: .whitespaces).lowercased()
+            return value == "paused" || value == "check" ? value : nil
+        }
+        return nil
     }
 
     /// The PC's answer, from its status line: 200 to wait for "G", anything else is an error.
@@ -262,7 +280,7 @@ final class PhoneWiFiLink: @unchecked Sendable {
     private func open(lane: Int, after delay: Double) {
         let generation = pauseGeneration
         queue.asyncAfter(deadline: .now() + delay) {
-            guard !self.stopped, let port = NWEndpoint.Port(rawValue: self.target.port) else { return }
+            guard !self.stopped, !self.heldByPC, let port = NWEndpoint.Port(rawValue: self.target.port) else { return }
             // Set before a pause or a resume: that pause gave the lane back and the resume opens it.
             guard generation == self.pauseGeneration else { return }
             if self.paused {
@@ -310,6 +328,22 @@ final class PhoneWiFiLink: @unchecked Sendable {
                 return
             }
             let code = Self.status(ofHead: head) ?? 0
+            if code == 403, let hold = Self.pairingHold(ofHead: head) {
+                self.onPairing?(hold)
+                if hold == "paused" {
+                    // Disconnect on the PC: stop here, with no reconnect, until the link is started again.
+                    self.heldByPC = true
+                    self.drop(id: id)
+                    self.queue.async {
+                        if self.openCount == 0 {
+                            self.settle(.failed("Disconnected on the PC. Choose Connect for this iPhone in NewExplorer Companion, then open PC Connection here."))
+                        }
+                    }
+                    return
+                }
+                self.retry(lane: lane, id: id, reason: "The PC is checking this iPhone's pairing.", slow: true)
+                return
+            }
             guard code == 200 else {
                 let reason = code == 401 ? "The PC didn't accept this iPhone's saved token. Add the PC again in NewExplorer."
                     : "NewExplorer Companion on the PC is too old for Wi-Fi browsing. Update it to 1.0.50 or later."

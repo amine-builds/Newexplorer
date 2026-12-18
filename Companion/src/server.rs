@@ -217,6 +217,9 @@ impl ServerConfig {
             // Build 75 (NX075-05): a transfer started on the cable or Wi-Fi carries on over the other one
             // from where it stopped, while this Companion keeps running (same `X-NX-Root`).
             "resumable-switch",
+            // Build 76 (NX076-09): pairing needs Approve on this PC (`/_nx/v1/phone-key` with a pairing id,
+            // `/_nx/v1/pairing`, `/_nx/v1/pairing/revoke`). An iPhone asks to trust only a PC that offers it.
+            "pairing-v2",
         ];
         if self.thumbnails {
             features.push("thumbnail");
@@ -3232,6 +3235,8 @@ mod tests {
         assert_eq!(code, 200);
         let caps = header_value(&hdrs, "X-NewExplorer-Capabilities").unwrap();
         assert!(caps.split(',').any(|c| c.trim() == "diagnostics"), "{caps}");
+        // Build 76 (NX076-09): an iPhone asks to trust only a PC that needs Approve here.
+        assert!(caps.split(',').any(|c| c.trim() == "pairing-v2"), "{caps}");
         let (code, _, _) = raw_request(addr, "GET", "/_nx/v1/diagnostics", &[], b"");
         assert_eq!(code, 401);
         let (code, hdrs, body) = raw_request(addr, "GET", "/_nx/v1/diagnostics", &[("Authorization", "Bearer DIAG")], b"");

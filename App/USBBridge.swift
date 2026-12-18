@@ -1953,9 +1953,10 @@ private final class USBHTTPServer: @unchecked Sendable {
                 sendText(fd: fd, status: 500, reason: "Internal Server Error", body: "Could not create staged upload file.")
                 return
             }
+            let stillAllowed = Self.credentialCheck(req)
             let writeOk = streamRequestBodyToFD(clientFD: fd, req: req, outFD: outFD, onWrite: { count in
                 if let upload, upload.advance(count) { onTransferStatus(upload.snapshot()) }
-                return upload?.isCancelled != true
+                return upload?.isCancelled != true && stillAllowed()
             })
             if writeOk, let upload {
                 upload.verifying()
@@ -1979,7 +1980,7 @@ private final class USBHTTPServer: @unchecked Sendable {
             var nowFolder: ObjCBool = false
             let stillExists = Files.fm.fileExists(atPath: destURL.path, isDirectory: &nowFolder)
             let current = stillExists ? try stamp(destURL) : nil
-            guard !nowFolder.boolValue, current == approved, upload?.isCancelled != true else {
+            guard !nowFolder.boolValue, current == approved, upload?.isCancelled != true, stillAllowed() else {
                 sendText(fd: fd, status: 412, reason: "Precondition Failed", body: "The destination changed or the transfer was cancelled.")
                 return
             }
@@ -2155,10 +2156,11 @@ private final class USBHTTPServer: @unchecked Sendable {
         if req.header("expect")?.lowercased().contains("100-continue") == true {
             _ = LoopbackSocket.writeAll(fd: fd, data: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8))
         }
+        let stillAllowed = Self.credentialCheck(req)
         let ok = streamRequestBodyToFD(clientFD: fd, req: req, outFD: outFD, onWrite: { count in
             written += Int64(count)
             if let progress, progress.advance(count) { onTransferStatus(progress.snapshot()) }
-            return progress?.isCancelled != true && !resumable.shouldStop(session)
+            return progress?.isCancelled != true && !resumable.shouldStop(session) && stillAllowed()
         })
         guard ok, written == length else {
             sendText(fd: fd, status: 400, reason: "Bad Request", body: "Incomplete piece. Ask for the status and send the rest.")
@@ -2235,7 +2237,8 @@ private final class USBHTTPServer: @unchecked Sendable {
             return
         }
         let cancelled = session.holds.contains { ($0 as? USBIncomingUpload)?.isCancelled == true }
-        guard !resumable.shouldStop(session), !cancelled else {
+        // Build 76 (NX076-09): a commit sent with a key withdrawn since it started publishes nothing.
+        guard !resumable.shouldStop(session), !cancelled, Self.credentialCheck(req)() else {
             sendText(fd: fd, status: 409, reason: "Conflict", body: "Upload cancelled.")
             return
         }
@@ -2785,6 +2788,15 @@ private final class USBHTTPServer: @unchecked Sendable {
 
     /// The PIN from `X-NX-Pin`, `Authorization: Bearer <PIN>` or `Authorization: Basic` (any user name, the PIN as
     /// password). A `pin` in the link is ignored, so the PIN never ends up in browser history or logs.
+    /// Build 76 (NX076-09): whether the request's credential still holds, checked while it writes. A pairing
+    /// key (32 characters or more) stops holding when its trust is revoked or disconnected on this iPhone, so
+    /// a write in progress stops and its file isn't published; a PIN is checked when the request starts, as before.
+    static func credentialCheck(_ req: ParsedHTTPRequest) -> () -> Bool {
+        guard let supplied = suppliedPin(xNXPin: req.header("x-nx-pin"), authorization: req.header("authorization")),
+              supplied.count >= 32 else { return { true } }
+        return { TrustedPCKeys.shared.matches(supplied) }
+    }
+
     static func suppliedPin(xNXPin: String?, authorization: String?) -> String? {
         // The iPhone shows the PIN as "123 456", so spaces typed with it are ignored.
         func clean(_ raw: Substring) -> String? {
@@ -3095,7 +3107,7 @@ final class USBBridgeService: ObservableObject {
                 if changed, peer != nil {
                     Task {
                         await self.refreshPeerCompanion()
-                        await self.sendTrustKeyOverUSB()
+                        await self.syncTrust()
                     }
                 }
             }
@@ -3130,7 +3142,6 @@ final class USBBridgeService: ObservableObject {
         var target: PhoneWiFiLinkTarget?
         if settings.wifiLink, let server, case let .token(token)? = SavedWebDAVServers.shared.auth(for: server) {
             target = PhoneWiFiLinkTarget(server: server, token: token)
-            target?.trustKey = TrustedPCs.shared.key(for: server)
         }
         if let current = wifiLink, current.target == target, httpServer != nil { return }
         wifiLink?.stop()
@@ -3149,7 +3160,11 @@ final class USBBridgeService: ObservableObject {
         }
         guard iphonePort > 0 else { return }
         let gen = httpGeneration
-        let link = PhoneWiFiLink(target: target, identity: .current(), localPort: iphonePort) { [weak self] state in
+        let link = PhoneWiFiLink(target: target, identity: .current(), localPort: iphonePort, onPairing: { [weak self] hold in
+            // Build 76 (NX076-09): the PC turned the link away over this iPhone's pairing: ask it how it stands.
+            guard hold == "check" else { return }
+            Task { @MainActor [weak self] in await self?.syncTrust() }
+        }) { [weak self] state in
             Task { @MainActor [weak self] in
                 guard let self, self.httpGeneration == gen, self.wifiLink?.target == target else { return }
                 self.wifiLinkState = state
@@ -3182,9 +3197,15 @@ final class USBBridgeService: ObservableObject {
     /// Build 58: when a trusted PC is saved, the link to it starts by itself (app start, back to
     /// the app, trust turned on), only while this iPhone is on Wi-Fi. A PC that isn't trusted
     /// still needs the link started by hand.
+    /// Build 76 (NX076-09): "trusted" means approved on both sides and not disconnected here. Each time,
+    /// the pairings are first settled with their PCs (an approval, a revocation from either side).
     func startTrustedLinkIfPossible(settings given: USBSettings? = nil) {
+        Task { await syncTrust() }
+        startTrustedLink(settings: given)
+    }
+
+    private func startTrustedLink(settings given: USBSettings? = nil) {
         let settings = given ?? .shared
-        TrustedPCs.shared.migrateOnce(SavedWebDAVServers.shared.all)
         guard WiFiStatus.shared.isOnWiFi,
               let server = TrustedPCs.shared.preferredServer(in: wifiLinkCandidates, lastUsedID: settings.wifiLinkServerID)
         else { return }
@@ -3279,22 +3300,122 @@ final class USBBridgeService: ObservableObject {
         session.disconnect()
     }
 
-    /// Build 58: a trusted PC on the cable gets this iPhone's key, so its dashboard needs no PIN.
-    /// Build 75 (NX075-03): the PC is the saved PC whose pinned certificate is the Companion's peer id.
-    /// Only a Companion that gives no peer id is matched by name, or as the only trusted PC.
-    func sendTrustKeyOverUSB() async {
-        guard let peer = connectedPeer else { return }
-        TrustedPCs.shared.migrateOnce(SavedWebDAVServers.shared.all)
-        let trusted = wifiLinkCandidates.filter { TrustedPCs.shared.isTrusted($0) }
-        guard !trusted.isEmpty, let session = try? await makeUSBWebDAVSession() else { return }
-        defer { session.disconnect() }
-        guard let server = CompanionPeer.trustedMatch(peerID: session.capabilities.peerID, pcName: peer.pcName, trusted: trusted),
-              let key = TrustedPCs.shared.key(for: server) else { return }
-        do {
-            try await session.sendPhoneKey(key, identity: .current())
-        } catch {
-            NSLog("NewExplorer: couldn't hand the trust key to \(peer.pcName) over USB: \(error.localizedDescription)")
+    // MARK: Build 76 (NX076-09): two-sided trust
+
+    private var trustSyncRunning = false
+
+    /// A connection to the PC with this certificate, for its pairing: over the cable when that PC is on
+    /// it, else over Wi-Fi with its saved token and certificate. Nil when it can't be reached now.
+    func trustSession(for fingerprint: String) async -> WebDAVSession? {
+        if connectedPeer != nil, let usb = try? await makeUSBWebDAVSession() {
+            if CompanionPeer.same(usb.capabilities.peerID, pinned: fingerprint) { return usb }
+            usb.disconnect()
         }
+        guard WiFiStatus.shared.isOnWiFi,
+              let server = wifiLinkCandidates.first(where: { TrustedPCs.fingerprint(of: $0) == fingerprint }),
+              let auth = SavedWebDAVServers.shared.auth(for: server) else { return nil }
+        guard let session = try? await WebDAVSession.connect(url: server.urlString, auth: auth,
+                                                              pinnedCertSHA256: server.pinnedCertSHA256, displayName: server.title)
+        else { return nil }
+        guard CompanionPeer.same(session.capabilities.peerID, pinned: fingerprint) else {
+            session.disconnect()
+            return nil
+        }
+        return session
+    }
+
+    /// Settles each open pairing with its PC: an approval there, a revocation from either side, a request
+    /// the PC lost. Runs when the cable connects, when NewExplorer opens or comes back, when PC Connection
+    /// opens and when the PC turns the Wi-Fi link away; never during a transfer's pieces. A PC that can't be
+    /// reached is left as it is: a revocation here already holds on this iPhone.
+    func syncTrust() async {
+        guard !trustSyncRunning else { return }
+        trustSyncRunning = true
+        defer { trustSyncRunning = false }
+        var changed = false
+        for record in TrustedPCs.shared.needsSync {
+            guard let session = await trustSession(for: record.fingerprint) else { continue }
+            if await settleTrust(record.fingerprint, with: session) { changed = true }
+            session.disconnect()
+        }
+        if changed { trustChanged() }
+    }
+
+    private func settleTrust(_ fingerprint: String, with session: WebDAVSession) async -> Bool {
+        let trust = TrustedPCs.shared
+        guard session.capabilities.supportsPairing, let record = trust.records[fingerprint],
+              let cred = trust.credentials(for: fingerprint) else { return false }
+        do {
+            var answer: PairingAnswer
+            switch record.state {
+            case .revokedHere:
+                answer = try await session.revokePairing(pairingID: cred.pairingID, key: cred.key)
+            case .pending:
+                answer = try await session.pairingStatus(pairingID: cred.pairingID, key: cred.key)
+                if answer.state == .unknown {
+                    // The PC lost the request (it keeps only a few): ask again. It still needs Approve there.
+                    answer = try await session.offerPairing(pairingID: cred.pairingID, key: cred.key, identity: .current())
+                }
+            case .trusted:
+                answer = try await session.pairingStatus(pairingID: cred.pairingID, key: cred.key)
+            case .legacy, .revoked, .declined:
+                return false
+            }
+            return trust.apply(answer, fingerprint: fingerprint, pairingID: cred.pairingID)
+        } catch {
+            return false
+        }
+    }
+
+    /// "Trust this PC": a new pairing, sent to the PC, where it waits for Approve next to the same code.
+    func requestTrust(_ server: SavedWebDAVServer) async throws {
+        guard let fingerprint = TrustedPCs.fingerprint(of: server) else {
+            throw ExplorerError("Add this PC again with its QR code to trust it.")
+        }
+        guard let session = await trustSession(for: fingerprint) else {
+            throw ExplorerError("\(server.title) can't be reached now. Connect the cable, or join the same Wi-Fi as the PC, and open NewExplorer Companion there.")
+        }
+        defer { session.disconnect() }
+        guard session.capabilities.supportsPairing else {
+            throw ExplorerError("Update NewExplorer Companion on \(server.title) to 2.0.76 or later to trust it.")
+        }
+        guard let record = TrustedPCs.shared.beginPairing(for: server),
+              let cred = TrustedPCs.shared.credentials(for: fingerprint) else {
+            throw ExplorerError("This iPhone couldn't keep the pairing key. Try again.")
+        }
+        // If the answer is lost, the request stays pending here and is sent again on the next sync.
+        let answer = try await session.offerPairing(pairingID: record.pairingID, key: cred.key, identity: .current())
+        if answer.state == .outdated {
+            throw ExplorerError("Update NewExplorer Companion on \(server.title) to 2.0.76 or later to trust it.")
+        }
+        if TrustedPCs.shared.apply(answer, fingerprint: fingerprint, pairingID: record.pairingID) { trustChanged() }
+    }
+
+    /// "Revoke trust" here: nothing more is accepted from the PC at once, its Wi-Fi link stops and doesn't
+    /// start by itself, and the PC is told now if it can be reached, else on the next sync.
+    func revokeTrust(_ server: SavedWebDAVServer) {
+        TrustedPCs.shared.revoke(server)
+        trustChanged()
+        Task { await syncTrust() }
+    }
+
+    /// "Disconnect" (true) or "Connect" (false) here, for a trusted PC.
+    func setTrustDisconnected(_ on: Bool, for server: SavedWebDAVServer) {
+        TrustedPCs.shared.setDisconnected(on, for: server)
+        trustChanged()
+    }
+
+    /// After a pairing changed: the Wi-Fi link to a PC revoked on either side, declined, or disconnected
+    /// here stops (also one started by hand), and the link to a trusted PC starts by itself.
+    private func trustChanged() {
+        let settings = USBSettings.shared
+        if settings.wifiLink, let server = wifiLinkCandidates.first(where: { $0.id == settings.wifiLinkServerID }),
+           let record = TrustedPCs.shared.record(for: server),
+           ([.revokedHere, .revoked, .declined] as [PCTrustState]).contains(record.state) || (record.state == .trusted && record.disconnected) {
+            settings.wifiLink = false
+            refreshWiFiLink(settings: settings)
+        }
+        startTrustedLink(settings: settings)
     }
 
     /// The Companion in this app is newer than the one on the PC.
@@ -3381,12 +3502,13 @@ struct USBCompanionRouteSource: CompanionRouteSource {
         return await MainActor.run { Self.trustedServer(peerID: peer) != nil }
     }
 
+    /// Build 76 (NX076-09): a PC trusted on both sides, or trusted by an earlier version and not revoked,
+    /// keeps Build 75's route switching. A revoked or declined PC never gets a transfer moved to Wi-Fi.
     @MainActor
     private static func trustedServer(peerID: String) -> SavedWebDAVServer? {
-        TrustedPCs.shared.migrateOnce(SavedWebDAVServers.shared.all)
-        return SavedWebDAVServers.shared.all.first {
+        SavedWebDAVServers.shared.all.first {
             $0.authKind == .token && CompanionPeer.same(peerID, pinned: $0.pinnedCertSHA256)
-                && TrustedPCs.shared.isTrusted($0)
+                && TrustedPCs.shared.allowsRoute($0)
         }
     }
 }
@@ -3425,6 +3547,38 @@ enum USBBridgeStatusText {
 
 // MARK: - USB Cable Mode Sheet UI
 
+/// Build 76 (NX076-09): what PC Connection says about this iPhone's trust in one PC.
+enum PCTrustCaption {
+    static func text(record: PCTrustRecord?, pcName: String, onWiFi: Bool, linkPC: Bool, linkState: PhoneWiFiLinkState) -> String {
+        guard let record else { return "Not trusted: this PC can browse the iPhone only with the PIN." }
+        switch record.state {
+        case .pending:
+            return "Check that NewExplorer Companion on \(pcName) shows this code, then approve it there. Waiting for the PC."
+        case .legacy:
+            return "Trusted by an earlier version · awaiting confirmation. Trust now needs both sides: choose Trust this PC, then approve it on the PC."
+        case .revokedHere:
+            return "Revoked here · confirmation pending. The PC is told when it can be reached; nothing is accepted from it meanwhile."
+        case .revoked:
+            return record.revokedBy == "pc" ? "Revoked on the PC. Trust this PC asks again." : "Revoked here. Trust this PC asks again."
+        case .declined:
+            return "The PC declined. Trust this PC asks again."
+        case .trusted:
+            if record.disconnected { return "Disconnected here. The PC needs the PIN until you choose Connect." }
+            if record.pcPaused { return "Disconnected on the PC. Choose Connect for this iPhone in NewExplorer Companion." }
+            guard onWiFi else { return WiFiStatus.notOnWiFiMessage }
+            guard linkPC else { return "Trusted on both sides. Connects over Wi-Fi when NewExplorer opens." }
+            switch linkState {
+            case .off, .connecting:
+                return "Connecting over Wi-Fi…"
+            case .ready:
+                return "Connected over Wi-Fi. The PC can browse this iPhone with no PIN."
+            case let .failed(message):
+                return message
+            }
+        }
+    }
+}
+
 struct USBModeSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -3440,6 +3594,10 @@ struct USBModeSheet: View {
     @State private var scanningPC = false
     @State private var scannedPC: CompanionPairingCode?
     @State private var pairingPC = false
+    /// Build 76 (NX076-09): the PC whose "Trust this PC" request is being sent.
+    @State private var askingTrust: String?
+    /// Build 76 (NX076-09): the PC waiting for the one Revoke trust confirmation.
+    @State private var revokeTarget: SavedWebDAVServer?
 
     var body: some View {
         NavigationStack {
@@ -3629,11 +3787,25 @@ struct USBModeSheet: View {
             .sheet(isPresented: $scanningPC, onDismiss: pairScannedPC) {
                 CompanionQRScanSheet { code in scannedPC = code }
             }
+            // Build 76 (NX076-09): opening PC Connection settles each pairing with its PC.
+            .task { await bridge.syncTrust() }
+            .confirmationDialog(revokeTarget.map { "Revoke trust for \($0.title)?" } ?? "Revoke trust?",
+                                isPresented: Binding(get: { revokeTarget != nil }, set: { if !$0 { revokeTarget = nil } }),
+                                titleVisibility: .visible, presenting: revokeTarget) { server in
+                Button("Revoke trust", role: .destructive) {
+                    bridge.revokeTrust(server)
+                    revokeTarget = nil
+                }
+                .accessibilityIdentifier("pc-trust-revoke-confirm")
+                Button("Cancel", role: .cancel) { revokeTarget = nil }
+            } message: { server in
+                Text(revokeMessage(for: server))
+            }
         }
         .presentationBackground(Seaglass.glass(reduceTransparency))
     }
 
-    /// Saves the PC from its QR code, then starts the Wi-Fi link to it.
+    /// Saves the PC from its QR code. Build 76 (NX076-09): that alone doesn't trust it.
     private func pairScannedPC() {
         guard let code = scannedPC else { return }
         scannedPC = nil
@@ -3642,40 +3814,31 @@ struct USBModeSheet: View {
         Task {
             defer { pairingPC = false }
             do {
-                // Pairing trusts the PC and starts the Wi-Fi link to it (build 58).
                 _ = try await CompanionPairing.pair(code)
-                await bridge.sendTrustKeyOverUSB()
             } catch {
                 errorMessage = error.localizedDescription
             }
         }
     }
 
-    /// Build 58: one row per saved PC with "Trust this PC". The Wi-Fi link runs to a trusted PC by
-    /// itself while this iPhone is on Wi-Fi; there is no separate Wi-Fi switch or PIN for it.
+    /// Build 58: one row per saved PC. Build 76 (NX076-09): each row says how this iPhone's trust in the PC
+    /// stands, with what can be done: Trust this PC (the PC approves it next to the same code), Disconnect or
+    /// Connect, Revoke trust (one confirmation), and Forget once it is no longer trusted.
     @ViewBuilder
     private var wifiLinkRows: some View {
         let candidates = bridge.wifiLinkCandidates
         ForEach(candidates) { server in
-            Toggle(isOn: Binding(
-                get: { trusted.isTrusted(server) },
-                set: { setTrust($0, for: server) }
-            )) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Trust \(server.title)")
-                    Text(trustCaption(for: server))
-                        .font(.footnote)
-                        .foregroundStyle(linkFailed(for: server) ? .orange : .secondary)
-                        .accessibilityIdentifier("usb-wifi-link-status")
+            trustRow(server)
+                .swipeActions {
+                    if canForget(server) {
+                        Button("Forget", role: .destructive) { forget(server) }
+                    }
                 }
-            }
-            .accessibilityIdentifier("pc-trust-toggle")
-            .swipeActions {
-                Button("Forget", role: .destructive) { forget(server) }
-            }
-            .contextMenu {
-                Button("Forget this PC", systemImage: "trash", role: .destructive) { forget(server) }
-            }
+                .contextMenu {
+                    if canForget(server) {
+                        Button("Forget this PC", systemImage: "trash", role: .destructive) { forget(server) }
+                    }
+                }
         }
         .onChange(of: savedServers.all) { _, _ in
             bridge.refreshWiFiLink()
@@ -3693,31 +3856,104 @@ struct USBModeSheet: View {
         .accessibilityIdentifier("usb-wifi-link-scan")
         Text(candidates.isEmpty
              ? "Open NewExplorer Companion on the PC and scan the QR code on its Home page."
-             : "A trusted PC reaches this iPhone over Wi-Fi with no PIN, through an encrypted connection this iPhone makes to it. It starts by itself when NewExplorer opens on the same Wi-Fi. Keep NewExplorer open.")
+             : "A trusted PC reaches this iPhone with no PIN, over the cable or through an encrypted Wi-Fi connection this iPhone makes to it. Trust needs both sides: ask here, then approve on the PC when it shows the same code. Keep NewExplorer open.")
             .font(.footnote)
             .foregroundStyle(.secondary)
     }
 
-    private func setTrust(_ on: Bool, for server: SavedWebDAVServer) {
-        trusted.setTrusted(on, for: server)
-        if on {
-            settings.wifiLinkServerID = server.id
-            bridge.startTrustedLinkIfPossible()
-            Task { await bridge.sendTrustKeyOverUSB() }
-        } else {
-            if let next = trusted.preferredServer(in: bridge.wifiLinkCandidates, lastUsedID: settings.wifiLinkServerID) {
-                settings.wifiLinkServerID = next.id
-                bridge.startTrustedLinkIfPossible()
-            } else {
-                settings.wifiLink = false
-                bridge.refreshWiFiLink()
+    @ViewBuilder
+    private func trustRow(_ server: SavedWebDAVServer) -> some View {
+        let record = trusted.record(for: server)
+        VStack(alignment: .leading, spacing: 6) {
+            Text(server.title)
+            Text(trustCaption(for: server))
+                .font(.footnote)
+                .foregroundStyle(linkFailed(for: server) || record?.pcPaused == true ? .orange : .secondary)
+                .accessibilityIdentifier("usb-wifi-link-status")
+            if let code = trusted.code(for: server) {
+                Text("\(code.prefix(3)) \(code.suffix(3))")
+                    .font(.system(.title2, design: .monospaced).weight(.semibold))
+                    .accessibilityLabel("Pairing code \(code.map(String.init).joined(separator: " "))")
+                    .accessibilityIdentifier("pc-trust-code")
+            }
+            HStack(spacing: 18) {
+                switch record?.state {
+                case .trusted?:
+                    Button(record?.disconnected == true ? "Connect" : "Disconnect") {
+                        bridge.setTrustDisconnected(record?.disconnected != true, for: server)
+                    }
+                        .accessibilityIdentifier("pc-trust-disconnect")
+                    Button("Revoke trust", role: .destructive) { revokeTarget = server }
+                        .accessibilityIdentifier("pc-trust-revoke")
+                case .pending?:
+                    Button("Check again") { Task { await bridge.syncTrust() } }
+                        .accessibilityIdentifier("pc-trust-check")
+                    Button("Cancel request", role: .destructive) { bridge.revokeTrust(server) }
+                        .accessibilityIdentifier("pc-trust-cancel")
+                case .revokedHere?:
+                    Button("Forget", role: .destructive) { forget(server) }
+                        .accessibilityIdentifier("pc-trust-forget")
+                default:
+                    Button {
+                        ask(server)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text("Trust this PC")
+                            if askingTrust == server.id { ProgressView() }
+                        }
+                    }
+                    .disabled(askingTrust != nil)
+                    .accessibilityIdentifier("pc-trust-ask")
+                    if record != nil {
+                        Button("Forget", role: .destructive) { forget(server) }
+                            .accessibilityIdentifier("pc-trust-forget")
+                    }
+                }
+            }
+            .buttonStyle(.borderless)
+            .font(.subheadline)
+        }
+        .padding(.vertical, 4)
+        .accessibilityIdentifier("pc-trust-row")
+    }
+
+    private func ask(_ server: SavedWebDAVServer) {
+        errorMessage = nil
+        askingTrust = server.id
+        Task {
+            defer { askingTrust = nil }
+            do {
+                try await bridge.requestTrust(server)
+            } catch {
+                errorMessage = error.localizedDescription
             }
         }
     }
 
+    /// No longer trusted (or never): the saved PC and its entry can go.
+    private func canForget(_ server: SavedWebDAVServer) -> Bool {
+        guard let state = trusted.record(for: server)?.state else { return true }
+        return state != .trusted && state != .pending
+    }
+
     private func forget(_ server: SavedWebDAVServer) {
-        setTrust(false, for: server)
+        guard canForget(server) else { return }
+        trusted.forget(server)
+        if settings.wifiLinkServerID == server.id, settings.wifiLink {
+            settings.wifiLink = false
+            bridge.refreshWiFiLink()
+        }
         savedServers.forget(server)
+    }
+
+    private func revokeMessage(for server: SavedWebDAVServer) -> String {
+        let name = server.title
+        var text = "\(name) can no longer reach this iPhone without the PIN, and the Wi-Fi link to it stops. The PC is told as soon as it can be reached."
+        if bridge.holdsWakeToken {
+            text += " A transfer is running now: if the PC is copying to or from this iPhone, it stops."
+        }
+        text += " The PC's shared folder stays saved here until you forget the PC."
+        return text
     }
 
     private func isLinkPC(_ server: SavedWebDAVServer) -> Bool {
@@ -3729,19 +3965,8 @@ struct USBModeSheet: View {
     }
 
     private func trustCaption(for server: SavedWebDAVServer) -> String {
-        guard trusted.isTrusted(server) else {
-            return "Not trusted: this PC can browse the iPhone only with the cable and the PIN."
-        }
-        guard WiFiStatus.shared.isOnWiFi else { return WiFiStatus.notOnWiFiMessage }
-        guard isLinkPC(server) else { return "Trusted. Connects over Wi-Fi when NewExplorer opens." }
-        switch bridge.wifiLinkState {
-        case .off, .connecting:
-            return "Connecting over Wi-Fi…"
-        case .ready:
-            return "Connected over Wi-Fi. The PC can browse this iPhone with no PIN."
-        case let .failed(message):
-            return message
-        }
+        PCTrustCaption.text(record: trusted.record(for: server), pcName: server.title,
+                            onWiFi: WiFiStatus.shared.isOnWiFi, linkPC: isLinkPC(server), linkState: bridge.wifiLinkState)
     }
 
     private var wifiLinkFailed: Bool {

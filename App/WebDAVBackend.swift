@@ -140,6 +140,9 @@ struct WebDAVCapabilities: Sendable, Equatable {
     var supportsDestRevision: Bool = false
     /// Build 74: the PC hands its diagnostic records to the iPhone's report (`/_nx/v1/diagnostics`).
     var supportsDiagnostics: Bool = false
+    /// Build 76 (NX076-09): trusting this iPhone needs Approve on the PC, with a matching code (`pairing-v2`).
+    /// An iPhone asks to trust only a PC that offers it; older Companions trusted any key they were sent.
+    var supportsPairing: Bool = false
     /// Build 75 (NX075-03): which PC this is: its certificate's SHA-256, 64 upper-case hex digits
     /// (`X-NX-Peer-Id`). The same over the cable and over Wi-Fi. Nil from an older Companion.
     var peerID: String? = nil
@@ -1333,6 +1336,7 @@ final class WebDAVSession: @unchecked Sendable {
             caps.supportsSelfUpdate = set.contains("self-update")
             caps.supportsDestRevision = set.contains("dest-revision")
             caps.supportsDiagnostics = set.contains("diagnostics")
+            caps.supportsPairing = set.contains("pairing-v2")
             caps.supportsResumableSwitch = set.contains("resumable-switch")
             caps.supportsUploadV2 = set.contains("upload-v2")
             caps.supportsPreview = set.contains("preview")
@@ -1581,23 +1585,63 @@ final class WebDAVSession: @unchecked Sendable {
         return data.isEmpty ? nil : data
     }
 
-    /// Sends a newer NewExplorer Companion to the PC over the USB cable. The PC checks the file (SHA-256,
-    /// Windows program, version, never older) before it replaces itself and restarts.
-    /// Returns true when the PC said it restarts by itself.
-    /// Build 58 "Trust this PC": hands the PC this iPhone's key (sent over the USB tunnel), so the
-    /// PC's dashboard reaches this iPhone without the pairing PIN. Older Companions answer 404.
-    func sendPhoneKey(_ key: String, identity: PhoneWiFiLinkIdentity) async throws {
+    /// Build 76 (NX076-09): asks the PC to trust this iPhone, for one pairing (`pairingID`, `key`). The PC
+    /// keeps the request as pending and shows the same 6-digit code as this iPhone; nothing is trusted
+    /// until someone approves it in the Companion window. Asking again with the same pairing is safe.
+    func offerPairing(pairingID: String, key: String, identity: PhoneWiFiLinkIdentity) async throws -> PairingAnswer {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
         let enc: (String) -> String = { $0.addingPercentEncoding(withAllowedCharacters: allowed) ?? "" }
         var req = makeRequest(url: companionAPIURL("phone-key"), method: "POST", timeout: 10)
         req.setValue(enc(identity.id), forHTTPHeaderField: "X-NX-Phone-Id")
         req.setValue(enc(identity.name), forHTTPHeaderField: "X-NX-Phone-Name")
         req.setValue(enc(identity.version), forHTTPHeaderField: "X-NX-Phone-Version")
+        req.setValue(pairingID, forHTTPHeaderField: "X-NX-Pairing-Id")
         req.setValue(key, forHTTPHeaderField: "X-NX-Phone-Key")
         let (data, http) = try await sendData(req)
-        guard http.statusCode == 204 else { throw Self.httpError(for: http, data: data) }
+        return try Self.pairingAnswer(http, data: data)
     }
 
+    /// Build 76 (NX076-09): how this pairing stands on the PC. The key proves it is this iPhone's.
+    func pairingStatus(pairingID: String, key: String) async throws -> PairingAnswer {
+        var req = makeRequest(url: companionAPIURL("pairing"), method: "GET", timeout: 10)
+        req.setValue(pairingID, forHTTPHeaderField: "X-NX-Pairing-Id")
+        req.setValue(key, forHTTPHeaderField: "X-NX-Phone-Key")
+        let (data, http) = try await sendData(req)
+        return try Self.pairingAnswer(http, data: data)
+    }
+
+    /// Build 76 (NX076-09): tells the PC that this iPhone revoked the pairing. The PC ends it and the key.
+    func revokePairing(pairingID: String, key: String) async throws -> PairingAnswer {
+        var req = makeRequest(url: companionAPIURL("pairing/revoke"), method: "POST", timeout: 10)
+        req.setValue(pairingID, forHTTPHeaderField: "X-NX-Pairing-Id")
+        req.setValue(key, forHTTPHeaderField: "X-NX-Phone-Key")
+        let (data, http) = try await sendData(req)
+        return try Self.pairingAnswer(http, data: data)
+    }
+
+    /// The PC's answer about a pairing: 200 pending or approved, 403 revoked or declined, 404 unknown here,
+    /// 409 a Companion that wants an update. Anything else is an error, and nothing changes.
+    static func pairingAnswer(_ http: HTTPURLResponse, data: Data) throws -> PairingAnswer {
+        struct Reply: Decodable { var state: String?; var code: String?; var paused: Bool? }
+        let reply = try? JSONDecoder().decode(Reply.self, from: data)
+        switch http.statusCode {
+        case 200:
+            switch reply?.state {
+            case "pending": return PairingAnswer(state: .pending, code: reply?.code)
+            case "approved": return PairingAnswer(state: .approved, paused: reply?.paused ?? false)
+            case "revoked": return PairingAnswer(state: .revoked)
+            default: throw Self.httpError(for: http, data: data)
+            }
+        case 403: return PairingAnswer(state: .revoked)
+        case 404: return PairingAnswer(state: .unknown)
+        case 409: return PairingAnswer(state: .outdated)
+        default: throw Self.httpError(for: http, data: data)
+        }
+    }
+
+    /// Sends a newer NewExplorer Companion to the PC over the USB cable. The PC checks the file (SHA-256,
+    /// Windows program, version, never older) before it replaces itself and restarts.
+    /// Returns true when the PC said it restarts by itself.
     func installCompanionUpdate(_ exe: Data, version: String) async throws -> Bool {
         let digest = SHA256.hash(data: exe).map { String(format: "%02x", $0) }.joined()
         // Build 57: a PC Companion in Program Files waits up to 2 minutes for Yes on its administrator prompt.
@@ -3212,11 +3256,10 @@ struct WebDAVConnectionSheet: View {
                         isCompanion: session.capabilities.isCompanion
                     )
                     saved.remember(record, auth: auth)
-                    // Build 58: a PC added here is trusted (no PIN, Wi-Fi link starts by itself).
+                    // Build 76 (NX076-09): a PC added here is not trusted by that alone (Build 58 trusted it);
+                    // "Trust this PC" in PC Connection asks, and someone approves it on the PC.
                     if PhoneWiFiLinkTarget.eligible(record) {
-                        TrustedPCs.shared.setTrusted(true, for: record)
                         USBSettings.shared.wifiLinkServerID = record.id
-                        USBBridgeService.shared.startTrustedLinkIfPossible()
                     }
                 }
                 connected(session)
