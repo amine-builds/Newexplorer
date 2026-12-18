@@ -147,6 +147,10 @@ final class PhoneWiFiLink: @unchecked Sendable {
         }
     }
 
+    /// Build 76 review (B76-10): the PC said Disconnect and this link opens nothing more. Read from the main actor
+    /// so the link can be started anew once the PC says Connect.
+    var isHeldByPC: Bool { queue.sync { heldByPC } }
+
     func stop() {
         queue.async {
             self.stopped = true

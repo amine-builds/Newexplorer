@@ -81,7 +81,7 @@ final class Build76TrustTests: XCTestCase {
         XCTAssertNil(keys.get(account: fp), "the old key is deleted, never sent or accepted again")
         XCTAssertFalse(TrustedPCKeys.shared.matches("old-key-0123456789abcdefghijklmnopqrstuvwxyzAB"))
         XCTAssertNil(trust.preferredServer(in: [server], lastUsedID: server.id), "the link doesn't start by itself")
-        XCTAssertTrue(trust.allowsRoute(server), "Build 75 route switching stays for a legacy pair")
+        XCTAssertFalse(trust.allowsRoute(server), "B76-10: a legacy pair waits for confirmation before transfers move to Wi-Fi")
         XCTAssertNil(defaults.stringArray(forKey: TrustedPCs.legacyListKey))
 
         // An app restart doesn't trust it again.
@@ -338,5 +338,65 @@ final class Build76TrustTests: XCTestCase {
         XCTAssertEqual(try error(403, "pair"), WebDAVSession.sharePairMessage)
         XCTAssertEqual(try error(401, "check"), WebDAVSession.shareCheckMessage)
         XCTAssertTrue(try error(401, "").contains("401"))
+    }
+
+    // MARK: Build 76 review (B76-10): routes, sync before the link, the PC's Disconnect
+
+    func testOnlyAPCTrustedAndConnectedOnBothSidesGetsTransfersMovedToWiFi() throws {
+        let trust = TrustedPCs(defaults: try freshDefaults(), keys: MemoryKeyStore())
+        let server = pc(randomFingerprint())
+        let record = try trustedPairing(trust, server)
+        XCTAssertTrue(trust.allowsRoute(server))
+
+        trust.setDisconnected(true, for: server)
+        XCTAssertFalse(trust.allowsRoute(server), "Disconnect on this iPhone")
+        trust.setDisconnected(false, for: server)
+        XCTAssertTrue(trust.allowsRoute(server))
+
+        XCTAssertTrue(trust.apply(PairingAnswer(state: .approved, paused: true), fingerprint: record.fingerprint, pairingID: record.pairingID))
+        XCTAssertFalse(trust.allowsRoute(server), "Disconnect on the PC")
+        XCTAssertTrue(trust.apply(PairingAnswer(state: .approved, paused: false), fingerprint: record.fingerprint, pairingID: record.pairingID),
+                      "Connect on the PC is a change, so the link is started again")
+        XCTAssertTrue(trust.allowsRoute(server))
+
+        trust.revoke(server)
+        XCTAssertEqual(trust.record(for: server)?.state, .revokedHere)
+        XCTAssertFalse(trust.allowsRoute(server), "revoked here")
+
+        let pending = pc(randomFingerprint(), "192.168.1.21")
+        XCTAssertNotNil(trust.beginPairing(for: pending))
+        XCTAssertFalse(trust.allowsRoute(pending), "waiting for Approve on the PC")
+    }
+
+    func testTheTrustedLinkStartsOnlyAfterThePairingsAreSettled() async {
+        var steps: [String] = []
+        await USBBridgeService.afterTrustSync(sync: {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+            steps.append("sync")
+        }, start: {
+            steps.append("start")
+        })
+        XCTAssertEqual(steps, ["sync", "start"])
+    }
+
+    func testAPairingCheckGivesUpOnAPCThatDoesNotAnswer() async {
+        let started = Date()
+        let session = await USBBridgeService.connectWithin(1) {
+            try await Task.sleep(nanoseconds: 30_000_000_000)
+            throw ExplorerError("not reached")
+        }
+        XCTAssertNil(session)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 10, "a PC that is away doesn't hold the link back")
+    }
+
+    func testALinkHeldByThePCsDisconnectStartsAgainAfterConnect() {
+        // Disconnect on the PC: the held link stays as it is while the pairing is paused.
+        XCTAssertTrue(USBBridgeService.keepsWiFiLink(sameTarget: true, serverRunning: true, heldByPC: true, pcPaused: true))
+        // Connect on the PC, seen by the sync: the held link is replaced by a new one.
+        XCTAssertFalse(USBBridgeService.keepsWiFiLink(sameTarget: true, serverRunning: true, heldByPC: true, pcPaused: false))
+        // A link that isn't held stays; another PC or no local server always restarts it.
+        XCTAssertTrue(USBBridgeService.keepsWiFiLink(sameTarget: true, serverRunning: true, heldByPC: false, pcPaused: false))
+        XCTAssertFalse(USBBridgeService.keepsWiFiLink(sameTarget: false, serverRunning: true, heldByPC: false, pcPaused: false))
+        XCTAssertFalse(USBBridgeService.keepsWiFiLink(sameTarget: true, serverRunning: false, heldByPC: false, pcPaused: false))
     }
 }

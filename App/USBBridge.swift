@@ -3265,7 +3265,12 @@ final class USBBridgeService: ObservableObject {
         if settings.wifiLink, let server, case let .token(token)? = SavedWebDAVServers.shared.savedAuth(for: server) {
             target = PhoneWiFiLinkTarget(server: server, token: token)
         }
-        if let current = wifiLink, current.target == target, httpServer != nil { return }
+        // B76-10: a link the PC held with Disconnect starts again once the PC's pairing is no longer paused.
+        if let current = wifiLink,
+           Self.keepsWiFiLink(sameTarget: current.target == target, serverRunning: httpServer != nil,
+                              heldByPC: current.isHeldByPC, pcPaused: server.flatMap { TrustedPCs.shared.record(for: $0) }?.pcPaused == true) {
+            return
+        }
         wifiLink?.stop()
         wifiLink = nil
         wifiLinkState = .off
@@ -3284,7 +3289,8 @@ final class USBBridgeService: ObservableObject {
         let gen = httpGeneration
         let link = PhoneWiFiLink(target: target, identity: .current(), localPort: iphonePort, onPairing: { [weak self] hold in
             // Build 76 (NX076-09): the PC turned the link away over this iPhone's pairing: ask it how it stands.
-            guard hold == "check" else { return }
+            // B76-10: "paused" too, so this iPhone keeps the PC's Disconnect and sees its Connect later.
+            guard hold == "check" || hold == "paused" else { return }
             Task { @MainActor [weak self] in await self?.syncTrust() }
         }) { [weak self] state in
             Task { @MainActor [weak self] in
@@ -3321,9 +3327,26 @@ final class USBBridgeService: ObservableObject {
     /// still needs the link started by hand.
     /// Build 76 (NX076-09): "trusted" means approved on both sides and not disconnected here. Each time,
     /// the pairings are first settled with their PCs (an approval, a revocation from either side).
+    /// Build 76 review (B76-10): the link starts only after that settling has finished, so a PC that revoked
+    /// this iPhone while it was away gets no file traffic with the old key. A PC that can't be reached is
+    /// given up on after a few seconds (`trustSession`).
     func startTrustedLinkIfPossible(settings given: USBSettings? = nil) {
-        Task { await syncTrust() }
-        startTrustedLink(settings: given)
+        Task {
+            await Self.afterTrustSync(sync: { await self.syncTrust() }, start: { self.startTrustedLink(settings: given) })
+        }
+    }
+
+    /// B76-10: the order used above, kept apart so a test can check it: settle the pairings, then start.
+    static func afterTrustSync(sync: @MainActor () async -> Void, start: @MainActor () -> Void) async {
+        await sync()
+        start()
+    }
+
+    /// B76-10: whether the running Wi-Fi link can stay as it is. A link held by the PC's Disconnect is
+    /// replaced once this iPhone has seen the PC say Connect (the pairing is no longer paused).
+    nonisolated static func keepsWiFiLink(sameTarget: Bool, serverRunning: Bool, heldByPC: Bool, pcPaused: Bool) -> Bool {
+        guard sameTarget, serverRunning else { return false }
+        return !heldByPC || pcPaused
     }
 
     private func startTrustedLink(settings given: USBSettings? = nil) {
@@ -3426,22 +3449,25 @@ final class USBBridgeService: ObservableObject {
 
     // MARK: Build 76 (NX076-09): two-sided trust
 
-    private var trustSyncRunning = false
+    /// B76-10: the pairing sync that is running, if any.
+    private var trustSyncTask: Task<Void, Never>?
 
     /// A connection to the PC with this certificate, for its pairing: over the cable when that PC is on
     /// it, else over Wi-Fi with its saved token and certificate. Nil when it can't be reached now.
     func trustSession(for fingerprint: String) async -> WebDAVSession? {
         // B76-03: pairing calls use the PC's shared password, which works even when a grant was revoked.
-        if connectedPeer != nil, let usb = try? await makeUSBWebDAVSession(pairing: true) {
+        if connectedPeer != nil, let usb = await Self.connectWithin(Self.trustConnectSeconds, { try await self.makeUSBWebDAVSession(pairing: true) }) {
             if CompanionPeer.same(usb.capabilities.peerID, pinned: fingerprint) { return usb }
             usb.disconnect()
         }
         guard WiFiStatus.shared.isOnWiFi,
               let server = wifiLinkCandidates.first(where: { TrustedPCs.fingerprint(of: $0) == fingerprint }),
               let auth = SavedWebDAVServers.shared.savedAuth(for: server) else { return nil }
-        guard let session = try? await WebDAVSession.connect(url: server.urlString, auth: auth,
-                                                              pinnedCertSHA256: server.pinnedCertSHA256, displayName: server.title)
-        else { return nil }
+        // B76-10: a PC that is off or away is given up on after a few seconds, so the link waits no longer.
+        guard let session = await Self.connectWithin(Self.trustConnectSeconds, {
+            try await WebDAVSession.connect(url: server.urlString, auth: auth,
+                                            pinnedCertSHA256: server.pinnedCertSHA256, displayName: server.title)
+        }) else { return nil }
         guard CompanionPeer.same(session.capabilities.peerID, pinned: fingerprint) else {
             session.disconnect()
             return nil
@@ -3454,9 +3480,33 @@ final class USBBridgeService: ObservableObject {
     /// opens and when the PC turns the Wi-Fi link away; never during a transfer's pieces. A PC that can't be
     /// reached is left as it is: a revocation here already holds on this iPhone.
     func syncTrust() async {
-        guard !trustSyncRunning else { return }
-        trustSyncRunning = true
-        defer { trustSyncRunning = false }
+        // B76-10: a caller that comes while a sync runs waits for it, so whatever starts after `syncTrust()`
+        // starts after the pairings were settled.
+        if let running = trustSyncTask {
+            await running.value
+            return
+        }
+        let task = Task { await self.runTrustSync() }
+        trustSyncTask = task
+        await task.value
+        trustSyncTask = nil
+    }
+
+    /// B76-10: how long a pairing check waits for the PC to answer before leaving the pairing as it is.
+    static let trustConnectSeconds: UInt64 = 5
+
+    /// B76-10: the session `make` opens, or nil when it fails or takes longer than `seconds`.
+    static func connectWithin(_ seconds: UInt64, _ make: @escaping @MainActor () async throws -> WebDAVSession) async -> WebDAVSession? {
+        let work = Task { try await make() }
+        let timer = Task {
+            try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+            work.cancel()
+        }
+        defer { timer.cancel() }
+        return try? await work.value
+    }
+
+    private func runTrustSync() async {
         var changed = false
         for record in TrustedPCs.shared.needsSync {
             guard let session = await trustSession(for: record.fingerprint) else { continue }

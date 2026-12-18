@@ -207,11 +207,12 @@ final class TrustedPCs: ObservableObject {
         record(for: server)?.state == .trusted
     }
 
-    /// Transfers may move to Wi-Fi for this PC (Build 75 route switching): trusted, or trusted by an
-    /// earlier version and not revoked. Every connection still needs the PC's saved token and certificate.
+    /// Transfers may move to Wi-Fi for this PC (Build 75 route switching). Build 76 review (B76-10): only a PC
+    /// trusted on both sides and not disconnected on either side; a pairing from an earlier version waits for
+    /// confirmation first. Every connection still needs the PC's saved token and certificate.
     func allowsRoute(_ server: SavedWebDAVServer) -> Bool {
         guard let r = record(for: server) else { return false }
-        return r.state == .trusted || r.state == .legacy
+        return r.state == .trusted && !r.disconnected && !r.pcPaused
     }
 
     /// The key for a PC trusted on both sides and not disconnected here, or nil.
