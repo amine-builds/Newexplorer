@@ -960,6 +960,14 @@ enum USBPhoneIdentity {
     }
 }
 
+/// Build 76 (NX076-08): which authenticated requests count as the PC browsing this iPhone. The PIN check
+/// (`/_nx_usb/roots`), capability probes and transfer status are not browsing.
+enum USBBrowsingActivity {
+    static let quiet: Set<String> = ["/_nx_usb/ping", "/_nx_usb/caps", "/_nx_usb/roots", "/_nx_usb/transfer-status",
+                                     "/_nx_usb/upload-status", "/_nx_usb/upload-cancel"]
+    static func counts(path: String) -> Bool { !quiet.contains(path) }
+}
+
 private final class USBHTTPServer: @unchecked Sendable {
     private let uploadLock = NSLock()
     private var uploads: [String: USBIncomingUpload] = [:]
@@ -1134,7 +1142,9 @@ private final class USBHTTPServer: @unchecked Sendable {
             return
         }
 
-        onActivity()
+        // Build 76 (NX076-08): only real browsing counts as the PC browsing this iPhone, not the PIN check
+        // (`/_nx_usb/roots` with no folder open yet is how the Companion checks a PIN) or status traffic.
+        if USBBrowsingActivity.counts(path: req.path) { onActivity() }
 
         // 3. WebDAV over USB (`/dav` or `/dav/...`).
         if isDAV {

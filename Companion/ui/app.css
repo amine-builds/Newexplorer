@@ -305,6 +305,10 @@ html.web .drag,html.web .caps{display:none}
 @keyframes pulseW{0%{box-shadow:0 0 0 0 rgba(255,159,10,.5)}70%{box-shadow:0 0 0 8px rgba(255,159,10,0)}100%{box-shadow:0 0 0 0 rgba(255,159,10,0)}}
 .pill-off{background:linear-gradient(115deg,rgba(255,255,255,.7),rgba(240,243,248,.6))!important;color:#5b6b82!important}
 .pill-warn{background:linear-gradient(115deg,#fff6e6,#ffe9c7)!important;color:#8a4b00!important}
+/* Build 76 (NX076-08): the status chip's symbol, the same line art as the iPhone icons. */
+.cchip{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.cchip .cic{display:inline-flex;flex-shrink:0;width:16px;height:16px}
+.cchip .cic svg{display:block}
 .chip-off{background:rgba(118,118,128,.14)!important;color:#5b6b82!important}
 .chip-warn{background:rgba(255,159,10,.16)!important;color:#8a4b00!important}
 .bounce{animation:bounce .5s var(--spring)}

@@ -285,8 +285,25 @@ ws.addEventListener("click", e => { if (e.target.closest(".btn, .ib")) sfx("btn"
 /* ================= CONNECTION ================= */
 const homeMain = pages.home;
 const devCard = $(".device", homeMain).closest("section");
-const chip = $("h2 + span", devCard); chip.classList.add("swap");
-const [btnUsb, btnDisc] = $$(".btn", devCard).filter(b => b.id !== "pinGo");
+// Build 76 (NX076-08): the status chip carries the same 24-unit line symbol as the iPhone, before its words.
+// The words live in their own span, so swapText changes them without removing the symbol.
+const CONN_SVG = (inner, extra = "") => `<svg class="cicon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"${extra}>${inner}</svg>`;
+const CONN_ICON = {
+  wifi: CONN_SVG('<path d="M2 8a15.3 15.3 0 0 1 20 0M5.55 11.84a9.95 9.95 0 0 1 12.9 0M9 15.62a4.65 4.65 0 0 1 6 0" stroke-width="2.35"/><circle cx="12" cy="19.3" r="1.68" fill="currentColor" stroke="none"/>'),
+  usb: CONN_SVG('<path d="M12 19V5m0 12-5.2-3.6a2.5 2.5 0 0 1-1.2-2.2V9.6M12 13.4l5.2-3.3a2.4 2.4 0 0 0 1.2-2.2V7"/><g fill="currentColor" stroke="none"><circle cx="12" cy="19.9" r="2.65"/><circle cx="5.6" cy="8.4" r="2.25"/><rect x="16.25" y="3.7" width="4.3" height="4.3" rx=".65"/><path d="M11.54 1.3q.46-.8.92 0l2.89 4.57q.3.58-.35.58H9q-.66 0-.35-.58Z"/></g>'),
+  off: CONN_SVG('<g transform="rotate(-45 12 12)"><path d="M9.8 8.6H6.1a3.4 3.4 0 0 0 0 6.8h3.7m4.4-6.8h3.7a3.4 3.4 0 0 1 0 6.8h-3.7M12 4.2v2M12 17.8v2"/></g>'),
+  warn: CONN_SVG('<path d="M20.9 9A9.2 9.2 0 0 0 4 7m17-3v5h-5M3.1 15A9.2 9.2 0 0 0 20 17M3 20v-5h5"/>'),
+  lock: CONN_SVG('<rect x="4.8" y="10" width="14.4" height="11" rx="2.8"/><path d="M7.6 10V7a4.4 4.4 0 1 1 8.8 0v3m-4.4 4v3"/>'),
+  share: CONN_SVG('<path d="M2.3 9V5.4a2 2 0 0 1 2-2h4.2L11.2 6h8.4a2 2 0 0 1 2 2v3m-19.3-2v9a2 2 0 0 0 2 2h7M14 17h8m-3.5-3.5L22 17l-3.5 3.5"/>'),
+};
+const chip = $("h2 + span", devCard); chip.classList.add("cchip");
+const chipIcon = document.createElement("span"); chipIcon.className = "cic"; chipIcon.innerHTML = CONN_ICON.wifi;
+const chipTxt = document.createElement("span"); chipTxt.className = "swap"; chipTxt.textContent = chip.textContent.trim();
+chip.replaceChildren(chipIcon, chipTxt);
+const btnTrust = $("#btnTrust", devCard);
+// Build 76 (NX076-08): Manage trust opens Settings → Connections, where the trusted devices are listed.
+btnTrust.addEventListener("click", () => { go("settings"); settingsTab("conn", true); const t = $("#trustCard", pages.settings); if (t) t.scrollIntoView({ block: "nearest", behavior: "smooth" }); });
+const [btnUsb, btnDisc] = $$(".btn", devCard).filter(b => b.id !== "pinGo" && b.id !== "btnTrust");
 [btnUsb, btnDisc].forEach(b => { const t = [...b.childNodes].find(n => n.nodeType === 3 && n.textContent.trim()); const s = document.createElement("span"); s.className = "swap"; s.textContent = t.textContent.trim(); t.replaceWith(s); });
 const pill = aside.lastElementChild; const pillTxt = (() => { const t = [...pill.childNodes].find(n => n.nodeType === 3 && n.textContent.trim()); const s = document.createElement("span"); s.className = "swap"; s.textContent = t.textContent.trim(); t.replaceWith(s); return s; })();
 // Build 70: Compact shows only the dot, so the words show on hover.
@@ -321,7 +338,7 @@ const sharing = st => !!(st && st.wifi_visitors && st.wifi_visitors.length);
 function setConn(state, sound) {
   const was = conn; conn = state; clearTimeout(lostT);
   const T = CONN_T[state];
-  swapText(chip, T[0]); pillConn = T[1]; if (!pillBusy) swapText(pillTxt, T[1]); const dm = $("#drives .drive.iphone .meta"); if (dm) swapText(dm, T[1]);
+  swapText(chipTxt, T[0]); if (chip.dataset.icon !== state) { chip.dataset.icon = state; chipIcon.innerHTML = CONN_ICON[state]; } pillConn = T[1]; if (!pillBusy) swapText(pillTxt, T[1]); const dm = $("#drives .drive.iphone .meta"); if (dm) swapText(dm, T[1]);
   const warn = state === "warn" || state === "lock";
   chip.classList.toggle("chip-off", offLike(state)); chip.classList.toggle("chip-warn", warn);
   pill.classList.toggle("pill-off", offLike(state)); pill.classList.toggle("pill-warn", warn);

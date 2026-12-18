@@ -928,6 +928,16 @@ struct ExplorerView: View {
                                           paneRoutes: panes.map { ConnectionIndicator.route(for: $0.location) })
     }
 
+    /// Build 76 (NX076-08): the device each open pane reaches, for the connection details. Only reads.
+    private func connectionPanePeers() -> [(ConnectionRoute, String)] {
+        let panes: [Pane] = [first, second] + tabs.entries.map(\.pane)
+        return panes.compactMap { pane in
+            guard let route = ConnectionIndicator.route(for: pane.location),
+                  let name = ConnectionIndicator.peer(for: pane.location) else { return nil }
+            return (route, name)
+        }
+    }
+
     var body: some View {
         GeometryReader { geo in
             // Build 59: everything is edge to edge with no gaps; glass over the chosen background.
@@ -939,11 +949,13 @@ struct ExplorerView: View {
                     if working { ProgressView() }
                     // Build 58: only shows how the PC is connected. PC Connection opens from the location menu.
                     // Build 74: five states: not connected, USB, Wi-Fi through Companion, SMB, SFTP over SSH.
+                    // Build 76 (NX076-08): a button; a tap shows the details, with PC Connection for Companion.
                     TimelineView(.periodic(from: .now, by: 3)) { context in
                         let browsing = usbBridge.lastActivity.map { context.date.timeIntervalSince($0) < 8 } ?? false
-                        ConnectionIndicatorBadge(routes: connectionRoutes(), pcBrowsing: browsing,
-                                                 usbPeer: usbBridge.connectedPeer?.pcName, wifiPC: usbBridge.wifiLinkPCName,
-                                                 cableOnly: cableInWithoutCompanion())
+                        ConnectionIndicatorButton(routes: connectionRoutes(), pcBrowsing: browsing,
+                                                  usbPeer: usbBridge.connectedPeer?.pcName, wifiPC: usbBridge.wifiLinkPCName,
+                                                  cableOnly: cableInWithoutCompanion(), panePeers: connectionPanePeers(),
+                                                  openPCConnection: { showingUSB = true })
                     }
                     .onAppear { syncBatteryMonitoring(usbBridge.isRunning) }
                     .onChange(of: usbBridge.isRunning) { _, running in syncBatteryMonitoring(running) }

@@ -1,65 +1,115 @@
 import XCTest
 @testable import Newexplorer
 
-/// Build 74: the plug indicator shows not connected, USB, Wi-Fi through Companion, SMB or SFTP over SSH.
+/// Build 74: the indicator shows not connected, USB, Wi-Fi through Companion, SMB or SFTP over SSH.
+/// Build 76 (NX076-08): one line glyph per state on a soft tint; no plug and no badge.
 @MainActor
 final class ConnectionIndicatorTests: XCTestCase {
-    /// Build 75 (NX075-11), Amine's decision: option B, broken chain for not connected.
-    func testNothingConnectedIsAGreyBrokenChainWithNoBadge() {
+    /// Build 76 (NX076-08): no route is the grey broken chain.
+    func testNothingConnectedIsAGreyBrokenChain() {
         let routes = ConnectionIndicator.routes(usbConnected: false, wifiLinkReady: false, paneRoutes: [nil, nil])
         XCTAssertEqual(routes, [])
-        XCTAssertEqual(ConnectionIndicator.look(routes), .brokenChain)
-        XCTAssertEqual(ConnectionIndicator.look(routes).tint, .grey)
+        XCTAssertEqual(ConnectionIndicator.glyph(routes), .off)
+        XCTAssertEqual(ConnectionIndicator.glyph(routes).asset, "conn-off")
+        XCTAssertEqual(ConnectionIndicator.glyph(routes).tint, .grey)
+        XCTAssertNil(ConnectionIndicator.glyph(routes).count)
         XCTAssertEqual(ConnectionIndicator.label(routes), "Not connected")
     }
 
-    func testEachConnectedCaseIsTheGreenPlugWithItsBadge() {
-        let cases: [([ConnectionRoute], Bool, ConnectionIndicator.Badge)] = [
-            ([.usb], false, .symbol("cable.connector.horizontal")),
-            ([.companionWiFi], false, .symbol("wifi")),
-            ([.companionWiFi], true, .symbol("laptopcomputer.and.iphone")),
-            ([.smb], false, .symbol("network")),
-            ([.sftp], false, .symbol("lock.shield")),
-            ([.usb, .smb], false, .count(2)),
-            ([.usb, .companionWiFi, .smb, .sftp], false, .count(4)),
+    /// Build 76 (NX076-08): one glyph per state, green when a route is up; no plug anywhere.
+    func testEachConnectedStateHasItsOwnGreenGlyph() {
+        let cases: [([ConnectionRoute], Bool, ConnectionIndicator.Glyph, String)] = [
+            ([.usb], false, .usb, "conn-usb"),
+            ([.companionWiFi], false, .wifi, "conn-wifi"),
+            ([.companionWiFi], true, .browsing, "conn-browse"),
+            ([.smb], false, .smb, "conn-smb"),
+            ([.sftp], false, .sftp, "conn-sftp"),
+            ([.usb, .smb], false, .several(2), "conn-multi"),
+            ([.usb, .companionWiFi, .smb, .sftp], false, .several(4), "conn-multi"),
         ]
-        for (routes, browsing, badge) in cases {
-            XCTAssertEqual(ConnectionIndicator.look(routes, pcBrowsing: browsing), .plug(badge, .green), "\(routes)")
+        for (routes, browsing, glyph, asset) in cases {
+            let shown = ConnectionIndicator.glyph(routes, pcBrowsing: browsing)
+            XCTAssertEqual(shown, glyph, "\(routes)")
+            XCTAssertEqual(shown.asset, asset)
+            XCTAssertEqual(shown.tint, .green)
         }
-        XCTAssertEqual(ConnectionIndicator.baseSymbol, "powerplug")
+        let all: [ConnectionIndicator.Glyph] = [.off, .waiting, .usb, .wifi, .browsing, .smb, .sftp, .several(2)]
+        XCTAssertEqual(Set(all.map(\.asset)).count, all.count, "every state needs its own shape")
+        XCTAssertFalse(all.contains { $0.asset.contains("plug") })
     }
 
-    func testACableWithoutCompanionIsTheAmberPlugWithTheCableBadge() {
+    /// The images are vector templates in the asset catalog, so they take the tint in light and dark.
+    func testEveryGlyphIsATemplateImageInTheCatalog() {
+        let all: [ConnectionIndicator.Glyph] = [.off, .waiting, .usb, .wifi, .browsing, .smb, .sftp, .several(3)]
+        for glyph in all {
+            let image = UIImage(named: glyph.asset, in: Bundle(for: USBBridgeService.self), compatibleWith: nil)
+            XCTAssertNotNil(image, glyph.asset)
+            XCTAssertEqual(image?.renderingMode, .alwaysTemplate, glyph.asset)
+        }
+    }
+
+    /// The count on the stacked panels is the live number of distinct routes, never the 2 in the drawing.
+    func testTheCountIsLiveAndEachRouteCountsOnce() {
+        XCTAssertEqual(ConnectionIndicator.glyph([.usb, .sftp]).count, "2")
+        XCTAssertEqual(ConnectionIndicator.glyph([.usb, .companionWiFi, .smb]).count, "3")
+        XCTAssertEqual(ConnectionIndicator.glyph([.usb, .companionWiFi, .smb, .sftp]).count, "4")
+        XCTAssertEqual(ConnectionIndicator.Glyph.several(12).count, "9+")
+        // A second pane on the same route is the same route.
+        let routes = ConnectionIndicator.routes(usbConnected: false, wifiLinkReady: false, paneRoutes: [.smb, .smb])
+        XCTAssertEqual(ConnectionIndicator.glyph(routes), .smb)
+    }
+
+    func testACableWithoutCompanionIsTheAmberHourglass() {
         XCTAssertTrue(ConnectionIndicator.cableOnly(usbModeOn: true, companionLinked: false, powerConnected: true))
         XCTAssertFalse(ConnectionIndicator.cableOnly(usbModeOn: false, companionLinked: false, powerConnected: true))
         XCTAssertFalse(ConnectionIndicator.cableOnly(usbModeOn: true, companionLinked: true, powerConnected: true))
         XCTAssertFalse(ConnectionIndicator.cableOnly(usbModeOn: true, companionLinked: false, powerConnected: false))
 
-        XCTAssertEqual(ConnectionIndicator.look([], cableOnly: true), .plug(.symbol("cable.connector.horizontal"), .amber))
+        XCTAssertEqual(ConnectionIndicator.glyph([], cableOnly: true), .waiting)
+        XCTAssertEqual(ConnectionIndicator.glyph([], cableOnly: true).tint, .amber)
+        XCTAssertEqual(ConnectionIndicator.glyph([], cableOnly: true).asset, "conn-wait")
         XCTAssertEqual(ConnectionIndicator.label([], cableOnly: true), "Cable in, PC Companion not linked")
         // A route that is up wins over the cable-only state.
-        XCTAssertEqual(ConnectionIndicator.look([.smb], cableOnly: true), .plug(.symbol("network"), .green))
+        XCTAssertEqual(ConnectionIndicator.glyph([.smb], cableOnly: true), .smb)
     }
 
-    func testTheBrokenChainIsATemplateImage() {
-        XCTAssertEqual(BrokenChainIcon.image.renderingMode, .alwaysTemplate)
-        XCTAssertEqual(BrokenChainIcon.image.size, CGSize(width: 24, height: 24))
-        XCTAssertFalse(BrokenChainIcon.path().isEmpty)
-    }
-
-    func testEachOfTheFourRoutesShowsItsOwnIconAndWord() {
-        let cases: [(ConnectionRoute, String, String, String)] = [
-            (.usb, "cable.connector.horizontal", "USB", "Connected: USB"),
-            (.companionWiFi, "wifi", "Wi-Fi", "Connected: Wi-Fi through Companion to your PC"),
-            (.smb, "network", "SMB", "Connected: Wi-Fi through SMB"),
-            (.sftp, "lock.shield", "SFTP", "Connected: SFTP over SSH"),
+    func testEachOfTheFourRoutesHasItsOwnGlyphAndWord() {
+        let cases: [(ConnectionRoute, ConnectionIndicator.Glyph, String, String)] = [
+            (.usb, .usb, "USB", "Connected: USB"),
+            (.companionWiFi, .wifi, "Wi-Fi", "Connected: Wi-Fi through Companion to your PC"),
+            (.smb, .smb, "SMB", "Connected: Wi-Fi through SMB"),
+            (.sftp, .sftp, "SFTP", "Connected: SFTP over SSH"),
         ]
-        for (route, symbol, tag, label) in cases {
-            XCTAssertEqual(ConnectionIndicator.symbol([route]), symbol)
+        for (route, glyph, tag, label) in cases {
+            XCTAssertEqual(ConnectionIndicator.glyph(for: route), glyph)
             XCTAssertEqual(ConnectionIndicator.tag([route]), tag)
             XCTAssertEqual(ConnectionIndicator.label([route]), label)
         }
-        XCTAssertEqual(Set(ConnectionRoute.allCases.map(\.symbol)).count, 4, "every route needs a different icon")
+    }
+
+    /// The details list each actual route and device; only Companion routes offer PC Connection.
+    func testTheDetailsListEachRouteWithItsDeviceAndAccess() {
+        let details = ConnectionIndicator.details([.usb, .companionWiFi, .smb, .sftp], usbPeer: "MSI", wifiPC: "MSI",
+                                                  pcBrowsing: true,
+                                                  panePeers: [(.smb, "NAS"), (.smb, "NAS"), (.smb, "MSI"), (.sftp, "pi"), (.usb, "MSI")])
+        XCTAssertEqual(details.map(\.route), [.usb, .companionWiFi, .smb, .sftp])
+        XCTAssertEqual(details.map(\.peers), [["MSI"], ["MSI"], ["NAS", "MSI"], ["pi"]])
+        XCTAssertEqual(details.map(\.offersPCConnection), [true, true, false, false])
+        XCTAssertEqual(details[1].access, "The PC Companion is linked over Wi-Fi and is browsing this iPhone now.")
+        XCTAssertTrue(details[2].access.contains("can't open this iPhone's files"))
+        XCTAssertTrue(details[3].access.contains("can't open this iPhone's files"))
+        XCTAssertEqual(ConnectionIndicator.details([]), [])
+    }
+
+    /// Build 76 (NX076-08): the PIN check, capability probes and transfer status don't count as the PC browsing.
+    func testOnlyRealRequestsCountAsThePCBrowsing() {
+        for path in ["/_nx_usb/ping", "/_nx_usb/caps", "/_nx_usb/roots", "/_nx_usb/transfer-status",
+                     "/_nx_usb/upload-status", "/_nx_usb/upload-cancel"] {
+            XCTAssertFalse(USBBrowsingActivity.counts(path: path), path)
+        }
+        for path in ["/_nx_usb/files/list", "/_nx_usb/photos/albums", "/_nx_usb/files/download", "/dav/Photos"] {
+            XCTAssertTrue(USBBrowsingActivity.counts(path: path), path)
+        }
     }
 
     func testTheCableAndTheWiFiLinkCountWithoutAnOpenPane() {
@@ -67,10 +117,10 @@ final class ConnectionIndicatorTests: XCTestCase {
         XCTAssertEqual(ConnectionIndicator.routes(usbConnected: false, wifiLinkReady: true, paneRoutes: []), [.companionWiFi])
     }
 
-    func testSeveralRoutesShowTheFirstWithACount() {
+    func testSeveralRoutesShowTheirCount() {
         let routes = ConnectionIndicator.routes(usbConnected: false, wifiLinkReady: false, paneRoutes: [.sftp, .smb, .sftp, nil])
         XCTAssertEqual(routes, [.smb, .sftp], "each route counts once, in a fixed order")
-        XCTAssertEqual(ConnectionIndicator.symbol(routes), "network")
+        XCTAssertEqual(ConnectionIndicator.glyph(routes), .several(2))
         XCTAssertEqual(ConnectionIndicator.tag(routes), "SMB +1")
         XCTAssertEqual(ConnectionIndicator.label(routes), "Connected: Wi-Fi through SMB, SFTP over SSH")
 
@@ -93,9 +143,10 @@ final class ConnectionIndicatorTests: XCTestCase {
         XCTAssertNil(ConnectionIndicator.route(for: .photos(nil)))
     }
 
-    func testThePCBrowsingIconStaysOnlyForWiFiThroughCompanion() {
-        XCTAssertEqual(ConnectionIndicator.symbol([.companionWiFi], pcBrowsing: true), "laptopcomputer.and.iphone")
-        XCTAssertEqual(ConnectionIndicator.symbol([.usb, .companionWiFi], pcBrowsing: true), "cable.connector.horizontal")
+    func testThePCBrowsingGlyphStaysOnlyForWiFiThroughCompanion() {
+        XCTAssertEqual(ConnectionIndicator.glyph([.companionWiFi], pcBrowsing: true), .browsing)
+        XCTAssertEqual(ConnectionIndicator.glyph([.usb], pcBrowsing: true), .usb)
+        XCTAssertEqual(ConnectionIndicator.glyph([.usb, .companionWiFi], pcBrowsing: true), .several(2))
         XCTAssertEqual(ConnectionIndicator.label([.companionWiFi], wifiPC: "MSI", pcBrowsing: true),
                        "Connected: Wi-Fi through Companion, MSI is browsing this iPhone")
     }

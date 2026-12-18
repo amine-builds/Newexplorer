@@ -17,7 +17,7 @@ final class LocationChoiceTests: XCTestCase {
         }
         let selectA = app.buttons["select-mode-A"]
         let selectB = app.buttons["select-mode-B"]
-        XCTAssertTrue(waitUntilHittable(app.images["connection-status"]), app.debugDescription)
+        XCTAssertTrue(waitUntilHittable(app.buttons["connection-status"]), app.debugDescription)
         XCTAssertTrue(waitUntilHittable(selectA), app.debugDescription)
         XCTAssertTrue(waitUntilHittable(selectB), app.debugDescription)
 
@@ -37,7 +37,41 @@ final class LocationChoiceTests: XCTestCase {
         mode.tap()
         XCTAssertTrue(waitUntilHittable(selectA), app.debugDescription)
         XCTAssertTrue(waitUntilHittable(selectB), app.debugDescription)
-        XCTAssertTrue(waitUntilHittable(app.images["connection-status"]), app.debugDescription)
+        XCTAssertTrue(waitUntilHittable(app.buttons["connection-status"]), app.debugDescription)
+    }
+
+    /// Build 76 (NX076-08): the status icon is a button. A tap shows the details for what is really connected
+    /// (nothing, on a test device with no PC) and PC Connection, which opens the PC Connection sheet.
+    func testConnectionStatusOpensTheDetailsAndPCConnection() {
+        let app = XCUIApplication()
+        app.launch()
+        let status = app.buttons["connection-status"]
+        XCTAssertTrue(status.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(waitUntilHittable(status), app.debugDescription)
+        XCTAssertGreaterThanOrEqual(status.frame.width, 44, "tap target")
+        XCTAssertGreaterThanOrEqual(status.frame.height, 44, "tap target")
+        XCTAssertFalse(status.label.isEmpty, "spoken label")
+        let spoken = status.label
+        status.tap()
+
+        let summary = app.descendants(matching: .any)["connection-details-summary"]
+        XCTAssertTrue(summary.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(summary.label.contains(spoken), "the details open on the same state the icon shows: \(summary.label)")
+        XCTAssertTrue(app.navigationBars["Connection"].exists, app.debugDescription)
+        if spoken.hasPrefix("Connected") {
+            XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "connection-detail-")).firstMatch.exists,
+                          app.debugDescription)
+        }
+        let pc = app.buttons["connection-details-pc"]
+        if spoken.contains("SMB") || spoken.contains("SFTP"), !spoken.contains("USB"), !spoken.contains("Companion") {
+            XCTAssertFalse(pc.exists, "SMB and SFTP have no PC trust action")
+            return
+        }
+        XCTAssertTrue(waitUntilHittable(pc), app.debugDescription)
+        pc.tap()
+        let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: summary)
+        XCTAssertEqual(XCTWaiter().wait(for: [gone], timeout: 5), .completed, app.debugDescription)
+        XCTAssertTrue(app.navigationBars["PC Connection"].waitForExistence(timeout: 5), app.debugDescription)
     }
 
     /// Build 75 (NX075-11): the diagnostics report can be shared from each pane's 3-dot menu.
