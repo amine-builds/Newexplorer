@@ -582,6 +582,28 @@ mod tests {
     }
 
     #[test]
+    fn b76_14_history_is_newest_first_and_the_tab_payload_is_real() {
+        // Written for Scripts/test_testing_tab.cjs (NX_WRITE_TESTING_SAMPLE): the real `runs` JSON the
+        // Testing tab reads, after a benchmark and then an Auto optimize.
+        let t = Arc::new(Testing { shrink: 4096, ..Testing::in_memory() });
+        let r = runner("sample", two_mb(), false);
+        t.start_bench(r.clone(), "screen_one", Route::Usb, None).unwrap();
+        wait(&t);
+        t.start_optimize(r.clone(), "screen_batch", Route::Usb).unwrap();
+        wait(&t);
+        let v = t.json();
+        let history = v["history"].as_array().unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0]["kind"], "optimize", "the newest run comes first: {v}");
+        assert_eq!(history[1]["kind"], "bench");
+        assert!(v["recommendation"]["id"].is_string());
+        if let Ok(path) = std::env::var("NX_WRITE_TESTING_SAMPLE") {
+            std::fs::write(path, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&r.base);
+    }
+
+    #[test]
     fn a_failed_check_recommends_nothing() {
         let t = Arc::new(Testing { shrink: 4096, ..Testing::in_memory() });
         let r = runner("broken", Profile::DEFAULT, true);

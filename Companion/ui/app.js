@@ -2066,7 +2066,8 @@ function testRender() {
   tEl("tRunSub").textContent = running ? running.doing : "Send to iPhone, started on this PC.";
   const last = runs.last;
   tEl("tLast").innerHTML = last ? `<div class="cap">Last result</div>` + tTable(["When", "Test", "Route", "Workload", "Setting", "Result", "Speed"], [tHistRow(last, lim)]) : "";
-  const hist = (runs.history || []).slice(-10).reverse();
+  // The PC keeps history newest first (testing.rs inserts at 0), so the first 10 are the newest.
+  const hist = (runs.history || []).slice(0, 10);
   tEl("tHist").innerHTML = hist.length ? `<div class="cap">Tests run from this tab</div>` + tTable(["When", "Test", "Route", "Workload", "Setting", "Result", "Speed"], hist.map(h => tHistRow(h, lim))) : "";
 
   // Auto optimize: what it will cost, then each setting's result.
@@ -2078,8 +2079,14 @@ function testRender() {
   } else tEl("tOptEst").textContent = t.ok ? "" : "Connect the iPhone to see what Auto optimize would run.";
   const o = runs.optimize;
   if (o && lim) {
-    const rows = (o.screen || []).map(r => [esc(r.effective) + (r.current ? " (current)" : ""), esc(tProfile(r.profile, lim)), r.excluded ? `<span class="why">${esc(r.excluded)}</span>` : esc(r.score ? (r.score / 1e6).toFixed(1) + " MB/s" : "…")]);
-    const fins = (o.finalists || []).map(f => [esc(tProfile(f.profile, lim)), esc(String((f.pairs || []).length)), f.verdict ? esc(`${tPct(f.verdict.median_gain)} (noise ${(f.verdict.noise * 100).toFixed(1)}%), faster in ${f.verdict.faster} of ${f.verdict.pairs}`) : "…", f.excluded ? `<span class="why">${esc(f.excluded)}</span>` : (f.verdict ? (f.verdict.recommend ? `<span class="tok">Better</span>` : "Not better enough") : "")]);
+    // B76-04: optimize.rs sends `excluded` as a list ([] when nothing was excluded). Show the
+    // speed or verdict whenever there is one, with any exclusion reasons beside it.
+    const rows = (o.screen || []).map(r => { const ex = tExcluded(r.excluded);
+      const val = r.score ? esc((r.score / 1e6).toFixed(1) + " MB/s") + (ex.length ? ` <span class="why">(${esc(ex.join("; "))})</span>` : "") : (ex.length ? `<span class="why">${esc(ex.join("; "))}</span>` : "…");
+      return [esc(r.effective) + (r.current ? " (current)" : ""), esc(tProfile(r.profile, lim)), val]; });
+    const fins = (o.finalists || []).map(f => { const ex = tExcluded(f.excluded);
+      const verdict = f.verdict ? (f.verdict.recommend ? `<span class="tok">Better</span>` : (f.verdict.why ? esc(f.verdict.why) : "Not better enough")) + (ex.length ? ` <span class="why">(${esc(ex.join("; "))})</span>` : "") : (ex.length ? `<span class="why">${esc(ex.join("; "))}</span>` : "");
+      return [esc(tProfile(f.profile, lim)), esc(String((f.pairs || []).length)), f.verdict ? esc(`${tPct(f.verdict.median_gain)} (noise ${(f.verdict.noise * 100).toFixed(1)}%), faster in ${f.verdict.faster} of ${f.verdict.pairs}`) : "…", verdict]; });
     const e = o.ending || {};
     const end = e.state === "recommend" ? `<p class="note tok">Recommended: ${esc(tProfile(e.profile, lim))}, ${esc(tPct(e.median_gain))} against the current setting.</p>`
       : e.state === "keep" ? `<p class="note">Keeping the current setting: ${esc(e.why)}</p>` : e.state === "failed" ? `<p class="note tbad">Stopped: ${esc(e.why)}</p>` : e.state === "stopped" ? `<p class="note">Stopped. Nothing changed.</p>` : "";
@@ -2088,7 +2095,7 @@ function testRender() {
   const rec = runs.recommendation;
   tEl("tRec").hidden = !rec;
   if (rec && lim) {
-    tEl("tRecNm").innerHTML = `Recommended for ${esc(rec.workload === "batch" ? "batches" : "one large file")} over ${esc(tRouteWord(rec.route))}<small>${esc(tProfile(rec.profile, lim))} instead of ${esc(tProfile(rec.baseline, lim))}, ${esc(tPct(rec.gain))}. ${j.advanced ? "Apply uses it from the next copy." : "Apply turns Advanced on and uses it from the next copy."}</small>`;
+    tEl("tRecNm").innerHTML = `Recommended for ${esc(rec.workload === "batch" ? "batches" : "one large file")} over ${esc(tRouteWord(rec.route))}<small>${esc(tProfile(rec.profile, lim))} instead of ${esc(tProfile(rec.baseline, lim))}, ${esc(tPct(rec.gain))}. ${j.advanced ? "Apply uses it from the next copy." : (j.saved_count ? "Apply turns Advanced on, so your other applied settings are used again too, from the next copy." : "Apply turns Advanced on and uses it from the next copy.")} The ${esc(rec.workload === "batch" ? "Batches of files" : "One large file")} row below shows it before you apply.</small>`;
   }
 
   // Advanced and manual: one row per workload with every supported choice.
@@ -2097,15 +2104,19 @@ function testRender() {
   if (!lim) { tEl("tMan").innerHTML = ""; tEl("tLimits").textContent = t.ok ? "" : (t.why || ""); tEl("tNotOff").innerHTML = ""; return; }
   const bud = j.budget || {};
   tEl("tLimits").textContent = `Build 75: ${tMiB(lim.default_chunk)} pieces on ${lim.default_workers} connections, up to ${fmtSize(lim.default_peak)} in memory. Shared limit for tuned copies ${fmtSize(bud.cap || lim.budget)}; in use ${fmtSize(bud.used || 0)}, highest ${fmtSize(bud.high || 0)}, ${bud.waits || 0} waits for memory.`;
-  const sig = JSON.stringify([t.one, t.batch, j.advanced, lim, !!running]);
+  // B76-14: a waiting recommendation is previewed in its row (pickers set to it, not applied yet).
+  const sig = JSON.stringify([t.one, t.batch, j.advanced, lim, !!running, rec ? [rec.id, rec.workload] : null]);
   if (sig !== TST.sig) {
     TST.sig = sig;
     tEl("tMan").innerHTML = ["one", "batch"].map(wk => {
-      const cur = t[wk] || {}, p = (cur.saved && j.advanced) ? cur.saved : (cur.profile || { chunk: "default", workers: "default" });
+      const cur = t[wk] || {}, recHere = rec && rec.workload === wk ? rec : null;
+      const p = recHere ? recHere.profile : (cur.saved && j.advanced) ? cur.saved : (cur.profile || { chunk: "default", workers: "default" });
       const chunks = ["default", ...lim.chunks, ...(lim.adaptive && wk === "batch" ? ["adaptive"] : [])];
       const workers = ["default", ...lim.workers];
       const src = cur.source === "optimized" ? "applied from Auto optimize" : cur.source === "manual" ? "applied by hand" : "Build 75";
-      const note = cur.fell_back ? " The saved setting no longer fits this iPhone, so Build 75 is used." : "";
+      // B76-07: a setting saved with another iPhone or Companion build is not used until it is tested again.
+      const note = (cur.fell_back ? " The applied setting was saved with another build or no longer fits this iPhone, so Build 75 is used until you test it again." : "")
+        + (recHere ? ` Preview: ${tProfile(recHere.profile, lim)} from Auto optimize, not applied yet.` : "");
       return `<div class="tman" data-wk="${wk}"><div class="nm">${wk === "batch" ? "Batches of files" : "One large file"}<small>Now: ${esc(tProfile(cur.profile, lim))} (${esc(src)}).${esc(note)} Piece size can be fixed or adaptive${wk === "one" ? " (adaptive changes only between files, so one file uses a fixed size)" : ""}; connections are fixed.</small></div>
         <div class="tctl"><select class="field" data-k="chunk" aria-label="Piece size">${chunks.map(c => `<option value="${c}"${String(c) === String(p.chunk) ? " selected" : ""}>${esc(tChunk(c, lim))}</option>`).join("")}</select>
         <select class="field" data-k="workers" aria-label="Connections">${workers.map(c => `<option value="${c}"${String(c) === String(p.workers) ? " selected" : ""}>${esc(tWorkers(c, lim))}</option>`).join("")}</select>
@@ -2115,8 +2126,11 @@ function testRender() {
       + `<div class="mrow2"><div class="nm">Adaptive connections<small>Not offered: the number of connections stays fixed for a whole copy.</small></div><span></span></div>`;
   }
 }
+function tExcluded(x) { return Array.isArray(x) ? x.filter(Boolean).map(String) : (x ? [String(x)] : []); }
 function tHistRow(h, lim) {
-  const res = h.result === "done" ? `<span class="tok">Done</span>` : h.result === "inconclusive" ? `<span class="tmid">Inconclusive</span>` : h.result === "stopped" ? "Stopped" : `<span class="tbad">${esc(h.result || "")}</span>`;
+  // An Auto optimize row ends in recommend or keep, which are results, not errors.
+  const res = h.result === "done" ? `<span class="tok">Done</span>` : h.result === "recommend" ? `<span class="tok">Recommended</span>` : h.result === "keep" ? "Kept current setting"
+    : h.result === "inconclusive" ? `<span class="tmid">Inconclusive</span>` : h.result === "stopped" ? "Stopped" : h.result === "failed" ? `<span class="tbad">Failed</span>` : `<span class="tbad">${esc(h.result || "")}</span>`;
   const work = tWork(h.workload);
   return [esc(tWhen(h.at)), esc(h.kind === "optimize" ? "Auto optimize" : "Benchmark"), esc(tRouteWord(h.route)), esc(work ? work.title : h.workload || ""),
     esc(lim ? tProfile(h.profile, lim) : ""), res + (h.why ? ` <span class="why">${esc(h.why)}</span>` : ""), esc(h.mb_s ? h.mb_s.toFixed(1) + " MB/s" : "")];
@@ -2135,7 +2149,7 @@ tEl("tStop").addEventListener("click", () => tPost("/stop", {}, "Stopping. The t
 tEl("tOpt").addEventListener("click", () => tPost("/optimize", { route: tEl("tRoute").value, workload: tEl("tOptWork").value }));
 tEl("tRecApply").addEventListener("click", () => { const r = TST.j && TST.j.runs && TST.j.runs.recommendation; if (r) tPost("/optimize/apply", { id: r.id }, "Applied. The next copy uses it."); });
 tEl("tRecDrop").addEventListener("click", () => tPost("/optimize/discard", {}, "Recommendation discarded"));
-tEl("tClear").addEventListener("click", () => tPost("/history/clear", {}, "Test history cleared"));
+tEl("tClear").addEventListener("click", async () => { if (await confirmDlg("Clear the test history?", "This removes the list of tests run from this tab. Saved settings stay as they are.", "Clear", "Cancel")) tPost("/history/clear", {}, "Test history cleared"); });
 tEl("tExport").addEventListener("click", () => $("#abExport", sp).click());
 tEl("tWork").addEventListener("change", testRender);
 tEl("tOptWork").addEventListener("change", testRender);
