@@ -210,7 +210,7 @@ final class Build58Tests: XCTestCase {
                        "MSI is browsing this iPhone over Wi-Fi")
         XCTAssertEqual(USBBridgeStatusText.icon(usbConnected: false, wifiReady: true, pcBrowsing: true), "laptopcomputer.and.iphone")
         XCTAssertEqual(USBBridgeStatusText.icon(usbConnected: true, wifiReady: true, pcBrowsing: true), "cable.connector.horizontal")
-        XCTAssertEqual(USBBridgeStatusText.icon(usbConnected: false, wifiReady: false, pcBrowsing: false), "powerplug")
+        XCTAssertEqual(USBBridgeStatusText.icon(usbConnected: false, wifiReady: false, pcBrowsing: false), "conn-off")
     }
 
     // MARK: Find the PC again

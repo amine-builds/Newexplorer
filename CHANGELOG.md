@@ -12,7 +12,7 @@ Install both test builds together. Not released yet: held for review.
 - Benchmarks copy throwaway test files over USB or Wi-Fi in either direction, check every file, and remove them when the test ends or stops. Your own folders are never used.
 - Auto optimize tries piece sizes and connection counts, confirms the best one against your current setting, and recommends it only when it is clearly faster. Nothing changes until you press Apply.
 - Advanced lets you choose the piece size (1, 2 or 4 MB, or Adaptive) and connections (2 or 4) for each PC, route, direction and number of files, test it, apply it or reset it. Restore Build 75 defaults is always there, and copies use the Build 75 settings until you change them.
-- The connection icon is one clear symbol for each state, a broken chain when nothing is connected, and a tap shows each connection and PC Connection.
+- The connection icon is one clear symbol for each state, a broken chain when nothing is connected, and a tap shows each connection and PC Connection. The PC Connection screen shows the same broken chain; no plug anywhere.
 - Trusting a PC now needs Approve on the PC with the same 6-digit code on both screens. Revoke or Disconnect on either side takes effect at once.
 - Benchmark records say which engine, route history and settings each copy used, and count each copy once.
 

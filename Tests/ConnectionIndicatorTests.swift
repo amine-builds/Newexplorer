@@ -151,9 +151,10 @@ final class ConnectionIndicatorTests: XCTestCase {
                        "Connected: Wi-Fi through Companion, MSI is browsing this iPhone")
     }
 
-    /// The sheet's own status line keeps the Build 53 and 58 wording.
-    func testTheConnectionSheetIconIsUnchanged() {
-        XCTAssertEqual(USBBridgeStatusText.icon(usbConnected: false, wifiReady: false), "powerplug")
+    /// The sheet's own status line keeps the Build 53 and 58 wording; not connected is the broken chain, never the plug.
+    func testTheConnectionSheetIconIsTheBrokenChain() {
+        XCTAssertEqual(USBBridgeStatusText.icon(usbConnected: false, wifiReady: false), "conn-off")
+        XCTAssertFalse(USBBridgeStatusText.icon(usbConnected: false, wifiReady: false, pcBrowsing: false).contains("plug"))
         XCTAssertEqual(USBBridgeStatusText.icon(usbConnected: true, wifiReady: false), "cable.connector.horizontal")
     }
 }

@@ -3630,11 +3630,12 @@ enum USBBridgeStatusText {
         return icon(usbConnected: usbConnected, wifiReady: wifiReady)
     }
 
-    /// A plug until the PC is connected: a cable over USB, Wi-Fi over Wi-Fi.
+    /// The broken chain until the PC is connected: a cable over USB, Wi-Fi over Wi-Fi.
+    /// Build 76: no plug anywhere (Amine). Names starting with "conn-" are asset-catalog images, the rest SF Symbols.
     static func icon(usbConnected: Bool, wifiReady: Bool) -> String {
         if usbConnected { return "cable.connector.horizontal" }
         if wifiReady { return "wifi" }
-        return "powerplug"
+        return ConnectionIndicator.Glyph.off.asset
     }
 }
 
@@ -3699,9 +3700,19 @@ struct USBModeSheet: View {
                 Group {
                 Section("Status") {
                     HStack(spacing: 12) {
-                        Image(systemName: statusIcon)
-                            .font(.title2)
-                            .foregroundStyle(statusColor)
+                        Group {
+                            if statusIcon.hasPrefix("conn-") {
+                                Image(statusIcon)
+                                    .renderingMode(.template)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: 28, height: 28)
+                            } else {
+                                Image(systemName: statusIcon)
+                                    .font(.title2)
+                            }
+                        }
+                        .foregroundStyle(statusColor)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(statusHeadline)
                                 .font(.headline)

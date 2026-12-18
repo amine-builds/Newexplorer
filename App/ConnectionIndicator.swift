@@ -8,7 +8,7 @@ import UIKit
 ///
 /// Build 75 (NX075-11), Amine's decision: option B, with a broken chain for not connected.
 /// - Nothing connected: a grey broken chain, no badge.
-/// - Connected: the plug with a small corner badge for the route (USB, Wi-Fi through Companion, PC browsing
+/// - Connected: the base icon with a small corner badge for the route (USB, Wi-Fi through Companion, PC browsing
 ///   this iPhone, SMB, SFTP), or the number of links when two or more are up. Green, or amber when USB
 ///   Cable Mode is on and a cable is in but the PC Companion isn't linked.
 /// No word is shown beside the icon.
