@@ -1912,6 +1912,60 @@ $("#cRootBtn", sp).addEventListener("click", async () => {
   catch (e) { fail(e, "Couldn't change the folder"); }
 });
 
+/* Build 76 (NX076-09): trusted devices. An iPhone asks from its PC Connection sheet; it shows a code,
+   you check the same code here and approve. Revoke ends the trust on both sides. Never shows a key. */
+const trustList = $("#trustList", sp), trustNote = $("#trustNote", sp);
+let trustBusy = false, trustSig = "";
+const TRUST_STATE = {
+  pending: d => `Asks to be trusted · check that the iPhone shows ${d.code || "the same code"}`,
+  approved: d => d.paused ? "Trusted · disconnected until you connect it again" : "Trusted",
+  legacy: () => "Saved by an earlier version · pair again from the iPhone",
+  revoked: d => d.revoked_by === "phone" ? "Revoked on the iPhone" : d.peer_confirmed ? "Revoked here" : "Revoked here · confirmation pending"
+};
+const TRUST_BTNS = {
+  pending: () => [["approve", "Approve", ""], ["decline", "Decline", "gray"]],
+  approved: d => [[d.paused ? "connect" : "disconnect", d.paused ? "Connect" : "Disconnect", "gray"], ["revoke", "Revoke", "gray"]],
+  legacy: () => [["forget", "Forget", "gray"]],
+  revoked: () => [["forget", "Forget", "gray"]]
+};
+function trustRender(j) {
+  const sig = JSON.stringify(j); if (sig === trustSig) return; trustSig = sig;
+  trustNote.hidden = !j.notice; trustNote.textContent = j.notice || "";
+  const devs = j.devices || [];
+  if (!devs.length) { trustList.innerHTML = `<div class="mrow"><div class="nm"><small>No iPhone is trusted yet. On the iPhone, open PC Connection and choose Trust this PC.</small></div><span></span></div>`; return; }
+  trustList.innerHTML = devs.map(d => {
+    const st = (TRUST_STATE[d.state] || (() => d.state))(d), btns = (TRUST_BTNS[d.state] || (() => []))(d);
+    const code = d.state === "pending" && d.code ? `<b class="tcode">${esc(d.code)}</b>` : "";
+    return `<div class="mrow"><div class="nm">${esc(d.name || "iPhone")}${d.connected ? ' <span class="tlive">connected</span>' : ""}<small>${esc(st)}</small>${code}</div><div class="logacts">${btns.map(([a, l, c]) => `<button class="btn ${c}" data-act="${a}" data-pid="${esc(d.pairing_id)}" style="height: 38px">${esc(l)}</button>`).join("")}</div></div>`;
+  }).join("");
+}
+async function trustLoad() {
+  if (trustBusy) return;
+  try { trustRender(await api("/_nx_ui/trust")); } catch (e) {}
+}
+function trustRunning() { return [...TRM.values()].some(r => !r.gone && ACTIVE.has(r.t.state)); }
+trustList.addEventListener("click", async e => {
+  const b = e.target.closest("button[data-act]"); if (!b || trustBusy) return;
+  const act = b.dataset.act, pid = b.dataset.pid;
+  const d = (JSON.parse(trustSig || "{}").devices || []).find(x => x.pairing_id === pid) || {};
+  const name = d.name || "this iPhone";
+  const running = d.connected && trustRunning() ? `\nA transfer is running now and will stop.` : "";
+  if (act === "revoke" && !(await confirmDlg(`Revoke trust for ${name}?`,
+    `${name} can no longer reach this PC with its key, and its links end now. The iPhone is told the next time it connects.${running}\nIt can still open this PC's shared folder with the Wi-Fi pairing code or a cable until you change the shared password.`, "Revoke"))) return;
+  if (act === "disconnect" && !(await confirmDlg(`Disconnect ${name}?`, `${name} stays trusted, but it can't reach this PC until you choose Connect.${running}`, "Disconnect"))) return;
+  if (act === "forget" && !(await confirmDlg(`Forget ${name}?`, "It leaves this list. To trust it again, ask from the iPhone and approve here.", "Forget"))) return;
+  trustBusy = true; b.disabled = true;
+  try {
+    const j = await api("/_nx_ui/trust", { method: "POST", json: { action: act, pairing_id: pid } });
+    trustSig = ""; trustRender(j);
+    const said = { approve: `${name} is trusted`, decline: "Request declined", revoke: `Trust for ${name} revoked`, disconnect: `${name} disconnected`, connect: `${name} can connect again`, forget: `${name} forgotten` }[act];
+    if (said) toast("ok", said);
+  } catch (err) { fail(err, "Couldn't change trust"); trustSig = ""; }
+  finally { trustBusy = false; b.disabled = false; trustLoad(); }
+});
+setInterval(() => { if (cur === "settings" && $("#paneConn", sp).classList.contains("cur") && !document.hidden) trustLoad(); }, 3000);
+onShow.settings = () => { if ($("#paneConn", sp).classList.contains("cur")) trustLoad(); };
+
 // Build 60: Connections first, then Appearance, Sounds and About.
 const SEG = { conn: "#paneConn", appear: "#paneAppear", sounds: "#paneSounds", about: "#paneAbout" };
 function settingsTab(which, quiet) {
@@ -1919,6 +1973,7 @@ function settingsTab(which, quiet) {
   $("#segSounds", sp).checked = which === "sounds"; $("#segAbout", sp).checked = which === "about";
   for (const k in SEG) $(SEG[k], sp).classList.toggle("cur", k === which);
   if (which === "conn" || which === "about") connInfo();
+  if (which === "conn") trustLoad();
   if (which === "about") logInfo();
   if (!quiet) sfx("tabSwitch");
 }

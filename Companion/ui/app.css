@@ -519,6 +519,10 @@ html.noanim *,html.noanim *::before,html.noanim *::after{transition:none!importa
 .path{font-size:13px;color:#485c76;word-break:break-all}
 /* Build 75 (NX075-11): the Log file row's two buttons sit together beside the path and wrap below it when narrow. */
 .logacts{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+/* Build 76 (NX076-09): trusted devices */
+#trustList .tcode{display:inline-block;margin-top:6px;font:600 20px/1.2 ui-monospace,Consolas,monospace;letter-spacing:.12em}
+#trustList .tlive{font-size:11px;font-weight:500;color:#1f8f3a;margin-left:6px}
+#trustCard .mrow+#trustList .mrow,#trustList .mrow+.mrow{border-top:1px solid rgba(18,34,59,.06)}
 .logacts .btn{height:38px;white-space:nowrap}
 html.compact .logacts .btn{height:30px}
 @media (max-width:720px){.mrow:has(.logacts){grid-template-columns:minmax(0,1fr)}.logacts{justify-content:flex-start}}
