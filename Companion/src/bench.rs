@@ -286,6 +286,30 @@ fn is_link(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
+/// Removes a link or junction itself, never what it points to (B76-12). On Windows a link to a folder
+/// (a directory symlink or a junction) is removed with `remove_dir`; `remove_file` refuses it there. On
+/// Linux and macOS every symlink is removed with `remove_file`; `remove_dir` would fail with ENOTDIR.
+/// Rust's `Metadata::is_dir()` is false for any link on Windows, so the folder bit is read directly.
+fn remove_link(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    if cfg!(windows) && link_to_folder(meta) {
+        fs::remove_dir(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+#[cfg(windows)]
+fn link_to_folder(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0
+}
+
+#[cfg(not(windows))]
+fn link_to_folder(meta: &fs::Metadata) -> bool {
+    meta.is_dir()
+}
+
 // MARK: - Random payloads
 
 /// Fills buffers with random, incompressible bytes (ChaCha20 keystream from a random key).
@@ -379,7 +403,7 @@ pub fn remove_session_dir(base: &Path, id: &str) -> io::Result<()> {
     }
     let dir = base.join(id);
     match fs::symlink_metadata(&dir) {
-        Ok(m) if is_link(&m) => fs::remove_file(&dir),
+        Ok(m) if is_link(&m) => remove_link(&dir, &m),
         // `remove_dir_all` doesn't follow links or junctions inside the folder.
         Ok(m) if m.is_dir() => fs::remove_dir_all(&dir),
         Ok(_) => fs::remove_file(&dir),
@@ -586,7 +610,7 @@ impl Sessions {
         let dir = self.root(id).ok_or("This test isn't open on the PC.")?;
         for e in fs::read_dir(&dir).map_err(|_| "The test folder couldn't be read.".to_string())?.flatten() {
             let m = fs::symlink_metadata(e.path()).map_err(|_| "The test folder couldn't be read.".to_string())?;
-            let r = if m.is_dir() && !is_link(&m) { fs::remove_dir_all(e.path()) } else { fs::remove_file(e.path()) };
+            let r = if is_link(&m) { remove_link(&e.path(), &m) } else if m.is_dir() { fs::remove_dir_all(e.path()) } else { fs::remove_file(e.path()) };
             r.map_err(|_| "A test file couldn't be removed.".to_string())?;
         }
         if let Some(s) = self.map.lock().unwrap_or_else(|p| p.into_inner()).get_mut(id) {
@@ -738,6 +762,46 @@ mod tests {
         assert!(!base.join(id).exists());
         assert!(remove_session_dir(&base, "../x").is_err());
         for p in [&d, &outside, &base] {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn b76_12_a_session_folder_that_is_a_link_is_removed_as_a_link() {
+        // POSIX: a symlink to a folder is removed with remove_file; the folder it points to stays whole.
+        let base = tmp("linkbase");
+        let outside = tmp("linkoutside");
+        fs::write(outside.join("keep.txt"), b"user file").unwrap();
+        let id = "fedcba9876543210fedcba9876543210";
+        std::os::unix::fs::symlink(&outside, base.join(id)).unwrap();
+        remove_session_dir(&base, id).unwrap();
+        assert!(fs::symlink_metadata(base.join(id)).is_err(), "the link is gone");
+        assert!(outside.join("keep.txt").exists(), "what it pointed to is untouched");
+        let m = fs::symlink_metadata(&outside).unwrap();
+        assert!(!is_link(&m));
+        for p in [&base, &outside] {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn b76_12_a_junction_is_removed_as_a_link_on_windows() {
+        // Windows: a junction to a folder is removed with remove_dir; the folder it points to stays whole.
+        let base = tmp("junctionbase");
+        let outside = tmp("junctionoutside");
+        fs::write(outside.join("keep.txt"), b"user file").unwrap();
+        let id = "fedcba9876543210fedcba9876543210";
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(base.join(id)).arg(&outside)
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+        assert!(made.map(|s| s.success()).unwrap_or(false), "mklink /J needs no special rights");
+        let m = fs::symlink_metadata(base.join(id)).unwrap();
+        assert!(is_link(&m) && link_to_folder(&m));
+        remove_session_dir(&base, id).unwrap();
+        assert!(fs::symlink_metadata(base.join(id)).is_err(), "the junction is gone");
+        assert!(outside.join("keep.txt").exists(), "what it pointed to is untouched");
+        for p in [&base, &outside] {
             let _ = fs::remove_dir_all(p);
         }
     }

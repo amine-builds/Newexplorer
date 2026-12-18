@@ -47,7 +47,15 @@ enum NXBench {
     static func roomFor(_ bytes: Int64) -> Bool {
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         guard let free = freeSpace(base) else { return false }
-        return free >= bytes + keepFree
+        return fits(bytes, free: free)
+    }
+
+    /// B76-12: `bytes` plus the space kept free fits in `free`, with no Int64 overflow for any value a
+    /// request can carry (a negative or huge Content-Length is refused, never wrapped).
+    static func fits(_ bytes: Int64, free: Int64) -> Bool {
+        guard bytes >= 0 else { return false }
+        let (need, overflow) = bytes.addingReportingOverflow(keepFree)
+        return !overflow && free >= need
     }
 
     static func bytesText(_ n: Int64) -> String {
@@ -304,10 +312,17 @@ final class NXUSBBench: @unchecked Sendable {
         }
     }
 
+    /// `bytes` still fits in a session of `limit` that has `used` already; safe for any Int64.
+    static func withinLimit(_ bytes: Int64, used: Int64, limit: Int64) -> Bool {
+        bytes >= 0 && bytes <= NXBench.maxSessionBytes && used >= 0 && used <= limit && bytes <= limit - used
+    }
+
     /// Counts `bytes` against the session's limit and the iPhone's free space; false when they don't fit.
     func reserve(_ id: String, bytes: Int64) -> Bool {
         lock.withLock {
-            guard var s = sessions[id], bytes >= 0, s.used + bytes <= s.limit, NXBench.roomFor(bytes) else { return false }
+            // B76-12: compared as `limit - used` so a huge `bytes` can't overflow `used + bytes`.
+            guard var s = sessions[id], NXUSBBench.withinLimit(bytes, used: s.used, limit: s.limit),
+                  NXBench.roomFor(bytes) else { return false }
             s.used += bytes
             s.touched = Date()
             sessions[id] = s
