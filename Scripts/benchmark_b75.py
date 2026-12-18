@@ -170,7 +170,7 @@ def verify(manifest_path: Path, received: Path) -> dict:
 TEXT_FIELDS = ("kind", "outcome", "transport", "engine", "initiator", "route_seq", "workload", "profile", "run", "trial")
 NUMBER_FIELDS = ("prep_ms", "xfer_ms", "final_ms", "total_ms", "bytes", "switches", "route_changes", "waits",
                  "retries", "retry_bytes", "files", "chunk_req", "chunk_eff", "workers_req", "workers_eff",
-                 "peer_build", "mem_peak", "thermal_start", "thermal_end", "timing_v")
+                 "mem_peak", "thermal_start", "thermal_end", "timing_v")
 FLAG_FIELDS = ("verified", "adaptive")
 OPAQUE_ID = re.compile(r"^[0-9a-f]{8,64}$")
 
@@ -211,7 +211,8 @@ def _rows_from_text(text: str, source: str) -> list[dict]:
         for key in FLAG_FIELDS:
             value = fields.get(key)
             rec[key] = value if isinstance(value, bool) else None
-        rec["peer_build"] = _build_number(rec["peer_build"]) if rec["peer_build"] else "?"
+        # B76-13: the peer's build may be a number (76) or a version ("2.0.76"); both are read.
+        rec["peer_build"] = _build_number(fields.get("peer_build"))
         rec["legacy"] = rec["timing_v"] is None or rec["timing_v"] < 2
         # Only opaque ids are used to match records, never a name or a path.
         for key in ("run", "trial"):
@@ -292,7 +293,9 @@ def dedupe(rows: list[dict]) -> tuple[list[dict], list[dict]]:
 def route_label(r: dict) -> str:
     """The route a run used. A run that changed route is labelled with its whole sequence."""
     if r["legacy"]:
-        return r["transport"]
+        # B76-13: an older record only says how many times it switched; a switched run is never
+        # grouped with one that stayed on its route.
+        return ("switched:" + r["transport"]) if (r["switches"] or 0) > 0 else r["transport"]
     changes = r["route_changes"] or 0
     if changes:
         return "switched:" + r["route_seq"]
@@ -384,15 +387,19 @@ def summarize(rows: list[dict]) -> list[dict]:
                 reasons[why] = reasons.get(why, 0) + 1
         if reasons:
             line["excluded"] = reasons
+        # B76-13: the numbers come from the eligible runs only, so a run that waited or retried never pulls a
+        # clean median. A group with no eligible run still shows its numbers, marked as such.
+        basis = eligible or items
+        line["stats_from"] = "eligible runs" if eligible else "all runs (none eligible)"
         for k in ("prep_ms", "xfer_ms", "final_ms", "total_ms"):
-            values = [i[k] for i in items if i[k] is not None]
+            values = [i[k] for i in basis if i[k] is not None]
             if values:
                 line[k] = {"median": statistics.median(values), "min": min(values), "max": max(values)}
-        eff = [m for m in (_mbps(i["bytes"], i["total_ms"]) for i in items) if m]
+        eff = [m for m in (_mbps(i["bytes"], i["total_ms"]) for i in basis) if m]
         if eff:
             line["effective_mbps"] = {"median": statistics.median(eff), "min": min(eff), "max": max(eff)}
         # The copy phase only, from the first byte sent to the last one confirmed. Not a link speed.
-        phase = [m for m in (_mbps(i["bytes"], i["xfer_ms"]) for i in items if not i["legacy"]) if m]
+        phase = [m for m in (_mbps(i["bytes"], i["xfer_ms"]) for i in basis if not i["legacy"]) if m]
         if phase:
             line["copy_phase_mbps"] = {"median": statistics.median(phase), "min": min(phase), "max": max(phase)}
         out.append(line)
@@ -585,6 +592,44 @@ def regression() -> None:
         shutil.copyfile(dest / "A" / "large.bin", dest / "A" / "duplicate.bin")
         res = verify(ws / MANIFEST, dest)
         assert not res["ok"] and res["extra"] == ["A/duplicate.bin"], res
+    regression_b76_pass2()
+
+
+def regression_b76_pass2() -> None:
+    """Build 76 Pass 2: Neon's parser probes 1 to 4 (B76-05, B76-13), as regression cases."""
+    run_a, run_b = "a" * 32, "b" * 32
+    # Probe 1 (B76-05): real-shaped Build 76 rows from both apps with their workload are eligible.
+    phone = _v2(run_a, workload="batch")
+    pc = {"schema": 72, "component": "engine", "build": "2.0.76", "utc_ms": 20, "pid": 9, "seq": 5,
+          "operation": run_b, "stage": "transfer_timing",
+          "data": {"timing_v": 2, "kind": "to_iphone", "outcome": "done", "transport": "usb", "engine": "pc_upload_v2",
+                   "initiator": "pc", "route_seq": "usb", "route_changes": 0, "switches": 0, "waits": 0,
+                   "bytes": 8_388_608, "files": 2, "retries": 0, "retry_bytes": 0, "prep_ms": 0, "xfer_ms": 400,
+                   "final_ms": 100, "total_ms": 500, "verified": True, "profile": "optimized", "adaptive": True,
+                   "chunk_req": 2_097_152, "chunk_eff": 2_097_152, "workers_req": 4, "workers_eff": 4,
+                   "chunk_sizes": [2_097_152, 4_194_304], "adapt_changes": 1, "workload": "batch",
+                   "run": run_b, "peer_build": 76}}
+    for g in summarize(_parse_lines([phone, pc])):
+        assert g["eligible"] == 1 and g["workload"] == "batch", g
+    # A row with no workload is still left out, with its reason.
+    nowork = summarize(_parse_lines([_v2(run_a, workload=None)]))
+    assert nowork[0]["eligible"] == 0 and nowork[0]["excluded"] == {"missing context": 1}, nowork
+    # Probe 2 (B76-13): same-build legacy rows with and without a switch are two groups.
+    legacy = [{"schema": 72, "component": "iphone", "build": "2.0.75", "utc_ms": i, "pid": 1, "seq": i,
+               "operation": "", "stage": "transfer_timing", "kind": "to_pc", "outcome": "done",
+               "transport": "usb", "switches": sw, "bytes": size, "total_ms": 1000}
+              for i, (sw, size) in enumerate([(0, 100_000_000), (1, 20_000_000)])]
+    groups = summarize(_parse_lines(legacy))
+    assert sorted(g["route"] for g in groups) == ["switched:usb", "usb"], groups
+    assert sorted(g["effective_mbps"]["median"] for g in groups) == [20.0, 100.0], groups
+    # Probe 3 (B76-13): a clean run and a waited run share a group, but the numbers are the clean run's.
+    mixed = summarize(_parse_lines([_v2(run_a), _v2(run_b, waits=1, seq=2, utc_ms=20, bytes=20_000_000)]))
+    assert len(mixed) == 1 and mixed[0]["eligible"] == 1, mixed
+    assert mixed[0]["effective_mbps"]["median"] == 100.0 and mixed[0]["stats_from"] == "eligible runs", mixed
+    # Probe 4 (B76-13): a peer build written as a version is read as its build number.
+    assert _parse_lines([_v2(run_a, peer_build="2.0.76")])[0]["peer_build"] == "76"
+    assert _parse_lines([_v2(run_a, peer_build=76)])[0]["peer_build"] == "76"
+    assert _parse_lines([_v2(run_a, peer_build=None)])[0]["peer_build"] == "?"
 
 
 # ---------------------------------------------------------------- main

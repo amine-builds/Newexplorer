@@ -256,6 +256,15 @@ pub(crate) struct TuningFacts {
     pub revalidated: bool,
     /// The benchmark trial this job was, if any (an opaque id).
     pub trial: Option<String>,
+    /// B76-05: `one`, `batch` or the speed test's workload id; the word the benchmark parser groups by.
+    pub workload: String,
+}
+
+/// B76-05: the workload word of a timing record: `one`, `batch` or a speed test id; anything else is `?`,
+/// which the benchmark parser leaves out.
+fn workload_word(w: &str) -> &str {
+    let ok = !w.is_empty() && w.len() <= 24 && w.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if ok { w } else { "?" }
 }
 
 impl PhaseClock {
@@ -318,6 +327,7 @@ impl PhaseClock {
             "chunk_eff": facts.chunk,
             "workers_req": if facts.tuning.workers_req == 0 { facts.workers } else { facts.tuning.workers_req },
             "workers_eff": facts.workers,
+            "workload": workload_word(&facts.tuning.workload),
         });
         // Build 76 (NX076-05): the sizes an adaptive job used, its changes and waits for memory.
         if facts.tuning.adaptive {
@@ -2469,17 +2479,18 @@ fn handle_save_from_iphone(
     // Build 76 (NX076-01): the record names the engine and the whole route history. The saved file is
     // checked for its length (and the export's version when a read resumes), not for a hash, so it is
     // not marked verified.
-    struct SaveTiming<'r, 'e> { clock: PhaseClock, outcome: &'static str, job: String, router: &'r IphoneLinkRouter<'e> }
+    struct SaveTiming<'r, 'e> { clock: PhaseClock, outcome: &'static str, job: String, router: &'r IphoneLinkRouter<'e>, files: usize }
     impl Drop for SaveTiming<'_, '_> {
         fn drop(&mut self) {
             self.clock.record(&self.job, &TimingFacts {
                 kind: "to_pc", outcome: self.outcome, engine: "pc_save_stream", initiator: "pc",
                 route: self.router.stats(), verified: false, peer_build: self.router.peer_build,
-                chunk: SPLICE_BUF as u64, workers: 1, tuning: TuningFacts::default(),
+                chunk: SPLICE_BUF as u64, workers: 1,
+                tuning: TuningFacts { workload: crate::tuning::Workload::of(self.files).word().to_string(), ..TuningFacts::default() },
             });
         }
     }
-    let mut timing = SaveTiming { clock: PhaseClock::new(), outcome: "failed", job: operation.clone(), router: &router };
+    let mut timing = SaveTiming { clock: PhaseClock::new(), outcome: "failed", job: operation.clone(), router: &router, files: items.len() };
     let telemetry_cfg = cfg.clone();
     let telemetry_pin = pin.to_owned();
     let telemetry_progress = progress.clone();
@@ -4120,6 +4131,8 @@ pub(crate) struct SendOptions {
     pub tuning: Option<crate::tuning::Profile>,
     /// The trial's opaque id, for the timing record.
     pub trial: Option<String>,
+    /// B76-05: the speed test's workload id (`screen_one` …) for the timing record.
+    pub workload: Option<&'static str>,
     /// The route the trial must stay on; a job that moves fails instead of moving.
     pub pinned: bool,
     /// Where a trial's numbers go when the job ends.
@@ -4450,6 +4463,8 @@ fn spawn_send_to_iphone(
             pressure: pressure.load(Ordering::Relaxed),
             revalidated: snap.revalidated,
             trial: options.trial.clone(),
+            workload: options.workload.map(str::to_string)
+                .unwrap_or_else(|| crate::tuning::Workload::of(plan.len()).word().to_string()),
         };
         let pressure_count = tuning.pressure;
         let route = router.stats();
@@ -4580,7 +4595,8 @@ impl crate::testing::Runner for LiveRunner {
         let Some((folder, scope)) = trial_folder(&made) else { return left_out("The iPhone's answer could not be read.") };
         let remove = || { let _ = self.call("DELETE", &format!("/_nx_usb/bench/{session}/trial?folder={}", encode_query_component(&folder))); };
         let (tx, rx) = std::sync::mpsc::channel();
-        let options = SendOptions { tuning: Some(profile), trial: Some(trial.to_string()), pinned: true, report: Some(tx) };
+        let options = SendOptions { tuning: Some(profile), trial: Some(trial.to_string()), workload: Some(payload.spec.id),
+                                    pinned: true, report: Some(tx) };
         let job = spawn_send_to_iphone(link, format!("nx_bench_{session}"), folder.clone(), scope, payload.items(), &self.cfg, &self.status, self.pin.clone(), &self.jobs, options);
         let report = loop {
             match rx.recv_timeout(Duration::from_millis(200)) {
@@ -5001,6 +5017,38 @@ mod tests {
         let v = c.fields("not-an-id", &failed, t0 + Duration::from_millis(250));
         assert_eq!(v["verified"], false);
         assert!(v.get("run").is_none());
+    }
+
+    /// B76-05/13: the PC's timing record names its workload and keeps an adaptive job's piece sizes after
+    /// the export clean-up. Writes the exported line to $NX_WRITE_TIMING_SAMPLE for the parser check.
+    #[test]
+    fn b76_05_exported_timing_record_has_workload_and_sizes() {
+        let t0 = Instant::now();
+        let mut c = PhaseClock::starting(t0);
+        c.sending_at(t0);
+        c.took_at(8 << 20, t0 + Duration::from_millis(400));
+        c.kept(8 << 20);
+        let facts = TimingFacts {
+            kind: "to_iphone", outcome: "done", engine: "pc_upload_v2", initiator: "pc",
+            route: RouteStats { transport: "usb", seq: "usb".into(), changes: 0, waits: 0 },
+            verified: true, peer_build: Some(76), chunk: 2 << 20, workers: 4,
+            tuning: TuningFacts { profile: "optimized", adaptive: true, sizes: vec![2 << 20, 4 << 20], changes: 1,
+                                  workload: "batch".into(), ..TuningFacts::default() },
+        };
+        let id = "0123456789abcdef0123456789abcdef";
+        let line = crate::nxlog::export_line("transfer_timing", id, c.fields(id, &facts, t0 + Duration::from_millis(500)))
+            .expect("the record passes the export clean-up");
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["data"]["workload"], "batch");
+        assert_eq!(v["data"]["chunk_sizes"], serde_json::json!([2u64 << 20, 4u64 << 20]));
+        assert_eq!(v["data"]["profile"], "optimized");
+        // Anything that isn't a workload word becomes "?", which the parser leaves out.
+        assert_eq!(workload_word("../x"), "?");
+        assert_eq!(workload_word(""), "?");
+        assert_eq!(workload_word("screen_batch"), "screen_batch");
+        if let Some(path) = std::env::var_os("NX_WRITE_TIMING_SAMPLE") {
+            std::fs::write(path, format!("{line}\n")).unwrap();
+        }
     }
 
     /// Build 76 (NX076-01): route history words and build numbers.

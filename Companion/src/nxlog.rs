@@ -86,6 +86,13 @@ pub fn log(line: &str) {
 #[cfg(test)]
 fn safe_line(line: &str) -> bool { clean_line(line).is_some() }
 
+/// B76-05/13: one record exactly as the PC would export it (written, then cleaned), for tests.
+#[cfg(test)]
+pub(crate) fn export_line(stage: &str, id: &str, fields: Value) -> Option<String> {
+    let line = String::from_utf8(entry(stage, id, fields)).ok()?;
+    clean_line(line.trim_end())
+}
+
 fn token(s: &str, max: usize) -> bool {
     s.len() <= max && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
@@ -129,6 +136,8 @@ fn clean_line(line: &str) -> Option<String> {
                         Value::String(t) => matches!(k.as_str(), "kind" | "outcome" | "transport" | "from" | "to"
                                 | "engine" | "initiator" | "route_seq" | "workload" | "profile" | "run" | "trial")
                             && t.len() <= 32 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                        // B76-13: an adaptive job's piece sizes, a short list of numbers.
+                        Value::Array(a) => k == "chunk_sizes" && a.len() <= 16 && a.iter().all(Value::is_u64),
                         _ => false,
                     };
                     if fits { data.insert(k.clone(), x.clone()); }
