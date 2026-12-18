@@ -406,8 +406,9 @@ actor RemoteMediaProxy {
         let queue = self.queue
         let task = Task<UInt16, Error> { [weak self] in
             let parameters = NWParameters.tcp
+            // Bound to the loopback address, so only apps on this iPhone can reach it. Build 75 CI fix: no
+            // acceptLocalOnly; with it the simulator dropped every connection from 127.0.0.1 unanswered.
             parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
-            parameters.acceptLocalOnly = true
             parameters.allowLocalEndpointReuse = true
             let listener = try NWListener(using: parameters)
             listener.newConnectionHandler = { [weak self] connection in

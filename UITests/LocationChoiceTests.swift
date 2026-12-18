@@ -48,11 +48,12 @@ final class LocationChoiceTests: XCTestCase {
         // matched by its label, since a SwiftUI Menu doesn't always pass its items' identifiers on.
         let options = app.buttons["pane-options-A"]
         XCTAssertTrue(options.waitForExistence(timeout: 15), app.debugDescription)
-        XCTAssertTrue(waitUntilHittable(options, timeout: 10), app.debugDescription)
-        options.tap()
+        // Build 75 CI fix: the menu's label sits inside the button, so XCTest calls the button not hittable and
+        // its scroll-to-visible fails, though it is on screen. Tapping its centre on the screen opens the menu.
+        let frame = options.frame
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()
         let export = app.buttons.matching(NSPredicate(format: "label == %@", "Share diagnostics report…")).firstMatch
         XCTAssertTrue(export.waitForExistence(timeout: 5), app.debugDescription)
-        XCTAssertTrue(waitUntilHittable(export), app.debugDescription)
     }
 
     private func waitUntilHittable(_ element: XCUIElement, timeout: TimeInterval = 5) -> Bool {

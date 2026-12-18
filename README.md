@@ -36,7 +36,7 @@ Version 2.0.71 brings together builds 57 to 70.
 
 | Build | Highlights |
 | --- | --- |
-| [2.0.75](CHANGELOG.md#2075-build-75) | Paired test build, held for review. Resumable copies both ways, cable first with Wi-Fi fallback, faster large copies, quick Cancel, streamed remote video and music, progressive photos, screen kept awake only while copying, phases and notifications, a new connection icon (broken chain when nothing is connected), diagnostics from each pane menu, a benchmark script. Neon's 23 pre-push review fixes on top. |
+| [2.0.75](CHANGELOG.md#2075-build-75) | Paired test build, held for review. Resumable copies both ways, cable first with Wi-Fi fallback, faster large copies, quick Cancel, streamed remote video and music, progressive photos, screen kept awake only while copying, phases and notifications, a new connection icon (broken chain when nothing is connected), diagnostics from each pane menu, a benchmark script. Neon's 23 pre-push review fixes on top, then CI fixes after the push. |
 | [2.0.74](CHANGELOG.md#2074-build-74) | Paired test build. Crash recovery for interrupted file operations, one menu for several selected files, a connection indicator for USB, Wi-Fi, SMB and SFTP, one diagnostics report from both apps, remote edits that never overwrite a changed file, checked Send to iPhone and safer photo retries. Review fixes: recorded replaces on every route, checked final replies, content checks before remote saves, full photo range checks. |
 | [2.0.73](CHANGELOG.md#2073-build-73) | Paired test build. If a PC file changes while Replace is open on iPhone, the transfer can stop and keep the source. |
 | [2.0.72](CHANGELOG.md#2072-build-72) | Development build for both apps. Safer transfers, archive checks and diagnostic export. |

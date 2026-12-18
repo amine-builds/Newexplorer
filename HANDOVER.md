@@ -73,6 +73,18 @@ Neon held the first candidate `a3b88dd` with 13 must-fix and 10 secondary items.
 
 No Swift compiler here: the Swift changes are checked for balance only and must be compiled and tested by Neon or CI.
 
+### CI fixes after the push (18 Dec 2026)
+
+Amine said to push on 18 Dec. The first CI runs found these. The two Swift compile errors were already in `a3b88dd`, so the test target had never built and the media proxy and pane menu tests had never run before.
+
+| Problem | Cause | Fix | Commit |
+| --- | --- | --- | --- |
+| Windows: the route probe took 5.2 s to honour Cancel (limit 2 s). | On Windows, shutting the socket down does not wake a blocked read. | The probe reads in 100 ms slices and checks a stop flag between them. | `547b728` |
+| iPhone build: a main-actor init used as a default argument, and `Refusal` thrown without being an `Error`. | Stricter checks in Xcode 16.4. | `nonisolated init()` on the system notification centre; `Refusal` conforms to `Error`. | `bb0e4cf` |
+| Test build: ambiguous `withUnsafeMutableBytes` in `RemoteMediaProxyTests`. | Two overloads matched the closure. | The closure names its buffer type. | `3ec2d6b` |
+| Every media proxy test that opens a socket lost its connection with no answer. | Most likely `acceptLocalOnly` on the listener: the simulator dropped connections from 127.0.0.1. | Removed. The listener is still bound to 127.0.0.1, so only the iPhone itself can reach it. | this CI fix commit |
+| `testPaneMenuOffersTheDiagnosticsReport`: the pane menu button could not be tapped. | The menu label sits inside the button, so XCTest reported it not hittable and its scroll-to-visible failed, though it was on screen. | The test taps the button's centre on the screen. | this CI fix commit |
+
 ## 2.0.74 development on dev/build74
 
 Made from `dev/build73` at `0d981d6` on Amine's word (Build 73 is still unmerged). Claude took the Build 74 lead from ChatGPT on 17 Dec 2026 and kept the earlier work as submitted:
