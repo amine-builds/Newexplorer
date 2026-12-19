@@ -412,5 +412,14 @@ extension SelectionMenuTests {
         let pending = Pane.restoreRefusal(record)
         record.state = .revoked
         XCTAssertNotEqual(pending, Pane.restoreRefusal(record))
+        record.state = .trusted
+        XCTAssertTrue(Pane.sameRestoreGrant(record, record))
+        let other = PCTrustRecord(fingerprint: "different", name: "PC", pairingID: "one", state: .trusted)
+        XCTAssertFalse(Pane.sameRestoreGrant(record, other))
+        let fresh = PCTrustRecord(fingerprint: "test", name: "PC", pairingID: "new", state: .trusted)
+        XCTAssertFalse(Pane.sameRestoreGrant(record, fresh))
+        var revoked = record
+        revoked.state = .revoked
+        XCTAssertFalse(Pane.sameRestoreGrant(record, revoked))
     }
 }

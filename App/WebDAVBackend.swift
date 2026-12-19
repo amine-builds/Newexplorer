@@ -1054,8 +1054,7 @@ final class WebDAVSession: @unchecked Sendable {
 
     var servesBench: Bool { benchLock.withLock { benchID != nil } }
 
-    /// Build 76 (NX076-04): a request to the PC's test endpoints (`/_nx/v1/bench/...`), which never carries
-    /// `X-NX-Bench`. Returns the status and the body.
+    /// One bounded, authenticated Testing round trip. The response must match every byte.
     func memoryProbe(_ id: String, block: Data) async throws {
         guard NXBench.validID(id), block.count == 262144 else { throw ExplorerError("Invalid test request.") }
         var req = makeRequest(url: companionAPIURL("bench/\(id)/memory", queryItems: []), method: "POST")
@@ -1065,6 +1064,8 @@ final class WebDAVSession: @unchecked Sendable {
         guard reply.statusCode == 200, data == block else { throw ExplorerError("Transport test failed. Check both versions.") }
     }
 
+    /// Build 76 (NX076-04): a request to the PC's test endpoints (`/_nx/v1/bench/...`), which never carries
+    /// `X-NX-Bench`. Returns the status and the body.
     func benchControl(_ method: String, _ sub: String, query: [URLQueryItem] = [],
                       json: [String: Any]? = nil) async throws -> (Int, Data) {
         var req = makeRequest(url: companionAPIURL(sub, queryItems: query), method: method)
@@ -1509,12 +1510,14 @@ final class WebDAVSession: @unchecked Sendable {
 
     // MARK: Directory Listing & Metadata
 
+    // Startup owns its one retry so it can validate the grant before repeating the read.
+    @TaskLocal static var restoringPane = false
     func entries(_ path: String, mode: WebDAVTransportMode? = nil) async throws -> [Entry] {
         do {
             return try await entriesOnce(path, mode: mode)
         } catch let error where Self.mayResume(error) {
             // Build 75 (NX075-05): a listing is safe to ask for again, once, on the route that answers now.
-            guard try await settleRoute(meter: nil) else { throw error }
+            guard !Self.restoringPane, try await settleRoute(meter: nil) else { throw error }
             return try await entriesOnce(path, mode: mode)
         }
     }

@@ -550,14 +550,26 @@ final class Pane: ObservableObject {
         default: return "Approve this iPhone on the PC before browsing."
         }
     }
+    nonisolated static func sameRestoreGrant(_ saved: PCTrustRecord, _ current: PCTrustRecord) -> Bool {
+        current.fingerprint == saved.fingerprint && current.pairingID == saved.pairingID &&
+            current.state == .trusted && !current.pcPaused && !current.disconnected
+    }
     nonisolated static func retryListing(_ error: Error) -> Bool {
         guard let code = (error as? URLError)?.code else { return false }
-        return [.networkConnectionLost, .notConnectedToInternet, .timedOut, .cannotConnectToHost].contains(code)
+        return [.networkConnectionLost, .notConnectedToInternet, .timedOut, .cannotConnectToHost, .cannotFindHost].contains(code)
     }
     // Connects to a remembered WebDAV / Companion server. False when its credentials are missing.
     @discardableResult
     func connectWebDAV(_ saved: SavedWebDAVServer, path: [String] = [], recordHistory: Bool = true, restoring: Bool = false) async throws -> Bool {
         guard let auth = SavedWebDAVServers.shared.auth(for: saved) else { return false }
+        let record = restoring && saved.isCompanion ? TrustedPCs.shared.record(for: saved) : nil
+        let grant = record.flatMap { TrustedPCGrants.shared.grant(for: $0.fingerprint) }
+        func authorized() -> Bool {
+            guard let record else { return true }
+            guard let grant, auth == .token(grant), let current = TrustedPCs.shared.record(for: saved) else { return false }
+            return Self.sameRestoreGrant(record, current) && TrustedPCGrants.shared.grant(for: current.fingerprint) == grant
+        }
+        guard authorized() else { return false }
         let ticket = generation
         busy = true
         defer { if generation == ticket { busy = false } }
@@ -572,6 +584,7 @@ final class Pane: ObservableObject {
         } catch let challenge as WebDAVCertificateChallenge {
             throw challenge
         } catch {
+            if restoring && !Self.retryListing(error) { throw error }
             // Build 58: plain reason when the iPhone is off Wi-Fi; else the PC may have a new address.
             guard WiFiStatus.shared.isOnWiFi else { throw WiFiStatus.explain(error) }
             guard saved.isCompanion, let found = await PCRefinder.reconnect(saved, auth: auth) else { throw error }
@@ -583,20 +596,30 @@ final class Pane: ObservableObject {
         }
         busy = false
         let target = path.isEmpty ? "/" : "/" + path.joined(separator: "/")
-        let record = restoring ? TrustedPCs.shared.record(for: saved) : nil
-        let grant = record.flatMap { TrustedPCGrants.shared.grant(for: $0.fingerprint) }
+        guard authorized() else { session.disconnect(); return false }
         NXDiagnostics.shared.event("webdav_first_listing")
-        await open(.webdav(session, target), recordHistory: recordHistory)
-        if let record, let grant, retryableListing, session.capabilities.rootStamp != nil,
+        await WebDAVSession.$restoringPane.withValue(record != nil) {
+            await open(.webdav(session, target), recordHistory: recordHistory)
+        }
+        if record != nil, retryableListing, session.capabilities.rootStamp != nil,
            case let .webdav(active, path) = location, active === session, path == target {
             let listingTicket = generation
             try? await Task.sleep(nanoseconds: 500_000_000)
-            guard !Task.isCancelled, generation == listingTicket, let current = TrustedPCs.shared.record(for: saved),
-                  current.state == .trusted, !current.pcPaused, !current.disconnected,
-                  current.pairingID == record.pairingID,
-                  TrustedPCGrants.shared.grant(for: current.fingerprint) == grant else { return true }
+            guard !Task.isCancelled, generation == listingTicket, authorized() else { return true }
             NXDiagnostics.shared.event("restore_read_retry")
-            await refresh()
+            // A full refresh also reconciles interrupted writes. Retry only the listing.
+            busy = true
+            defer { if generation == listingTicket { busy = false } }
+            do {
+                let result = try await WebDAVSession.$restoringPane.withValue(true) {
+                    try await session.entries(target)
+                }
+                guard !Task.isCancelled, generation == listingTicket, authorized() else { return true }
+                rows = result
+                message = nil
+            } catch {
+                if generation == listingTicket { message = "Couldn’t open \(location.title). \(error.localizedDescription)" }
+            }
         }
         return true
     }
