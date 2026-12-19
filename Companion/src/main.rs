@@ -39,6 +39,7 @@ mod tls;
 mod trust;
 mod testing;
 mod tuning;
+mod preview_spool;
 mod usb_bridge;
 mod usbmux;
 mod windows_tray;

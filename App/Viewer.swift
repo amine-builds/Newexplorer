@@ -1520,9 +1520,14 @@ final class ZoomImageController: UIViewController, UIScrollViewDelegate, UIGestu
         let y = max(0, (bounds.height - content.height) / 2)
         scroll.contentInset = UIEdgeInsets(top: y, left: x, bottom: y, right: x)
     }
-    // Build 42 closed the viewer on a tap beside the photo, which was easy to do by accident.
+    // Converting the tap into image coordinates includes the scroll view's zoom, pan and centering.
+    nonisolated static func outsidePhoto(_ point: CGPoint, bounds: CGRect) -> Bool {
+        !bounds.isEmpty && !bounds.contains(point)
+    }
     @objc private func tapped(_ gesture: UITapGestureRecognizer) {
-        toggleChrome?()
+        if imageView.image != nil, Self.outsidePhoto(gesture.location(in: imageView), bounds: imageView.bounds) {
+            close?()
+        } else { toggleChrome?() }
     }
     @objc private func pulled(_ pan: UIPanGestureRecognizer) {
         let distance = pan.translation(in: view).y

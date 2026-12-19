@@ -449,6 +449,7 @@ impl UsbBridge {
     pub fn start(ui_bind: &str, cfg: UsbBridgeConfig) -> io::Result<Self> {
         let listener = TcpListener::bind(ui_bind)?;
         let ui_addr = listener.local_addr()?;
+        crate::preview_spool::sweep(&cfg.shared_root.read().unwrap());
         let ui = Arc::new(UiSession {
             secret: generate_hex_id()?,
             port: ui_addr.port(),
@@ -1483,6 +1484,27 @@ fn handle_ui_connection(
                     write_resp(&mut writer, code, "Error", "text/plain; charset=utf-8", text.as_bytes(), &[])
                 }
             }
+        }
+        ("GET", "/_nx_ui/iphone-document") => {
+            let refuse = |w: &mut TcpStream| write_resp(w, 409, "Conflict", "text/plain", b"Preview unavailable. Refresh or save explicitly.", &[]);
+            let (Some(root), Some(path), Some(version), Some(scope), Some(binding)) =
+                (head.query.get("root"), head.query.get("path"), head.query.get("version"), head.query.get("scope"), head.header("x-nx-browse"))
+                else { return refuse(&mut writer) };
+            let ext = path.rsplit_once('.').map(|(_, s)| s.to_ascii_lowercase()).unwrap_or_default();
+            if !matches!(ext.as_str(), "txt" | "md" | "log" | "csv" | "json") || !crate::bench::valid_id(version) || !crate::bench::valid_id(scope) {
+                return refuse(&mut writer);
+            }
+            let Some(device) = current_connected_device(&status) else { return refuse(&mut writer) };
+            let pin = session_pin(&ui, &head, &cfg, &status);
+            let target = format!("/_nx_usb/files/download?root={}&path={}{}",
+                encode_query_component(root), encode_query_component(path), read_guard(version, scope));
+            let Ok((mut stream, Some(len))) = open_iphone_get(&cfg, device, &pin, &target) else { return refuse(&mut writer) };
+            let share = cfg.shared_root.read().unwrap().clone();
+            let Ok(data) = crate::preview_spool::read(&share, &[binding, root, scope, path, version], &mut stream, len)
+                else { return refuse(&mut writer) };
+            if binding != browse_id(&ui, &cfg, &status) { return refuse(&mut writer); }
+            write_resp(&mut writer, 200, "OK", "application/octet-stream", &data,
+                &[("Cache-Control","no-store"), ("X-Content-Type-Options","nosniff")])
         }
         ("GET", "/_nx_ui/iphone-picture") => {
             // Pictures from iPhone Files for the viewer, fetched the way Save to PC fetches them.

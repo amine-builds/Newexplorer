@@ -1459,7 +1459,10 @@ async function loadPhotos(reset) {
     if (PH.ctrl) PH.ctrl.abort(); PH.seq++; phLast = -1; PH.items = []; PH.offset = 0; PH.more = true; PH.loading = false; PH.sel.clear();
     PHT.stop(); phGrid.innerHTML = ""; phEmpty.hidden = true; phScroll.scrollTop = 0; phSelUI();
   }
-  if (PH.loading || !PH.more) return;
+  if (PH.loading) return PH.page;
+  if (!PH.more) return;
+  let finishPage;
+  PH.page = new Promise(resolve => { finishPage = resolve; });
   PH.loading = true; const my = PH.seq; PH.ctrl = new AbortController();
   const url = `/_nx_usb/photos/items?album=${q(phAlbum.value || "all")}&offset=${PH.offset}&limit=120&kind=${KIND_Q[phKind.value] || "all"}&q=${q(phSearch.value.trim())}`;
   // Placeholders first, in the final layout.
@@ -1475,7 +1478,7 @@ async function loadPhotos(reset) {
     $$(".thumb.ph[data-src]", phGrid).forEach(t => { if (!t._w) { t._w = 1; phIO.observe(t); } });
     if (!PH.items.length) { phEmpty.hidden = false; phEmpty.textContent = phSearch.value.trim() ? `No photos match “${phSearch.value.trim()}”.` : "This album is empty."; }
   } catch (e) { holders.remove(); if (my === PH.seq) { PH.more = false; phoneFail(e, "Couldn't load photos"); } }
-  finally { if (my === PH.seq) PH.loading = false; }
+  finally { if (my === PH.seq) PH.loading = false; finishPage(); }
   // A tall window may need a second page straight away.
   if (my === PH.seq && PH.more && phScroll.scrollHeight <= phScroll.clientHeight + 600) loadPhotos(false);
 }
@@ -1535,8 +1538,10 @@ function openViewer(it, fileItem) {
   // Build 67: a photo comes whole from the engine, which goes on from where the link stopped.
   else if (it) { vBody.innerHTML = '<div class="empty">Loading…</div>'; showLibraryPhoto(it); }
   else if (fileItem.video) vBody.innerHTML = `<video controls autoplay src="${fileItem.url}"></video>`;
+  else if (fileItem.document) showDocument(fileItem);
+  else if (fileItem.unsupported) viewerNote("This file cannot be previewed here. Use Save to PC to keep a copy.");
   else { vBody.innerHTML = '<div class="empty">Loading…</div>'; showFilePicture(fileItem); }
-  const m = $("video", vBody); if (m) m.addEventListener("error", () => { vBody.innerHTML = '<div class="empty">This item can\'t be shown here. Save it to the PC to open it.</div>'; }, { once: true });
+  const m = $("video", vBody); if (m) m.addEventListener("error", () => { if (!m.isConnected) return; vBody.innerHTML = '<div class="empty">This item can\'t be shown here. Save it to the PC to open it.</div>'; }, { once: true });
   viewer.hidden = false; requestAnimationFrame(() => viewer.classList.add("on")); $("#vClose").focus();
 }
 /* pictures from iPhone Files: the engine fetches them the way Save to PC does (build 56) */
@@ -1619,10 +1624,48 @@ function closeViewer() {
   if (vCloseT) clearTimeout(vCloseT);
   vCloseT = setTimeout(() => { vCloseT = 0; viewer.hidden = true; vBody.innerHTML = ""; dropBlob(); }, 200);
 }
+async function showDocument(owner) {
+  const abort = vAbort = new AbortController(), entry = owner.entry;
+  viewerNote("Loading…");
+  if (!entry.version || !entry.scope || !ST?.browse_id || entry.size > 8 * 1024 * 1024) {
+    viewerNote("Preview unavailable. Refresh the folder or choose Save to PC."); return;
+  }
+  try {
+    const path = `/_nx_ui/iphone-document?root=${q(FI.root)}&path=${q(entry.path)}` + fileGuard(entry);
+    const blob = await viewerBlob(path, abort.signal);
+    const text = await blob.text();
+    if (abort !== vAbort || !viewerCurrent()) return;
+    const pre = document.createElement("pre");
+    pre.className = "phoneDocument"; pre.tabIndex = 0; pre.textContent = text;
+    vBody.replaceChildren(pre);
+  } catch (e) {
+    if (abort === vAbort) viewerNote("Preview unavailable. Refresh the folder or choose Save to PC.");
+  }
+}
+async function stepPhoneViewer(delta) {
+  if (!viewerCurrent()) { closeViewer(); return; }
+  if (vFiles) {
+    const visible = FI.view.filter(x => !x.dir && (VIEW_IMG.has(ext(x.name)) || VIEW_VID.has(ext(x.name)) || x === vFiles.entry));
+    const next = visible[visible.indexOf(vFiles.entry) + delta];
+    if (next) fiOpen(next);
+    return;
+  }
+  const index = PH.items.indexOf(vItem) + delta;
+  const generation = ++viewerGeneration;
+  if (index >= PH.items.length && PH.more) await loadPhotos(false);
+  if (generation === viewerGeneration && viewerCurrent() && PH.items[index]) openViewer(PH.items[index]);
+}
 $("#vClose").onclick = closeViewer;
 // Build 63: a click on the empty space around the picture closes it too.
 vBody.addEventListener("click", e => { if (e.target === vBody) closeViewer(); });
-document.addEventListener("keydown", e => { if (!viewer.hidden && e.key === "Escape") closeViewer(); });
+document.addEventListener("keydown", e => {
+  if (viewer.hidden || !viewerContext || e.defaultPrevented) return;
+  if (e.key === "Escape") { closeViewer(); return; }
+  if (e.altKey || e.metaKey || e.ctrlKey || e.target.isContentEditable || e.target.closest?.("input,select,textarea,video")) return;
+  if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+    e.preventDefault(); stepPhoneViewer(e.key === "ArrowLeft" ? -1 : 1);
+  }
+});
 function viewerCurrent() {
   const c = viewerContext;
   return c && phoneOk() && c.epoch === FI.epoch && (vItem ? c.seq === PH.seq && PH.items.includes(vItem) :
@@ -1774,7 +1817,10 @@ function fiOpen(it) {
   if (it.dir) { fiLoad(it.path, 1, true); return; }
   const x = ext(it.name), url = phone(`/_nx_usb/files/download?root=${q(FI.root)}&path=${q(it.path)}` + fileGuard(it));
   if (VIEW_IMG.has(x) || VIEW_VID.has(x)) openViewer(null, { name: it.name, url, video: VIEW_VID.has(x), entry: it });
-  else saveFiles([it]);
+  else {
+    const document = ["txt","md","log","json","csv"].includes(x);
+    openViewer(null, { name: it.name, entry: it, document, unsupported: !document });
+  }
 }
 const fileItem = it => ({ kind: "file", root: FI.root, path: it.path, name: it.name, version: it.version, scope: it.scope || FI.scope });
 function saveFiles(list) { return saveToPc(list.filter(i => !i.dir).map(fileItem), list.length === 1 ? `“${list[0].name}”` : "the files"); }

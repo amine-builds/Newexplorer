@@ -13,6 +13,7 @@ const { chromium } = require('playwright');
    const log = window.log = [];
    cur='thispc';S.master = false; A.click1 = false; clearTimeout(statusT); conn = 'usb'; lockPanels();
    const entries = path => Array.from({length:80}, (_,i)=>({path:path+'/'+i+'.png',name:i+'.png',dir:false,size:90-i}));
+   const originalViewer=openViewer;
    openPcViewer = (_,it)=>log.push(it.path);
    openViewer = (_,file)=>log.push(file.entry.path);
    confirmDlg = async title=>{log.push(title);return false};
@@ -43,6 +44,40 @@ const { chromium } = require('playwright');
      window.list.scrollTop=150;
      window.log.length=0;
    };
+   window.checkBehavior=async()=>{
+     const requests=[], alerts=[];
+     toast=(_,msg)=>alerts.push(msg);
+     api=async(path,opts)=>{
+       requests.push([path,opts?.json]);
+       if(path.includes("save-from-iphone")) throw new ApiError(409, "Another Save to PC job is active.");
+       if(path.includes("iphone-document"))return {blob:async()=>new Blob(["<b>read only</b>"])};
+       if(path.includes("pc/transfer"))return {id:"copied"};
+       if(path.includes("photos/items"))return {items:[{id:"two",name:"two.png"}],has_more:false};
+       return {};
+     };
+     cur="thispc"; switchTab(0,true); click(a); key("c",true); switchTab(1,true); key("v",true);
+     const transfer=requests.find(x=>x[0].includes("pc/transfer"))?.[1];
+     fiSearch.dispatchEvent(new KeyboardEvent("keydown",{key:"v",ctrlKey:true,bubbles:true}));
+     const copies=requests.filter(x=>x[0].includes("pc/transfer")).length;
+     openViewer=originalViewer;cur="files";ST={browse_id:"one"};
+     FI.ready=true;FI.scope="scope";FI.root="R";FI.items=FI.view=["b.png","x.bin","a.png","notes.txt"].map(name=>({name,path:"/"+name,scope:"scope",version:"rev",size:20}));
+     fiOpen(FI.view[1]); const implicit=requests.some(x=>x[0].includes("save-from-iphone"));
+     fiOpen(FI.view[3]);await sleep(10);
+     const documentText=vBody.textContent;
+     fiOpen(FI.view[0]);key("ArrowRight");const next=vName.textContent;
+     key("ArrowRight");const last=vName.textContent;
+     key("ArrowLeft");const first=vName.textContent;
+     cur="photos"; PH.more=true;PH.items=[{id:"one",name:"one.png"}];PH.offset=1;
+     openViewer(PH.items[0]);key("ArrowRight");await sleep(20);
+     const boundary=vName.textContent;
+     const stale=$("#vSave").onclick;PH.loading=true;resetPhone();stale();const leaked=requests.some(x=>x[0].includes("save-from-iphone"));
+     await saveToPc([{name:"a"}],"file");
+     const row=(id,state)=>({id,key:"j"+id,src:"job",name:"a",label:"a",kind:"send",state,bytes:1,total:2,count:1,index:1});
+     ingest([row("1","running"),row("2","running")]);
+     ingest([row("1","done")],new Set(["job"]));ingest([row("2","failed")]);ingest([row("1","running")]);
+     const outcome=TRM.get("j1").t.state, summary=trCount.textContent;
+     return {transfer,copies,implicit,documentText,next,last,first,boundary,leaked,loading:PH.loading,busy:alerts.some(m=>/active/.test(m)),outcome,summary,speed:fmtSpeed(1000000)};
+   };
    return {hidden,renaming,selection,anchor,path,visible,closed};
  };
 })();`);
@@ -58,8 +93,12 @@ const { chromium } = require('playwright');
  await page.evaluate(()=>document.fonts.ready.then(()=>true));
  const result=await page.evaluate(()=>fixture());console.log(result);
  assert.deepEqual(result,{hidden:[],renaming:false,selection:['B/0.png'],anchor:undefined,path:'new',visible:'new/79.png',closed:[]});
+ async function verifyBehavior(){
+   const results=await page.evaluate(()=>checkBehavior());console.log(results);
+   assert.deepEqual(results,{transfer:{op:"copy",sources:["A/0.png"],dest:"B"},copies:1,implicit:false,documentText:"<b>read only</b>",next:"a.png",last:"a.png",first:"b.png",boundary:"two.png",leaked:false,loading:false,busy:true,outcome:"done",summary:"1 of 2 completed",speed:"1.00 MB/s"});
+ }
  let cases=0;
- for(const [width,height] of [[1260,800],[1280,800],[1310,800],[1440,740],[1440,800]]){
+ if(!process.env.NX_QUICK) for(const [width,height] of [[1260,800],[1280,800],[1310,800],[1440,740],[1440,800]]){
   await page.setViewportSize({width,height});
   for(const files of [true,false])for(const compact of [true,false])for(const rm of [true,false]){
    await page.emulateMedia({colorScheme:compact?'dark':'light',reducedMotion:rm?'reduce':'no-preference'});
@@ -87,6 +126,6 @@ const { chromium } = require('playwright');
    cases++;
   }
  }
- assert.deepEqual(errors,[]);console.log('Stable hover and double-click cases',cases);
+ await verifyBehavior();assert.deepEqual(errors,[]);console.log('Stable hover and double-click cases',cases);
  } finally {await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});

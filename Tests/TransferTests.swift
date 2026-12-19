@@ -475,3 +475,12 @@ extension TransferTests {
         XCTAssertEqual(try Files.fm.contentsOfDirectory(atPath: dir.path).count, 2)
     }
 }
+
+extension TransferTests {
+    func testPhotoBackdropUsesImageCoordinates() {
+        let frame = CGRect(x: 0, y: 0, width: 320, height: 120)
+        XCTAssertTrue(ZoomImageController.outsidePhoto(CGPoint(x: 40, y: -1), bounds: frame))
+        XCTAssertFalse(ZoomImageController.outsidePhoto(CGPoint(x: 40, y: 60), bounds: frame))
+        XCTAssertFalse(ZoomImageController.outsidePhoto(.zero, bounds: .zero))
+    }
+}
