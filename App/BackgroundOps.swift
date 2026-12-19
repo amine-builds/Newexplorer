@@ -13,6 +13,7 @@ final class BackgroundOpCenter: ObservableObject {
 
     func start(title: String,
                onCancel: @escaping () -> Void = {},
+               reportsCommit: Bool = false,
                work: @escaping () async throws -> Void,
                onSuccess: @escaping @MainActor () -> Void = {},
                onFailure: @escaping @MainActor (String) -> Void = { _ in }) {
@@ -40,8 +41,9 @@ final class BackgroundOpCenter: ObservableObject {
             }
             do {
                 try await work()
-                NXDiagnostics.shared.event(Task.isCancelled ? "background_cancelled" : "background_done", id: op)
-                guard !Task.isCancelled else { return }
+                let cancelled = Task.isCancelled && !reportsCommit
+                NXDiagnostics.shared.event(cancelled ? "background_cancelled" : "background_done", id: op)
+                guard !cancelled else { return }
                 onSuccess()
             } catch is CancellationError {
                 NXDiagnostics.shared.event("background_cancelled", id: op)

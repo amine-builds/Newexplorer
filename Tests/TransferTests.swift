@@ -445,3 +445,33 @@ extension TransferTests {
         }
     }
 }
+
+extension TransferTests {
+    func testPCLateProgressCannotRestartCompletedTransfer() throws {
+        func sample(_ state: String, _ bytes: Int) throws -> USBPCTransferSnapshot {
+            try XCTUnwrap(USBPCTransferSnapshot(query: ["id":"a", "started":"1", "count":"1", "index":"1",
+                                                       "state":state, "bytes":String(bytes), "speed":"0"]))
+        }
+        let late = try sample("copying", 1)
+        XCTAssertFalse(late.follows(try sample("done", 2)))
+        XCTAssertFalse(late.follows(try sample("copying", 2)))
+        XCTAssertTrue(try sample("cancelled", 1).follows(late))
+    }
+}
+
+extension TransferTests {
+    func testCancelledZipKeepsSourceAndExistingArchive() throws {
+        let dir = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: dir) }
+        let source = dir.appendingPathComponent("a"), archive = dir.appendingPathComponent("a.zip")
+        try Data([1]).write(to: source)
+        try Data([2]).write(to: archive)
+        let progress = Progress(totalUnitCount: 1)
+        progress.cancel()
+        XCTAssertThrowsError(try Files.zip(source, progress: progress))
+        XCTAssertThrowsError(try Files.zip([source, archive], named: "a.zip", in: dir, progress: progress))
+        XCTAssertEqual(try Data(contentsOf: archive), Data([2]))
+        XCTAssertEqual(try Data(contentsOf: source), Data([1]))
+        XCTAssertEqual(try Files.fm.contentsOfDirectory(atPath: dir.path).count, 2)
+    }
+}

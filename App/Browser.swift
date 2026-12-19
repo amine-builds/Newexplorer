@@ -815,7 +815,7 @@ final class Pane: ObservableObject {
             if found == nil { marked.formIntersection(result.map(\.id)) } else { searchDeeply() }
             if case .photos(nil) = location { countPhotoFolders(ticket) }
         } catch {
-            if generation == ticket { retryableListing = Self.retryListing(error); message = "Couldn’t open \(location.title). \(error.localizedDescription)" }
+            if generation == ticket { message = "Couldn’t open \(location.title). \(error.localizedDescription)" }
         }
     }
     // Pictures and Others need a look at every image, so their counts arrive after the list.
@@ -1853,13 +1853,14 @@ struct ExplorerView: View {
         let location = pane.location
         guard let spot = container(of: row, in: location) else { return }
         let (folder, keep) = spot
-        bgOps.start(title: (extract ? "Extracting " : "Compressing ") + row.name, work: {
+        let progress = Progress(totalUnitCount: 0)
+        bgOps.start(title: (extract ? "Extracting " : "Compressing ") + row.name, onCancel: { progress.cancel() }, reportsCommit: !extract, work: {
             try await Task.detached {
                 try Task.checkCancellation()
                 try withExtendedLifetime(keep) {
                     let item = folder.appendingPathComponent(row.name)
                     if row.inCloud { try? Files.fm.startDownloadingUbiquitousItem(at: item) }
-                    if extract { try ArchiveTools.extract(item, password: password) } else { _ = try Files.zip(item) }
+                    if extract { try ArchiveTools.extract(item, password: password) } else { _ = try Files.zip(item, progress: progress) }
                 }
             }.value
         }, onSuccess: {
@@ -1877,11 +1878,12 @@ struct ExplorerView: View {
             return
         }
         let (folder, keep) = spot
-        bgOps.start(title: "Compressing \(rows.count) \(rows.count == 1 ? "item" : "items")…", work: {
+        let progress = Progress(totalUnitCount: 0)
+        bgOps.start(title: "Compressing \(rows.count) \(rows.count == 1 ? "item" : "items")…", onCancel: { progress.cancel() }, reportsCommit: true, work: {
             try await Task.detached {
                 try Task.checkCancellation()
                 try withExtendedLifetime(keep) {
-                    _ = try Files.zip(rows.map { folder.appendingPathComponent($0.name) }, named: name, in: folder)
+                    _ = try Files.zip(rows.map { folder.appendingPathComponent($0.name) }, named: name, in: folder, progress: progress)
                 }
             }.value
         }, onSuccess: {

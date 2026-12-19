@@ -789,6 +789,12 @@ struct USBPCTransferSnapshot: Sendable, Equatable {
 
     /// Build 75 (NX075-08): "reconnecting" and "verifying" are running phases too.
     var active: Bool { Self.runningStates.contains(state) }
+    func follows(_ previous: Self?) -> Bool {
+        guard let previous else { return true }
+        if previous.id != id { return started >= previous.started }
+        guard previous.active, started == previous.started, index >= previous.index else { return false }
+        return !active || index > previous.index || bytes >= previous.bytes
+    }
     nonisolated static let runningStates: Set<String> = ["preparing", "copying", "reconnecting", "verifying"]
 
     /// Build 75 (NX075-08): the phase the bar shows, or nil while bytes are being copied.
@@ -3125,6 +3131,7 @@ final class USBBridgeService: ObservableObject {
         // Build 75 (NX075-08): the screen stays awake only while the PC is copying to or from this iPhone.
         didSet { transferWake.update(active: pcTransfer?.active == true) }
     }
+    private var lastPCReport: USBPCTransferSnapshot?
     private var pcTransferExpiry: Task<Void, Never>?
     /// The Wi-Fi link to the PC (to a trusted PC), while it runs.
     @Published private(set) var wifiLinkState: PhoneWiFiLinkState = .off
@@ -3184,7 +3191,8 @@ final class USBBridgeService: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, self.httpGeneration == gen else { return }
                 // A late terminal report from the previous queue item must not replace a newer job.
-                if let current = self.pcTransfer, current.started > snapshot.started { return }
+                guard snapshot.follows(self.lastPCReport) else { return }
+                self.lastPCReport = snapshot
                 self.pcTransfer = snapshot
                 self.pcTransferExpiry?.cancel()
                 self.pcTransferExpiry = Task { [weak self] in
@@ -3218,6 +3226,7 @@ final class USBBridgeService: ObservableObject {
         pinRotatedAfterWrongTries = false
         pcTransferExpiry?.cancel()
         pcTransferExpiry = nil
+        lastPCReport = nil
         pcTransfer = nil
     }
 

@@ -398,12 +398,16 @@ enum Files {
         }
     }
     @discardableResult
-    static func zip(_ item: URL) throws -> URL {
-        try zip([item], named: item.lastPathComponent + ".zip", in: item.deletingLastPathComponent())
+    static func zip(_ item: URL, progress: Progress = Progress(totalUnitCount: 0)) throws -> URL {
+        try zip([item], named: item.lastPathComponent + ".zip", in: item.deletingLastPathComponent(), progress: progress)
     }
     // One ZIP from one or more items in the same folder, written next to them.
     @discardableResult
-    static func zip(_ items: [URL], named requested: String, in folder: URL) throws -> URL {
+    static func zip(_ items: [URL], named requested: String, in folder: URL, progress: Progress = Progress(totalUnitCount: 0)) throws -> URL {
+        func check() throws {
+            if progress.isCancelled || Task.isCancelled { throw CancellationError() }
+        }
+        try check()
         guard !items.isEmpty else { throw ExplorerError("Select the items to put in the ZIP.") }
         var name = requested.trimmingCharacters(in: .whitespacesAndNewlines)
         if name.isEmpty { name = "Archive" }
@@ -415,18 +419,20 @@ enum Files {
         let archive = try Archive(url: output, accessMode: .create)
         let childKeys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .ubiquitousItemDownloadingStatusKey]
         for item in items {
+            try check()
             // Trigger iCloud download and read through the coordinated URL.
             try? fm.startDownloadingUbiquitousItem(at: item)
             try read(item) { coordinated in
                 let base = coordinated.deletingLastPathComponent()
                 let info = try coordinated.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
                 guard info.isSymbolicLink != true else { return }
-                try archive.addEntry(with: coordinated.lastPathComponent, relativeTo: base, compressionMethod: .deflate)
+                try archive.addEntry(with: coordinated.lastPathComponent, relativeTo: base, compressionMethod: .deflate, progress: progress)
                 guard info.isDirectory == true,
                       let walker = fm.enumerator(at: coordinated, includingPropertiesForKeys: childKeys) else { return }
                 let root = coordinated.standardizedFileURL.resolvingSymlinksInPath().path
                 var seen = Set<String>()
                 for case let child as URL in walker {
+                    try check()
                     let raw = child.lastPathComponent
                     if raw.hasPrefix(".NX-") { continue }
                     let target: URL
@@ -446,11 +452,12 @@ enum Files {
                     let full = target.standardizedFileURL.resolvingSymlinksInPath().path
                     guard full.hasPrefix(root + "/"), seen.insert(full.lowercased()).inserted else { continue }
                     let relative = coordinated.lastPathComponent + "/" + full.dropFirst(root.count + 1)
-                    try archive.addEntry(with: relative, relativeTo: base, compressionMethod: .deflate)
+                    try archive.addEntry(with: relative, relativeTo: base, compressionMethod: .deflate, progress: progress)
                 }
             }
         }
         let final = uniqueName(name) { fm.fileExists(atPath: folder.appendingPathComponent($0).path) }
+        try check()
         try publish(output, into: folder, as: final, replacing: false)
         return folder.appendingPathComponent(final)
     }

@@ -461,7 +461,7 @@ swShared.addEventListener("change", () => setCfg(swShared, "allow_shared_webdav"
 
 /* ================= FORMATTING ================= */
 function fmtSize(n) { n = +n || 0; if (n < 1024) return n + (n === 1 ? " byte" : " bytes"); const u = ["KB", "MB", "GB", "TB"]; let i = -1; do { n /= 1024; i++; } while (n >= 1024 && i < u.length - 1); return (n >= 100 || i === 0 ? Math.round(n) : n.toFixed(1)) + " " + u[i]; }
-function fmtSpeed(b) { return b > 0 ? fmtSize(b).replace(/ bytes?$/, " B") + "/s" : ""; }
+function fmtSpeed(b) { return b > 0 ? (b / 1000000).toFixed(2) + " MB/s" : ""; }
 function fmtDate(sec) {
   if (!sec) return ""; const d = new Date(sec * 1000), now = new Date();
   const t = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
@@ -542,7 +542,7 @@ function trRemove(r) {
 function trCountText() {
   const rs = [...TRM.values()].filter(r => !r.gone && r.t.group === "tr" || !r.gone && r.t.src === "job");
   const run = rs.filter(r => ACTIVE.has(r.t.state)).length, done = rs.filter(r => r.t.state === "done").length;
-  trCount.textContent = run ? `${run} running` : done ? "All done" : "Nothing running";
+  trCount.textContent = run ? `${run} running` : done && done === rs.length ? "All done" : rs.length ? `${done} of ${rs.length} completed` : "Nothing running";
 }
 function paintTr(r) {
   const t = r.t, el = r.el;
@@ -573,26 +573,44 @@ function trSound(t, from) {
 }
 let quietPoll = true, pendingOp = null;
 const jobWaiters = new Map(); // job id -> resolve(final job)
-function onJobEnd(id) { return new Promise(res => jobWaiters.set(id, res)); }
-function ingest(list) {
+const endedJobs = new Map();
+function onJobEnd(id) {
+  const result = endedJobs.get("j" + id);
+  return result ? Promise.resolve(result) : new Promise(res => jobWaiters.set(id, res));
+}
+function ingest(list, reported = new Set()) {
   const seen = new Set();
   for (const t of list) {
+    if (!t.id || endedJobs.has(t.key)) continue;
     seen.add(t.key); t.group = groupOf(t);
     let r = TRM.get(t.key);
     if (!r) {
       if (!ACTIVE.has(t.state) && !(t.src === "job")) continue; // old finished iPhone transfers aren't news
       r = makeTrRow(t); TRM.set(t.key, r); trSound(t, ACTIVE.has(t.state) ? undefined : "running");
     } else { const from = r.t.state; r.t = t; trSound(t, from); }
+    r.missing = 0;
     if (r.gone) continue;
     paintTr(r);
     if (!ACTIVE.has(t.state) && !r.ended) {
       r.ended = true;
+      endedJobs.set(t.key, t);
+      if (endedJobs.size > 256) endedJobs.delete(endedJobs.keys().next().value);
       if (t.src === "job") { api(`/_nx_ui/jobs/control?id=${q(t.id)}&action=dismiss`, { method: "POST" }).catch(() => {}); const w = jobWaiters.get(t.id); if (w) { jobWaiters.delete(t.id); w(t); } }
       setTimeout(() => trRemove(r), t.state === "done" ? 12000 : t.state === "cancelled" ? 3000 : 30000);
     }
     if (t.state === "conflict") askConflict(t);
     let mine = false; if (t.id === pendingOp) { pendingOp = null; OPID = null; mine = true; }
     if (OPID === t.id || (!OPID && t.src === "job" && (mine || ACTIVE.has(t.state)))) showOp(t);
+  }
+  for (const [key, r] of TRM) {
+    if (r.gone || r.ended || seen.has(key) || !reported.has(r.t.src)) continue;
+    // One absent result is not completion. Keep the ID available for a later authoritative result.
+    r.missing = (r.missing || 0) + 1;
+    if (r.missing >= 2) {
+      r.t = {...r.t, state:"unknown", speed:0};
+      r.stat.textContent = "Waiting for status";
+      if (OPID === r.t.id) cbStat.textContent = r.stat.textContent;
+    }
   }
   // keep at most five rows
   const rows = [...TRM.values()].filter(r => !r.gone);
@@ -601,18 +619,22 @@ function ingest(list) {
   const running = [...TRM.values()].find(r => !r.gone && ACTIVE.has(r.t.state));
   pillTransfer(running ? running.t : null);
 }
-let pollT = 0, lastActive = 0;
+let pollT = 0, lastActive = 0, pollSequence = 0, appliedPoll = 0;
 function pollSoon() { clearTimeout(pollT); pollT = setTimeout(pollTransfers, 150); }
 async function pollTransfers() {
+  const sequence = ++pollSequence;
   clearTimeout(pollT);
   const list = [];
   try {
-    const [j, s, p] = await Promise.all([api("/_nx_ui/jobs"), api("/_nx_ui/transfer").catch(() => null), api("/_nx_ui/phone-transfers").catch(() => [])]);
+    const [j, s, p] = await Promise.all([api("/_nx_ui/jobs"), api("/_nx_ui/transfer").catch(() => null), api("/_nx_ui/phone-transfers").catch(() => null)]);
+    if (sequence <= appliedPoll) return;
+    appliedPoll = sequence;
     for (const x of j.jobs || []) list.push({ key: "j" + x.id, src: "job", id: x.id, kind: x.kind, label: x.label, name: x.name, index: x.index, count: x.count, bytes: x.bytes, total: x.total, speed: x.speed, state: x.state, error: x.error, result: x.result, conflict: x.conflict });
     if (s && s.id && s.state !== "idle") list.push({ key: "s" + s.id, src: "save", id: s.id, kind: "save", name: s.name, index: s.index, count: s.count, bytes: s.bytes, total: s.total || 0, speed: s.speed, phase: s.state, state: normState(s.state) });
     for (const x of Array.isArray(p) ? p : []) list.push({ key: "p" + x.id, src: "phone", id: x.id, kind: "phone", name: x.name, direction: x.direction, index: x.index, count: x.count, bytes: x.bytes, total: x.total || 0, speed: x.speed, phase: x.state, state: normState(x.state) });
-    ingest(list);
+    ingest(list, new Set(["job", ...(s ? ["save"] : []), ...(Array.isArray(p) ? ["phone"] : [])]));
   } catch (e) {}
+  if (sequence !== pollSequence) return;
   const busy = list.some(t => ACTIVE.has(t.state)); if (busy) lastActive = Date.now();
   pollT = setTimeout(pollTransfers, document.hidden ? 5000 : Date.now() - lastActive < 4000 ? 500 : 2000);
 }
@@ -1617,8 +1639,11 @@ async function saveToPc(items, what) {
   try {
     const r = await api("/_nx_ui/save-from-iphone", { method: "POST", json: { items } });
     toast("ok", `Saved ${r.saved === 1 ? "1 item" : `${r.saved} items`} to ${baseName(r.destination)}`);
-  } catch (e) { if (e.status === 409 || /cancel/i.test(e.message)) return; phoneFail(e, `Couldn't save ${what}`); }
-  pollSoon();
+  } catch (e) {
+    if (e.status === 409 && e.message === "Save to PC cancelled.") toast("warn", e.message);
+    else if (e.status === 409) toast("warn", e.message || "Save to PC is busy.");
+    else phoneFail(e, `Couldn't save ${what}`);
+  } finally { pollSoon(); }
 }
 function savePhotos(list) { return saveToPc(list.map(photoItem), list.length === 1 ? "the photo" : "the photos"); }
 phSave.onclick = () => savePhotos(selPhotos());
