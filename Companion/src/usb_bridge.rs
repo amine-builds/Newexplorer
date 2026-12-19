@@ -136,6 +136,8 @@ pub struct UsbBridgeConfig {
 /// host name are refused (no DNS rebinding). The iPhone PIN typed in the dashboard stays here, so it
 /// never appears in links, browser history or the browser's storage.
 struct UiSession {
+    previews: crate::preview_spool::Session,
+    shutdown: Arc<AtomicBool>,
     secret: String,
     port: u16,
     pin: RwLock<Option<String>>,
@@ -450,14 +452,16 @@ impl UsbBridge {
         let listener = TcpListener::bind(ui_bind)?;
         let ui_addr = listener.local_addr()?;
         crate::preview_spool::sweep(&cfg.shared_root.read().unwrap());
+        let shutdown = Arc::new(AtomicBool::new(false));
         let ui = Arc::new(UiSession {
+            previews: Default::default(),
+            shutdown: shutdown.clone(),
             secret: generate_hex_id()?,
             port: ui_addr.port(),
             pin: RwLock::new(None),
             save: Mutex::new(None),
             jobs: crate::pc_files::new_jobs(),
         });
-        let shutdown = Arc::new(AtomicBool::new(false));
         let status = Arc::new(RwLock::new(UsbStatusSnapshot::default()));
         let reverse_ready = Arc::new(AtomicUsize::new(0));
         let cfg = Arc::new(cfg);
@@ -467,7 +471,8 @@ impl UsbBridge {
             let cfg_w = cfg.clone();
             let st_w = status.clone();
             let stop_w = shutdown.clone();
-            thread::spawn(move || usb_watcher_loop(cfg_w, st_w, stop_w));
+            let ui_w = ui.clone();
+            thread::spawn(move || usb_watcher_loop(cfg_w, st_w, stop_w, ui_w));
         }
 
         // 2. Pooled reverse-USB tunnel worker threads (Direction 2: iPhone -> Windows PC).
@@ -633,6 +638,7 @@ fn usb_watcher_loop(
     cfg: Arc<UsbBridgeConfig>,
     status: Arc<RwLock<UsbStatusSnapshot>>,
     shutdown: Arc<AtomicBool>,
+    ui: Arc<UiSession>,
 ) {
     let poll_ms = match cfg.transport {
         UsbTransport::Loopback { .. } => 150,
@@ -747,9 +753,17 @@ fn usb_watcher_loop(
         // stays on the cable and the window stays unlocked with its PIN.
         let on_cable = (next.state == "connected" && next.link == "usb").then(|| next.phone.phone_id.clone()).flatten();
         cfg.phone_tunnels.sync_usb_session(on_cable.as_deref());
-        *status.write().unwrap() = next;
+        {
+            let mut old = status.write().unwrap();
+            if old.state != next.state || old.device_serial != next.device_serial ||
+                old.phone.phone_id != next.phone.phone_id || old.phone.server_epoch != next.phone.server_epoch {
+                ui.previews.clear();
+            }
+            *old = next;
+        }
         thread::sleep(Duration::from_millis(poll_ms));
     }
+    ui.previews.clear();
 }
 
 fn reverse_worker_loop(
@@ -1274,6 +1288,7 @@ fn handle_ui_connection(
                 match fs::canonicalize(new_root) {
                     Ok(canon) if canon.is_dir() => {
                         *cfg.shared_root.write().unwrap() = canon.clone();
+                        ui.previews.clear();
                         let mut app = cfg.app_config.write().unwrap();
                         app.shared_root = canon;
                         if let Some(ref p) = cfg.config_path {
@@ -1354,6 +1369,7 @@ fn handle_ui_connection(
                 Ok(_) => {
                     crate::nxlog::log(&format!("PIN check over {over}: accepted in {} ms", started.elapsed().as_millis()));
                     *ui.pin.write().unwrap() = Some(pin);
+                    ui.previews.clear();
                     let cable_phone = match device_id {
                         IphoneLink::Usb(_) => status.read().unwrap_or_else(|p| p.into_inner()).phone.phone_id.clone(),
                         IphoneLink::Wifi => None,
@@ -1364,6 +1380,7 @@ fn handle_ui_connection(
                 Err(e) if e.contains("HTTP 401") => {
                     crate::nxlog::log(&format!("PIN check over {over}: wrong PIN"));
                     *ui.pin.write().unwrap() = None;
+                    ui.previews.clear();
                     cfg.phone_tunnels.set_usb_unlocked(None);
                     write_resp(&mut writer, 401, "Unauthorized", "application/json; charset=utf-8", b"{\"ok\":false,\"error\":\"Wrong PIN\"}", &[])
                 }
@@ -1376,6 +1393,7 @@ fn handle_ui_connection(
         ("DELETE", "/_nx_ui/pin") => {
             let _ = read_small_body(&mut reader, &head);
             *ui.pin.write().unwrap() = None;
+            ui.previews.clear();
             cfg.phone_tunnels.set_usb_unlocked(None);
             write_resp(&mut writer, 200, "OK", "application/json; charset=utf-8", b"{\"ok\":true}", &[])
         }
@@ -1399,11 +1417,14 @@ fn handle_ui_connection(
                     connected_phone_id(&cfg, &status).as_deref(),
                     cfg.phone_tunnels.usb_unlocked_phone().as_deref(),
                 );
-            match cfg.phone_tunnels.change_trust(action, pairing) {
+            let outcome = cfg.phone_tunnels.change_trust(action, pairing);
+            if matches!(action, "revoke" | "disconnect" | "forget") { ui.previews.clear(); }
+            match outcome {
                 Ok(()) => {
                     if ends_pin {
                         // The session ends with it: a PIN typed for this iPhone's session is cleared too.
                         *ui.pin.write().unwrap() = None;
+                        ui.previews.clear();
                         cfg.phone_tunnels.set_usb_unlocked(None);
                     }
                     let body = trust_list_json(&cfg, &status);
@@ -1412,6 +1433,7 @@ fn handle_ui_connection(
                 Err(e) => {
                     if ends_pin {
                         *ui.pin.write().unwrap() = None;
+                        ui.previews.clear();
                         cfg.phone_tunnels.set_usb_unlocked(None);
                     }
                     let body = serde_json::json!({ "ok": false, "error": e.message() }).to_string();
@@ -1499,14 +1521,33 @@ fn handle_ui_connection(
                 return refuse(&mut writer);
             }
             let Some(device) = current_connected_device(&status) else { return refuse(&mut writer) };
-            let pin = session_pin(&ui, &head, &cfg, &status);
-            let target = format!("/_nx_usb/files/download?root={}&path={}{}",
-                encode_query_component(root), encode_query_component(path), read_guard(version, scope));
-            let Ok((mut stream, Some(len))) = open_iphone_get(&cfg, device, &pin, &target) else { return refuse(&mut writer) };
-            let share = cfg.shared_root.read().unwrap().clone();
-            let Ok(data) = crate::preview_spool::read(&share, &[binding, root, scope, path, version], &mut stream, len)
+            let Some(pin) = ui.pin.read().unwrap().clone().or_else(|| connected_key(&cfg, &status))
                 else { return refuse(&mut writer) };
-            if binding != browse_id(&ui, &cfg, &status) { return refuse(&mut writer); }
+            let valid = || !ui.shutdown.load(Ordering::Acquire) && !cfg.phone_tunnels.key_withdrawn(&pin)
+                && binding == browse_id(&ui, &cfg, &status) && current_connected_device(&status) == Some(device);
+            let query = format!("root={}&path={}{}", encode_query_component(root),
+                encode_query_component(path), read_guard(version, scope));
+            let verify = |size| {
+                // The phone resolves the root and checks the parent scope before reporting its current version.
+                let target = format!("/_nx_usb/files/check?{query}");
+                let Ok((stream, Some(len))) = open_iphone_get(&cfg, device, &pin, &target) else { return false };
+                if len > 4096 { return false; }
+                let mut body = Vec::new();
+                if stream.take(len).read_to_end(&mut body).ok() != Some(len as usize) { return false; }
+                let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else { return false };
+                v["folder"] == false && v["version"].as_str() == Some(version.as_str()) && v["size"].as_u64() == Some(size)
+            };
+            let fetch = || {
+                let target = format!("/_nx_usb/files/download?{query}");
+                let (stream, meta) = open_iphone_get_meta(&cfg, device, &pin, &target,
+                    "X-NX-Want-Version: 1\r\n", IPHONE_ANSWER_WAIT).ok()?;
+                if meta.code != 200 || meta.version.as_ref() != Some(version) { return None; }
+                Some((stream, meta.content_length?))
+            };
+            let share = cfg.shared_root.read().unwrap().clone();
+            let Ok(data) = ui.previews.read(&share, [binding, root, scope, path, version], valid, verify, fetch)
+                else { return refuse(&mut writer) };
+            if !valid() { ui.previews.clear(); return refuse(&mut writer); }
             write_resp(&mut writer, 200, "OK", "application/octet-stream", &data,
                 &[("Cache-Control","no-store"), ("X-Content-Type-Options","nosniff")])
         }
@@ -6432,12 +6473,21 @@ mod tests {
         let mock_stop_c = mock_stop.clone();
         let sample_payload: Vec<u8> = (0..131_072).map(|i| (i % 251) as u8).collect();
         let sample_payload_c = sample_payload.clone();
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let downloads_c = downloads.clone();
+        let changed = Arc::new(AtomicBool::new(false));
+        let changed_c = changed.clone();
+        let switched = Arc::new(AtomicBool::new(false));
+        let switched_c = switched.clone();
         thread::spawn(move || {
             let _ = mock_iphone_listener.set_nonblocking(true);
             while !mock_stop_c.load(Ordering::Relaxed) {
                 match mock_iphone_listener.accept() {
                     Ok((mut s, _)) => {
                         let payload = sample_payload_c.clone();
+                        let downloads = downloads_c.clone();
+                        let changed = changed_c.clone();
+                        let switched = switched_c.clone();
                         thread::spawn(move || {
                             let mut reader = BufReader::new(s.try_clone().unwrap());
                             let Ok(Some(head)) = read_request_head(&mut reader) else {
@@ -6450,7 +6500,11 @@ mod tests {
                                     200,
                                     "OK",
                                     "application/json",
-                                    b"{\"app\":\"NewExplorer\",\"version\":\"1.0.39\",\"requires_pin\":true}",
+                                    if switched.load(Ordering::SeqCst) {
+                                        br#"{"app":"NewExplorer","version":"1.0.39","phone_id":"PHONE-B","requires_pin":true}"#
+                                    } else {
+                                        br#"{"app":"NewExplorer","version":"1.0.39","phone_id":"PHONE-77","requires_pin":true}"#
+                                    },
                                     &[],
                                 );
                             } else if head.header("x-nx-pin") != Some("654321")
@@ -6461,6 +6515,20 @@ mod tests {
                                 // Echo the link prefix the Companion asked for.
                                 let base = head.header("x-nx-dav-base").unwrap_or("").to_string();
                                 let _ = write_resp(&mut s, 207, "Multi-Status", "application/xml", base.as_bytes(), &[]);
+                            } else if head.path == "/_nx_usb/files/check" {
+                                let tag = if changed.load(Ordering::SeqCst) { "b" } else { "a" }.repeat(32);
+                                if head.query.get("scope") != Some(&"c".repeat(32)) {
+                                    let _ = write_resp(&mut s, 409, "Conflict", "text/plain", b"", &[]);
+                                } else {
+                                    let body = serde_json::json!({"version":tag, "folder":false, "size":3}).to_string();
+                                    let _ = write_resp(&mut s, 200, "OK", "application/json", body.as_bytes(), &[]);
+                                }
+                            } else if head.path == "/_nx_usb/files/download" && head.query.get("path").is_some_and(|p| p == "/same.txt") {
+                                downloads.fetch_add(1, Ordering::SeqCst);
+                                let alt = head.query.get("root").is_some_and(|r| r == "other");
+                                let body = if changed.load(Ordering::SeqCst) { b"new" } else if alt { b"two" } else { b"one" };
+                                let version = if changed.load(Ordering::SeqCst) { "b" } else { "a" }.repeat(32);
+                                let _ = write_resp(&mut s, 200, "OK", "text/plain", body, &[("X-NX-Version", &version)]);
                             } else if head.path == "/_nx_usb/files/download" {
                                 let _ = write_resp(
                                     &mut s,
@@ -6647,6 +6715,24 @@ mod tests {
         let (code, data) = http_call(ui_addr, "GET", "/api/iphone/_nx_usb/files/download?root=app_files&path=/a.bin", &[session], b"");
         assert_eq!(code, 200);
         assert_eq!(data, sample_payload);
+        // Same UI cookie, authenticated phone and folder. A hit still has to pass files/check.
+        let status: serde_json::Value = serde_json::from_slice(&st_body).unwrap();
+        let binding = status["browse_id"].as_str().unwrap();
+        assert!(!binding.is_empty());
+        let preview = |root: &str, revision: &str| {
+            let url = format!("/_nx_ui/iphone-document?root={root}&path=/same.txt&scope={}&version={}", "c".repeat(32), revision.repeat(32));
+            http_call(ui_addr, "GET", &url, &[session, ("X-NX-Browse", binding)], b"")
+        };
+        assert_eq!(preview("app_files", "a"), (200, b"one".to_vec()));
+        assert_eq!(preview("app_files", "a"), (200, b"one".to_vec()));
+        assert_eq!(downloads.load(Ordering::SeqCst), 1, "reopen must not download the payload twice");
+        assert_eq!(preview("other", "a"), (200, b"two".to_vec()));
+        assert_eq!(preview("app_files", "a"), (200, b"one".to_vec()));
+        assert_eq!(downloads.load(Ordering::SeqCst), 2);
+        changed.store(true, Ordering::SeqCst);
+        assert_eq!(preview("app_files", "a").0, 409);
+        assert_eq!(preview("app_files", "b"), (200, b"new".to_vec()));
+        assert_eq!(downloads.load(Ordering::SeqCst), 3);
         // The WebDAV mount never borrows the dashboard's PIN.
         let (code, _) = http_call(ui_addr, "PROPFIND", "/iphone/dav/app_files/", &[session], b"");
         assert_eq!(code, 401);
@@ -6683,12 +6769,30 @@ mod tests {
         assert!(zip_bytes.windows(10).any(|w| w == b"pulled.bin"));
         assert!(zip_bytes.len() > sample_payload.len());
 
+        // Save the very same document through the explicit production command.
+        let save = br#"{"items":[{"kind":"file","root":"app_files","path":"/same.txt","name":"saved.txt"}]}"#;
+        assert_eq!(http_call(ui_addr, "POST", "/_nx_ui/save-from-iphone", &[session, ("X-NX-Browse", binding)], save).0, 200);
+        let before_switch = downloads.load(Ordering::SeqCst);
+        for (away, expected) in [(true, "PHONE-B"), (false, "PHONE-77")] {
+            switched.store(away, Ordering::SeqCst);
+            for _ in 0..60 {
+                if bridge.status_snapshot().phone.phone_id.as_deref() == Some(expected) { break; }
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(bridge.status_snapshot().phone.phone_id.as_deref(), Some(expected));
+            if away { assert_eq!(preview("app_files", "b").0, 409); }
+        }
+        assert_eq!(preview("app_files", "b"), (200, b"new".to_vec()));
+        assert_eq!(downloads.load(Ordering::SeqCst), before_switch + 1);
         // Locking forgets the PIN.
         let (code, _) = http_call(ui_addr, "DELETE", "/_nx_ui/pin", &[session], b"");
         assert_eq!(code, 200);
         let (code, _) = http_call(ui_addr, "GET", "/api/iphone/_nx_usb/files/download?root=app_files&path=/a.bin", &[session], b"");
         assert_eq!(code, 401);
 
+        assert_eq!(preview("app_files", "b").0, 409);
+        assert_eq!(fs::read(dir.join("pulled.bin")).unwrap(), sample_payload);
+        assert_eq!(fs::read(dir.join("saved.txt")).unwrap(), b"new");
         // "Share over Wi-Fi" is a real switch, saved and shared with the file server.
         let (code, _) = http_call(ui_addr, "POST", "/_nx_ui/config", &[session, ("Content-Type", "application/json")], br#"{"lan_enabled":false}"#);
         assert_eq!(code, 200);
