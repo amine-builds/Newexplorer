@@ -373,7 +373,7 @@ enum Transfer {
             case .stop: throw TransferStopped()
             }
         }
-        let expected = approved, replacing = approved != nil
+        let expected = approved, replacing = approved != nil, finalName = name
         if replacing, let source {
             let target = folder.appendingPathComponent(name)
             // Replacing an item with itself changes nothing; replacing a folder that holds the item would lose it.
@@ -390,10 +390,10 @@ enum Transfer {
                 try withExtendedLifetime(origin) {
                     if inCloud { try? Files.fm.startDownloadingUbiquitousItem(at: source) }
                     if fast {
-                        try Files.move(source, into: folder, as: name, replacing: replacing, expected: expected)
+                        try Files.move(source, into: folder, as: finalName, replacing: replacing, expected: expected)
                         meter.add(size, transferred: false)
                     } else {
-                        try Files.copy(source, into: folder, as: name, replacing: replacing, meter: meter, expected: expected)
+                        try Files.copy(source, into: folder, as: finalName, replacing: replacing, meter: meter, expected: expected)
                         if move {
                             guard let snapshot else { throw ExplorerError("Unable to verify the move. The source was kept.") }
                             try Files.remove(source, ifUnchanged: snapshot, meter: meter)
@@ -406,8 +406,8 @@ enum Transfer {
         // Photos, archive and share items are written straight into a hidden folder in the destination.
         let staging = try Files.staging(in: folder)
         defer { try? Files.fm.removeItem(at: staging) }
-        let produced = try await produce(entry, from: origin, into: staging, as: name, meter: meter)
-        try await NXDiagnostics.detached { try Files.publish(produced, into: folder, as: name, replacing: replacing, expected: expected) }.value
+        let produced = try await produce(entry, from: origin, into: staging, as: finalName, meter: meter)
+        try await NXDiagnostics.detached { try Files.publish(produced, into: folder, as: finalName, replacing: replacing, expected: expected) }.value
         if move { try await removeSource(entry, origin, meter: hooks.meter) }
         return true
     }
