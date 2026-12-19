@@ -1,0 +1,92 @@
+// Production markup, CSS, listeners and navigation. Playwright intercepts every URL.
+const fs = require('node:fs'), assert = require('node:assert/strict');
+const { chromium } = require('playwright');
+(async () => {
+ const browser = await chromium.launch({channel:process.env.NX_BROWSER || 'msedge', headless:true});
+ try {
+ const page = await browser.newPage({viewport:{width:1440,height:800}});
+ const errors = [];
+ page.on('pageerror', e => errors.push(e.message));
+ const ui = 'Companion/ui/';
+ const script = fs.readFileSync(ui+'app.js','utf8').replace(/}\)\(\);\s*$/, String.raw`
+ window.fixture = async () => {
+   const log = window.log = [];
+   cur='thispc';S.master = false; A.click1 = false; clearTimeout(statusT); conn = 'usb'; lockPanels();
+   const entries = path => Array.from({length:80}, (_,i)=>({path:path+'/'+i+'.png',name:i+'.png',dir:false,size:90-i}));
+   openPcViewer = (_,it)=>log.push(it.path);
+   openViewer = (_,file)=>log.push(file.entry.path);
+   confirmDlg = async title=>{log.push(title);return false};
+   const pending = {};
+   api = path=> path.includes('/list?') ? new Promise((resolve,reject)=>{
+      pending[decodeURIComponent(path.split('path=')[1])] = {resolve,reject};
+   }) : Promise.resolve({});
+   const fill = (p,path) => { p.path=path;p.items=entries(path);setView(p,true,true);renderBody(p,p.items);setCrumbs(p,path); };
+   const [a,b] = P; fill(a,'A'); fill(b,'B');
+   const click = p=>p.body.querySelector('.row').click();
+   const key = (key,ctrlKey=false)=> document.body.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,ctrlKey}));
+   setMode('tabs',true); switchTab(0,true);click(a);switchTab(1,true);
+   key('Delete');key('F2');key('Enter');
+   const hidden = log.splice(0), renaming=!!a.body.querySelector('.ren');
+   click(b);setSort(b,'size');setSort(b,'size');const selection=selItems(b).map(x=>x.path),anchor=b.anchor;
+   const first=nav(b,'old',1,true), second=nav(b,'new',1,true);
+   pending.new.resolve({path:'new',items:entries('new')});await second;
+   pending.old.reject(Error('late'));await first;
+   const path=b.path, visible=b.view[0].path;
+   const c=newPane('list','C');fill(c,'C');renderTabs();switchTab(2,true);click(c);closeTab(2);
+   await sleep(310);key('Delete');key('Enter');const closed=log.splice(0);
+   fill(b,'B');FI.root='phone';FI.ready=true;FI.scope='scope';FI.items=entries('phone');fiRender(FI.items);
+   window.useList = (files,compact,rm)=>{
+     cur=files?'files':'thispc';
+     Object.entries(pages).forEach(([k,p])=>{p.style.display=k===cur?'flex':'none';p.style.opacity='1';p.style.visibility='visible'});
+     H.classList.toggle('compact',compact);H.classList.toggle('rm',rm);layoutPanes(false);
+     window.list=files?fiList:b.body;
+     window.list.scrollTop=150;
+     window.log.length=0;
+   };
+   return {hidden,renaming,selection,anchor,path,visible,closed};
+ };
+})();`);
+ await page.route('**/*',route=>{
+   const f=new URL(route.request().url()).pathname.slice(1);
+   if(f==='app.js')return route.fulfill({body:script,contentType:'text/javascript'});
+   if(['index.html','app.css','Inter.woff2','logo.png'].includes(f))return route.fulfill({path:ui+f});
+   if(f.endsWith('pc/roots'))return route.fulfill({json:{places:[],drives:[]}});
+   return route.fulfill({json:{}});
+ });
+ await page.goto('http://fixture.local/index.html');
+ await page.waitForFunction(()=>window.fixture && document.querySelectorAll('.pane .pin').length>=2);
+ await page.evaluate(()=>document.fonts.ready.then(()=>true));
+ const result=await page.evaluate(()=>fixture());console.log(result);
+ assert.deepEqual(result,{hidden:[],renaming:false,selection:['B/0.png'],anchor:undefined,path:'new',visible:'new/79.png',closed:[]});
+ let cases=0;
+ for(const [width,height] of [[1260,800],[1280,800],[1310,800],[1440,740],[1440,800]]){
+  await page.setViewportSize({width,height});
+  for(const files of [true,false])for(const compact of [true,false])for(const rm of [true,false]){
+   await page.emulateMedia({colorScheme:compact?'dark':'light',reducedMotion:rm?'reduce':'no-preference'});
+   await page.evaluate(args=>useList(...args),[files,compact,rm]);
+   await page.waitForTimeout(850);
+   const {x,y,target}=await page.evaluate(()=>{
+    const b=list.getBoundingClientRect();
+    const row=[...list.querySelectorAll('.row')].filter(r=>r.getBoundingClientRect().bottom<b.bottom-3).at(-1);
+    const r=row.getBoundingClientRect();window.testRow=row;
+    return {x:r.x+50,y:r.bottom-2,target:+row.dataset.i};
+   });
+   await page.mouse.move(x,y);
+   const samples=await page.evaluate(async()=>{
+     const out=new Set();
+     for(let i=0;i<60;i++){
+       await new Promise(requestAnimationFrame);
+       out.add([list.clientHeight,list.scrollTop,testRow.getBoundingClientRect().y].join(','));
+       if(i===20)testRow.click();
+     }
+     return [...out];
+   });
+   await page.mouse.dblclick(x,y);
+   assert.equal(samples.length,1,JSON.stringify({width,height,files,compact,rm,samples}));
+   assert.deepEqual(await page.evaluate(()=>log),[(files?'phone':'B')+'/'+target+'.png']);
+   cases++;
+  }
+ }
+ assert.deepEqual(errors,[]);console.log('Stable hover and double-click cases',cases);
+ } finally {await browser.close()}
+})().catch(e=>{console.error(e);process.exitCode=1});

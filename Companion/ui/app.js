@@ -882,8 +882,8 @@ function sortItems(a, s) {
 }
 function setSort(p, key) {
   p.sort = p.sort.key === key ? { key, desc: !p.sort.desc } : { key, desc: key === "date" || key === "size" };
-  if (p.path) sortItems(p.items, p.sort);
   const sel = new Set(selItems(p).map(i => i.path));
+  if (p.path) sortItems(p.items, p.sort);
   renderBody(p, p.search.value.trim() && p.path ? sortItems(p.view.slice(), p.sort) : (p.search.value.trim() ? p.view : p.items));
   $$(".row,.thumb", p.body).forEach(n => { n.style.animation = "none"; if (sel.has(itemOf(p, n)?.path)) n.classList.add("sel"); });
   savePc();
@@ -894,6 +894,7 @@ function rootItems() {
   return pl.concat(dr);
 }
 function renderBody(p, items, emptyText) {
+  p.anchor = undefined;
   p.view = items;
   if (!items.length) p.body.innerHTML = `<div class="empty">${esc(emptyText || "This folder is empty.")}</div>`;
   else p.body.innerHTML = items.map((it, i) => (p.kind === "list" ? rowHTML(it, i) : thumbHTML(it, i))).join("");
@@ -901,8 +902,20 @@ function renderBody(p, items, emptyText) {
   $$(p.kind === "grid" ? ".thumb.ph" : ".rthumb.ph", p.body).forEach(t => { const it = p.view[+t.dataset.i]; t.dataset.src = `/_nx_ui/pc/thumb?path=${q(it.path)}&px=${p.kind === "grid" ? 256 : 96}`; });
   watchThumbs(p.body);
 }
-async function load(p) {
+async function load(p, path = p.path, fade = Promise.resolve()) {
   const my = ++p.seq;
+  p.loading = true;
+  p.ocrBtn.classList.remove("busy");
+  try {
+    // Commit the returned folder and its listing together, after both awaits.
+    const draft = {path, sort:p.sort, get seq() { return p.seq; }};
+    const [ok] = await Promise.all([readListing(draft, my), fade.catch(() => {})]);
+    if (!ok || p.seq !== my) return false;
+    p.path = draft.path; p.items = draft.items;
+    return true;
+  } finally { if (my === p.seq) p.loading = false; }
+}
+async function readListing(p, my) {
   if (!p.path) { p.items = rootItems(); return true; }
   if (isArc(p.path)) {
     const { file, inner } = arcParts(p.path);
@@ -918,9 +931,11 @@ async function load(p) {
 async function nav(p, path, dir, push) {
   const old = p.path; p.scroll[old] = p.body.scrollTop;
   const fade = anim(p.body, [{ opacity: 1, transform: "none" }, { opacity: 0, transform: `translateX(${-14 * dir}px)` }], 120, { fill: "forwards" }).finished;
-  p.path = path;
-  const [ok] = await Promise.all([load(p), fade]);
-  if (!ok) { p.path = old; p.body.getAnimations && p.body.getAnimations().forEach(a => a.cancel()); return; }
+  const my = p.seq + 1;
+  const ok = await load(p, path, fade);
+  if (p.seq !== my) return;
+  if (!ok) { p.body.getAnimations && p.body.getAnimations().forEach(a => a.cancel()); return; }
+  if (!push && p.hist.at(-1) === path) p.hist.pop();
   if (push && old !== p.path) p.hist.push(old);
   p.search.value = ""; renderBody(p, p.items); p.body.scrollTop = p.scroll[p.path] || 0;
   setCrumbs(p, p.path); p.search.placeholder = "Search " + paneLabel(p);
@@ -930,6 +945,7 @@ async function nav(p, path, dir, push) {
   placeTabInd(true); savePc(); ejectUnused(old);
 }
 async function refresh(p) {
+  if (p.loading || !P.includes(p)) return;
   if (p.search.value.trim()) return paneSearch(p);
   const top = p.body.scrollTop, sel = new Set($$(".sel", p.body).map(n => p.view[+n.dataset.i]?.path));
   if (isArc(p.path)) ARC.delete(arcParts(p.path).file);
@@ -939,6 +955,8 @@ async function refresh(p) {
 }
 function refreshPath(dir) { const d = String(dir || "").toLowerCase(); P.forEach(p => { if (p.path && (!d || p.path.toLowerCase() === d)) refresh(p); }); }
 async function paneSearch(p) {
+  if (p.loading) return;
+  ++p.seq; p.ocrBtn.classList.remove("busy");
   const text = p.search.value.trim();
   if (!text) { renderBody(p, p.items); return; }
   if (isArc(p.path)) {
@@ -948,7 +966,7 @@ async function paneSearch(p) {
     renderBody(p, sortItems(found, p.sort), `Nothing in ${paneLabel(p)} matches “${text}”.`); return;
   }
   if (!p.path || text.length < 2) { const t = text.toLowerCase(); renderBody(p, p.items.filter(i => i.name.toLowerCase().includes(t)), `Nothing here matches “${text}”.`); return; }
-  const my = ++p.seq, ocr = p.ocr;
+  const my = p.seq, ocr = p.ocr;
   if (ocr) p.ocrBtn.classList.add("busy");
   try {
     const r = await api(`/_nx_ui/pc/search?path=${q(p.path)}&q=${q(text)}${ocr ? "&ocr=1" : ""}`);
@@ -960,8 +978,8 @@ async function paneSearch(p) {
   } catch (e) { fail(e); }
   finally { if (my === p.seq) p.ocrBtn.classList.remove("busy"); }
 }
-function paneBack(p) { const h = p.hist.pop(); if (h !== undefined) nav(p, h, -1, false); else bump(p.back); }
-function itemOf(p, el) { return el ? p.view[+el.dataset.i] : null; }
+function paneBack(p) { const h = p.hist.at(-1); if (h !== undefined) nav(p, h, -1, false); else bump(p.back); }
+function itemOf(p, el) { return el && p.body.contains(el) ? p.view[+el.dataset.i] : null; }
 function openItem(p, el) {
   const it = itemOf(p, el); if (!it) return;
   if (it.dir) { nav(p, it.open || it.path, 1, true); return; }
@@ -997,7 +1015,7 @@ function renderDrives() {
 drivesEl.addEventListener("click", e => {
   const c = e.target.closest(".drive"); if (!c) return;
   if (c.classList.contains("iphone")) { go("files"); return; }
-  const p = lastPane && !lastPane.el.classList.contains("hid") ? lastPane : P[mode === "tabs" ? active : 0];
+  const p = commandPane();
   nav(p, c.dataset.path, 1, true);
 });
 drivesEl.addEventListener("keydown", e => { if ((e.key === "Enter" || e.key === " ") && e.target.closest(".drive")) { e.preventDefault(); e.target.closest(".drive").click(); } });
@@ -1010,6 +1028,7 @@ function layoutPanes(animate = true) {
   panesEl.classList.toggle("instant", !animate);
   P.forEach((p, i) => {
     const vis = two ? i < 2 : i === active;
+    p.el.inert = !vis || !!p.closing;
     p.el.style.width = (vis ? (two ? W2 : cw) : 0) + "px";
     p.el.style.marginRight = (two && i === 0 ? 16 : 0) + "px";
     p.el.classList.toggle("hid", !vis); p.el.setAttribute("aria-hidden", !vis);
@@ -1063,9 +1082,15 @@ async function addTab() {
   renderTabs(); P[P.length - 1].tab.classList.add("new"); layoutPanes(false); switchTab(P.length - 1, true); sfx("tabOpen"); savePc();
 }
 function closeTab(i) {
-  const p = P[i], t = p.tab; t.classList.add("closing"); sfx("tabClose");
-  const next = i === active ? Math.max(0, i - 1) : (active > i ? active - 1 : active);
-  setTimeout(() => { p.el.remove(); P.splice(i, 1); active = next; renderTabs(); layoutPanes(false); placeTabInd(false); anim(P[active].pin, [{ opacity: 0, transform: "translateX(-22px)" }, { opacity: 1, transform: "none" }], 260); savePc(); }, 280);
+  const p = P[i]; if (!p || i < 2 || p.closing) return;
+  p.closing = p.el.inert = true; ++p.seq; const t = p.tab; t.classList.add("closing"); sfx("tabClose");
+  setTimeout(() => {
+    const index = P.indexOf(p), current = P[active];
+    if (index < 0) return;
+    p.el.remove(); P.splice(index, 1);
+    active = current === p ? Math.max(0, index - 1) : P.indexOf(current);
+    if (p === lastPane) lastPane = null;
+    renderTabs(); layoutPanes(false); placeTabInd(false); anim(P[active].pin, [{ opacity: 0, transform: "translateX(-22px)" }, { opacity: 1, transform: "none" }], 260); savePc(); }, 280);
 }
 tabsEl.addEventListener("click", e => {
   if (e.target.closest(".tx")) { closeTab(+e.target.closest(".tab").dataset.i); return; }
@@ -1078,6 +1103,15 @@ function savePc() { if (!P.length) return; UIS.pc = { mode, active, panes: P.map
 
 /* selection, open, context menu, rename, delete, new folder, drag and drop */
 let lastPane = null, menuEl = null;
+let pcClipboard = null;
+function commandPane() {
+  const current = mode === "tabs" ? P[active] : P.slice(0, 2).includes(lastPane) ? lastPane : P[0];
+  return current && current.el.isConnected && !current.el.inert ? current : null;
+}
+panesEl.addEventListener("focusin", e => {
+  const pane = e.target.closest(".pane");
+  if (pane && !pane.inert) lastPane = pane._p;
+});
 function selectEl(p, el, add) {
   if (!add) $$(".sel", p.body).forEach(n => n !== el && n.classList.remove("sel"));
   if (el) { el.classList.toggle("sel", add ? !el.classList.contains("sel") : true); anim(el, [{ transform: "scale(.985)" }, { transform: "none" }], 220, { easing: SPRING }); }
@@ -1214,8 +1248,9 @@ function refreshOthers(p) { P.forEach(x => { if (x !== p && x.path && x.path.toL
 async function del(p, items, permanent) {
   items = items.filter(Boolean); if (!items.length || !realPath(p)) return;
   const n = items.length === 1 ? `“${items[0].name}”` : `${items.length} items`;
+  const view = p.view;
   const ok = await confirmDlg(`Delete ${n}?`, permanent ? "It's deleted for good. You can't restore it." : "It goes to the Recycle Bin, so you can restore it later.", "Delete");
-  if (!ok) return;
+  if (!ok || view !== p.view || p.el.inert || !realPath(p)) return;
   try {
     await api("/_nx_ui/pc/delete", { method: "POST", json: { paths: items.map(i => i.path), permanent: !!permanent } });
     const paths = new Set(items.map(i => i.path));
@@ -1308,7 +1343,19 @@ document.addEventListener("drop", e => { if (!e.defaultPrevented) e.preventDefau
 document.addEventListener("keydown", e => {
   if (!e.target.closest) return;
   if (cur !== "thispc" || e.target.closest("input,select,textarea") || !scrim.hidden || !askEl.hidden || menuEl || !pcv.hidden || !toolEl.hidden || !pwEl.hidden) return;
-  const p = lastPane || P[mode === "tabs" ? active : 0]; if (!p) return; const sel = $$(".sel", p.body);
+  if (e.defaultPrevented || e.isComposing || e.target.isContentEditable || e.target.closest("button,[role=button]") && e.key === "Enter") return;
+  const p = commandPane(); if (!p || p.loading) return;
+  const sel = $$(".sel", p.body);
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
+    if (e.key.toLowerCase() === "c") {
+      e.preventDefault();
+      pcClipboard = realPath(p) && sel.length ? {path:p.path, items:selItems(p)} : null;
+      return;
+    }
+    if (e.key.toLowerCase() === "v" && pcClipboard && realPath(p) && !p.search.value.trim()) {
+      e.preventDefault(); fileOp("copy", pcClipboard, pcClipboard.items, p); return;
+    }
+  }
   if (e.key === "Delete" && sel.length) { e.preventDefault(); del(p, selItems(p), e.shiftKey); }
   else if (e.key === "F2" && sel[0]) { e.preventDefault(); rename(p, sel[0]); }
   else if (e.key === "Enter" && sel[0]) { e.preventDefault(); openItem(p, sel[0]); }
@@ -1373,7 +1420,7 @@ async function loadAlbums() {
 async function loadPhotos(reset) {
   if (!phoneOk()) return;
   if (reset) {
-    if (PH.ctrl) PH.ctrl.abort(); PH.seq++; PH.items = []; PH.offset = 0; PH.more = true; PH.loading = false; PH.sel.clear();
+    if (PH.ctrl) PH.ctrl.abort(); PH.seq++; phLast = -1; PH.items = []; PH.offset = 0; PH.more = true; PH.loading = false; PH.sel.clear();
     PHT.stop(); phGrid.innerHTML = ""; phEmpty.hidden = true; phScroll.scrollTop = 0; phSelUI();
   }
   if (PH.loading || !PH.more) return;
@@ -1614,6 +1661,7 @@ function fiCrumbsHTML() {
   const end = () => { fiCrumbs.scrollLeft = fiCrumbs.scrollWidth; }; end(); requestAnimationFrame(end);
 }
 function fiRender(items, emptyText) {
+  fiAnchor = undefined;
   FI.view = items;
   fiList.innerHTML = items.length ? items.map((it, i) => rowHTML(it, i)).join("") : `<div class="empty">${esc(emptyText || "This folder is empty.")}</div>`;
   $$(".row", fiList).forEach(r => r.draggable = false);
@@ -1667,7 +1715,7 @@ fiList.addEventListener("click", e => {
   if (A.click1 && !(e.ctrlKey || e.metaKey)) { fiOpen(FI.view[+r.dataset.i]); return; }
   if (!(e.ctrlKey || e.metaKey)) $$(".row.sel", fiList).forEach(n => n !== r && n.classList.remove("sel"));
   r.classList.toggle("sel", (e.ctrlKey || e.metaKey) ? !r.classList.contains("sel") : true);
-  anim(r, [{ transform: "scale(.985)" }, { transform: "none" }], 220, { easing: SPRING }); sfx("sel"); fiSelUI();
+  sfx("sel"); fiSelUI();
 });
 fiList.addEventListener("dblclick", e => { if (A.click1) return; const r = e.target.closest(".row"); if (r && !e.target.closest("input")) fiOpen(FI.view[+r.dataset.i]); });
 function fiOpen(it) {
@@ -2239,7 +2287,7 @@ function arcParts(path) { const i = path.indexOf(ARC_SEP); return { file: path.s
 const ARC_RE = /\.(zip|7z|rar|tar|tgz|tar\.gz|iso)$/i;
 const isArchiveFile = it => !!it && !it.dir && !it.arc && ARC_RE.test(it.name);
 const isIso = it => !!it && !it.dir && !it.arc && ext(it.name) === "iso";
-const realPath = p => !!(p && p.path) && !isArc(p.path);
+const realPath = p => !!(p && p.path && !p.loading && !p.closing) && !isArc(p.path);
 function parentOf(path) {
   const s = sepOf(path), t = String(path).replace(/[\\/]+$/, ""), i = t.lastIndexOf(s);
   if (i < 0) return "";
