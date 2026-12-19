@@ -134,6 +134,7 @@ enum FileActions {
         for entry in selected {
             guard let matches = rows[entry.name], matches.count == 1, let row = matches.first,
                   row.isFolder == entry.isFolder, row.id == entry.id,
+                  row.date != nil || (!row.isFolder && row.bytes != nil),
                   row.bytes == entry.bytes, row.date == entry.date else { throw LocalRevision.refused }
         }
     }

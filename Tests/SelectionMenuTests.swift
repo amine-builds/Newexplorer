@@ -511,6 +511,8 @@ extension SelectionMenuTests {
         XCTAssertThrowsError(try DeleteConfirmation.requireIdle(busy: true, waiting: 0))
         XCTAssertThrowsError(try DeleteConfirmation.requireIdle(busy: false, waiting: 1))
         XCTAssertNoThrow(try DeleteConfirmation.requireIdle(busy: false, waiting: 0))
+        let unknown = folder("unknown")
+        XCTAssertThrowsError(try FileActions.checkRemoteDelete([unknown], against: [unknown]))
         let row = file("same")
         XCTAssertThrowsError(try FileActions.checkRemoteDelete([row], against: [file("same", bytes: 42)]))
         XCTAssertThrowsError(try FileActions.checkRemoteDelete([row], against: [row, row]))

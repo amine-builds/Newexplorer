@@ -505,8 +505,10 @@ final class Build38Tests: XCTestCase {
         }
 
         // Clean up remote test folder while the reverse USB tunnel is still open (no detached Task leak).
-        let folderEntry = Entry(id: folderName, name: folderName, isFolder: true, bytes: nil, date: nil)
-        _ = try? await FileActions.perform(.delete([folderEntry]), at: rootLoc)
+        // Delete requires the live listing metadata, including for this test-owned folder.
+        if let folderEntry = try await session.entries("/").first(where: { $0.name == folderName && $0.isFolder }) {
+            try await FileActions.perform(.delete([folderEntry]), at: rootLoc)
+        }
         if let testError {
             throw testError
         }

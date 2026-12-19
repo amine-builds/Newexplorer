@@ -396,8 +396,10 @@ final class Build37Tests: XCTestCase {
         }
 
         // Clean up remote test folder while session is still active (never via detached defer Task).
-        let folderEntry = Entry(id: runFolderName, name: runFolderName, isFolder: true, bytes: nil, date: nil)
-        _ = try? await FileActions.perform(.delete([folderEntry]), at: rootLoc)
+        // Delete requires the live listing metadata, including for this test-owned folder.
+        if let folderEntry = try await session.entries("/").first(where: { $0.name == runFolderName && $0.isFolder }) {
+            try await FileActions.perform(.delete([folderEntry]), at: rootLoc)
+        }
         if let testError {
             throw testError
         }

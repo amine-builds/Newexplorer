@@ -265,6 +265,12 @@ final class SMBTransferTests: XCTestCase {
         // 5. FileActions createFolder and delete route cleanly through Share.backend.
         try await FileActions.perform(.createFolder("Projects"), at: .share(share, "/"))
         XCTAssertTrue(mock.hasDirectory(at: "/Projects"))
+        let stale = Entry(id: remoteClip.id, name: remoteClip.name, isFolder: false, bytes: 0, date: remoteClip.date)
+        do {
+            try await FileActions.perform(.delete([stale]), at: .share(share, "/"))
+            XCTFail("Accepted a stale remote selection")
+        } catch {}
+        XCTAssertEqual(mock.storedBytes(at: "/clip.bin"), payload)
         try await FileActions.perform(.delete([remoteClip]), at: .share(share, "/"))
         XCTAssertNil(mock.storedBytes(at: "/clip.bin"))
     }
