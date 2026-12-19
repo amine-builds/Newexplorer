@@ -108,6 +108,10 @@ const { chromium } = require('playwright');
      setup('wifi','files');respond();await fiLoad('/kept',1,false);fiRoot.innerHTML='<option value="other">Other</option>';
      fiRoot.dispatchEvent(new Event('change'));await polls();await settle();
      if(listings.length!==2||!listings[1].includes('root=other')||FI.path!=='/')throw Error('old root reused');
+     // Both roots use "/" but a fresh navigation must not inherit the old scope.
+     setup('wifi','files');respond(1,503,'other-scope');fiRoot.dispatchEvent(new Event('change'));
+     await settle();await polls();await settle();
+     if(listings.length!==2||!FI.ready||FI.scope!=='other-scope'||FI.root!=='other')throw Error('cross-root scope');
      setup('wifi','files');respond();await fiLoad('/kept',1,false);const prev=api;
      api=(path,opts)=>path==='/_nx_ui/status'?Promise.resolve({...ST,browse_id:'new'}):prev(path,opts);
      await polls();await settle();if(listings.slice(1).some(p=>p.includes('kept')))throw Error('old grant reused');

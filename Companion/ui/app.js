@@ -1850,7 +1850,7 @@ async function fiLoad(path, dir = 1, push = false, retryScope = null) {
   anim(fiList, [{ opacity: 0, transform: `translateX(${14 * dir}px)` }, { opacity: 1, transform: "none" }], 240);
 }
 const fiRefresh = () => fiLoad(FI.path, 0, false);
-fiRoot.addEventListener("change", () => { FI.root = fiRoot.value; FI.hist = []; fiLoad("/", 1, false); });
+fiRoot.addEventListener("change", () => { FI.root = fiRoot.value; FI.scope = ""; FI.hist = []; fiLoad("/", 1, false); });
 fiBack.onclick = () => { const h = FI.hist.pop(); if (h !== undefined) fiLoad(h, -1, false); else if (FI.path !== "/") fiLoad(fiParent(FI.path), -1, false); else bump(fiBack); };
 fiCrumbs.addEventListener("click", e => { const c = e.target.closest(".crumb"); if (c && c.dataset.p !== FI.path) fiLoad(c.dataset.p, -1, true); });
 let fiST = 0;
