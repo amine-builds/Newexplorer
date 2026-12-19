@@ -282,6 +282,7 @@ final class NXPhoneTesting: ObservableObject {
         let setting = profile ?? current(engine, spec.workload).profile
         if let why = limits.refusal(setting, workload: spec.workload) { notice = why; return }
         running = true
+        let action = ProcessInfo.processInfo.systemUptime
         runTitle = "\(engine.title) · \(spec.title)"
         runDetail = "Preparing the test files…"
         task = Task { [weak self] in
@@ -291,7 +292,7 @@ final class NXPhoneTesting: ObservableObject {
             do {
                 context = try await self.open(target, engine: engine, spec: spec)
                 self.runDetail = "Copying with \(setting.title)…"
-                let (outcome, _) = await self.trial(context!, target: target, profile: setting)
+                let (outcome, _) = await self.trial(context!, target: target, profile: setting, action: action)
                 self.lastResult = Self.describe(outcome, setting: setting)
                 self.remember(NXBenchRecord(engine: engine, workload: spec.id, route: target.route, setting: setting.title,
                                             rate: outcome.score.map { $0 / 1_000_000 }, note: Self.note(outcome)))
@@ -332,7 +333,7 @@ final class NXPhoneTesting: ObservableObject {
             var confirmCtx: NXBenchContext?
             do {
                 while let step = opt.next() {
-                    try Task.checkCancellation()
+                    try NXCostProbe.check()
                     let context: NXBenchContext
                     if step.confirm {
                         if let open = screenCtx { await self.close(open); screenCtx = nil }
@@ -349,6 +350,7 @@ final class NXPhoneTesting: ObservableObject {
                     let (outcome, _) = await self.trial(context, target: target, profile: step.profile)
                     if Task.isCancelled { break }
                     opt.record(step, outcome)
+                    if NXCostProbe.constrained { opt.stop(); break }
                     self.optimizer = opt
                 }
             } catch {
@@ -509,7 +511,7 @@ final class NXPhoneTesting: ObservableObject {
     /// One copy of the test files with `profile`, checked file by file. A run with a route change, a
     /// piece sent again or a wait for memory is left out with its reason; a file that doesn't match stops
     /// the optimizer.
-    private func trial(_ context: NXBenchContext, target: NXTestTarget, profile: NXTuneProfile) async -> (NXOptimize.Outcome, Double) {
+    private func trial(_ context: NXBenchContext, target: NXTestTarget, profile: NXTuneProfile, action: Double? = nil) async -> (NXOptimize.Outcome, Double) {
         do { try NXCostProbe.check() } catch { return (.excluded("Stopped for heat, memory pressure or cancellation."), 0) }
         let n = context.nextTrial()
         let folder = "t\(n)"
@@ -526,6 +528,14 @@ final class NXPhoneTesting: ObservableObject {
         let trialDir = context.local.appendingPathComponent(folder, isDirectory: true)
         // B76-09/13: one meter for the whole trial, so its route waits and first/last byte are known.
         let meter = TransferMeter()
+        // Testing only. A single sustained file can stay inside the transport for minutes.
+        let monitor = Task.detached(priority: .utility) {
+            while !Task.isCancelled {
+                if NXCostProbe.constrained { meter.cancel(); return }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
+        defer { monitor.cancel() }
         var failure: Error?
         do {
             try await NXDiagnostics.$operation.withValue(op) {
@@ -554,7 +564,8 @@ final class NXPhoneTesting: ObservableObject {
             failure = error
         }
         let ended = ProcessInfo.processInfo.systemUptime
-        var secs = ended - started
+        // Preserve the B76 comparison interval. The independent manifest audit is timed separately.
+        let secs = ended - started
         let times = meter.byteTimes
         let thermalEnd = ProcessInfo.processInfo.thermalState.rawValue
         NXTuning.end(op)
@@ -565,6 +576,8 @@ final class NXPhoneTesting: ObservableObject {
         let peek = NXRunFacts.shared.peek(op)
         if Task.isCancelled {
             outcome = .excluded("Stopped.")
+        } else if meter.isCancelled || NXCostProbe.constrained {
+            outcome = .excluded("Stopped for heat or memory pressure.")
         } else if failure != nil {
             outcome = .excluded(peek.routeChanges > 0 ? "The connection changed during the run." : "The copy didn't finish.")
         } else {
@@ -586,7 +599,6 @@ final class NXPhoneTesting: ObservableObject {
                 verdict = scanned.map { NXBenchVerdict.verify(expected: context.manifest, got: $0.files, stagingLeft: $0.other) }
             }
             if let verdict {
-                secs = ProcessInfo.processInfo.systemUptime - started
                 checkedBytes = verdict.bytes
                 verifiedOK = verdict.ok
                 outcome = Self.judgeTrial(verdict: verdict, routeChanges: peek.routeChanges, retries: peek.retries,
@@ -597,8 +609,16 @@ final class NXPhoneTesting: ObservableObject {
                 outcome = .excluded("The copy couldn't be checked.")
             }
         }
+        let audited = ProcessInfo.processInfo.systemUptime
+        if verifiedOK && (meter.isCancelled || NXCostProbe.constrained) {
+            outcome = .excluded("Stopped for heat or memory pressure.")
+        }
         NXDiagnostics.shared.event("trial_verification", id: op, bytes: checkedBytes, total: NXCostProbe.peakBytes,
-                                   item: n, code: thermalEnd, elapsed: max(0, secs - (ended - started)))
+                                   item: n, code: thermalEnd, elapsed: audited - ended)
+        if let action, verifiedOK {
+            // Includes disposable fixture setup. Never combine with overlapping engine phase totals.
+            NXDiagnostics.shared.event("trial_action_verified", id: op, bytes: checkedBytes, item: n, elapsed: audited - action)
+        }
         NXRunFacts.shared.trialDone(trial: context.pcID, adaptChanges: job.adaptiveChanges, memPeak: job.memoryPeak,
                                     verified: verifiedOK, id: op)
         let facts = NXRunFacts.shared.finish(op)
@@ -609,7 +629,7 @@ final class NXPhoneTesting: ObservableObject {
             try? FileManager.default.removeItem(at: trialDir)
         }
         // B76-13: the real phases (to the first byte, the copy, the check and clean-up after the last byte).
-        let phases = NXTransferTiming.split(start: started, first: times.first, last: times.last, end: started + secs)
+        let phases = NXTransferTiming.split(start: started, first: times.first, last: times.last, end: ended)
         NXDiagnostics.shared.timing(NXTransferTiming(
             kind: context.engine == .upload ? .toPC : .toIPhone,
             outcome: outcome.score != nil ? .done : (Task.isCancelled ? .cancelled : .failed),
@@ -640,11 +660,11 @@ final class NXPhoneTesting: ObservableObject {
 
     /// Off the main thread, and stopped with the test (the same task, so Stop reaches it).
     nonisolated private static func makeFiles(_ spec: NXBenchSpec, in dir: URL) async throws -> [NXBenchEntry] {
-        try NXBenchFiles.generate(spec, in: dir, stop: { Task.isCancelled })
+        try NXBenchFiles.generate(spec, in: dir, stop: { Task.isCancelled || NXCostProbe.constrained })
     }
 
     nonisolated private static func scanFiles(_ dir: URL) async throws -> (files: [NXBenchEntry], other: Int) {
-        try NXBenchFiles.scan(dir, stop: { Task.isCancelled })
+        try NXBenchFiles.scan(dir, stop: { Task.isCancelled || NXCostProbe.constrained })
     }
 
     // MARK: Words

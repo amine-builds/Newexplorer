@@ -610,7 +610,7 @@ impl Sessions {
             let same = std::ptr::eq(me, self);
             let id2 = id.clone();
             let work = move |sessions: &Sessions| {
-                let made = generate(&dir, &spec, &|| stop.load(Ordering::Relaxed));
+                let made = generate(&dir, &spec, &|| stop.load(Ordering::Relaxed) || resources().1);
                 let mut map = sessions.map.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(s) = map.get_mut(&id2) {
                     s.state = match made { Ok(m) => State::Ready(Some(m)), Err(e) => State::Failed(e) };
@@ -668,7 +668,7 @@ impl Sessions {
             None => dir,
         };
         let stop = self.map.lock().unwrap_or_else(|p| p.into_inner()).get(id).map(|s| s.stop.clone()).ok_or("Closed.")?;
-        scan(&dir, &|| stop.load(Ordering::Relaxed))
+        scan(&dir, &|| stop.load(Ordering::Relaxed) || resources().1)
     }
 
     /// Empties the session's folder, so the next trial starts clean.
@@ -747,6 +747,18 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn b77_verified_action_fields_survive_sanitized_export() {
+        let record = crate::nxlog::export_line("trial_action_verified", &"a".repeat(32),
+            json!({"elapsed_ms":100,"bytes":42,"peak_working_set":123,"memory_pressure":false})).unwrap();
+        let v: Value = serde_json::from_str(&record).unwrap();
+        assert_eq!(v["data"]["elapsed_ms"], 100);
+        assert_eq!(v["data"]["peak_working_set"], 123);
+        assert_eq!(v["data"]["memory_pressure"], false);
+        #[cfg(windows)]
+        assert!(resources().0.unwrap() > 0);
     }
 
     #[test]

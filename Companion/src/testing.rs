@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -44,6 +44,8 @@ pub struct TrialRun {
     pub outcome: Outcome,
     pub bytes: u64,
     pub secs: f64,
+    /// Independent manifest reply received, before removing the test directory.
+    pub audited: Option<Instant>,
 }
 
 /// What runs the copies. The real one (usb_bridge.rs) talks to the iPhone; tests use a stand-in.
@@ -233,6 +235,7 @@ impl Testing {
 
     /// Starts one benchmark run of `workload` with `profile` (None: the setting used now).
     pub fn start_bench(self: &Arc<Self>, runner: Arc<dyn Runner>, workload: &str, route: Route, profile: Option<Profile>) -> Result<String, String> {
+        let action = Instant::now();
         let (spec, target) = self.check_start(&*runner, workload, route)?;
         let scope = target.scope(spec.workload());
         let profile = profile.unwrap_or_else(|| crate::tuning::store().snapshot(&scope, &target.limits, target.peer_build).as_profile());
@@ -241,20 +244,20 @@ impl Testing {
         let me = self.clone();
         let run_id = id.clone();
         std::thread::spawn(move || {
-            let entry = me.bench_now(&*runner, &run_id, spec, &target, profile, &stop);
+            let entry = me.bench_now(&*runner, &run_id, spec, &target, profile, &stop, action);
             me.remember(entry);
             me.end_run(&run_id);
         });
         Ok(id)
     }
 
-    fn bench_now(&self, runner: &dyn Runner, id: &str, spec: Spec, target: &Target, profile: Profile, stop: &AtomicBool) -> Value {
+    fn bench_now(&self, runner: &dyn Runner, id: &str, spec: Spec, target: &Target, profile: Profile, stop: &AtomicBool, action: Instant) -> Value {
         let base = json!({"at": now_secs(), "kind": "bench", "initiator": "pc", "direction": "send", "route": target.route.word(),
                           "workload": spec.id, "bytes_planned": spec.total(), "profile": profile_words(&profile)});
         let fail = |why: &str| { let mut e = base.clone(); e["result"] = json!("failed"); e["why"] = json!(why); e };
         if bench::resources().1 { return fail("Low available memory on this PC.") }
         let Some(dir) = runner.base() else { return fail("Tests aren't available on this PC.") };
-        let payload = match Payload::make(&dir, self.made(spec), &|| stop.load(Ordering::Relaxed)) {
+        let payload = match Payload::make(&dir, self.made(spec), &|| stop.load(Ordering::Relaxed) || bench::resources().1) {
             Ok(p) => p,
             Err(why) => return fail(&why),
         };
@@ -272,6 +275,15 @@ impl Testing {
         let (peak, pressure) = bench::resources();
         e["peak_working_set"] = json!(peak);
         e["memory_pressure"] = json!(pressure);
+        if let Some(end) = run.audited {
+            let elapsed = end.duration_since(action).as_secs_f64();
+            // Includes fixture preparation. Leave the optimizer's engine interval unchanged.
+            e["action_verified_secs"] = json!(elapsed);
+            crate::nxlog::event("trial_action_verified", &trial, json!({
+                "elapsed_ms": (elapsed * 1000.0) as u64, "bytes": run.bytes,
+                "peak_working_set": peak, "memory_pressure": pressure
+            }));
+        }
         e["secs"] = json!(run.secs);
         e["bytes"] = json!(run.bytes);
         match run.outcome {
@@ -321,7 +333,7 @@ impl Testing {
         let fail = |why: &str| { let mut e = base.clone(); e["result"] = json!("failed"); e["why"] = json!(why); e };
         if bench::resources().1 { return fail("Low available memory on this PC.") }
         let Some(dir) = runner.base() else { return fail("Tests aren't available on this PC.") };
-        let quick = match Payload::make(&dir, self.made(screen), &|| stop.load(Ordering::Relaxed)) {
+        let quick = match Payload::make(&dir, self.made(screen), &|| stop.load(Ordering::Relaxed) || bench::resources().1) {
             Ok(p) => p,
             Err(why) => return fail(&why),
         };
@@ -335,14 +347,14 @@ impl Testing {
         publish(&opt);
         let mut failed = None;
         while let Some(step) = opt.next() {
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Relaxed) || bench::resources().1 {
                 opt.stop();
                 break;
             }
             let payload = if step.confirm {
                 if long.is_none() {
                     self.say(id, "Preparing longer test files");
-                    match Payload::make(&dir, self.made(confirm), &|| stop.load(Ordering::Relaxed)) {
+                    match Payload::make(&dir, self.made(confirm), &|| stop.load(Ordering::Relaxed) || bench::resources().1) {
                         Ok(p) => long = Some(p),
                         Err(why) => {
                             failed = Some(why);
@@ -358,7 +370,7 @@ impl Testing {
             self.say(id, &format!("{} run {}", if step.confirm { "Confirming" } else { "Quick" }, opt.runs() + 1));
             let trial = bench::new_id().unwrap_or_default();
             let run = runner.trial(&session, payload, step.profile, &trial, stop);
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Relaxed) || bench::resources().1 {
                 opt.stop();
                 break;
             }
@@ -480,11 +492,11 @@ mod tests {
             assert!(payload.dir.exists() && payload.items().iter().all(|p| p.exists()));
             self.trials.lock().unwrap().push((profile, payload.spec.total()));
             if self.broken {
-                return TrialRun { outcome: Outcome::IntegrityFailed, bytes: 0, secs: 1.0 };
+                return TrialRun { outcome: Outcome::IntegrityFailed, bytes: 0, secs: 1.0, audited: None };
             }
             let secs = payload.spec.total() as f64 / if profile == self.fast { 130e6 } else { 100e6 };
             let adapted = profile.chunk == crate::tuning::ChunkChoice::Adaptive;
-            TrialRun { outcome: Outcome::Done { bytes: payload.spec.total(), secs, adapted }, bytes: payload.spec.total(), secs }
+            TrialRun { outcome: Outcome::Done { bytes: payload.spec.total(), secs, adapted }, bytes: payload.spec.total(), secs, audited: Some(Instant::now()) }
         }
         fn end(&self, _s: &str) {
             self.sessions.lock().unwrap().push("closed".into());

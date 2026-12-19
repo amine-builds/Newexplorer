@@ -4757,7 +4757,7 @@ impl crate::testing::Runner for LiveRunner {
 
     fn trial(&self, session: &str, payload: &crate::bench::Payload, profile: crate::tuning::Profile, trial: &str, stop: &AtomicBool) -> crate::testing::TrialRun {
         use crate::optimize::Outcome;
-        let left_out = |why: &str| crate::testing::TrialRun { outcome: Outcome::Excluded(why.to_string()), bytes: 0, secs: 0.0 };
+        let left_out = |why: &str| crate::testing::TrialRun { outcome: Outcome::Excluded(why.to_string()), bytes: 0, secs: 0.0, audited: None };
         let Ok(link) = self.link() else { return left_out("The iPhone was disconnected.") };
         let made = match self.call("POST", &format!("/_nx_usb/bench/{session}/trial")) {
             Ok(v) => v,
@@ -4773,6 +4773,7 @@ impl crate::testing::Runner for LiveRunner {
             match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(r) => break Some(r),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if crate::bench::resources().1 { stop.store(true, Ordering::Relaxed); }
                     if stop.load(Ordering::Relaxed) {
                         self.jobs.control(&job, "cancel");
                     }
@@ -4789,22 +4790,32 @@ impl crate::testing::Runner for LiveRunner {
         if r.outcome != "done" {
             remove();
             let why = if stop.load(Ordering::Relaxed) { "Stopped." } else if r.switches > 0 { "The connection changed during the run." } else { "The copy didn't finish." };
-            return crate::testing::TrialRun { outcome: Outcome::Excluded(why.into()), bytes: r.kept, secs };
+            return crate::testing::TrialRun { outcome: Outcome::Excluded(why.into()), bytes: r.kept, secs, audited: None };
         }
+        let audit_start = Instant::now();
         let listed = self.call("GET", &format!("/_nx_usb/bench/{session}/manifest?folder={}", encode_query_component(&folder)));
+        let audit_end = Instant::now();
         remove();
         let Ok(listed) = listed else { return left_out("The copy couldn't be checked.") };
         let Some(got) = crate::bench::manifest_from_json(&listed["files"]) else {
-            return crate::testing::TrialRun { outcome: Outcome::IntegrityFailed, bytes: 0, secs };
+            return crate::testing::TrialRun { outcome: Outcome::IntegrityFailed, bytes: 0, secs, audited: None };
         };
         let verdict = crate::bench::verify(&payload.manifest, &got, listed["staging"].as_u64().unwrap_or(0) as usize);
         // B76-09: the iPhone's thermal state at the end of the run (0 nominal … 3 critical); an iPhone
         // that reports none is older and its run counts as before.
         let hot = listed["thermal"].as_u64().is_some_and(|t| t >= THERMAL_SERIOUS);
+        crate::nxlog::event("trial_verification", trial, serde_json::json!({
+            "elapsed_ms": audit_end.duration_since(audit_start).as_millis() as u64,
+            "bytes": verdict.bytes, "verified": verdict.ok(), "files": got.len(),
+            "thermal": listed["thermal"].as_u64()
+        }));
+        if hot || crate::bench::resources().1 { stop.store(true, Ordering::Relaxed); }
         let outcome = if !verdict.ok() {
             Outcome::IntegrityFailed
         } else if hot {
             Outcome::Excluded(HOT_IPHONE.into())
+        } else if stop.load(Ordering::Relaxed) {
+            Outcome::Excluded("Stopped.".into())
         } else if r.switches > 0 {
             Outcome::Excluded("The connection changed during the run.".into())
         } else if r.retries > 0 {
@@ -4816,7 +4827,7 @@ impl crate::testing::Runner for LiveRunner {
         } else {
             Outcome::Done { bytes: verdict.bytes, secs, adapted: r.adapt_changes > 0 }
         };
-        crate::testing::TrialRun { outcome, bytes: verdict.bytes, secs }
+        crate::testing::TrialRun { outcome, bytes: verdict.bytes, secs, audited: verdict.ok().then_some(audit_end) }
     }
 
     fn end(&self, session: &str) {

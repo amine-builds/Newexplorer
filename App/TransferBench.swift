@@ -650,9 +650,13 @@ enum NXCostProbe {
         return getrusage(RUSAGE_SELF, &info) == 0 ? Int64(info.ru_maxrss) : -1
     }
 
+    static var constrained: Bool {
+        ProcessInfo.processInfo.thermalState.rawValue >= 2 || os_proc_available_memory() <= 64 << 20
+    }
+
     static func check() throws {
         try Task.checkCancellation()
-        guard ProcessInfo.processInfo.thermalState.rawValue < 2, os_proc_available_memory() > 64 << 20 else {
+        guard !constrained else {
             throw ExplorerError("Stopped for heat or memory pressure.")
         }
     }
