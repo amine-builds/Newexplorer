@@ -473,6 +473,30 @@ fn refuse_plain(mut stream: TcpStream) {
     let _ = stream.read(&mut request);
 }
 
+// Only denied, short plain requests are drained. No writes are dispatched.
+fn finish_denial(reader: &mut BufReader<Conn>, writer: &mut Conn, length: u64) -> io::Result<()> {
+    writer.flush()?;
+    writer.finish();
+    if let Conn::Plain(socket) = writer {
+        socket.shutdown(Shutdown::Write)?;
+        if (1..=65536).contains(&length) {
+            let deadline = std::time::Instant::now() + Duration::from_millis(150);
+            let mut remaining = length as usize;
+            let mut buffer = [0u8; 4096];
+            while remaining != 0 {
+                let Some(wait) = deadline.checked_duration_since(std::time::Instant::now()) else { break };
+                if wait.is_zero() || reader.get_ref().with_socket(|s| s.set_read_timeout(Some(wait))).is_err() { break; }
+                let len = remaining.min(buffer.len());
+                match reader.read(&mut buffer[..len]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => remaining -= n,
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn handle_connection(
     stream: TcpStream,
     config: Arc<ServerConfig>,
@@ -543,7 +567,7 @@ fn handle_connection(
             && bytes_transferred.saturating_add(req_body_len) < MAX_KEEPALIVE_BYTES;
 
         let Some(gate) = authorize(&head, &config, from_loopback) else {
-            // Drain small unauthenticated bodies or close connection cleanly.
+            // Answer first. Never wait for an unauthenticated upload before denying it.
             let www_auth = match &config.auth {
                 AuthMode::Token(_) => "Basic realm=\"NewExplorer Companion\", charset=\"UTF-8\"",
                 AuthMode::Basic { .. } => "Basic realm=\"NewExplorer Companion\", charset=\"UTF-8\"",
@@ -559,7 +583,7 @@ fn handle_connection(
             if presented_secrets(&head).iter().any(|g| crate::trust::clean_grant(g).is_some()) {
                 extra.push((SHARE_HEADER, "check"));
             }
-            let _ = write_simple_response(
+            write_simple_response(
                 &mut writer,
                 401,
                 "Unauthorized",
@@ -567,8 +591,9 @@ fn handle_connection(
                 b"Authentication required.",
                 false,
                 &extra,
-            );
-            break;
+            )?;
+            finish_denial(&mut reader, &mut writer, req_body_len)?;
+            return Ok(());
         };
 
         if let Some(ip) = peer_ip.filter(|_| !from_loopback) {
@@ -696,7 +721,7 @@ fn handle_connection(
         // served; the share needs this iPhone's own grant (pair it first) or the switch on.
         let described = head.method == "OPTIONS" || (head.method == "GET" && head.path == "/_nx/v1/caps");
         if gate == Gate::PairingOnly && !described {
-            let _ = write_simple_response(
+            write_simple_response(
                 &mut writer,
                 403,
                 "Forbidden",
@@ -704,8 +729,9 @@ fn handle_connection(
                 b"Pair this iPhone with the PC first (Trust this PC in NewExplorer). Other WebDAV apps need \"Allow other WebDAV apps (shared password)\" on in NewExplorer Companion.",
                 false,
                 &[(SHARE_HEADER, "pair")],
-            );
-            break;
+            )?;
+            finish_denial(&mut reader, &mut writer, req_body_len)?;
+            return Ok(());
         }
         let request_config = ServerConfig { gate, ..(*config).clone() };
 
@@ -735,6 +761,8 @@ fn handle_connection(
             break;
         }
     }
+    // Explicit FIN before the cloned plain sockets are dropped on Windows.
+    if let Conn::Plain(socket) = &writer { socket.shutdown(Shutdown::Write)?; }
     writer.finish();
     Ok(())
 }
@@ -3124,6 +3152,57 @@ mod tests {
         let _ = fs::remove_dir_all(&work);
     }
 
+    fn framed(method: &str, response: &[u8]) -> Option<(u16, usize, usize)> {
+        let end = response.windows(4).position(|x| x == b"\r\n\r\n")? + 4;
+        let text = std::str::from_utf8(&response[..end]).ok()?;
+        let mut lines = text.lines();
+        let status = lines.next()?.split_whitespace().nth(1)?.parse::<u16>().ok()?;
+        let mut length = None;
+        for line in lines.filter(|l| !l.is_empty()) {
+            let (name, value) = line.split_once(':')?;
+            if name.eq_ignore_ascii_case("transfer-encoding") { return None; }
+            if name.eq_ignore_ascii_case("content-length") {
+                if length.is_some() { return None; }
+                length = Some(value.trim().parse::<usize>().ok()?);
+            }
+        }
+        let empty = method == "HEAD" || matches!(status, 100..=199 | 204 | 304);
+        Some((status, end, if empty { 0 } else { length? }))
+    }
+
+    #[test]
+    fn b77_denial_precedes_delayed_body_and_publishes_nothing() {
+        let (root, addr, shutdown) = start_test_server(AuthMode::Token("refuse".into()), true);
+        for method in ["PUT", "POST"] {
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            write!(client, "{method} /denied HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 4\r\nConnection: close\r\n\r\n").unwrap();
+            // A response byte is the barrier: parsing and rejection precede the body.
+            let mut first = [0; 1];
+            client.read_exact(&mut first).unwrap();
+            client.write_all(b"late").unwrap();
+            let mut reply = first.to_vec();
+            client.read_to_end(&mut reply).unwrap();
+            let (status, offset, length) = framed(method, &reply).unwrap();
+            assert_eq!((status, reply.len() - offset), (401, length));
+            assert!(!root.join("denied").exists());
+        }
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(addr);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn b77_framing_detects_truncation_even_after_valid_headers() {
+        let short = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc";
+        let (_, offset, expected) = framed("GET", short).unwrap();
+        assert_ne!(short.len() - offset, expected);
+        assert_eq!(framed("HEAD", short).unwrap().2, 0);
+        assert!(framed("GET", &short[..20]).is_none());
+        assert_eq!(framed("GET", b"HTTP/1.1 204 No Content\r\n\r\n").unwrap().2, 0);
+    }
+
+    #[track_caller]
     fn raw_request(
         addr: SocketAddr,
         method: &str,
@@ -3148,7 +3227,14 @@ mod tests {
         s.flush().unwrap();
 
         let mut resp = Vec::new();
-        s.read_to_end(&mut resp).unwrap();
+        let closed = s.read_to_end(&mut resp);
+        let frame = framed(method, &resp);
+        let complete = frame.is_some_and(|(_, offset, len)| resp.len() - offset == len);
+        let route = if target.starts_with("/_nx/v1/preview") { "preview" }
+            else if target.starts_with("/_nx/") { "api" } else { "dav" };
+        assert!(closed.is_ok() && complete,
+            "B77 trace {method} {route} sent={} received={} frame={frame:?} complete={complete} error={:?}",
+            body.len(), resp.len(), closed.err().and_then(|e| e.raw_os_error()));
         let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let header_text = String::from_utf8_lossy(&resp[..split]).to_string();
         let status = header_text
