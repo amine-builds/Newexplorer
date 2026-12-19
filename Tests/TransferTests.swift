@@ -404,3 +404,44 @@ extension TransferTests {
         XCTAssertFalse(Places.needsAlias("GarageBand"))
     }
 }
+
+extension TransferTests {
+    @MainActor func testLocalConsentCannotFollowAnEditedRemovedOrRecreatedTarget() async throws {
+        for move in [false, true] {
+            for change in ["edit", "remove", "recreate", "replaceAll"] {
+                let folder = try Files.workspace()
+                defer { try? Files.fm.removeItem(at: folder) }
+                let out = folder.appendingPathComponent("out")
+                try Files.fm.createDirectory(at: out, withIntermediateDirectories: false)
+                let source = folder.appendingPathComponent("same")
+                let target = out.appendingPathComponent("same")
+                try Data([1]).write(to: source)
+                try Data([2]).write(to: target)
+                let entry = try XCTUnwrap(try Directory.localEntries(folder).first { $0.name == "same" })
+                var hooks = TransferHooks()
+                if change == "replaceAll" {
+                    var memo = ReplaceBaselineMemo()
+                    let states = await Transfer.replaceBaseline([(entry, .local(folder))], to: .local(out), meter: hooks.meter, memo: &memo)
+                    guard case let .file(revision)? = states?["same"] else { return XCTFail("Missing baseline") }
+                    hooks.approvedRevision = { _ in revision }
+                    try Data([3]).write(to: target, options: .atomic)
+                } else {
+                    hooks.resolve = { _ in
+                        do {
+                            if change != "edit" { try Files.fm.removeItem(at: target) }
+                            if change != "remove" { try Data([3]).write(to: target) }
+                        } catch { XCTFail("Fixture mutation failed") }
+                        return .replace
+                    }
+                }
+                do {
+                    try await Transfer.run(entry, from: .local(folder), to: .local(out), move: move, hooks: hooks)
+                    XCTFail("Stale consent")
+                } catch is ExplorerError {}
+                XCTAssertEqual(try Data(contentsOf: source), Data([1]))
+                if change == "remove" { XCTAssertFalse(Files.fm.fileExists(atPath: target.path)) }
+                else { XCTAssertEqual(try Data(contentsOf: target), Data([3])) }
+            }
+        }
+    }
+}

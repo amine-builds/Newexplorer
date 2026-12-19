@@ -339,15 +339,26 @@ enum Transfer {
             if move, Files.samePath(source.deletingLastPathComponent(), folder) { return false }
         }
         var name = wanted
-        var replacing = false
-        if Files.fm.fileExists(atPath: folder.appendingPathComponent(wanted).path) {
-            switch try await ask(hooks, wanted) {
-            case .replace: replacing = true
+        let target = folder.appendingPathComponent(wanted)
+        let pinned = await hooks.approvedRevision?(wanted)
+        var approved: String?
+        if pinned != nil || Files.fm.fileExists(atPath: target.path) {
+            let current = try? await NXDiagnostics.detached { try LocalRevision.read(target).token }.value
+            if let pinned, pinned != current { throw LocalRevision.refused }
+            let question = ClashQuestion(name: wanted, replaceUnavailable: current == nil ? LocalRevision.refused.localizedDescription : nil)
+            let choice: ConflictChoice
+            if pinned != nil { choice = .replace }
+            else { choice = try await clash(hooks, question) }
+            switch choice {
+            case .replace:
+                guard let current else { throw LocalRevision.refused }
+                approved = current
             case .keepBoth: name = Files.uniqueName(wanted, isFolder: entry.isFolder) { Files.fm.fileExists(atPath: folder.appendingPathComponent($0).path) }
             case .skip: return false
             case .stop: throw TransferStopped()
             }
         }
+        let expected = approved, replacing = approved != nil
         if replacing, let source {
             let target = folder.appendingPathComponent(name)
             // Replacing an item with itself changes nothing; replacing a folder that holds the item would lose it.
@@ -364,10 +375,10 @@ enum Transfer {
                 try withExtendedLifetime(origin) {
                     if inCloud { try? Files.fm.startDownloadingUbiquitousItem(at: source) }
                     if fast {
-                        try Files.move(source, into: folder, as: name, replacing: replacing)
+                        try Files.move(source, into: folder, as: name, replacing: replacing, expected: expected)
                         meter.add(size, transferred: false)
                     } else {
-                        try Files.copy(source, into: folder, as: name, replacing: replacing, meter: meter)
+                        try Files.copy(source, into: folder, as: name, replacing: replacing, meter: meter, expected: expected)
                         if move {
                             guard let snapshot else { throw ExplorerError("Unable to verify the move. The source was kept.") }
                             try Files.remove(source, ifUnchanged: snapshot, meter: meter)
@@ -381,7 +392,7 @@ enum Transfer {
         let staging = try Files.staging(in: folder)
         defer { try? Files.fm.removeItem(at: staging) }
         let produced = try await produce(entry, from: origin, into: staging, as: name, meter: meter)
-        try await NXDiagnostics.detached { try Files.publish(produced, into: folder, as: name, replacing: replacing) }.value
+        try await NXDiagnostics.detached { try Files.publish(produced, into: folder, as: name, replacing: replacing, expected: expected) }.value
         if move { try await removeSource(entry, origin, meter: hooks.meter) }
         return true
     }
@@ -781,6 +792,23 @@ enum Transfer {
     // for the next question, so a name is listed and checked at most once per transfer.
     static func replaceBaseline(_ items: [(Entry, Location)], to destination: Location, meter: TransferMeter,
                                 memo: inout ReplaceBaselineMemo) async -> [String: ReplaceBaselineState]? {
+        if case let .place(place) = destination, let root = await Places.shared.root(place) {
+            return await replaceBaseline(items, to: .folder(root, root.url), meter: meter, memo: &memo)
+        }
+        if case let .folder(grant, folder) = destination {
+            defer { withExtendedLifetime(grant) {} }
+            var result: [String: ReplaceBaselineState] = [:]
+            for (entry, origin) in items {
+                if meter.isCancelled { return nil }
+                guard let name = try? await finalName(entry, from: origin) else { continue }
+                let url = folder.appendingPathComponent(name)
+                if result[name] != nil { result[name] = .unverifiable; continue }
+                if let token = try? await NXDiagnostics.detached({ try LocalRevision.read(url).token }).value {
+                    result[name] = .file(revision: token)
+                } else { result[name] = .unverifiable }
+            }
+            return result
+        }
         guard case let .webdav(session, path) = destination,
               session.capabilities.isCompanion, session.capabilities.supportsDestRevision else { return nil }
         if meter.isCancelled { return nil }

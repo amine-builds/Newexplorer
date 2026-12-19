@@ -1,6 +1,36 @@
+import Darwin
 import Foundation
 import CryptoKit
 import ZIPFoundation
+
+// Consent binds the object and its parent, even if the path is reused.
+// A same-directory rename changes ctime. The remaining fields must survive it.
+struct LocalRevision: Equatable, Sendable {
+    let stable: String
+    let changed: String
+    var token: String { stable + "|" + changed }
+
+    static func read(_ url: URL, deep: Bool = true) throws -> Self {
+        var file = stat(), parent = stat()
+        guard lstat(url.path, &file) == 0, lstat(url.deletingLastPathComponent().path, &parent) == 0,
+              parent.st_mode & S_IFMT == S_IFDIR, file.st_ino != 0,
+              file.st_mode & S_IFMT == S_IFREG || file.st_mode & S_IFMT == S_IFDIR else { throw refused }
+        let contents = deep && file.st_mode & S_IFMT == S_IFDIR ? try ItemIdentity.contentsFingerprint(url) : ""
+        func time(_ value: timespec) -> String { "\(value.tv_sec).\(value.tv_nsec)" }
+        let id = "\(parent.st_dev):\(parent.st_ino):\(file.st_dev):\(file.st_ino):\(file.st_mode):\(file.st_size)"
+        return Self(stable: "\(id):\(time(file.st_birthtimespec)):\(time(file.st_mtimespec)):\(contents)",
+                    changed: time(file.st_ctimespec))
+    }
+
+    static var refused: ExplorerError {
+        ExplorerError("The item changed or could not be checked. Refresh the folder and try again, or choose Keep Both.")
+    }
+    static func check(_ url: URL, expected: String?, renamed: Bool = false) throws {
+        guard let expected else { return }
+        let current = try read(url)
+        guard renamed ? expected.hasPrefix(current.stable + "|") : current.token == expected else { throw refused }
+    }
+}
 
 enum Files {
     static let fm = FileManager.default
@@ -213,9 +243,10 @@ enum Files {
     }
     // Moves a finished item to its final name. An item it replaces is kept aside until the move succeeds.
     // Build 74: the replacement is recorded before the original moves, so a relaunch can finish or undo it.
-    static func place(_ item: URL, at final: URL, replacing: Bool, recovery: OperationRecovery = .shared) throws {
+    static func place(_ item: URL, at final: URL, replacing: Bool, expected: String? = nil, recovery: OperationRecovery = .shared) throws {
         let folder = final.deletingLastPathComponent()
         recovery.recoverLocalQuietly(in: folder)
+        try LocalRevision.check(final, expected: expected)
         guard fm.fileExists(atPath: final.path) else { try fm.moveItem(at: item, to: final); return }
         guard replacing else { throw ExplorerError("“\(final.lastPathComponent)” already exists. Choose a different folder.") }
         let oldKind = try final.resourceValues(forKeys: [.isDirectoryKey]).isDirectory
@@ -229,6 +260,7 @@ enum Files {
         let aside = folder.appendingPathComponent(record.backup)
         do {
             try recovery.pass("replace.before-backup")
+            try LocalRevision.check(final, expected: expected)
             try fm.moveItem(at: final, to: aside)
         } catch {
             if error is OperationRecovery.Interrupted { recovery.release(record.id) } else { recovery.finish(record.id) }
@@ -237,6 +269,7 @@ enum Files {
         do {
             try recovery.pass("replace.after-backup")
             try recovery.pass("replace.before-publish")
+            try LocalRevision.check(aside, expected: expected, renamed: true)
             try fm.moveItem(at: item, to: final)
         } catch {
             if error is OperationRecovery.Interrupted { recovery.release(record.id); throw error }
@@ -251,6 +284,7 @@ enum Files {
             recovery.commit(&record)
             try recovery.pass("replace.after-commit")
             try recovery.pass("replace.before-cleanup")
+            try LocalRevision.check(aside, expected: expected, renamed: true)
         } catch {
             recovery.release(record.id)
             throw error
@@ -267,7 +301,7 @@ enum Files {
         recovery.finish(record.id)
     }
     // Copies straight into a hidden folder inside the destination, then gives it its final name.
-    static func copy(_ source: URL, into folder: URL, as name: String, replacing: Bool, meter: TransferMeter?) throws {
+    static func copy(_ source: URL, into folder: URL, as name: String, replacing: Bool, meter: TransferMeter?, expected: String? = nil) throws {
         var coordination: NSError?
         var failure: Error?
         NSFileCoordinator().coordinate(readingItemAt: source, options: [], writingItemAt: folder, options: [], error: &coordination) { from, destination in
@@ -278,14 +312,14 @@ enum Files {
                 defer { try? fm.removeItem(at: staging) }
                 let item = staging.appendingPathComponent(try safeName(name))
                 try copyTree(from, to: item, clone: sameVolume(from, destination), meter: meter)
-                try place(item, at: destination.appendingPathComponent(try safeName(name)), replacing: replacing)
+                try place(item, at: destination.appendingPathComponent(try safeName(name)), replacing: replacing, expected: expected)
             } catch { failure = error }
         }
         if let coordination { throw coordination }
         if let failure { throw failure }
     }
     // A move on the same volume only renames, so it is instant.
-    static func move(_ source: URL, into folder: URL, as name: String, replacing: Bool) throws {
+    static func move(_ source: URL, into folder: URL, as name: String, replacing: Bool, expected: String? = nil) throws {
         try guardNotInside(source, folder)
         let target = folder.appendingPathComponent(try safeName(name))
         let coordinator = NSFileCoordinator()
@@ -293,7 +327,7 @@ enum Files {
         var failure: Error?
         coordinator.coordinate(writingItemAt: source, options: .forMoving, writingItemAt: target, options: .forReplacing, error: &coordination) { from, to in
             do {
-                try place(from, at: to, replacing: replacing)
+                try place(from, at: to, replacing: replacing, expected: expected)
                 coordinator.item(at: from, didMoveTo: to)
             } catch { failure = error }
         }
@@ -318,9 +352,9 @@ enum Files {
         if let failure { throw failure }
     }
     // Gives a finished item in a staging folder its final name in the destination.
-    static func publish(_ item: URL, into folder: URL, as name: String, replacing: Bool) throws {
+    static func publish(_ item: URL, into folder: URL, as name: String, replacing: Bool, expected: String? = nil) throws {
         try write(folder) { destination in
-            try place(item, at: destination.appendingPathComponent(try safeName(name)), replacing: replacing)
+            try place(item, at: destination.appendingPathComponent(try safeName(name)), replacing: replacing, expected: expected)
         }
     }
     // Creates a hidden staging folder inside a destination, so new items never need a temporary copy.
