@@ -1939,6 +1939,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                         var d: [String: Any] = [
                             "name": item.name,
                             "path": childPath,
+                            "scope": (try? stamp(current.url, folder: true)) ?? "",
                             "version": (try? stamp(current.url.appendingPathComponent(item.name))) ?? "",
                             "is_dir": item.isFolder,
                             "size": item.bytes ?? 0,
@@ -1972,6 +1973,10 @@ private final class USBHTTPServer: @unchecked Sendable {
                 sendText(fd: fd, status: 400, reason: "Bad Request", body: "Cannot download a virtual root.")
                 return
             }
+            if let expected = req.query["version"], !expected.isEmpty {
+                guard try stamp(url) == expected else { throw ExplorerError("Refresh this folder first.") }
+            }
+            try validateScope(req, target: url)
             // Build 75 (NX075-04): names this version of the file, so a Save to PC that broke goes on from
             // where it stopped only while the file is unchanged.
             var extra: [String: String] = [:]

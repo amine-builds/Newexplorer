@@ -11,6 +11,7 @@ function part(first, next) {
  return source.slice(a,b);
 }
 const snippet=[
+ 'const ST=null;',
  part('class ApiError','const phone =')+'const phone = p => "/api/iphone" + p;',
  part('const FI =','const fiParent ='),
  part('function fiInvalidate()', 'async function loadRoots()'),
@@ -84,7 +85,7 @@ const nodes = { "#viewer": el(), "#vName": el(), "#vFull": el(), "#vClose": el()
   "#vBody": { clientWidth: 800, clientHeight: 600, kids: [], set innerHTML(v) { this.kids = []; }, get innerHTML() { return ""; },
     appendChild(n) { this.kids.push(n); n.isConnected = true; }, addEventListener() {} } };
 const $ = (sel) => nodes[sel] || null;
-const FI = { root: "R" };
+const FI = { root: "R" }, PH = {}, fileGuard = () => "";
 const toast = () => {}, requestAnimationFrame = fn => fn();
 let tid = 0; const timers = new Map();
 const setTimeout = (fn, ms) => { if (!ms) { fn(); return 0; } timers.set(++tid, fn); return tid; };

@@ -402,3 +402,15 @@ extension SelectionMenuTests {
         }
     }
 }
+
+extension SelectionMenuTests {
+    func testRestoreOnlyRetriesTransientReads() {
+        XCTAssertTrue(Pane.retryListing(URLError(.networkConnectionLost)))
+        XCTAssertFalse(Pane.retryListing(URLError(.userAuthenticationRequired)))
+        XCTAssertFalse(Pane.retryListing(ExplorerError("Access denied")))
+        var record = PCTrustRecord(fingerprint: "test", name: "PC", pairingID: "one", state: .pending)
+        let pending = Pane.restoreRefusal(record)
+        record.state = .revoked
+        XCTAssertNotEqual(pending, Pane.restoreRefusal(record))
+    }
+}

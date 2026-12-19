@@ -505,17 +505,58 @@ final class Pane: ObservableObject {
             return false
         case .webdav:
             guard let id = spot.id, let saved = SavedWebDAVServers.shared.all.first(where: { $0.id == id }) else { return false }
+            let ticket = generation
+            if saved.isCompanion, let pairing = TrustedPCs.shared.record(for: saved) {
+                guard pairing.state == .trusted, !pairing.disconnected, !pairing.pcPaused else {
+                    note = Self.restoreRefusal(pairing)
+                    return false
+                }
+                // Listing used to start before startup sync published this phone's grant.
+                // Join its readiness, never substitute the saved pairing password.
+                if TrustedPCGrants.shared.grant(for: pairing.fingerprint) == nil {
+                    NXDiagnostics.shared.event("restore_wait_grant")
+                    Task { await USBBridgeService.shared.syncTrust() }
+                    for _ in 0..<20 {
+                        if TrustedPCGrants.shared.grant(for: pairing.fingerprint) != nil { break }
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        guard !Task.isCancelled, generation == ticket else { return true }
+                    }
+                }
+                guard let current = TrustedPCs.shared.record(for: saved), current.pairingID == pairing.pairingID,
+                      current.state == .trusted, !current.disconnected, !current.pcPaused,
+                      TrustedPCGrants.shared.grant(for: pairing.fingerprint) != nil else {
+                    note = TrustedPCs.shared.record(for: saved).map(Self.restoreRefusal) ?? "Pair this PC again."
+                    return false
+                }
+            }
             do {
-                if try await connectWebDAV(saved, path: spot.path, recordHistory: recordHistory) { return true }
-            } catch {}
+                if try await connectWebDAV(saved, path: spot.path, recordHistory: recordHistory, restoring: true) { return true }
+            } catch {
+                if generation != ticket { return true }
+                if error.localizedDescription == WebDAVSession.shareCheckMessage || error.localizedDescription == WebDAVSession.sharePairMessage {
+                    note = error.localizedDescription
+                    return false
+                }
+            }
             note = "Couldn’t reconnect to \(saved.title). Choose it again from the location menu."
             return false
         }
         return true
     }
+    nonisolated static func restoreRefusal(_ record: PCTrustRecord) -> String {
+        switch record.state {
+        case .trusted: return record.pcPaused || record.disconnected ? "Reconnect this PC in PC Connection." : "PC offline or share grant unavailable."
+        case .revoked, .revokedHere: return "Access was revoked. Pair this PC again."
+        default: return "Approve this iPhone on the PC before browsing."
+        }
+    }
+    nonisolated static func retryListing(_ error: Error) -> Bool {
+        guard let code = (error as? URLError)?.code else { return false }
+        return [.networkConnectionLost, .notConnectedToInternet, .timedOut, .cannotConnectToHost].contains(code)
+    }
     // Connects to a remembered WebDAV / Companion server. False when its credentials are missing.
     @discardableResult
-    func connectWebDAV(_ saved: SavedWebDAVServer, path: [String] = [], recordHistory: Bool = true) async throws -> Bool {
+    func connectWebDAV(_ saved: SavedWebDAVServer, path: [String] = [], recordHistory: Bool = true, restoring: Bool = false) async throws -> Bool {
         guard let auth = SavedWebDAVServers.shared.auth(for: saved) else { return false }
         let ticket = generation
         busy = true
@@ -542,7 +583,21 @@ final class Pane: ObservableObject {
         }
         busy = false
         let target = path.isEmpty ? "/" : "/" + path.joined(separator: "/")
+        let record = restoring ? TrustedPCs.shared.record(for: saved) : nil
+        let grant = record.flatMap { TrustedPCGrants.shared.grant(for: $0.fingerprint) }
+        NXDiagnostics.shared.event("webdav_first_listing")
         await open(.webdav(session, target), recordHistory: recordHistory)
+        if let record, let grant, retryableListing, session.capabilities.rootStamp != nil,
+           case let .webdav(active, path) = location, active === session, path == target {
+            let listingTicket = generation
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled, generation == listingTicket, let current = TrustedPCs.shared.record(for: saved),
+                  current.state == .trusted, !current.pcPaused, !current.disconnected,
+                  current.pairingID == record.pairingID,
+                  TrustedPCGrants.shared.grant(for: current.fingerprint) == grant else { return true }
+            NXDiagnostics.shared.event("restore_read_retry")
+            await refresh()
+        }
         return true
     }
     // Connects to a remembered SFTP server. False when its credentials or pinned host key are missing.
@@ -760,7 +815,7 @@ final class Pane: ObservableObject {
             if found == nil { marked.formIntersection(result.map(\.id)) } else { searchDeeply() }
             if case .photos(nil) = location { countPhotoFolders(ticket) }
         } catch {
-            if generation == ticket { message = "Couldn’t open \(location.title). \(error.localizedDescription)" }
+            if generation == ticket { retryableListing = Self.retryListing(error); message = "Couldn’t open \(location.title). \(error.localizedDescription)" }
         }
     }
     // Pictures and Others need a look at every image, so their counts arrive after the list.
@@ -776,7 +831,9 @@ final class Pane: ObservableObject {
             }
         }
     }
+    private var retryableListing = false
     func refresh(restoreScrollTo: ScrollRestore? = nil) async {
+        retryableListing = false
         let ticket = UUID()
         generation = ticket
         busy = true
@@ -807,7 +864,7 @@ final class Pane: ObservableObject {
                 }
             }
         } catch {
-            if generation == ticket { message = "Couldn’t open \(location.title). \(error.localizedDescription)" }
+            if generation == ticket { retryableListing = Self.retryListing(error); message = "Couldn’t open \(location.title). \(error.localizedDescription)" }
         }
     }
 }

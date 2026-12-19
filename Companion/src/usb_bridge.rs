@@ -1020,6 +1020,12 @@ fn handle_ui_connection(
         );
     }
 
+    if let Some(expected) = head.header("x-nx-browse") {
+        if expected.is_empty() || expected != browse_id(&ui, &cfg, &status) {
+            return write_resp(&mut writer, 409, "Conflict", "text/plain", b"Connection changed. Refresh first.", &[]);
+        }
+    }
+
     // 1. Streaming proxy to iPhone USB HTTP/WebDAV Server (`127.0.0.1:27889`).
     if head.path.starts_with("/api/iphone/") || head.path == "/api/iphone" {
         let suffix = head.path.strip_prefix("/api/iphone").unwrap_or("/");
@@ -1153,7 +1159,7 @@ fn handle_ui_connection(
             let root = strip_verbatim_prefix(&cfg.shared_root.read().unwrap());
             let rev = reverse_ready.load(Ordering::Relaxed);
             let body = format!(
-                "{{\"version\":{},\"iphone_version\":{},\"hostname\":{},\"usb_state\":{},\"usb_detail\":{},\"device_serial\":{},\"reverse_ready\":{},\"shared_root\":{},\"autostart\":{},\"lan_url\":{},\"lan_token\":{},\"lan_fingerprint\":{},\"lan_enabled\":{},\"allow_shared_webdav\":{},\"pin_set\":{},\"link\":{},\"wifi_phones\":{},\"wifi_visitors\":[{}]}}",
+                "{{\"version\":{},\"iphone_version\":{},\"hostname\":{},\"usb_state\":{},\"usb_detail\":{},\"device_serial\":{},\"reverse_ready\":{},\"shared_root\":{},\"autostart\":{},\"lan_url\":{},\"lan_token\":{},\"lan_fingerprint\":{},\"lan_enabled\":{},\"allow_shared_webdav\":{},\"pin_set\":{},\"browse_id\":{},\"link\":{},\"wifi_phones\":{},\"wifi_visitors\":[{}]}}",
                 json_escape(COMPANION_VERSION),
                 st.iphone_version
                     .as_deref()
@@ -1175,6 +1181,7 @@ fn handle_ui_connection(
                 if cfg.lan_enabled.load(Ordering::Relaxed) { "true" } else { "false" },
                 if cfg.shared_password.load(Ordering::Relaxed) { "true" } else { "false" },
                 if ui.pin.read().unwrap().is_some() || connected_key(&cfg, &status).is_some() { "true" } else { "false" },
+                json_escape(&browse_id(&ui, &cfg, &status)),
                 json_escape(st.link),
                 cfg.phone_tunnels.present_count(),
                 cfg.phone_tunnels
@@ -1494,7 +1501,8 @@ fn handle_ui_connection(
                 "/_nx_usb/files/download?root={}&path={}",
                 encode_query_component(&root),
                 encode_query_component(&path)
-            );
+            ) + &read_guard(head.query.get("version").map_or("", String::as_str),
+                head.query.get("scope").map_or("", String::as_str));
             match open_iphone_get(&cfg, device_id, &pin, &target) {
                 Ok((mut upstream, len)) => {
                     let mut hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nCache-Control: no-store\r\nConnection: close\r\n");
@@ -1561,6 +1569,19 @@ fn handle_ui_connection(
             )
         }
     }
+}
+
+// Session-local opaque binding. Do not send the pairing key, PIN or device ID to the viewer.
+fn browse_id(ui: &UiSession, cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbStatusSnapshot>>) -> String {
+    let Some(peer) = connected_phone_id(cfg, status) else { return String::new() };
+    let Some(key) = ui.pin.read().unwrap().clone().or_else(|| connected_key(cfg, status)) else { return String::new() };
+    let root = cfg.shared_root.read().unwrap();
+    let mut hash = Sha256::new();
+    for part in [ui.secret.as_str(), &peer, &key, &root.to_string_lossy()] {
+        hash.update(&(part.len() as u64).to_le_bytes());
+        hash.update(part.as_bytes());
+    }
+    hash.finalize_hex()
 }
 
 /// The PIN the dashboard unlocked with, or one sent by a script on this PC, else the key of the
@@ -1938,12 +1959,21 @@ impl AnswerWatch {
 
 #[derive(Debug, Clone)]
 struct PullItem {
+    version: String,
+    scope: String,
     kind: String, // "photo" | "file"
     id: String,
     root: String,
     path: String,
     name: String,
     format: String,
+}
+
+fn read_guard(version: &str, scope: &str) -> String {
+    let mut guard = String::new();
+    if !version.is_empty() { guard.push_str(&format!("&version={}", encode_query_component(version))); }
+    if !scope.is_empty() { guard.push_str(&format!("&scope={}", encode_query_component(scope))); }
+    guard
 }
 
 impl PullItem {
@@ -1960,7 +1990,7 @@ impl PullItem {
                 "/_nx_usb/files/download?root={}&path={}",
                 encode_query_component(&self.root),
                 encode_query_component(&self.path)
-            )
+            ) + &read_guard(&self.version, &self.scope)
         }
     }
 
@@ -2040,6 +2070,8 @@ fn parse_pull_items(json_text: &str) -> Result<Vec<PullItem>, String> {
                                 }
                             };
                             items.push(PullItem {
+                                version: get_str("version"),
+                                scope: get_str("scope"),
                                 kind: get_str("kind"),
                                 id: get_str("id"),
                                 root: get_str("root"),

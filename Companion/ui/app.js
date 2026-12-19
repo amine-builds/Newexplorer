@@ -36,6 +36,8 @@ async function api(path, opt = {}) {
   else if (opt.body !== undefined) { init.body = opt.body; if (opt.type) init.headers["Content-Type"] = opt.type; }
   if (opt.signal) init.signal = opt.signal;
   if (opt.headers) Object.assign(init.headers, opt.headers);
+  if ((path.startsWith("/api/iphone/") || path.startsWith("/_nx_ui/iphone-") || path.startsWith("/_nx_ui/save-from-iphone")) && ST?.browse_id)
+    init.headers["X-NX-Browse"] = ST.browse_id;
   let r;
   try { r = await fetch(path, init); } catch (e) { if (e.name === "AbortError") throw e; throw new ApiError(0, "The Companion engine isn't answering."); }
   if (!r.ok) { let t = ""; try { t = (await r.text()).trim(); } catch (e) {} if (t.startsWith("{")) { try { t = JSON.parse(t).error || t; } catch (e) {} } throw new ApiError(r.status, t || "Something went wrong (" + r.status + ")."); }
@@ -401,14 +403,23 @@ function lockPanels() {
 function phoneStateChanged(was, now) {
   lockPanels();
   const ok = s => s === "wifi" || s === "usb";
-  if (ok(was) && !ok(now)) { FI.epoch++; fiInvalidate(); }
+  if (ok(was) && !ok(now)) resetPhone();
   if (ok(now) && !ok(was)) { phoneReady(); }
 }
 function linkOf(st) { return st.link === "usb" ? "usb" : "wifi"; }
+let statusSeq = 0, resumeRead = false;
 async function pollStatus() {
+  const seq = ++statusSeq;
   let st;
   try { st = await api("/_nx_ui/status"); } catch (e) { return; }
+  if (seq !== statusSeq) return;
   const first = !ST; const prev = ST; ST = st;
+  const changed = prev && (prev.browse_id !== st.browse_id || prev.device_serial !== st.device_serial || prev.shared_root !== st.shared_root);
+  const resume = resumeRead; resumeRead = false;
+  if (changed) {
+    // A remembered path belongs to the previous grant.
+    delete UIS.files; delete UIS.photos; resetPhone();
+  }
   const present = st.usb_state === "connected";
   if (first) {
     swLan.checked = !!st.lan_enabled; swAuto.checked = !!st.autostart; swShared.checked = !!st.allow_shared_webdav;
@@ -422,6 +433,7 @@ async function pollStatus() {
   if (present) {
     everConnected = true;
     const want = !st.pin_set ? "lock" : linkOf(st);
+    if ((changed || resume) && want !== "lock" && phoneOk()) phoneReady();
     if (want === conn) return;
     if (offLike(conn) || conn === "warn") setConn(want, want === "lock" ? ["connected"] : ["connected", want]);
     else if (want === "lock") setConn("lock");
@@ -1408,14 +1420,16 @@ function cellHTML(it, i) {
   return `<div class="thumb ph" data-i="${i}" data-src="${phone(`/_nx_usb/photos/thumb?id=${q(it.id)}&size=320`)}" title="${esc(it.name)}" role="button" tabindex="-1">${it.is_video ? `<span class="vd">${durText(it.duration)}</span>` : ""}</div>`;
 }
 async function loadAlbums() {
+  const epoch = FI.epoch;
   try {
     const r = await api(phone("/_nx_usb/photos/albums"));
+    if (epoch !== FI.epoch || !phoneOk()) return false;
     PH.albums = r.albums || [];
     const keep = phAlbum.value || (UIS.photos && UIS.photos.album) || "all";
     phAlbum.innerHTML = PH.albums.map(a => `<option value="${esc(a.id)}">${esc(a.title)}${a.count != null ? ` (${a.count})` : ""}</option>`).join("") || '<option value="all">All photos</option>';
     phAlbum.value = PH.albums.some(a => a.id === keep) ? keep : (PH.albums[0] ? PH.albums[0].id : "all");
     return true;
-  } catch (e) { phoneFail(e, "Couldn't load your albums"); return false; }
+  } catch (e) { if (epoch === FI.epoch) phoneFail(e, "Couldn't load your albums"); return false; }
 }
 async function loadPhotos(reset) {
   if (!phoneOk()) return;
@@ -1484,10 +1498,12 @@ const viewer = $("#viewer"), vBody = $("#vBody"), vName = $("#vName"), vFull = $
 /* Build 75 (NX075-07): a library photo shows in three steps: the grid's thumbnail at once, then a screen-size
    picture from the iPhone (at most 2048 px), then the whole photo only on "Load original" (Save to PC always
    saves the original). Opening another item or closing aborts whatever is still loading, so nothing piles up. */
-let vAbort = null, vCloseT = 0;
+let vAbort = null, vCloseT = 0, viewerContext = null, viewerGeneration = 0;
 function stopViewerLoads() { if (vAbort) { vAbort.abort(); vAbort = null; } }
 function openViewer(it, fileItem) {
   if (!it && !fileItem) return; stopViewerLoads();
+  viewerGeneration++;
+  viewerContext = {epoch:FI.epoch, root:FI.root, scope:FI.scope, seq:it ? PH.seq : FI.seq};
   // Build 75 review (MED-08): a close still finishing must not hide this viewer or drop its picture.
   if (vCloseT) { clearTimeout(vCloseT); vCloseT = 0; }
   vItem = it || null; vFiles = fileItem || null;
@@ -1512,10 +1528,10 @@ function fitUp(img) {
   const k = Math.min(bw / w, bh / h); img.style.width = Math.round(w * k) + "px"; img.style.height = Math.round(h * k) + "px";
 }
 // Shows a picture that arrived, once it is decoded, in place of what is there; false when the viewer moved on.
-async function swapPicture(owner, blob) {
+async function swapPicture(owner, blob, request) {
   const url = URL.createObjectURL(blob), img = new Image(); img.alt = ""; img.src = url;
   try { await img.decode(); } catch (e) { URL.revokeObjectURL(url); throw new Error("bad picture"); }
-  if (vItem !== owner && vFiles !== owner) { URL.revokeObjectURL(url); return false; }
+  if (request !== vAbort || (vItem !== owner && vFiles !== owner)) { URL.revokeObjectURL(url); return false; }
   dropBlob(); vBlob = url; vBody.innerHTML = ""; vBody.appendChild(img); return true;
 }
 async function viewerBlob(path, signal) { const r = await api(path, { raw: true, signal }); return r.blob(); }
@@ -1530,10 +1546,10 @@ async function showLibraryPhoto(it) {
   // Tier 2: a screen-size picture. An iPhone without it (501) or a failure falls back to the whole photo.
   try {
     const b = await viewerBlob(`/_nx_ui/iphone-photo-preview?id=${q(it.id)}&max=2048`, ab.signal);
-    if (await swapPicture(it, b)) vFull.hidden = false;
+    if (await swapPicture(it, b, ab)) vFull.hidden = false;
     return;
   } catch (err) {
-    if (err.name === "AbortError" || vItem !== it) return;
+    if (err.name === "AbortError" || vItem !== it || vAbort !== ab) return;
   }
   await showWholePhoto(it, ab);
 }
@@ -1541,9 +1557,9 @@ async function showLibraryPhoto(it) {
 async function showWholePhoto(it, ab) {
   try {
     const b = await viewerBlob(`/_nx_ui/iphone-photo?id=${q(it.id)}&format=jpeg`, ab.signal);
-    if (await swapPicture(it, b)) vFull.hidden = true;
+    if (await swapPicture(it, b, ab)) vFull.hidden = true;
   } catch (err) {
-    if (err.name === "AbortError" || vItem !== it) return;
+    if (err.name === "AbortError" || vItem !== it || vAbort !== ab) return;
     if (err.message === "bad picture") viewerNote("This photo arrived but can't be shown here. Save it to the PC to open it.");
     else viewerNote(err.message || "This photo couldn't be loaded.");
   }
@@ -1554,9 +1570,9 @@ vFull.onclick = async () => {
   const ab = vAbort;
   try {
     const b = await viewerBlob(`/_nx_ui/iphone-photo?id=${q(it.id)}&format=jpeg`, ab.signal);
-    if (await swapPicture(it, b)) vFull.hidden = true;
+    if (await swapPicture(it, b, ab)) vFull.hidden = true;
   } catch (err) {
-    if (err.name === "AbortError" || vItem !== it) return;
+    if (err.name === "AbortError" || vItem !== it || vAbort !== ab) return;
     vFull.disabled = false; vFull.textContent = "Load original";
     toast("warn", err.message === "bad picture" ? "The original can't be shown here. Save it to the PC to open it." : (err.message || "The original couldn't be loaded."));
   }
@@ -1564,10 +1580,10 @@ vFull.onclick = async () => {
 async function showFilePicture(fileItem) {
   dropBlob();
   const ab = vAbort = new AbortController();
-  const e = fileItem.entry, src = `/_nx_ui/iphone-picture?root=${q(FI.root)}&path=${q(e.path)}`;
+  const e = fileItem.entry, src = `/_nx_ui/iphone-picture?root=${q(FI.root)}&path=${q(e.path)}` + fileGuard(e);
   try {
     const b = await viewerBlob(src, ab.signal);
-    await swapPicture(fileItem, b);
+    await swapPicture(fileItem, b, ab);
   } catch (err) {
     if (err.name === "AbortError" || vFiles !== fileItem) return;
     viewerNote(err.message === "bad picture" ? "This picture can't be shown here. Save it to the PC to open it." : (err.message || "This picture couldn't be loaded."));
@@ -1575,6 +1591,7 @@ async function showFilePicture(fileItem) {
 }
 // Build 75 review (MED-08): closing forgets the item, so a picture still decoding is dropped, not kept.
 function closeViewer() {
+  ++viewerGeneration; viewerContext = null;
   stopViewerLoads(); vItem = null; vFiles = null; viewer.classList.remove("on");
   const v = $("video", vBody); if (v) v.pause();
   if (vCloseT) clearTimeout(vCloseT);
@@ -1584,7 +1601,12 @@ $("#vClose").onclick = closeViewer;
 // Build 63: a click on the empty space around the picture closes it too.
 vBody.addEventListener("click", e => { if (e.target === vBody) closeViewer(); });
 document.addEventListener("keydown", e => { if (!viewer.hidden && e.key === "Escape") closeViewer(); });
-$("#vSave").onclick = () => { if (vItem) savePhotos([vItem]); else if (vFiles) saveFiles([vFiles.entry]); };
+function viewerCurrent() {
+  const c = viewerContext;
+  return c && phoneOk() && c.epoch === FI.epoch && (vItem ? c.seq === PH.seq && PH.items.includes(vItem) :
+    vFiles && FI.ready && c.seq === FI.seq && c.root === FI.root && c.scope === FI.scope && FI.view.includes(vFiles.entry));
+}
+$("#vSave").onclick = () => { if (!viewerCurrent()) { closeViewer(); return; } if (vItem) savePhotos([vItem]); else if (vFiles) saveFiles([vFiles.entry]); };
 
 /* save: to the shared folder, or one ZIP in a folder you choose */
 const photoItem = it => ({ kind: "photo", id: it.id, name: it.name, format: "original" });
@@ -1626,7 +1648,7 @@ const fiBack = $("#fiBack"), fiCrumbs = $("#fiCrumbs"), fiList = $("#fiList"), f
 const FI = { ready: false, scope: "", epoch: 0, roots: [], root: "", path: "/", hist: [], items: [], view: [], seq: 0 };
 const fiJoin = (dir, name) => (dir === "/" ? "/" : dir.replace(/\/+$/, "") + "/") + name;
 const fiParent = p => { const s = p.replace(/\/+$/, ""); const i = s.lastIndexOf("/"); return i <= 0 ? "/" : s.slice(0, i); };
-const fiEntry = e => ({ version: e.version || "", name: e.name, path: e.path, dir: !!e.is_dir, size: e.size, mtime: e.mtime, note: e.note, phone: true });
+const fiEntry = e => ({ scope: e.scope || FI.scope, version: e.version || "", name: e.name, path: e.path, dir: !!e.is_dir, size: e.size, mtime: e.mtime, note: e.note, phone: true });
 const VIEW_IMG = new Set(["jpg", "jpeg", "png", "gif", "webp", "bmp"]), VIEW_VID = new Set(["mp4", "m4v", "mov", "webm"]);
 function fiInvalidate() {
   FI.ready = false; FI.scope = ""; FI.items = []; FI.view = []; FI.seq++;
@@ -1651,7 +1673,7 @@ async function loadRoots() {
     fiRoot.value = FI.root;
     if (!FI.roots.length) { fiList.innerHTML = '<div class="empty">No folders are shared from the iPhone. Turn on file sharing in NewExplorer on your iPhone.</div>'; }
     return FI.roots.length > 0;
-  } catch (e) { phoneFail(e, "Couldn't load the iPhone folders"); return false; }
+  } catch (e) { if (epoch === FI.epoch) phoneFail(e, "Couldn't load the iPhone folders"); return false; }
 }
 function fiCrumbsHTML() {
   const rt = FI.roots.find(x => x.id === FI.root); const parts = FI.path.split("/").filter(Boolean);
@@ -1680,6 +1702,7 @@ async function fiLoad(path, dir = 1, push = false) {
     fiRender(FI.items); fiCrumbsHTML();
     UIS.files = { root: FI.root, path: FI.path }; persist();
   } catch (e) { if (my === FI.seq) { if (path !== "/" && e.status !== 401 && dir === 1 && !push) { fiLoad("/", 1, false); return; } phoneFail(e, "Couldn't open that folder"); } }
+  if (my !== FI.seq) return;
   fiList.getAnimations && fiList.getAnimations().forEach(a => a.cancel());
   anim(fiList, [{ opacity: 0, transform: `translateX(${14 * dir}px)` }, { opacity: 1, transform: "none" }], 240);
 }
@@ -1718,14 +1741,17 @@ fiList.addEventListener("click", e => {
   sfx("sel"); fiSelUI();
 });
 fiList.addEventListener("dblclick", e => { if (A.click1) return; const r = e.target.closest(".row"); if (r && !e.target.closest("input")) fiOpen(FI.view[+r.dataset.i]); });
+function fileGuard(it) {
+  return (it.version ? "&version=" + q(it.version) : "") + (it.scope ? "&scope=" + q(it.scope) : "");
+}
 function fiOpen(it) {
   if (!it) return;
   if (it.dir) { fiLoad(it.path, 1, true); return; }
-  const x = ext(it.name), url = phone(`/_nx_usb/files/download?root=${q(FI.root)}&path=${q(it.path)}`);
+  const x = ext(it.name), url = phone(`/_nx_usb/files/download?root=${q(FI.root)}&path=${q(it.path)}` + fileGuard(it));
   if (VIEW_IMG.has(x) || VIEW_VID.has(x)) openViewer(null, { name: it.name, url, video: VIEW_VID.has(x), entry: it });
   else saveFiles([it]);
 }
-const fileItem = it => ({ kind: "file", root: FI.root, path: it.path, name: it.name });
+const fileItem = it => ({ kind: "file", root: FI.root, path: it.path, name: it.name, version: it.version, scope: it.scope || FI.scope });
 function saveFiles(list) { return saveToPc(list.filter(i => !i.dir).map(fileItem), list.length === 1 ? `“${list[0].name}”` : "the files"); }
 fiSave.onclick = () => saveFiles(fiSelItems());
 fiZip.onclick = () => zipToPc(fiSelItems().filter(i => !i.dir).map(fileItem), "files");
@@ -2241,17 +2267,26 @@ $("#abOpen", sp).addEventListener("click", async () => {
 
 
 /* ================= START ================= */
-function phoneReady() {
+function resetPhone() {
+  if (vItem || vFiles) closeViewer();
+  stopPhotoLoads(); PH.loading = PH.more = false; phLast = -1;
   // A fresh connection may be a different iPhone or a changed library: start Photos and Files over.
   if (PH.ctrl) PH.ctrl.abort(); PH.albums = []; PH.items = []; PH.sel.clear(); PH.seq++; phGrid.innerHTML = ""; phSelUI();
   FI.epoch++; fiInvalidate(); FI.roots = []; FI.hist = []; FI.root = ""; FI.path = "/";
+}
+function phoneReady() {
+  resetPhone();
   if (cur === "photos") startPhotos(); else if (cur === "files") startFiles();
 }
 const _lockPanels = lockPanels;
 lockPanels = function () { _lockPanels(); phSelUI(); fiSelUI(); };
 let statusT = 0;
 async function statusLoop() { clearTimeout(statusT); await pollStatus(); statusT = setTimeout(statusLoop, document.hidden ? 5000 : 1500); }
-document.addEventListener("visibilitychange", () => { if (!document.hidden) { statusLoop(); pollSoon(); } });
+document.addEventListener("visibilitychange", () => {
+  ++statusSeq;
+  if (document.hidden) { resumeRead = true; resetPhone(); return; }
+  resumeRead = true; statusLoop(); pollSoon();
+});
 (async () => {
   try { const u = await api("/_nx_ui/ui-settings"); if (u && typeof u === "object") UIS = u; } catch (e) {}
   S = loadSound(UIS.sound); A = { ...DEF_A, ...(UIS.appear || {}) };
