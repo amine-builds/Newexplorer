@@ -20,7 +20,7 @@ const snippet=[
  part('async function uploadFiles(', 'async function startFiles(')
 ].join('\n');
 const mocks = `
-let switchRoot, confirmCount=0, calls=[], change=null, failure=false;
+let vFiles=null, switchRoot, confirmCount=0, calls=[], change=null, failure=false;
 const fiRoot={value:'B',addEventListener:(_,fn)=>{switchRoot=fn}};
 const noop=()=>{}, anim=()=>({finished:Promise.resolve()}), fiList={getAnimations:()=>[]},
   fiSelUI=noop,toast=noop, sfx=noop, removeItem=noop, phoneOk=()=>true, phoneFail=noop, cur='home',
@@ -85,7 +85,7 @@ const nodes = { "#viewer": el(), "#vName": el(), "#vFull": el(), "#vClose": el()
   "#vBody": { clientWidth: 800, clientHeight: 600, kids: [], set innerHTML(v) { this.kids = []; }, get innerHTML() { return ""; },
     appendChild(n) { this.kids.push(n); n.isConnected = true; }, addEventListener() {} } };
 const $ = (sel) => nodes[sel] || null;
-const FI = { root: "R" }, PH = {}, fileGuard = () => "";
+const ST = null, FI = { root: "R" }, PH = {}, fileGuard = () => "";
 const toast = () => {}, requestAnimationFrame = fn => fn();
 let tid = 0; const timers = new Map();
 const setTimeout = (fn, ms) => { if (!ms) { fn(); return 0; } timers.set(++tid, fn); return tid; };

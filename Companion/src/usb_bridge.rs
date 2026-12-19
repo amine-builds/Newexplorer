@@ -1023,6 +1023,9 @@ fn handle_ui_connection(
 
     if let Some(expected) = head.header("x-nx-browse") {
         if expected.is_empty() || expected != browse_id(&ui, &cfg, &status) {
+            if head.content_length().unwrap_or(0) <= crate::protocol::MAX_SMALL_BODY_BYTES as u64 {
+                let _ = read_small_body(&mut reader, &head);
+            }
             return write_resp(&mut writer, 409, "Conflict", "text/plain", b"Connection changed. Refresh first.", &[]);
         }
     }
@@ -1121,7 +1124,8 @@ fn handle_ui_connection(
     if head.method == "POST" && head.path == "/_nx_ui/zip-from-iphone" {
         let body = read_small_body(&mut reader, &head)?;
         let pin = session_pin(&ui, &head, &cfg, &status);
-        let r = start_zip_from_iphone(&body, &cfg, &status, pin, &ui.jobs);
+        let binding = head.header("x-nx-browse").map(str::to_owned);
+        let r = start_zip_from_iphone(&body, &cfg, &status, pin, &ui, binding);
         return write_reply(&mut writer, r);
     }
 
@@ -2607,6 +2611,10 @@ fn handle_save_from_iphone(
         }
     };
 
+    let dest_dir = cfg.shared_root.read().unwrap().clone();
+    let still_bound = || head.header("x-nx-browse").is_none_or(|id| !id.is_empty() && id == browse_id(ui, cfg, status));
+    let changed = |w: &mut TcpStream| write_resp(w, 409, "Conflict", "text/plain", b"Connection changed. Refresh first.", &[]);
+    if !still_bound() { return changed(writer); }
     let progress = Arc::new(Mutex::new(SaveProgress {
         id: generate_hex_id()?,
         started_ms: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
@@ -2651,7 +2659,7 @@ fn handle_save_from_iphone(
     let save_link: SharedLink = Arc::new(Mutex::new((router.link(), router.phone_id().map(str::to_string))));
     let telemetry_link = save_link.clone();
     thread::spawn(move || report_save_progress(telemetry_cfg, telemetry_link, telemetry_pin, telemetry_progress));
-    let dest_dir = cfg.shared_root.read().unwrap().clone();
+    if !still_bound() { return changed(writer); }
     let mut saved_count = 0usize;
     let mut total_bytes = 0u64;
 
@@ -2862,6 +2870,10 @@ fn handle_save_from_iphone(
             }
         }
 
+        if !still_bound() || cfg.phone_tunnels.key_withdrawn(pin) {
+            let _ = fs::remove_file(&stage_path);
+            return changed(writer);
+        }
         let final_path = unique_dest_path(&dest_dir, &item.safe_filename());
         if let Err(e) = crate::pc_files::publish_new(&stage_path, &final_path) {
             let _ = fs::remove_file(&stage_path);
@@ -4940,8 +4952,10 @@ fn start_zip_from_iphone(
     cfg: &Arc<UsbBridgeConfig>,
     status: &Arc<RwLock<UsbStatusSnapshot>>,
     pin: String,
-    jobs: &crate::jobs::SharedJobs,
+    ui: &Arc<UiSession>,
+    binding: Option<String>,
 ) -> crate::pc_files::Reply {
+    let jobs = &ui.jobs;
     let Some(link) = current_connected_device(status) else { return not_connected() };
     let text = String::from_utf8_lossy(body).into_owned();
     let items = match parse_pull_items(&text) {
@@ -4959,16 +4973,30 @@ fn start_zip_from_iphone(
     let job = jobs.start("zip", &format!("Saving {} from your iPhone as {}", if items.len() == 1 { "1 item".to_string() } else { format!("{} items", items.len()) }, fname));
     let id = job.id.clone();
     let cfg = cfg.clone();
+    let ui = ui.clone();
+    let status = status.clone();
     thread::spawn(move || {
         job.set_totals(items.len(), 0);
-        let stage = dir.join(format!(".NX-{}.part", generate_hex_id().unwrap_or_default()));
+        let check_access = || {
+            job.checkpoint().map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "Cancelled"))?;
+            if cfg.phone_tunnels.key_withdrawn(&pin) ||
+                binding.as_deref().is_some_and(|id| id.is_empty() || id != browse_id(&ui, &cfg, &status)) {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, ACCESS_ENDED));
+            }
+            Ok(())
+        };
+        let Ok(random) = generate_hex_id() else { job.finish_err("Could not start the ZIP."); return };
+        let stage = dir.join(format!(".NX-{random}.part"));
+        let mut owned = false;
         let res = (|| -> io::Result<usize> {
-            let file = io::BufWriter::with_capacity(1 << 20, fs::File::create(&stage)?);
+            check_access()?;
+            let file = io::BufWriter::with_capacity(1 << 20, fs::File::create_new(&stage)?);
+            owned = true;
             let mut zip = crate::pc_files::ZipWriter::new(file);
             let mut used: HashMap<String, usize> = HashMap::new();
             let mut done = 0;
             for (i, item) in items.iter().enumerate() {
-                job.checkpoint().map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "Cancelled"))?;
+                check_access()?;
                 let mut name = item.safe_filename();
                 let n = used.entry(name.to_lowercase()).or_insert(0);
                 *n += 1;
@@ -5004,13 +5032,14 @@ fn start_zip_from_iphone(
             }
             let file = zip.finish()?;
             file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+            check_access()?;
             crate::pc_files::publish_new(&stage, &dest)?;
             Ok(done)
         })();
         match res {
             Ok(n) => job.finish_ok(format!("{{\"files\":{n},\"path\":{}}}", json_escape(&strip_verbatim_prefix(&dest)))),
             Err(e) => {
-                let _ = fs::remove_file(&stage);
+                if owned { let _ = fs::remove_file(&stage); }
                 if job.cancelled() { job.finish_cancelled() } else { job.finish_err(&format!("Couldn't save the ZIP: {e}")) }
             }
         }
@@ -6623,6 +6652,11 @@ mod tests {
 
         // Verify /_nx_ui/save-from-iphone pulls file directly to PC disk & preserves existing files.
         let pull_json = br#"{"items":[{"kind":"file","root":"app_files","path":"/a.bin","name":"pulled.bin"}]}"#;
+        for path in ["/_nx_ui/save-from-iphone", "/_nx_ui/zip-from-iphone"] {
+            let (code, _) = http_call(ui_addr, "POST", path, &[session, ("X-NX-Browse", "stale")], pull_json);
+            assert_eq!(code, 409);
+            assert!(!dir.join("pulled.bin").exists());
+        }
         let (code, _) = http_call(ui_addr, "POST", "/_nx_ui/save-from-iphone", &[session], pull_json);
         assert_eq!(code, 200);
         assert_eq!(fs::read(dir.join("pulled.bin")).unwrap(), sample_payload);

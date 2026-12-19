@@ -36,7 +36,7 @@ async function api(path, opt = {}) {
   else if (opt.body !== undefined) { init.body = opt.body; if (opt.type) init.headers["Content-Type"] = opt.type; }
   if (opt.signal) init.signal = opt.signal;
   if (opt.headers) Object.assign(init.headers, opt.headers);
-  if ((path.startsWith("/api/iphone/") || path.startsWith("/_nx_ui/iphone-") || path.startsWith("/_nx_ui/save-from-iphone")) && ST?.browse_id)
+  if ((path.startsWith("/api/iphone/") || path.startsWith("/_nx_ui/iphone-") || path.startsWith("/_nx_ui/save-from-iphone") || path === "/_nx_ui/zip-from-iphone") && ST?.browse_id)
     init.headers["X-NX-Browse"] = ST.browse_id;
   let r;
   try { r = await fetch(path, init); } catch (e) { if (e.name === "AbortError") throw e; throw new ApiError(0, "The Companion engine isn't answering."); }
@@ -418,7 +418,9 @@ async function pollStatus() {
   const resume = resumeRead; resumeRead = false;
   if (changed) {
     // A remembered path belongs to the previous grant.
-    delete UIS.files; delete UIS.photos; resetPhone();
+    delete UIS.files; delete UIS.photos;
+    phAlbum.innerHTML = ""; phSearch.value = ""; fiSearch.value = "";
+    resetPhone();
   }
   const present = st.usb_state === "connected";
   if (first) {
@@ -614,7 +616,7 @@ function ingest(list, reported = new Set()) {
   }
   // keep at most five rows
   const rows = [...TRM.values()].filter(r => !r.gone);
-  rows.filter(r => !ACTIVE.has(r.t.state)).slice(0, Math.max(0, rows.length - 5)).forEach(trRemove);
+  rows.filter(r => r.ended).slice(0, Math.max(0, rows.length - 5)).forEach(trRemove);
   trCountText(); quietPoll = false;
   const running = [...TRM.values()].find(r => !r.gone && ACTIVE.has(r.t.state));
   pillTransfer(running ? running.t : null);
@@ -1456,6 +1458,7 @@ async function loadAlbums() {
 async function loadPhotos(reset) {
   if (!phoneOk()) return;
   if (reset) {
+    if (vItem) closeViewer();
     if (PH.ctrl) PH.ctrl.abort(); PH.seq++; phLast = -1; PH.items = []; PH.offset = 0; PH.more = true; PH.loading = false; PH.sel.clear();
     PHT.stop(); phGrid.innerHTML = ""; phEmpty.hidden = true; phScroll.scrollTop = 0; phSelUI();
   }
@@ -1528,7 +1531,7 @@ function stopViewerLoads() { if (vAbort) { vAbort.abort(); vAbort = null; } }
 function openViewer(it, fileItem) {
   if (!it && !fileItem) return; stopViewerLoads();
   viewerGeneration++;
-  viewerContext = {epoch:FI.epoch, root:FI.root, scope:FI.scope, seq:it ? PH.seq : FI.seq};
+  viewerContext = {binding:ST?.browse_id, epoch:FI.epoch, root:FI.root, scope:FI.scope, seq:it ? PH.seq : FI.seq};
   // Build 75 review (MED-08): a close still finishing must not hide this viewer or drop its picture.
   if (vCloseT) { clearTimeout(vCloseT); vCloseT = 0; }
   vItem = it || null; vFiles = fileItem || null;
@@ -1668,7 +1671,7 @@ document.addEventListener("keydown", e => {
 });
 function viewerCurrent() {
   const c = viewerContext;
-  return c && phoneOk() && c.epoch === FI.epoch && (vItem ? c.seq === PH.seq && PH.items.includes(vItem) :
+  return c && phoneOk() && c.binding === ST?.browse_id && c.epoch === FI.epoch && (vItem ? c.seq === PH.seq && PH.items.includes(vItem) :
     vFiles && FI.ready && c.seq === FI.seq && c.root === FI.root && c.scope === FI.scope && FI.view.includes(vFiles.entry));
 }
 $("#vSave").onclick = () => { if (!viewerCurrent()) { closeViewer(); return; } if (vItem) savePhotos([vItem]); else if (vFiles) saveFiles([vFiles.entry]); };
@@ -1697,7 +1700,11 @@ async function pickFolder(title) {
 function zipName(kind) { const d = new Date(); const p = n => String(n).padStart(2, "0"); return `iPhone ${kind} ${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}.${p(d.getMinutes())}.zip`; }
 async function zipToPc(items, kind) {
   if (!items.length) return;
+  const epoch = FI.epoch, binding = ST?.browse_id, seq = kind === "files" ? FI.seq : PH.seq;
   const dir = await pickFolder("Save the ZIP in"); if (!dir) return;
+  if (!phoneOk() || FI.epoch !== epoch || binding !== ST?.browse_id || seq !== (kind === "files" ? FI.seq : PH.seq)) {
+    toast("warn", "The iPhone selection changed. Refresh and select the items again."); return;
+  }
   await startJob("/_nx_ui/zip-from-iphone", { items, dest: child(dir, zipName(kind)) }, "Couldn't make the ZIP");
 }
 phZip.onclick = () => zipToPc(selPhotos().map(photoItem), "photos");
@@ -1719,6 +1726,7 @@ const fiParent = p => { const s = p.replace(/\/+$/, ""); const i = s.lastIndexOf
 const fiEntry = e => ({ scope: e.scope || FI.scope, version: e.version || "", name: e.name, path: e.path, dir: !!e.is_dir, size: e.size, mtime: e.mtime, note: e.note, phone: true });
 const VIEW_IMG = new Set(["jpg", "jpeg", "png", "gif", "webp", "bmp"]), VIEW_VID = new Set(["mp4", "m4v", "mov", "webm"]);
 function fiInvalidate() {
+  if (vFiles) closeViewer();
   FI.ready = false; FI.scope = ""; FI.items = []; FI.view = []; FI.seq++;
   fiList.innerHTML = ""; fiSelUI();
 }
@@ -1730,10 +1738,10 @@ function fiTarget() {
 }
 async function loadRoots() {
   fiInvalidate();
-  const epoch = FI.epoch;
+  const epoch = FI.epoch, seq = FI.seq;
   try {
     const r = await api(phone("/_nx_usb/roots"));
-    if (epoch !== FI.epoch) return false;
+    if (epoch !== FI.epoch || seq !== FI.seq) return false;
     FI.roots = (r.roots || []).filter(x => !x.is_photos);
     const keep = FI.root || (UIS.files && UIS.files.root) || "";
     fiRoot.innerHTML = FI.roots.map(x => `<option value="${esc(x.id)}">${esc(x.title)}</option>`).join("");
@@ -1741,7 +1749,7 @@ async function loadRoots() {
     fiRoot.value = FI.root;
     if (!FI.roots.length) { fiList.innerHTML = '<div class="empty">No folders are shared from the iPhone. Turn on file sharing in NewExplorer on your iPhone.</div>'; }
     return FI.roots.length > 0;
-  } catch (e) { if (epoch === FI.epoch) phoneFail(e, "Couldn't load the iPhone folders"); return false; }
+  } catch (e) { if (epoch === FI.epoch && seq === FI.seq) phoneFail(e, "Couldn't load the iPhone folders"); return false; }
 }
 function fiCrumbsHTML() {
   const rt = FI.roots.find(x => x.id === FI.root); const parts = FI.path.split("/").filter(Boolean);
@@ -2339,7 +2347,7 @@ $("#abOpen", sp).addEventListener("click", async () => {
 
 /* ================= START ================= */
 function resetPhone() {
-  if (vItem || vFiles) closeViewer();
+  if (vItem || vFiles) { closeViewer(); vBody.replaceChildren(); dropBlob(); viewer.hidden = true; }
   stopPhotoLoads(); PH.loading = PH.more = false; phLast = -1;
   // A fresh connection may be a different iPhone or a changed library: start Photos and Files over.
   if (PH.ctrl) PH.ctrl.abort(); PH.albums = []; PH.items = []; PH.sel.clear(); PH.seq++; phGrid.innerHTML = ""; phSelUI();
