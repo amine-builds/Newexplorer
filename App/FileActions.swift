@@ -9,29 +9,135 @@ enum FileAction {
     case delete([Entry])
 }
 
-// Capture once while offering Undo. A new object at the same name is never a substitute.
+// Delete captures before the dialog. Rename only needs the identity of the item itself.
 struct PendingLocalAction {
     let revisions: [String: LocalRevision]
     let undoRename: Bool
+    let deleting: Bool
 
-    init(_ entries: [Entry], in folder: URL, undoRename: Bool = false) throws {
+    init(_ entries: [Entry], in folder: URL, undoRename: Bool = false, deleting: Bool = false) throws {
         var result: [String: LocalRevision] = [:]
         for entry in entries {
             let name = try safeName(entry.name)
             guard result[name] == nil else { throw LocalRevision.refused }
-            result[name] = try LocalRevision.read(folder.appendingPathComponent(name), deep: false)
+            let url = folder.appendingPathComponent(name)
+            let revision = try LocalRevision.read(url, deep: deleting, deleting: deleting)
+            if deleting {
+                let values = try url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey])
+                guard values.isDirectory == entry.isFolder,
+                      entry.isFolder || entry.bytes == nil || entry.bytes == values.fileSize.map(Int64.init),
+                      entry.date == nil || entry.date == values.contentModificationDate else { throw LocalRevision.refused }
+            }
+            result[name] = revision
         }
         self.revisions = result
         self.undoRename = undoRename
+        self.deleting = deleting
     }
 
     func check(_ url: URL) throws {
-        let actual = try LocalRevision.read(url, deep: false)
+        let actual = try LocalRevision.read(url, deep: deleting, deleting: deleting)
         guard let expected = revisions[url.lastPathComponent], actual == expected else { throw LocalRevision.refused }
     }
 }
 
+// A single immutable selection flows from every Delete entry point to the Undo expiry.
+@MainActor
+struct DeleteSelection {
+    let items: [Entry]
+    let location: Location
+    private let context: UUID
+    private let local: (FolderGrant, URL)?
+
+    init(_ items: [Entry], in pane: Pane) throws {
+        guard !items.isEmpty, !pane.busy, pane.found == nil, Set(items.map(\.id)).count == items.count else { throw Self.refused }
+        self.items = items
+        location = pane.location
+        context = pane.deleteContext
+        switch location {
+        case let .folder(grant, url): local = (grant, url)
+        case let .place(place):
+            guard let grant = Places.shared.root(place), items.allSatisfy({ $0.placeRole == .rootItem }) else { throw Self.refused }
+            local = (grant, grant.url)
+        case .photos, .share, .sftp, .webdav: local = nil
+        case .selectedFiles, .archive: throw Self.refused
+        }
+    }
+
+    static var refused: ExplorerError {
+        ExplorerError("The selection changed or could not be verified. Refresh and select the items again.")
+    }
+
+    var isRemote: Bool {
+        switch location { case .share, .sftp, .webdav: return true; default: return false }
+    }
+
+    func validate(_ pane: Pane) throws {
+        guard !pane.busy, pane.deleteContext == context, pane.found == nil else { throw Self.refused }
+        let ids = Set(items.map(\.id))
+        let shown = Dictionary(grouping: pane.rows.filter { ids.contains($0.id) }, by: \.id)
+        for item in items {
+            guard let matches = shown[item.id], matches.count == 1, let row = matches.first,
+                  row.name == item.name, row.isFolder == item.isFolder, row.date == item.date,
+                  row.bytes == item.bytes, row.placeRole == item.placeRole else { throw Self.refused }
+        }
+        if case let .place(place) = location, Places.shared.root(place) !== local?.0 { throw Self.refused }
+    }
+
+    func prepare(in pane: Pane) async throws -> DeleteConfirmation {
+        try validate(pane)
+        let revision = try await snapshot()
+        try validate(pane)
+        return DeleteConfirmation(selection: self, pending: revision)
+    }
+
+    fileprivate func snapshot() async throws -> PendingLocalAction? {
+        guard let (grant, folder) = local else { return nil }
+        let entries = items
+        return try await Task.detached(priority: .userInitiated) {
+            try withExtendedLifetime(grant) {
+                try Files.read(folder) { parent in
+                    try PendingLocalAction(entries, in: parent, deleting: true)
+                }
+            }
+        }.value
+    }
+}
+
+@MainActor
+struct DeleteConfirmation {
+    let selection: DeleteSelection
+    let pending: PendingLocalAction?
+
+    var title: String {
+        let items = selection.items
+        return items.count == 1 ? "Delete “\(items[0].name)”?" : "Delete \(items.count) selected items?"
+    }
+    var fromPhotos: Bool { if case .photos = selection.location { return true }; return false }
+
+    func confirm(in pane: Pane) async throws {
+        try selection.validate(pane)
+        let current = try await selection.snapshot()
+        try selection.validate(pane)
+        guard current?.revisions == pending?.revisions else { throw DeleteSelection.refused }
+    }
+
+    // Remote deletes have no conditional queue operation. Refuse a busy line instead of waiting on it.
+    static func requireIdle(busy: Bool, waiting: Int) throws {
+        guard !busy, waiting == 0 else { throw ExplorerError("Another operation is pending. Refresh and confirm Delete again when it finishes.") }
+    }
+}
+
 enum FileActions {
+    static func checkRemoteDelete(_ selected: [Entry], against current: [Entry]) throws {
+        let rows = Dictionary(grouping: current, by: \.name)
+        for entry in selected {
+            guard let matches = rows[entry.name], matches.count == 1, let row = matches.first,
+                  row.isFolder == entry.isFolder, row.id == entry.id,
+                  row.bytes == entry.bytes, row.date == entry.date else { throw LocalRevision.refused }
+        }
+    }
+
     // Returns a note when part of the action was skipped.
     @discardableResult
     static func perform(_ action: FileAction, at location: Location, pending: PendingLocalAction? = nil) async throws -> String? {
@@ -99,6 +205,7 @@ enum FileActions {
                 try await renameOnShare(entry, to: name, siblings: siblings,
                                         remote: SMBDirectory(server: server, path: path), in: ShareFolder(server, path))
             case let .delete(entries):
+                try checkRemoteDelete(entries, against: await server.entries(path))
                 for entry in entries { try await server.backend.removeItem(atPath: server.child(path, try safeName(entry.name))) }
             }
             return nil
@@ -125,6 +232,7 @@ enum FileActions {
                 guard !siblings.contains(cleanNew) else { throw ExplorerError("That name already exists.") }
                 try await session.rename(at: session.child(path, cleanOld), to: session.child(path, cleanNew))
             case let .delete(entries):
+                try checkRemoteDelete(entries, against: await session.entries(path))
                 for entry in entries {
                     try await session.removeRecursive(atPath: session.child(path, try safeName(entry.name)), isFolder: entry.isFolder)
                 }
@@ -156,6 +264,7 @@ enum FileActions {
                 }
                 try await session.rename(at: session.child(path, cleanOld), to: session.child(path, cleanNew), overwrite: false)
             case let .delete(entries):
+                try checkRemoteDelete(entries, against: await session.entries(path))
                 for entry in entries {
                     try await session.remove(atPath: session.child(path, try safeName(entry.name)))
                 }

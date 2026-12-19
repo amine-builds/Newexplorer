@@ -423,3 +423,97 @@ extension SelectionMenuTests {
         XCTAssertFalse(Pane.sameRestoreGrant(record, revoked))
     }
 }
+
+extension SelectionMenuTests {
+    @MainActor func testDeleteDialogBindsSwipeMenuAndToolbarBeforeReplacementOrNavigation() async throws {
+        let root = try Files.workspace(), other = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: root); try? Files.fm.removeItem(at: other) }
+        let a = root.appendingPathComponent("a"), b = root.appendingPathComponent("b")
+        let elsewhere = other.appendingPathComponent("a")
+        try Data([8]).write(to: elsewhere)
+        try Data([7]).write(to: b)
+        let pane = makePane()
+        for mode in ["swipe", "menu", "toolbar", "navigation"] {
+            try Data([1]).write(to: a)
+            pane.location = .local(root)
+            pane.rows = try Directory.localEntries(root)
+            pane.setSelecting(true)
+            pane.marked = ["a", "b"]
+            let row = try XCTUnwrap(pane.rows.first { $0.name == "a" })
+            let rows = mode == "menu" ? pane.selectionMenuPlan(for: row).deleteTargets :
+                pane.deleteTargets(forContextRow: mode == "toolbar" ? nil : row)
+            let dialog = try await DeleteSelection(rows, in: pane).prepare(in: pane)
+            XCTAssertEqual(dialog.selection.items.count, mode == "menu" || mode == "toolbar" ? 2 : 1)
+            if mode == "navigation" {
+                pane.location = .local(other)
+                pane.rows = try Directory.localEntries(other)
+            } else { try Data([2]).write(to: a, options: .atomic) }
+            var active: UndoOffer?
+            do {
+                try await dialog.confirm(in: pane)
+                active = dialog.offer(in: [pane]) { _, _, _, _ in XCTFail("Expired refused delete") }
+                XCTFail("Accepted changed dialog in \(mode)")
+            } catch {}
+            UndoOffer.take(&active)?.expire()
+            XCTAssertEqual(try Data(contentsOf: a), Data([mode == "navigation" ? 1 : 2]))
+            XCTAssertEqual(try Data(contentsOf: b), Data([7]))
+            XCTAssertEqual(try Data(contentsOf: elsewhere), Data([8]))
+        }
+    }
+
+    @MainActor func testConfirmedDeleteExpiryUsesOriginalBatchForTimerBackgroundAndSecondAction() async throws {
+        for mode in ["timer", "background", "second", "queued", "nested"] {
+            let root = try Files.workspace()
+            defer { try? Files.fm.removeItem(at: root) }
+            let a = root.appendingPathComponent("a"), b = root.appendingPathComponent("b")
+            let nested = root.appendingPathComponent("tree/sub"), leaf = nested.appendingPathComponent("leaf")
+            try Data([1]).write(to: a)
+            try Data([2]).write(to: b)
+            try Files.fm.createDirectory(at: nested, withIntermediateDirectories: true)
+            try Data([3]).write(to: leaf)
+            let pane = makePane()
+            pane.location = .local(root)
+            pane.rows = try Directory.localEntries(root).sorted { $0.name < $1.name }
+            let dialog = try await DeleteSelection(pane.rows, in: pane).prepare(in: pane)
+            try await dialog.confirm(in: pane)
+            var submitted: (FileAction, Location, PendingLocalAction?, @MainActor () -> Void)?
+            var active: UndoOffer? = dialog.offer(in: [pane]) { submitted = ($0, $1, $2, $3) }
+            let first = try XCTUnwrap(active?.id)
+            if mode == "nested" {
+                let date = try leaf.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+                try Data([4]).write(to: leaf)
+                try Files.fm.setAttributes([.modificationDate: try XCTUnwrap(date)], ofItemAtPath: leaf.path)
+            } else if mode == "background" || mode == "second" { try Data([5]).write(to: b, options: .atomic) }
+            UndoOffer.take(&active, matching: mode == "timer" ? first : nil)?.expire()
+            if mode == "second" {
+                active = UndoOffer(text: "New", undo: {})
+                XCTAssertNil(UndoOffer.take(&active, matching: first))
+                XCTAssertNotNil(active)
+            }
+            if mode == "queued" { try Data([5]).write(to: b, options: .atomic) }
+            let (action, location, pending, restore) = try XCTUnwrap(submitted)
+            defer { restore() }
+            do {
+                try await FileActions.perform(action, at: location, pending: pending)
+                XCTAssertEqual(mode, "timer")
+            } catch { XCTAssertNotEqual(mode, "timer") }
+            if mode == "timer" {
+                XCTAssertTrue(try Files.fm.contentsOfDirectory(atPath: root.path).isEmpty)
+            } else {
+                XCTAssertEqual(try Data(contentsOf: a), Data([1]))
+                XCTAssertEqual(try Data(contentsOf: b), Data([mode == "nested" ? 2 : 5]))
+                XCTAssertEqual(try Data(contentsOf: leaf), Data([mode == "nested" ? 4 : 3]))
+            }
+        }
+    }
+
+    @MainActor func testRemoteDeleteNeverQueuesOrAcceptsChangedListing() throws {
+        XCTAssertThrowsError(try DeleteConfirmation.requireIdle(busy: true, waiting: 0))
+        XCTAssertThrowsError(try DeleteConfirmation.requireIdle(busy: false, waiting: 1))
+        XCTAssertNoThrow(try DeleteConfirmation.requireIdle(busy: false, waiting: 0))
+        let row = file("same")
+        XCTAssertThrowsError(try FileActions.checkRemoteDelete([row], against: [file("same", bytes: 42)]))
+        XCTAssertThrowsError(try FileActions.checkRemoteDelete([row], against: [row, row]))
+        XCTAssertNoThrow(try FileActions.checkRemoteDelete([row], against: [row]))
+    }
+}

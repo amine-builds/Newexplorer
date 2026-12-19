@@ -49,7 +49,8 @@ struct SelectionMenuPlan {
 
 @MainActor
 final class Pane: ObservableObject {
-    @Published var location: Location { didSet { updateCompanionPing() } }
+    private(set) var deleteContext = UUID()
+    @Published var location: Location { didSet { deleteContext = UUID(); updateCompanionPing() } }
     private var companionPing: Task<Void, Never>?
     private weak var pingedSession: WebDAVSession?
     /// While this pane shows a PC running NewExplorer Companion over Wi-Fi, tells it about every
@@ -1459,7 +1460,8 @@ struct ExplorerView: View {
                         createFile: { createAndEditTextFile($0, pane: model) },
                         editText: { openTextEditor($0, at: $1) },
                         exportSCAD: { exportSCAD($0, format: $1, pane: model) },
-                        action: { edit($0, pane: model) })
+                        action: { edit($0, pane: model) },
+                        confirmDelete: { confirmDelete($0, in: model) })
     }
 
     private func executeBatchRename(_ changes: [(entry: Entry, target: String)], in location: Location, pane: Pane?) {
@@ -1624,8 +1626,9 @@ struct ExplorerView: View {
     private func edit(_ action: FileAction, pane: Pane) {
         let location = pane.location
         switch action {
-        case let .delete(items):
-            stageDelete(items, at: location)
+        case .delete:
+            // Never accept bare names from a dialog. Only confirmDelete has the original binding.
+            notice = DeleteSelection.refused.localizedDescription
         case let .rename(entry, name):
             guard let folder = localFolder(location) else {
                 // Remote rename has no conditional inverse. Never offer a name-only undo.
@@ -1651,11 +1654,22 @@ struct ExplorerView: View {
         }
     }
     // Runs a file action at a fixed location, after any action already running, then reloads the panes showing it.
-    private func run(_ action: FileAction, at location: Location, pending: PendingLocalAction? = nil, then finished: (@MainActor (Bool) -> Void)? = nil) {
+    private func run(_ action: FileAction, at location: Location, pending: PendingLocalAction? = nil, requireIdle: Bool = false, then finished: (@MainActor (Bool) -> Void)? = nil) {
         let shelfID = shelf?.id
+        if requireIdle {
+            do { try DeleteConfirmation.requireIdle(busy: working, waiting: actionLine.waiting) }
+            catch {
+                notice = error.localizedDescription
+                Task { await reloadPanes(showing: [location]) }
+                return
+            }
+            working = true // Reserve synchronously, before another action can take the line.
+        }
         Task {
-            await actionLine.turn { working }
-            working = true
+            if !requireIdle {
+                await actionLine.turn { working }
+                working = true
+            }
             transferStatus = nil
             defer {
                 working = false
@@ -1673,39 +1687,38 @@ struct ExplorerView: View {
             finished?(done)
         }
     }
-    // A delete waits a few seconds with Undo offered; its rows are hidden meanwhile. It's done at once when
-    // another undo is offered or the app goes to the background.
-    private func stageDelete(_ items: [Entry], at location: Location) {
-        guard !items.isEmpty else { return }
-        let pending: PendingLocalAction?
-        if let folder = localFolder(location) {
-            do { pending = try PendingLocalAction(items, in: folder) }
-            catch { notice = LocalRevision.refused.localizedDescription; return }
-        } else if case .photos = location {
-            pending = nil // PHAsset identifiers survive changes of name.
-        } else {
-            // No durable local identity. Do not schedule a delayed, name-only mutation.
-            if case .place = location { notice = LocalRevision.refused.localizedDescription; return }
-            run(.delete(items), at: location)
+    private func confirmDelete(_ request: DeleteConfirmation, in pane: Pane) {
+        if request.selection.isRemote {
+            do {
+                try request.selection.validate(pane)
+                guard scenePhase == .active else { throw DeleteSelection.refused }
+                run(.delete(request.selection.items), at: request.selection.location, requireIdle: true)
+            } catch {
+                notice = error.localizedDescription
+                Task { await reloadPanes(showing: [request.selection.location]) }
+            }
             return
         }
-        let ids = Set(items.map(\.id))
+        Task {
+            do {
+                try await request.confirm(in: pane)
+                guard scenePhase == .active else { throw DeleteSelection.refused }
+                stageDelete(request)
+            } catch {
+                notice = error is ExplorerError ? error.localizedDescription : DeleteSelection.refused.localizedDescription
+                await reloadPanes(showing: [request.selection.location])
+            }
+        }
+    }
+
+    private func stageDelete(_ request: DeleteConfirmation) {
         let panes = [first, second] + tabs.entries.map(\.pane)
-        for pane in panes { pane.hidePending(ids, at: location) }
-        let text = items.count == 1 ? "Deleting “\(items[0].name)”" : "Deleting \(items.count) items"
-        offerUndo(UndoOffer(text: text, symbol: "trash",
-                            undo: { for pane in panes { pane.showPending(ids, at: location) } },
-                            expire: {
-                                run(.delete(items), at: location, pending: pending) { _ in
-                                    for pane in panes { pane.showPending(ids, at: location) }
-                                }
-                            }))
+        offerUndo(request.offer(in: panes) { action, location, pending, restore in
+            run(action, at: location, pending: pending) { _ in restore() }
+        })
     }
     private func offerUndo(_ offer: UndoOffer) {
-        if let previous = undoOffer {
-            undoOffer = nil
-            previous.expire()
-        }
+        expireUndo()
         undoOffer = offer
         Task {
             try? await Task.sleep(nanoseconds: UInt64(UndoOffer.seconds * 1_000_000_000))
@@ -1713,9 +1726,7 @@ struct ExplorerView: View {
         }
     }
     private func expireUndo(_ id: UUID? = nil) {
-        guard let offer = undoOffer, id == nil || offer.id == id else { return }
-        undoOffer = nil
-        offer.expire()
+        UndoOffer.take(&undoOffer, matching: id)?.expire()
     }
     private func undo(_ offer: UndoOffer) {
         guard undoOffer?.id == offer.id else { return }
@@ -1951,6 +1962,25 @@ struct UndoOffer: Identifiable {
     var symbol = "arrow.uturn.backward"
     let undo: @MainActor () -> Void
     var expire: @MainActor () -> Void = {}
+
+    static func take(_ active: inout Self?, matching id: UUID? = nil) -> Self? {
+        guard let offer = active, id == nil || offer.id == id else { return nil }
+        active = nil
+        return offer
+    }
+}
+
+extension DeleteConfirmation {
+    func offer(in panes: [Pane], submit: @escaping @MainActor
+               (FileAction, Location, PendingLocalAction?, @escaping @MainActor () -> Void) -> Void) -> UndoOffer {
+        let items = selection.items, location = selection.location
+        let ids = Set(items.map(\.id))
+        for pane in panes { pane.hidePending(ids, at: location) }
+        let restore: @MainActor () -> Void = { for pane in panes { pane.showPending(ids, at: location) } }
+        let text = items.count == 1 ? "Deleting “\(items[0].name)”" : "Deleting \(items.count) items"
+        return UndoOffer(text: text, symbol: "trash", undo: restore,
+                         expire: { submit(.delete(items), location, pending, restore) })
+    }
 }
 
 struct UndoBar: View {
@@ -2034,6 +2064,7 @@ struct PaneView: View {
     let editText: (Entry, Location) -> Void
     let exportSCAD: (Entry, SCADExportFormat) -> Void
     let action: (FileAction) -> Void
+    let confirmDelete: (DeleteConfirmation) -> Void
     @ObservedObject var favorites = FavoriteLocations.shared
     @ObservedObject var recents = RecentFiles.shared
     @ObservedObject var layouts = PaneLayouts.shared
@@ -2065,7 +2096,28 @@ struct PaneView: View {
     @State private var naming = false
     @State private var creatingFile = false
     @State private var newFileName = ""
-    @State private var deleteTargets: [Entry] = []
+    @State private var deletion: DeleteConfirmation?
+    @State private var preparingDelete: UUID?
+
+    private func requestDelete(_ rows: [Entry]) {
+        guard preparingDelete == nil, deletion == nil else { return }
+        let ticket = UUID()
+        preparingDelete = ticket
+        let selection = try? DeleteSelection(rows, in: pane)
+        Task {
+            defer { if preparingDelete == ticket { preparingDelete = nil } }
+            do {
+                guard let selection else { throw DeleteSelection.refused }
+                let request = try await selection.prepare(in: pane)
+                guard preparingDelete == ticket, scenePhase == .active else { return }
+                deletion = request
+            } catch {
+                guard preparingDelete == ticket else { return }
+                pane.info = DeleteSelection.refused.localizedDescription
+                await pane.reload()
+            }
+        }
+    }
     @State private var downloading: String?
     @State private var highlightedRowID: String?
     @State private var highlightTask: Task<Void, Never>?
@@ -2494,7 +2546,7 @@ struct PaneView: View {
                         }
                     }
                     Button("Delete selected…", systemImage: "trash", role: .destructive) {
-                        deleteTargets = pane.deleteTargets(forContextRow: nil)
+                        requestDelete(pane.deleteTargets(forContextRow: nil))
                     }.disabled(selectedRows.isEmpty || pane.location.isFileSelection || archiveLocation || pane.found != nil)
                     if local || currentPlace != nil {
                         Button("Find duplicates and empty folders", systemImage: "magnifyingglass") { scan() }
@@ -2703,6 +2755,7 @@ struct PaneView: View {
             dropTargeted = targeted
         }
         .onChange(of: scenePhase) { _, phase in
+            if phase == .background { preparingDelete = nil; deletion = nil }
             guard phase == .active, photoLocation, !pane.busy,
                   pane.message != nil || pane.rows.isEmpty else { return }
             Task { await pane.refresh() }
@@ -2753,18 +2806,14 @@ struct PaneView: View {
             if currentPlace != nil { Task { await pane.reload() } }
         }
         .confirmationDialog(
-            deleteTargets.count == 1 ? "Delete “\(deleteTargets[0].name)”?" : "Delete \(deleteTargets.count) selected items?",
-            isPresented: Binding(get: { !deleteTargets.isEmpty }, set: { if !$0 { deleteTargets = [] } }),
-            titleVisibility: .visible
-        ) {
-            Button("Delete", role: .destructive) {
-                let targets = deleteTargets
-                deleteTargets = []
-                action(.delete(targets))
-            }
-            Button("Cancel", role: .cancel) { deleteTargets = [] }
-        } message: {
-            Text(photoLocation ? "Deleting from Photos also deletes the items from iCloud Photos and synced devices. Photos controls recovery in Recently Deleted." : "Files and folders will be permanently removed from this location. Check your selection before continuing.")
+            deletion?.title ?? "Delete?",
+            isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }),
+            titleVisibility: .visible, presenting: deletion
+        ) { request in
+            Button("Delete", role: .destructive) { confirmDelete(request) }
+            Button("Cancel", role: .cancel) {}
+        } message: { request in
+            Text(request.fromPhotos ? "Deleting from Photos also deletes the items from iCloud Photos and synced devices. Photos controls recovery in Recently Deleted." : "Files and folders will be permanently removed from this location. Check your selection before continuing.")
         }
         .alert("Extract archive", isPresented: Binding(get: { decrypting != nil }, set: { if !$0 { decrypting = nil } }), presenting: decrypting) { row in
             SecureField("Password", text: $archivePassword)
@@ -2936,7 +2985,7 @@ struct PaneView: View {
     }
     @ViewBuilder private func swipeTrailing(_ row: Entry) -> some View {
         if home(row) == nil && !pane.location.isFileSelection && !archiveLocation && selectable(row) && (row.placeRole ?? .rootItem) == .rootItem {
-            Button { deleteTargets = pane.deleteTargets(forContextRow: row) } label: { Label("Delete", systemImage: "trash") }
+            Button { requestDelete(pane.deleteTargets(forContextRow: row)) } label: { Label("Delete", systemImage: "trash") }
                 .tint(.red)
         }
         if row.placeRole != .unavailable {
@@ -2996,7 +3045,7 @@ struct PaneView: View {
             Button(plan.shareTitle, systemImage: "square.and.arrow.up") { share(plan.items) }
                 .disabled(!plan.canShare || downloading != nil)
             Button(plan.deleteTitle, systemImage: "trash", role: .destructive) {
-                deleteTargets = plan.deleteTargets
+                requestDelete(plan.deleteTargets)
             }
             .disabled(!plan.canDelete)
         } else {
@@ -3041,7 +3090,7 @@ struct PaneView: View {
             }
             if plan.canDelete {
                 Button("Delete…", systemImage: "trash", role: .destructive) {
-                    deleteTargets = pane.deleteTargets(forContextRow: row)
+                    requestDelete(pane.deleteTargets(forContextRow: row))
                 }
             }
             if writesNext(to: row) {

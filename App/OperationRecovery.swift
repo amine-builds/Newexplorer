@@ -89,7 +89,7 @@ struct ItemIdentity: Codable, Equatable {
 
     /// Every item inside a folder, at any depth: relative path, kind, file number, size and date (to the
     /// nanosecond the file system keeps). Links are listed, never followed. Any change inside changes it.
-    static func contentsFingerprint(_ folder: URL) throws -> String {
+    static func contentsFingerprint(_ folder: URL, deleting: Bool = false) throws -> String {
         // Build 75: each line goes straight into the hash, so a large folder never holds every line in memory.
         // The bytes hashed are the same as Build 74's joined lines, so records written by Build 74 still match.
         var hasher = SHA256()
@@ -108,7 +108,13 @@ struct ItemIdentity: Codable, Equatable {
                 guard lstat(child.path, &info) == 0 else { throw ExplorerError("A file inside the folder could not be read.") }
                 let kind = info.st_mode & S_IFMT
                 let time = "\(info.st_mtimespec.tv_sec).\(info.st_mtimespec.tv_nsec)"
-                add("\(path)|\(kind)|\(info.st_ino)|\(info.st_size)|\(time)")
+                if deleting {
+                    // Delete consent also covers edits with restored mtimes. Preserve the journal's old format.
+                    guard info.st_ino != 0 else { throw LocalRevision.refused }
+                    add("\(path.utf8.count):\(path)|\(info.st_dev)|\(info.st_ino)|\(info.st_mode)|\(info.st_size)|\(time)|\(info.st_ctimespec.tv_sec).\(info.st_ctimespec.tv_nsec)")
+                } else {
+                    add("\(path)|\(kind)|\(info.st_ino)|\(info.st_size)|\(time)")
+                }
                 if kind == S_IFDIR { try walk(child, path, depth + 1) }
             }
         }
