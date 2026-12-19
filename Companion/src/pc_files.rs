@@ -1878,6 +1878,26 @@ mod tests {
     }
 
     #[test]
+    fn b77_paste_uses_the_explicit_source_and_destination() {
+        let d = tmpdir("tabs");
+        let jobs = new_jobs();
+        for (folder, bytes) in [("A", b"original".as_slice()), ("B", b"other")] {
+            fs::create_dir(d.join(folder)).unwrap();
+            fs::write(d.join(folder).join("same.png"), bytes).unwrap();
+        }
+        let dest = d.join("out");
+        fs::create_dir(&dest).unwrap();
+        let body = json!({"op":"copy","sources":[d.join("B/same.png")],"dest":dest}).to_string();
+        let reply = route(&head("POST", "/_nx_ui/pc/transfer", &[]), body.as_bytes(), &jobs);
+        let result = serde_json::from_slice::<Value>(&reply.body).unwrap();
+        assert_eq!(wait(&jobs, result["id"].as_str().unwrap())["state"], "done");
+        assert_eq!(fs::read(d.join("A/same.png")).unwrap(), b"original");
+        assert_eq!(fs::read(d.join("B/same.png")).unwrap(), b"other");
+        assert_eq!(fs::read(dest.join("same.png")).unwrap(), b"other");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
     fn copy_asks_about_clashes_and_move_empties_the_source() {
         let jobs = new_jobs();
         let d = tmpdir("copy");

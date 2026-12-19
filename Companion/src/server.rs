@@ -2389,10 +2389,36 @@ mod tests {
     use super::*;
     use crate::crypto::base64_encode;
 
+    struct TestListener {
+        stop: Arc<AtomicBool>,
+        addr: SocketAddr,
+        task: Option<thread::JoinHandle<io::Result<()>>>,
+    }
+
+    impl TestListener {
+        fn start(server: CompanionServer, mut addr: SocketAddr) -> Self {
+            if addr.ip().is_unspecified() { addr.set_ip([127, 0, 0, 1].into()); }
+            let stop = server.shutdown_handle();
+            let task = Some(thread::spawn(move || server.serve()));
+            Self { stop, addr, task }
+        }
+    }
+
+    impl Drop for TestListener {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            // serve blocks in accept. Wake it even after a failed assertion.
+            if TcpStream::connect_timeout(&self.addr, Duration::from_secs(1)).is_ok() {
+                let result = self.task.take().unwrap().join();
+                if !thread::panicking() { result.unwrap().unwrap(); }
+            }
+        }
+    }
+
     fn start_test_server(
         auth: AuthMode,
         fast_extensions: bool,
-    ) -> (PathBuf, SocketAddr, Arc<AtomicBool>) {
+    ) -> (PathBuf, SocketAddr, TestListener) {
         start_configured_server("127.0.0.1:0", auth, fast_extensions, true, None)
     }
 
@@ -2553,8 +2579,7 @@ mod tests {
         };
         let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap();
         let addr = server.local_addr();
-        let flag = server.shutdown_handle();
-        thread::spawn(move || { let _ = server.serve(); });
+        let listener = TestListener::start(server, addr);
 
         let (_, headers, _) = raw_request(addr, "OPTIONS", "/", &[], b"");
         assert!(headers.contains("preview"), "OPTIONS offers preview");
@@ -2592,7 +2617,7 @@ mod tests {
         assert_eq!((code, body.as_slice()), (200, &b"JPEG:2048:two!"[..]), "a changed file is never answered from the cache");
         assert_eq!(fs::read(root.join("photo.jpg")).unwrap(), b"two!", "the file itself is untouched");
 
-        flag.store(true, Ordering::SeqCst);
+        drop(listener);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2606,7 +2631,7 @@ mod tests {
         assert!(!headers.contains("preview"));
         let (code, _, _) = raw_request(addr, "GET", "/_nx/v1/preview?path=/p.jpg", &[], b"");
         assert_eq!(code, 404);
-        shutdown.store(true, Ordering::SeqCst);
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2716,7 +2741,7 @@ mod tests {
         fast_extensions: bool,
         lan_enabled: bool,
         self_update: Option<SelfUpdateTarget>,
-    ) -> (PathBuf, SocketAddr, Arc<AtomicBool>) {
+    ) -> (PathBuf, SocketAddr, TestListener) {
         start_server_with_tls(bind, auth, fast_extensions, lan_enabled, self_update, None)
     }
 
@@ -2727,7 +2752,7 @@ mod tests {
         lan_enabled: bool,
         self_update: Option<SelfUpdateTarget>,
         tls: Option<Arc<CompanionTls>>,
-    ) -> (PathBuf, SocketAddr, Arc<AtomicBool>) {
+    ) -> (PathBuf, SocketAddr, TestListener) {
         let dir = std::env::temp_dir().join(format!("nx-srv-{}", generate_hex_id().unwrap()));
         fs::create_dir_all(&dir).unwrap();
         let cfg = ServerConfig {
@@ -2749,11 +2774,8 @@ mod tests {
         };
         let server = CompanionServer::bind(bind, cfg).unwrap();
         let addr = server.local_addr();
-        let flag = server.shutdown_handle();
-        thread::spawn(move || {
-            let _ = server.serve();
-        });
-        (dir, addr, flag)
+        let listener = TestListener::start(server, addr);
+        (dir, addr, listener)
     }
 
     /// This machine's non-loopback IPv4 address, when it has one.
@@ -3012,7 +3034,7 @@ mod tests {
             let answer = tls_request(wifi, &fingerprint, request).unwrap();
             assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         }
-        shutdown.store(true, Ordering::SeqCst);
+        drop(shutdown);
         let _ = TcpStream::connect(local);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&tls_dir);
@@ -3038,7 +3060,7 @@ mod tests {
             let _ = s.read_to_end(&mut resp);
             assert!(resp.is_empty(), "a network peer must get no response when Wi-Fi sharing is off");
         }
-        shutdown.store(true, Ordering::SeqCst);
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3076,7 +3098,7 @@ mod tests {
             &exe,
         );
         assert_eq!(code, 404);
-        shutdown.store(true, Ordering::SeqCst);
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3162,7 +3184,7 @@ mod tests {
         assert_eq!(fs::read(&exe_path).unwrap(), newer);
         assert_eq!(fs::read(target.old_path()).unwrap(), b"running build");
 
-        shutdown.store(true, Ordering::SeqCst);
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&work);
     }
@@ -3202,8 +3224,7 @@ mod tests {
             assert_eq!((status, reply.len() - offset), (401, length));
             assert!(!root.join("denied").exists());
         }
-        shutdown.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(addr);
+        drop(shutdown);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -3212,6 +3233,15 @@ mod tests {
         let short = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc";
         let (_, offset, expected) = framed("GET", short).unwrap();
         assert_ne!(short.len() - offset, expected);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.write_all(short).unwrap();
+        peer.shutdown(Shutdown::Write).unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        let (_, start, len) = framed("GET", &response).unwrap();
+        assert_ne!(response.len() - start, len, "clean EOF cannot complete a short body");
         assert_eq!(framed("HEAD", short).unwrap().2, 0);
         assert!(framed("GET", &short[..20]).is_none());
         assert_eq!(framed("GET", b"HTTP/1.1 204 No Content\r\n\r\n").unwrap().2, 0);
@@ -3225,6 +3255,9 @@ mod tests {
         headers: &[(&str, &str)],
         body: &[u8],
     ) -> (u16, String, Vec<u8>) {
+        static REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let ordinal = REQUEST.fetch_add(1, Ordering::Relaxed);
+        let started = std::time::Instant::now();
         let mut s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut req = format!("{method} {target} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
@@ -3248,8 +3281,8 @@ mod tests {
         let route = if target.starts_with("/_nx/v1/preview") { "preview" }
             else if target.starts_with("/_nx/") { "api" } else { "dav" };
         assert!(closed.is_ok() && complete,
-            "B77 trace {method} {route} sent={} received={} frame={frame:?} complete={complete} error={:?}",
-            body.len(), resp.len(), closed.err().and_then(|e| e.raw_os_error()));
+            "B77 trace #{ordinal} {method} {route} ms={} sent={} received={} frame={frame:?} complete={complete} error={:?}",
+            started.elapsed().as_millis(), body.len(), resp.len(), closed.err().and_then(|e| e.raw_os_error()));
         let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let header_text = String::from_utf8_lossy(&resp[..split]).to_string();
         let status = header_text
@@ -3361,8 +3394,7 @@ mod tests {
         assert_eq!(code, 204);
         assert!(!dir.join("Projects").exists());
 
-        shutdown.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(addr);
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3454,8 +3486,7 @@ mod tests {
         assert_eq!(code, 200);
         assert!(String::from_utf8_lossy(&body).contains("\"files\":2"));
 
-        shutdown.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(addr);
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3470,8 +3501,7 @@ mod tests {
         let (code, _, _) = raw_request(addr, "GET", "/_nx/v1/caps", &[], b"");
         assert_eq!(code, 404);
 
-        shutdown.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(addr);
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3531,8 +3561,7 @@ mod tests {
         let mut extra = [0u8; 1];
         assert_eq!(reader.read(&mut extra).unwrap(), 0);
 
-        shutdown.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(addr);
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3579,8 +3608,7 @@ mod tests {
         assert_eq!(code, 200);
         let caps = header_value(&hdrs, "X-NewExplorer-Capabilities").unwrap();
         assert!(caps.split(',').any(|c| c.trim() == "dest-revision"), "{caps}");
-        shutdown.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(addr);
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3602,8 +3630,7 @@ mod tests {
             let v: serde_json::Value = serde_json::from_str(line).unwrap();
             assert_eq!(v["schema"], 72);
         }
-        shutdown.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(addr);
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3672,8 +3699,7 @@ mod tests {
         assert_eq!(code, 204);
         assert_eq!(fs::read(dir.join("test.txt")).unwrap(), b"newer");
 
-        shutdown.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(addr);
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3726,8 +3752,7 @@ mod tests {
         assert!(fs::read_dir(&dir).unwrap().flatten()
             .all(|e| !e.file_name().to_string_lossy().starts_with(".NX-up-")));
 
-        shutdown.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(addr);
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3754,8 +3779,7 @@ mod tests {
         assert_eq!(code, 409);
         assert_eq!(header_value(&hdrs, "X-NX-Refusal"), None);
 
-        shutdown.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(addr);
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3779,8 +3803,7 @@ mod tests {
         assert_eq!(code, 409);
         assert_eq!(header_value(&hdrs, "X-NX-Refusal").as_deref(), Some("root-changed"));
 
-        shutdown.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(addr);
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3845,14 +3868,13 @@ mod tests {
         assert_eq!(raw_request(addr, "GET", "/_nx/v1/bench/0123456789abcdef0123456789abcdef", &[auth], b"").0, 404);
         assert_eq!(fs::read(dir.join("secret.txt")).unwrap(), b"user file");
 
-        shutdown.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(addr);
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
     }
 
     /// Build 76 review (B76-03): a server with the Wi-Fi password `LANPASS`, HTTPS, the trust store in
     /// memory and "Allow other WebDAV apps (shared password)" as given.
-    fn start_gated_server(shared: bool) -> (PathBuf, SocketAddr, Arc<AtomicBool>, SharedPhoneTunnels, Arc<AtomicBool>, String, PathBuf) {
+    fn start_gated_server(shared: bool) -> (PathBuf, SocketAddr, TestListener, SharedPhoneTunnels, Arc<AtomicBool>, String, PathBuf) {
         let dir = std::env::temp_dir().join(format!("nx-gate-{}", generate_hex_id().unwrap()));
         fs::create_dir_all(&dir).unwrap();
         let tls_dir = std::env::temp_dir().join(format!("nx-gate-tls-{}", generate_hex_id().unwrap()));
@@ -3880,11 +3902,8 @@ mod tests {
         };
         let server = CompanionServer::bind("0.0.0.0:0", cfg).unwrap();
         let addr = SocketAddr::from(([127, 0, 0, 1], server.local_addr().port()));
-        let flag = server.shutdown_handle();
-        thread::spawn(move || {
-            let _ = server.serve();
-        });
-        (dir, addr, flag, tunnels, switch, fingerprint, tls_dir)
+        let listener = TestListener::start(server, addr);
+        (dir, addr, listener, tunnels, switch, fingerprint, tls_dir)
     }
 
     /// Pairs a phone named "iPhone" with this id and key, approves it on the PC and returns its grant.
@@ -3983,8 +4002,7 @@ mod tests {
         tunnels.change_trust("connect", "pair-b-000000000000000000000001").unwrap();
         assert_eq!(raw_request(addr, "GET", "/doc.txt", &[b], b"").0, 200);
 
-        shutdown.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(addr);
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&tls_dir);
     }
@@ -4007,8 +4025,7 @@ mod tests {
         let _ = s.read_to_end(&mut rest);
         let got = first.len() + rest.len();
         assert!(got < size / 2, "stopped early, got {got} of {size}");
-        shutdown.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(addr);
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&tls_dir);
     }
@@ -4051,8 +4068,7 @@ mod tests {
         // Revoked here: no cable session for it either.
         tunnels.change_trust("revoke", "pair-c-000000000000000000000001").unwrap();
         assert_eq!(tunnels.sync_usb_session(Some("PHONE-C")), None);
-        shutdown.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(addr);
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&tls_dir);
     }
