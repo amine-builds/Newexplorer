@@ -792,6 +792,12 @@ struct USBPCTransferSnapshot: Sendable, Equatable {
     func follows(_ previous: Self?) -> Bool {
         guard let previous else { return true }
         if previous.id != id { return started >= previous.started }
+        // Incoming Send reports each file separately under the same queue ID.
+        // Its next file gets a new clock even when the previous file has just finished.
+        guard direction == previous.direction, count == previous.count else { return false }
+        if direction == "PC to iPhone", index > previous.index {
+            return started >= previous.started && (previous.active || previous.state == "done")
+        }
         guard previous.active, started == previous.started, index >= previous.index else { return false }
         return !active || index > previous.index || bytes >= previous.bytes
     }
@@ -1871,6 +1877,10 @@ private final class USBHTTPServer: @unchecked Sendable {
                     ]
                     if let dt = e.date { d["mtime"] = dt.timeIntervalSince1970 }
                     if let note = e.note { d["note"] = note }
+                    if e.placeRole == .rootItem, !e.isFolder, let url = e.url {
+                        d["scope"] = (try? stamp(url.deletingLastPathComponent(), folder: true)) ?? ""
+                        d["version"] = (try? stamp(url)) ?? ""
+                    }
                     return d
                 }
             case let .local(url, keep, norm):

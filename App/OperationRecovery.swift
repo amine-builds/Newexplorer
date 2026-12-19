@@ -22,6 +22,8 @@ struct ItemIdentity: Codable, Equatable {
     /// sizes and dates). A folder keeps its file number and date when a file inside it is edited, so
     /// without this a changed folder could pass as the original. Nil in records from before.
     var contents: String?
+    // Exact local metadata for a backup renamed inside the same directory. Legacy records omit it.
+    var backupMetadata: String?
 
     enum Match { case same, different, unknown }
 
@@ -80,7 +82,9 @@ struct ItemIdentity: Codable, Equatable {
         let size = folder ? nil : (attributes[.size] as? NSNumber)?.int64Value
         let modified = folder ? nil : (attributes[.modificationDate] as? Date)?.timeIntervalSince1970
         let contents = folder && deep ? try? contentsFingerprint(url) : nil
-        return ItemIdentity(isFolder: folder, size: size, modified: modified, inode: inode, contents: contents)
+        var identity = ItemIdentity(isFolder: folder, size: size, modified: modified, inode: inode, contents: contents)
+        if deep { identity.backupMetadata = try? LocalRevision.read(url, deep: false).stable }
+        return identity
     }
 
     /// Every item inside a folder, at any depth: relative path, kind, file number, size and date (to the
@@ -599,7 +603,10 @@ final class OperationRecovery: @unchecked Sendable {
             // provably the incoming one and provably not the original) and the backup is provably the original.
             let finalIsIncoming = record.incoming.map { final.identity.proves($0) } ?? false
             let finalIsNotOriginal = record.original.map { final.identity.compare($0) == .different } ?? false
-            let backupIsOriginal = record.original.map { backup.identity.proves($0) } ?? false
+            let backupIsOriginal = record.original.map { original in
+                backup.identity.proves(original) &&
+                    (original.backupMetadata == nil || original.backupMetadata == backup.identity.backupMetadata)
+            } ?? false
             let published = record.committed || (finalIsIncoming && finalIsNotOriginal)
             if published && backupIsOriginal {
                 plan.actions.append(.remove(backup.name, isFolder: backup.identity.isFolder))

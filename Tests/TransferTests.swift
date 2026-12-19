@@ -456,6 +456,15 @@ extension TransferTests {
         XCTAssertFalse(late.follows(try sample("done", 2)))
         XCTAssertFalse(late.follows(try sample("copying", 2)))
         XCTAssertTrue(try sample("cancelled", 1).follows(late))
+        func send(_ index: Int, _ state: String) throws -> USBPCTransferSnapshot {
+            try XCTUnwrap(USBPCTransferSnapshot(query: ["id":"batch", "started":String(index), "count":"2",
+                "index":String(index), "state":state, "bytes":"1", "speed":"0", "direction":"PC to iPhone"]))
+        }
+        let next = try send(2, "copying")
+        XCTAssertTrue(next.follows(try send(1, "done")))
+        XCTAssertFalse(next.follows(try send(1, "cancelled")))
+        XCTAssertFalse(try send(1, "done").follows(next))
+        XCTAssertFalse(next.follows(try send(2, "done")))
     }
 }
 
@@ -494,5 +503,69 @@ extension TransferTests {
         XCTAssertEqual(sample.frames, 3)
         XCTAssertEqual(sample.delayed, 2)
         XCTAssertEqual(sample.worstMS, 120)
+    }
+}
+
+extension TransferTests {
+    @MainActor func testUnchangedLocalReplacePublishesTheRightBytesForCopyAndMove() async throws {
+        for move in [false, true] {
+            let dir = try Files.workspace()
+            defer { try? Files.fm.removeItem(at: dir) }
+            let out = dir.appendingPathComponent("out")
+            try Files.fm.createDirectory(at: out, withIntermediateDirectories: false)
+            let source = dir.appendingPathComponent("same"), target = out.appendingPathComponent("same")
+            try Data([1]).write(to: source)
+            try Data([2]).write(to: target)
+            let row = try XCTUnwrap(try Directory.localEntries(dir).first { $0.name == "same" })
+            var hooks = TransferHooks()
+            hooks.resolve = { _ in .replace }
+            try await Transfer.run(row, from: .local(dir), to: .local(out), move: move, hooks: hooks)
+            XCTAssertEqual(try Data(contentsOf: target), Data([1]))
+            XCTAssertEqual(Files.fm.fileExists(atPath: source.path), !move)
+            if !move { XCTAssertEqual(try Data(contentsOf: source), Data([1])) }
+            XCTAssertEqual(try Files.fm.contentsOfDirectory(atPath: out.path), ["same"])
+        }
+    }
+
+    func testChangedBackupSurvivesPublicationAndRelaunch() throws {
+        let dir = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: dir) }
+        let journal = dir.appendingPathComponent("journal")
+        let recovery = OperationRecovery(directory: journal)
+        let old = dir.appendingPathComponent("same"), incoming = dir.appendingPathComponent("incoming")
+        try Data([1]).write(to: old)
+        try Data([2]).write(to: incoming)
+        recovery.checkpoint = { point in
+            if point == "replace.before-cleanup" {
+                let name = try XCTUnwrap(try Files.fm.contentsOfDirectory(atPath: dir.path).first { $0.hasPrefix(".NX-old-") })
+                try Data([3]).write(to: dir.appendingPathComponent(name))
+            }
+        }
+        XCTAssertThrowsError(try Files.place(incoming, at: old, replacing: true,
+                                            expected: LocalRevision.read(old).token, recovery: recovery))
+        try OperationRecovery(directory: journal).recoverLocal(in: dir)
+        let kept = try XCTUnwrap(try Files.fm.contentsOfDirectory(atPath: dir.path).first { $0.hasPrefix("Recovered-") })
+        XCTAssertEqual(try Data(contentsOf: old), Data([2]))
+        XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent(kept)), Data([3]))
+    }
+
+    func testCancelDuringDirectoryZipCleansOnlyTheStage() throws {
+        let dir = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: dir) }
+        let tree = dir.appendingPathComponent("tree"), archive = dir.appendingPathComponent("existing.zip")
+        try Files.fm.createDirectory(at: tree, withIntermediateDirectories: false)
+        let file = tree.appendingPathComponent("large"), data = Data(repeating: 7, count: 4 << 20)
+        try data.write(to: file)
+        try Data([8]).write(to: archive)
+        let progress = Progress(totalUnitCount: 0)
+        let token = progress.observe(\.completedUnitCount, options: [.new]) { progress, _ in
+            if progress.completedUnitCount > 0 { progress.cancel() }
+        }
+        defer { token.invalidate() }
+        XCTAssertThrowsError(try Files.zip([tree, archive], named: "existing.zip", in: dir, progress: progress))
+        XCTAssertTrue(progress.isCancelled)
+        XCTAssertEqual(try Data(contentsOf: file), data)
+        XCTAssertEqual(try Data(contentsOf: archive), Data([8]))
+        XCTAssertEqual(try Files.fm.contentsOfDirectory(atPath: dir.path).sorted(), ["existing.zip", "tree"])
     }
 }

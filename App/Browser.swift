@@ -1629,6 +1629,7 @@ struct ExplorerView: View {
     }
     // Runs a file action at a fixed location, after any action already running, then reloads the panes showing it.
     private func run(_ action: FileAction, at location: Location, pending: PendingLocalAction? = nil, then finished: (@MainActor (Bool) -> Void)? = nil) {
+        let shelfID = shelf?.id
         Task {
             await actionLine.turn { working }
             working = true
@@ -1640,7 +1641,7 @@ struct ExplorerView: View {
             var done = false
             do {
                 if let note = try await FileActions.perform(action, at: location, pending: pending) { notice = note }
-                if case let .delete(deleted) = action {
+                if case let .delete(deleted) = action, shelf?.id == shelfID {
                     shelf = shelf?.removing(deleted, at: location)
                 }
                 done = true
@@ -2625,6 +2626,7 @@ struct PaneView: View {
                     .disabled(selectedRows.isEmpty).accessibilityIdentifier("copy-" + label)
                 Button { copy(true) } label: { Label("Cut", systemImage: "scissors") }
                     .disabled(!pane.makeShelf(move: true).canCut).accessibilityIdentifier("cut-" + label)
+                    .accessibilityHint("Deselect copy-only items to cut.")
                 sendBarButton
                 Spacer()
                 Button { paste() } label: { Label("Paste here", systemImage: "doc.on.clipboard") }
@@ -2652,6 +2654,7 @@ struct PaneView: View {
                 if let only = destinations.first { send(sending, only.pane) }
             } label: { Label("Send", systemImage: "paperplane") }
             .disabled(sending.isEmpty || destinations.isEmpty)
+            .accessibilityHint("Every selected item must be allowed in the receiving pane.")
             .accessibilityIdentifier("send-" + label)
         }
     }
@@ -2959,6 +2962,8 @@ struct PaneView: View {
                 }
                 .disabled(!plan.canCopy)
             }
+            if !plan.canCut && plan.canCopy { Text("Deselect copy-only items to cut.") }
+            if destinations.isEmpty && !targets.isEmpty { Text("No available pane can receive the whole selection.") }
             Button(plan.copyTitle, systemImage: "doc.on.doc") { copy(false) }
                 .disabled(!plan.canCopy)
             Button(plan.cutTitle, systemImage: "scissors") { copy(true) }
@@ -3188,6 +3193,7 @@ final class ScrollSample: NSObject {
         previous = 0
         next = CACurrentMediaTime() + 1
         end = next + 29
+        summary = ""
         frames = 0; delayed = 0; worst = 0
         operation = NXDiagnostics.newID()
         let display = CADisplayLink(target: self, selector: #selector(tick(_:)))

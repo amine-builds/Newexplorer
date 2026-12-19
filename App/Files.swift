@@ -25,10 +25,10 @@ struct LocalRevision: Equatable, Sendable {
     static var refused: ExplorerError {
         ExplorerError("The item changed or could not be checked. Refresh the folder and try again, or choose Keep Both.")
     }
-    static func check(_ url: URL, expected: String?, renamed: Bool = false) throws {
+    static func check(_ url: URL, expected: String?) throws {
         guard let expected else { return }
         let current = try read(url)
-        guard renamed ? expected.hasPrefix(current.stable + "|") : current.token == expected else { throw refused }
+        guard current.token == expected else { throw refused }
     }
 }
 
@@ -247,7 +247,11 @@ enum Files {
         let folder = final.deletingLastPathComponent()
         recovery.recoverLocalQuietly(in: folder)
         try LocalRevision.check(final, expected: expected)
-        guard fm.fileExists(atPath: final.path) else { try fm.moveItem(at: item, to: final); return }
+        guard fm.fileExists(atPath: final.path) else {
+            guard expected == nil else { throw LocalRevision.refused }
+            try fm.moveItem(at: item, to: final)
+            return
+        }
         guard replacing else { throw ExplorerError("“\(final.lastPathComponent)” already exists. Choose a different folder.") }
         let oldKind = try final.resourceValues(forKeys: [.isDirectoryKey]).isDirectory
         let newKind = try item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory
@@ -266,10 +270,15 @@ enum Files {
             if error is OperationRecovery.Interrupted { recovery.release(record.id) } else { recovery.finish(record.id) }
             throw error
         }
+        var backupRevision: String?
         do {
             try recovery.pass("replace.after-backup")
             try recovery.pass("replace.before-publish")
-            try LocalRevision.check(aside, expected: expected, renamed: true)
+            if let expected {
+                let backup = try LocalRevision.read(aside)
+                guard expected.hasPrefix(backup.stable + "|") else { throw LocalRevision.refused }
+                backupRevision = backup.token
+            }
             try fm.moveItem(at: item, to: final)
         } catch {
             if error is OperationRecovery.Interrupted { recovery.release(record.id); throw error }
@@ -284,7 +293,15 @@ enum Files {
             recovery.commit(&record)
             try recovery.pass("replace.after-commit")
             try recovery.pass("replace.before-cleanup")
-            try LocalRevision.check(aside, expected: expected, renamed: true)
+            do {
+                try LocalRevision.check(aside, expected: backupRevision)
+            } catch {
+                // A changed backup must stay visible even if its old timestamp was restored.
+                record.original = nil
+                try? recovery.update(record)
+                _ = recovery.settleLocal(record, in: folder)
+                throw error
+            }
         } catch {
             recovery.release(record.id)
             throw error
@@ -352,8 +369,10 @@ enum Files {
         if let failure { throw failure }
     }
     // Gives a finished item in a staging folder its final name in the destination.
-    static func publish(_ item: URL, into folder: URL, as name: String, replacing: Bool, expected: String? = nil) throws {
+    static func publish(_ item: URL, into folder: URL, as name: String, replacing: Bool, expected: String? = nil,
+                        progress: Progress? = nil) throws {
         try write(folder) { destination in
+            if let progress, progress.isCancelled || Task.isCancelled { throw CancellationError() }
             try place(item, at: destination.appendingPathComponent(try safeName(name)), replacing: replacing, expected: expected)
         }
     }
@@ -458,7 +477,7 @@ enum Files {
         }
         let final = uniqueName(name) { fm.fileExists(atPath: folder.appendingPathComponent($0).path) }
         try check()
-        try publish(output, into: folder, as: final, replacing: false)
+        try publish(output, into: folder, as: final, replacing: false, progress: progress)
         return folder.appendingPathComponent(final)
     }
     static func digest(_ url: URL) throws -> SHA256.Digest {
