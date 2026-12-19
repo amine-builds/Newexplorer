@@ -1,3 +1,5 @@
+import Darwin
+import os
 import CryptoKit
 import Foundation
 import Security
@@ -91,6 +93,7 @@ struct NXBenchSpec: Equatable, Identifiable, Sendable {
         NXBenchSpec(id: "screen_batch", title: "Quick · 16 files of 16 MB", stage: .screen, files: 16, each: 16 * NXBench.mib, folders: 2),
         NXBenchSpec(id: "confirm_one", title: "Confirm · one 512 MB file", stage: .confirm, files: 1, each: 512 * NXBench.mib, folders: 0),
         NXBenchSpec(id: "confirm_batch", title: "Confirm · 32 files of 16 MB", stage: .confirm, files: 32, each: 16 * NXBench.mib, folders: 4),
+        NXBenchSpec(id: "capacity_batch", title: "Capacity · 8 files of 64 MiB", stage: .full, files: 8, each: 64 * NXBench.mib, folders: 2),
         NXBenchSpec(id: "full_one", title: "Full · one 4 GB file", stage: .full, files: 1, each: 4 * NXBench.gib, folders: 0),
         NXBenchSpec(id: "full_small", title: "Full · 500 files of 128 KB in 10 folders", stage: .full, files: 500, each: 128 * NXBench.kib, folders: 10),
     ]
@@ -635,5 +638,67 @@ enum NXOptimize {
         mutating func stop() {
             if ending == nil { ending = .stopped }
         }
+    }
+}
+
+// Testing only. These phases run separately from verified transfers and are never scored.
+enum NXCostProbe {
+    static let size = 16 * NXBench.mib
+
+    static var peakBytes: Int64 {
+        var info = rusage()
+        return getrusage(RUSAGE_SELF, &info) == 0 ? Int64(info.ru_maxrss) : -1
+    }
+
+    static func check() throws {
+        try Task.checkCancellation()
+        guard ProcessInfo.processInfo.thermalState.rawValue < 2, os_proc_available_memory() > 64 << 20 else {
+            throw ExplorerError("Stopped for heat or memory pressure.")
+        }
+    }
+
+    static func noise(_ count: Int) throws -> Data {
+        var block = Data(count: count)
+        let result = block.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+            SecRandomCopyBytes(kSecRandomDefault, count, raw.baseAddress!)
+        }
+        guard result == errSecSuccess else { throw ExplorerError("Could not make the test data.") }
+        return block
+    }
+
+    static func storage() throws -> [Int] {
+        try check()
+        guard NXBench.roomFor(size) else { throw ExplorerError("Not enough free space for the test.") }
+        let dir = NXBench.base.appendingPathComponent("local-" + NXBench.newID())
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("block")
+        let block = try noise(1 << 20)
+        var reference = SHA256()
+        for _ in 0..<16 { reference.update(data: block) }
+        try Data().write(to: url, options: .withoutOverwriting)
+        let file = try FileHandle(forUpdating: url)
+        defer { try? file.close() }
+        let clock = ProcessInfo.processInfo
+        func us(_ start: Double) -> Int { Int((clock.systemUptime - start) * 1_000_000) }
+        let start = clock.systemUptime
+        for _ in 0..<16 { try check(); try file.write(contentsOf: block) }
+        try file.synchronize()
+        var times = [us(start)]
+        var digest = SHA256()
+        for pass in 0..<3 {
+            try file.seek(toOffset: 0)
+            let started = clock.systemUptime
+            var bytes = 0
+            while bytes < size {
+                try check()
+                guard let data = try file.read(upToCount: 1 << 20), !data.isEmpty else { throw ExplorerError("Short test read.") }
+                bytes += data.count
+                if pass == 2 { digest.update(data: data) }
+            }
+            times.append(us(started))
+        }
+        guard digest.finalize() == reference.finalize() else { throw ExplorerError("The storage check failed.") }
+        return times
     }
 }

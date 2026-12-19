@@ -1164,6 +1164,7 @@ struct ExplorerView: View {
         .modifier(BackgroundPhotoPicker(isPresented: $choosingBackground))
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
+                ScrollSample.shared.stop()
                 expireUndo()
                 // Build 75 (NX075-08, F-14): with nothing copying, the idle Wi-Fi link pauses in the background.
                 usbBridge.enterBackground(busy: transfers.running || working)
@@ -1208,7 +1209,9 @@ struct ExplorerView: View {
             for tab in tabs.entries { await tab.pane.start() }
         }
         .sheet(isPresented: $showingSFTP, onDismiss: { Task { await reloadPanes(showing: [.appFiles]) } }) { SFTPBrowser() }
-        .sheet(isPresented: $showingTesting) {
+        .sheet(isPresented: $showingTesting, onDismiss: {
+            ScrollSample.shared.begin(currentActivePane, transfers: transfers)
+        }) {
             NXTestingView(findTarget: { await testingTarget() }, busy: { transfers.running },
                           shareDiagnostics: { shareDiagnosticsReport() })
         }
@@ -3142,5 +3145,86 @@ struct PaneView: View {
                 pane.info = "Couldn’t download \(row.name). \(error.localizedDescription)"
             }
         }
+    }
+}
+
+// One opt-in capture after dismissing Testing. Never record row IDs, names or paths.
+struct ScrollWindow {
+    var frames = 0
+    var delayed = 0
+    var worstMS = 0
+    var thumbnails = 0
+    mutating func add(gap: Double, interval: Double) {
+        guard gap > 0, interval > 0 else { return }
+        frames += 1
+        if gap > 1.5 * interval { delayed += 1 }
+        worstMS = max(worstMS, Int(min(60, gap) * 1000))
+    }
+}
+
+@MainActor
+final class ScrollSample: NSObject {
+    static let shared = ScrollSample()
+    var armed = false
+    private var link: CADisplayLink?
+    private weak var pane: Pane?
+    private weak var transfers: TransferCenter?
+    private var window = ScrollWindow()
+    private var previous = 0.0, next = 0.0, end = 0.0
+    private var operation = ""
+    private(set) var summary = ""
+    private var delayed = 0, frames = 0, worst = 0
+
+    func thumbnail() {
+        if link != nil { window.thumbnails += 1 }
+    }
+
+    func begin(_ pane: Pane, transfers: TransferCenter) {
+        guard armed else { return }
+        stop()
+        armed = false
+        self.pane = pane
+        self.transfers = transfers
+        previous = 0
+        next = CACurrentMediaTime() + 1
+        end = next + 29
+        frames = 0; delayed = 0; worst = 0
+        operation = NXDiagnostics.newID()
+        let display = CADisplayLink(target: self, selector: #selector(tick(_:)))
+        display.add(to: .main, forMode: .common)
+        link = display
+    }
+
+    func stop() {
+        guard let link else { return }
+        link.invalidate()
+        self.link = nil
+        summary = "\(delayed) delayed frames of \(frames), longest interval \(worst) ms."
+        window = ScrollWindow()
+    }
+
+    @objc private func tick(_ link: CADisplayLink) {
+        guard let pane else { stop(); return }
+        let now = link.timestamp
+        if previous != 0 { window.add(gap: now - previous, interval: link.targetTimestamp - now) }
+        previous = now
+        guard now >= next || now >= end else { return }
+        let type: Int
+        switch pane.location {
+        case .photos: type = 1
+        case .webdav: type = 2
+        case .share: type = 3
+        case .sftp: type = 4
+        case .archive: type = 5
+        default: type = 0
+        }
+        let active = transfers?.running == true || USBBridgeService.shared.pcTransfer?.active == true
+        NXDiagnostics.shared.event("scroll_window", id: operation, bytes: Int64(window.frames), total: Int64(pane.listed.count),
+                                   item: window.delayed, code: type + (active ? 10 : 0), elapsed: Double(window.worstMS) / 1000)
+        NXDiagnostics.shared.event("scroll_thumbnails", id: operation, item: window.thumbnails)
+        frames += window.frames; delayed += window.delayed; worst = max(worst, window.worstMS)
+        window = ScrollWindow()
+        next = now + 1
+        if now >= end { stop() }
     }
 }

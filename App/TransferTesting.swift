@@ -218,6 +218,61 @@ final class NXPhoneTesting: ObservableObject {
         return target.refusal
     }
 
+    func isolateCosts() {
+        if let reason = startRefusal() { notice = reason; return }
+        guard let target else { return }
+        running = true
+        runTitle = "Storage and authenticated transport"
+        runDetail = "Measuring local storage…"
+        task = Task {
+            defer { running = false; task = nil }
+            var connection: WebDAVSession?
+            var opened: String?
+            do {
+                let local = Task.detached(priority: .utility) { try NXCostProbe.storage() }
+                let phone = try await withTaskCancellationHandler { try await local.value } onCancel: { local.cancel() }
+                try NXCostProbe.check()
+                let session = try await target.connect()
+                connection = session
+                guard session.capabilities.peerID == target.peer, Self.route(of: session) == target.route,
+                      session.capabilities.supportsBench else { throw ExplorerError("The test connection changed.") }
+                let (code, response) = try await session.benchControl("POST", "bench/open", json: ["direction":"send", "bytes":262144])
+                guard code == 201, let reply = try JSONSerialization.jsonObject(with: response) as? [String:Any],
+                      let id = reply["id"] as? String, NXBench.validID(id) else { throw ExplorerError("Could not open the test.") }
+                opened = id
+                runDetail = "Measuring PC storage…"
+                let (status, result) = try await session.benchControl("POST", "bench/\(id)/storage")
+                guard status == 200, let info = try JSONSerialization.jsonObject(with: result) as? [String:Any],
+                      let pc = info["times_us"] as? [Int], pc.count == 4, pc.allSatisfy({ $0 >= 0 }) else {
+                    throw ExplorerError("PC storage test failed. Check both versions.")
+                }
+                runDetail = "Checking memory round trips…"
+                let block = try NXCostProbe.noise(262144)
+                let start = ProcessInfo.processInfo.systemUptime
+                for _ in 0..<64 {
+                    try NXCostProbe.check()
+                    try await session.memoryProbe(id, block: block)
+                    guard Self.route(of: session) == target.route else { throw ExplorerError("Route changed.") }
+                }
+                let elapsed = ProcessInfo.processInfo.systemUptime - start
+                let peak = (info["peak_working_set"] as? NSNumber)?.int64Value ?? -1
+                let op = NXDiagnostics.newID()
+                NXDiagnostics.shared.event("probe_round_trip", id: op, bytes: 2 * NXCostProbe.size, item: 64, elapsed: elapsed)
+                for i in 0..<4 {
+                    NXDiagnostics.shared.event("probe_phone_storage", id: op, bytes: NXCostProbe.size, total: NXCostProbe.peakBytes,
+                                               item: i, elapsed: Double(phone[i]) / 1e6)
+                    NXDiagnostics.shared.event("probe_pc_storage", id: op, bytes: NXCostProbe.size, total: peak,
+                                               item: i, elapsed: Double(pc[i]) / 1e6)
+                }
+                lastResult = "16 MiB each. Write, first read, repeat, read with SHA-256 (µs)\niPhone \(phone)\nPC \(pc)\n" +
+                    String(format: "64 authenticated round trips of 256 KiB each way including protocol and verification, %.3f s. ", elapsed) +
+                    "Process peaks in bytes, iPhone \(NXCostProbe.peakBytes), PC \(peak)."
+            } catch { lastResult = Task.isCancelled ? "Stopped." : Self.safe(error) }
+            if let connection, let opened { await Self.closeOnPC(connection, id: opened) }
+            connection?.disconnect()
+        }
+    }
+
     /// One run of `spec` with `profile` (nil: the setting a job would use now).
     func benchmark(_ engine: NXTuneEngine, spec: NXBenchSpec, profile: NXTuneProfile?) {
         if let why = startRefusal() { notice = why; return }
@@ -455,6 +510,7 @@ final class NXPhoneTesting: ObservableObject {
     /// piece sent again or a wait for memory is left out with its reason; a file that doesn't match stops
     /// the optimizer.
     private func trial(_ context: NXBenchContext, target: NXTestTarget, profile: NXTuneProfile) async -> (NXOptimize.Outcome, Double) {
+        do { try NXCostProbe.check() } catch { return (.excluded("Stopped for heat, memory pressure or cancellation."), 0) }
         let n = context.nextTrial()
         let folder = "t\(n)"
         let session = context.session
@@ -498,7 +554,7 @@ final class NXPhoneTesting: ObservableObject {
             failure = error
         }
         let ended = ProcessInfo.processInfo.systemUptime
-        let secs = ended - started
+        var secs = ended - started
         let times = meter.byteTimes
         let thermalEnd = ProcessInfo.processInfo.thermalState.rawValue
         NXTuning.end(op)
@@ -530,6 +586,7 @@ final class NXPhoneTesting: ObservableObject {
                 verdict = scanned.map { NXBenchVerdict.verify(expected: context.manifest, got: $0.files, stagingLeft: $0.other) }
             }
             if let verdict {
+                secs = ProcessInfo.processInfo.systemUptime - started
                 checkedBytes = verdict.bytes
                 verifiedOK = verdict.ok
                 outcome = Self.judgeTrial(verdict: verdict, routeChanges: peek.routeChanges, retries: peek.retries,
@@ -540,6 +597,8 @@ final class NXPhoneTesting: ObservableObject {
                 outcome = .excluded("The copy couldn't be checked.")
             }
         }
+        NXDiagnostics.shared.event("trial_verification", id: op, bytes: checkedBytes, total: NXCostProbe.peakBytes,
+                                   item: n, code: thermalEnd, elapsed: max(0, secs - (ended - started)))
         NXRunFacts.shared.trialDone(trial: context.pcID, adaptChanges: job.adaptiveChanges, memPeak: job.memoryPeak,
                                     verified: verifiedOK, id: op)
         let facts = NXRunFacts.shared.finish(op)
@@ -550,7 +609,7 @@ final class NXPhoneTesting: ObservableObject {
             try? FileManager.default.removeItem(at: trialDir)
         }
         // B76-13: the real phases (to the first byte, the copy, the check and clean-up after the last byte).
-        let phases = NXTransferTiming.split(start: started, first: times.first, last: times.last, end: ended)
+        let phases = NXTransferTiming.split(start: started, first: times.first, last: times.last, end: started + secs)
         NXDiagnostics.shared.timing(NXTransferTiming(
             kind: context.engine == .upload ? .toPC : .toIPhone,
             outcome: outcome.score != nil ? .done : (Task.isCancelled ? .cancelled : .failed),
@@ -669,6 +728,7 @@ struct NXTestingView: View {
     @State private var optWorkload: NXTuneWorkload = .one
     @State private var confirmClear = false
     @State private var confirmFull = false
+    @State private var scrollCapture = false
 
     /// Build 76 review (B76-02): the model is made here, once for the view's life, from plain closures (no
     /// autoclosure); SwiftUI keeps the first one, like the viewer's model in Viewer.swift.
@@ -741,6 +801,14 @@ struct NXTestingView: View {
 
     private var logsSection: some View {
         Section("Logs & diagnostics") {
+            Toggle("Sample scrolling for 30 seconds after closing Testing", isOn: $scrollCapture)
+                .onChange(of: scrollCapture) { _, enabled in
+                    ScrollSample.shared.armed = enabled
+                    if !enabled { ScrollSample.shared.stop() }
+                }
+            if !ScrollSample.shared.summary.isEmpty {
+                Text(ScrollSample.shared.summary).font(.caption)
+            }
             if model.recent.isEmpty {
                 Text("No transfers recorded yet.").foregroundStyle(.secondary)
             } else {
@@ -767,6 +835,9 @@ struct NXTestingView: View {
 
     private var benchmarkSection: some View {
         Section {
+            Button("Compare storage and transport") { model.isolateCosts() }
+                .disabled(model.running || model.target == nil)
+                .accessibilityIdentifier("testing-isolate-costs")
             Picker("Direction", selection: $benchEngine) {
                 ForEach(NXTuneEngine.allCases, id: \.self) { Text($0.title).tag($0) }
             }

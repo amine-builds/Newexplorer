@@ -130,6 +130,10 @@ final class Build76TuningTests: XCTestCase {
     // MARK: Test files
 
     func testTestFileLayoutMatchesThePC() {
+        let capacity = NXBenchSpec.named("capacity_batch")!
+        XCTAssertEqual(capacity.files, 8)
+        XCTAssertEqual(capacity.each, 64 * NXBench.mib)
+        XCTAssertEqual(capacity.total, 512 * NXBench.mib)
         let batch = NXBenchSpec.named("screen_batch")!
         XCTAssertEqual(batch.layout.count, 16)
         XCTAssertEqual(batch.layout[0].path, "d00/f0000.bin")

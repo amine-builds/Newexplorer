@@ -418,7 +418,7 @@ struct FileThumbnail: View {
         }
         .frame(width: side, height: side)
         .animation(.easeOut(duration: 0.2), value: picture != nil)
-        .task(id: key) { await load() }
+        .task(id: key) { ScrollSample.shared.thumbnail(); await load() }
     }
     private func load() async {
         guard let key else { picture = nil; return }

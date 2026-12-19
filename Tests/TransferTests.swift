@@ -484,3 +484,15 @@ extension TransferTests {
         XCTAssertFalse(ZoomImageController.outsidePhoto(.zero, bounds: .zero))
     }
 }
+
+extension TransferTests {
+    func testScrollWindowCountsDelaysAtActualRefreshRate() {
+        var sample = ScrollWindow()
+        sample.add(gap: 1.0 / 60, interval: 1.0 / 60)
+        sample.add(gap: 1.0 / 60, interval: 1.0 / 120)
+        sample.add(gap: 0.12, interval: 1.0 / 60)
+        XCTAssertEqual(sample.frames, 3)
+        XCTAssertEqual(sample.delayed, 2)
+        XCTAssertEqual(sample.worstMS, 120)
+    }
+}

@@ -1056,6 +1056,15 @@ final class WebDAVSession: @unchecked Sendable {
 
     /// Build 76 (NX076-04): a request to the PC's test endpoints (`/_nx/v1/bench/...`), which never carries
     /// `X-NX-Bench`. Returns the status and the body.
+    func memoryProbe(_ id: String, block: Data) async throws {
+        guard NXBench.validID(id), block.count == 262144 else { throw ExplorerError("Invalid test request.") }
+        var req = makeRequest(url: companionAPIURL("bench/\(id)/memory", queryItems: []), method: "POST")
+        req.setValue(nil, forHTTPHeaderField: "X-NX-Bench")
+        req.httpBody = block
+        let (data, reply) = try await sendData(req)
+        guard reply.statusCode == 200, data == block else { throw ExplorerError("Transport test failed. Check both versions.") }
+    }
+
     func benchControl(_ method: String, _ sub: String, query: [URLQueryItem] = [],
                       json: [String: Any]? = nil) async throws -> (Int, Data) {
         var req = makeRequest(url: companionAPIURL(sub, queryItems: query), method: method)

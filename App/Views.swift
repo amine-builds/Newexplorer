@@ -302,6 +302,7 @@ struct PhotoThumbnail: View {
             let options = PHImageRequestOptions()
             options.deliveryMode = .opportunistic
             options.isNetworkAccessAllowed = true
+            ScrollSample.shared.thumbnail()
             request = PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: side * 3, height: side * 3),
                                                             contentMode: .aspectFill, options: options) { image, _ in
                 guard let image else { return }

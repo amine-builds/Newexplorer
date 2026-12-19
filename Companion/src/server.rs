@@ -1162,6 +1162,12 @@ fn handle_bench(method: &str, sub: &str, query: &HashMap<String, String>, body: 
         return err(404, "This test isn't open on the PC.");
     }
     match (method, action) {
+        ("POST", "storage") if sessions.root(id).is_some() => {
+            match bench::base().and_then(|base| bench::storage_probe(&base).ok()) {
+                Some(report) => (200, report.to_string()),
+                None => err(409, "Storage probe stopped or could not be verified."),
+            }
+        }
         ("GET", "") => match sessions.state(id) {
             Some(state) => (200, Sessions::state_json(&state).to_string()),
             None => err(404, "This test isn't open on the PC."),
@@ -1234,6 +1240,15 @@ fn handle_fast_api(
 
     if sub == "bench" || sub.starts_with("bench/") {
         let body = read_small_body(reader, head)?;
+        if let Some(id) = sub.strip_prefix("bench/").and_then(|part| part.strip_suffix("/memory")) {
+            if head.method == "POST" && body.len() == 262144 && crate::bench::sessions().root(id).is_some()
+                && !crate::bench::resources().1 {
+                write_simple_response(writer, 200, "OK", "application/octet-stream", &body, keep_alive, &[])?;
+                return Ok((keep_alive, 0));
+            }
+            write_simple_response(writer, 409, "Conflict", "text/plain", b"Probe unavailable", false, &[])?;
+            return Ok((false, 0));
+        }
         let (code, text) = handle_bench(&head.method, sub, &head.query, &body);
         let reason = match code { 200 => "OK", 201 => "Created", 400 => "Bad Request", 404 => "Not Found", 409 => "Conflict", 507 => "Insufficient Storage", _ => "Error" };
         write_simple_response(writer, code, reason, "application/json; charset=utf-8", text.as_bytes(), keep_alive, &[])?;
@@ -3809,6 +3824,12 @@ mod tests {
         assert_eq!(raw_request(addr, "GET", "/secret.txt", &[auth, bench, root], b"").0, 404);
 
         // What the test folder holds, by relative path, length and digest.
+        let echo = format!("/_nx/v1/bench/{id}/memory");
+        let data = vec![0xab; 262144];
+        assert_eq!(raw_request(addr, "POST", &echo, &[], &data).0, 401);
+        assert_eq!(raw_request(addr, "POST", &echo, &[auth], b"short").0, 409);
+        let (code, _, returned) = raw_request(addr, "POST", &echo, &[auth], &data);
+        assert_eq!((code, returned), (200, data));
         let (code, _, body) = raw_request(addr, "GET", &format!("/_nx/v1/bench/{id}/manifest"), &[auth], b"");
         assert_eq!(code, 200);
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();

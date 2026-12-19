@@ -124,6 +124,7 @@ pub const SPECS: &[Spec] = &[
     Spec { id: "screen_batch", title: "Quick · 16 files of 16 MB", stage: Stage::Screen, files: 16, each: 16 * MIB, folders: 2 },
     Spec { id: "confirm_one", title: "Confirm · one 512 MB file", stage: Stage::Confirm, files: 1, each: 512 * MIB, folders: 0 },
     Spec { id: "confirm_batch", title: "Confirm · 32 files of 16 MB", stage: Stage::Confirm, files: 32, each: 16 * MIB, folders: 4 },
+    Spec { id: "capacity_batch", title: "Capacity · 8 files of 64 MiB", stage: Stage::Full, files: 8, each: 64 * MIB, folders: 2 },
     Spec { id: "full_one", title: "Full · one 4 GB file", stage: Stage::Full, files: 1, each: 4 * GIB, folders: 0 },
     Spec { id: "full_small", title: "Full · 500 files of 128 KB in 10 folders", stage: Stage::Full, files: 500, each: 128 * KIB, folders: 10 },
 ];
@@ -458,6 +459,71 @@ pub fn base() -> Option<PathBuf> {
     sessions().base.clone()
 }
 
+// A diagnostic sample, separate from the transfer buffer budget.
+#[cfg(windows)]
+pub fn resources() -> (Option<usize>, bool) {
+    #[repr(C)]
+    struct Counters { size: u32, faults: u32, peak: usize, other: [usize; 7] }
+    #[repr(C)]
+    struct Status { size: u32, load: u32, total: u64, available: u64, other: [u64; 5] }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(handle: *mut std::ffi::c_void, data: *mut Counters, size: u32) -> i32;
+        fn GlobalMemoryStatusEx(data: *mut Status) -> i32;
+    }
+    let size = std::mem::size_of::<Counters>() as u32;
+    let mut counters = Counters { size, faults: 0, peak: 0, other: [0; 7] };
+    let mut status = Status { size: std::mem::size_of::<Status>() as u32, load: 0, total: 0, available: 0, other: [0; 5] };
+    // Both calls fill caller-owned fixed Win32 structures. The process handle is borrowed.
+    unsafe {
+        let ok = K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) != 0;
+        let pressure = GlobalMemoryStatusEx(&mut status) != 0 && status.available < 256 * MIB;
+        (ok.then_some(counters.peak), pressure)
+    }
+}
+#[cfg(not(windows))]
+pub fn resources() -> (Option<usize>, bool) { (None, false) }
+
+// Under Testing only. A unique disposable file, one synchronized write, two reads
+// without hashing, then one timed read with SHA-256. Never count this as a transfer.
+pub fn storage_probe(base: &Path) -> io::Result<Value> {
+    use std::io::{Read, Seek};
+    static ACTIVE: Mutex<()> = Mutex::new(());
+    let _gate = ACTIVE.try_lock().map_err(|_| io::Error::other("busy"))?;
+    let size = 16 * MIB;
+    if resources().1 || !room_for(base, size) { return Err(io::Error::other("capacity")); }
+    let id = new_id()?;
+    let dir = base.join(&id);
+    fs::create_dir(&dir)?;
+    let result = (|| {
+        let mut file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(dir.join("block"))?;
+        let mut data = vec![0u8; MIB as usize];
+        Noise::new()?.fill(&mut data);
+        let mut expected = crate::crypto::Sha256::new();
+        for _ in 0..16 { expected.update(&data); }
+        let started = Instant::now();
+        for _ in 0..16 { file.write_all(&data)?; }
+        file.sync_all()?;
+        let mut times = vec![started.elapsed().as_micros() as u64];
+        let mut digest = crate::crypto::Sha256::new();
+        for pass in 0..3 {
+            if resources().1 { return Err(io::Error::other("pressure")); }
+            file.rewind()?;
+            let start = Instant::now();
+            for _ in 0..16 {
+                file.read_exact(&mut data)?;
+                if pass == 2 { digest.update(&data); }
+            }
+            times.push(start.elapsed().as_micros() as u64);
+        }
+        if digest.finalize_hex() != expected.finalize_hex() { return Err(io::Error::other("mismatch")); }
+        Ok(json!({"bytes":size,"times_us":times,"read_passes":3,"peak_working_set":resources().0}))
+    })();
+    remove_session_dir(base, &id)?;
+    result
+}
+
 // MARK: - Sessions the iPhone opens on this PC
 
 #[derive(Clone, Debug, PartialEq)]
@@ -684,7 +750,19 @@ mod tests {
     }
 
     #[test]
+    fn b77_storage_checks_three_read_passes_and_cleans_up() {
+        let base = tmp("isolate");
+        let report = storage_probe(&base).unwrap();
+        assert_eq!(report["read_passes"], 3);
+        assert_eq!(report["times_us"].as_array().unwrap().len(), 4);
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
+        fs::remove_dir(base).unwrap();
+    }
+
+    #[test]
     fn workloads_match_the_plan() {
+        let capacity = spec("capacity_batch").unwrap();
+        assert_eq!((capacity.files, capacity.each, capacity.total()), (8, 64 * MIB, 512 * MIB));
         let full_small = spec("full_small").unwrap();
         assert_eq!((full_small.files, full_small.each, full_small.folders), (500, 128 * KIB, 10));
         assert_eq!(spec("full_one").unwrap().total(), 4 * GIB);

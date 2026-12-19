@@ -252,6 +252,7 @@ impl Testing {
         let base = json!({"at": now_secs(), "kind": "bench", "initiator": "pc", "direction": "send", "route": target.route.word(),
                           "workload": spec.id, "bytes_planned": spec.total(), "profile": profile_words(&profile)});
         let fail = |why: &str| { let mut e = base.clone(); e["result"] = json!("failed"); e["why"] = json!(why); e };
+        if bench::resources().1 { return fail("Low available memory on this PC.") }
         let Some(dir) = runner.base() else { return fail("Tests aren't available on this PC.") };
         let payload = match Payload::make(&dir, self.made(spec), &|| stop.load(Ordering::Relaxed)) {
             Ok(p) => p,
@@ -268,6 +269,9 @@ impl Testing {
         runner.end(&session);
         drop(payload);
         let mut e = base;
+        let (peak, pressure) = bench::resources();
+        e["peak_working_set"] = json!(peak);
+        e["memory_pressure"] = json!(pressure);
         e["secs"] = json!(run.secs);
         e["bytes"] = json!(run.bytes);
         match run.outcome {
@@ -315,6 +319,7 @@ impl Testing {
         let base = json!({"at": now_secs(), "kind": "optimize", "initiator": "pc", "direction": "send", "route": target.route.word(),
                           "workload": screen.id, "confirm_workload": confirm.id, "profile": profile_words(&current)});
         let fail = |why: &str| { let mut e = base.clone(); e["result"] = json!("failed"); e["why"] = json!(why); e };
+        if bench::resources().1 { return fail("Low available memory on this PC.") }
         let Some(dir) = runner.base() else { return fail("Tests aren't available on this PC.") };
         let quick = match Payload::make(&dir, self.made(screen), &|| stop.load(Ordering::Relaxed)) {
             Ok(p) => p,
