@@ -49,6 +49,86 @@ const { chromium } = require('playwright');
      window.list.scrollTop=150;
      window.log.length=0;
    };
+    window.checkRecovery=async()=>{
+     if(document.hidden||!document.hasFocus())throw Error("fixture needs a visible document");
+     clearTimeout(uisT);clearTimeout(statusT);clearTimeout(pollT);
+     const counts=[],writes=[];
+     persist=()=>{};
+     const polls=async()=>{for(let i=0;i<10;i++)await pollStatus();};
+     const settle=async()=>{await sleep(200);if(PH.loading)await PH.page;};
+     const setup=(link,page)=>{
+       conn=link;cur=page;resetPhone();lockPanels();
+       Object.entries(pages).forEach(([k,p])=>{p.style.display=k===cur?'flex':'none';p.style.visibility='visible';p.style.opacity='1'});
+       ST={browse_id:'stable',device_serial:'demo',shared_root:'safe',pin_set:true,usb_state:'connected',link};
+       FI.root='R';FI.roots=[{id:'R'}];FI.path='/';FI.scope='scope';
+       PH.offset=0;PH.albums=[{id:'all'}];PH.more=false;
+     };
+     let listings,failures,code,scope,seen;
+     function respond(n=1,error=503,returned='scope'){
+       listings=[];failures=n;code=error;scope=returned;seen=0;
+       api=async(path,opts={})=>{
+         if((opts.method||'GET')!=='GET'||opts.body||opts.json)writes.push(path);
+         if(path==='/_nx_ui/status'){seen++;return {...ST}}
+         if(path.includes('/photos/items')||path.includes('/files/list')){
+           listings.push(decodeURIComponent(path));
+           if(failures-->0)throw new ApiError(code,'sleep');
+           if(path.includes('/photos/items'))return {items:[{id:'loaded',name:'new.png'}],has_more:false};
+           return {scope,entries:[{path:'/demo',name:'demo'}]};
+         }
+         if(path.endsWith('/roots'))return {roots:[{id:'R'}]};
+         return {};
+       };
+     }
+     for(const link of ['usb','wifi']) for(const view of ['first','later','root','nested']){
+       const photos=view==='first'||view==='later', later=view==='later', path=view==='nested'?'/kept':'/';
+       setup(link,photos?'photos':'files');respond();
+       if(later){PH.items=[{id:'kept',name:'old.png'}];PH.offset=1;PH.more=true}
+       FI.path=path;
+       if(photos)await loadPhotos(!later);else await fiLoad(path,1,false);
+       await polls();await settle();
+       const ok=photos?PH.items.map(i=>i.id).join(',')===(later?'kept,loaded':'loaded') && PH.offset===PH.items.length:
+         FI.ready&&FI.path===path&&FI.scope==='scope'&&FI.items.length===1;
+       if(seen!==10||!ok||listings.length!==2||listings[0]!==listings[1])counts.push([link,view,listings.length,ok]);
+     }
+     if(counts.length)throw Error('visible recovery failed '+JSON.stringify(counts));
+     for(const page of ['files','photos']){
+       const load=()=>page==='photos'?loadPhotos(true):fiLoad('/kept',1,false);
+       setup('usb',page);respond(2);await load();await polls();await settle();await polls();
+       const button=pages[page].querySelector('[data-list-retry]');
+       if(listings.length!==2||!button?.getClientRects().length||button.hidden)throw Error('unbounded or missing Retry '+page);
+       button.click();await settle();await polls();
+       if(listings.length!==3||button.getClientRects().length||(page==='files'?!FI.ready:PH.items.length!==1))throw Error('manual retry '+page);
+       setup('usb',page);respond(1,403);await load();await polls();await settle();
+       if(listings.length!==1||button.getClientRects().length)throw Error('retried denial '+page);
+       setup('usb',page);respond();await load();go('home',true);await polls();await settle();
+       if(listings.length!==1)throw Error('read after navigation');
+     }
+     setup('wifi','files');respond(1,503,'changed');FI.path='/kept';await fiLoad('/kept',0,false);await polls();await settle();
+     if(FI.ready||FI.scope||listings.length!==2)throw Error('changed scope accepted');
+     setup('wifi','files');respond();await fiLoad('/kept',1,false);fiRoot.innerHTML='<option value="other">Other</option>';
+     fiRoot.dispatchEvent(new Event('change'));await polls();await settle();
+     if(listings.length!==2||!listings[1].includes('root=other')||FI.path!=='/')throw Error('old root reused');
+     setup('wifi','files');respond();await fiLoad('/kept',1,false);const prev=api;
+     api=(path,opts)=>path==='/_nx_ui/status'?Promise.resolve({...ST,browse_id:'new'}):prev(path,opts);
+     await polls();await settle();if(listings.slice(1).some(p=>p.includes('kept')))throw Error('old grant reused');
+     for(const page of ['files','photos']){
+       setup('usb',page);respond(0);FI.roots=[];PH.albums=[];
+       const ok=api;let calls=0;
+       api=(path,opts)=>{
+         if((path.endsWith('/albums')||path.endsWith('/roots'))&&++calls===1)throw new ApiError(503,'asleep');
+         return ok(path,opts);
+       };
+       if(page==='files')await startFiles();else await startPhotos();
+       await polls();await settle();
+       if(calls!==2||listings.length!==1)throw Error('initial discovery '+page);
+     }
+     setup('usb','files');respond(1,401);const staleStatus={...ST},denied=api;
+     api=(path,opts)=>path==='/_nx_ui/status'?Promise.resolve({...staleStatus}):denied(path,opts);
+     await fiLoad('/kept');await polls();await settle();
+     if(listings.length!==1||phoneOk()||FI.ready)throw Error('401 was retried');
+     if(writes.length)throw Error('replayed writes '+writes.length);
+     return {stable:8,writes:writes.length,focused:document.hasFocus()};
+   };
    window.checkBehavior=async()=>{
      const requests=[], alerts=[];
      toast=(_,msg)=>alerts.push(msg);
@@ -94,7 +174,7 @@ const { chromium } = require('playwright');
      openViewer(PH.items[0]);
      const stale=$("#vSave").onclick;PH.loading=true;resetPhone();stale();const leaked=requests.some(x=>x[0].includes("save-from-iphone"));
      // The badge stays connected through wake. Only reads can resume.
-     cur="files";conn="usb";PH.loading=true;resumeRead=true;
+     cur="files";conn="usb";PH.loading=true;
      ST={browse_id:"same",pin_set:true,usb_state:"connected",link:"usb"};
      UIS.files={root:"R",path:"/kept"};
      const reads=[];
@@ -104,7 +184,8 @@ const { chromium } = require('playwright');
        if(path.includes("files/list")){reads.push(decodeURIComponent(path));return {entries:[],scope:"fresh"}}
        return baseApi(path,opts);
      };
-     await pollStatus();await until(()=>FI.ready);
+      document.dispatchEvent(new Event("visibilitychange"));
+      await until(()=>FI.ready);clearTimeout(statusT);clearTimeout(pollT);
      if(PH.loading || !FI.ready || FI.path!=="/kept" || FI.scope!=="fresh" || reads.length!==1)throw Error("connected wake failed");
      if(requests.some(x=>x[0].includes("save-from-iphone")))throw Error("wake replayed a write");
      api=baseApi;
@@ -140,6 +221,7 @@ const { chromium } = require('playwright');
  assert.deepEqual(result,{hidden:[],renaming:false,selection:['B/0.png'],anchor:undefined,path:'new',visible:'new/79.png',closed:[]});
  async function verifyBehavior(){
    const results=await page.evaluate(()=>checkBehavior());console.log(results);
+    console.log(await page.evaluate(()=>checkRecovery()));
    assert.deepEqual(results,{transfer:{op:"copy",sources:["A/0.png"],dest:"B"},copies:1,implicit:false,documentText:"<b>read only</b>",next:"a.png",last:"a.png",first:"b.png",boundary:"two.png",leaked:false,loading:false,busy:true,outcome:"done",summary:"1 of 2 completed",speed:"1.00 MB/s"});
  }
  let cases=0;

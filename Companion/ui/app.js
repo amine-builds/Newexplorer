@@ -258,6 +258,8 @@ applyLayout.nav = () => placeNav(false);
 const firstShow = {}, onShow = {};
 function go(name, quiet) {
   if (name === cur || !pages[name]) return;
+  if (listingRetry?.page === "photos" && PH.items.length) PH.more = true;
+  clearListingRetry();
   const a = pages[cur], b = pages[name], dir = ORDER.indexOf(name) > ORDER.indexOf(cur) ? 1 : -1; const was = cur; cur = name;
   navs.forEach(n => { n.classList.toggle("navon", n.dataset.nav === name); n.toggleAttribute("aria-current", n.dataset.nav === name); });
   placeNav(true); if (!quiet) sfx("nav");
@@ -378,7 +380,7 @@ async function unlock(input, msgEl) {
     try { await api("/_nx_ui/pin", { method: "POST", json: { pin }, signal: stop.signal }); }
     catch (e) { if (e.name === "AbortError") throw new ApiError(0, "The iPhone didn't answer. Open NewExplorer on the iPhone, keep it on screen, and try again."); throw e; }
     input.value = ""; if (msgEl) msgEl.textContent = PIN_MSG;
-    ST.pin_set = true; setConn(ST.link === "usb" ? "usb" : "wifi", ["connected", ST.link === "usb" ? "usb" : "wifi"]);
+    deniedBrowse = null; ST.pin_set = true; setConn(ST.link === "usb" ? "usb" : "wifi", ["connected", ST.link === "usb" ? "usb" : "wifi"]);
   } catch (e) {
     const t = e.status === 401 ? "That PIN didn't work. Check the PIN in NewExplorer on your iPhone." : e.message;
     if (msgEl) msgEl.textContent = t; else toast("error", t);
@@ -407,7 +409,7 @@ function phoneStateChanged(was, now) {
   if (ok(now) && !ok(was)) { phoneReady(); }
 }
 function linkOf(st) { return st.link === "usb" ? "usb" : "wifi"; }
-let statusSeq = 0, resumeRead = false;
+let statusSeq = 0, resumeRead = false, deniedBrowse = null;
 async function pollStatus() {
   const seq = ++statusSeq;
   let st;
@@ -415,6 +417,9 @@ async function pollStatus() {
   if (seq !== statusSeq) return;
   const first = !ST; const prev = ST; ST = st;
   const changed = prev && (prev.browse_id !== st.browse_id || prev.device_serial !== st.device_serial || prev.shared_root !== st.shared_root);
+  // The engine may still report the same rejected PIN until it is replaced.
+  if (changed) deniedBrowse = null;
+  if (deniedBrowse && st.browse_id === deniedBrowse) st.pin_set = false;
   const resume = resumeRead; resumeRead = false;
   if (changed) {
     // A remembered path belongs to the previous grant.
@@ -436,7 +441,10 @@ async function pollStatus() {
     everConnected = true;
     const want = !st.pin_set ? "lock" : linkOf(st);
     if ((changed || resume) && want !== "lock" && phoneOk()) phoneReady();
-    if (want === conn) return;
+    if (want === conn) {
+      if (!changed && !resume && st.pin_set && listingRetry?.automatic) retryListing();
+      return;
+    }
     if (offLike(conn) || conn === "warn") setConn(want, want === "lock" ? ["connected"] : ["connected", want]);
     else if (want === "lock") setConn("lock");
     else if (conn === "lock") setConn(want, ["connected", want]);
@@ -1430,21 +1438,50 @@ const PH = { items: [], offset: 0, more: false, loading: false, seq: 0, sel: new
 const KIND_Q = { all: "all", photos: "photo", videos: "video" };
 const phoneOk = () => conn === "wifi" || conn === "usb";
 function durText(s) { s = Math.round(+s || 0); const m = Math.floor(s / 60), x = s % 60; return m >= 60 ? `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")}:${String(x).padStart(2, "0")}` : `${m}:${String(x).padStart(2, "0")}`; }
-function phoneFail(e, what) { if (e && e.status === 401) { if (ST) ST.pin_set = false; setConn("lock"); return; } fail(e, what); }
+function phoneFail(e, what) { if (e && e.status === 401) { if (ST) { deniedBrowse = ST.browse_id; ST.pin_set = false; } setConn("lock"); return; } fail(e, what); }
+
+// Only failed listing reads can use the next connected poll. A second failure
+// leaves a manual Retry, without a timer or a stored mutation to replay.
+let listingRetry = null;
+function clearListingRetry(page) {
+  if (!listingRetry || (page && listingRetry.page !== page)) return;
+  listingRetry.button.remove();
+  listingRetry = null;
+}
+function listingFailed(page, e, retried, current, read) {
+  if (cur !== page || document.hidden || !ST?.browse_id || !phoneOk() ||
+      ![0, 408, 502, 503, 504].includes(e.status) || !current()) return false;
+  clearListingRetry();
+  const button = document.createElement("button");
+  button.className = "btn sm"; button.dataset.listRetry = "";
+  button.textContent = page === "files" ? "Retry folder" : "Retry photos";
+  const binding = ST.browse_id, epoch = FI.epoch;
+  listingRetry = { page, button, automatic: !retried, binding, epoch, current, read };
+  button.onclick = () => { if (listingRetry?.button === button) retryListing(); };
+  (page === "files" ? fiList : phScroll).before(button);
+  return true;
+}
+function retryListing() {
+  const pending = listingRetry;
+  clearListingRetry();
+  if (pending && cur === pending.page && !document.hidden && phoneOk() && ST?.pin_set &&
+      pending.binding === ST.browse_id && pending.epoch === FI.epoch && pending.current()) pending.read();
+}
 
 // Cells keep a fixed size from the start, so the grid never jumps while pictures arrive.
 const phIO = new IntersectionObserver(ents => { ents.forEach(e => { if (e.isIntersecting) { phIO.unobserve(e.target); PHT.q.push(e.target); } }); PHT.pump(); }, { root: phScroll, rootMargin: "300px" });
 // Build 63: leaving Photos stops its picture loads; coming back picks up the cells still waiting.
 function stopPhotoLoads() { PHT.stop(); }
-function resumePhotoLoads() { $$(".thumb.ph[data-src]", phGrid).forEach(t => phIO.observe(t)); }
+function resumePhotoLoads() { if (PH.more && PH.items.length && phScroll.scrollHeight <= phScroll.scrollTop + phScroll.clientHeight + 600) loadPhotos(false); $$(".thumb.ph[data-src]", phGrid).forEach(t => phIO.observe(t)); }
 const phEnd = document.createElement("div"); phEnd.style.height = "1px"; phScroll.appendChild(phEnd);
 const endIO = new IntersectionObserver(ents => { if (ents.some(e => e.isIntersecting)) loadPhotos(false); }, { root: phScroll, rootMargin: "600px" });
 endIO.observe(phEnd);
 function cellHTML(it, i) {
   return `<div class="thumb ph" data-i="${i}" data-src="${phone(`/_nx_usb/photos/thumb?id=${q(it.id)}&size=320`)}" title="${esc(it.name)}" role="button" tabindex="-1">${it.is_video ? `<span class="vd">${durText(it.duration)}</span>` : ""}</div>`;
 }
-async function loadAlbums() {
-  const epoch = FI.epoch;
+async function loadAlbums(retried) {
+  clearListingRetry("photos");
+  const epoch = FI.epoch, seq = PH.seq;
   try {
     const r = await api(phone("/_nx_usb/photos/albums"));
     if (epoch !== FI.epoch || !phoneOk()) return false;
@@ -1453,17 +1490,24 @@ async function loadAlbums() {
     phAlbum.innerHTML = PH.albums.map(a => `<option value="${esc(a.id)}">${esc(a.title)}${a.count != null ? ` (${a.count})` : ""}</option>`).join("") || '<option value="all">All photos</option>';
     phAlbum.value = PH.albums.some(a => a.id === keep) ? keep : (PH.albums[0] ? PH.albums[0].id : "all");
     return true;
-  } catch (e) { if (epoch === FI.epoch) phoneFail(e, "Couldn't load your albums"); return false; }
+  } catch (e) {
+    if (epoch === FI.epoch && seq === PH.seq &&
+        !listingFailed("photos", e, retried, () => seq === PH.seq, () => startPhotos(true))) phoneFail(e, "Couldn't load your albums");
+    return false;
+  }
 }
-async function loadPhotos(reset) {
+async function loadPhotos(reset, retried = false) {
   if (!phoneOk()) return;
   if (reset) {
     if (vItem) closeViewer();
     if (PH.ctrl) PH.ctrl.abort(); PH.seq++; phLast = -1; PH.items = []; PH.offset = 0; PH.more = true; PH.loading = false; PH.sel.clear();
     PHT.stop(); phGrid.innerHTML = ""; phEmpty.hidden = true; phScroll.scrollTop = 0; phSelUI();
   }
+  if (!reset && cur !== "photos") return;
   if (PH.loading) return PH.page;
   if (!PH.more) return;
+  clearListingRetry("photos");
+  const album = phAlbum.value, kind = phKind.value, search = phSearch.value, offset = PH.offset;
   let finishPage;
   PH.page = new Promise(resolve => { finishPage = resolve; });
   PH.loading = true; const my = PH.seq; PH.ctrl = new AbortController();
@@ -1480,7 +1524,16 @@ async function loadPhotos(reset) {
     phGrid.insertAdjacentHTML("beforeend", items.map((it, i) => cellHTML(it, base + i)).join(""));
     $$(".thumb.ph[data-src]", phGrid).forEach(t => { if (!t._w) { t._w = 1; phIO.observe(t); } });
     if (!PH.items.length) { phEmpty.hidden = false; phEmpty.textContent = phSearch.value.trim() ? `No photos match “${phSearch.value.trim()}”.` : "This album is empty."; }
-  } catch (e) { holders.remove(); if (my === PH.seq) { PH.more = false; phoneFail(e, "Couldn't load photos"); } }
+  } catch (e) {
+    holders.remove();
+    if (my === PH.seq) {
+      PH.more = false;
+      const current = () => my === PH.seq && offset === PH.offset && album === phAlbum.value &&
+        kind === phKind.value && search === phSearch.value;
+      if (!listingFailed("photos", e, retried, current, () => { PH.more = true; loadPhotos(false, true); }))
+        phoneFail(e, "Couldn't load photos");
+    }
+  }
   finally { if (my === PH.seq) PH.loading = false; finishPage(); }
   // A tall window may need a second page straight away.
   if (my === PH.seq && PH.more && phScroll.scrollHeight <= phScroll.clientHeight + 600) loadPhotos(false);
@@ -1709,9 +1762,9 @@ async function zipToPc(items, kind) {
 }
 phZip.onclick = () => zipToPc(selPhotos().map(photoItem), "photos");
 
-async function startPhotos() {
+async function startPhotos(retried = false) {
   if (!phoneOk()) return;
-  if (!PH.albums.length && !(await loadAlbums())) return;
+  if (!PH.albums.length && !(await loadAlbums(retried))) return;
   if (!PH.items.length && !PH.loading) loadPhotos(true);
 }
 onShow.photos = () => startPhotos();
@@ -1726,6 +1779,7 @@ const fiParent = p => { const s = p.replace(/\/+$/, ""); const i = s.lastIndexOf
 const fiEntry = e => ({ scope: e.scope || FI.scope, version: e.version || "", name: e.name, path: e.path, dir: !!e.is_dir, size: e.size, mtime: e.mtime, note: e.note, phone: true });
 const VIEW_IMG = new Set(["jpg", "jpeg", "png", "gif", "webp", "bmp"]), VIEW_VID = new Set(["mp4", "m4v", "mov", "webm"]);
 function fiInvalidate() {
+  clearListingRetry("files");
   if (vFiles) closeViewer();
   FI.ready = false; FI.scope = ""; FI.items = []; FI.view = []; FI.seq++;
   fiList.innerHTML = ""; fiSelUI();
@@ -1736,7 +1790,7 @@ function fiTarget() {
   }
   return { root: FI.root, folder: FI.path, scope: FI.scope, epoch: FI.epoch, items: FI.items.slice() };
 }
-async function loadRoots() {
+async function loadRoots(retried = false) {
   fiInvalidate();
   const epoch = FI.epoch, seq = FI.seq;
   try {
@@ -1749,7 +1803,11 @@ async function loadRoots() {
     fiRoot.value = FI.root;
     if (!FI.roots.length) { fiList.innerHTML = '<div class="empty">No folders are shared from the iPhone. Turn on file sharing in NewExplorer on your iPhone.</div>'; }
     return FI.roots.length > 0;
-  } catch (e) { if (epoch === FI.epoch && seq === FI.seq) phoneFail(e, "Couldn't load the iPhone folders"); return false; }
+  } catch (e) {
+    if (epoch === FI.epoch && seq === FI.seq &&
+        !listingFailed("files", e, retried, () => seq === FI.seq, () => startFiles(true))) phoneFail(e, "Couldn't load the iPhone folders");
+    return false;
+  }
 }
 function fiCrumbsHTML() {
   const rt = FI.roots.find(x => x.id === FI.root); const parts = FI.path.split("/").filter(Boolean);
@@ -1765,19 +1823,28 @@ function fiRender(items, emptyText) {
   $$(".row", fiList).forEach(r => r.draggable = false);
   fiSelUI();
 }
-async function fiLoad(path, dir = 1, push = false) {
+async function fiLoad(path, dir = 1, push = false, retryScope = null) {
   if (!phoneOk() || !FI.root) return;
+  const root = FI.root, search = fiSearch.value;
+  const scope = retryScope ?? (path === FI.path ? FI.scope : "");
   fiInvalidate();
   const my = FI.seq, old = FI.path;
   const fade = anim(fiList, [{ opacity: 1, transform: "none" }, { opacity: 0, transform: `translateX(${-14 * dir}px)` }], 120, { fill: "forwards" }).finished;
   try {
     const [r] = await Promise.all([api(phone(`/_nx_usb/files/list?root=${q(FI.root)}&path=${q(path)}`)), fade]);
     if (my !== FI.seq) return;
+    if (retryScope && r.scope !== retryScope) throw new ApiError(409, "The folder changed. Open it again.");
     if (push && old !== path) FI.hist.push(old);
     FI.path = path; FI.scope = r.scope || ""; FI.ready = true; FI.items = sortItems((r.entries || []).map(fiEntry)); fiSearch.value = "";
     fiRender(FI.items); fiCrumbsHTML();
     UIS.files = { root: FI.root, path: FI.path }; persist();
-  } catch (e) { if (my === FI.seq) { if (path !== "/" && e.status !== 401 && dir === 1 && !push) { fiLoad("/", 1, false); return; } phoneFail(e, "Couldn't open that folder"); } }
+  } catch (e) {
+    if (my !== FI.seq) return;
+    if (path !== "/" && e.status === 404 && dir === 1 && !push && retryScope === null) { fiLoad("/", 1, false); return; }
+    const current = () => my === FI.seq && FI.root === root && FI.path === old && !FI.scope && fiSearch.value === search;
+    if (!listingFailed("files", e, retryScope !== null, current, () => fiLoad(path, dir, push, scope)))
+      phoneFail(e, "Couldn't open that folder");
+  }
   if (my !== FI.seq) return;
   fiList.getAnimations && fiList.getAnimations().forEach(a => a.cancel());
   anim(fiList, [{ opacity: 0, transform: `translateX(${14 * dir}px)` }, { opacity: 1, transform: "none" }], 240);
@@ -1967,9 +2034,9 @@ async function uploadFiles(files, dest = fiTarget()) {
   if (dest.scope === FI.scope && FI.ready) await fiRefresh();
 }
 
-async function startFiles() {
+async function startFiles(retried = false) {
   if (!phoneOk()) return;
-  if (!FI.roots.length && !(await loadRoots())) return;
+  if (!FI.roots.length && !(await loadRoots(retried))) return;
   if (!FI.items.length) { const s = UIS.files || {}; fiLoad(s.root === FI.root && s.path ? s.path : "/", 1, false); }
 }
 onShow.files = () => startFiles();
@@ -2347,6 +2414,7 @@ $("#abOpen", sp).addEventListener("click", async () => {
 
 /* ================= START ================= */
 function resetPhone() {
+  clearListingRetry();
   if (vItem || vFiles) { closeViewer(); vBody.replaceChildren(); dropBlob(); viewer.hidden = true; }
   stopPhotoLoads(); PH.loading = PH.more = false; phLast = -1;
   // A fresh connection may be a different iPhone or a changed library: start Photos and Files over.

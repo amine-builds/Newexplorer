@@ -14,7 +14,7 @@ const snippet=[
  'const ST=null;',
  part('class ApiError','const phone =')+'const phone = p => "/api/iphone" + p;',
  part('const FI =','const fiParent ='),
- part('function fiInvalidate()', 'async function loadRoots()'),
+ part('function fiInvalidate()', 'async function loadRoots('),
  part('async function fiLoad(', 'fiBack.onclick ='),
  part('async function fiDelete(', 'fiList.addEventListener("contextmenu"'),
  part('async function uploadFiles(', 'async function startFiles(')
@@ -23,7 +23,7 @@ const mocks = `
 let vFiles=null, switchRoot, confirmCount=0, calls=[], change=null, failure=false;
 const fiRoot={value:'B',addEventListener:(_,fn)=>{switchRoot=fn}};
 const noop=()=>{}, anim=()=>({finished:Promise.resolve()}), fiList={getAnimations:()=>[]},
-  fiSelUI=noop,toast=noop, sfx=noop, removeItem=noop, phoneOk=()=>true, phoneFail=noop, cur='home',
+  clearListingRetry=noop,listingFailed=()=>false,fiSelUI=noop,toast=noop, sfx=noop, removeItem=noop, phoneOk=()=>true, phoneFail=noop, cur='home',
   $$=()=>[],setTimeout=noop,fiSearch={value:''},UIS={},persist=noop,fiCrumbsHTML=noop,
   fiEntry=x=>x,sortItems=x=>x,fiRender=items=>{FI.view=items};
 async function confirmDlg(){ confirmCount++; return true; }
