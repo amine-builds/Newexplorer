@@ -2,6 +2,14 @@
 
 Updated 18 December 2026. Read [project rules](AGENTS.md) and [verification steps](CONTRIBUTING.md) before editing. See [version history](CHANGELOG.md) for user-visible changes.
 
+## Build 77 local review
+
+The 2.0.77 candidate starts at the unmerged [Build 76 documentation tip](https://github.com/amine-builds/Newexplorer/commit/2e44d28eb3338482533a64c3f0409236715548bd). The automation and published downloads below still refer to earlier builds. No Build 77 binaries or CI results are implied.
+
+Review the full delta for selection and navigation races, local identity checks at publication and undo, session changes during a preview, and transfer status after interrupted responses. The Windows control reproduced connection resets. Instrumented failures included complete HTTP messages followed by resets. Recheck both denied writes and bodyless reads under parallel load. Verify grant readiness and cold launch with pane B on a signed device.
+
+Use disposable data for sleep, cancellation, revocation, a changed destination and recovery. In Testing, the storage probe reports synchronized write, first read, repeated read and SHA-256 read separately. The transport probe includes round-trip protocol overhead. Keep both separate from verified copy speed. No speed recommendation is available. Profile scrolling before changing rendering.
+
 ## Current evidence
 
 | State | Reference | Meaning |

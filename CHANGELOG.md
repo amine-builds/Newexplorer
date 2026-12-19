@@ -4,7 +4,17 @@
 
 ## Version history
 
-Builds 72–76 are development snapshots. The published prerelease is [2.0.71](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71). Use matching iPhone and Windows builds for paired features.
+Builds 72–77 are development snapshots. The published prerelease is [2.0.71](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71). Use matching iPhone and Windows builds for paired features.
+
+### 2.0.77 (build 77)
+
+Local development candidate. Device checks and independent review are pending.
+
+- Companion keeps keyboard actions in the visible pane, preserves the selected file through sorting and keeps the file list still during selection. Ctrl+C and Ctrl+V work within This PC.
+- Use Left and Right in iPhone Photos and Files to move between media. Open displays a preview or offers Save to PC. Supported text previews use private temporary storage. On iPhone, tap outside a photo in the in-app viewer to leave it.
+- Local Replace and Replace All check the destination again before publishing. Delayed local Delete and Undo Rename check the original item. Cut and Send check the whole selection.
+- Browsing refreshes after returning to the window. Startup checks the saved PC pairing and limits automatic recovery to reads. Transfer progress distinguishes failures, busy jobs and cancellation. Cancel reaches ZIP compression.
+- Testing adds eight 64 MiB files, separate storage and authenticated transport checks, and an optional 30-second scrolling sample. Default transfer settings are unchanged.
 
 ### 2.0.76 (build 76)
 

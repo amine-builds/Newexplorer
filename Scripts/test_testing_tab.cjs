@@ -30,7 +30,7 @@ assert.match(src, /tEl\("tClear"\)\.addEventListener\("click", async \(\) => \{ 
 const els = {};
 function el(id) { return els[id] || (els[id] = { id, textContent: "", innerHTML: "", checked: false, value: "", dataset: {}, hidden: false, disabled: false, classList: { toggle() {} }, firstChild: { textContent: "" } }); }
 const ctx = { $: s => el(s.replace("#", "")), sp: {}, esc: s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]),
-  fmtSize: n => n + " B", ST: { version: "2.0.76", iphone_version: "2.0.76" }, NATIVE: { build: "" }, api: async () => ({}), toast() {}, fail(e) { throw e; }, console };
+  fmtSize: n => n + " B", ST: { version: "2.0.77", iphone_version: "2.0.77" }, NATIVE: { build: "" }, api: async () => ({}), toast() {}, fail(e) { throw e; }, console };
 vm.createContext(ctx);
 vm.runInContext(src.slice(a, b) + ";this.testRender=testRender;this.TST=TST;", ctx);
 
