@@ -40,7 +40,8 @@ const { chromium } = require('playwright');
    const c=newPane('list','C');fill(c,'C');renderTabs();switchTab(2,true);click(c);closeTab(2);
    await sleep(310);key('Delete');key('Enter');const closed=log.splice(0);
    fill(b,'B');FI.root='phone';FI.ready=true;FI.scope='scope';FI.items=entries('phone');fiRender(FI.items);
-   window.useList = (files,compact,rm)=>{
+   window.useList = (files,compact,rm,two)=>{
+     setMode(two?"two":"tabs",true);
      cur=files?'files':'thispc';
      Object.entries(pages).forEach(([k,p])=>{p.style.display=k===cur?'flex':'none';p.style.opacity='1';p.style.visibility='visible'});
      H.classList.toggle('compact',compact);H.classList.toggle('rm',rm);layoutPanes(false);
@@ -59,7 +60,7 @@ const { chromium } = require('playwright');
        if(path.includes("photos/items"))return {items:[{id:"two",name:"two.png"}],has_more:false};
        return {};
      };
-     cur="thispc"; switchTab(0,true); click(a); key("c",true); switchTab(1,true); key("v",true);
+     cur="thispc"; setMode("tabs",true);switchTab(0,true); click(a); key("c",true); switchTab(1,true); key("v",true);
      const transfer=requests.find(x=>x[0].includes("pc/transfer"))?.[1];
      fiSearch.dispatchEvent(new KeyboardEvent("keydown",{key:"v",ctrlKey:true,bubbles:true}));
      const copies=requests.filter(x=>x[0].includes("pc/transfer")).length;
@@ -75,6 +76,8 @@ const { chromium } = require('playwright');
      fiOpen(FI.view[0]);key("ArrowRight");const next=vName.textContent;
      key("ArrowRight");const last=vName.textContent;
      key("ArrowLeft");const first=vName.textContent;
+     fiSearch.dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowRight",bubbles:true}));
+     if(vName.textContent!==first)throw Error("arrow escaped the text field");
      cur="photos"; PH.more=true;PH.items=[{id:"one",name:"one.png"}];PH.offset=1;
      openViewer(PH.items[0]);key("ArrowRight");await until(()=>vName.textContent==="two.png");
      const boundary=vName.textContent;
@@ -90,6 +93,21 @@ const { chromium } = require('playwright');
      api=baseApi;
      openViewer(PH.items[0]);
      const stale=$("#vSave").onclick;PH.loading=true;resetPhone();stale();const leaked=requests.some(x=>x[0].includes("save-from-iphone"));
+     // The badge stays connected through wake. Only reads can resume.
+     cur="files";conn="usb";PH.loading=true;resumeRead=true;
+     ST={browse_id:"same",pin_set:true,usb_state:"connected",link:"usb"};
+     UIS.files={root:"R",path:"/kept"};
+     const reads=[];
+     api=async(path,opts)=>{
+       if(path==="/_nx_ui/status")return {...ST};
+       if(path.includes("/roots"))return {roots:[{id:"R",title:"Root"}]};
+       if(path.includes("files/list")){reads.push(decodeURIComponent(path));return {entries:[],scope:"fresh"}}
+       return baseApi(path,opts);
+     };
+     await pollStatus();await until(()=>FI.ready);
+     if(PH.loading || !FI.ready || FI.path!=="/kept" || FI.scope!=="fresh" || reads.length!==1)throw Error("connected wake failed");
+     if(requests.some(x=>x[0].includes("save-from-iphone")))throw Error("wake replayed a write");
+     api=baseApi;
      await saveToPc([{name:"a"}],"file");
      const row=(id,state)=>({id,key:"j"+id,src:"job",name:"a",label:"a",kind:"send",state,bytes:1,total:2,count:1,index:1});
      ingest([row("1","running"),row("2","running")]);
@@ -127,9 +145,9 @@ const { chromium } = require('playwright');
  let cases=0;
  if(!process.env.NX_QUICK) for(const [width,height] of [[1260,800],[1280,800],[1310,800],[1440,740],[1440,800]]){
   await page.setViewportSize({width,height});
-  for(const files of [true,false])for(const compact of [true,false])for(const rm of [true,false]){
+  for(const [files,two] of [[true,false],[false,false],[false,true]])for(const compact of [true,false])for(const rm of [true,false]){
    await page.emulateMedia({colorScheme:compact?'dark':'light',reducedMotion:rm?'reduce':'no-preference'});
-   await page.evaluate(args=>useList(...args),[files,compact,rm]);
+   await page.evaluate(args=>useList(...args),[files,compact,rm,two]);
    await page.waitForTimeout(850);
    const {x,y,target}=await page.evaluate(()=>{
     const b=list.getBoundingClientRect();
@@ -148,7 +166,7 @@ const { chromium } = require('playwright');
      return [...out];
    });
    await page.mouse.dblclick(x,y);
-   assert.equal(samples.length,1,JSON.stringify({width,height,files,compact,rm,samples}));
+   assert.equal(samples.length,1,JSON.stringify({width,height,files,two,compact,rm,samples}));
    assert.deepEqual(await page.evaluate(()=>log),[(files?'phone':'B')+'/'+target+'.png']);
    cases++;
   }
