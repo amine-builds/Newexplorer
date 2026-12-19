@@ -251,6 +251,14 @@ final class Pane: ObservableObject {
     nonisolated static func defaultArchiveName(for rows: [Entry]) -> String {
         rows.count == 1 ? rows[0].name + ".zip" : "Archive.zip"
     }
+    func canSend(_ rows: [Entry], to target: Pane) -> Bool {
+        guard !rows.isEmpty, !busy, !target.busy, target.message == nil else { return false }
+        return rows.allSatisfy { row in
+            guard isSelectable(row), row.placeRole != .unavailable else { return false }
+            let origin = found == nil ? location : homes[row.id] ?? location
+            return SendRule.allows(target.location, sourceFolder: origin.fileURL(for: row)?.deletingLastPathComponent(), origin: origin)
+        }
+    }
     func makeShelf(move: Bool) -> Shelf {
         Shelf(from: location, items: selectedListedRows, move: move, homes: found == nil ? [:] : homes)
     }
@@ -272,7 +280,7 @@ final class Pane: ObservableObject {
             let allAvailable = selected.allSatisfy { $0.placeRole != .unavailable }
             let allRootItems = selected.allSatisfy { ($0.placeRole ?? .rootItem) == .rootItem }
             let canCopy = !selected.isEmpty && allAvailable
-            let canCut = canCopy && Transfer.canMove(from: location) && allRootItems
+            let canCut = canCopy && makeShelf(move: true).canCut
             let canCompress = !selected.isEmpty && found == nil && canWriteZipHere && allRootItems
             let canShare = !selected.isEmpty && selected.allSatisfy { !$0.isFolder && $0.placeRole != .unavailable }
             let canDelete = !selected.isEmpty && !location.isFileSelection && !location.isArchive && found == nil && allRootItems
@@ -1346,7 +1354,12 @@ struct ExplorerView: View {
                         },
                         pick: { pickerShowing = true; picker = FilesPickerRequest(mode: $0, pane: model) },
                         copy: { move in
-                            shelf = model.makeShelf(move: move)
+                            let selection = model.makeShelf(move: move)
+                            guard !move || selection.canCut else {
+                                notice = "Some selected items can only be copied. Deselect them to cut."
+                                return
+                            }
+                            shelf = selection
                             transferStatus = nil
                         },
                         paste: { transfer(into: model) },
@@ -1489,6 +1502,7 @@ struct ExplorerView: View {
     }
     private func transfer(into pane: Pane) {
         guard shareSpeed == nil, webdavSpeed == nil, let selection = shelf else { return }
+        guard !selection.move || selection.canCut else { notice = "Some selected items can only be copied."; return }
         shelf = nil
         let destination = pane.location
         transferStatus = nil
@@ -1505,6 +1519,10 @@ struct ExplorerView: View {
     }
     private func send(_ items: [Entry], from source: Pane, to target: Pane) {
         guard shareSpeed == nil, webdavSpeed == nil, !items.isEmpty else { return }
+        guard source.canSend(items, to: target) else {
+            notice = "Some selected items cannot be sent to this folder. Check the selection and destination."
+            return
+        }
         let origin = source.location, destination = target.location
         transferStatus = nil
         transfers.start(items, from: origin, homes: source.found == nil ? [:] : source.homes, to: destination, move: false) { report in
@@ -1513,25 +1531,44 @@ struct ExplorerView: View {
             Task { await reloadPanes(showing: [destination]) }
         }
     }
+    private func localFolder(_ location: Location) -> URL? {
+        switch location {
+        case let .folder(_, url): return url
+        case let .place(place): return Places.shared.root(place)?.url
+        default: return nil
+        }
+    }
     private func edit(_ action: FileAction, pane: Pane) {
         let location = pane.location
         switch action {
         case let .delete(items):
             stageDelete(items, at: location)
         case let .rename(entry, name):
-            run(action, at: location) { done in
+            guard let folder = localFolder(location) else {
+                // Remote rename has no conditional inverse. Never offer a name-only undo.
+                run(action, at: location)
+                return
+            }
+            guard let before = try? PendingLocalAction([entry], in: folder) else {
+                notice = LocalRevision.refused.localizedDescription; return
+            }
+            run(action, at: location, pending: before) { done in
                 guard done, name != entry.name else { return }
                 // Undo renames it back. The renamed item keeps everything but its name.
                 let renamed = Entry(id: name, name: name, isFolder: entry.isFolder, bytes: entry.bytes, date: entry.date,
                                     isPhoto: entry.isPhoto, placeRole: entry.placeRole)
-                offerUndo(UndoOffer(text: "Renamed to “\(name)”", undo: { run(.rename(renamed, entry.name), at: location) }))
+                guard let after = try? PendingLocalAction([renamed], in: folder, undoRename: true),
+                      let initial = before.revisions[entry.name], initial.stable == after.revisions[name]?.stable else { return }
+                offerUndo(UndoOffer(text: "Renamed to “\(name)”", undo: {
+                    run(.rename(renamed, entry.name), at: location, pending: after)
+                }))
             }
         default:
             run(action, at: location)
         }
     }
     // Runs a file action at a fixed location, after any action already running, then reloads the panes showing it.
-    private func run(_ action: FileAction, at location: Location, then finished: (@MainActor (Bool) -> Void)? = nil) {
+    private func run(_ action: FileAction, at location: Location, pending: PendingLocalAction? = nil, then finished: (@MainActor (Bool) -> Void)? = nil) {
         Task {
             await actionLine.turn { working }
             working = true
@@ -1542,10 +1579,12 @@ struct ExplorerView: View {
             }
             var done = false
             do {
-                if let note = try await FileActions.perform(action, at: location) { notice = note }
+                if let note = try await FileActions.perform(action, at: location, pending: pending) { notice = note }
+                if case let .delete(deleted) = action {
+                    shelf = shelf?.removing(deleted, at: location)
+                }
                 done = true
             } catch { notice = error.localizedDescription }
-            if case .delete = action { shelf = nil }
             await reloadPanes(showing: [location])
             finished?(done)
         }
@@ -1554,6 +1593,18 @@ struct ExplorerView: View {
     // another undo is offered or the app goes to the background.
     private func stageDelete(_ items: [Entry], at location: Location) {
         guard !items.isEmpty else { return }
+        let pending: PendingLocalAction?
+        if let folder = localFolder(location) {
+            do { pending = try PendingLocalAction(items, in: folder) }
+            catch { notice = LocalRevision.refused.localizedDescription; return }
+        } else if case .photos = location {
+            pending = nil // PHAsset identifiers survive changes of name.
+        } else {
+            // No durable local identity. Do not schedule a delayed, name-only mutation.
+            if case .place = location { notice = LocalRevision.refused.localizedDescription; return }
+            run(.delete(items), at: location)
+            return
+        }
         let ids = Set(items.map(\.id))
         let panes = [first, second] + tabs.entries.map(\.pane)
         for pane in panes { pane.hidePending(ids, at: location) }
@@ -1561,7 +1612,7 @@ struct ExplorerView: View {
         offerUndo(UndoOffer(text: text, symbol: "trash",
                             undo: { for pane in panes { pane.showPending(ids, at: location) } },
                             expire: {
-                                run(.delete(items), at: location) { _ in
+                                run(.delete(items), at: location, pending: pending) { _ in
                                     for pane in panes { pane.showPending(ids, at: location) }
                                 }
                             }))
@@ -1990,20 +2041,11 @@ struct PaneView: View {
         default: return base(row).fileURL(for: row)?.deletingLastPathComponent()
         }
     }
-    // A ticked row sends every ticked row, like dragging does; otherwise just that row.
-    private func sendRows(for row: Entry) -> [Entry] {
-        (marked(row) ? selectedRows : [row]).filter { selectable($0) && $0.placeRole != .unavailable }
-    }
     private func sendTargets(for row: Entry) -> [SendTarget] {
         sendTargets(forRows: [row])
     }
     private func sendTargets(forRows rows: [Entry]) -> [SendTarget] {
-        let valid = rows.filter { selectable($0) && $0.placeRole != .unavailable }
-        guard !valid.isEmpty else { return [] }
-        return targets.filter { target in
-            target.pane.message == nil && !target.pane.busy
-                && valid.allSatisfy { SendRule.allows(target.pane.location, sourceFolder: sourceFolder($0), origin: base($0)) }
-        }
+        targets.filter { pane.canSend(rows, to: $0.pane) }
     }
     private func restoreScroll(using proxy: ScrollViewProxy) {
         guard let target = pane.pendingScrollTarget, !pane.busy else { return }
@@ -2520,7 +2562,7 @@ struct PaneView: View {
                 Button { copy(false) } label: { Label(selectedRows.isEmpty ? "Copy" : "Copy \(selectedRows.count)", systemImage: "doc.on.doc") }
                     .disabled(selectedRows.isEmpty).accessibilityIdentifier("copy-" + label)
                 Button { copy(true) } label: { Label("Cut", systemImage: "scissors") }
-                    .disabled(selectedRows.isEmpty || !Transfer.canMove(from: pane.location)).accessibilityIdentifier("cut-" + label)
+                    .disabled(!pane.makeShelf(move: true).canCut).accessibilityIdentifier("cut-" + label)
                 sendBarButton
                 Spacer()
                 Button { paste() } label: { Label("Paste here", systemImage: "doc.on.clipboard") }
@@ -2531,9 +2573,8 @@ struct PaneView: View {
     }
     // Send in the bottom bar: the ticked rows go to the other pane, or to the pane picked from the menu.
     @ViewBuilder private var sendBarButton: some View {
-        let first = selectedRows.first { selectable($0) && $0.placeRole != .unavailable }
-        let sending = first.map { sendRows(for: $0) } ?? []
-        let destinations = first.map { sendTargets(for: $0) } ?? []
+        let sending = selectedRows
+        let destinations = sendTargets(forRows: sending)
         if destinations.count > 1 {
             Menu {
                 ForEach(destinations) { target in
@@ -2817,7 +2858,7 @@ struct PaneView: View {
     }
     // Dragging a ticked row takes all ticked rows; otherwise just that row.
     private func dragItem(for row: Entry) -> NSItemProvider {
-        let rows = (marked(row) ? selectedRows : [row]).filter { selectable($0) && $0.placeRole != .unavailable }
+        let rows = marked(row) ? selectedRows : [row]
         let token = PaneDrag.begin(PaneDrag.Payload(items: rows, source: pane, folder: sourceFolder(row), origin: base(row)))
         return NSItemProvider(object: token as NSString)
     }
@@ -2869,8 +2910,8 @@ struct PaneView: View {
             }
             .disabled(!plan.canDelete)
         } else {
-            let destinations = sendTargets(for: row)
             let sending = plan.sendItems
+            let destinations = sendTargets(forRows: sending)
             let sendTitle = plan.sendTitle
             if destinations.count == 1, let only = destinations.first {
                 Button(sendTitle + " " + only.pane.location.addressText, systemImage: "paperplane") { send(sending, only.pane) }

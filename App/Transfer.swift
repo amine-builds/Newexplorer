@@ -10,6 +10,21 @@ struct Shelf {
     // The folders of items picked from a search inside subfolders.
     var homes: [String: Location] = [:]
 
+    func removing(_ deleted: [Entry], at location: Location) -> Shelf? {
+        let ids = Set(deleted.map(\.id))
+        let kept = items.filter { !ids.contains($0.id) || !(homes[$0.id] ?? from).sameContainer(as: location) }
+        if kept.count == items.count { return self }
+        guard !kept.isEmpty else { return nil }
+        let live = Set(kept.map(\.id))
+        return Shelf(from: from, items: kept, move: move, homes: homes.filter { live.contains($0.key) })
+    }
+
+    var canCut: Bool {
+        !items.isEmpty && items.allSatisfy {
+            Transfer.canMove(from: homes[$0.id] ?? from) && ($0.placeRole ?? .rootItem) == .rootItem
+        }
+    }
+
     // The items a failed, cancelled or stopped paste didn't finish; nil when none are left.
     func remaining(after finished: Int) -> Shelf? {
         guard finished > 0 else { return self }

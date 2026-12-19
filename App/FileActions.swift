@@ -9,10 +9,32 @@ enum FileAction {
     case delete([Entry])
 }
 
+// Capture once while offering Undo. A new object at the same name is never a substitute.
+struct PendingLocalAction {
+    let revisions: [String: LocalRevision]
+    let undoRename: Bool
+
+    init(_ entries: [Entry], in folder: URL, undoRename: Bool = false) throws {
+        var result: [String: LocalRevision] = [:]
+        for entry in entries {
+            let name = try safeName(entry.name)
+            guard result[name] == nil else { throw LocalRevision.refused }
+            result[name] = try LocalRevision.read(folder.appendingPathComponent(name), deep: false)
+        }
+        self.revisions = result
+        self.undoRename = undoRename
+    }
+
+    func check(_ url: URL) throws {
+        let actual = try LocalRevision.read(url, deep: false)
+        guard let expected = revisions[url.lastPathComponent], actual == expected else { throw LocalRevision.refused }
+    }
+}
+
 enum FileActions {
     // Returns a note when part of the action was skipped.
     @discardableResult
-    static func perform(_ action: FileAction, at location: Location) async throws -> String? {
+    static func perform(_ action: FileAction, at location: Location, pending: PendingLocalAction? = nil) async throws -> String? {
         switch location {
         case .selectedFiles: throw ExplorerError("Open the containing folder in this pane to change its contents.")
         case let .place(place):
@@ -27,12 +49,12 @@ enum FileActions {
                 // Only items stored at the top level live in the saved folder; app folders are skipped.
                 let top = entries.filter { $0.placeRole == .rootItem }
                 guard !top.isEmpty else { throw ExplorerError(appFolders) }
-                try await perform(.delete(top), at: .folder(root, root.url))
+                try await perform(.delete(top), at: .folder(root, root.url), pending: pending)
                 let skipped = entries.count - top.count
                 guard skipped > 0 else { return nil }
                 return "Deleted \(top.count). Skipped \(skipped) app \(skipped == 1 ? "folder" : "folders"); long-press one to remove it from the list."
             }
-            return try await perform(action, at: .folder(root, root.url))
+            return try await perform(action, at: .folder(root, root.url), pending: pending)
         case let .folder(grant, folder):
             try await Task.detached {
                 try withExtendedLifetime(grant) {
@@ -50,10 +72,15 @@ enum FileActions {
                         case let .rename(entry, name):
                             let old = parent.appendingPathComponent(try safeName(entry.name))
                             let new = parent.appendingPathComponent(try safeName(name))
+                            try pending?.check(old)
+                            if pending?.undoRename == true, Files.fm.fileExists(atPath: new.path),
+                               old.path.lowercased() != new.path.lowercased() { throw LocalRevision.refused }
                             try renameLocal(from: old, to: new)
                         case let .delete(entries):
-                            for entry in entries {
-                                let url = parent.appendingPathComponent(try safeName(entry.name))
+                            let urls = try entries.map { parent.appendingPathComponent(try safeName($0.name)) }
+                            for url in urls { try pending?.check(url) }
+                            for url in urls {
+                                try pending?.check(url)
                                 try Files.fm.removeItem(at: url)
                             }
                         }

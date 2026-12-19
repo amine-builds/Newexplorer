@@ -367,3 +367,38 @@ final class SelectionMenuTests: XCTestCase {
         XCTAssertEqual(right, CGRect(x: 422, y: 0, width: 422, height: 390))
     }
 }
+
+extension SelectionMenuTests {
+    @MainActor func testAllRowsGateCutSendAndClipboardPruning() throws {
+        let source = makePane(), target = makePane()
+        let root = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: root) }
+        let a = file("a"), b = folder("b", role: .savedFolder)
+        source.location = .local(root)
+        target.location = .local(root.appendingPathComponent("out"))
+        let mixed = Shelf(from: source.location, items: [a, b], move: true)
+        XCTAssertFalse(mixed.canCut)
+        XCTAssertFalse(source.canSend([a, folder("missing", role: .unavailable)], to: target))
+        XCTAssertTrue(source.canSend([a], to: target))
+        XCTAssertEqual(mixed.removing([a], at: target.location)?.id, mixed.id)
+        XCTAssertEqual(mixed.removing([a], at: source.location)?.items.map(\.id), ["b"])
+    }
+
+    func testExpiredDeleteAndUndoRenameRejectReusedOrOccupiedNames() async throws {
+        let folder = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("new"), old = folder.appendingPathComponent("old")
+        try Data([1]).write(to: file)
+        let row = try XCTUnwrap(try Directory.localEntries(folder).first)
+        let pending = try PendingLocalAction([row], in: folder, undoRename: true)
+        try Data([2]).write(to: old)
+        do { try await FileActions.perform(.rename(row, "old"), at: .local(folder), pending: pending); XCTFail() } catch {}
+        XCTAssertEqual(try Data(contentsOf: file), Data([1]))
+        try Data([3]).write(to: file, options: .atomic)
+        for action in [FileAction.delete([row]), .rename(row, "free")] {
+            do { try await FileActions.perform(action, at: .local(folder), pending: pending); XCTFail() } catch {}
+            XCTAssertEqual(try Data(contentsOf: file), Data([3]))
+            XCTAssertEqual(try Data(contentsOf: old), Data([2]))
+        }
+    }
+}
