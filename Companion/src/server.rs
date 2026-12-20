@@ -474,11 +474,20 @@ fn refuse_plain(mut stream: TcpStream) {
 }
 
 // Only denied, short plain requests are drained. No writes are dispatched.
+// Only an already disconnected write half after a completed flush is benign.
+// In particular, propagate reset (including Windows 10054), abort and write errors.
+fn finish_write(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),
+        other => other,
+    }
+}
+
 fn finish_denial(reader: &mut BufReader<Conn>, writer: &mut Conn, length: u64) -> io::Result<()> {
     writer.flush()?;
     writer.finish();
     if let Conn::Plain(socket) = writer {
-        socket.shutdown(Shutdown::Write)?;
+        finish_write(socket.shutdown(Shutdown::Write))?;
         if (1..=65536).contains(&length) {
             let deadline = std::time::Instant::now() + Duration::from_millis(150);
             let mut remaining = length as usize;
@@ -762,7 +771,10 @@ fn handle_connection(
         }
     }
     // Explicit FIN before the cloned plain sockets are dropped on Windows.
-    if let Conn::Plain(socket) = &writer { socket.shutdown(Shutdown::Write)?; }
+    if let Conn::Plain(socket) = &mut writer {
+        socket.flush()?;
+        finish_write(socket.shutdown(Shutdown::Write))?;
+    }
     writer.finish();
     Ok(())
 }
@@ -1243,8 +1255,7 @@ fn handle_fast_api(
         if let Some(id) = sub.strip_prefix("bench/").and_then(|part| part.strip_suffix("/memory")) {
             if head.method == "POST" && body.len() == 262144 && crate::bench::sessions().root(id).is_some()
                 && !crate::bench::resources().1 {
-                write_simple_response(writer, 200, "OK", "application/octet-stream", &body, keep_alive, &[])?;
-                return Ok((keep_alive, 0));
+                return memory_echo(writer, &body, keep_alive);
             }
             write_simple_response(writer, 409, "Conflict", "text/plain", b"Probe unavailable", false, &[])?;
             return Ok((false, 0));
@@ -2345,6 +2356,11 @@ fn write_fs_error(writer: &mut Conn, err: FsError, keep_alive: bool) -> io::Resu
         keep_alive,
         refusal,
     )
+}
+
+fn memory_echo(writer: &mut Conn, body: &[u8], keep_alive: bool) -> io::Result<(bool, u64)> {
+    write_simple_response(writer, 200, "OK", "application/octet-stream", body, keep_alive, &[])?;
+    Ok((keep_alive, body.len() as u64))
 }
 
 fn write_simple_response(
@@ -3503,6 +3519,31 @@ mod tests {
 
         drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b77_finish_write_preserves_resets_and_echo_counts_the_payload() {
+        finish_write(Err(io::ErrorKind::NotConnected.into())).unwrap();
+        for kind in [io::ErrorKind::ConnectionReset, io::ErrorKind::ConnectionAborted, io::ErrorKind::BrokenPipe] {
+            assert_eq!(finish_write(Err(kind.into())).unwrap_err().kind(), kind);
+        }
+        assert_eq!(finish_write(Err(io::Error::from_raw_os_error(10054))).unwrap_err().raw_os_error(), Some(10054));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let receiver = std::thread::spawn(move || {
+            let mut wire = Vec::new();
+            peer.read_to_end(&mut wire).unwrap();
+            wire
+        });
+        let mut writer = Conn::Plain(listener.accept().unwrap().0);
+        let data = vec![0x6a; 262144];
+        let (keep, count) = memory_echo(&mut writer, &data, true).unwrap();
+        drop(writer);
+        let wire = receiver.join().unwrap();
+        let start = wire.windows(4).position(|p| p == b"\r\n\r\n").unwrap() + 4;
+        assert!(keep);
+        assert_eq!(count, data.len() as u64);
+        assert_eq!(&wire[start..], data.as_slice());
     }
 
     #[test]
