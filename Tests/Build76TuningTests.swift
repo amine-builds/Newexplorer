@@ -273,3 +273,21 @@ final class Build76TuningTests: XCTestCase {
         XCTAssertEqual(NXByteBudget.shared.stats.used, before, "and given back")
     }
 }
+
+extension Build76TuningTests {
+    func testBudgetUnavailableOnlyOnSimulatorAndFinalTrialEligibility() {
+        XCTAssertFalse(NXCostProbe.underPressure(thermal: 0, available: 0, simulator: true))
+        XCTAssertTrue(NXCostProbe.underPressure(thermal: 0, available: 0, simulator: false))
+        for simulator in [true, false] {
+            XCTAssertTrue(NXCostProbe.underPressure(thermal: 2, available: 0, simulator: simulator))
+            XCTAssertTrue(NXCostProbe.underPressure(thermal: 3, available: 128 << 20, simulator: simulator))
+            XCTAssertTrue(NXCostProbe.underPressure(thermal: 0, available: 64 << 20, simulator: simulator))
+            XCTAssertFalse(NXCostProbe.underPressure(thermal: 1, available: (64 << 20) + 1, simulator: simulator))
+        }
+        let run = NXOptimize.Outcome.done(bytes: 100, secs: 2)
+        XCTAssertNil(NXPhoneTesting.finalOutcome(run, cancelled: true, pressured: false).score)
+        XCTAssertNil(NXPhoneTesting.finalOutcome(run, cancelled: false, pressured: true).score)
+        XCTAssertEqual(NXPhoneTesting.finalOutcome(run, cancelled: false, pressured: false).score, 50)
+        XCTAssertEqual(NXPhoneTesting.finalOutcome(.integrityFailed, cancelled: true, pressured: true), .integrityFailed)
+    }
+}

@@ -650,8 +650,20 @@ enum NXCostProbe {
         return getrusage(RUSAGE_SELF, &info) == 0 ? Int64(info.ru_maxrss) : -1
     }
 
+    static func underPressure(thermal: Int, available: Int, simulator: Bool) -> Bool {
+        // os/proc.h also specifies zero when an app exceeds its memory limit.
+        // Only Simulator can lack the device's app budget in this target.
+        thermal >= 2 || (available <= 64 << 20 && !(simulator && available == 0))
+    }
+
     static var constrained: Bool {
-        ProcessInfo.processInfo.thermalState.rawValue >= 2 || os_proc_available_memory() <= 64 << 20
+        #if targetEnvironment(simulator)
+        let simulator = true
+        #else
+        let simulator = false
+        #endif
+        return underPressure(thermal: ProcessInfo.processInfo.thermalState.rawValue,
+                             available: os_proc_available_memory(), simulator: simulator)
     }
 
     static func check() throws {

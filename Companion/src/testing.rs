@@ -268,14 +268,18 @@ impl Testing {
         };
         self.say(id, "Copying and checking");
         let trial = bench::new_id().unwrap_or_default();
-        let run = runner.trial(&session, &payload, profile, &trial, stop);
+        let mut run = runner.trial(&session, &payload, profile, &trial, stop);
         runner.end(&session);
         drop(payload);
         let mut e = base;
         let (peak, pressure) = bench::resources();
         e["peak_working_set"] = json!(peak);
         e["memory_pressure"] = json!(pressure);
-        if let Some(end) = run.audited {
+        let stopped = stop.load(Ordering::Relaxed);
+        if matches!(run.outcome, Outcome::Done { .. }) && (pressure || stopped) {
+            run.outcome = Outcome::Excluded(if stopped { "Stopped." } else { "Low available memory on this PC." }.into());
+        }
+        if let (Outcome::Done { .. }, Some(end)) = (&run.outcome, run.audited) {
             let elapsed = end.duration_since(action).as_secs_f64();
             // Includes fixture preparation. Leave the optimizer's engine interval unchanged.
             e["action_verified_secs"] = json!(elapsed);
@@ -292,7 +296,7 @@ impl Testing {
                 e["mb_s"] = json!(speed(bytes, secs));
             }
             Outcome::Excluded(why) => {
-                e["result"] = json!(if stop.load(Ordering::Relaxed) { "stopped" } else { "inconclusive" });
+                e["result"] = json!(if stopped { "stopped" } else { "inconclusive" });
                 e["why"] = json!(why);
             }
             Outcome::IntegrityFailed => {
@@ -474,6 +478,7 @@ mod tests {
         sessions: Mutex<Vec<String>>,
         trials: Mutex<Vec<(Profile, u64)>>,
         broken: bool,
+        excluded: AtomicBool,
         build: Mutex<u64>,
     }
 
@@ -494,6 +499,9 @@ mod tests {
             if self.broken {
                 return TrialRun { outcome: Outcome::IntegrityFailed, bytes: 0, secs: 1.0, audited: None };
             }
+            if self.excluded.load(Ordering::Relaxed) {
+                return TrialRun { outcome: Outcome::Excluded("Pressure".into()), bytes: payload.spec.total(), secs: 1.0, audited: Some(Instant::now()) };
+            }
             let secs = payload.spec.total() as f64 / if profile == self.fast { 130e6 } else { 100e6 };
             let adapted = profile.chunk == crate::tuning::ChunkChoice::Adaptive;
             TrialRun { outcome: Outcome::Done { bytes: payload.spec.total(), secs, adapted }, bytes: payload.spec.total(), secs, audited: Some(Instant::now()) }
@@ -506,7 +514,7 @@ mod tests {
     fn runner(name: &str, fast: Profile, broken: bool) -> Arc<FakeRunner> {
         let base = std::env::temp_dir().join(format!("nx-testing-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        Arc::new(FakeRunner { base, route: Route::Usb, fast, sessions: Mutex::new(Vec::new()), trials: Mutex::new(Vec::new()), broken, build: Mutex::new(76) })
+        Arc::new(FakeRunner { base, route: Route::Usb, fast, sessions: Mutex::new(Vec::new()), trials: Mutex::new(Vec::new()), broken, excluded: AtomicBool::new(false), build: Mutex::new(76) })
     }
 
     fn wait(t: &Testing) {
@@ -538,6 +546,22 @@ mod tests {
     }
 
     #[test]
+    fn b77_verified_but_excluded_has_no_action_score() {
+        let dir = std::env::temp_dir().join(crate::bench::new_id().unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = Arc::new(Testing { shrink: 4096, ..Testing::open(&dir) });
+        let r = runner("excluded", Profile::DEFAULT, false);
+        r.excluded.store(true, Ordering::Relaxed);
+        t.start_bench(r.clone(), "screen_one", Route::Usb, None).unwrap();
+        wait(&t);
+        let v = t.json();
+        assert_eq!(v["last"]["result"], "inconclusive");
+        assert!(v["last"]["mb_s"].is_null() && v["last"]["action_verified_secs"].is_null());
+        let _ = std::fs::remove_dir_all(&r.base);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_benchmark_copies_checks_records_and_cleans_up() {
         let dir = std::env::temp_dir().join(format!("nx-testing-hist-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -550,6 +574,7 @@ mod tests {
         let v = t.json();
         assert_eq!(v["last"]["result"], "done");
         assert!(v["last"]["mb_s"].as_f64().unwrap() > 90.0);
+        assert!(v["last"]["action_verified_secs"].is_number());
         assert_eq!(*r.sessions.lock().unwrap(), vec!["open".to_string(), "closed".to_string()]);
         // The test files are gone, and the history survives a restart without any path.
         assert_eq!(std::fs::read_dir(&r.base).unwrap().count(), 0);

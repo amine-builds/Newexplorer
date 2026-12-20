@@ -610,12 +610,11 @@ final class NXPhoneTesting: ObservableObject {
             }
         }
         let audited = ProcessInfo.processInfo.systemUptime
-        if verifiedOK && (meter.isCancelled || NXCostProbe.constrained) {
-            outcome = .excluded("Stopped for heat or memory pressure.")
-        }
+        outcome = Self.finalOutcome(outcome, cancelled: Task.isCancelled,
+                                    pressured: meter.isCancelled || NXCostProbe.constrained)
         NXDiagnostics.shared.event("trial_verification", id: op, bytes: checkedBytes, total: NXCostProbe.peakBytes,
                                    item: n, code: thermalEnd, elapsed: audited - ended)
-        if let action, verifiedOK {
+        if let action, outcome.score != nil {
             // Includes disposable fixture setup. Never combine with overlapping engine phase totals.
             NXDiagnostics.shared.event("trial_action_verified", id: op, bytes: checkedBytes, item: n, elapsed: audited - action)
         }
@@ -642,6 +641,14 @@ final class NXPhoneTesting: ObservableObject {
 
     /// iOS `ProcessInfo.ThermalState.serious`: the iPhone slows itself down from here (B76-09).
     nonisolated static let thermalSerious = 2
+
+    nonisolated static func finalOutcome(_ result: NXOptimize.Outcome, cancelled: Bool,
+                                         pressured: Bool) -> NXOptimize.Outcome {
+        guard result != .integrityFailed else { return result }
+        if cancelled { return .excluded("Stopped.") }
+        if pressured { return .excluded("Stopped for heat or memory pressure.") }
+        return result
+    }
 
     /// B76-09: how a checked trial counts. A file that doesn't match stops the optimizer; a run that
     /// changed route, sent pieces again, waited for memory or for its route, ran hot or has no time is
