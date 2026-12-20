@@ -484,14 +484,51 @@ fn finish_write(result: io::Result<()>) -> io::Result<()> {
     }
 }
 
-fn finish_denial(reader: &mut BufReader<Conn>, writer: &mut Conn, length: u64) -> io::Result<()> {
-    writer.flush()?;
+// The protocol parser may read ahead into this body or the next request.
+// Count input below BufReader and subtract its unconsumed bytes. Response
+// payload_bytes cannot tell us whether a refusal preceded a request read.
+struct HttpInput {
+    conn: Conn,
+    received: u64,
+}
+
+impl HttpInput {
+    fn reader(conn: Conn) -> BufReader<Self> {
+        BufReader::with_capacity(64 * 1024, Self { conn, received: 0 })
+    }
+
+    fn position(reader: &BufReader<Self>) -> u64 {
+        reader.get_ref().received - reader.buffer().len() as u64
+    }
+
+    fn remaining(reader: &BufReader<Self>, start: u64, length: u64) -> u64 {
+        length.saturating_sub(Self::position(reader) - start)
+    }
+}
+
+impl Read for HttpInput {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.conn.read(buf)?;
+        self.received += n as u64;
+        Ok(n)
+    }
+}
+
+fn finish_denial(reader: &mut BufReader<HttpInput>, writer: &mut Conn, length: u64) -> io::Result<()> {
+    // Preserve the OS error. A failed CI fixture should identify the exact
+    // socket operation without needing to dump headers or request contents.
+    fn checked<T>(_phase: &str, result: io::Result<T>) -> io::Result<T> {
+        #[cfg(test)]
+        if let Err(e) = &result { eprintln!("denial phase={_phase} os={:?}", e.raw_os_error()); }
+        result
+    }
+
+    checked("flush", writer.flush())?;
     writer.finish();
     if let Conn::Plain(socket) = writer {
-        finish_write(socket.shutdown(Shutdown::Write))?;
-        // The challenge is already on the wire. Closing with an in-flight
-        // probe can reset the client's body write. Discard at most one probe
-        // under a single deadline, counting bytes read ahead with the headers.
+        // Flush the complete response first, but keep our write half open
+        // while setting read timeouts. With peer FIN already received, Darwin
+        // can reject setsockopt after SHUT_WR because both halves are closed.
         let deadline = Instant::now() + Duration::from_millis(150);
         let mut remaining = length.min(MEMORY_ECHO_BYTES as u64) as usize;
         let buffered = remaining.min(reader.buffer().len());
@@ -501,16 +538,17 @@ fn finish_denial(reader: &mut BufReader<Conn>, writer: &mut Conn, length: u64) -
         while remaining != 0 {
             let Some(wait) = deadline.checked_duration_since(Instant::now()) else { break };
             if wait.is_zero() { break; }
-            reader.get_ref().with_socket(|s| s.set_read_timeout(Some(wait)))?;
+            checked("set_read_timeout", reader.get_ref().conn.with_socket(|s| s.set_read_timeout(Some(wait))))?;
             let len = remaining.min(buffer.len());
             // The buffer is empty. Read directly to avoid prefetch past the cap.
             match reader.get_mut().read(&mut buffer[..len]) {
                 Ok(0) => break,
                 Ok(n) => remaining -= n,
                 Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => break,
-                Err(e) => return Err(e),
+                Err(e) => return checked("read", Err(e)),
             }
         }
+        checked("shutdown_write", finish_write(socket.shutdown(Shutdown::Write)))?;
     }
     Ok(())
 }
@@ -544,7 +582,7 @@ fn handle_connection(
         None => Conn::Plain(stream),
     };
     let mut writer = conn.try_clone()?;
-    let mut reader = BufReader::with_capacity(64 * 1024, conn);
+    let mut reader = HttpInput::reader(conn);
     let mut requests_served: u64 = 0;
     let mut bytes_transferred: u64 = 0;
 
@@ -580,6 +618,8 @@ fn handle_connection(
 
         requests_served = requests_served.saturating_add(1);
         let req_body_len = head.content_length().unwrap_or(0);
+        // A Transfer-Encoding body has no trustworthy fixed length to drain.
+        let fixed_len = if head.header("transfer-encoding").is_none() { req_body_len } else { 0 };
         let keep_alive = head.wants_keep_alive()
             && requests_served < MAX_KEEPALIVE_REQUESTS
             && bytes_transferred.saturating_add(req_body_len) < MAX_KEEPALIVE_BYTES;
@@ -610,7 +650,7 @@ fn handle_connection(
                 false,
                 &extra,
             )?;
-            finish_denial(&mut reader, &mut writer, req_body_len)?;
+            finish_denial(&mut reader, &mut writer, fixed_len)?;
             return Ok(());
         };
 
@@ -691,7 +731,7 @@ fn handle_connection(
         if head.method == "POST" && head.path == "/_nx/v1/phone-tunnel" {
             // The iPhone leaves this connection here for the dashboard ("Let my PC browse over
             // Wi-Fi"). Only over HTTPS, so its traffic can't be read on the network.
-            let is_tls = matches!(reader.get_ref(), Conn::Tls(_));
+            let is_tls = matches!(reader.get_ref().conn, Conn::Tls(_));
             let _ = read_small_body(&mut reader, &head);
             let info = phone_tunnel::phone_info(
                 head.header("x-nx-phone-id"),
@@ -731,7 +771,7 @@ fn handle_connection(
             writer.write_all(b"HTTP/1.1 200 OK\r\nX-NewExplorer-Tunnel: 1\r\nContent-Length: 0\r\n\r\n")?;
             writer.flush()?;
             drop(writer);
-            phone_tunnel::park(reader.into_inner(), &config.phone_tunnels, &info);
+            phone_tunnel::park(reader.into_inner().conn, &config.phone_tunnels, &info);
             return Ok(());
         }
 
@@ -748,12 +788,13 @@ fn handle_connection(
                 false,
                 &[(SHARE_HEADER, "pair")],
             )?;
-            finish_denial(&mut reader, &mut writer, req_body_len)?;
+            finish_denial(&mut reader, &mut writer, fixed_len)?;
             return Ok(());
         }
         let request_config = ServerConfig { gate, ..(*config).clone() };
 
         let started = std::time::Instant::now();
+        let body_start = HttpInput::position(&reader);
         let (cont, payload_bytes) = match dispatch_request(
             &head,
             &mut reader,
@@ -774,6 +815,13 @@ fn handle_connection(
                 return Err(e);
             }
         };
+        // Early rejections can occur before dispatch reads anything (e.g.
+        // benchmark restrictions) or after a partial upload. Never drain a
+        // completed body again or parse a rejected body as the next request.
+        let remaining = HttpInput::remaining(&reader, body_start, fixed_len);
+        if remaining != 0 {
+            return finish_denial(&mut reader, &mut writer, remaining);
+        }
         bytes_transferred = bytes_transferred.saturating_add(payload_bytes);
         if !cont || !keep_alive {
             break;
@@ -940,7 +988,7 @@ fn bench_request_allowed(head: &HttpRequestHead) -> bool {
 /// Returns `Ok((can_keep_alive, payload_bytes))` for keep-alive rotation accounting.
 fn dispatch_request(
     head: &HttpRequestHead,
-    reader: &mut BufReader<Conn>,
+    reader: &mut BufReader<HttpInput>,
     writer: &mut Conn,
     config: &ServerConfig,
     uploads: &UploadManager,
@@ -1211,7 +1259,7 @@ fn handle_bench(method: &str, sub: &str, query: &HashMap<String, String>, body: 
 
 fn handle_fast_api(
     head: &HttpRequestHead,
-    reader: &mut BufReader<Conn>,
+    reader: &mut BufReader<HttpInput>,
     writer: &mut Conn,
     config: &ServerConfig,
     uploads: &UploadManager,
@@ -1681,6 +1729,9 @@ fn handle_fast_api(
         }
     }
 
+    // No handler consumed this body. A bodyless miss can still be reused.
+    let keep_alive = keep_alive && head.content_length().unwrap_or(0) == 0
+        && head.header("transfer-encoding").is_none();
     write_simple_response(
         writer,
         404,
@@ -1834,7 +1885,7 @@ fn handle_preview(
 /// Every refusal closes the connection, so an unread body is never taken as the next request.
 fn handle_companion_update(
     head: &HttpRequestHead,
-    reader: &mut BufReader<Conn>,
+    reader: &mut BufReader<HttpInput>,
     writer: &mut Conn,
     config: &ServerConfig,
     from_loopback: bool,
@@ -1851,20 +1902,13 @@ fn handle_companion_update(
         )
         .map(|_| (false, 0u64))
     };
-    // A refusal before the body is read still takes it in (bounded), so the client sees the
-    // answer instead of a reset connection.
-    let refuse_unread = |reader: &mut BufReader<Conn>, writer: &mut Conn, code: u16, reason: &str, msg: &str| {
-        if head.content_length().is_some_and(|n| n <= MAX_UPDATE_BYTES) {
-            let _ = stream_request_body(reader, head, Some(MAX_UPDATE_BYTES), |_| Ok(()));
-        }
-        refuse(writer, code, reason, msg)
-    };
+    // Reject before reading, including Expect: 100-continue. The connection
+    // loop bounds cleanup of any bytes already on their way.
     let Some(target) = config.self_update.clone() else {
-        return refuse_unread(reader, writer, 404, "Not Found", "This Companion can't be updated from the phone.");
+        return refuse(writer, 404, "Not Found", "This Companion can't be updated from the phone.");
     };
     if !from_loopback {
-        return refuse_unread(
-            reader,
+        return refuse(
             writer,
             403,
             "Forbidden",
@@ -1873,18 +1917,18 @@ fn handle_companion_update(
     }
     let version = head.header("x-companion-version").unwrap_or("").trim().to_string();
     if parse_version(&version).is_none() {
-        return refuse_unread(reader, writer, 400, "Bad Request", "Missing or invalid X-Companion-Version.");
+        return refuse(writer, 400, "Bad Request", "Missing or invalid X-Companion-Version.");
     }
     if !is_newer(&version, COMPANION_VERSION) {
         let msg = format!("This Companion is already {COMPANION_VERSION}; it only installs newer versions.");
-        return refuse_unread(reader, writer, 409, "Conflict", &msg);
+        return refuse(writer, 409, "Conflict", &msg);
     }
     let expected = head
         .header("x-content-sha256")
         .map(|v| v.trim().to_ascii_lowercase())
         .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()));
     let Some(expected) = expected else {
-        return refuse_unread(reader, writer, 400, "Bad Request", "Missing or invalid X-Content-SHA256.");
+        return refuse(writer, 400, "Bad Request", "Missing or invalid X-Content-SHA256.");
     };
     let Some(length) = head.content_length() else {
         return refuse(writer, 411, "Length Required", "Content-Length is required.");
@@ -2169,7 +2213,7 @@ fn handle_get_or_head(
 
 fn handle_webdav_put(
     head: &HttpRequestHead,
-    reader: &mut BufReader<Conn>,
+    reader: &mut BufReader<HttpInput>,
     writer: &mut Conn,
     config: &ServerConfig,
     keep_alive: bool,
@@ -3253,6 +3297,95 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    // Wait for the final status line before sending any body. A premature FIN
+    // can reset these writes even when the response frame arrived intact.
+    fn delayed_rejection(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str)],
+                         declared: u64, sent: usize, expected: u16) {
+        let mut client = TcpStream::connect(addr).unwrap();
+        let timeout = Some(Duration::from_secs(3));
+        client.set_read_timeout(timeout).unwrap();
+        client.set_write_timeout(timeout).unwrap();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {declared}\r\n");
+        for (k, v) in headers { req.push_str(&format!("{k}: {v}\r\n")); }
+        req.push_str("Expect: 100-continue\r\nConnection: keep-alive\r\n\r\n");
+        client.write_all(req.as_bytes()).unwrap();
+        let mut reply = vec![0; 12];
+        client.read_exact(&mut reply).expect("final rejection before body");
+        assert_eq!(reply, format!("HTTP/1.1 {expected}").as_bytes());
+        for chunk in vec![7; sent].chunks(4096) {
+            client.write_all(chunk).unwrap_or_else(|e| panic!("{expected} delayed body write: {e}"));
+        }
+        client.read_to_end(&mut reply).expect("rejection EOF");
+        let (code, offset, len) = framed(method, &reply).unwrap();
+        assert_eq!((code, reply.len() - offset), (expected, len));
+        let headers = std::str::from_utf8(&reply[..offset]).unwrap();
+        assert_eq!(header_value(headers, "Connection").as_deref(), Some("close"));
+    }
+
+    #[test]
+    fn b77_early_rejections_discard_only_inflight_bodies() {
+        let (dir, addr, shutdown) = start_test_server(AuthMode::Token("TEST".into()), true);
+        let auth = ("Authorization", "Bearer TEST");
+        let (_, headers, _) = raw_request(addr, "OPTIONS", "/", &[auth], &[]);
+        let stamp = header_value(&headers, "X-NX-Root").unwrap();
+        let root = ("X-NX-Root", stamp.as_str());
+        let (status, _, body) = raw_request(addr, "POST", "/_nx/v1/bench/open", &[auth],
+            br#"{"direction":"send","bytes":10000}"#);
+        assert_eq!(status, 201);
+        let session: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let id = session["id"].as_str().unwrap();
+        let bench = ("X-NX-Bench", id);
+        let active = [auth, bench, root];
+        let update = "/_nx/v1/companion/update";
+        let size = 262144;
+        let (code, _, message) = raw_request(addr, "POST", update, &active, b"x");
+        assert_eq!(code, 403);
+        assert_eq!(message, b"Not part of a test.");
+        delayed_rejection(addr, "POST", update, &active, 1, 1, 403);
+        delayed_rejection(addr, "POST", update, &active, size, size as usize, 403);
+        delayed_rejection(addr, "PUT", "/blocked", &[], size, 65536, 401);
+        delayed_rejection(addr, "PUT", "/blocked", &[auth, bench], size, 65536, 409);
+        delayed_rejection(addr, "PUT", "/blocked", &[auth, ("X-NX-Root", "old")], size, 1, 409);
+        delayed_rejection(addr, "PUT", "/blocked", &active, u64::MAX, size as usize, 507);
+        // Unlike an early PUT refusal, upload/init has consumed the JSON by
+        // the time it replies 507. The pipelined OPTIONS must still be intact.
+        let mut pipeline = TcpStream::connect(addr).unwrap();
+        let timeout = Some(Duration::from_secs(3));
+        pipeline.set_read_timeout(timeout).unwrap();
+        pipeline.set_write_timeout(timeout).unwrap();
+        let json = r#"{"path":"/blocked","size":20000}"#;
+        let requests = format!(concat!(
+            "POST /_nx/v1/upload/init HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer TEST\r\n",
+            "X-NX-Bench: {}\r\nX-NX-Root: {}\r\nContent-Length: {}\r\n\r\n{}",
+            "OPTIONS / HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer TEST\r\nConnection: close\r\n\r\n"
+        ), id, stamp, json.len(), json);
+        pipeline.write_all(requests.as_bytes()).unwrap();
+        let mut replies = Vec::new();
+        pipeline.read_to_end(&mut replies).unwrap();
+        let (code, start, len) = framed("POST", &replies).unwrap();
+        assert_eq!(code, 507);
+        let second = &replies[start + len..];
+        let (code, start, len) = framed("OPTIONS", second).unwrap();
+        assert_eq!((code, start + len), (200, second.len()));
+        assert!(!crate::bench::sessions().root(id).unwrap().join("blocked").exists());
+        assert_eq!(raw_request(addr, "DELETE", &format!("/_nx/v1/bench/{id}"), &[auth], &[]).0, 200);
+        delayed_rejection(addr, "PUT", "/blocked", &active, size, size as usize, 404);
+        delayed_rejection(addr, "PUT", "/missing/blocked", &[auth], size, 1, 409);
+        assert!(!dir.join("blocked").exists() && !dir.join("missing").exists());
+        drop(shutdown);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn b77_early_update_and_unknown_api_reject_before_continue() {
+        let (dir, addr, shutdown) = start_test_server(AuthMode::Token("TEST".into()), true);
+        let auth = [("Authorization", "Bearer TEST")];
+        delayed_rejection(addr, "POST", "/_nx/v1/companion/update", &auth, 1024, 1024, 404);
+        delayed_rejection(addr, "POST", "/_nx/v1/unknown", &auth, 1024, 1024, 404);
+        drop(shutdown);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn b77_denied_echo_keeps_the_complete_challenge() {
         let (root, addr, shutdown) = start_test_server(AuthMode::Token("deny".into()), true);
@@ -3313,20 +3446,70 @@ mod tests {
             let (socket, _) = listener.accept().unwrap();
             socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             let mut writer = Conn::Plain(socket.try_clone().unwrap());
-            let mut reader = BufReader::with_capacity(65536, Conn::Plain(socket));
+            let mut reader = HttpInput::reader(Conn::Plain(socket));
             let sender = thread::spawn(move || {
                 client.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
                 client.write_all(&vec![7; expected]).unwrap();
                 client.write_all(b"!").unwrap();
+                client // Keep the peer alive until we check the marker.
             });
             // Simulate bytes buffered during header parsing.
             assert!(!std::io::BufRead::fill_buf(&mut reader).unwrap().is_empty());
             finish_denial(&mut reader, &mut writer, declared).unwrap();
             let mut next = [0];
             reader.read_exact(&mut next).unwrap();
-            sender.join().unwrap();
+            let mut client = sender.join().unwrap();
             assert_eq!(next, *b"!", "incorrect drain for length {declared}");
+            client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            assert_eq!(client.read(&mut next).unwrap(), 0, "server FIN");
         }
+    }
+
+    #[test]
+    fn b77_denial_after_partial_read_preserves_the_next_byte() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let timeout = Some(Duration::from_secs(3));
+        client.set_write_timeout(timeout).unwrap();
+        socket.set_read_timeout(timeout).unwrap();
+        let mut writer = Conn::Plain(socket.try_clone().unwrap());
+        let mut reader = HttpInput::reader(Conn::Plain(socket));
+        client.write_all(b"PUT / HTTP/1.1\r\nContent-Length: 6\r\n\r\nabcdeF!").unwrap();
+        let head = read_request_head(&mut reader).unwrap().unwrap();
+        let start = HttpInput::position(&reader);
+        let mut prefix = [0; 3];
+        reader.read_exact(&mut prefix).unwrap();
+        assert_eq!(&prefix, b"abc");
+        let left = HttpInput::remaining(&reader, start, head.content_length().unwrap());
+        assert_eq!(left, 3);
+        finish_denial(&mut reader, &mut writer, left).unwrap();
+        assert_eq!(HttpInput::remaining(&reader, start, 6), 0);
+        let mut next = [0];
+        reader.read_exact(&mut next).unwrap();
+        assert_eq!(&next, b"!");
+    }
+
+    #[test]
+    fn b77_denial_cleanup_after_peer_fin() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut writer = Conn::Plain(socket.try_clone().unwrap());
+        let mut reader = HttpInput::reader(Conn::Plain(socket));
+        client.write_all(b"partial").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        // Observe peer FIN before cleanup, with the declared body incomplete.
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"partial");
+        writer.write_all(b"reply").unwrap();
+        finish_denial(&mut reader, &mut writer, 262144 - 7).unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, b"reply");
     }
 
     #[test]
@@ -3338,7 +3521,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let server = thread::spawn(move || {
             let mut writer = Conn::Plain(socket.try_clone().unwrap());
-            let mut reader = BufReader::new(Conn::Plain(socket));
+            let mut reader = HttpInput::reader(Conn::Plain(socket));
             finish_denial(&mut reader, &mut writer, 262144).unwrap();
             tx.send(()).unwrap();
         });
