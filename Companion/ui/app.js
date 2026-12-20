@@ -332,7 +332,13 @@ function pillTransfer(t) {
 const devNote = $("#devNote"), DEV_NOTE = devNote.textContent;
 const pinRow = $("#pinRow"), pinIn = $("#pinIn"), pinMsg = $("#pinMsg"), PIN_MSG = pinMsg.textContent;
 let conn = null, ST = null, lostT = 0, everConnected = false;
-function swapText(el, txt) { if (!el || el.textContent === txt) return; el.classList.add("out"); setTimeout(() => { el.textContent = txt; el.classList.remove("out"); }, 160); }
+function swapText(el, txt) {
+  if (!el) return;
+  clearTimeout(el.swapTimer);
+  if (el.textContent === txt) { el.classList.remove("out"); return; }
+  el.classList.add("out");
+  el.swapTimer = setTimeout(() => { el.textContent = txt; el.classList.remove("out"); }, 160);
+}
 const CONN_T = { wifi: ["Connected · Wi-Fi", "Connected over Wi-Fi"], usb: ["Connected · USB", "Connected over USB"], off: ["Not connected", "Not connected"], warn: ["Reconnecting…", "Reconnecting…"], lock: ["Waiting for PIN", "Enter the PIN"], share: ["Using shared folder · Wi-Fi", "Using shared folder · Wi-Fi"] };
 // Build 57: the iPhone is using this PC's shared folder over Wi-Fi, but it hasn't connected so the
 // PC can browse it (this PC isn't trusted on the iPhone, or the link isn't up). Photos and iPhone Files stay locked.
@@ -340,7 +346,13 @@ const SHARE_NOTE = "To see its photos and files here, turn on Trust this PC in P
 const offLike = s => s === "off" || s === "share";
 const sharing = st => !!(st && st.wifi_visitors && st.wifi_visitors.length);
 function setConn(state, sound) {
-  const was = conn; conn = state; clearTimeout(lostT);
+  const was = conn; conn = state; clearTimeout(lostT); lostT = 0;
+  if (state !== "wifi" && state !== "usb") clearListingRetry();
+  displayConn(listingRetry ? "warn" : state, was);
+  if (sound) sfx(...sound);
+  phoneStateChanged(was, state);
+}
+function displayConn(state, was) {
   const T = CONN_T[state];
   swapText(chipTxt, T[0]); if (chip.dataset.icon !== state) { chip.dataset.icon = state; chipIcon.innerHTML = CONN_ICON[state]; } pillConn = T[1]; if (!pillBusy) swapText(pillTxt, T[1]); const dm = $("#drives .drive.iphone .meta"); if (dm) swapText(dm, T[1]);
   const warn = state === "warn" || state === "lock";
@@ -357,8 +369,6 @@ function setConn(state, sound) {
   if (!showPin) pinRow.hidden = true;
   const dev = $(".device", devCard);
   if ((state === "wifi" || state === "usb") && was !== state) { dev.classList.remove("bounce", "ring"); dev.offsetWidth; dev.classList.add("bounce", "ring"); }
-  if (sound) sfx(...sound);
-  phoneStateChanged(was, state);
 }
 btnUsb.addEventListener("click", () => {
   toast("warn", conn === "usb" ? "To use Wi-Fi, unplug the cable and choose Wi-Fi in NewExplorer on your iPhone." : "To use USB, plug the iPhone into this PC and choose USB in NewExplorer on your iPhone.");
@@ -380,7 +390,8 @@ async function unlock(input, msgEl) {
     try { await api("/_nx_ui/pin", { method: "POST", json: { pin }, signal: stop.signal }); }
     catch (e) { if (e.name === "AbortError") throw new ApiError(0, "The iPhone didn't answer. Open NewExplorer on the iPhone, keep it on screen, and try again."); throw e; }
     input.value = ""; if (msgEl) msgEl.textContent = PIN_MSG;
-    deniedBrowse = null; ST.pin_set = true; setConn(ST.link === "usb" ? "usb" : "wifi", ["connected", ST.link === "usb" ? "usb" : "wifi"]);
+    // A successful unlock changes the binding. Never start a listing with the old one.
+    deniedBrowse = null; await pollStatus();
   } catch (e) {
     const t = e.status === 401 ? "That PIN didn't work. Check the PIN in NewExplorer on your iPhone." : e.message;
     if (msgEl) msgEl.textContent = t; else toast("error", t);
@@ -392,12 +403,12 @@ pinIn.addEventListener("keydown", e => { if (e.key === "Enter") unlock(pinIn, pi
 // Lock panels on Photos and iPhone Files
 $$("[data-lock]").forEach(l => { const inp = $("input", l), b = $("button", l); b.onclick = () => unlock(inp, $("[data-lock-p]", l)); inp.addEventListener("keydown", e => { if (e.key === "Enter") unlock(inp, $("[data-lock-p]", l)); }); });
 function lockPanels() {
-  const ok = conn === "wifi" || conn === "usb";
+  const ok = phoneOk();
   $$("[data-lock]").forEach(l => {
     l.hidden = ok;
     $("[data-lock-pin]", l).hidden = conn !== "lock";
-    $("[data-lock-t]", l).textContent = conn === "lock" ? "Enter the PIN from your iPhone" : "Connect your iPhone";
-    $("[data-lock-p]", l).textContent = conn === "lock" ? "NewExplorer on your iPhone shows the PIN in PC Connection. Turn on Trust this PC there and no PIN is needed." : conn === "warn" ? "The iPhone stopped answering. Waiting for it to come back." : conn === "share" ? SHARE_NOTE : "Open NewExplorer on your iPhone and connect it by cable or over Wi-Fi.";
+    $("[data-lock-t]", l).textContent = listingRetry || conn === "warn" ? "Reconnecting…" : conn === "lock" ? "Enter the PIN from your iPhone" : "Connect your iPhone";
+    $("[data-lock-p]", l).textContent = conn === "lock" ? "NewExplorer on your iPhone shows the PIN in PC Connection. Turn on Trust this PC there and no PIN is needed." : listingRetry || conn === "warn" ? "The iPhone stopped answering. Waiting for it to come back." : conn === "share" ? SHARE_NOTE : "Open NewExplorer on your iPhone and connect it by cable or over Wi-Fi.";
   });
   $("#phTools").classList.toggle("dis", !ok); $("#fiTools").classList.toggle("dis", !ok);
   $("#phScroll").hidden = !ok; $("[data-files]").hidden = !ok;
@@ -410,15 +421,20 @@ function phoneStateChanged(was, now) {
 }
 function linkOf(st) { return st.link === "usb" ? "usb" : "wifi"; }
 let statusSeq = 0, resumeRead = false, deniedBrowse = null;
+let verifyAfter = 0, verifyDelay = 1500;
 async function pollStatus() {
   const seq = ++statusSeq;
   let st;
-  try { st = await api("/_nx_ui/status"); } catch (e) { return; }
+  try { st = await api("/_nx_ui/status", { signal: AbortSignal.timeout(6000) }); }
+  catch (e) {
+    if (seq === statusSeq && phoneLinked()) setConn("warn");
+    return;
+  }
   if (seq !== statusSeq) return;
   const first = !ST; const prev = ST; ST = st;
   const changed = prev && (prev.browse_id !== st.browse_id || prev.device_serial !== st.device_serial || prev.shared_root !== st.shared_root);
   // The engine may still report the same rejected PIN until it is replaced.
-  if (changed) deniedBrowse = null;
+  if (changed && st.browse_id && st.browse_id !== deniedBrowse) deniedBrowse = null;
   if (deniedBrowse && st.browse_id === deniedBrowse) st.pin_set = false;
   const resume = resumeRead; resumeRead = false;
   if (changed) {
@@ -428,21 +444,41 @@ async function pollStatus() {
     resetPhone();
   }
   const present = st.usb_state === "connected";
-  if (first) {
-    swLan.checked = !!st.lan_enabled; swAuto.checked = !!st.autostart; swShared.checked = !!st.allow_shared_webdav;
-    setConn(!present ? (sharing(st) ? "share" : "off") : !st.pin_set ? "lock" : linkOf(st));
-    everConnected = present; connInfo(); return;
-  }
-  if (prev.lan_enabled !== st.lan_enabled) swLan.checked = !!st.lan_enabled;
-  if (prev.autostart !== st.autostart) swAuto.checked = !!st.autostart;
-  if (prev.allow_shared_webdav !== st.allow_shared_webdav) swShared.checked = !!st.allow_shared_webdav;
-  if (prev.shared_root !== st.shared_root || prev.lan_url !== st.lan_url) connInfo();
+  if (first || prev.lan_enabled !== st.lan_enabled) swLan.checked = !!st.lan_enabled;
+  if (first || prev.autostart !== st.autostart) swAuto.checked = !!st.autostart;
+  if (first || prev.allow_shared_webdav !== st.allow_shared_webdav) swShared.checked = !!st.allow_shared_webdav;
+  if (first || prev.shared_root !== st.shared_root || prev.lan_url !== st.lan_url) connInfo();
+  if (first && !present) { setConn(sharing(st) ? "share" : "off"); return; }
   if (present) {
+    clearTimeout(lostT); lostT = 0;
     everConnected = true;
+    // The watcher keeps routing information during short drops for live jobs.
+    // Presence, cached capabilities and a saved credential alone cannot unlock the UI.
+    if (changed || resume) { verifyAfter = 0; verifyDelay = 1500; }
+    if (st.browse_reachable === false) {
+      if ((!listingRetry || !st.pin_set) && conn !== "warn") setConn("warn");
+      return;
+    }
     const want = !st.pin_set ? "lock" : linkOf(st);
+    if (want !== "lock" && st.browse_reachable && !listingRetry &&
+        (first || changed || resume || !phoneLinked() || prev.link !== st.link)) {
+      if (conn !== "warn") setConn("warn");
+      if (document.hidden || Date.now() < verifyAfter) return;
+      try {
+        const r = await listingRead("/_nx_usb/roots", undefined, 8000);
+        if (seq !== statusSeq) return;
+        if (!Array.isArray(r.roots)) throw new ApiError(0, "Incomplete folder list.");
+        verifyAfter = 0; verifyDelay = 1500;
+      } catch (e) {
+        if (seq !== statusSeq) return;
+        if (e.status === 401 || e.status === 403) { deniedBrowse = st.browse_id; setConn("lock"); }
+        else { verifyAfter = Date.now() + verifyDelay; verifyDelay = Math.min(12000, verifyDelay * 2); }
+        return;
+      }
+    }
     if ((changed || resume) && want !== "lock" && phoneOk()) phoneReady();
     if (want === conn) {
-      if (!changed && !resume && st.pin_set && listingRetry?.automatic) retryListing();
+      if (!changed && !resume && st.pin_set && listingRetry && Date.now() >= listingRetry.due) retryListing();
       return;
     }
     if (offLike(conn) || conn === "warn") setConn(want, want === "lock" ? ["connected"] : ["connected", want]);
@@ -452,7 +488,7 @@ async function pollStatus() {
   } else if (offLike(conn)) {
     const want = sharing(st) ? "share" : "off";
     if (want !== conn) setConn(want);
-  } else if (conn !== "warn") {
+  } else if (!lostT) {
     // a short drop is shown as Reconnecting; after a while it counts as disconnected
     setConn("warn", ["lost"]);
     lostT = setTimeout(() => { if (conn === "warn") setConn(sharing(ST) ? "share" : "off", ["disconnected"]); }, 8000);
@@ -1437,36 +1473,57 @@ const phAlbum = $("#phAlbum"), phKind = $("#phKind"), phSearch = $("#phSearch"),
 const phScroll = $("#phScroll"), phGrid = $("#phGrid"), phEmpty = $("#phEmpty");
 const PH = { items: [], offset: 0, more: false, loading: false, seq: 0, sel: new Set(), albums: [], ctrl: null };
 const KIND_Q = { all: "all", photos: "photo", videos: "video" };
-const phoneOk = () => conn === "wifi" || conn === "usb";
+const phoneLinked = () => conn === "wifi" || conn === "usb";
+const phoneOk = () => phoneLinked() && !listingRetry;
 function durText(s) { s = Math.round(+s || 0); const m = Math.floor(s / 60), x = s % 60; return m >= 60 ? `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")}:${String(x).padStart(2, "0")}` : `${m}:${String(x).padStart(2, "0")}`; }
 function phoneFail(e, what) { if (e && e.status === 401) { if (ST) { deniedBrowse = ST.browse_id; ST.pin_set = false; } setConn("lock"); return; } fail(e, what); }
 
-// Only failed listing reads can use the next connected poll. A second failure
-// leaves a manual Retry, without a timer or a stored mutation to replay.
+// Only the four GET listing entry points below supply a continuation. Keep
+// one visible request, bound to the original grant, view and folder revision.
+// The existing status loop drives retries, with no background timer or write queue.
 let listingRetry = null;
+async function listingRead(path, signal, timeout = 30000) {
+  const deadline = AbortSignal.timeout(timeout);
+  try {
+    return await api(phone(path), { signal: signal ? AbortSignal.any([signal, deadline]) : deadline });
+  } catch (e) {
+    if (signal?.aborted) throw e;
+    if (deadline.aborted || e instanceof TypeError || e instanceof SyntaxError)
+      throw new ApiError(0, "The iPhone reply was interrupted.");
+    throw e;
+  }
+}
 function clearListingRetry(page) {
   if (!listingRetry || (page && listingRetry.page !== page)) return;
   listingRetry.button.remove();
   listingRetry = null;
+  if (phoneLinked()) {
+    if (ST?.browse_reachable === false) setConn("warn");
+    else { displayConn(conn, conn); lockPanels(); }
+  }
 }
-function listingFailed(page, e, retried, current, read) {
-  if (cur !== page || document.hidden || !ST?.browse_id || !phoneOk() ||
+function listingFailed(page, e, current, read) {
+  if (cur !== page || document.hidden || !ST?.browse_id || !phoneLinked() ||
       ![0, 408, 502, 503, 504].includes(e.status) || !current()) return false;
-  clearListingRetry();
-  const button = document.createElement("button");
-  button.className = "btn sm"; button.dataset.listRetry = "";
+  const attempt = (listingRetry?.attempt || 0) + 1;
+  const button = listingRetry?.button || document.createElement("button");
+  button.className = "btn sm"; button.dataset.listRetry = ""; button.disabled = false;
   button.textContent = page === "files" ? "Retry folder" : "Retry photos";
-  const binding = ST.browse_id, epoch = FI.epoch;
-  listingRetry = { page, button, automatic: !retried, binding, epoch, current, read };
+  const due = Date.now() + (attempt === 1 ? 0 : Math.min(12000, 1500 * 2 ** Math.min(3, attempt - 2)));
+  listingRetry = { page, button, attempt, due, binding: ST.browse_id, epoch: FI.epoch, current, read };
   button.onclick = () => { if (listingRetry?.button === button) retryListing(); };
-  (page === "files" ? fiList : phScroll).before(button);
+  $("[data-lock]", pages[page]).appendChild(button);
+  displayConn("warn", conn); lockPanels();
   return true;
 }
-function retryListing() {
+async function retryListing() {
   const pending = listingRetry;
-  clearListingRetry();
-  if (pending && cur === pending.page && !document.hidden && phoneOk() && ST?.pin_set &&
-      pending.binding === ST.browse_id && pending.epoch === FI.epoch && pending.current()) pending.read();
+  if (!pending || pending.busy || document.hidden || ST?.browse_reachable === false) return;
+  if (cur !== pending.page || !phoneLinked() || !ST?.pin_set || pending.binding !== ST.browse_id ||
+      pending.epoch !== FI.epoch || !pending.current()) { clearListingRetry(); return; }
+  pending.busy = pending.button.disabled = true;
+  try { await pending.read(); }
+  finally { if (listingRetry === pending) clearListingRetry(); }
 }
 
 // Cells keep a fixed size from the start, so the grid never jumps while pictures arrive.
@@ -1481,11 +1538,11 @@ function cellHTML(it, i) {
   return `<div class="thumb ph" data-i="${i}" data-src="${phone(`/_nx_usb/photos/thumb?id=${q(it.id)}&size=320`)}" title="${esc(it.name)}" role="button" tabindex="-1">${it.is_video ? `<span class="vd">${durText(it.duration)}</span>` : ""}</div>`;
 }
 async function loadAlbums(retried) {
-  clearListingRetry("photos");
+  if (!retried) clearListingRetry("photos");
   const epoch = FI.epoch, seq = PH.seq;
   try {
-    const r = await api(phone("/_nx_usb/photos/albums"));
-    if (epoch !== FI.epoch || !phoneOk()) return false;
+    const r = await listingRead("/_nx_usb/photos/albums");
+    if (epoch !== FI.epoch || seq !== PH.seq || !phoneLinked()) return false;
     PH.albums = r.albums || [];
     const keep = phAlbum.value || (UIS.photos && UIS.photos.album) || "all";
     phAlbum.innerHTML = PH.albums.map(a => `<option value="${esc(a.id)}">${esc(a.title)}${a.count != null ? ` (${a.count})` : ""}</option>`).join("") || '<option value="all">All photos</option>';
@@ -1493,12 +1550,12 @@ async function loadAlbums(retried) {
     return true;
   } catch (e) {
     if (epoch === FI.epoch && seq === PH.seq &&
-        !listingFailed("photos", e, retried, () => seq === PH.seq, () => startPhotos(true))) phoneFail(e, "Couldn't load your albums");
+        !listingFailed("photos", e, () => seq === PH.seq, () => startPhotos(true))) phoneFail(e, "Couldn't load your albums");
     return false;
   }
 }
 async function loadPhotos(reset, retried = false) {
-  if (!phoneOk()) return;
+  if (!phoneLinked() || (!retried && listingRetry)) return;
   if (reset) {
     if (vItem) closeViewer();
     if (PH.ctrl) PH.ctrl.abort(); PH.seq++; phLast = -1; PH.items = []; PH.offset = 0; PH.more = true; PH.loading = false; PH.sel.clear();
@@ -1507,7 +1564,7 @@ async function loadPhotos(reset, retried = false) {
   if (!reset && cur !== "photos") return;
   if (PH.loading) return PH.page;
   if (!PH.more) return;
-  clearListingRetry("photos");
+  if (!retried) clearListingRetry("photos");
   const album = phAlbum.value, kind = phKind.value, search = phSearch.value, offset = PH.offset;
   let finishPage;
   PH.page = new Promise(resolve => { finishPage = resolve; });
@@ -1517,7 +1574,7 @@ async function loadPhotos(reset, retried = false) {
   const holders = document.createElement("div"); holders.style.display = "contents";
   if (reset) { holders.innerHTML = '<div class="thumb ph"></div>'.repeat(24); phGrid.appendChild(holders); }
   try {
-    const r = await api(phone(url), { signal: PH.ctrl.signal });
+    const r = await listingRead(url, PH.ctrl.signal);
     if (my !== PH.seq) return;
     holders.remove();
     const items = r.items || [], base = PH.items.length;
@@ -1531,7 +1588,7 @@ async function loadPhotos(reset, retried = false) {
       PH.more = false;
       const current = () => my === PH.seq && offset === PH.offset && album === phAlbum.value &&
         kind === phKind.value && search === phSearch.value;
-      if (!listingFailed("photos", e, retried, current, () => { PH.more = true; loadPhotos(false, true); }))
+      if (!listingFailed("photos", e, current, () => { PH.more = true; return loadPhotos(false, true); }))
         phoneFail(e, "Couldn't load photos");
     }
   }
@@ -1765,9 +1822,9 @@ async function zipToPc(items, kind) {
 phZip.onclick = () => zipToPc(selPhotos().map(photoItem), "photos");
 
 async function startPhotos(retried = false) {
-  if (!phoneOk()) return;
+  if (!phoneLinked()) return;
   if (!PH.albums.length && !(await loadAlbums(retried))) return;
-  if (!PH.items.length && !PH.loading) loadPhotos(true);
+  if (!PH.items.length && !PH.loading) return loadPhotos(true, retried);
 }
 onShow.photos = () => startPhotos();
 
@@ -1780,8 +1837,8 @@ const fiJoin = (dir, name) => (dir === "/" ? "/" : dir.replace(/\/+$/, "") + "/"
 const fiParent = p => { const s = p.replace(/\/+$/, ""); const i = s.lastIndexOf("/"); return i <= 0 ? "/" : s.slice(0, i); };
 const fiEntry = e => ({ scope: e.scope || FI.scope, version: e.version || "", name: e.name, path: e.path, dir: !!e.is_dir, size: e.size, mtime: e.mtime, note: e.note, phone: true });
 const VIEW_IMG = new Set(["jpg", "jpeg", "png", "gif", "webp", "bmp"]), VIEW_VID = new Set(["mp4", "m4v", "mov", "webm"]);
-function fiInvalidate() {
-  clearListingRetry("files");
+function fiInvalidate(retried = false) {
+  if (!retried) clearListingRetry("files");
   if (vFiles) closeViewer();
   FI.ready = false; FI.scope = ""; FI.items = []; FI.view = []; FI.seq++;
   fiList.innerHTML = ""; fiSelUI();
@@ -1793,10 +1850,10 @@ function fiTarget() {
   return { root: FI.root, folder: FI.path, scope: FI.scope, epoch: FI.epoch, items: FI.items.slice() };
 }
 async function loadRoots(retried = false) {
-  fiInvalidate();
+  fiInvalidate(retried);
   const epoch = FI.epoch, seq = FI.seq;
   try {
-    const r = await api(phone("/_nx_usb/roots"));
+    const r = await listingRead("/_nx_usb/roots");
     if (epoch !== FI.epoch || seq !== FI.seq) return false;
     FI.roots = (r.roots || []).filter(x => !x.is_photos);
     const keep = FI.root || (UIS.files && UIS.files.root) || "";
@@ -1807,7 +1864,7 @@ async function loadRoots(retried = false) {
     return FI.roots.length > 0;
   } catch (e) {
     if (epoch === FI.epoch && seq === FI.seq &&
-        !listingFailed("files", e, retried, () => seq === FI.seq, () => startFiles(true))) phoneFail(e, "Couldn't load the iPhone folders");
+        !listingFailed("files", e, () => seq === FI.seq, () => startFiles(true))) phoneFail(e, "Couldn't load the iPhone folders");
     return false;
   }
 }
@@ -1826,14 +1883,14 @@ function fiRender(items, emptyText) {
   fiSelUI();
 }
 async function fiLoad(path, dir = 1, push = false, retryScope = null) {
-  if (!phoneOk() || !FI.root) return;
+  if (!phoneLinked() || !FI.root) return;
   const root = FI.root, search = fiSearch.value;
   const scope = retryScope ?? (path === FI.path ? FI.scope : "");
-  fiInvalidate();
+  fiInvalidate(retryScope !== null);
   const my = FI.seq, old = FI.path;
   const fade = anim(fiList, [{ opacity: 1, transform: "none" }, { opacity: 0, transform: `translateX(${-14 * dir}px)` }], 120, { fill: "forwards" }).finished;
   try {
-    const [r] = await Promise.all([api(phone(`/_nx_usb/files/list?root=${q(FI.root)}&path=${q(path)}`)), fade]);
+    const [r] = await Promise.all([listingRead(`/_nx_usb/files/list?root=${q(FI.root)}&path=${q(path)}`), fade]);
     if (my !== FI.seq) return;
     if (retryScope && r.scope !== retryScope) throw new ApiError(409, "The folder changed. Open it again.");
     if (push && old !== path) FI.hist.push(old);
@@ -1842,9 +1899,9 @@ async function fiLoad(path, dir = 1, push = false, retryScope = null) {
     UIS.files = { root: FI.root, path: FI.path }; persist();
   } catch (e) {
     if (my !== FI.seq) return;
-    if (path !== "/" && e.status === 404 && dir === 1 && !push && retryScope === null) { fiLoad("/", 1, false); return; }
+    if (path !== "/" && e.status === 404 && dir === 1 && !push && !retryScope) return fiLoad("/", 1, false, retryScope);
     const current = () => my === FI.seq && FI.root === root && FI.path === old && !FI.scope && fiSearch.value === search;
-    if (!listingFailed("files", e, retryScope !== null, current, () => fiLoad(path, dir, push, scope)))
+    if (!listingFailed("files", e, current, () => fiLoad(path, dir, push, scope)))
       phoneFail(e, "Couldn't open that folder");
   }
   if (my !== FI.seq) return;
@@ -2037,9 +2094,9 @@ async function uploadFiles(files, dest = fiTarget()) {
 }
 
 async function startFiles(retried = false) {
-  if (!phoneOk()) return;
+  if (!phoneLinked()) return;
   if (!FI.roots.length && !(await loadRoots(retried))) return;
-  if (!FI.items.length) { const s = UIS.files || {}; fiLoad(s.root === FI.root && s.path ? s.path : "/", 1, false); }
+  if (!FI.items.length) { const s = UIS.files || {}; return fiLoad(s.root === FI.root && s.path ? s.path : "/", 1, false, retried ? "" : null); }
 }
 onShow.files = () => startFiles();
 
@@ -2430,7 +2487,11 @@ function phoneReady() {
 const _lockPanels = lockPanels;
 lockPanels = function () { _lockPanels(); phSelUI(); fiSelUI(); };
 let statusT = 0;
-async function statusLoop() { clearTimeout(statusT); await pollStatus(); statusT = setTimeout(statusLoop, document.hidden ? 5000 : 1500); }
+async function statusLoop() {
+  clearTimeout(statusT);
+  try { await pollStatus(); }
+  finally { clearTimeout(statusT); statusT = setTimeout(statusLoop, document.hidden ? 5000 : 1500); }
+}
 document.addEventListener("visibilitychange", () => {
   ++statusSeq;
   if (document.hidden) { resumeRead = true; resetPhone(); return; }

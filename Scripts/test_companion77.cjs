@@ -57,7 +57,7 @@ const { chromium } = require('playwright');
      const polls=async()=>{for(let i=0;i<10;i++)await pollStatus();};
      const settle=async()=>{await sleep(200);if(PH.loading)await PH.page;};
      const setup=(link,page)=>{
-       conn=link;cur=page;resetPhone();lockPanels();
+       deniedBrowse=null;conn=link;cur=page;resetPhone();lockPanels();
        Object.entries(pages).forEach(([k,p])=>{p.style.display=k===cur?'flex':'none';p.style.visibility='visible';p.style.opacity='1'});
        ST={browse_id:'stable',device_serial:'demo',shared_root:'safe',pin_set:true,usb_state:'connected',link};
        FI.root='R';FI.roots=[{id:'R'}];FI.path='/';FI.scope='scope';
@@ -130,8 +130,69 @@ const { chromium } = require('playwright');
      api=(path,opts)=>path==='/_nx_ui/status'?Promise.resolve({...staleStatus}):denied(path,opts);
      await fiLoad('/kept');await polls();await settle();
      if(listings.length!==1||phoneOk()||FI.ready)throw Error('401 was retried');
+     // Build 78. Advance only the backoff clock. Production fetch handlers,
+     // control state, poll decisions and navigation run in the real page.
+     const realNow=Date.now;
+     let now=realNow(), cycles=0;
+     Date.now=()=>now;
+     try {
+       for(const link of ['wifi','usb'])for(const page of ['files','photos']){
+         const read=()=>page==='files'?fiLoad('/kept'):loadPhotos(true);
+         for(let cycle=0;cycle<3;cycle++){
+           setup(link,page);respond(7,[502,504,0][cycle]);ST.browse_reachable=true;
+           await read();
+           for(let attempt=1;attempt<=7;attempt++){
+             if(!listingRetry||phoneOk()||chip.dataset.icon!=='warn')throw Error('false connected '+link+' '+page+' '+attempt+' '+conn+' '+chip.dataset.icon);
+             if(listingRetry.due-now>12000||listingRetry.attempt!==attempt)throw Error('backoff limit');
+             if(attempt>1){
+               await polls();
+               if(listings.length!==attempt)throw Error('storm while waiting');
+             }
+             now+=12001;
+             await pollStatus();await settle();
+           }
+           if(listings.length!==8||new Set(listings).size!==1||listingRetry||!phoneOk()||
+              chip.dataset.icon!==link||(page==='files'?FI.path!=='/kept':PH.items.length!==1))
+             throw Error('prolonged listing outage '+link+' '+page);
+           cycles++;
+         }
+         setup(link,page);respond(1);await read();
+         const healthy=api;
+         ST.browse_reachable=false;
+         await polls();
+         if(listings.length!==1||phoneOk()||chip.dataset.icon!=='warn')throw Error('presence bypassed failed probe');
+         ST.browse_reachable=true;
+         let resume;
+         api=async(p,o)=>{
+           if(p.includes('/photos/items')||p.includes('/files/list'))await new Promise(r=>{resume=r});
+           return healthy(p,o);
+         };
+         await pollStatus();await polls();
+         if(!listingRetry?.busy||phoneOk())throw Error('missing in-flight guard');
+         const old=ST.browse_id;
+         api=(p,o)=>p==='/_nx_ui/status'?Promise.resolve({...ST,browse_id:'',pin_set:false}):healthy(p,o);
+         await pollStatus();resume();await settle();await polls();
+         if(conn!=='lock'||FI.ready||PH.items.length||listingRetry||ST.browse_id===old)throw Error('revoked while retrying');
+         // With a stale watcher, a rejected credential must not run in a loop.
+         setup(link,page);respond(0);ST.browse_reachable=true;
+         let probes=0;
+         const active=api;
+         api=async(p,o)=>{
+           if(p.endsWith('/roots')){probes++;throw new ApiError(401,'denied')}
+           if(p==='/_nx_ui/status')return {...ST,pin_set:true};
+           return active(p,o);
+         };
+         setConn('warn');await polls();
+         if(conn!=='lock'||probes!==1||listings.length)throw Error('repeated rejected credential');
+         setup(link,page);respond(0);ST.browse_reachable=false;
+         await polls();
+         if(chip.dataset.icon!=='warn'||phoneOk()||listings.length)throw Error('cache was shown as connected');
+         ST.browse_reachable=true;await polls();await settle();
+         if(!phoneOk()||listings.length!==1||chip.dataset.icon!==link)throw Error('watcher recovery '+link+' '+page);
+       }
+     } finally {Date.now=realNow}
      if(writes.length)throw Error('replayed writes '+writes.length);
-     return {stable:8,writes:writes.length,focused:document.hasFocus()};
+     return {stable:8,cycles,writes:writes.length,focused:document.hasFocus()};
    };
    window.checkBehavior=async()=>{
      const requests=[], alerts=[];
@@ -271,5 +332,45 @@ const { chromium } = require('playwright');
   }
  }
  await verifyBehavior();assert.deepEqual(errors,[]);console.log('Stable hover and double-click cases',cases);
+
+ // The port root is the fallback window. Use its real poll and GET paths.
+ const fallback = await browser.newPage({viewport:{width:840,height:720},colorScheme:'dark'});
+ fallback.on('pageerror', e => errors.push(e.message));
+ const html=fs.readFileSync('Companion/src/web_ui.html','utf8').replace(/\r\n/g,'\n')
+   .replace('pollStatus();\nsetInterval(pollStatus, 2000);','')
+   .replace('setInterval(pollTransfer, 500);','');
+ await fallback.route('**/*',r=>r.fulfill({status:204}));
+ await fallback.setContent(html);
+ const checked=await fallback.evaluate(async()=>{
+   const status={usb_state:'connected',browse_id:'grant',pin_set:true,browse_reachable:false,link:'wifi'};
+   const methods=[];let reads=0,failures=4,denied=false;
+   window.fetch=async(path,opts={})=>{
+     methods.push(opts.method||'GET');
+     if(path==='/_nx_ui/status')return Response.json(status);
+     if(path.startsWith('/api/iphone/')){
+       reads++;
+       if(opts.headers['X-NX-Browse']!==status.browse_id)throw Error('wrong binding');
+       if(denied)return new Response('',{status:401});
+       if(path.includes('/files/list')&&failures-->0)return new Response('',{status:502});
+       return Response.json({roots:[{id:'R',name:'App'}],albums:[],items:[{id:'a',name:'image'}],
+         entries:[{name:'folder',is_dir:true,path:'/folder'}]});
+     }
+     throw Error('unexpected route');
+   };
+   await pollStatus();
+   if(reads||state.unlocked||!$('usbStatusText').textContent.includes('Reconnecting'))throw Error('cached fallback');
+   status.browse_reachable=true;
+   const clock=Date.now;let now=clock();Date.now=()=>now;
+   for(let n=0;n<5;n++){now+=15000;await pollStatus()}
+   if(!state.unlocked||state.photos.length!==1||state.files.length!==1||
+      !$('usbStatusText').textContent.includes('Wi-Fi'))throw Error('fallback recovery');
+   status.browse_id='other';denied=true;
+   await pollStatus();const after=reads;
+   for(let n=0;n<6;n++){now+=15000;await pollStatus()}
+   if(reads!==after||state.unlocked||state.files.length||state.photos.length)throw Error('fallback denial');
+   Date.now=clock;
+   return methods.every(x=>x==='GET');
+ });
+ assert.equal(checked,true);assert.deepEqual(errors,[]);console.log('Fallback listing recovery passed');
  } finally {await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});

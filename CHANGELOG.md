@@ -4,7 +4,11 @@
 
 ## Version history
 
-Builds 72–77 are development snapshots. The published prerelease is [2.0.71](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71). Use matching iPhone and Windows builds for paired features.
+Builds 72–78 are development snapshots. The published prerelease is [2.0.71](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71). Use matching iPhone and Windows builds for paired features.
+
+### 2.0.78 (build 78)
+
+After the iPhone wakes, NewExplorer checks its local server and restores failed connections. Companion shows when it is reconnecting and retries the current Photos or Files listing automatically. Recovery never repeats a file change. Paired device testing is pending.
 
 ### 2.0.77 (build 77)
 

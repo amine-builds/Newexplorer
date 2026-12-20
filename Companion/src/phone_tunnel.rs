@@ -450,6 +450,13 @@ impl PhoneTunnels {
         inner.phones.get(phone_id).is_some_and(|p| p.idle > 0 || p.busy > 0 || p.last_seen.elapsed() < PRESENT_GRACE)
     }
 
+    /// Presence includes a grace interval for routing. During that interval
+    /// the last HTTP answer is stale if there are no tunnels left.
+    pub fn has_tunnel(&self, id: &str) -> bool {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).phones.get(id)
+            .is_some_and(|p| p.idle > 0 || p.busy > 0)
+    }
+
     fn open_matching(&self, wait: Duration, only: Option<&str>) -> Option<TcpStream> {
         // Build 76 review (B76-11): the iPhone is picked by its id, never by its name, and a request for
         // one iPhone never goes to another: two iPhones can have the same name.
@@ -519,7 +526,7 @@ impl PhoneTunnels {
     }
 
     /// True while requests should fail at once (build 63).
-    fn cooling(&self) -> bool {
+    pub(crate) fn cooling(&self) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         match inner.cool_until {
             Some(until) if Instant::now() < until => true,
@@ -664,7 +671,7 @@ pub(crate) fn park(mut conn: Conn, tunnels: &PhoneTunnels, phone: &PhoneInfo) {
         conn.finish();
         return;
     };
-    let ready = handshake(&mut conn).and_then(|()| local_pair());
+    let ready = handshake(&mut conn).and_then(|()| local_pair().map_err(|_| "bridge"));
     match ready {
         Ok((ours, theirs)) => {
             // B76-11: kept so a revocation or Disconnect can end this transfer.
@@ -678,7 +685,8 @@ pub(crate) fn park(mut conn: Conn, tunnels: &PhoneTunnels, phone: &PhoneInfo) {
                 pump(&mut conn, ours);
             }
         }
-        Err(_) => {
+        Err(kind) => {
+            crate::nxlog::event("tunnel_failed", "", serde_json::json!({"kind": kind}));
             let _ = reply.send(None);
         }
     }
@@ -701,19 +709,22 @@ fn peer_left(sock: &TcpStream) -> bool {
     left
 }
 
-fn handshake(conn: &mut Conn) -> io::Result<()> {
+fn handshake(conn: &mut Conn) -> Result<(), &'static str> {
     conn.with_socket(|sock| -> io::Result<()> {
         sock.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
         sock.set_read_timeout(Some(HANDSHAKE_TIMEOUT))
-    })?;
-    conn.write_all(b"G")?;
-    conn.flush()?;
+    }).map_err(|_| "socket")?;
+    conn.write_all(b"G").and_then(|_| conn.flush()).map_err(|_| "send")?;
     let mut answer = [0u8; 1];
-    conn.read_exact(&mut answer)?;
-    if answer[0] != b'K' {
-        return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "the iPhone could not reach its server"));
+    conn.read_exact(&mut answer).map_err(|e| match e.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "timeout",
+        _ => "closed",
+    })?;
+    match answer[0] {
+        b'K' => Ok(()),
+        b'N' => Err("local_refused"),
+        _ => Err("protocol"),
     }
-    Ok(())
 }
 
 /// Two connected local sockets. The dashboard gets one; this thread keeps the other.
@@ -1053,6 +1064,17 @@ mod tests {
         let start = src.find("fn pump(").unwrap();
         let end = start + src[start..].find("\nfn is_wait").unwrap();
         assert!(!src[start..end].contains(&["thread", "::sleep"].concat()));
+    }
+
+    #[test]
+    fn wake_handshake_distinguishes_listener_refusal_from_stale_tunnel() {
+        for (answer, expected) in [(b"N".as_slice(), Err("local_refused")), (b"", Err("closed")),
+                                   (b"?", Err("protocol")), (b"K", Ok(()))] {
+            let (mut peer, local) = local_pair().unwrap();
+            peer.write_all(answer).unwrap();
+            peer.shutdown(Shutdown::Write).unwrap();
+            assert_eq!(handshake(&mut Conn::Plain(local)), expected);
+        }
     }
 
     #[test]

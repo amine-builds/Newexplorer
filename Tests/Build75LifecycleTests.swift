@@ -15,6 +15,62 @@ final class Build75LifecycleTests: XCTestCase {
                                      "speed": "5", "state": state])!
     }
 
+    func testListenerRecoversRepeatedlyAndDiscardsOldProbeResults() async throws {
+        let listener = try USBHTTPListener(port: 0) { fd in Darwin.close(fd) }
+        defer { listener.stop() }
+        let port = listener.port
+        for _ in 0..<4 {
+            let ticket = try XCTUnwrap(listener.generation)
+            listener.invalidate(ticket)
+            for _ in 0..<100 where listener.generation == nil {
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            let next = try XCTUnwrap(listener.generation)
+            XCTAssertGreaterThan(next, ticket)
+            listener.invalidate(ticket)
+            XCTAssertEqual(listener.generation, next)
+            XCTAssertEqual(listener.port, port)
+        }
+        listener.invalidate(try XCTUnwrap(listener.generation))
+        listener.stop()
+        try await Task.sleep(nanoseconds: 250_000_000)
+        XCTAssertNil(listener.generation)
+        let replacement = try USBHTTPListener(port: port) { fd in Darwin.close(fd) }
+        replacement.stop()
+    }
+
+    func testWakeKeepsAuthenticatedServerSessionAndActiveCopy() async throws {
+        let bridge = USBBridgeService(wakeLock: wakeLock())
+        let settings = USBSettings.shared
+        let original = settings.wifiLink
+        settings.wifiLink = false
+        defer { bridge.stopAll(); settings.wifiLink = original }
+        try bridge.start(iphonePort: 0, reversePort: 0)
+        let pin = bridge.pairingPin
+        let base = URL(string: "http://127.0.0.1:\(bridge.iphonePort)/_nx_usb/")!
+        let client = URLSession(configuration: .ephemeral)
+        defer { client.invalidateAndCancel() }
+        func epoch() async throws -> String {
+            let (data, _) = try await client.data(from: base.appendingPathComponent("ping"))
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            return try XCTUnwrap(body["server_epoch"] as? String)
+        }
+        let originalEpoch = try await epoch()
+        for busy in [false, true, false, true] {
+            bridge.receiveTransferStatusForTests(busy ? snapshot("copying") : nil)
+            bridge.enterBackground(busy: busy)
+            bridge.enterForeground()
+            let current = try await epoch()
+            XCTAssertEqual(current, originalEpoch)
+            XCTAssertEqual(bridge.pairingPin, pin)
+            XCTAssertEqual(bridge.holdsWakeToken, busy)
+            var request = URLRequest(url: base.appendingPathComponent("roots"))
+            request.setValue(pin, forHTTPHeaderField: "X-NX-Pin")
+            let (_, response) = try await client.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        }
+    }
+
     // MARK: Screen lock
 
     func testAnIdleBridgeLetsTheScreenLockAndACopyKeepsItAwake() {

@@ -97,11 +97,17 @@ final class Build50Tests: XCTestCase {
     }
 
     func testThePCReachesThisIPhonesServerThroughAWaitingConnection() throws {
-        // This iPhone's own server: answers PING with PONG.
+        // Hold the reply across a foreground refresh. The busy exchange must survive.
+        let received = expectation(description: "request reached the phone")
+        let release = DispatchSemaphore(value: 0)
         let phoneServer = try LoopbackListener { conn in
             receive(conn, until: Data("PING".utf8)) { _ in
-                conn.send(content: Data("PONG".utf8), contentContext: .finalMessage, isComplete: true,
-                          completion: .contentProcessed { _ in })
+                received.fulfill()
+                DispatchQueue.global().async {
+                    _ = release.wait(timeout: .now() + 10)
+                    conn.send(content: Data("PONG".utf8), contentContext: .finalMessage, isComplete: true,
+                              completion: .contentProcessed { _ in })
+                }
             }
         }
         try phoneServer.start()
@@ -145,7 +151,11 @@ final class Build50Tests: XCTestCase {
             states.withLock { seen.value.append(state) }
         }
         link.start()
-        wait(for: [checkedRequest, answered], timeout: 15)
+        wait(for: [checkedRequest, received], timeout: 15)
+        link.resume(refreshIdle: true)
+        _ = link.laneConnectionCount() // drain the serial queue before the answer
+        release.signal()
+        wait(for: [answered], timeout: 10)
         // The used connection was replaced, so the PC still has one waiting on each lane.
         let deadline = Date().addingTimeInterval(5)
         while link.waitingCount() < 2, Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
@@ -190,6 +200,11 @@ final class Build50Tests: XCTestCase {
         waitUntil { link.waitingCount() == 2 }
         XCTAssertFalse(link.isPaused())
         XCTAssertEqual(link.waitingCount(), 2, "both lanes open again on resume")
+        let old = opened.withLock { count.value }
+        link.resume(refreshIdle: true) // busy background skipped pause
+        waitUntil { opened.withLock { count.value >= old + 2 } && link.waitingCount() == 2 }
+        XCTAssertEqual(opened.withLock { count.value }, old + 2)
+        XCTAssertEqual(link.laneConnectionCount(), 2)
         link.stop()
     }
 

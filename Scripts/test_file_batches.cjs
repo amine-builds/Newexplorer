@@ -14,7 +14,8 @@ const snippet=[
  'const ST=null;',
  part('class ApiError','const phone =')+'const phone = p => "/api/iphone" + p;',
  part('const FI =','const fiParent ='),
- part('function fiInvalidate()', 'async function loadRoots('),
+ part('async function listingRead(', 'function clearListingRetry('),
+ part('function fiInvalidate(', 'async function loadRoots('),
  part('async function fiLoad(', 'fiBack.onclick ='),
  part('async function fiDelete(', 'fiList.addEventListener("contextmenu"'),
  part('async function uploadFiles(', 'async function startFiles(')
@@ -23,7 +24,7 @@ const mocks = `
 let vFiles=null, switchRoot, confirmCount=0, calls=[], change=null, failure=false;
 const fiRoot={value:'B',addEventListener:(_,fn)=>{switchRoot=fn}};
 const noop=()=>{}, anim=()=>({finished:Promise.resolve()}), fiList={getAnimations:()=>[]},
-  clearListingRetry=noop,listingFailed=()=>false,fiSelUI=noop,toast=noop, sfx=noop, removeItem=noop, phoneOk=()=>true, phoneFail=noop, cur='home',
+  clearListingRetry=noop,listingFailed=()=>false,fiSelUI=noop,toast=noop, sfx=noop, removeItem=noop, phoneLinked=()=>true, phoneOk=()=>true, phoneFail=noop, cur='home',
   $$=()=>[],setTimeout=noop,fiSearch={value:''},UIS={},persist=noop,fiCrumbsHTML=noop,
   fiEntry=x=>x,sortItems=x=>x,fiRender=items=>{FI.view=items};
 async function confirmDlg(){ confirmCount++; return true; }
@@ -50,7 +51,7 @@ async function run(label) {
 }`;
 (async()=>{
  for(const label of ['duplicate','navigate','delete','failed-list','existing-control','unchanged-control']){
-   const context={tick:setImmediate,label,crypto,URLSearchParams};
+   const context={tick:setImmediate,label,crypto,URLSearchParams,AbortSignal};
    const outcome=await vm.runInNewContext(mocks+'\n'+snippet+'\n'+tests+'\nrun(label)',context);
    const calls=outcome.calls.map(([method,args])=>({method,...Object.fromEntries(new URLSearchParams(args))}));
    const paths=Array.from(calls,c=>c.path);

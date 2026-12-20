@@ -763,30 +763,81 @@ async function apiIphone(path, opts = {}) {
   // The Companion adds the PIN it was unlocked with; it never travels in links.
   const res = await uiFetch('/api/iphone' + path, opts);
   if (res.status === 401) {
-    state.unlocked = false;
-    try { await uiFetch('/_nx_ui/pin', { method: 'DELETE' }); } catch (e) {}
+    rejected = state.status?.browse_id;
+    state.unlocked = false; readGeneration++;
+    if (state.status) updateHeaderStatus(state.status);
     renderVisibility();
     throw new Error('Invalid or expired pairing PIN');
   }
   return res;
 }
 
-async function pollStatus() {
+// The fallback window also runs when the native window cannot start.
+// Reopen only through read-only discovery, never through a saved command.
+let polling = false, readGeneration = 0, rejected = null, outage = false;
+let nextRead = 0, retryDelay = 2000;
+function unavailable() {
+  state.unlocked = false;
+  readGeneration++;
+  outage = true;
+  nextRead = Date.now() + retryDelay;
+  retryDelay = Math.min(12000, retryDelay * 2);
+  if (state.status) updateHeaderStatus(state.status);
+  renderVisibility();
+}
+async function listing(path) {
+  const gen = readGeneration, id = state.status?.browse_id;
   try {
-    const res = await uiFetch('/_nx_ui/status');
-    if (!res.ok) return;
+    const res = await fetch('/api/iphone' + path, {
+      headers: id ? {'X-NX-Browse': id} : {}, cache: 'no-store', signal: AbortSignal.timeout(30000)
+    });
+    if (gen !== readGeneration) return null;
+    if (res.status === 401 || (res.status === 403 && path === '/_nx_usb/roots')) {
+      rejected = id; state.unlocked = false; outage = false; readGeneration++;
+      updateHeaderStatus(state.status); renderVisibility();
+      return null;
+    }
+    if ([408,502,503,504].includes(res.status)) { unavailable(); return null; }
+    const data = res.ok ? await res.json() : null;
+    return gen === readGeneration ? {ok:res.ok, data} : null;
+  } catch (e) {
+    if (gen === readGeneration) unavailable();
+    return null;
+  }
+}
+async function pollStatus() {
+  if (polling) return;
+  polling = true;
+  try {
+    const res = await uiFetch('/_nx_ui/status', {signal: AbortSignal.timeout(6000)});
+    if (!res.ok) { unavailable(); return; }
     const st = await res.json();
+    const changed = state.status?.browse_id !== st.browse_id;
     state.status = st;
+    if (changed && st.browse_id && st.browse_id !== rejected) rejected = null;
+    if (changed || st.usb_state !== 'connected' || !st.pin_set || st.browse_reachable === false) {
+      state.unlocked = false; readGeneration++;
+      outage = st.usb_state === 'connected' && st.browse_reachable === false;
+      if (changed) {
+        state.activeAlbum = 'all'; state.filePath = '/';
+        state.photos = []; state.files = []; state.selectedPhotos.clear(); state.selectedFiles.clear();
+        $('photoGrid').replaceChildren(); $('fileRows').replaceChildren();
+        if (state.lightboxIdx >= 0) closeLightbox();
+        nextRead = 0; retryDelay = 2000;
+      }
+    }
     updateHeaderStatus(st);
     updateSettingsCard(st);
-    if (st.usb_state === 'connected' && st.pin_set && !state.unlocked) {
+    renderVisibility();
+    if (st.usb_state === 'connected' && st.browse_reachable !== false && st.pin_set && !state.unlocked &&
+        (!rejected || rejected !== st.browse_id) && !document.hidden && Date.now() >= nextRead) {
       await openUnlocked(true);
-    } else {
+      if (state.unlocked) { outage = false; retryDelay = 2000; nextRead = 0; }
+      updateHeaderStatus(st);
       renderVisibility();
     }
-  } catch (e) {
-    // ignore transient poll errors
-  }
+  } catch (e) { unavailable(); }
+  finally { polling = false; }
 }
 
 // Build 76 (NX076-08): the status pill shows the matching symbol before its words.
@@ -809,10 +860,14 @@ function updateHeaderStatus(st) {
   const text = $('usbStatusText');
   dot.className = 'brand-dot';
   pill.title = '';
-  if (st.usb_state === 'connected') {
+  if (st.usb_state === 'connected' && !state.unlocked) {
+    dot.classList.add('warn'); setStatusIcon('wait');
+    text.textContent = outage || (st.pin_set && rejected !== st.browse_id) ? 'Reconnecting…' : 'Waiting for PIN';
+  } else if (st.usb_state === 'connected') {
     dot.classList.add('ok');
     setStatusIcon('usb');
-    text.textContent = 'iPhone Connected over USB' + (st.reverse_ready > 0 ? ' · PC Ready on iPhone' : '');
+    text.textContent = st.link === 'wifi' ? 'iPhone Connected over Wi-Fi' :
+      'iPhone Connected over USB' + (st.reverse_ready > 0 ? ' · PC Ready on iPhone' : '');
   } else if (st.usb_state === 'waiting_for_app') {
     dot.classList.add('warn');
     setStatusIcon('wait');
@@ -865,7 +920,11 @@ function renderVisibility() {
     $('photosView').classList.add('hidden');
     $('filesView').classList.add('hidden');
     $('gateView').classList.remove('hidden');
-    if (st && st.usb_state === 'waiting_for_iphone' && st.wifi_visitors && st.wifi_visitors.length) {
+    if (st && st.usb_state === 'connected' && (outage || (st.pin_set && rejected !== st.browse_id))) {
+      $('gateTitle').textContent = 'Reconnecting…';
+      $('gateMessage').textContent = 'Waiting for NewExplorer on your iPhone.';
+      $('pinForm').classList.add('hidden');
+    } else if (st && st.usb_state === 'waiting_for_iphone' && st.wifi_visitors && st.wifi_visitors.length) {
       $('gateTitle').textContent = 'Using shared folder · Wi-Fi';
       $('gateMessage').textContent = 'To see its photos and files here, turn on Trust this PC in PC Connection on the iPhone.';
       $('pinForm').classList.add('hidden');
@@ -911,22 +970,27 @@ async function tryUnlock(pin, silent = false) {
     return;
   }
   $('pinInput').value = '';
-  await openUnlocked(silent);
+  rejected = null; nextRead = 0;
+  await pollStatus();
 }
 
 async function openUnlocked(silent = false) {
   try {
-    const res = await apiIphone('/_nx_usb/roots');
+    const res = await listing('/_nx_usb/roots');
+    if (!res) return;
     if (!res.ok) throw new Error('HTTP ' + res.status);
-    const data = await res.json();
+    const data = res.data;
     state.roots = data.roots || [];
     state.unlocked = true;
+    state.files = []; state.selectedFiles.clear(); $('fileRows').replaceChildren(); updateFileSelectionUI();
+    state.photos = []; state.selectedPhotos.clear(); $('photoGrid').replaceChildren(); updatePhotoSelectionUI();
     renderVisibility();
     renderRootsSidebar();
     await loadAlbums();
-    if (state.roots.length > 0) {
+    if (state.unlocked && state.roots.length > 0) {
       const firstFileRoot = state.roots.find(r => r.id !== 'photos');
-      if (firstFileRoot) state.activeRoot = firstFileRoot.id;
+      if (!firstFileRoot) return;
+      state.activeRoot = firstFileRoot.id;
       renderRootsSidebar();
       await loadFiles('/');
     }
@@ -940,7 +1004,8 @@ async function openUnlocked(silent = false) {
 // --- Photos ---
 async function loadAlbums() {
   try {
-    const res = await apiIphone('/_nx_usb/photos/albums');
+    const res = await listing('/_nx_usb/photos/albums');
+    if (!res) return;
     if (!res.ok) {
       $('albumsSidebar').innerHTML = '';
       const p = document.createElement('div');
@@ -951,7 +1016,7 @@ async function loadAlbums() {
       $('photoGrid').innerHTML = '';
       return;
     }
-    const data = await res.json();
+    const data = res.data;
     state.albums = data.albums || [];
     renderAlbumsSidebar();
     await loadPhotos(true);
@@ -997,9 +1062,10 @@ async function loadPhotos(reset = true) {
   const q = encodeURIComponent($('photoSearch').value.trim());
   const kind = encodeURIComponent($('photoKind').value);
   const alb = encodeURIComponent(state.activeAlbum);
-  const res = await apiIphone(`/_nx_usb/photos/items?album=${alb}&offset=${state.photoOffset}&limit=120&q=${q}&kind=${kind}`);
+  const res = await listing(`/_nx_usb/photos/items?album=${alb}&offset=${state.photoOffset}&limit=120&q=${q}&kind=${kind}`);
+  if (!res) return;
   if (!res.ok) return;
-  const data = await res.json();
+  const data = res.data;
   const items = data.items || [];
   state.photos = state.photos.concat(items);
   state.photoOffset = state.photos.length;
@@ -1153,9 +1219,10 @@ async function loadFiles(path) {
   state.selectedFiles.clear();
   updateFileSelectionUI();
   renderCrumbs();
-  const res = await apiIphone(`/_nx_usb/files/list?root=${encodeURIComponent(state.activeRoot)}&path=${encodeURIComponent(state.filePath)}`);
+  const res = await listing(`/_nx_usb/files/list?root=${encodeURIComponent(state.activeRoot)}&path=${encodeURIComponent(state.filePath)}`);
+  if (!res) return;
   if (!res.ok) { toast('Could not load folder'); return; }
-  const data = await res.json();
+  const data = res.data;
   state.files = data.entries || [];
   renderFileRows();
 }

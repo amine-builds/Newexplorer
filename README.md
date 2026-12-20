@@ -6,10 +6,11 @@
 
 ## Version history
 
-**2.0.71** is the published prerelease. Builds **72–77** are development snapshots. Use the same build on both devices when testing. The downloads below contain 2.0.71.
+**2.0.71** is the published prerelease. Builds **72–78** are development snapshots. Use the same build on both devices when testing. The downloads below contain 2.0.71.
 
 | Version | What changed |
 | --- | --- |
+| [2.0.78](CHANGELOG.md#2078-build-78) | Recover iPhone browsing after sleep and show when Companion is reconnecting. Local candidate. |
 | [2.0.77](CHANGELOG.md#2077-build-77) | Keep selection and navigation together, check local replacements, preview iPhone files before saving and compare storage and transport under Testing. Local candidate. |
 | [2.0.76](CHANGELOG.md#2076-build-76) | Approve trust on both devices, revoke one device at a time, inspect connection details, benchmark transfers, compare settings before applying them, and swipe through supported local photos. |
 | [2.0.75](CHANGELOG.md#2075-build-75) | Resume interrupted copies, switch between USB and Wi-Fi on the same PC, stream remote media and preview photos before loading originals. |

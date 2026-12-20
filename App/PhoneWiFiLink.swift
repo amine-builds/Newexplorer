@@ -89,6 +89,8 @@ final class PhoneWiFiLink: @unchecked Sendable {
     private let identity: PhoneWiFiLinkIdentity
     private let localPort: UInt16
     private let slots: Int
+    private let canServe: @Sendable () -> Bool
+    private let onLocalFailure: @Sendable () -> Void
     private let onState: @Sendable (PhoneWiFiLinkState) -> Void
     /// Build 76 (NX076-09): the PC turned the link away because of this iPhone's pairing: "paused"
     /// (Disconnect on the PC) or "check" (ask the PC how the pairing stands).
@@ -129,12 +131,16 @@ final class PhoneWiFiLink: @unchecked Sendable {
     init(target: PhoneWiFiLinkTarget, identity: PhoneWiFiLinkIdentity, localPort: UInt16,
          slots: Int = PhoneWiFiLink.defaultSlots,
          onPairing: (@Sendable (String) -> Void)? = nil,
+         canServe: @escaping @Sendable () -> Bool = { true },
+         onLocalFailure: @escaping @Sendable () -> Void = {},
          onState: @escaping @Sendable (PhoneWiFiLinkState) -> Void) {
         self.target = target
         self.identity = identity
         self.localPort = localPort
         self.slots = max(1, slots)
         self.onPairing = onPairing
+        self.canServe = canServe
+        self.onLocalFailure = onLocalFailure
         self.onState = onState
     }
 
@@ -179,22 +185,29 @@ final class PhoneWiFiLink: @unchecked Sendable {
             // Build 75 review (FIX-08): every connection that isn't serving the PC closes, the ones still being
             // made included, and every lane is given back. Each lane has exactly one such connection or open
             // timer (a busy connection's lane already opened its replacement), so all lanes open again on resume.
-            for id in Array(self.connections.keys) where !self.busy.contains(id) {
-                self.connections[id]?.forEach { $0.stateUpdateHandler = nil; $0.cancel() }
-                self.connections[id] = nil
-                self.endedDirections[id] = nil
-                self.laneOf[id] = nil
-            }
-            self.waiting.removeAll()
-            self.pausedLanes = Set(0..<self.slots)
+            self.retireIdle()
             NXDiagnostics.shared.event("wifi_paused", item: self.pausedLanes.count)
         }
     }
 
-    /// Back in the foreground: every paused lane opens again at once.
-    func resume() {
+    private func retireIdle() {
+        for id in Array(connections.keys) where !busy.contains(id) {
+            connections[id]?.forEach { $0.stateUpdateHandler = nil; $0.cancel() }
+            connections[id] = nil
+            endedDirections[id] = nil
+            laneOf[id] = nil
+        }
+        waiting.removeAll()
+        pausedLanes = Set(0..<slots)
+        if busy.isEmpty { publish(.connecting) }
+    }
+
+    /// A transfer can keep the link unpaused through sleep. Renew just the
+    /// idle lanes in that case, leaving every in-flight exchange alone.
+    func resume(refreshIdle: Bool = false) {
         queue.async {
-            guard !self.stopped, self.paused else { return }
+            guard !self.stopped, !self.heldByPC, self.paused || refreshIdle else { return }
+            if !self.paused { self.retireIdle() }
             self.paused = false
             self.pauseGeneration += 1
             self.failures = 0
@@ -283,7 +296,7 @@ final class PhoneWiFiLink: @unchecked Sendable {
 
     private func open(lane: Int, after delay: Double) {
         let generation = pauseGeneration
-        queue.asyncAfter(deadline: .now() + delay) {
+        queue.asyncAfter(deadline: .now() + delay) { [self] in
             guard !self.stopped, !self.heldByPC, let port = NWEndpoint.Port(rawValue: self.target.port) else { return }
             // Set before a pause or a resume: that pause gave the lane back and the resume opens it.
             guard generation == self.pauseGeneration else { return }
@@ -297,7 +310,7 @@ final class PhoneWiFiLink: @unchecked Sendable {
             let conn = NWConnection(host: NWEndpoint.Host(self.target.host), port: port, using: self.parameters())
             self.connections[id] = [conn]
             conn.stateUpdateHandler = { [weak self] state in
-                guard let self else { return }
+                guard let self, self.connections[id] != nil, !self.busy.contains(id) else { return }
                 switch state {
                 case .ready:
                     conn.send(content: Self.tunnelRequest(target: self.target, identity: self.identity),
@@ -314,6 +327,14 @@ final class PhoneWiFiLink: @unchecked Sendable {
                 }
             }
             conn.start(queue: self.queue)
+            // A half-open TCP connection or an incomplete tunnel response may
+            // never report .failed. Never time out a parked or busy exchange.
+            self.queue.asyncAfter(deadline: .now() + 12) { [weak self] in
+                guard let self, self.connections[id] != nil, !self.waiting.contains(id),
+                      !self.busy.contains(id) else { return }
+                NXDiagnostics.shared.event("tunnel_open_timeout")
+                self.retry(lane: lane, id: id, reason: nil)
+            }
         }
     }
 
@@ -397,19 +418,27 @@ final class PhoneWiFiLink: @unchecked Sendable {
             drop(id: id)
             return
         }
-        let local = NWConnection(host: "127.0.0.1", port: port, using: .tcp)
+        guard canServe() else {
+            tunnel.send(content: Data("N".utf8), completion: .contentProcessed { [weak self] _ in self?.drop(id: id) })
+            return
+        }
+        let tcp = NWProtocolTCP.Options()
+        tcp.connectionTimeout = 3 // Finish the local dial within Companion's four-second handshake.
+        let local = NWConnection(host: "127.0.0.1", port: port, using: NWParameters(tls: nil, tcp: tcp))
         connections[id] = [tunnel, local]
         var answered = false
         local.stateUpdateHandler = { [weak self] state in
-            guard let self, !answered else { return }
+            guard let self, !answered, self.connections[id] != nil else { return }
             switch state {
-            case .ready:
+            case .ready where self.canServe():
                 answered = true
                 tunnel.send(content: Data("K".utf8), completion: .contentProcessed { _ in })
                 self.pipe(id: id, from: tunnel, to: local, endsExchange: false)
                 self.pipe(id: id, from: local, to: tunnel, endsExchange: true)
-            case .failed, .waiting:
+            case .ready, .failed, .waiting:
                 answered = true
+                NXDiagnostics.shared.event("tunnel_local_failed")
+                self.onLocalFailure()
                 tunnel.send(content: Data("N".utf8), completion: .contentProcessed { [weak self] _ in self?.drop(id: id) })
             default:
                 break
@@ -476,23 +505,21 @@ final class PhoneWiFiLink: @unchecked Sendable {
     /// How long the PC gets to finish after the iPhone's answer ended.
     static let postFinDrain: TimeInterval = 2
 
-    /// Closes a connection (and its exchange) without opening another.
+    /// All callbacks run on the link queue. Retire the ID before scheduling a
+    /// replacement, so a queued EOF, timeout or state change cannot replace it twice.
     private func drop(id: Int) {
-        queue.async {
-            let wasWaiting = self.waiting.remove(id) != nil
-            let wasBusy = self.busy.remove(id) != nil
-            self.connections[id]?.forEach { $0.stateUpdateHandler = nil; $0.cancel() }
-            self.connections[id] = nil
-            self.endedDirections[id] = nil
-            self.laneOf[id] = nil
-            if wasWaiting || wasBusy { self.publishReady() }
-        }
+        let wasWaiting = waiting.remove(id) != nil
+        let wasBusy = busy.remove(id) != nil
+        connections.removeValue(forKey: id)?.forEach { $0.stateUpdateHandler = nil; $0.cancel() }
+        endedDirections[id] = nil
+        laneOf[id] = nil
+        if wasWaiting || wasBusy { publishReady() }
     }
 
     // MARK: State
 
     private func retry(lane: Int, id: Int, reason: String?, slow: Bool = false) {
-        guard !stopped else { return }
+        guard !stopped, connections[id] != nil, !busy.contains(id) else { return }
         drop(id: id)
         failures += 1
         queue.async {

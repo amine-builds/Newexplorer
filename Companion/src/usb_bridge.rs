@@ -45,6 +45,9 @@ const SPLICE_BUF: usize = 256 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct UsbStatusSnapshot {
+    // Routing keeps the last peer through short drops. A fresh HTTP answer is
+    // separate evidence, and even that does not authenticate a listing.
+    pub browse_reachable: bool,
     pub state: String, // "no_driver" | "waiting_for_iphone" | "waiting_for_app" | "connected"
     pub detail: String,
     pub device_id: Option<u32>,
@@ -98,6 +101,7 @@ impl PhoneCaps {
 impl Default for UsbStatusSnapshot {
     fn default() -> Self {
         Self {
+            browse_reachable: false,
             state: "waiting_for_iphone".to_string(),
             detail: String::new(),
             device_id: None,
@@ -141,9 +145,27 @@ struct UiSession {
     shutdown: Arc<AtomicBool>,
     secret: String,
     port: u16,
-    pin: RwLock<Option<String>>,
+    pin: RwLock<Option<WindowPin>>,
     save: Mutex<Option<Arc<Mutex<SaveProgress>>>>,
     jobs: crate::jobs::SharedJobs,
+}
+
+// A wake can reveal another phone before the old one comes back. Keep
+// a manual PIN in memory for its owner only, including across a short drop.
+struct WindowPin {
+    value: String,
+    phone: Option<String>,
+    serial: Option<String>,
+}
+
+impl UiSession {
+    fn pin_for(&self, st: &UsbStatusSnapshot) -> Option<String> {
+        let guard = self.pin.read().unwrap();
+        let pin = guard.as_ref()?;
+        (st.state == "connected" && pin.phone == st.phone.phone_id &&
+            (pin.phone.is_some() || (pin.serial.is_some() && pin.serial == st.device_serial)))
+            .then(|| pin.value.clone())
+    }
 }
 
 // Only explicit Save to PC jobs enter this meter; preview/range reads do not.
@@ -592,15 +614,16 @@ fn probe_iphone_ping(transport: &UsbTransport, device_id: u32) -> Option<(String
     s.write_all(b"GET /_nx_usb/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
         .ok()?;
     s.flush().ok()?;
-    let mut resp = Vec::new();
-    let _ = s.read_to_end(&mut resp);
-    let text = String::from_utf8_lossy(&resp);
-    if !text.starts_with("HTTP/1.") || !text.contains("200") {
-        return None;
-    }
-    let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-    let (version, phone) = PhoneCaps::parse(body);
-    Some((version.unwrap_or_else(|| "1.0".to_string()), phone))
+    probe_identity(s)
+}
+
+// A partial status line, truncated JSON or an error page containing "200"
+// must not make a sleeping phone look available.
+fn probe_identity(stream: impl Read) -> Option<(String, PhoneCaps)> {
+    let (code, body) = read_iphone_answer(BufReader::new(stream.take(64 * 1024))).ok()?;
+    if code != 200 { return None; }
+    let (version, caps) = PhoneCaps::parse(std::str::from_utf8(&body).ok()?);
+    Some((version.filter(|v| !v.is_empty())?, caps))
 }
 
 /// Build 75 review (FIX-04): what the iPhone connected over Wi-Fi offers, asked again every
@@ -609,6 +632,7 @@ const WIFI_CAPS_REFRESH: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 struct WifiCaps {
+    reachable: bool,
     known: Option<(String, PhoneCaps, Instant)>,
 }
 
@@ -617,11 +641,13 @@ impl WifiCaps {
     /// an answer from another iPhone is never taken for this one.
     fn for_phone(&mut self, id: &str, now: Instant, probe: impl FnOnce() -> Option<PhoneCaps>) -> PhoneCaps {
         if let Some((known_id, caps, at)) = &self.known {
-            if known_id == id && now.saturating_duration_since(*at) < WIFI_CAPS_REFRESH {
+            // A failed refresh must not become a cache hit on the next poll.
+            if self.reachable && known_id == id && now.saturating_duration_since(*at) < WIFI_CAPS_REFRESH {
                 return caps.clone();
             }
         }
         let fresh = probe().filter(|c| c.phone_id.as_deref().is_none_or(|p| p == id));
+        self.reachable = fresh.is_some();
         let caps = match fresh {
             Some(mut caps) => {
                 caps.phone_id = Some(id.to_string());
@@ -645,15 +671,7 @@ fn probe_caps_over(open: impl FnOnce() -> Option<TcpStream>) -> Option<PhoneCaps
     let _ = s.set_write_timeout(Some(Duration::from_secs(4)));
     s.write_all(b"GET /_nx_usb/caps HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").ok()?;
     s.flush().ok()?;
-    let mut resp = Vec::new();
-    let _ = s.take(64 * 1024).read_to_end(&mut resp);
-    let text = String::from_utf8_lossy(&resp);
-    let status = text.lines().next()?;
-    if !status.starts_with("HTTP/1.") || !status.contains(" 200") {
-        return None;
-    }
-    let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-    Some(PhoneCaps::parse(body).1)
+    probe_identity(s).map(|(_, caps)| caps)
 }
 
 fn usb_watcher_loop(
@@ -670,10 +688,15 @@ fn usb_watcher_loop(
     let mut wifi_caps = WifiCaps::default();
     while !shutdown.load(Ordering::Relaxed) {
         let prev = status.read().unwrap().clone();
+        if prev.link != "wifi" || prev.state != "connected" || cfg.phone_tunnels.cooling()
+            || prev.phone.phone_id.as_ref().is_some_and(|id| !cfg.phone_tunnels.has_tunnel(id)) {
+            wifi_caps.reachable = false;
+        }
         let next = match list_usb_devices(&cfg.transport) {
             Err(UsbError::NoDriver(msg)) => {
                 consecutive_ping_misses = 0;
                 UsbStatusSnapshot {
+                    browse_reachable: false,
                     state: "no_driver".to_string(),
                     detail: msg,
                     device_id: None,
@@ -686,6 +709,7 @@ fn usb_watcher_loop(
             Err(_) => {
                 consecutive_ping_misses = 0;
                 UsbStatusSnapshot {
+                    browse_reachable: false,
                     state: "waiting_for_iphone".to_string(),
                     detail: String::new(),
                     device_id: None,
@@ -698,6 +722,7 @@ fn usb_watcher_loop(
             Ok(devices) if devices.is_empty() => {
                 consecutive_ping_misses = 0;
                 UsbStatusSnapshot {
+                    browse_reachable: false,
                     state: "waiting_for_iphone".to_string(),
                     detail: String::new(),
                     device_id: None,
@@ -713,6 +738,7 @@ fn usb_watcher_loop(
                 for dev in &devices {
                     if let Some((ver, phone)) = probe_iphone_ping(&cfg.transport, dev.device_id) {
                         found = Some(UsbStatusSnapshot {
+                            browse_reachable: true,
                             state: "connected".to_string(),
                             detail: format!("NewExplorer {ver} over USB"),
                             device_id: Some(dev.device_id),
@@ -735,10 +761,11 @@ fn usb_watcher_loop(
                 {
                     // Avoid flickering out of "connected" if a heavy transfer briefly delays ping.
                     consecutive_ping_misses = consecutive_ping_misses.saturating_add(1);
-                    prev
+                    UsbStatusSnapshot { browse_reachable: false, ..prev }
                 } else {
                     consecutive_ping_misses = 0;
                     UsbStatusSnapshot {
+                        browse_reachable: false,
                         state: "waiting_for_app".to_string(),
                         detail: "Open PC Connection in NewExplorer on your iPhone and tap Start USB Cable Mode.".to_string(),
                         device_id: Some(devices[0].device_id),
@@ -763,8 +790,10 @@ fn usb_watcher_loop(
                     // Build 75 review (FIX-04): what this iPhone offers, asked over Wi-Fi too, so photo
                     // previews and moving back onto the cable work when it is connected over Wi-Fi.
                     phone: wifi_caps.for_phone(&phone.id, Instant::now(), || {
+                        if !cfg.phone_tunnels.has_tunnel(&phone.id) { return None; }
                         probe_caps_over(|| cfg.phone_tunnels.open_from(&phone.id))
                     }),
+                    browse_reachable: wifi_caps.reachable,
                 },
                 None => next,
             }
@@ -777,6 +806,11 @@ fn usb_watcher_loop(
         cfg.phone_tunnels.sync_usb_session(on_cable.as_deref());
         {
             let mut old = status.write().unwrap();
+            if old.browse_reachable != next.browse_reachable || old.link != next.link {
+                crate::nxlog::event("phone_probe", "", serde_json::json!({
+                    "transport": next.link, "reachable": next.browse_reachable
+                }));
+            }
             if old.state != next.state || old.device_serial != next.device_serial ||
                 old.phone.phone_id != next.phone.phone_id || old.phone.server_epoch != next.phone.server_epoch {
                 ui.previews.clear();
@@ -1070,13 +1104,13 @@ fn handle_ui_connection(
     if head.path.starts_with("/api/iphone/") || head.path == "/api/iphone" {
         let suffix = head.path.strip_prefix("/api/iphone").unwrap_or("/");
         let target_path = if suffix.is_empty() { "/" } else { suffix };
-        let pin = ui.pin.read().unwrap().clone().or_else(|| connected_key(&cfg, &status));
-        return proxy_to_iphone(&head, target_path, &mut reader, &mut writer, &cfg, &status, false, pin.as_deref());
+        let pin = window_credential(&ui, &cfg, &status);
+        return proxy_to_iphone(&head, target_path, &mut reader, &mut writer, &cfg, &status, false, pin.as_deref(), &ui);
     }
     if head.path.starts_with("/iphone/dav") {
         // WebDAV apps sign in to the iPhone themselves (any user name, the PIN as password).
         let suffix = head.path.strip_prefix("/iphone").unwrap_or("/dav/");
-        return proxy_to_iphone(&head, suffix, &mut reader, &mut writer, &cfg, &status, true, None);
+        return proxy_to_iphone(&head, suffix, &mut reader, &mut writer, &cfg, &status, true, None, &ui);
     }
 
     // 2. The Companion window (Tauri) and its engine routes.
@@ -1200,7 +1234,7 @@ fn handle_ui_connection(
             let root = strip_verbatim_prefix(&cfg.shared_root.read().unwrap());
             let rev = reverse_ready.load(Ordering::Relaxed);
             let body = format!(
-                "{{\"version\":{},\"iphone_version\":{},\"hostname\":{},\"usb_state\":{},\"usb_detail\":{},\"device_serial\":{},\"reverse_ready\":{},\"shared_root\":{},\"autostart\":{},\"lan_url\":{},\"lan_token\":{},\"lan_fingerprint\":{},\"lan_enabled\":{},\"allow_shared_webdav\":{},\"pin_set\":{},\"browse_id\":{},\"link\":{},\"wifi_phones\":{},\"wifi_visitors\":[{}]}}",
+                "{{\"version\":{},\"iphone_version\":{},\"hostname\":{},\"usb_state\":{},\"usb_detail\":{},\"device_serial\":{},\"reverse_ready\":{},\"shared_root\":{},\"autostart\":{},\"lan_url\":{},\"lan_token\":{},\"lan_fingerprint\":{},\"lan_enabled\":{},\"allow_shared_webdav\":{},\"pin_set\":{},\"browse_id\":{},\"browse_reachable\":{},\"link\":{},\"wifi_phones\":{},\"wifi_visitors\":[{}]}}",
                 json_escape(COMPANION_VERSION),
                 st.iphone_version
                     .as_deref()
@@ -1221,8 +1255,9 @@ fn handle_ui_connection(
                 json_escape(&cfg.lan_fingerprint),
                 if cfg.lan_enabled.load(Ordering::Relaxed) { "true" } else { "false" },
                 if cfg.shared_password.load(Ordering::Relaxed) { "true" } else { "false" },
-                if ui.pin.read().unwrap().is_some() || connected_key(&cfg, &status).is_some() { "true" } else { "false" },
-                json_escape(&browse_id(&ui, &cfg, &status)),
+                if ui.pin_for(&st).is_some() || connected_key(&cfg, &status).is_some() { "true" } else { "false" },
+                json_escape(&browse_snapshot(&ui, &cfg, &st)),
+                st.browse_reachable,
                 json_escape(st.link),
                 cfg.phone_tunnels.present_count(),
                 cfg.phone_tunnels
@@ -1387,14 +1422,30 @@ fn handle_ui_connection(
             };
             let over = match device_id { IphoneLink::Usb(_) => "USB", IphoneLink::Wifi => "Wi-Fi" };
             let started = std::time::Instant::now();
-            match open_iphone_get(&cfg, device_id, &pin, "/_nx_usb/roots") {
+            let owner = status.read().unwrap().clone();
+            if current_connected_device(&status) != Some(device_id) || owner.state != "connected" {
+                return write_resp(&mut writer, 409, "Conflict", "text/plain", b"Connection changed.", &[]);
+            }
+            let routes = LiveRoutes { cfg: &cfg, status: &status };
+            let checked = routes.connect(device_id, owner.phone.phone_id.as_deref()).and_then(|stream|
+                get_over(&cfg, stream, &pin, "/_nx_usb/roots", "", IPHONE_ANSWER_WAIT));
+            match checked {
                 Ok(_) => {
+                    let current = status.read().unwrap();
+                    if current.state != "connected" || current.device_id != owner.device_id ||
+                        current.phone.phone_id != owner.phone.phone_id ||
+                        current.device_serial != owner.device_serial || current.phone.server_epoch != owner.phone.server_epoch {
+                        return write_resp(&mut writer, 409, "Conflict", "text/plain", b"Connection changed.", &[]);
+                    }
                     crate::nxlog::log(&format!("PIN check over {over}: accepted in {} ms", started.elapsed().as_millis()));
-                    *ui.pin.write().unwrap() = Some(pin);
+                    *ui.pin.write().unwrap() = Some(WindowPin {
+                        value: pin, phone: owner.phone.phone_id.clone(), serial: owner.device_serial,
+                    });
+                    drop(current);
                     ui.unlock_generation.fetch_add(1, Ordering::Release);
                     ui.previews.clear();
                     let cable_phone = match device_id {
-                        IphoneLink::Usb(_) => status.read().unwrap_or_else(|p| p.into_inner()).phone.phone_id.clone(),
+                        IphoneLink::Usb(_) => owner.phone.phone_id,
                         IphoneLink::Wifi => None,
                     };
                     cfg.phone_tunnels.set_usb_unlocked(cable_phone);
@@ -1553,7 +1604,7 @@ fn handle_ui_connection(
                 return refuse(&mut writer);
             }
             let Some(device) = current_connected_device(&status) else { return refuse(&mut writer) };
-            let Some(pin) = ui.pin.read().unwrap().clone().or_else(|| connected_key(&cfg, &status))
+            let Some(pin) = window_credential(&ui, &cfg, &status)
                 else { return refuse(&mut writer) };
             let valid = || !ui.shutdown.load(Ordering::Acquire) && !cfg.phone_tunnels.key_withdrawn(&pin)
                 && binding == browse_id(&ui, &cfg, &status) && current_connected_device(&status) == Some(device);
@@ -1689,7 +1740,7 @@ fn browse_snapshot(ui: &UiSession, cfg: &UsbBridgeConfig, st: &UsbStatusSnapshot
         if st.link == "wifi" { cfg.phone_tunnels.present_phone().map(|p| p.id) } else { None }
     });
     let Some(peer) = peer else { return String::new() };
-    let Some(key) = ui.pin.read().unwrap().clone().or_else(|| cfg.phone_tunnels.key_for(&peer)) else { return String::new() };
+    let Some(key) = ui.pin_for(st).or_else(|| cfg.phone_tunnels.key_for(&peer)) else { return String::new() };
     let root = cfg.shared_root.read().unwrap();
     let mut hash = Sha256::new();
     hash.update(&ui.unlock_generation.load(Ordering::Acquire).to_le_bytes());
@@ -1749,13 +1800,17 @@ fn download_error(error: &str) -> (u16, &'static str) {
 /// connected iPhone when it is paired with this PC (Build 76: approved on both sides), so a trusted
 /// iPhone needs no PIN.
 fn session_pin(ui: &UiSession, head: &HttpRequestHead, cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbStatusSnapshot>>) -> String {
-    ui.pin
-        .read()
-        .unwrap()
-        .clone()
+    let pin = ui.pin_for(&status.read().unwrap());
+    pin
         .or_else(|| head.header("x-nx-pin").map(|p| p.trim().to_string()))
         .or_else(|| connected_key(cfg, status))
         .unwrap_or_default()
+}
+
+fn window_credential(ui: &UiSession, cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbStatusSnapshot>>) -> Option<String> {
+    let st = status.read().unwrap().clone();
+    if st.state != "connected" { return None; }
+    ui.pin_for(&st).or_else(|| cfg.phone_tunnels.key_for(st.phone.phone_id.as_deref()?))
 }
 
 /// Build 76 (NX076-09): the key of the iPhone connected now, by its own id (from the cable's
@@ -1887,7 +1942,12 @@ fn proxy_to_iphone(
     status: &Arc<RwLock<UsbStatusSnapshot>>,
     rewrite_dav_dest: bool,
     pin_override: Option<&str>,
+    ui: &UiSession,
 ) -> io::Result<()> {
+    let listing = head.method == "GET" && !rewrite_dav_dest && matches!(target_path,
+        "/_nx_usb/roots" | "/_nx_usb/files/list" | "/_nx_usb/photos/albums" | "/_nx_usb/photos/items");
+    let guard = head.header("x-nx-browse").filter(|_| listing)
+        .map(|id| ReadSession::capture(ui, cfg, status, Some(id)));
     let Some(device_id) = current_connected_device(status) else {
         let _ = read_small_body(client_reader, head);
         return write_resp(
@@ -1899,8 +1959,14 @@ fn proxy_to_iphone(
             &[],
         );
     };
-    let Ok(mut upstream) = connect_iphone(cfg, device_id)
-    else {
+    // A waiting Wi-Fi tunnel can change owners during an outage. Pin a
+    // dashboard listing to this phone and check its binding again after open.
+    let routes = LiveRoutes { cfg, status };
+    let peer = guard.as_ref().and_then(|_| connected_phone_id(cfg, status));
+    let Ok(mut upstream) = routes.connect(device_id, peer.as_deref()) else {
+        if listing {
+            crate::nxlog::event("browse_unreachable", "", serde_json::json!({"transport":transport_token(device_id)}));
+        }
         note_iphone_failure(target_path);
         let _ = read_small_body(client_reader, head);
         return write_resp(
@@ -1912,7 +1978,13 @@ fn proxy_to_iphone(
             &[],
         );
     };
-    let _ = upstream.set_read_timeout(Some(Duration::from_secs(120)));
+    let current = || guard.as_ref().is_none_or(|session| session.current(ui, cfg, status)
+        && current_connected_device(status) == Some(device_id) && connected_phone_id(cfg, status) == peer);
+    if !current() || (guard.is_some() && window_credential(ui, cfg, status).as_deref() != pin_override) {
+        crate::nxlog::event("browse_session_changed", "", serde_json::json!({"transport":transport_token(device_id)}));
+        return write_resp(client_writer, 409, "Conflict", "text/plain", b"Connection changed. Refresh first.", &[]);
+    }
+    let _ = upstream.set_read_timeout(Some(Duration::from_secs(if listing { 30 } else { 120 })));
     let _ = upstream.set_write_timeout(Some(Duration::from_secs(120)));
 
     if let Some(id)=head.query.get("job") {
@@ -1934,6 +2006,11 @@ fn proxy_to_iphone(
         }
     }
 
+    if let Some(epoch) = guard.as_ref().and_then(|s| s.epoch.as_deref()) {
+        full_target.push(if head.query.is_empty() { '?' } else { '&' });
+        full_target.push_str("server_epoch=");
+        full_target.push_str(&encode_query_component(epoch));
+    }
     let mut req_hdr = format!("{} {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n", head.method, full_target);
     let forward_headers = [
         "x-nx-pin",
@@ -2004,6 +2081,13 @@ fn proxy_to_iphone(
                 break;
             }
             Ok(n) => {
+                if !current() {
+                    crate::nxlog::event("browse_session_changed", "", serde_json::json!({"transport":transport_token(device_id)}));
+                    if first {
+                        return write_resp(client_writer, 409, "Conflict", "text/plain", b"Connection changed. Refresh first.", &[]);
+                    }
+                    return Ok(());
+                }
                 watch.feed(&buf[..n]);
                 if first {
                     first = false;
@@ -2025,7 +2109,7 @@ fn proxy_to_iphone(
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 why = if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) {
-                    "nothing arrived for 120 s".into()
+                    "the iPhone response timed out".into()
                 } else {
                     format!("{:?}", e.kind())
                 };
@@ -2034,6 +2118,19 @@ fn proxy_to_iphone(
         }
     }
     let _ = client_writer.flush();
+    if listing {
+        let code = std::str::from_utf8(&watch.head).ok()
+            .and_then(|text| text.split_whitespace().nth(1)?.parse::<u16>().ok()).unwrap_or(0);
+        let stage = match code {
+            401 | 403 => "browse_denied",
+            200 if watch.body_from.is_some() && watch.short().is_none() => "browse_ok",
+            _ => "browse_failed",
+        };
+        crate::nxlog::event(stage, "", serde_json::json!({
+            "transport": transport_token(device_id), "status": code,
+            "kind": if target_path.starts_with("/_nx_usb/photos/") { "photos" } else { "files" }
+        }));
+    }
     if let Some((got, want)) = watch.short() {
         // A window closing a video or picture early also ends here; the reason tells them apart.
         crate::nxlog::log(&format!(
@@ -5298,6 +5395,31 @@ mod answer_watch_tests {
 #[cfg(test)]
 mod tests {
 
+    #[test]
+    fn wake_probes_reject_partial_and_misidentified_answers() {
+        for reply in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\n\r\n{",
+            "HTTP/1.1 500 Error\r\n\r\n{\"version\":\"200\"}",
+        ] {
+            assert!(probe_identity(reply.as_bytes()).is_none());
+        }
+        let mut cache = WifiCaps::default();
+        let t = Instant::now();
+        let phone = |id: &str, epoch: &str| PhoneCaps {
+            phone_id: Some(id.into()), server_epoch: Some(epoch.into()), ..PhoneCaps::default()
+        };
+        let old = cache.for_phone("A", t, || Some(phone("A", "old")));
+        for n in 1..=50 {
+            let retained = cache.for_phone("A", t + WIFI_CAPS_REFRESH * n, || Some(phone("B", "foreign")));
+            assert_eq!(retained, old);
+            assert!(!cache.reachable);
+        }
+        let fresh = cache.for_phone("A", t + WIFI_CAPS_REFRESH * 51, || Some(phone("A", "new")));
+        assert!(cache.reachable);
+        assert_eq!(fresh.server_epoch.as_deref(), Some("new"));
+    }
+
     /// Build 75 review (FIX-04): an iPhone connected only over Wi-Fi gets its real caps (photo previews,
     /// moving onto the cable, server epoch), kept for a while, never borrowed from another iPhone.
     #[test]
@@ -5331,6 +5453,7 @@ mod tests {
         // Not reachable on the next refresh: the same iPhone keeps what it said.
         let later = cache.for_phone("PHONE-A", t0 + WIFI_CAPS_REFRESH, || None);
         assert_eq!(later, caps);
+        assert!(!cache.reachable, "remembered caps are not proof of browse readiness");
         // Another iPhone never takes PHONE-A's answer.
         let other = cache.for_phone("PHONE-B", t0 + WIFI_CAPS_REFRESH, || probe_caps_over(open));
         assert_eq!(other, PhoneCaps { phone_id: Some("PHONE-B".into()), ..PhoneCaps::default() });
@@ -6499,6 +6622,16 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn check_wake_listings(addr: SocketAddr, cookie: (&str, &str), binding: &str, epoch: &str) {
+        for path in ["/api/iphone/_nx_usb/photos/items?offset=0", "/api/iphone/_nx_usb/files/list?root=app_files&path=/"] {
+            let (code, body) = http_call(addr, "GET", path, &[cookie, ("X-NX-Browse", binding)], b"");
+            assert_eq!(code, 200);
+            assert_eq!(body, epoch.as_bytes(), "the listing must carry the authenticated session epoch");
+            let (stale, _) = http_call(addr, "GET", path, &[cookie, ("X-NX-Browse", "previous")], b"");
+            assert_eq!(stale, 409);
+        }
+    }
+
     fn http_call(
         addr: SocketAddr,
         method: &str,
@@ -6615,6 +6748,8 @@ mod tests {
         let switched_c = switched.clone();
         let epoch = Arc::new(AtomicUsize::new(1));
         let release = Arc::new(AtomicUsize::new(1));
+        let asleep = Arc::new(AtomicBool::new(false));
+        let asleep_c = asleep.clone();
         let epoch_c = epoch.clone();
         let release_c = release.clone();
         thread::spawn(move || {
@@ -6626,6 +6761,7 @@ mod tests {
                         let downloads = downloads_c.clone();
                         let changed = changed_c.clone();
                         let switched = switched_c.clone();
+                        let asleep = asleep_c.clone();
                         let epoch = epoch_c.clone();
                         let release = release_c.clone();
                         thread::spawn(move || {
@@ -6634,6 +6770,7 @@ mod tests {
                                 return;
                             };
                             let _ = read_small_body(&mut reader, &head);
+                            if asleep.load(Ordering::Acquire) { return; }
                             if head.path == "/_nx_usb/ping" {
                                 let _ = write_resp(
                                     &mut s,
@@ -6655,6 +6792,9 @@ mod tests {
                                 && head.header("authorization") != Some("Basic dXNlcjo2NTQzMjE=")
                             {
                                 let _ = write_resp(&mut s, 401, "Unauthorized", "text/plain", b"Bad PIN", &[]);
+                            } else if matches!(head.path.as_str(), "/_nx_usb/photos/items" | "/_nx_usb/files/list") {
+                                let epoch = head.query.get("server_epoch").map(String::as_str).unwrap_or("");
+                                let _ = write_resp(&mut s, 200, "OK", "text/plain", epoch.as_bytes(), &[]);
                             } else if head.path.starts_with("/dav") {
                                 // Echo the link prefix the Companion asked for.
                                 let base = head.header("x-nx-dav-base").unwrap_or("").to_string();
@@ -6873,6 +7013,28 @@ mod tests {
         let status: serde_json::Value = serde_json::from_slice(&st_body).unwrap();
         let binding = status["browse_id"].as_str().unwrap();
         assert!(!binding.is_empty());
+        // First missed cable ping keeps routing for live work but the window
+        // must show reconnecting. A longer outage exercises waiting_for_app.
+        let wait_usb = |ready: bool, routed: bool| {
+            let until = Instant::now() + Duration::from_secs(4);
+            loop {
+                let (_, body) = http_call(ui_addr, "GET", "/_nx_ui/status", &[session], b"");
+                let now: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                if now["browse_reachable"] == ready && (now["usb_state"] == "connected") == routed {
+                    if routed { assert_eq!(now["browse_id"], binding); }
+                    break;
+                }
+                assert!(Instant::now() < until, "USB wake transition missing");
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        for prolonged in [false, true] {
+            asleep.store(true, Ordering::Release);
+            wait_usb(false, !prolonged);
+            asleep.store(false, Ordering::Release);
+            wait_usb(true, true);
+            check_wake_listings(ui_addr, session, binding, "e1");
+        }
         let preview = |root: &str, revision: &str| {
             let url = format!("/_nx_ui/iphone-document?root={root}&path=/same.txt&scope={}&version={}", "c".repeat(32), revision.repeat(32));
             http_call(ui_addr, "GET", &url, &[session, ("X-NX-Browse", binding)], b"")
@@ -6934,7 +7096,14 @@ mod tests {
                 thread::sleep(Duration::from_millis(50));
             }
             assert_eq!(bridge.status_snapshot().phone.phone_id.as_deref(), Some(expected));
-            if away { assert_eq!(preview("app_files", "b").0, 409); }
+            if away {
+                assert_eq!(preview("app_files", "b").0, 409);
+                let (_, body) = http_call(ui_addr, "GET", "/_nx_ui/status", &[session], b"");
+                let other: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(other["pin_set"], false);
+                assert_eq!(other["browse_id"], "");
+                assert_eq!(http_call(ui_addr, "GET", "/api/iphone/_nx_usb/roots", &[session], b"").0, 401);
+            }
         }
         assert_eq!(preview("app_files", "b"), (200, b"new".to_vec()));
         assert_eq!(downloads.load(Ordering::SeqCst), before_switch + 1);
@@ -7011,8 +7180,9 @@ mod tests {
 
     /// A stand-in iPhone with no cable: it keeps `count` connections waiting at the Wi-Fi server and
     /// passes each one, when asked, to its own server at `phone_server`.
-    fn keep_wifi_links(server: SocketAddr, phone_server: SocketAddr, token: &'static str, count: usize, stop: Arc<AtomicBool>) {
+    fn keep_wifi_links(asleep: Arc<AtomicBool>, server: SocketAddr, phone_server: SocketAddr, token: &'static str, count: usize, stop: Arc<AtomicBool>) {
         for _ in 0..count {
+            let asleep = asleep.clone();
             let stop = stop.clone();
             thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
@@ -7039,6 +7209,10 @@ mod tests {
                         continue;
                     }
                     if s.read(&mut byte).unwrap_or(0) == 0 || byte[0] != b'G' {
+                        continue;
+                    }
+                    if asleep.load(Ordering::Acquire) {
+                        let _ = s.write_all(b"N");
                         continue;
                     }
                     let Ok(upstream) = TcpStream::connect(phone_server) else {
@@ -7107,8 +7281,14 @@ mod tests {
                     let mut reader = BufReader::new(s.try_clone().unwrap());
                     let Ok(Some(head)) = read_request_head(&mut reader) else { return };
                     let _ = read_small_body(&mut reader, &head);
-                    if head.header("x-nx-pin") != Some("2468") && head.header("x-nx-pin") != Some(TRUST_KEY) {
+                    if head.path == "/_nx_usb/caps" {
+                        let _ = write_resp(&mut s, 200, "OK", "application/json",
+                            br#"{"version":"1.0.50","phone_id":"test-phone","server_epoch":"awake"}"#, &[]);
+                    } else if head.header("x-nx-pin") != Some("2468") && head.header("x-nx-pin") != Some(TRUST_KEY) {
                         let _ = write_resp(&mut s, 401, "Unauthorized", "text/plain", b"PIN", &[]);
+                    } else if matches!(head.path.as_str(), "/_nx_usb/photos/items" | "/_nx_usb/files/list") {
+                        let epoch = head.query.get("server_epoch").map(String::as_str).unwrap_or("");
+                        let _ = write_resp(&mut s, 200, "OK", "text/plain", epoch.as_bytes(), &[]);
                     } else if head.path == "/_nx_usb/roots" {
                         let _ = write_resp(&mut s, 200, "OK", "application/json", b"{\"roots\":[{\"id\":\"app_files\",\"name\":\"App files\"}]}", &[]);
                     } else {
@@ -7175,7 +7355,8 @@ mod tests {
         assert_eq!(phone_tunnels.present_count(), 0);
 
         let stop = Arc::new(AtomicBool::new(false));
-        keep_wifi_links(dav_addr, phone_addr, "WIFITOK", 3, stop.clone());
+        let asleep = Arc::new(AtomicBool::new(false));
+        keep_wifi_links(asleep.clone(), dav_addr, phone_addr, "WIFITOK", 3, stop.clone());
         let mut status = String::new();
         for _ in 0..80 {
             let (_, body) = http_call(ui_addr, "GET", "/_nx_ui/status", &[session], b"");
@@ -7239,6 +7420,35 @@ mod tests {
         assert_eq!(code, 200);
         assert!(String::from_utf8_lossy(&body).contains("App files"));
 
+        let status_now = || {
+            let (_, body) = http_call(ui_addr, "GET", "/_nx_ui/status", &[session], b"");
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+        };
+        let original = status_now();
+        let id = original["browse_id"].as_str().unwrap();
+        assert!(!id.is_empty());
+        let roots = || http_call(ui_addr, "GET", "/api/iphone/_nx_usb/roots", &[session, ("X-NX-Browse", id)], b"").0;
+        for _ in 0..2 {
+            asleep.store(true, Ordering::Release);
+            assert_eq!(roots(), 502);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while status_now()["browse_reachable"] != false && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(50));
+            }
+            let stale = status_now();
+            assert_eq!(stale["browse_reachable"], false);
+            assert_eq!(stale["usb_state"], "connected");
+            assert_eq!(stale["browse_id"], id);
+            asleep.store(false, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while status_now()["browse_reachable"] != true && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(status_now()["browse_reachable"], true);
+            assert_eq!(roots(), 200);
+            check_wake_listings(ui_addr, session, id, "awake");
+        }
+
         // Revoked in the window: the key is no longer sent, and the iPhone's Wi-Fi links are turned away
         // until it has asked how its pairing stands.
         let (code, _) = http_call(ui_addr, "POST", "/_nx_ui/trust", &[session], format!("{{\"action\":\"revoke\",\"pairing_id\":\"{pairing}\"}}").as_bytes());
@@ -7247,6 +7457,7 @@ mod tests {
         assert!(String::from_utf8_lossy(&body).contains("\"pin_set\":false"));
         let (code, _) = http_call(ui_addr, "GET", "/api/iphone/_nx_usb/roots", &[session], b"");
         assert_ne!(code, 200);
+        assert_eq!(roots(), 409, "revoked browse binding cannot recover");
         let mut s = TcpStream::connect(dav_addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         s.write_all(b"POST /_nx/v1/phone-tunnel HTTP/1.1\r\nHost: pc\r\nAuthorization: Bearer WIFITOK\r\nX-NX-Phone-Id: test-phone\r\nContent-Length: 0\r\n\r\n").unwrap();

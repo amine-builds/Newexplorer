@@ -1048,6 +1048,115 @@ enum USBBrowsingActivity {
     static func counts(path: String) -> Bool { !quiet.contains(path) && path != "/_nx_usb/bench" && !path.hasPrefix("/_nx_usb/bench/") }
 }
 
+/// A failed listen socket is replaceable. The server, accepted streams, upload
+/// sessions, PIN and epoch outlive it. Only the accept thread closes or rebinds it.
+final class USBHTTPListener: @unchecked Sendable {
+    let port: UInt16
+    private let lock = NSLock()
+    private let stopped = DispatchSemaphore(value: 0)
+    private let exited = DispatchSemaphore(value: 0)
+    private var running = true
+    private var serial = 1
+    private var listening = true
+    private var checking = false
+    private let serve: @Sendable (Int32) -> Void
+
+    var generation: Int? { lock.withLock { running && listening ? serial : nil } }
+
+    init(port: UInt16, serve: @escaping @Sendable (Int32) -> Void) throws {
+        let socket = try LoopbackSocket.bindAndListen(port: port)
+        self.port = socket.actualPort
+        self.serve = serve
+        Thread.detachNewThread { [self] in supervise(socket.fd) }
+        NXDiagnostics.shared.event("listener_started")
+    }
+
+    func stop() {
+        let wasRunning = lock.withLock { let old = running; running = false; return old }
+        guard wasRunning else { return }
+        stopped.signal()
+        _ = exited.wait(timeout: .now() + 0.5)
+    }
+
+    /// A socket may still look open after sleep. Check the entire local HTTP
+    /// path once, without credentials, caching, a shared cookie jar or a main-thread wait.
+    func check(epoch: String) {
+        let ticket = lock.withLock { () -> Int? in
+            guard running, listening, !checking else { return nil }
+            checking = true
+            return serial
+        }
+        guard let ticket else { return }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForResource = 3
+        let session = URLSession(configuration: config)
+        let url = URL(string: "http://127.0.0.1:\(port)/_nx_usb/ping")!
+        session.dataTask(with: url) { [weak self] data, response, _ in
+            guard let self else { return }
+            let body = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let ok = (response as? HTTPURLResponse)?.statusCode == 200 && body?["server_epoch"] as? String == epoch
+            self.lock.withLock { self.checking = false }
+            if ok { NXDiagnostics.shared.event("listener_probe_ok") }
+            else { self.invalidate(ticket) }
+        }.resume()
+        session.finishTasksAndInvalidate()
+    }
+
+    func invalidate(_ ticket: Int) {
+        lock.withLock {
+            guard running, listening, ticket == serial else { return }
+            listening = false
+            NXDiagnostics.shared.event("listener_probe_failed")
+        }
+    }
+
+    private func supervise(_ initial: Int32) {
+        defer { exited.signal() }
+        var fd = initial
+        while true {
+            let reason = acceptLoop(fd)
+            lock.withLock { listening = false }
+            Darwin.close(fd)
+            guard lock.withLock({ running }) else { return }
+            NXDiagnostics.shared.event("listener_interrupted", code: reason)
+            var delay = 0.1
+            repeat {
+                if stopped.wait(timeout: .now() + delay) == .success { return }
+                do {
+                    fd = try LoopbackSocket.bindAndListen(port: port).fd
+                    lock.withLock { serial &+= 1; listening = true }
+                    NXDiagnostics.shared.event("listener_restored")
+                    break
+                } catch {
+                    if delay == 0.1 { NXDiagnostics.shared.event("listener_bind_failed") }
+                    delay = min(5, delay * 2)
+                }
+            } while true
+        }
+    }
+
+    private func acceptLoop(_ fd: Int32) -> Int {
+        while generation != nil {
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let rc = Darwin.poll(&pfd, 1, 25)
+            if rc == 0 { continue }
+            if rc < 0 {
+                if errno == EINTR { continue }
+                return 1
+            }
+            if (pfd.revents & Int16(POLLNVAL | POLLERR | POLLHUP)) != 0 { return 2 }
+            if (pfd.revents & Int16(POLLIN)) == 0 { continue }
+            let client = Darwin.accept(fd, nil, nil)
+            if client < 0 {
+                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED { continue }
+                return 3
+            }
+            Thread.detachNewThread { [serve] in serve(client) }
+        }
+        return 0
+    }
+}
+
 private final class USBHTTPServer: @unchecked Sendable {
     private let uploadLock = NSLock()
     private var uploads: [String: USBIncomingUpload] = [:]
@@ -1057,8 +1166,7 @@ private final class USBHTTPServer: @unchecked Sendable {
     static let maxDifferentWrongPins = 10
 
     private let lock = NSLock()
-    private var running = false
-    private var exitSem: DispatchSemaphore?
+    private var listener: USBHTTPListener?
     private var pin: String
     private var wrongPins = Set<String>()
     private let paneProvider: @MainActor () -> [USBPaneFolderSnapshot]
@@ -1066,13 +1174,13 @@ private final class USBHTTPServer: @unchecked Sendable {
     private let onPinRotated: @Sendable (String) -> Void
     private let onTransferStatus: @Sendable (USBPCTransferSnapshot) -> Void
 
-    private(set) var port: UInt16 = 0
+    var port: UInt16 { listener?.port ?? 0 }
+    var listening: Bool { listener?.generation != nil }
 
     /// Build 75 (NX075-03): this iPhone's own id, the same one it sends over Wi-Fi (`X-NX-Phone-Id`).
     let phoneID: String
     /// Build 75 (NX075-03): new each time the server starts, so the PC knows an upload it began here is gone.
-    private var epoch = UUID().uuidString
-    var serverEpoch: String { lock.withLock { epoch } }
+    let serverEpoch = UUID().uuidString
     /// Build 75: what this iPhone's server offers. Each Build 75 item adds its word when it is in place.
     /// Build 75: "resumable-switch" (NX075-05): an upload to this iPhone carries on over the cable or the Wi-Fi
     /// link from where it stopped, while the app keeps running (same server epoch).
@@ -1124,73 +1232,20 @@ private final class USBHTTPServer: @unchecked Sendable {
     }
 
     func start(port requestedPort: UInt16) throws {
-        let (fd, actualPort) = try LoopbackSocket.bindAndListen(port: requestedPort)
-        let sem = DispatchSemaphore(value: 0)
-        lock.withLock {
-            running = true
-            exitSem = sem
-            port = actualPort
-            epoch = UUID().uuidString
-        }
-        Thread.detachNewThread { [weak self] in
-            defer {
-                Darwin.close(fd)
-                sem.signal()
-            }
-            self?.acceptLoop(listenFD: fd)
+        listener = try USBHTTPListener(port: requestedPort) { [weak self] client in
+            LoopbackSocket.configureAccepted(client, timeoutSeconds: 180)
+            self?.handleClient(client)
+            LoopbackSocket.gracefulClose(client)
         }
     }
 
     func stop() {
-        let sem = lock.withLock { () -> DispatchSemaphore? in
-            running = false
-            let old = exitSem
-            exitSem = nil
-            return old
-        }
-        _ = sem?.wait(timeout: .now() + 0.5)
-        // Build 75 review (MED-04): no hidden staged copy is left behind when the server stops.
+        listener?.stop()
+        // Only an intentional stop ends the upload sessions.
         for session in resumable.drainAll() { finishResumable(session, success: false) }
     }
 
-    private func isRunning() -> Bool {
-        lock.withLock { running }
-    }
-
-    private func acceptLoop(listenFD: Int32) {
-        while isRunning() {
-            var pfd = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
-            let rc = Darwin.poll(&pfd, 1, 25)
-            if rc == 0 { continue }
-            if rc < 0 {
-                if errno == EINTR { continue }
-                break
-            }
-            if (pfd.revents & Int16(POLLNVAL | POLLERR)) != 0 { break }
-            if (pfd.revents & Int16(POLLIN)) == 0 { continue }
-
-            var addr = sockaddr_in()
-            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let client = withUnsafeMutablePointer(to: &addr) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    Darwin.accept(listenFD, sa, &len)
-                }
-            }
-            if client < 0 {
-                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
-                break
-            }
-            Thread.detachNewThread { [weak self] in
-                guard let self else {
-                    Darwin.close(client)
-                    return
-                }
-                LoopbackSocket.configureAccepted(client, timeoutSeconds: 180)
-                self.handleClient(client)
-                LoopbackSocket.gracefulClose(client)
-            }
-        }
-    }
+    func checkListener() { listener?.check(epoch: serverEpoch) }
 
     private func handleClient(_ fd: Int32) {
         guard let req = readRequestHeader(fd: fd) else { return }
@@ -1206,7 +1261,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         // a Build 74 Companion's flat reader still finds the version; `/_nx_usb/caps` gives a list.
         if req.method == "GET" && (req.path == "/_nx_usb/ping" || req.path == "/_nx_usb/caps") {
             sendJSON(fd: fd, status: 200, object: USBPhoneIdentity.payload(
-                version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.77",
+                version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.78",
                 phoneID: phoneID, epoch: serverEpoch, features: Self.features, asList: req.path == "/_nx_usb/caps"))
             return
         }
@@ -1216,6 +1271,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         let isDAV = req.path == "/dav" || req.path.hasPrefix("/dav/")
         guard let supplied = Self.suppliedPin(xNXPin: req.header("x-nx-pin"), authorization: req.header("authorization")),
               pinMatches(supplied) else {
+            NXDiagnostics.shared.event("phone_auth_denied", code: 401)
             // WebDAV apps on the PC ask for a password when they see this challenge; the dashboard's own
             // requests get no challenge, so the browser doesn't show its sign-in box.
             let challenge = isDAV ? ["WWW-Authenticate": "Basic realm=\"NewExplorer iPhone (USB)\", charset=\"UTF-8\""] : [:]
@@ -3371,14 +3427,15 @@ final class USBBridgeService: ObservableObject {
             wifiLinkState = .failed(error.localizedDescription)
             return
         }
-        guard iphonePort > 0 else { return }
+        guard iphonePort > 0, let httpServer else { return }
         let gen = httpGeneration
         let link = PhoneWiFiLink(target: target, identity: .current(), localPort: iphonePort, onPairing: { [weak self] hold in
             // Build 76 (NX076-09): the PC turned the link away over this iPhone's pairing: ask it how it stands.
             // B76-10: "paused" too, so this iPhone keeps the PC's Disconnect and sees its Connect later.
             guard hold == "check" || hold == "paused" else { return }
             Task { @MainActor [weak self] in await self?.syncTrust() }
-        }) { [weak self] state in
+        }, canServe: { [weak httpServer] in httpServer?.listening == true },
+           onLocalFailure: { [weak httpServer] in httpServer?.checkListener() }) { [weak self] state in
             Task { @MainActor [weak self] in
                 guard let self, self.httpGeneration == gen, self.wifiLink?.target == target else { return }
                 self.wifiLinkState = state
@@ -3399,10 +3456,11 @@ final class USBBridgeService: ObservableObject {
         wifiLink?.pause()
     }
 
-    /// Build 75 (NX075-08): back in the app, the Wi-Fi link opens its connections again at once.
     func enterForeground() {
+        let woke = inBackground
         inBackground = false
-        wifiLink?.resume()
+        httpServer?.checkListener()
+        wifiLink?.resume(refreshIdle: woke)
     }
 
     /// Build 75 (NX075-08): for tests, the number of wake tokens this service holds.
@@ -3450,7 +3508,7 @@ final class USBBridgeService: ObservableObject {
 
     /// The Wi-Fi link is connected to the PC.
     var wifiLinkReady: Bool {
-        if case .ready = wifiLinkState { return true }
+        if case .ready = wifiLinkState { return isServing }
         return false
     }
 
@@ -3458,7 +3516,7 @@ final class USBBridgeService: ObservableObject {
     var pcLinkIsWiFiOnly: Bool { connectedPeer == nil && wifiLinkActive }
 
     /// The PC can reach this iPhone (over the cable, Wi-Fi or both), so the pairing PIN matters.
-    var isServing: Bool { httpServer != nil }
+    var isServing: Bool { httpServer?.listening == true }
 
     /// Stops USB Cable Mode. The Wi-Fi link keeps running if its switch is on.
     func stop() {
