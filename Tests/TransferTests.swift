@@ -598,3 +598,33 @@ extension TransferTests {
         XCTAssertThrowsError(try probe(["a"]))
     }
 }
+
+extension TransferTests {
+    func testSaveReportsRestartAndRejectStaleAttemptsAndCrossClockCompletions() throws {
+        func sample(_ id: String, _ start: Int, _ attempt: Int, _ report: Int, _ bytes: Int,
+                    _ state: String = "copying", send: Bool = false, total: String = "100",
+                    count: Int = 1) throws -> USBPCTransferSnapshot {
+            try XCTUnwrap(USBPCTransferSnapshot(query: ["id":id,"started":String(start),"index":"1","count":String(count),
+                "attempt":String(attempt),"report":String(report),"bytes":String(bytes),"total":total,"speed":"0",
+                "state":state,"direction":send ? "PC to iPhone" : "iPhone to PC"]))
+        }
+        var order = USBPCReportOrder()
+        XCTAssertTrue(try order.accept(sample("A",700,0,1,90)))
+        XCTAssertFalse(try order.accept(sample("A",700,0,2,4)))
+        XCTAssertTrue(try order.accept(sample("A",700,1,3,4)))
+        XCTAssertFalse(try order.accept(sample("A",700,0,4,100,"done")))
+        XCTAssertFalse(try order.accept(sample("A",700,1,2,95)))
+        XCTAssertFalse(try order.accept(sample("A",700,1,5,4,"done")))
+        XCTAssertFalse(try order.accept(sample("A",700,1,5,4,"done",total:"")))
+        XCTAssertFalse(try order.accept(sample("A",700,1,5,4,"done",total:"4")))
+        XCTAssertFalse(try sample("D",702,0,1,1,"done",total:"0").follows(nil))
+        XCTAssertTrue(try sample("D",702,0,1,0,"done",total:"0").follows(nil))
+        XCTAssertFalse(try sample("D",702,0,1,100,"done",count:2).follows(nil))
+        XCTAssertTrue(try order.accept(sample("B",2,0,0,3,send:true)))
+        XCTAssertFalse(try order.accept(sample("A",700,1,6,100,"done")))
+        XCTAssertTrue(try order.accept(sample("C",701,0,1,1)))
+        XCTAssertFalse(try order.accept(sample("A",700,1,7,100,"done")))
+        XCTAssertTrue(try order.accept(sample("C",701,0,2,100,"done")))
+        XCTAssertFalse(try order.accept(sample("C",701,1,3,0)))
+    }
+}

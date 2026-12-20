@@ -778,6 +778,8 @@ private struct ParsedHTTPRequest {
 struct USBPCTransferSnapshot: Sendable, Equatable {
     let id: String
     let started: UInt64
+    let attempt: UInt64
+    let report: UInt64
     let name: String
     let index: Int
     let count: Int
@@ -790,16 +792,25 @@ struct USBPCTransferSnapshot: Sendable, Equatable {
     /// Build 75 (NX075-08): "reconnecting" and "verifying" are running phases too.
     var active: Bool { Self.runningStates.contains(state) }
     func follows(_ previous: Self?) -> Bool {
+        if state == "done" {
+            if let total, bytes != total { return false }
+            // Save finishes the whole queue. Send finishes each upload independently.
+            if direction == "iPhone to PC", index != count { return false }
+        }
         guard let previous else { return true }
-        if previous.id != id { return started >= previous.started }
+        guard previous.direction == direction else { return false }
+        if previous.id != id { return started > previous.started }
         // Incoming Send reports each file separately under the same queue ID.
         // Its next file gets a new clock even when the previous file has just finished.
-        guard direction == previous.direction, count == previous.count else { return false }
+        guard count == previous.count, (previous.report == 0 && report == 0) || report > previous.report else { return false }
         if direction == "PC to iPhone", index > previous.index {
             return started >= previous.started && (previous.active || previous.state == "done")
         }
         guard previous.active, started == previous.started, index >= previous.index else { return false }
-        return !active || index > previous.index || bytes >= previous.bytes
+        if index > previous.index { return true }
+        if attempt != previous.attempt { return direction == "iPhone to PC" && attempt > previous.attempt }
+        if state == "done", let expected = previous.total, bytes != expected { return false }
+        return (!active && state != "done") || bytes >= previous.bytes
     }
     nonisolated static let runningStates: Set<String> = ["preparing", "copying", "reconnecting", "verifying"]
 
@@ -827,6 +838,9 @@ struct USBPCTransferSnapshot: Sendable, Equatable {
               let state = query["state"], Self.runningStates.union(["done", "failed", "cancelled"]).contains(state)
         else { return nil }
         self.id = id
+        guard let attempt = UInt64(query["attempt"] ?? "0"), let report = UInt64(query["report"] ?? "0") else { return nil }
+        self.attempt = attempt
+        self.report = report
         self.started = started
         self.name = String((query["name"] ?? "File").prefix(512))
         self.index = index
@@ -836,6 +850,23 @@ struct USBPCTransferSnapshot: Sendable, Equatable {
         self.speed = speed
         self.state = state
         self.direction = query["direction"] == "PC to iPhone" ? "PC to iPhone" : "iPhone to PC"
+    }
+}
+
+// Save timestamps come from the PC. Incoming Send timestamps come from
+// the phone. Keep each producer's high-water mark across display expiry.
+struct USBPCReportOrder {
+    private var latest: [String: USBPCTransferSnapshot] = [:]
+    private var visibleDirection: String?
+
+    mutating func accept(_ next: USBPCTransferSnapshot) -> Bool {
+        let previous = latest[next.direction]
+        guard next.follows(previous) else { return false }
+        latest[next.direction] = next
+        // An intervening job owns the bar. Its predecessor cannot reclaim it.
+        if visibleDirection != next.direction, previous?.id == next.id { return false }
+        visibleDirection = next.direction
+        return true
     }
 }
 
@@ -895,7 +926,7 @@ private final class USBIncomingUpload: @unchecked Sendable {
         self.index = index
         self.count = count
         self.total = total
-        self.started = UInt64(Date().timeIntervalSince1970 * 1000)
+        self.started = DispatchTime.now().uptimeNanoseconds
     }
 
     var isCancelled: Bool { lock.withLock { cancelled } }
@@ -3166,7 +3197,7 @@ final class USBBridgeService: ObservableObject {
         // Build 75 (NX075-08): the screen stays awake only while the PC is copying to or from this iPhone.
         didSet { transferWake.update(active: pcTransfer?.active == true) }
     }
-    private var lastPCReport: USBPCTransferSnapshot?
+    private var reportOrder = USBPCReportOrder()
     private var pcTransferExpiry: Task<Void, Never>?
     /// The Wi-Fi link to the PC (to a trusted PC), while it runs.
     @Published private(set) var wifiLinkState: PhoneWiFiLinkState = .off
@@ -3226,8 +3257,7 @@ final class USBBridgeService: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, self.httpGeneration == gen else { return }
                 // A late terminal report from the previous queue item must not replace a newer job.
-                guard snapshot.follows(self.lastPCReport) else { return }
-                self.lastPCReport = snapshot
+                guard self.reportOrder.accept(snapshot) else { return }
                 self.pcTransfer = snapshot
                 self.pcTransferExpiry?.cancel()
                 self.pcTransferExpiry = Task { [weak self] in
@@ -3261,7 +3291,7 @@ final class USBBridgeService: ObservableObject {
         pinRotatedAfterWrongTries = false
         pcTransferExpiry?.cancel()
         pcTransferExpiry = nil
-        lastPCReport = nil
+        reportOrder = USBPCReportOrder()
         pcTransfer = nil
     }
 

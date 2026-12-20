@@ -149,7 +149,9 @@ struct UiSession {
 // Only explicit Save to PC jobs enter this meter; preview/range reads do not.
 struct SaveProgress {
     id: String,
-    started_ms: u128,
+    started_ms: u64,
+    attempt: u32,
+    report: u64,
     name: String,
     index: usize,
     count: usize,
@@ -162,7 +164,24 @@ struct SaveProgress {
     cancel: bool,
 }
 
+// Keep the existing millisecond field compatible, but never let a wall-clock
+// correction or two starts in one tick move a new Save behind an older one.
+fn next_save_start(clock: &Mutex<u64>, now: u64) -> u64 {
+    let mut last = clock.lock().unwrap();
+    *last = now.max(last.saturating_add(1));
+    *last
+}
+
 impl SaveProgress {
+    fn restart(&mut self) {
+        self.attempt += 1;
+        self.bytes = 0;
+        self.total = None;
+        self.rate_base = 0;
+        self.item_start = Instant::now();
+        self.state = "reconnecting";
+    }
+
     /// Build 75 (NX075-08): "reconnecting" (a read broke and goes on) and "verifying" (the file is being
     /// written to disk before it is kept) are running phases too.
     fn active(&self) -> bool { matches!(self.state, "preparing" | "copying" | "reconnecting" | "verifying") }
@@ -186,10 +205,11 @@ impl SaveProgress {
             self.bytes, self.total.map(|n| n.to_string()).unwrap_or_else(|| "null".into()),
             self.speed(), json_escape(self.state), self.cancel)
     }
-    fn report_target(&self) -> String {
-        format!("/_nx_usb/transfer-status?id={}&started={}&name={}&index={}&count={}&bytes={}&total={}&speed={}&state={}",
+    fn report_target(&mut self) -> String {
+        self.report += 1;
+        format!("/_nx_usb/transfer-status?id={}&started={}&name={}&index={}&count={}&bytes={}&total={}&speed={}&state={}&attempt={}&report={}",
             self.id, self.started_ms, encode_query_component(&self.name), self.index, self.count,
-            self.bytes, self.total.map(|n| n.to_string()).unwrap_or_default(), self.speed(), self.state)
+            self.bytes, self.total.map(|n| n.to_string()).unwrap_or_default(), self.speed(), self.state, self.attempt, self.report)
     }
 }
 
@@ -419,7 +439,7 @@ fn report_progress_over(
 ) {
     loop {
         let (target, active) = {
-            let p = progress.lock().unwrap();
+            let mut p = progress.lock().unwrap();
             (p.report_target(), p.active())
         };
         let result = (|| -> io::Result<u16> {
@@ -2733,7 +2753,11 @@ fn handle_save_from_iphone(
     if !still_bound() { return changed(writer); }
     let progress = Arc::new(Mutex::new(SaveProgress {
         id: generate_hex_id()?,
-        started_ms: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
+        started_ms: {
+            static CLOCK: Mutex<u64> = Mutex::new(0);
+            next_save_start(&CLOCK, SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64)
+        },
+        attempt: 0, report: 0,
         name: items[0].safe_filename(), index: 1, count: items.len(), bytes: 0,
         total: None, item_start: Instant::now(), rate_base: 0, state: "preparing", cancel: false,
     }));
@@ -2788,6 +2812,7 @@ fn handle_save_from_iphone(
             }
             p.name = item.safe_filename();
             p.index = index + 1;
+            p.attempt = 0;
             p.bytes = 0;
             p.total = None;
             p.item_start = Instant::now();
@@ -2869,6 +2894,7 @@ fn handle_save_from_iphone(
                     if written > 0 {
                         crate::nxlog::event("save_restart",&operation,serde_json::json!({"attempt":attempt,"status":meta.code}));
                         timing.clock.retry_bytes += written;
+                        progress.lock().unwrap().restart();
                     }
                     written = 0;
                     expected_len = t;
@@ -2882,6 +2908,7 @@ fn handle_save_from_iphone(
                     // A part that doesn't fit what was read: start over from the first byte.
                     crate::nxlog::event("save_discard",&operation,serde_json::json!({"attempt":attempt,"status":meta.code}));
                     timing.clock.retry_bytes += written;
+                    progress.lock().unwrap().restart();
                     written = 0;
                     expected_len = None;
                     version = None;
@@ -5433,9 +5460,29 @@ mod tests {
     }
 
     #[test]
+    fn b77_save_clock_rollback_and_restart_reports_are_ordered() {
+        let clock = Mutex::new(0);
+        assert_eq!([700, 600, 600, 900].map(|now| next_save_start(&clock, now)), [700,701,702,900]);
+        let mut p = SaveProgress {
+            id: "job".into(), started_ms: 701, attempt: 0, report: 0, name: "item".into(),
+            index: 1, count: 1, bytes: 95, total: Some(100), item_start: Instant::now(),
+            rate_base: 0, state: "copying", cancel: false,
+        };
+        assert!(p.report_target().contains("&attempt=0&report=1"));
+        p.set_phase("reconnecting");
+        p.set_phase("copying");
+        assert_eq!((p.bytes,p.rate_base,p.attempt), (95,95,0));
+        p.restart();
+        assert_eq!((p.bytes,p.rate_base,p.total), (0,0,None));
+        assert!(p.report_target().contains("&attempt=1&report=2"));
+        p.set_phase("copying");
+        assert!(p.report_target().contains("&attempt=1&report=3"));
+    }
+
+    #[test]
     fn b75_save_phases_reset_the_speed_after_reconnecting() {
         let mut p = SaveProgress {
-            id: "a".into(), started_ms: 0, name: "f".into(), index: 1, count: 1, bytes: 0, total: Some(100),
+            id: "a".into(), started_ms: 0, attempt: 0, report: 0, name: "f".into(), index: 1, count: 1, bytes: 0, total: Some(100),
             item_start: Instant::now(), rate_base: 0, state: "preparing", cancel: false,
         };
         assert!(p.active());
@@ -6046,7 +6093,7 @@ mod tests {
             else { Err("cable gone".into()) }
         };
         let progress = Arc::new(Mutex::new(SaveProgress {
-            id: "s1".into(), started_ms: 0, name: "a.bin".into(), index: 1, count: 1, bytes: 0,
+            id: "s1".into(), started_ms: 0, attempt: 0, report: 0, name: "a.bin".into(), index: 1, count: 1, bytes: 0,
             total: None, item_start: Instant::now(), rate_base: 0, state: "copying", cancel: false,
         }));
         let p = progress.clone();
