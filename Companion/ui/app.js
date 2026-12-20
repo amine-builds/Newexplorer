@@ -1696,7 +1696,8 @@ async function showDocument(owner) {
     pre.className = "phoneDocument"; pre.tabIndex = 0; pre.textContent = text;
     vBody.replaceChildren(pre);
   } catch (e) {
-    if (abort === vAbort) viewerNote("Preview unavailable. Refresh the folder or choose Save to PC.");
+    if (abort === vAbort) viewerNote(e.status === 404 ? "This file is no longer on the iPhone." :
+      e.status === 409 ? "Refresh the folder and try again." : "Preview unavailable. Refresh the folder or choose Save to PC.");
   }
 }
 async function stepPhoneViewer(delta) {

@@ -990,6 +990,14 @@ enum USBPhotoVersion {
 
 /// Build 75 (NX075-03): what `/_nx_usb/ping` and `/_nx_usb/caps` say about this iPhone.
 enum USBPhoneIdentity {
+    static func protectRootFile(_ entry: Entry, row: inout [String: Any],
+                                stamp: (URL, Bool) throws -> String) throws {
+        guard !entry.isFolder else { return }
+        guard entry.placeRole == .rootItem, let url = entry.url else { throw LocalRevision.refused }
+        row["scope"] = try stamp(url.deletingLastPathComponent(), true)
+        row["version"] = try stamp(url, false)
+    }
+
     static func payload(version: String, phoneID: String, epoch: String,
                         features: [String], asList: Bool) -> [String: Any] {
         var payload: [String: Any] = ["app": "NewExplorer", "version": version, "requires_pin": true,
@@ -1182,6 +1190,12 @@ private final class USBHTTPServer: @unchecked Sendable {
             let challenge = isDAV ? ["WWW-Authenticate": "Basic realm=\"NewExplorer iPhone (USB)\", charset=\"UTF-8\""] : [:]
             sendBytes(fd: fd, status: 401, reason: "Unauthorized", contentType: "text/plain; charset=utf-8",
                       data: Data("Invalid or missing pairing PIN.".utf8), extraHeaders: challenge)
+            return
+        }
+
+        // Reject a stale download even before Companion's next capabilities poll.
+        if let expected = req.query["server_epoch"], expected != serverEpoch {
+            sendText(fd: fd, status: 409, reason: "Conflict", body: "The phone session changed. Refresh first.")
             return
         }
 
@@ -1867,7 +1881,7 @@ private final class USBHTTPServer: @unchecked Sendable {
             switch target {
             case let .placeVirtualRoot(place):
                 let entries = try usbRunThrowingAsyncBlocking { try await Places.shared.entries(for: place) }
-                rows = entries.filter { !$0.name.hasPrefix(".NX-") }.map { e in
+                rows = entries.filter { !$0.name.hasPrefix(".NX-") }.compactMap { e in
                     var d: [String: Any] = [
                         "name": e.name,
                         "path": "/" + e.name,
@@ -1877,10 +1891,8 @@ private final class USBHTTPServer: @unchecked Sendable {
                     ]
                     if let dt = e.date { d["mtime"] = dt.timeIntervalSince1970 }
                     if let note = e.note { d["note"] = note }
-                    if e.placeRole == .rootItem, !e.isFolder, let url = e.url {
-                        d["scope"] = (try? stamp(url.deletingLastPathComponent(), folder: true)) ?? ""
-                        d["version"] = (try? stamp(url)) ?? ""
-                    }
+                    do { try USBPhoneIdentity.protectRootFile(e, row: &d, stamp: stamp) }
+                    catch { return nil }
                     return d
                 }
             case let .local(url, keep, norm):
@@ -1932,6 +1944,8 @@ private final class USBHTTPServer: @unchecked Sendable {
                             "note": place.title,
                         ]
                         if let dt = e.date { d["mtime"] = dt.timeIntervalSince1970 }
+                        do { try USBPhoneIdentity.protectRootFile(e, row: &d, stamp: stamp) }
+                        catch { continue }
                         results.append(d)
                     }
                     if e.isFolder,
@@ -1989,10 +2003,21 @@ private final class USBHTTPServer: @unchecked Sendable {
                 sendText(fd: fd, status: 400, reason: "Bad Request", body: "Cannot download a virtual root.")
                 return
             }
-            if let expected = req.query["version"], !expected.isEmpty {
-                guard try stamp(url) == expected else { throw ExplorerError("Refresh this folder first.") }
+            defer { withExtendedLifetime(keep) {} }
+            do {
+                if let expected = req.query["version"], !expected.isEmpty {
+                    guard try stamp(url) == expected else { throw LocalRevision.refused }
+                }
+                try validateScope(req, target: url)
+            } catch {
+                var info = stat()
+                if lstat(url.path, &info) != 0 && (errno == ENOENT || errno == ENOTDIR) {
+                    sendText(fd: fd, status: 404, reason: "Not Found", body: "File not found.")
+                } else {
+                    sendText(fd: fd, status: 409, reason: "Conflict", body: "The file or folder changed. Refresh first.")
+                }
+                return
             }
-            try validateScope(req, target: url)
             // Build 75 (NX075-04): names this version of the file, so a Save to PC that broke goes on from
             // where it stopped only while the file is unchanged.
             var extra: [String: String] = [:]

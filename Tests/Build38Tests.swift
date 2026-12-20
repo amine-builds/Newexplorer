@@ -189,6 +189,24 @@ final class Build38Tests: XCTestCase {
         let check = try XCTUnwrap(JSONSerialization.jsonObject(with: result) as? [String:Any])
         let fingerprint = try XCTUnwrap(check["version"] as? String)
         XCTAssertEqual(fingerprint.count,32)
+        for (path, expected) in [("big.bin&version=stale",409), ("big.bin&scope=stale",409),
+                                 ("missing.bin&version=stale",404), ("big.bin&server_epoch=old",409),
+                                 ("big.bin&scope=\(scope)&version=\(fingerprint)",200)] {
+            var request = URLRequest(url: url("/_nx_usb/files/download?root=pane_a&path=/FromPC/\(path)"))
+            request.setValue(pin, forHTTPHeaderField: "X-NX-Pin")
+            request.httpMethod = "HEAD"
+            let (_, response) = try await client.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, expected)
+        }
+        var virtual: [String: Any] = [:]
+        let rootFile = Entry(id: "a", name: "a", isFolder: false, bytes: 1, date: nil, url: sentinel, placeRole: .rootItem)
+        try USBPhoneIdentity.protectRootFile(rootFile, row: &virtual) { url, folder in
+            XCTAssertEqual(url.path, folder ? sentinel.deletingLastPathComponent().path : sentinel.path)
+            return folder ? scope : fingerprint
+        }
+        XCTAssertEqual(virtual["version"] as? String, fingerprint)
+        XCTAssertEqual(virtual["scope"] as? String, scope)
+        XCTAssertThrowsError(try USBPhoneIdentity.protectRootFile(rootFile, row: &virtual) { _, _ in throw LocalRevision.refused })
 
         // 8. Search & case-only rename (`big.bin` -> `BIG.bin`).
         var searchReq = URLRequest(url: url("/_nx_usb/files/search?root=pane_a&path=/&q=big"))
@@ -198,6 +216,8 @@ final class Build38Tests: XCTestCase {
         let searchJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: searchData) as? [String: Any])
         let hits = try XCTUnwrap(searchJSON["results"] as? [[String: Any]])
         XCTAssertEqual(hits.first?["name"] as? String, "big.bin")
+        XCTAssertEqual(hits.first?["scope"] as? String, scope)
+        XCTAssertEqual(hits.first?["version"] as? String, fingerprint)
 
         var renReq = URLRequest(url: url("/_nx_usb/files/rename?root=pane_a&from=/FromPC/big.bin&to=/FromPC/BIG.bin"))
         renReq.url = url("/_nx_usb/files/rename?root=pane_a&from=/FromPC/big.bin&to=/FromPC/BIG.bin&version=\(fingerprint)")

@@ -412,6 +412,10 @@ extension SelectionMenuTests {
         let pending = Pane.restoreRefusal(record)
         record.state = .revoked
         XCTAssertNotEqual(pending, Pane.restoreRefusal(record))
+        var disconnected = false
+        XCTAssertFalse(Pane.retainRestore(authorized: Pane.sameRestoreGrant(record, record)) { disconnected = true })
+        XCTAssertTrue(disconnected)
+        XCTAssertTrue(Pane.retainRestore(authorized: true) { XCTFail("Dropped an authorized session") })
         record.state = .trusted
         XCTAssertTrue(Pane.sameRestoreGrant(record, record))
         let other = PCTrustRecord(fingerprint: "different", name: "PC", pairingID: "one", state: .trusted)

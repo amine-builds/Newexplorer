@@ -162,6 +162,13 @@ const { chromium } = require('playwright');
      const arrow=new KeyboardEvent("keydown",{key:"ArrowLeft",bubbles:true,cancelable:true});
      doc.dispatchEvent(arrow);
      const documentKept=!arrow.defaultPrevented && doc.isConnected && vName.textContent==="notes.txt";
+     const fileApi=api;
+     for(const [status,message] of [[404,"no longer"],[409,"Refresh"]]){
+       api=(path,opts)=>path.includes("iphone-document")?Promise.reject(new ApiError(status,"guard")):fileApi(path,opts);
+       fiOpen(FI.view[3]);await until(()=>vBody.textContent.includes(message));
+       if(!vBody.textContent.includes(message))throw Error("document error "+status);
+     }
+     api=fileApi;
      fiOpen(FI.view[0]);key("ArrowRight");const next=vName.textContent;
      key("ArrowRight");const last=vName.textContent;
      key("ArrowLeft");const first=vName.textContent;

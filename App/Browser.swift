@@ -555,6 +555,11 @@ final class Pane: ObservableObject {
         current.fingerprint == saved.fingerprint && current.pairingID == saved.pairingID &&
             current.state == .trusted && !current.pcPaused && !current.disconnected
     }
+    nonisolated static func retainRestore(authorized: Bool, disconnect: () -> Void) -> Bool {
+        if !authorized { disconnect() }
+        return authorized
+    }
+
     nonisolated static func retryListing(_ error: Error) -> Bool {
         guard let code = (error as? URLError)?.code else { return false }
         return [.networkConnectionLost, .notConnectedToInternet, .timedOut, .cannotConnectToHost, .cannotFindHost].contains(code)
@@ -597,16 +602,32 @@ final class Pane: ObservableObject {
         }
         busy = false
         let target = path.isEmpty ? "/" : "/" + path.joined(separator: "/")
-        guard authorized() else { session.disconnect(); return false }
+        let previous = location
+        func stillAuthorized() -> Bool {
+            Self.retainRestore(authorized: authorized()) {
+                session.disconnect()
+                guard case let .webdav(active, _) = location, active === session else { return }
+                generation = UUID()
+                busy = false
+                rows = []
+                marked.removeAll()
+                retryableListing = false
+                location = previous
+                message = "The PC connection is no longer approved."
+            }
+        }
+        guard stillAuthorized() else { return false }
         NXDiagnostics.shared.event("webdav_first_listing")
         await WebDAVSession.$restoringPane.withValue(record != nil) {
             await open(.webdav(session, target), recordHistory: recordHistory)
         }
+        guard stillAuthorized() else { return false }
         if record != nil, retryableListing, session.capabilities.rootStamp != nil,
            case let .webdav(active, path) = location, active === session, path == target {
             let listingTicket = generation
             try? await Task.sleep(nanoseconds: 500_000_000)
-            guard !Task.isCancelled, generation == listingTicket, authorized() else { return true }
+            guard stillAuthorized() else { return false }
+            guard !Task.isCancelled, generation == listingTicket else { return true }
             NXDiagnostics.shared.event("restore_read_retry")
             // A full refresh also reconciles interrupted writes. Retry only the listing.
             busy = true
@@ -615,10 +636,12 @@ final class Pane: ObservableObject {
                 let result = try await WebDAVSession.$restoringPane.withValue(true) {
                     try await session.entries(target)
                 }
-                guard !Task.isCancelled, generation == listingTicket, authorized() else { return true }
+                guard stillAuthorized() else { return false }
+                guard !Task.isCancelled, generation == listingTicket else { return true }
                 rows = result
                 message = nil
             } catch {
+                guard stillAuthorized() else { return false }
                 if generation == listingTicket { message = "Couldn’t open \(location.title). \(error.localizedDescription)" }
             }
         }
