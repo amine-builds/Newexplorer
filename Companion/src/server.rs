@@ -1,7 +1,7 @@
 //! Multi-threaded HTTP/1.1 keep-alive RFC 4918 WebDAV + `/_nx/v1/*` Fast Companion server.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -473,7 +473,8 @@ fn refuse_plain(mut stream: TcpStream) {
     let _ = stream.read(&mut request);
 }
 
-// Only denied, short plain requests are drained. No writes are dispatched.
+const MEMORY_ECHO_BYTES: usize = 256 * 1024;
+
 // Only an already disconnected write half after a completed flush is benign.
 // In particular, propagate reset (including Windows 10054), abort and write errors.
 fn finish_write(result: io::Result<()>) -> io::Result<()> {
@@ -488,18 +489,26 @@ fn finish_denial(reader: &mut BufReader<Conn>, writer: &mut Conn, length: u64) -
     writer.finish();
     if let Conn::Plain(socket) = writer {
         finish_write(socket.shutdown(Shutdown::Write))?;
-        if (1..=65536).contains(&length) {
-            let deadline = std::time::Instant::now() + Duration::from_millis(150);
-            let mut remaining = length as usize;
-            let mut buffer = [0u8; 4096];
-            while remaining != 0 {
-                let Some(wait) = deadline.checked_duration_since(std::time::Instant::now()) else { break };
-                if wait.is_zero() || reader.get_ref().with_socket(|s| s.set_read_timeout(Some(wait))).is_err() { break; }
-                let len = remaining.min(buffer.len());
-                match reader.read(&mut buffer[..len]) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => remaining -= n,
-                }
+        // The challenge is already on the wire. Closing with an in-flight
+        // probe can reset the client's body write. Discard at most one probe
+        // under a single deadline, counting bytes read ahead with the headers.
+        let deadline = Instant::now() + Duration::from_millis(150);
+        let mut remaining = length.min(MEMORY_ECHO_BYTES as u64) as usize;
+        let buffered = remaining.min(reader.buffer().len());
+        reader.consume(buffered);
+        remaining -= buffered;
+        let mut buffer = [0u8; 4096];
+        while remaining != 0 {
+            let Some(wait) = deadline.checked_duration_since(Instant::now()) else { break };
+            if wait.is_zero() { break; }
+            reader.get_ref().with_socket(|s| s.set_read_timeout(Some(wait)))?;
+            let len = remaining.min(buffer.len());
+            // The buffer is empty. Read directly to avoid prefetch past the cap.
+            match reader.get_mut().read(&mut buffer[..len]) {
+                Ok(0) => break,
+                Ok(n) => remaining -= n,
+                Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => break,
+                Err(e) => return Err(e),
             }
         }
     }
@@ -1253,7 +1262,7 @@ fn handle_fast_api(
     if sub == "bench" || sub.starts_with("bench/") {
         let body = read_small_body(reader, head)?;
         if let Some(id) = sub.strip_prefix("bench/").and_then(|part| part.strip_suffix("/memory")) {
-            if head.method == "POST" && body.len() == 262144 && crate::bench::sessions().root(id).is_some()
+            if head.method == "POST" && body.len() == MEMORY_ECHO_BYTES && crate::bench::sessions().root(id).is_some()
                 && !crate::bench::resources().1 {
                 return memory_echo(writer, &body, keep_alive);
             }
@@ -3245,6 +3254,101 @@ mod tests {
     }
 
     #[test]
+    fn b77_denied_echo_keeps_the_complete_challenge() {
+        let (root, addr, shutdown) = start_test_server(AuthMode::Token("deny".into()), true);
+        let path = "/_nx/v1/bench/denied/memory";
+        for size in [1, 65536, 65537, 262144] {
+            let (status, headers, body) = raw_request(addr, "POST", path, &[], &vec![7; size]);
+            assert_eq!(status, 401, "size {size}");
+            assert_eq!(header_value(&headers, "Connection").as_deref(), Some("close"));
+            assert!(header_value(&headers, "WWW-Authenticate").is_some());
+            assert_eq!(body, b"Authentication required.");
+        }
+
+        // Wait for the rejection before sending the rest of a probe. A write
+        // failure here must not be mistaken for a truncated response or EOF.
+        let mut client = TcpStream::connect(addr).unwrap();
+        let timeout = Some(Duration::from_secs(3));
+        client.set_read_timeout(timeout).unwrap();
+        client.set_write_timeout(timeout).unwrap();
+        write!(client, "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 262144\r\nExpect: 100-continue\r\n\r\n").unwrap();
+        let mut first = [0; 1];
+        client.read_exact(&mut first).expect("denial before body");
+        for _ in 0..64 {
+            client.write_all(&[7; 4096]).expect("delayed probe write");
+        }
+        let mut reply = first.to_vec();
+        client.read_to_end(&mut reply).expect("clean denial EOF");
+        let (status, start, length) = framed("POST", &reply).unwrap();
+        assert_eq!((status, length), (401, reply.len() - start));
+        assert_eq!(&reply[start..], b"Authentication required.");
+        assert_eq!(raw_request(addr, "PUT", "/denied", &[], &vec![7; 262144]).0, 401);
+
+        // Partial uploads keep their write half open. Even an oversized claim
+        // must get one complete 401 and EOF without a second request.
+        for declared in [262144, u64::MAX] {
+            let mut stalled = TcpStream::connect(addr).unwrap();
+            stalled.set_read_timeout(timeout).unwrap();
+            stalled.set_write_timeout(timeout).unwrap();
+            write!(stalled, "PUT /denied HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {declared}\r\n\r\npart").unwrap();
+            let mut response = Vec::new();
+            stalled.read_to_end(&mut response).expect("partial upload denial EOF");
+            let (code, offset, len) = framed("PUT", &response).unwrap();
+            assert_eq!((code, response.len() - offset), (401, len));
+            assert_eq!(&response[offset..], b"Authentication required.");
+        }
+        drop(shutdown);
+        assert!(!root.join("denied").exists());
+        assert!(!root.join("_nx").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn b77_denial_cleanup_respects_the_declared_length_and_probe_limit() {
+        // Inspect the reader before the socket drops. A successful client write
+        // alone cannot tell whether the server discarded unread bytes at close.
+        for (declared, expected) in [(4, 4), (65536, 65536), (262144, 262144), (u64::MAX, 262144)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut writer = Conn::Plain(socket.try_clone().unwrap());
+            let mut reader = BufReader::with_capacity(65536, Conn::Plain(socket));
+            let sender = thread::spawn(move || {
+                client.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+                client.write_all(&vec![7; expected]).unwrap();
+                client.write_all(b"!").unwrap();
+            });
+            // Simulate bytes buffered during header parsing.
+            assert!(!std::io::BufRead::fill_buf(&mut reader).unwrap().is_empty());
+            finish_denial(&mut reader, &mut writer, declared).unwrap();
+            let mut next = [0];
+            reader.read_exact(&mut next).unwrap();
+            sender.join().unwrap();
+            assert_eq!(next, *b"!", "incorrect drain for length {declared}");
+        }
+    }
+
+    #[test]
+    fn b77_denial_cleanup_releases_a_stalled_sender() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        client.write_all(b"partial").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let mut writer = Conn::Plain(socket.try_clone().unwrap());
+            let mut reader = BufReader::new(Conn::Plain(socket));
+            finish_denial(&mut reader, &mut writer, 262144).unwrap();
+            tx.send(()).unwrap();
+        });
+        // No client FIN. The server must release the connection on its own.
+        rx.recv_timeout(Duration::from_secs(2)).expect("denial cleanup stalled");
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn b77_framing_detects_truncation_even_after_valid_headers() {
         let short = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc";
         let (_, offset, expected) = framed("GET", short).unwrap();
@@ -3274,8 +3378,8 @@ mod tests {
         static REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let ordinal = REQUEST.fetch_add(1, Ordering::Relaxed);
         let started = std::time::Instant::now();
-        let mut s = TcpStream::connect(addr).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut s = TcpStream::connect(addr).expect("raw request connect");
+        s.set_read_timeout(Some(Duration::from_secs(10))).expect("raw request read timeout");
         let mut req = format!("{method} {target} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
         for (k, v) in headers {
             req.push_str(&format!("{k}: {v}\r\n"));
@@ -3284,11 +3388,11 @@ mod tests {
             req.push_str(&format!("Content-Length: {}\r\n", body.len()));
         }
         req.push_str("\r\n");
-        s.write_all(req.as_bytes()).unwrap();
+        s.write_all(req.as_bytes()).expect("raw request header write");
         if !body.is_empty() {
-            s.write_all(body).unwrap();
+            s.write_all(body).expect("raw request body write");
         }
-        s.flush().unwrap();
+        s.flush().expect("raw request flush");
 
         let mut resp = Vec::new();
         let closed = s.read_to_end(&mut resp);
