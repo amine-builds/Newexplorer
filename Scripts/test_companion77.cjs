@@ -157,6 +157,11 @@ const { chromium } = require('playwright');
      };
      fiOpen(FI.view[3]);await until(()=>vBody.querySelector('pre'));
      const documentText=vBody.textContent;
+     const doc=vBody.querySelector('pre.phoneDocument');
+     doc.focus();
+     const arrow=new KeyboardEvent("keydown",{key:"ArrowLeft",bubbles:true,cancelable:true});
+     doc.dispatchEvent(arrow);
+     const documentKept=!arrow.defaultPrevented && doc.isConnected && vName.textContent==="notes.txt";
      fiOpen(FI.view[0]);key("ArrowRight");const next=vName.textContent;
      key("ArrowRight");const last=vName.textContent;
      key("ArrowLeft");const first=vName.textContent;
@@ -204,9 +209,10 @@ const { chromium } = require('playwright');
      if(TRM.get("j2").t.state!=="running")throw Error("old poll won or missing item was finished");
      ingest([],new Set(["job"]));
      if(TRM.get("j2").t.state!=="unknown")throw Error("absent job lost");
+     const waiting=trCount.textContent;
      api=baseApi; ingest([row("2","failed")]);ingest([row("1","running")]);
      const outcome=TRM.get("j1").t.state, summary=trCount.textContent;
-     return {transfer,copies,implicit,documentText,next,last,first,boundary,leaked,loading:PH.loading,busy:alerts.some(m=>/active/.test(m)),outcome,summary,speed:fmtSpeed(1000000)};
+     return {documentKept,waiting,transfer,copies,implicit,documentText,next,last,first,boundary,leaked,loading:PH.loading,busy:alerts.some(m=>/active/.test(m)),outcome,summary,speed:fmtSpeed(1000000)};
    };
    return {hidden,renaming,selection,anchor,path,visible,closed};
  };
@@ -226,7 +232,7 @@ const { chromium } = require('playwright');
  async function verifyBehavior(){
    const results=await page.evaluate(()=>checkBehavior());console.log(results);
     console.log(await page.evaluate(()=>checkRecovery()));
-   assert.deepEqual(results,{transfer:{op:"copy",sources:["A/0.png"],dest:"B"},copies:1,implicit:false,documentText:"<b>read only</b>",next:"a.png",last:"a.png",first:"b.png",boundary:"two.png",leaked:false,loading:false,busy:true,outcome:"done",summary:"1 of 2 completed",speed:"1.00 MB/s"});
+   assert.deepEqual(results,{documentKept:true,waiting:"Waiting for status",transfer:{op:"copy",sources:["A/0.png"],dest:"B"},copies:1,implicit:false,documentText:"<b>read only</b>",next:"a.png",last:"a.png",first:"b.png",boundary:"two.png",leaked:false,loading:false,busy:true,outcome:"done",summary:"1 of 2 completed",speed:"1.00 MB/s"});
  }
  let cases=0;
  if(!process.env.NX_QUICK) for(const [width,height] of [[1260,800],[1280,800],[1310,800],[1440,740],[1440,800]]){

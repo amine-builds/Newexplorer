@@ -552,7 +552,8 @@ function trRemove(r) {
 function trCountText() {
   const rs = [...TRM.values()].filter(r => !r.gone && r.t.group === "tr" || !r.gone && r.t.src === "job");
   const run = rs.filter(r => ACTIVE.has(r.t.state)).length, done = rs.filter(r => r.t.state === "done").length;
-  trCount.textContent = run ? `${run} running` : done && done === rs.length ? "All done" : rs.length ? `${done} of ${rs.length} completed` : "Nothing running";
+  const waiting = rs.some(r => r.t.state === "unknown");
+  trCount.textContent = waiting ? "Waiting for status" : run ? `${run} running` : done && done === rs.length ? "All done" : rs.length ? `${done} of ${rs.length} completed` : "Nothing running";
 }
 function paintTr(r) {
   const t = r.t, el = r.el;
@@ -1717,7 +1718,7 @@ vBody.addEventListener("click", e => { if (e.target === vBody) closeViewer(); })
 document.addEventListener("keydown", e => {
   if (viewer.hidden || !viewerContext || e.defaultPrevented) return;
   if (e.key === "Escape") { closeViewer(); return; }
-  if (e.altKey || e.metaKey || e.ctrlKey || e.target.isContentEditable || e.target.closest?.("input,select,textarea,video")) return;
+  if (e.altKey || e.metaKey || e.ctrlKey || e.target.isContentEditable || e.target.closest?.("input,select,textarea,video,.phoneDocument")) return;
   if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
     e.preventDefault(); stepPhoneViewer(e.key === "ArrowLeft" ? -1 : 1);
   }
