@@ -89,7 +89,8 @@ struct ItemIdentity: Codable, Equatable {
 
     /// Every item inside a folder, at any depth: relative path, kind, file number, size and date (to the
     /// nanosecond the file system keeps). Links are listed, never followed. Any change inside changes it.
-    static func contentsFingerprint(_ folder: URL, deleting: Bool = false) throws -> String {
+    static func contentsFingerprint(_ folder: URL, deleting: Bool = false,
+                                    visit: () throws -> Void = {}) throws -> String {
         // Build 75: each line goes straight into the hash, so a large folder never holds every line in memory.
         // The bytes hashed are the same as Build 74's joined lines, so records written by Build 74 still match.
         var hasher = SHA256()
@@ -101,7 +102,9 @@ struct ItemIdentity: Codable, Equatable {
         }
         func walk(_ url: URL, _ relative: String, _ depth: Int) throws {
             guard depth <= 128 else { throw ExplorerError("The folder is too deep to check.") }
+            try visit()
             for name in try FileManager.default.contentsOfDirectory(atPath: url.path).sorted() {
+                try visit()
                 let child = url.appendingPathComponent(name)
                 let path = relative.isEmpty ? name : relative + "/" + name
                 var info = stat()

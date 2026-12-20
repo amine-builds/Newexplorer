@@ -572,7 +572,7 @@ final class TransferCenter: ObservableObject {
         pendingBaseline = nil
         if more && question.replaceUnavailable == nil {
             var memo = baselineMemo
-            var baseline = await Transfer.replaceBaseline(remaining(), to: destination, meter: meter, memo: &memo)
+            var baseline = await Transfer.replaceBaseline(remaining(), to: destination, meter: meter, memo: &memo, excluding: question.name)
             // The file this question is about may be written next, so later questions don't reuse its check.
             memo.touched(question.name)
             baselineMemo = memo

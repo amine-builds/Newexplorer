@@ -569,3 +569,32 @@ extension TransferTests {
         XCTAssertEqual(try Files.fm.contentsOfDirectory(atPath: dir.path).sorted(), ["existing.zip", "tree"])
     }
 }
+
+extension TransferTests {
+    func testLocalBaselineGuardsAliasesNamesAndUnfinishedWalks() throws {
+        let folder = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: folder) }
+        let meter = TransferMeter()
+        func probe(_ names: [String], _ current: String? = nil, sensitive: Bool = false,
+                   budget: Int = 2048) throws -> [String: ReplaceBaselineState] {
+            try Transfer.localBaseline(names, in: folder, excluding: current, caseSensitive: sensitive,
+                                       known: [:], meter: meter, visitLimit: budget)
+        }
+        try Data([7]).write(to: folder.appendingPathComponent("a"))
+        let sub = folder.appendingPathComponent("tree")
+        try Files.fm.createDirectory(at: sub, withIntermediateDirectories: false)
+        try Data([8]).write(to: sub.appendingPathComponent("child"))
+        XCTAssertThrowsError(try probe(["../a"]))
+        XCTAssertThrowsError(try probe(["a/b"]))
+        XCTAssertEqual(try probe(["a"], "A")["a"], .unverifiable)
+        XCTAssertEqual(try probe(["a","A"]), ["a":.unverifiable, "A":.unverifiable])
+        XCTAssertEqual(try probe(["É","e\u{301}"])["É"], .unverifiable)
+        XCTAssertEqual(try probe(["tree"], budget: 1)["tree"], .unverifiable)
+        guard case .file? = try probe(["a"], "A", sensitive: true)["a"] else { return XCTFail() }
+        guard case let .file(token)? = try probe(["tree"])["tree"] else { return XCTFail() }
+        try Data([8,9]).write(to: sub.appendingPathComponent("child"))
+        XCTAssertThrowsError(try LocalRevision.check(sub, expected: token))
+        meter.cancel()
+        XCTAssertThrowsError(try probe(["a"]))
+    }
+}

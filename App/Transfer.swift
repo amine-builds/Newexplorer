@@ -358,7 +358,14 @@ enum Transfer {
         let pinned = await hooks.approvedRevision?(wanted)
         var approved: String?
         if pinned != nil || Files.fm.fileExists(atPath: target.path) {
-            let current = try? await NXDiagnostics.detached { try LocalRevision.read(target).token }.value
+            let meter = hooks.meter
+            let current = try? await NXDiagnostics.detached {
+                try Files.read(folder) { parent in
+                    try meter.check()
+                    return try LocalRevision.read(parent.appendingPathComponent(wanted), visit: meter.check).token
+                }
+            }.value
+            try meter.check()
             if let pinned, pinned != current { throw LocalRevision.refused }
             let question = ClashQuestion(name: wanted, replaceUnavailable: current == nil ? LocalRevision.refused.localizedDescription : nil)
             let choice: ConflictChoice
@@ -801,27 +808,77 @@ enum Transfer {
         return (true, ListedName(name: name, isFolder: entry.isFolder))
     }
 
+    // Called under a single coordinated read. Unknown volume semantics are
+    // treated conservatively. Canonically equivalent Swift keys always collide.
+    static func localBaseline(_ names: [String], in folder: URL, excluding current: String?,
+                              caseSensitive: Bool, known: [String: ReplaceBaselineState],
+                              meter: TransferMeter, visitLimit: Int = 2048) throws -> [String: ReplaceBaselineState] {
+        func key(_ name: String) -> String {
+            caseSensitive ? name : name.folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+        }
+        var first: [String: String] = [:], result: [String: ReplaceBaselineState] = [:]
+        if let current { first[key(current)] = current }
+        for name in names {
+            try meter.check()
+            let k = key(try safeName(name))
+            if let earlier = first[k] {
+                if earlier != current { result[earlier] = .unverifiable }
+                result[name] = .unverifiable
+            } else { first[k] = name }
+        }
+        // Bound only the speculative folder walks. Never approve a shallow
+        // digest. A folder outside the budget gets its own checked prompt.
+        var remaining = visitLimit
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.25
+        for name in names where result[name] == nil {
+            try meter.check()
+            if let previous = known[name] { result[name] = previous; continue }
+            do {
+                let revision = try LocalRevision.read(folder.appendingPathComponent(name)) {
+                    try meter.check()
+                    guard remaining > 0, ProcessInfo.processInfo.systemUptime < deadline else { throw LocalRevision.refused }
+                    remaining -= 1
+                }
+                result[name] = .file(revision: revision.token)
+            } catch {
+                try meter.check()
+                result[name] = .unverifiable
+            }
+        }
+        return result
+    }
+
     // The destination revisions for Replace all, recorded before a question that offers it.
     // nil when the destination doesn't check revisions (other servers keep their behaviour), or when
     // the transfer was cancelled: no lookup starts after Cancel. `memo` keeps the listing and the checks
     // for the next question, so a name is listed and checked at most once per transfer.
     static func replaceBaseline(_ items: [(Entry, Location)], to destination: Location, meter: TransferMeter,
-                                memo: inout ReplaceBaselineMemo) async -> [String: ReplaceBaselineState]? {
+                                memo: inout ReplaceBaselineMemo, excluding current: String? = nil) async -> [String: ReplaceBaselineState]? {
         if case let .place(place) = destination, let root = await Places.shared.root(place) {
-            return await replaceBaseline(items, to: .folder(root, root.url), meter: meter, memo: &memo)
+            return await replaceBaseline(items, to: .folder(root, root.url), meter: meter, memo: &memo, excluding: current)
         }
         if case let .folder(grant, folder) = destination {
             defer { withExtendedLifetime(grant) {} }
-            var result: [String: ReplaceBaselineState] = [:]
+            var names: [String] = []
             for (entry, origin) in items {
-                if meter.isCancelled { return nil }
+                if meter.isCancelled || Task.isCancelled { return nil }
                 guard let name = try? await finalName(entry, from: origin) else { continue }
-                let url = folder.appendingPathComponent(name)
-                if result[name] != nil { result[name] = .unverifiable; continue }
-                if let token = try? await NXDiagnostics.detached({ try LocalRevision.read(url).token }).value {
-                    result[name] = .file(revision: token)
-                } else { result[name] = .unverifiable }
+                names.append(name)
+                memo.names[entry.id] = name
             }
+            let known = memo.probes
+            let result = try? await NXDiagnostics.detached { [names] in
+                try Files.read(folder) { parent in
+                    let sensitive = (try? parent.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?
+                        .volumeSupportsCaseSensitiveNames ?? false
+                    return try localBaseline(names, in: parent, excluding: current, caseSensitive: sensitive,
+                                             known: known, meter: meter)
+                }
+            }.value
+            if meter.isCancelled || Task.isCancelled { return nil }
+            // A failed coordinated read grants no automatic replacements.
+            guard let result else { return [:] }
+            for (name, state) in result { memo.probes[name] = state }
             return result
         }
         guard case let .webdav(session, path) = destination,
@@ -890,7 +947,7 @@ enum Transfer {
     }
 
     private static func finalName(_ entry: Entry, from origin: Location) async throws -> String {
-        if case .photos = origin { return try PhotosAccess.exportFileName(entry) }
+        if case .photos = origin { return try safeName(PhotosAccess.exportFileName(entry)) }
         return try safeName(entry.name)
     }
 

@@ -10,12 +10,13 @@ struct LocalRevision: Equatable, Sendable {
     let changed: String
     var token: String { stable + "|" + changed }
 
-    static func read(_ url: URL, deep: Bool = true, deleting: Bool = false) throws -> Self {
+    static func read(_ url: URL, deep: Bool = true, deleting: Bool = false,
+                     visit: () throws -> Void = {}) throws -> Self {
         var file = stat(), parent = stat()
         guard lstat(url.path, &file) == 0, lstat(url.deletingLastPathComponent().path, &parent) == 0,
               parent.st_mode & S_IFMT == S_IFDIR, file.st_ino != 0,
               file.st_mode & S_IFMT == S_IFREG || file.st_mode & S_IFMT == S_IFDIR else { throw refused }
-        let contents = deep && file.st_mode & S_IFMT == S_IFDIR ? try ItemIdentity.contentsFingerprint(url, deleting: deleting) : ""
+        let contents = deep && file.st_mode & S_IFMT == S_IFDIR ? try ItemIdentity.contentsFingerprint(url, deleting: deleting, visit: visit) : ""
         func time(_ value: timespec) -> String { "\(value.tv_sec).\(value.tv_nsec)" }
         let id = "\(parent.st_dev):\(parent.st_ino):\(file.st_dev):\(file.st_ino):\(file.st_mode):\(file.st_size)"
         return Self(stable: "\(id):\(time(file.st_birthtimespec)):\(time(file.st_mtimespec)):\(contents)",
