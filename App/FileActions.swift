@@ -22,7 +22,7 @@ struct PendingLocalAction {
             guard result[name] == nil else { throw LocalRevision.refused }
             let url = folder.appendingPathComponent(name)
             let revision = try LocalRevision.read(url, deep: deleting, deleting: deleting)
-            if deleting {
+            if deleting || !undoRename {
                 let values = try url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey])
                 guard values.isDirectory == entry.isFolder,
                       entry.isFolder || entry.bytes == nil || entry.bytes == values.fileSize.map(Int64.init),
@@ -139,6 +139,12 @@ enum FileActions {
         }
     }
 
+    static func renameSnapshot(_ entry: Entry, in folder: URL, undo: Bool = false) async throws -> PendingLocalAction {
+        try await Task.detached(priority: .userInitiated) {
+            try Files.read(folder) { try PendingLocalAction([entry], in: $0, undoRename: undo) }
+        }.value
+    }
+
     // Returns a note when part of the action was skipped.
     @discardableResult
     static func perform(_ action: FileAction, at location: Location, pending: PendingLocalAction? = nil) async throws -> String? {
@@ -180,8 +186,6 @@ enum FileActions {
                             let old = parent.appendingPathComponent(try safeName(entry.name))
                             let new = parent.appendingPathComponent(try safeName(name))
                             try pending?.check(old)
-                            if pending?.undoRename == true, Files.fm.fileExists(atPath: new.path),
-                               old.path.lowercased() != new.path.lowercased() { throw LocalRevision.refused }
                             try renameLocal(from: old, to: new)
                         case let .delete(entries):
                             let urls = try entries.map { parent.appendingPathComponent(try safeName($0.name)) }
@@ -304,9 +308,8 @@ enum FileActions {
     }
 
     static func renameLocal(from old: URL, to new: URL, recovery: OperationRecovery = .shared) throws {
-        if old.path == new.path { return }
-        if Files.fm.fileExists(atPath: new.path) {
-            guard sameFile(old, new) else { throw ExplorerError("That name already exists.") }
+        if old.path.utf8.elementsEqual(new.path.utf8) { return }
+        if try renameAlias(from: old, to: new) {
             if Darwin.rename(old.path, new.path) == 0 { return }
             // Build 74: the hidden step is recorded first, so a relaunch puts the item back under a name.
             let folder = old.deletingLastPathComponent()
@@ -343,10 +346,18 @@ enum FileActions {
         try Files.fm.moveItem(at: old, to: new)
     }
 
-    private static func sameFile(_ a: URL, _ b: URL) -> Bool {
-        guard let first = (try? a.resourceValues(forKeys: [.fileResourceIdentifierKey]))?.fileResourceIdentifier,
-              let second = (try? b.resourceValues(forKeys: [.fileResourceIdentifierKey]))?.fileResourceIdentifier else { return false }
-        return first.isEqual(second)
+    // Ask the filesystem whether both spellings name the very same entry.
+    // A dangling link is occupied. Two hard links are separate entries.
+    static func renameAlias(from old: URL, to new: URL) throws -> Bool {
+        var a = stat(), b = stat()
+        guard lstat(new.path, &b) == 0 else {
+            if errno == ENOENT { return false }
+            throw LocalRevision.refused
+        }
+        guard lstat(old.path, &a) == 0, a.st_ino != 0, a.st_dev == b.st_dev, a.st_ino == b.st_ino,
+              a.st_mode & S_IFMT == S_IFDIR || (a.st_mode & S_IFMT == S_IFREG && a.st_nlink == 1)
+        else { throw ExplorerError("That name already exists.") }
+        return true
     }
 
     static func renameOnShare(_ entry: Entry, to name: String, siblings: [String], remote: RecoveryDirectory,

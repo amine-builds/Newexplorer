@@ -523,3 +523,28 @@ extension SelectionMenuTests {
         XCTAssertNoThrow(try FileActions.checkRemoteDelete([row], against: [row]))
     }
 }
+
+extension SelectionMenuTests {
+    func testCoordinatedUndoRenameRefusesDanglingLinkAndSeparateHardLink() async throws {
+        let root = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: root) }
+        let source = root.appendingPathComponent("Renamed")
+        let target = root.appendingPathComponent("e\u{301}")
+        try Data([7]).write(to: source)
+        let row = try XCTUnwrap(try Directory.localEntries(root).first)
+        let original = try await FileActions.renameSnapshot(row, in: root)
+        let undo = try await FileActions.renameSnapshot(row, in: root, undo: true)
+        XCTAssertEqual(original.revisions, undo.revisions)
+        try Files.fm.createSymbolicLink(atPath: target.path, withDestinationPath: "missing")
+        XCTAssertThrowsError(try FileActions.renameAlias(from: source, to: target))
+        do {
+            try await FileActions.perform(.rename(row, target.lastPathComponent), at: .local(root), pending: undo)
+            XCTFail("Replaced a dangling link")
+        } catch {}
+        XCTAssertEqual(try Files.fm.destinationOfSymbolicLink(atPath: target.path), "missing")
+        XCTAssertEqual(try Data(contentsOf: source), Data([7]))
+        try Files.fm.removeItem(at: target)
+        try Files.fm.linkItem(at: source, to: target)
+        XCTAssertThrowsError(try FileActions.renameAlias(from: source, to: target))
+    }
+}

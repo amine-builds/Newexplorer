@@ -1658,26 +1658,31 @@ struct ExplorerView: View {
                 run(action, at: location)
                 return
             }
-            guard let before = try? PendingLocalAction([entry], in: folder) else {
-                notice = LocalRevision.refused.localizedDescription; return
-            }
-            run(action, at: location, pending: before) { done in
-                guard done, name != entry.name else { return }
-                // Undo renames it back. The renamed item keeps everything but its name.
-                let renamed = Entry(id: name, name: name, isFolder: entry.isFolder, bytes: entry.bytes, date: entry.date,
-                                    isPhoto: entry.isPhoto, placeRole: entry.placeRole)
-                guard let after = try? PendingLocalAction([renamed], in: folder, undoRename: true),
-                      let initial = before.revisions[entry.name], initial.stable == after.revisions[name]?.stable else { return }
-                offerUndo(UndoOffer(text: "Renamed to “\(name)”", undo: {
-                    run(.rename(renamed, entry.name), at: location, pending: after)
-                }))
+            let context = pane.deleteContext
+            Task {
+                guard let before = try? await FileActions.renameSnapshot(entry, in: folder),
+                      pane.deleteContext == context else {
+                    notice = LocalRevision.refused.localizedDescription
+                    await reloadPanes(showing: [location])
+                    return
+                }
+                run(action, at: location, pending: before) { done in
+                    guard done, !name.utf8.elementsEqual(entry.name.utf8) else { return }
+                    let renamed = Entry(id: name, name: name, isFolder: entry.isFolder, bytes: entry.bytes, date: entry.date,
+                                        isPhoto: entry.isPhoto, placeRole: entry.placeRole)
+                    guard let after = try? await FileActions.renameSnapshot(renamed, in: folder, undo: true),
+                          let initial = before.revisions[entry.name], initial.stable == after.revisions[name]?.stable else { return }
+                    offerUndo(UndoOffer(text: "Renamed to “\(name)”", undo: {
+                        run(.rename(renamed, entry.name), at: location, pending: after)
+                    }))
+                }
             }
         default:
             run(action, at: location)
         }
     }
     // Runs a file action at a fixed location, after any action already running, then reloads the panes showing it.
-    private func run(_ action: FileAction, at location: Location, pending: PendingLocalAction? = nil, requireIdle: Bool = false, then finished: (@MainActor (Bool) -> Void)? = nil) {
+    private func run(_ action: FileAction, at location: Location, pending: PendingLocalAction? = nil, requireIdle: Bool = false, then finished: (@MainActor (Bool) async -> Void)? = nil) {
         let shelfID = shelf?.id
         if requireIdle {
             do { try DeleteConfirmation.requireIdle(busy: working, waiting: actionLine.waiting) }
@@ -1707,7 +1712,7 @@ struct ExplorerView: View {
                 done = true
             } catch { notice = error.localizedDescription }
             await reloadPanes(showing: [location])
-            finished?(done)
+            await finished?(done)
         }
     }
     private func confirmDelete(_ request: DeleteConfirmation, in pane: Pane) {
