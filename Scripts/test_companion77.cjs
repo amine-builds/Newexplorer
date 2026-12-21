@@ -57,7 +57,9 @@ const { chromium } = require('playwright');
      const polls=async()=>{for(let i=0;i<10;i++)await pollStatus();};
      const settle=async()=>{await sleep(200);if(PH.loading)await PH.page;};
      const setup=(link,page)=>{
-       deniedBrowse=null;conn=link;cur=page;resetPhone();lockPanels();
+       deniedBrowse=null;conn=link;cur=page;resetPhone();
+       // Each synthetic session starts after successful verification.
+       needsReadiness=false;pausedNavigation=null;lockPanels();
        Object.entries(pages).forEach(([k,p])=>{p.style.display=k===cur?'flex':'none';p.style.visibility='visible';p.style.opacity='1'});
        ST={browse_id:'stable',device_serial:'demo',shared_root:'safe',pin_set:true,usb_state:'connected',link};
        FI.root='R';FI.roots=[{id:'R'}];FI.path='/';FI.scope='scope';

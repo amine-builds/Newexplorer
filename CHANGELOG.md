@@ -8,7 +8,7 @@ Builds 72–78 are development snapshots. The published prerelease is [2.0.71](h
 
 ### 2.0.78 (build 78)
 
-After the iPhone wakes, NewExplorer checks its local server and restores failed connections. Companion shows when it is reconnecting and retries the current Photos or Files listing automatically. Recovery never repeats a file change. Paired device testing is pending.
+After the iPhone wakes, NewExplorer checks its local server and restores failed connections. Companion retries the current Photos or Files listing and checks access before showing Connected again. When the same authorized session returns, the main window can reopen the previous folder or album. The fallback window shows the Wi-Fi icon and PIN instructions on Wi-Fi. Recovery never repeats a file change. Paired device testing is pending.
 
 ### 2.0.77 (build 77)
 

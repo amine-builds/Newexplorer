@@ -21,7 +21,7 @@ const snippet=[
  part('async function uploadFiles(', 'async function startFiles(')
 ].join('\n');
 const mocks = `
-let vFiles=null, switchRoot, confirmCount=0, calls=[], change=null, failure=false;
+let vFiles=null, listingRetry=null, switchRoot, confirmCount=0, calls=[], change=null, failure=false;
 const fiRoot={value:'B',addEventListener:(_,fn)=>{switchRoot=fn}};
 const noop=()=>{}, anim=()=>({finished:Promise.resolve()}), fiList={getAnimations:()=>[]},
   clearListingRetry=noop,listingFailed=()=>false,fiSelUI=noop,toast=noop, sfx=noop, removeItem=noop, phoneLinked=()=>true, phoneOk=()=>true, phoneFail=noop, cur='home',

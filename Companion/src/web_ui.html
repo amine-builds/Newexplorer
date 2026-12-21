@@ -499,7 +499,7 @@ button, input[type="text"], select { border-radius: 5px; padding: 6px 9px; font-
       <p id="pinError" style="color:var(--danger);font-size:13px;margin:8px 0 0;"></p>
     </div>
     <div style="margin-top:16px;display:flex;gap:8px;flex-wrap:wrap;">
-      <button id="gateRetryBtn">Refresh USB Status</button>
+      <button id="gateRetryBtn">Refresh Status</button>
       <button id="gateGoSettingsBtn">PC Shared Folder &amp; Settings</button>
     </div>
   </div>
@@ -842,6 +842,7 @@ async function pollStatus() {
 
 // Build 76 (NX076-08): the status pill shows the matching symbol before its words.
 const STATUS_ICON = {
+  wifi: '<path d="M2 8a16 16 0 0 1 20 0M5.5 12a11 11 0 0 1 13 0M9 16a5 5 0 0 1 6 0"/><circle cx="12" cy="20" r="1.4" fill="currentColor" stroke="none"/>',
   usb: '<path d="M12 19V5m0 12-5.2-3.6a2.5 2.5 0 0 1-1.2-2.2V9.6M12 13.4l5.2-3.3a2.4 2.4 0 0 0 1.2-2.2V7"/><g fill="currentColor" stroke="none"><circle cx="12" cy="19.9" r="2.65"/><circle cx="5.6" cy="8.4" r="2.25"/><rect x="16.25" y="3.7" width="4.3" height="4.3" rx=".65"/><path d="M11.54 1.3q.46-.8.92 0l2.89 4.57q.3.58-.35.58H9q-.66 0-.35-.58Z"/></g>',
   wait: '<path d="M6 3h12M6 21h12M7 3v3.3C7 9 10 10 12 12c2-2 5-3 5-5.7V3m0 18v-3.3C17 15 14 14 12 12c-2 2-5 3-5 5.7V21"/><path d="M9 20l3-3 3 3" fill="currentColor" stroke-width="1.3"/>',
   off: '<g transform="rotate(-45 12 12)"><path d="M9.8 8.6H6.1a3.4 3.4 0 0 0 0 6.8h3.7m4.4-6.8h3.7a3.4 3.4 0 0 1 0 6.8h-3.7M12 4.2v2M12 17.8v2"/></g>',
@@ -865,7 +866,7 @@ function updateHeaderStatus(st) {
     text.textContent = outage || (st.pin_set && rejected !== st.browse_id) ? 'Reconnecting…' : 'Waiting for PIN';
   } else if (st.usb_state === 'connected') {
     dot.classList.add('ok');
-    setStatusIcon('usb');
+    setStatusIcon(st.link === 'wifi' ? 'wifi' : 'usb');
     text.textContent = st.link === 'wifi' ? 'iPhone Connected over Wi-Fi' :
       'iPhone Connected over USB' + (st.reverse_ready > 0 ? ' · PC Ready on iPhone' : '');
   } else if (st.usb_state === 'waiting_for_app') {
@@ -942,7 +943,9 @@ function renderVisibility() {
       $('pinForm').classList.add('hidden');
     } else {
       $('gateTitle').textContent = 'Enter Pairing PIN Shown on iPhone';
-      $('gateMessage').textContent = 'iPhone USB Cable Mode is live! Enter the 6-digit PIN displayed in NewExplorer to browse Photos and Files over USB.';
+      $('gateMessage').textContent = st.link === 'wifi'
+        ? 'Enter the 6-digit PIN shown in PC Connection in NewExplorer on your iPhone to browse Photos and Files over Wi-Fi.'
+        : 'iPhone USB Cable Mode is live! Enter the 6-digit PIN displayed in NewExplorer to browse Photos and Files over USB.';
       $('pinForm').classList.remove('hidden');
     }
     return;
