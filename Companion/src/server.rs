@@ -301,10 +301,14 @@ pub struct CompanionServer {
     addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
     slots: ConnectionSlots,
+    #[cfg(test)]
+    test_peer: Option<SocketAddr>,
 }
 
 impl CompanionServer {
     pub fn bind(bind_addr: &str, config: ServerConfig) -> io::Result<Self> {
+        #[cfg(test)]
+        let bind_addr = tests::loopback_only(bind_addr)?;
         let current = config.current_root();
         let canonical_root = fs::canonicalize(&current)?;
         if !canonical_root.is_dir() {
@@ -323,6 +327,8 @@ impl CompanionServer {
             addr,
             shutdown: Arc::new(AtomicBool::new(false)),
             slots: ConnectionSlots::new(MAX_CONNECTIONS),
+            #[cfg(test)]
+            test_peer: None,
         })
     }
 
@@ -350,10 +356,10 @@ impl CompanionServer {
             match stream_res {
                 Ok(stream) => {
                     if !self.config.lan_enabled.load(Ordering::Relaxed) {
-                        let local = stream
-                            .peer_addr()
-                            .map(|a| a.ip().is_loopback())
-                            .unwrap_or(false);
+                        let peer = stream.peer_addr();
+                        #[cfg(test)]
+                        let peer = self.test_peer.map(Ok).unwrap_or(peer);
+                        let local = peer.map(|a| a.ip().is_loopback()).unwrap_or(false);
                         if !local {
                             let _ = stream.shutdown(Shutdown::Both);
                             continue;
@@ -367,9 +373,11 @@ impl CompanionServer {
                     };
                     let config = self.config.clone();
                     let uploads = self.uploads.clone();
+                    #[cfg(test)]
+                    let test_peer = self.test_peer;
                     thread::spawn(move || {
                         let _slot = slot;
-                        let _ = handle_connection(stream, config, uploads);
+                        let _ = handle_connection(stream, config, uploads, #[cfg(test)] test_peer);
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -557,12 +565,16 @@ fn handle_connection(
     stream: TcpStream,
     config: Arc<ServerConfig>,
     uploads: Arc<UploadManager>,
+    #[cfg(test)] test_peer: Option<SocketAddr>,
 ) -> io::Result<()> {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(90)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(90)));
     // Requests through the reverse USB tunnel arrive from loopback; Wi-Fi requests don't.
-    let peer_ip = stream.peer_addr().map(|a| a.ip()).ok();
+    let peer = stream.peer_addr();
+    #[cfg(test)]
+    let peer = test_peer.map(Ok).unwrap_or(peer);
+    let peer_ip = peer.map(|a| a.ip()).ok();
     let from_loopback = peer_ip.map(|ip| ip.is_loopback()).unwrap_or(false);
 
     let conn = match &config.tls {
@@ -2458,18 +2470,44 @@ mod tests {
     use super::*;
     use crate::crypto::base64_encode;
 
+    // Validate a numeric address before bind, including for tests outside this module.
+    pub(super) fn loopback_only(bind: &str) -> io::Result<SocketAddr> {
+        bind.parse::<SocketAddr>().ok().filter(|a| a.ip().is_loopback())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "tests require a loopback listener"))
+    }
+
+    #[test]
+    fn test_listener_guard_accepts_only_numeric_loopback() {
+        for bind in ["0.0.0.0:0", "[::]:0", "192.0.2.1:0", "[2001:db8::1]:0", "localhost:0"] {
+            assert!(loopback_only(bind).is_err(), "{bind}");
+        }
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            assert_eq!(loopback_only(bind).unwrap().to_string(), bind);
+        }
+    }
+
     struct TestListener {
+        config: Arc<ServerConfig>,
         stop: Arc<AtomicBool>,
         addr: SocketAddr,
         task: Option<thread::JoinHandle<io::Result<()>>>,
     }
 
     impl TestListener {
-        fn start(server: CompanionServer, mut addr: SocketAddr) -> Self {
-            if addr.ip().is_unspecified() { addr.set_ip([127, 0, 0, 1].into()); }
+        fn start(server: CompanionServer) -> Self {
+            let addr = server.local_addr();
+            let config = server.config.clone();
             let stop = server.shutdown_handle();
             let task = Some(thread::spawn(move || server.serve()));
-            Self { stop, addr, task }
+            Self { config, stop, addr, task }
+        }
+
+        // A second real loopback socket shares the root, trust state and TLS identity.
+        // Only the peer address seen by the LAN and request checks is synthetic.
+        fn wifi_peer(&self) -> Self {
+            let mut server = CompanionServer::bind("127.0.0.1:0", (*self.config).clone()).unwrap();
+            server.test_peer = Some(SocketAddr::from(([192, 0, 2, 1], 12345)));
+            Self::start(server)
         }
     }
 
@@ -2488,7 +2526,7 @@ mod tests {
         auth: AuthMode,
         fast_extensions: bool,
     ) -> (PathBuf, SocketAddr, TestListener) {
-        start_configured_server("127.0.0.1:0", auth, fast_extensions, true, None)
+        start_server_with_tls(auth, fast_extensions, true, None, None)
     }
 
     #[test]
@@ -2648,7 +2686,7 @@ mod tests {
         };
         let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap();
         let addr = server.local_addr();
-        let listener = TestListener::start(server, addr);
+        let listener = TestListener::start(server);
 
         let (_, headers, _) = raw_request(addr, "OPTIONS", "/", &[], b"");
         assert!(headers.contains("preview"), "OPTIONS offers preview");
@@ -2804,18 +2842,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    fn start_configured_server(
-        bind: &str,
-        auth: AuthMode,
-        fast_extensions: bool,
-        lan_enabled: bool,
-        self_update: Option<SelfUpdateTarget>,
-    ) -> (PathBuf, SocketAddr, TestListener) {
-        start_server_with_tls(bind, auth, fast_extensions, lan_enabled, self_update, None)
-    }
-
     fn start_server_with_tls(
-        bind: &str,
         auth: AuthMode,
         fast_extensions: bool,
         lan_enabled: bool,
@@ -2841,18 +2868,10 @@ mod tests {
             shared_password: Arc::new(AtomicBool::new(true)),
             gate: Gate::Open,
         };
-        let server = CompanionServer::bind(bind, cfg).unwrap();
+        let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap();
         let addr = server.local_addr();
-        let listener = TestListener::start(server, addr);
+        let listener = TestListener::start(server);
         (dir, addr, listener)
-    }
-
-    /// This machine's non-loopback IPv4 address, when it has one.
-    fn network_ip() -> Option<std::net::IpAddr> {
-        let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-        sock.connect("192.0.2.1:80").ok()?;
-        let ip = sock.local_addr().ok()?.ip();
-        (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
     }
 
     /// Accepts only the server certificate with this SHA-256, as the iPhone app does after you trust it.
@@ -3074,9 +3093,8 @@ mod tests {
         let tls_dir = std::env::temp_dir().join(format!("nx-tls-{}", generate_hex_id().unwrap()));
         let tls = Arc::new(CompanionTls::load_or_create(&tls_dir).unwrap());
         let fingerprint = tls.fingerprint().to_string();
-        let (dir, addr, shutdown) =
-            start_server_with_tls("0.0.0.0:0", AuthMode::Token("TLS".to_string()), true, true, None, Some(tls));
-        let local = SocketAddr::from(([127, 0, 0, 1], addr.port()));
+        let (dir, local, shutdown) =
+            start_server_with_tls(AuthMode::Token("TLS".to_string()), true, true, None, Some(tls));
         let request = b"OPTIONS / HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer TLS\r\nConnection: close\r\n\r\n";
         // The USB tunnel arrives on loopback in plain HTTP.
         let (code, headers, _) = raw_request(local, "OPTIONS", "/", &[("Authorization", "Bearer TLS")], b"");
@@ -3089,9 +3107,9 @@ mod tests {
         // A different certificate is not accepted by a client that trusted this one.
         assert!(tls_request(local, "00:11", request).is_err());
         // From the network, plain HTTP is told to use https and gets nothing else.
-        if let Some(ip) = network_ip() {
-            let wifi = SocketAddr::new(ip, addr.port());
-            let mut s = TcpStream::connect(wifi).unwrap();
+        {
+            let wifi = shutdown.wifi_peer();
+            let mut s = TcpStream::connect(wifi.addr).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             s.write_all(request).unwrap();
             let mut resp = Vec::new();
@@ -3100,33 +3118,36 @@ mod tests {
             assert!(resp.starts_with("HTTP/1.1 426"), "{resp}");
             assert!(resp.contains("X-NewExplorer-Companion: 1"));
             assert!(!resp.contains("DAV:"), "no WebDAV answer over plain Wi-Fi");
-            let answer = tls_request(wifi, &fingerprint, request).unwrap();
+            let answer = tls_request(wifi.addr, &fingerprint, request).unwrap();
             assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         }
         drop(shutdown);
-        let _ = TcpStream::connect(local);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&tls_dir);
     }
 
     #[test]
     fn lan_switch_off_serves_loopback_and_closes_network_connections() {
-        let (dir, addr, shutdown) = start_configured_server(
-            "0.0.0.0:0",
+        let (dir, local, shutdown) = start_server_with_tls(
             AuthMode::Token("LAN".to_string()),
             true,
             false,
             None,
+            None,
         );
-        let local = SocketAddr::from(([127, 0, 0, 1], addr.port()));
         let (code, _, _) = raw_request(local, "OPTIONS", "/", &[("Authorization", "Bearer LAN")], b"");
         assert_eq!(code, 200, "loopback (USB tunnel) keeps working with Wi-Fi sharing off");
-        if let Some(ip) = network_ip() {
-            let mut s = TcpStream::connect(SocketAddr::new(ip, addr.port())).unwrap();
+        {
+            let wifi = shutdown.wifi_peer();
+            let mut s = TcpStream::connect(wifi.addr).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let _ = s.write_all(b"OPTIONS / HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer LAN\r\n\r\n");
             let mut resp = Vec::new();
-            let _ = s.read_to_end(&mut resp);
+            let result = s.read_to_end(&mut resp);
+            if let Err(error) = result {
+                assert!(matches!(error.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted),
+                        "expected close or reset, got {error:?}");
+            }
             assert!(resp.is_empty(), "a network peer must get no response when Wi-Fi sharing is off");
         }
         drop(shutdown);
@@ -3179,14 +3200,13 @@ mod tests {
         fs::write(&exe_path, b"running build").unwrap();
         let target = SelfUpdateTarget { exe_path: exe_path.clone(), relaunch: false };
         let token = ("Authorization", "Bearer UPD");
-        let (dir, addr, shutdown) = start_configured_server(
-            "0.0.0.0:0",
+        let (dir, local, shutdown) = start_server_with_tls(
             AuthMode::Token("UPD".to_string()),
             true,
             true,
             Some(target.clone()),
+            None,
         );
-        let local = SocketAddr::from(([127, 0, 0, 1], addr.port()));
         let (_, headers, caps) = raw_request(local, "GET", "/_nx/v1/caps", &[token], b"");
         assert!(String::from_utf8_lossy(&caps).contains("\"self-update\""), "{headers}");
 
@@ -3232,9 +3252,10 @@ mod tests {
         assert_eq!(fs::read(&exe_path).unwrap(), b"running build", "refused updates change nothing");
 
         // Over Wi-Fi the update is refused even with the right token.
-        if let Some(ip) = network_ip() {
+        {
+            let wifi = shutdown.wifi_peer();
             let (code, _, _) = raw_request(
-                SocketAddr::new(ip, addr.port()),
+                wifi.addr,
                 "POST",
                 "/_nx/v1/companion/update",
                 &[token, ("X-Companion-Version", "99.0.0"), ("X-Content-SHA256", &newer_sha)],
@@ -4228,9 +4249,9 @@ mod tests {
             shared_password: switch.clone(),
             gate: Gate::Open,
         };
-        let server = CompanionServer::bind("0.0.0.0:0", cfg).unwrap();
-        let addr = SocketAddr::from(([127, 0, 0, 1], server.local_addr().port()));
-        let listener = TestListener::start(server, addr);
+        let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap();
+        let addr = server.local_addr();
+        let listener = TestListener::start(server);
         (dir, addr, listener, tunnels, switch, fingerprint, tls_dir)
     }
 
@@ -4373,10 +4394,11 @@ mod tests {
         assert_eq!(tunnels.sync_usb_session(Some("PHONE-C")).as_deref(), Some(session.as_str()), "kept while true");
         let bearer = format!("Bearer {session}");
         assert_eq!(raw_request(addr, "GET", "/doc.txt", &[("Authorization", bearer.as_str())], b"").0, 200);
-        if let Some(ip) = network_ip() {
-            // Not over Wi-Fi, even over HTTPS.
-            let wifi = SocketAddr::new(ip, addr.port());
-            assert!(tls_status(wifi, &fp, "GET", "/doc.txt", &session).contains(" 401 "));
+        {
+            let wifi = shutdown.wifi_peer();
+            // The same cable grant works over local TLS but not over Wi-Fi.
+            assert!(tls_status(addr, &fp, "GET", "/doc.txt", &session).contains(" 200 "));
+            assert!(tls_status(wifi.addr, &fp, "GET", "/doc.txt", &session).contains(" 401 "));
         }
         // Unplugged: it ends, and plugging in again makes a new one.
         assert_eq!(tunnels.sync_usb_session(None), None);
