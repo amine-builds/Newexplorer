@@ -146,6 +146,8 @@ struct UiSession {
     secret: String,
     port: u16,
     pin: RwLock<Option<WindowPin>>,
+    trust_revision: AtomicUsize,
+    wifi_refresh: AtomicBool,
     save: Mutex<Option<Arc<Mutex<SaveProgress>>>>,
     jobs: crate::jobs::SharedJobs,
 }
@@ -159,6 +161,39 @@ struct WindowPin {
 }
 
 impl UiSession {
+    fn observe_trust(self: &Arc<Self>, cfg: &Arc<UsbBridgeConfig>, status: &Arc<RwLock<UsbStatusSnapshot>>) {
+        let (ui, config, state) = (Arc::downgrade(self), Arc::downgrade(cfg), Arc::downgrade(status));
+        cfg.phone_tunnels.on_cut(Box::new(move |phone| {
+            if let (Some(ui), Some(cfg), Some(status)) = (ui.upgrade(), config.upgrade(), state.upgrade()) {
+                ui.withdraw(Some(phone), &cfg, &status);
+            }
+        }));
+    }
+
+    fn withdraw(&self, phone: Option<&str>, cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbStatusSnapshot>>) {
+        let connected = connected_phone_id(cfg, status);
+        let mut stored = self.pin.write().unwrap();
+        self.trust_revision.fetch_add(1, Ordering::Release);
+        let unlocked = cfg.phone_tunnels.usb_unlocked_phone();
+        // The attached phone can change during sleep. Only legacy serial-only PINs
+        // need to infer ownership from the current or last unlocked cable.
+        let clear = match stored.as_ref().and_then(|p| p.phone.as_deref()) {
+            Some(owner) => phone.is_none_or(|id| id == owner),
+            None => pin_is_for(phone, connected.as_deref(), unlocked.as_deref()),
+        };
+        if clear { *stored = None; }
+        // Disconnect also ends a key-only browsing session. A subsequent
+        // Connect may restore the same key but must not revive old requests.
+        if clear || phone == connected.as_deref() || phone == unlocked.as_deref() {
+            self.unlock_generation.fetch_add(1, Ordering::Release);
+        }
+        if phone.is_none() || phone == unlocked.as_deref() {
+            cfg.phone_tunnels.set_usb_unlocked(None);
+        }
+        drop(stored);
+        self.previews.clear();
+    }
+
     fn pin_for(&self, st: &UsbStatusSnapshot) -> Option<String> {
         let guard = self.pin.read().unwrap();
         let pin = guard.as_ref()?;
@@ -502,6 +537,8 @@ impl UsbBridge {
             shutdown: shutdown.clone(),
             secret: generate_hex_id()?,
             port: ui_addr.port(),
+            trust_revision: AtomicUsize::new(0),
+            wifi_refresh: AtomicBool::new(false),
             pin: RwLock::new(None),
             save: Mutex::new(None),
             jobs: crate::pc_files::new_jobs(),
@@ -510,6 +547,7 @@ impl UsbBridge {
         let reverse_ready = Arc::new(AtomicUsize::new(0));
         let cfg = Arc::new(cfg);
 
+        ui.observe_trust(&cfg, &status);
         // 1. USB watcher thread.
         {
             let cfg_w = cfg.clone();
@@ -674,6 +712,15 @@ fn probe_caps_over(open: impl FnOnce() -> Option<TcpStream>) -> Option<PhoneCaps
     probe_identity(s).map(|(_, caps)| caps)
 }
 
+// Collapse a burst of stale listings into one fresh probe on the watcher.
+// Leave a request pending during the minimum interval. Healthy polls keep their normal TTL.
+fn take_wifi_refresh(pending: &AtomicBool, last: &mut Option<Instant>, now: Instant) -> bool {
+    if last.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(2)) ||
+        !pending.swap(false, Ordering::AcqRel) { return false; }
+    *last = Some(now);
+    true
+}
+
 fn usb_watcher_loop(
     cfg: Arc<UsbBridgeConfig>,
     status: Arc<RwLock<UsbStatusSnapshot>>,
@@ -686,9 +733,11 @@ fn usb_watcher_loop(
     };
     let mut consecutive_ping_misses: u8 = 0;
     let mut wifi_caps = WifiCaps::default();
+    let mut last_refresh = None;
     while !shutdown.load(Ordering::Relaxed) {
         let prev = status.read().unwrap().clone();
-        if prev.link != "wifi" || prev.state != "connected" || cfg.phone_tunnels.cooling()
+        if take_wifi_refresh(&ui.wifi_refresh, &mut last_refresh, Instant::now())
+            || prev.link != "wifi" || prev.state != "connected" || cfg.phone_tunnels.cooling()
             || prev.phone.phone_id.as_ref().is_some_and(|id| !cfg.phone_tunnels.has_tunnel(id)) {
             wifi_caps.reachable = false;
         }
@@ -1025,6 +1074,8 @@ fn has_session_cookie(head: &HttpRequestHead, secret: &str) -> bool {
         .unwrap_or(false)
 }
 
+const EXPIRED_UI: &str = "Open NewExplorer Companion from its tray icon to use the dashboard.";
+
 /// Who may use the dashboard. The page itself, the health probe and the WebDAV mount (which signs
 /// in to the iPhone with the PIN) need no cookie; everything else needs this Companion's cookie.
 fn ui_request_allowed(head: &HttpRequestHead, ui: &UiSession) -> Result<(), &'static str> {
@@ -1055,7 +1106,7 @@ fn ui_request_allowed(head: &HttpRequestHead, ui: &UiSession) -> Result<(), &'st
     if open || has_session_cookie(head, &ui.secret) {
         Ok(())
     } else {
-        Err("Open NewExplorer Companion from its tray icon to use the dashboard.")
+        Err(EXPIRED_UI)
     }
 }
 
@@ -1087,7 +1138,7 @@ fn handle_ui_connection(
             "Forbidden",
             "text/plain; charset=utf-8",
             message.as_bytes(),
-            &[],
+            if message == EXPIRED_UI { &[("X-NX-UI-Session", "expired")] } else { &[] },
         );
     }
 
@@ -1233,6 +1284,7 @@ fn handle_ui_connection(
             let st = status.read().unwrap().clone();
             let root = strip_verbatim_prefix(&cfg.shared_root.read().unwrap());
             let rev = reverse_ready.load(Ordering::Relaxed);
+            let binding = browse_snapshot(&ui, &cfg, &st);
             let body = format!(
                 "{{\"version\":{},\"iphone_version\":{},\"hostname\":{},\"usb_state\":{},\"usb_detail\":{},\"device_serial\":{},\"reverse_ready\":{},\"shared_root\":{},\"autostart\":{},\"lan_url\":{},\"lan_token\":{},\"lan_fingerprint\":{},\"lan_enabled\":{},\"allow_shared_webdav\":{},\"pin_set\":{},\"browse_id\":{},\"browse_reachable\":{},\"link\":{},\"wifi_phones\":{},\"wifi_visitors\":[{}]}}",
                 json_escape(COMPANION_VERSION),
@@ -1255,8 +1307,8 @@ fn handle_ui_connection(
                 json_escape(&cfg.lan_fingerprint),
                 if cfg.lan_enabled.load(Ordering::Relaxed) { "true" } else { "false" },
                 if cfg.shared_password.load(Ordering::Relaxed) { "true" } else { "false" },
-                if ui.pin_for(&st).is_some() || connected_key(&cfg, &status).is_some() { "true" } else { "false" },
-                json_escape(&browse_snapshot(&ui, &cfg, &st)),
+                if !binding.is_empty() || ui.pin_for(&st).is_some() { "true" } else { "false" },
+                json_escape(&binding),
                 st.browse_reachable,
                 json_escape(st.link),
                 cfg.phone_tunnels.present_count(),
@@ -1422,6 +1474,8 @@ fn handle_ui_connection(
             };
             let over = match device_id { IphoneLink::Usb(_) => "USB", IphoneLink::Wifi => "Wi-Fi" };
             let started = std::time::Instant::now();
+            let revision = ui.trust_revision.load(Ordering::Acquire);
+            let unlock = ui.unlock_generation.load(Ordering::Acquire);
             let owner = status.read().unwrap().clone();
             if current_connected_device(&status) != Some(device_id) || owner.state != "connected" {
                 return write_resp(&mut writer, 409, "Conflict", "text/plain", b"Connection changed.", &[]);
@@ -1429,19 +1483,23 @@ fn handle_ui_connection(
             let routes = LiveRoutes { cfg: &cfg, status: &status };
             let checked = routes.connect(device_id, owner.phone.phone_id.as_deref()).and_then(|stream|
                 get_over(&cfg, stream, &pin, "/_nx_usb/roots", "", IPHONE_ANSWER_WAIT));
+            let current = status.read().unwrap();
+            let mut stored = ui.pin.write().unwrap();
+            let stale = current.state != "connected" || current.device_id != owner.device_id ||
+                current.phone.phone_id != owner.phone.phone_id || current.link != owner.link ||
+                current.device_serial != owner.device_serial || current.phone.server_epoch != owner.phone.server_epoch ||
+                revision != ui.trust_revision.load(Ordering::Acquire) || unlock != ui.unlock_generation.load(Ordering::Acquire);
+            drop(current);
+            if stale {
+                drop(stored);
+                return write_resp(&mut writer, 409, "Conflict", "text/plain", b"Connection changed.", &[]);
+            }
             match checked {
                 Ok(_) => {
-                    let current = status.read().unwrap();
-                    if current.state != "connected" || current.device_id != owner.device_id ||
-                        current.phone.phone_id != owner.phone.phone_id ||
-                        current.device_serial != owner.device_serial || current.phone.server_epoch != owner.phone.server_epoch {
-                        return write_resp(&mut writer, 409, "Conflict", "text/plain", b"Connection changed.", &[]);
-                    }
                     crate::nxlog::log(&format!("PIN check over {over}: accepted in {} ms", started.elapsed().as_millis()));
-                    *ui.pin.write().unwrap() = Some(WindowPin {
+                    *stored = Some(WindowPin {
                         value: pin, phone: owner.phone.phone_id.clone(), serial: owner.device_serial,
                     });
-                    drop(current);
                     ui.unlock_generation.fetch_add(1, Ordering::Release);
                     ui.previews.clear();
                     let cable_phone = match device_id {
@@ -1449,17 +1507,20 @@ fn handle_ui_connection(
                         IphoneLink::Wifi => None,
                     };
                     cfg.phone_tunnels.set_usb_unlocked(cable_phone);
+                    drop(stored);
                     write_resp(&mut writer, 200, "OK", "application/json; charset=utf-8", b"{\"ok\":true}", &[])
                 }
                 Err(e) if e.contains("HTTP 401") => {
                     crate::nxlog::log(&format!("PIN check over {over}: wrong PIN"));
-                    *ui.pin.write().unwrap() = None;
+                    *stored = None;
                     ui.unlock_generation.fetch_add(1, Ordering::Release);
                     ui.previews.clear();
                     cfg.phone_tunnels.set_usb_unlocked(None);
+                    drop(stored);
                     write_resp(&mut writer, 401, "Unauthorized", "application/json; charset=utf-8", b"{\"ok\":false,\"error\":\"Wrong PIN\"}", &[])
                 }
                 Err(e) => {
+                    drop(stored);
                     crate::nxlog::log(&format!("PIN check over {over}: failed after {} ms", started.elapsed().as_millis()));
                     write_resp(&mut writer, 502, "Bad Gateway", "text/plain; charset=utf-8", e.as_bytes(), &[])
                 }
@@ -1467,10 +1528,12 @@ fn handle_ui_connection(
         }
         ("DELETE", "/_nx_ui/pin") => {
             let _ = read_small_body(&mut reader, &head);
-            *ui.pin.write().unwrap() = None;
+            let mut stored = ui.pin.write().unwrap();
+            *stored = None;
             ui.unlock_generation.fetch_add(1, Ordering::Release);
-            ui.previews.clear();
             cfg.phone_tunnels.set_usb_unlocked(None);
+            drop(stored);
+            ui.previews.clear();
             write_resp(&mut writer, 200, "OK", "application/json; charset=utf-8", b"{\"ok\":true}", &[])
         }
         ("GET", "/_nx_ui/trust") => {
@@ -1486,34 +1549,18 @@ fn handle_ui_connection(
             let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
             let action = v["action"].as_str().unwrap_or("");
             let pairing = v["pairing_id"].as_str().unwrap_or("");
-            // Build 76 review (B76-11): a PIN typed for another iPhone stays when this one is revoked.
-            let ends_pin = matches!(action, "revoke" | "disconnect")
-                && pin_is_for(
-                    cfg.phone_tunnels.phone_of_pairing(pairing).as_deref(),
-                    connected_phone_id(&cfg, &status).as_deref(),
-                    cfg.phone_tunnels.usb_unlocked_phone().as_deref(),
-                );
+            // Known phones trigger the shared withdrawal callback even on a save error.
+            if matches!(action, "revoke" | "disconnect") && cfg.phone_tunnels.phone_of_pairing(pairing).is_none() {
+                ui.withdraw(None, &cfg, &status);
+            }
             let outcome = cfg.phone_tunnels.change_trust(action, pairing);
-            if matches!(action, "revoke" | "disconnect" | "forget") { ui.previews.clear(); }
+            if action == "forget" { ui.previews.clear(); }
             match outcome {
                 Ok(()) => {
-                    if ends_pin {
-                        // The session ends with it: a PIN typed for this iPhone's session is cleared too.
-                        *ui.pin.write().unwrap() = None;
-                        ui.unlock_generation.fetch_add(1, Ordering::Release);
-                        ui.previews.clear();
-                        cfg.phone_tunnels.set_usb_unlocked(None);
-                    }
                     let body = trust_list_json(&cfg, &status);
                     write_resp(&mut writer, 200, "OK", "application/json; charset=utf-8", body.as_bytes(), &[])
                 }
                 Err(e) => {
-                    if ends_pin {
-                        *ui.pin.write().unwrap() = None;
-                        ui.unlock_generation.fetch_add(1, Ordering::Release);
-                        ui.previews.clear();
-                        cfg.phone_tunnels.set_usb_unlocked(None);
-                    }
                     let body = serde_json::json!({ "ok": false, "error": e.message() }).to_string();
                     write_resp(&mut writer, 409, "Conflict", "application/json; charset=utf-8", body.as_bytes(), &[])
                 }
@@ -1950,6 +1997,9 @@ fn proxy_to_iphone(
         .map(|id| ReadSession::capture(ui, cfg, status, Some(id)));
     let Some(device_id) = current_connected_device(status) else {
         let _ = read_small_body(client_reader, head);
+        if guard.is_some() {
+            return write_resp(client_writer, 409, "Conflict", "text/plain", b"Connection changed. Refresh first.", &[]);
+        }
         return write_resp(
             client_writer,
             503,
@@ -1963,7 +2013,25 @@ fn proxy_to_iphone(
     // dashboard listing to this phone and check its binding again after open.
     let routes = LiveRoutes { cfg, status };
     let peer = guard.as_ref().and_then(|_| connected_phone_id(cfg, status));
+    // Admission happened before dispatch. Revalidate the selected route and
+    // credential here and across the blocking dial, before sending any bytes.
+    let current = || guard.as_ref().is_none_or(|session| session.current(ui, cfg, status)
+        && current_connected_device(status) == Some(device_id) && connected_phone_id(cfg, status) == peer);
+    let can_open = || current() && (guard.is_none() || window_credential(ui, cfg, status).as_deref() == pin_override);
+    if !can_open() {
+        crate::nxlog::event("browse_session_changed", "", serde_json::json!({"transport":transport_token(device_id)}));
+        return write_resp(client_writer, 409, "Conflict", "text/plain", b"Connection changed. Refresh first.", &[]);
+    }
+    let refresh_wifi = || {
+        if matches!(device_id, IphoneLink::Wifi) && guard.is_some() {
+            ui.wifi_refresh.store(true, Ordering::Release);
+        }
+    };
     let Ok(mut upstream) = routes.connect(device_id, peer.as_deref()) else {
+        if !can_open() {
+            return write_resp(client_writer, 409, "Conflict", "text/plain", b"Connection changed. Refresh first.", &[]);
+        }
+        refresh_wifi();
         if listing {
             crate::nxlog::event("browse_unreachable", "", serde_json::json!({"transport":transport_token(device_id)}));
         }
@@ -1978,9 +2046,7 @@ fn proxy_to_iphone(
             &[],
         );
     };
-    let current = || guard.as_ref().is_none_or(|session| session.current(ui, cfg, status)
-        && current_connected_device(status) == Some(device_id) && connected_phone_id(cfg, status) == peer);
-    if !current() || (guard.is_some() && window_credential(ui, cfg, status).as_deref() != pin_override) {
+    if !can_open() {
         crate::nxlog::event("browse_session_changed", "", serde_json::json!({"transport":transport_token(device_id)}));
         return write_resp(client_writer, 409, "Conflict", "text/plain", b"Connection changed. Refresh first.", &[]);
     }
@@ -2121,6 +2187,7 @@ fn proxy_to_iphone(
     if listing {
         let code = std::str::from_utf8(&watch.head).ok()
             .and_then(|text| text.split_whitespace().nth(1)?.parse::<u16>().ok()).unwrap_or(0);
+        if matches!(code, 409 | 502) { refresh_wifi(); }
         let stage = match code {
             401 | 403 => "browse_denied",
             200 if watch.body_from.is_some() && watch.short().is_none() => "browse_ok",
@@ -6632,6 +6699,210 @@ mod tests {
         }
     }
 
+    // Drive the same dispatch and proxy functions with real loopback sockets.
+    fn ir_fixture() -> (Arc<UsbBridgeConfig>, Arc<RwLock<UsbStatusSnapshot>>, Arc<UiSession>, TcpListener, TcpListener) {
+        let local = TcpListener::bind("127.0.0.1:0").unwrap();
+        let phone = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = phone.local_addr().unwrap().port();
+        let cfg = Arc::new(UsbBridgeConfig {
+            phone_transfers: Default::default(), transport: UsbTransport::Loopback {
+                host: "127.0.0.1".into(), iphone_port: port, reverse_port: port,
+            },
+            local_dav_addr: local.local_addr().unwrap(), reverse_token: String::new(), hostname: "test".into(),
+            shared_root: Default::default(), config_path: None,
+            app_config: Arc::new(RwLock::new(AppConfig {
+                shared_root: PathBuf::new(), lan_enabled: true, allow_shared_webdav: false,
+                lan_port: port, ui_port: 0, lan_token: String::new(),
+            })),
+            lan_url: String::new(), lan_token: String::new(), lan_fingerprint: String::new(),
+            lan_enabled: Arc::new(AtomicBool::new(true)), shared_password: Default::default(),
+            phone_tunnels: Default::default(),
+        });
+        cfg.phone_tunnels.use_trust_in_memory("AB:CD");
+        let ui = Arc::new(UiSession {
+            previews: Default::default(), unlock_generation: AtomicUsize::new(0), shutdown: Default::default(),
+            secret: "test".into(), port: local.local_addr().unwrap().port(),
+            trust_revision: AtomicUsize::new(0),
+            wifi_refresh: AtomicBool::new(false),
+            pin: RwLock::new(Some(WindowPin {value: "fixture".into(), phone: Some("A".into()), serial: None})),
+            save: Mutex::new(None), jobs: crate::pc_files::new_jobs(),
+        });
+        let st = Arc::new(RwLock::new(UsbStatusSnapshot {
+            state: "connected".into(), device_id: Some(1), link: "usb", device_serial: Some("serial".into()),
+            phone: PhoneCaps {phone_id: Some("A".into()), server_epoch: Some("one".into()), ..Default::default()},
+            ..Default::default()
+        }));
+        ui.observe_trust(&cfg, &st);
+        (cfg, st, ui, local, phone)
+    }
+
+    #[test]
+    fn ir78_stale_after_admission_does_not_dial() {
+        for change in ["device", "withdrawn", "credential", "wifi"] {
+            let (cfg, st, ui, local, phone) = ir_fixture();
+            let id = browse_id(&ui, &cfg, &st);
+            assert!(!id.is_empty());
+            let mut browser = TcpStream::connect(local.local_addr().unwrap()).unwrap();
+            let (mut writer, _) = local.accept().unwrap();
+            let mut reader = BufReader::new(writer.try_clone().unwrap());
+            write!(browser, "GET /api/iphone/_nx_usb/roots HTTP/1.1\r\nHost: x\r\nX-NX-Browse: {id}\r\n\r\n").unwrap();
+            let head = read_request_head(&mut reader).unwrap().unwrap();
+            assert_eq!(head.header("x-nx-browse"), Some(browse_id(&ui, &cfg, &st).as_str()));
+            // Change after handle_ui_connection validated the header and selected a credential.
+            let mut selected = "fixture";
+            match change {
+                "device" => st.write().unwrap().phone.phone_id = Some("B".into()),
+                "withdrawn" => *ui.pin.write().unwrap() = None,
+                "credential" => selected = "obsolete",
+                "wifi" => {
+                    let mut route = st.write().unwrap();
+                    route.link = "wifi";
+                    route.device_id = None;
+                    *ui.pin.write().unwrap() = None;
+                }
+                _ => unreachable!(),
+            }
+            proxy_to_iphone(&head, "/_nx_usb/roots", &mut reader, &mut writer, &cfg, &st, false, Some(selected), &ui).unwrap();
+            assert!(raw_status(browser).contains(" 409 "));
+            phone.set_nonblocking(true).unwrap();
+            assert_eq!(phone.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock, "dial before guard");
+        }
+    }
+
+    fn raw_status(s: TcpStream) -> String {
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).unwrap();
+        line
+    }
+
+    #[test]
+    fn ir78_revocation_follows_stored_pin_owner() {
+        for action in ["revoke", "disconnect"] {
+            for (owner, current, keep) in [("A", "B", false), ("B", "A", true), ("B", "B", true), ("A", "A", false)] {
+                let (cfg, st, ui, local, _phone) = ir_fixture();
+                let pair = "pair-a-000000000000000000000021";
+                let a = crate::phone_tunnel::PhoneInfo {id: "A".into(), name: "Phone".into(), version: "2.0.78".into(), key: Some("k".repeat(43))};
+                cfg.phone_tunnels.offer_pairing(pair, &a).unwrap();
+                cfg.phone_tunnels.change_trust("approve", pair).unwrap();
+                ui.pin.write().unwrap().as_mut().unwrap().phone = Some(owner.into());
+                st.write().unwrap().phone.phone_id = Some(current.into());
+                assert_eq!(ui.pin_for(&st.read().unwrap()).is_some(), owner == current);
+                let addr = local.local_addr().unwrap();
+                let u = ui.clone(); let s = st.clone();
+                let task = thread::spawn(move || handle_ui_connection(local.accept().unwrap().0, cfg, s, Default::default(), u).unwrap());
+                let body = serde_json::json!({"action": action, "pairing_id": pair}).to_string();
+                assert_eq!(http_call(addr, "POST", "/_nx_ui/trust", &[("Cookie", "nx_ui=test")], body.as_bytes()).0, 200);
+                task.join().unwrap();
+                st.write().unwrap().phone.phone_id = Some(owner.into());
+                assert_eq!(ui.pin_for(&st.read().unwrap()).is_some(), keep, "{action}: stored {owner}, attached {current}");
+            }
+        }
+    }
+
+    #[test]
+    fn ir78_coalesces_wifi_refresh_without_losing_the_last_request() {
+        let pending = AtomicBool::new(false);
+        let mut last = None;
+        let now = Instant::now();
+        assert!(!take_wifi_refresh(&pending, &mut last, now));
+        for _ in 0..20 { pending.store(true, Ordering::Release); }
+        assert!(take_wifi_refresh(&pending, &mut last, now));
+        pending.store(true, Ordering::Release);
+        assert!(!take_wifi_refresh(&pending, &mut last, now + Duration::from_secs(1)));
+        assert!(take_wifi_refresh(&pending, &mut last, now + Duration::from_secs(2)));
+        assert!(!take_wifi_refresh(&pending, &mut last, now + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn ir78_disconnect_retires_key_only_browse_session() {
+        let (cfg, st, ui, _local, _phone) = ir_fixture();
+        *ui.pin.write().unwrap() = None;
+        let pair = "pair-a-000000000000000000000021";
+        let a = crate::phone_tunnel::PhoneInfo {
+            id: "A".into(), name: "Phone".into(), version: "2.0.78".into(), key: Some("k".repeat(43)),
+        };
+        cfg.phone_tunnels.offer_pairing(pair, &a).unwrap();
+        cfg.phone_tunnels.change_trust("approve", pair).unwrap();
+        let original = browse_id(&ui, &cfg, &st);
+        assert!(!original.is_empty());
+        cfg.phone_tunnels.change_trust("disconnect", pair).unwrap();
+        assert!(browse_id(&ui, &cfg, &st).is_empty());
+        cfg.phone_tunnels.change_trust("connect", pair).unwrap();
+        let fresh = browse_id(&ui, &cfg, &st);
+        assert!(!fresh.is_empty() && fresh != original, "old listing session revived");
+    }
+
+    #[test]
+    fn ir78_phone_withdrawal_clears_only_its_own_pin() {
+        for owner in ["A", "B"] {
+            let (cfg, st, ui, _local, _phone) = ir_fixture();
+            let pair = "pair-a-000000000000000000000021";
+            let a = crate::phone_tunnel::PhoneInfo {
+                id: "A".into(), name: "Phone".into(), version: "2.0.78".into(), key: Some("k".repeat(43)),
+            };
+            cfg.phone_tunnels.offer_pairing(pair, &a).unwrap();
+            cfg.phone_tunnels.change_trust("approve", pair).unwrap();
+            ui.pin.write().unwrap().as_mut().unwrap().phone = Some(owner.into());
+            cfg.phone_tunnels.set_usb_unlocked(Some(owner.into()));
+            st.write().unwrap().phone.phone_id = Some("B".into());
+            assert!(!cfg.phone_tunnels.phone_revoked(pair, &"x".repeat(43)));
+            assert!(ui.pin.read().unwrap().is_some());
+            assert!(cfg.phone_tunnels.phone_revoked(pair, a.key.as_ref().unwrap()));
+            assert_eq!(ui.pin.read().unwrap().is_some(), owner == "B");
+            assert_eq!(cfg.phone_tunnels.usb_unlocked_phone().is_some(), owner == "B");
+        }
+    }
+
+    #[test]
+    fn ir78_cookie_failure_has_an_explicit_marker() {
+        for local_host in [true, false] {
+            let (cfg, st, ui, local, _phone) = ir_fixture();
+            let addr = local.local_addr().unwrap();
+            let task = thread::spawn(move || handle_ui_connection(local.accept().unwrap().0, cfg, st, Default::default(), ui).unwrap());
+            let host = if local_host { addr.to_string() } else { "other.invalid".into() };
+            let answer = raw_ui_get(addr, &host, "/_nx_ui/status");
+            task.join().unwrap();
+            assert!(answer.starts_with("HTTP/1.1 403"));
+            assert_eq!(answer.contains("X-NX-UI-Session: expired"), local_host);
+        }
+    }
+
+    #[test]
+    fn ir78_withdrawal_wins_over_late_pin_success() {
+        let (cfg, st, ui, local, phone) = ir_fixture();
+        let pair = "pair-a-000000000000000000000021";
+        let a = crate::phone_tunnel::PhoneInfo {
+            id: "A".into(), name: "Phone".into(), version: "2.0.78".into(), key: Some("k".repeat(43))
+        };
+        cfg.phone_tunnels.offer_pairing(pair, &a).unwrap();
+        cfg.phone_tunnels.change_trust("approve", pair).unwrap();
+        let addr = local.local_addr().unwrap();
+        let owner = ui.clone();
+        let rules = cfg.clone();
+        let task = thread::spawn(move || handle_ui_connection(local.accept().unwrap().0, rules, st, Default::default(), owner).unwrap());
+        let browser = thread::spawn(move || http_call(addr, "POST", "/_nx_ui/pin", &[("Cookie", "nx_ui=test")], br#"{"pin":"fixture"}"#));
+        phone.set_nonblocking(true).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match phone.accept() {
+                Ok((socket, _)) => break socket,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < end => thread::sleep(Duration::from_millis(10)),
+                Err(e) => panic!("expected PIN verification request: {:?}", e.kind()),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let request = read_request_head(&mut BufReader::new(&stream)).unwrap().unwrap();
+        assert_eq!(request.path, "/_nx_usb/roots");
+        cfg.phone_tunnels.change_trust("disconnect", pair).unwrap();
+        write_resp(&mut stream, 200, "OK", "application/json", b"{}", &[]).unwrap();
+        assert_eq!(browser.join().unwrap().0, 409);
+        task.join().unwrap();
+        assert!(ui.pin.read().unwrap().is_none());
+        assert!(cfg.phone_tunnels.usb_unlocked_phone().is_none());
+    }
+
     fn http_call(
         addr: SocketAddr,
         method: &str,
@@ -7272,18 +7543,25 @@ mod tests {
         });
 
         // The iPhone's own server: checks the PIN and lists one place.
+        let restarted = Arc::new(AtomicBool::new(false));
+        let new_epoch = restarted.clone();
         let phone_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let phone_addr = phone_listener.local_addr().unwrap();
         thread::spawn(move || {
             for stream in phone_listener.incoming() {
                 let Ok(mut s) = stream else { break };
+                let new_epoch = new_epoch.clone();
                 thread::spawn(move || {
                     let mut reader = BufReader::new(s.try_clone().unwrap());
                     let Ok(Some(head)) = read_request_head(&mut reader) else { return };
                     let _ = read_small_body(&mut reader, &head);
                     if head.path == "/_nx_usb/caps" {
                         let _ = write_resp(&mut s, 200, "OK", "application/json",
-                            br#"{"version":"1.0.50","phone_id":"test-phone","server_epoch":"awake"}"#, &[]);
+                            if new_epoch.load(Ordering::Acquire) {
+                                br#"{"version":"1.0.50","phone_id":"test-phone","server_epoch":"fresh"}"#
+                            } else { br#"{"version":"1.0.50","phone_id":"test-phone","server_epoch":"awake"}"# }, &[]);
+                    } else if new_epoch.load(Ordering::Acquire) && head.query.get("server_epoch").is_some_and(|e| e == "awake") {
+                        let _ = write_resp(&mut s, 409, "Conflict", "text/plain", b"epoch", &[]);
                     } else if head.header("x-nx-pin") != Some("2468") && head.header("x-nx-pin") != Some(TRUST_KEY) {
                         let _ = write_resp(&mut s, 401, "Unauthorized", "text/plain", b"PIN", &[]);
                     } else if matches!(head.path.as_str(), "/_nx_usb/photos/items" | "/_nx_usb/files/list") {
@@ -7448,6 +7726,18 @@ mod tests {
             assert_eq!(roots(), 200);
             check_wake_listings(ui_addr, session, id, "awake");
         }
+
+        // A new epoch while the pool stays healthy must bypass the 15-second cap cache.
+        restarted.store(true, Ordering::Release);
+        assert_eq!(roots(), 409);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while status_now()["browse_id"] == id && Instant::now() < deadline { thread::sleep(Duration::from_millis(50)); }
+        let fresh = status_now();
+        let fresh_id = fresh["browse_id"].as_str().unwrap();
+        assert!(!fresh_id.is_empty() && fresh_id != id, "healthy tunnel retained obsolete epoch");
+        check_wake_listings(ui_addr, session, fresh_id, "fresh");
+        let roots = || http_call(ui_addr, "GET", "/api/iphone/_nx_usb/roots", &[session, ("X-NX-Browse", fresh_id)], b"").0;
+        assert_eq!(roots(), 200);
 
         // Revoked in the window: the key is no longer sent, and the iPhone's Wi-Fi links are turned away
         // until it has asked how its pairing stands.

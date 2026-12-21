@@ -36,7 +36,40 @@ const { chromium } = require('playwright');
       return r.fulfill({json:{}});
     });
     try {
-      if (scenario==='fallback') {
+      if (scenario.startsWith('fallback-')) {
+        // Keep the real same-origin sessionStorage and count reloads without navigating.
+        await page.route('**/gate',r=>r.fulfill({contentType:'text/html',
+          body:html.replace('location.reload();','window.reloads++;')}));
+        await page.goto('http://fixture.local/gate');
+        const result=await page.evaluate(async ({status,roots,scenario})=>{
+          let reads=0, denied=0, writes=0; window.reloads=0;
+          if(scenario==='fallback-empty')status.browse_id='';
+          window.fetch=async(p,o={})=>{
+            if((o.method||'GET')!=='GET')writes++;
+            if(p==='/_nx_ui/status')return Response.json(status);
+            reads++;
+            if(scenario==='fallback-expired')
+              return new Response('',{status:403,headers:{'X-NX-UI-Session':'expired'}});
+            if(scenario==='fallback-empty')return new Response('',{status:401});
+            if(p.includes('/photos/')){denied++;return new Response('',{status:403})}
+            return Response.json({roots,entries:[]});
+          };
+          const now=Date.now();let tick=0;Date.now=()=>now+tick;
+          for(let i=0;i<8;i++){tick+=20000;await pollStatus()}
+          if(scenario==='fallback-photos')await apiIphone('/_nx_usb/photos/albums');
+          if(scenario==='fallback-status'){
+            window.fetch=async()=>new Response('',{status:409});
+            const r=await listing('/_nx_usb/roots');
+            return {code:r?.status,writes};
+          }
+          return {reads,denied,writes,reloads:window.reloads,open:state.unlocked};
+        },{status,roots,scenario});
+        assert.equal(result.writes,0);
+        if(scenario==='fallback-expired')assert.ok(result.reloads===1&&!result.open,'expired cookie did not reload exactly once');
+        if(scenario==='fallback-photos')assert.ok(!result.reloads&&result.open&&result.denied===2,'Photos denial reloaded or locked Files');
+        if(scenario==='fallback-empty')assert.ok(!result.reloads&&!result.open&&result.reads<=1,'empty binding denial loop');
+        if(scenario==='fallback-status')assert.equal(result.code,409,'missing HTTP status');
+      } else if (scenario==='fallback') {
         await page.setContent(html);
         const result = await page.evaluate(async ({status, roots}) => {
           window.fetch = async (p,o={}) => {
@@ -101,13 +134,56 @@ const { chromium } = require('playwright');
               if(p.includes('/files/list'))paths.push(query.get('path'));
               else albums.push(query.get('album'));
               if(scenario==='leave-pending' && paths.length===2)await new Promise(r=>{release=r});
-              if(failList)return new Response('',{status:503});
+              if(failList)return new Response('',{status:scenario==='stale'?409:503});
               return Response.json({entries:[{name:'dir',path:'/dir',is_dir:true}],scope,items:[],has_more:false});
             }
             throw Error('unexpected phone route');
           };
           expect(phoneOk(),'initial credential not verified');
-          if(scenario.startsWith('leave-')){
+          if(scenario==='stale'){
+            go('files',true);await until(()=>FI.ready,'initial folder');
+            failList=true;await fiLoad('/nested');
+            expect(!phoneOk()&&chip.dataset.icon==='warn','old epoch still shown as connected');
+            failList=false;st.browse_id='new-epoch';probes=0;paths=[];
+            await pollStatus();await until(()=>phoneOk()&&FI.ready,'new epoch was not verified');
+            expect(probes>0&&paths.length===1&&paths[0]==='/','old epoch reused');
+          } else if(scenario==='keys'||scenario==='switch'||scenario==='leave-denied'){
+            go('files',true);await until(()=>FI.ready,'initial folder');
+            await fiLoad('/nested',1,true);failList=true;await fiLoad('/nested');
+            await pollStatus();await until(()=>retry()?.attempt===2,'no backoff');
+            const count=paths.length, pending=retry(), history=FI.hist.length;
+            if(scenario==='keys'){
+              const keys=async()=>{
+                let suppressed=true;
+                for(const key of ['F5','Backspace','F5']){
+                  const e=new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true});
+                  document.body.dispatchEvent(e);suppressed=suppressed&&e.defaultPrevented;
+                }
+                await fiLoad('/nested');await pause(180);
+                expect(suppressed&&paths.length===count&&FI.hist.length===history,'locked shortcut bypassed readiness');
+              };
+              await keys();expect(retry()===pending,'shortcut reset backoff');
+              go('home',true);go('files',true);await keys();
+              failList=false;await pollStatus();await until(()=>FI.ready,'after keyboard outage');
+              const e=new KeyboardEvent('keydown',{key:'F5',bubbles:true,cancelable:true});
+              document.body.dispatchEvent(e);
+              await until(()=>paths.length===count+2&&FI.ready,'healthy F5 disabled');
+            } else {
+              go('photos',true);expect(!phoneOk()&&!retry()&&!albums.length,'switch bypassed verification');
+              failList=false;probes=0;failRoots=scenario==='leave-denied'?401:0;
+              await pollStatus();
+              if(failRoots){
+                for(let i=0;i<6;i++){clock+=20000;await pollStatus()}
+                expect(!phoneOk()&&probes===1&&!albums.length,'denied discovery loop');
+              }else{
+                await until(()=>albums.length&&!PH.loading,'switch to photos');
+                failList=true;phAlbum.dispatchEvent(new Event('change'));
+                await until(()=>retry(),'photos outage');
+                go('files',true);failList=false;await pollStatus();
+                await until(()=>FI.ready&&phoneOk(),'switch back to files');
+              }
+            }
+          } else if(scenario.startsWith('leave-')){
             const view=scenario==='leave-pending'?'files':scenario.slice(6);
             failList=true;go(view,true);
             await until(()=>retry(),'missing outage');
@@ -135,7 +211,9 @@ const { chromium } = require('playwright');
             const photosFirst=scenario==='same-photos';
             if(!photosFirst)go('files',true);
             paths=[];albums=[];
-            const gap={...status,browse_id:'',pin_set:false,device_serial:null,usb_state:'waiting_for_iphone'};
+            const usb=status.link==='usb';
+            const gap={...status,browse_id:'',pin_set:false,browse_reachable:false,
+              device_serial:usb?status.device_serial:null,usb_state:usb?'waiting_for_app':'waiting_for_iphone'};
             st=gap;
             await pollStatus();await pollStatus();
             expect(!phoneOk()&&!FI.ready&&!PH.items.length&&!retry(),'data retained during gap');
@@ -188,11 +266,14 @@ const { chromium } = require('playwright');
   }
   try {
     for(const link of ['wifi','usb']){
+      await run('IR-78-07',link,'stale');
+      for(const test of ['keys','switch','leave-denied'])await run(test==='keys'?'IR-78-03':'IR-78-T4',link,test);
       for(const view of ['photos','files'])await run('CG-78-01',link,'leave-'+view);
       await run('CG-78-01',link,'leave-pending');
       for(const test of ['same','same-photos','removed-album','device','grant','epoch','share','root','scope','denied'])await run('CG-78-02',link,test);
       await run('CG-78-03',link,'fallback');
     }
+    for(const test of ['empty','expired','photos','status'])await run('IR-78-06','wifi','fallback-'+test);
     assert.equal(failures.length,0,failures.join(', '));
   } finally {await browser.close()}
 })().catch(e=>{console.error(e.message);process.exitCode=1});

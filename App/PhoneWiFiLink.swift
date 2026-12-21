@@ -191,6 +191,9 @@ final class PhoneWiFiLink: @unchecked Sendable {
     }
 
     private func retireIdle() {
+        leaveReady?.cancel()
+        leaveReady = nil
+        pendingLeave = nil
         for id in Array(connections.keys) where !busy.contains(id) {
             connections[id]?.forEach { $0.stateUpdateHandler = nil; $0.cancel() }
             connections[id] = nil

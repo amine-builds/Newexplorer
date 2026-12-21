@@ -8,7 +8,11 @@ Builds 72–78 are development snapshots. The published prerelease is [2.0.71](h
 
 ### 2.0.78 (build 78)
 
-After the iPhone wakes, NewExplorer checks its local server and restores failed connections. Companion retries the current Photos or Files listing and checks access before showing Connected again. When the same authorized session returns, the main window can reopen the previous folder or album. The fallback window shows the Wi-Fi icon and PIN instructions on Wi-Fi. Recovery never repeats a file change. Paired device testing is pending.
+Local development candidate. Paired device testing is pending.
+
+- On wake, NewExplorer checks its local server and both USB browsing directions. Restoring a listener leaves accepted transfers in place. The iPhone can still request PC diagnostics over a working Wi-Fi link while its own server recovers.
+- Companion verifies access before showing Connected again. It retries the current Photos or Files listing and can reopen a folder or album for the same authorized session. F5 and Backspace respect the wait for recovery. Recovery never repeats a file change.
+- Disconnecting or revoking a phone clears its saved window PIN even if a second phone is attached. The fallback window shows the correct Wi-Fi icon and PIN instructions. Denying Photos access leaves Files available.
 
 ### 2.0.77 (build 77)
 

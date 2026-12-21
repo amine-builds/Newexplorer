@@ -1521,6 +1521,9 @@ async function listingRead(path, signal, timeout = 30000) {
     return await api(phone(path), { signal: signal ? AbortSignal.any([signal, deadline]) : deadline });
   } catch (e) {
     if (signal?.aborted) throw e;
+    // A wire conflict on a bound listing means the session changed. The
+    // separate folder-scope check runs after a successful response in fiLoad.
+    if (e.status === 409 && ST?.browse_id) throw new ApiError(0, "The iPhone session changed.");
     if (deadline.aborted || e instanceof TypeError || e instanceof SyntaxError)
       throw new ApiError(0, "The iPhone reply was interrupted.");
     throw e;
@@ -1926,7 +1929,7 @@ function fiRender(items, emptyText) {
   fiSelUI();
 }
 async function fiLoad(path, dir = 1, push = false, retryScope = null) {
-  if (!phoneLinked() || !FI.root) return;
+  if (!phoneLinked() || !FI.root || (retryScope === null && !phoneOk())) return;
   const root = FI.root, search = fiSearch.value;
   const scope = retryScope ?? (path === FI.path ? FI.scope : "");
   fiInvalidate(retryScope !== null);
@@ -2088,6 +2091,10 @@ fiList.addEventListener("contextmenu", e => {
 document.addEventListener("keydown", e => {
   if (!e.target.closest) return;
   if (cur !== "files" || e.target.closest("input,select,textarea") || !scrim.hidden || !viewer.hidden || menuEl) return;
+  if (!phoneOk()) {
+    if (e.key === "F5" || e.key === "Backspace") e.preventDefault();
+    return;
+  }
   const s = fiSelItems();
   if (e.key === "Delete" && s.length) { e.preventDefault(); fiDelete(s); }
   else if (e.key === "F2" && s.length === 1) { e.preventDefault(); fiRename($(".row.sel", fiList)); }

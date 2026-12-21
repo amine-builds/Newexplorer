@@ -1,3 +1,5 @@
+import Combine
+import CryptoKit
 import Foundation
 import XCTest
 @testable import Newexplorer
@@ -37,6 +39,89 @@ final class Build75LifecycleTests: XCTestCase {
         XCTAssertNil(listener.generation)
         let replacement = try USBHTTPListener(port: port) { fd in Darwin.close(fd) }
         replacement.stop()
+    }
+
+    func testRebindPublishesReadinessAndPreservesOutboundWiFi() async throws {
+        let bridge = USBBridgeService(wakeLock: wakeLock())
+        let settings = USBSettings.shared
+        let original = settings.wifiLink
+        settings.wifiLink = false
+        defer { bridge.stopAll(); settings.wifiLink = original }
+        try bridge.start(iphonePort: 0, reversePort: 0)
+        let port = bridge.iphonePort
+        let pin = bridge.pairingPin
+        let down = expectation(description: "lost the HTTP listener")
+        let up = expectation(description: "serving on the original port")
+        let observation = bridge.$isServing.dropFirst().prefix(2).sink { ready in
+            if ready { up.fulfill() } else { down.fulfill() }
+        }
+        defer { observation.cancel() }
+        bridge.receiveTransferStatusForTests(snapshot("copying"))
+        bridge.simulateStaleListenerForTests()
+        await fulfillment(of: [down], timeout: 5)
+        XCTAssertFalse(bridge.wifiLinkReady)
+        XCTAssertEqual(bridge.inboundWiFiState, .connecting)
+        XCTAssertTrue(bridge.wifiOutboundReady)
+        XCTAssertTrue(bridge.reverseReady)
+        await fulfillment(of: [up], timeout: 5)
+        XCTAssertTrue(bridge.isServing && bridge.wifiLinkReady)
+        XCTAssertTrue(bridge.holdsWakeToken)
+        XCTAssertEqual(bridge.iphonePort, port)
+        XCTAssertEqual(bridge.pairingPin, pin)
+        bridge.stopAll()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertFalse(bridge.isServing || bridge.reverseReady)
+    }
+
+    func testAuthenticatedResumableUploadCrossesAListenerRebind() async throws {
+        let bridge = USBBridgeService(wakeLock: wakeLock())
+        let settings = USBSettings.shared
+        let original = (settings.wifiLink, settings.shareAppFiles)
+        settings.wifiLink = false
+        settings.shareAppFiles = true
+        defer {
+            bridge.stopAll()
+            settings.wifiLink = original.0
+            settings.shareAppFiles = original.1
+        }
+        try bridge.start(iphonePort: 0, reversePort: 0)
+        let base = "http://127.0.0.1:\(bridge.iphonePort)/_nx_usb/upload/"
+        let pin = bridge.pairingPin
+        let name = "wake-\(UUID().uuidString).bin"
+        let file = Location.documents.appendingPathComponent(name)
+        let client = URLSession(configuration: .ephemeral)
+        defer { client.invalidateAndCancel() }
+        let bytes = Data("abcdef".utf8)
+        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+
+        @discardableResult
+        func call(_ method: String, _ route: String, _ code: Int, piece: Data? = nil,
+                  sha: String? = nil) async throws -> [String: Any] {
+            var request = URLRequest(url: try XCTUnwrap(URL(string: base + route)))
+            request.httpMethod = method
+            request.httpBody = piece
+            request.setValue(pin, forHTTPHeaderField: "X-NX-Pin")
+            if let sha { request.setValue(sha, forHTTPHeaderField: USBUploadDigest.header) }
+            let (data, response) = try await client.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, code)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+
+        let start = try await call("POST", "init?root=app_files&path=/\(name)&size=6", 201)
+        let id = try XCTUnwrap(start["id"] as? String)
+        try await call("PUT", "\(id)?offset=0", 200, piece: bytes.prefix(3))
+        let rebound = expectation(description: "listener restarted")
+        let observation = bridge.$isServing.dropFirst().filter { $0 }.prefix(1).sink { _ in rebound.fulfill() }
+        defer { observation.cancel() }
+        bridge.simulateStaleListenerForTests()
+        await fulfillment(of: [rebound], timeout: 5)
+        let status = try await call("GET", "\(id)/status", 200)
+        XCTAssertEqual(status["confirmed_bytes"] as? Int, 3)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        try await call("PUT", "\(id)?offset=3", 200, piece: bytes.suffix(3))
+        try await call("POST", "\(id)/commit", 201, sha: digest)
+        defer { try? FileManager.default.removeItem(at: file) }
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
     }
 
     func testWakeKeepsAuthenticatedServerSessionAndActiveCopy() async throws {

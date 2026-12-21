@@ -721,18 +721,23 @@ try { sessionStorage.removeItem('nx_usb_pin'); } catch (e) {}
 
 // After the Companion restarts (for example after an update) this page's session cookie is stale:
 // reload once to get a fresh one.
+let reloadRequested = false;
+function expiredSession(res) {
+  return res.status === 403 && res.headers.get('X-NX-UI-Session') === 'expired';
+}
 function reloadForNewSession() {
+  if (reloadRequested) return;
   try {
-    const last = Number(sessionStorage.getItem('nx_ui_reload') || 0);
-    if (Date.now() - last < 15000) return;
-    sessionStorage.setItem('nx_ui_reload', String(Date.now()));
-  } catch (e) {}
+    if (sessionStorage.getItem('nx_ui_reload') === 'pending') return;
+    sessionStorage.setItem('nx_ui_reload', 'pending');
+  } catch (e) { return; }
+  reloadRequested = true;
   location.reload();
 }
 
 async function uiFetch(url, opts = {}) {
   const res = await fetch(url, opts);
-  if (res.status === 403) reloadForNewSession();
+  if (expiredSession(res)) reloadForNewSession();
   return res;
 }
 function toast(msg, ms = 3200) {
@@ -787,19 +792,22 @@ function unavailable() {
 }
 async function listing(path) {
   const gen = readGeneration, id = state.status?.browse_id;
+  if (!id) return null;
   try {
-    const res = await fetch('/api/iphone' + path, {
-      headers: id ? {'X-NX-Browse': id} : {}, cache: 'no-store', signal: AbortSignal.timeout(30000)
+    const res = await uiFetch('/api/iphone' + path, {
+      headers: {'X-NX-Browse': id}, cache: 'no-store', signal: AbortSignal.timeout(30000)
     });
     if (gen !== readGeneration) return null;
+    if (expiredSession(res)) { unavailable(); return null; }
     if (res.status === 401 || (res.status === 403 && path === '/_nx_usb/roots')) {
       rejected = id; state.unlocked = false; outage = false; readGeneration++;
       updateHeaderStatus(state.status); renderVisibility();
       return null;
     }
+    if (res.status === 409) { unavailable(); return {ok:false, status:res.status, data:null}; }
     if ([408,502,503,504].includes(res.status)) { unavailable(); return null; }
     const data = res.ok ? await res.json() : null;
-    return gen === readGeneration ? {ok:res.ok, data} : null;
+    return gen === readGeneration ? {ok:res.ok, status:res.status, data} : null;
   } catch (e) {
     if (gen === readGeneration) unavailable();
     return null;
@@ -815,9 +823,9 @@ async function pollStatus() {
     const changed = state.status?.browse_id !== st.browse_id;
     state.status = st;
     if (changed && st.browse_id && st.browse_id !== rejected) rejected = null;
-    if (changed || st.usb_state !== 'connected' || !st.pin_set || st.browse_reachable === false) {
+    if (changed || st.usb_state !== 'connected' || !st.pin_set || !st.browse_id || st.browse_reachable === false) {
       state.unlocked = false; readGeneration++;
-      outage = st.usb_state === 'connected' && st.browse_reachable === false;
+      outage = st.usb_state === 'connected' && (st.browse_reachable === false || (st.pin_set && !st.browse_id));
       if (changed) {
         state.activeAlbum = 'all'; state.filePath = '/';
         state.photos = []; state.files = []; state.selectedPhotos.clear(); state.selectedFiles.clear();
@@ -830,7 +838,7 @@ async function pollStatus() {
     updateSettingsCard(st);
     renderVisibility();
     if (st.usb_state === 'connected' && st.browse_reachable !== false && st.pin_set && !state.unlocked &&
-        (!rejected || rejected !== st.browse_id) && !document.hidden && Date.now() >= nextRead) {
+        st.browse_id && rejected !== st.browse_id && !document.hidden && Date.now() >= nextRead) {
       await openUnlocked(true);
       if (state.unlocked) { outage = false; retryDelay = 2000; nextRead = 0; }
       updateHeaderStatus(st);
@@ -980,8 +988,10 @@ async function tryUnlock(pin, silent = false) {
 async function openUnlocked(silent = false) {
   try {
     const res = await listing('/_nx_usb/roots');
-    if (!res) return;
+    if (!res || res.status === 409) return;
     if (!res.ok) throw new Error('HTTP ' + res.status);
+    // Only a verified listing ends an expiry episode, even across page loads.
+    if (!reloadRequested) { try { sessionStorage.removeItem('nx_ui_reload'); } catch (e) {} }
     const data = res.data;
     state.roots = data.roots || [];
     state.unlocked = true;
@@ -998,7 +1008,7 @@ async function openUnlocked(silent = false) {
       await loadFiles('/');
     }
   } catch (e) {
-    state.unlocked = false;
+    unavailable();
     if (!silent) $('pinError').textContent = 'Wrong PIN or iPhone disconnected.';
     renderVisibility();
   }

@@ -986,8 +986,8 @@ struct ExplorerView: View {
             if case let .webdav(session, _) = pane.location, session.capabilities.isCompanion { sessions.append(session) }
         }
         let bridge = usbBridge
-        let usb: (() async throws -> WebDAVSession)? = bridge.connectedPeer != nil ? { try await bridge.makeUSBWebDAVSession() } : nil
-        let wifi: (() async throws -> WebDAVSession)? = bridge.wifiLinkReady ? { try await bridge.makeWiFiLinkWebDAVSession() } : nil
+        let usb: (() async throws -> WebDAVSession)? = bridge.usbOutboundReady ? { try await bridge.makeUSBWebDAVSession() } : nil
+        let wifi: (() async throws -> WebDAVSession)? = bridge.wifiOutboundReady ? { try await bridge.makeWiFiLinkWebDAVSession() } : nil
         return await NXPhoneTesting.findTarget(usb: usb, wifiLink: wifi, panes: sessions)
     }
 
@@ -1003,10 +1003,10 @@ struct ExplorerView: View {
         // The USB cable first, since it is the steadier route.
         sessions = sessions.filter { WebDAVSession.isLoopbackHost($0.baseURL.host) }
             + sessions.filter { !WebDAVSession.isLoopbackHost($0.baseURL.host) }
-        let browsing = usbBridge.lastActivity.map { Date().timeIntervalSince($0) < 8 } ?? false
+        let browsing = usbBridge.isServing && (usbBridge.lastActivity.map { Date().timeIntervalSince($0) < 8 } ?? false)
         let routes = connectionRoutes()
-        let usbConnected = usbBridge.connectedPeer != nil
-        let wifiLink = usbBridge.wifiLinkReady
+        let usbConnected = usbBridge.usbOutboundReady
+        let wifiLink = usbBridge.wifiOutboundReady
         NXDiagnostics.shared.event("export_requested", item: routes.count)
         Task {
             var companion = sessions.first
@@ -1052,7 +1052,7 @@ struct ExplorerView: View {
 
     private func connectionRoutes() -> [ConnectionRoute] {
         let panes: [Pane] = [first, second] + tabs.entries.map(\.pane)
-        return ConnectionIndicator.routes(usbConnected: usbBridge.connectedPeer != nil,
+        return ConnectionIndicator.routes(usbConnected: usbBridge.usbLinkReady,
                                           wifiLinkReady: usbBridge.wifiLinkReady,
                                           paneRoutes: panes.map { ConnectionIndicator.route(for: $0.location) })
     }
@@ -1080,9 +1080,9 @@ struct ExplorerView: View {
                     // Build 74: five states: not connected, USB, Wi-Fi through Companion, SMB, SFTP over SSH.
                     // Build 76 (NX076-08): a button; a tap shows the details, with PC Connection for Companion.
                     TimelineView(.periodic(from: .now, by: 3)) { context in
-                        let browsing = usbBridge.lastActivity.map { context.date.timeIntervalSince($0) < 8 } ?? false
+                        let browsing = usbBridge.isServing && (usbBridge.lastActivity.map { context.date.timeIntervalSince($0) < 8 } ?? false)
                         ConnectionIndicatorButton(routes: connectionRoutes(), pcBrowsing: browsing,
-                                                  usbPeer: usbBridge.connectedPeer?.pcName, wifiPC: usbBridge.wifiLinkPCName,
+                                                  usbPeer: usbBridge.usbLinkReady ? usbBridge.connectedPeer?.pcName : nil, wifiPC: usbBridge.wifiLinkPCName,
                                                   cableOnly: cableInWithoutCompanion(), panePeers: connectionPanePeers(),
                                                   openPCConnection: { showingUSB = true })
                     }

@@ -100,8 +100,11 @@ struct Inner {
     cut_busy: Vec<u64>,
 }
 
+type OnCut = Box<dyn Fn(&str) + Send + Sync>;
+
 #[derive(Default)]
 pub struct PhoneTunnels {
+    on_cut: Mutex<Option<OnCut>>,
     inner: Mutex<Inner>,
     /// Signalled whenever the iPhone sends a new waiting connection.
     arrived: Condvar,
@@ -336,6 +339,10 @@ impl PhoneTunnels {
         self.trust().turned_away(phone_id)
     }
 
+    pub fn on_cut(&self, callback: OnCut) {
+        *self.on_cut.lock().unwrap() = Some(callback);
+    }
+
     /// Ends this iPhone's Wi-Fi connections, so nothing more goes through them.
     /// Build 76 review (B76-11): the ones passing bytes end too, and the iPhone no longer shows as
     /// connected (no 12 s grace, no wait for its next connection).
@@ -366,6 +373,10 @@ impl PhoneTunnels {
         inner.cut_busy.extend(ended);
         drop(inner);
         self.arrived.notify_all();
+        // Notify the window for withdrawals initiated at either end, never a transport drop.
+        if let Some(notify) = self.on_cut.lock().unwrap().as_ref() {
+            notify(phone_id);
+        }
     }
 
     /// B76-11: a connection starts passing bytes (`sock` is a copy of this side's end).

@@ -164,6 +164,88 @@ final class Build50Tests: XCTestCase {
         link.stop()
     }
 
+    func testSilentTunnelOpenExpiresAndRenewsItsLane() throws {
+        let lock = NSLock()
+        let connections = Box<[NWConnection]>([])
+        let parked = expectation(description: "a replacement lane is ready")
+        parked.assertForOverFulfill = false
+        let pc = try LoopbackListener { conn in
+            receive(conn, until: Data("\r\n\r\n".utf8)) { _ in
+                let first = lock.withLock {
+                    connections.value.append(conn)
+                    return connections.value.count == 1
+                }
+                // Retain the first TCP connection but never finish its handshake.
+                guard !first else { return }
+                conn.send(content: Data("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".utf8),
+                          completion: .contentProcessed { _ in })
+            }
+        }
+        try pc.start()
+        var target = PhoneWiFiLinkTarget(host: "127.0.0.1", port: pc.port, token: "TOKEN-1",
+                                         pinnedSHA256: "", pcName: "TEST-PC")
+        target.plainLoopbackForTests = true
+        let started = ProcessInfo.processInfo.systemUptime
+        let link = PhoneWiFiLink(target: target, identity: identity, localPort: 9, slots: 1) { state in
+            if case .ready = state { parked.fulfill() }
+        }
+        defer {
+            link.stop()
+            lock.withLock { connections.value }.forEach { $0.cancel() }
+        }
+        link.start()
+        wait(for: [parked], timeout: 22)
+        XCTAssertGreaterThanOrEqual(ProcessInfo.processInfo.systemUptime - started, 12)
+        XCTAssertEqual(lock.withLock { connections.value.count }, 2)
+        XCTAssertEqual(link.waitingCount(), 1)
+        withExtendedLifetime(pc) {}
+    }
+
+    func testUnavailableLocalListenerNeverAcknowledgesATunnel() throws {
+        for failsAfterDial in [false, true] {
+            let rejected = expectation(description: "PC receives N instead of K")
+            let localFailure = expectation(description: "only a failed dial triggers the local check")
+            localFailure.isInverted = !failsAfterDial
+            let local = try LoopbackListener { conn in conn.cancel() }
+            try local.start()
+            let lock = NSLock()
+            let used = Box(false)
+            let pc = try LoopbackListener { conn in
+                receive(conn, until: Data("\r\n\r\n".utf8)) { _ in
+                    let first = lock.withLock {
+                        defer { used.value = true }
+                        return !used.value
+                    }
+                    conn.send(content: Data("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".utf8),
+                              completion: .contentProcessed { _ in })
+                    guard first else { return }
+                    conn.send(content: Data("G".utf8), completion: .contentProcessed { _ in })
+                    receive(conn, until: Data("N".utf8)) { reply in
+                        XCTAssertEqual(reply.first, UInt8(ascii: "N"))
+                        rejected.fulfill()
+                    }
+                }
+            }
+            try pc.start()
+            var target = PhoneWiFiLinkTarget(host: "127.0.0.1", port: pc.port, token: "TOKEN-1",
+                                             pinnedSHA256: "", pcName: "TEST-PC")
+            target.plainLoopbackForTests = true
+            let checked = Box(false)
+            let link = PhoneWiFiLink(target: target, identity: identity, localPort: local.port, slots: 1,
+                                     canServe: {
+                lock.withLock {
+                    defer { checked.value = true }
+                    return failsAfterDial && !checked.value
+                }
+            }, onLocalFailure: { localFailure.fulfill() }) { _ in }
+            defer { link.stop() }
+            link.start()
+            wait(for: [rejected], timeout: 8)
+            wait(for: [localFailure], timeout: failsAfterDial ? 2 : 0.2)
+            withExtendedLifetime((pc, local)) {}
+        }
+    }
+
     /// Build 75 (NX075-08, F-14): in the background with nothing to send, no connection waits at the PC and
     /// none is opened again; back in the app, every lane opens again.
     func testAPausedLinkClosesItsWaitingConnectionsAndOpensThemAgainOnResume() throws {

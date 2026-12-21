@@ -450,8 +450,16 @@ struct USBPeerInfo: Sendable, Equatable {
 private final class USBReverseTunnel: @unchecked Sendable {
     private let condition = NSCondition()
     private var running = false
-    private var reverseExitSem: DispatchSemaphore?
-    private var proxyExitSem: DispatchSemaphore?
+    private var reverse: USBHTTPListener?
+    private var proxy: USBHTTPListener?
+    private let onChange: @Sendable () -> Void
+
+    var listening: Bool { reverse?.generation != nil && proxy?.generation != nil }
+
+    func checkListeners() {
+        reverse?.checkSocket()
+        proxy?.checkSocket()
+    }
     private var idlePool: [Int32] = []
     private var activeFDs: Set<Int32> = []
     private var peerInfo: USBPeerInfo?
@@ -460,40 +468,29 @@ private final class USBReverseTunnel: @unchecked Sendable {
     private(set) var reversePort: UInt16 = 0
     private(set) var localProxyPort: UInt16 = 0
 
-    init(onPeerChange: @escaping @Sendable (USBPeerInfo?, Int) -> Void) {
+    init(onChange: @escaping @Sendable () -> Void = {},
+         onPeerChange: @escaping @Sendable (USBPeerInfo?, Int) -> Void) {
+        self.onChange = onChange
         self.onPeerChange = onPeerChange
     }
 
     func start(reversePort requestedPort: UInt16) throws {
-        let (revFD, revPort) = try LoopbackSocket.bindAndListen(port: requestedPort)
+        condition.withLock { running = true }
         do {
-            let (prxFD, prxPort) = try LoopbackSocket.bindAndListen(port: 0)
-            let revSem = DispatchSemaphore(value: 0)
-            let prxSem = DispatchSemaphore(value: 0)
-            condition.lock()
-            running = true
-            reverseExitSem = revSem
-            proxyExitSem = prxSem
-            reversePort = revPort
-            localProxyPort = prxPort
-            condition.unlock()
-
-            Thread.detachNewThread { [weak self] in
-                defer {
-                    Darwin.close(revFD)
-                    revSem.signal()
-                }
-                self?.acceptReverseLoop(listenFD: revFD)
+            let rev = try USBHTTPListener(port: requestedPort, role: .reverse, onChange: onChange) { [weak self] fd in
+                guard let self else { Darwin.close(fd); return }
+                self.handleIncomingReverse(fd)
             }
-            Thread.detachNewThread { [weak self] in
-                defer {
-                    Darwin.close(prxFD)
-                    prxSem.signal()
-                }
-                self?.acceptLocalProxyLoop(listenFD: prxFD)
+            reverse = rev
+            reversePort = rev.port
+            let prx = try USBHTTPListener(port: 0, role: .proxy, onChange: onChange) { [weak self] fd in
+                guard let self else { Darwin.close(fd); return }
+                self.handleLocalProxy(fd)
             }
+            proxy = prx
+            localProxyPort = prx.port
         } catch {
-            Darwin.close(revFD)
+            stop()
             throw error
         }
     }
@@ -521,10 +518,6 @@ private final class USBReverseTunnel: @unchecked Sendable {
     func stop() {
         condition.lock()
         running = false
-        let revSem = reverseExitSem
-        let prxSem = proxyExitSem
-        reverseExitSem = nil
-        proxyExitSem = nil
         let pooled = idlePool
         idlePool.removeAll()
         let active = Array(activeFDs)
@@ -534,49 +527,9 @@ private final class USBReverseTunnel: @unchecked Sendable {
 
         for fd in active { Darwin.shutdown(fd, SHUT_RDWR) }
         for fd in pooled { Darwin.close(fd) }
-        _ = revSem?.wait(timeout: .now() + 0.5)
-        _ = prxSem?.wait(timeout: .now() + 0.5)
+        reverse?.stop()
+        proxy?.stop()
         onPeerChange(nil, 0)
-    }
-
-    private func isRunning() -> Bool {
-        condition.lock()
-        let r = running
-        condition.unlock()
-        return r
-    }
-
-    private func acceptReverseLoop(listenFD: Int32) {
-        while isRunning() {
-            var pfd = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
-            let rc = Darwin.poll(&pfd, 1, 25)
-            if rc == 0 { continue }
-            if rc < 0 {
-                if errno == EINTR { continue }
-                break
-            }
-            if (pfd.revents & Int16(POLLNVAL | POLLERR)) != 0 { break }
-            if (pfd.revents & Int16(POLLIN)) == 0 { continue }
-
-            var addr = sockaddr_in()
-            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let client = withUnsafeMutablePointer(to: &addr) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    Darwin.accept(listenFD, sa, &len)
-                }
-            }
-            if client < 0 {
-                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
-                break
-            }
-            Thread.detachNewThread { [weak self] in
-                guard let self else {
-                    Darwin.close(client)
-                    return
-                }
-                self.handleIncomingReverse(client)
-            }
-        }
     }
 
     private func handleIncomingReverse(_ fd: Int32) {
@@ -687,59 +640,30 @@ private final class USBReverseTunnel: @unchecked Sendable {
         }
     }
 
-    private func acceptLocalProxyLoop(listenFD: Int32) {
-        while isRunning() {
-            var pfd = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
-            let rc = Darwin.poll(&pfd, 1, 25)
-            if rc == 0 { continue }
-            if rc < 0 {
-                if errno == EINTR { continue }
-                break
-            }
-            if (pfd.revents & Int16(POLLNVAL | POLLERR)) != 0 { break }
-            if (pfd.revents & Int16(POLLIN)) == 0 { continue }
+    private func handleLocalProxy(_ localClient: Int32) {
+        LoopbackSocket.configureAccepted(localClient, timeoutSeconds: 300)
+        guard let usbFD = self.popReverseConnection(waitSeconds: 8.0) else {
+            Darwin.close(localClient)
+            return
+        }
+        LoopbackSocket.configureAccepted(usbFD, timeoutSeconds: 300)
+        self.condition.lock()
+        if !self.running {
+            self.condition.unlock()
+            Darwin.close(localClient)
+            Darwin.close(usbFD)
+            return
+        }
+        self.activeFDs.insert(localClient)
+        self.activeFDs.insert(usbFD)
+        self.condition.unlock()
 
-            var addr = sockaddr_in()
-            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let localClient = withUnsafeMutablePointer(to: &addr) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    Darwin.accept(listenFD, sa, &len)
-                }
-            }
-            if localClient < 0 {
-                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
-                break
-            }
-            Thread.detachNewThread { [weak self] in
-                guard let self else {
-                    Darwin.close(localClient)
-                    return
-                }
-                LoopbackSocket.configureAccepted(localClient, timeoutSeconds: 300)
-                guard let usbFD = self.popReverseConnection(waitSeconds: 8.0) else {
-                    Darwin.close(localClient)
-                    return
-                }
-                LoopbackSocket.configureAccepted(usbFD, timeoutSeconds: 300)
-                self.condition.lock()
-                if !self.running {
-                    self.condition.unlock()
-                    Darwin.close(localClient)
-                    Darwin.close(usbFD)
-                    return
-                }
-                self.activeFDs.insert(localClient)
-                self.activeFDs.insert(usbFD)
-                self.condition.unlock()
-
-                LoopbackSocket.spliceBidirectional(localClient, usbFD) { [weak self] in
-                    guard let self else { return }
-                    self.condition.lock()
-                    self.activeFDs.remove(localClient)
-                    self.activeFDs.remove(usbFD)
-                    self.condition.unlock()
-                }
-            }
+        LoopbackSocket.spliceBidirectional(localClient, usbFD) { [weak self] in
+            guard let self else { return }
+            self.condition.lock()
+            self.activeFDs.remove(localClient)
+            self.activeFDs.remove(usbFD)
+            self.condition.unlock()
         }
     }
 }
@@ -1058,17 +982,25 @@ final class USBHTTPListener: @unchecked Sendable {
     private var running = true
     private var serial = 1
     private var listening = true
-    private var checking = false
+    private var checking: Int?
+    private var checkRequested = false
+    // Diagnostic role codes. Interruptions add the reason in the units digit.
+    enum Role: Int { case http, reverse, proxy }
+    private let role: Role
+    private let onChange: @Sendable () -> Void
     private let serve: @Sendable (Int32) -> Void
 
     var generation: Int? { lock.withLock { running && listening ? serial : nil } }
 
-    init(port: UInt16, serve: @escaping @Sendable (Int32) -> Void) throws {
+    init(port: UInt16, role: Role = .http, onChange: @escaping @Sendable () -> Void = {},
+         serve: @escaping @Sendable (Int32) -> Void) throws {
+        self.role = role
+        self.onChange = onChange
         let socket = try LoopbackSocket.bindAndListen(port: port)
         self.port = socket.actualPort
         self.serve = serve
         Thread.detachNewThread { [self] in supervise(socket.fd) }
-        NXDiagnostics.shared.event("listener_started")
+        NXDiagnostics.shared.event("listener_started", code: role.rawValue)
     }
 
     func stop() {
@@ -1082,8 +1014,8 @@ final class USBHTTPListener: @unchecked Sendable {
     /// path once, without credentials, caching, a shared cookie jar or a main-thread wait.
     func check(epoch: String) {
         let ticket = lock.withLock { () -> Int? in
-            guard running, listening, !checking else { return nil }
-            checking = true
+            guard running, listening, checking != serial else { return nil }
+            checking = serial
             return serial
         }
         guard let ticket else { return }
@@ -1095,7 +1027,11 @@ final class USBHTTPListener: @unchecked Sendable {
             guard let self else { return }
             let body = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
             let ok = (response as? HTTPURLResponse)?.statusCode == 200 && body?["server_epoch"] as? String == epoch
-            self.lock.withLock { self.checking = false }
+            guard self.lock.withLock({
+                guard self.checking == ticket else { return false }
+                self.checking = nil
+                return self.running && self.listening && self.serial == ticket
+            }) else { return }
             if ok { NXDiagnostics.shared.event("listener_probe_ok") }
             else { self.invalidate(ticket) }
         }.resume()
@@ -1103,10 +1039,14 @@ final class USBHTTPListener: @unchecked Sendable {
     }
 
     func invalidate(_ ticket: Int) {
-        lock.withLock {
-            guard running, listening, ticket == serial else { return }
+        let changed = lock.withLock {
+            guard running, listening, ticket == serial else { return false }
             listening = false
-            NXDiagnostics.shared.event("listener_probe_failed")
+            return true
+        }
+        if changed {
+            onChange()
+            NXDiagnostics.shared.event("listener_probe_failed", code: role.rawValue)
         }
     }
 
@@ -1115,28 +1055,78 @@ final class USBHTTPListener: @unchecked Sendable {
         var fd = initial
         while true {
             let reason = acceptLoop(fd)
-            lock.withLock { listening = false }
+            let changed = lock.withLock {
+                let wasListening = listening
+                listening = false
+                checkRequested = false
+                return wasListening && running
+            }
+            if changed { onChange() }
             Darwin.close(fd)
             guard lock.withLock({ running }) else { return }
-            NXDiagnostics.shared.event("listener_interrupted", code: reason)
+            NXDiagnostics.shared.event("listener_interrupted", code: 10 * role.rawValue + reason)
             var delay = 0.1
             repeat {
                 if stopped.wait(timeout: .now() + delay) == .success { return }
                 do {
                     fd = try LoopbackSocket.bindAndListen(port: port).fd
                     lock.withLock { serial &+= 1; listening = true }
-                    NXDiagnostics.shared.event("listener_restored")
+                    onChange()
+                    NXDiagnostics.shared.event("listener_restored", code: role.rawValue)
                     break
                 } catch {
-                    if delay == 0.1 { NXDiagnostics.shared.event("listener_bind_failed") }
+                    if delay == 0.1 { NXDiagnostics.shared.event("listener_bind_failed", code: role.rawValue) }
                     delay = min(5, delay * 2)
                 }
             } while true
         }
     }
 
+    /// Only the accept thread owns the probe descriptor. Match its exact
+    /// loopback endpoint before dispatch so no probe consumes a standby stream.
+    func checkSocket() {
+        lock.withLock { if running && listening { checkRequested = true } }
+    }
+
+    private struct Probe {
+        let fd: Int32
+        let source: sockaddr_in
+        let deadline = DispatchTime.now() + 2
+
+        init?(port: UInt16) {
+            let client = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            guard client >= 0 else { return nil }
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_addr = in_addr(s_addr: UInt32(INADDR_LOOPBACK).bigEndian)
+            addr.sin_port = port.bigEndian
+            var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let ok = withUnsafeMutablePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    guard fcntl(client, F_SETFL, O_NONBLOCK) == 0,
+                          Darwin.connect(client, sa, size) == 0 || errno == EINPROGRESS else { return false }
+                    return Darwin.getsockname(client, sa, &size) == 0
+                }
+            }
+            guard ok else { Darwin.close(client); return nil }
+            fd = client
+            source = addr
+        }
+    }
+
     private func acceptLoop(_ fd: Int32) -> Int {
+        var probe: Probe?
+        defer { if let probe { Darwin.close(probe.fd) } }
         while generation != nil {
+            if role != .http, probe == nil, lock.withLock({
+                defer { checkRequested = false }
+                return checkRequested
+            }) {
+                guard let attempt = Probe(port: port) else { return 4 }
+                probe = attempt
+            }
+            if let probe, DispatchTime.now() >= probe.deadline { return 5 }
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             let rc = Darwin.poll(&pfd, 1, 25)
             if rc == 0 { continue }
@@ -1146,10 +1136,22 @@ final class USBHTTPListener: @unchecked Sendable {
             }
             if (pfd.revents & Int16(POLLNVAL | POLLERR | POLLHUP)) != 0 { return 2 }
             if (pfd.revents & Int16(POLLIN)) == 0 { continue }
-            let client = Darwin.accept(fd, nil, nil)
+            var peer = sockaddr_in()
+            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let client = withUnsafeMutablePointer(to: &peer) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.accept(fd, $0, &length) }
+            }
             if client < 0 {
                 if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED { continue }
                 return 3
+            }
+            if let pending = probe, pending.source.sin_port == peer.sin_port,
+               pending.source.sin_addr.s_addr == peer.sin_addr.s_addr {
+                Darwin.close(client)
+                Darwin.close(pending.fd)
+                probe = nil
+                NXDiagnostics.shared.event("listener_probe_ok", code: role.rawValue)
+                continue
             }
             Thread.detachNewThread { [serve] in serve(client) }
         }
@@ -1231,8 +1233,8 @@ private final class USBHTTPServer: @unchecked Sendable {
         return ok
     }
 
-    func start(port requestedPort: UInt16) throws {
-        listener = try USBHTTPListener(port: requestedPort) { [weak self] client in
+    func start(port requestedPort: UInt16, onChange: @escaping @Sendable () -> Void) throws {
+        listener = try USBHTTPListener(port: requestedPort, onChange: onChange) { [weak self] client in
             LoopbackSocket.configureAccepted(client, timeoutSeconds: 180)
             self?.handleClient(client)
             LoopbackSocket.gracefulClose(client)
@@ -1245,7 +1247,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         for session in resumable.drainAll() { finishResumable(session, success: false) }
     }
 
-    func checkListener() { listener?.check(epoch: serverEpoch) }
+    func checkListener(expected: String? = nil) { listener?.check(epoch: expected ?? serverEpoch) }
 
     private func handleClient(_ fd: Int32) {
         guard let req = readRequestHeader(fd: fd) else { return }
@@ -3324,12 +3326,19 @@ final class USBBridgeService: ObservableObject {
             }
         })
         do {
-            try http.start(port: reqIPhone)
+            try http.start(port: reqIPhone) { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.httpGeneration == gen else { return }
+                    // Sample again on the main actor, even if callbacks arrived out of order.
+                    self.isServing = self.httpServer?.listening == true
+                }
+            }
         } catch {
             lastError = error.localizedDescription
             throw error
         }
         httpServer = http
+        isServing = http.listening
         pairingPin = pin
         pinRotatedAfterWrongTries = false
         iphonePort = http.port
@@ -3343,6 +3352,7 @@ final class USBBridgeService: ObservableObject {
         httpGeneration &+= 1
         httpServer?.stop()
         httpServer = nil
+        isServing = false
         iphonePort = 0
         pinRotatedAfterWrongTries = false
         pcTransferExpiry?.cancel()
@@ -3361,7 +3371,12 @@ final class USBBridgeService: ObservableObject {
         let hadServer = httpServer != nil
         try ensureHTTPServer(port: reqIPhone)
 
-        let rev = USBReverseTunnel { [weak self] peer, count in
+        let rev = USBReverseTunnel(onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == gen else { return }
+                self.reverseReady = self.reverseTunnel?.listening == true
+            }
+        }) { [weak self] peer, count in
             Task { @MainActor [weak self] in
                 guard let self, self.generation == gen else { return }
                 let changed = self.connectedPeer != peer
@@ -3384,6 +3399,7 @@ final class USBBridgeService: ObservableObject {
         }
 
         reverseTunnel = rev
+        reverseReady = rev.listening
         Self.liveTunnel.lock.withLock { Self.liveTunnel.tunnel = rev }
         reversePort = rev.reversePort
         localProxyPort = rev.localProxyPort
@@ -3460,7 +3476,14 @@ final class USBBridgeService: ObservableObject {
         let woke = inBackground
         inBackground = false
         httpServer?.checkListener()
+        reverseTunnel?.checkListeners()
         wifiLink?.resume(refreshIdle: woke)
+    }
+
+    /// Exercise the real probe and its published transitions without opening a LAN connection.
+    func simulateStaleListenerForTests() {
+        wifiLinkState = .ready(1)
+        httpServer?.checkListener(expected: "obsolete")
     }
 
     /// Build 75 (NX075-08): for tests, the number of wake tokens this service holds.
@@ -3506,9 +3529,9 @@ final class USBBridgeService: ObservableObject {
     /// The Wi-Fi link is running (the switch is on and a PC is chosen).
     var wifiLinkActive: Bool { wifiLink != nil }
 
-    /// The Wi-Fi link is connected to the PC.
-    var wifiLinkReady: Bool {
-        if case .ready = wifiLinkState { return isServing }
+    // Outbound WebDAV does not use this iPhone's HTTP listener.
+    var wifiOutboundReady: Bool {
+        if case .ready = wifiLinkState { return true }
         return false
     }
 
@@ -3516,7 +3539,14 @@ final class USBBridgeService: ObservableObject {
     var pcLinkIsWiFiOnly: Bool { connectedPeer == nil && wifiLinkActive }
 
     /// The PC can reach this iPhone (over the cable, Wi-Fi or both), so the pairing PIN matters.
-    var isServing: Bool { httpServer?.listening == true }
+    @Published private(set) var isServing = false
+    @Published private(set) var reverseReady = false
+    var inboundWiFiState: PhoneWiFiLinkState {
+        wifiOutboundReady && !isServing ? .connecting : wifiLinkState
+    }
+    var wifiLinkReady: Bool { wifiOutboundReady && isServing }
+    var usbOutboundReady: Bool { connectedPeer != nil && reverseReady }
+    var usbLinkReady: Bool { usbOutboundReady && isServing }
 
     /// Stops USB Cable Mode. The Wi-Fi link keeps running if its switch is on.
     func stop() {
@@ -3524,6 +3554,7 @@ final class USBBridgeService: ObservableObject {
         Self.liveTunnel.lock.withLock { Self.liveTunnel.tunnel = nil }
         reverseTunnel?.stop()
         reverseTunnel = nil
+        reverseReady = false
         isRunning = false
         reversePort = 0
         localProxyPort = 0
@@ -3559,7 +3590,7 @@ final class USBBridgeService: ObservableObject {
         guard isRunning, localProxyPort > 0 else {
             throw ExplorerError("Start USB Cable Mode first.")
         }
-        guard let peer = connectedPeer else {
+        guard reverseReady, let peer = connectedPeer else {
             throw ExplorerError("Waiting for NewExplorer Companion on your Windows PC over USB.")
         }
         return try await WebDAVSession.connect(
@@ -3572,7 +3603,7 @@ final class USBBridgeService: ObservableObject {
     /// Build 75 (B74-7): a session to the PC the Wi-Fi link goes to, so a diagnostics report shared with
     /// no PC pane open and no cable still holds the PC's sanitized log. Same pinned certificate as the link.
     func makeWiFiLinkWebDAVSession() async throws -> WebDAVSession {
-        guard wifiLinkReady else { throw ExplorerError("The Wi-Fi link to the PC is not connected.") }
+        guard wifiOutboundReady else { throw ExplorerError("The Wi-Fi link to the PC is not connected.") }
         let candidates = wifiLinkCandidates
         guard let server = candidates.first(where: { $0.id == USBSettings.shared.wifiLinkServerID }) ?? candidates.first,
               let auth = SavedWebDAVServers.shared.auth(for: server) else {
@@ -3584,7 +3615,7 @@ final class USBBridgeService: ObservableObject {
 
     /// Asks the PC Companion at the other end of the cable for its version.
     func refreshPeerCompanion() async {
-        guard connectedPeer != nil else { return }
+        guard usbOutboundReady else { return }
         guard let session = try? await makeUSBWebDAVSession() else { return }
         peerCompanionVersion = session.capabilities.companionVersion
         peerCanSelfUpdate = session.capabilities.supportsSelfUpdate
@@ -3600,7 +3631,7 @@ final class USBBridgeService: ObservableObject {
     /// it, else over Wi-Fi with its saved token and certificate. Nil when it can't be reached now.
     func trustSession(for fingerprint: String) async -> WebDAVSession? {
         // B76-03: pairing calls use the PC's shared password, which works even when a grant was revoked.
-        if connectedPeer != nil, let usb = await Self.connectWithin(Self.trustConnectSeconds, { try await self.makeUSBWebDAVSession(pairing: true) }) {
+        if usbOutboundReady, let usb = await Self.connectWithin(Self.trustConnectSeconds, { try await self.makeUSBWebDAVSession(pairing: true) }) {
             if CompanionPeer.same(usb.capabilities.peerID, pinned: fingerprint) { return usb }
             usb.disconnect()
         }
@@ -4038,7 +4069,7 @@ struct USBModeSheet: View {
                 }
                 if bridge.isRunning {
                     Section("Browse the PC on this iPhone") {
-                        if let peer = bridge.connectedPeer {
+                        if bridge.usbOutboundReady, let peer = bridge.connectedPeer {
                             HStack {
                                 Label("\(peer.pcName) ready over USB", systemImage: "laptopcomputer")
                                     .foregroundStyle(.green)
@@ -4325,7 +4356,7 @@ struct USBModeSheet: View {
 
     private func trustCaption(for server: SavedWebDAVServer) -> String {
         PCTrustCaption.text(record: trusted.record(for: server), pcName: server.title,
-                            onWiFi: WiFiStatus.shared.isOnWiFi, linkPC: isLinkPC(server), linkState: bridge.wifiLinkState)
+                            onWiFi: WiFiStatus.shared.isOnWiFi, linkPC: isLinkPC(server), linkState: bridge.inboundWiFiState)
     }
 
     private var wifiLinkFailed: Bool {
@@ -4336,7 +4367,7 @@ struct USBModeSheet: View {
     private var wifiReady: Bool { bridge.wifiLinkReady }
 
     private var statusHeadline: String {
-        USBBridgeStatusText.headline(usbPeer: bridge.connectedPeer?.pcName,
+        USBBridgeStatusText.headline(usbPeer: bridge.usbLinkReady ? bridge.connectedPeer?.pcName : nil,
                                      usbOn: bridge.isRunning,
                                      wifiOn: bridge.wifiLinkActive,
                                      wifiReady: wifiReady,
@@ -4344,7 +4375,11 @@ struct USBModeSheet: View {
     }
 
     private var statusSubtitle: String {
-        if bridge.connectedPeer != nil {
+        if (bridge.isRunning && (!bridge.isServing || !bridge.reverseReady)) ||
+            (bridge.wifiLinkActive && !bridge.isServing) {
+            return "Reconnecting to Companion…"
+        }
+        if bridge.usbLinkReady {
             return "Wired USB-C active · Wi-Fi not required · Screen stays awake while copying"
         }
         if bridge.isRunning {
@@ -4356,9 +4391,9 @@ struct USBModeSheet: View {
         return "Connect your iPhone and Windows PC with a USB-C cable."
     }
 
-    private var statusIcon: String { USBBridgeStatusText.icon(usbConnected: bridge.connectedPeer != nil, wifiReady: wifiReady) }
+    private var statusIcon: String { USBBridgeStatusText.icon(usbConnected: bridge.usbLinkReady, wifiReady: wifiReady) }
 
-    private var statusColor: Color { bridge.connectedPeer != nil || wifiReady ? .green : .secondary }
+    private var statusColor: Color { bridge.usbLinkReady || wifiReady ? .green : .secondary }
 
     private func startBridge() {
         errorMessage = nil
