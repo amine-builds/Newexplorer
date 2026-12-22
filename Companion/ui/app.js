@@ -2143,7 +2143,8 @@ function fiMenu(s, cx, cy) {
 fiList.addEventListener("contextmenu", e => {
   e.preventDefault(); const r = e.target.closest(".row");
   if (r && !r.classList.contains("sel")) { $$(".row.sel", fiList).forEach(n => n.classList.remove("sel")); r.classList.add("sel"); fiSelUI(); }
-  fiMenu(fiSelItems(), e.clientX, e.clientY);
+  // Build 80 (R1-11): an empty place opens the folder's menu, as in This PC; the selection stays.
+  fiMenu(r ? fiSelItems() : [], e.clientX, e.clientY);
 });
 // Build 80 (NX080-04): ⋯ at the end of the path row opens the menu of the empty list, as in This PC's panes.
 fiMore.onclick = e => { e.stopPropagation(); if (!phoneOk()) return; const r = fiMore.getBoundingClientRect(); fiMenu([], r.left, r.bottom + 4); };

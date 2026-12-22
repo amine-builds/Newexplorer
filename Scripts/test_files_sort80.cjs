@@ -21,6 +21,7 @@ const snippet = [
   part('async function fiLoad(', 'const fiRefresh ='),
   part('async function fiDoSearch(', 'function fiSelUI('),
   part('function fiMenu(', 'fiList.addEventListener("contextmenu"'),
+  part('fiList.addEventListener("contextmenu"', '\n// Build 80 (NX080-04): ⋯ at the end'),
 ].join('\n');
 const mocks = `
 let vFiles = null, listingRetry = null, rows = [], saved = [], listings = {}, searches = {}, menu = null;
@@ -33,7 +34,7 @@ const fiSearch = { value: '' };
 let UIS = {};
 const persist = () => saved.push(JSON.parse(JSON.stringify(UIS)));
 const node = i => { const c = new Set(); return { dataset: { i: String(i) }, style: {}, classList: { add: x => c.add(x), remove: x => c.delete(x), contains: x => c.has(x) } }; };
-const fiList = { getAnimations: () => [], querySelector: () => null };
+const fiList = { getAnimations: () => [], querySelector: () => null, addEventListener: (type, fn) => { fiList['on' + type] = fn; } };
 const $$ = sel => sel === '.row.sel' ? rows.filter(r => r.classList.contains('sel')) : rows;
 const $ = () => null;
 function fiRender(items) { FI.view = items; rows = items.map((_, i) => node(i)); }
@@ -62,6 +63,15 @@ const tests = `
   // The menu of the empty list has the shared Sort by lines with the check and the arrow.
   menu = {}; fiMenu([], 0, 0);
   assert.ok(menu.html.includes('Sort by') && menu.html.includes('<span class="ck">✓</span>Name<span class="dir">↑</span>'), menu.html);
+  // Build 80 (R1-11): with a selection, a right-click on an empty place opens the folder's menu; the selection stays.
+  select('a.png'); menu = {};
+  fiList.oncontextmenu({ preventDefault: noop, target: { closest: () => null }, clientX: 5, clientY: 5 });
+  assert.ok(menu.html.includes('Sort by') && !menu.html.includes('data-a="delete"'), menu.html);
+  assert.deepEqual(selected(), ['a.png'], 'selection kept after a right-click on an empty place');
+  // A right-click on the selected row still opens the selection's menu.
+  menu = {}; fiList.oncontextmenu({ preventDefault: noop, target: { closest: () => rows[names().indexOf('a.png')] }, clientX: 5, clientY: 5 });
+  assert.ok(menu.html.includes('data-a="delete"') && !menu.html.includes('Sort by'), menu.html);
+  rows.forEach(r => r.classList.remove('sel'));
   select('b.txt', 'Zeta');
   const order = { };
   press('sort-date'); order.dateDesc = names();
@@ -110,5 +120,5 @@ const tests = `
 })()`;
 const context = { URLSearchParams, AbortSignal, setTimeout, clearTimeout, assert, console };
 vm.runInNewContext(mocks + '\n' + snippet + '\nglobalThis.done = ' + tests, context);
-context.done.then(r => { assert.equal(r, 'ok'); console.log('FILES SORT OK: four orders both ways, folders first, selection, folders, search, fallback'); })
+context.done.then(r => { assert.equal(r, 'ok'); console.log('FILES SORT OK: four orders both ways, folders first, selection, empty-place menu, folders, search, fallback'); })
   .catch(e => { console.error(e); process.exitCode = 1; });
