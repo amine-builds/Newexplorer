@@ -671,6 +671,19 @@ fn open_item(path: &Path, reveal: bool) -> Result<Value, Reply> {
     Ok(json!({ "ok": true }))
 }
 
+/// Build 80 (NX080-08): "Export diagnostics" says what happened. Saving and showing the file in File Explorer are
+/// two steps: once the file is saved the answer is a success, with `shown` false when File Explorer couldn't
+/// select it. Only a file that wasn't saved is an error.
+fn export_answer(saved: io::Result<(PathBuf, usize)>, show: impl FnOnce(&Path) -> bool) -> Reply {
+    match saved {
+        Ok((file, records)) => {
+            let shown = show(&file);
+            Reply::json(json!({ "ok": true, "records": records, "shown": shown, "path": file.display().to_string() }))
+        }
+        Err(e) => io_reply(e, "Cannot export diagnostics"),
+    }
+}
+
 /// A file dropped into a pane from File Explorer, streamed into the folder under a free name.
 pub fn receive_upload<R: Read>(head: &HttpRequestHead, reader: &mut BufReader<R>) -> Reply {
     let dir = PathBuf::from(arg(head, "dir"));
@@ -1591,10 +1604,7 @@ pub fn route(head: &HttpRequestHead, body: &[u8], jobs: &SharedJobs) -> Reply {
         // Build 67: Settings > About shows where companion.log is and opens its folder.
         ("GET", "log-path") => Reply::json(json!({ "path": crate::nxlog::path().display().to_string() })),
         // Build 75 (NX075-11): the answer says how many records were saved, so the window can tell an empty export apart.
-        ("POST", "export-logs") => match crate::nxlog::export() {
-            Ok((file, records)) => ok(open_item(&file, true).map(|_| json!({ "ok": true, "records": records }))),
-            Err(e) => io_reply(e,"Cannot export diagnostics"),
-        },
+        ("POST", "export-logs") => export_answer(crate::nxlog::export(), |file| open_item(file, true).is_ok()),
         ("POST", "open-logs") => {
             let file = crate::nxlog::path();
             if fs::metadata(&file).is_err() {
@@ -1723,6 +1733,23 @@ pub fn tests_wait(jobs: &SharedJobs, id: &str) -> Value {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    /// Build 80 (NX080-08): a saved file is a success whether or not File Explorer could show it; only a
+    /// file that wasn't saved is an error.
+    #[test]
+    fn b80_export_is_a_success_once_the_file_is_saved() {
+        let file = PathBuf::from("logs").join("NewExplorer-Diagnostics.jsonl");
+        let shown = export_answer(Ok((file.clone(), 3)), |_| true);
+        let v: Value = serde_json::from_slice(&shown.body).unwrap();
+        assert_eq!((shown.code, v["ok"].as_bool(), v["records"].as_u64(), v["shown"].as_bool()), (200, Some(true), Some(3), Some(true)));
+        assert_eq!(v["path"].as_str(), Some(file.display().to_string().as_str()));
+        let hidden = export_answer(Ok((file.clone(), 0)), |_| false);
+        let v: Value = serde_json::from_slice(&hidden.body).unwrap();
+        assert_eq!((hidden.code, v["ok"].as_bool(), v["records"].as_u64(), v["shown"].as_bool()), (200, Some(true), Some(0), Some(false)));
+        let mut asked = false;
+        let failed = export_answer(Err(io::Error::new(io::ErrorKind::PermissionDenied, "no")), |_| { asked = true; true });
+        assert!(failed.code >= 400 && !asked, "nothing saved: an error, and nothing to show");
+    }
 
     /// A link folder opens the folder it points to.
     #[cfg(unix)]

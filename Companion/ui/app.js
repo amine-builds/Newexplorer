@@ -2430,9 +2430,11 @@ $("#abExport", sp).addEventListener("click", async () => {
   if (btn.disabled) return;
   btn.disabled = true;
   try {
+    // Build 80 (NX080-08): saved is saved; File Explorer not showing the file is no failure.
     const r = await api("/_nx_ui/pc/export-logs",{method:"POST"});
-    if (r && r.records === 0) toast("ok","No diagnostic records yet. An empty file was saved and selected.");
-    else toast("ok","Diagnostics saved. Review the selected file before sharing.");
+    const saved = r && r.records === 0 ? "Diagnostics saved. There are no records yet, so the file is empty." : "Diagnostics saved.";
+    if (r && r.shown === false) await confirmDlg(saved, "Saved as NewExplorer-Diagnostics.jsonl in the log folder.\n" + (r.path || ""), "OK", null);
+    else toast("ok", saved);
   }
   catch(e) { fail(e,"Could not export diagnostics"); }
   finally { btn.disabled = false; }
