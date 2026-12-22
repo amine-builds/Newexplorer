@@ -2041,14 +2041,56 @@ fn phone_report_part(ui: &UiSession, cfg: &Arc<UsbBridgeConfig>, status: &Arc<Rw
         return Err("its app is older and can't add its part");
     }
     let Some(pin) = window_credential(ui, cfg, status) else { return Err("this window has no key or PIN for it") };
-    let Ok((reader, len)) = open_iphone_get_with(cfg, device, &pin, "/_nx_usb/diagnostics", "", Duration::from_secs(10)) else {
-        return Err("it didn't answer within 10 seconds");
+    let started = Instant::now();
+    let Ok(stream) = connect_iphone(cfg, device) else { return Err(REPORT_NO_ANSWER) };
+    let part = fetch_phone_report(stream, &pin, started, REPORT_WAIT);
+    if part.as_ref().err() == Some(&"401") {
+        forget_turned_down_key(cfg, &pin);
+    }
+    part.map_err(|e| if e == "401" { REPORT_NO_ANSWER } else { e })
+}
+
+/// Build 80 (R1-05): the whole of the iPhone's part, from the request to its last byte, may take this long.
+const REPORT_WAIT: Duration = Duration::from_secs(10);
+const REPORT_NO_ANSWER: &str = "it didn't answer within 10 seconds";
+const REPORT_CUT_OFF: &str = "its answer was cut off";
+
+/// Build 80 (R1-05): asks for the iPhone's part on an open connection and reads it whole: `wait` from `started` to the
+/// last byte, each read given only the time that is left, and exactly the announced length. Too short, too long or
+/// without a length, it is cut off. ("401" is passed back so the caller can forget a turned-down key.)
+fn fetch_phone_report(stream: UsbStream, pin: &str, started: Instant, wait: Duration) -> Result<crate::report::PhonePart, &'static str> {
+    let left = |now: Instant| wait.checked_sub(now.duration_since(started)).filter(|d| !d.is_zero());
+    let Some(first) = left(Instant::now()) else { return Err(REPORT_NO_ANSWER) };
+    let (mut reader, meta) = match ask_over(stream, "GET", pin, "/_nx_usb/diagnostics", "", first) {
+        Ok(answer) => answer,
+        Err(AskFail::Status(401)) => return Err("401"),
+        Err(AskFail::Status(_)) => return Err("its answer could not be read"),
+        Err(AskFail::Broken(_)) => return Err(REPORT_NO_ANSWER),
     };
     let limit = crate::protocol::MAX_SMALL_BODY_BYTES as u64;
-    let mut body = Vec::new();
-    if len.is_some_and(|n| n > limit) || reader.take(limit).read_to_end(&mut body).is_err() {
-        return Err("its answer was cut off");
+    let Some(len) = meta.content_length.filter(|n| *n <= limit) else { return Err(REPORT_CUT_OFF) };
+    let mut body = Vec::with_capacity(len as usize);
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let whole = body.len() as u64 == len;
+        let Some(time) = left(Instant::now()) else {
+            if whole { break; }
+            return Err(REPORT_CUT_OFF);
+        };
+        // Once every announced byte is here, one short look tells a closed answer from a longer one.
+        let _ = reader.get_ref().set_read_timeout(Some(if whole { time.min(Duration::from_millis(300)) } else { time }));
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                body.extend_from_slice(&chunk[..n]);
+                if body.len() as u64 > len { return Err(REPORT_CUT_OFF) }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) if whole => break,
+            Err(_) => return Err(REPORT_CUT_OFF),
+        }
     }
+    if body.len() as u64 != len { return Err(REPORT_CUT_OFF) }
     crate::report::parse_phone_body(&body).ok_or("its answer could not be read")
 }
 
@@ -8142,5 +8184,44 @@ mod tests {
         for words in [RUN_ROUTE_CHANGED, RUN_RESENT, RUN_PAUSED, RUN_MEMORY] {
             assert!(phone.contains(&format!("\"{words}\"")), "{words}");
         }
+    }
+
+    /// Build 80 (R1-05): a stand-in iPhone for the report's part. It answers 200 with `announced` as the length and
+    /// `body`, then closes, or keeps the connection open with nothing more when `hang`.
+    fn report_phone(announced: usize, body: &'static [u8], hang: bool) -> UsbStream {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {announced}\r\n\r\n").as_bytes());
+            let _ = s.write_all(body);
+            if hang { thread::sleep(Duration::from_secs(15)); }
+        });
+        UsbStream::Tcp(std::net::TcpStream::connect(addr).unwrap())
+    }
+
+    /// Build 80 (R1-05): the iPhone's part of a report is whole or left out, with the reason, within the 10 seconds.
+    #[test]
+    fn b80_the_iphones_report_part_is_whole_or_left_out() {
+        const SUMMARY: &[u8] = br#"{"kind":"nx_report_summary","schema": 80}"#;
+        assert_eq!(SUMMARY.len(), 41);
+        let short = fetch_phone_report(report_phone(200, SUMMARY, false), "pin", Instant::now(), REPORT_WAIT);
+        let short = short.err();
+        assert_eq!(short, Some(REPORT_CUT_OFF));
+        let long = fetch_phone_report(report_phone(20, SUMMARY, false), "pin", Instant::now(), REPORT_WAIT);
+        assert_eq!(long.err(), Some(REPORT_CUT_OFF));
+        let started = Instant::now();
+        let silent = fetch_phone_report(report_phone(200, b"", true), "pin", started, REPORT_WAIT);
+        assert_eq!(silent.err(), Some(REPORT_CUT_OFF));
+        assert!(started.elapsed() < Duration::from_secs(11), "{:?}", started.elapsed());
+        // The whole answer is read, also when the iPhone doesn't close the connection after its last byte.
+        assert!(fetch_phone_report(report_phone(41, SUMMARY, true), "pin", Instant::now(), REPORT_WAIT).is_ok());
+        assert!(fetch_phone_report(report_phone(41, SUMMARY, false), "pin", Instant::now(), REPORT_WAIT).is_ok());
+        // Such a report has the PC's part only and says why.
+        let pc = crate::report::PcFacts { version: "2.0.80".into(), system: "Windows build 26200".into(), battery: "no battery".into(), free_bytes: None, connection: "usb".into(), advanced: false, saved_settings: 0 };
+        let (md, _) = crate::report::compose(&crate::report::Input { now_ms: 1, offset_min: 0, asker: crate::report::Asker::Pc, pc: &pc, pc_rows: &[], phone: None, phone_missing: short, records_file: None });
+        assert!(md.contains("Missing: iPhone: its answer was cut off. This report has the PC's part only."), "{md}");
     }
 }
