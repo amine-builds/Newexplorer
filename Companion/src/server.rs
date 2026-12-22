@@ -4519,8 +4519,15 @@ mod tests {
         let trusted = format!("Bearer {grant}");
         let auth = ("Authorization", trusted.as_str());
         assert_eq!(raw_request(addr, "GET", route, &[auth], b"").0, 405);
-        let big = vec![b'x'; crate::protocol::MAX_SMALL_BODY_BYTES + 1];
-        assert_eq!(raw_request(addr, "POST", route, &[auth], &big).0, 413);
+        // A body that is too big is refused from its length, before it is read. Only the length is sent, because the
+        // server may close the connection while a client is still writing the body (a broken pipe on macOS).
+        let too_big = (crate::protocol::MAX_SMALL_BODY_BYTES + 1).to_string();
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(format!("POST {route} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {trusted}\r\nContent-Length: {too_big}\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+        let mut answer = Vec::new();
+        let _ = s.read_to_end(&mut answer);
+        assert!(String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 413"), "{}", String::from_utf8_lossy(&answer));
         // No folder chosen in tests: 409 no_folder, and the answer has no path.
         let (code, _, answer) = raw_request(addr, "POST", route, &[auth], body);
         assert_eq!(code, 409);
