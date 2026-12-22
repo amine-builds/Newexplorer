@@ -1026,8 +1026,15 @@ function sortItems(a, s) {
   const f = SORTS[s && s.key] || byName, d = s && s.desc ? -1 : 1;
   return a.sort((x, y) => (y.dir - x.dir) || d * (f(x, y) || (f === byName ? 0 : byName(x, y))));
 }
+// Build 80 (NX080-04): one "Sort by" for This PC and the iPhone's files. A second click turns the order round;
+// Date and Size start with the newest and largest.
+const SORT_LABELS = { name: "Name", date: "Date modified", size: "Size", kind: "Kind" };
+const nextSort = (s, key) => s.key === key ? { key, desc: !s.desc } : { key, desc: key === "date" || key === "size" };
+function sortMenuHTML(s) {
+  return '<hr><div class="mh">Sort by</div>' + Object.keys(SORT_LABELS).map(k => MB("sort-" + k, `<span class="ck">${s.key === k ? "✓" : ""}</span>${SORT_LABELS[k]}${s.key === k ? `<span class="dir">${s.desc ? "↓" : "↑"}</span>` : ""}`)).join("");
+}
 function setSort(p, key) {
-  p.sort = p.sort.key === key ? { key, desc: !p.sort.desc } : { key, desc: key === "date" || key === "size" };
+  p.sort = nextSort(p.sort, key);
   const sel = new Set(selItems(p).map(i => i.path));
   if (p.path) sortItems(p.items, p.sort);
   renderBody(p, p.search.value.trim() && p.path ? sortItems(p.view.slice(), p.sort) : (p.search.value.trim() ? p.view : p.items));
@@ -1334,10 +1341,7 @@ function paneMenu(p, el, cx, cy) {
       h += '<hr><div class="mh">Grid size</div>' + MB("glarge", "Larger tiles") + MB("gsmall", "Smaller tiles");
       if (p.cols) h += MB("gfit", "Fit to width");
     }
-    if (real || arc) {
-      const lab = { name: "Name", date: "Date modified", size: "Size", kind: "Kind" };
-      h += '<hr><div class="mh">Sort by</div>' + Object.keys(lab).map(k => MB("sort-" + k, `<span class="ck">${p.sort.key === k ? "✓" : ""}</span>${lab[k]}${p.sort.key === k ? `<span class="dir">${p.sort.desc ? "↓" : "↑"}</span>` : ""}`)).join("");
-    }
+    if (real || arc) h += sortMenuHTML(p.sort);
     if (arc) h += "<hr>" + MB("xall", "Extract all here") + (on ? MB("xallto", `Extract all to ${esc(on)}`) : "");
     if (real) h += '<hr><div class="mh">Tools</div>' + (on && o.path.toLowerCase() !== p.path.toLowerCase() ? MB("cmp", `Compare with ${esc(on)}`) : "") + MB("dupes", "Find duplicate files");
     if (isoOf(p)) h += "<hr>" + MB("eject", "Eject ISO");
@@ -1906,10 +1910,13 @@ onShow.photos = () => startPhotos();
 
 /* ================= IPHONE FILES ================= */
 const fiRoot = $("#fiRoot"), fiSearch = $("#fiSearch"), fiSel = $("#fiSel"), fiNew = $("#fiNew"), fiUp = $("#fiUp"), fiZip = $("#fiZip"), fiSave = $("#fiSave");
-const fiBack = $("#fiBack"), fiCrumbs = $("#fiCrumbs"), fiList = $("#fiList"), filePick = $("#filePick");
+const fiBack = $("#fiBack"), fiCrumbs = $("#fiCrumbs"), fiList = $("#fiList"), filePick = $("#filePick"), fiMore = $("#fiMore");
 const FI = { ready: false, scope: "", lastFolder: null, resumeFolder: null, epoch: 0, roots: [], root: "", path: "/", hist: [], items: [], view: [], seq: 0 };
 const fiJoin = (dir, name) => (dir === "/" ? "/" : dir.replace(/\/+$/, "") + "/") + name;
 const fiParent = p => { const s = p.replace(/\/+$/, ""); const i = s.lastIndexOf("/"); return i <= 0 ? "/" : s.slice(0, i); };
+// Build 80 (NX080-04): the order of the iPhone's files, kept apart from UIS.files (which another iPhone clears).
+// An unknown saved key falls back to Name.
+const fiSort = () => { const s = UIS.filesSort; return s && typeof s.key === "string" && Object.hasOwn(SORT_LABELS, s.key) ? { key: s.key, desc: !!s.desc } : { key: "name", desc: false }; };
 const fiEntry = e => ({ scope: e.scope || FI.scope, version: e.version || "", name: e.name, path: e.path, dir: !!e.is_dir, size: e.size, mtime: e.mtime, note: e.note, phone: true });
 const VIEW_IMG = new Set(["jpg", "jpeg", "png", "gif", "webp", "bmp"]), VIEW_VID = new Set(["mp4", "m4v", "mov", "webm"]);
 function fiInvalidate(retried = false) {
@@ -1976,7 +1983,7 @@ async function fiLoad(path, dir = 1, push = false, retryScope = null) {
     if (!Array.isArray(r.entries)) throw new ApiError(0, "Incomplete folder list.");
     if (retryScope && r.scope !== retryScope) throw new ApiError(409, "The folder changed. Open it again.");
     if (push && old !== path) FI.hist.push(old);
-    FI.path = path; FI.scope = r.scope || ""; FI.ready = true; FI.items = sortItems((r.entries || []).map(fiEntry)); fiSearch.value = "";
+    FI.path = path; FI.scope = r.scope || ""; FI.ready = true; FI.items = sortItems((r.entries || []).map(fiEntry), fiSort()); fiSearch.value = "";
     fiRender(FI.items); fiCrumbsHTML();
     FI.resumeFolder = null;
     FI.lastFolder = { root, path, scope: FI.scope };
@@ -2019,10 +2026,21 @@ async function fiDoSearch() {
   const t = fiSearch.value.trim(); if (!t) { fiRender(FI.items); return; }
   if (t.length < 2) { const l = t.toLowerCase(); fiRender(FI.items.filter(i => i.name.toLowerCase().includes(l)), `Nothing here matches “${t}”.`); return; }
   const my = ++FI.seq;
-  try { const r = await api(phone(`/_nx_usb/files/search?root=${q(FI.root)}&path=${q(FI.path)}&q=${q(t)}`)); if (my !== FI.seq || fiSearch.value.trim() !== t) return; fiRender(sortItems((r.results || []).map(fiEntry)), `Nothing matches “${t}”.`); }
+  try { const r = await api(phone(`/_nx_usb/files/search?root=${q(FI.root)}&path=${q(FI.path)}&q=${q(t)}`)); if (my !== FI.seq || fiSearch.value.trim() !== t) return; fiRender(sortItems((r.results || []).map(fiEntry), fiSort()), `Nothing matches “${t}”.`); }
   catch (e) { phoneFail(e, "Couldn't search"); }
 }
 const fiSelItems = () => $$(".row.sel", fiList).map(n => FI.view[+n.dataset.i]).filter(Boolean);
+// Build 80 (NX080-04): sorts what is shown at once, without asking the iPhone again, and keeps the selection.
+function fiSetSort(key) {
+  const s = nextSort(fiSort(), key); UIS.filesSort = s; persist();
+  if (!FI.ready) return;
+  const sel = new Set(fiSelItems().map(i => i.path)), searching = FI.view !== FI.items;
+  sortItems(FI.items, s);
+  if (!FI.view.length) return;
+  fiRender(searching ? sortItems(FI.view.slice(), s) : FI.items, fiList.querySelector(".empty")?.textContent);
+  $$(".row", fiList).forEach(n => { n.style.animation = "none"; if (sel.has(FI.view[+n.dataset.i]?.path)) n.classList.add("sel"); });
+  fiSelUI();
+}
 function fiSelUI() {
   const s = fiSelItems(), ok = phoneOk();
   fiSel.textContent = s.length ? (s.length === 1 ? "1 selected" : `${s.length} selected`) : "";
@@ -2103,10 +2121,8 @@ async function fiDelete(items) {
   if (ok) sfx("fDelete");
   if (seq === FI.seq && FI.ready) await fiRefresh();
 }
-fiList.addEventListener("contextmenu", e => {
-  e.preventDefault(); const r = e.target.closest(".row");
-  if (r && !r.classList.contains("sel")) { $$(".row.sel", fiList).forEach(n => n.classList.remove("sel")); r.classList.add("sel"); fiSelUI(); }
-  const s = fiSelItems(), one = s.length === 1 ? s[0] : null; closeMenu();
+function fiMenu(s, cx, cy) {
+  const one = s.length === 1 ? s[0] : null; closeMenu();
   const m = document.createElement("div"); m.className = "menu"; m.setAttribute("role", "menu");
   let h = "";
   if (s.length) {
@@ -2114,15 +2130,23 @@ fiList.addEventListener("contextmenu", e => {
     if (s.every(x => !x.dir)) h += MB("save", "Save to PC") + MB("zip", "Save as ZIP");
     if (one) h += MB("rename", "Rename");
     h += "<hr>" + MB("delete", "Delete", "danger");
-  } else h += MB("newf", "New folder") + MB("add", "Add files") + MB("refresh", "Refresh");
-  m.innerHTML = h; const wr = ws.getBoundingClientRect(); placeMenu(m, e.clientX - wr.left, e.clientY - wr.top);
+  } else h += MB("newf", "New folder") + MB("add", "Add files") + MB("refresh", "Refresh") + sortMenuHTML(fiSort());
+  m.innerHTML = h; const wr = ws.getBoundingClientRect(); placeMenu(m, cx - wr.left, cy - wr.top);
   m.addEventListener("click", ev => {
     const a = ev.target.closest("button")?.dataset.a; if (!a) return; closeMenu();
     if (a === "open") fiOpen(one); if (a === "save") saveFiles(s); if (a === "zip") fiZip.onclick();
     if (a === "rename") fiRename($(".row.sel", fiList)); if (a === "delete") fiDelete(s);
     if (a === "newf") fiNew.onclick(); if (a === "add") fiUp.onclick(); if (a === "refresh") fiRefresh();
+    if (a.startsWith("sort-")) fiSetSort(a.slice(5));
   });
+}
+fiList.addEventListener("contextmenu", e => {
+  e.preventDefault(); const r = e.target.closest(".row");
+  if (r && !r.classList.contains("sel")) { $$(".row.sel", fiList).forEach(n => n.classList.remove("sel")); r.classList.add("sel"); fiSelUI(); }
+  fiMenu(fiSelItems(), e.clientX, e.clientY);
 });
+// Build 80 (NX080-04): ⋯ at the end of the path row opens the menu of the empty list, as in This PC's panes.
+fiMore.onclick = e => { e.stopPropagation(); if (!phoneOk()) return; const r = fiMore.getBoundingClientRect(); fiMenu([], r.left, r.bottom + 4); };
 document.addEventListener("keydown", e => {
   if (!e.target.closest) return;
   if (cur !== "files" || e.target.closest("input,select,textarea") || !scrim.hidden || !viewer.hidden || menuEl) return;

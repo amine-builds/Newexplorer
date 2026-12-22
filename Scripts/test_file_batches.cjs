@@ -26,7 +26,7 @@ const fiRoot={value:'B',addEventListener:(_,fn)=>{switchRoot=fn}};
 const noop=()=>{}, anim=()=>({finished:Promise.resolve()}), fiList={getAnimations:()=>[]},
   clearListingRetry=noop,listingFailed=()=>false,fiSelUI=noop,toast=noop, sfx=noop, removeItem=noop, phoneLinked=()=>true, phoneOk=()=>true, phoneFail=noop, cur='home',
   $$=()=>[],setTimeout=noop,fiSearch={value:''},UIS={},persist=noop,fiCrumbsHTML=noop,
-  fiEntry=x=>x,sortItems=x=>x,fiRender=items=>{FI.view=items};
+  fiEntry=x=>x,sortItems=x=>x,fiSort=()=>null,fiRender=items=>{FI.view=items};
 async function confirmDlg(){ confirmCount++; return true; }
 async function fetch(path,init){
  if (path.includes('/files/list?')){ if(failure)throw Error('synthetic listing failure'); }
