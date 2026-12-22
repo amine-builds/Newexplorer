@@ -17,6 +17,9 @@ Development build. Paired device testing is pending.
 - **Find the best setting** measures the speed first. On a link below 2 MB/s it stops and says why, on a slow link it uses smaller files, and it stops as soon as the current setting can't give a good run. A run that can't count ends at once, the status shows the time left, and leaving the app stops the test.
 - Copies from the iPhone wait up to 60 seconds for a piece on a slow link instead of 12, so fewer pieces are sent twice. From about 4 MB/s nothing changes.
 - A copy paused right after its start no longer asks about notifications at once.
+- Deleting duplicates on the iPhone looks at each file's revision once more, so a file that was rewritten or replaced since the search stays, even with the same size and date.
+- On Windows, while **Save to PC** copies a file, other programs can only read its hidden copy: they can't change, rename or delete it.
+- **Send report** overwrites `LATEST-REPORT.md` only when NewExplorer made it. Another file with that name is left as it is, nothing is written, and both apps say so.
 
 ### 2.0.79 (build 79)
 
