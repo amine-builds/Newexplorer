@@ -88,6 +88,21 @@ fn read_answer(s: UsbStream, method: &'static str, pin: &str, target: &str, head
     rx
 }
 
+/// Build 80 (R1-02): a new hidden file. On Windows other programs may only read it while the copy holds it
+/// (`FILE_SHARE_READ`): Rust's own default would let them write to it, rename it and delete it, and the SHA-256 is made
+/// from the bytes that arrive, not from the disk.
+fn open_stage(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new().read(true).write(true).create_new(true).share_mode(1).open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        File::create_new(path)
+    }
+}
+
 /// The hidden file one item is written to. Dropped before it got its name, it is removed.
 struct Stage {
     path: PathBuf,
@@ -102,7 +117,7 @@ struct Stage {
 impl Stage {
     fn create(dir: &Path) -> io::Result<Stage> {
         let path = dir.join(format!("{}{}", crate::stages::PREFIX, generate_hex_id()?));
-        let file = File::create_new(&path)?;
+        let file = open_stage(&path)?;
         let note = crate::stages::stages().began(&path, &file);
         let id = file_identity(&file);
         Ok(Stage { path, file: Some(file), note, id, rested: None, published: false })
@@ -1466,6 +1481,7 @@ mod tests {
         b.until_bytes(3 * MB as u64);
         b.save.pause();
         b.until("paused asked");
+        #[cfg(not(windows))]
         {
             use std::io::Seek;
             // Same length, so only the time tells; Windows counts it in steps of up to 16 ms.
@@ -1474,6 +1490,9 @@ mod tests {
             f.seek(io::SeekFrom::Start(5)).unwrap();
             f.write_all(b"not from the iPhone").unwrap();
         }
+        // Build 80 (R1-02): on Windows no other program may write to it while the copy holds it.
+        #[cfg(windows)]
+        assert_eq!(fs::OpenOptions::new().write(true).open(b.stage()).map(|_| ()).map_err(|e| e.raw_os_error()), Err(Some(32)));
         phone.pace(0);
         b.save.resume(false, None);
         assert_eq!(b.end().0, Ok(()));
@@ -1492,7 +1511,11 @@ mod tests {
         b.save.pause();
         b.until("paused asked");
         let had = b.save.lock().bytes;
+        // Build 80 (R1-02): on Windows another program can't even open it for writing while the copy holds it.
+        #[cfg(not(windows))]
         touch(&b.stage());
+        #[cfg(windows)]
+        assert_eq!(fs::OpenOptions::new().write(true).open(b.stage()).map(|_| ()).map_err(|e| e.raw_os_error()), Err(Some(32)));
         phone.pace(0);
         b.save.resume(false, None);
         assert_eq!(b.end().0, Ok(()));
@@ -1517,6 +1540,32 @@ mod tests {
                 assert_eq!(b.saved("a.bin"), *phone.data.lock().unwrap());
             }
         }
+    }
+
+    /// Build 80 (R1-02): while a copy runs and while it is paused, no other program may write to the hidden file or
+    /// rename it; reading it works, and the copy then ends with the right bytes.
+    #[cfg(windows)]
+    #[test]
+    fn b80_other_programs_may_only_read_the_hidden_file() {
+        let phone = Phone::new(10 * MB);
+        phone.pace(40);
+        let mut b = Bench::start(phone.clone(), false, vec![file_item("a.bin")], stay());
+        let refused = |stage: &Path| {
+            assert_eq!(fs::OpenOptions::new().write(true).open(stage).map(|_| ()).map_err(|e| e.raw_os_error()), Err(Some(32)));
+            let other = stage.with_file_name("moved-away");
+            assert_eq!(fs::rename(stage, &other).map_err(|e| e.raw_os_error()), Err(Some(32)));
+            let mut first = [0u8; 1];
+            File::open(stage).unwrap().read_exact(&mut first).unwrap();
+        };
+        b.until_bytes(2 * MB as u64);
+        refused(&b.stage());
+        b.save.pause();
+        b.until("paused asked");
+        refused(&b.stage());
+        phone.pace(0);
+        b.save.resume(false, None);
+        assert_eq!(b.end().0, Ok(()));
+        assert_eq!(b.saved("a.bin"), *phone.data.lock().unwrap());
     }
 
     /// NX079-D6: a virus scanner that holds the finished copy costs nothing: it is waited for, then the person is
