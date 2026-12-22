@@ -66,6 +66,30 @@ impl From<io::Error> for FsError {
     }
 }
 
+impl FsError {
+    /// Build 79 (NX079-03): why, as one fixed word for the log. Never the message, which can come from
+    /// Windows and name a file.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            FsError::Forbidden(m) => match m.as_str() {
+                "Path escapes shared root." | "Resolved path escapes shared root." | "Path traversal is not allowed." => "outside_root",
+                "Symbolic links are not accessible over WebDAV." | "Symbolic links are unsupported." => "link",
+                "Invalid path characters." | "Control characters in path." | "Invalid Windows filename character."
+                | "Invalid path segment." => "name",
+                WITHDRAWN => "access_withdrawn",
+                "Cannot delete shared root." | "Cannot move the shared root." | "Cannot copy the shared root." => "root_itself",
+                _ => "refused_by_system",
+            },
+            FsError::NotFound(_) => "not_found",
+            FsError::Conflict(_) => "conflict",
+            FsError::BadRequest(_) => "bad_request",
+            FsError::PreconditionFailed(_) => "revision_changed",
+            FsError::DestinationChanged(_) => "destination_changed",
+            FsError::Io(_) => "io",
+        }
+    }
+}
+
 impl std::fmt::Display for FsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

@@ -14,8 +14,12 @@
 //!
 //! Nothing here follows a link or a reparse point: a session folder holding one fails its check, and
 //! removal never leaves the session's own folder.
+//!
+//! Build 79 (NX079-08): a session keeps its folder's real path (Windows spells it differently from the
+//! path it was made with, and the server compares paths strictly) and which folder that is. A folder put
+//! in its place is never served or removed. A session answers only the iPhone that opened it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -536,7 +540,14 @@ pub enum State {
 }
 
 struct Session {
+    /// The real path of the folder (`fs::canonicalize`), as the server's path checks need it.
     dir: PathBuf,
+    /// Build 79 (NX079-08): the folder made for this test, by its drive and number there.
+    identity: (u64, u64),
+    /// Build 79 (NX079-08): who opened it (the iPhone's pairing). Another one's requests never reach it.
+    owner: String,
+    /// Build 79 (NX079-08): the uploads in pieces started in this test, ended when it closes.
+    uploads: HashSet<String>,
     limit: u64,
     used: u64,
     touched: Instant,
@@ -581,9 +592,15 @@ impl Sessions {
         }
     }
 
-    /// Opens a session. `receive`: the PC writes `spec`'s payload for the iPhone to download; otherwise
-    /// an empty folder for up to `bytes` that the iPhone uploads into.
+    /// A session opened by nobody in particular, for tests.
+    #[cfg(test)]
     pub fn open(&self, receive: Option<Spec>, bytes: u64) -> Result<(String, State), String> {
+        self.open_for("", receive, bytes)
+    }
+
+    /// Opens a session. `receive`: the PC writes `spec`'s payload for the iPhone to download; otherwise
+    /// an empty folder for up to `bytes` that the iPhone uploads into. `owner` says whose it is.
+    pub fn open_for(&self, owner: &str, receive: Option<Spec>, bytes: u64) -> Result<(String, State), String> {
         let base = self.base.as_ref().ok_or("Tests aren't available on this PC.")?;
         let limit = receive.map(|s| s.total()).unwrap_or(bytes);
         if limit == 0 || limit > MAX_SESSION_BYTES {
@@ -599,11 +616,21 @@ impl Sessions {
             return Err("There isn't enough free space on this PC for the test.".into());
         }
         let id = new_id().map_err(|_| "Random data couldn't be made.".to_string())?;
-        let dir = base.join(&id);
-        fs::create_dir(&dir).map_err(|_| "The test folder couldn't be made.".to_string())?;
+        let made = base.join(&id);
+        fs::create_dir(&made).map_err(|_| "The test folder couldn't be made.".to_string())?;
+        // Build 79 (NX079-08): the folder's real path and identity, or no test at all. Never the path it was
+        // made with: on Windows that one doesn't match what the server's checks compare it to.
+        let placed = fs::canonicalize(&made).ok().and_then(|d| crate::file_id::folder_identity(&d).map(|i| (d, i)));
+        let Some((dir, identity)) = placed else {
+            let _ = remove_session_dir(base, &id);
+            return Err("The test folder couldn't be checked.".into());
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let state = if receive.is_some() { State::Preparing } else { State::Ready(None) };
-        map.insert(id.clone(), Session { dir: dir.clone(), limit, used: 0, touched: Instant::now(), state: state.clone(), stop: stop.clone() });
+        map.insert(id.clone(), Session {
+            dir: dir.clone(), identity, owner: owner.to_string(), uploads: HashSet::new(),
+            limit, used: 0, touched: Instant::now(), state: state.clone(), stop: stop.clone(),
+        });
         drop(map);
         if let Some(spec) = receive {
             let me: &'static Sessions = sessions();
@@ -634,14 +661,38 @@ impl Sessions {
         Some(s.state.clone())
     }
 
-    /// The folder a request with `X-NX-Bench: id` is served from, while the session is ready.
+    /// Build 79 (NX079-08): the session `id` is open and `owner` opened it.
+    pub fn belongs(&self, id: &str, owner: &str) -> bool {
+        self.map.lock().unwrap_or_else(|p| p.into_inner()).get(id).is_some_and(|s| s.owner == owner)
+    }
+
+    /// Build 79 (NX079-08): notes an upload in pieces started in this test.
+    pub fn note_upload(&self, id: &str, upload: &str) {
+        if let Some(s) = self.map.lock().unwrap_or_else(|p| p.into_inner()).get_mut(id) {
+            s.uploads.insert(upload.to_string());
+        }
+    }
+
+    /// Build 79 (NX079-08): `upload` was started in this test, so a test request may go on with it. The
+    /// uploads into the shared folder are out of a test's reach.
+    pub fn owns_upload(&self, id: &str, upload: &str) -> bool {
+        self.map.lock().unwrap_or_else(|p| p.into_inner()).get(id).is_some_and(|s| s.uploads.contains(upload))
+    }
+
+    /// Build 79 (NX079-08): the uploads started in this test.
+    pub fn uploads(&self, id: &str) -> Vec<String> {
+        self.map.lock().unwrap_or_else(|p| p.into_inner()).get(id).map(|s| s.uploads.iter().cloned().collect()).unwrap_or_default()
+    }
+
+    /// The folder a request with `X-NX-Bench: id` is served from, while the session is ready and the folder
+    /// there is still the one made for it.
     pub fn root(&self, id: &str) -> Option<PathBuf> {
         if !valid_id(id) {
             return None;
         }
         let mut map = self.map.lock().unwrap_or_else(|p| p.into_inner());
         let s = map.get_mut(id)?;
-        if !matches!(s.state, State::Ready(_)) {
+        if !matches!(s.state, State::Ready(_)) || crate::file_id::folder_identity(&s.dir) != Some(s.identity) {
             return None;
         }
         s.touched = Instant::now();
@@ -681,19 +732,23 @@ impl Sessions {
         }
         if let Some(s) = self.map.lock().unwrap_or_else(|p| p.into_inner()).get_mut(id) {
             s.used = 0;
+            s.uploads.clear();
         }
         Ok(())
     }
 
-    /// Closes the session and removes its folder.
-    pub fn close(&self, id: &str) -> bool {
-        let Some(base) = &self.base else { return false };
-        let had = self.map.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
-        if let Some(s) = &had {
-            s.stop.store(true, Ordering::Relaxed);
+    /// Closes the session and removes its folder. None: no such session. Some(false): something is still
+    /// there (a file in use, or another folder in its place); a start of the Companion removes what is ours.
+    pub fn close(&self, id: &str) -> Option<bool> {
+        let base = self.base.as_ref()?;
+        let had = self.map.lock().unwrap_or_else(|p| p.into_inner()).remove(id)?;
+        had.stop.store(true, Ordering::Relaxed);
+        match crate::file_id::folder_identity(&had.dir) {
+            Some(now) if now == had.identity => Some(remove_session_dir(base, id).is_ok()),
+            // Not the folder made for this test: never removed.
+            Some(_) => Some(false),
+            None => Some(fs::symlink_metadata(&had.dir).is_err()),
         }
-        let _ = remove_session_dir(base, id);
-        had.is_some()
     }
 
     pub fn state_json(state: &State) -> Value {
@@ -911,7 +966,8 @@ mod tests {
         assert_eq!(state, State::Ready(None));
         assert!(valid_id(&id));
         let root = s.root(&id).unwrap();
-        assert!(root.starts_with(dir.join(DIR_NAME)));
+        // NX079-08: served by its real path, which on Windows isn't spelled like the one it was opened with.
+        assert!(root.starts_with(fs::canonicalize(dir.join(DIR_NAME)).unwrap()));
         assert!(s.reserve(&id, 6 * MIB));
         assert!(!s.reserve(&id, 6 * MIB), "past its limit");
         assert!(s.root("0123456789abcdef0123456789abcdef").is_none());
@@ -928,11 +984,74 @@ mod tests {
         // Clear empties the folder; close removes it.
         s.clear(&rid).unwrap();
         assert!(s.scan(&rid, None).unwrap().0.is_empty());
-        assert!(s.close(&rid) && s.close(&id));
+        assert_eq!((s.close(&rid), s.close(&id), s.close(&id)), (Some(true), Some(true), None));
         assert!(!root.exists() && s.root(&id).is_none());
         // Too large is refused before anything is written.
         assert!(s.open(None, MAX_SESSION_BYTES + 1).is_err());
         assert!(Sessions::none().open(None, MIB).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// NX079-08: the folder is served by its real path, so what is made inside it is found again, and
+    /// only while it is the folder this session made.
+    #[test]
+    fn b79_a_session_uses_its_real_folder_and_nothing_put_in_its_place() {
+        let dir = tmp("identity");
+        let s = Sessions::at(&dir);
+        let (id, _) = s.open_for("phone-a", None, MIB).unwrap();
+        let root = s.root(&id).unwrap();
+        assert_eq!(root, fs::canonicalize(dir.join(DIR_NAME).join(&id)).unwrap());
+        crate::fs_ops::create_dir(&root, "/t1").unwrap();
+        assert_eq!(crate::fs_ops::resolve_jailed_path(&root, "/t1/f.bin").unwrap().1, root.join("t1").join("f.bin"));
+
+        // Only the one who opened it, and only the uploads started in it.
+        assert!(s.belongs(&id, "phone-a") && !s.belongs(&id, "phone-b") && !s.belongs(&id, ""));
+        s.note_upload(&id, "up1");
+        assert!(s.owns_upload(&id, "up1") && !s.owns_upload(&id, "other"));
+
+        // Another folder in its place is neither served nor removed.
+        let made = dir.join(DIR_NAME).join(&id);
+        fs::rename(&made, dir.join("moved")).unwrap();
+        fs::create_dir(&made).unwrap();
+        fs::write(made.join("not-ours.txt"), b"x").unwrap();
+        assert!(s.root(&id).is_none() && s.clear(&id).is_err());
+        assert_eq!(s.close(&id), Some(false));
+        assert!(made.join("not-ours.txt").exists());
+
+        // A folder that went away by itself is clean.
+        let (id, _) = s.open_for("phone-a", None, MIB).unwrap();
+        fs::remove_dir_all(dir.join(DIR_NAME).join(&id)).unwrap();
+        assert_eq!(s.close(&id), Some(true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// NX079-08: the fault Build 78 had on Windows, on any system: a test folder reached through a path that
+    /// isn't its real one. Everything inside it works; links and ways out are still refused.
+    #[cfg(unix)]
+    #[test]
+    fn b79_a_test_folder_behind_a_link_works_like_any_other() {
+        let real = tmp("behind");
+        let alias = std::env::temp_dir().join(format!("nx-bench-alias-{}", std::process::id()));
+        let _ = fs::remove_file(&alias);
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let s = Sessions::at(&alias);
+        let (id, _) = s.open(None, 10 * MIB).unwrap();
+        let root = s.root(&id).unwrap();
+        crate::fs_ops::create_dir(&root, "/t1").unwrap();
+        crate::fs_ops::create_dir(&root, "/t1/d00").unwrap();
+        let up = crate::fs_ops::UploadManager::new();
+        let one = up.init_upload(&root, "/t1/d00/f.bin", 3, false).unwrap();
+        up.write_chunk(&one, 0, 3, |sink| { sink(b"abc")?; Ok(3) }).unwrap();
+        up.commit_upload(&one, None).unwrap();
+        assert_eq!(crate::fs_ops::stat_entry(&root, "/t1/d00/f.bin").unwrap().size, 3);
+        assert_eq!(crate::fs_ops::list_directory(&root, "/t1/d00").unwrap().len(), 1);
+        assert_eq!(s.scan(&id, Some("t1")).unwrap().0.len(), 1);
+        std::os::unix::fs::symlink("/etc", root.join("out")).unwrap();
+        for bad in ["/out/passwd", "/../x", "/t1/../../x"] {
+            assert!(crate::fs_ops::resolve_jailed_path(&root, bad).is_err(), "{bad}");
+        }
+        assert_eq!(s.close(&id), Some(true));
+        let _ = fs::remove_file(&alias);
+        let _ = fs::remove_dir_all(&real);
     }
 }

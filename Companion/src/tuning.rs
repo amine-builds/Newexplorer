@@ -475,13 +475,35 @@ struct BudgetState {
 pub struct Charge<'a> {
     budget: &'a ByteBudget,
     bytes: u64,
+    aside: bool,
+}
+
+impl Charge<'_> {
+    /// Build 79 (NX079-06): lends these bytes to other copies while the one that holds them is paused, so a
+    /// paused copy never keeps another waiting for memory. Taking them back never waits.
+    pub fn set_aside(&mut self, aside: bool) {
+        if aside == self.aside {
+            return;
+        }
+        self.aside = aside;
+        let mut s = self.budget.state.lock().unwrap_or_else(|p| p.into_inner());
+        if aside {
+            s.used = s.used.saturating_sub(self.bytes);
+        } else {
+            s.used += self.bytes;
+            s.high = s.high.max(s.used);
+        }
+        drop(s);
+        self.budget.room.notify_all();
+    }
 }
 
 impl Drop for Charge<'_> {
     fn drop(&mut self) {
-        let mut s = self.budget.state.lock().unwrap_or_else(|p| p.into_inner());
-        s.used = s.used.saturating_sub(self.bytes);
-        drop(s);
+        if !self.aside {
+            let mut s = self.budget.state.lock().unwrap_or_else(|p| p.into_inner());
+            s.used = s.used.saturating_sub(self.bytes);
+        }
         self.budget.room.notify_all();
     }
 }
@@ -500,7 +522,7 @@ impl ByteBudget {
         let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
         s.used += bytes;
         s.high = s.high.max(s.used);
-        Charge { budget: self, bytes }
+        Charge { budget: self, bytes, aside: false }
     }
 
     /// Waits until `bytes` fit, then counts them. A request bigger than the whole budget waits until
@@ -524,7 +546,7 @@ impl ByteBudget {
         }
         s.used += bytes;
         s.high = s.high.max(s.used);
-        Some((Charge { budget: self, bytes }, waited))
+        Some((Charge { budget: self, bytes, aside: false }, waited))
     }
 
     /// Bytes held now, the most held at once and how many times a tuned piece waited.

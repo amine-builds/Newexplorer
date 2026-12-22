@@ -126,34 +126,53 @@ final class NXDiagnostics: @unchecked Sendable {
         }
     }
 
-    /// Build 76 (NX076-03): the last transfer timing records, newest first, for the Testing screen. Only the
-    /// record's own fixed words and numbers are kept.
-    func recentTimings(limit: Int = 20) async -> [[String: Any]] {
+    /// Build 76 (NX076-03): the last transfer timing records, newest first, for the Logs page. Only the
+    /// record's own fixed words and numbers are kept. Build 79 (NX079-09): only those written after `since`
+    /// (milliseconds since 1970), and a failed one gets the code of its error as `error_code`.
+    func recentTimings(limit: Int = 20, since: Int64 = 0) async -> [[String: Any]] {
         guard let data = try? await records() else { return [] }
         var out: [[String: Any]] = []
+        // Read from the newest: the error of a transfer comes a few records before its timing.
+        var open: [String: Int] = [:], more = 40
         for line in data.split(separator: 10).reversed() {
             guard let row = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any],
-                  row["stage"] as? String == "transfer_timing" else { continue }
+                  let stage = row["stage"] as? String, stage == "transfer_timing" || stage == "transfer_error" else { continue }
+            let id = row["operation"] as? String ?? ""
+            if stage == "transfer_error" {
+                if let index = open.removeValue(forKey: id) { out[index]["error_code"] = row["code"] }
+                continue
+            }
+            if out.count >= limit {
+                // The error of the last one that fits may still come.
+                more -= 1
+                if open.isEmpty || more < 0 { break }
+                continue
+            }
+            guard ((row["utc_ms"] as? NSNumber)?.int64Value ?? 0) > since else { continue }
+            if row["outcome"] as? String == "failed", !id.isEmpty { open[id] = out.count }
             out.append(row)
-            if out.count >= limit { break }
         }
         return out
     }
 
-    /// Build 76 (NX076-03): Clear history on the Testing screen removes the saved records.
+    /// Build 76 (NX076-03): removes the saved records. Build 79 (NX079-09): only by "Delete diagnostic records" on the
+    /// Logs page, with the copy that an export may have left; the new file starts by saying that it was done.
     func clearHistory() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             queue.async { [self] in
-                for url in [previous, active] { try? FileManager.default.removeItem(at: url) }
+                for url in [previous, active, exported] { try? FileManager.default.removeItem(at: url) }
                 continuation.resume()
             }
         }
+        event("records_deleted")
     }
+
+    private var exported: URL { dir.appendingPathComponent("NewExplorer-iPhone-Diagnostics.jsonl") }
 
     func export() async throws -> URL {
         let output = try await records()
         guard !output.isEmpty else { throw CocoaError(.fileReadUnknown) }
-        let url = dir.appendingPathComponent("NewExplorer-iPhone-Diagnostics.jsonl")
+        let url = exported
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try output.write(to: url, options: .atomic)
         return url

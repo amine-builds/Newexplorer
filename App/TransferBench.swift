@@ -465,6 +465,8 @@ enum NXOptimize {
         case done(bytes: Int64, secs: Double, adapted: Bool = false)
         case excluded(String)
         case integrityFailed
+        /// Build 79 (NX079-08): the other side refused the test itself (its folder, a file, the final name), with why.
+        case refused(String)
 
         var score: Double? {
             if case let .done(bytes, secs, _) = self, secs > 0, bytes > 0 { return Double(bytes) / secs }
@@ -579,6 +581,11 @@ enum NXOptimize {
             if case .done = outcome, outcome.score == nil { outcome = .excluded(NXOptimize.noTime) }
             if outcome == .integrityFailed {
                 ending = .failed("A copied test file didn't match, so nothing is recommended. Your settings are unchanged.")
+                return
+            }
+            // Build 79 (NX079-08): every other setting would be refused the same way, so no more runs are made.
+            if case let .refused(why) = outcome {
+                ending = .failed("\(why) Nothing is recommended. Your settings are unchanged.")
                 return
             }
             if !step.confirm {

@@ -144,6 +144,25 @@ final class DiagnosticsReportTests: XCTestCase {
     }
 
     // Build 74 review: recording an event never holds up the caller, even when many arrive at once.
+    /// Build 79 (NX079-03): the report shared from the iPhone keeps what the PC's records say about the engine, the
+    /// route, why something was refused and what a control did. Names, paths and free text still don't get through.
+    func testPCRecordsKeepTheirFixedWordsAndNothingElse() throws {
+        let fields: [String: Any] = ["engine": "pc_upload_v2", "workload": "screen_one", "route_seq": "wifi_usb", "profile": "default",
+                                     "initiator": "pc", "reason": "check", "state": "paused", "control": "cancel", "preferred": "usb",
+                                     "phase": "verifying", "run": String(repeating: "a", count: 32), "chunk_sizes": [1, 2, 4], "pauses": 2]
+        var row: [String: Any] = ["schema": 72, "utc_ms": 5, "seq": 1, "component": "engine", "stage": "save_pause", "data": fields]
+        func clean() throws -> [String: Any] {
+            let data = NXDiagnosticsReport.cleanPCRecords(try JSONSerialization.data(withJSONObject: row))
+            return try XCTUnwrap(XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])["data"] as? [String: Any])
+        }
+        let kept = try clean()
+        XCTAssertEqual(Set(kept.keys), Set(fields.keys))
+        XCTAssertEqual(kept["route_seq"] as? String, "wifi_usb")
+        row["data"] = ["name": "film.mov", "file": "secret", "reason": "C:/Users/me/film.mov", "engine": "192.168.1.4", "state": "it broke",
+                       "chunk_sizes": ["film.mov"], "control": String(repeating: "x", count: 33)]
+        XCTAssertTrue(try clean().isEmpty)
+    }
+
     func testRecordingEventsStaysCheapForTheCaller() async throws {
         let folder = temp()
         let events = NXDiagnostics(directory: folder, limit: 64 * 1024)

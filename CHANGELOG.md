@@ -4,7 +4,20 @@
 
 ## Version history
 
-Builds 72–78 are development snapshots. The published prerelease is [2.0.71](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71). Use matching iPhone and Windows builds for paired features.
+Builds 72–79 are development snapshots. The published prerelease is [2.0.71](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71). Use matching iPhone and Windows builds for paired features.
+
+### 2.0.79 (build 79)
+
+Development build. Paired device testing is pending.
+
+- **Save to PC** can be paused, resumed and cancelled in the Companion, and cancelled on the iPhone. A cancelled file is never kept, and a Cancel that comes too late says so. While Wi-Fi goes on, the save looks for the cable and moves a file back to it once the cable is steady. Replugging no longer uses up the retries.
+- Every saved file is checked before it gets its name: a photo by its checksum, a file by its revision on the iPhone, and by its whole SHA-256 when it arrived in more than one part. A finished copy whose check can't run is kept until it can.
+- **Pause** on a send to the iPhone stops before the next piece and shows Paused only when nothing is on its way. A batch started on the iPhone can pause after the current item. Test runs and Save as ZIP have no Pause, because it changed the result or broke the file.
+- **Find duplicates** can be cancelled at any point, shows what it is doing and stops when you leave the app instead of holding files. Right before deleting, each file must still be the one that was found, and one copy must be left.
+- Speed tests work again on Windows, including tests with many small files. A refused test ends at once and says why. Status, Stop and result stand beside the button that started it, and the screen stays awake.
+- On iPhone, the gear opens **Settings**, with Testing and Logs as pages. Clearing results no longer deletes the diagnostic records. That is a separate choice, blocked while anything runs.
+- New on the iPhone's main screen: keep the screen awake until you leave the app. Browsing starts in On My iPhone once you added a folder there. A long press on selected items shows how many there are.
+- The diagnostics report shared from the iPhone keeps the PC's engine, route and reasons.
 
 ### 2.0.78 (build 78)
 

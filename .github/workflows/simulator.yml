@@ -66,7 +66,9 @@ jobs:
           cat "$RUNNER_TEMP/sftp.log"
           exit 1
       - name: Check Companion file actions with a simulated phone
-        run: node Scripts/test_file_batches.cjs
+        run: |
+          node Scripts/test_file_batches.cjs
+          node Scripts/test_transfer_rows79.cjs
       - name: Test and start loopback WebDAV Companion
         run: |
           RUSTFLAGS="-D warnings" cargo test --locked --manifest-path Companion/Cargo.toml
@@ -184,7 +186,7 @@ jobs:
           # The companion-windows job runs alongside this one and is normally done long before this step.
           for attempt in $(seq 1 60); do
             if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].name' \
-                | grep -qx "newexplorer-companion-v2.0.78-windows-x86_64"; then
+                | grep -qx "newexplorer-companion-v2.0.79-windows-x86_64"; then
               exit 0
             fi
             sleep 10
@@ -195,7 +197,7 @@ jobs:
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
         uses: actions/download-artifact@v4
         with:
-          name: newexplorer-companion-v2.0.78-windows-x86_64
+          name: newexplorer-companion-v2.0.79-windows-x86_64
           path: build/companion
       - name: Package and validate IPA
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
@@ -205,7 +207,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
         with:
-          name: NewExplorer-v2.0.78-unsigned
+          name: NewExplorer-v2.0.79-unsigned
           path: |
             output/*.ipa
             output/SHA256.txt
@@ -305,7 +307,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
         with:
-          name: newexplorer-companion-v2.0.78-windows-x86_64
+          name: newexplorer-companion-v2.0.79-windows-x86_64
           path: |
             output-companion/newexplorer-companion.exe
             output-companion/SHA256.txt
@@ -366,7 +368,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
         with:
-          name: NewExplorer-Companion-Setup-v2.0.78
+          name: NewExplorer-Companion-Setup-v2.0.79
           path: |
             output-companion/NewExplorer-Companion-Setup.exe
             output-companion/SHA256-setup.txt

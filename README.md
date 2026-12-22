@@ -6,10 +6,11 @@
 
 ## Version history
 
-**2.0.71** is the published prerelease. Builds **72–78** are development snapshots. Use the same build on both devices when testing. The downloads below contain 2.0.71.
+**2.0.71** is the published prerelease. Builds **72–79** are development snapshots. Use the same build on both devices when testing. The downloads below contain 2.0.71.
 
 | Version | What changed |
 | --- | --- |
+| [2.0.79](CHANGELOG.md#2079-build-79) | Pause, resume and cancel Save to PC, also from the iPhone, and return a save to the cable. Check every saved file before it gets its name. Cancel duplicate searches safely, run speed tests on Windows again and open Settings, Testing and Logs as pages. Development build. |
 | [2.0.78](CHANGELOG.md#2078-build-78) | Recover browsing over Wi-Fi and in both USB directions after sleep. Verify access before showing Connected and restore the same authorized folder or album. Local candidate. |
 | [2.0.77](CHANGELOG.md#2077-build-77) | Keep selection and navigation together, check local replacements, preview iPhone files before saving and compare storage and transport under Testing. Local candidate. |
 | [2.0.76](CHANGELOG.md#2076-build-76) | Approve trust on both devices, revoke one device at a time, inspect connection details, benchmark transfers, compare settings before applying them, and swipe through supported local photos. |
@@ -158,7 +159,7 @@ Open the location menu in each pane and choose a source and destination. Select 
 
 - Two independent panes, each with its own location, folder, search, sort order and selection. They stack in portrait and sit side by side in landscape.
 - **Tab mode**: the button next to the ⚙︎ gear shows one pane over the whole screen, with a Chrome-style tab for each pane at the bottom, labelled with its address. Both panes stay loaded, so each tab keeps its folder and scroll position. Tap the button again to see both panes. The app remembers the mode.
-- On first launch both panes show **App files**. While it's empty, a pane lists the places it can open.
+- On first launch both panes show **App files**. While it's empty, a pane lists the places it can open. Once you added a folder to **On My iPhone**, a pane that was never used starts there.
 
 ### Address bar and location menu
 
@@ -335,7 +336,7 @@ For a full Windows update, run the matching installer over the installed version
 
 ### Transfer testing in Build 76
 
-1. Open **Settings → Testing** in the app starting the copy. Check the device, route, direction and single-file or batch workload. Review recent copies or share a diagnostic report after checking it for personal information.
+1. Open **Settings → Testing** in the app starting the copy. Check the device, route, direction and single-file or batch workload. Review recent copies or share a diagnostic report after checking it for personal information. On the iPhone both are under **Settings → Logs**.
 2. Run a benchmark with temporary files. **Auto optimize** compares available piece sizes and connection counts against the current profile. If there is no clear improvement, keep the current settings.
 3. Review the proposed setting and choose **Apply** to turn on Advanced and save it for future copies. Each app controls the transfers it starts. Available settings depend on the transfer method and peer capabilities. **Save to PC** uses a fixed stream.
 4. **Advanced** lets you choose supported values manually. **Adaptive** changes piece size between files in a batch. Switching Advanced off returns to Build 75 behavior and keeps saved choices. **Restore Build 75 defaults** clears them.
@@ -382,12 +383,14 @@ Use **WebDAV server** for third-party servers. Check the address, credentials an
   - **Find duplicates and empty folders**
 - Folders stay on top, and each pane keeps its own order. Photos keeps its own order: newest first by default, and no Size.
 - Long-press an item to edit text, rename or delete it.
-- The ⚙︎ menu shows the version and has **Clear temporary transfer files**.
+- ⚙︎ opens **Settings** with transfer options, the background, **Quick SFTP transfer**, **Clear temporary transfer files**, **Testing**, **Logs** and the version.
+- The sun button beside it keeps the screen awake until you leave NewExplorer.
 
 ### Storage review
 
 - **Find duplicates and empty folders** works in **On My iPhone** and **iCloud Drive** roots (scanning their top-level items plus added app folders while skipping undownloaded iCloud stubs) as well as **App files** and **Files folders**. It lists files with identical contents (same size and SHA-256), the space their extra copies take, the top 25 **Largest files**, and **Empty folders**.
-- Tick multiple duplicate copies, large files or empty folders (or use **Select extra copies** to keep one preferred copy per duplicate group automatically), tap any file name to preview it in the viewer, then tap **Delete selected…** to remove them all in a single confirmed pass.
+- Tick multiple duplicate copies, large files or empty folders (or use **Select extra copies** to keep one preferred copy per duplicate group automatically), tap any file name to preview it in the viewer, then tap **Delete selected…** to remove them all in a single confirmed pass. A file that changed since the search is kept, and so is the last copy when the one you wanted to keep is gone.
+- The search shows what it is doing and can be cancelled. Keep NewExplorer on the screen: the search stops when you leave the app.
 
 ### Permissions
 

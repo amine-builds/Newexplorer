@@ -1,6 +1,25 @@
 # NewExplorer engineering handover
 
-Updated 18 December 2026. Read [project rules](AGENTS.md) and [verification steps](CONTRIBUTING.md) before editing. See [version history](CHANGELOG.md) for user-visible changes.
+Updated 22 December 2026. Read [project rules](AGENTS.md) and [verification steps](CONTRIBUTING.md) before editing. See [version history](CHANGELOG.md) for user-visible changes.
+
+## Build 79 development build
+
+The 2.0.79 branch `dev/build79` starts at the unmerged [Build 78 tip](https://github.com/amine-builds/Newexplorer/commit/7a372cfc944ef2a5c6fd1d06279faea0c6ad2736), with the maintainer's authority for that branch only. Rust, dashboard and script checks ran on Linux. The Rust tests also ran as a Windows program under Wine, where the same five tests fail for Build 78. The Swift code was typechecked on Linux against stand-ins for Apple's frameworks, and its framework-free parts ran their tests. Nothing ran on Windows itself, in Xcode or on a device before the push. Read the result of the push's workflow run before using its artifacts.
+
+| Area | Where | What to know before changing it |
+| --- | --- | --- |
+| Save to PC | `Companion/src/save_job.rs` owns the state under one lock. `usb_bridge/save_run.rs` moves and proves the bytes. | Cancel and publishing can't both win. Tries count only breaks without 8 MiB of progress. The cable is tried after 3 stable seconds with 64 MiB left, held for 2 seconds at most, three times for each connection. Photos stay on their route. |
+| Content check | `save_run.rs`, `App/USBBridge.swift` (`files/check`) | One answer needs the same revision after the last byte. A joined file needs revision, SHA-256 and revision again. Only a difference, Cancel or lost access removes a finished copy. It looks for the iPhone by itself, except while the window is locked, and waits when another program holds the file. |
+| Paired protocol | `save-control-v1`, `App/PCTransferReports.swift` | Reports with `control=1` are answered with the job, the iPhone's Cancel and `last`. The PC sends new state words only to a phone that offers the feature. A Rust test compares the words of both sides. |
+| Pause | `jobs.rs` (`Gate`), `usb_bridge.rs`, `App/TransferCenter.swift` | Paused means that no request is out. An older iPhone pauses after the item. ZIP and tests have no Pause. |
+| Unfinished copies | `stages.rs`, `unfinished-saves.json` beside the settings | Removed only after the person agrees, and only if the file is still the one noted. Never by name. |
+| Duplicate search | `App/ScanControl.swift`, `App/Files.swift` | One coordinator for each folder or file. A granted read must never last as long as a search. Every search goes through `BackgroundOpCenter.search`. |
+| Tests | `bench.rs`, `server.rs`, `App/TransferTesting.swift` | The folder is served by its real path and checked by identity. A test may rename only its own `.NX-put-` upload to its final name. A refusal ends the series. The main screen owns the iPhone's test. |
+| Diagnostics | `nxlog.rs` (`WORD_FIELDS`), `App/DiagnosticsReport.swift` (`wordFields`) | Change both lists together. A Rust test compares them. |
+
+Check first on devices: all tests in both directions on Windows, ten cable cycles in one large save with SHA-256 compared, Cancel from the iPhone while the file is being checked, a paused save after the iPhone was locked for ten minutes, a search left with Home for a minute, and a paused iPhone batch past Auto-Lock.
+
+Known limits: a Cancel pressed while the connection is down arrives when it is back. An edit that keeps a file's size and date isn't noticed in a save that came in one answer. One paused save holds up the next ones. Long copies started on the iPhone still hold a coordinated read for a whole item.
 
 ## Build 77 local review
 

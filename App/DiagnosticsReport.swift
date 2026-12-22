@@ -317,6 +317,14 @@ enum NXDiagnosticsReport {
         return !words.contains { $0.split(separator: ".").count >= 4 }
     }
 
+    /// The fields of a PC record that may hold text: fixed words the PC writes, or random hex. The same list as
+    /// `WORD_FIELDS` in the Companion's nxlog.rs; a Companion test compares the two. Before Build 79 this list
+    /// was shorter, so a report shared from the iPhone lost the engine, workload and route history of the PC's
+    /// records (NX079-03).
+    static let wordFields: Set<String> = ["kind", "outcome", "transport", "from", "to", "engine", "initiator", "route_seq",
+                                          "workload", "profile", "run", "trial", "phase", "reason", "state", "control",
+                                          "preferred"]
+
     static func cleanPCRecord(_ object: [String: Any]) -> [String: Any]? {
         guard (object["schema"] as? Int) == 72, wholeNumber(object["utc_ms"]), wholeNumber(object["seq"]),
               let component = object["component"] as? String, component == "engine" || component == "window" else { return nil }
@@ -341,11 +349,14 @@ enum NXDiagnosticsReport {
                 for (name, field) in fields where isToken(name, max: 32) {
                     if field is NSNull { kept[name] = field; continue }
                     if let number = field as? NSNumber { kept[name] = number; continue }
+                    // Build 79 (NX079-03): the piece sizes of an adaptive copy, a short list of numbers.
+                    if name == "chunk_sizes", let sizes = field as? [Any], sizes.count <= 16, sizes.allSatisfy({ wholeNumber($0) }) {
+                        kept[name] = sizes
+                        continue
+                    }
                     guard let text = field as? String else { continue }
                     if name == "detail" ? isSafeText(text)
-                        // Build 75 (NX075-05): `from` and `to` name the route a transfer moved between
-                        // ("usb" or "wifi"), under the same rule as `transport`.
-                        : (["kind", "outcome", "transport", "from", "to"].contains(name) && text.utf8.count <= 32
+                        : (wordFields.contains(name) && text.utf8.count <= 32
                            && isToken(text, max: 32) && !text.contains(".") && !text.contains("-")) {
                         kept[name] = text
                     }

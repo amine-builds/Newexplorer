@@ -5,6 +5,8 @@ import SwiftUI
 // engines (copies the iPhone starts, to and from the PC). The PC's Testing tab owns the copies the PC
 // starts. Advanced is off after install; "Restore Build 75 defaults" turns it off and removes every
 // setting, with or without a connection. No test runs by itself and nothing is tuned in the background.
+// Build 79 (NX079-08, 09): Testing and Logs are two pages of Settings. The app owns the test, so moving between
+// the pages neither stops it nor starts another one.
 
 /// One finished test run, kept for the history list. Fixed words and numbers only.
 struct NXBenchRecord: Codable, Identifiable, Equatable {
@@ -53,6 +55,25 @@ struct NXRecentRun: Identifiable {
                             ((row["final_ms"] as? NSNumber)?.doubleValue ?? 0) / 1000)
         let failure = outcome == "done" ? "" : " · \(outcome)"
         detail = "\(NXBench.bytesText(bytes)) · \(engine) · \(route) · \(profile) · \(phases) · iPhone \(build)\(peer)\(failure)"
+        reason = (row["error_code"] as? NSNumber).map { Self.words(forError: $0.intValue) }
+    }
+
+    /// Build 79 (NX079-09): why it failed, when its record says so.
+    let reason: String?
+
+    /// A recorded error code in words. The code is all that is recorded, never the text of an error.
+    static func words(forError code: Int) -> String {
+        switch code {
+        case -1001: return "It timed out."
+        case -1003, -1004: return "The other device couldn’t be reached."
+        case -1005: return "The connection was lost."
+        case -1009: return "There was no network."
+        case 28, 640: return "There wasn’t enough space."
+        case 1, 13, 257, 513: return "It was stopped by a check or a missing permission."
+        case 2, 4, 260: return "The file wasn’t there any more."
+        case 17, 516: return "The name was already taken."
+        default: return "Error \(code)."
+        }
     }
 }
 
@@ -109,12 +130,22 @@ private final class NXBenchContext {
 
 @MainActor
 final class NXPhoneTesting: ObservableObject {
+    /// Build 79 (NX079-08): the part of the Testing page a run was started from. What it does, its Stop and how it
+    /// ended are shown there, right under its button.
+    enum Place { case costs, benchmark, optimize, advanced }
+    @Published private(set) var place = Place.benchmark
+    /// The last run didn't end with a result; the Logs page may say more.
+    @Published private(set) var lastFailed = false
+    /// Build 79 (NX079-08, F11): a test keeps the screen awake like any transfer. Before, a long one ended when the
+    /// iPhone locked itself.
+    private let wake = TransferWakeHolder(lock: .shared)
+
     @Published private(set) var target: NXTestTarget?
     @Published private(set) var targetNote = "Looking for the PC…"
     @Published private(set) var saved = NXTuneStore.shared.saved()
     @Published private(set) var recent: [NXRecentRun] = []
     @Published private(set) var history: [NXBenchRecord] = []
-    @Published private(set) var running = false
+    @Published private(set) var running = false { didSet { wake.update(active: running) } }
     @Published private(set) var runTitle = ""
     @Published private(set) var runDetail = ""
     @Published private(set) var lastResult = ""
@@ -127,21 +158,30 @@ final class NXPhoneTesting: ObservableObject {
 
     private var task: Task<Void, Never>?
     private let historyKey = "nx.benchHistory.v1"
-    private let findTarget: @MainActor () async -> NXTestTarget?
-    private let busy: @MainActor () -> Bool
+    private let clearedKey = "nx.resultsCleared.v1"
+    private let defaults: UserDefaults
+    private var findTarget: @MainActor () async -> NXTestTarget? = { nil }
+    /// Why nothing may be started or deleted now (a copy, a save, a search…), or nil.
+    private var blocker: @MainActor () -> String? = { nil }
 
-    init(findTarget: @escaping @MainActor () async -> NXTestTarget?, busy: @escaping @MainActor () -> Bool) {
-        self.findTarget = findTarget
-        self.busy = busy
-        if let data = UserDefaults.standard.data(forKey: historyKey),
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        if let data = defaults.data(forKey: historyKey),
            let rows = try? JSONDecoder().decode([NXBenchRecord].self, from: data) {
             history = rows
         }
     }
 
+    /// Build 79 (NX079-09): the main screen owns this model and says what a test runs against and what stands in its way.
+    func connect(findTarget: @escaping @MainActor () async -> NXTestTarget?, blocker: @escaping @MainActor () -> String?) {
+        self.findTarget = findTarget
+        self.blocker = blocker
+    }
+
     func refresh() async {
         saved = NXTuneStore.shared.saved()
-        recent = await NXDiagnostics.shared.recentTimings().compactMap(NXRecentRun.init)
+        let cleared = (defaults.object(forKey: clearedKey) as? NSNumber)?.int64Value ?? 0
+        recent = await NXDiagnostics.shared.recentTimings(since: cleared).compactMap(NXRecentRun.init)
         if !running {
             target = await findTarget()
             targetNote = target == nil ? "Connect to NewExplorer Companion over the cable or Wi-Fi to run tests." : ""
@@ -188,19 +228,44 @@ final class NXPhoneTesting: ObservableObject {
         saved = NXTuneStore.shared.saved()
     }
 
-    func clearHistory() {
-        Task {
-            await NXDiagnostics.shared.clearHistory()
-            history = []
-            UserDefaults.standard.removeObject(forKey: historyKey)
-            await refresh()
-        }
+    /// Build 79 (NX079-09): empties the two lists of the Logs page. The diagnostic records are left as they are, so the
+    /// report still holds everything.
+    func clearResults() async {
+        guard !running else { notice = "A test is running. Clear the results when it has ended."; return }
+        history = []
+        lastResult = ""
+        defaults.removeObject(forKey: historyKey)
+        defaults.set(NSNumber(value: Int64(Date().timeIntervalSince1970 * 1000)), forKey: clearedKey)
+        await refresh()
     }
+
+    /// Build 79 (NX079-09): deletes what the diagnostics report is made from. Not while something runs or is paused:
+    /// its records would be cut in half.
+    func deleteRecords(_ records: NXDiagnostics = .shared) async {
+        if let why = deleteRefusal() { notice = why; return }
+        await records.clearHistory()
+        await refresh()
+    }
+    func deleteRefusal() -> String? { running ? "A test is running. Stop it first." : blocker() }
 
     private func remember(_ record: NXBenchRecord) {
         history.insert(record, at: 0)
         if history.count > 30 { history.removeLast(history.count - 30) }
-        if let data = try? JSONEncoder().encode(history) { UserDefaults.standard.set(data, forKey: historyKey) }
+        if let data = try? JSONEncoder().encode(history) { defaults.set(data, forKey: historyKey) }
+    }
+
+    /// Build 79 (NX079-08): a run starts; what the last one said goes.
+    private func begin(_ place: Place, title: String, detail: String) {
+        self.place = place
+        lastResult = ""
+        lastFailed = false
+        runTitle = title
+        runDetail = detail
+        running = true
+    }
+    private func ended(_ text: String, failed: Bool = false) {
+        lastResult = text
+        lastFailed = failed
     }
 
     // MARK: Runs
@@ -213,7 +278,7 @@ final class NXPhoneTesting: ObservableObject {
     /// Why a run can't start now, or nil.
     private func startRefusal() -> String? {
         if running { return "A test is already running." }
-        if busy() { return "Finish or stop the transfer first." }
+        if let why = blocker() { return why }
         guard let target else { return targetNote }
         return target.refusal
     }
@@ -221,9 +286,7 @@ final class NXPhoneTesting: ObservableObject {
     func isolateCosts() {
         if let reason = startRefusal() { notice = reason; return }
         guard let target else { return }
-        running = true
-        runTitle = "Storage and authenticated transport"
-        runDetail = "Measuring local storage…"
+        begin(.costs, title: "Storage and authenticated transport", detail: "Measuring local storage…")
         task = Task {
             defer { running = false; task = nil }
             var connection: WebDAVSession?
@@ -264,27 +327,25 @@ final class NXPhoneTesting: ObservableObject {
                     NXDiagnostics.shared.event("probe_pc_storage", id: op, bytes: NXCostProbe.size, total: peak,
                                                item: i, elapsed: Double(pc[i]) / 1e6)
                 }
-                lastResult = "16 MiB each. Write, first read, repeat, read with SHA-256 (µs)\niPhone \(phone)\nPC \(pc)\n" +
+                ended("16 MiB each. Write, first read, repeat, read with SHA-256 (µs)\niPhone \(phone)\nPC \(pc)\n" +
                     String(format: "64 authenticated round trips of 256 KiB each way including protocol and verification, %.3f s. ", elapsed) +
-                    "Process peaks in bytes, iPhone \(NXCostProbe.peakBytes), PC \(peak)."
-            } catch { lastResult = Task.isCancelled ? "Stopped." : Self.safe(error) }
+                    "Process peaks in bytes, iPhone \(NXCostProbe.peakBytes), PC \(peak).")
+            } catch { ended(Task.isCancelled ? "Stopped." : Self.safe(error), failed: !Task.isCancelled) }
             if let connection, let opened { await Self.closeOnPC(connection, id: opened) }
             connection?.disconnect()
         }
     }
 
     /// One run of `spec` with `profile` (nil: the setting a job would use now).
-    func benchmark(_ engine: NXTuneEngine, spec: NXBenchSpec, profile: NXTuneProfile?) {
+    func benchmark(_ engine: NXTuneEngine, spec: NXBenchSpec, profile: NXTuneProfile?, from place: Place = .benchmark) {
         if let why = startRefusal() { notice = why; return }
         guard let target else { return }
         let limits = target.limits(engine)
         if let fixed = limits.fixedReason { notice = fixed; return }
         let setting = profile ?? current(engine, spec.workload).profile
         if let why = limits.refusal(setting, workload: spec.workload) { notice = why; return }
-        running = true
+        begin(place, title: "\(engine.title) · \(spec.title)", detail: "Preparing the test files…")
         let action = ProcessInfo.processInfo.systemUptime
-        runTitle = "\(engine.title) · \(spec.title)"
-        runDetail = "Preparing the test files…"
         task = Task { [weak self] in
             guard let self else { return }
             defer { self.running = false; self.task = nil }
@@ -293,11 +354,11 @@ final class NXPhoneTesting: ObservableObject {
                 context = try await self.open(target, engine: engine, spec: spec)
                 self.runDetail = "Copying with \(setting.title)…"
                 let (outcome, _) = await self.trial(context!, target: target, profile: setting, action: action)
-                self.lastResult = Self.describe(outcome, setting: setting)
+                self.ended(Self.describe(outcome, setting: setting), failed: outcome.score == nil && !Task.isCancelled)
                 self.remember(NXBenchRecord(engine: engine, workload: spec.id, route: target.route, setting: setting.title,
                                             rate: outcome.score.map { $0 / 1_000_000 }, note: Self.note(outcome)))
             } catch {
-                self.lastResult = Task.isCancelled ? "Stopped. The test files were removed." : Self.safe(error)
+                self.ended(Task.isCancelled ? "Stopped. The test files were removed." : Self.safe(error), failed: !Task.isCancelled)
             }
             if let context { await self.close(context) }
             await self.refresh()
@@ -321,9 +382,7 @@ final class NXPhoneTesting: ObservableObject {
         optimizeLimits = limits
         optimizeLargest = largest
         recommendation = nil
-        running = true
-        runTitle = "Auto optimize · \(engine.title) · \(workload.title)"
-        runDetail = "Preparing the test files…"
+        begin(.optimize, title: "Auto optimize · \(engine.title) · \(workload.title)", detail: "Preparing the test files…")
         let peerBuild = target.peerBuild
         task = Task { [weak self] in
             guard let self else { return }
@@ -354,19 +413,19 @@ final class NXPhoneTesting: ObservableObject {
                     self.optimizer = opt
                 }
             } catch {
-                if !Task.isCancelled { self.lastResult = Self.safe(error) }
+                if !Task.isCancelled { self.ended(Self.safe(error), failed: true) }
             }
             if Task.isCancelled { opt.stop() }
             self.optimizer = opt
             switch opt.ending {
             case let .recommend(profile, verdict)?:
                 self.recommendation = (profile, current, scope, peerBuild, verdict.medianGain)
-                self.lastResult = String(format: "%@ was %.0f%% faster in %d of %d pairs. Nothing changed yet.",
-                                         profile.title, verdict.medianGain * 100, verdict.faster, verdict.pairs)
-            case let .keep(why)?: self.lastResult = why
-            case let .failed(why)?: self.lastResult = why
-            case .stopped?: self.lastResult = "Stopped. Your settings are unchanged and the test files were removed."
-            case nil: if self.lastResult.isEmpty { self.lastResult = "Your settings are unchanged." }
+                self.ended(String(format: "%@ was %.0f%% faster in %d of %d pairs. Nothing changed yet.",
+                                  profile.title, verdict.medianGain * 100, verdict.faster, verdict.pairs))
+            case let .keep(why)?: self.ended(why)
+            case let .failed(why)?: self.ended(why, failed: true)
+            case .stopped?: self.ended("Stopped. Your settings are unchanged and the test files were removed.")
+            case nil: if self.lastResult.isEmpty { self.ended("Your settings are unchanged.") }
             }
             // B76-14: an Auto optimize run is kept in the history too, with its outcome in fixed words.
             if let record = Self.optimizeRecord(opt.ending, engine: engine, workload: workload, route: target.route) {
@@ -578,8 +637,11 @@ final class NXPhoneTesting: ObservableObject {
             outcome = .excluded("Stopped.")
         } else if meter.isCancelled || NXCostProbe.constrained {
             outcome = .excluded("Stopped for heat or memory pressure.")
-        } else if failure != nil {
-            outcome = .excluded(peek.routeChanges > 0 ? "The connection changed during the run." : "The copy didn't finish.")
+        } else if let failure {
+            outcome = Self.unfinished(failure, routeChanges: peek.routeChanges)
+            if case .refused = outcome {
+                NXDiagnostics.shared.event("trial_refused", id: op, item: n, code: Self.status(of: failure) ?? 0)
+            }
         } else {
             // Exactly the expected files, each with its length and SHA-256.
             var verdict: NXBenchVerdict?
@@ -646,8 +708,25 @@ final class NXPhoneTesting: ObservableObject {
                                          pressured: Bool) -> NXOptimize.Outcome {
         guard result != .integrityFailed else { return result }
         if cancelled { return .excluded("Stopped.") }
+        if case .refused = result { return result }
         if pressured { return .excluded("Stopped for heat or memory pressure.") }
         return result
+    }
+
+    /// Build 79 (NX079-08): the status the PC refused a request with, if that is what the error is.
+    nonisolated static func status(of error: Error) -> Int? {
+        if error is NameTakenOnServer { return 409 }
+        if error is ReplaceRefused { return 412 }
+        return (error as? ExplorerError)?.status
+    }
+
+    /// Build 79 (NX079-08): what a test copy that didn't finish means. A refusal by the PC (its status says the request
+    /// was wrong or doesn't fit) ends the test with that reason; anything else leaves only this run out.
+    nonisolated static func unfinished(_ error: Error, routeChanges: Int) -> NXOptimize.Outcome {
+        if routeChanges > 0 { return .excluded("The connection changed during the run.") }
+        guard let code = status(of: error) else { return .excluded("The copy didn't finish.") }
+        if (400..<500).contains(code) || code == 507 { return .refused("The PC refused the test copy (HTTP \(code)).") }
+        return .excluded("The copy didn't finish (the PC answered \(code)).")
     }
 
     /// B76-09: how a checked trial counts. A file that doesn't match stops the optimizer; a run that
@@ -685,6 +764,7 @@ final class NXPhoneTesting: ObservableObject {
                           Double(bytes) / 1_000_000 / secs, NXBench.bytesText(bytes), secs)
         case let .excluded(why): return "Not counted: \(why)"
         case .integrityFailed: return "A copied test file didn't match. Nothing was changed."
+        case let .refused(why): return "\(why) Nothing was measured."
         }
     }
 
@@ -693,6 +773,7 @@ final class NXPhoneTesting: ObservableObject {
         case .done: return "checked"
         case let .excluded(why): return why
         case .integrityFailed: return "a file didn't match"
+        case let .refused(why): return why
         }
     }
 
@@ -744,55 +825,68 @@ extension NXPhoneTesting {
 
 // MARK: - The Testing screen
 
+/// Settings > Testing. Build 79 (NX079-09): a page of Settings; the model belongs to the app, so a test goes on while
+/// the pages change.
 struct NXTestingView: View {
-    @StateObject private var model: NXPhoneTesting
-    let shareDiagnostics: @MainActor () -> Void
-    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var model: NXPhoneTesting
+    let makeReport: @MainActor () async throws -> URL
 
     @State private var benchEngine: NXTuneEngine = .upload
     @State private var benchSpec = "screen_one"
     @State private var optEngine: NXTuneEngine = .upload
     @State private var optWorkload: NXTuneWorkload = .one
-    @State private var confirmClear = false
     @State private var confirmFull = false
-    @State private var scrollCapture = false
-
-    /// Build 76 review (B76-02): the model is made here, once for the view's life, from plain closures (no
-    /// autoclosure); SwiftUI keeps the first one, like the viewer's model in Viewer.swift.
-    init(findTarget: @escaping @MainActor () async -> NXTestTarget?, busy: @escaping @MainActor () -> Bool,
-         shareDiagnostics: @escaping @MainActor () -> Void) {
-        _model = StateObject(wrappedValue: NXPhoneTesting(findTarget: findTarget, busy: busy))
-        self.shareDiagnostics = shareDiagnostics
-    }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                connectionSection
-                Section {
-                    Button("Restore Build 75 defaults", systemImage: "arrow.uturn.backward") { model.restoreDefaults() }
-                        .disabled(model.running)
-                        .accessibilityIdentifier("testing-restore-defaults")
-                } footer: {
-                    Text("Turns Advanced off and removes every saved setting on this iPhone. Works without a connection.")
-                }
-                logsSection
-                benchmarkSection
-                optimizeSection
-                advancedSection
+        Form {
+            connectionSection
+            benchmarkSection
+            costsSection
+            optimizeSection
+            advancedSection
+            Section {
+                Button("Restore Build 75 defaults", systemImage: "arrow.uturn.backward") { model.restoreDefaults() }
+                    .disabled(model.running)
+                    .accessibilityIdentifier("testing-restore-defaults")
+            } footer: {
+                Text("Turns Advanced off and removes every saved setting on this iPhone. Works without a connection.")
             }
-            .navigationTitle("Testing")
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() }.disabled(model.running) }
+            Section {
+                logsLink("Logs", id: "testing-open-logs")
+            } footer: {
+                Text("Earlier tests, recent transfers and the diagnostics report.")
             }
-            .task { await model.refresh() }
-            .refreshable { await model.refresh() }
-            .alert("Testing", isPresented: Binding(get: { model.notice != nil }, set: { if !$0 { model.notice = nil } })) {
-                Button("OK", role: .cancel) {}
-            } message: { Text(model.notice ?? "") }
-            .interactiveDismissDisabled(model.running)
         }
+        .navigationTitle("Testing")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await model.refresh() }
+        .refreshable { await model.refresh() }
         .accessibilityIdentifier("testing-screen-sheet")
+    }
+
+    private func logsLink(_ title: String, id: String) -> some View {
+        NavigationLink { NXLogsView(model: model, makeReport: makeReport) } label: {
+            Label(title, systemImage: "list.bullet.rectangle")
+        }
+        .accessibilityIdentifier(id)
+    }
+
+    /// Build 79 (NX079-08): what the run that was started here does, its Stop and how it ended, right under its button.
+    @ViewBuilder private func status(_ place: NXPhoneTesting.Place) -> some View {
+        if model.place == place {
+            if model.running {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(model.runTitle).font(.headline)
+                    Text(model.runDetail).font(.footnote).foregroundStyle(.secondary)
+                    ProgressView()
+                }
+                Button("Stop", systemImage: "stop.circle", role: .destructive) { model.stop() }
+                    .accessibilityIdentifier("testing-stop")
+            } else if !model.lastResult.isEmpty {
+                Text(model.lastResult).font(.footnote).accessibilityIdentifier("testing-result")
+                if model.lastFailed { logsLink("See the logs", id: "testing-result-logs") }
+            }
+        }
     }
 
     // MARK: Connection
@@ -807,52 +901,10 @@ struct NXTestingView: View {
             } else {
                 Text(model.targetNote).foregroundStyle(.secondary)
             }
-            if model.running {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(model.runTitle).font(.headline)
-                    Text(model.runDetail).font(.footnote).foregroundStyle(.secondary)
-                    ProgressView()
-                }
-                Button("Stop", systemImage: "stop.circle", role: .destructive) { model.stop() }
-                    .accessibilityIdentifier("testing-stop")
-            }
-            if !model.lastResult.isEmpty { Text(model.lastResult).font(.footnote) }
         } header: {
             Text("Connection")
         } footer: {
             Text("These settings are for copies this iPhone starts. Copies started on the PC use the PC's own Testing tab.")
-        }
-    }
-
-    // MARK: Logs & diagnostics
-
-    private var logsSection: some View {
-        Section("Logs & diagnostics") {
-            Toggle("Sample scrolling for 30 seconds after closing Testing", isOn: $scrollCapture)
-                .onChange(of: scrollCapture) { _, enabled in
-                    ScrollSample.shared.armed = enabled
-                    if !enabled { ScrollSample.shared.stop() }
-                }
-            if !ScrollSample.shared.summary.isEmpty {
-                Text(ScrollSample.shared.summary).font(.caption)
-            }
-            if model.recent.isEmpty {
-                Text("No transfers recorded yet.").foregroundStyle(.secondary)
-            } else {
-                ForEach(model.recent.prefix(10)) { run in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(run.line)
-                        Text(run.detail).font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-            }
-            Button("Share diagnostics report…", systemImage: "square.and.arrow.up") { shareDiagnostics() }
-                .accessibilityIdentifier("testing-share-diagnostics")
-            Button("Clear history", systemImage: "trash", role: .destructive) { confirmClear = true }
-                .disabled(model.running)
-                .confirmationDialog("Clear the transfer history on this iPhone?", isPresented: $confirmClear, titleVisibility: .visible) {
-                    Button("Clear history", role: .destructive) { model.clearHistory() }
-                }
         }
     }
 
@@ -862,9 +914,6 @@ struct NXTestingView: View {
 
     private var benchmarkSection: some View {
         Section {
-            Button("Compare storage and transport") { model.isolateCosts() }
-                .disabled(model.running || model.target == nil)
-                .accessibilityIdentifier("testing-isolate-costs")
             Picker("Direction", selection: $benchEngine) {
                 ForEach(NXTuneEngine.allCases, id: \.self) { Text($0.title).tag($0) }
             }
@@ -886,17 +935,22 @@ struct NXTestingView: View {
                                 isPresented: $confirmFull, titleVisibility: .visible) {
                 Button("Start the full test") { model.benchmark(benchEngine, spec: spec, profile: nil) }
             }
-            ForEach(model.history.prefix(10)) { r in
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(r.rate.map { String(format: "%.1f MB/s", $0) } ?? (r.isOptimize ? "Auto optimize" : "Not counted"))
-                    Text("\(r.engine.title) · \(r.workloadTitle) · \(r.route.title) · \(r.setting) · \(r.note)")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
+            status(.benchmark)
         } header: {
             Text("Benchmarks")
         } footer: {
             Text("Test files are random data in folders this app owns, never in your shared folder. They are checked file by file and removed when the test ends or stops.")
+        }
+    }
+
+    private var costsSection: some View {
+        Section {
+            Button("Compare storage and transport") { model.isolateCosts() }
+                .disabled(model.running || model.target == nil)
+                .accessibilityIdentifier("testing-isolate-costs")
+            status(.costs)
+        } footer: {
+            Text("Measures the storage of both devices and the connection separately, with 16 MiB of test data each. It isn’t compared with the benchmarks.")
         }
     }
 
@@ -927,6 +981,7 @@ struct NXTestingView: View {
             Button("Find the best setting", systemImage: "wand.and.stars") { model.optimize(optEngine, workload: optWorkload) }
                 .disabled(model.running || model.target == nil)
                 .accessibilityIdentifier("testing-start-optimize")
+            status(.optimize)
             if let opt = model.optimizer, let limits = model.optimizeLimits {
                 ForEach(Array(opt.screen.enumerated()), id: \.offset) { _, s in
                     LabeledContent(s.profile == opt.current ? "\(s.profile.title) (current)" : s.profile.title,
@@ -966,6 +1021,7 @@ struct NXTestingView: View {
                 .disabled(model.running)
                 .accessibilityIdentifier("testing-advanced-toggle")
             if model.advanced {
+                status(.advanced)
                 if let target = model.target {
                     ForEach(NXTuneEngine.allCases, id: \.self) { engine in
                         ForEach(NXTuneWorkload.allCases, id: \.self) { workload in
@@ -1028,7 +1084,7 @@ private struct NXManualRow: View {
                 if let refusal { Text(refusal).font(.footnote).foregroundStyle(.orange) }
                 Button("Test this setting", systemImage: "play.circle") {
                     let spec = NXBenchSpec.named(workload == .one ? "screen_one" : "screen_batch")!
-                    model.benchmark(engine, spec: spec, profile: choice)
+                    model.benchmark(engine, spec: spec, profile: choice, from: .advanced)
                 }
                 .disabled(refusal != nil || model.running)
                 Button("Apply", systemImage: "checkmark.circle") { model.apply(choice, engine, workload) }

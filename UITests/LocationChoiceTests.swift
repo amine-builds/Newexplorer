@@ -90,6 +90,37 @@ final class LocationChoiceTests: XCTestCase {
         XCTAssertTrue(export.waitForExistence(timeout: 5), app.debugDescription)
     }
 
+    /// Build 79 (NX079-09, 10): the gear opens Settings as a page, with Testing and Logs below it. Going through them
+    /// starts and clears nothing, and the main screen is as it was afterwards. Without a PC no test can be started here.
+    func testSettingsOpensTestingAndLogsAndComesBack() {
+        let app = XCUIApplication()
+        app.launch()
+        let gear = app.buttons["settings-button"]
+        XCTAssertTrue(gear.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(waitUntilHittable(gear), app.debugDescription)
+        // Keep screen awake is a button of its own, off at the start.
+        let awake = app.buttons["keep-awake-now"]
+        XCTAssertTrue(awake.exists, app.debugDescription)
+        XCTAssertEqual(awake.value as? String, "Off")
+        gear.tap()
+        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 10), app.debugDescription)
+        func item(_ id: String) -> XCUIElement { app.descendants(matching: .any).matching(identifier: id).firstMatch }
+        for id in ["heic-to-jpeg-toggle", "keep-screen-awake-toggle", "choose-background-photo"] {
+            XCTAssertTrue(item(id).waitForExistence(timeout: 5), id + app.debugDescription)
+        }
+        for (link, title, inside) in [("testing-screen", "Testing", "testing-start-benchmark"), ("logs-screen", "Logs", "testing-share-diagnostics")] {
+            if !item(link).exists || !item(link).isHittable { app.swipeUp() }
+            XCTAssertTrue(waitUntilHittable(item(link)), link + app.debugDescription)
+            item(link).tap()
+            XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 10), app.debugDescription)
+            XCTAssertTrue(item(inside).waitForExistence(timeout: 10), inside + app.debugDescription)
+            app.navigationBars[title].buttons.firstMatch.tap()
+            XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 10), app.debugDescription)
+        }
+        app.buttons["settings-done"].tap()
+        XCTAssertTrue(waitUntilHittable(gear, timeout: 10), app.debugDescription)
+    }
+
     private func waitUntilHittable(_ element: XCUIElement, timeout: TimeInterval = 5) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         repeat {

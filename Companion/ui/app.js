@@ -561,9 +561,26 @@ const TRM = new Map(); // key -> row
 const FILE_KINDS = new Set(["copy", "move", "extract", "dupes"]);
 function groupOf(t) { if (t.src === "job" && (FILE_KINDS.has(t.kind) || (t.kind === "zip" && !/iPhone/.test(t.label)))) return "file"; return "tr"; }
 // Build 75 (NX075-08): the phases of a running save are all "running"; the phase itself is shown in the row.
-const PHASES = { preparing: "Preparing…", reconnecting: "Reconnecting…", verifying: "Verifying…" };
-function normState(s) { return s === "preparing" || s === "copying" || s === "reconnecting" || s === "verifying" ? "running" : s; }
+const PHASES = { preparing: "Preparing…", reconnecting: "Reconnecting…", switching: "Moving to the cable…", pausing: "Pausing…",
+  finishing: "Finishing…", verifying: "Verifying…", publishing: "Finishing…" };
+// Build 79 (NX079-04): only these three end a row. Any other word, also one this window doesn't know yet, is a
+// transfer that goes on, so its row and its Cancel stay.
+const ENDED = new Set(["done", "failed", "cancelled"]);
+function normState(s) { return ENDED.has(s) || s === "paused" || s === "conflict" ? s : "running"; }
 const ACTIVE = new Set(["running", "paused", "conflict"]);
+// Why a save stands still, in a few words; the row's tooltip and a message have the whole sentence.
+const HELD = { away: "iPhone not reachable", changed: "changed on the iPhone", denied: "the iPhone refused", restarted: "NewExplorer was restarted",
+  disk: "couldn't write", busy: "in use by another program" };
+// What the first button of a row does now: icon, words, action. Null: no button.
+function pauseOf(t) {
+  if (t.src === "phone" || ENDED.has(t.state) || t.cancelling) return null;
+  if (t.state === "paused" && t.reason === "changed") return ["retry", "Start again", "again"];
+  if (t.state === "paused" && t.reason === "check") return ["retry", "Check again", "resume"];
+  if (t.state === "paused" || t.phase === "pausing") return ["play", "Resume", "resume"];
+  if (t.src === "save") return t.can_pause ? ["pause", "Pause", "pause"] : null;
+  if (t.pause === "no" || (t.pause === "item" && t.index >= t.count)) return null;
+  return ["pause", t.pause === "item" ? "Pause after this file" : "Pause", "pause"];
+}
 function trTitle(t) {
   if (t.src === "job") return t.label || t.name;
   const more = t.count > 1 ? ` (${t.index} of ${t.count})` : "";
@@ -573,7 +590,9 @@ function trTitle(t) {
 function pctOf(t) { return t.total > 0 ? Math.min(100, 100 * t.bytes / t.total) : 0; }
 function statText(t) {
   const p = Math.floor(pctOf(t));
-  if (t.state === "paused") return `${p}% · Paused`;
+  if (t.cancelling && !ENDED.has(t.state)) return "Cancelling…";
+  if (t.state === "paused" && t.reason === "check") return "Copied · not checked yet";
+  if (t.state === "paused") return `${p}% · Paused` + (HELD[t.reason] ? " · " + HELD[t.reason] : "");
   if (t.state === "conflict") return "Waiting for your choice";
   if (t.state === "failed") return "Failed" + (t.error ? " · " + t.error : "");
   if (t.state === "cancelled") return "Cancelled";
@@ -595,7 +614,6 @@ function makeTrRow(t) {
   ctl.querySelector(".tp").onclick = () => trControl(r, "pause");
   ctl.querySelector(".tc").onclick = () => trControl(r, "cancel");
   if (t.src === "phone") ctl.hidden = true;
-  if (t.src === "save") ctl.querySelector(".tp").hidden = true;
   trSec.children[0].after(el);
   const h = el.offsetHeight; el.classList.add("collapse"); el.style.height = "0px"; el.style.opacity = "0"; el.style.marginBottom = "-16px"; el.offsetWidth;
   el.style.height = h + "px"; el.style.opacity = "1"; el.style.marginBottom = "0px"; setTimeout(() => { el.classList.remove("collapse"); el.style.height = ""; }, 360);
@@ -606,12 +624,16 @@ async function trControl(r, what) {
   try {
     if (what === "pause") {
       if (t.state === "failed") { trRemove(r); return; }
-      await api(`/_nx_ui/jobs/control?id=${q(t.id)}&action=${t.state === "paused" ? "resume" : "pause"}`, { method: "POST" });
+      const c = pauseOf(t); if (!c) return;
+      await api(t.src === "save" ? `/_nx_ui/transfer/${c[2]}?id=${q(t.id)}` : `/_nx_ui/jobs/control?id=${q(t.id)}&action=${c[2]}`, { method: "POST" });
     } else if (t.state === "failed" || t.state === "done" || t.state === "cancelled") trRemove(r);
     else if (t.src === "job") await api(`/_nx_ui/jobs/control?id=${q(t.id)}&action=cancel`, { method: "POST" });
     else if (t.src === "save") await api(`/_nx_ui/transfer/cancel?id=${q(t.id)}`, { method: "POST" });
     pollSoon();
-  } catch (e) { fail(e); }
+  } catch (e) {
+    // The engine says what is true: too late to cancel, not at this moment, no iPhone to go on with.
+    if (e.status === 409) { toast("warn", e.message); pollSoon(); } else fail(e);
+  }
 }
 function trRemove(r) {
   if (r.gone) return; r.gone = true; const el = r.el; el.style.height = el.offsetHeight + "px"; el.classList.add("collapse"); el.offsetWidth;
@@ -632,9 +654,19 @@ function paintTr(r) {
   if (t.state === "done") { if (!el.classList.contains("done")) { el.classList.add("done"); r.stat.innerHTML = `<span class="st">${SVG.chk}Done</span>`; } r.bar.style.width = "100%"; return; }
   r.bar.style.width = (t.count > 3 && t.src === "job" && !(t.total > 0) ? 100 * Math.max(0, t.index - 1) / t.count : pctOf(t)) + "%";
   r.stat.textContent = statText(t);
-  const tp = el.querySelector(".tp");
-  if (t.state === "failed") { tp.innerHTML = SVG.x; tp.setAttribute("aria-label", "Dismiss"); el.querySelector(".tc").hidden = true; }
-  else { tp.innerHTML = t.state === "paused" ? SVG.play : SVG.pause; tp.setAttribute("aria-label", t.state === "paused" ? "Resume" : "Pause"); }
+  r.stat.title = t.note || "";
+  // Standing still, the buttons stay in sight: nothing goes on by itself.
+  el.classList.toggle("show-ctl", t.state === "paused");
+  const tp = el.querySelector(".tp"), c = pauseOf(t);
+  if (t.state === "failed") { tp.hidden = false; tp.innerHTML = SVG.x; tp.setAttribute("aria-label", "Dismiss"); el.querySelector(".tc").hidden = true; }
+  else {
+    tp.hidden = !c;
+    if (c && tp.dataset.as !== c[1]) { tp.dataset.as = c[1]; tp.innerHTML = SVG[c[0]]; tp.setAttribute("aria-label", c[1]); tp.title = c[1]; }
+  }
+  // Once for each time a save stops for a reason of its own.
+  const why = t.state === "paused" && t.reason !== "asked" && t.note ? t.reason : "";
+  if (why && r.why !== why) toast("warn", t.note);
+  r.why = why;
 }
 // One sound per real state change the engine reports.
 function trSound(t, from) {
@@ -709,8 +741,8 @@ async function pollTransfers() {
     const [j, s, p] = await Promise.all([api("/_nx_ui/jobs"), api("/_nx_ui/transfer").catch(() => null), api("/_nx_ui/phone-transfers").catch(() => null)]);
     if (sequence <= appliedPoll) return;
     appliedPoll = sequence;
-    for (const x of j.jobs || []) list.push({ key: "j" + x.id, src: "job", id: x.id, kind: x.kind, label: x.label, name: x.name, index: x.index, count: x.count, bytes: x.bytes, total: x.total, speed: x.speed, state: x.state, error: x.error, result: x.result, conflict: x.conflict });
-    if (s && s.id && s.state !== "idle") list.push({ key: "s" + s.id, src: "save", id: s.id, kind: "save", name: s.name, index: s.index, count: s.count, bytes: s.bytes, total: s.total || 0, speed: s.speed, phase: s.state, state: normState(s.state) });
+    for (const x of j.jobs || []) list.push({ key: "j" + x.id, src: "job", id: x.id, kind: x.kind, label: x.label, name: x.name, index: x.index, count: x.count, bytes: x.bytes, total: x.total, speed: x.speed, phase: x.state, state: normState(x.state), pause: x.pause, error: x.error, result: x.result, conflict: x.conflict });
+    if (s && s.id && s.state !== "idle") list.push({ key: "s" + s.id, src: "save", id: s.id, kind: "save", name: s.name, index: s.index, count: s.count, bytes: s.bytes, total: s.total || 0, speed: s.speed, phase: s.state, state: normState(s.state), reason: s.reason, note: s.note, can_pause: s.can_pause, cancelling: s.cancel_requested });
     for (const x of Array.isArray(p) ? p : []) list.push({ key: "p" + x.id, src: "phone", id: x.id, kind: "phone", name: x.name, direction: x.direction, index: x.index, count: x.count, bytes: x.bytes, total: x.total || 0, speed: x.speed, phase: x.state, state: normState(x.state) });
     ingest(list, new Set(["job", ...(s ? ["save"] : []), ...(Array.isArray(p) ? ["phone"] : [])]));
   } catch (e) {}
@@ -1903,7 +1935,10 @@ async function loadRoots(retried = false) {
     if (FI.resumeFolder && !FI.roots.some(r => r.id === FI.resumeFolder.root)) FI.resumeFolder = null;
     const keep = FI.root || FI.resumeFolder?.root || UIS.files?.root || "";
     fiRoot.innerHTML = FI.roots.map(x => `<option value="${esc(x.id)}">${esc(x.title)}</option>`).join("");
-    FI.root = FI.roots.some(x => x.id === keep) ? keep : (FI.roots[0] ? FI.roots[0].id : "");
+    // Build 79 (NX079-05): nothing chosen yet: the place the iPhone names for it (On My iPhone, once a folder
+    // was added there), else its first one, NewExplorer's own files.
+    const start = FI.roots.find(x => x.start === true) || FI.roots[0];
+    FI.root = FI.roots.some(x => x.id === keep) ? keep : (start ? start.id : "");
     fiRoot.value = FI.root;
     if (!FI.roots.length) { fiList.innerHTML = '<div class="empty">No folders are shared from the iPhone. Turn on file sharing in NewExplorer on your iPhone.</div>'; }
     if (retried && !FI.roots.length) clearListingRetry("files", true);
@@ -2110,10 +2145,25 @@ document.addEventListener("keydown", e => {
 });
 
 /* sending to the iPhone: picked files go through the engine (progress, pause, cancel on Home); dropped files upload directly */
+// Build 79 (NX079-05): Send to iPhone from This PC goes to the folder open in iPhone Files. With none open that can
+// take files (nothing chosen yet, or the list of places) it goes to NewExplorer's own files, as it always did.
+async function sendTarget() {
+  if (FI.ready && FI.root && FI.scope) return fiTarget();
+  const epoch = FI.epoch;
+  try {
+    const r = await listingRead("/_nx_usb/files/list?root=app_files&path=%2F");
+    if (epoch !== FI.epoch) return null;
+    if (r.scope) return { root: "app_files", folder: "/", scope: r.scope, epoch, items: (r.entries || []).map(fiEntry) };
+  } catch (e) {
+    // App files may not be shared: then a folder has to be open.
+    if (epoch !== FI.epoch) return null;
+    if (e.status === 401 || e.status === 0) { phoneFail(e, "Couldn't send to the iPhone"); return null; }
+  }
+  return fiTarget();
+}
 async function sendToIphone(paths, dest) {
   if (!paths.length || !phoneOk()) return;
-  if (!dest && !FI.roots.length && await loadRoots()) await fiLoad("/");
-  dest = dest || fiTarget();
+  dest = dest || await sendTarget();
   if (!dest || dest.epoch !== FI.epoch) return;
   const {root,folder,scope} = dest;
   const id = await startJob("/_nx_ui/send-to-iphone", {root, folder, scope, files: paths}, "Couldn't send to the iPhone");
@@ -2577,6 +2627,7 @@ document.addEventListener("visibilitychange", () => {
   await startPc();
   const want = asked || location.hash.slice(1); if (pages[want]) go(want, true);
   started = true;
+  askLeftovers();
   // CI only (Scripts/windows_screenshots.ps1): open one file in the viewer at start, to take its picture.
   if (typeof UIS.openOnStart === "string" && UIS.openOnStart) {
     const path = UIS.openOnStart, it = { name: path.split(/[\\/]/).pop(), path, dir: false, size: 0 };
@@ -2590,6 +2641,18 @@ document.addEventListener("visibilitychange", () => {
     delete UIS.openOnStart; delete UIS.openCut; delete UIS.openPlan; delete UIS.openPrint; delete UIS.openGlobe; persist(); openPcViewer({ view: [it] }, it);
   }
 })();
+// Build 79 (NX079-06): a Save to PC that was cut off by a shutdown leaves its unfinished copy hidden in the shared
+// folder. The engine knows which file it was; it is removed only when you say so.
+async function askLeftovers() {
+  try {
+    const files = (await api("/_nx_ui/leftovers")).files || []; if (!files.length) return;
+    const size = fmtSize(files.reduce((n, f) => n + (+f.size || 0), 0));
+    if (!await confirmDlg(files.length === 1 ? "An unfinished copy was left behind" : `${files.length} unfinished copies were left behind`,
+      `A Save to PC didn't finish before the Companion closed. What it had copied takes ${size} in the shared folder and can't be used.\n\nRemove it?`, "Remove", "Not now")) return;
+    const r = await api("/_nx_ui/leftovers", { method: "POST", json: { action: "remove", ids: files.map(f => f.id) } });
+    toast(r.left ? "warn" : "ok", r.left ? "Some of it is in use and couldn't be removed." : `Removed ${size}.`);
+  } catch (e) {}
+}
 // The window calls this when it is started again with --page. A page asked for while the window is
 // still starting is opened when it's ready, so the start doesn't switch back to its own page.
 let started = false, asked = "";

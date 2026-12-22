@@ -303,6 +303,10 @@ impl Testing {
                 e["result"] = json!("failed");
                 e["why"] = json!("A copied test file didn't match.");
             }
+            Outcome::Refused(why) => {
+                e["result"] = json!("failed");
+                e["why"] = json!(why);
+            }
         }
         e
     }
@@ -479,6 +483,7 @@ mod tests {
         trials: Mutex<Vec<(Profile, u64)>>,
         broken: bool,
         excluded: AtomicBool,
+        refused: AtomicBool,
         build: Mutex<u64>,
     }
 
@@ -499,6 +504,9 @@ mod tests {
             if self.broken {
                 return TrialRun { outcome: Outcome::IntegrityFailed, bytes: 0, secs: 1.0, audited: None };
             }
+            if self.refused.load(Ordering::Relaxed) {
+                return TrialRun { outcome: Outcome::Refused("The iPhone refused the test copy (HTTP 403).".into()), bytes: 0, secs: 0.1, audited: None };
+            }
             if self.excluded.load(Ordering::Relaxed) {
                 return TrialRun { outcome: Outcome::Excluded("Pressure".into()), bytes: payload.spec.total(), secs: 1.0, audited: Some(Instant::now()) };
             }
@@ -514,7 +522,7 @@ mod tests {
     fn runner(name: &str, fast: Profile, broken: bool) -> Arc<FakeRunner> {
         let base = std::env::temp_dir().join(format!("nx-testing-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        Arc::new(FakeRunner { base, route: Route::Usb, fast, sessions: Mutex::new(Vec::new()), trials: Mutex::new(Vec::new()), broken, excluded: AtomicBool::new(false), build: Mutex::new(76) })
+        Arc::new(FakeRunner { base, route: Route::Usb, fast, sessions: Mutex::new(Vec::new()), trials: Mutex::new(Vec::new()), broken, excluded: AtomicBool::new(false), refused: AtomicBool::new(false), build: Mutex::new(76) })
     }
 
     fn wait(t: &Testing) {
@@ -559,6 +567,27 @@ mod tests {
         assert!(v["last"]["mb_s"].is_null() && v["last"]["action_verified_secs"].is_null());
         let _ = std::fs::remove_dir_all(&r.base);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// NX079-08: a refused test ends after one copy with its reason, in a benchmark and in Auto optimize, and
+    /// the test folder on the iPhone is closed either way.
+    #[test]
+    fn b79_a_refused_test_stops_after_one_copy_and_says_why() {
+        let t = Arc::new(Testing { shrink: 4096, ..Testing::in_memory() });
+        let r = runner("refused", Profile::DEFAULT, false);
+        r.refused.store(true, Ordering::Relaxed);
+        t.start_bench(r.clone(), "screen_one", Route::Usb, None).unwrap();
+        wait(&t);
+        let v = t.json();
+        assert_eq!((v["last"]["result"].as_str(), v["last"]["why"].as_str()), (Some("failed"), Some("The iPhone refused the test copy (HTTP 403).")));
+        t.start_optimize(r.clone(), "screen_batch", Route::Usb).unwrap();
+        wait(&t);
+        let v = t.json();
+        assert_eq!((v["last"]["result"].as_str(), v["last"]["runs"].as_u64()), (Some("failed"), Some(1)));
+        assert!(v["last"]["why"].as_str().unwrap().contains("HTTP 403") && v["recommendation"].is_null());
+        assert_eq!(r.trials.lock().unwrap().len(), 2);
+        assert_eq!(r.sessions.lock().unwrap().iter().filter(|s| *s == "closed").count(), 2);
+        let _ = std::fs::remove_dir_all(&r.base);
     }
 
     #[test]

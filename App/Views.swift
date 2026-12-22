@@ -330,10 +330,17 @@ struct ReportView: View {
     @State private var selectedFiles = Set<String>()
     @State private var selectedFolders = Set<String>()
     @State private var confirmingDelete = false
-    @State private var busy = false
+    @State private var deleting = false
+    /// Build 79 (NX079-01): the search after a deletion or an edit, with its own Cancel.
+    @StateObject private var ops = BackgroundOpCenter()
+    /// What the last deletion did, shown before anything is searched again.
+    @State private var deletionResult: String?
+    /// The list is what is left of the last search, because the one after it was stopped.
+    @State private var outdated = false
     @State private var error: String?
     @State private var viewing: ViewerRequest?
     @State private var viewerOutcome: ViewerOutcome?
+    @Environment(\.scenePhase) private var scenePhase
 
     init(session: ReportSession, otherPane: Pane, transfers: TransferCenter, onChanged: @escaping @MainActor () async -> Void) {
         self.session = session
@@ -343,6 +350,7 @@ struct ReportView: View {
         _report = State(initialValue: session.initial)
     }
 
+    private var busy: Bool { deleting || ops.running }
     private var totalSelected: Int { selectedFiles.count + selectedFolders.count }
     private var selectedBytes: Int64 { report.selectedBytes(for: selectedFiles) }
 
@@ -375,6 +383,15 @@ struct ReportView: View {
         NavigationStack {
             List {
                 Section {
+                    if let deletionResult {
+                        Text(deletionResult).font(.callout.weight(.medium)).accessibilityIdentifier("report-deletion-result")
+                    }
+                    if outdated && !busy {
+                        Text("This list is from the last search. Search again to bring it up to date.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                        Button("Search again", systemImage: "arrow.clockwise") { refreshReport() }
+                            .accessibilityIdentifier("report-search-again")
+                    }
                     LabeledContent("Size of extra copies", value: ByteCountFormatter.string(fromByteCount: report.reclaimable, countStyle: .file))
                     if let missing = session.missingTopLevelTitle {
                         Text("Open the top of \(missing) in the browser to include Downloads and top-level folders too.")
@@ -523,7 +540,9 @@ struct ReportView: View {
                 }
             }
             .safeAreaInset(edge: .bottom) {
-                if totalSelected > 0 {
+                if ops.running {
+                    BackgroundOpBar(center: ops)
+                } else if totalSelected > 0 {
                     VStack(spacing: 8) {
                         HStack {
                             let sizeNote = selectedFiles.isEmpty ? "" : " · " + ByteCountFormatter.string(fromByteCount: selectedBytes, countStyle: .file)
@@ -574,6 +593,11 @@ struct ReportView: View {
         }) { request in
             ViewerView(request: request, other: otherPane, transfers: transfers)
         }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { ops.leftApp() }
+        }
+        // Closed with a swipe: nothing goes on without its Cancel in sight.
+        .onDisappear { ops.cancel() }
     }
 
     private func toggleFile(_ path: String) {
@@ -603,49 +627,44 @@ struct ReportView: View {
         }
     }
 
+    /// Searches the same places again. Until that has finished, the list is the last one and says so.
     @MainActor private func refreshReport() {
         guard !busy else { return }
-        busy = true
-        let roots = session.roots
-        Task {
-            defer { busy = false }
-            do {
-                let updated = try await Task.detached {
-                    try ScanReport.scan(roots)
-                }.value
-                applyUpdatedReport(updated)
-                await onChanged()
-            } catch {
-                self.error = error.localizedDescription
-            }
-        }
+        outdated = true
+        ops.search(session.roots, title: "Searching \(session.title) again…", onSuccess: { updated in
+            outdated = false
+            applyUpdatedReport(updated)
+            Task { await onChanged() }
+        }, onFailure: { message in
+            error = message
+        })
     }
 
     @MainActor private func performBatchDelete() {
         guard !busy, totalSelected > 0 else { return }
-        busy = true
+        deleting = true
+        deletionResult = nil
         let filesToDelete = selectedFiles
         let foldersToDelete = selectedFolders
         let roots = session.roots
         let currentReport = report
         Task {
-            defer { busy = false }
-            do {
-                let (outcome, updated) = try await Task.detached {
-                    let result = currentReport.deleteSelection(files: filesToDelete, emptyFolders: foldersToDelete, in: roots)
-                    let rescanned = try ScanReport.scan(roots)
-                    return (result, rescanned)
-                }.value
-                applyUpdatedReport(updated)
-                if !outcome.failures.isEmpty {
-                    let shown = outcome.failures.prefix(3).joined(separator: "\n")
-                    let more = outcome.failures.count > 3 ? "\n…and \(outcome.failures.count - 3) more." : ""
-                    self.error = shown + more
-                }
-                await onChanged()
-            } catch {
-                self.error = error.localizedDescription
+            let outcome = await Task.detached {
+                currentReport.deleteSelection(files: filesToDelete, emptyFolders: foldersToDelete, in: roots)
+            }.value
+            // Build 79 (NX079-01): what was deleted is told and off the list now, whatever becomes of the next search.
+            applyUpdatedReport(currentReport.without(outcome.deleted))
+            deletionResult = outcome.summary
+            if !outcome.failures.isEmpty {
+                let shown = outcome.failures.prefix(3).joined(separator: "\n")
+                let more = outcome.failures.count > 3 ? "\n…and \(outcome.failures.count - 3) more." : ""
+                self.error = shown + more
             }
+            NXDiagnostics.shared.event("scan_deleted", bytes: outcome.deletedBytes, total: Int64(outcome.deletedFolders),
+                                       item: outcome.deletedFiles, code: outcome.failures.count)
+            deleting = false
+            await onChanged()
+            refreshReport()
         }
     }
 

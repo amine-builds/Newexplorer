@@ -697,116 +697,41 @@ private struct ParsedHTTPRequest {
     }
 }
 
-// Receiver-reported USB Save to PC progress; bytes are written on the PC,
- // not estimated from preview reads or the phone's socket send buffer.
-struct USBPCTransferSnapshot: Sendable, Equatable {
-    let id: String
-    let started: UInt64
-    let attempt: UInt64
-    let report: UInt64
-    let name: String
-    let index: Int
-    let count: Int
-    let bytes: Int64
-    let total: Int64?
-    let speed: Int64
-    let state: String
-    let direction: String
-
-    /// Build 75 (NX075-08): "reconnecting" and "verifying" are running phases too.
-    var active: Bool { Self.runningStates.contains(state) }
-    func follows(_ previous: Self?) -> Bool {
-        if state == "done" {
-            if let total, bytes != total { return false }
-            // Save finishes the whole queue. Send finishes each upload independently.
-            if direction == "iPhone to PC", index != count { return false }
-        }
-        guard let previous else { return true }
-        guard previous.direction == direction else { return false }
-        if previous.id != id { return started > previous.started }
-        // Incoming Send reports each file separately under the same queue ID.
-        // Its next file gets a new clock even when the previous file has just finished.
-        guard count == previous.count, (previous.report == 0 && report == 0) || report > previous.report else { return false }
-        if direction == "PC to iPhone", index > previous.index {
-            return started >= previous.started && (previous.active || previous.state == "done")
-        }
-        guard previous.active, started == previous.started, index >= previous.index else { return false }
-        if index > previous.index { return true }
-        if attempt != previous.attempt { return direction == "iPhone to PC" && attempt > previous.attempt }
-        if state == "done", let expected = previous.total, bytes != expected { return false }
-        return (!active && state != "done") || bytes >= previous.bytes
-    }
-    nonisolated static let runningStates: Set<String> = ["preparing", "copying", "reconnecting", "verifying"]
-
-    /// Build 75 (NX075-08): the phase the bar shows, or nil while bytes are being copied.
-    var phaseText: String? {
-        switch state {
-        case "preparing": return "Preparing…"
-        case "reconnecting": return "Reconnecting…"
-        case "verifying": return "Verifying…"
-        default: return nil
-        }
-    }
-    var fraction: Double? {
-        guard let total, total > 0 else { return nil }
-        return min(1, max(0, Double(bytes) / Double(total)))
-    }
-
-    init?(query: [String: String]) {
-        guard let id = query["id"], !id.isEmpty, id.count <= 128,
-              let started = query["started"].flatMap(UInt64.init),
-              let index = query["index"].flatMap(Int.init),
-              let count = query["count"].flatMap(Int.init), index > 0, index <= count,
-              let bytes = query["bytes"].flatMap(Int64.init), bytes >= 0,
-              let speed = query["speed"].flatMap(Int64.init), speed >= 0,
-              let state = query["state"], Self.runningStates.union(["done", "failed", "cancelled"]).contains(state)
-        else { return nil }
-        self.id = id
-        guard let attempt = UInt64(query["attempt"] ?? "0"), let report = UInt64(query["report"] ?? "0") else { return nil }
-        self.attempt = attempt
-        self.report = report
-        self.started = started
-        self.name = String((query["name"] ?? "File").prefix(512))
-        self.index = index
-        self.count = count
-        self.bytes = bytes
-        self.total = query["total"].flatMap(Int64.init).flatMap { $0 >= 0 ? $0 : nil }
-        self.speed = speed
-        self.state = state
-        self.direction = query["direction"] == "PC to iPhone" ? "PC to iPhone" : "iPhone to PC"
-    }
-}
-
-// Save timestamps come from the PC. Incoming Send timestamps come from
-// the phone. Keep each producer's high-water mark across display expiry.
-struct USBPCReportOrder {
-    private var latest: [String: USBPCTransferSnapshot] = [:]
-    private var visibleDirection: String?
-
-    mutating func accept(_ next: USBPCTransferSnapshot) -> Bool {
-        let previous = latest[next.direction]
-        guard next.follows(previous) else { return false }
-        latest[next.direction] = next
-        // An intervening job owns the bar. Its predecessor cannot reclaim it.
-        if visibleDirection != next.direction, previous?.id == next.id { return false }
-        visibleDirection = next.direction
-        return true
-    }
-}
-
 struct USBPCTransferBar: View {
     let snapshot: USBPCTransferSnapshot
+    /// Build 79 (NX079-04): the save's own controls, for a PC that answers to them.
+    var save: USBPCSaves.Row? = nil
     @ObservedObject private var bridge = USBBridgeService.shared
+    /// What stands after the amounts: the phase or the end. Nil while bytes move, for the speed.
+    private var words: String? {
+        if let save { return save.line }
+        return snapshot.open ? snapshot.phaseText : snapshot.state.capitalized
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Label {
-                Text((snapshot.direction == "PC to iPhone" ? "PC to iPhone" : "Save to PC") + " · " + snapshot.name).lineLimit(1)
-            } icon: {
-                Image(systemName: bridge.pcLinkIsWiFiOnly ? "wifi" : "cable.connector")
-                    .foregroundStyle(Seaglass.accent)
-                    .symbolEffect(.pulse, isActive: snapshot.active)
+            HStack {
+                Label {
+                    Text((snapshot.direction == "PC to iPhone" ? "PC to iPhone" : "Save to PC") + " · " + snapshot.name).lineLimit(1)
+                } icon: {
+                    Image(systemName: bridge.pcLinkIsWiFiOnly ? "wifi" : "cable.connector")
+                        .foregroundStyle(Seaglass.accent)
+                        .symbolEffect(.pulse, isActive: save?.awake ?? snapshot.active)
+                }
+                .font(.caption.weight(.semibold))
+                if let save, save.canHide {
+                    Spacer()
+                    Button("Hide") { bridge.hidePCSave(save.id) }
+                        .buttonStyle(.borderless).font(.caption)
+                        .accessibilityIdentifier("pc-save-hide")
+                } else if let save, save.canCancel || save.cancelling {
+                    Spacer()
+                    Button("Cancel", role: .destructive) { bridge.cancelPCSave(save.id) }
+                        .buttonStyle(.borderless).font(.caption)
+                        .disabled(save.cancelling)
+                        .accessibilityLabel("Cancel Save to PC")
+                        .accessibilityIdentifier("pc-save-cancel")
+                }
             }
-            .font(.caption.weight(.semibold))
             if let fraction = snapshot.fraction {
                 ProgressView(value: fraction).tint(Seaglass.accent).animation(.linear(duration: 0.25), value: fraction)
             }
@@ -815,8 +740,7 @@ struct USBPCTransferBar: View {
             let total = snapshot.total.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "—"
             let percent = snapshot.fraction.map { String(format: " · %.0f%%", $0 * 100) } ?? ""
             let speed = String(format: " · %.2f MB/s", Double(snapshot.speed) / 1_000_000)
-            let live = snapshot.phaseText.map { " · " + $0 } ?? speed
-            Text("\(snapshot.index)/\(snapshot.count) · \(bytes) / \(total)" + percent + (snapshot.active ? live : " · " + snapshot.state.capitalized))
+            Text("\(snapshot.index)/\(snapshot.count) · \(bytes) / \(total)" + percent + (words.map { " · " + $0 } ?? speed))
                 .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
         }
         .padding(.horizontal, 12).padding(.vertical, 6)
@@ -914,11 +838,9 @@ enum USBUploadDigest {
     }
 
     static func sha256Hex(of url: URL, onProgress: () -> Void = {}) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
         var hasher = SHA256()
-        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
-            hasher.update(data: chunk)
+        try Files.pieces(of: url) { piece in
+            hasher.update(data: piece)
             onProgress()
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
@@ -1175,6 +1097,8 @@ private final class USBHTTPServer: @unchecked Sendable {
     private let onActivity: @Sendable () -> Void
     private let onPinRotated: @Sendable (String) -> Void
     private let onTransferStatus: @Sendable (USBPCTransferSnapshot) -> Void
+    /// Build 79 (NX079-04): a report from a PC that reads the answer; it is answered on this thread.
+    private let onSaveReport: @Sendable (USBPCTransferSnapshot) -> USBPCSaves.Reply
 
     var port: UInt16 { listener?.port ?? 0 }
     var listening: Bool { listener?.generation != nil }
@@ -1189,20 +1113,23 @@ private final class USBHTTPServer: @unchecked Sendable {
     /// Build 75: "photo-preview" (NX075-07): `/_nx_usb/photos/preview` sends a screen-size picture of a library photo.
     /// Build 76: "bench-v1" (NX076-04): the PC's Testing tab copies into a hidden test folder this app owns
     /// (`/_nx_usb/bench/*`), never into a shared folder.
-    static let features: [String] = ["upload-v2", "resumable-switch", "photo-preview", "bench-v1"]
+    /// Build 79: "save-control-v1" (NX079-04): a Save to PC can be cancelled here, and its Build 79 states are known.
+    static let features: [String] = ["upload-v2", "resumable-switch", "photo-preview", "bench-v1", USBPCSaves.feature]
 
     init(pin: String,
          phoneID: String = "",
          paneProvider: @escaping @MainActor () -> [USBPaneFolderSnapshot],
          onActivity: @escaping @Sendable () -> Void,
          onPinRotated: @escaping @Sendable (String) -> Void,
-         onTransferStatus: @escaping @Sendable (USBPCTransferSnapshot) -> Void) {
+         onTransferStatus: @escaping @Sendable (USBPCTransferSnapshot) -> Void,
+         onSaveReport: @escaping @Sendable (USBPCTransferSnapshot) -> USBPCSaves.Reply) {
         self.pin = pin
         self.phoneID = phoneID
         self.paneProvider = paneProvider
         self.onActivity = onActivity
         self.onPinRotated = onPinRotated
         self.onTransferStatus = onTransferStatus
+        self.onSaveReport = onSaveReport
     }
 
     func updatePin(_ newPin: String) {
@@ -1263,7 +1190,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         // a Build 74 Companion's flat reader still finds the version; `/_nx_usb/caps` gives a list.
         if req.method == "GET" && (req.path == "/_nx_usb/ping" || req.path == "/_nx_usb/caps") {
             sendJSON(fd: fd, status: 200, object: USBPhoneIdentity.payload(
-                version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.78",
+                version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.79",
                 phoneID: phoneID, epoch: serverEpoch, features: Self.features, asList: req.path == "/_nx_usb/caps"))
             return
         }
@@ -1315,6 +1242,10 @@ private final class USBHTTPServer: @unchecked Sendable {
         case ("POST", "/_nx_usb/transfer-status"):
             guard let snapshot = USBPCTransferSnapshot(query: req.query) else {
                 sendText(fd: fd, status: 400, reason: "Bad Request", body: "Invalid transfer snapshot.")
+                return
+            }
+            if snapshot.control, snapshot.direction == "iPhone to PC" {
+                sendJSON(fd: fd, status: 200, object: onSaveReport(snapshot).json)
                 return
             }
             onTransferStatus(snapshot)
@@ -1567,9 +1498,22 @@ private final class USBHTTPServer: @unchecked Sendable {
 
     // MARK: REST API Handlers
 
+    /// Build 79 (NX079-05): the place the PC opens when nobody has chosen one there yet: On My iPhone, once a folder was
+    /// added to it, and nothing otherwise, so the PC starts with its first place as before. It is only where browsing
+    /// starts; it opens no access, and files sent without a chosen folder still go to App files.
+    private func startRoot() -> String? {
+        guard USBSettings.currentPolicy().shareOnMyIPhone else { return nil }
+        let added = usbRunAsyncBlocking { await MainActor.run { Places.shared.isAdded(.onMyIPhone) } }
+        return added ? "on_my_iphone" : nil
+    }
+
     private func handleRoots(fd: Int32) {
-        let list = availableRoots()
-        let jsonList: [[String: Any]] = list.map { ["id": $0.id, "title": $0.title, "is_photos": $0.isPhotos] }
+        let list = availableRoots(), start = startRoot()
+        let jsonList: [[String: Any]] = list.map {
+            var root: [String: Any] = ["id": $0.id, "title": $0.title, "is_photos": $0.isPhotos]
+            if $0.id == start { root["start"] = true }
+            return root
+        }
         sendJSON(fd: fd, status: 200, object: ["roots": jsonList])
     }
 
@@ -3253,8 +3197,16 @@ final class USBBridgeService: ObservableObject {
     @Published private(set) var companionUpdateMessage: String?
     @Published private(set) var pcTransfer: USBPCTransferSnapshot? {
         // Build 75 (NX075-08): the screen stays awake only while the PC is copying to or from this iPhone.
-        didSet { transferWake.update(active: pcTransfer?.active == true) }
+        didSet { transferWake.update(active: pcCopying) }
     }
+    /// Build 79 (NX079-04): the saves of a PC that takes a Cancel from here, each with a bar of its own.
+    @Published private(set) var pcSaves: [USBPCSaves.Row] = [] {
+        didSet { transferWake.update(active: pcCopying) }
+    }
+    private let saves = USBPCSaves()
+    private var savesClock: Task<Void, Never>?
+    /// The PC copies to or from this iPhone right now. A paused save isn't that, though it is still open.
+    var pcCopying: Bool { pcTransfer?.active == true || pcSaves.contains(where: \.awake) }
     private var reportOrder = USBPCReportOrder()
     private var pcTransferExpiry: Task<Void, Never>?
     /// The Wi-Fi link to the PC (to a trusted PC), while it runs.
@@ -3274,6 +3226,46 @@ final class USBBridgeService: ObservableObject {
     /// Build 75 (NX075-08): tests pass their own wake lock, so the real screen is never touched.
     init(wakeLock: ScreenWakeLock? = nil) {
         transferWake = TransferWakeHolder(lock: wakeLock ?? .shared)
+    }
+
+    // MARK: Build 79 (NX079-04): Save to PC jobs that can be cancelled here
+
+    /// Cancel on a Save to PC. The PC hears it in the answer to its next report and says how it ended.
+    func cancelPCSave(_ job: String) {
+        guard saves.cancel(job) else { return }
+        NXDiagnostics.shared.event("pc_save_cancel", id: job)
+        showSaves()
+    }
+
+    /// Puts away the bar of a save that isn't heard of any more.
+    func hidePCSave(_ job: String) {
+        saves.hide(job)
+        showSaves()
+    }
+
+    /// The bars follow the reports, and once a second the time, since a report that doesn't come changes them too.
+    private func showSaves() {
+        let rows = saves.rows()
+        if rows != pcSaves { pcSaves = rows }
+        if rows.isEmpty {
+            savesClock?.cancel()
+            savesClock = nil
+        } else if savesClock == nil {
+            savesClock = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    guard !Task.isCancelled, let self else { return }
+                    self.showSaves()
+                }
+            }
+        }
+    }
+
+    private func forgetSaves() {
+        savesClock?.cancel()
+        savesClock = nil
+        saves.removeAll()
+        pcSaves = []
     }
 
     /// Build 75 (NX075-08): for tests, takes a PC copy's progress report as the local server would.
@@ -3324,6 +3316,14 @@ final class USBBridgeService: ObservableObject {
                     self?.pcTransfer = nil
                 }
             }
+        }, onSaveReport: { [weak self, saves] snapshot in
+            let reply = saves.receive(snapshot)
+            if reply.settled != 0 { NXDiagnostics.shared.event("pc_save_cancel_end", id: snapshot.id, item: snapshot.saved, code: reply.settled) }
+            Task { @MainActor [weak self] in
+                guard let self, self.httpGeneration == gen else { return }
+                self.showSaves()
+            }
+            return reply
         })
         do {
             try http.start(port: reqIPhone) { [weak self] in
@@ -3359,6 +3359,7 @@ final class USBBridgeService: ObservableObject {
         pcTransferExpiry = nil
         reportOrder = USBPCReportOrder()
         pcTransfer = nil
+        forgetSaves()
     }
 
     /// Starts USB Cable Mode: the local server plus the USB listener and tunnel to the PC Companion.
@@ -3461,14 +3462,14 @@ final class USBBridgeService: ObservableObject {
         wifiLinkPCName = target.pcName
         wifiLinkState = .connecting
         link.start()
-        if inBackground && pcTransfer?.active != true { link.pause() }
+        if inBackground && !pcCopying { link.pause() }
     }
 
     /// Build 75 (NX075-08, F-14): in the background with nothing copying, the Wi-Fi link stops keeping
     /// connections open to the PC, so iOS isn't asked to reconnect again and again.
     func enterBackground(busy: Bool) {
         inBackground = true
-        guard !busy, pcTransfer?.active != true else { return }
+        guard !busy, !pcCopying else { return }
         wifiLink?.pause()
     }
 
@@ -4021,8 +4022,11 @@ struct USBModeSheet: View {
                     }
                 }
 
-                if let snapshot = bridge.pcTransfer {
-                    Section("PC transfer") { USBPCTransferBar(snapshot: snapshot) }
+                if bridge.pcTransfer != nil || !bridge.pcSaves.isEmpty {
+                    Section("PC transfer") {
+                        if let snapshot = bridge.pcTransfer { USBPCTransferBar(snapshot: snapshot) }
+                        ForEach(bridge.pcSaves) { USBPCTransferBar(snapshot: $0.snapshot, save: $0) }
+                    }
                 }
                 if bridge.isServing {
                     Section("PIN for other PC apps") {

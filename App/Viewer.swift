@@ -646,12 +646,13 @@ struct ViewerView: View {
     }
 
     @ViewBuilder private var bottomBar: some View {
-        if showsSend || problem != nil || transfers.running || usbBridge.pcTransfer != nil {
+        if showsSend || problem != nil || transfers.running || usbBridge.pcTransfer != nil || !usbBridge.pcSaves.isEmpty {
             VStack(spacing: 6) {
                 if let problem {
                     Text(problem).font(.footnote).foregroundStyle(.red).multilineTextAlignment(.center)
                 }
                 if let snapshot = usbBridge.pcTransfer { USBPCTransferBar(snapshot: snapshot) }
+                ForEach(usbBridge.pcSaves) { USBPCTransferBar(snapshot: $0.snapshot, save: $0) }
                 if transfers.running {
                     TransferBar(center: transfers)
                 }

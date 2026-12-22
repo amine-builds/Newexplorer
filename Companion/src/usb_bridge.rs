@@ -12,12 +12,14 @@
 //!   - Sends `NX-REV 2 <hostname_b64> <token> <fingerprint or -> <cable session or ->\r\n`; when iPhone sends trigger byte `0x01`,
 //!     connects to our local Fast Companion WebDAV server and splices TCP bytes bidirectionally.
 
+mod save_run;
+
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -27,6 +29,8 @@ use crate::config::{
     strip_verbatim_prefix, AppConfig,
 };
 use crate::crypto::{base64_encode, constant_time_eq, generate_hex_id, Crc32, Sha256};
+use crate::file_id::{file_identity, same_file};
+use crate::save_job::{Asked, SaveJob, SaveProgress};
 use crate::protocol::{
     json_escape, parse_flat_json_object, percent_encode_path, read_request_head, read_small_body,
     stream_request_body, HttpRequestHead, JsonVal,
@@ -148,7 +152,7 @@ struct UiSession {
     pin: RwLock<Option<WindowPin>>,
     trust_revision: AtomicUsize,
     wifi_refresh: AtomicBool,
-    save: Mutex<Option<Arc<Mutex<SaveProgress>>>>,
+    save: Mutex<Option<Arc<SaveJob>>>,
     jobs: crate::jobs::SharedJobs,
 }
 
@@ -203,24 +207,6 @@ impl UiSession {
     }
 }
 
-// Only explicit Save to PC jobs enter this meter; preview/range reads do not.
-struct SaveProgress {
-    id: String,
-    started_ms: u64,
-    attempt: u32,
-    report: u64,
-    name: String,
-    index: usize,
-    count: usize,
-    bytes: u64,
-    total: Option<u64>,
-    item_start: Instant,
-    /// Build 75 (NX075-08): bytes already there when the speed was last measured from zero.
-    rate_base: u64,
-    state: &'static str,
-    cancel: bool,
-}
-
 // Keep the existing millisecond field compatible, but never let a wall-clock
 // correction or two starts in one tick move a new Save behind an older one.
 fn next_save_start(clock: &Mutex<u64>, now: u64) -> u64 {
@@ -229,48 +215,6 @@ fn next_save_start(clock: &Mutex<u64>, now: u64) -> u64 {
     *last
 }
 
-impl SaveProgress {
-    fn restart(&mut self) {
-        self.attempt += 1;
-        self.bytes = 0;
-        self.total = None;
-        self.rate_base = 0;
-        self.item_start = Instant::now();
-        self.state = "reconnecting";
-    }
-
-    /// Build 75 (NX075-08): "reconnecting" (a read broke and goes on) and "verifying" (the file is being
-    /// written to disk before it is kept) are running phases too.
-    fn active(&self) -> bool { matches!(self.state, "preparing" | "copying" | "reconnecting" | "verifying") }
-    fn speed(&self) -> u64 {
-        if self.state != "copying" { return 0; }
-        let seconds = self.item_start.elapsed().as_secs_f64();
-        if seconds < 0.25 { 0 } else { (self.bytes.saturating_sub(self.rate_base) as f64 / seconds) as u64 }
-    }
-    /// Build 75 (NX075-08): moves to a phase. Bytes start flowing again after "preparing" or
-    /// "reconnecting", so the speed (and the time left from it) is measured afresh from that moment.
-    fn set_phase(&mut self, phase: &'static str) {
-        if phase == "copying" && self.state != "copying" {
-            self.item_start = Instant::now();
-            self.rate_base = self.bytes;
-        }
-        self.state = phase;
-    }
-    fn json(&self) -> String {
-        format!("{{\"id\":{},\"name\":{},\"index\":{},\"count\":{},\"bytes\":{},\"total\":{},\"speed\":{},\"state\":{},\"cancel_requested\":{}}}",
-            json_escape(&self.id), json_escape(&self.name), self.index, self.count,
-            self.bytes, self.total.map(|n| n.to_string()).unwrap_or_else(|| "null".into()),
-            self.speed(), json_escape(self.state), self.cancel)
-    }
-    fn report_target(&mut self) -> String {
-        self.report += 1;
-        format!("/_nx_usb/transfer-status?id={}&started={}&name={}&index={}&count={}&bytes={}&total={}&speed={}&state={}&attempt={}&report={}",
-            self.id, self.started_ms, encode_query_component(&self.name), self.index, self.count,
-            self.bytes, self.total.map(|n| n.to_string()).unwrap_or_default(), self.speed(), self.state, self.attempt, self.report)
-    }
-}
-
-// A guard makes every early error path terminal, including socket and disk failures.
 /// Build 75 (NX075-09): when one transfer job started, sent its first and last payload byte and ended,
 /// so the benchmark can split preparation, the copy and the final commit. Numbers only.
 /// Build 76 (NX076-01): the first byte is when sending starts (`sending`), not when the first piece is
@@ -285,6 +229,9 @@ pub(crate) struct PhaseClock {
     files: u64,
     retries: u64,
     retry_bytes: u64,
+    /// Build 79 (NX079-06): how often the job was paused, and for how long in all; left out of the times.
+    pauses: u32,
+    paused: Duration,
 }
 
 /// Build 76 (NX076-01): the route history of one job, as the timing record reports it.
@@ -353,7 +300,7 @@ fn workload_word(w: &str) -> &str {
 impl PhaseClock {
     pub(crate) fn new() -> Self { Self::starting(Instant::now()) }
     fn starting(start: Instant) -> Self {
-        Self { start, first: None, last: None, bytes: 0, kept: 0, files: 0, retries: 0, retry_bytes: 0 }
+        Self { start, first: None, last: None, bytes: 0, kept: 0, files: 0, retries: 0, retry_bytes: 0, pauses: 0, paused: Duration::ZERO }
     }
 
     /// The first payload byte is leaving now (a piece or a stream starts). Only the first call counts.
@@ -375,15 +322,28 @@ impl PhaseClock {
     /// `n` bytes had to be asked for or sent a second time.
     pub(crate) fn retried(&mut self, n: u64) { self.retries += 1; self.retry_bytes += n; }
 
+    /// Build 79 (NX079-06): the job stood still `times` times, for `long` in all.
+    pub(crate) fn paused(&mut self, times: u32, long: Duration) {
+        self.pauses = times;
+        self.paused = long;
+    }
+
     /// `prep_ms` start to first byte, `xfer_ms` first to last byte, `final_ms` last byte to the end,
     /// `total_ms` their sum. With no payload byte everything counts as preparation.
+    /// Build 79 (NX079-06): the time a job was paused is in none of them. It is taken from the copy, where a
+    /// pause nearly always is, and only what doesn't fit there from the rest.
     fn split(&self, end: Instant) -> (u64, u64, u64, u64) {
         let ms = |a: Instant, b: Instant| b.saturating_duration_since(a).as_millis() as u64;
-        let total = ms(self.start, end);
+        let whole = ms(self.start, end);
+        let paused = (self.paused.as_millis() as u64).min(whole);
+        let total = whole - paused;
         match (self.first, self.last) {
             (Some(first), Some(last)) => {
                 let (prep, xfer) = (ms(self.start, first), ms(first, last.max(first)));
-                (prep, xfer, total.saturating_sub(prep + xfer), total)
+                let xfer = xfer.saturating_sub(paused);
+                let prep = prep.min(total - xfer.min(total));
+                let xfer = xfer.min(total);
+                (prep, xfer, total - prep - xfer, total)
             }
             _ => (total, 0, 0, total),
         }
@@ -419,6 +379,11 @@ impl PhaseClock {
         }
         if facts.tuning.pressure > 0 {
             v["pressure"] = serde_json::Value::from(facts.tuning.pressure);
+        }
+        // Build 79 (NX079-06): only when it was paused, so every other record stays as it was.
+        if self.pauses > 0 {
+            v["pauses"] = serde_json::Value::from(self.pauses);
+            v["paused_ms"] = serde_json::Value::from(self.paused.as_millis() as u64);
         }
         if facts.tuning.revalidated {
             v["revalidated"] = serde_json::Value::Bool(true);
@@ -456,61 +421,111 @@ fn route_seq(route: &[&'static str]) -> String {
     head.join("_")
 }
 
-struct SaveRun(Arc<Mutex<SaveProgress>>);
-impl Drop for SaveRun {
+// A guard makes every early end terminal, including socket and disk failures.
+struct SaveEnds(Arc<SaveJob>);
+impl Drop for SaveEnds {
     fn drop(&mut self) {
-        let mut p = self.0.lock().unwrap();
+        let mut p = self.0.lock();
         if p.active() { p.state = if p.cancel { "cancelled" } else { "failed" }; }
+        let (pauses, paused) = p.pauses();
         crate::nxlog::event("save_end",&p.id,serde_json::json!({
-            "state":p.state,"item":p.index,"count":p.count,"bytes":p.bytes,"expected":p.total,"cancel_requested":p.cancel
+            "state":p.state,"item":p.index,"count":p.count,"saved":p.saved,"bytes":p.bytes,"expected":p.total,
+            "cancel_requested":p.cancel,"control":p.cancel_by,"pauses":pauses,"paused_ms":paused.as_millis() as u64
         }));
     }
 }
 
-// A separate connection reports the receiver's real byte count to the phone.
-// Never block the data-transfer thread on UI telemetry; older phones may return 404.
 /// Build 75 review (MED-03): the link the save is on now, with the iPhone's id for Wi-Fi, so the
 /// progress the iPhone shows (and its screen kept awake) follows the save to Wi-Fi and back.
 type SharedLink = Arc<Mutex<(IphoneLink, Option<String>)>>;
 
-fn report_save_progress(cfg: Arc<UsbBridgeConfig>, link: SharedLink, pin: String, progress: Arc<Mutex<SaveProgress>>) {
+/// How often the iPhone hears about a save: while it moves, and while it stands still.
+const REPORT_EVERY: Duration = Duration::from_millis(500);
+const REPORT_PAUSED: Duration = Duration::from_secs(3);
+/// Build 79 (NX079-04): how long the last report is sent again until the iPhone says it has it.
+const REPORT_LAST: Duration = Duration::from_secs(10 * 60);
+
+// A separate connection reports the receiver's real byte count to the phone.
+// Never block the data-transfer thread on UI telemetry; older phones may return 404.
+/// Build 79 (NX079-04): a report goes over the save's own link, or over the other one when that is down, so a
+/// Cancel pressed on the iPhone gets here while the copy is still looking for its way.
+fn report_save_progress(cfg: Arc<UsbBridgeConfig>, status: Arc<RwLock<UsbStatusSnapshot>>, link: SharedLink, pin: Arc<Mutex<String>>, save: Arc<SaveJob>) {
     let connect = || {
+        let env = LiveRoutes { cfg: &cfg, status: &status };
         let (link, id) = link.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        match (link, id) {
-            (IphoneLink::Wifi, Some(id)) => cfg
-                .phone_tunnels
-                .open_from(&id)
-                .map(UsbStream::Tcp)
-                .ok_or_else(|| "Could not reach NewExplorer on the iPhone over Wi-Fi.".to_string()),
-            (link, _) => connect_iphone(&cfg, link),
-        }
+        let first = env.connect(link, id.as_deref());
+        if first.is_ok() { return first; }
+        let other = match (link, &id) {
+            (IphoneLink::Usb(_), Some(id)) if env.wifi_present(id) => IphoneLink::Wifi,
+            (IphoneLink::Wifi, Some(id)) => match env.usb() {
+                Some((device, Some(there))) if there == *id => IphoneLink::Usb(device),
+                _ => return first,
+            },
+            // Plugged in again it has another number.
+            (IphoneLink::Usb(old), None) => match env.usb() { Some((device, _)) if device != old => IphoneLink::Usb(device), _ => return first },
+            _ => return first,
+        };
+        env.connect(other, id.as_deref())
     };
-    report_progress_over(&connect, &pin, &progress, Duration::from_millis(500));
+    report_progress_over(&connect, &|| pin.lock().unwrap_or_else(|p| p.into_inner()).clone(), &save, REPORT_EVERY, REPORT_LAST);
+}
+
+/// What an iPhone app of Build 79 answers a report with: the save it is about, its own Cancel for it, and
+/// that it has the last report.
+#[derive(Debug, Default, PartialEq)]
+struct ReportReply {
+    job: String,
+    cancel: String,
+    last: bool,
+}
+
+impl ReportReply {
+    fn parse(body: &[u8]) -> ReportReply {
+        let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        let id = |k: &str| v[k].as_str().filter(|s| !crate::nxlog::op(s).is_empty()).unwrap_or("").to_string();
+        ReportReply { job: id("job"), cancel: id("cancel"), last: v["last"].as_bool() == Some(true) }
+    }
 }
 
 fn report_progress_over(
     connect: &dyn Fn() -> Result<UsbStream, String>,
-    pin: &str,
-    progress: &Mutex<SaveProgress>,
+    pin: &dyn Fn() -> String,
+    save: &SaveJob,
     every: Duration,
+    last_for: Duration,
 ) {
+    let mut ended: Option<Instant> = None;
     loop {
-        let (target, active) = {
-            let mut p = progress.lock().unwrap();
-            (p.report_target(), p.active())
+        let (target, id, active, knows, paused) = {
+            let mut p = save.lock();
+            (p.report_target(), p.id.clone(), p.active(), p.knows, p.state == "paused")
         };
-        let result = (|| -> io::Result<u16> {
+        let result = (|| -> io::Result<(u16, Vec<u8>)> {
             let mut stream = connect().map_err(io::Error::other)?;
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-            write!(stream, "POST {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-NX-Pin: {pin}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+            write!(stream, "POST {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-NX-Pin: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", pin())?;
             stream.flush()?;
-            let mut line = String::new();
-            BufReader::new(stream).read_line(&mut line)?;
-            Ok(line.split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(502))
+            read_iphone_answer(BufReader::new(stream)).map_err(io::Error::other)
         })();
-        if matches!(result, Ok(401 | 404)) || !active { return; }
-        thread::sleep(every);
+        // An answer counts only for the save it names; an iPhone that is told about another one can't stop this.
+        let reply = match &result { Ok((200, body)) if knows => ReportReply::parse(body), _ => ReportReply::default() };
+        if reply.job == id && !reply.cancel.is_empty() { save.cancel("iphone", &reply.cancel); }
+        if matches!(result, Ok((404, _))) || (!knows && matches!(result, Ok((401, _)))) { return; }
+        if active {
+            // Seldom while nothing moves, and while the iPhone turns this PC's key down (it notes each time).
+            let slow = paused || matches!(result, Ok((401, _)));
+            thread::sleep(if slow { every.max(REPORT_PAUSED.min(every * 6)) } else { every });
+            continue;
+        }
+        // Over. An older iPhone gets the last report once, as before; a newer one says when it has it.
+        if !knows || (reply.job == id && reply.last) { return; }
+        let since = *ended.get_or_insert_with(Instant::now);
+        if since.elapsed() >= last_for {
+            crate::nxlog::event("save_last_report_lost", &id, serde_json::json!({}));
+            return;
+        }
+        thread::sleep(every.max(Duration::from_secs(2).min(every * 4)));
     }
 }
 
@@ -1210,6 +1225,15 @@ fn handle_ui_connection(
     }
     if head.path == "/_nx_ui/jobs" || head.path.starts_with("/_nx_ui/jobs/") {
         let body = read_small_body(&mut reader, &head)?;
+        // Build 79 (NX079-06): going on with a copy to the iPhone needs the iPhone; without it the copy
+        // stays paused instead of failing.
+        let id = head.query.get("id").map(String::as_str).unwrap_or("");
+        if head.path == "/_nx_ui/jobs/control" && head.query.get("action").is_some_and(|a| a == "resume")
+            && ui.jobs.get(id).is_some_and(|j| j.sends_to_iphone()) && current_connected_device(&status).is_none() {
+            let r = crate::pc_files::Reply { code: 409, content_type: "text/plain; charset=utf-8",
+                body: b"The iPhone isn't connected. Connect it and press Resume. The copy stays paused.".to_vec() };
+            return write_reply(&mut writer, r);
+        }
         let r = crate::pc_files::jobs_route(&head, &body, &ui.jobs);
         return write_reply(&mut writer, r);
     }
@@ -1217,6 +1241,13 @@ fn handle_ui_connection(
         let body = read_small_body(&mut reader, &head)?;
         let file = crate::config::AppConfig::default_config_path().with_file_name("ui-settings.json");
         let r = crate::pc_files::ui_settings_route(&head, &body, Some(&file));
+        return write_reply(&mut writer, r);
+    }
+    if head.path == "/_nx_ui/leftovers" {
+        // Build 79 (NX079-06): unfinished copies an earlier start of the Companion left in the shared folder.
+        // The window shows how many and how large; their names and places stay here.
+        let body = read_small_body(&mut reader, &head)?;
+        let r = leftovers_route(&head.method, &body, crate::stages::stages());
         return write_reply(&mut writer, r);
     }
     if head.method == "POST" && head.path == "/_nx_ui/open-repo" {
@@ -1733,24 +1764,27 @@ fn handle_ui_connection(
         ("GET", "/_nx_ui/transfer") => {
             let _ = read_small_body(&mut reader, &head);
             let body = ui.save.lock().unwrap().as_ref()
-                .map(|p| p.lock().unwrap().json())
+                .map(|p| p.lock().json())
                 .unwrap_or_else(|| "{\"state\":\"idle\"}".into());
             write_resp(&mut writer, 200, "OK", "application/json; charset=utf-8", body.as_bytes(), &[("Cache-Control", "no-store")])
         }
-        ("POST", "/_nx_ui/transfer/cancel") => {
+        // Build 79 (NX079-04, 06): Cancel, Pause, Resume and Start again for the running Save to PC. The answer
+        // says what really happened: a Cancel that came too late is told so.
+        ("POST", "/_nx_ui/transfer/cancel" | "/_nx_ui/transfer/pause" | "/_nx_ui/transfer/resume" | "/_nx_ui/transfer/again") => {
             let _ = read_small_body(&mut reader, &head);
-            let mut accepted = false;
-            if let Some(p) = ui.save.lock().unwrap().as_ref() {
-                let mut p = p.lock().unwrap();
-                if p.active() && head.query.get("id") == Some(&p.id) {
-                    p.cancel = true;
-                    accepted = true;
-                }
-            }
-            if accepted {
-                write_resp(&mut writer, 200, "OK", "application/json", b"{\"ok\":true}", &[])
-            } else {
-                write_resp(&mut writer, 409, "Conflict", "text/plain", b"That transfer is no longer active.", &[])
+            let save = ui.save.lock().unwrap().clone().filter(|p| head.query.get("id") == Some(&p.lock().id));
+            let asked = match (&save, head.path.rsplit('/').next().unwrap_or("")) {
+                (None, _) => Asked::Over,
+                (Some(p), "cancel") => p.cancel("pc", ""),
+                (Some(p), "pause") => p.pause(),
+                (Some(p), what) => p.resume(what == "again", Some(session_pin(&ui, &head, &cfg, &status))),
+            };
+            let no = |w: &mut TcpStream, text: &str| write_resp(w, 409, "Conflict", "text/plain; charset=utf-8", text.as_bytes(), &[]);
+            match asked {
+                Asked::Taken => write_resp(&mut writer, 200, "OK", "application/json", b"{\"ok\":true}", &[]),
+                Asked::TooLate => no(&mut writer, "Too late to cancel: the file is already saved."),
+                Asked::NotNow => no(&mut writer, "That can't be done at this moment."),
+                Asked::Over => no(&mut writer, "That transfer is no longer active."),
             }
         }
         ("POST", "/_nx_ui/save-from-iphone") => {
@@ -2479,25 +2513,61 @@ fn open_iphone_get_meta(
 /// Build 75 (NX075-05): `open_iphone_get_meta` on a connection already open (one the router chose).
 fn get_over(
     cfg: &UsbBridgeConfig,
-    mut s: UsbStream,
+    s: UsbStream,
     pin: &str,
     target: &str,
     extra_headers: &str,
     answer_wait: Duration,
 ) -> Result<(BufReader<UsbStream>, AnswerMeta), String> {
+    ask_over(s, "GET", pin, target, extra_headers, answer_wait).map_err(|e| {
+        if e == AskFail::Status(401) {
+            forget_turned_down_key(cfg, pin);
+        }
+        e.text()
+    })
+}
+
+/// Why a request to the iPhone has no body to read.
+#[derive(Clone, Debug, PartialEq)]
+enum AskFail {
+    /// It answered with this status.
+    Status(u16),
+    Broken(String),
+}
+
+impl AskFail {
+    fn text(self) -> String {
+        match self {
+            AskFail::Status(code) => format!("iPhone returned HTTP {code}"),
+            AskFail::Broken(e) => e,
+        }
+    }
+}
+
+/// Build 79 (NX079-02): one request on a connection already open. A refusal is only reported: what it means for
+/// the pairing is the caller's to say, so an optional look can never end one.
+fn ask_over(
+    mut s: UsbStream,
+    method: &str,
+    pin: &str,
+    target: &str,
+    extra_headers: &str,
+    answer_wait: Duration,
+) -> Result<(BufReader<UsbStream>, AnswerMeta), AskFail> {
+    let broken = |e: io::Error| AskFail::Broken(e.to_string());
     // The iPhone answers the request line within seconds when it's reachable; a link that has gone
     // quiet (Wi-Fi dropped, app suspended) must not keep the dashboard waiting for minutes.
     let _ = s.set_read_timeout(Some(answer_wait));
     let _ = s.set_write_timeout(Some(Duration::from_secs(20)));
     let req = format!(
-        "GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-NX-Pin: {pin}\r\n{extra_headers}Connection: close\r\n\r\n"
+        "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-NX-Pin: {pin}\r\n{extra_headers}Connection: close\r\n\r\n"
     );
-    s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-    s.flush().map_err(|e| e.to_string())?;
+    s.write_all(req.as_bytes()).map_err(broken)?;
+    s.flush().map_err(broken)?;
 
     let mut reader = BufReader::with_capacity(64 * 1024, s);
     let mut status_line = String::new();
-    reader.read_line(&mut status_line).map_err(no_answer)?;
+    reader.read_line(&mut status_line).map_err(|e| AskFail::Broken(no_answer(e)))?;
     let code = status_line
         .split_whitespace()
         .nth(1)
@@ -2506,7 +2576,7 @@ fn get_over(
     let mut headers: HashMap<String, String> = HashMap::new();
     loop {
         let mut line = String::new();
-        let n = reader.read_line(&mut line).map_err(no_answer)?;
+        let n = reader.read_line(&mut line).map_err(|e| AskFail::Broken(no_answer(e)))?;
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
         }
@@ -2515,15 +2585,12 @@ fn get_over(
         }
     }
     if status_line.is_empty() {
-        return Err(IPHONE_NO_ANSWER.to_string());
+        return Err(AskFail::Broken(IPHONE_NO_ANSWER.to_string()));
     }
     // The answer has started; the file itself may pause longer between pieces.
     let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(120)));
     if !(200..300).contains(&code) {
-        if code == 401 {
-            forget_turned_down_key(cfg, pin);
-        }
-        return Err(format!("iPhone returned HTTP {code}"));
+        return Err(AskFail::Status(code));
     }
     Ok((reader, AnswerMeta::from_headers(code, &headers)))
 }
@@ -2866,6 +2933,63 @@ fn unique_dest_path(dir: &Path, desired: &str) -> PathBuf {
     ))
 }
 
+/// Build 79 (NX079-02, 06): the window and the iPhone a running Save to PC belongs to.
+struct LiveWorld<'a> {
+    ui: &'a UiSession,
+    cfg: &'a UsbBridgeConfig,
+    status: &'a Arc<RwLock<UsbStatusSnapshot>>,
+    generation: AtomicUsize,
+    /// Shared with the reports to the iPhone.
+    pin: Arc<Mutex<String>>,
+    /// The iPhone, by its own id, or by its cable for an app too old to have one.
+    phone: Option<String>,
+    cable: (Option<String>, Option<u32>),
+}
+
+impl LiveWorld<'_> {
+    fn capture<'a>(ui: &'a UiSession, cfg: &'a UsbBridgeConfig, status: &'a Arc<RwLock<UsbStatusSnapshot>>, session: &ReadSession, pin: &str) -> LiveWorld<'a> {
+        let st = status.read().unwrap_or_else(|p| p.into_inner()).clone();
+        LiveWorld {
+            ui, cfg, status, generation: AtomicUsize::new(session.generation), pin: Arc::new(Mutex::new(pin.to_string())),
+            phone: connected_phone_id(cfg, status), cable: (st.device_serial, st.device_id),
+        }
+    }
+}
+
+impl save_run::SaveWorld for LiveWorld<'_> {
+    fn ended(&self) -> bool {
+        self.ui.shutdown.load(Ordering::Acquire) || self.cfg.phone_tunnels.key_withdrawn(&self.pin())
+    }
+
+    fn locked(&self) -> bool {
+        self.generation.load(Ordering::Acquire) != self.ui.unlock_generation.load(Ordering::Acquire)
+    }
+
+    fn phone(&self) -> Option<PhoneCaps> {
+        let st = self.status.read().unwrap_or_else(|p| p.into_inner()).clone();
+        if st.state != "connected" { return None; }
+        let ours = match &self.phone {
+            Some(id) => connected_phone_id(self.cfg, self.status).as_ref() == Some(id),
+            None => st.phone.phone_id.is_none() && (st.device_serial, st.device_id) == self.cable,
+        };
+        ours.then_some(st.phone)
+    }
+
+    fn pin(&self) -> String {
+        self.pin.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn resumed(&self, pin: Option<String>) {
+        self.generation.store(self.ui.unlock_generation.load(Ordering::Acquire), Ordering::Release);
+        // What the window is unlocked with counts only while this save's own iPhone is the one connected.
+        if let Some(pin) = pin.filter(|_| save_run::SaveWorld::phone(self).is_some()) {
+            *self.pin.lock().unwrap_or_else(|p| p.into_inner()) = pin;
+        }
+    }
+}
+
+/// Copies the chosen photos and files into the shared folder. The window's request waits for the end, however
+/// long that takes; what may happen meanwhile is in save_job.rs, the copy itself in usb_bridge/save_run.rs.
 fn handle_save_from_iphone(
     head: &HttpRequestHead,
     reader: &mut BufReader<TcpStream>,
@@ -2910,335 +3034,82 @@ fn handle_save_from_iphone(
         }
     };
 
+    // The items go to the folder that is shared now, also when another one is chosen meanwhile.
     let dest_dir = cfg.shared_root.read().unwrap().clone();
     let session = ReadSession::capture(ui, cfg, status, head.header("x-nx-browse"));
+    let world = LiveWorld::capture(ui, cfg, status, &session, pin);
     let still_bound = || session.current(ui, cfg, status) && *cfg.shared_root.read().unwrap() == dest_dir;
-    let changed = |w: &mut TcpStream| write_resp(w, 409, "Conflict", "text/plain", b"Connection changed. Refresh first.", &[]);
-    if !still_bound() { return changed(writer); }
-    let progress = Arc::new(Mutex::new(SaveProgress {
-        id: generate_hex_id()?,
-        started_ms: {
-            static CLOCK: Mutex<u64> = Mutex::new(0);
-            next_save_start(&CLOCK, SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64)
-        },
-        attempt: 0, report: 0,
-        name: items[0].safe_filename(), index: 1, count: items.len(), bytes: 0,
-        total: None, item_start: Instant::now(), rate_base: 0, state: "preparing", cancel: false,
-    }));
+    let refuse = |w: &mut TcpStream, text: &str| write_resp(w, 409, "Conflict", "text/plain; charset=utf-8", text.as_bytes(), &[]);
+    if !still_bound() { return refuse(writer, SAVE_UNBOUND); }
+    let started = {
+        static CLOCK: Mutex<u64> = Mutex::new(0);
+        next_save_start(&CLOCK, SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64)
+    };
+    let save = Arc::new(SaveJob::new(SaveProgress::new(generate_hex_id()?, started, items[0].safe_filename(), items.len())));
     {
         let mut slot = ui.save.lock().unwrap();
-        if slot.as_ref().is_some_and(|p| p.lock().unwrap().active()) {
-            return write_resp(writer, 409, "Conflict", "text/plain", b"Another Save to PC job is active.", &[]);
-        }
-        *slot = Some(progress.clone());
-    }
-    let _run = SaveRun(progress.clone());
-    let operation = progress.lock().unwrap().id.clone();
-    let fields = format!("X-NX-Operation: {operation}\r\n");
-    // Build 75 (NX075-05): reads that break go on over the cable or Wi-Fi, from the same iPhone only.
-    let env = LiveRoutes { cfg, status };
-    let save_cancelled = || progress.lock().unwrap_or_else(|p| p.into_inner()).cancel || cfg.phone_tunnels.key_withdrawn(pin);
-    let mut router = IphoneLinkRouter::bind(&env, pin, device_id, &save_cancelled, &operation);
-    router.peer_build = env.status.read().ok().and_then(|st| st.iphone_version.as_deref().and_then(build_number));
-    crate::nxlog::event("save_start",&operation,serde_json::json!({"count":items.len(),"transport":transport_token(device_id)}));
-    // Build 75 (NX075-09): one `transfer_timing` record when the job ends, however it ends.
-    // Build 76 (NX076-01): the record names the engine and the whole route history. The saved file is
-    // checked for its length (and the export's version when a read resumes), not for a hash, so it is
-    // not marked verified.
-    struct SaveTiming<'r, 'e> { clock: PhaseClock, outcome: &'static str, job: String, router: &'r IphoneLinkRouter<'e>, files: usize }
-    impl Drop for SaveTiming<'_, '_> {
-        fn drop(&mut self) {
-            self.clock.record(&self.job, &TimingFacts {
-                kind: "to_pc", outcome: self.outcome, engine: "pc_save_stream", initiator: "pc",
-                route: self.router.stats(), verified: false, peer_build: self.router.peer_build,
-                chunk: SPLICE_BUF as u64, workers: 1,
-                tuning: TuningFacts { workload: crate::tuning::Workload::of(self.files).word().to_string(), ..TuningFacts::default() },
-            });
-        }
-    }
-    let mut timing = SaveTiming { clock: PhaseClock::new(), outcome: "failed", job: operation.clone(), router: &router, files: items.len() };
-    let telemetry_cfg = cfg.clone();
-    let telemetry_pin = pin.to_owned();
-    let telemetry_progress = progress.clone();
-    let save_link: SharedLink = Arc::new(Mutex::new((router.link(), router.phone_id().map(str::to_string))));
-    let telemetry_link = save_link.clone();
-    thread::spawn(move || report_save_progress(telemetry_cfg, telemetry_link, telemetry_pin, telemetry_progress));
-    if !still_bound() { return changed(writer); }
-    let mut saved_count = 0usize;
-    let mut total_bytes = 0u64;
-
-    for (index, item) in items.iter().enumerate() {
-        {
-            let mut p = progress.lock().unwrap();
-            if p.cancel {
-                timing.outcome = "cancelled";
-                return write_resp(writer, 409, "Conflict", "text/plain", b"Save to PC cancelled.", &[]);
-            }
-            p.name = item.safe_filename();
-            p.index = index + 1;
-            p.attempt = 0;
-            p.bytes = 0;
-            p.total = None;
-            p.item_start = Instant::now();
-            p.rate_base = 0;
-            p.state = "preparing";
-        }
-        let target = session.target(item.iphone_download_target());
-        crate::nxlog::event("save_open",&operation,serde_json::json!({"item":index+1}));
-        let stage_id = generate_hex_id()?;
-        let stage_path = dest_dir.join(format!(".NX-usb-save-{stage_id}"));
-        let mut out_file = match File::create_new(&stage_path) {
-            Ok(f) => f,
-            Err(e) => {
-                return write_resp(
-                    writer,
-                    500,
-                    "Internal Server Error",
-                    "text/plain; charset=utf-8",
-                    format!("Could not create file in PC folder: {e}").as_bytes(),
-                    &[],
-                );
-            }
-        };
-
-        // Build 75 (NX075-04): a read that breaks goes on from the byte where it stopped, but only when the
-        // iPhone shows it is the same version of the file; otherwise it starts over. Up to 4 tries in all.
-        let mut written = 0u64;
-        let mut expected_len: Option<u64> = None;
-        let mut version: Option<String> = None;
-        let mut buf = vec![0u8; SPLICE_BUF];
-        let mut sampled = Instant::now();
-        let mut opened_once = false;
-        let mut copy_res: io::Result<()> = Err(io::Error::other("no answer"));
-        let mut open_failed: Option<String> = None;
-        let mut cancelled_on_route = false;
-        for attempt in 1..=4u32 {
-            if progress.lock().unwrap().cancel {
-                copy_res = Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
-                break;
-            }
-            let range = if written > 0 { format!("Range: bytes={written}-\r\n") } else { String::new() };
-            let headers = format!("{fields}X-NX-Want-Version: 1\r\n{range}");
-            let (mut upstream, meta) = match router.open().and_then(|s| get_over(cfg, s, pin, &target, &headers, IPHONE_ANSWER_WAIT)) {
-                Ok(pair) => {
-                    *save_link.lock().unwrap_or_else(|p| p.into_inner()) = (router.link(), router.phone_id().map(str::to_string));
-                    pair
-                }
-                Err(e) => {
-                    // Build 75 review (MED-07): a Cancel while the route is found is a cancel (409), and
-                    // the staged file is closed before it is removed (below), which Windows needs.
-                    match save_open_failed(&e, progress.lock().unwrap().cancel, opened_once) {
-                        SaveOpen::Cancelled => {
-                            cancelled_on_route = true;
-                            copy_res = Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
-                            break;
-                        }
-                        SaveOpen::Fail => {
-                            open_failed = Some(e.clone());
-                            copy_res = Err(io::Error::other(e));
-                            break;
-                        }
-                        SaveOpen::Retry => {}
-                    }
-                    copy_res = Err(io::Error::other(e));
-                    thread::sleep(Duration::from_millis(400));
-                    continue;
-                }
+        if let Some(other) = slot.as_ref().map(|p| p.lock()).filter(|p| p.active()) {
+            let text = if other.state == "paused" {
+                "A paused Save to PC is holding this one up. Resume or cancel it first."
+            } else {
+                "Another Save to PC job is active."
             };
-            opened_once = true;
-            if attempt > 1 {
-                // Build 76 (NX076-01): asked again after a break. Bytes thrown away are added below.
-                timing.clock.retried(0);
-            }
-            match plan_resume(written, expected_len, version.as_deref(), &meta) {
-                ResumePlan::Append(_) => {
-                    crate::nxlog::event("save_resume",&operation,serde_json::json!({"attempt":attempt,"offset":written}));
-                }
-                ResumePlan::Restart(t) => {
-                    if written > 0 {
-                        crate::nxlog::event("save_restart",&operation,serde_json::json!({"attempt":attempt,"status":meta.code}));
-                        timing.clock.retry_bytes += written;
-                        progress.lock().unwrap().restart();
-                    }
-                    written = 0;
-                    expected_len = t;
-                    version = meta.version.clone();
-                    if let Err(e) = out_file.set_len(0).and_then(|_| { use std::io::Seek; out_file.seek(io::SeekFrom::Start(0)).map(|_| ()) }) {
-                        copy_res = Err(e);
-                        break;
-                    }
-                }
-                ResumePlan::Discard => {
-                    // A part that doesn't fit what was read: start over from the first byte.
-                    crate::nxlog::event("save_discard",&operation,serde_json::json!({"attempt":attempt,"status":meta.code}));
-                    timing.clock.retry_bytes += written;
-                    progress.lock().unwrap().restart();
-                    written = 0;
-                    expected_len = None;
-                    version = None;
-                    if let Err(e) = out_file.set_len(0).and_then(|_| { use std::io::Seek; out_file.seek(io::SeekFrom::Start(0)).map(|_| ()) }) {
-                        copy_res = Err(e);
-                        break;
-                    }
-                    copy_res = Err(io::Error::other("the iPhone sent a part that didn't fit"));
-                    continue;
-                }
-            }
-            {
-                let mut p = progress.lock().unwrap();
-                p.total = expected_len;
-                p.bytes = written;
-                p.set_phase("copying");
-            }
-            crate::nxlog::event("save_read",&operation,serde_json::json!({"expected":expected_len,"offset":written}));
-            copy_res = (|| {
-                loop {
-                    if progress.lock().unwrap().cancel { return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled")); }
-                    let to_read = match expected_len {
-                        Some(exp) => {
-                            let rem = exp.saturating_sub(written);
-                            if rem == 0 {
-                                break;
-                            }
-                            buf.len().min(rem as usize)
-                        }
-                        None => buf.len(),
-                    };
-                    let n = upstream.read(&mut buf[..to_read])?;
-                    if n == 0 {
-                        break;
-                    }
-                    out_file.write_all(&buf[..n])?;
-                    written += n as u64;
-                    timing.clock.took(n as u64);
-                    progress.lock().unwrap().bytes = written;
-                    if sampled.elapsed() >= Duration::from_secs(5) {
-                        sampled = Instant::now();
-                        crate::nxlog::event("save_progress",&operation,serde_json::json!({"bytes":written,"expected":expected_len}));
-                    }
-                }
-                if expected_len.is_some_and(|exp| written != exp) {
-                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Incomplete file received over USB."));
-                }
-                Ok(())
-            })();
-            match &copy_res {
-                Ok(()) => break,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
-                // Without a known size the rest can't be asked for.
-                Err(_) if expected_len.is_none() => break,
-                Err(e) => {
-                    crate::nxlog::event("save_broken",&operation,serde_json::json!({"attempt":attempt,"bytes":written,"kind":format!("{:?}",e.kind())}));
-                    progress.lock().unwrap().set_phase("reconnecting");
-                    thread::sleep(Duration::from_millis(400));
-                }
-            }
+            drop(other);
+            return refuse(writer, text);
         }
-        if copy_res.is_ok() {
-            crate::nxlog::event("save_sync",&operation,serde_json::json!({"bytes":written}));
-            progress.lock().unwrap().set_phase("verifying");
-            copy_res = out_file.sync_all();
-            if copy_res.is_ok() && progress.lock().unwrap().cancel {
-                copy_res = Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
-            }
-        }
-        drop(out_file);
-
-        if let Err(e) = copy_res {
-            crate::nxlog::event("save_error",&operation,serde_json::json!({"os":e.raw_os_error(),"kind":format!("{:?}",e.kind())}));
-            let _ = fs::remove_file(&stage_path);
-            if progress.lock().unwrap().cancel || cancelled_on_route {
-                timing.outcome = "cancelled";
-                return write_resp(writer, 409, "Conflict", "text/plain", b"Save to PC cancelled.", &[]);
-            }
-            if let Some(why) = open_failed {
-                let (code, message) = download_error(&why);
-                return write_resp(writer, code, "Error", "text/plain; charset=utf-8", message.as_bytes(), &[]);
-            }
-            return write_resp(
-                writer,
-                502,
-                "Bad Gateway",
-                "text/plain; charset=utf-8",
-                format!("USB transfer interrupted: {e}").as_bytes(),
-                &[],
-            );
-        }
-        if let Some(exp) = expected_len {
-            if written != exp {
-                let _ = fs::remove_file(&stage_path);
-                return write_resp(
-                    writer,
-                    502,
-                    "Bad Gateway",
-                    "text/plain; charset=utf-8",
-                    b"Incomplete file received over USB.",
-                    &[],
-                );
-            }
-        }
-
-        if !still_bound() || cfg.phone_tunnels.key_withdrawn(pin) {
-            let _ = fs::remove_file(&stage_path);
-            return changed(writer);
-        }
-        let final_path = unique_dest_path(&dest_dir, &item.safe_filename());
-        if let Err(e) = crate::pc_files::publish_new(&stage_path, &final_path) {
-            let _ = fs::remove_file(&stage_path);
-            return write_resp(
-                writer,
-                500,
-                "Internal Server Error",
-                "text/plain; charset=utf-8",
-                format!("Could not finalize saved file: {e}").as_bytes(),
-                &[],
-            );
-        }
-        crate::nxlog::event("save_committed",&operation,serde_json::json!({"bytes":written,"item":index+1}));
-        timing.clock.kept(written);
-        saved_count += 1;
-        total_bytes += written;
+        *slot = Some(save.clone());
     }
-
-    progress.lock().unwrap().state = "done";
-    timing.outcome = "done";
-    let json = format!(
-        "{{\"ok\":true,\"saved\":{},\"bytes\":{},\"destination\":{}}}",
-        saved_count,
-        total_bytes,
-        json_escape(&strip_verbatim_prefix(&dest_dir))
-    );
-    write_resp(
-        writer,
-        200,
-        "OK",
-        "application/json; charset=utf-8",
-        json.as_bytes(),
-        &[],
-    )
-}
-
-/// Build 75 review (MED-07): what a Save to PC does when the iPhone could not be asked for the file.
-/// Every outcome leaves the loop the same way, so the staged file is closed before it is removed.
-#[derive(Debug, PartialEq)]
-enum SaveOpen {
-    /// The person pressed Cancel (also while the route was being found): answered 409, not 502.
-    Cancelled,
-    /// Never reached, or the iPhone refused: answered 502 with the reason.
-    Fail,
-    /// Reached before; try again from the byte where it stopped.
-    Retry,
-}
-
-fn save_open_failed(e: &str, cancel: bool, opened_once: bool) -> SaveOpen {
-    if cancel || e == SEND_CANCELLED {
-        SaveOpen::Cancelled
-    } else if !opened_once || e.contains("HTTP 4") {
-        SaveOpen::Fail
-    } else {
-        SaveOpen::Retry
+    let _ends = SaveEnds(save.clone());
+    let operation = save.lock().id.clone();
+    // Build 75 (NX075-05): reads that break go on over the cable or Wi-Fi, from the same iPhone only.
+    let env: Arc<dyn RouteEnv + Send + Sync> = Arc::new(OwnRoutes { cfg: cfg.clone(), status: status.clone() });
+    use save_run::SaveWorld as _;
+    let cancelled = || save.lock().cancel || world.ended();
+    // Pause also ends a search for the route: the save goes and stands still.
+    let halted = || save.step() != crate::save_job::Step::Go || world.ended();
+    let phone = probe_route(&*env, device_id, None, pin, &cancelled).unwrap_or_default();
+    save.lock().knows = phone.has(crate::save_job::SAVE_CONTROL);
+    let mut router = IphoneLinkRouter::known(&*env, pin, device_id, phone, &halted, &operation);
+    router.peer_build = status.read().ok().and_then(|st| st.iphone_version.as_deref().and_then(build_number));
+    crate::nxlog::event("save_start",&operation,serde_json::json!({"count":items.len(),"transport":transport_token(device_id)}));
+    let link: SharedLink = Arc::new(Mutex::new((router.link(), router.phone_id().map(str::to_string))));
+    {
+        let (cfg, status, link, pin, save) = (cfg.clone(), status.clone(), link.clone(), world.pin.clone(), save.clone());
+        thread::spawn(move || report_save_progress(cfg, status, link, pin, save));
+    }
+    if !still_bound() { return refuse(writer, SAVE_UNBOUND); }
+    let mut copy = save_run::SaveCopy {
+        cfg, env: env.clone(), world: &world, save: &save, router, dest: &dest_dir, link, op: operation.clone(),
+        epoch: session.epoch.clone(), clock: PhaseClock::new(), hashed: true, bytes: 0, cable: crate::save_job::CablePlan::new(),
+        real_progress: crate::save_job::REAL_PROGRESS, recheck: save_run::RECHECK, moved_at: 0, anew: false,
+    };
+    let end = copy.run(&items);
+    // Build 75 (NX075-09): one `transfer_timing` record when the job ends, however it ends.
+    // Build 79 (NX079-02): it is verified when every item was proven by its SHA-256, not only by its version.
+    let (saved, pauses) = { let p = save.lock(); (p.saved, p.pauses()) };
+    copy.clock.paused(pauses.0, pauses.1);
+    copy.clock.record(&operation, &TimingFacts {
+        kind: "to_pc",
+        outcome: match &end { Ok(()) => "done", Err(save_run::Halt::Cancelled) => "cancelled", Err(_) => "failed" },
+        engine: "pc_save_stream", initiator: "pc", route: copy.router.stats(), verified: copy.hashed,
+        peer_build: copy.router.peer_build, chunk: SPLICE_BUF as u64, workers: 1,
+        tuning: TuningFacts { workload: crate::tuning::Workload::of(items.len()).word().to_string(), ..TuningFacts::default() },
+    });
+    // What a batch that stopped halfway already kept is always said.
+    let kept = if saved > 0 && items.len() > 1 { format!(" {saved} of {} saved.", items.len()) } else { String::new() };
+    match end {
+        Ok(()) => {
+            save.done();
+            let json = serde_json::json!({"ok": true, "saved": saved, "bytes": copy.bytes, "destination": strip_verbatim_prefix(&dest_dir)});
+            write_resp(writer, 200, "OK", "application/json; charset=utf-8", json.to_string().as_bytes(), &[])
+        }
+        Err(save_run::Halt::Cancelled) => refuse(writer, &format!("Save to PC cancelled.{kept}")),
+        Err(save_run::Halt::Ended) => refuse(writer, &format!("{SAVE_UNBOUND}{kept}")),
+        Err(save_run::Halt::Failed(code, why)) => write_resp(writer, code, "Error", "text/plain; charset=utf-8", format!("{why}{kept}").as_bytes(), &[]),
     }
 }
+
+const SAVE_UNBOUND: &str = "Connection changed. Refresh first.";
 
 fn zip32(n: u64) -> io::Result<u32> {
     if n >= u32::MAX as u64 { return Err(io::Error::other("ZIP64 is required.")); }
@@ -3457,7 +3328,7 @@ fn handle_download_zip(
     cw.finish()
 }
 
-fn encode_query_component(raw: &str) -> String {
+pub(crate) fn encode_query_component(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for &b in raw.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -3619,6 +3490,25 @@ fn iphone_join(folder: &str, name: &str) -> String {
     if f.is_empty() { format!("/{name}") } else { format!("{f}/{name}") }
 }
 
+/// Build 79 (NX079-06): `GET` lists the unfinished copies left behind; `POST` with their ids removes them, only
+/// when the person chose it.
+fn leftovers_route(method: &str, body: &[u8], stages: &crate::stages::Stages) -> crate::pc_files::Reply {
+    use crate::pc_files::Reply;
+    let list = || stages.left().iter().map(|l| serde_json::json!({"id": l.id, "size": l.size, "at": l.at})).collect::<Vec<_>>();
+    match method {
+        "GET" => Reply::json(serde_json::json!({"files": list()})),
+        "POST" => {
+            let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+            let ids: Vec<String> = v["ids"].as_array().map(|a| a.iter().filter_map(|i| i.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            if v["action"] != "remove" { return bad("Unknown request."); }
+            let removed = stages.remove(&ids);
+            crate::nxlog::event("leftovers", "", serde_json::json!({"item": removed, "count": ids.len()}));
+            Reply::json(serde_json::json!({"removed": removed, "left": list().len()}))
+        }
+        _ => bad("Unknown request."),
+    }
+}
+
 fn not_connected() -> crate::pc_files::Reply {
     crate::pc_files::Reply { code: 503, content_type: "text/plain; charset=utf-8", body: b"NewExplorer on the iPhone is not connected.".to_vec() }
 }
@@ -3761,7 +3651,7 @@ impl PiecePlan {
 struct Piece {
     at: u64,
     data: Vec<u8>,
-    _held: crate::tuning::Charge<'static>,
+    held: crate::tuning::Charge<'static>,
 }
 
 /// Counts `bytes` in the memory budget before they are read. A tuned plan waits for room (and notes the
@@ -3814,77 +3704,6 @@ fn phone_caps(open: Opener, pin: &str) -> Option<PhoneCaps> {
     }
 }
 
-/// Build 75 (NX075-04): which file an open handle is, with its size and times, so a change to the
-/// file or a swap at its path is seen before the iPhone is asked to keep it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileIdentity {
-    volume: u64,
-    index: u64,
-    len: u64,
-    written: u64,
-    changed: u64,
-}
-
-#[cfg(unix)]
-fn file_identity(f: &File) -> Option<FileIdentity> {
-    use std::os::unix::fs::MetadataExt;
-    let m = f.metadata().ok()?;
-    let at = |s: i64, ns: i64| (s as u64).wrapping_mul(1_000_000_000).wrapping_add(ns as u64);
-    Some(FileIdentity { volume: m.dev(), index: m.ino(), len: m.len(), written: at(m.mtime(), m.mtime_nsec()), changed: at(m.ctime(), m.ctime_nsec()) })
-}
-
-#[cfg(windows)]
-fn file_identity(f: &File) -> Option<FileIdentity> {
-    use std::os::windows::io::AsRawHandle;
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct FileTime { low: u32, high: u32 }
-    // BY_HANDLE_FILE_INFORMATION
-    #[repr(C)]
-    struct HandleInfo {
-        attributes: u32,
-        created: FileTime,
-        accessed: FileTime,
-        written: FileTime,
-        volume_serial: u32,
-        size_high: u32,
-        size_low: u32,
-        links: u32,
-        index_high: u32,
-        index_low: u32,
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetFileInformationByHandle(file: *mut std::ffi::c_void, info: *mut HandleInfo) -> i32;
-    }
-    let mut info = std::mem::MaybeUninit::<HandleInfo>::zeroed();
-    if unsafe { GetFileInformationByHandle(f.as_raw_handle() as *mut std::ffi::c_void, info.as_mut_ptr()) } == 0 {
-        return None;
-    }
-    let i = unsafe { info.assume_init() };
-    let wide = |hi: u32, lo: u32| ((hi as u64) << 32) | lo as u64;
-    Some(FileIdentity {
-        volume: i.volume_serial as u64,
-        index: wide(i.index_high, i.index_low),
-        len: wide(i.size_high, i.size_low),
-        written: wide(i.written.high, i.written.low),
-        changed: wide(i.created.high, i.created.low),
-    })
-}
-
-#[cfg(not(any(unix, windows)))]
-fn file_identity(f: &File) -> Option<FileIdentity> {
-    let m = f.metadata().ok()?;
-    let written = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos() as u64;
-    Some(FileIdentity { volume: 0, index: 0, len: m.len(), written, changed: 0 })
-}
-
-/// The file at `path` is still the one open as `held`, unchanged.
-fn same_file(held: &File, path: &Path, first: &FileIdentity) -> bool {
-    file_identity(held).as_ref() == Some(first)
-        && File::open(path).ok().and_then(|f| file_identity(&f)).as_ref() == Some(first)
-}
-
 /// What the iPhone says about an upload: its state, size, the bytes it has and, once kept, the digest.
 fn parse_piece_status(body: &[u8]) -> Option<(String, u64, crate::fs_ops::ByteRanges, Option<String>)> {
     let v: serde_json::Value = serde_json::from_slice(body).ok()?;
@@ -3908,6 +3727,9 @@ enum PieceStop {
 /// `took` sees each piece the iPhone confirmed and returns false to stop (a cancel).
 /// Build 76 (NX076-01): `took(0)` says a piece is starting to leave, so the timing starts the copy
 /// phase when the first byte goes out; its answer is ignored.
+/// Build 79 (NX079-06): every piece passes `gate` right before it leaves, so none starts while the job is
+/// paused, and its ticket is given back only after the piece was counted.
+#[allow(clippy::too_many_arguments)]
 fn send_pieces(
     open: Opener,
     pin: &str,
@@ -3915,6 +3737,7 @@ fn send_pieces(
     lanes: usize,
     next: &mut dyn FnMut() -> Result<Option<Piece>, PieceStop>,
     took: &(dyn Fn(u64) -> bool + Sync),
+    gate: &dyn crate::jobs::Gate,
 ) -> Result<(), PieceStop> {
     let lanes = lanes.max(1);
     let stop = AtomicBool::new(false);
@@ -3925,7 +3748,16 @@ fn send_pieces(
         for _ in 0..lanes {
             scope.spawn(|| loop {
                 let piece = rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
-                let Ok(Piece { at: offset, data, _held }) = piece else { break };
+                let Ok(Piece { at: offset, data, mut held }) = piece else { break };
+                if stop.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let Some(_ticket) = gate.enter(&mut |aside| held.set_aside(aside)) else {
+                    cancelled.store(true, Ordering::Relaxed);
+                    stop.store(true, Ordering::Relaxed);
+                    continue;
+                };
+                // Another connection may have stopped this pass while this one waited.
                 if stop.load(Ordering::Relaxed) {
                     continue;
                 }
@@ -3997,9 +3829,13 @@ impl OnePass<'_> {
         self.hash.update(&buf);
         let at = self.read;
         self.read += want as u64;
-        Ok(Some(Piece { at, data: buf, _held: held }))
+        Ok(Some(Piece { at, data: buf, held }))
     }
 }
+
+/// What is said when the iPhone no longer has an upload in pieces: its app was closed, or it dropped an
+/// upload nobody wrote to for an hour.
+const UPLOAD_STOPPED: &str = "The iPhone stopped this upload. Nothing was kept.";
 
 /// How sending one file in pieces ended.
 #[derive(Debug, PartialEq)]
@@ -4024,6 +3860,8 @@ enum PieceSend {
 /// Build 76 (NX076-01): `resent` sees each piece sent a second time, with its length.
 /// Build 76 (NX076-05): `plan` sets the piece size and connections for this file; `pressure` counts the
 /// pieces that waited for memory.
+/// Build 79 (NX079-06): no request to the iPhone starts before `gate` lets it through. The commit keeps its
+/// ticket until its outcome is known, so a job never says it is paused while a file is being kept.
 #[allow(clippy::too_many_arguments)]
 fn send_in_pieces(
     open: Opener,
@@ -4037,12 +3875,14 @@ fn send_in_pieces(
     cancelled: &(dyn Fn() -> bool + Sync),
     took: &(dyn Fn(u64) -> bool + Sync),
     resent: &mut dyn FnMut(u64),
+    gate: &dyn crate::jobs::Gate,
 ) -> PieceSend {
     let Ok(mut f) = File::open(path) else { return PieceSend::SourceChanged };
     let Some(first) = file_identity(&f) else { return PieceSend::SourceChanged };
     if first.len != size {
         return PieceSend::SourceChanged;
     }
+    let Some(ticket) = gate.enter(&mut |_| {}) else { return PieceSend::Cancelled };
     let id = match wire_call(open, pin, "POST", &format!("/_nx_usb/upload/init?{params}&size={size}{progress_query}"), "", b"") {
         Ok((code, body)) if (200..300).contains(&code) => {
             match serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v["id"].as_str().map(str::to_string)) {
@@ -4053,6 +3893,7 @@ fn send_in_pieces(
         Ok((code, body)) => return PieceSend::Refused(code, String::from_utf8_lossy(&body).trim().to_string()),
         Err(_) => return PieceSend::Lost,
     };
+    drop(ticket);
     let drop_upload = || { let _ = wire_call(open, pin, "DELETE", &format!("/_nx_usb/upload/{id}"), "", b""); };
 
     // One pass over the file: each piece is hashed as it is read and sent.
@@ -4060,7 +3901,7 @@ fn send_in_pieces(
     let pass = send_pieces(open, pin, &id, plan.lanes, &mut || {
         if cancelled() { return Err(PieceStop::Cancelled); }
         reader.next_piece()
-    }, took);
+    }, took, gate);
     let fail = |stop: PieceStop| {
         drop_upload();
         match stop { PieceStop::Cancelled => PieceSend::Cancelled, PieceStop::Source => PieceSend::SourceChanged }
@@ -4087,14 +3928,17 @@ fn send_in_pieces(
     let mut complete = false;
     for _ in 0..=V2_ROUNDS {
         if cancelled() { return fail(PieceStop::Cancelled); }
+        let Some(ticket) = gate.enter(&mut |_| {}) else { return fail(PieceStop::Cancelled) };
         let status = match wire_call(open, pin, "GET", &format!("/_nx_usb/upload/{id}/status"), "", b"") {
             Ok((200, body)) => parse_piece_status(&body),
+            Ok((404, _)) => return PieceSend::Refused(404, UPLOAD_STOPPED.into()),
             Ok((code, body)) => return PieceSend::Refused(code, String::from_utf8_lossy(&body).trim().to_string()),
             Err(_) => return PieceSend::Lost,
         };
+        drop(ticket);
         let Some((state, expected, got, _)) = status else { return PieceSend::Lost };
         if state != "open" || expected != size {
-            return PieceSend::Refused(409, "The iPhone stopped this upload. Nothing was kept.".into());
+            return PieceSend::Refused(409, UPLOAD_STOPPED.into());
         }
         let missing = got.missing(size);
         if missing.is_empty() {
@@ -4114,9 +3958,9 @@ fn send_in_pieces(
             f.seek(io::SeekFrom::Start(a)).map_err(|_| PieceStop::Source)?;
             f.read_exact(&mut buf).map_err(|_| PieceStop::Source)?;
             resent(b - a);
-            Ok(Some(Piece { at: a, data: buf, _held: held }))
+            Ok(Some(Piece { at: a, data: buf, held }))
         };
-        if let Err(stop) = send_pieces(open, pin, &id, plan.lanes, &mut again, took) {
+        if let Err(stop) = send_pieces(open, pin, &id, plan.lanes, &mut again, took, gate) {
             return fail(stop);
         }
         if !same_file(&f, path, &first) {
@@ -4130,6 +3974,7 @@ fn send_in_pieces(
     if cancelled() {
         return fail(PieceStop::Cancelled);
     }
+    let Some(_ticket) = gate.enter(&mut |_| {}) else { return fail(PieceStop::Cancelled) };
     if !same_file(&f, path, &first) {
         return fail(PieceStop::Source);
     }
@@ -4157,6 +4002,24 @@ fn send_in_pieces(
                 Settled::Uncertain => PieceSend::Uncertain,
             }
         }
+    }
+}
+
+/// Build 79 (NX079-06): sends one file, and sends it again from its first byte when the iPhone dropped what it
+/// had of it while the job was paused (its app was closed, or an hour went by). Nothing was kept there then, so
+/// this never makes a second copy. `counted` holds the bytes the job counted for the file.
+fn send_through_pauses(job: &crate::jobs::Job, counted: &AtomicU64, send: &mut dyn FnMut() -> PieceSend) -> PieceSend {
+    let mut pauses = job.pauses().0;
+    loop {
+        let outcome = send();
+        let dropped = matches!(&outcome, PieceSend::Refused(_, why) if why == UPLOAD_STOPPED);
+        let now = job.pauses().0;
+        if !dropped || now == pauses {
+            return outcome;
+        }
+        pauses = now;
+        crate::nxlog::event("phone_item_again", &job.id, serde_json::json!({"reason": "dropped_while_paused"}));
+        job.take_back(counted.swap(0, Ordering::Relaxed));
     }
 }
 
@@ -4285,6 +4148,32 @@ impl RouteEnv for LiveRoutes<'_> {
                 .ok_or_else(|| "Could not reach NewExplorer on the iPhone over Wi-Fi.".to_string()),
             _ => connect_iphone(self.cfg, link),
         }
+    }
+}
+
+/// Build 79 (NX079-02): the same for a look on the side, which may outlast the job it was made for.
+struct OwnRoutes {
+    cfg: Arc<UsbBridgeConfig>,
+    status: Arc<RwLock<UsbStatusSnapshot>>,
+}
+
+impl OwnRoutes {
+    fn live(&self) -> LiveRoutes<'_> {
+        LiveRoutes { cfg: &self.cfg, status: &self.status }
+    }
+}
+
+impl RouteEnv for OwnRoutes {
+    fn usb(&self) -> Option<(u32, Option<String>)> {
+        self.live().usb()
+    }
+
+    fn wifi_present(&self, phone_id: &str) -> bool {
+        self.live().wifi_present(phone_id)
+    }
+
+    fn connect(&self, link: IphoneLink, phone_id: Option<&str>) -> Result<UsbStream, String> {
+        self.live().connect(link, phone_id)
     }
 }
 
@@ -4539,6 +4428,20 @@ impl<'a> IphoneLinkRouter<'a> {
         }
     }
 
+    /// Build 79 (NX079-02): the save itself found this iPhone on `to` and goes on there.
+    fn move_to(&self, to: IphoneLink) {
+        let seen = self.now.lock().unwrap_or_else(|p| p.into_inner()).1;
+        self.moved(seen, to);
+    }
+
+    /// Build 79 (NX079-06): the same iPhone after its app was started again, or after the window was unlocked
+    /// with another PIN. Only for a job the person told to go on.
+    fn rebind(&mut self, phone: PhoneCaps, pin: &str) {
+        self.switchable = phone.phone_id.is_some() && phone.server_epoch.is_some() && phone.has("resumable-switch");
+        self.phone = phone;
+        self.pin = pin.to_string();
+    }
+
     fn moved(&self, seen: u64, to: IphoneLink) {
         let mut now = self.now.lock().unwrap_or_else(|p| p.into_inner());
         if now.1 != seen {
@@ -4639,6 +4542,8 @@ pub(crate) struct TrialReport {
     pub pressure: u32,
     /// Times an adaptive piece size changed between files (B76-08).
     pub adapt_changes: u32,
+    /// Build 79 (NX079-08): the HTTP status the iPhone refused the copy with, if it did.
+    pub refused: Option<u16>,
 }
 
 /// Copies files and folders from this PC into a folder on the iPhone, one file at a time.
@@ -4690,6 +4595,8 @@ fn spawn_send_to_iphone(
     let cfg = cfg.clone();
     let status = status.clone();
     thread::spawn(move || {
+        // Build 79 (NX079-08): a test's time counts, so it can't be paused.
+        if options.trial.is_some() { job.set_pause(crate::jobs::Pause::No); }
         // Build 75 (NX075-05): the job stays with this iPhone; it starts on the link it was given and
         // moves between the cable and Wi-Fi only to the same iPhone (see IphoneLinkRouter).
         let env = LiveRoutes { cfg: &cfg, status: &status };
@@ -4726,6 +4633,8 @@ fn spawn_send_to_iphone(
         // Build 75 (B74-3): files the iPhone confirmed, so a cancel after some of them is never reported as
         // a clean cancel.
         let confirmed = std::cell::Cell::new(0usize);
+        // Build 79 (NX079-08): the status the iPhone refused the copy with, so a test can say so.
+        let refused = std::cell::Cell::new(None::<u16>);
         // Build 75 (NX075-09): start, first and last byte for the `transfer_timing` record.
         let clock = Mutex::new(PhaseClock::new());
         // Build 76 (NX076-05): the job's settings, the piece sizes it used and its waits for memory.
@@ -4743,6 +4652,7 @@ fn spawn_send_to_iphone(
                 let target = format!("/_nx_usb/files/mkdir?root={}&path={}", encode_query_component(&root), encode_query_component(f));
                 let (code, body) = router.call("POST", &(target + &guard(f)))?;
                 if !(200..300).contains(&code) && code != 409 {
+                    refused.set(Some(code));
                     return Err(String::from_utf8_lossy(&body).trim().to_string());
                 }
             }
@@ -4753,6 +4663,9 @@ fn spawn_send_to_iphone(
             // no read before the first byte; an older one gets the Build 74 upload.
             let opener = || router.wire();
             let in_pieces = router.phone.has("upload-v2");
+            // Build 79 (NX079-06): an older iPhone takes a file as one request, which can't stop and go on:
+            // Pause waits for the end of that file.
+            if !in_pieces && options.trial.is_none() { job.set_pause(crate::jobs::Pause::AfterItem); }
             crate::nxlog::event("phone_protocol",&job.id,serde_json::json!({"pieces":in_pieces,"switch":router.switchable,"transport":transport_token(router.link())}));
             // Build 76 (NX076-05): the settings this job runs with, fixed now. Apply or Restore in the
             // Testing tab changes the next job, never this one.
@@ -4773,7 +4686,10 @@ fn spawn_send_to_iphone(
                     let path = iphone_join(dest, &candidate);
                     let params = format!("root={}&path={}{}", encode_query_component(&root), encode_query_component(&path), guard(&path));
                     let (code, body) = router.call("GET", &format!("/_nx_usb/files/check?{params}"))?;
-                    if code != 200 { return Err("The destination changed. Refresh the iPhone folder and check both app versions.".into()); }
+                    if code != 200 {
+                        refused.set(Some(code));
+                        return Err("The destination changed. Refresh the iPhone folder and check both app versions.".into());
+                    }
                     let stat: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
                     let version = stat["version"].as_str().ok_or("Missing iPhone file version.")?;
                     if version.is_empty() { reserved.insert(path.to_lowercase()); break Some((format!("{params}&overwrite=0"), params)); }
@@ -4802,13 +4718,15 @@ fn spawn_send_to_iphone(
                 let Some((params, check_params)) = target else { continue };
                 if in_pieces {
                     let cancelled = || job.cancelled() || cfg.phone_tunnels.key_withdrawn(&pin) || (options.pinned && router.switches() > 0);
+                    let item_bytes = AtomicU64::new(0);
                     let took = |n: u64| {
                         let mut c = clock.lock().unwrap_or_else(|p| p.into_inner());
                         if n == 0 { c.sending(); return true; }
                         job.add_bytes(n);
+                        item_bytes.fetch_add(n, Ordering::Relaxed);
                         c.took(n);
-                        drop(c);
-                        job.checkpoint().is_ok()
+                        // Build 79 (NX079-06): Pause waits at the gate before the next piece, not here.
+                        !job.cancelled()
                     };
                     let resends = std::cell::Cell::new(0u32);
                     let mut resent = |n: u64| { resends.set(resends.get() + 1); clock.lock().unwrap_or_else(|p| p.into_inner()).retried(n) };
@@ -4825,7 +4743,9 @@ fn spawn_send_to_iphone(
                     let waits_before = router.waits.load(Ordering::Relaxed);
                     let pressure_before = pressure.load(Ordering::Relaxed);
                     let file_started = Instant::now();
-                    let outcome = send_in_pieces(&opener, &pin, path, *size, &params, &progress_query, file_plan, &pressure, &cancelled, &took, &mut resent);
+                    let outcome = send_through_pauses(&job, &item_bytes, &mut || {
+                        send_in_pieces(&opener, &pin, path, *size, &params, &progress_query, file_plan, &pressure, &cancelled, &took, &mut resent, &*job)
+                    });
                     if let (Some(a), PieceSend::Kept(_)) = (adapt.as_mut(), &outcome) {
                         let trouble = resends.get() > 0 || router.waits.load(Ordering::Relaxed) != waits_before;
                         let squeezed = pressure.load(Ordering::Relaxed) != pressure_before;
@@ -4846,6 +4766,7 @@ fn spawn_send_to_iphone(
                     match outcome {
                         PieceSend::Kept(_) => clock.lock().unwrap_or_else(|p| p.into_inner()).kept(*size),
                         PieceSend::Refused(code, msg) => {
+                            refused.set(Some(code));
                             return Err(if msg.is_empty() { format!("The iPhone refused “{name}” (HTTP {code}).") } else { msg });
                         }
                         PieceSend::Cancelled => return Err(SEND_CANCELLED.into()),
@@ -4878,7 +4799,8 @@ fn spawn_send_to_iphone(
                 s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
                 let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
                 let still_same = || source_stat(path) == Some((snap.len, snap.modified));
-                let mut progress = |n: u64| { job.add_bytes(n); clock.lock().unwrap_or_else(|p| p.into_inner()).took(n); job.checkpoint().is_ok() };
+                // Build 79 (NX079-06): never held open while paused; the iPhone would close it.
+                let mut progress = |n: u64| { job.add_bytes(n); clock.lock().unwrap_or_else(|p| p.into_inner()).took(n); !job.cancelled() };
                 clock.lock().unwrap_or_else(|p| p.into_inner()).sending();
                 let streamed = stream_checked(&mut f, &mut s, &snap, &still_same, &mut progress);
                 let sent = match streamed {
@@ -4921,6 +4843,7 @@ fn spawn_send_to_iphone(
                 };
                 crate::nxlog::event("phone_reply",&job.id,serde_json::json!({"item":i+1,"status":code}));
                 if !(200..300).contains(&code) {
+                    refused.set(Some(code));
                     let msg = String::from_utf8_lossy(&body).trim().to_string();
                     return Err(if msg.is_empty() { format!("The iPhone refused “{name}” (HTTP {code}).") } else { msg });
                 }
@@ -4956,7 +4879,9 @@ fn spawn_send_to_iphone(
         };
         let pressure_count = tuning.pressure;
         let route = router.stats();
-        let c = clock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut c = clock.lock().unwrap_or_else(|p| p.into_inner());
+        let (pauses, paused) = job.pauses();
+        c.paused(pauses, paused);
         c.record(&job.id, &TimingFacts {
             kind: "to_iphone", outcome, engine, initiator: "pc", route: route.clone(), verified: true,
             peer_build: router.peer_build, chunk, workers, tuning,
@@ -4965,7 +4890,7 @@ fn spawn_send_to_iphone(
             let _ = tx.send(TrialReport {
                 outcome, total_ms: c.split(Instant::now()).3, kept: c.kept, retries: c.retries,
                 switches: route.changes, waits: route.waits, pressure: pressure_count,
-                adapt_changes: changes.load(Ordering::Relaxed),
+                adapt_changes: changes.load(Ordering::Relaxed), refused: refused.get(),
             });
         }
         drop(c);
@@ -5022,7 +4947,13 @@ impl LiveRunner {
     }
 
     fn call(&self, method: &str, target: &str) -> Result<serde_json::Value, String> {
-        let link = self.link()?;
+        self.ask(method, target).map_err(|(why, _)| why)
+    }
+
+    /// Build 79 (NX079-08): `call` that also says whether the iPhone answered with a refusal (true) or could not
+    /// be reached (false).
+    fn ask(&self, method: &str, target: &str) -> Result<serde_json::Value, (String, bool)> {
+        let link = self.link().map_err(|why| (why, false))?;
         let cfg = self.cfg.clone();
         let open = move || -> Result<Box<dyn Wire>, String> { connect_iphone(&cfg, link).map(|s| Box::new(s) as Box<dyn Wire>) };
         match wire_call(&open, &self.pin, method, target, "", b"") {
@@ -5032,9 +4963,9 @@ impl LiveRunner {
                 let why = serde_json::from_slice::<serde_json::Value>(&body).ok()
                     .and_then(|v| v["error"].as_str().map(str::to_string))
                     .filter(|w| w.len() <= 160 && !w.contains('/') && !w.contains('\\'));
-                Err(why.unwrap_or_else(|| "The iPhone couldn't run the test.".into()))
+                Err((why.unwrap_or_else(|| "The iPhone couldn't run the test.".into()), true))
             }
-            Err(_) => Err("The iPhone couldn't be reached.".into()),
+            Err(_) => Err(("The iPhone couldn't be reached.".into(), false)),
         }
     }
 }
@@ -5045,6 +4976,23 @@ fn trial_folder(v: &serde_json::Value) -> Option<(String, String)> {
     let ok_folder = folder.len() <= 16 && folder.starts_with("/t") && folder[2..].bytes().all(|b| b.is_ascii_digit()) && folder.len() > 2;
     let ok_scope = scope.len() == 32 && scope.bytes().all(|b| b.is_ascii_hexdigit());
     (ok_folder && ok_scope).then(|| (folder.to_string(), scope.to_string()))
+}
+
+/// Build 79 (NX079-08): what a test copy that didn't finish means. A refusal by the iPhone (its status says the
+/// request was wrong or doesn't fit) ends the test with that reason; anything else leaves only this run out.
+fn trial_unfinished(stopped: bool, r: &TrialReport) -> crate::optimize::Outcome {
+    use crate::optimize::Outcome;
+    if stopped {
+        return Outcome::Excluded("Stopped.".into());
+    }
+    if r.switches > 0 {
+        return Outcome::Excluded("The connection changed during the run.".into());
+    }
+    match r.refused {
+        Some(code) if (400..500).contains(&code) || code == 507 => Outcome::Refused(format!("The iPhone refused the test copy (HTTP {code}).")),
+        Some(code) => Outcome::Excluded(format!("The copy didn't finish (the iPhone answered {code}).")),
+        None => Outcome::Excluded("The copy didn't finish.".into()),
+    }
 }
 
 impl crate::testing::Runner for LiveRunner {
@@ -5076,9 +5024,10 @@ impl crate::testing::Runner for LiveRunner {
         use crate::optimize::Outcome;
         let left_out = |why: &str| crate::testing::TrialRun { outcome: Outcome::Excluded(why.to_string()), bytes: 0, secs: 0.0, audited: None };
         let Ok(link) = self.link() else { return left_out("The iPhone was disconnected.") };
-        let made = match self.call("POST", &format!("/_nx_usb/bench/{session}/trial")) {
+        let made = match self.ask("POST", &format!("/_nx_usb/bench/{session}/trial")) {
             Ok(v) => v,
-            Err(why) => return left_out(&why),
+            Err((why, true)) => return crate::testing::TrialRun { outcome: Outcome::Refused(why), bytes: 0, secs: 0.0, audited: None },
+            Err((why, false)) => return left_out(&why),
         };
         let Some((folder, scope)) = trial_folder(&made) else { return left_out("The iPhone's answer could not be read.") };
         let remove = || { let _ = self.call("DELETE", &format!("/_nx_usb/bench/{session}/trial?folder={}", encode_query_component(&folder))); };
@@ -5106,8 +5055,8 @@ impl crate::testing::Runner for LiveRunner {
         let secs = r.total_ms as f64 / 1000.0;
         if r.outcome != "done" {
             remove();
-            let why = if stop.load(Ordering::Relaxed) { "Stopped." } else if r.switches > 0 { "The connection changed during the run." } else { "The copy didn't finish." };
-            return crate::testing::TrialRun { outcome: Outcome::Excluded(why.into()), bytes: r.kept, secs, audited: None };
+            let outcome = trial_unfinished(stop.load(Ordering::Relaxed), &r);
+            return crate::testing::TrialRun { outcome, bytes: r.kept, secs, audited: None };
         }
         let audit_start = Instant::now();
         let listed = self.call("GET", &format!("/_nx_usb/bench/{session}/manifest?folder={}", encode_query_component(&folder)));
@@ -5300,6 +5249,9 @@ fn start_zip_from_iphone(
     let dest = crate::pc_files::unique_in(&dir, &fname, false);
     let session = ReadSession::capture(ui, cfg, status, binding.as_deref());
     let job = jobs.start("zip", &format!("Saving {} from your iPhone as {}", if items.len() == 1 { "1 item".to_string() } else { format!("{} items", items.len()) }, fname));
+    // Build 79 (NX079-06): each file goes straight from the iPhone's answer into the ZIP. Held back, the iPhone
+    // closes that answer after three minutes and the whole ZIP is lost, so there is no Pause here.
+    job.set_pause(crate::jobs::Pause::No);
     let id = job.id.clone();
     let cfg = cfg.clone();
     let ui = ui.clone();
@@ -5653,11 +5605,10 @@ mod tests {
     fn b77_save_clock_rollback_and_restart_reports_are_ordered() {
         let clock = Mutex::new(0);
         assert_eq!([700, 600, 600, 900].map(|now| next_save_start(&clock, now)), [700,701,702,900]);
-        let mut p = SaveProgress {
-            id: "job".into(), started_ms: 701, attempt: 0, report: 0, name: "item".into(),
-            index: 1, count: 1, bytes: 95, total: Some(100), item_start: Instant::now(),
-            rate_base: 0, state: "copying", cancel: false,
-        };
+        let mut p = SaveProgress::new("job".into(), 701, "item".into(), 1);
+        p.bytes = 95;
+        p.total = Some(100);
+        p.state = "copying";
         assert!(p.report_target().contains("&attempt=0&report=1"));
         p.set_phase("reconnecting");
         p.set_phase("copying");
@@ -5671,10 +5622,8 @@ mod tests {
 
     #[test]
     fn b75_save_phases_reset_the_speed_after_reconnecting() {
-        let mut p = SaveProgress {
-            id: "a".into(), started_ms: 0, attempt: 0, report: 0, name: "f".into(), index: 1, count: 1, bytes: 0, total: Some(100),
-            item_start: Instant::now(), rate_base: 0, state: "preparing", cancel: false,
-        };
+        let mut p = SaveProgress::new("a".into(), 0, "f".into(), 1);
+        p.total = Some(100);
         assert!(p.active());
         assert_eq!(p.speed(), 0, "no speed while preparing");
         p.set_phase("copying");
@@ -5694,7 +5643,10 @@ mod tests {
         p.set_phase("verifying");
         assert!(p.active());
         assert!(p.json().contains("\"state\":\"verifying\""));
-        drop(SaveRun(Arc::new(Mutex::new(p))));
+        // However the work ends, the job ends: here nobody finished it.
+        let job = Arc::new(SaveJob::new(p));
+        drop(SaveEnds(job.clone()));
+        assert_eq!(job.lock().state, "failed");
     }
 
     /// Build 75 (NX075-07): the viewer's read stops once the window closes its connection, and not before:
@@ -5771,6 +5723,8 @@ mod tests {
         put_delay: Duration,
         /// NX076-05: the first piece takes this much longer, so later pieces are answered before it.
         first_put_extra: Duration,
+        /// NX079-06: how many more pieces are taken; the others stay on their way until there is more.
+        takes: Option<Arc<AtomicU32>>,
         state: Mutex<FakeState>,
     }
 
@@ -5793,13 +5747,15 @@ mod tests {
         inflight: u32,
         peak: u32,
         taken: Vec<(u64, u64)>,
+        /// NX079-06: the upload is gone until another one is opened (the app was closed, or it was idle).
+        dropped: bool,
     }
 
     impl FakePhone {
         fn answer(&self, method: &str, target: &str, head: &str, body: Vec<u8>, via_cable: bool) -> Option<(u16, String)> {
             let (path, query) = target.split_once('?').unwrap_or((target, ""));
             let q = |k: &str| query.split('&').find_map(|p| p.strip_prefix(&format!("{k}=")).map(str::to_string));
-            if method == "PUT" && (!self.put_delay.is_zero() || !self.first_put_extra.is_zero()) {
+            if method == "PUT" && (!self.put_delay.is_zero() || !self.first_put_extra.is_zero() || self.takes.is_some()) {
                 {
                     let mut st = self.state.lock().unwrap();
                     st.inflight += 1;
@@ -5807,6 +5763,12 @@ mod tests {
                 }
                 let extra = if q("offset").as_deref() == Some("0") { self.first_put_extra } else { Duration::ZERO };
                 thread::sleep(self.put_delay + extra);
+                if let Some(takes) = &self.takes {
+                    let end = Instant::now() + Duration::from_secs(20);
+                    while takes.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_err() && Instant::now() < end {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
                 self.state.lock().unwrap().inflight -= 1;
             }
             let mut st = self.state.lock().unwrap();
@@ -5823,8 +5785,10 @@ mod tests {
             if path == "/_nx_usb/upload/init" {
                 st.size = q("size")?.parse().ok()?;
                 st.data = vec![0u8; st.size as usize];
+                if std::mem::take(&mut st.dropped) { st.got = Default::default(); }
                 return Some((201, format!(r#"{{"id":"up1","expected_size":{}}}"#, st.size)));
             }
+            if st.dropped { return Some((404, "{}".into())); }
             let rest = path.strip_prefix("/_nx_usb/upload/up1")?;
             match (method, rest) {
                 ("PUT", "") => {
@@ -5944,7 +5908,7 @@ mod tests {
         let open = move || -> Result<Box<dyn Wire>, String> {
             std::net::TcpStream::connect(addr).map(|s| Box::new(s) as Box<dyn Wire>).map_err(|e| e.to_string())
         };
-        send_in_pieces(&open, "1234", path, size, "root=r&path=%2Fa.bin", "", PiecePlan::BUILD_75, &AtomicU32::new(0), &|| false, &|_| true, &mut |_| {})
+        send_in_pieces(&open, "1234", path, size, "root=r&path=%2Fa.bin", "", PiecePlan::BUILD_75, &AtomicU32::new(0), &|| false, &|_| true, &mut |_| {}, &crate::jobs::OpenGate)
     }
 
     fn b76_budget(cap: u64) -> &'static crate::tuning::ByteBudget {
@@ -5955,7 +5919,7 @@ mod tests {
         let open = move || -> Result<Box<dyn Wire>, String> {
             std::net::TcpStream::connect(addr).map(|s| Box::new(s) as Box<dyn Wire>).map_err(|e| e.to_string())
         };
-        send_in_pieces(&open, "1234", path, size, "root=r&path=%2Fa.bin", "", plan, pressure, cancelled, &|_| true, &mut |_| {})
+        send_in_pieces(&open, "1234", path, size, "root=r&path=%2Fa.bin", "", plan, pressure, cancelled, &|_| true, &mut |_| {}, &crate::jobs::OpenGate)
     }
 
     /// NX076-05: a smaller piece size sends the whole file in that size, with a short last piece.
@@ -6047,6 +6011,161 @@ mod tests {
         let mut lens: Vec<u64> = phone.state.lock().unwrap().taken.iter().map(|t| t.1).collect();
         lens.sort();
         assert_eq!(lens, vec![123 + 1024 * 1024, 4 * 1024 * 1024, 4 * 1024 * 1024], "Build 75's 4 MB pieces");
+    }
+
+    /// Sends `path` as the job does: every request through the job's own gate, its bytes counted there.
+    fn b79_send(addr: std::net::SocketAddr, path: &Path, size: u64, plan: PiecePlan, job: &crate::jobs::Job, counted: &AtomicU64) -> PieceSend {
+        let open = move || -> Result<Box<dyn Wire>, String> {
+            std::net::TcpStream::connect(addr).map(|s| Box::new(s) as Box<dyn Wire>).map_err(|e| e.to_string())
+        };
+        let took = |n: u64| { job.add_bytes(n); counted.fetch_add(n, Ordering::Relaxed); !job.cancelled() };
+        send_through_pauses(job, counted, &mut || {
+            send_in_pieces(&open, "1234", path, size, "root=r&path=%2Fa.bin", "", plan, &AtomicU32::new(0), &|| job.cancelled(), &took, &mut |_| {}, job)
+        })
+    }
+
+    fn b79_job_json(jobs: &crate::jobs::Jobs) -> serde_json::Value {
+        serde_json::from_str::<serde_json::Value>(&jobs.json()).unwrap()["jobs"][0].clone()
+    }
+
+    fn b79_until(what: &str, ok: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !ok() {
+            assert!(Instant::now() < end, "never: {what}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// NX079-06: a job is "pausing" while pieces are on their way. Once it says "paused" none is, none starts and
+    /// nothing more is counted, with one connection or several. Resume finishes the same upload, each byte once.
+    #[test]
+    fn b79_paused_means_nothing_leaves_and_resume_finishes_the_same_upload() {
+        let (path, data) = b75_source("p1.bin");
+        for lanes in [1usize, 4] {
+            let takes = Arc::new(AtomicU32::new(0));
+            let (phone, addr) = FakePhone { takes: Some(takes.clone()), ..Default::default() }.start();
+            let budget = b76_budget(64 * 1024 * 1024);
+            let plan = PiecePlan { piece: 512 * 1024, lanes, budgeted: true, budget };
+            let jobs = crate::jobs::Jobs::default();
+            let job = jobs.start("upload", "Sending");
+            let sender = {
+                let (job, path, len) = (job.clone(), path.clone(), data.len() as u64);
+                thread::spawn(move || b79_send(addr, &path, len, plan, &job, &AtomicU64::new(0)))
+            };
+            let taken_and_out = || { let st = phone.state.lock().unwrap(); (st.puts as usize, st.inflight as usize) };
+            for turn in 1..=2usize {
+                b79_until("a piece on every connection", || taken_and_out() == ((turn - 1) * lanes, lanes));
+                assert!(jobs.control(&job.id, "pause"));
+                thread::sleep(Duration::from_millis(100));
+                assert_eq!(b79_job_json(&jobs)["state"], "pausing", "pieces are still on their way");
+                takes.store(lanes as u32, Ordering::SeqCst);
+                b79_until("paused", || b79_job_json(&jobs)["state"] == "paused");
+                let bytes = b79_job_json(&jobs)["bytes"].clone();
+                assert_eq!(bytes, (turn * lanes * plan.piece) as u64, "what was on its way is counted");
+                thread::sleep(Duration::from_millis(200));
+                assert_eq!(taken_and_out(), (turn * lanes, 0), "no piece starts while paused");
+                assert_eq!((&b79_job_json(&jobs)["bytes"], &b79_job_json(&jobs)["state"]), (&bytes, &"paused".into()));
+                assert!(jobs.control(&job.id, "resume"));
+            }
+            takes.store(u32::MAX, Ordering::SeqCst);
+            assert_eq!(sender.join().unwrap(), PieceSend::Kept(201));
+            let st = phone.state.lock().unwrap();
+            assert_eq!(st.data, data);
+            assert!(st.stored.values().all(|n| *n == 1), "each piece kept once");
+            assert_eq!((st.commits, st.deletes, budget.stats().0), (1, 0, 0));
+            assert_eq!(b79_job_json(&jobs)["bytes"], data.len() as u64);
+            assert_eq!(job.pauses().0, 2);
+        }
+    }
+
+    /// NX079-06: Cancel while paused stops for good and the iPhone keeps nothing; the memory is given back.
+    #[test]
+    fn b79_cancel_while_paused_keeps_nothing() {
+        let (path, data) = b75_source("p2.bin");
+        let takes = Arc::new(AtomicU32::new(2));
+        let (phone, addr) = FakePhone { takes: Some(takes.clone()), ..Default::default() }.start();
+        let budget = b76_budget(64 * 1024 * 1024);
+        let plan = PiecePlan { piece: 512 * 1024, lanes: 2, budgeted: true, budget };
+        let jobs = crate::jobs::Jobs::default();
+        let job = jobs.start("upload", "Sending");
+        let sender = {
+            let (job, len) = (job.clone(), data.len() as u64);
+            thread::spawn(move || b79_send(addr, &path, len, plan, &job, &AtomicU64::new(0)))
+        };
+        let taken_and_out = || { let st = phone.state.lock().unwrap(); (st.puts, st.inflight) };
+        b79_until("two pieces taken and two on their way", || taken_and_out() == (2, 2));
+        assert!(jobs.control(&job.id, "pause"));
+        takes.store(u32::MAX, Ordering::SeqCst);
+        b79_until("paused", || b79_job_json(&jobs)["state"] == "paused");
+        assert!(jobs.control(&job.id, "cancel"));
+        assert_eq!(sender.join().unwrap(), PieceSend::Cancelled);
+        let st = phone.state.lock().unwrap();
+        assert_eq!((st.puts, st.commits, st.deletes, budget.stats().0), (4, 0, 1, 0));
+    }
+
+    /// NX079-06: the iPhone dropped the upload while the job was paused: the file goes again from its start and
+    /// its bytes are counted once. The same end without a pause is a refusal, as before.
+    #[test]
+    fn b79_an_upload_dropped_during_a_pause_starts_again() {
+        let (path, data) = b75_source("p3.bin");
+        let plan = PiecePlan { piece: 1024 * 1024, lanes: 2, budgeted: false, budget: b76_budget(64 * 1024 * 1024) };
+        for paused in [true, false] {
+            let takes = Arc::new(AtomicU32::new(4));
+            let (phone, addr) = FakePhone { takes: Some(takes.clone()), ..Default::default() }.start();
+            let jobs = crate::jobs::Jobs::default();
+            let job = jobs.start("upload", "Sending");
+            let sender = {
+                let (job, path, len) = (job.clone(), path.clone(), data.len() as u64);
+                thread::spawn(move || b79_send(addr, &path, len, plan, &job, &AtomicU64::new(0)))
+            };
+            b79_until("four pieces taken and two on their way", || { let st = phone.state.lock().unwrap(); (st.puts, st.inflight) == (4, 2) });
+            if !paused {
+                phone.state.lock().unwrap().dropped = true;
+                takes.store(u32::MAX, Ordering::SeqCst);
+                assert_eq!(sender.join().unwrap(), PieceSend::Refused(404, UPLOAD_STOPPED.into()));
+                continue;
+            }
+            assert!(jobs.control(&job.id, "pause"));
+            takes.store(u32::MAX, Ordering::SeqCst);
+            b79_until("paused", || b79_job_json(&jobs)["state"] == "paused");
+            phone.state.lock().unwrap().dropped = true;
+            assert!(jobs.control(&job.id, "resume"));
+            assert_eq!(sender.join().unwrap(), PieceSend::Kept(201));
+            assert_eq!(phone.state.lock().unwrap().data, data);
+            assert_eq!(b79_job_json(&jobs)["bytes"], data.len() as u64);
+        }
+    }
+
+    /// NX079-08: only the iPhone's own refusal ends a test; a stop, a route change or a broken copy leaves out
+    /// one run.
+    #[test]
+    fn b79_only_a_refusal_ends_a_test() {
+        use crate::optimize::Outcome;
+        let r = |refused, switches| TrialReport { outcome: "failed", refused, switches, ..Default::default() };
+        for code in [403, 404, 409, 507] {
+            assert_eq!(trial_unfinished(false, &r(Some(code), 0)), Outcome::Refused(format!("The iPhone refused the test copy (HTTP {code}).")));
+        }
+        for left_out in [trial_unfinished(true, &r(Some(403), 0)), trial_unfinished(false, &r(Some(403), 1)),
+                         trial_unfinished(false, &r(Some(500), 0)), trial_unfinished(false, &r(None, 0))] {
+            assert!(matches!(left_out, Outcome::Excluded(_)), "{left_out:?}");
+        }
+    }
+
+    /// NX079-06: a paused job's time is in none of a copy's times, and the record says it was paused.
+    #[test]
+    fn b79_paused_time_is_left_out_of_the_timing_record() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut c = PhaseClock::starting(start);
+        c.sending_at(at(100));
+        c.took_at(10, at(5_100));
+        assert_eq!(c.split(at(5_300)), (100, 5_000, 200, 5_300));
+        c.paused(1, Duration::from_millis(4_000));
+        assert_eq!(c.split(at(5_300)), (100, 1_000, 200, 1_300));
+        // Paused before the first byte: no phase goes below zero and they still add up.
+        c.paused(1, Duration::from_millis(5_250));
+        let (prep, xfer, fin, total) = c.split(at(5_300));
+        assert_eq!((prep + xfer + fin, total), (50, 50));
     }
 
     /// Pieces lost on the first pass are sent again from the iPhone's status, each kept once.
@@ -6282,29 +6401,112 @@ mod tests {
             if route.load(Ordering::SeqCst) { std::net::TcpStream::connect(wifi).map(UsbStream::Tcp).map_err(|e| e.to_string()) }
             else { Err("cable gone".into()) }
         };
-        let progress = Arc::new(Mutex::new(SaveProgress {
-            id: "s1".into(), started_ms: 0, attempt: 0, report: 0, name: "a.bin".into(), index: 1, count: 1, bytes: 0,
-            total: None, item_start: Instant::now(), rate_base: 0, state: "copying", cancel: false,
-        }));
+        let progress = Arc::new(SaveJob::new(SaveProgress::new("s1".into(), 0, "a.bin".into(), 1)));
+        progress.phase("copying");
         let p = progress.clone();
-        let reporter = thread::spawn(move || report_progress_over(&connect, "1234", &p, Duration::from_millis(20)));
+        let reporter = thread::spawn(move || report_progress_over(&connect, &|| "1234".into(), &p, Duration::from_millis(20), Duration::from_secs(5)));
         thread::sleep(Duration::from_millis(100));
         assert_eq!(got.load(Ordering::SeqCst), 0, "nothing reaches the iPhone while its route is gone");
         on_wifi.store(true, Ordering::SeqCst);
         thread::sleep(Duration::from_millis(200));
         assert!(got.load(Ordering::SeqCst) >= 2, "progress goes on over the new route");
-        progress.lock().unwrap().state = "done";
+        progress.done();
         reporter.join().unwrap();
     }
 
-    /// MED-07 (a): Cancel while the route is being found is a cancel, never a 502.
+    /// NX079-04: the iPhone's Cancel comes back in the answer to a report. It counts only for the save it names,
+    /// once per press; the last report says how that ended and is sent until the iPhone says it has it. An
+    /// older iPhone is told nothing new and gets the last report once, as before.
     #[test]
-    fn b75r_save_cancelled_while_finding_the_route_is_a_cancel() {
-        assert_eq!(save_open_failed(SEND_CANCELLED, false, false), SaveOpen::Cancelled);
-        assert_eq!(save_open_failed("NewExplorer on the iPhone could not be reached", true, true), SaveOpen::Cancelled);
-        assert_eq!(save_open_failed("NewExplorer on the iPhone could not be reached", false, false), SaveOpen::Fail);
-        assert_eq!(save_open_failed("HTTP 404", false, true), SaveOpen::Fail);
-        assert_eq!(save_open_failed("broken pipe", false, true), SaveOpen::Retry);
+    fn b79_reports_bring_back_the_iphones_cancel_and_repeat_the_last_one() {
+        let job = "ab".repeat(16);
+        let press = "cd".repeat(16);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let asked: Arc<Mutex<Vec<String>>> = Default::default();
+        // What the iPhone answers next: (job, cancel, last), or None to drop the connection.
+        let answers: Arc<Mutex<Option<(String, String, bool)>>> = Arc::new(Mutex::new(Some((job.clone(), String::new(), false))));
+        {
+            let (asked, answers) = (asked.clone(), answers.clone());
+            thread::spawn(move || for conn in listener.incoming().flatten() {
+                let mut r = BufReader::new(conn.try_clone().unwrap());
+                let Ok(Some(head)) = read_request_head(&mut r) else { continue };
+                let q = |k: &str| head.query.get(k).cloned().unwrap_or_default();
+                asked.lock().unwrap().push(format!("{} {} {} {}", q("state"), q("control"), q("cancel"), q("saved")));
+                let Some((job, cancel, last)) = answers.lock().unwrap().clone() else { continue };
+                let body = serde_json::json!({"ok": true, "job": job, "cancel": cancel, "last": last}).to_string();
+                let mut c = conn;
+                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            });
+        }
+        let start = |knows: bool| {
+            let save = Arc::new(SaveJob::new(SaveProgress::new(job.clone(), 1, "film.mov".into(), 1)));
+            save.lock().knows = knows;
+            save.phase("copying");
+            let reporter = {
+                let save = save.clone();
+                thread::spawn(move || report_progress_over(&|| std::net::TcpStream::connect(addr).map(UsbStream::Tcp).map_err(|e| e.to_string()),
+                    &|| "1234".into(), &save, Duration::from_millis(10), Duration::from_secs(5)))
+            };
+            (save, reporter)
+        };
+        let heard = |what: &str| asked.lock().unwrap().iter().filter(|l| *l == what).count();
+
+        let (save, reporter) = start(true);
+        b79_until("reports", || heard("copying 1  0") > 1);
+        // Another save's Cancel, and one without a proper id, change nothing.
+        *answers.lock().unwrap() = Some(("ef".repeat(16), press.clone(), true));
+        thread::sleep(Duration::from_millis(60));
+        *answers.lock().unwrap() = Some((job.clone(), "now".into(), false));
+        thread::sleep(Duration::from_millis(60));
+        assert!(!save.lock().cancel);
+        *answers.lock().unwrap() = Some((job.clone(), press.clone(), false));
+        b79_until("the iPhone's Cancel", || save.lock().cancel);
+        assert_eq!(save.lock().cancel_by, "iphone");
+        b79_until("the press is given back", || heard(&format!("copying 1 {press} 0")) > 0);
+        // The save ends. The iPhone doesn't get the last report at first, then says it has it.
+        *answers.lock().unwrap() = None;
+        drop(SaveEnds(save.clone()));
+        b79_until("the last report again", || heard(&format!("cancelled 1 {press} 0")) > 2);
+        assert!(!reporter.is_finished());
+        *answers.lock().unwrap() = Some((job.clone(), String::new(), true));
+        reporter.join().unwrap();
+
+        // An older iPhone: no control, its own words, one last report.
+        asked.lock().unwrap().clear();
+        *answers.lock().unwrap() = Some((job.clone(), press.clone(), false));
+        let (save, reporter) = start(false);
+        b79_until("reports", || heard("copying   ") > 1);
+        assert_eq!(save.pause(), Asked::Taken);
+        thread::sleep(Duration::from_millis(60));
+        assert!(!save.lock().cancel, "an answer without the new words is not read");
+        save.done();
+        reporter.join().unwrap();
+        assert_eq!(heard("done   "), 1);
+        assert_eq!(asked.lock().unwrap().iter().filter(|l| !l.starts_with("copying ") && !l.starts_with("done ")).count(), 0);
+    }
+
+    /// NX079-06: the list of leftovers says how many and how large, never where; removing needs their ids.
+    #[test]
+    fn b79_leftovers_are_shown_without_their_place() {
+        let dir = std::env::temp_dir().join(format!("nx-left-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{}abc", crate::stages::PREFIX));
+        let mut f = File::create_new(&path).unwrap();
+        f.write_all(&[1u8; 2048]).unwrap();
+        crate::stages::Stages::open(Some(&dir)).began(&path, &f).unwrap();
+        drop(f);
+        let next = crate::stages::Stages::open(Some(&dir));
+        let text = String::from_utf8(leftovers_route("GET", b"", &next).body).unwrap();
+        assert!(!text.contains("NX-usb") && !text.contains("nx-left"), "{text}");
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["files"][0]["size"], 2048);
+        assert_eq!(leftovers_route("POST", b"{}", &next).code, 400);
+        let body = serde_json::json!({"action": "remove", "ids": [v["files"][0]["id"]]}).to_string();
+        let v: serde_json::Value = serde_json::from_slice(&leftovers_route("POST", body.as_bytes(), &next).body).unwrap();
+        assert_eq!((v["removed"].as_u64(), v["left"].as_u64()), (Some(1), Some(0)));
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// MED-07 (b): the cable comes out while a look at the iPhone is answered; the look is asked again
@@ -6416,7 +6618,7 @@ mod tests {
         let never = || false;
         let r = b75_quick(IphoneLinkRouter::bind(&env, "1234", IphoneLink::Usb(7), &never, ""));
         let open = || r.wire();
-        let out = send_in_pieces(&open, "1234", &path, data.len() as u64, "root=r&path=%2Fu.bin", "", PiecePlan::BUILD_75, &AtomicU32::new(0), &|| false, &|_| true, &mut |_| {});
+        let out = send_in_pieces(&open, "1234", &path, data.len() as u64, "root=r&path=%2Fu.bin", "", PiecePlan::BUILD_75, &AtomicU32::new(0), &|| false, &|_| true, &mut |_| {}, &crate::jobs::OpenGate);
         assert_eq!(out, PieceSend::Kept(201));
         assert_eq!(r.link(), IphoneLink::Wifi);
         let st = phone.state.lock().unwrap();
@@ -7072,7 +7274,7 @@ mod tests {
                                 let _ = write_resp(&mut s, 207, "Multi-Status", "application/xml", base.as_bytes(), &[]);
                             } else if head.path == "/_nx_usb/files/check" {
                                 let tag = if changed.load(Ordering::SeqCst) { "b" } else { "a" }.repeat(32);
-                                if head.query.get("scope") != Some(&"c".repeat(32)) {
+                                if head.query.get("scope").is_some_and(|s| *s != "c".repeat(32)) {
                                     let _ = write_resp(&mut s, 409, "Conflict", "text/plain", b"", &[]);
                                 } else {
                                     let body = serde_json::json!({"version":tag, "folder":false, "size":3}).to_string();

@@ -391,6 +391,11 @@ final class Pane: ObservableObject {
         }
         if let raw = defaults.string(forKey: placeKey), let place = Place(rawValue: raw) { await open(.place(place), recordHistory: false) }
         else if defaults.bool(forKey: restoreKey) { await reopenFolder(recordHistory: false) }
+        // Build 79 (NX079-05): nothing was ever left open here: On My iPhone, once a folder was added to it, else App
+        // files. A place that only can't be reached now (a share that is off) stays saved and is tried again next time.
+        else if defaults.data(forKey: spotKey) == nil, Places.shared.isAdded(.onMyIPhone) {
+            await open(.place(.onMyIPhone), recordHistory: false)
+        }
         else { await refresh() }
         if let note { info = note }
     }
@@ -934,16 +939,16 @@ struct ExplorerView: View {
     @StateObject private var second = Pane(label: "B")
     @StateObject private var tabs = ExtraTabs()
     @ObservedObject private var usbBridge = USBBridgeService.shared
-    @ObservedObject private var mediaSettings = MediaExportSettings.shared
     @ObservedObject private var wakeLock = ScreenWakeLock.shared
     @State private var workingWakeToken: UUID?
     @State private var showingSFTP = false
-    /// Build 76 (NX076-03): Settings > Testing.
-    @State private var showingTesting = false
+    /// Build 79 (NX079-09): the gear's page, with Testing and Logs below it. The test belongs to this screen, so there is
+    /// one at a time and it outlives every page.
+    @State private var showingSettings = false
+    @State private var sftpAfterSettings = false
+    @StateObject private var testing = NXPhoneTesting()
     @State private var showingUSB = false
     @State private var diagnosticsFile: SharedFile?
-    @State private var choosingBackground = false
-    @ObservedObject private var appBackground = AppBackground.shared
     @StateObject private var transfers = TransferCenter()
     @StateObject private var bgOps = BackgroundOpCenter()
     @State private var picker: FilesPickerRequest?
@@ -991,10 +996,41 @@ struct ExplorerView: View {
         return await NXPhoneTesting.findTarget(usb: usb, wifiLink: wifi, panes: sessions)
     }
 
+    /// Build 79 (NX079-08, 09): what stands in the way of a speed test, or of deleting the records it writes: anything that
+    /// copies, waits in the middle of a copy or reads many files would change the numbers, and its records would be cut.
+    private func testBlocker() -> String? {
+        if transfers.batchPause == .paused { return "A copy is paused. Resume or cancel it first." }
+        if transfers.running { return "Finish or stop the transfer first." }
+        if !usbBridge.pcSaves.isEmpty || usbBridge.pcTransfer != nil { return "The PC is copying to or from this iPhone. Wait until it has finished, or cancel it first." }
+        if bgOps.running { return "Finish or cancel “\(bgOps.title)” first." }
+        if working || shareSpeed != nil || webdavSpeed != nil { return "NewExplorer is still busy. Try again in a moment." }
+        return nil
+    }
+
+    /// Something runs that may be using the temporary files.
+    private var usesTemporaryFiles: Bool {
+        working || transfers.running || shareSpeed != nil || webdavSpeed != nil || bgOps.running
+    }
+
+    private func clearTemporaryFiles() async throws {
+        guard !usesTemporaryFiles, !testing.running else { throw ExplorerError("Something is using the temporary files. Try again when it has finished.") }
+        working = true
+        defer { working = false }
+        try await FileActions.clearTemporaryFiles()
+    }
+
+    /// The report from a pane's menu: the share sheet opens over the panes.
+    private func shareDiagnosticsReport() {
+        Task {
+            do { diagnosticsFile = SharedFile(url: try await makeDiagnosticsReport()) }
+            catch { notice = "Could not make the diagnostics report. Check storage and try again." }
+        }
+    }
+
     // Build 74: every route that is open now, from the cable, the Wi-Fi link and each pane's location.
     /// Build 74: one ZIP with the iPhone's records, device facts, crash and freeze reports, the open
     /// connections and, when Companion is connected, the PC's records. The share sheet lets the user look first.
-    private func shareDiagnosticsReport() {
+    private func makeDiagnosticsReport() async throws -> URL {
         let panes: [Pane] = [first, second] + tabs.entries.map(\.pane)
         var sessions: [WebDAVSession] = []
         for pane in panes {
@@ -1008,28 +1044,21 @@ struct ExplorerView: View {
         let usbConnected = usbBridge.usbOutboundReady
         let wifiLink = usbBridge.wifiOutboundReady
         NXDiagnostics.shared.event("export_requested", item: routes.count)
-        Task {
-            var companion = sessions.first
-            var made: WebDAVSession?
-            if companion == nil, usbConnected { made = try? await usbBridge.makeUSBWebDAVSession() }
-            // Build 75 (B74-7): no pane and no cable, but the paired Wi-Fi link is up: ask that PC.
-            if companion == nil, made == nil, wifiLink { made = try? await usbBridge.makeWiFiLinkWebDAVSession() }
-            if companion == nil { companion = made }
-            defer { made?.disconnect() }
-            // Build 74 review: versions are read after the USB session is made, so a report shared with
-            // no PC pane open still names the PC's version.
-            var versions = sessions.map(\.capabilities.companionVersion)
-            if let companion, !sessions.contains(where: { $0 === companion }) { versions.append(companion.capabilities.companionVersion) }
-            let connections = NXConnectionFacts(routes: routes, usbCable: usbConnected, wifiLink: wifiLink,
-                                                pcBrowsing: browsing, companionVersions: versions)
-            let device = await NXDeviceFacts.collect()
-            do {
-                let url = try await NXDiagnosticsReport.make(device: device, connections: connections, companion: companion)
-                diagnosticsFile = SharedFile(url: url)
-            } catch {
-                notice = "Could not make the diagnostics report. Check storage and try again."
-            }
-        }
+        var companion = sessions.first
+        var made: WebDAVSession?
+        if companion == nil, usbConnected { made = try? await usbBridge.makeUSBWebDAVSession() }
+        // Build 75 (B74-7): no pane and no cable, but the paired Wi-Fi link is up: ask that PC.
+        if companion == nil, made == nil, wifiLink { made = try? await usbBridge.makeWiFiLinkWebDAVSession() }
+        if companion == nil { companion = made }
+        defer { made?.disconnect() }
+        // Build 74 review: versions are read after the USB session is made, so a report shared with
+        // no PC pane open still names the PC's version.
+        var versions = sessions.map(\.capabilities.companionVersion)
+        if let companion, !sessions.contains(where: { $0 === companion }) { versions.append(companion.capabilities.companionVersion) }
+        let connections = NXConnectionFacts(routes: routes, usbCable: usbConnected, wifiLink: wifiLink,
+                                            pcBrowsing: browsing, companionVersions: versions)
+        let device = await NXDeviceFacts.collect()
+        return try await NXDiagnosticsReport.make(device: device, connections: connections, companion: companion)
     }
 
     /// Build 75 (NX075-11): USB Cable Mode is on and a power cable is in, but the PC Companion isn't linked.
@@ -1073,7 +1102,7 @@ struct ExplorerView: View {
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
                     Image(systemName: "rectangle.split.2x1.fill").foregroundStyle(Seaglass.accent)
-                    Text("NewExplorer").font(.headline.weight(.semibold))
+                    Text("NewExplorer").font(.headline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
                     Spacer()
                     if working { ProgressView() }
                     // Build 58: only shows how the PC is connected. PC Connection opens from the location menu.
@@ -1089,6 +1118,17 @@ struct ExplorerView: View {
                     .onAppear { syncBatteryMonitoring(usbBridge.isRunning) }
                     .onChange(of: usbBridge.isRunning) { _, running in syncBatteryMonitoring(running) }
                     .onDisappear { syncBatteryMonitoring(false) }
+                    // Build 79 (NX079-10): the screen stays on while this is lit, with or without a transfer.
+                    Button { wakeLock.manual.toggle() } label: {
+                        Image(systemName: wakeLock.manual ? "sun.max.fill" : "sun.max")
+                            .foregroundStyle(wakeLock.manual ? Color.orange : Seaglass.accent)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Keep screen awake")
+                    .accessibilityValue(wakeLock.manual ? "On" : "Off")
+                    .accessibilityHint("Stays on until you leave NewExplorer")
+                    .accessibilityIdentifier("keep-awake-now")
                     Button { tabMode.toggle() } label: {
                         Image(systemName: tabMode ? "rectangle.split.1x2" : "rectangle.on.rectangle")
                             .frame(minWidth: 44, minHeight: 44)
@@ -1096,39 +1136,12 @@ struct ExplorerView: View {
                     }
                     .accessibilityLabel(tabMode ? "Show both panes" : "Show one pane with tabs")
                     .accessibilityIdentifier("view-mode")
-                    Menu {
-                        Text("Version " + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""))
-                        Toggle("Convert HEIC photos to JPEG on Windows shares", isOn: $mediaSettings.convertHEICToJPEGForShares)
-                            .accessibilityIdentifier("heic-to-jpeg-toggle")
-                        Toggle("Keep screen awake during transfers", isOn: $wakeLock.enabled)
-                            .accessibilityIdentifier("keep-screen-awake-toggle")
-                        Menu("Background", systemImage: "photo") {
-                            Picker("Background", selection: $appBackground.choice) {
-                                ForEach(BackgroundChoice.allCases.filter { $0 != .photo || appBackground.photo != nil }) { choice in
-                                    Text(choice.title).tag(choice)
-                                }
-                            }
-                            Button("Choose photo…", systemImage: "photo.on.rectangle") { choosingBackground = true }
-                                .accessibilityIdentifier("choose-background-photo")
-                            if appBackground.photo != nil {
-                                Button("Remove my photo", role: .destructive) { appBackground.removePhoto() }
-                            }
-                        }
-                        .accessibilityIdentifier("background-menu")
-                        Button("Share diagnostics report…") { shareDiagnosticsReport() }
-                            .accessibilityIdentifier("export-diagnostics")
-                        Button("Quick SFTP transfer…") { showingSFTP = true }
-                        Button("Testing…", systemImage: "gauge.with.dots.needle.33percent") { showingTesting = true }
-                            .accessibilityIdentifier("testing-screen")
-                        Button("Clear temporary transfer files") {
-                            working = true
-                            Task {
-                                defer { working = false }
-                                do { try await FileActions.clearTemporaryFiles(); notice = "Temporary transfer files cleared." }
-                                catch { notice = error.localizedDescription }
-                            }
-                        }.disabled(transfers.running || shareSpeed != nil || webdavSpeed != nil || bgOps.running)
-                    } label: { Image(systemName: "gearshape").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()) }.disabled(working)
+                    Button { showingSettings = true } label: {
+                        Image(systemName: "gearshape").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                    }
+                    .disabled(working)
+                    .accessibilityLabel("Settings")
+                    .accessibilityIdentifier("settings-button")
                 }
                 .padding(.leading, 14)
                 .padding(.trailing, 4)
@@ -1149,6 +1162,7 @@ struct ExplorerView: View {
                 // Bars slide up from the bottom when they appear and slide away when they finish.
                 VStack(alignment: .leading, spacing: 0) {
                     if let snapshot = usbBridge.pcTransfer { USBPCTransferBar(snapshot: snapshot).transition(Motion.bar(reduceMotion)) }
+                    ForEach(usbBridge.pcSaves) { USBPCTransferBar(snapshot: $0.snapshot, save: $0).transition(Motion.bar(reduceMotion)) }
                     if bgOps.running { BackgroundOpBar(center: bgOps).transition(Motion.bar(reduceMotion)) }
                     if let offer = undoOffer {
                         UndoBar(offer: offer) { undo(offer) }.transition(Motion.bar(reduceMotion))
@@ -1174,6 +1188,7 @@ struct ExplorerView: View {
                     }
                 }
                 .animation(Motion.spring(reduceMotion), value: usbBridge.pcTransfer != nil)
+                .animation(Motion.spring(reduceMotion), value: usbBridge.pcSaves.count)
                 .animation(Motion.spring(reduceMotion), value: bgOps.running)
                 .animation(Motion.spring(reduceMotion), value: transfers.running)
                 .animation(Motion.spring(reduceMotion), value: transferStatus)
@@ -1208,13 +1223,16 @@ struct ExplorerView: View {
         }
         .background { SeaglassBackdrop() }
         .tint(Seaglass.accent)
-        .modifier(BackgroundPhotoPicker(isPresented: $choosingBackground))
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
                 ScrollSample.shared.stop()
                 expireUndo()
+                // Build 79 (NX079-01): a search holds files, which iOS doesn't allow for long outside the app.
+                bgOps.leftApp()
+                // Build 79 (NX079-10): keeping the screen awake by hand ends here; the next time is a new choice.
+                wakeLock.leftScreen()
                 // Build 75 (NX075-08, F-14): with nothing copying, the idle Wi-Fi link pauses in the background.
-                usbBridge.enterBackground(busy: transfers.running || working)
+                usbBridge.enterBackground(busy: transfers.moving || working)
             }
             if phase == .active {
                 usbBridge.enterForeground()
@@ -1222,9 +1240,10 @@ struct ExplorerView: View {
                 usbBridge.startTrustedLinkIfPossible()
             }
         }
-        .onChange(of: transfers.running) { _, isRunning in
-            // Build 75 (NX075-08): a copy that ends in the background lets the idle link pause then.
-            if !isRunning, usbBridge.inBackground { usbBridge.enterBackground(busy: working) }
+        .onChange(of: transfers.moving) { _, moving in
+            // Build 75 (NX075-08): a copy that ends in the background lets the idle link pause then. Build 79
+            // (NX079-06): so does a batch that pauses there.
+            if !moving, usbBridge.inBackground { usbBridge.enterBackground(busy: working) }
         }
         .onChange(of: working) { _, isWorking in
             if isWorking {
@@ -1256,11 +1275,15 @@ struct ExplorerView: View {
             for tab in tabs.entries { await tab.pane.start() }
         }
         .sheet(isPresented: $showingSFTP, onDismiss: { Task { await reloadPanes(showing: [.appFiles]) } }) { SFTPBrowser() }
-        .sheet(isPresented: $showingTesting, onDismiss: {
+        .sheet(isPresented: $showingSettings, onDismiss: {
             ScrollSample.shared.begin(currentActivePane, transfers: transfers)
+            // One sheet at a time: the SFTP page opens once Settings has closed.
+            if sftpAfterSettings { sftpAfterSettings = false; showingSFTP = true }
         }) {
-            NXTestingView(findTarget: { await testingTarget() }, busy: { transfers.running },
-                          shareDiagnostics: { shareDiagnosticsReport() })
+            SettingsView(testing: testing, makeReport: { try await makeDiagnosticsReport() },
+                         quickSFTP: { sftpAfterSettings = true },
+                         clearTemporaryFiles: { try await clearTemporaryFiles() }, busy: usesTemporaryFiles)
+                .tint(Seaglass.accent)
         }
         .sheet(item: $picker, onDismiss: {
             pickerShowing = false
@@ -1337,6 +1360,7 @@ struct ExplorerView: View {
             }
         }
         .onAppear {
+            testing.connect(findTarget: { await testingTarget() }, blocker: { testBlocker() })
             usbBridge.registerPaneProvider { [first, second] in
                 var out: [USBPaneFolderSnapshot] = []
                 for (id, label, pane) in [("pane_a", "Pane A", first), ("pane_b", "Pane B", second)] {
@@ -1890,17 +1914,9 @@ struct ExplorerView: View {
             return
         }
         let title = pane.location.title
-        var scannedResult: ScanReport?
-        bgOps.start(title: "Checking \(title)…", work: {
-            let scanned = try await Task.detached {
-                try ScanReport.scan(roots)
-            }.value
-            scannedResult = scanned
-        }, onSuccess: {
-            if let scannedResult {
-                reportOtherPane = other
-                reportSession = ReportSession(title: title, roots: roots, missingTopLevelTitle: missingTopLevel, initial: scannedResult)
-            }
+        bgOps.search(roots, title: "Checking \(title)…", onSuccess: { found in
+            reportOtherPane = other
+            reportSession = ReportSession(title: title, roots: roots, missingTopLevelTitle: missingTopLevel, initial: found)
         }, onFailure: { msg in
             notice = msg
         })
@@ -2985,23 +3001,33 @@ struct PaneView: View {
         .contextMenu { menu(for: row) } preview: { preview(row) }
         .onDrag { dragItem(for: row) }
     }
-    // The long-press preview: a large thumbnail with the name, details and multi-selection count.
-    private func preview(_ row: Entry) -> some View {
+    // The long-press preview: a large thumbnail with the name and details. Build 79 (NX079-07): with several items
+    // selected it stands for all of them, so it shows how many there are and nothing of the one under the finger.
+    @ViewBuilder private func preview(_ row: Entry) -> some View {
         let plan = pane.selectionMenuPlan(for: row, hasPlaceRoot: currentPlace.map { places.hasRoot($0) })
-        return VStack(spacing: 12) {
-            thumbnail(row, side: 220)
-            VStack(spacing: 2) {
-                Text(row.name).font(.headline).lineLimit(2).multilineTextAlignment(.center)
-                if plan.isGroupSelection, plan.count > 1 {
-                    Text("\(plan.count) items selected")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Seaglass.accent)
-                }
-                if let caption = caption(row) { Text(caption).font(.caption).foregroundStyle(.secondary) }
+        if plan.isGroupSelection, plan.count > 1 {
+            VStack(spacing: 12) {
+                Image(systemName: "square.stack.3d.up")
+                    .font(.system(size: 72, weight: .light))
+                    .foregroundStyle(Seaglass.accent)
+                    .frame(height: 110)
+                Text("\(plan.count) items selected").font(.headline)
             }
+            .padding(20)
+            .frame(width: 280)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(plan.count) items selected")
+        } else {
+            VStack(spacing: 12) {
+                thumbnail(row, side: 220)
+                VStack(spacing: 2) {
+                    Text(row.name).font(.headline).lineLimit(2).multilineTextAlignment(.center)
+                    if let caption = caption(row) { Text(caption).font(.caption).foregroundStyle(.secondary) }
+                }
+            }
+            .padding(20)
+            .frame(width: 280)
         }
-        .padding(20)
-        .frame(width: 280)
     }
     // Swipe right: send to the other pane. Swipe left: delete (asked first, then undoable) and Info.
     @ViewBuilder private func swipeSend(_ row: Entry) -> some View {
@@ -3324,7 +3350,7 @@ final class ScrollSample: NSObject {
         case .archive: type = 5
         default: type = 0
         }
-        let active = transfers?.running == true || USBBridgeService.shared.pcTransfer?.active == true
+        let active = transfers?.running == true || USBBridgeService.shared.pcCopying
         NXDiagnostics.shared.event("scroll_window", id: operation, bytes: Int64(window.frames), total: Int64(pane.listed.count),
                                    item: window.delayed, code: type + (active ? 10 : 0), elapsed: Double(window.worstMS) / 1000)
         NXDiagnostics.shared.event("scroll_thumbnails", id: operation, item: window.thumbnails)

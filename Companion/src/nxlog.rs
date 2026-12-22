@@ -107,6 +107,18 @@ fn safe_text(s: &str) -> bool {
     !s.split(|c: char| !(c.is_ascii_digit() || c == '.')).any(|w| w.split('.').filter(|p| !p.is_empty()).count() >= 4)
 }
 
+/// The fields of `data` that may hold text. Each carries fixed words this program writes, or random hex.
+/// Build 75 review (FIX-13): `from` and `to` carry the route words of route events.
+/// Build 76 (NX076-01): the timing record's engine, initiator, route history, workload and profile are
+/// words too, and its run and trial ids are random hex.
+/// Build 79 (NX079-03): `phase`, `reason`, `state`, `control` and `preferred` say what a job was doing, why
+/// something was refused or given up, how it ended, who asked for it and the route wanted. The iPhone's
+/// report keeps the same list (`NXDiagnosticsReport.wordFields`); a test compares the two.
+pub const WORD_FIELDS: &[&str] = &[
+    "kind", "outcome", "transport", "from", "to", "engine", "initiator", "route_seq", "workload", "profile", "run", "trial",
+    "phase", "reason", "state", "control", "preferred",
+];
+
 /// Build 74 review: a record leaves the PC only as a copy rebuilt from known fields, each checked for
 /// its type, so a line that passes the schema check can't carry anything extra.
 fn clean_line(line: &str) -> Option<String> {
@@ -130,11 +142,7 @@ fn clean_line(line: &str) -> Option<String> {
                         Value::Null | Value::Bool(_) | Value::Number(_) => true,
                         Value::String(t) if k == "detail" => safe_text(t),
                         // Only the fields that hold a closed set of words may be text.
-                        // Build 75 review (FIX-13): `from` and `to` carry the route words of route events.
-                        // Build 76 (NX076-01): the timing record's engine, initiator, route history,
-                        // workload and profile are words too, and its run and trial ids are random hex.
-                        Value::String(t) => matches!(k.as_str(), "kind" | "outcome" | "transport" | "from" | "to"
-                                | "engine" | "initiator" | "route_seq" | "workload" | "profile" | "run" | "trial")
+                        Value::String(t) => WORD_FIELDS.contains(&k.as_str())
                             && t.len() <= 32 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
                         // B76-13: an adaptive job's piece sizes, a short list of numbers.
                         Value::Array(a) => k == "chunk_sizes" && a.len() <= 16 && a.iter().all(Value::is_u64),
@@ -263,6 +271,25 @@ mod tests {
         let line=super::clean_line(bad).unwrap();
         assert!(!line.contains("Users") && !line.contains("holiday"), "{line}");
         assert!(line.contains(r#""run":"x""#), "a short word is allowed; the parser ignores ids that aren't hex");
+    }
+    /// NX079-03: every field that may hold a word survives this PC's export, and the iPhone's report keeps
+    /// the same ones; a path or a sentence in them does not survive.
+    #[test]
+    fn b79_both_reports_keep_the_same_words() {
+        let phone = include_str!("../../App/DiagnosticsReport.swift");
+        let list = phone.split("static let wordFields: Set<String> = [").nth(1).and_then(|t| t.split(']').next()).expect("the phone's list");
+        let mut theirs: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
+        let mut ours = super::WORD_FIELDS.to_vec();
+        theirs.sort_unstable();
+        ours.sort_unstable();
+        assert_eq!(ours, theirs);
+        for field in super::WORD_FIELDS {
+            let kept = super::export_line("save_end", &"a".repeat(32), serde_json::json!({ *field: "some_word" })).unwrap();
+            assert!(kept.contains(&format!(r#""{field}":"some_word""#)), "{kept}");
+            for bad in ["C:/Users/me/a.txt", "my holiday photos", "192.168.1.20", "a@b"] {
+                assert!(!super::export_line("save_end", "", serde_json::json!({ *field: bad })).unwrap().contains(bad));
+            }
+        }
     }
     #[test]
     fn rotation_is_bounded_twice() {

@@ -647,6 +647,7 @@ button, input[type="text"], select { border-radius: 5px; padding: 6px 9px; font-
     <strong id="transferName"></strong>
     <span id="transferMetrics"></span>
     <button id="transferQueueBtn">Queue (0)</button>
+    <button id="transferResumeBtn" class="hidden">Resume</button>
     <button id="transferCancelBtn" disabled>Cancel</button>
   </div>
   <progress id="transferProgress" max="100"></progress>
@@ -1001,7 +1002,8 @@ async function openUnlocked(silent = false) {
     renderRootsSidebar();
     await loadAlbums();
     if (state.unlocked && state.roots.length > 0) {
-      const firstFileRoot = state.roots.find(r => r.id !== 'photos');
+      // Build 79: the place the iPhone names to start with, else its first one.
+      const firstFileRoot = state.roots.find(r => r.start === true) || state.roots.find(r => r.id !== 'photos');
       if (!firstFileRoot) return;
       state.activeRoot = firstFileRoot.id;
       renderRootsSidebar();
@@ -1237,6 +1239,7 @@ async function loadFiles(path) {
   if (!res.ok) { toast('Could not load folder'); return; }
   const data = res.data;
   state.files = data.entries || [];
+  state.fileScope = data.scope;
   renderFileRows();
 }
 
@@ -1349,6 +1352,8 @@ function updateFileSelectionUI() {
 }
 
 function uploadFilesToIphone(fileList) {
+  // Build 79: the list of places (On My iPhone, iCloud Drive) takes no files itself; it has no folder id.
+  if (state.fileScope === '') { toast('Open a folder here first, then add the files.'); return; }
   if (!fileList || !fileList.length) return;
   // Snapshot the destination when queued; navigation must not change it.
   saveQueue.push({kind:'upload', items:Array.from(fileList), root:state.activeRoot, path:state.filePath});
@@ -1366,18 +1371,22 @@ let queueExpanded = false;
 let pollingTransfer = false;
 function renderTransfer() {
   const p = saveSnapshot;
-  const running = p && ['preparing','copying'].includes(p.state);
+  // Build 79: only the ends (and "nothing") are not running; a word this page doesn't know is a copy that goes on.
+  const running = p && p.id && !['idle','done','cancelled','failed'].includes(p.state);
+  const held = running && p.state === 'paused';
   $('transferFooter').classList.toggle('hidden', !activeSave && !saveQueue.length && !running);
   $('transferName').textContent = running ? (p.name + (p.count > 1 ? ' (' + p.index + '/' + p.count + ')' : '')) : activeSave ? 'Preparing ' + activeSave.items[0].name : 'Save to PC';
   $('transferName').title = $('transferName').textContent;
   const known = running && p.total !== null && p.total > 0;
   const percent = known ? Math.min(100, 100 * p.bytes / p.total) : null;
   $('transferMetrics').textContent = running
-    ? (p.direction === 'PC to iPhone' ? 'PC → iPhone · ' : 'iPhone → PC · ') + fmtBytes(p.bytes) + ' / ' + (p.total === null ? '—' : fmtBytes(p.total)) + (known ? ' · ' + percent.toFixed(0) + '%' : '') + ' · ' + (p.speed / 1000000).toFixed(2) + ' MB/s'
+    ? (held ? 'Paused · ' + (p.note ? p.note + ' · ' : '') : '') + (p.direction === 'PC to iPhone' ? 'PC → iPhone · ' : 'iPhone → PC · ') + fmtBytes(p.bytes) + ' / ' + (p.total === null ? '—' : fmtBytes(p.total)) + (known ? ' · ' + percent.toFixed(0) + '%' : '') + ' · ' + (p.speed / 1000000).toFixed(2) + ' MB/s'
     : 'Preparing…';
   if (known) $('transferProgress').value = percent; else $('transferProgress').removeAttribute('value');
   $('transferCancelBtn').disabled = !running || p.cancel_requested;
   $('transferCancelBtn').textContent = running && p.cancel_requested ? 'Cancelling…' : 'Cancel';
+  $('transferResumeBtn').classList.toggle('hidden', !held || !!activeUploadId);
+  $('transferResumeBtn').textContent = held && p.reason === 'changed' ? 'Start again' : held && p.reason === 'check' ? 'Check again' : 'Resume';
   $('transferQueueBtn').textContent = 'Queue (' + saveQueue.length + ')';
   $('transferQueue').classList.toggle('hidden', !queueExpanded);
   $('transferQueue').replaceChildren();
@@ -1483,6 +1492,15 @@ $('transferCancelBtn').onclick = async () => {
     // Set before asking, so the upload that the iPhone stops reads as cancelled, not failed.
     if (activeUploadId) stopUploadBatch = true;
     const res = activeUploadId ? await apiIphone('/_nx_usb/upload-cancel?job=' + encodeURIComponent(activeUploadId), {method:'POST'}) : await uiFetch('/_nx_ui/transfer/cancel?id=' + encodeURIComponent(id), {method:'POST'});
+    if (!res.ok) toast(await res.text());
+  } catch (error) { toast(error.message); }
+  await pollTransfer();
+};
+$('transferResumeBtn').onclick = async () => {
+  const p = saveSnapshot;
+  if (!p || !p.id || p.state !== 'paused') return;
+  try {
+    const res = await uiFetch('/_nx_ui/transfer/' + (p.reason === 'changed' ? 'again' : 'resume') + '?id=' + encodeURIComponent(p.id), {method:'POST'});
     if (!res.ok) toast(await res.text());
   } catch (error) { toast(error.message); }
   await pollTransfer();

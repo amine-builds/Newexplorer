@@ -197,6 +197,23 @@ final class BackgroundTransfer {
         push(force: false)
     }
 
+    /// Build 79 (NX079-06): the transfer stands still on purpose. iOS isn't asked for time any more, so its running out
+    /// ends nothing; `begin` asks again when the transfer goes on.
+    func pause(title: String, subtitle: String) {
+        onExpire = nil
+        onGraceEnd = nil
+        if let current = job {
+            job = nil
+            if let task = current.task {
+                task.retitle(title, subtitle: subtitle)
+                task.finish(success: true)
+            } else {
+                scheduler.cancel(id: current.id)
+            }
+        }
+        endGracePeriod()
+    }
+
     /// The transfer (and any queued behind it) ended.
     func end(success: Bool) {
         onExpire = nil

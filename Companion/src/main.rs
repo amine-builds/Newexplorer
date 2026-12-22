@@ -14,6 +14,7 @@
 
 mod config;
 mod crypto;
+mod file_id;
 mod fs_ops;
 mod jobs;
 mod nxlog;
@@ -31,8 +32,10 @@ mod tools;
 mod pc_files;
 mod phone_tunnel;
 mod protocol;
+mod save_job;
 mod self_update;
 mod server;
+mod stages;
 mod thumbs;
 mod filethumbs;
 mod tls;
@@ -443,6 +446,7 @@ fn main() {
     tuning::init(&tls::default_dir(&cfg_path));
     // Build 76 (NX076-04): test sessions live beside the settings; a crash's leftovers are removed now.
     bench::init(&tls::default_dir(&cfg_path));
+    stages::init(&tls::default_dir(&cfg_path));
     testing::init(&tls::default_dir(&cfg_path));
     let local_dav_connect = format!("127.0.0.1:{}", actual_dav_addr.port())
         .parse()

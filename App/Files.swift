@@ -45,6 +45,32 @@ enum Files {
         guard let result else { throw ExplorerError("Could not open the selected item.") }
         return try result.get()
     }
+    /// Build 79 (NX079-01): a coordinated read for a search. Cancel ends it while it still waits for whoever holds the
+    /// item, and each call has its own coordinator and covers one folder list or one file. A granted read is background
+    /// work for iOS, which ends an app that holds one for too long, so none may last as long as a search.
+    static func read<T>(_ url: URL, control: ScanControl, _ body: (URL) throws -> T) throws -> T {
+        let coordinator = NSFileCoordinator()
+        let wait = try control.waiting { coordinator.cancel() }
+        var error: NSError?
+        var result: Result<T, Error>?
+        coordinator.coordinate(readingItemAt: url, options: [], error: &error) { item in
+            control.waited(wait)
+            result = Result {
+                try control.check()
+                return try body(item)
+            }
+        }
+        control.waited(wait)
+        if let result { return try result.get() }
+        try control.check()
+        if let error, error.domain == NSCocoaErrorDomain, error.code == NSUserCancelledError {
+            // Nobody pressed Cancel: iOS ends a wait when it suspends the app.
+            control.stop(.interrupted)
+            throw ScanControl.Interrupted()
+        }
+        if let error { throw error }
+        throw ExplorerError("Could not open the selected item.")
+    }
     static func write<T>(_ url: URL, _ body: (URL) throws -> T) throws -> T {
         var error: NSError?
         var result: Result<T, Error>?
@@ -352,7 +378,9 @@ enum Files {
         if let coordination { throw coordination }
         if let failure { throw failure }
     }
-    static func remove(_ url: URL, ifUnchanged snapshot: [String:String]? = nil, meter: TransferMeter? = nil) throws {
+    /// `check` is the last look at the item, once nothing else can write to it; if it throws, the item stays.
+    static func remove(_ url: URL, ifUnchanged snapshot: [String:String]? = nil, meter: TransferMeter? = nil,
+                       check: ((URL) throws -> Void)? = nil) throws {
         var coordination: NSError?
         var failure: Error?
         NSFileCoordinator().coordinate(writingItemAt: url, options: .forDeleting, error: &coordination) { item in
@@ -363,6 +391,7 @@ enum Files {
                     }
                     try meter.check()
                 }
+                try check?(item)
                 try fm.removeItem(at: item)
             } catch { failure = error }
         }
@@ -481,12 +510,29 @@ enum Files {
         try publish(output, into: folder, as: final, replacing: false, progress: progress)
         return folder.appendingPathComponent(final)
     }
-    static func digest(_ url: URL) throws -> SHA256.Digest {
+    /// `onPiece` hears the size of each piece read and may throw to end it.
+    static func digest(_ url: URL, onPiece: (Int) throws -> Void = { _ in }) throws -> SHA256.Digest {
+        var hash = SHA256()
+        try pieces(of: url) { piece in
+            hash.update(data: piece)
+            try onPiece(piece.count)
+        }
+        return hash.finalize()
+    }
+    /// Build 79 (NX079-01, D6): reads a file piece by piece and lets each piece go before the next. Without a pool of
+    /// its own, a loop outside the main thread can hold on to everything it has read until it ends, which is the whole
+    /// file, and iOS ends an app that takes that much memory.
+    static func pieces(of url: URL, size: Int = 1 << 20, _ body: (Data) throws -> Void) throws {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
-        var hash = SHA256()
-        while let chunk = try handle.read(upToCount: 1024 * 1024), !chunk.isEmpty { hash.update(data: chunk) }
-        return hash.finalize()
+        var more = true
+        while more {
+            more = try autoreleasepool {
+                guard let piece = try handle.read(upToCount: size), !piece.isEmpty else { return false }
+                try body(piece)
+                return true
+            }
+        }
     }
 }
 
@@ -519,6 +565,21 @@ struct ScanReport {
         var deletedFiles = 0
         var deletedFolders = 0
         var failures: [String] = []
+        /// Build 79 (NX079-01): what is gone, as the report names it, and how much it held.
+        var deleted: Set<String> = []
+        var deletedBytes: Int64 = 0
+
+        /// One line for the top of the list; the reasons for what stayed are shown apart.
+        var summary: String {
+            var gone: [String] = []
+            if deletedFiles > 0 {
+                gone.append("\(deletedFiles.formatted()) \(deletedFiles == 1 ? "file" : "files") (\(ByteCountFormatter.string(fromByteCount: deletedBytes, countStyle: .file)))")
+            }
+            if deletedFolders > 0 { gone.append("\(deletedFolders.formatted()) empty \(deletedFolders == 1 ? "folder" : "folders")") }
+            var text = gone.isEmpty ? "Nothing was deleted." : "Deleted " + gone.joined(separator: " and ") + "."
+            if !failures.isEmpty { text += " \(failures.count.formatted()) \(failures.count == 1 ? "item" : "items") stayed." }
+            return text
+        }
     }
 
     static let largestLimit = 25
@@ -527,6 +588,8 @@ struct ScanReport {
     var largestFiles: [RankedFile] = []
     var emptyFolders: [String] = []
     var fileSizes: [String: Int64] = [:]
+    /// Build 79 (NX079-01): each file's date when it was found, to tell before a deletion whether it changed since.
+    var fileDates: [String: Date] = [:]
     var locations: [String: ItemLocation] = [:]
     var skipped = 0
     var notDownloaded = 0
@@ -536,8 +599,24 @@ struct ScanReport {
         try scan([ScanRoot(url: root)])
     }
 
-    static func scan(_ roots: [ScanRoot]) throws -> ScanReport {
+    /// Build 79 (NX079-01): `control` stops it and counts what it does. Each folder is held only while its list is read
+    /// and each file only while its bytes are, never the whole search.
+    static func scan(_ roots: [ScanRoot], control: ScanControl = ScanControl()) throws -> ScanReport {
+        do {
+            let report = try search(roots, control: control)
+            // A Cancel after the last file still means no result.
+            try control.check()
+            control.ended(nil, groups: report.groups.count, skipped: report.skipped)
+            return report
+        } catch {
+            control.ended(error)
+            throw error
+        }
+    }
+
+    private static func search(_ roots: [ScanRoot], control: ScanControl) throws -> ScanReport {
         let grants = roots.map(\.grant)
+        control.enter(.folders)
         return try withExtendedLifetime(grants) {
             var report = ScanReport()
             var sizes: [Int64: [(display: String, url: URL)]] = [:]
@@ -563,80 +642,97 @@ struct ScanReport {
             }
 
             for (rootIndex, scanRoot) in roots.enumerated() {
-                try Task.checkCancellation()
-                try Files.read(scanRoot.url) { coordinatedRoot in
-                    let baseRoot = coordinatedRoot.standardizedFileURL.resolvingSymlinksInPath()
-                    let baseCount = baseRoot.pathComponents.count
-                    func relative(_ url: URL) -> String {
-                        url.standardizedFileURL.resolvingSymlinksInPath().pathComponents.dropFirst(baseCount).joined(separator: "/")
-                    }
-                    func collect(_ directory: URL) throws {
-                        try Task.checkCancellation()
-                        let canonicalDir = directory.standardizedFileURL.resolvingSymlinksInPath().path
-                        guard visitedDirs.insert(canonicalDir).inserted else { return }
-                        let contents = try Files.fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(Directory.keys))
-                        if contents.isEmpty && canonicalDir != baseRoot.path {
-                            let rel = relative(directory)
-                            let display = makeDisplayPath(label: scanRoot.label, relative: rel, rootIndex: rootIndex)
-                            report.emptyFolders.append(display)
-                        }
-                        for url in contents {
-                            try Task.checkCancellation()
-                            let rawName = url.lastPathComponent
-                            if rawName.hasPrefix(".NX-") || Files.samePath(url, Incoming.inbox) { continue }
-                            if Directory.cloudStubName(rawName) != nil {
-                                report.notDownloaded += 1
-                                continue
-                            }
-                            do {
-                                let info = try url.resourceValues(forKeys: Directory.keys)
-                                if info.isSymbolicLink == true { continue }
-                                if info.isDirectory == true {
-                                    try collect(url)
-                                } else if info.ubiquitousItemDownloadingStatus == .notDownloaded {
-                                    report.notDownloaded += 1
-                                } else if info.isRegularFile == true, let size = info.fileSize, size > 0 {
-                                    let canonicalFile = url.standardizedFileURL.resolvingSymlinksInPath().path
-                                    guard visitedFiles.insert(canonicalFile).inserted else { continue }
-                                    let byteCount = Int64(size)
-                                    let rel = relative(url)
-                                    let display = makeDisplayPath(label: scanRoot.label, relative: rel, rootIndex: rootIndex)
-                                    report.fileSizes[display] = byteCount
-                                    sizes[byteCount, default: []].append((display, url))
-                                    allFiles.append(RankedFile(path: display, bytes: byteCount, date: info.contentModificationDate))
-                                }
-                            } catch is CancellationError {
-                                throw CancellationError()
-                            } catch { report.skipped += 1 }
-                        }
-                    }
-                    try collect(baseRoot)
+                let baseRoot = try Files.read(scanRoot.url, control: control) { $0.standardizedFileURL.resolvingSymlinksInPath() }
+                let baseCount = baseRoot.pathComponents.count
+                func relative(_ url: URL) -> String {
+                    url.standardizedFileURL.resolvingSymlinksInPath().pathComponents.dropFirst(baseCount).joined(separator: "/")
                 }
+                func collect(_ directory: URL) throws {
+                    try control.check()
+                    let canonicalDir = directory.standardizedFileURL.resolvingSymlinksInPath().path
+                    guard visitedDirs.insert(canonicalDir).inserted else { return }
+                    let contents = try Files.read(directory, control: control) { folder in
+                        try Files.fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(Directory.keys)).map { url in
+                            (url: url, info: Result { try url.resourceValues(forKeys: Directory.keys) })
+                        }
+                    }
+                    control.foundFolder()
+                    if contents.isEmpty && canonicalDir != baseRoot.path {
+                        let rel = relative(directory)
+                        let display = makeDisplayPath(label: scanRoot.label, relative: rel, rootIndex: rootIndex)
+                        report.emptyFolders.append(display)
+                    }
+                    for (url, found) in contents {
+                        try control.check()
+                        let rawName = url.lastPathComponent
+                        if rawName.hasPrefix(".NX-") || Files.samePath(url, Incoming.inbox) { continue }
+                        if Directory.cloudStubName(rawName) != nil {
+                            report.notDownloaded += 1
+                            continue
+                        }
+                        do {
+                            let info = try found.get()
+                            if info.isSymbolicLink == true { continue }
+                            if info.isDirectory == true {
+                                try collect(url)
+                            } else if info.ubiquitousItemDownloadingStatus == .notDownloaded {
+                                report.notDownloaded += 1
+                            } else if info.isRegularFile == true, let size = info.fileSize, size > 0 {
+                                let canonicalFile = url.standardizedFileURL.resolvingSymlinksInPath().path
+                                guard visitedFiles.insert(canonicalFile).inserted else { continue }
+                                let byteCount = Int64(size)
+                                let rel = relative(url)
+                                let display = makeDisplayPath(label: scanRoot.label, relative: rel, rootIndex: rootIndex)
+                                report.fileSizes[display] = byteCount
+                                report.fileDates[display] = info.contentModificationDate
+                                sizes[byteCount, default: []].append((display, url))
+                                allFiles.append(RankedFile(path: display, bytes: byteCount, date: info.contentModificationDate))
+                                control.foundFile()
+                            }
+                        } catch {
+                            // Stopped is never the same as a file that couldn't be checked.
+                            if ScanControl.isStop(error) { throw error }
+                            report.skipped += 1
+                        }
+                    }
+                }
+                try collect(baseRoot)
             }
 
-            report.largestFiles = Array(allFiles.sorted {
-                if $0.bytes != $1.bytes { return $0.bytes > $1.bytes }
-                return $0.path.localizedStandardCompare($1.path) == .orderedAscending
-            }.prefix(largestLimit))
-
+            let alike = sizes.filter { $0.value.count > 1 }
+            control.willCompare(files: alike.reduce(0) { $0 + $1.value.count },
+                                bytes: alike.reduce(0) { $0 + $1.key * Int64($1.value.count) })
+            control.enter(.contents)
             var pairedGroups: [([String], Int64)] = []
-            for (size, candidates) in sizes where candidates.count > 1 {
-                try Task.checkCancellation()
+            for (size, candidates) in alike {
                 var hashes: [Data: [String]] = [:]
                 for candidate in candidates {
-                    try Task.checkCancellation()
+                    try control.check()
                     do {
-                        let hash = try Files.read(candidate.url) { try Files.digest($0) }
+                        let hash = try Files.read(candidate.url, control: control) { file in
+                            try Files.digest(file) { bytes in
+                                control.read(bytes)
+                                try control.check()
+                            }
+                        }
                         hashes[Data(hash), default: []].append(candidate.display)
-                    } catch is CancellationError {
-                        throw CancellationError()
-                    } catch { report.skipped += 1 }
+                    } catch {
+                        if ScanControl.isStop(error) { throw error }
+                        report.skipped += 1
+                    }
+                    control.compared()
                 }
                 for matches in hashes.values where matches.count > 1 {
                     pairedGroups.append((matches.sorted(), size))
                     report.reclaimable += size * Int64(matches.count - 1)
                 }
             }
+            control.enter(.sorting)
+            report.largestFiles = Array(try allFiles.sorted {
+                try control.check()
+                if $0.bytes != $1.bytes { return $0.bytes > $1.bytes }
+                return $0.path.localizedStandardCompare($1.path) == .orderedAscending
+            }.prefix(largestLimit))
             pairedGroups.sort { $0.0[0] < $1.0[0] }
             report.groups = pairedGroups.map(\.0)
             report.groupSizes = pairedGroups.map(\.1)
@@ -708,9 +804,48 @@ struct ScanReport {
         throw ExplorerError("“\(displayPath)” is no longer in the scan results.")
     }
 
+    /// Build 79 (NX079-01): the item is still the file the search found, with the same size and date.
+    private func isUnchanged(_ path: String, at url: URL) -> Bool {
+        var url = url
+        url.removeAllCachedResourceValues()
+        guard let bytes = fileSizes[path],
+              let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]),
+              info.isSymbolicLink != true, info.isRegularFile == true, let size = info.fileSize else { return false }
+        return Int64(size) == bytes && info.contentModificationDate == fileDates[path]
+    }
+
+    /// The report without these files and folders, for the list right after a deletion.
+    func without(_ gone: Set<String>) -> ScanReport {
+        var report = self
+        var kept: [([String], Int64)] = []
+        for (index, group) in groups.enumerated() {
+            let left = group.filter { !gone.contains($0) }
+            if left.count > 1 { kept.append((left, index < groupSizes.count ? groupSizes[index] : 0)) }
+        }
+        report.groups = kept.map(\.0)
+        report.groupSizes = kept.map(\.1)
+        report.reclaimable = kept.reduce(0) { $0 + $1.1 * Int64($1.0.count - 1) }
+        report.largestFiles.removeAll { gone.contains($0.path) }
+        report.emptyFolders.removeAll { gone.contains($0) }
+        for path in gone {
+            report.fileSizes[path] = nil
+            report.fileDates[path] = nil
+        }
+        return report
+    }
+
+    /// Build 79 (NX079-01): right before each deletion the file must still be the one the search found, and of a group
+    /// with a copy that wasn't picked, such a copy must still be there unchanged. A file that isn't sure stays. (With
+    /// every copy of a group picked, the question before this has said that none will be left.)
     func deleteSelection(files: Set<String>, emptyFolders: Set<String>, in roots: [ScanRoot]) -> BatchDeleteOutcome {
         var outcome = BatchDeleteOutcome()
         let grants = roots.map(\.grant)
+        var staying: [String: [String]] = [:]
+        for group in groups {
+            let kept = group.filter { !files.contains($0) }
+            if kept.isEmpty { continue }
+            for path in group where files.contains(path) { staying[path] = kept }
+        }
         withExtendedLifetime(grants) {
             for path in files.sorted() {
                 do {
@@ -719,8 +854,21 @@ struct ScanReport {
                     guard info.isSymbolicLink != true, info.isRegularFile == true else {
                         throw ExplorerError("Only regular files can be deleted here.")
                     }
-                    try Files.remove(resolved.target)
+                    try Files.remove(resolved.target, check: { item in
+                        guard isUnchanged(path, at: item) else {
+                            throw ExplorerError("It changed since the search, so it was kept.")
+                        }
+                        if let kept = staying[path] {
+                            let safe = kept.contains { other in
+                                guard let place = try? resolve(other, in: roots) else { return false }
+                                return isUnchanged(other, at: place.target)
+                            }
+                            guard safe else { throw ExplorerError("The copy you wanted to keep changed or is gone, so this one was kept.") }
+                        }
+                    })
                     outcome.deletedFiles += 1
+                    outcome.deleted.insert(path)
+                    outcome.deletedBytes += fileSizes[path] ?? 0
                 } catch {
                     outcome.failures.append("\(path): \(error.localizedDescription)")
                 }
@@ -735,6 +883,7 @@ struct ScanReport {
                     let resolved = try resolve(folder, in: roots)
                     try Self.removeEmptyDirectory(resolved.target)
                     outcome.deletedFolders += 1
+                    outcome.deleted.insert(folder)
                 } catch {
                     outcome.failures.append("\(folder): \(error.localizedDescription)")
                 }

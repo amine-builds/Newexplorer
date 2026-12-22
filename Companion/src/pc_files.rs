@@ -801,6 +801,25 @@ pub(crate) fn unchanged(old: &fs::Metadata, new: &fs::Metadata) -> bool {
         && old.modified().ok() == new.modified().ok()
 }
 
+/// Build 79 (NX079-06): what a copy or move says when another program changed the copy before it was finished.
+const COPY_TOUCHED: &str = "The copy was changed by another program before it was finished. The original was kept.";
+
+/// Build 79 (NX079-06): the half-made copy at `stage` is exactly the first `len` bytes of `src`. Read only when
+/// its time isn't as it was left: a virus scanner may touch that, and Windows may set it late.
+fn begins_like(src: &Path, stage: &Path, len: u64) -> bool {
+    let (Ok(a), Ok(b)) = (File::open(src), File::open(stage)) else { return false };
+    if !b.metadata().is_ok_and(|m| m.len() == len) { return false; }
+    let (mut a, mut b) = (a.take(len), b.take(len));
+    let (mut x, mut y) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    let mut left = len;
+    while left > 0 {
+        let n = left.min(x.len() as u64) as usize;
+        if a.read_exact(&mut x[..n]).is_err() || b.read_exact(&mut y[..n]).is_err() || x[..n] != y[..n] { return false; }
+        left -= n as u64;
+    }
+    true
+}
+
 impl<'a> Copier<'a> {
     fn err(e: io::Error, what: &Path) -> String {
         crate::nxlog::event("copy_io_error","",json!({"kind":format!("{:?}",e.kind()),"os":e.raw_os_error()}));
@@ -900,7 +919,20 @@ impl<'a> Copier<'a> {
             let mut out = File::create_new(&stage).map_err(|e| Self::err(e, target))?;
             let mut written = 0u64;
             loop {
-                self.job.checkpoint().map_err(|_| "Cancelled".to_string())?;
+                // Build 79 (NX079-06): while the job is paused the half-made copy lies in a folder other programs
+                // can write to. If it isn't as it was left, it is thrown away and the original stays.
+                let (mut left, mut touched) = (None, false);
+                self.job.checkpoint_aside(&mut |aside| {
+                    if aside {
+                        let _ = out.sync_all();
+                        left = crate::file_id::file_identity(&out);
+                    } else if left != crate::file_id::file_identity(&out) {
+                        touched = true;
+                    }
+                }).map_err(|_| "Cancelled".to_string())?;
+                if touched && !begins_like(src, &stage, written) {
+                    return Err(COPY_TOUCHED.into());
+                }
                 let n = input.read(&mut self.buf).map_err(|e| Self::err(e, src))?;
                 if n == 0 {
                     break;
@@ -915,9 +947,13 @@ impl<'a> Copier<'a> {
             if let Ok(m) = meta.modified() {
                 let _ = out.set_modified(m);
             }
-            out.sync_all().map_err(|e| Self::err(e, target))?;
-            drop(out);
+            let done = crate::file_id::Finished::close(&stage, out).map_err(|e| Self::err(e, target))?;
             self.job.checkpoint().map_err(|_| "Cancelled".to_string())?;
+            // The same after the last byte: a changed copy is never kept, and a move never deletes the
+            // original for it.
+            if !done.intact() && !begins_like(src, &stage, written) {
+                return Err(COPY_TOUCHED.into());
+            }
             if let Some(old) = approved {
                 let current = fs::symlink_metadata(target).map_err(|e| Self::err(e,target))?;
                 if !unchanged(old, &current) { return Err("Destination changed after confirmation.".into()); }
@@ -1944,6 +1980,78 @@ mod tests {
         assert_eq!(wait(&jobs, &id)["state"], "done");
         assert!(!src.exists());
         assert_eq!(fs::read(moved.join("src/inner/two.txt")).unwrap(), b"22");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// NX079-06: a move paused in the middle of a file whose copy another program then changes keeps the
+    /// original, keeps nothing at the destination and leaves nothing behind. Left alone, or with only its time
+    /// touched, it finishes.
+    #[test]
+    fn b79_a_paused_move_never_trusts_a_copy_that_was_changed() {
+        for what in ["changed", "touched", "left alone"] {
+            let change = what == "changed";
+            let jobs = new_jobs();
+            let d = tmpdir("pausedmove");
+            let (src, dst) = (d.join("big.bin"), d.join("out"));
+            fs::create_dir(&dst).unwrap();
+            let bytes: Vec<u8> = (0..3_000_000u32).map(|i| (i % 253) as u8).collect();
+            fs::write(&src, &bytes).unwrap();
+            let job = jobs.start("move", "Moving");
+            assert_eq!(jobs_route(&head("POST", "/_nx_ui/jobs/control", &[("id", &job.id), ("action", "pause")]), b"", &jobs).code, 200);
+            let mover = {
+                let (job, src, target) = (job.clone(), src.clone(), dst.join("big.bin"));
+                thread::spawn(move || {
+                    let meta = fs::symlink_metadata(&src).unwrap();
+                    Copier { job: &job, moving: true, done_files: 0, skipped: 0, buf: vec![0u8; 1 << 20] }.file(&src, &target, &meta, None)
+                })
+            };
+            for _ in 0..500 {
+                if jobs.json().contains("\"state\":\"paused\"") { break; }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let stage = fs::read_dir(&dst).unwrap().next().unwrap().unwrap().path();
+            let mut other = fs::OpenOptions::new().append(true).open(&stage).unwrap();
+            match what {
+                "changed" => other.write_all(b"not ours").unwrap(),
+                "touched" => other.set_modified(SystemTime::now() + Duration::from_secs(5)).unwrap(),
+                _ => {}
+            }
+            drop(other);
+            assert_eq!(jobs_route(&head("POST", "/_nx_ui/jobs/control", &[("id", &job.id), ("action", "resume")]), b"", &jobs).code, 200);
+            let result = mover.join().unwrap();
+            if change {
+                assert_eq!(result.unwrap_err(), COPY_TOUCHED);
+                assert_eq!(fs::read(&src).unwrap(), bytes, "the original stays");
+                assert_eq!(fs::read_dir(&dst).unwrap().count(), 0);
+            } else {
+                result.unwrap();
+                assert!(!src.exists());
+                assert_eq!(fs::read(dst.join("big.bin")).unwrap(), bytes);
+            }
+            fs::remove_dir_all(&d).unwrap();
+        }
+    }
+
+    /// NX079-06: a half-made copy whose time was touched is judged by its bytes and its length.
+    #[test]
+    fn b79_a_half_made_copy_is_judged_by_its_bytes() {
+        let d = tmpdir("beginslike");
+        let bytes: Vec<u8> = (0..2_500_000u32).map(|i| (i % 249) as u8).collect();
+        let (src, stage) = (d.join("whole.bin"), d.join("half.bin"));
+        fs::write(&src, &bytes).unwrap();
+        let half = 1_800_000usize;
+        fs::write(&stage, &bytes[..half]).unwrap();
+        assert!(begins_like(&src, &stage, half as u64));
+        assert!(!begins_like(&src, &stage, half as u64 - 1) && !begins_like(&src, &stage, half as u64 + 1), "another length");
+        for at in [0, 1 << 20, half - 1] {
+            let mut edited = bytes[..half].to_vec();
+            edited[at] ^= 1;
+            fs::write(&stage, &edited).unwrap();
+            assert!(!begins_like(&src, &stage, half as u64), "a byte changed at {at}");
+        }
+        fs::write(&stage, b"").unwrap();
+        assert!(begins_like(&src, &stage, 0));
+        assert!(!begins_like(&src, &d.join("gone"), 0));
         fs::remove_dir_all(&d).unwrap();
     }
 

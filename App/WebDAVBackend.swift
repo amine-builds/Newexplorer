@@ -1295,33 +1295,34 @@ final class WebDAVSession: @unchecked Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         switch refusal(of: response) {
         case "destination-changed": return ReplaceRefused(name: nil)
-        case "root-changed": return ExplorerError("Shared folder changed. Reconnect to the PC.")
+        case "root-changed": return ExplorerError("Shared folder changed. Reconnect to the PC.", status: response.statusCode)
         default: break
         }
-        switch response.statusCode {
+        let status = response.statusCode
+        switch status {
         case 401:
             // B76-03: the PC no longer takes this iPhone's grant (revoked, disconnected or replaced there):
             // ask it how the pairing stands, so Trust this PC shows it.
             if response.value(forHTTPHeaderField: shareHeader)?.lowercased() == "check" {
                 Task { @MainActor in await USBBridgeService.shared.syncTrust() }
-                return ExplorerError(shareCheckMessage)
+                return ExplorerError(shareCheckMessage, status: status)
             }
-            return ExplorerError("Authentication failed (401). Check your token or username and password.")
+            return ExplorerError("Authentication failed (401). Check your token or username and password.", status: status)
         case 403:
             if response.value(forHTTPHeaderField: shareHeader)?.lowercased() == "pair" {
                 // A PC paired before it gave grants: fetch this iPhone's grant if it has one now.
                 Task { @MainActor in await USBBridgeService.shared.syncTrust() }
-                return ExplorerError(sharePairMessage)
+                return ExplorerError(sharePairMessage, status: status)
             }
-            return ExplorerError(body.isEmpty ? "Access denied by server (403)." : body)
+            return ExplorerError(body.isEmpty ? "Access denied by server (403)." : body, status: status)
         case 404:
-            return ExplorerError("Item not found on server (404).")
+            return ExplorerError("Item not found on server (404).", status: status)
         case 409:
             return NameTakenOnServer(message: body.isEmpty ? "Conflict on server (409). That name may already exist." : body)
         case 412:
             return NameTakenOnServer()
         default:
-            return ExplorerError(body.isEmpty ? "WebDAV server returned HTTP \(response.statusCode)." : "HTTP \(response.statusCode): \(body)")
+            return ExplorerError(body.isEmpty ? "WebDAV server returned HTTP \(status)." : "HTTP \(status): \(body)", status: status)
         }
     }
 

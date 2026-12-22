@@ -82,6 +82,9 @@ pub enum Outcome {
     Excluded(String),
     /// A copied file was missing, extra or different. Stops the optimization.
     IntegrityFailed,
+    /// Build 79 (NX079-08): the other side refused the test itself (its folder, a file, the final name), with
+    /// the reason. It says nothing about the setting, so it ends the series instead of being tried again.
+    Refused(String),
 }
 
 impl Outcome {
@@ -211,7 +214,7 @@ pub enum Ending {
     Recommend { profile: Profile, verdict: Verdict },
     /// The current setting stays: nothing was clearly better, or there weren't enough good runs.
     Keep(String),
-    /// A copied file didn't match; nothing is recommended.
+    /// A copied file didn't match, or the other side refused the test; nothing is recommended.
     Failed(String),
     Stopped,
 }
@@ -311,6 +314,11 @@ impl Optimizer {
         let adapted = matches!(outcome, Outcome::Done { adapted: true, .. });
         if outcome == Outcome::IntegrityFailed {
             self.ending = Some(Ending::Failed("A copied test file didn't match, so nothing is recommended. Your settings are unchanged.".into()));
+            return;
+        }
+        // Build 79 (NX079-08): every other setting would be refused the same way, so no more runs are made.
+        if let Outcome::Refused(why) = &outcome {
+            self.ending = Some(Ending::Failed(format!("{why} Nothing is recommended. Your settings are unchanged.")));
             return;
         }
         if !step.confirm {
@@ -442,6 +450,23 @@ mod tests {
 
     fn done(mb_s: f64) -> Outcome {
         Outcome::Done { bytes: 512 * MIB, secs: 512.0 / mb_s, adapted: false }
+    }
+
+    /// NX079-08: a refusal ends the series at once, in the quick runs and in the confirmation, and never
+    /// recommends anything; a left-out run still only costs that run.
+    #[test]
+    fn b79_a_refused_test_ends_the_series_after_one_run() {
+        let l = v2();
+        let mut opt = Optimizer::new(Profile::DEFAULT, candidates(&l, Profile::DEFAULT, 16 * MIB, 32));
+        assert_eq!(drive(&mut opt, &|_, _| Outcome::Refused("The iPhone refused the test copy (HTTP 403).".into())), 1);
+        let Some(Ending::Failed(why)) = opt.ending() else { panic!("{:?}", opt.ending()) };
+        assert!(why.starts_with("The iPhone refused the test copy (HTTP 403).") && why.contains("Nothing is recommended"));
+
+        let mut opt = Optimizer::new(Profile::DEFAULT, candidates(&l, Profile::DEFAULT, 16 * MIB, 32));
+        let quick = opt.screen.len() as u32;
+        let runs = drive(&mut opt, &|p, n| if n > quick + 1 { Outcome::Refused("Refused.".into()) } else { done(if p == fixed(2, 4) { 130.0 } else { 100.0 }) });
+        assert_eq!(runs, quick + 2);
+        assert!(matches!(opt.ending(), Some(Ending::Failed(_))));
     }
 
     #[test]

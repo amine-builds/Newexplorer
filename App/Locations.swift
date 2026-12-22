@@ -4,7 +4,12 @@ import Photos
 
 struct ExplorerError: LocalizedError {
     let errorDescription: String?
-    init(_ message: String) { errorDescription = message }
+    /// Build 79 (NX079-08): the status of the server's answer, when a refusal is what this error is about.
+    let status: Int?
+    init(_ message: String, status: Int? = nil) {
+        errorDescription = message
+        self.status = status
+    }
 }
 
 func safeName(_ name: String) throws -> String {

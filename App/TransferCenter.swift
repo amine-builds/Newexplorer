@@ -19,8 +19,15 @@ final class ScreenWakeLock: ObservableObject {
         }
     }
 
-    var isKeepingAwake: Bool { enabled && !tokens.isEmpty }
+    /// Build 79 (NX079-10): "Keep screen awake" pressed on the main screen. Never saved: off at every start, and off again
+    /// once NewExplorer has left the screen. It works beside the setting above; neither one turns the other off.
+    @Published var manual = false { didSet { sync() } }
+
+    var isKeepingAwake: Bool { manual || (enabled && !tokens.isEmpty) }
     var activeCount: Int { tokens.count }
+
+    /// The app went to the background (not only behind Control Center or a banner).
+    func leftScreen() { if manual { manual = false } }
 
     init(defaults: UserDefaults = .standard,
          applyIdleTimer: ((Bool) -> Void)? = nil) {
@@ -264,6 +271,19 @@ final class TransferCenter: ObservableObject {
     private var promptStartedAt: TimeInterval?
     private var pausedDuration: TimeInterval = 0
 
+    /// Build 79 (NX079-06): a batch can stand still between two items, never in the middle of one: the item before is
+    /// finished and nothing of the next one has begun. A folder is one item.
+    enum BatchPause: Equatable { case none, asked, paused }
+    @Published private(set) var batchPause = BatchPause.none
+    private var held: CheckedContinuation<Void, Never>?
+    /// Bytes are moving or about to; a paused batch still runs, but nothing moves.
+    var moving: Bool { running && batchPause != .paused }
+    /// The words of the pause button, or nil when there is no item after this one to wait before.
+    var pauseLabel: String? {
+        guard running, batchPause == .none, items.indices.contains(position + 1), !meter.isCancelled else { return nil }
+        return items[position].isFolder ? "Pause after this folder" : "Pause after this item"
+    }
+
     struct Waiting: Identifiable {
         let id = UUID()
         let title: String
@@ -331,13 +351,15 @@ final class TransferCenter: ObservableObject {
         diagnosticID = operation
         lastSample = ProcessInfo.processInfo.systemUptime
         NXDiagnostics.shared.event(move ? "move_prepare" : "copy_prepare", id: operation, item: items.count)
-        let wakeToken = ScreenWakeLock.shared.acquire()
+        let wake = TransferWakeHolder(lock: .shared)
+        wake.update(active: true)
         always = nil
         replaceAllBaseline = nil
         pendingBaseline = nil
         baselineMemo = ReplaceBaselineMemo()
         promptStartedAt = nil
         pausedDuration = 0
+        batchPause = .none
         meter = TransferMeter()
         self.items = items
         position = 0
@@ -355,15 +377,10 @@ final class TransferCenter: ObservableObject {
         let meter = self.meter
         companionProgress = CompanionProgressReporter(origin: origin, homes: homes, destination: destination)
         companionProgress?.submit(name: items[0].name, index: 1, count: items.count, bytes: 0, total: nil, speed: nil, state: "preparing", force: true)
-        // Keeps going outside the app; Stop in the system's progress view cancels like the Cancel button.
-        BackgroundTransfer.shared.begin(title: title, onExpire: { [weak self] in self?.cancel(origin: .system) },
-                                        onGraceEnd: { [weak self] in
-            guard let self, self.running else { return }
-            self.notifications.backgroundTimeEnded(finished: self.notifyProgress.finished, count: self.notifyProgress.count)
-        })
+        askForBackgroundTime()
         TransferLiveActivity.shared.begin(verb: verb, title: items.count == 1 ? "\(verb) \(items[0].name)" : "\(verb) \(items.count) items")
         activeTask = Task {
-            defer { ScreenWakeLock.shared.release(wakeToken) }
+            defer { wake.update(active: false) }
             var report = Report()
             // Build 75 (NX075-02, F-09): sizes are measured beside the transfer, not before it, so a batch
             // of small files starts at once. The total appears when every size is known.
@@ -413,6 +430,7 @@ final class TransferCenter: ObservableObject {
             let companion: Bool
             if case let .webdav(session, _) = destination { companion = session.capabilities.isCompanion } else { companion = false }
             for (index, item) in items.enumerated() {
+                if index > 0, batchPause == .asked { await hold(wake, finished: index) }
                 if meter.isCancelled { report.cancelled = true; break }
                 let before = meter.bytes
                 finishedBytes = before
@@ -491,6 +509,7 @@ final class TransferCenter: ObservableObject {
             NXTuning.end(operation)
             companionProgress = nil
             running = false
+            batchPause = .none
             timing = ""
             notifications.transferEnded(Self.notificationOutcome(report, stoppedBy: stoppedBy), move: move,
                                         finished: report.finished, count: items.count, bytes: report.bytes)
@@ -508,8 +527,62 @@ final class TransferCenter: ObservableObject {
         }
     }
 
+    /// Asks iOS to let the transfer go on outside the app. Stop in the system's progress view cancels like the Cancel button.
+    private func askForBackgroundTime() {
+        BackgroundTransfer.shared.begin(title: title, onExpire: { [weak self] in self?.cancel(origin: .system) },
+                                        onGraceEnd: { [weak self] in
+            guard let self, self.running else { return }
+            self.notifications.backgroundTimeEnded(finished: self.notifyProgress.finished, count: self.notifyProgress.count)
+        })
+    }
+
+    // MARK: Build 79 (NX079-06): pause between items
+
+    /// The batch stands still once the item that is running now has finished.
+    func pauseAfterItem() {
+        guard pauseLabel != nil else { return }
+        NXDiagnostics.shared.event("batch_pause", id: diagnosticID, bytes: meter.bytes, total: total ?? -1, item: position + 1)
+        batchPause = .asked
+        showProgress()
+    }
+
+    /// Goes on with the next item, or takes back a pause that hasn't begun.
+    func resumeBatch() {
+        guard batchPause != .none else { return }
+        batchPause = .none
+        letGo()
+    }
+
+    private func letGo() {
+        let waiting = held
+        held = nil
+        waiting?.resume()
+    }
+
+    /// Waits before the next item. The screen may lock and iOS isn't asked for time, so its running out can't end a
+    /// batch that isn't doing anything. The time spent here counts for no speed.
+    private func hold(_ wake: TransferWakeHolder, finished: Int) async {
+        let since = ProcessInfo.processInfo.systemUptime
+        batchPause = .paused
+        NXDiagnostics.shared.event("batch_paused", id: diagnosticID, bytes: meter.bytes, total: total ?? -1, item: finished)
+        wake.update(active: false)
+        showProgress()
+        BackgroundTransfer.shared.pause(title: title, subtitle: "Open NewExplorer to resume")
+        await withCheckedContinuation { held = $0 }
+        let time = max(ProcessInfo.processInfo.systemUptime - since, 0)
+        pausedDuration += time
+        batchPause = .none
+        NXDiagnostics.shared.event("batch_resumed", id: diagnosticID, bytes: meter.bytes, total: total ?? -1, item: finished, elapsed: time)
+        guard !meter.isCancelled else { return }
+        wake.update(active: true)
+        askForBackgroundTime()
+        rate.reset(bytes: meter.bytes, now: ProcessInfo.processInfo.systemUptime)
+    }
+
     func cancel(origin: CancelOrigin = .user) {
         guard running else { return }
+        // iOS ran out of time for something that stands still: there is nothing to stop.
+        if origin == .system, batchPause == .paused { return }
         NXDiagnostics.shared.event("cancel_requested", id: diagnosticID, bytes: meter.bytes, total: total ?? -1)
         if stoppedBy == nil { stoppedBy = origin }
         if origin == .system {
@@ -526,6 +599,7 @@ final class TransferCenter: ObservableObject {
         meter.cancel()
         activeTask?.cancel()
         choose(.stop, forAll: false)
+        letGo()
     }
 
     func choose(_ choice: ConflictChoice, forAll: Bool) {
@@ -601,7 +675,8 @@ final class TransferCenter: ObservableObject {
         title = items.count == 1 ? "\(verb) \(name)" : "\(verb) \(position + 1) of \(items.count) · \(name)"
         let bytes = meter.bytes
         let now = ProcessInfo.processInfo.systemUptime
-        if now - lastSample >= 5 {
+        // Nothing changes while the batch is paused, and an hour of it would push older records out.
+        if batchPause != .paused, now - lastSample >= 5 {
             lastSample = now
             NXDiagnostics.shared.event(prompt != nil ? "conflict" : "progress", id: diagnosticID, bytes: bytes, total: total ?? -1, item: position+1)
         }
@@ -610,6 +685,11 @@ final class TransferCenter: ObservableObject {
             timing = "Waiting for your choice"
         } else if meter.isCancelled {
             timing = "Cancelling…"
+        } else if batchPause == .paused {
+            title = "Paused · \(position + 1) of \(items.count) finished"
+            let behind = waiting.isEmpty ? "" : " \(waiting.count) more \(waiting.count == 1 ? "transfer waits" : "transfers wait") behind it."
+            timing = "Closing NewExplorer ends it." + behind
+            rate.reset(bytes: bytes, now: now)
         } else {
             // Build 75 (NX075-08): Preparing…, Transferring (USB / Wi-Fi), Reconnecting… or Verifying….
             let next = TransferPhase.of(bytes: bytes, reconnecting: meter.isReconnecting,
@@ -621,6 +701,9 @@ final class TransferCenter: ObservableObject {
                 // Build 75 (NX075-05): the cable or Wi-Fi went away; Cancel still works while it waits.
                 if phase == .reconnecting { rate.reset(bytes: bytes, now: now) }
                 timing = phase.text
+            }
+            if batchPause == .asked {
+                timing = (items[min(position, items.count - 1)].isFolder ? "Pausing after this folder" : "Pausing after this item") + " · " + timing
             }
         }
         if running, now - startedAt > TransferNotifications.askAfter {
@@ -635,7 +718,7 @@ final class TransferCenter: ObservableObject {
             fraction = items.count > 1 ? Double(position) / Double(items.count) : nil
             detail = bytes > 0 ? size(bytes) : ""
         }
-        companionProgress?.submit(name: name, index: position + 1, count: items.count, bytes: bytes, total: total, speed: rate.bytesPerSecond, state: prompt != nil ? "paused" : "copying")
+        companionProgress?.submit(name: name, index: position + 1, count: items.count, bytes: bytes, total: total, speed: rate.bytesPerSecond, state: prompt != nil || batchPause == .paused ? "paused" : "copying")
         BackgroundTransfer.shared.update(title: title, subtitle: [detail, timing].filter { !$0.isEmpty }.joined(separator: " · "),
                                          fraction: fraction)
         TransferLiveActivity.shared.update(title: title, detail: detail, timing: timing, fraction: fraction)
@@ -749,9 +832,19 @@ struct TransferBar: View {
                 ProgressView(value: fraction).animation(.linear(duration: 0.25), value: fraction)
             } else { ProgressView().progressViewStyle(.linear) }
             if !center.detail.isEmpty { Text(center.detail).foregroundStyle(.secondary).monospacedDigit() }
-            if !center.timing.isEmpty {
-                Text(center.timing).foregroundStyle(.secondary).monospacedDigit()
-                    .accessibilityIdentifier("transfer-timing")
+            HStack(alignment: .firstTextBaseline) {
+                if !center.timing.isEmpty {
+                    Text(center.timing).foregroundStyle(.secondary).monospacedDigit()
+                        .accessibilityIdentifier("transfer-timing")
+                }
+                Spacer(minLength: 8)
+                if let label = center.pauseLabel {
+                    Button(label) { center.pauseAfterItem() }.accessibilityIdentifier("transfer-pause")
+                } else if center.batchPause == .asked {
+                    Button("Don’t pause") { center.resumeBatch() }.accessibilityIdentifier("transfer-keep-going")
+                } else if center.batchPause == .paused {
+                    Button("Resume") { center.resumeBatch() }.fontWeight(.semibold).accessibilityIdentifier("transfer-resume")
+                }
             }
         }
         .font(.footnote)
