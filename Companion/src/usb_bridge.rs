@@ -5701,6 +5701,18 @@ mod tests {
         assert!(odd.phone_id.is_none());
         assert_eq!(PhoneCaps::parse("not json"), (None, PhoneCaps::default()));
     }
+    /// Takes one off, if any is left.
+    pub(super) fn take_one(left: &AtomicU32) -> bool {
+        let mut now = left.load(Ordering::SeqCst);
+        while now > 0 {
+            match left.compare_exchange(now, now - 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return true,
+                Err(other) => now = other,
+            }
+        }
+        false
+    }
+
     // Build 75 (NX075-04): a small stand-in for the iPhone's /_nx_usb/upload/* receiver.
     #[derive(Default)]
     struct FakePhone {
@@ -5765,7 +5777,7 @@ mod tests {
                 thread::sleep(self.put_delay + extra);
                 if let Some(takes) = &self.takes {
                     let end = Instant::now() + Duration::from_secs(20);
-                    while takes.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_err() && Instant::now() < end {
+                    while !take_one(takes) && Instant::now() < end {
                         thread::sleep(Duration::from_millis(1));
                     }
                 }

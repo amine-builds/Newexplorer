@@ -911,6 +911,7 @@ enum Settle {
 mod tests {
     use super::*;
     use crate::save_job::{Asked, SaveProgress};
+    use crate::usb_bridge::tests::take_one;
     use std::sync::atomic::AtomicU32;
 
     /// One file on a stand-in iPhone, served on a "cable" port and a "Wi-Fi" port.
@@ -996,7 +997,7 @@ mod tests {
             if head.path == "/_nx_usb/caps" { return say(&mut conn, 200, &self.caps()); }
             if head.query.get("server_epoch").is_some_and(|e| *e != *self.epoch.lock().unwrap()) { return say(&mut conn, 409, ""); }
             let version = self.version.lock().unwrap().clone();
-            if head.path == "/_nx_usb/files/check" && self.deaf.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() { return; }
+            if head.path == "/_nx_usb/files/check" && take_one(&self.deaf) { return; }
             if head.path == "/_nx_usb/files/check" {
                 let data = self.data.lock().unwrap().clone();
                 let gone = data.is_empty();
@@ -1012,7 +1013,7 @@ mod tests {
             if data.is_empty() { return say(&mut conn, 404, ""); }
             // A photo names the SHA-256 of what it exported.
             let version = if head.path == "/_nx_usb/photos/download" { let mut h = Sha256::new(); h.update(&data); h.finalize_hex()[..32].to_string() } else { version };
-            if self.damage.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() { let at = data.len() / 2; data[at] ^= 1; }
+            if take_one(&self.damage) { let at = data.len() / 2; data[at] ^= 1; }
             let from: usize = range.strip_prefix("bytes=").and_then(|r| r.trim_end_matches('-').parse().ok()).unwrap_or(0);
             let mut answer = if range.is_empty() { "HTTP/1.1 200 OK\r\n".to_string() } else { format!("HTTP/1.1 206 P\r\nContent-Range: bytes {from}-{}/{}\r\n", data.len() - 1, data.len()) };
             if !self.no_length.load(Ordering::SeqCst) { answer.push_str(&format!("Content-Length: {}\r\n", data.len() - from)); }
@@ -1467,6 +1468,8 @@ mod tests {
         b.until("paused asked");
         {
             use std::io::Seek;
+            // Same length, so only the time tells; Windows counts it in steps of up to 16 ms.
+            thread::sleep(Duration::from_millis(60));
             let mut f = fs::OpenOptions::new().write(true).open(b.stage()).unwrap();
             f.seek(io::SeekFrom::Start(5)).unwrap();
             f.write_all(b"not from the iPhone").unwrap();
