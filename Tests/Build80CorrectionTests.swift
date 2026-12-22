@@ -41,6 +41,15 @@ final class Build80CorrectionTests: XCTestCase {
         XCTAssertEqual(Foundation.rename(other.path, url(name).path), 0)
     }
 
+    // MARK: R1-03
+
+    func testR103SomeoneElsesLatestReportIsNamedInWords() {
+        let body = Data(#"{"error":"name_taken"}"#.utf8)
+        XCTAssertEqual(NXSendReport.outcome(status: 409, body: body), .nameTaken)
+        XCTAssertEqual(NXSendReport.Outcome.nameTaken.text,
+                       "There is already a file named LATEST-REPORT.md in that folder that NewExplorer didn't make. Rename it or choose another folder.")
+    }
+
     // MARK: R1-01
 
     func testR101AFileRewrittenOrReplacedWithTheSameSizeAndDateStays() throws {

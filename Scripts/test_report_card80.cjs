@@ -63,6 +63,13 @@ const settle = () => new Promise(r => setImmediate(r));
   engine.last = { utc_ms: 0, from: "iphone", result: "folder_missing" };
   await ctx.repLoad();
   assert.match(els.tRepLast.textContent, /from the iPhone, the folder wasn't there\.$/);
+  // Build 80 (R1-03): someone else's LATEST-REPORT.md is in the folder.
+  engine.present = true; engine.sendError = "name_taken";
+  await handlers.tRepSend(); await settle();
+  assert.deepEqual(toasts.at(-1), ["error", "Couldn't send the report: There is already a file named LATEST-REPORT.md in that folder that NewExplorer didn't make. Rename it or choose another folder."]);
+  engine.last = { utc_ms: 0, from: "pc", result: "name_taken" };
+  await ctx.repLoad();
+  assert.match(els.tRepLast.textContent, /from the PC, another file has its name\.$/);
   // In the backup window (no Tauri dialog) the folder is chosen in the Companion window.
   ctx.TAURI = null; engine.folder = null;
   await handlers.tRepPick();

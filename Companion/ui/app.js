@@ -2595,9 +2595,10 @@ tEl("tExport").addEventListener("click", () => $("#abExport", sp).click());
 /* Build 80 (NX080-05): Send report writes a report into a folder chosen here once, usually one that Google Drive
    syncs. Only this window can choose it. The engine answers with numbers and fixed words, never the path. */
 const REP_RESULT = { saved: "saved", pc_only: "saved with the PC's part only", no_folder: "no folder was chosen",
-  folder_missing: "the folder wasn't there", write_failed: "it couldn't be written" };
+  folder_missing: "the folder wasn't there", name_taken: "another file has its name", write_failed: "it couldn't be written" };
 const REP_ERROR = { no_folder: "Choose a report folder first.", folder_missing: "The report folder isn't there. Is Google Drive running?",
-  not_writable: "That folder doesn't take new files. Choose another one.", write_failed: "The report couldn't be written in that folder.",
+  not_writable: "That folder doesn't take new files. Choose another one.",
+  name_taken: "There is already a file named LATEST-REPORT.md in that folder that NewExplorer didn't make. Rename it or choose another folder.", write_failed: "The report couldn't be written in that folder.",
   too_soon: "A report was sent a moment ago. Try again in a few seconds." };
 function repShow(r) {
   tEl("tRepPath").textContent = r && r.folder ? r.folder + (r.present ? "" : " (not there now)") : "Not chosen yet";

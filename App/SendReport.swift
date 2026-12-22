@@ -87,7 +87,7 @@ final class NXReportSource: @unchecked Sendable {
 
 enum NXSendReport {
     enum Outcome: Equatable {
-        case sent, noFolder, folderMissing, tooSoon, notTrusted, olderCompanion
+        case sent, noFolder, folderMissing, nameTaken, tooSoon, notTrusted, olderCompanion
         case failed(Int)
 
         var text: String {
@@ -95,6 +95,7 @@ enum NXSendReport {
             case .sent: return "Report sent. It is in the report folder on your PC, and Google Drive uploads it from there."
             case .noFolder: return "Choose a report folder on the PC first: NewExplorer Companion, Settings > Testing > Report folder."
             case .folderMissing: return "The report folder isn't there. Is Google Drive running on the PC?"
+            case .nameTaken: return "There is already a file named LATEST-REPORT.md in that folder that NewExplorer didn't make. Rename it or choose another folder."
             case .tooSoon: return "A report was sent a moment ago. Try again in a few seconds."
             case .notTrusted: return "Trust this PC first, then send the report."
             case .olderCompanion: return "Update NewExplorer Companion on the PC, or share the report."
@@ -109,6 +110,7 @@ enum NXSendReport {
         case (200, _): return .sent
         case (409, "no_folder"): return .noFolder
         case (409, "folder_missing"): return .folderMissing
+        case (409, "name_taken"): return .nameTaken
         case (429, _): return .tooSoon
         case (401, _), (403, _): return .notTrusted
         case (404, _), (405, _): return .olderCompanion

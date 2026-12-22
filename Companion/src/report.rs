@@ -740,6 +740,8 @@ pub fn compose(input: &Input) -> (String, String) {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WriteError {
     FolderMissing,
+    /// Build 80 (R1-03): a LATEST-REPORT.md that NewExplorer didn't make is in the way.
+    NameTaken,
     Full,
     Failed,
 }
@@ -748,12 +750,13 @@ impl WriteError {
     pub fn word(self) -> &'static str {
         match self {
             WriteError::FolderMissing => "folder_missing",
+            WriteError::NameTaken => "name_taken",
             WriteError::Full | WriteError::Failed => "write_failed",
         }
     }
     pub fn code(self) -> u16 {
         match self {
-            WriteError::FolderMissing => 409,
+            WriteError::FolderMissing | WriteError::NameTaken => 409,
             WriteError::Full => 507,
             WriteError::Failed => 500,
         }
@@ -785,6 +788,11 @@ pub fn write_files(folder: &Path, stem: &str, md: &str, records: &str) -> Result
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
         .filter(|n| n.starts_with(day) && n.ends_with(".md"))
         .count();
+    let latest = dir.join(LATEST);
+    // Build 80 (R1-03): only an own LATEST-REPORT.md is overwritten, and that is known before anything is written.
+    if !own_latest(&latest) {
+        return Err(WriteError::NameTaken);
+    }
     let dated = today < PER_DAY;
     if dated {
         let mut name = stem.to_string();
@@ -796,14 +804,58 @@ pub fn write_files(folder: &Path, stem: &str, md: &str, records: &str) -> Result
         write_through(&dir.join(format!("{name}.md")), md.as_bytes()).map_err(failed)?;
         write_through(&dir.join(format!("{name}-records.txt")), records.as_bytes()).map_err(failed)?;
     }
-    let latest = dir.join(LATEST);
+    overwrite_latest(&latest, md.as_bytes())?;
+    Ok(dated)
+}
+
+/// The start of every report, and of every LATEST-REPORT.md that NewExplorer made.
+const REPORT_START: &[u8] = b"# NewExplorer report";
+
+/// Whether the file's first bytes are empty or the start of a report.
+fn starts_own(f: &mut fs::File) -> io::Result<bool> {
+    use std::io::{Read, Seek};
+    f.seek(io::SeekFrom::Start(0))?;
+    let mut head = Vec::with_capacity(REPORT_START.len());
+    Read::by_ref(f).take(REPORT_START.len() as u64).read_to_end(&mut head)?;
+    Ok(head.is_empty() || head == REPORT_START)
+}
+
+/// Build 80 (R1-03): LATEST-REPORT.md is missing, empty, or a regular file (no link) that starts like a report.
+fn own_latest(latest: &Path) -> bool {
+    match fs::symlink_metadata(latest) {
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+        Ok(m) if !m.file_type().is_file() || reparse_point(&m) => false,
+        Ok(_) => fs::File::open(latest).and_then(|mut f| starts_own(&mut f)).unwrap_or(false),
+    }
+}
+
+#[cfg(windows)]
+fn reparse_point(m: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    m.file_attributes() & 0x400 != 0
+}
+
+#[cfg(not(windows))]
+fn reparse_point(_: &fs::Metadata) -> bool {
+    false
+}
+
+/// Build 80 (R1-03): writes LATEST-REPORT.md in place, so that it stays the same file in Google Drive: opened without
+/// truncation, its start checked again on the same handle, and only then cut to 0 and written.
+fn overwrite_latest(latest: &Path, md: &[u8]) -> Result<(), WriteError> {
+    use std::io::Seek;
+    let mut f = fs::OpenOptions::new().read(true).write(true).create(true).open(latest).map_err(failed)?;
+    let same = crate::file_id::file_identity(&f).is_some_and(|id| crate::file_id::is_at(latest, &id));
+    if !same || !starts_own(&mut f).map_err(failed)? {
+        return Err(WriteError::NameTaken);
+    }
     (|| {
-        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).open(&latest)?;
-        f.write_all(md.as_bytes())?;
+        f.set_len(0)?;
+        f.seek(io::SeekFrom::Start(0))?;
+        f.write_all(md)?;
         f.sync_all()
     })()
-    .map_err(failed)?;
-    Ok(dated)
+    .map_err(failed)
 }
 
 fn now_ms() -> u64 {
@@ -983,34 +1035,80 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    /// A text that starts like a report, as every report does.
+    fn md(text: &str) -> String {
+        format!("# NewExplorer report\n\n{text}\n")
+    }
+
     #[cfg(unix)]
     #[test]
     fn latest_is_the_same_file_after_two_reports_and_thirty_a_day() {
         use std::os::unix::fs::MetadataExt;
         let base = temp();
         let day = 1_766_400_000_000u64;
-        write_files(&base, &stem(day, 0), "one", "r1").unwrap();
+        write_files(&base, &stem(day, 0), &md("one"), "r1").unwrap();
         let latest = base.join(SUBFOLDER).join(LATEST);
         let first = fs::metadata(&latest).unwrap().ino();
-        write_files(&base, &stem(day + 1000, 0), "two", "r2").unwrap();
+        write_files(&base, &stem(day + 1000, 0), &md("two"), "r2").unwrap();
         assert_eq!(fs::metadata(&latest).unwrap().ino(), first, "LATEST-REPORT.md stays the same file");
-        assert_eq!(fs::read_to_string(&latest).unwrap(), "two");
+        assert_eq!(fs::read_to_string(&latest).unwrap(), md("two"));
         for i in 2..PER_DAY as u64 {
-            assert!(write_files(&base, &stem(day + i * 1000, 0), "n", "r").unwrap());
+            assert!(write_files(&base, &stem(day + i * 1000, 0), &md("n"), "r").unwrap());
         }
-        assert!(!write_files(&base, &stem(day + 99_000, 0), "late", "r").unwrap(), "after 30 in a day only the latest");
-        assert_eq!(fs::read_to_string(&latest).unwrap(), "late");
+        assert!(!write_files(&base, &stem(day + 99_000, 0), &md("late"), "r").unwrap(), "after 30 in a day only the latest");
+        assert_eq!(fs::read_to_string(&latest).unwrap(), md("late"));
         let count = |suffix: &str| fs::read_dir(base.join(SUBFOLDER)).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(suffix)).count();
         assert_eq!(count("-records.txt"), PER_DAY);
         assert_eq!(count(".md"), PER_DAY + 1);
-        assert!(write_files(&base, &stem(day + 86_400_000, 0), "next day", "r").unwrap(), "a new day starts again");
+        assert!(write_files(&base, &stem(day + 86_400_000, 0), &md("next day"), "r").unwrap(), "a new day starts again");
         // Two reports in the same second get two pairs.
         let twice = temp();
-        write_files(&twice, &stem(day, 0), "a", "a").unwrap();
-        write_files(&twice, &stem(day, 0), "b", "b").unwrap();
+        write_files(&twice, &stem(day, 0), &md("a"), "a").unwrap();
+        write_files(&twice, &stem(day, 0), &md("b"), "b").unwrap();
         assert_eq!(fs::read_dir(twice.join(SUBFOLDER)).unwrap().count(), 5);
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&twice);
+    }
+
+    /// Build 80 (R1-03): someone else's LATEST-REPORT.md keeps every byte and no dated file appears; an empty one and
+    /// an own one are overwritten and stay the same file.
+    #[test]
+    fn only_an_own_latest_report_is_overwritten() {
+        let day = 1_766_400_000_000u64;
+        let base = temp();
+        let dir = base.join(SUBFOLDER);
+        fs::create_dir(&dir).unwrap();
+        let latest = dir.join(LATEST);
+        for theirs in [&b"my notes about the report"[..], b"# NewExplorer"] {
+            fs::write(&latest, theirs).unwrap();
+            assert_eq!(write_files(&base, &stem(day, 0), &md("x"), "r"), Err(WriteError::NameTaken));
+            assert_eq!(fs::read(&latest).unwrap(), theirs);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no dated file");
+        }
+        assert_eq!((WriteError::NameTaken.code(), WriteError::NameTaken.word()), (409, "name_taken"));
+        fs::remove_file(&latest).unwrap();
+        fs::create_dir(&latest).unwrap();
+        assert_eq!(write_files(&base, &stem(day, 0), &md("x"), "r"), Err(WriteError::NameTaken), "a folder with the name");
+        fs::remove_dir(&latest).unwrap();
+        #[cfg(unix)]
+        {
+            let elsewhere = base.join("elsewhere.md");
+            fs::write(&elsewhere, md("old")).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &latest).unwrap();
+            assert_eq!(write_files(&base, &stem(day, 0), &md("x"), "r"), Err(WriteError::NameTaken), "a link with the name");
+            assert_eq!(fs::read_to_string(&elsewhere).unwrap(), md("old"));
+            fs::remove_file(&latest).unwrap();
+        }
+        let id = |p: &Path| { let i = crate::file_id::file_identity(&fs::File::open(p).unwrap()).unwrap(); (i.volume, i.index) };
+        fs::write(&latest, b"").unwrap();
+        let empty = id(&latest);
+        write_files(&base, &stem(day, 0), &md("after empty"), "r").unwrap();
+        assert_eq!(fs::read_to_string(&latest).unwrap(), md("after empty"));
+        assert_eq!(id(&latest), empty, "the empty one stays the same file");
+        write_files(&base, &stem(day + 1000, 0), &md("own"), "r").unwrap();
+        assert_eq!(fs::read_to_string(&latest).unwrap(), md("own"));
+        assert_eq!(id(&latest), empty, "an own one stays the same file");
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
