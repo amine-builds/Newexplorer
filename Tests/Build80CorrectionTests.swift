@@ -41,6 +41,15 @@ final class Build80CorrectionTests: XCTestCase {
         XCTAssertEqual(Foundation.rename(other.path, url(name).path), 0)
     }
 
+    // MARK: R1-07
+
+    func testR107NoSearchAfterADeletionOnceThePageIsClosedOrTheAppLeft() {
+        XCTAssertTrue(ReportView.searchesAfterDeletion(pageClosed: false, appLeft: false))
+        XCTAssertFalse(ReportView.searchesAfterDeletion(pageClosed: true, appLeft: false))
+        XCTAssertFalse(ReportView.searchesAfterDeletion(pageClosed: false, appLeft: true))
+        XCTAssertFalse(ReportView.searchesAfterDeletion(pageClosed: true, appLeft: true))
+    }
+
     // MARK: R1-06
 
     @MainActor

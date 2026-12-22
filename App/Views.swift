@@ -337,6 +337,9 @@ struct ReportView: View {
     @State private var deletionResult: String?
     /// The list is what is left of the last search, because the one after it was stopped.
     @State private var outdated = false
+    /// Build 80 (R1-07): the page was closed, or NewExplorer was left; no search may start after a deletion then.
+    @State private var pageClosed = false
+    @State private var appLeft = false
     @State private var error: String?
     @State private var viewing: ViewerRequest?
     @State private var viewerOutcome: ViewerOutcome?
@@ -594,10 +597,18 @@ struct ReportView: View {
             ViewerView(request: request, other: otherPane, transfers: transfers)
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background { ops.leftApp() }
+            if phase == .background { ops.leftApp(); appLeft = true }
+            if phase == .active { appLeft = false }
         }
+        .onAppear { pageClosed = false }
         // Closed with a swipe: nothing goes on without its Cancel in sight.
-        .onDisappear { ops.cancel() }
+        .onDisappear { ops.cancel(); pageClosed = true }
+    }
+
+    /// Build 80 (R1-07): whether the search after a deletion may start. Not after the page was closed or the app left,
+    /// because nothing could stop it then: the list says it is outdated and offers "Search again".
+    nonisolated static func searchesAfterDeletion(pageClosed: Bool, appLeft: Bool) -> Bool {
+        !pageClosed && !appLeft
     }
 
     private func toggleFile(_ path: String) {
@@ -664,7 +675,11 @@ struct ReportView: View {
                                        item: outcome.deletedFiles, code: outcome.failures.count)
             deleting = false
             await onChanged()
-            refreshReport()
+            if Self.searchesAfterDeletion(pageClosed: pageClosed, appLeft: appLeft) {
+                refreshReport()
+            } else {
+                outdated = true
+            }
         }
     }
 
