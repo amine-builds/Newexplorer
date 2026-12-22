@@ -590,6 +590,9 @@ struct ScanReport {
     var fileSizes: [String: Int64] = [:]
     /// Build 79 (NX079-01): each file's date when it was found, to tell before a deletion whether it changed since.
     var fileDates: [String: Date] = [:]
+    /// Build 80 (R1-01): each file's revision (inode, size, dates and change time) when it was listed, before any of its
+    /// content was read. Kept only for the files in `groups` and `largestFiles`, the ones that can be deleted here.
+    var fileRevisions: [String: LocalRevision] = [:]
     var locations: [String: ItemLocation] = [:]
     var skipped = 0
     var notDownloaded = 0
@@ -685,6 +688,7 @@ struct ScanReport {
                                 let display = makeDisplayPath(label: scanRoot.label, relative: rel, rootIndex: rootIndex)
                                 report.fileSizes[display] = byteCount
                                 report.fileDates[display] = info.contentModificationDate
+                                report.fileRevisions[display] = try? LocalRevision.read(url, deep: false)
                                 sizes[byteCount, default: []].append((display, url))
                                 allFiles.append(RankedFile(path: display, bytes: byteCount, date: info.contentModificationDate))
                                 control.foundFile()
@@ -737,6 +741,8 @@ struct ScanReport {
             report.groups = pairedGroups.map(\.0)
             report.groupSizes = pairedGroups.map(\.1)
             report.emptyFolders.sort()
+            let deletable = Set(report.groups.joined()).union(report.largestFiles.map(\.path))
+            report.fileRevisions = report.fileRevisions.filter { deletable.contains($0.key) }
             return report
         }
     }
@@ -804,14 +810,17 @@ struct ScanReport {
         throw ExplorerError("“\(displayPath)” is no longer in the scan results.")
     }
 
-    /// Build 79 (NX079-01): the item is still the file the search found, with the same size and date.
+    /// Build 79 (NX079-01): the item is still the file the search found, with the same size and date. Build 80 (R1-01):
+    /// and with the same revision, so a file rewritten in place or replaced with the same size and date stays. No
+    /// revision noted, or none readable now, means not sure: the file stays. The content isn't read again here.
     private func isUnchanged(_ path: String, at url: URL) -> Bool {
         var url = url
         url.removeAllCachedResourceValues()
-        guard let bytes = fileSizes[path],
+        guard let bytes = fileSizes[path], let noted = fileRevisions[path],
               let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]),
-              info.isSymbolicLink != true, info.isRegularFile == true, let size = info.fileSize else { return false }
-        return Int64(size) == bytes && info.contentModificationDate == fileDates[path]
+              info.isSymbolicLink != true, info.isRegularFile == true, let size = info.fileSize,
+              let now = try? LocalRevision.read(url, deep: false) else { return false }
+        return Int64(size) == bytes && info.contentModificationDate == fileDates[path] && now == noted
     }
 
     /// The report without these files and folders, for the list right after a deletion.
@@ -830,6 +839,7 @@ struct ScanReport {
         for path in gone {
             report.fileSizes[path] = nil
             report.fileDates[path] = nil
+            report.fileRevisions[path] = nil
         }
         return report
     }

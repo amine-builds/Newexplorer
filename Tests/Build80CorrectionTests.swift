@@ -1,0 +1,87 @@
+import Foundation
+import XCTest
+@testable import Newexplorer
+
+/// Build 80, corrections round 1 (R1-01 to R1-09): the iPhone's parts.
+final class Build80CorrectionTests: XCTestCase {
+    private var root = URL(fileURLWithPath: "/")
+
+    override func setUpWithError() throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("NX80-r1-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("Sub"), withIntermediateDirectories: true)
+    }
+    override func tearDownWithError() throws { try? FileManager.default.removeItem(at: root) }
+
+    private func url(_ name: String) -> URL { root.appendingPathComponent(name) }
+    private func write(_ name: String, _ text: String) throws { try Data(text.utf8).write(to: url(name)) }
+    private func exists(_ name: String) -> Bool { FileManager.default.fileExists(atPath: url(name).path) }
+    private func date(_ name: String) throws -> Date {
+        try XCTUnwrap(FileManager.default.attributesOfItem(atPath: url(name).path)[.modificationDate] as? Date)
+    }
+    private func setDate(_ name: String, _ date: Date) throws {
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url(name).path)
+    }
+
+    /// Rewritten in place with the same length, with its old date set back.
+    private func rewriteInPlace(_ name: String) throws {
+        let old = try date(name)
+        Thread.sleep(forTimeInterval: 0.05)
+        let handle = try FileHandle(forWritingTo: url(name))
+        try handle.write(contentsOf: Data("NEWS words".utf8))
+        try handle.close()
+        try setDate(name, old)
+    }
+
+    /// Replaced by another file with the same length and date.
+    private func replace(_ name: String) throws {
+        let old = try date(name)
+        let other = url("Sub/.other-" + UUID().uuidString)
+        try Data("NEWS words".utf8).write(to: other)
+        try setDate("Sub/" + other.lastPathComponent, old)
+        XCTAssertEqual(Foundation.rename(other.path, url(name).path), 0)
+    }
+
+    // MARK: R1-01
+
+    func testR101AFileRewrittenOrReplacedWithTheSameSizeAndDateStays() throws {
+        let changes: [(String, (String) throws -> Void)] = [("rewritten", { try self.rewriteInPlace($0) }), ("replaced", { try self.replace($0) })]
+        for (label, change) in changes {
+            try write("a.txt", "same words"); try write("b.txt", "same words")
+            let roots = [ScanRoot(url: root)]
+            let report = try ScanReport.scan(roots)
+            XCTAssertEqual(report.groups, [["a.txt", "b.txt"]], label)
+            let before = try date("b.txt")
+            try change("b.txt")
+            XCTAssertEqual(try date("b.txt"), before, label)
+            let outcome = report.deleteSelection(files: ["b.txt"], emptyFolders: [], in: roots)
+            XCTAssertTrue(outcome.deleted.isEmpty, label)
+            XCTAssertEqual(outcome.failures.count, 1, label)
+            XCTAssertEqual(try String(contentsOf: url("b.txt"), encoding: .utf8), "NEWS words", label)
+        }
+    }
+
+    func testR101TheSameChangesToTheCopyToKeepKeepTheChosenOne() throws {
+        let changes: [(String, (String) throws -> Void)] = [("rewritten", { try self.rewriteInPlace($0) }), ("replaced", { try self.replace($0) })]
+        for (label, change) in changes {
+            try write("a.txt", "same words"); try write("b.txt", "same words")
+            let roots = [ScanRoot(url: root)]
+            let report = try ScanReport.scan(roots)
+            try change("a.txt")
+            let outcome = report.deleteSelection(files: ["b.txt"], emptyFolders: [], in: roots)
+            XCTAssertTrue(outcome.deleted.isEmpty, label)
+            XCTAssertTrue(exists("b.txt"), label)
+        }
+    }
+
+    func testR101UnchangedFilesAreDeletedAsBefore() throws {
+        try write("a.txt", "same words"); try write("b.txt", "same words"); try write("big.bin", "only one of these")
+        let roots = [ScanRoot(url: root)]
+        let report = try ScanReport.scan(roots)
+        XCTAssertTrue(report.largestFiles.contains { $0.path == "big.bin" })
+        XCTAssertEqual(Set(report.fileRevisions.keys), ["a.txt", "b.txt", "big.bin"])
+        let outcome = report.deleteSelection(files: ["b.txt", "big.bin"], emptyFolders: [], in: roots)
+        XCTAssertEqual(outcome.deleted, ["b.txt", "big.bin"])
+        XCTAssertTrue(outcome.failures.isEmpty)
+        XCTAssertNil(report.without(["b.txt"]).fileRevisions["b.txt"])
+    }
+}
