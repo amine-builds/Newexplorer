@@ -25,11 +25,6 @@ jobs:
       matrix:
         include:
           - { name: now, ref: '' }
-          # Only for the first measurement: the builds before this one, to see where the lag began. Remove them afterwards.
-          - { name: b79, ref: 9467870215364c320739da0be5ed1d6e134e6d73 }
-          - { name: b75, ref: c6c4010307ef8cd43d23bae482654d7b974b7066 }
-          - { name: b74, ref: b9d938ce3d6730cc1399e0a8d4ed51514b5cc2e8 }
-          - { name: b73, ref: 0d981d6fc06cccabc3e86d4be8277305bcf126e3 }
     steps:
       - uses: actions/checkout@v5
         with:
