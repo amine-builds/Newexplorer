@@ -41,6 +41,29 @@ final class Build80CorrectionTests: XCTestCase {
         XCTAssertEqual(Foundation.rename(other.path, url(name).path), 0)
     }
 
+    // MARK: R1-09
+
+    @MainActor
+    func testR109TheWordsAboutTheTestFilesFollowWhatTheCloseFound() {
+        let left = "Some test files are still there. They are removed the next time NewExplorer and the Companion start."
+        XCTAssertEqual(NXPhoneTesting.filesLeftText, left)
+        XCTAssertEqual(NXPhoneTesting.cleanupWords("Stopped. The test files were removed.", cleaned: true),
+                       "Stopped. The test files were removed.")
+        XCTAssertEqual(NXPhoneTesting.cleanupWords("Stopped. The test files were removed.", cleaned: false), "Stopped. " + left)
+        XCTAssertEqual(NXPhoneTesting.cleanupWords("Stopped. Your settings are unchanged and the test files were removed.", cleaned: false),
+                       "Stopped. Your settings are unchanged. " + left)
+        XCTAssertEqual(NXPhoneTesting.cleanupWords("Stopped. Your settings are unchanged and the test files were removed.", cleaned: true),
+                       "Stopped. Your settings are unchanged and the test files were removed.")
+        // Other results and the text for leaving the app are not changed.
+        XCTAssertEqual(NXPhoneTesting.cleanupWords("Your settings are unchanged.", cleaned: false), "Your settings are unchanged.")
+        XCTAssertEqual(NXPhoneTesting.cleanupWords(NXPhoneTesting.leftAppText, cleaned: false), NXPhoneTesting.leftAppText)
+        // The PC's answer: only 200 with cleaned true counts.
+        XCTAssertTrue(NXPhoneTesting.pcCleaned(status: 200, data: Data(#"{"cleaned":true}"#.utf8)))
+        XCTAssertFalse(NXPhoneTesting.pcCleaned(status: 200, data: Data(#"{"cleaned":false}"#.utf8)))
+        XCTAssertFalse(NXPhoneTesting.pcCleaned(status: 404, data: Data(#"{"cleaned":true}"#.utf8)))
+        XCTAssertFalse(NXPhoneTesting.pcCleaned(status: 200, data: Data("not json".utf8)))
+    }
+
     // MARK: R1-08
 
     func testR108ACopysSpeedIsKeptWhenItEnds() {

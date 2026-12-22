@@ -5906,6 +5906,8 @@ mod tests {
         taken: Vec<(u64, u64)>,
         /// NX079-06: the upload is gone until another one is opened (the app was closed, or it was idle).
         dropped: bool,
+        /// Build 80 (R1-09): the test folders the PC asked to remove, as sent.
+        bench_removed: Vec<String>,
     }
 
     impl FakePhone {
@@ -5935,6 +5937,17 @@ mod tests {
             }
             if path == "/_nx_usb/files/check" {
                 return Some((200, r#"{"version":""}"#.into()));
+            }
+            // Build 80 (R1-09): one test folder for a trial, and its removal.
+            if let Some(rest) = path.strip_prefix("/_nx_usb/bench/") {
+                return Some(match (method, rest.split_once('/').map(|(_, sub)| sub)) {
+                    ("POST", Some("trial")) => (200, r#"{"folder":"/t1","scope":"0123456789abcdef0123456789abcdef"}"#.into()),
+                    ("DELETE", Some("trial")) => {
+                        st.bench_removed.push(q("folder").unwrap_or_default());
+                        (200, "{}".into())
+                    }
+                    _ => (404, "{}".into()),
+                });
             }
             if path == "/_nx_usb/caps" {
                 return Some(match &self.caps { Some(c) => (200, c.clone()), None => (404, "{}".into()) });
@@ -8184,6 +8197,52 @@ mod tests {
         for words in [RUN_ROUTE_CHANGED, RUN_RESENT, RUN_PAUSED, RUN_MEMORY] {
             assert!(phone.contains(&format!("\"{words}\"")), "{words}");
         }
+    }
+
+    /// Build 80 (R1-09): a test run left out because a piece was sent again asks the iPhone to remove its test folder,
+    /// and nothing of the test stays on this PC.
+    #[test]
+    fn b80_a_run_left_out_for_a_resent_piece_removes_its_folder_and_leaves_nothing() {
+        let caps = r#"{"version":"2.0.80","phone_id":"A","server_epoch":"one","features":["upload-v2","bench-v1"]}"#;
+        let (phone, addr) = FakePhone { caps: Some(caps.into()), fail_first_put_at_or_above: Some(V2_PIECE as u64), ..Default::default() }.start();
+        let cfg = Arc::new(UsbBridgeConfig {
+            phone_transfers: Default::default(), transport: UsbTransport::Loopback {
+                host: "127.0.0.1".into(), iphone_port: addr.port(), reverse_port: addr.port(),
+            },
+            local_dav_addr: addr, reverse_token: String::new(), hostname: "test".into(),
+            shared_root: Default::default(), config_path: None,
+            app_config: Arc::new(RwLock::new(AppConfig {
+                shared_root: PathBuf::new(), lan_enabled: true, allow_shared_webdav: false,
+                lan_port: addr.port(), ui_port: 0, lan_token: String::new(),
+            })),
+            lan_url: String::new(), lan_token: String::new(), lan_fingerprint: String::new(),
+            lan_enabled: Arc::new(AtomicBool::new(true)), shared_password: Default::default(),
+            phone_tunnels: Default::default(),
+        });
+        let status = Arc::new(RwLock::new(UsbStatusSnapshot {
+            state: "connected".into(), device_id: Some(1), link: "usb", device_serial: Some("serial".into()),
+            phone: PhoneCaps { phone_id: Some("A".into()), server_epoch: Some("one".into()),
+                               features: vec!["upload-v2".into(), "bench-v1".into()], ..Default::default() },
+            ..Default::default()
+        }));
+        let runner = LiveRunner { cfg, status, pin: "1234".into(), jobs: crate::pc_files::new_jobs() };
+        let base = std::env::temp_dir().join(format!("nx-b80-r109-{}", crate::crypto::generate_hex_id().unwrap()));
+        let spec = crate::bench::Spec { id: "screen_one", title: "test", stage: crate::bench::Stage::Screen,
+                                        files: 1, each: 9 * 1024 * 1024, folders: 0 };
+        let payload = crate::bench::Payload::make(&base, spec, &|| false).unwrap();
+        let stop = AtomicBool::new(false);
+        let run = crate::testing::Runner::trial(&runner, "0123456789abcdef", &payload, crate::tuning::Profile::DEFAULT, "trial-1", &stop);
+        assert_eq!(run.outcome, crate::optimize::Outcome::Excluded(RUN_RESENT.into()));
+        {
+            let st = phone.state.lock().unwrap();
+            assert!(!st.failed.is_empty(), "a piece was refused once");
+            assert_eq!(st.bench_removed, vec![encode_query_component("/t1")]);
+            assert_eq!(st.commits, 0, "nothing was kept on the iPhone");
+        }
+        drop(payload);
+        let left: Vec<_> = fs::read_dir(&base).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert!(left.is_empty(), "left on this PC: {left:?}");
+        let _ = fs::remove_dir_all(&base);
     }
 
     /// Build 80 (R1-05): a stand-in iPhone for the report's part. It answers 200 with `announced` as the length and

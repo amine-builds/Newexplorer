@@ -384,17 +384,24 @@ final class NXPhoneTesting: ObservableObject {
             guard let self else { return }
             defer { self.running = false; self.task = nil }
             var context: NXBenchContext?
+            var text = ""
+            var failed = false
             do {
                 context = try await self.open(target, engine: engine, spec: spec)
                 self.runDetail = "Copying with \(setting.title)…"
                 let (outcome, _) = await self.trial(context!, target: target, profile: setting, action: action)
-                self.ended(Self.describe(outcome, setting: setting), failed: outcome.score == nil && !Task.isCancelled)
+                text = Self.describe(outcome, setting: setting)
+                failed = outcome.score == nil && !Task.isCancelled
                 self.remember(NXBenchRecord(engine: engine, workload: spec.id, route: target.route, setting: setting.title,
                                             rate: outcome.score.map { $0 / 1_000_000 }, note: Self.note(outcome)))
             } catch {
-                self.ended(Task.isCancelled ? "Stopped. The test files were removed." : Self.safe(error), failed: !Task.isCancelled)
+                text = Task.isCancelled ? "Stopped. The test files were removed." : Self.safe(error)
+                failed = !Task.isCancelled
             }
-            if let context { await self.close(context) }
+            // Build 80 (R1-09): the test is closed first, then the result is shown.
+            var cleaned = true
+            if let context { cleaned = await self.close(context) }
+            self.ended(Self.cleanupWords(text, cleaned: cleaned), failed: failed)
             await self.refresh()
         }
     }
@@ -432,6 +439,8 @@ final class NXPhoneTesting: ObservableObject {
             // Build 80 (NX080-06 d): how long the runs really took against what the measured speed expected.
             var realSecs = 0.0
             var expectedSecs = 0.0
+            // Build 80 (R1-09): whether every test closed so far left nothing behind.
+            var cleaned = true
             do {
                 while let step = opt.next() {
                     try NXCostProbe.check()
@@ -441,14 +450,14 @@ final class NXPhoneTesting: ObservableObject {
                         if speedCtx == nil { speedCtx = try await self.open(target, engine: engine, spec: speedSpec) }
                         context = speedCtx!
                     } else if step.confirm {
-                        if let open = screenCtx { await self.close(open); screenCtx = nil }
+                        if let open = screenCtx { if !(await self.close(open)) { cleaned = false }; screenCtx = nil }
                         if confirmCtx == nil {
                             self.runDetail = "Preparing the confirmation files…"
                             confirmCtx = try await self.open(target, engine: engine, spec: sizes.confirm)
                         }
                         context = confirmCtx!
                     } else {
-                        if let open = speedCtx { await self.close(open); speedCtx = nil }
+                        if let open = speedCtx { if !(await self.close(open)) { cleaned = false }; speedCtx = nil }
                         if screenCtx == nil { screenCtx = try await self.open(target, engine: engine, spec: sizes.quick) }
                         context = screenCtx!
                     }
@@ -474,6 +483,10 @@ final class NXPhoneTesting: ObservableObject {
                 if !Task.isCancelled { self.ended(Self.safe(error), failed: true) }
             }
             if Task.isCancelled { opt.stop() }
+            // Build 80 (R1-09): the tests are closed first, then the result is shown.
+            for ctx in [speedCtx, screenCtx, confirmCtx].compactMap({ $0 }) {
+                if !(await self.close(ctx)) { cleaned = false }
+            }
             self.optimizer = opt
             // Build 80 (R1-04): the recommended setting, right before the end, for the report's last search: piece size in
             // bytes (0 = default), connections (0 = default), code 1 for Adaptive.
@@ -491,14 +504,14 @@ final class NXPhoneTesting: ObservableObject {
                                   profile.title, verdict.medianGain * 100, verdict.faster, verdict.pairs))
             case let .keep(why)?: self.ended(why)
             case let .failed(why)?: self.ended(why, failed: true)
-            case .stopped?: self.ended("Stopped. Your settings are unchanged and the test files were removed.")
+            case .stopped?: self.ended(Self.cleanupWords("Stopped. Your settings are unchanged and the test files were removed.",
+                                                         cleaned: cleaned))
             case nil: if self.lastResult.isEmpty { self.ended("Your settings are unchanged.") }
             }
             // B76-14: an Auto optimize run is kept in the history too, with its outcome in fixed words.
             if let record = Self.optimizeRecord(opt.ending, engine: engine, workload: workload, route: target.route) {
                 self.remember(record)
             }
-            for ctx in [speedCtx, screenCtx, confirmCtx].compactMap({ $0 }) { await self.close(ctx) }
             await self.refresh()
         }
     }
@@ -628,10 +641,34 @@ final class NXPhoneTesting: ObservableObject {
         await WebDAVSession.cleanUp { _ = try? await session.benchControl("DELETE", "bench/\(id)") }
     }
 
-    private func close(_ context: NXBenchContext) async {
-        await Self.closeOnPC(context.session, id: context.pcID)
+    /// Build 80 (R1-09): true only if the PC answered `cleaned: true` and the iPhone's test folder is gone. The PC is
+    /// asked and its answer awaited even after Stop, so the words shown afterwards are true.
+    @discardableResult
+    private func close(_ context: NXBenchContext) async -> Bool {
+        let session = context.session, id = context.pcID
+        let ask = Task.detached { () -> Bool in
+            guard let answer = try? await session.benchControl("DELETE", "bench/\(id)") else { return false }
+            return NXPhoneTesting.pcCleaned(status: answer.0, data: answer.1)
+        }
+        let pc = await ask.value
         context.session.disconnect()
         try? FileManager.default.removeItem(at: context.local)
+        return pc && !FileManager.default.fileExists(atPath: context.local.path)
+    }
+
+    /// Build 80 (R1-09): the PC's answer to closing a test.
+    nonisolated static func pcCleaned(status: Int, data: Data) -> Bool {
+        guard status == 200, let answer = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return false }
+        return answer["cleaned"] as? Bool == true
+    }
+
+    /// Build 80 (R1-09): the words about the test files, said only when they were removed.
+    nonisolated static let filesLeftText = "Some test files are still there. They are removed the next time NewExplorer and the Companion start."
+    nonisolated static func cleanupWords(_ text: String, cleaned: Bool) -> String {
+        guard !cleaned else { return text }
+        return text
+            .replacingOccurrences(of: " and the test files were removed.", with: ". " + filesLeftText)
+            .replacingOccurrences(of: "The test files were removed.", with: filesLeftText)
     }
 
     /// One copy of the test files with `profile`, checked file by file. A run with a route change, a
