@@ -359,6 +359,10 @@ jobs:
       - name: Install, run and take screenshots
         shell: pwsh
         run: ./Scripts/windows_screenshots.ps1
+      # Build 80 (NX080-01): an engine that started in the background opens the app's window from its tray icon.
+      - name: Open the window from the tray
+        shell: pwsh
+        run: ./Scripts/windows_launch_check.ps1
       - uses: actions/upload-artifact@v4
         if: always()
         with:

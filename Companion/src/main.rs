@@ -17,6 +17,7 @@ mod crypto;
 mod file_id;
 mod fs_ops;
 mod jobs;
+mod launch;
 mod nxlog;
 mod optimize;
 mod ocr;
@@ -331,7 +332,8 @@ fn main() {
 
     // Hide the console window when double-clicked from Explorer or launched at Windows Startup.
     if gui_tray_mode {
-        windows_tray::detach_console_if_owned();
+        #[cfg(windows)]
+        launch::let_go_of_own_console();
     }
 
     let canonical = match fs::canonicalize(&app_cfg.shared_root) {

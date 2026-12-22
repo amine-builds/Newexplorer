@@ -144,7 +144,11 @@ fn start_engine() -> bool {
         return false;
     }
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--background").current_dir(&dir);
+    // Build 80: the engine gets none of this window's handles.
+    cmd.arg("--background").current_dir(&dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

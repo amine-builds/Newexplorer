@@ -1,4 +1,4 @@
-//! Native Windows system tray icon, desktop window launcher, and console detacher .
+//! Native Windows system tray icon and desktop window launcher.
 //! On non-Windows platforms, compiles as lightweight no-op stubs.
 
 use std::sync::atomic::AtomicBool;
@@ -116,8 +116,6 @@ mod win {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(name: *const u16) -> Hinstance;
-        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
-        fn FreeConsole() -> i32;
     }
 
     #[link(name = "user32")]
@@ -191,31 +189,20 @@ mod win {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    pub fn detach_console_if_owned() {
-        let mut pids = [0u32; 4];
-        let count = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) };
-        // When launched by double-clicking in Explorer or from Windows Startup, we are the only
-        // process attached to this console window -> free it so no black CMD box stays on screen.
-        if count <= 1 {
-            unsafe {
-                FreeConsole();
-            }
-        }
-    }
-
     /// Opens the native NewExplorer Companion window that the installer puts beside this engine, or the
     /// built-in web window when it isn't there (the portable .exe on its own).
     /// Build 57: the log records which window opened, or why the new one didn't start, because the
     /// old window once opened from the tray with no visible cause.
     pub fn open_dashboard(url: &str) {
         match native_app_path() {
-            Some(app) => match std::process::Command::new(&app).arg("--ui-url").arg(url).spawn() {
+            Some(app) => match crate::launch::detached(std::process::Command::new(&app).arg("--ui-url").arg(url)) {
                 Ok(_) => {
                     crate::nxlog::log("Window launched");
                     return;
                 }
                 Err(e) => crate::nxlog::log(&format!(
-                    "Window failed to start: {:?}. Opening the old window instead.",e.kind()
+                    "Window failed to start: {:?}, code {}. Opening the old window instead.",
+                    e.kind(), e.raw_os_error().unwrap_or(0)
                 )),
             },
             None => crate::nxlog::log(
@@ -404,13 +391,10 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{detach_console_if_owned, open_dashboard, request_exit, run_tray_loop, show_existing_dashboard};
+pub use win::{open_dashboard, request_exit, run_tray_loop, show_existing_dashboard};
 
 #[cfg(not(windows))]
 pub fn request_exit() {}
-
-#[cfg(not(windows))]
-pub fn detach_console_if_owned() {}
 
 #[cfg(not(windows))]
 pub fn open_dashboard(_url: &str) {}

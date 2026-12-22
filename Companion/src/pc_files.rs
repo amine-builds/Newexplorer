@@ -658,9 +658,7 @@ fn open_item(path: &Path, reveal: bool) -> Result<Value, Reply> {
         if reveal {
             use std::os::windows::process::CommandExt;
             let arg = format!("/select,\"{}\"", path.display());
-            std::process::Command::new("explorer.exe")
-                .raw_arg(arg)
-                .spawn()
+            crate::launch::detached(std::process::Command::new("explorer.exe").raw_arg(arg))
                 .map_err(|e| io_reply(e, "Couldn't open File Explorer"))?;
         } else if !win::open(path) {
             return Err(Reply::err(500, "Windows has no app to open this file."));
