@@ -1151,6 +1151,7 @@ struct ExplorerView: View {
                 }
                 // One layout for both modes: panes A and B stay the same views and only move and resize,
                 // so switching between two panes and tabs, and between tabs, springs smoothly with a tap.
+                // Build 80: a pane that comes from beside the screen doesn't slide in; see PaneArrival.
                 // Both panes stay loaded, so each tab keeps its folder and scroll position. Inactive tabs move
                 // off-screen inside the clipped area, so they never overlap or catch taps on the active pane.
                 GeometryReader { area in
@@ -1437,6 +1438,13 @@ struct ExplorerView: View {
                 }
             }
             .offset(x: place.minX, y: place.minY)
+            .modifier(PaneArrival(onScreen: Self.showsPane(index: index, active: activeTab, tabMode: tabMode),
+                                  layout: PaneLayoutChoice(tabMode: tabMode, active: activeTab)))
+    }
+
+    /// Whether the pane is on the screen in this layout, or parked beside it.
+    nonisolated static func showsPane(index: Int, active: Int, tabMode: Bool) -> Bool {
+        tabMode ? index == active : index <= 1
     }
 
     /// Build 59: no space between the panes.
@@ -2070,6 +2078,36 @@ struct EmptyStateLabel: View {
 private struct SharedSelection: Identifiable {
     let id = UUID()
     let urls: [URL]
+}
+
+/// What the pane layout depends on: two panes or tabs, and the tab in front.
+struct PaneLayoutChoice: Equatable {
+    var tabMode: Bool
+    var active: Int
+}
+
+/// Build 80 (NX080-02): a pane that was beside the screen takes its place at once, with everything in it. On iOS 27
+/// the native parts of a pane sliding in (its menus, address, search text and rows) stayed blank until the spring
+/// had settled, 0.9 s later. Panes that are already on the screen still move and resize with the spring.
+struct PaneArrival: ViewModifier {
+    let onScreen: Bool
+    let layout: PaneLayoutChoice
+    @State private var wasOnScreen: Bool
+
+    init(onScreen: Bool, layout: PaneLayoutChoice) {
+        self.onScreen = onScreen
+        self.layout = layout
+        _wasOnScreen = State(initialValue: onScreen)
+    }
+
+    func body(content: Content) -> some View {
+        let arrives = Self.arrives(from: wasOnScreen, to: onScreen)
+        content
+            .transaction(value: layout) { if arrives { $0.animation = nil } }
+            .onChange(of: onScreen) { _, now in wasOnScreen = now }
+    }
+
+    nonisolated static func arrives(from before: Bool, to now: Bool) -> Bool { now && !before }
 }
 
 struct PaneView: View {
