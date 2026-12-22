@@ -1306,18 +1306,9 @@ struct ExplorerView: View {
             try? await Task.sleep(nanoseconds: 600_000_000)
             usbBridge.startTrustedLinkIfPossible()
         }
-        // Build 80 (NX080-05): how Send report finds the PC and makes its body (also for the PC's GET /_nx_usb/diagnostics).
-        .onAppear {
-            NXReportSource.shared.set { await makeReportBody() }
-            NXReportSender.shared.configure(findPC: { await findReportCompanion() })
-        }
-        // A waiting "Send when the PC connects" goes once the cable or Wi-Fi link is ready with the app in front.
-        .onChange(of: usbBridge.usbLinkReady) { _, ready in if ready, scenePhase == .active { NXReportSender.shared.linkReady() } }
-        .onChange(of: usbBridge.wifiLinkReady) { _, ready in if ready, scenePhase == .active { NXReportSender.shared.linkReady() } }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active, usbBridge.usbLinkReady || usbBridge.wifiLinkReady { NXReportSender.shared.linkReady() }
-        }
-        .modifier(SendReportPrompts(sender: NXReportSender.shared, place: .pane, share: { shareDiagnosticsReport() }))
+        // Build 80 (NX080-05): Send report's hooks, in one modifier so that the compiler can still check this body.
+        .modifier(SendReportHooks(bridge: usbBridge, scenePhase: scenePhase, makeBody: { await makeReportBody() },
+                                  findPC: { await findReportCompanion() }, share: { shareDiagnosticsReport() }))
         // A Shortcut or Siri asked to open a favorite location: it opens in the pane in front once the panes are ready.
         .onChange(of: panesStarted) { _, _ in openShortcutRequest() }
         .onChange(of: shortcuts.favorite) { _, _ in openShortcutRequest() }
@@ -2128,6 +2119,31 @@ struct EmptyStateLabel: View {
 private struct SharedSelection: Identifiable {
     let id = UUID()
     let urls: [URL]
+}
+
+/// Build 80 (NX080-05): how Send report finds the PC and makes its body (also for the PC's GET /_nx_usb/diagnostics),
+/// and its answers on the main screen. A waiting "Send when the PC connects" goes once the cable or Wi-Fi link is ready
+/// with the app in front.
+private struct SendReportHooks: ViewModifier {
+    @ObservedObject var bridge: USBBridgeService
+    let scenePhase: ScenePhase
+    let makeBody: @MainActor () async -> Data
+    let findPC: @MainActor () async -> (session: WebDAVSession, made: Bool)?
+    let share: @MainActor () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                NXReportSource.shared.set(makeBody)
+                NXReportSender.shared.configure(findPC: findPC)
+            }
+            .onChange(of: bridge.usbLinkReady) { _, ready in if ready, scenePhase == .active { NXReportSender.shared.linkReady() } }
+            .onChange(of: bridge.wifiLinkReady) { _, ready in if ready, scenePhase == .active { NXReportSender.shared.linkReady() } }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active, bridge.usbLinkReady || bridge.wifiLinkReady { NXReportSender.shared.linkReady() }
+            }
+            .modifier(SendReportPrompts(sender: NXReportSender.shared, place: .pane, share: share))
+    }
 }
 
 /// What the pane layout depends on: two panes or tabs, and the tab in front.
