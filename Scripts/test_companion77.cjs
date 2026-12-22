@@ -335,44 +335,5 @@ const { chromium } = require('playwright');
  }
  await verifyBehavior();assert.deepEqual(errors,[]);console.log('Stable hover and double-click cases',cases);
 
- // The port root is the fallback window. Use its real poll and GET paths.
- const fallback = await browser.newPage({viewport:{width:840,height:720},colorScheme:'dark'});
- fallback.on('pageerror', e => errors.push(e.message));
- const html=fs.readFileSync('Companion/src/web_ui.html','utf8').replace(/\r\n/g,'\n')
-   .replace('pollStatus();\nsetInterval(pollStatus, 2000);','')
-   .replace('setInterval(pollTransfer, 500);','');
- await fallback.route('**/*',r=>r.fulfill({status:204}));
- await fallback.setContent(html);
- const checked=await fallback.evaluate(async()=>{
-   const status={usb_state:'connected',browse_id:'grant',pin_set:true,browse_reachable:false,link:'wifi'};
-   const methods=[];let reads=0,failures=4,denied=false;
-   window.fetch=async(path,opts={})=>{
-     methods.push(opts.method||'GET');
-     if(path==='/_nx_ui/status')return Response.json(status);
-     if(path.startsWith('/api/iphone/')){
-       reads++;
-       if(opts.headers['X-NX-Browse']!==status.browse_id)throw Error('wrong binding');
-       if(denied)return new Response('',{status:401});
-       if(path.includes('/files/list')&&failures-->0)return new Response('',{status:502});
-       return Response.json({roots:[{id:'R',name:'App'}],albums:[],items:[{id:'a',name:'image'}],
-         entries:[{name:'folder',is_dir:true,path:'/folder'}]});
-     }
-     throw Error('unexpected route');
-   };
-   await pollStatus();
-   if(reads||state.unlocked||!$('usbStatusText').textContent.includes('Reconnecting'))throw Error('cached fallback');
-   status.browse_reachable=true;
-   const clock=Date.now;let now=clock();Date.now=()=>now;
-   for(let n=0;n<5;n++){now+=15000;await pollStatus()}
-   if(!state.unlocked||state.photos.length!==1||state.files.length!==1||
-      !$('usbStatusText').textContent.includes('Wi-Fi'))throw Error('fallback recovery');
-   status.browse_id='other';denied=true;
-   await pollStatus();const after=reads;
-   for(let n=0;n<6;n++){now+=15000;await pollStatus()}
-   if(reads!==after||state.unlocked||state.files.length||state.photos.length)throw Error('fallback denial');
-   Date.now=clock;
-   return methods.every(x=>x==='GET');
- });
- assert.equal(checked,true);assert.deepEqual(errors,[]);console.log('Fallback listing recovery passed');
  } finally {await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});

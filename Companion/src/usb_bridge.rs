@@ -2,7 +2,7 @@
 //!
 //! Direction 1 (Laptop -> iPhone):
 //!   - Watches Apple `usbmuxd` (or loopback test target) for NewExplorer USB Cable Mode (port 27889).
-//!   - Serves embedded offline `web_ui.html` and proxies `/api/iphone/*` and `/iphone/dav/*`
+//!   - Serves the Companion window (`Companion/ui`, under `/app/`) and proxies `/api/iphone/*` and `/iphone/dav/*`
 //!     with zero full-file RAM buffering.
 //!   - Supports direct USB-to-PC saving (`/_nx_ui/save-from-iphone`) and streaming Store-ZIP
 //!     downloads (`/_nx_ui/download-zip`).
@@ -42,7 +42,6 @@ use crate::usbmux::{
     DEFAULT_IPHONE_USB_PORT, DEFAULT_REVERSE_USB_PORT,
 };
 
-const WEB_UI_HTML: &str = include_str!("web_ui.html");
 const REVERSE_POOL_SIZE: usize = 6;
 /// Build 75 (NX075-02): 256 KiB per splice read.
 const SPLICE_BUF: usize = 256 * 1024;
@@ -1281,18 +1280,18 @@ fn handle_ui_connection(
         return write_reply(&mut writer, r);
     }
 
-    // 3. Local Companion Dashboard & Control Endpoints (the build 54 page, kept as the fallback window).
+    // 3. Local Companion Dashboard & Control Endpoints. Build 80: the build 54 page is gone, and its
+    // address leads to the present window, which sets the session cookie.
     match (head.method.as_str(), head.path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => {
             let _ = read_small_body(&mut reader, &head);
-            let cookie = format!("{UI_COOKIE}={}; Path=/; HttpOnly; SameSite=Strict", ui.secret);
             write_resp(
                 &mut writer,
-                200,
-                "OK",
-                "text/html; charset=utf-8",
-                WEB_UI_HTML.as_bytes(),
-                &[("Cache-Control", "no-store"), ("Set-Cookie", cookie.as_str())],
+                302,
+                "Found",
+                "text/plain; charset=utf-8",
+                b"",
+                &[("Location", "/app/"), ("Cache-Control", "no-store")],
             )
         }
         ("GET", "/_nx_ui/health") => {
@@ -7444,7 +7443,12 @@ mod tests {
 
         // The dashboard only works for its own pages: no cookie, a foreign host name or another
         // website's origin are refused before anything happens.
-        let page = raw_ui_get(ui_addr, &format!("127.0.0.1:{}", ui_addr.port()), "/");
+        // Build 80: the old page's address leads to the window, and the window sets the cookie.
+        let root = raw_ui_get(ui_addr, &format!("127.0.0.1:{}", ui_addr.port()), "/");
+        assert!(root.starts_with("HTTP/1.1 302"), "{root}");
+        assert!(root.contains("Location: /app/") && root.contains("Cache-Control: no-store"), "{root}");
+        assert!(!root.contains("Set-Cookie: "), "only the window sets the cookie");
+        let page = raw_ui_get(ui_addr, &format!("127.0.0.1:{}", ui_addr.port()), "/app/");
         assert!(page.starts_with("HTTP/1.1 200"));
         let cookie = page
             .lines()
@@ -7827,7 +7831,7 @@ mod tests {
         )
         .unwrap();
         let ui_addr = bridge.ui_addr();
-        let page = raw_ui_get(ui_addr, &format!("127.0.0.1:{}", ui_addr.port()), "/");
+        let page = raw_ui_get(ui_addr, &format!("127.0.0.1:{}", ui_addr.port()), "/app/");
         let cookie = page
             .lines()
             .find_map(|l| l.strip_prefix("Set-Cookie: "))
@@ -7980,18 +7984,6 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         dav_stop.store(true, Ordering::SeqCst);
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Build 57: at 1000 px and wider an earlier rule sets `body { align-items: start }`. The later
-    /// one-column body rule must stretch its children again, or the header, page and transfer bar
-    /// stay only as wide as their contents and leave an empty grey strip on the right.
-    #[test]
-    fn old_window_body_stretches_full_width() {
-        let start = WEB_UI_HTML
-            .rfind("body { display: flex; flex-direction: column;")
-            .expect("one-column body rule");
-        let rule = &WEB_UI_HTML[start..start + WEB_UI_HTML[start..].find('}').unwrap()];
-        assert!(rule.contains("align-items: stretch"), "{rule}");
     }
 
     // Build 75 (NX075-01, B74-3/B74-5): regression tests for the Build 74 review findings.

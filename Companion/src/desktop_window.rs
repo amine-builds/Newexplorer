@@ -1,4 +1,5 @@
-//! Native Windows window hosting the existing authenticated, loopback-only UI.
+//! Native Windows window hosting the present authenticated, loopback-only UI (`/app/`).
+//! Build 80: it is the backup when NewExplorerCompanion.exe can't start, and shows the same window.
 //! The tray remains the owner of the server; closing the window hides it so
 //! active uploads and downloads are not terminated by a window close.
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,11 +53,13 @@ pub fn show(url: &str) {
         };
         let origin = url.trim_end_matches('/').to_owned();
         let prefix = format!("{origin}/");
+        // Build 80: the present window, not the build 54 page. app.js hides the title bar buttons here (html.web).
+        let page = format!("{origin}/app/");
         let blob_prefix = format!("blob:{prefix}");
         // WebView2 keeps its data in the user's own app data folder, so the .exe also runs from a read-only folder.
         let mut context = WebContext::new(webview_data_folder());
         let view = match WebViewBuilder::with_web_context(&mut context)
-            .with_url(&url)
+            .with_url(&page)
             .with_navigation_handler(move |target| {
                 target == origin || target.starts_with(&prefix) || target.starts_with(&blob_prefix)
             })
