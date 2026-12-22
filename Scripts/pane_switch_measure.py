@@ -3,6 +3,7 @@
 
     python3 Scripts/pane_switch_measure.py video.mp4                      any recording: lists each switch it finds
     python3 Scripts/pane_switch_measure.py --runs folder --out results    the recordings of pane-switch.yml
+    python3 Scripts/pane_switch_measure.py --selftest                     checks the verdict with made-up rows
 
 Needs ffmpeg and numpy. For each switch it takes the settled picture just before the next switch, counts the sharp
 edges (text and icons) in the lower part of the screen, and reports when 80 % of them had come back for good.
@@ -120,6 +121,70 @@ def verdict(seconds):
     return "good" if seconds <= GOOD else "lags" if seconds >= BAD else "unclear"
 
 
+def slowest(middle):
+    """Build 80 (R1-10): the slowest of the four medians; one that couldn't be measured leaves the whole unmeasured."""
+    times = [middle.get(k) for k in ("panes", "tabs", "tab2", "tab1")]
+    return None if None in times else max(times)
+
+
+def judge(table, unreadable):
+    """The table, its text and whether the run passes. Each row has "blank" (four medians) or only "switches"."""
+    lines = ["| Recording | Tabs to panes | Panes to tabs | To tab 2 | To tab 1 | Verdict (slowest of the four) |", "|---|---|---|---|---|---|"]
+    show = lambda v: "–" if v is None else f"{v:.2f} s"
+    for name, row in table.items():
+        if "blank" not in row:
+            lines.append(f"| {name} | – | – | – | – | not readable |")
+            continue
+        b = row["blank"]
+        lines.append(f"| {name} | {show(b.get('panes'))} | {show(b.get('tabs'))} | {show(b.get('tab2'))} | {show(b.get('tab1'))} | {row['verdict']} |")
+    text = "Time until the files are back after a switch (median).\n\n" + "\n".join(lines) + "\n"
+    if unreadable:
+        text += "\nNot readable (see the pictures): " + ", ".join(unreadable) + ".\n"
+    before = next((table[n]["verdict"] for n in ("now-old", "b79-shipped") if "verdict" in table.get(n, {})), None)
+    now = table.get("now-shipped", {}).get("verdict")
+    measured = now not in (None, "not measured")
+    if before == "lags":
+        text += "\nThe old slide lags here as on the iPhone, so these numbers count. "
+        text += f"This build: {now or 'not measured'}.\n"
+        ok = measured and now == "good"
+    else:
+        text += "\nThe old slide doesn't lag here, so these numbers can't show whether the lag is gone.\n"
+        ok = measured and now != "lags"
+    return text, not unreadable and ok
+
+
+def selftest():
+    """Build 80 (R1-10): made-up rows, no films."""
+    def row(*four):
+        middle = dict(zip(("panes", "tabs", "tab2", "tab1"), four))
+        return {"blank": middle, "verdict": verdict(slowest(middle))}
+    lagging = row(0.90, 0.90, 0.90, 0.90)
+    cases = [
+        ("one fast column doesn't hide three slow ones", {"now-old": lagging, "now-shipped": row(0.20, 0.90, 0.90, 0.90)}, False),
+        ("four fast columns pass when the old slide lags", {"now-old": lagging, "now-shipped": row(0.20, 0.20, 0.20, 0.20)}, True),
+        ("one missing median is not measured", {"now-old": lagging, "now-shipped": row(0.20, None, 0.20, 0.20)}, False),
+        ("without a lagging old slide, this build mustn't lag", {"now-old": row(0.20, 0.20, 0.20, 0.20), "now-shipped": row(0.20, 0.90, 0.20, 0.20)}, False),
+        ("without a lagging old slide, unclear is enough", {"now-old": row(0.20, 0.20, 0.20, 0.20), "now-shipped": row(0.20, 0.45, 0.20, 0.20)}, True),
+        ("this build not filmed", {"now-old": lagging}, False),
+    ]
+    failed = []
+    for name, table, want in cases:
+        text, ok = judge(table, [])
+        if ok != want:
+            failed.append(name)
+        if name == "one missing median is not measured" and "| not measured |" not in text:
+            failed.append(name + " (table)")
+        if name == "without a lagging old slide, unclear is enough" and "can't show whether the lag is gone" not in text:
+            failed.append(name + " (text)")
+    text, ok = judge({"now-old": lagging, "now-shipped": {"switches": []}}, ["now-shipped"])
+    if ok or "| now-shipped | – | – | – | – | not readable |" not in text:
+        failed.append("a recording that can't be read")
+    for name in failed:
+        print("FAILED:", name)
+    print(f"{len(cases) + 1 - len(failed)} of {len(cases) + 1} self-test cases passed.")
+    return not failed
+
+
 def runs(folder, out):
     out.mkdir(parents=True, exist_ok=True)
     table, unreadable = {}, []
@@ -137,30 +202,13 @@ def runs(folder, out):
             kinds.setdefault(kind, []).append(row["blank"])
             row["to"] = kind
         middle = {k: (round(statistics.median(v), 3) if None not in v else None) for k, v in kinds.items()}
-        table[name] = {"blank": middle, "verdict": verdict(middle["panes"]), "switches": steps}
-        sheet(film, steps[1]["frame"], out / f"{name}.png")
-    lines = ["| Recording | Tabs to panes | Panes to tabs | To tab 2 | To tab 1 | Verdict (tabs to panes) |", "|---|---|---|---|---|---|"]
-    show = lambda v: "–" if v is None else f"{v:.2f} s"
-    for name, row in table.items():
-        if "blank" not in row:
-            lines.append(f"| {name} | – | – | – | – | not readable |")
-            continue
-        b = row["blank"]
-        lines.append(f"| {name} | {show(b['panes'])} | {show(b['tabs'])} | {show(b['tab2'])} | {show(b['tab1'])} | {row['verdict']} |")
-    text = "Time until the files are back after a switch (median).\n\n" + "\n".join(lines) + "\n"
-    if unreadable:
-        text += "\nNot readable (see the pictures): " + ", ".join(unreadable) + ".\n"
-    before = next((table[n]["verdict"] for n in ("now-old", "b79-shipped") if "verdict" in table.get(n, {})), None)
-    now = table.get("now-shipped", {}).get("verdict")
-    if before == "lags":
-        text += "\nThe old slide lags here as on the iPhone, so these numbers count. "
-        text += f"This build: {now or 'not measured'}.\n"
-    else:
-        text += "\nThe old slide doesn't lag here, so these numbers can't show whether the lag is gone.\n"
+        table[name] = {"blank": middle, "verdict": verdict(slowest(middle)), "switches": steps}
+        sheet(film, steps[1].get("frame"), out / f"{name}.png")
+    text, ok = judge(table, unreadable)
     (out / "pane-switch.json").write_text(json.dumps(table, indent=1))
     (out / "pane-switch.md").write_text(text)
     print(text)
-    return not unreadable and now is not None and (now == "good" or before != "lags")
+    return ok
 
 
 if __name__ == "__main__":
@@ -168,7 +216,10 @@ if __name__ == "__main__":
     ask.add_argument("video", nargs="?", type=pathlib.Path)
     ask.add_argument("--runs", type=pathlib.Path)
     ask.add_argument("--out", type=pathlib.Path, default=pathlib.Path("pane-switch-results"))
+    ask.add_argument("--selftest", action="store_true", help="check the verdict with made-up rows")
     given = ask.parse_args()
+    if given.selftest:
+        sys.exit(0 if selftest() else 1)
     if given.runs:
         sys.exit(0 if runs(given.runs, given.out) else 1)
     if not given.video:

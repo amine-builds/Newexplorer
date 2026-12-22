@@ -109,6 +109,7 @@ jobs:
       - name: Measure the films
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg python3-numpy
+          /usr/bin/python3 Scripts/pane_switch_measure.py --selftest
           status=0
           /usr/bin/python3 Scripts/pane_switch_measure.py --runs videos --out results || status=$?
           cat results/pane-switch.md >> "$GITHUB_STEP_SUMMARY"
