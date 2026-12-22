@@ -383,6 +383,9 @@ pub struct Input<'a> {
     pub phone: Option<&'a PhonePart>,
     /// Why the iPhone's part is missing, in a few words ("not connected").
     pub phone_missing: Option<&'a str>,
+    /// Build 80 (R1-04): the name of the records file written beside this report, or None when the 30 dated pairs of
+    /// the day are used up.
+    pub records_file: Option<&'a str>,
 }
 
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
@@ -455,6 +458,23 @@ fn num(r: &Value, k: &str) -> Option<f64> {
 
 fn text<'a>(r: &'a Value, k: &str) -> Option<&'a str> {
     field(r, k).and_then(Value::as_str)
+}
+
+/// Build 80 (R1-04): a copy of a test (its timing record names the trial).
+fn is_trial(r: &Value) -> bool {
+    field(r, "trial").is_some_and(|t| !t.is_null() && t != &Value::Bool(false))
+}
+
+/// Build 80 (R1-04): a setting as the status line says it, "8 MB × 4"; 0 is the default.
+fn setting_text(piece: u64, workers: u64) -> String {
+    let mib = 1u64 << 20;
+    let size = match piece {
+        0 => "default pieces".to_string(),
+        p if p >= mib && p % mib == 0 => format!("{} MB", p / mib),
+        p => format!("{} KB", p / 1024),
+    };
+    let lanes = if workers == 0 { "default connections".to_string() } else { workers.to_string() };
+    format!("{size} × {lanes}")
 }
 
 /// Build 80 (NX080-06): the iPhone's `optimize_end` code in the PC's words (`testing.rs` end_word).
@@ -635,7 +655,8 @@ pub fn compose(input: &Input) -> (String, String) {
     }
 
     // 4. Copies.
-    let copies: Vec<&&Value> = all.iter().rev().filter(|r| stage(r) == "transfer_timing").collect();
+    // Build 80 (R1-04): a test's copies are in Tests, not here.
+    let copies: Vec<&&Value> = all.iter().rev().filter(|r| stage(r) == "transfer_timing" && !is_trial(r)).collect();
     head.push_str(&format!("\n## Copies, newest first\n\n{} found{}. MB is 1,000,000 bytes.\n", copies.len(), if copies.len() > COPIES { format!(", the newest {COPIES} shown") } else { String::new() }));
     if !copies.is_empty() {
         head.push_str("\n| Time | Started on | Direction | Result | Size | Seconds | MB/s | Route history | Files | Sent again | Waits | Setting used | Operation |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
@@ -659,39 +680,63 @@ pub fn compose(input: &Input) -> (String, String) {
         }
     }
 
-    // 5. Tests.
-    let tests: Vec<&&Value> = all
-        .iter()
-        .rev()
-        .filter(|r| {
-            let st = stage(r);
-            st.starts_with("trial_") || st.starts_with("probe_") || st.starts_with("optimize") || (st == "transfer_timing" && field(r, "trial").is_some())
-        })
-        .collect();
-    head.push_str(&format!("\n## Tests\n\n{} test records found{}.\n", tests.len(), if tests.len() > TESTS { format!(", the newest {TESTS} shown") } else { String::new() }));
-    if !tests.is_empty() {
-        head.push('\n');
-        for r in tests.iter().take(TESTS) {
-            head.push_str(&format!("- {}\n", record_line(r, off)));
+    // 5. Tests. Build 80 (R1-04): one row for each test copy, so one search can't hide the runs before it.
+    let runs: Vec<&&Value> = all.iter().rev().filter(|r| stage(r) == "transfer_timing" && is_trial(r)).collect();
+    head.push_str(&format!("\n## Tests, newest first\n\n{} test runs found{}. MB is 1,000,000 bytes.\n", runs.len(), if runs.len() > TESTS { format!(", the newest {TESTS} shown") } else { String::new() }));
+    if !runs.is_empty() {
+        head.push_str("\n| Time | Side | Test files | Setting | Result | Size | Seconds | MB/s | Sent again | Waits | Route history | Operation |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
+        for r in runs.iter().take(TESTS) {
+            let bytes = num(r, "bytes").unwrap_or(0.0);
+            let secs = num(r, "total_ms").unwrap_or(0.0) / 1000.0;
+            let speed = if secs > 0.0 { format!("{:.2}", bytes / 1_000_000.0 / secs) } else { "-".into() };
+            let setting = if field(r, "adaptive").and_then(Value::as_bool) == Some(true) {
+                "adaptive".to_string()
+            } else {
+                setting_text(num(r, "chunk_eff").unwrap_or(0.0) as u64, num(r, "workers_eff").unwrap_or(0.0) as u64)
+            };
+            let n = |k: &str| num(r, k).map(|v| v.to_string()).unwrap_or_else(|| "-".into());
+            head.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} | {:.1} | {} | {} | {} | {} | {} |\n",
+                clock(utc(r), off), side(r), text(r, "workload").unwrap_or("-"), cell(&setting), text(r, "outcome").unwrap_or("-"),
+                megabytes(bytes), secs, speed, n("retries"), n("waits"), text(r, "route_seq").or_else(|| text(r, "transport")).unwrap_or("-"), op_short(r)
+            ));
         }
     }
-    match all.iter().rev().find(|r| stage(r) == "optimize_end") {
-        Some(r) => {
+    match all.iter().enumerate().rev().find(|(_, r)| stage(r) == "optimize_end") {
+        Some((at, r)) => {
             // The iPhone keeps numbers only: its code and the speed in bytes per second (TransferTesting.swift endCode).
             let (reason, kbs) = if is_phone(r) {
                 (phone_end_word(num(r, "code")), num(r, "bytes").filter(|b| *b > 0.0).map(|b| b / 1000.0))
             } else {
                 (text(r, "reason").unwrap_or("ended"), num(r, "speed_kbs"))
             };
-            head.push_str(&format!("\nLast search: {} on the {}{}.\n", reason, side(r), kbs.map(|k| format!(", measured {:.2} MB/s", k / 1000.0)).unwrap_or_default()))
+            let chosen = if reason != "recommend" {
+                None
+            } else if is_phone(r) {
+                // The iPhone writes the setting in an `optimize_choice` record right before its `optimize_end`.
+                all[..at].iter().rev().find(|c| is_phone(c) && stage(c) == "optimize_choice").map(|c| {
+                    if num(c, "code") == Some(1.0) { "adaptive".to_string() } else { setting_text(num(c, "bytes").unwrap_or(0.0) as u64, num(c, "item").unwrap_or(0.0) as u64) }
+                })
+            } else if field(r, "adaptive").and_then(Value::as_bool) == Some(true) {
+                Some("adaptive".to_string())
+            } else {
+                num(r, "chunk").map(|c| setting_text(c as u64, num(r, "workers").unwrap_or(0.0) as u64))
+            };
+            head.push_str(&format!("\nLast search: {} on the {}{}{}.\n", reason, side(r),
+                kbs.map(|k| format!(", measured {:.2} MB/s", k / 1000.0)).unwrap_or_default(),
+                chosen.map(|c| format!(": {c}")).unwrap_or_default()))
         }
         None => head.push_str("\nNo search for the best setting ended in these records.\n"),
     }
 
     // 7. For the model reading this.
     let tail = format!(
-        "\n## For the model reading this\n\nTimes are local ({}). The same operation number on both sides is the same copy. Every record of both sides, one JSON object on each line by time, is in the file with the same name ending in -records.txt beside this one. Repository: {REPOSITORY}. Build: {}.\n",
+        "\n## For the model reading this\n\nTimes are local ({}). The same operation number on both sides is the same copy. {} Repository: {REPOSITORY}. Build: {}.\n",
         offset_text(off),
+        match input.records_file {
+            Some(name) => format!("Every record of both sides, one JSON object on each line by time, is in `{name}` in the same folder."),
+            None => format!("This report has no records file, because {PER_DAY} were already written today."),
+        },
         input.pc.version
     );
 
@@ -771,7 +816,22 @@ fn failed(e: io::Error) -> WriteError {
 /// then `LATEST-REPORT.md`, overwritten in place so that it stays the same file in Google Drive. After `PER_DAY`
 /// pairs in one day only the latest is written. The chosen folder is never created; nothing else is touched.
 /// Returns whether a dated pair was written.
-pub fn write_files(folder: &Path, stem: &str, md: &str, records: &str) -> Result<bool, WriteError> {
+/// Build 80 (R1-04): where a report goes, chosen before its text is made, so that the text can name its records file.
+#[derive(Debug, PartialEq)]
+pub struct Plan {
+    dir: PathBuf,
+    /// The dated pair's name, or None when the 30 pairs of the day are used up.
+    pub name: Option<String>,
+}
+
+impl Plan {
+    pub fn records_file(&self) -> Option<String> {
+        self.name.as_ref().map(|n| format!("{n}-records.txt"))
+    }
+}
+
+/// Checks the folder and LATEST-REPORT.md and chooses the dated pair's name. Writes nothing but the Reports subfolder.
+pub fn plan_files(folder: &Path, stem: &str) -> Result<Plan, WriteError> {
     if !folder.is_dir() {
         return Err(WriteError::FolderMissing);
     }
@@ -781,6 +841,10 @@ pub fn write_files(folder: &Path, stem: &str, md: &str, records: &str) -> Result
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => {}
         Err(e) => return Err(failed(e)),
     }
+    // Build 80 (R1-03): only an own LATEST-REPORT.md is overwritten, and that is known before anything is written.
+    if !own_latest(&dir.join(LATEST)) {
+        return Err(WriteError::NameTaken);
+    }
     // `NewExplorer-report-YYYYMMDD-`
     let day = &stem[..stem.len() - 6];
     let today = fs::read_dir(&dir)
@@ -788,24 +852,32 @@ pub fn write_files(folder: &Path, stem: &str, md: &str, records: &str) -> Result
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
         .filter(|n| n.starts_with(day) && n.ends_with(".md"))
         .count();
-    let latest = dir.join(LATEST);
-    // Build 80 (R1-03): only an own LATEST-REPORT.md is overwritten, and that is known before anything is written.
-    if !own_latest(&latest) {
-        return Err(WriteError::NameTaken);
-    }
-    let dated = today < PER_DAY;
-    if dated {
+    let name = (today < PER_DAY).then(|| {
         let mut name = stem.to_string();
         let mut n = 1;
         while dir.join(format!("{name}.md")).exists() || dir.join(format!("{name}-records.txt")).exists() {
             n += 1;
             name = format!("{stem}-{n}");
         }
-        write_through(&dir.join(format!("{name}.md")), md.as_bytes()).map_err(failed)?;
-        write_through(&dir.join(format!("{name}-records.txt")), records.as_bytes()).map_err(failed)?;
+        name
+    });
+    Ok(Plan { dir, name })
+}
+
+/// Writes the planned files: the dated pair first, then LATEST-REPORT.md in place. True when a dated pair was written.
+pub fn write_planned(plan: &Plan, md: &str, records: &str) -> Result<bool, WriteError> {
+    if let Some(name) = &plan.name {
+        write_through(&plan.dir.join(format!("{name}.md")), md.as_bytes()).map_err(failed)?;
+        write_through(&plan.dir.join(format!("{name}-records.txt")), records.as_bytes()).map_err(failed)?;
     }
-    overwrite_latest(&latest, md.as_bytes())?;
-    Ok(dated)
+    overwrite_latest(&plan.dir.join(LATEST), md.as_bytes())?;
+    Ok(plan.name.is_some())
+}
+
+/// Plans and writes in one step, for the tests that don't look at the text.
+#[cfg(test)]
+pub fn write_files(folder: &Path, stem: &str, md: &str, records: &str) -> Result<bool, WriteError> {
+    write_planned(&plan_files(folder, stem)?, md, records)
 }
 
 /// The start of every report, and of every LATEST-REPORT.md that NewExplorer made.
@@ -877,17 +949,21 @@ fn make_at(asker: Asker, pc: &PcFacts, pc_rows: &[Value], phone: Result<PhonePar
         Ok(p) => (Some(p), None),
         Err(why) => (None, Some(*why)),
     };
-    let (md, records) = compose(&Input { now_ms: now, offset_min, asker, pc, pc_rows, phone, phone_missing: missing });
     let phone_records = phone.map(|p| p.rows.len()).unwrap_or(0);
-    match write_files(&folder, &stem(now, offset_min), &md, &records) {
-        Ok(dated) => {
+    let written = plan_files(&folder, &stem(now, offset_min)).and_then(|plan| {
+        let records_file = plan.records_file();
+        let (md, records) = compose(&Input { now_ms: now, offset_min, asker, pc, pc_rows, phone, phone_missing: missing, records_file: records_file.as_deref() });
+        write_planned(&plan, &md, &records).map(|dated| (dated, md.len()))
+    });
+    match written {
+        Ok((dated, md_len)) => {
             let result = if phone.is_some() { "saved" } else { "pc_only" };
             store.note(from, result, now);
             crate::nxlog::event("report_written", "", json!({
                 "outcome": "done", "kind": result, "pc_records": pc_rows.len(), "iphone_records": phone_records,
-                "bytes": md.len(), "dated": dated,
+                "bytes": md_len, "dated": dated,
             }));
-            (200, json!({ "ok": true, "pc_records": pc_rows.len(), "iphone_records": phone_records, "bytes": md.len(), "dated": dated, "pc_only": phone.is_none() }))
+            (200, json!({ "ok": true, "pc_records": pc_rows.len(), "iphone_records": phone_records, "bytes": md_len, "dated": dated, "pc_only": phone.is_none() }))
         }
         Err(e) => {
             store.note(from, e.word(), now);
@@ -974,7 +1050,7 @@ mod tests {
                 pcr.push(v);
             }
         }
-        let (md, records) = compose(&Input { now_ms: 1000, offset_min: 60, asker: Asker::Iphone, pc: &pc(), pc_rows: &pcr, phone: Some(&phone), phone_missing: None });
+        let (md, records) = compose(&Input { now_ms: 1000, offset_min: 60, asker: Asker::Iphone, pc: &pc(), pc_rows: &pcr, phone: Some(&phone), phone_missing: None, records_file: Some("x-records.txt") });
         for leak in LEAKS {
             assert!(!md.contains(leak), "{leak} in the report:\n{md}");
             assert!(!records.contains(leak), "{leak} in the records:\n{records}");
@@ -1120,7 +1196,7 @@ mod tests {
             pcr.push(pc_row("phone_send", 10_000 + i * 20, i, json!({ "transport": "usb", "bytes": i })));
         }
         let phone = parse_phone_body(lines.join("\n").as_bytes()).unwrap();
-        let (md, records) = compose(&Input { now_ms: 100_000, offset_min: -300, asker: Asker::Pc, pc: &pc(), pc_rows: &pcr, phone: Some(&phone), phone_missing: None });
+        let (md, records) = compose(&Input { now_ms: 100_000, offset_min: -300, asker: Asker::Pc, pc: &pc(), pc_rows: &pcr, phone: Some(&phone), phone_missing: None, records_file: Some("x-records.txt") });
         assert!(md.len() <= MAX_TEXT, "{}", md.len());
         assert!(md.contains("## For the model reading this"), "the end is kept");
         assert!(md.contains("UTC-05:00"));
@@ -1149,7 +1225,7 @@ mod tests {
         let mut lost = pc_row("phone_send", 4000, 4, json!({}));
         lost["dropped"] = json!(3);
         rows.push(lost);
-        let (md, _) = compose(&Input { now_ms: 5000, offset_min: 0, asker: Asker::Pc, pc: &pc(), pc_rows: &rows, phone: None, phone_missing: Some("not connected") });
+        let (md, _) = compose(&Input { now_ms: 5000, offset_min: 0, asker: Asker::Pc, pc: &pc(), pc_rows: &rows, phone: None, phone_missing: Some("not connected"), records_file: Some("x-records.txt") });
         assert!(md.contains("Missing: iPhone: not connected."));
         assert!(md.contains("| 00:00:01.000 | pc | to_iphone | done | 64.0 MB | 8.0 | 8.00 | usb_wifi | 2 | 1 | 0 | default · 4 MiB × 4 | - |"), "{md}");
         assert!(md.contains("| PC | transfer_timing failed |"));
@@ -1201,5 +1277,71 @@ mod tests {
         let words: Vec<&str> = (0..=7).map(|c| phone_end_word(Some(c as f64))).collect();
         assert_eq!(words, ["stopped", "recommend", "keep", "too_slow", "no_good_run", "failed", "stopped", "left_app"]);
         assert_eq!(phone_end_word(None), "stopped");
+    }
+
+    /// Build 80 (R1-04): 20 test runs of three records each and one copy before them: 20 rows in Tests, the copy in
+    /// Copies. A recommendation from each side shows its setting.
+    #[test]
+    fn tests_are_rows_and_a_recommendation_names_its_setting() {
+        let mut lines = vec![summary().to_string()];
+        lines.push(phone_line("transfer_timing", 1_000, 1, json!({ "timing_v": 2, "kind": "to_pc", "outcome": "done", "bytes": 5_000_000, "total_ms": 1000, "route_seq": "usb" })));
+        for i in 0..20u64 {
+            let t = 2_000 + i * 100;
+            lines.push(phone_line("transfer_timing", t, 10 + i * 3, json!({ "timing_v": 2, "kind": "to_pc", "outcome": "done", "trial": "t1", "workload": "small_batch",
+                "bytes": 33_554_432, "total_ms": 4000, "chunk_eff": 8_388_608, "workers_eff": 4, "adaptive": false, "retries": 0, "waits": 0, "route_seq": "wifi" })));
+            lines.push(phone_line("trial_verification", t + 10, 11 + i * 3, json!({ "bytes": 33_554_432, "item": i })));
+            lines.push(phone_line("retry_io", t + 20, 12 + i * 3, json!({ "item": 1, "code": -1001 })));
+        }
+        lines.push(phone_line("optimize_choice", 9_000, 90, json!({ "bytes": 8_388_608, "item": 4, "code": 0 })));
+        lines.push(phone_line("optimize_end", 9_001, 91, json!({ "bytes": 23_400_000, "item": 20, "code": 1 })));
+        let phone = parse_phone_body(lines.join("\n").as_bytes()).unwrap();
+        let input = |pcr: &[Value]| -> String {
+            compose(&Input { now_ms: 10_000, offset_min: 0, asker: Asker::Pc, pc: &pc(), pc_rows: pcr, phone: Some(&phone), phone_missing: None, records_file: Some("NewExplorer-report-20261222-114040-records.txt") }).0
+        };
+        let md = input(&[]);
+        let section = |from: &str, to: &str| md[md.find(from).unwrap()..md.find(to).unwrap()].to_string();
+        let copies = section("## Copies", "## Tests");
+        let tests = section("## Tests", "## Last records");
+        assert!(copies.contains("1 found") && copies.contains("| 5.0 MB |"), "{copies}");
+        assert!(tests.contains("20 test runs found"), "{tests}");
+        assert_eq!(tests.matches("| small_batch | 8 MB × 4 | done |").count(), 20, "{tests}");
+        assert!(tests.contains("Last search: recommend on the iPhone, measured 23.40 MB/s: 8 MB × 4."), "{tests}");
+        assert!(md.contains("is in `NewExplorer-report-20261222-114040-records.txt` in the same folder."), "{md}");
+        // The PC's own recommendation, newer than the iPhone's.
+        let pcr = [pc_row("optimize_end", 9_500, 1, json!({ "reason": "recommend", "runs": 9, "speed_kbs": 41_000, "chunk": 2_097_152, "workers": 2, "adaptive": false })),];
+        assert!(input(&pcr).contains("Last search: recommend on the PC, measured 41.00 MB/s: 2 MB × 2."));
+        let pcr = [pc_row("optimize_end", 9_500, 1, json!({ "reason": "recommend", "runs": 9, "speed_kbs": 41_000, "chunk": 0, "workers": 4, "adaptive": true }))];
+        assert!(input(&pcr).contains("Last search: recommend on the PC, measured 41.00 MB/s: adaptive."));
+        let no_file = compose(&Input { now_ms: 10_000, offset_min: 0, asker: Asker::Pc, pc: &pc(), pc_rows: &[], phone: Some(&phone), phone_missing: None, records_file: None }).0;
+        assert!(no_file.contains("This report has no records file, because 30 were already written today."));
+    }
+
+    /// Build 80 (R1-04): the records file that the report names is in the folder, also for two reports in the same
+    /// second; report 31 of a day says that it has none.
+    #[test]
+    fn the_named_records_file_exists() {
+        let base = temp();
+        let store = Store::in_memory();
+        store.set_folder(&json!({ "path": base.to_str().unwrap() })).unwrap();
+        let now = 1_766_400_000_000u64;
+        let dir = base.join(SUBFOLDER);
+        let named = |text: &str| -> Option<String> {
+            let at = text.find("is in `")? + 7;
+            Some(text[at..at + text[at..].find('`')?].to_string())
+        };
+        for i in 0..PER_DAY as u64 {
+            // Two in each second.
+            let (code, v) = make_at(Asker::Pc, &pc(), &[], Err("not connected"), &store, now + (i / 2) * 1000, 0);
+            assert_eq!(code, 200, "{v}");
+            let latest = fs::read_to_string(dir.join(LATEST)).unwrap();
+            let name = named(&latest).unwrap_or_else(|| panic!("report {i}: {latest}"));
+            assert!(dir.join(&name).is_file(), "report {i}: {name}");
+            assert_eq!(fs::read_to_string(dir.join(name.replace("-records.txt", ".md"))).unwrap(), latest);
+        }
+        let (code, _) = make_at(Asker::Pc, &pc(), &[], Err("not connected"), &store, now + 50_000, 0);
+        assert_eq!(code, 200);
+        let latest = fs::read_to_string(dir.join(LATEST)).unwrap();
+        assert!(latest.contains("This report has no records file, because 30 were already written today."), "{latest}");
+        let _ = fs::remove_dir_all(&base);
     }
 }

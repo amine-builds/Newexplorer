@@ -475,6 +475,12 @@ final class NXPhoneTesting: ObservableObject {
             }
             if Task.isCancelled { opt.stop() }
             self.optimizer = opt
+            // Build 80 (R1-04): the recommended setting, right before the end, for the report's last search: piece size in
+            // bytes (0 = default), connections (0 = default), code 1 for Adaptive.
+            if case let .recommend(profile, _)? = opt.ending {
+                NXDiagnostics.shared.event("optimize_choice", bytes: profile.isAdaptive ? 0 : Int64(max(profile.chunk, 0)),
+                                           item: profile.workers, code: profile.isAdaptive ? 1 : 0)
+            }
             // Build 80 (NX080-06): how the search ended, as a fixed code, with its runs and the measured speed.
             NXDiagnostics.shared.event("optimize_end", bytes: Int64(opt.speed ?? 0), item: opt.runs,
                                        code: Self.endCode(opt.ending, leftApp: self.leftApp))

@@ -402,10 +402,17 @@ impl Testing {
         drop(payloads);
         publish(&opt);
         let (quick, long) = bench::optimize_specs(workload, opt.sizes());
-        crate::nxlog::event("optimize_end", "", json!({
+        let mut end = json!({
             "reason": end_word(opt.ending()), "runs": opt.runs(),
             "speed_kbs": opt.speed().map(|s| (s / 1000.0).round() as u64), "workload": quick.id,
-        }));
+        });
+        // Build 80 (R1-04): the recommended setting, in numbers (0 = default), for the report's last search.
+        if let Some(Ending::Recommend { profile, .. }) = opt.ending() {
+            end["chunk"] = json!(match profile.chunk { crate::tuning::ChunkChoice::Fixed(c) => c, _ => 0 });
+            end["workers"] = json!(match profile.workers { crate::tuning::WorkerChoice::Fixed(w) => w, _ => 0 });
+            end["adaptive"] = json!(profile.chunk == crate::tuning::ChunkChoice::Adaptive);
+        }
+        crate::nxlog::event("optimize_end", "", end);
         let mut e = base;
         e["runs"] = json!(opt.runs());
         // The history keeps the workload the run was started with; the sizes the speed asked for are beside it.
