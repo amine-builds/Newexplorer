@@ -11,7 +11,7 @@ Builds 72–80 are development snapshots. The published prerelease is [2.0.71](h
 Development build. Paired device testing is pending.
 
 - On Windows, the tray opens the NewExplorer window every time, and **Export diagnostics** says "Diagnostics saved." once the file is saved, even when File Explorer couldn't show it. The old backup window is gone: the Companion has one window.
-- On iPhone, switching from tabs to two panes shows the files of the pane that comes in at once. On iOS 27.2 they stayed blank for almost a second.
+- On iPhone, the panes slide again between tabs and two panes, and the files of the pane that comes in move with it. On iOS 27.2 they stayed blank for almost a second. This way of sliding wasn't measured; a test on an iPhone decides whether it stays.
 - The Companion sorts the iPhone's files by name, date modified, size or kind, from the ⋯ button or a right-click on the empty list. A new order sorts the list at once and keeps the selection.
 - **Send report** writes one report of both apps into a folder of the PC that you choose, for example one that Google Drive syncs. It names no files, folders, addresses or passwords. On the iPhone it is in Settings, Logs and the pane menu, and it can wait until the PC connects.
 - **Find the best setting** measures the speed first. On a link below 2 MB/s it stops and says why, on a slow link it uses smaller files, and it stops as soon as the current setting can't give a good run. A run that can't count ends at once, the status shows the time left, and leaving the app stops the test.

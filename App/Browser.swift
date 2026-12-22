@@ -1194,7 +1194,6 @@ struct ExplorerView: View {
                 }
                 // One layout for both modes: panes A and B stay the same views and only move and resize,
                 // so switching between two panes and tabs, and between tabs, springs smoothly with a tap.
-                // Build 80: a pane that comes from beside the screen doesn't slide in; see PaneArrival.
                 // Both panes stay loaded, so each tab keeps its folder and scroll position. Inactive tabs move
                 // off-screen inside the clipped area, so they never overlap or catch taps on the active pane.
                 GeometryReader { area in
@@ -1485,14 +1484,7 @@ struct ExplorerView: View {
                         .allowsHitTesting(false)
                 }
             }
-            .offset(x: place.minX, y: place.minY)
-            .modifier(PaneArrival(onScreen: Self.showsPane(index: index, active: activeTab, tabMode: tabMode),
-                                  layout: PaneLayoutChoice(tabMode: tabMode, active: activeTab)))
-    }
-
-    /// Whether the pane is on the screen in this layout, or parked beside it.
-    nonisolated static func showsPane(index: Int, active: Int, tabMode: Bool) -> Bool {
-        tabMode ? index == active : index <= 1
+            .modifier(PaneSlide(x: place.minX, y: place.minY))
     }
 
     /// Build 59: no space between the panes.
@@ -2153,34 +2145,17 @@ private struct SendReportHooks: ViewModifier {
     }
 }
 
-/// What the pane layout depends on: two panes or tabs, and the tab in front.
-struct PaneLayoutChoice: Equatable {
-    var tabMode: Bool
-    var active: Int
-}
-
-/// Build 80 (NX080-02): a pane that was beside the screen takes its place at once, with everything in it. On iOS 27
-/// the native parts of a pane sliding in (its menus, address, search text and rows) stayed blank until the spring
-/// had settled, 0.9 s later. Panes that are already on the screen still move and resize with the spring.
-struct PaneArrival: ViewModifier {
-    let onScreen: Bool
-    let layout: PaneLayoutChoice
-    @State private var wasOnScreen: Bool
-
-    init(onScreen: Bool, layout: PaneLayoutChoice) {
-        self.onScreen = onScreen
-        self.layout = layout
-        _wasOnScreen = State(initialValue: onScreen)
+/// Build 80 (NX080-02): moves a pane. SwiftUI asks this modifier for every step of the spring, on the main thread, so
+/// the native parts of the pane (its menus, address, search text and rows) move with it. With .offset alone, iOS 27
+/// left them blank in a pane that slides in until the spring had settled, 0.9 s later.
+struct PaneSlide: ViewModifier, Animatable {
+    var x: CGFloat
+    var y: CGFloat
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(x, y) }
+        set { x = newValue.first; y = newValue.second }
     }
-
-    func body(content: Content) -> some View {
-        let arrives = Self.arrives(from: wasOnScreen, to: onScreen)
-        content
-            .transaction(value: layout) { if arrives { $0.animation = nil } }
-            .onChange(of: onScreen) { _, now in wasOnScreen = now }
-    }
-
-    nonisolated static func arrives(from before: Bool, to now: Bool) -> Bool { now && !before }
+    func body(content: Content) -> some View { content.offset(x: x, y: y) }
 }
 
 struct PaneView: View {
