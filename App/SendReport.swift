@@ -146,6 +146,32 @@ enum NXSendReport {
 
 // MARK: - Sending
 
+/// Build 80 (R1-06): the PC a report goes to, and how it is sent there. Tests give stand-ins.
+struct NXReportTarget {
+    /// The PC can take a report.
+    let supportsReport: Bool
+    /// The connection of an open pane, which may have died meanwhile.
+    let fromPane: Bool
+    /// Sends; an HTTP answer is an outcome, a connection without an answer throws.
+    let send: @MainActor (Data) async throws -> NXSendReport.Outcome
+    /// Closes a session made only for this report.
+    let close: @MainActor () -> Void
+
+    init(supportsReport: Bool, fromPane: Bool, send: @escaping @MainActor (Data) async throws -> NXSendReport.Outcome,
+         close: @escaping @MainActor () -> Void = {}) {
+        self.supportsReport = supportsReport
+        self.fromPane = fromPane
+        self.send = send
+        self.close = close
+    }
+
+    init(session: WebDAVSession, fromPane: Bool, made: Bool) {
+        self.init(supportsReport: session.capabilities.supportsReport, fromPane: fromPane,
+                  send: { try await session.sendDiagnosticsReport($0) },
+                  close: { if made { session.disconnect() } })
+    }
+}
+
 /// Sends the report and says what happened. The app gives it how to find the paired PC (the way
 /// `makeDiagnosticsReport()` does) and how to make the body.
 @MainActor
@@ -163,7 +189,10 @@ final class NXReportSender: ObservableObject {
     /// One line of status while a mark waits.
     @Published private(set) var waiting = false
 
-    private var findPC: (@MainActor () async -> (session: WebDAVSession, made: Bool)?)?
+    /// `true`: a new session only, the cable first, then the Wi-Fi link (R1-06).
+    private var findPC: (@MainActor (Bool) async -> NXReportTarget?)?
+    /// How the report's body is made; the app's by default, replaced in tests.
+    var makeBody: @MainActor () async -> Data? = { await NXReportSource.shared.body() }
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) {
@@ -171,7 +200,7 @@ final class NXReportSender: ObservableObject {
         waiting = NXSendReport.markWaits(defaults)
     }
 
-    func configure(findPC: @escaping @MainActor () async -> (session: WebDAVSession, made: Bool)?) {
+    func configure(findPC: @escaping @MainActor (Bool) async -> NXReportTarget?) {
         self.findPC = findPC
     }
 
@@ -182,6 +211,8 @@ final class NXReportSender: ObservableObject {
     /// "Send report to PC".
     func send(from place: Place) {
         guard !sending else { return }
+        // Build 80 (R1-06): set before the task starts, so a second tap right after can't start another.
+        sending = true
         self.place = place
         Task { await run(marked: false) }
     }
@@ -197,25 +228,38 @@ final class NXReportSender: ObservableObject {
     func linkReady() {
         guard !sending else { return }
         guard NXSendReport.markWaits(defaults) else { waiting = false; return }
+        sending = true
         place = .pane
         Task { await run(marked: true) }
     }
 
-    private func run(marked: Bool) async {
+    /// Ends when the report went or failed; `sending` was set by the caller.
+    func run(marked: Bool) async {
         sending = true
         defer { sending = false }
-        guard let found = await findPC?() else {
+        guard let found = await findPC?(false) else {
             if !marked { offerLater = true }
             return
         }
-        defer { if found.made { found.session.disconnect() } }
-        guard found.session.capabilities.supportsReport else {
+        defer { found.close() }
+        guard found.supportsReport else {
             if !marked { notice = NXSendReport.Outcome.olderCompanion.text }
             return
         }
-        guard let body = await NXReportSource.shared.body() else { return }
+        guard let body = await makeBody() else { return }
         let outcome: NXSendReport.Outcome
-        do { outcome = try await found.session.sendDiagnosticsReport(body) } catch { outcome = .failed(0) }
+        do {
+            outcome = try await found.send(body)
+        } catch {
+            // Build 80 (R1-06): an open pane's connection that gave no answer may have died; one more try over a new
+            // session, the cable first, then the Wi-Fi link. An HTTP answer is never tried again.
+            if found.fromPane, let fresh = await findPC?(true), fresh.supportsReport {
+                defer { fresh.close() }
+                outcome = (try? await fresh.send(body)) ?? .failed(0)
+            } else {
+                outcome = .failed(0)
+            }
+        }
         NXDiagnostics.shared.event("report_sent", item: marked ? 1 : 0, code: outcome == .sent ? 1 : 0)
         if outcome == .sent, marked || NXSendReport.markWaits(defaults) {
             NXSendReport.clearMark(defaults)

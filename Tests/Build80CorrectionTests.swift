@@ -41,6 +41,51 @@ final class Build80CorrectionTests: XCTestCase {
         XCTAssertEqual(Foundation.rename(other.path, url(name).path), 0)
     }
 
+    // MARK: R1-06
+
+    @MainActor
+    func testR106TwoCallsInARowSendOnce() async {
+        let defaults = UserDefaults(suiteName: "B80-r1-06-" + UUID().uuidString)!
+        let sender = NXReportSender(defaults: defaults)
+        var sends = 0
+        sender.makeBody = { Data("{}".utf8) }
+        sender.configure { _ in NXReportTarget(supportsReport: true, fromPane: false, send: { _ in sends += 1; return .sent }) }
+        sender.send(from: .settings)
+        sender.send(from: .settings)
+        XCTAssertTrue(sender.sending)
+        for _ in 0..<50 where sender.sending { try? await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertFalse(sender.sending)
+        XCTAssertEqual(sends, 1)
+    }
+
+    @MainActor
+    func testR106AnOpenPaneWithoutAnAnswerLeadsToOneMoreTry() async {
+        let defaults = UserDefaults(suiteName: "B80-r1-06b-" + UUID().uuidString)!
+        let sender = NXReportSender(defaults: defaults)
+        sender.makeBody = { Data("{}".utf8) }
+        var asked: [Bool] = []
+        var paneSends = 0, freshSends = 0
+        sender.configure { fresh in
+            asked.append(fresh)
+            if fresh { return NXReportTarget(supportsReport: true, fromPane: false, send: { _ in freshSends += 1; return .sent }) }
+            return NXReportTarget(supportsReport: true, fromPane: true, send: { _ in paneSends += 1; throw URLError(.networkConnectionLost) })
+        }
+        await sender.run(marked: false)
+        XCTAssertEqual(asked, [false, true])
+        XCTAssertEqual(paneSends, 1)
+        XCTAssertEqual(freshSends, 1)
+        XCTAssertEqual(sender.notice, NXSendReport.Outcome.sent.text)
+        // An HTTP answer such as 409 leads to no other try.
+        asked = []
+        sender.configure { fresh in
+            asked.append(fresh)
+            return NXReportTarget(supportsReport: true, fromPane: true, send: { _ in .noFolder })
+        }
+        await sender.run(marked: false)
+        XCTAssertEqual(asked, [false])
+        XCTAssertEqual(sender.notice, NXSendReport.Outcome.noFolder.text)
+    }
+
     // MARK: R1-03
 
     func testR103SomeoneElsesLatestReportIsNamedInWords() {

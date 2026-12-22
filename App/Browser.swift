@@ -1028,18 +1028,25 @@ struct ExplorerView: View {
     }
 
     /// Build 80 (NX080-05): the PC for Send report, found as `makeDiagnosticsReport()` finds it: a Companion pane, the
-    /// cable first, else a session made over the cable or the paired Wi-Fi link (`made`: close it afterwards).
-    private func findReportCompanion() async -> (session: WebDAVSession, made: Bool)? {
-        let panes: [Pane] = [first, second] + tabs.entries.map(\.pane)
-        var sessions: [WebDAVSession] = []
-        for pane in panes {
-            if case let .webdav(session, _) = pane.location, session.capabilities.isCompanion { sessions.append(session) }
+    /// cable first, else a session made over the cable or the paired Wi-Fi link (closed afterwards). Build 80 (R1-06):
+    /// `fresh` leaves the panes out, for a second try when an open pane's connection gave no answer.
+    private func findReportCompanion(fresh: Bool) async -> NXReportTarget? {
+        if !fresh {
+            let panes: [Pane] = [first, second] + tabs.entries.map(\.pane)
+            var sessions: [WebDAVSession] = []
+            for pane in panes {
+                if case let .webdav(session, _) = pane.location, session.capabilities.isCompanion { sessions.append(session) }
+            }
+            sessions = sessions.filter { WebDAVSession.isLoopbackHost($0.baseURL.host) }
+                + sessions.filter { !WebDAVSession.isLoopbackHost($0.baseURL.host) }
+            if let session = sessions.first { return NXReportTarget(session: session, fromPane: true, made: false) }
         }
-        sessions = sessions.filter { WebDAVSession.isLoopbackHost($0.baseURL.host) }
-            + sessions.filter { !WebDAVSession.isLoopbackHost($0.baseURL.host) }
-        if let session = sessions.first { return (session, false) }
-        if usbBridge.usbOutboundReady, let made = try? await usbBridge.makeUSBWebDAVSession() { return (made, true) }
-        if usbBridge.wifiOutboundReady, let made = try? await usbBridge.makeWiFiLinkWebDAVSession() { return (made, true) }
+        if usbBridge.usbOutboundReady, let made = try? await usbBridge.makeUSBWebDAVSession() {
+            return NXReportTarget(session: made, fromPane: false, made: true)
+        }
+        if usbBridge.wifiOutboundReady, let made = try? await usbBridge.makeWiFiLinkWebDAVSession() {
+            return NXReportTarget(session: made, fromPane: false, made: true)
+        }
         return nil
     }
 
@@ -1308,7 +1315,7 @@ struct ExplorerView: View {
         }
         // Build 80 (NX080-05): Send report's hooks, in one modifier so that the compiler can still check this body.
         .modifier(SendReportHooks(bridge: usbBridge, scenePhase: scenePhase, makeBody: { await makeReportBody() },
-                                  findPC: { await findReportCompanion() }, share: { shareDiagnosticsReport() }))
+                                  findPC: { await findReportCompanion(fresh: $0) }, share: { shareDiagnosticsReport() }))
         // A Shortcut or Siri asked to open a favorite location: it opens in the pane in front once the panes are ready.
         .onChange(of: panesStarted) { _, _ in openShortcutRequest() }
         .onChange(of: shortcuts.favorite) { _, _ in openShortcutRequest() }
@@ -2128,7 +2135,7 @@ private struct SendReportHooks: ViewModifier {
     @ObservedObject var bridge: USBBridgeService
     let scenePhase: ScenePhase
     let makeBody: @MainActor () async -> Data
-    let findPC: @MainActor () async -> (session: WebDAVSession, made: Bool)?
+    let findPC: @MainActor (Bool) async -> NXReportTarget?
     let share: @MainActor () -> Void
 
     func body(content: Content) -> some View {
