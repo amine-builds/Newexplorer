@@ -370,6 +370,9 @@ final class TransferCenter: ObservableObject {
         fraction = nil
         timing = TransferPhase.preparing.text
         phase = .preparing
+        // Build 80 (NX080-07): set here, before the task runs, because pauseAfterItem() and showProgress() can read it
+        // first. Left at 0 the copy looked very old, and iOS asked about notifications at once.
+        startedAt = ProcessInfo.processInfo.systemUptime
         stoppedBy = nil
         notifyProgress = (0, items.count)
         routeLink = Self.routeLink(origin: origin, destination: destination)
@@ -402,8 +405,7 @@ final class TransferCenter: ObservableObject {
                 let rest = planned[min(self.position, planned.count)...].compactMap { $0 }.reduce(0, +)
                 self.total = max(self.meter.bytes, self.finishedBytes + rest)
             }
-            let startedAt = ProcessInfo.processInfo.systemUptime
-            self.startedAt = startedAt
+            let startedAt = self.startedAt
             let thermalStart = ProcessInfo.processInfo.thermalState.rawValue
             // Build 76 (NX076-01): collects the engine, routes, retries and checks of this transfer.
             let startRoute = Self.timingRoute(origin: origin, destination: destination, link: routeLink())
