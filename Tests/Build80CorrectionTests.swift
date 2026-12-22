@@ -13,7 +13,11 @@ final class Build80CorrectionTests: XCTestCase {
     override func tearDownWithError() throws { try? FileManager.default.removeItem(at: root) }
 
     private func url(_ name: String) -> URL { root.appendingPathComponent(name) }
-    private func write(_ name: String, _ text: String) throws { try Data(text.utf8).write(to: url(name)) }
+    /// Written with a date of whole seconds, which iOS can set back exactly (a fraction of a second it can't).
+    private func write(_ name: String, _ text: String) throws {
+        try Data(text.utf8).write(to: url(name))
+        try setDate(name, Date(timeIntervalSince1970: (Date().timeIntervalSince1970 - 60).rounded(.down)))
+    }
     private func exists(_ name: String) -> Bool { FileManager.default.fileExists(atPath: url(name).path) }
     private func date(_ name: String) throws -> Date {
         try XCTUnwrap(FileManager.default.attributesOfItem(atPath: url(name).path)[.modificationDate] as? Date)
@@ -77,11 +81,12 @@ final class Build80CorrectionTests: XCTestCase {
         for i in 0..<4 { meter.add(piece, now: 1000 + Double(i + 1) * Double(piece) / 2_000_000) }
         let end = 1000 + 4 * Double(piece) / 2_000_000
         NXPieceTimeout.keep(meter, startKey: key, endKey: key, now: end)
-        let next = NXPieceTimeout.seconds(pieceBytes: piece, connections: 2, speed: NXPieceTimeout.last(for: key), attempt: 1)
-        XCTAssertEqual(next, 3 * Double(piece) * 2 / 2_000_000, accuracy: 0.5)
+        // The next copy of 4 MiB pieces over 4 connections: 3 × 4 MiB × 4 ÷ 2 MB/s.
+        let next = NXPieceTimeout.seconds(pieceBytes: piece, connections: 4, speed: NXPieceTimeout.last(for: key), attempt: 1)
+        XCTAssertEqual(next, 3 * Double(piece) * 4 / 2_000_000, accuracy: 0.5)
         XCTAssertEqual(next, 25.2, accuracy: 0.5)
-        XCTAssertEqual(NXPieceTimeout.seconds(pieceBytes: piece, connections: 2, speed: NXPieceTimeout.last(for: wifi), attempt: 1), 12)
-        XCTAssertEqual(NXPieceTimeout.seconds(pieceBytes: piece, connections: 2, speed: NXPieceTimeout.last(for: other), attempt: 1), 12)
+        XCTAssertEqual(NXPieceTimeout.seconds(pieceBytes: piece, connections: 4, speed: NXPieceTimeout.last(for: wifi), attempt: 1), 12)
+        XCTAssertEqual(NXPieceTimeout.seconds(pieceBytes: piece, connections: 4, speed: NXPieceTimeout.last(for: other), attempt: 1), 12)
         // A copy that changed its route keeps nothing.
         let moved = NXPieceTimeout.key(peer: "PC-" + UUID().uuidString, route: "usb")
         NXPieceTimeout.keep(meter, startKey: moved, endKey: NXPieceTimeout.key(peer: "x", route: "wifi"), now: end)
