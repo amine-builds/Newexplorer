@@ -216,7 +216,7 @@ impl Testing {
     /// Checks a Start: a known workload, an iPhone that can be tested on the route asked for, and no
     /// other run. Returns the workload and the target.
     fn check_start(&self, runner: &dyn Runner, workload: &str, route: Route) -> Result<(Spec, Target), String> {
-        let spec = bench::spec(workload).ok_or("Choose a workload.")?;
+        let spec = bench::spec(workload).filter(|s| !bench::optimize_only(s.id)).ok_or("Choose a workload.")?;
         let target = runner.target()?;
         if target.route != route {
             return Err(match route {
@@ -331,66 +331,87 @@ impl Testing {
     }
 
     fn optimize_now(&self, runner: &dyn Runner, id: &str, screen: Spec, target: &Target, current: Profile, stop: &AtomicBool) -> Value {
+        let workload = screen.workload();
         let confirm = bench::confirm_for(&screen);
-        let scope = target.scope(screen.workload());
-        let largest = screen.each.max(confirm.each);
-        let candidates = optimize::candidates(&target.limits, current, largest, screen.files as usize);
-        let mut opt = Optimizer::new(current, candidates);
+        let (small_quick, small_confirm) = bench::optimize_specs(workload, optimize::Sizes::Small);
+        let check = bench::spec("speed_check").expect("the speed check workload");
+        let scope = target.scope(workload);
+        let largest_for = |sizes: optimize::Sizes| {
+            let (q, c) = bench::optimize_specs(workload, sizes);
+            q.each.max(c.each)
+        };
+        // Build 80 (NX080-06 c): the speed is measured first; the candidates for small sizes are kept for a slow link.
+        let normal = optimize::candidates(&target.limits, current, largest_for(optimize::Sizes::Normal), screen.files as usize);
+        let small = optimize::candidates(&target.limits, current, largest_for(optimize::Sizes::Small), small_quick.files as usize);
+        let mut opt = Optimizer::with_speed_check(current, normal, small);
         let base = json!({"at": now_secs(), "kind": "optimize", "initiator": "pc", "direction": "send", "route": target.route.word(),
                           "workload": screen.id, "confirm_workload": confirm.id, "profile": profile_words(&current)});
         let fail = |why: &str| { let mut e = base.clone(); e["result"] = json!("failed"); e["why"] = json!(why); e };
         if bench::resources().1 { return fail("Low available memory on this PC.") }
         let Some(dir) = runner.base() else { return fail("Tests aren't available on this PC.") };
-        let quick = match Payload::make(&dir, self.made(screen), &|| stop.load(Ordering::Relaxed) || bench::resources().1) {
-            Ok(p) => p,
-            Err(why) => return fail(&why),
-        };
-        let mut long: Option<Payload> = None;
+        // The test files of each workload, made the first time a run needs them.
+        let mut payloads: Vec<Payload> = Vec::new();
         self.say(id, "Opening the test folder on the iPhone");
-        let session = match runner.begin(screen.total().max(confirm.total())) {
+        let session = match runner.begin(screen.total().max(confirm.total()).max(small_quick.total()).max(small_confirm.total())) {
             Ok(s) => s,
             Err(why) => return fail(&why),
         };
-        let publish = |opt: &Optimizer| self.lock().optimize = Some(opt.to_json(&target.limits, largest));
+        let publish = |opt: &Optimizer| self.lock().optimize = Some(opt.to_json(&target.limits, largest_for(opt.sizes())));
         publish(&opt);
         let mut failed = None;
+        // Build 80 (NX080-06 d): the real time of the runs so far, against what the measured speed expected for them.
+        let (mut real, mut expected) = (0.0f64, 0.0f64);
         while let Some(step) = opt.next() {
             if stop.load(Ordering::Relaxed) || bench::resources().1 {
                 opt.stop();
                 break;
             }
-            let payload = if step.confirm {
-                if long.is_none() {
-                    self.say(id, "Preparing longer test files");
-                    match Payload::make(&dir, self.made(confirm), &|| stop.load(Ordering::Relaxed) || bench::resources().1) {
-                        Ok(p) => long = Some(p),
-                        Err(why) => {
-                            failed = Some(why);
-                            opt.stop();
-                            break;
-                        }
+            let (quick, long) = bench::optimize_specs(workload, opt.sizes());
+            let spec = if step.measure { check } else if step.confirm { long } else { quick };
+            if !payloads.iter().any(|p| p.spec.id == spec.id) {
+                self.say(id, if step.confirm { "Preparing longer test files" } else { "Preparing test files" });
+                // The speed check's file isn't needed after it.
+                payloads.retain(|p| p.spec.id != check.id);
+                match Payload::make(&dir, self.made(spec), &|| stop.load(Ordering::Relaxed) || bench::resources().1) {
+                    Ok(p) => payloads.push(p),
+                    Err(why) => {
+                        failed = Some(why);
+                        opt.stop();
+                        break;
                     }
                 }
-                long.as_ref().unwrap()
-            } else {
-                &quick
-            };
-            self.say(id, &format!("{} run {}", if step.confirm { "Confirming" } else { "Quick" }, opt.runs() + 1));
+            }
+            let payload = payloads.iter().find(|p| p.spec.id == spec.id).unwrap();
+            let left = opt.runs_left();
+            let minutes = opt.speed().map(|speed| optimize::minutes_left(speed, quick.total(), long.total(), left, real, expected));
+            self.say(id, &optimize::status_line(step, opt.runs() + 1, opt.runs() + left.0 + left.1, &optimize::setting_words(&target.limits, step.profile), minutes));
             let trial = bench::new_id().unwrap_or_default();
             let run = runner.trial(&session, payload, step.profile, &trial, stop);
             if stop.load(Ordering::Relaxed) || bench::resources().1 {
                 opt.stop();
                 break;
             }
+            if let (false, Some(speed)) = (step.measure, opt.speed()) {
+                real += run.secs.max(0.0);
+                expected += optimize::expected_secs(speed, spec.total());
+            }
             opt.record(step, run.outcome);
             publish(&opt);
         }
         runner.end(&session);
-        drop(quick);
-        drop(long);
+        drop(payloads);
         publish(&opt);
+        let (quick, long) = bench::optimize_specs(workload, opt.sizes());
+        crate::nxlog::event("optimize_end", "", json!({
+            "reason": end_word(opt.ending()), "runs": opt.runs(),
+            "speed_kbs": opt.speed().map(|s| (s / 1000.0).round() as u64), "workload": quick.id,
+        }));
         let mut e = base;
         e["runs"] = json!(opt.runs());
+        // The history keeps the workload the run was started with; the sizes the speed asked for are beside it.
+        e["sizes"] = json!(match opt.sizes() { optimize::Sizes::Normal => "normal", optimize::Sizes::Small => "small" });
+        e["used_workloads"] = json!([quick.id, long.id]);
+        e["speed"] = json!(opt.speed().map(|s| s / 1_000_000.0));
         if let Some(why) = failed {
             e["result"] = json!("failed");
             e["why"] = json!(why);
@@ -458,9 +479,21 @@ pub fn testing() -> Arc<Testing> {
     TESTING.get_or_init(|| Arc::new(Testing::in_memory())).clone()
 }
 
+/// Build 80 (NX080-06): how a search ended, in one word for the diagnostic record.
+fn end_word(ending: Option<&Ending>) -> &'static str {
+    match ending {
+        Some(Ending::Recommend { .. }) => "recommend",
+        Some(Ending::Keep(why)) if why == optimize::CURRENT_NO_GOOD => "no_good_run",
+        Some(Ending::Keep(why)) if why.starts_with("This connection is too slow") => "too_slow",
+        Some(Ending::Keep(_)) => "keep",
+        Some(Ending::Failed(_)) => "failed",
+        Some(Ending::Stopped) | None => "stopped",
+    }
+}
+
 /// The workloads the tab offers, with sizes, so the user sees what a run will write before Start.
 pub fn workloads_json() -> Value {
-    Value::Array(bench::SPECS.iter().map(|s| {
+    Value::Array(bench::SPECS.iter().filter(|s| !bench::optimize_only(s.id)).map(|s| {
         let mut v = s.to_json();
         let confirm = (s.stage == Stage::Screen).then(|| bench::confirm_for(s));
         v["confirm"] = json!(confirm.map(|c| c.id));
@@ -583,7 +616,8 @@ mod tests {
         t.start_optimize(r.clone(), "screen_batch", Route::Usb).unwrap();
         wait(&t);
         let v = t.json();
-        assert_eq!((v["last"]["result"].as_str(), v["last"]["runs"].as_u64()), (Some("failed"), Some(1)));
+        // Build 80 (NX080-06 c): the one copy is the speed check, which isn't counted as a run.
+        assert_eq!((v["last"]["result"].as_str(), v["last"]["runs"].as_u64()), (Some("failed"), Some(0)));
         assert!(v["last"]["why"].as_str().unwrap().contains("HTTP 403") && v["recommendation"].is_null());
         assert_eq!(r.trials.lock().unwrap().len(), 2);
         assert_eq!(r.sessions.lock().unwrap().iter().filter(|s| *s == "closed").count(), 2);

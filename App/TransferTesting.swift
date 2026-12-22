@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 // Build 76 (NX076-03, 04, 06): Settings > Testing on the iPhone. It owns the settings of the iPhone's own
 // engines (copies the iPhone starts, to and from the PC). The PC's Testing tab owns the copies the PC
@@ -145,7 +146,13 @@ final class NXPhoneTesting: ObservableObject {
     @Published private(set) var saved = NXTuneStore.shared.saved()
     @Published private(set) var recent: [NXRecentRun] = []
     @Published private(set) var history: [NXBenchRecord] = []
-    @Published private(set) var running = false { didSet { wake.update(active: running) } }
+    @Published private(set) var running = false {
+        didSet {
+            wake.update(active: running)
+            // Build 80 (NX080-06 e): the time iOS gave to remove the test files ends with the run.
+            if !running { endCleanupTime() }
+        }
+    }
     @Published private(set) var runTitle = ""
     @Published private(set) var runDetail = ""
     @Published private(set) var lastResult = ""
@@ -157,6 +164,10 @@ final class NXPhoneTesting: ObservableObject {
     @Published var notice: String?
 
     private var task: Task<Void, Never>?
+    /// Build 80 (NX080-06 e): NewExplorer was left while a test ran; it ends with `leftAppText`.
+    private var leftApp = false
+    private var cleanupTime = UIBackgroundTaskIdentifier.invalid
+    static let leftAppText = "Stopped, because NewExplorer was left. iOS pauses the app then, so the run couldn't count."
     private let historyKey = "nx.benchHistory.v1"
     private let clearedKey = "nx.resultsCleared.v1"
     private let defaults: UserDefaults
@@ -259,13 +270,15 @@ final class NXPhoneTesting: ObservableObject {
         self.place = place
         lastResult = ""
         lastFailed = false
+        leftApp = false
         runTitle = title
         runDetail = detail
         running = true
     }
     private func ended(_ text: String, failed: Bool = false) {
-        lastResult = text
-        lastFailed = failed
+        // Build 80 (NX080-06 e): whatever the stopped run says, it stopped because the app was left.
+        lastResult = leftApp ? Self.leftAppText : text
+        lastFailed = leftApp ? false : failed
     }
 
     // MARK: Runs
@@ -273,6 +286,27 @@ final class NXPhoneTesting: ObservableObject {
     func stop() {
         task?.cancel()
         runDetail = "Stopping and removing the test files…"
+    }
+
+    /// Build 80 (NX080-06 e): NewExplorer went to the background while a test ran. iOS pauses the app then, so the run
+    /// couldn't count: it stops, with time asked from iOS to remove the test files on both sides.
+    func appLeft() {
+        guard running, let task else { return }
+        leftApp = true
+        if cleanupTime == .invalid {
+            cleanupTime = UIApplication.shared.beginBackgroundTask(withName: "NewExplorer test clean-up") { [weak self] in
+                // iOS calls this on the main thread when the time runs out.
+                MainActor.assumeIsolated { self?.endCleanupTime() }
+            }
+        }
+        task.cancel()
+        runDetail = "Stopping and removing the test files…"
+    }
+
+    private func endCleanupTime() {
+        guard cleanupTime != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(cleanupTime)
+        cleanupTime = .invalid
     }
 
     /// Why a run can't start now, or nil.
@@ -372,12 +406,16 @@ final class NXPhoneTesting: ObservableObject {
         guard let target, let scope = target.scope(engine, workload) else { return }
         let limits = target.limits(engine)
         if let fixed = limits.fixedReason { notice = fixed; return }
-        let screenSpec = NXBenchSpec.named(workload == .one ? "screen_one" : "screen_batch")!
-        let confirmSpec = NXBenchSpec.confirm(for: screenSpec)
+        // Build 80 (NX080-06 c): the speed is measured first; from 2 to below 10 MB/s the small sizes are used.
+        let normal = NXBenchSpec.optimizeSpecs(workload, .normal)
+        let small = NXBenchSpec.optimizeSpecs(workload, .small)
+        let speedSpec = NXBenchSpec.named("speed_check")!
         let current = self.current(engine, workload).profile
-        let largest = screenSpec.each
-        let start = NXOptimize.Optimizer(current: current,
-                                         candidates: NXOptimize.candidates(limits, current: current, largest: largest, files: screenSpec.files))
+        let largest = normal.quick.each
+        let start = NXOptimize.Optimizer.withSpeedCheck(
+            current: current,
+            normal: NXOptimize.candidates(limits, current: current, largest: largest, files: normal.quick.files),
+            small: NXOptimize.candidates(limits, current: current, largest: small.quick.each, files: small.quick.files))
         optimizer = start
         optimizeLimits = limits
         optimizeLargest = largest
@@ -388,26 +426,46 @@ final class NXPhoneTesting: ObservableObject {
             guard let self else { return }
             defer { self.running = false; self.task = nil }
             var opt = start
+            var speedCtx: NXBenchContext?
             var screenCtx: NXBenchContext?
             var confirmCtx: NXBenchContext?
+            // Build 80 (NX080-06 d): how long the runs really took against what the measured speed expected.
+            var realSecs = 0.0
+            var expectedSecs = 0.0
             do {
                 while let step = opt.next() {
                     try NXCostProbe.check()
+                    let sizes = opt.sizes == .small ? small : normal
                     let context: NXBenchContext
-                    if step.confirm {
+                    if step.measure {
+                        if speedCtx == nil { speedCtx = try await self.open(target, engine: engine, spec: speedSpec) }
+                        context = speedCtx!
+                    } else if step.confirm {
                         if let open = screenCtx { await self.close(open); screenCtx = nil }
                         if confirmCtx == nil {
                             self.runDetail = "Preparing the confirmation files…"
-                            confirmCtx = try await self.open(target, engine: engine, spec: confirmSpec)
+                            confirmCtx = try await self.open(target, engine: engine, spec: sizes.confirm)
                         }
                         context = confirmCtx!
                     } else {
-                        if screenCtx == nil { screenCtx = try await self.open(target, engine: engine, spec: screenSpec) }
+                        if let open = speedCtx { await self.close(open); speedCtx = nil }
+                        if screenCtx == nil { screenCtx = try await self.open(target, engine: engine, spec: sizes.quick) }
                         context = screenCtx!
                     }
-                    self.runDetail = "Run \(opt.runs + 1) · \(step.confirm ? "confirming" : "quick") · \(step.profile.title)"
+                    let left = opt.runsLeft
+                    let minutes = opt.speed.map {
+                        NXOptimize.minutesLeft(speed: $0, quickBytes: sizes.quick.total, confirmBytes: sizes.confirm.total,
+                                               left: left, realSecs: realSecs, expectedSecs: expectedSecs)
+                    }
+                    self.runDetail = NXOptimize.statusLine(step, run: opt.runs + 1, upTo: opt.runs + left.quick + left.confirm,
+                                                           setting: NXOptimize.settingWords(limits, step.profile), minutes: minutes)
+                    let runStart = ProcessInfo.processInfo.systemUptime
                     let (outcome, _) = await self.trial(context, target: target, profile: step.profile)
                     if Task.isCancelled { break }
+                    if !step.measure, let speed = opt.speed {
+                        realSecs += ProcessInfo.processInfo.systemUptime - runStart
+                        expectedSecs += NXOptimize.expectedSecs(speed: speed, bytes: context.spec.total)
+                    }
                     opt.record(step, outcome)
                     if NXCostProbe.constrained { opt.stop(); break }
                     self.optimizer = opt
@@ -417,6 +475,9 @@ final class NXPhoneTesting: ObservableObject {
             }
             if Task.isCancelled { opt.stop() }
             self.optimizer = opt
+            // Build 80 (NX080-06): how the search ended, as a fixed code, with its runs and the measured speed.
+            NXDiagnostics.shared.event("optimize_end", bytes: Int64(opt.speed ?? 0), item: opt.runs,
+                                       code: Self.endCode(opt.ending, leftApp: self.leftApp))
             switch opt.ending {
             case let .recommend(profile, verdict)?:
                 self.recommendation = (profile, current, scope, peerBuild, verdict.medianGain)
@@ -431,7 +492,7 @@ final class NXPhoneTesting: ObservableObject {
             if let record = Self.optimizeRecord(opt.ending, engine: engine, workload: workload, route: target.route) {
                 self.remember(record)
             }
-            for ctx in [screenCtx, confirmCtx].compactMap({ $0 }) { await self.close(ctx) }
+            for ctx in [speedCtx, screenCtx, confirmCtx].compactMap({ $0 }) { await self.close(ctx) }
             await self.refresh()
         }
     }
@@ -587,11 +648,20 @@ final class NXPhoneTesting: ObservableObject {
         let trialDir = context.local.appendingPathComponent(folder, isDirectory: true)
         // B76-09/13: one meter for the whole trial, so its route waits and first/last byte are known.
         let meter = TransferMeter()
+        // Build 80 (NX080-06 a): a run that can't count ends at once, with the first reason it can't.
+        let leftOut = NXLeftOut()
         // Testing only. A single sustained file can stay inside the transport for minutes.
         let monitor = Task.detached(priority: .utility) {
             while !Task.isCancelled {
+                let facts = NXRunFacts.shared.peek(op)
+                if let why = NXLeftOut.reason(routeChanges: facts.routeChanges, retries: facts.retries,
+                                              pressure: job.pressureCount, waits: meter.byteTimes.waits) {
+                    leftOut.keep(why)
+                    meter.cancel()
+                    return
+                }
                 if NXCostProbe.constrained { meter.cancel(); return }
-                try? await Task.sleep(nanoseconds: 500_000_000)
+                try? await Task.sleep(nanoseconds: 250_000_000)
             }
         }
         defer { monitor.cancel() }
@@ -635,6 +705,8 @@ final class NXPhoneTesting: ObservableObject {
         let peek = NXRunFacts.shared.peek(op)
         if Task.isCancelled {
             outcome = .excluded("Stopped.")
+        } else if let why = leftOut.reason {
+            outcome = .excluded(why)
         } else if meter.isCancelled || NXCostProbe.constrained {
             outcome = .excluded("Stopped for heat or memory pressure.")
         } else if let failure {
@@ -673,7 +745,7 @@ final class NXPhoneTesting: ObservableObject {
         }
         let audited = ProcessInfo.processInfo.systemUptime
         outcome = Self.finalOutcome(outcome, cancelled: Task.isCancelled,
-                                    pressured: meter.isCancelled || NXCostProbe.constrained)
+                                    pressured: leftOut.reason == nil && (meter.isCancelled || NXCostProbe.constrained))
         NXDiagnostics.shared.event("trial_verification", id: op, bytes: checkedBytes, total: NXCostProbe.peakBytes,
                                    item: n, code: thermalEnd, elapsed: audited - ended)
         if let action, outcome.score != nil {
@@ -699,6 +771,20 @@ final class NXPhoneTesting: ObservableObject {
             bytes: checkedBytes, waits: times.waits, thermalStart: thermalStart,
             thermalEnd: thermalEnd, facts: facts), id: op)
         return (outcome, secs)
+    }
+
+    /// Build 80 (NX080-06): the `optimize_end` record's code. 1 recommend, 2 keep, 3 too slow, 4 the current setting
+    /// had no good run, 5 failed, 6 stopped, 7 NewExplorer was left, 0 never started.
+    nonisolated static func endCode(_ ending: NXOptimize.Ending?, leftApp: Bool) -> Int {
+        switch ending {
+        case .recommend?: return 1
+        case let .keep(why)?:
+            if why == NXOptimize.currentNoGood { return 4 }
+            return why.hasPrefix("This connection is too slow for the test") ? 3 : 2
+        case .failed?: return 5
+        case .stopped?: return leftApp ? 7 : 6
+        case nil: return 0
+        }
     }
 
     /// iOS `ProcessInfo.ThermalState.serious`: the iPhone slows itself down from here (B76-09).
@@ -910,7 +996,7 @@ struct NXTestingView: View {
 
     // MARK: Benchmarks
 
-    private var spec: NXBenchSpec { NXBenchSpec.named(benchSpec) ?? NXBenchSpec.all[0] }
+    private var spec: NXBenchSpec { NXBenchSpec.offered.first { $0.id == benchSpec } ?? NXBenchSpec.offered[0] }
 
     private var benchmarkSection: some View {
         Section {
@@ -918,7 +1004,7 @@ struct NXTestingView: View {
                 ForEach(NXTuneEngine.allCases, id: \.self) { Text($0.title).tag($0) }
             }
             Picker("Test files", selection: $benchSpec) {
-                ForEach(NXBenchSpec.all) { Text($0.title).tag($0.id) }
+                ForEach(NXBenchSpec.offered) { Text($0.title).tag($0.id) }
             }
             LabeledContent("Data each run", value: NXBench.bytesText(spec.total))
             LabeledContent("Free space needed", value: "\(NXBench.bytesText(spec.total + NXBench.keepFree)) on the iPhone, \(NXBench.bytesText(spec.total)) on the PC")

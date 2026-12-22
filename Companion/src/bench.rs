@@ -131,7 +131,33 @@ pub const SPECS: &[Spec] = &[
     Spec { id: "capacity_batch", title: "Capacity · 8 files of 64 MiB", stage: Stage::Full, files: 8, each: 64 * MIB, folders: 2 },
     Spec { id: "full_one", title: "Full · one 4 GB file", stage: Stage::Full, files: 1, each: 4 * GIB, folders: 0 },
     Spec { id: "full_small", title: "Full · 500 files of 128 KB in 10 folders", stage: Stage::Full, files: 500, each: 128 * KIB, folders: 10 },
+    // Build 80 (NX080-06 c): Auto optimize's own sizes, never offered for single tests. The speed check, then the
+    // quick and confirmation runs for a link from 2 to below 10 MB/s.
+    Spec { id: "speed_check", title: "Speed check · one 16 MB file", stage: Stage::Screen, files: 1, each: 16 * MIB, folders: 0 },
+    Spec { id: "small_one", title: "Quick, slow link · one 32 MB file", stage: Stage::Screen, files: 1, each: 32 * MIB, folders: 0 },
+    Spec { id: "small_batch", title: "Quick, slow link · 8 files of 4 MB", stage: Stage::Screen, files: 8, each: 4 * MIB, folders: 2 },
+    Spec { id: "small_confirm_one", title: "Confirm, slow link · one 64 MB file", stage: Stage::Confirm, files: 1, each: 64 * MIB, folders: 0 },
+    Spec { id: "small_confirm_batch", title: "Confirm, slow link · 16 files of 4 MB", stage: Stage::Confirm, files: 16, each: 4 * MIB, folders: 2 },
 ];
+
+/// Build 80 (NX080-06 c): the workloads only Auto optimize uses; the tab doesn't offer them for single tests.
+pub fn optimize_only(id: &str) -> bool {
+    id == "speed_check" || id.starts_with("small_")
+}
+
+/// Build 80 (NX080-06 c): the quick and confirmation workloads of Auto optimize for one file or a batch, in the sizes
+/// that the measured speed asks for.
+pub fn optimize_specs(workload: crate::tuning::Workload, sizes: crate::optimize::Sizes) -> (Spec, Spec) {
+    use crate::optimize::Sizes;
+    use crate::tuning::Workload;
+    let ids = match (workload, sizes) {
+        (Workload::One, Sizes::Normal) => ("screen_one", "confirm_one"),
+        (Workload::Batch, Sizes::Normal) => ("screen_batch", "confirm_batch"),
+        (Workload::One, Sizes::Small) => ("small_one", "small_confirm_one"),
+        (Workload::Batch, Sizes::Small) => ("small_batch", "small_confirm_batch"),
+    };
+    (spec(ids.0).unwrap(), spec(ids.1).unwrap())
+}
 
 pub fn spec(id: &str) -> Option<Spec> {
     SPECS.iter().copied().find(|s| s.id == id)
@@ -841,10 +867,26 @@ mod tests {
         assert_eq!(full_small.top_items().len(), 10);
         assert_eq!(spec("screen_one").unwrap().top_items(), vec!["f0000.bin".to_string()]);
         assert_eq!(confirm_for(&spec("screen_batch").unwrap()).id, "confirm_batch");
-        // Every batch that can choose a piece size has files of at least two 4 MiB pieces.
-        for s in SPECS.iter().filter(|s| s.stage != Stage::Full && s.files > 1) {
+        // Every batch that can choose a piece size has files of at least two 4 MiB pieces. Build 80: the slow-link
+        // batches of Auto optimize keep their files small on purpose (NX080-06 c).
+        for s in SPECS.iter().filter(|s| s.stage != Stage::Full && s.files > 1 && !optimize_only(s.id)) {
             assert!(s.each >= 8 * MIB, "{}", s.id);
         }
+        // Build 80 (NX080-06 c): the speed check and the small sizes, as planned, and only for Auto optimize.
+        let size = |id: &str| { let s = spec(id).unwrap(); (s.files, s.each, s.folders) };
+        assert_eq!(size("speed_check"), (1, 16 * MIB, 0));
+        assert_eq!(size("small_one"), (1, 32 * MIB, 0));
+        assert_eq!(size("small_batch"), (8, 4 * MIB, 2));
+        assert_eq!(size("small_confirm_one"), (1, 64 * MIB, 0));
+        assert_eq!(size("small_confirm_batch"), (16, 4 * MIB, 2));
+        for id in ["speed_check", "small_one", "small_batch", "small_confirm_one", "small_confirm_batch"] {
+            assert!(optimize_only(id) && crate::usb_bridge::workload_word_for_tests(id) == id, "{id}");
+        }
+        for s in SPECS.iter().filter(|s| !optimize_only(s.id)) {
+            assert!(!s.id.starts_with("small_"));
+        }
+        assert_eq!(optimize_specs(crate::tuning::Workload::Batch, crate::optimize::Sizes::Small).1.id, "small_confirm_batch");
+        assert_eq!(optimize_specs(crate::tuning::Workload::One, crate::optimize::Sizes::Normal).0.id, "screen_one");
     }
 
     #[test]

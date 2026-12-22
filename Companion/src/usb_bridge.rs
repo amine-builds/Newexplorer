@@ -296,6 +296,11 @@ fn workload_word(w: &str) -> &str {
     if ok { w } else { "?" }
 }
 
+#[cfg(test)]
+pub(crate) fn workload_word_for_tests(w: &str) -> &str {
+    workload_word(w)
+}
+
 impl PhaseClock {
     pub(crate) fn new() -> Self { Self::starting(Instant::now()) }
     fn starting(start: Instant) -> Self {
@@ -4581,6 +4586,30 @@ pub(crate) struct SendOptions {
     pub pinned: bool,
     /// Where a trial's numbers go when the job ends.
     pub report: Option<std::sync::mpsc::Sender<TrialReport>>,
+    /// Build 80 (NX080-06 a): a test run's first reason not to count, set by the sender as soon as it happens; the
+    /// run then stops at once instead of copying the rest for nothing.
+    pub left_out: Option<LeftOut>,
+}
+
+pub(crate) type LeftOut = Arc<Mutex<Option<&'static str>>>;
+
+pub(crate) const RUN_ROUTE_CHANGED: &str = "The connection changed during the run.";
+pub(crate) const RUN_RESENT: &str = "Some pieces had to be sent again.";
+pub(crate) const RUN_PAUSED: &str = "The connection paused during the run.";
+pub(crate) const RUN_MEMORY: &str = "It waited for memory.";
+
+/// Keeps the first reason only.
+fn leave_out(slot: &Option<LeftOut>, why: &'static str) {
+    if let Some(slot) = slot {
+        let mut first = slot.lock().unwrap_or_else(|p| p.into_inner());
+        if first.is_none() {
+            *first = Some(why);
+        }
+    }
+}
+
+fn left_out_reason(slot: &Option<LeftOut>) -> Option<&'static str> {
+    slot.as_ref().and_then(|s| *s.lock().unwrap_or_else(|p| p.into_inner()))
 }
 
 /// Build 76 (NX076-04): how a trial's copy went, from the job's own timing.
@@ -4770,7 +4799,16 @@ fn spawn_send_to_iphone(
                 };
                 let Some((params, check_params)) = target else { continue };
                 if in_pieces {
-                    let cancelled = || job.cancelled() || cfg.phone_tunnels.key_withdrawn(&pin) || (options.pinned && router.switches() > 0);
+                    let cancelled = || {
+                        // Build 80 (NX080-06 a): a test run that can no longer count stops here.
+                        if options.left_out.is_some() {
+                            if router.switches() > 0 { leave_out(&options.left_out, RUN_ROUTE_CHANGED); }
+                            if router.waits.load(Ordering::Relaxed) > 0 { leave_out(&options.left_out, RUN_PAUSED); }
+                            if pressure.load(Ordering::Relaxed) > 0 { leave_out(&options.left_out, RUN_MEMORY); }
+                        }
+                        job.cancelled() || cfg.phone_tunnels.key_withdrawn(&pin) || (options.pinned && router.switches() > 0)
+                            || left_out_reason(&options.left_out).is_some()
+                    };
                     let item_bytes = AtomicU64::new(0);
                     let took = |n: u64| {
                         let mut c = clock.lock().unwrap_or_else(|p| p.into_inner());
@@ -4782,7 +4820,11 @@ fn spawn_send_to_iphone(
                         !job.cancelled()
                     };
                     let resends = std::cell::Cell::new(0u32);
-                    let mut resent = |n: u64| { resends.set(resends.get() + 1); clock.lock().unwrap_or_else(|p| p.into_inner()).retried(n) };
+                    let mut resent = |n: u64| {
+                        resends.set(resends.get() + 1);
+                        leave_out(&options.left_out, RUN_RESENT);
+                        clock.lock().unwrap_or_else(|p| p.into_inner()).retried(n)
+                    };
                     let progress_query = format!("&job={upload_job}&index={}&count={count}", i + 1);
                     // Build 76 (NX076-05): the piece size is chosen when the file starts and kept for it.
                     let piece = adapt.as_ref().map(|a| a.current()).unwrap_or(snap.chunk);
@@ -5085,15 +5127,16 @@ impl crate::testing::Runner for LiveRunner {
         let Some((folder, scope)) = trial_folder(&made) else { return left_out("The iPhone's answer could not be read.") };
         let remove = || { let _ = self.call("DELETE", &format!("/_nx_usb/bench/{session}/trial?folder={}", encode_query_component(&folder))); };
         let (tx, rx) = std::sync::mpsc::channel();
+        let slot: LeftOut = Arc::new(Mutex::new(None));
         let options = SendOptions { tuning: Some(profile), trial: Some(trial.to_string()), workload: Some(payload.spec.id),
-                                    pinned: true, report: Some(tx) };
+                                    pinned: true, report: Some(tx), left_out: Some(slot.clone()) };
         let job = spawn_send_to_iphone(link, format!("nx_bench_{session}"), folder.clone(), scope, payload.items(), &self.cfg, &self.status, self.pin.clone(), &self.jobs, options);
         let report = loop {
             match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(r) => break Some(r),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if crate::bench::resources().1 { stop.store(true, Ordering::Relaxed); }
-                    if stop.load(Ordering::Relaxed) {
+                    if stop.load(Ordering::Relaxed) || left_out_reason(&Some(slot.clone())).is_some() {
                         self.jobs.control(&job, "cancel");
                     }
                 }
@@ -5106,6 +5149,13 @@ impl crate::testing::Runner for LiveRunner {
             return left_out("The copy didn't report how it went.");
         };
         let secs = r.total_ms as f64 / 1000.0;
+        // Build 80 (NX080-06 a): left out the moment it couldn't count, with that reason; its folder goes.
+        if let Some(why) = left_out_reason(&Some(slot.clone())) {
+            if r.refused.is_none() || r.outcome == "done" {
+                remove();
+                return crate::testing::TrialRun { outcome: Outcome::Excluded(why.into()), bytes: r.kept, secs, audited: None };
+            }
+        }
         if r.outcome != "done" {
             remove();
             let outcome = trial_unfinished(stop.load(Ordering::Relaxed), &r);
@@ -5136,13 +5186,13 @@ impl crate::testing::Runner for LiveRunner {
         } else if stop.load(Ordering::Relaxed) {
             Outcome::Excluded("Stopped.".into())
         } else if r.switches > 0 {
-            Outcome::Excluded("The connection changed during the run.".into())
+            Outcome::Excluded(RUN_ROUTE_CHANGED.into())
         } else if r.retries > 0 {
-            Outcome::Excluded("Some pieces had to be sent again.".into())
+            Outcome::Excluded(RUN_RESENT.into())
         } else if r.pressure > 0 {
-            Outcome::Excluded("It waited for memory.".into())
+            Outcome::Excluded(RUN_MEMORY.into())
         } else if r.waits > 0 {
-            Outcome::Excluded("The connection paused during the run.".into())
+            Outcome::Excluded(RUN_PAUSED.into())
         } else {
             Outcome::Done { bytes: verdict.bytes, secs, adapted: r.adapt_changes > 0 }
         };
@@ -8076,5 +8126,21 @@ mod tests {
     fn b75_transport_token_is_a_closed_word() {
         assert_eq!(transport_token(IphoneLink::Wifi), "wifi");
         assert_eq!(transport_token(IphoneLink::Usb(1)), "usb");
+    }
+
+    /// Build 80 (NX080-06 a): the first reason a run can't count is kept, in the same words as the iPhone's.
+    #[test]
+    fn b80_a_run_keeps_its_first_reason() {
+        let slot: Option<LeftOut> = Some(Arc::new(Mutex::new(None)));
+        assert_eq!(left_out_reason(&slot), None);
+        leave_out(&slot, RUN_RESENT);
+        leave_out(&slot, RUN_PAUSED);
+        assert_eq!(left_out_reason(&slot), Some(RUN_RESENT));
+        leave_out(&None, RUN_MEMORY);
+        assert_eq!(left_out_reason(&None), None);
+        let phone = include_str!("../../App/TransferBench.swift");
+        for words in [RUN_ROUTE_CHANGED, RUN_RESENT, RUN_PAUSED, RUN_MEMORY] {
+            assert!(phone.contains(&format!("\"{words}\"")), "{words}");
+        }
     }
 }

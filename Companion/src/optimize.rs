@@ -153,6 +153,86 @@ impl Verdict {
     }
 }
 
+// Build 80 (NX080-06): a search ends as soon as it can't succeed, and its runs fit the measured speed. The iPhone
+// (TransferBench.swift) decides the same way with the same words; a test compares them.
+
+/// The current setting was left out twice in the quick runs (or in the speed check): nothing can be compared.
+pub const CURRENT_NO_GOOD: &str = "The current setting had no good run in two tries, so nothing could be compared. Your settings are unchanged.";
+/// Below this (bytes per second) the search ends at once; below `SMALL_BELOW` it uses small sizes. MB is 1,000,000 bytes.
+pub const TOO_SLOW_BELOW: f64 = 2_000_000.0;
+pub const SMALL_BELOW: f64 = 10_000_000.0;
+/// Each run's own start and end, on top of its bytes, in the time left.
+pub const SECONDS_PER_RUN: f64 = 2.0;
+
+pub fn too_slow(bytes_per_sec: f64) -> String {
+    format!("This connection is too slow for the test ({:.1} MB/s), and these settings can't make it faster. Use the USB cable or better Wi-Fi.", bytes_per_sec / 1_000_000.0)
+}
+
+/// The sizes of the quick and confirmation runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sizes {
+    /// Today's: 1 × 128 MiB or 16 × 16 MiB, then 1 × 512 MiB or 32 × 16 MiB.
+    Normal,
+    /// From 2 to below 10 MB/s: 1 × 32 MiB or 8 × 4 MiB, then 1 × 64 MiB or 16 × 4 MiB.
+    Small,
+}
+
+/// What the measured speed means: `None` too slow for the test.
+pub fn sizes_for(bytes_per_sec: f64) -> Option<Sizes> {
+    if bytes_per_sec < TOO_SLOW_BELOW {
+        None
+    } else if bytes_per_sec < SMALL_BELOW {
+        Some(Sizes::Small)
+    } else {
+        Some(Sizes::Normal)
+    }
+}
+
+/// Whole minutes left, rounded up: the runs still possible at the measured speed plus 2 s each, corrected by how long
+/// the runs so far really took against what was expected for them.
+pub fn minutes_left(bytes_per_sec: f64, quick_bytes: u64, confirm_bytes: u64, left: (u32, u32), real_secs: f64, expected_secs: f64) -> u32 {
+    if bytes_per_sec <= 0.0 || left == (0, 0) {
+        return 0;
+    }
+    let bytes = quick_bytes as f64 * left.0 as f64 + confirm_bytes as f64 * left.1 as f64;
+    let secs = bytes / bytes_per_sec + SECONDS_PER_RUN * (left.0 + left.1) as f64;
+    let factor = if real_secs > 0.0 && expected_secs > 0.0 { real_secs / expected_secs } else { 1.0 };
+    (secs * factor / 60.0).ceil().max(0.0) as u32
+}
+
+/// The time one run of `bytes` is expected to take at the measured speed.
+pub fn expected_secs(bytes_per_sec: f64, bytes: u64) -> f64 {
+    if bytes_per_sec <= 0.0 { 0.0 } else { bytes as f64 / bytes_per_sec + SECONDS_PER_RUN }
+}
+
+/// The piece size and connections of a setting, as the status line says them: "2 MB × 4", "adaptive × 4".
+pub fn setting_words(limits: &Limits, profile: Profile) -> String {
+    let workers = match profile.workers {
+        WorkerChoice::Default => limits.default_workers,
+        WorkerChoice::Fixed(w) => w,
+    };
+    let piece = match profile.chunk {
+        ChunkChoice::Adaptive => return format!("adaptive × {workers}"),
+        ChunkChoice::Default => limits.default_chunk,
+        ChunkChoice::Fixed(c) => c,
+    };
+    let mib = crate::tuning::MIB;
+    let size = if piece >= mib && piece % mib == 0 { format!("{} MB", piece / mib) } else { format!("{} KB", piece / 1024) };
+    format!("{size} × {workers}")
+}
+
+/// "Run 3 of up to 15 · quick · 2 MB × 4 · about 6 min left". The speed check is no run.
+pub fn status_line(step: Step, run: u32, up_to: u32, setting: &str, minutes: Option<u32>) -> String {
+    let left = match minutes {
+        Some(m) if m > 0 => format!(" · about {m} min left"),
+        _ => String::new(),
+    };
+    if step.measure {
+        return format!("Measuring the speed · 16 MB · {setting}{left}");
+    }
+    format!("Run {run} of up to {up_to} · {} · {setting}{left}", if step.confirm { "confirming" } else { "quick" })
+}
+
 pub const UNSTABLE: &str = "Unstable: runs of this setting had to be left out, so it isn't recommended.";
 pub const NEVER_ADAPTED: &str = "Adaptive never changed the piece size in these runs, so it isn't recommended.";
 pub const NO_TIME: &str = "No time was measured for this run.";
@@ -162,6 +242,8 @@ pub const NO_TIME: &str = "No time was measured for this run.";
 pub struct Step {
     pub profile: Profile,
     pub confirm: bool,
+    /// Build 80 (NX080-06 c): the speed check before the quick runs, with the current setting.
+    pub measure: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -228,6 +310,11 @@ pub struct Optimizer {
     confirming: bool,
     ending: Option<Ending>,
     runs: u32,
+    /// Build 80 (NX080-06 c): the speed check is still to come, with the candidates for small sizes.
+    measuring: Option<Vec<Profile>>,
+    measure_tries: u32,
+    speed: Option<f64>,
+    sizes: Sizes,
 }
 
 /// How many runs it may take, at least and at most, for the preview before Start (B76-09: the most it
@@ -245,11 +332,51 @@ impl Optimizer {
         if !screen.iter().any(|s| s.profile == current) {
             screen.insert(0, Screened { profile: current, tries: 0, score: None, excluded: Vec::new(), adapted: false });
         }
-        Optimizer { current, screen, finals: Vec::new(), confirming: false, ending: None, runs: 0 }
+        Optimizer { current, screen, finals: Vec::new(), confirming: false, ending: None, runs: 0, measuring: None, measure_tries: 0, speed: None, sizes: Sizes::Normal }
+    }
+
+    /// Build 80 (NX080-06 c): measures the speed first with one 16 MiB copy of the current setting (twice at most),
+    /// then runs with `normal` or, from 2 to below 10 MB/s, with `small`, the candidates for the small sizes.
+    pub fn with_speed_check(current: Profile, normal: Vec<Profile>, small: Vec<Profile>) -> Optimizer {
+        let mut opt = Optimizer::new(current, normal);
+        opt.measuring = Some(small);
+        opt
     }
 
     pub fn runs(&self) -> u32 {
         self.runs
+    }
+
+    /// The measured speed in bytes per second, once the speed check is done.
+    pub fn speed(&self) -> Option<f64> {
+        self.speed
+    }
+
+    pub fn sizes(&self) -> Sizes {
+        self.sizes
+    }
+
+    /// The most runs still possible: (quick, confirming). Zero once it has ended.
+    pub fn runs_left(&self) -> (u32, u32) {
+        if self.ending.is_some() {
+            return (0, 0);
+        }
+        let per_finalist = 2 * MAX_PAIRS as u32 + 2 * MAX_MISSES;
+        if !self.confirming {
+            let quick: u32 = self.screen.iter().filter(|s| s.score.is_none()).map(|s| match s.tries {
+                0 => 2,
+                1 if !s.excluded.is_empty() => 1,
+                _ => 0,
+            }).sum();
+            let finalists = FINALISTS.min(self.screen.len().saturating_sub(1)) as u32;
+            return (quick, finalists * per_finalist);
+        }
+        let confirm = self.finals.iter().filter(|f| f.verdict.is_none()).map(|f| {
+            let whole = 2 * MAX_PAIRS.saturating_sub(f.pairs.len()) as u32;
+            let misses = 2 * MAX_MISSES.saturating_sub(f.misses());
+            (whole + misses).saturating_sub(f.half.is_some() as u32)
+        }).sum();
+        (0, confirm)
     }
 
     fn baseline_score(&self) -> Option<f64> {
@@ -277,9 +404,12 @@ impl Optimizer {
         if self.ending.is_some() {
             return None;
         }
+        if self.measuring.is_some() {
+            return Some(Step { profile: self.current, confirm: false, measure: true });
+        }
         if !self.confirming {
             if let Some(s) = self.screen.iter().find(|s| s.score.is_none() && s.tries < 2 && (s.tries == 0 || !s.excluded.is_empty())) {
-                return Some(Step { profile: s.profile, confirm: false });
+                return Some(Step { profile: s.profile, confirm: false, measure: false });
             }
             self.start_confirming();
             if self.ending.is_some() {
@@ -297,7 +427,7 @@ impl Optimizer {
                 None => current_first,
                 Some((ran_current, _)) => !ran_current,
             };
-            return Some(Step { profile: if current_now { self.current } else { f.profile }, confirm: true });
+            return Some(Step { profile: if current_now { self.current } else { f.profile }, confirm: true, measure: false });
         }
         self.finish();
         None
@@ -305,6 +435,10 @@ impl Optimizer {
 
     /// The outcome of the run [`Optimizer::next`] gave.
     pub fn record(&mut self, step: Step, outcome: Outcome) {
+        if step.measure {
+            self.record_speed(outcome);
+            return;
+        }
         self.runs += 1;
         // A finished run with no measured time can't be scored: left out, with its reason.
         let outcome = match outcome {
@@ -322,6 +456,7 @@ impl Optimizer {
             return;
         }
         if !step.confirm {
+            let current = self.current;
             if let Some(s) = self.screen.iter_mut().find(|s| s.profile == step.profile && s.score.is_none()) {
                 s.tries += 1;
                 match &outcome {
@@ -330,6 +465,10 @@ impl Optimizer {
                         s.score = o.score();
                         s.adapted |= adapted;
                     }
+                }
+                // Build 80 (NX080-06 b): the current setting left out twice can't be compared with anything.
+                if s.profile == current && s.score.is_none() && s.tries >= 2 {
+                    self.ending = Some(Ending::Keep(CURRENT_NO_GOOD.into()));
                 }
             }
             return;
@@ -377,6 +516,46 @@ impl Optimizer {
         }
     }
 
+    /// The speed check's outcome. A good one sets the sizes, or ends the search below 2 MB/s; a second left-out one
+    /// ends it under rule b. A failed check of the file or a refusal ends it as in any run.
+    fn record_speed(&mut self, outcome: Outcome) {
+        self.measure_tries += 1;
+        match outcome {
+            Outcome::IntegrityFailed => {
+                self.ending = Some(Ending::Failed("A copied test file didn't match, so nothing is recommended. Your settings are unchanged.".into()));
+            }
+            Outcome::Refused(why) => {
+                self.ending = Some(Ending::Failed(format!("{why} Nothing is recommended. Your settings are unchanged.")));
+            }
+            o => match o.score() {
+                Some(speed) => {
+                    let small = self.measuring.take().unwrap_or_default();
+                    self.speed = Some(speed);
+                    match sizes_for(speed) {
+                        None => self.ending = Some(Ending::Keep(too_slow(speed))),
+                        Some(Sizes::Small) => {
+                            self.sizes = Sizes::Small;
+                            if !small.is_empty() {
+                                let current = self.current;
+                                let mut screen: Vec<Screened> = small.into_iter().map(|profile| Screened { profile, tries: 0, score: None, excluded: Vec::new(), adapted: false }).collect();
+                                if !screen.iter().any(|s| s.profile == current) {
+                                    screen.insert(0, Screened { profile: current, tries: 0, score: None, excluded: Vec::new(), adapted: false });
+                                }
+                                self.screen = screen;
+                            }
+                        }
+                        Some(Sizes::Normal) => {}
+                    }
+                }
+                None if self.measure_tries >= 2 => {
+                    self.measuring = None;
+                    self.ending = Some(Ending::Keep(CURRENT_NO_GOOD.into()));
+                }
+                None => {}
+            },
+        }
+    }
+
     fn finish(&mut self) {
         let best = self.finals.iter()
             .filter_map(|f| f.verdict.as_ref().filter(|v| v.recommend).map(|v| (f.profile, v.clone())))
@@ -419,7 +598,8 @@ impl Optimizer {
             Some(Ending::Failed(why)) => json!({"state": "failed", "why": why}),
             Some(Ending::Stopped) => json!({"state": "stopped"}),
         };
-        json!({"current": self.current.to_json(), "screen": screen, "finalists": finals, "ending": ending, "runs": self.runs})
+        json!({"current": self.current.to_json(), "screen": screen, "finalists": finals, "ending": ending, "runs": self.runs,
+               "speed": self.speed, "sizes": match self.sizes { Sizes::Normal => "normal", Sizes::Small => "small" }})
     }
 }
 
@@ -681,6 +861,122 @@ mod tests {
         assert!(v["screen"][1]["score"].as_f64().is_some());
         if let Ok(path) = std::env::var("NX_WRITE_OPTIMIZE_SAMPLE") {
             std::fs::write(path, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+        }
+    }
+
+    // MARK: Build 80 (NX080-06)
+
+    fn left_out() -> Outcome {
+        Outcome::Excluded("Some pieces had to be sent again.".into())
+    }
+
+    /// b: two left-out runs of the current setting end the search after 2 runs; one left out and one good carry on.
+    #[test]
+    fn b80_two_left_out_runs_of_the_current_setting_end_it() {
+        let l = v2();
+        let mut opt = Optimizer::new(Profile::DEFAULT, candidates(&l, Profile::DEFAULT, 16 * MIB, 16));
+        let n = drive(&mut opt, &|p, _| if p == Profile::DEFAULT { left_out() } else { done(40.0) });
+        assert_eq!((n, opt.runs()), (2, 2));
+        assert_eq!(opt.ending(), Some(&Ending::Keep(CURRENT_NO_GOOD.into())));
+        assert_eq!(opt.runs_left(), (0, 0));
+        let mut opt = Optimizer::new(Profile::DEFAULT, candidates(&l, Profile::DEFAULT, 16 * MIB, 16));
+        let n = drive(&mut opt, &|p, n| if p == Profile::DEFAULT && n == 1 { left_out() } else { done(40.0) });
+        assert!(n > 2, "one left out and one good carry on");
+        assert_ne!(opt.ending(), Some(&Ending::Keep(CURRENT_NO_GOOD.into())));
+    }
+
+    /// c: the speed check comes first, isn't a run, and sets the sizes; the edges of the three ranges.
+    #[test]
+    fn b80_the_speed_check_picks_the_sizes() {
+        assert_eq!(sizes_for(1_999_999.0), None);
+        assert_eq!(sizes_for(2_000_000.0), Some(Sizes::Small));
+        assert_eq!(sizes_for(9_999_999.0), Some(Sizes::Small));
+        assert_eq!(sizes_for(10_000_000.0), Some(Sizes::Normal));
+        let l = v2();
+        let normal = candidates(&l, Profile::DEFAULT, 16 * MIB, 16);
+        let small = candidates(&l, Profile::DEFAULT, 4 * MIB, 8);
+        assert!(small.len() < normal.len(), "4 MiB files leave fewer settings to tell apart");
+        let at = |mb_s: f64| Outcome::Done { bytes: 16 * MIB, secs: 16.0 * MIB as f64 / (mb_s * 1_000_000.0), adapted: false };
+        // Too slow: it ends after the check, with the speed in the words.
+        let mut opt = Optimizer::with_speed_check(Profile::DEFAULT, normal.clone(), small.clone());
+        let first = opt.next().unwrap();
+        assert!(first.measure && first.profile == Profile::DEFAULT && !first.confirm);
+        opt.record(first, at(0.8));
+        assert_eq!(opt.next(), None);
+        assert_eq!(opt.runs(), 0, "the speed check isn't a run");
+        assert_eq!(opt.ending(), Some(&Ending::Keep(too_slow(800_000.0))));
+        assert_eq!(too_slow(800_000.0), "This connection is too slow for the test (0.8 MB/s), and these settings can't make it faster. Use the USB cable or better Wi-Fi.");
+        // Small: the small candidates are screened.
+        let mut opt = Optimizer::with_speed_check(Profile::DEFAULT, normal.clone(), small.clone());
+        let check = opt.next().unwrap();
+        opt.record(check, at(5.0));
+        assert_eq!(opt.sizes(), Sizes::Small);
+        assert_eq!(opt.runs_left().0 as usize, 2 * small.len());
+        assert!(!opt.next().unwrap().measure);
+        // Normal: today's sizes and candidates.
+        let mut opt = Optimizer::with_speed_check(Profile::DEFAULT, normal.clone(), small.clone());
+        let check = opt.next().unwrap();
+        opt.record(check, at(50.0));
+        assert_eq!(opt.sizes(), Sizes::Normal);
+        assert_eq!(opt.runs_left().0 as usize, 2 * normal.len());
+        // A left-out check is tried once more; twice left out ends it under rule b, with no run made.
+        let mut opt = Optimizer::with_speed_check(Profile::DEFAULT, normal.clone(), small);
+        for _ in 0..2 {
+            let check = opt.next().unwrap();
+            assert!(check.measure);
+            opt.record(check, left_out());
+        }
+        assert_eq!((opt.next(), opt.runs()), (None, 0));
+        assert_eq!(opt.ending(), Some(&Ending::Keep(CURRENT_NO_GOOD.into())));
+    }
+
+    /// d: the time left falls to zero over a search of equal runs, and the status line says what runs.
+    #[test]
+    fn b80_the_time_left_falls_to_zero() {
+        let l = v2();
+        let normal = candidates(&l, Profile::DEFAULT, 16 * MIB, 16);
+        let mut opt = Optimizer::with_speed_check(Profile::DEFAULT, normal.clone(), normal);
+        let (quick, long) = (256 * MIB, 512 * MIB);
+        let speed = 40_000_000.0;
+        let (mut real, mut expected, mut last) = (0.0, 0.0, u32::MAX);
+        let mut lines = Vec::new();
+        while let Some(step) = opt.next() {
+            let left = opt.runs_left();
+            let minutes = opt.speed().map(|s| minutes_left(s, quick, long, left, real, expected));
+            lines.push(status_line(step, opt.runs() + 1, opt.runs() + left.0 + left.1, &setting_words(&l, step.profile), minutes));
+            if let Some(m) = minutes {
+                assert!(m <= last, "{m} after {last}");
+                last = m;
+            }
+            let bytes = if step.measure { 16 * MIB } else if step.confirm { long } else { quick };
+            if !step.measure {
+                real += bytes as f64 / speed + 2.0;
+                expected += expected_secs(speed, bytes);
+            }
+            opt.record(step, Outcome::Done { bytes, secs: bytes as f64 / speed, adapted: false });
+        }
+        assert_eq!(opt.runs_left(), (0, 0));
+        assert_eq!(minutes_left(speed, quick, long, opt.runs_left(), real, expected), 0);
+        assert!(matches!(opt.ending(), Some(Ending::Keep(_))), "equal runs: nothing is faster");
+        assert_eq!(lines[0], "Measuring the speed · 16 MB · 4 MB × 4");
+        assert!(lines[1].starts_with("Run 1 of up to ") && lines[1].contains(" · quick · 4 MB × 4 · about "), "{}", lines[1]);
+        // Real runs that took twice as long double the estimate.
+        assert_eq!(minutes_left(1_000_000.0, 60_000_000, 0, (1, 0), 0.0, 0.0), 2);
+        assert_eq!(minutes_left(1_000_000.0, 60_000_000, 0, (1, 0), 20.0, 10.0), 3);
+        assert_eq!(setting_words(&l, Profile { chunk: ChunkChoice::Fixed(2 * MIB), workers: WorkerChoice::Fixed(4) }), "2 MB × 4");
+        assert_eq!(setting_words(&l, Profile { chunk: ChunkChoice::Adaptive, workers: WorkerChoice::Fixed(2) }), "adaptive × 2");
+    }
+
+    /// The iPhone decides with the same words (TransferBench.swift).
+    #[test]
+    fn b80_both_apps_say_the_same() {
+        let phone = include_str!("../../App/TransferBench.swift");
+        for words in [CURRENT_NO_GOOD, "This connection is too slow for the test (", " MB/s), and these settings can't make it faster. Use the USB cable or better Wi-Fi.",
+                      "Measuring the speed · 16 MB · ", " · about ", " min left", " · confirming", " · quick", "Run "] {
+            assert!(phone.contains(words), "the iPhone doesn't say: {words}");
+        }
+        for (name, value) in [("tooSlowBelow", TOO_SLOW_BELOW), ("smallBelow", SMALL_BELOW), ("secondsPerRun", SECONDS_PER_RUN)] {
+            assert!(phone.contains(&format!("static let {name}: Double = {value:.0}")) || phone.contains(&format!("static let {name}: Double = {}", value as u64)), "{name}");
         }
     }
 }

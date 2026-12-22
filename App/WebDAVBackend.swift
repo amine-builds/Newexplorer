@@ -1209,8 +1209,23 @@ final class WebDAVSession: @unchecked Sendable {
         hasRouter && link == .usb && mayResume(error) && !standbyLive()
     }
 
-    /// Build 58: how long a piece of a parallel transfer may go without data before it is retried.
+    /// Build 58: how long a piece of a parallel transfer may go without data before it is retried. Build 80: the
+    /// media player's `readRange` keeps it; copies use `pieceTimeout`, which gives a slow link more time.
     static let pieceIdleTimeout: TimeInterval = 12
+
+    /// Build 80 (NX080-06 f): how long a copy's piece may go without news on this try. The speed is this copy's own
+    /// once 1 MiB and 2 s have passed, else the last one measured with this PC over this route since the app started.
+    func pieceTimeout(pieceBytes: Int64, connections: Int, meter: TransferMeter?, attempt: Int) -> TimeInterval {
+        let key = NXPieceTimeout.key(peer: capabilities.peerID, route: activeLink.rawValue)
+        var speed: Double?
+        if let meter, let own = NXPieceTimeout.speed(of: meter) {
+            NXPieceTimeout.remember(own, for: key)
+            speed = own
+        } else {
+            speed = NXPieceTimeout.last(for: key)
+        }
+        return NXPieceTimeout.seconds(pieceBytes: pieceBytes, connections: connections, speed: speed, attempt: attempt)
+    }
 
     /// Build 76 (NX076-01): `pieceBytes` is the piece's length, counted in the timing record each time
     /// the piece has to be asked for or sent again.
@@ -1253,7 +1268,7 @@ final class WebDAVSession: @unchecked Sendable {
                     throw error
                 }
                 if (error as? URLError)?.code == .timedOut {
-                    NSLog("NewExplorer: a transfer piece got no data for %.0f s (try %d), asking for it again", Self.pieceIdleTimeout, attempt)
+                    NSLog("NewExplorer: a transfer piece got no data in time (try %d), asking for it again", attempt)
                 }
                 if !disconnected && attempt < maxAttempts && Self.shouldRetryChunkError(error) {
                     NXDiagnostics.shared.event("retry_io", item: attempt, code: (error as NSError).code)
@@ -2172,12 +2187,17 @@ final class WebDAVSession: @unchecked Sendable {
                                     defer { plan.release(held) }
                                     // Build 76 (NX076-01): the copy phase starts when the first range is asked for.
                                     meter?.sending()
+                                    var attempt = 0
                                     let (data, _) = try await self.runChunkWithRetry(allowed: 200...206,
                                                                                      pieceBytes: Int64(expectedLen), meter: meter) {
+                                        attempt += 1
+                                        let timeout = self.pieceTimeout(pieceBytes: Int64(expectedLen), connections: streamCount,
+                                                                        meter: meter, attempt: attempt)
                                         let req = autoreleasepool { () -> URLRequest in
                                             // Build 58: a piece that gets no data for 12 s is dropped and asked for
-                                            // again (it used to wait 35 s, shown as "Waiting for data…").
-                                            var r = self.makeRequest(url: url, method: "GET", timeout: Self.pieceIdleTimeout)
+                                            // again (it used to wait 35 s, shown as "Waiting for data…"). Build 80: up to
+                                            // 60 s on a slow link (NX080-06 f).
+                                            var r = self.makeRequest(url: url, method: "GET", timeout: timeout)
                                             if let version { r.setValue(version, forHTTPHeaderField: "X-NX-Revision") }
                                             r.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
                                             return r
@@ -2577,12 +2597,15 @@ final class WebDAVSession: @unchecked Sendable {
                         meter?.sending()
                         group.addTask { [self] in
                             defer { plan.release(held) }
+                            var attempt = 0
                             _ = try await self.runChunkWithRetry(pieceBytes: chunkBytes, meter: meter) {
+                                attempt += 1
+                                let timeout = self.pieceTimeout(pieceBytes: chunkBytes, connections: maxStreams, meter: meter, attempt: attempt)
                                 let req = autoreleasepool { () -> URLRequest in
                                     let url = self.companionAPIURL("upload/\(uploadID)", queryItems: [
                                         URLQueryItem(name: "offset", value: String(chunkOffset)),
                                     ])
-                                    var r = self.makeRequest(url: url, method: "PUT", timeout: Self.pieceIdleTimeout)
+                                    var r = self.makeRequest(url: url, method: "PUT", timeout: timeout)
                                     r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
                                     return r
                                 }
@@ -2718,11 +2741,14 @@ final class WebDAVSession: @unchecked Sendable {
             let piece = try Self.preadPOSIX(fd: fd, offset: pieceOffset, count: count)
             // Build 76 (NX076-01): a piece the PC didn't get is sent a second time.
             NXRunFacts.shared.retried(bytes: Int64(count))
+            var attempt = 0
             _ = try await self.runChunkWithRetry(pieceBytes: Int64(count), meter: meter) {
+                attempt += 1
                 let url = self.companionAPIURL("upload/\(uploadID)", queryItems: [
                     URLQueryItem(name: "offset", value: String(pieceOffset)),
                 ])
-                var r = self.makeRequest(url: url, method: "PUT", timeout: Self.pieceIdleTimeout)
+                var r = self.makeRequest(url: url, method: "PUT",
+                                         timeout: self.pieceTimeout(pieceBytes: Int64(count), connections: 1, meter: meter, attempt: attempt))
                 r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
                 return try await self.sendUploadChunk(r, body: piece)
             }

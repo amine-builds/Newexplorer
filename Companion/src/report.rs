@@ -457,6 +457,19 @@ fn text<'a>(r: &'a Value, k: &str) -> Option<&'a str> {
     field(r, k).and_then(Value::as_str)
 }
 
+/// Build 80 (NX080-06): the iPhone's `optimize_end` code in the PC's words (`testing.rs` end_word).
+fn phone_end_word(code: Option<f64>) -> &'static str {
+    match code.map(|c| c as i64) {
+        Some(1) => "recommend",
+        Some(2) => "keep",
+        Some(3) => "too_slow",
+        Some(4) => "no_good_run",
+        Some(5) => "failed",
+        Some(7) => "left_app",
+        _ => "stopped",
+    }
+}
+
 fn op_short(r: &Value) -> String {
     r.get("operation").and_then(Value::as_str).filter(|o| !o.is_empty()).map(|o| o[..8.min(o.len())].to_string()).unwrap_or_else(|| "-".into())
 }
@@ -663,7 +676,15 @@ pub fn compose(input: &Input) -> (String, String) {
         }
     }
     match all.iter().rev().find(|r| stage(r) == "optimize_end") {
-        Some(r) => head.push_str(&format!("\nLast search: {} on the {}{}.\n", text(r, "reason").unwrap_or("ended"), side(r), num(r, "speed_kbs").map(|k| format!(", measured {:.2} MB/s", k / 1000.0)).unwrap_or_default())),
+        Some(r) => {
+            // The iPhone keeps numbers only: its code and the speed in bytes per second (TransferTesting.swift endCode).
+            let (reason, kbs) = if is_phone(r) {
+                (phone_end_word(num(r, "code")), num(r, "bytes").filter(|b| *b > 0.0).map(|b| b / 1000.0))
+            } else {
+                (text(r, "reason").unwrap_or("ended"), num(r, "speed_kbs"))
+            };
+            head.push_str(&format!("\nLast search: {} on the {}{}.\n", reason, side(r), kbs.map(|k| format!(", measured {:.2} MB/s", k / 1000.0)).unwrap_or_default()))
+        }
         None => head.push_str("\nNo search for the best setting ended in these records.\n"),
     }
 
@@ -1074,5 +1095,13 @@ mod tests {
         assert!(parse_phone_body("\u{0}\u{ff}".as_bytes()).is_none());
         let p = parse_phone_body(format!("{}\nnot json\n{}\n", summary(), phone_line("x", 1, 1, json!({}))).as_bytes()).unwrap();
         assert_eq!(p.rows.len(), 1);
+    }
+
+    /// Build 80 (NX080-06): the iPhone's search end, which it records as numbers, reads in the PC's words.
+    #[test]
+    fn b80_the_iphones_search_end_reads_in_words() {
+        let words: Vec<&str> = (0..=7).map(|c| phone_end_word(Some(c as f64))).collect();
+        assert_eq!(words, ["stopped", "recommend", "keep", "too_slow", "no_good_run", "failed", "stopped", "left_app"]);
+        assert_eq!(phone_end_word(None), "stopped");
     }
 }

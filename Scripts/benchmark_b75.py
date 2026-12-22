@@ -593,6 +593,14 @@ def regression() -> None:
         res = verify(ws / MANIFEST, dest)
         assert not res["ok"] and res["extra"] == ["A/duplicate.bin"], res
     regression_b76_pass2()
+    regression_b80()
+
+
+def regression_b80() -> None:
+    """Build 80 (NX080-06 c): the runs of Auto optimize's own sizes are read and grouped by their workload id."""
+    for i, word in enumerate(("speed_check", "small_one", "small_batch", "small_confirm_one", "small_confirm_batch")):
+        groups = summarize(_parse_lines([_v2(f"{i:x}" * 32, workload=word)]))
+        assert len(groups) == 1 and groups[0]["eligible"] == 1 and groups[0]["workload"] == word, groups
 
 
 def regression_b76_pass2() -> None:

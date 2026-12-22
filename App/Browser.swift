@@ -1266,6 +1266,8 @@ struct ExplorerView: View {
                 expireUndo()
                 // Build 79 (NX079-01): a search holds files, which iOS doesn't allow for long outside the app.
                 bgOps.leftApp()
+                // Build 80 (NX080-06 e): a speed test can't count once iOS pauses the app, so it stops.
+                testing.appLeft()
                 // Build 79 (NX079-10): keeping the screen awake by hand ends here; the next time is a new choice.
                 wakeLock.leftScreen()
                 // Build 75 (NX075-08, F-14): with nothing copying, the idle Wi-Fi link pauses in the background.

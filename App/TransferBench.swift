@@ -96,9 +96,32 @@ struct NXBenchSpec: Equatable, Identifiable, Sendable {
         NXBenchSpec(id: "capacity_batch", title: "Capacity · 8 files of 64 MiB", stage: .full, files: 8, each: 64 * NXBench.mib, folders: 2),
         NXBenchSpec(id: "full_one", title: "Full · one 4 GB file", stage: .full, files: 1, each: 4 * NXBench.gib, folders: 0),
         NXBenchSpec(id: "full_small", title: "Full · 500 files of 128 KB in 10 folders", stage: .full, files: 500, each: 128 * NXBench.kib, folders: 10),
+        // Build 80 (NX080-06 c): Auto optimize's own sizes, never offered for single tests. The speed check, then the
+        // quick and confirmation runs for a link from 2 to below 10 MB/s. The same list as the PC's.
+        NXBenchSpec(id: "speed_check", title: "Speed check · one 16 MB file", stage: .screen, files: 1, each: 16 * NXBench.mib, folders: 0),
+        NXBenchSpec(id: "small_one", title: "Quick, slow link · one 32 MB file", stage: .screen, files: 1, each: 32 * NXBench.mib, folders: 0),
+        NXBenchSpec(id: "small_batch", title: "Quick, slow link · 8 files of 4 MB", stage: .screen, files: 8, each: 4 * NXBench.mib, folders: 2),
+        NXBenchSpec(id: "small_confirm_one", title: "Confirm, slow link · one 64 MB file", stage: .confirm, files: 1, each: 64 * NXBench.mib, folders: 0),
+        NXBenchSpec(id: "small_confirm_batch", title: "Confirm, slow link · 16 files of 4 MB", stage: .confirm, files: 16, each: 4 * NXBench.mib, folders: 2),
     ]
 
     static func named(_ id: String) -> NXBenchSpec? { all.first { $0.id == id } }
+
+    /// Build 80 (NX080-06 c): the workloads only Auto optimize uses; the single-test picker doesn't offer them.
+    var optimizeOnly: Bool { id == "speed_check" || id.hasPrefix("small_") }
+
+    /// The specs the single-test picker offers.
+    static var offered: [NXBenchSpec] { all.filter { !$0.optimizeOnly } }
+
+    /// Build 80 (NX080-06 c): the quick and confirmation workloads for one file or a batch, in the measured sizes.
+    static func optimizeSpecs(_ workload: NXTuneWorkload, _ sizes: NXOptimize.Sizes) -> (quick: NXBenchSpec, confirm: NXBenchSpec) {
+        switch (workload, sizes) {
+        case (.one, .normal): return (named("screen_one")!, named("confirm_one")!)
+        case (.batch, .normal): return (named("screen_batch")!, named("confirm_batch")!)
+        case (.one, .small): return (named("small_one")!, named("small_confirm_one")!)
+        case (.batch, .small): return (named("small_batch")!, named("small_confirm_batch")!)
+        }
+    }
 
     static func confirm(for screen: NXBenchSpec) -> NXBenchSpec {
         named(screen.workload == .one ? "confirm_one" : "confirm_batch")!
@@ -395,6 +418,64 @@ enum NXOptimize {
     static let neverAdapted = "Adaptive never changed the piece size in these runs, so it isn't recommended."
     static let noTime = "No time was measured for this run."
 
+    // Build 80 (NX080-06): a search ends as soon as it can't succeed, and its runs fit the measured speed. The PC
+    // (optimize.rs) decides the same way with the same words; a test there compares them.
+
+    /// The current setting was left out twice in the quick runs (or in the speed check): nothing can be compared.
+    static let currentNoGood = "The current setting had no good run in two tries, so nothing could be compared. Your settings are unchanged."
+    /// Below this (bytes per second) the search ends at once; below `smallBelow` it uses small sizes. MB is 1,000,000 bytes.
+    static let tooSlowBelow: Double = 2000000
+    static let smallBelow: Double = 10000000
+    /// Each run's own start and end, on top of its bytes, in the time left.
+    static let secondsPerRun: Double = 2
+
+    static func tooSlow(_ bytesPerSec: Double) -> String {
+        "This connection is too slow for the test (" + String(format: "%.1f", bytesPerSec / 1_000_000)
+            + " MB/s), and these settings can't make it faster. Use the USB cable or better Wi-Fi."
+    }
+
+    /// The sizes of the quick and confirmation runs: today's, or the small ones from 2 to below 10 MB/s.
+    enum Sizes: String, Sendable { case normal, small }
+
+    /// What the measured speed means: nil is too slow for the test.
+    static func sizes(for bytesPerSec: Double) -> Sizes? {
+        if bytesPerSec < tooSlowBelow { return nil }
+        return bytesPerSec < smallBelow ? .small : .normal
+    }
+
+    /// Whole minutes left, rounded up: the runs still possible at the measured speed plus 2 s each, corrected by how
+    /// long the runs so far really took against what was expected for them.
+    static func minutesLeft(speed: Double, quickBytes: Int64, confirmBytes: Int64, left: (quick: Int, confirm: Int),
+                            realSecs: Double, expectedSecs: Double) -> Int {
+        guard speed > 0, left.quick + left.confirm > 0 else { return 0 }
+        let bytes = Double(quickBytes) * Double(left.quick) + Double(confirmBytes) * Double(left.confirm)
+        let secs = bytes / speed + secondsPerRun * Double(left.quick + left.confirm)
+        let factor = realSecs > 0 && expectedSecs > 0 ? realSecs / expectedSecs : 1
+        return max(Int((secs * factor / 60).rounded(.up)), 0)
+    }
+
+    /// The time one run of `bytes` is expected to take at the measured speed.
+    static func expectedSecs(speed: Double, bytes: Int64) -> Double {
+        speed <= 0 ? 0 : Double(bytes) / speed + secondsPerRun
+    }
+
+    /// The piece size and connections of a setting, as the status line says them: "2 MB × 4", "adaptive × 4".
+    static func settingWords(_ limits: NXTuneLimits, _ p: NXTuneProfile) -> String {
+        let workers = limits.resolvedWorkers(p)
+        if p.isAdaptive { return "adaptive × \(workers)" }
+        let piece = limits.resolvedChunk(p, adaptiveTop: limits.defaultChunk)
+        let mib = NXTuneLimits.mib
+        let size = piece >= mib && piece % mib == 0 ? "\(piece / mib) MB" : "\(piece / 1024) KB"
+        return "\(size) × \(workers)"
+    }
+
+    /// "Run 3 of up to 15 · quick · 2 MB × 4 · about 6 min left". The speed check is no run.
+    static func statusLine(_ step: Step, run: Int, upTo: Int, setting: String, minutes: Int?) -> String {
+        let left = (minutes ?? 0) > 0 ? " · about \(minutes!) min left" : ""
+        if step.measure { return "Measuring the speed · 16 MB · " + setting + left }
+        return "Run \(run) of up to \(upTo)" + (step.confirm ? " · confirming" : " · quick") + " · " + setting + left
+    }
+
     /// What a setting really does with this workload: the piece size each file is sent in ("whole" when
     /// every file fits in one piece) and the connections it really uses.
     static func effective(_ limits: NXTuneLimits, _ p: NXTuneProfile, largest: Int64) -> String {
@@ -482,6 +563,8 @@ enum NXOptimize {
     struct Step: Equatable, Sendable {
         var profile: NXTuneProfile
         var confirm: Bool
+        /// Build 80 (NX080-06 c): the speed check before the quick runs, with the current setting.
+        var measure = false
     }
 
     enum Ending: Equatable, Sendable {
@@ -534,12 +617,48 @@ enum NXOptimize {
         private var confirming = false
         private(set) var ending: Ending?
         private(set) var runs = 0
+        /// Build 80 (NX080-06 c): the speed check is still to come, with the candidates for small sizes.
+        private var measuring: [NXTuneProfile]?
+        private var measureTries = 0
+        /// The measured speed in bytes per second, once the speed check is done.
+        private(set) var speed: Double?
+        private(set) var sizes = Sizes.normal
 
         init(current: NXTuneProfile, candidates: [NXTuneProfile]) {
             self.current = current
+            screen = Self.screening(current, candidates)
+        }
+
+        /// Build 80 (NX080-06 c): measures the speed first with one 16 MiB copy of the current setting (twice at
+        /// most), then runs with `normal` or, from 2 to below 10 MB/s, with `small`, the candidates for small sizes.
+        static func withSpeedCheck(current: NXTuneProfile, normal: [NXTuneProfile], small: [NXTuneProfile]) -> Optimizer {
+            var o = Optimizer(current: current, candidates: normal)
+            o.measuring = small
+            return o
+        }
+
+        private static func screening(_ current: NXTuneProfile, _ candidates: [NXTuneProfile]) -> [Screened] {
             var s = candidates.map { Screened(profile: $0) }
             if !s.contains(where: { $0.profile == current }) { s.insert(Screened(profile: current), at: 0) }
-            screen = s
+            return s
+        }
+
+        /// The most runs still possible: (quick, confirming). Zero once it has ended.
+        var runsLeft: (quick: Int, confirm: Int) {
+            guard ending == nil else { return (0, 0) }
+            let perFinalist = 2 * NXOptimize.maxPairs + 2 * NXOptimize.maxMisses
+            if !confirming {
+                let quick = screen.filter { $0.score == nil }.reduce(0) { n, s in
+                    n + (s.tries == 0 ? 2 : (s.tries == 1 && !s.excluded.isEmpty ? 1 : 0))
+                }
+                return (quick, min(NXOptimize.finalists, max(screen.count - 1, 0)) * perFinalist)
+            }
+            let confirm = finals.filter { $0.verdict == nil }.reduce(0) { n, f in
+                let whole = 2 * max(NXOptimize.maxPairs - f.pairs.count, 0)
+                let misses = 2 * max(NXOptimize.maxMisses - f.misses, 0)
+                return n + max(whole + misses - (f.half == nil ? 0 : 1), 0)
+            }
+            return (0, confirm)
         }
 
         private var baseline: Double? { screen.first { $0.profile == current }?.score }
@@ -558,6 +677,7 @@ enum NXOptimize {
 
         mutating func next() -> Step? {
             guard ending == nil else { return nil }
+            if measuring != nil { return Step(profile: current, confirm: false, measure: true) }
             if !confirming {
                 if let s = screen.first(where: { $0.score == nil && $0.tries < 2 && ($0.tries == 0 || !$0.excluded.isEmpty) }) {
                     return Step(profile: s.profile, confirm: false)
@@ -575,6 +695,10 @@ enum NXOptimize {
         }
 
         mutating func record(_ step: Step, _ outcome: Outcome) {
+            if step.measure {
+                recordSpeed(outcome)
+                return
+            }
             runs += 1
             // A finished run with no measured time can't be scored: left out, with its reason.
             var outcome = outcome
@@ -596,6 +720,10 @@ enum NXOptimize {
                     } else {
                         screen[i].score = outcome.score
                         screen[i].adapted = screen[i].adapted || outcome.adapted
+                    }
+                    // Build 80 (NX080-06 b): the current setting left out twice can't be compared with anything.
+                    if screen[i].profile == current && screen[i].score == nil && screen[i].tries >= 2 {
+                        ending = .keep(NXOptimize.currentNoGood)
                     }
                 }
                 return
@@ -630,6 +758,34 @@ enum NXOptimize {
             }
         }
 
+        /// The speed check's outcome. A good one sets the sizes, or ends the search below 2 MB/s; a second left-out
+        /// one ends it under rule b. A failed check of the file or a refusal ends it as in any run.
+        private mutating func recordSpeed(_ outcome: Outcome) {
+            measureTries += 1
+            switch outcome {
+            case .integrityFailed:
+                ending = .failed("A copied test file didn't match, so nothing is recommended. Your settings are unchanged.")
+            case let .refused(why):
+                ending = .failed("\(why) Nothing is recommended. Your settings are unchanged.")
+            default:
+                if let measured = outcome.score {
+                    let small = measuring ?? []
+                    measuring = nil
+                    speed = measured
+                    switch NXOptimize.sizes(for: measured) {
+                    case nil: ending = .keep(NXOptimize.tooSlow(measured))
+                    case .small?:
+                        sizes = .small
+                        if !small.isEmpty { screen = Self.screening(current, small) }
+                    case .normal?: break
+                    }
+                } else if measureTries >= 2 {
+                    measuring = nil
+                    ending = .keep(NXOptimize.currentNoGood)
+                }
+            }
+        }
+
         private mutating func finish() {
             let best = finals.compactMap { f in f.verdict.flatMap { $0.recommend ? (f.profile, $0) : nil } }
                 .max { $0.1.medianGain < $1.1.medianGain }
@@ -645,6 +801,29 @@ enum NXOptimize {
         mutating func stop() {
             if ending == nil { ending = .stopped }
         }
+    }
+}
+
+/// Build 80 (NX080-06 a): the first reason a test run can't count, kept while the run is cancelled. The same reasons,
+/// in the same words, as the PC's (`usb_bridge.rs`) and as `NXPhoneTesting.judgeTrial`.
+final class NXLeftOut: @unchecked Sendable {
+    private let lock = NSLock()
+    private var first: String?
+
+    var reason: String? { lock.withLock { first } }
+
+    /// Keeps `why` unless a reason is kept already.
+    func keep(_ why: String) {
+        lock.withLock { if first == nil { first = why } }
+    }
+
+    /// Why a run in progress can't count any more, or nil.
+    static func reason(routeChanges: Int, retries: Int, pressure: Int, waits: Int) -> String? {
+        if routeChanges > 0 { return "The connection changed during the run." }
+        if retries > 0 { return "Some pieces had to be sent again." }
+        if pressure > 0 { return "It waited for memory." }
+        if waits > 0 { return "The connection paused during the run." }
+        return nil
     }
 }
 

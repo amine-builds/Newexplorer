@@ -484,6 +484,8 @@ final class NXTuneJob: @unchecked Sendable {
     }
 
     var adaptiveChanges: Int { lock.withLock { adaptive.values.reduce(0) { $0 + $1.changes } } }
+    /// Build 80 (NX080-06 a): the files that waited for memory, read while the job runs.
+    var pressureCount: Int { lock.withLock { pressureFiles } }
 
     func plan(_ engine: NXTuneEngine, limits: NXTuneLimits) -> NXTunePlan {
         let chosen: (profile: NXTuneProfile, source: String) = lock.withLock {
