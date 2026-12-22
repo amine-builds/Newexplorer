@@ -1213,13 +1213,19 @@ final class WebDAVSession: @unchecked Sendable {
     /// media player's `readRange` keeps it; copies use `pieceTimeout`, which gives a slow link more time.
     static let pieceIdleTimeout: TimeInterval = 12
 
+    /// Build 80 (R1-08): this PC and the route in use now, the key a copy's speed is kept under.
+    func speedKey() -> String? {
+        NXPieceTimeout.key(peer: capabilities.peerID, route: activeLink.rawValue)
+    }
+
     /// Build 80 (NX080-06 f): how long a copy's piece may go without news on this try. The speed is this copy's own
     /// once 1 MiB and 2 s have passed, else the last one measured with this PC over this route since the app started.
-    func pieceTimeout(pieceBytes: Int64, connections: Int, meter: TransferMeter?, attempt: Int) -> TimeInterval {
-        let key = NXPieceTimeout.key(peer: capabilities.peerID, route: activeLink.rawValue)
+    /// Build 80 (R1-08): the copy's speed is kept only while the route is the one it started on (`startKey`).
+    func pieceTimeout(pieceBytes: Int64, connections: Int, meter: TransferMeter?, attempt: Int, startKey: String?) -> TimeInterval {
+        let key = speedKey()
         var speed: Double?
         if let meter, let own = NXPieceTimeout.speed(of: meter) {
-            NXPieceTimeout.remember(own, for: key)
+            if let startKey, startKey == key { NXPieceTimeout.remember(own, for: key) }
             speed = own
         } else {
             speed = NXPieceTimeout.last(for: key)
@@ -2130,6 +2136,7 @@ final class WebDAVSession: @unchecked Sendable {
                                   meter: TransferMeter?,
                                   trace: (@Sendable (String) -> Void)?) async throws {
         let started = ProcessInfo.processInfo.systemUptime
+        let startKey = speedKey()
         // Build 75 review (FIX-07): the first HEAD also waits for Wi-Fi when the cable came out between files.
         let version = try await againOnNewRoute(meter: meter) { try await self.revision(at: path) }
         NXDiagnostics.shared.event("range_begin", total: totalSize)
@@ -2192,7 +2199,7 @@ final class WebDAVSession: @unchecked Sendable {
                                                                                      pieceBytes: Int64(expectedLen), meter: meter) {
                                         attempt += 1
                                         let timeout = self.pieceTimeout(pieceBytes: Int64(expectedLen), connections: streamCount,
-                                                                        meter: meter, attempt: attempt)
+                                                                        meter: meter, attempt: attempt, startKey: startKey)
                                         let req = autoreleasepool { () -> URLRequest in
                                             // Build 58: a piece that gets no data for 12 s is dropped and asked for
                                             // again (it used to wait 35 s, shown as "Waiting for data…"). Build 80: up to
@@ -2250,6 +2257,8 @@ final class WebDAVSession: @unchecked Sendable {
             Darwin.close(fd)
             let elapsed = max(ProcessInfo.processInfo.systemUptime - started, 0.0001)
             plan.finished(bytes: totalSize, seconds: elapsed, trouble: resumes > 0)
+            // Build 80 (R1-08): the next copy to this PC over this route starts with this one's speed.
+            NXPieceTimeout.keep(meter, startKey: startKey, endKey: self.speedKey())
             trace?(String(
                 format: "engine=webdav-companion (%d streams, %d chunks), chunk=%lld, bytes=%lld, total=%.3fs",
                 min(streamCount, chunkCount), chunkCount, chunkSize, totalSize, elapsed
@@ -2511,6 +2520,7 @@ final class WebDAVSession: @unchecked Sendable {
                                        meter: TransferMeter?,
                                        trace: (@Sendable (String) -> Void)?) async throws {
         let started = ProcessInfo.processInfo.systemUptime
+        let startKey = speedKey()
         let apiPath = companionPath(remotePath)
 
         // 1. Initialize upload session on Companion.
@@ -2600,7 +2610,8 @@ final class WebDAVSession: @unchecked Sendable {
                             var attempt = 0
                             _ = try await self.runChunkWithRetry(pieceBytes: chunkBytes, meter: meter) {
                                 attempt += 1
-                                let timeout = self.pieceTimeout(pieceBytes: chunkBytes, connections: maxStreams, meter: meter, attempt: attempt)
+                                let timeout = self.pieceTimeout(pieceBytes: chunkBytes, connections: maxStreams, meter: meter, attempt: attempt,
+                                                                startKey: startKey)
                                 let req = autoreleasepool { () -> URLRequest in
                                     let url = self.companionAPIURL("upload/\(uploadID)", queryItems: [
                                         URLQueryItem(name: "offset", value: String(chunkOffset)),
@@ -2669,6 +2680,9 @@ final class WebDAVSession: @unchecked Sendable {
 
             let elapsed = max(ProcessInfo.processInfo.systemUptime - started, 0.0001)
             plan.finished(bytes: fileSize, seconds: elapsed, trouble: broken != nil)
+            // Build 80 (R1-08): the next copy to this PC over this route starts with this one's speed. A copy that sent
+            // pieces again after a route change keeps none.
+            NXPieceTimeout.keep(meter, startKey: broken == nil ? startKey : nil, endKey: self.speedKey())
             trace?(String(
                 format: "engine=webdav-companion (%d streams, %d chunks), chunk=%d, bytes=%lld, sha256=ok, total=%.3fs",
                 min(maxStreams, max(chunkCount, 1)), chunkCount, chunkSize, fileSize, elapsed
@@ -2748,7 +2762,8 @@ final class WebDAVSession: @unchecked Sendable {
                     URLQueryItem(name: "offset", value: String(pieceOffset)),
                 ])
                 var r = self.makeRequest(url: url, method: "PUT",
-                                         timeout: self.pieceTimeout(pieceBytes: Int64(count), connections: 1, meter: meter, attempt: attempt))
+                                         timeout: self.pieceTimeout(pieceBytes: Int64(count), connections: 1, meter: meter, attempt: attempt,
+                                                                    startKey: nil))
                 r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
                 return try await self.sendUploadChunk(r, body: piece)
             }

@@ -41,6 +41,32 @@ final class Build80CorrectionTests: XCTestCase {
         XCTAssertEqual(Foundation.rename(other.path, url(name).path), 0)
     }
 
+    // MARK: R1-08
+
+    func testR108ACopysSpeedIsKeptWhenItEnds() {
+        let key = NXPieceTimeout.key(peer: "PC-" + UUID().uuidString, route: "usb")
+        let other = NXPieceTimeout.key(peer: "PC-" + UUID().uuidString, route: "usb")
+        let wifi = NXPieceTimeout.key(peer: String(key!.split(separator: "|")[0]), route: "wifi")
+        // Four pieces of 4 MiB that finish at 2 MB/s.
+        let meter = TransferMeter()
+        let piece = Int64(4 * mib)
+        meter.sending(now: 1000)
+        for i in 0..<4 { meter.add(piece, now: 1000 + Double(i + 1) * Double(piece) / 2_000_000) }
+        let end = 1000 + 4 * Double(piece) / 2_000_000
+        NXPieceTimeout.keep(meter, startKey: key, endKey: key, now: end)
+        let next = NXPieceTimeout.seconds(pieceBytes: piece, connections: 2, speed: NXPieceTimeout.last(for: key), attempt: 1)
+        XCTAssertEqual(next, 3 * Double(piece) * 2 / 2_000_000, accuracy: 0.5)
+        XCTAssertEqual(next, 25.2, accuracy: 0.5)
+        XCTAssertEqual(NXPieceTimeout.seconds(pieceBytes: piece, connections: 2, speed: NXPieceTimeout.last(for: wifi), attempt: 1), 12)
+        XCTAssertEqual(NXPieceTimeout.seconds(pieceBytes: piece, connections: 2, speed: NXPieceTimeout.last(for: other), attempt: 1), 12)
+        // A copy that changed its route keeps nothing.
+        let moved = NXPieceTimeout.key(peer: "PC-" + UUID().uuidString, route: "usb")
+        NXPieceTimeout.keep(meter, startKey: moved, endKey: NXPieceTimeout.key(peer: "x", route: "wifi"), now: end)
+        XCTAssertNil(NXPieceTimeout.last(for: moved))
+    }
+
+    private let mib = 1 << 20
+
     // MARK: R1-07
 
     func testR107NoSearchAfterADeletionOnceThePageIsClosedOrTheAppLeft() {

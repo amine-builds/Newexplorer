@@ -47,6 +47,14 @@ enum NXPieceTimeout {
         speeds.lock.withLock { speeds.byKey[key] = speed }
     }
 
+    /// Build 80 (R1-08): a copy that has ended keeps its speed for this PC and route, if it counts (1 MiB, 2 s) and the
+    /// route is still the one it started on.
+    static func keep(_ meter: TransferMeter?, startKey: String?, endKey: String?,
+                     now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard let meter, let startKey, startKey == endKey, let own = speed(of: meter, now: now) else { return }
+        remember(own, for: startKey)
+    }
+
     static func last(for key: String?) -> Double? {
         guard let key else { return nil }
         return speeds.lock.withLock { speeds.byKey[key] }
