@@ -37,4 +37,92 @@ final class Build80AppTests: XCTestCase {
         await fulfillment(of: [done], timeout: 20)
         XCTAssertEqual(fake.asked, 0)
     }
+
+    // MARK: NX080-05 Send report
+
+    private func device() -> NXDeviceFacts {
+        NXDeviceFacts(model: "iPhone18,2", system: "iOS 27.2.1", appVersion: "2.0.80", appBuild: "80", freeBytes: 12_000_000_000,
+                      totalBytes: 256_000_000_000, memoryBytes: 8_000_000_000, batteryPercent: 81, batteryState: "charging",
+                      thermalState: "nominal", lowPowerMode: false, systemUptimeSeconds: 100,
+                      network: NXNetworkFacts(status: "online", interfaces: ["wifi"], expensive: false, constrained: false))
+    }
+
+    private func records(_ count: Int, size: Int = 200) -> Data {
+        var data = Data()
+        for i in 0..<count {
+            let pad = String(repeating: "0", count: max(0, size - 120))
+            data.append(Data(#"{"schema":72,"component":"iphone","utc_ms":\#(1_000 + i),"seq":\#(i),"stage":"progress","item":\#(i),"pad_\#(pad)":1}"#.utf8))
+            data.append(10)
+        }
+        return data
+    }
+
+    func testTheSummaryComesFirstWithFixedFieldsOnly() throws {
+        let connections = NXConnectionFacts(routes: [.usb], usbCable: true, wifiLink: false, pcBrowsing: false, companionVersions: ["2.0.80"])
+        let summary = NXDiagnosticsReport.reportSummary(device: device(), connections: connections, advanced: true, savedSettings: 2,
+                                                        crashReports: 3, now: Date(timeIntervalSince1970: 1_766_400_000), offsetSeconds: 3600)
+        let body = NXDiagnosticsReport.body(summary: summary, records: records(5))
+        let lines = body.split(separator: 10)
+        XCTAssertEqual(lines.count, 6)
+        let first = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(lines[0])) as? [String: Any])
+        XCTAssertEqual(first["kind"] as? String, "nx_report_summary")
+        XCTAssertEqual(first["records"] as? Int, 5)
+        XCTAssertEqual(first["records_left_out"] as? Int, 0)
+        XCTAssertEqual(first["model"] as? String, "iPhone18,2")
+        XCTAssertEqual(first["system"] as? String, "iOS 27.2.1")
+        XCTAssertEqual(first["routes"] as? [String], ["usb"])
+        XCTAssertEqual(first["advanced"] as? Bool, true)
+        XCTAssertEqual(first["crash_reports"] as? Int, 3)
+        XCTAssertEqual(first["utc_offset_min"] as? Int, 60)
+        for value in first.values {
+            if let text = value as? String { XCTAssertFalse(text.contains("/") || text.contains(" ") && !text.hasPrefix("iOS "), text) }
+        }
+    }
+
+    func testTheBodyKeepsTheNewestRecordsWithin900000Bytes() throws {
+        let summary = NXDiagnosticsReport.reportSummary(device: device(), connections: NXConnectionFacts(routes: [], usbCable: false, wifiLink: false,
+                                                        pcBrowsing: false, companionVersions: []), advanced: false, savedSettings: 0, crashReports: 0)
+        let all = records(8_000, size: 200)
+        XCTAssertGreaterThan(all.count, NXDiagnosticsReport.reportLimit)
+        let body = NXDiagnosticsReport.body(summary: summary, records: all)
+        XCTAssertLessThanOrEqual(body.count, 900_000)
+        XCTAssertGreaterThan(body.count, 880_000, "it fills the room")
+        let lines = body.split(separator: 10)
+        let first = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(lines[0])) as? [String: Any])
+        let kept = try XCTUnwrap(first["records"] as? Int)
+        XCTAssertEqual(kept, lines.count - 1)
+        XCTAssertEqual(first["records_left_out"] as? Int, 8_000 - kept)
+        let last = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(lines[lines.count - 1])) as? [String: Any])
+        XCTAssertEqual(last["seq"] as? Int, 7_999, "the newest record is kept")
+        let oldest = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(lines[1])) as? [String: Any])
+        XCTAssertEqual(oldest["seq"] as? Int, 8_000 - kept, "the oldest are left out, the rest stay in order")
+    }
+
+    func testTheMarkLivesSevenDaysAndIsRemovedAfterSuccess() {
+        let defaults = UserDefaults(suiteName: "B80-mark-" + UUID().uuidString)!
+        let start = Date(timeIntervalSince1970: 1_766_400_000)
+        XCTAssertFalse(NXSendReport.markWaits(defaults, now: start))
+        NXSendReport.setMark(defaults, now: start)
+        XCTAssertTrue(NXSendReport.markWaits(defaults, now: start.addingTimeInterval(6 * 24 * 3600)))
+        XCTAssertFalse(NXSendReport.markWaits(defaults, now: start.addingTimeInterval(7 * 24 * 3600 + 1)), "gone after 7 days")
+        XCTAssertNil(defaults.object(forKey: NXSendReport.markKey), "and removed")
+        NXSendReport.setMark(defaults, now: start)
+        NXSendReport.clearMark(defaults)
+        XCTAssertFalse(NXSendReport.markWaits(defaults, now: start))
+    }
+
+    func testThePCsAnswersInWords() {
+        let body = { (word: String) in Data(#"{"error":"\#(word)"}"#.utf8) }
+        XCTAssertEqual(NXSendReport.outcome(status: 200, body: Data("{}".utf8)), .sent)
+        XCTAssertEqual(NXSendReport.outcome(status: 409, body: body("no_folder")), .noFolder)
+        XCTAssertEqual(NXSendReport.outcome(status: 409, body: body("folder_missing")), .folderMissing)
+        XCTAssertEqual(NXSendReport.outcome(status: 429, body: body("too_soon")), .tooSoon)
+        XCTAssertEqual(NXSendReport.outcome(status: 403, body: body("not_trusted")), .notTrusted)
+        XCTAssertEqual(NXSendReport.outcome(status: 404, body: Data()), .olderCompanion)
+        XCTAssertEqual(NXSendReport.outcome(status: 507, body: body("write_failed")), .failed(507))
+        XCTAssertEqual(NXSendReport.Outcome.sent.text, "Report sent. It is in the report folder on your PC, and Google Drive uploads it from there.")
+        XCTAssertEqual(NXSendReport.Outcome.folderMissing.text, "The report folder isn't there. Is Google Drive running on the PC?")
+        XCTAssertEqual(NXSendReport.Outcome.notTrusted.text, "Trust this PC first, then send the report.")
+        XCTAssertEqual(NXSendReport.Outcome.olderCompanion.text, "Update NewExplorer Companion on the PC, or share the report.")
+    }
 }

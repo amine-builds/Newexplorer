@@ -274,6 +274,8 @@ impl ServerConfig {
             // Build 76 (NX076-04): `/_nx/v1/bench/*` test sessions in a folder this PC owns, used with the
             // `X-NX-Bench` header by the iPhone's Testing tab. Never the shared folder.
             "bench-v1",
+            // Build 80 (NX080-05): `POST /_nx/v1/diagnostics/report` writes a report into the folder chosen here.
+            crate::report::FEATURE,
         ];
         if self.thumbnails {
             features.push("thumbnail");
@@ -1392,6 +1394,29 @@ fn handle_fast_api(
         let (code, text) = handle_bench(&head.method, sub, &head.query, &body, &config.gate.bench_owner(), uploads);
         let reason = match code { 200 => "OK", 201 => "Created", 400 => "Bad Request", 404 => "Not Found", 409 => "Conflict", 507 => "Insufficient Storage", _ => "Error" };
         write_simple_response(writer, code, reason, "application/json; charset=utf-8", text.as_bytes(), keep_alive, &[])?;
+        return Ok((keep_alive, 0));
+    }
+
+    // Build 80 (NX080-05): Send report from the iPhone. A trusted iPhone, the cable session and an open server may;
+    // the shared password may not. The answer has numbers only and never the folder's path.
+    if sub == "diagnostics/report" {
+        if head.method != "POST" {
+            let _ = read_small_body(reader, head);
+            write_simple_response(writer, 405, "Method Not Allowed", "application/json", b"{\"error\":\"post\"}", keep_alive, &[])?;
+            return Ok((keep_alive, 0));
+        }
+        if matches!(config.gate, Gate::Shared | Gate::PairingOnly) {
+            let _ = read_small_body(reader, head);
+            write_simple_response(writer, 403, "Forbidden", "application/json", b"{\"error\":\"not_trusted\"}", keep_alive, &[])?;
+            return Ok((keep_alive, 0));
+        }
+        let Ok(body) = read_small_body(reader, head) else {
+            write_simple_response(writer, 413, "Payload Too Large", "application/json", b"{\"error\":\"too_large\"}", false, &[])?;
+            return Ok((false, 0));
+        };
+        let (code, answer) = crate::report::from_phone(&body, from_loopback);
+        let reason = match code { 200 => "OK", 400 => "Bad Request", 409 => "Conflict", 429 => "Too Many Requests", 507 => "Insufficient Storage", _ => "Error" };
+        write_simple_response(writer, code, reason, "application/json; charset=utf-8", answer.to_string().as_bytes(), keep_alive, &[])?;
         return Ok((keep_alive, 0));
     }
 
@@ -4472,6 +4497,40 @@ mod tests {
         let _ = s.read_to_end(&mut rest);
         let got = first.len() + rest.len();
         assert!(got < size / 2, "stopped early, got {got} of {size}");
+        drop(shutdown);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&tls_dir);
+    }
+
+    /// Build 80 (NX080-05): Send report from the iPhone. A trusted iPhone and the cable session may; the shared
+    /// password, no key and a GET may not. One report at a time, one every 5 s, and the body stays small.
+    #[test]
+    fn b80_report_route_gates_and_answers() {
+        let (dir, addr, shutdown, tunnels, switch, _fp, tls_dir) = start_gated_server(true);
+        let caps = header_value(&raw_request(addr, "OPTIONS", "/", &[("Authorization", "Bearer LANPASS")], b"").1, "X-NewExplorer-Capabilities").unwrap();
+        assert!(caps.split(',').any(|c| c.trim() == "report-v1"), "{caps}");
+        let body = br#"{"kind":"nx_report_summary","schema":80,"app_version":"2.0.80"}"#;
+        let route = "/_nx/v1/diagnostics/report";
+        assert_eq!(raw_request(addr, "POST", route, &[("Authorization", "Bearer LANPASS")], body).0, 403, "the shared password may not");
+        switch.store(false, Ordering::SeqCst);
+        assert_eq!(raw_request(addr, "POST", route, &[("Authorization", "Bearer LANPASS")], body).0, 403);
+        assert_eq!(raw_request(addr, "POST", route, &[], body).0, 401);
+        let grant = pair_and_approve(addr, &tunnels, "PHONE-R", &"r".repeat(43), "pair-r-000000000000000000000001");
+        let trusted = format!("Bearer {grant}");
+        let auth = ("Authorization", trusted.as_str());
+        assert_eq!(raw_request(addr, "GET", route, &[auth], b"").0, 405);
+        let big = vec![b'x'; crate::protocol::MAX_SMALL_BODY_BYTES + 1];
+        assert_eq!(raw_request(addr, "POST", route, &[auth], &big).0, 413);
+        // No folder chosen in tests: 409 no_folder, and the answer has no path.
+        let (code, _, answer) = raw_request(addr, "POST", route, &[auth], body);
+        assert_eq!(code, 409);
+        assert_eq!(String::from_utf8_lossy(&answer), r#"{"error":"no_folder"}"#);
+        // At once again: too soon. The cable session gets as far.
+        assert_eq!(raw_request(addr, "POST", route, &[auth], body).0, 429);
+        tunnels.set_usb_unlocked(Some("PHONE-C".to_string()));
+        let session = tunnels.sync_usb_session(Some("PHONE-C")).unwrap();
+        let cable = format!("Bearer {session}");
+        assert_eq!(raw_request(addr, "POST", route, &[("Authorization", cable.as_str())], body).0, 429);
         drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&tls_dir);

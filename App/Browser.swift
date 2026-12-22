@@ -1027,6 +1027,42 @@ struct ExplorerView: View {
         }
     }
 
+    /// Build 80 (NX080-05): the PC for Send report, found as `makeDiagnosticsReport()` finds it: a Companion pane, the
+    /// cable first, else a session made over the cable or the paired Wi-Fi link (`made`: close it afterwards).
+    private func findReportCompanion() async -> (session: WebDAVSession, made: Bool)? {
+        let panes: [Pane] = [first, second] + tabs.entries.map(\.pane)
+        var sessions: [WebDAVSession] = []
+        for pane in panes {
+            if case let .webdav(session, _) = pane.location, session.capabilities.isCompanion { sessions.append(session) }
+        }
+        sessions = sessions.filter { WebDAVSession.isLoopbackHost($0.baseURL.host) }
+            + sessions.filter { !WebDAVSession.isLoopbackHost($0.baseURL.host) }
+        if let session = sessions.first { return (session, false) }
+        if usbBridge.usbOutboundReady, let made = try? await usbBridge.makeUSBWebDAVSession() { return (made, true) }
+        if usbBridge.wifiOutboundReady, let made = try? await usbBridge.makeWiFiLinkWebDAVSession() { return (made, true) }
+        return nil
+    }
+
+    /// Build 80 (NX080-05): the body that Send report sends and `GET /_nx_usb/diagnostics` gives: the summary, then the
+    /// newest records that fit in 900,000 bytes. Crash reports only as a count.
+    private func makeReportBody() async -> Data {
+        let panes: [Pane] = [first, second] + tabs.entries.map(\.pane)
+        let versions: [String?] = panes.compactMap { pane in
+            if case let .webdav(session, _) = pane.location, session.capabilities.isCompanion { return session.capabilities.companionVersion }
+            return nil
+        }
+        let browsing = usbBridge.isServing && (usbBridge.lastActivity.map { Date().timeIntervalSince($0) < 8 } ?? false)
+        let connections = NXConnectionFacts(routes: connectionRoutes(), usbCable: usbBridge.usbOutboundReady,
+                                            wifiLink: usbBridge.wifiOutboundReady, pcBrowsing: browsing, companionVersions: versions)
+        let device = await NXDeviceFacts.collect()
+        let tuning = NXTuneStore.shared.saved()
+        let crashes = NXMetricCollector.shared.saved().count
+        let records = (try? await NXDiagnostics.shared.records()) ?? Data()
+        let summary = NXDiagnosticsReport.reportSummary(device: device, connections: connections, advanced: tuning.advanced,
+                                                        savedSettings: tuning.profiles.count, crashReports: crashes)
+        return NXDiagnosticsReport.body(summary: summary, records: records)
+    }
+
     // Build 74: every route that is open now, from the cable, the Wi-Fi link and each pane's location.
     /// Build 74: one ZIP with the iPhone's records, device facts, crash and freeze reports, the open
     /// connections and, when Companion is connected, the PC's records. The share sheet lets the user look first.
@@ -1268,6 +1304,18 @@ struct ExplorerView: View {
             try? await Task.sleep(nanoseconds: 600_000_000)
             usbBridge.startTrustedLinkIfPossible()
         }
+        // Build 80 (NX080-05): how Send report finds the PC and makes its body (also for the PC's GET /_nx_usb/diagnostics).
+        .onAppear {
+            NXReportSource.shared.set { await makeReportBody() }
+            NXReportSender.shared.configure(findPC: { await findReportCompanion() })
+        }
+        // A waiting "Send when the PC connects" goes once the cable or Wi-Fi link is ready with the app in front.
+        .onChange(of: usbBridge.usbLinkReady) { _, ready in if ready, scenePhase == .active { NXReportSender.shared.linkReady() } }
+        .onChange(of: usbBridge.wifiLinkReady) { _, ready in if ready, scenePhase == .active { NXReportSender.shared.linkReady() } }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active, usbBridge.usbLinkReady || usbBridge.wifiLinkReady { NXReportSender.shared.linkReady() }
+        }
+        .modifier(SendReportPrompts(sender: NXReportSender.shared, place: .pane, share: { shareDiagnosticsReport() }))
         // A Shortcut or Siri asked to open a favorite location: it opens in the pane in front once the panes are ready.
         .onChange(of: panesStarted) { _, _ in openShortcutRequest() }
         .onChange(of: shortcuts.favorite) { _, _ in openShortcutRequest() }
@@ -2634,6 +2682,9 @@ struct PaneView: View {
                         Button("Find duplicates and empty folders", systemImage: "magnifyingglass") { scan() }
                     }
                     Divider()
+                    // Build 80 (NX080-05): the report into the PC's report folder.
+                    Button("Send report to PC", systemImage: "paperplane") { NXReportSender.shared.send(from: .pane) }
+                        .accessibilityIdentifier("pane-send-report-" + label)
                     Button("Share diagnostics report…", systemImage: "stethoscope") { shareDiagnostics() }
                         .accessibilityIdentifier("pane-export-diagnostics-" + label)
                 } label: { Image(systemName: "ellipsis.circle") }.accessibilityLabel("Pane options")

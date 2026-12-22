@@ -1272,6 +1272,27 @@ fn handle_ui_connection(
         let runner = Arc::new(LiveRunner { cfg: cfg.clone(), status: status.clone(), pin, jobs: ui.jobs.clone() });
         return write_reply(&mut writer, handle_testing(&head.method, &head.path, &body, runner));
     }
+    // Build 80 (NX080-05): Send report, from this window. Only the window (its cookie) sets the folder.
+    if head.path == "/_nx_ui/report" || head.path.starts_with("/_nx_ui/report/") {
+        let body = read_small_body(&mut reader, &head)?;
+        let json_reply = |code: u16, v: serde_json::Value| crate::pc_files::Reply { code, content_type: "application/json; charset=utf-8", body: v.to_string().into_bytes() };
+        let r = match (head.method.as_str(), head.path.as_str()) {
+            ("GET", "/_nx_ui/report") => json_reply(200, crate::report::store().status_json()),
+            ("POST", "/_nx_ui/report/folder") => match serde_json::from_slice::<serde_json::Value>(&body) {
+                Ok(v) => match crate::report::store().set_folder(&v) {
+                    Ok(v) => json_reply(200, v),
+                    Err((code, word)) => json_reply(code, serde_json::json!({ "error": word })),
+                },
+                Err(_) => json_reply(400, serde_json::json!({ "error": "bad_request" })),
+            },
+            ("POST", "/_nx_ui/report/send") => {
+                let (code, v) = send_report_from_pc(&ui, &cfg, &status);
+                json_reply(code, v)
+            }
+            _ => json_reply(404, serde_json::json!({ "error": "not_found" })),
+        };
+        return write_reply(&mut writer, r);
+    }
     if head.method == "POST" && head.path == "/_nx_ui/zip-from-iphone" {
         let body = read_small_body(&mut reader, &head)?;
         let pin = session_pin(&ui, &head, &cfg, &status);
@@ -1993,6 +2014,39 @@ fn connect_iphone(cfg: &UsbBridgeConfig, link: IphoneLink) -> Result<UsbStream, 
 
 /// Build 63: notes which kind of iPhone request couldn't reach the iPhone (the path only, never the
 /// query, which can hold file names), at most one line every 5 s with a count of the rest.
+/// Build 80 (NX080-05): Send report from this window. When an iPhone with the feature is linked and the window has
+/// its key or PIN, its part is asked for first (10 s at most); without an answer the report has the PC's part only
+/// and says so.
+fn send_report_from_pc(ui: &UiSession, cfg: &Arc<UsbBridgeConfig>, status: &Arc<RwLock<UsbStatusSnapshot>>) -> (u16, serde_json::Value) {
+    let Some(_turn) = crate::report::take_turn() else {
+        return (429, serde_json::json!({ "error": "too_soon" }));
+    };
+    if crate::report::store().folder().is_none() {
+        return (409, serde_json::json!({ "error": "no_folder" }));
+    }
+    let st = status.read().unwrap_or_else(|p| p.into_inner()).clone();
+    let link = if st.state == "connected" { st.link } else { "none" };
+    let phone = phone_report_part(ui, cfg, status, &st);
+    crate::report::make(crate::report::Asker::Pc, link, phone, crate::report::store())
+}
+
+fn phone_report_part(ui: &UiSession, cfg: &Arc<UsbBridgeConfig>, status: &Arc<RwLock<UsbStatusSnapshot>>, st: &UsbStatusSnapshot) -> Result<crate::report::PhonePart, &'static str> {
+    let Some(device) = current_connected_device(status) else { return Err("not connected") };
+    if !st.phone.has(crate::report::FEATURE) {
+        return Err("its app is older and can't add its part");
+    }
+    let Some(pin) = window_credential(ui, cfg, status) else { return Err("this window has no key or PIN for it") };
+    let Ok((reader, len)) = open_iphone_get_with(cfg, device, &pin, "/_nx_usb/diagnostics", "", Duration::from_secs(10)) else {
+        return Err("it didn't answer within 10 seconds");
+    };
+    let limit = crate::protocol::MAX_SMALL_BODY_BYTES as u64;
+    let mut body = Vec::new();
+    if len.is_some_and(|n| n > limit) || reader.take(limit).read_to_end(&mut body).is_err() {
+        return Err("its answer was cut off");
+    }
+    crate::report::parse_phone_body(&body).ok_or("its answer could not be read")
+}
+
 fn note_iphone_failure(_target_path: &str) {
     static LAST: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());

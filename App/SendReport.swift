@@ -1,0 +1,274 @@
+import Foundation
+import SwiftUI
+
+/// Build 80 (NX080-05): "Send report to PC". One tap puts a plain text report into the folder chosen on the paired PC,
+/// usually one that Google Drive syncs, so that any AI model that can read the Drive can read it. The iPhone sends its
+/// summary and records to the PC, and the PC adds its own; neither app signs in to Google or holds a key.
+/// The body holds only what the diagnostics report already allows: numbers, fixed words, versions and the hardware model,
+/// and the iPhone's own event records. Nothing is sent without a tap: either "Send report to PC" now, or "Send when the
+/// PC connects", which only keeps a dated mark.
+
+// MARK: - The body
+
+extension NXDiagnosticsReport {
+    /// The most bytes of one report body: the summary and the newest records that fit.
+    static let reportLimit = 900_000
+
+    /// The summary on the first line of a report body, field by field from `NXDeviceFacts`, `NXConnectionFacts` and the
+    /// Advanced switch. The PC rebuilds it with the same list and drops anything else.
+    static func reportSummary(device: NXDeviceFacts, connections: NXConnectionFacts, advanced: Bool, savedSettings: Int,
+                              crashReports: Int, now: Date = Date(), offsetSeconds: Int = TimeZone.current.secondsFromGMT()) -> [String: Any] {
+        [
+            "kind": "nx_report_summary", "schema": 80, "created_utc_ms": Int64(now.timeIntervalSince1970 * 1000),
+            "app_version": device.appVersion, "app_build": device.appBuild, "system": device.system, "model": device.model,
+            "battery_percent": device.batteryPercent, "battery_state": device.batteryState, "thermal_state": device.thermalState,
+            "low_power": device.lowPowerMode, "free_bytes": device.freeBytes, "total_bytes": device.totalBytes,
+            "memory_bytes": NSNumber(value: device.memoryBytes), "system_uptime_s": device.systemUptimeSeconds,
+            "network_status": device.network.status, "network_interfaces": device.network.interfaces,
+            "network_expensive": device.network.expensive, "network_constrained": device.network.constrained,
+            "routes": connections.routes, "usb_cable": connections.usbCable, "wifi_link": connections.wifiLink,
+            "pc_browsing": connections.pcBrowsing, "companion_versions": connections.companionVersions,
+            "advanced": advanced, "saved_settings": savedSettings, "crash_reports": crashReports,
+            "utc_offset_min": offsetSeconds / 60,
+        ]
+    }
+
+    /// One JSON object on each line: the summary first, then the newest records that fit in `limit` bytes, oldest of those
+    /// first. The summary says how many records came and how many older ones were left out.
+    static func body(summary: [String: Any], records: Data, limit: Int = reportLimit) -> Data {
+        let lines = records.split(separator: 10).filter { !$0.isEmpty }
+        func head(_ kept: Int) -> Data {
+            var s = summary
+            s["records"] = kept
+            s["records_left_out"] = lines.count - kept
+            var data = (try? JSONSerialization.data(withJSONObject: s, options: [.sortedKeys])) ?? Data("{}".utf8)
+            data.append(10)
+            return data
+        }
+        // The counts change the summary's length by a few digits at most.
+        let room = limit - head(lines.count).count - 16
+        var used = 0
+        var first = lines.count
+        while first > 0 {
+            let next = lines[first - 1].count + 1
+            guard used + next <= room else { break }
+            used += next
+            first -= 1
+        }
+        var out = head(lines.count - first)
+        for line in lines[first...] {
+            out.append(contentsOf: line)
+            out.append(10)
+        }
+        return out
+    }
+}
+
+// MARK: - Who makes the body
+
+/// The app registers how to make the body; `GET /_nx_usb/diagnostics` and "Send report to PC" both use it, so the PC gets
+/// the same bytes either way.
+final class NXReportSource: @unchecked Sendable {
+    static let shared = NXReportSource()
+    private let lock = NSLock()
+    private var maker: (@MainActor () async -> Data)?
+
+    func set(_ make: @escaping @MainActor () async -> Data) {
+        lock.withLock { maker = make }
+    }
+
+    func body() async -> Data? {
+        guard let make = lock.withLock({ maker }) else { return nil }
+        return await make()
+    }
+}
+
+// MARK: - The PC's answer
+
+enum NXSendReport {
+    enum Outcome: Equatable {
+        case sent, noFolder, folderMissing, tooSoon, notTrusted, olderCompanion
+        case failed(Int)
+
+        var text: String {
+            switch self {
+            case .sent: return "Report sent. It is in the report folder on your PC, and Google Drive uploads it from there."
+            case .noFolder: return "Choose a report folder on the PC first: NewExplorer Companion, Settings > Testing > Report folder."
+            case .folderMissing: return "The report folder isn't there. Is Google Drive running on the PC?"
+            case .tooSoon: return "A report was sent a moment ago. Try again in a few seconds."
+            case .notTrusted: return "Trust this PC first, then send the report."
+            case .olderCompanion: return "Update NewExplorer Companion on the PC, or share the report."
+            case .failed(let code): return "The PC couldn't save the report (HTTP \(code)). You can share it instead."
+            }
+        }
+    }
+
+    static func outcome(status: Int, body: Data) -> Outcome {
+        let error = ((try? JSONSerialization.jsonObject(with: body)) as? [String: Any])?["error"] as? String
+        switch (status, error) {
+        case (200, _): return .sent
+        case (409, "no_folder"): return .noFolder
+        case (409, "folder_missing"): return .folderMissing
+        case (429, _): return .tooSoon
+        case (401, _), (403, _): return .notTrusted
+        case (404, _), (405, _): return .olderCompanion
+        default: return .failed(status)
+        }
+    }
+
+    // MARK: "Send when the PC connects"
+
+    static let markKey = "reportWhenConnected.v1"
+    /// A mark older than this is removed without sending.
+    static let markLife: TimeInterval = 7 * 24 * 3600
+
+    static func setMark(_ defaults: UserDefaults = .standard, now: Date = Date()) {
+        defaults.set(now.timeIntervalSince1970, forKey: markKey)
+    }
+
+    static func clearMark(_ defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: markKey)
+    }
+
+    /// Whether a mark waits. One older than 7 days is removed here.
+    static func markWaits(_ defaults: UserDefaults = .standard, now: Date = Date()) -> Bool {
+        guard defaults.object(forKey: markKey) != nil else { return false }
+        let set = Date(timeIntervalSince1970: defaults.double(forKey: markKey))
+        guard now.timeIntervalSince(set) <= markLife, now >= set.addingTimeInterval(-60) else {
+            clearMark(defaults)
+            return false
+        }
+        return true
+    }
+}
+
+// MARK: - Sending
+
+/// Sends the report and says what happened. The app gives it how to find the paired PC (the way
+/// `makeDiagnosticsReport()` does) and how to make the body.
+@MainActor
+final class NXReportSender: ObservableObject {
+    static let shared = NXReportSender()
+
+    /// Where the tap was, so the answer shows on that page.
+    enum Place: Equatable { case pane, settings, logs }
+
+    @Published private(set) var sending = false
+    @Published var notice: String?
+    /// No PC in reach: offer "Send when the PC connects" or "Share…".
+    @Published var offerLater = false
+    @Published private(set) var place: Place = .pane
+    /// One line of status while a mark waits.
+    @Published private(set) var waiting = false
+
+    private var findPC: (@MainActor () async -> (session: WebDAVSession, made: Bool)?)?
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        waiting = NXSendReport.markWaits(defaults)
+    }
+
+    func configure(findPC: @escaping @MainActor () async -> (session: WebDAVSession, made: Bool)?) {
+        self.findPC = findPC
+    }
+
+    var statusLine: String? {
+        waiting ? "The report will be sent when the PC connects." : nil
+    }
+
+    /// "Send report to PC".
+    func send(from place: Place) {
+        guard !sending else { return }
+        self.place = place
+        Task { await run(marked: false) }
+    }
+
+    /// "Send when the PC connects": only a dated mark.
+    func sendLater() {
+        NXSendReport.setMark(defaults)
+        waiting = true
+        notice = "The report will be sent once when the PC connects."
+    }
+
+    /// The cable or Wi-Fi link to the PC is ready and the app is in front: a waiting mark sends once.
+    func linkReady() {
+        guard !sending else { return }
+        guard NXSendReport.markWaits(defaults) else { waiting = false; return }
+        place = .pane
+        Task { await run(marked: true) }
+    }
+
+    private func run(marked: Bool) async {
+        sending = true
+        defer { sending = false }
+        guard let found = await findPC?() else {
+            if !marked { offerLater = true }
+            return
+        }
+        defer { if found.made { found.session.disconnect() } }
+        guard found.session.capabilities.supportsReport else {
+            if !marked { notice = NXSendReport.Outcome.olderCompanion.text }
+            return
+        }
+        guard let body = await NXReportSource.shared.body() else { return }
+        let outcome: NXSendReport.Outcome
+        do { outcome = try await found.session.sendDiagnosticsReport(body) } catch { outcome = .failed(0) }
+        NXDiagnostics.shared.event("report_sent", item: marked ? 1 : 0, code: outcome == .sent ? 1 : 0)
+        if outcome == .sent, marked || NXSendReport.markWaits(defaults) {
+            NXSendReport.clearMark(defaults)
+            waiting = false
+        }
+        // A waiting mark that didn't go through stays until it does, or until 7 days have passed.
+        if !marked || outcome == .sent { notice = outcome == .failed(0) ? "The report couldn't reach the PC. You can share it instead." : outcome.text }
+    }
+}
+
+/// "Send report to PC", above "Share diagnostics report…".
+struct SendReportButton: View {
+    @ObservedObject var sender: NXReportSender
+    let place: NXReportSender.Place
+
+    var body: some View {
+        Button {
+            sender.send(from: place)
+        } label: {
+            HStack {
+                Label("Send report to PC", systemImage: "paperplane")
+                if sender.sending {
+                    Spacer()
+                    ProgressView()
+                }
+            }
+        }
+        .disabled(sender.sending)
+        if let line = sender.statusLine {
+            Text(line).font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// The answer and the choice when no PC is in reach, shown on the page the tap came from.
+struct SendReportPrompts: ViewModifier {
+    @ObservedObject var sender: NXReportSender
+    let place: NXReportSender.Place
+    /// "Share…": the diagnostics report through the share sheet, as it is today.
+    let share: @MainActor () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .confirmationDialog("No PC in reach", isPresented: Binding(get: { sender.offerLater && sender.place == place },
+                                                                     set: { if !$0 { sender.offerLater = false } }),
+                                titleVisibility: .visible) {
+                Button("Send when the PC connects") { sender.offerLater = false; sender.sendLater() }
+                Button("Share…") { sender.offerLater = false; share() }
+                Button("Cancel", role: .cancel) { sender.offerLater = false }
+            } message: {
+                Text("Connect the PC by cable or Wi-Fi with NewExplorer Companion open, or share the report another way.")
+            }
+            .alert("Send report", isPresented: Binding(get: { sender.notice != nil && sender.place == place },
+                                                       set: { if !$0 { sender.notice = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: { Text(sender.notice ?? "") }
+    }
+}

@@ -890,7 +890,7 @@ enum USBPhoneIdentity {
 /// B76-18) are not browsing.
 enum USBBrowsingActivity {
     static let quiet: Set<String> = ["/_nx_usb/ping", "/_nx_usb/caps", "/_nx_usb/roots", "/_nx_usb/transfer-status",
-                                     "/_nx_usb/upload-status", "/_nx_usb/upload-cancel"]
+                                     "/_nx_usb/upload-status", "/_nx_usb/upload-cancel", "/_nx_usb/diagnostics"]
     static func counts(path: String) -> Bool { !quiet.contains(path) && path != "/_nx_usb/bench" && !path.hasPrefix("/_nx_usb/bench/") }
 }
 
@@ -1114,7 +1114,9 @@ private final class USBHTTPServer: @unchecked Sendable {
     /// Build 76: "bench-v1" (NX076-04): the PC's Testing tab copies into a hidden test folder this app owns
     /// (`/_nx_usb/bench/*`), never into a shared folder.
     /// Build 79: "save-control-v1" (NX079-04): a Save to PC can be cancelled here, and its Build 79 states are known.
-    static let features: [String] = ["upload-v2", "resumable-switch", "photo-preview", "bench-v1", USBPCSaves.feature]
+    /// Build 80: "report-v1" (NX080-05): `GET /_nx_usb/diagnostics` gives the PC this iPhone's part of a report, the same
+    /// bytes "Send report to PC" sends.
+    static let features: [String] = ["upload-v2", "resumable-switch", "photo-preview", "bench-v1", USBPCSaves.feature, "report-v1"]
 
     init(pin: String,
          phoneID: String = "",
@@ -1266,6 +1268,13 @@ private final class USBHTTPServer: @unchecked Sendable {
             handleFileCheck(fd: fd, req: req)
         case ("GET", "/_nx_usb/files/list"):
             handleFilesList(fd: fd, req: req)
+        case ("GET", "/_nx_usb/diagnostics"):
+            // Build 80 (NX080-05): behind the same PIN or key as `/_nx_usb/files/list`, checked above.
+            guard let body = usbRunAsyncBlocking({ await NXReportSource.shared.body() }) else {
+                sendText(fd: fd, status: 503, reason: "Service Unavailable", body: "The report isn't ready yet.")
+                return
+            }
+            sendBytes(fd: fd, status: 200, reason: "OK", contentType: "application/x-ndjson; charset=utf-8", data: body)
         case ("GET", "/_nx_usb/files/search"):
             handleFilesSearch(fd: fd, req: req)
         case ("GET", "/_nx_usb/files/download"), ("HEAD", "/_nx_usb/files/download"):

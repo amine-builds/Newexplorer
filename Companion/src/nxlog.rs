@@ -131,7 +131,7 @@ fn clean_line(line: &str) -> Option<String> {
         let keep = match key.as_str() {
             "schema" | "utc_ms" | "uptime_ms" | "pid" | "seq" | "dropped" => value.is_u64(),
             "component" => matches!(value.as_str(), Some("engine" | "window")),
-            "build" => value.as_str().is_some_and(|b| b.len() <= 20 && b.bytes().all(|c| c.is_ascii_digit() || c == b'.')),
+            "build" => value.as_str().is_some_and(build_text),
             "operation" => value.as_str().is_some_and(|id| op(id) == id),
             "stage" => value.as_str().is_some_and(|st| !st.is_empty() && token(st, 48)),
             "detail" => value.as_str().is_some_and(safe_text),
@@ -142,8 +142,7 @@ fn clean_line(line: &str) -> Option<String> {
                         Value::Null | Value::Bool(_) | Value::Number(_) => true,
                         Value::String(t) if k == "detail" => safe_text(t),
                         // Only the fields that hold a closed set of words may be text.
-                        Value::String(t) => WORD_FIELDS.contains(&k.as_str())
-                            && t.len() <= 32 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                        Value::String(t) => WORD_FIELDS.contains(&k.as_str()) && word(t),
                         // B76-13: an adaptive job's piece sizes, a short list of numbers.
                         Value::Array(a) => k == "chunk_sizes" && a.len() <= 16 && a.iter().all(Value::is_u64),
                         _ => false,
@@ -158,6 +157,46 @@ fn clean_line(line: &str) -> Option<String> {
         if keep { out.insert(key.clone(), value.clone()); }
     }
     if !matches!(out.get("component").and_then(Value::as_str), Some("engine" | "window")) { return None; }
+    Some(Value::Object(out).to_string())
+}
+
+fn word(t: &str) -> bool {
+    t.len() <= 32 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn build_text(b: &str) -> bool {
+    b.len() <= 20 && b.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+}
+
+/// Build 80 (NX080-05): one of the iPhone's records as it may enter a report on this PC. Its fields sit at the top
+/// level, not under `data`. The known fields are checked as in `clean_line`. Any other field is kept only when its
+/// name is a token of at most 32 characters and its value a number, a boolean or null; text only for
+/// `WORD_FIELDS` and `peer_build`, by the same rule as there. Everything else is dropped, `detail` too.
+pub fn clean_phone_line(line: &str) -> Option<String> {
+    if line.len() > 2048 { return None; }
+    let v = serde_json::from_str::<Value>(line).ok()?;
+    let o = v.as_object()?;
+    if o.get("schema")? != 72 || !o.get("utc_ms")?.is_u64() || !o.get("seq")?.is_u64()
+        || o.get("component")?.as_str() != Some("iphone") {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    for (key, value) in o {
+        let keep = match key.as_str() {
+            "schema" | "utc_ms" | "uptime_ms" | "pid" | "seq" | "dropped" => value.is_u64(),
+            "component" => true,
+            "build" => value.as_str().is_some_and(build_text),
+            "operation" => value.as_str().is_some_and(|id| op(id) == id),
+            "stage" => value.as_str().is_some_and(|st| !st.is_empty() && token(st, 48)),
+            // The iPhone writes no `detail`; free text from it never enters a report.
+            k => token(k, 32) && match value {
+                Value::Null | Value::Bool(_) | Value::Number(_) => true,
+                Value::String(t) => (WORD_FIELDS.contains(&k) || k == "peer_build") && word(t),
+                _ => false,
+            },
+        };
+        if keep { out.insert(key.clone(), value.clone()); }
+    }
     Some(Value::Object(out).to_string())
 }
 

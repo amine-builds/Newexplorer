@@ -140,6 +140,8 @@ struct WebDAVCapabilities: Sendable, Equatable {
     var supportsDestRevision: Bool = false
     /// Build 74: the PC hands its diagnostic records to the iPhone's report (`/_nx/v1/diagnostics`).
     var supportsDiagnostics: Bool = false
+    /// Build 80 (NX080-05): Send report: `POST /_nx/v1/diagnostics/report` writes a report into the PC's report folder.
+    var supportsReport: Bool = false
     /// Build 76 (NX076-09): trusting this iPhone needs Approve on the PC, with a matching code (`pairing-v2`).
     /// An iPhone asks to trust only a PC that offers it; older Companions trusted any key they were sent.
     var supportsPairing: Bool = false
@@ -1410,6 +1412,7 @@ final class WebDAVSession: @unchecked Sendable {
             caps.supportsUploadV2 = set.contains("upload-v2")
             caps.supportsPreview = set.contains("preview")
             caps.supportsBench = set.contains("bench-v1")
+            caps.supportsReport = set.contains("report-v1")
             caps.peerID = CompanionPeer.normalized(optResp.value(forHTTPHeaderField: "X-NX-Peer-Id"))
             caps.rootID = CompanionPeer.normalized(optResp.value(forHTTPHeaderField: "X-NX-Root-Id"))
             caps.maxStreams = 4
@@ -1438,6 +1441,7 @@ final class WebDAVSession: @unchecked Sendable {
                         caps.supportsUploadV2 = caps.supportsUploadV2 || features.contains("upload-v2")
                         caps.supportsPreview = caps.supportsPreview || features.contains("preview")
                         caps.supportsBench = caps.supportsBench || features.contains("bench-v1")
+                        caps.supportsReport = caps.supportsReport || features.contains("report-v1")
                     }
                     // OPTIONS and /caps must agree; when they don't, neither is trusted.
                     if let id = parsed.peer_id.flatMap(CompanionPeer.normalized) {
@@ -1743,6 +1747,17 @@ final class WebDAVSession: @unchecked Sendable {
         let (data, http) = try await sendData(req)
         guard http.statusCode == 200 else { throw Self.httpError(for: http, data: data) }
         return data
+    }
+
+    /// Build 80 (NX080-05): hands this iPhone's report body to the PC, which writes the report into its report folder.
+    /// The PC's answer is told in words by `NXSendReport.outcome`.
+    func sendDiagnosticsReport(_ body: Data) async throws -> NXSendReport.Outcome {
+        guard capabilities.isCompanion, capabilities.supportsReport else { return .olderCompanion }
+        var req = makeRequest(url: companionAPIURL("diagnostics/report"), method: "POST", timeout: 30)
+        req.setValue("application/x-ndjson", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body
+        let (data, http) = try await sendData(req)
+        return NXSendReport.outcome(status: http.statusCode, body: data)
     }
 
     func measure(atPath path: String) async throws -> Files.Measure {

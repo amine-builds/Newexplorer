@@ -20,6 +20,15 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var choosingBackground = false
     @State private var clearing = false
+    @State private var reportFile: SharedFile?
+
+    /// Build 80 (NX080-05): "Share…" when no PC is in reach: the diagnostics report, as the share button makes it.
+    private func shareReport() {
+        Task {
+            do { reportFile = SharedFile(url: try await makeReport()) }
+            catch { testing.notice = "Could not make the diagnostics report. Check storage and try again." }
+        }
+    }
 
     static var version: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "" }
 
@@ -67,6 +76,9 @@ struct SettingsView: View {
                         Label("Logs", systemImage: "list.bullet.rectangle")
                     }
                     .accessibilityIdentifier("logs-screen")
+                    // Build 80 (NX080-05): above the share button.
+                    SendReportButton(sender: NXReportSender.shared, place: .settings)
+                        .accessibilityIdentifier("send-report")
                     DiagnosticsReportButton(makeReport: makeReport, model: testing)
                         .accessibilityIdentifier("export-diagnostics")
                 } footer: {
@@ -77,6 +89,8 @@ struct SettingsView: View {
                 }
             }
             .modifier(TestingBar(model: testing))
+            .modifier(SendReportPrompts(sender: NXReportSender.shared, place: .settings, share: { shareReport() }))
+            .sheet(item: $reportFile) { ActivityView(items: [$0.url]) }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -157,10 +171,14 @@ struct NXLogsView: View {
     @State private var confirmResults = false
     @State private var confirmRecords = false
     @State private var scrollCapture = ScrollSample.shared.armed
+    @State private var reportFile: SharedFile?
 
     var body: some View {
         Form {
             Section {
+                // Build 80 (NX080-05): above the share button.
+                SendReportButton(sender: NXReportSender.shared, place: .logs)
+                    .accessibilityIdentifier("logs-send-report")
                 DiagnosticsReportButton(makeReport: makeReport, model: model)
                     .accessibilityIdentifier("testing-share-diagnostics")
             } footer: {
@@ -224,6 +242,13 @@ struct NXLogsView: View {
             }
         }
         .modifier(TestingBar(model: model))
+        .modifier(SendReportPrompts(sender: NXReportSender.shared, place: .logs, share: {
+            Task {
+                do { reportFile = SharedFile(url: try await makeReport()) }
+                catch { model.notice = "Could not make the diagnostics report. Check storage and try again." }
+            }
+        }))
+        .sheet(item: $reportFile) { ActivityView(items: [$0.url]) }
         .navigationTitle("Logs")
         .navigationBarTitleDisplayMode(.inline)
         .task { await model.refresh() }

@@ -2403,7 +2403,7 @@ trustList.addEventListener("click", async e => {
   }
 });
 setInterval(() => { if (cur === "settings" && $("#paneConn", sp).classList.contains("cur") && !document.hidden) trustLoad(); }, 3000);
-onShow.settings = () => { if ($("#paneConn", sp).classList.contains("cur")) trustLoad(); if ($("#paneTest", sp).classList.contains("cur")) { testLoad(); testRecent(); } };
+onShow.settings = () => { if ($("#paneConn", sp).classList.contains("cur")) trustLoad(); if ($("#paneTest", sp).classList.contains("cur")) { testLoad(); testRecent(); repLoad(); } };
 
 // Build 60: Connections first, then Appearance, Sounds and About.
 const SEG = { conn: "#paneConn", appear: "#paneAppear", sounds: "#paneSounds", about: "#paneAbout", test: "#paneTest" };
@@ -2415,7 +2415,7 @@ function settingsTab(which, quiet) {
   if (which === "conn" || which === "about") connInfo();
   if (which === "conn") trustLoad();
   if (which === "about") logInfo();
-  if (which === "test") { testLoad(); testRecent(); }
+  if (which === "test") { testLoad(); testRecent(); repLoad(); }
   if (!quiet) sfx("tabSwitch");
 }
 $("#segSounds", sp).addEventListener("change", () => settingsTab("sounds"));
@@ -2592,6 +2592,40 @@ tEl("tRecApply").addEventListener("click", () => { const r = TST.j && TST.j.runs
 tEl("tRecDrop").addEventListener("click", () => tPost("/optimize/discard", {}, "Recommendation discarded"));
 tEl("tClear").addEventListener("click", async () => { if (await confirmDlg("Clear the test history?", "This removes the list of tests run from this tab. Saved settings stay as they are.", "Clear", "Cancel")) tPost("/history/clear", {}, "Test history cleared"); });
 tEl("tExport").addEventListener("click", () => $("#abExport", sp).click());
+/* Build 80 (NX080-05): Send report writes a report into a folder chosen here once, usually one that Google Drive
+   syncs. Only this window can choose it. The engine answers with numbers and fixed words, never the path. */
+const REP_RESULT = { saved: "saved", pc_only: "saved with the PC's part only", no_folder: "no folder was chosen",
+  folder_missing: "the folder wasn't there", write_failed: "it couldn't be written" };
+const REP_ERROR = { no_folder: "Choose a report folder first.", folder_missing: "The report folder isn't there. Is Google Drive running?",
+  not_writable: "That folder doesn't take new files. Choose another one.", write_failed: "The report couldn't be written in that folder.",
+  too_soon: "A report was sent a moment ago. Try again in a few seconds." };
+function repShow(r) {
+  tEl("tRepPath").textContent = r && r.folder ? r.folder + (r.present ? "" : " (not there now)") : "Not chosen yet";
+  const l = r && r.last;
+  tEl("tRepLast").textContent = l ? `Last report: ${new Date(l.utc_ms).toLocaleString()}, from the ${l.from === "iphone" ? "iPhone" : "PC"}, ${REP_RESULT[l.result] || l.result}.` : "No report sent yet.";
+}
+async function repLoad() { try { repShow(await api("/_nx_ui/report")); } catch (e) {} }
+const repFail = (e, what) => fail(REP_ERROR[e && e.message] ? new Error(REP_ERROR[e.message]) : e, what);
+async function repPick() {
+  if (!(TAURI && TAURI.dialog)) { toast("warn", "Choose the report folder in the NewExplorer Companion window."); return false; }
+  const dir = await pickFolder("Choose the report folder"); if (!dir) return false;
+  try { repShow(await api("/_nx_ui/report/folder", { method: "POST", json: { path: dir } })); return true; }
+  catch (e) { repFail(e, "Couldn't use that folder"); return false; }
+}
+tEl("tRepPick").addEventListener("click", repPick);
+tEl("tRepSend").addEventListener("click", async () => {
+  const btn = tEl("tRepSend"); if (btn.disabled) return;
+  btn.disabled = true;
+  try {
+    let st = null; try { st = await api("/_nx_ui/report"); } catch (e) {}
+    // Without a folder, Send report opens Choose… first.
+    if (!st || !st.folder) { if (!await repPick()) return; }
+    const r = await api("/_nx_ui/report/send", { method: "POST" });
+    toast("ok", (r && r.pc_only ? "Report saved with the PC's part only. " : "Report saved. ") + "Google Drive uploads it when it is running and online.");
+  }
+  catch (e) { repFail(e, "Couldn't send the report"); }
+  finally { btn.disabled = false; repLoad(); }
+});
 tEl("tWork").addEventListener("change", testRender);
 tEl("tOptWork").addEventListener("change", testRender);
 tEl("tMan").addEventListener("click", e => {

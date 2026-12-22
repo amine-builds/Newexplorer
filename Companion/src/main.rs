@@ -33,6 +33,7 @@ mod tools;
 mod pc_files;
 mod phone_tunnel;
 mod protocol;
+mod report;
 mod save_job;
 mod self_update;
 mod server;
@@ -450,6 +451,8 @@ fn main() {
     bench::init(&tls::default_dir(&cfg_path));
     stages::init(&tls::default_dir(&cfg_path));
     testing::init(&tls::default_dir(&cfg_path));
+    // Build 80 (NX080-05): the folder that Send report writes into.
+    report::init(&tls::default_dir(&cfg_path));
     let local_dav_connect = format!("127.0.0.1:{}", actual_dav_addr.port())
         .parse()
         .unwrap();
