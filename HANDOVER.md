@@ -2,6 +2,26 @@
 
 Updated 22 December 2026. Read [project rules](AGENTS.md) and [verification steps](CONTRIBUTING.md) before editing. See [version history](CHANGELOG.md) for user-visible changes.
 
+## Build 80 development build
+
+The 2.0.80 branch `dev/build80` starts at the unmerged [Build 79 tip](https://github.com/amine-builds/Newexplorer/commit/9467870215364c320739da0be5ed1d6e134e6d73), with the maintainer's authority for that branch only. Rust, dashboard and script checks ran on Linux with Rust 1.100.1, and the Companion was typechecked for Windows there. The Swift code was not compiled before the push: it is first compiled by the workflow run. Nothing ran on Windows itself, in Xcode or on a device before the push. Read the result of the push's workflow runs before using their artifacts.
+
+| Area | Where | What to know before changing it |
+| --- | --- | --- |
+| Starting programs on Windows | `Companion/src/launch.rs`, `Scripts/windows_launch_check.ps1` | The engine forgets the console's handles when it lets go of the console. Before, Windows gave their numbers to later files and sockets, so starting the window could be refused (os error 50 or 6) and the tray opened the old window. Programs start without the engine's handles. |
+| One window | `usb_bridge.rs`, `desktop_window.rs`, `windows_tray.rs` | The old backup window and its page are gone. `/` and `/index.html` send the browser to `/app/` without a cookie. Its routes that no window calls now stay in place. |
+| Switching to two panes | `App/Browser.swift`, `.github/workflows/pane-switch.yml` | On iOS 27.2 a pane that slides in keeps its native parts (menus, address, search text, rows) blank until the spring settles, 0.917 s. A pane that comes from beside the screen now takes its place at once; panes already on the screen keep their spring. |
+| Sorting iPhone files in the Companion | `Companion/ui/app.js` (`fiSort`, `fiSetSort`, `sortMenuHTML`) | The order is kept in `UIS.filesSort`, apart from `UIS.files`, which goes when another iPhone connects. A new order sorts what is shown without asking the iPhone. Search results stay limited to 500. |
+| Send report | `Companion/src/report.rs`, `nxlog.rs` (`clean_phone_line`), `App/SendReport.swift` | Only fixed fields and words go into the files. The iPhone's `detail` text is dropped. The chosen folder is never created; `LATEST-REPORT.md` is rewritten in place so that Drive keeps one file. At most 30 dated pairs a day and 150 KB of text. |
+| Find the best setting | `optimize.rs`, `testing.rs`, `usb_bridge.rs` (`LeftOut`), `App/TransferBench.swift`, `App/TransferTesting.swift` | Both apps decide the same way with the same words, and a Rust test compares the texts. A speed check comes first and is no run. A run with a piece sent again, a route change, a pause or a wait for memory is cancelled at once. |
+| Piece time on slow links | `App/PieceTimeout.swift`, `App/WebDAVBackend.swift` | `base = clamp(3 × piece × connections ÷ speed, 12 … 60)`, doubled for each try only when it is above 12 s, so a normal link keeps the 12 s of before. The media player's `readRange` keeps 12 s. |
+
+How the lag is measured: the `Pane switch` workflow builds the app with a probe that switches between tabs and two panes by itself (`Scripts/pane_switch_probe.py`), films the simulator at 60 frames a second (`Scripts/pane_switch_record.sh`), and `Scripts/pane_switch_measure.py` counts the sharp edges (text and icons) in the lower part of the screen after each switch. The lag is the time until 80 % of the edges of the settled picture are back for good. 0.35 s or less is good, 0.60 s or more means the files were blank.
+
+Check first on devices: the tray opens the window five times in a row, Export diagnostics with File Explorer closed, switching from tabs to two panes on iOS 27.2 in a screen recording, Send report into a Google Drive folder from both apps, and Find the best setting over slow Wi-Fi and over the cable.
+
+Known limits: the timeout on slow links is measured per copy, so the first piece of a copy can still give up after 12 s when no speed is known yet. Send report waits for the PC only while the iPhone app is in front.
+
 ## Build 79 development build
 
 The 2.0.79 branch `dev/build79` starts at the unmerged [Build 78 tip](https://github.com/amine-builds/Newexplorer/commit/7a372cfc944ef2a5c6fd1d06279faea0c6ad2736), with the maintainer's authority for that branch only. Rust, dashboard and script checks ran on Linux. The Rust tests also ran as a Windows program under Wine, where the same five tests fail for Build 78. The Swift code was typechecked on Linux against stand-ins for Apple's frameworks, and its framework-free parts ran their tests. Nothing ran on Windows itself, in Xcode or on a device before the push. Read the result of the push's workflow run before using its artifacts.

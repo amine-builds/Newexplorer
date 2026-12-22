@@ -6,10 +6,11 @@
 
 ## Version history
 
-**2.0.71** is the published prerelease. Builds **72–79** are development snapshots. Use the same build on both devices when testing. The downloads below contain 2.0.71.
+**2.0.71** is the published prerelease. Builds **72–80** are development snapshots. Use the same build on both devices when testing. The downloads below contain 2.0.71.
 
 | Version | What changed |
 | --- | --- |
+| [2.0.80](CHANGELOG.md#2080-build-80) | Open the right window from the Windows tray, keep one Companion window and sort the iPhone's files there. Send one report of both apps to a PC folder. Find the best setting faster on slow links, and show the files at once when switching to two panes on iPhone. Development build. |
 | [2.0.79](CHANGELOG.md#2079-build-79) | Pause, resume and cancel Save to PC, also from the iPhone, and return a save to the cable. Check every saved file before it gets its name. Cancel duplicate searches safely, run speed tests on Windows again and open Settings, Testing and Logs as pages. Development build. |
 | [2.0.78](CHANGELOG.md#2078-build-78) | Recover browsing over Wi-Fi and in both USB directions after sleep. Verify access before showing Connected and restore the same authorized folder or album. Local candidate. |
 | [2.0.77](CHANGELOG.md#2077-build-77) | Keep selection and navigation together, check local replacements, preview iPhone files before saving and compare storage and transport under Testing. Local candidate. |

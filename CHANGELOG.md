@@ -4,7 +4,19 @@
 
 ## Version history
 
-Builds 72–79 are development snapshots. The published prerelease is [2.0.71](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71). Use matching iPhone and Windows builds for paired features.
+Builds 72–80 are development snapshots. The published prerelease is [2.0.71](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71). Use matching iPhone and Windows builds for paired features.
+
+### 2.0.80 (build 80)
+
+Development build. Paired device testing is pending.
+
+- On Windows, the tray opens the NewExplorer window every time, and **Export diagnostics** says "Diagnostics saved." once the file is saved, even when File Explorer couldn't show it. The old backup window is gone: the Companion has one window.
+- On iPhone, switching from tabs to two panes shows the files of the pane that comes in at once. On iOS 27.2 they stayed blank for almost a second.
+- The Companion sorts the iPhone's files by name, date modified, size or kind, from the ⋯ button or a right-click on the empty list. A new order sorts the list at once and keeps the selection.
+- **Send report** writes one report of both apps into a folder of the PC that you choose, for example one that Google Drive syncs. It names no files, folders, addresses or passwords. On the iPhone it is in Settings, Logs and the pane menu, and it can wait until the PC connects.
+- **Find the best setting** measures the speed first. On a link below 2 MB/s it stops and says why, on a slow link it uses smaller files, and it stops as soon as the current setting can't give a good run. A run that can't count ends at once, the status shows the time left, and leaving the app stops the test.
+- Copies from the iPhone wait up to 60 seconds for a piece on a slow link instead of 12, so fewer pieces are sent twice. From about 4 MB/s nothing changes.
+- A copy paused right after its start no longer asks about notifications at once.
 
 ### 2.0.79 (build 79)
 

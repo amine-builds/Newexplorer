@@ -8,6 +8,9 @@ Read [HANDOVER.md](HANDOVER.md) for current evidence and [CONTRIBUTING.md](CONTR
 2. Describe scope, risks, acceptance checks and exclusions to the maintainer. Obtain approval before implementation or building. A roadmap entry, old assignment, successful check or review alone grants no authority to publish.
 3. Use one `dev/buildNN` branch per build. Start from `main` unless the maintainer selects a specific unmerged predecessor. Pin that exception and check ancestry to avoid dropping work. Never silently rebase a reviewed change onto another base.
 4. Keep one implementation owner per task. Have an independent reviewer inspect the diff, affected callers and tests. Recheck subsequent fixes and their consequences. Expand scope only where the evidence leads.
+
+   A build goes through these steps in order: plan and critical code, implementation with tests and CI, a review of the exact commit by the planner, an independent second review, device checks by the maintainer. Nobody reviews their own change. The maintainer's private records name who does each step.
+
 5. Preserve current behavior, layout and controls outside approved changes. Prioritize file safety, reliability and throughput on iPhone and Windows. When options perform equally well on both, prefer the more portable one. Accept adapters later when the better current implementation is platform-specific. Additional platforms require a separate decision.
 
 ## Protect files and device access

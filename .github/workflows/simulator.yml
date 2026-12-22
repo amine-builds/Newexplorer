@@ -188,7 +188,7 @@ jobs:
           # The companion-windows job runs alongside this one and is normally done long before this step.
           for attempt in $(seq 1 60); do
             if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].name' \
-                | grep -qx "newexplorer-companion-v2.0.79-windows-x86_64"; then
+                | grep -qx "newexplorer-companion-v2.0.80-windows-x86_64"; then
               exit 0
             fi
             sleep 10
@@ -199,7 +199,7 @@ jobs:
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
         uses: actions/download-artifact@v4
         with:
-          name: newexplorer-companion-v2.0.79-windows-x86_64
+          name: newexplorer-companion-v2.0.80-windows-x86_64
           path: build/companion
       - name: Package and validate IPA
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
@@ -209,7 +209,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
         with:
-          name: NewExplorer-v2.0.79-unsigned
+          name: NewExplorer-v2.0.80-unsigned
           path: |
             output/*.ipa
             output/SHA256.txt
@@ -309,7 +309,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
         with:
-          name: newexplorer-companion-v2.0.79-windows-x86_64
+          name: newexplorer-companion-v2.0.80-windows-x86_64
           path: |
             output-companion/newexplorer-companion.exe
             output-companion/SHA256.txt
@@ -374,7 +374,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
         with:
-          name: NewExplorer-Companion-Setup-v2.0.79
+          name: NewExplorer-Companion-Setup-v2.0.80
           path: |
             output-companion/NewExplorer-Companion-Setup.exe
             output-companion/SHA256-setup.txt
