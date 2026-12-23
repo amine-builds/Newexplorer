@@ -145,6 +145,21 @@ jobs:
           for f in "$data/Library/Application Support/Diagnostics/previous.jsonl" "$data/Library/Application Support/Diagnostics/recent.jsonl"; do
             [ -f "$f" ] && grep -E '"stage":"photos_' "$f" | tail -40 || true
           done
+      - name: Slide trace
+        if: always()
+        run: |
+          # NX081-slide: the records of the slide tests (numbers only). They show, for example, whether way 4 found its
+          # layer in the simulator. Times in the simulator say nothing about an iPhone.
+          data=$(xcrun simctl get_app_container "$SIMULATOR_ID" com.example.newexplorer data 2>/dev/null) || exit 0
+          for f in "$data/Library/Application Support/Diagnostics/previous.jsonl" "$data/Library/Application Support/Diagnostics/recent.jsonl"; do
+            [ -f "$f" ] && python3 -c '
+          import json, sys
+          for line in open(sys.argv[1]):
+              r = json.loads(line)
+              if r.get("stage", "").startswith("slide_"):
+                  print(r["seq"], r["operation"][:6], r["stage"], "ms", r["elapsed_ms"], "item", r["item"], "code", r["code"], "bytes", r["bytes"], "total", r["total"])
+          ' "$f" || true
+          done
       - name: Save simulator results
         if: always() && hashFiles('SimulatorTests.xcresult/Info.plist') != ''
         uses: actions/upload-artifact@v4
@@ -179,7 +194,7 @@ jobs:
           fi
           xcodebuild -quiet build -project Newexplorer.xcodeproj -scheme Newexplorer \
             -configuration Release -destination 'generic/platform=iOS' \
-            -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO
+            -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO NX_COMMIT="${GITHUB_SHA::7}"
       - name: Wait for the Windows Companion
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
         env:
@@ -205,14 +220,20 @@ jobs:
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
         env:
           BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
-        run: python3 Scripts/package_ipa.py
-      - uses: actions/upload-artifact@v4
+        run: |
+          python3 Scripts/package_ipa.py
+          # NX081-slide (S5): the app says which commit it is, and so does the file's name.
+          commit="${GITHUB_SHA::7}"
+          ipa="output/NewExplorer-v2.0.80-slide-test-$commit-unsigned.ipa"
+          test "$(plutil -extract NXCommit raw build/device/Build/Products/Release-iphoneos/Newexplorer.app/Info.plist)" = "$commit"
+          mv output/NewExplorer-v2.0.80-unsigned.ipa "$ipa"
+          shasum -a 256 "$ipa"
+      # The IPA itself, without a ZIP around it. The artifact takes its name from the file.
+      - uses: actions/upload-artifact@v7
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
         with:
-          name: NewExplorer-v2.0.80-unsigned
-          path: |
-            output/*.ipa
-            output/SHA256.txt
+          path: output/NewExplorer-v2.0.80-slide-test-*-unsigned.ipa
+          archive: false
           if-no-files-found: error
 
   # Build 64: nx-cad.exe, the STEP and IGES reader for the PC app's 3D view, built with Open CASCADE for Windows.
