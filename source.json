@@ -1,0 +1,51 @@
+{
+  "name": "NewExplorer",
+  "identifier": "io.github.amine-builds.newexplorer",
+  "sourceURL": "https://raw.githubusercontent.com/amine-builds/Newexplorer/updates/source.json",
+  "subtitle": "Builds of NewExplorer for iPhone",
+  "description": "File explorer for the iPhone with two panes, for local files, iCloud Drive, Photos and shared folders. The IPA is unsigned: sign it with your own certificate.",
+  "iconURL": "https://amine-builds.github.io/Newexplorer/media/icon.png",
+  "website": "https://github.com/amine-builds/Newexplorer",
+  "tintColor": "#00786E",
+  "apps": [
+    {
+      "name": "NewExplorer",
+      "bundleIdentifier": "com.example.newexplorer",
+      "developerName": "amine-builds",
+      "subtitle": "File explorer with two panes",
+      "localizedDescription": "File explorer for the iPhone with two panes, for local files, iCloud Drive, Photos and shared folders. The IPA is unsigned: sign it with your own certificate.",
+      "iconURL": "https://amine-builds.github.io/Newexplorer/media/icon.png",
+      "tintColor": "#00786E",
+      "category": "utilities",
+      "version": "2.0.71",
+      "versionDate": "2026-12-15",
+      "versionDescription": "Trial entry with the public version 2.0.71. It only shows whether this list works in your signing app.",
+      "downloadURL": "https://github.com/amine-builds/Newexplorer/releases/download/v2.0.71/NewExplorer-v2.0.71-unsigned.ipa",
+      "size": 21847422,
+      "screenshotURLs": [],
+      "permissions": [],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSCameraUsageDescription": "Scan the QR code that NewExplorer Companion shows on your PC.",
+          "NSLocalNetworkUsageDescription": "Find computers and drives that share files on your Wi-Fi, and connect to the share you choose.",
+          "NSPhotoLibraryAddUsageDescription": "Save the pictures and videos you paste into Photos.",
+          "NSPhotoLibraryUsageDescription": "Browse and copy the photos and videos you choose."
+        }
+      },
+      "versions": [
+        {
+          "version": "2.0.71",
+          "buildVersion": "71",
+          "date": "2026-12-15",
+          "localizedDescription": "Trial entry with the public version 2.0.71. It only shows whether this list works in your signing app.",
+          "downloadURL": "https://github.com/amine-builds/Newexplorer/releases/download/v2.0.71/NewExplorer-v2.0.71-unsigned.ipa",
+          "size": 21847422,
+          "sha256": "3d539048458bf3e4389608f79c967406c2c614a1b0296abf31fdfee0457ab079",
+          "minOSVersion": "18.0"
+        }
+      ]
+    }
+  ],
+  "news": []
+}
