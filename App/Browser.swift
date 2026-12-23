@@ -148,7 +148,7 @@ final class Pane: ObservableObject {
     private var backStack: [Location] = []
     private var forwardStack: [Location] = []
     private var folderStates: [String: FolderNavigationState] = [:]
-    private var visibleRowIDs = Set<String>()
+    var visibleRowIDs = Set<String>()
 
     // Persistent sorting: per-folder overrides backed by SortStore, falling back to global default or legacy per-pane preference.
     private let sortStore: SortStore
@@ -266,6 +266,7 @@ final class Pane: ObservableObject {
     // Plans the long-press context menu for a list row or grid cell: selected rows offer group actions with counts;
     // unselected rows (or when no selection is active) keep single-item actions without altering marked items.
     func selectionMenuPlan(for row: Entry, hasPlaceRoot: Bool? = nil) -> SelectionMenuPlan {
+        SlideMeter.shared.plan()
         let selected = selectedListedRows
         let isGroup = selecting && isSelectable(row) && marked.contains(row.id) && selected.contains(where: { $0.id == row.id })
         let canWriteZipHere: Bool
@@ -978,6 +979,7 @@ struct ExplorerView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var slide = SlideChoice.shared
     // A delete or rename that can still be undone for a few seconds.
     @State private var undoOffer: UndoOffer?
     @ObservedObject private var shortcuts = ShortcutRequests.shared
@@ -1145,7 +1147,7 @@ struct ExplorerView: View {
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
                     Image(systemName: "rectangle.split.2x1.fill").foregroundStyle(Seaglass.accent)
-                    Text("NewExplorer").font(.headline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
+                    SlideTitle().font(.headline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
                     Spacer()
                     if working { ProgressView() }
                     // Build 58: only shows how the PC is connected. PC Connection opens from the location menu.
@@ -1172,7 +1174,7 @@ struct ExplorerView: View {
                     .accessibilityValue(wakeLock.manual ? "On" : "Off")
                     .accessibilityHint("Stays on until you leave NewExplorer")
                     .accessibilityIdentifier("keep-awake-now")
-                    Button { tabMode.toggle() } label: {
+                    Button { showPanes(tabs: !tabMode, active: activeTab) } label: {
                         Image(systemName: tabMode ? "rectangle.split.1x2" : "rectangle.on.rectangle")
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
@@ -1239,16 +1241,16 @@ struct ExplorerView: View {
                 .animation(Motion.spring(reduceMotion), value: undoOffer?.id)
                 if tabMode {
                     HStack {
-                        PaneTabs(first: first, second: second, active: $activeTab)
+                        PaneTabs(first: first, second: second, active: shownTab)
                         Menu {
-                            Button("New tab") { activeTab = tabs.add().index }
+                            Button("New tab") { showPanes(tabs: true, active: tabs.add().index) }
                             ForEach(tabs.entries) { entry in
-                                Button("Tab " + String(entry.index + 1)) { activeTab = entry.index }
+                                Button("Tab " + String(entry.index + 1)) { showPanes(tabs: true, active: entry.index) }
                             }
                             if activeTab >= 2 {
                                 Button("Close current tab", role: .destructive) {
                                     let old = activeTab
-                                    activeTab = 0
+                                    showPanes(tabs: true, active: 0)
                                     tabs.remove(old)
                                 }
                             }
@@ -1327,6 +1329,7 @@ struct ExplorerView: View {
             ScrollSample.shared.begin(currentActivePane, transfers: transfers)
             // One sheet at a time: the SFTP page opens once Settings has closed.
             if sftpAfterSettings { sftpAfterSettings = false; showingSFTP = true }
+            SlideRun.shared.settingsClosed()
         }) {
             SettingsView(testing: testing, makeReport: { try await makeDiagnosticsReport() },
                          quickSFTP: { sftpAfterSettings = true },
@@ -1403,11 +1406,12 @@ struct ExplorerView: View {
         .sheet(isPresented: $showingUSB) {
             USBModeSheet { paneLabel, session in
                 let targetPane = paneLabel == "B" ? second : first
-                if tabMode { activeTab = paneLabel == "B" ? 1 : 0 }
+                if tabMode { showPanes(tabs: true, active: paneLabel == "B" ? 1 : 0) }
                 Task { await targetPane.open(.webdav(session, "/")) }
             }
         }
         .onAppear {
+            connectSlideTest()
             testing.connect(findTarget: { await testingTarget() }, blocker: { testBlocker() })
             usbBridge.registerPaneProvider { [first, second] in
                 var out: [USBPaneFolderSnapshot] = []
@@ -1462,9 +1466,30 @@ struct ExplorerView: View {
             }
         }
         .frame(width: size.width, height: size.height, alignment: .topLeading)
-        .clipped()
-        .animation(Motion.bouncy(reduceMotion), value: tabMode)
-        .animation(Motion.bouncy(reduceMotion), value: activeTab)
+        .modifier(SlideArea(way: slideWay))
+        .animation(slideAnimation, value: tabMode)
+        .animation(slideAnimation, value: activeTab)
+    }
+
+    // NX081-slide: what the slide test needs from this screen. The rest is in SlideTest.swift.
+    private var slideStill: Bool { slide.reduceMotion ?? reduceMotion }
+    private var slideWay: SlideWay { SlideWay.used(slide.way, reduceMotion: slideStill) }
+    private var slideAnimation: Animation? { slide.quiet ? nil : Motion.bouncy(slideStill) }
+    private var shownTab: Binding<Int> { Binding(get: { activeTab }, set: { showPanes(tabs: tabMode, active: $0) }) }
+    /// Every switch between two panes and tabs, and between tabs, by hand and by Run all.
+    private func showPanes(tabs newTabs: Bool, active newActive: Int) {
+        guard newTabs != tabMode || newActive != activeTab else { return }
+        SlideMeter.shared.begin(from: SlideState(tabs: tabMode, active: activeTab), to: SlideState(tabs: newTabs, active: newActive),
+                                way: slideWay, light: slide.light, rowsA: first.listed.count, rowsB: second.listed.count)
+        if newTabs != tabMode { tabMode = newTabs }
+        if newActive != activeTab { activeTab = newActive }
+    }
+    private func connectSlideTest() {
+        SlideScreen.shared.control = SlideControl(
+            panes: { [(label: "A", pane: first), (label: "B", pane: second)] + tabs.entries.map { (label: String($0.index + 1), pane: $0.pane) } },
+            state: { SlideState(tabs: tabMode, active: activeTab) },
+            show: { showPanes(tabs: $0.tabs, active: $0.active) },
+            place: { tabMode = $0.tabs; activeTab = $0.active })
     }
 
     private func placedPane(_ model: Pane, label: String, index: Int, size: CGSize) -> some View {
@@ -1474,17 +1499,19 @@ struct ExplorerView: View {
         // breaking hit-testing on the active tab.
         let place: CGRect = Self.paneFrame(index: index, active: activeTab, tabMode: tabMode, size: size, gap: Self.paneGap)
         let sideBySide = size.width > size.height
-        return pane(model, label: label)
+        let inside = SlidePane(label: label, place: place, area: size, way: slideWay, quiet: slide.quiet, light: slide.light,
+                               line: index == 1 && !tabMode && slideWay == .layer)
+        return pane(model, label: label, slide: inside)
             .frame(width: place.width, height: place.height)
             // Build 59: panes touch; a hairline marks where pane B starts.
             .overlay(alignment: sideBySide ? .leading : .top) {
-                if index == 1 && !tabMode {
+                if index == 1 && !tabMode && !inside.line {
                     Rectangle().fill(Seaglass.hairline)
                         .frame(width: sideBySide ? 0.5 : nil, height: sideBySide ? nil : 0.5)
                         .allowsHitTesting(false)
                 }
             }
-            .modifier(PaneSlide(x: place.minX, y: place.minY))
+            .modifier(SlideMove(pane: inside, state: SlideState(tabs: tabMode, active: activeTab)))
     }
 
     /// Build 59: no space between the panes.
@@ -1509,13 +1536,13 @@ struct ExplorerView: View {
         index == active ? 0 : (index < active ? -width : width)
     }
 
-    private func pane(_ model: Pane, label: String) -> some View {
+    private func pane(_ model: Pane, label: String, slide: SlidePane) -> some View {
         let other = model === first ? second : first
         let otherLabel = model === first ? "B" : "A"
         let targets: [SendTarget] = tabMode
             ? allTabTargets.filter { $0.pane !== model }
             : [SendTarget(id: otherLabel, label: "Pane " + otherLabel, pane: other)]
-        return PaneView(pane: model, other: other, targets: targets, transfers: transfers, label: label, canPaste: shelf != nil,
+        return PaneView(pane: model, other: other, targets: targets, transfers: transfers, label: label, slide: slide, canPaste: shelf != nil,
                         canTestSpeed: !transfers.running && !working && shareSpeed == nil && webdavSpeed == nil,
                         testSpeed: { server, path in
                             guard !transfers.running, !working, shareSpeed == nil, webdavSpeed == nil else { return }
@@ -2171,6 +2198,7 @@ struct PaneView: View {
     let targets: [SendTarget]
     @ObservedObject var transfers: TransferCenter
     let label: String
+    let slide: SlidePane
     let canPaste: Bool
     let canTestSpeed: Bool
     let testSpeed: (Share, String) -> Void
@@ -2772,23 +2800,8 @@ struct PaneView: View {
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
                         if pane.listed.isEmpty && !pane.searching { emptyRows }
-                        if grid {
-                            // Grid view: rows of cells, so the list still loads only what's in view.
-                            ForEach(gridChunks) { chunk in
-                                HStack(alignment: .top, spacing: 8) {
-                                    ForEach(chunk.rows) { row in cell(row) }
-                                    ForEach(0..<max(0, gridColumns - chunk.rows.count), id: \.self) { _ in
-                                        Color.clear.frame(maxWidth: .infinity)
-                                    }
-                                }
-                                .id(chunk.id)
-                                .listRowSeparator(.hidden)
-                                .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
-                                .listRowBackground(Color.clear)
-                            }
-                        } else {
-                            ForEach(pane.listed) { row in rowView(row) }
-                        }
+                        // NX081-slide (S2): the choice stands outside of ForEach, so each ForEach makes one kind of row.
+                        if slide.light { lightRows } else { fileRows }
                         if case .photos(.some) = pane.location, !pane.photosComplete {
                             if pane.query.isEmpty {
                                 Button { Task { await pane.loadMorePhotos() } } label: {
@@ -2871,6 +2884,7 @@ struct PaneView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // Build 59: the pane is edge-to-edge glass, with no rounded card or gap around it.
         .background(Seaglass.glass(reduceTransparency))
+        .modifier(SlideInside(pane: slide))
         .clipped()
         .overlay {
             if dropTargeted {
@@ -3018,7 +3032,71 @@ struct PaneView: View {
         thumbnail(row, side: side)
             .matchedTransitionSource(id: row.id, in: viewerZoom) { $0.clipShape(Thumbnail.shape(side)) }
     }
-    @ViewBuilder private func rowView(_ row: Entry) -> some View {
+    @ViewBuilder private var fileRows: some View {
+        if grid {
+            // Grid view: rows of cells, so the list still loads only what's in view.
+            ForEach(gridChunks) { chunk in
+                HStack(alignment: .top, spacing: 8) {
+                    ForEach(chunk.rows) { row in SlideMeter.shared.row { cell(row) } }
+                    ForEach(0..<max(0, gridColumns - chunk.rows.count), id: \.self) { _ in
+                        Color.clear.frame(maxWidth: .infinity)
+                    }
+                }
+                .id(chunk.id)
+                .listRowSeparator(.hidden)
+                .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
+                .listRowBackground(Color.clear)
+            }
+        } else {
+            ForEach(pane.listed) { row in SlideMeter.shared.row { rowView(row) } }
+        }
+    }
+    /// NX081-slide (S2): the same rows without an explicit identity, which ForEach gives them already, and with a menu and
+    /// a preview that are put together when they open.
+    @ViewBuilder private var lightRows: some View {
+        if grid {
+            ForEach(gridChunks) { chunk in
+                HStack(alignment: .top, spacing: 8) {
+                    ForEach(chunk.rows) { row in SlideMeter.shared.row { lightCell(row) } }
+                    ForEach(0..<max(0, gridColumns - chunk.rows.count), id: \.self) { _ in
+                        Color.clear.frame(maxWidth: .infinity)
+                    }
+                }
+                .listRowSeparator(.hidden)
+                .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
+                .listRowBackground(Color.clear)
+            }
+        } else {
+            ForEach(pane.listed) { row in SlideMeter.shared.row { lightRow(row) } }
+        }
+    }
+    private func lightRow(_ row: Entry) -> some View {
+        rowLine(row)
+        .listRowBackground(Seaglass.accent.opacity(highlightedRowID == row.id ? 0.16 : marked(row) ? 0.10 : 0))
+        .onAppear { pane.rowAppeared(row.id) }
+        .onDisappear { pane.rowDisappeared(row.id) }
+        .contextMenu { SlideLazy { menu(for: row) } } preview: { SlideLazy { preview(row) } }
+        .swipeActions(edge: .leading, allowsFullSwipe: false) { swipeSend(row) }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) { swipeTrailing(row) }
+        .onDrag { dragItem(for: row) }
+    }
+    private func lightCell(_ row: Entry) -> some View {
+        cellButton(row)
+        .contextMenu { SlideLazy { menu(for: row) } } preview: { SlideLazy { preview(row) } }
+        .onDrag { dragItem(for: row) }
+    }
+    private func rowView(_ row: Entry) -> some View {
+        rowLine(row)
+        .id(row.id)
+        .listRowBackground(Seaglass.accent.opacity(highlightedRowID == row.id ? 0.16 : marked(row) ? 0.10 : 0))
+        .onAppear { pane.rowAppeared(row.id) }
+        .onDisappear { pane.rowDisappeared(row.id) }
+        .contextMenu { menu(for: row) } preview: { preview(row) }
+        .swipeActions(edge: .leading, allowsFullSwipe: false) { swipeSend(row) }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) { swipeTrailing(row) }
+        .onDrag { dragItem(for: row) }
+    }
+    private func rowLine(_ row: Entry) -> some View {
         HStack {
             if pane.selecting && selectable(row) {
                 Button { toggle(row.id) } label: {
@@ -3046,16 +3124,13 @@ struct PaneView: View {
                 .contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityIdentifier("item-" + label + "-" + row.name)
         }
-        .id(row.id)
-        .listRowBackground(Seaglass.accent.opacity(highlightedRowID == row.id ? 0.16 : marked(row) ? 0.10 : 0))
-        .onAppear { pane.rowAppeared(row.id) }
-        .onDisappear { pane.rowDisappeared(row.id) }
+    }
+    private func cell(_ row: Entry) -> some View {
+        cellButton(row)
         .contextMenu { menu(for: row) } preview: { preview(row) }
-        .swipeActions(edge: .leading, allowsFullSwipe: false) { swipeSend(row) }
-        .swipeActions(edge: .trailing, allowsFullSwipe: false) { swipeTrailing(row) }
         .onDrag { dragItem(for: row) }
     }
-    @ViewBuilder private func cell(_ row: Entry) -> some View {
+    private func cellButton(_ row: Entry) -> some View {
         Button { tap(row) } label: {
             VStack(spacing: 6) {
                 ZStack(alignment: .topTrailing) {
@@ -3087,8 +3162,6 @@ struct PaneView: View {
         .accessibilityIdentifier("item-" + label + "-" + row.name)
         .onAppear { pane.rowAppeared(row.id) }
         .onDisappear { pane.rowDisappeared(row.id) }
-        .contextMenu { menu(for: row) } preview: { preview(row) }
-        .onDrag { dragItem(for: row) }
     }
     // The long-press preview: a large thumbnail with the name and details. Build 79 (NX079-07): with several items
     // selected it stands for all of them, so it shows how many there are and nothing of the one under the finger.

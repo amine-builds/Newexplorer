@@ -68,6 +68,7 @@ struct SettingsView: View {
                     .disabled(busy || clearing || testing.running)
                 }
                 Section {
+                    SlideTestLink(busy: testing.running) { dismiss() }
                     NavigationLink { NXTestingView(model: testing, makeReport: makeReport) } label: {
                         Label("Testing", systemImage: "gauge.with.dots.needle.33percent")
                     }
@@ -85,7 +86,7 @@ struct SettingsView: View {
                     Text("Speed tests with your PC, recent results, and the report that helps to find a problem.")
                 }
                 Section {
-                    LabeledContent("Version", value: Self.version)
+                    LabeledContent("Version", value: SlideTestView.version(Self.version))
                 }
             }
             .modifier(TestingBar(model: testing))
