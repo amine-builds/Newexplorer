@@ -1500,9 +1500,11 @@ struct ExplorerView: View {
         let place: CGRect = Self.paneFrame(index: index, active: activeTab, tabMode: tabMode, size: size, gap: Self.paneGap)
         let sideBySide = size.width > size.height
         let inside = SlidePane(label: label, place: place, area: size, way: slideWay, quiet: slide.quiet, light: slide.light,
-                               line: index == 1 && !tabMode && slideWay == .layer)
+                               line: index == 1 && !tabMode && slideWay == .layer,
+                               toTabs: SlideMeter.shared.toTabs, again: SlideMeter.shared.again)
+        let state = SlideState(tabs: tabMode, active: activeTab)
         return pane(model, label: label, slide: inside)
-            .frame(width: place.width, height: place.height)
+            .modifier(SlideSize(pane: inside, state: state))
             // Build 59: panes touch; a hairline marks where pane B starts.
             .overlay(alignment: sideBySide ? .leading : .top) {
                 if index == 1 && !tabMode && !inside.line {
@@ -1511,7 +1513,7 @@ struct ExplorerView: View {
                         .allowsHitTesting(false)
                 }
             }
-            .modifier(SlideMove(pane: inside, state: SlideState(tabs: tabMode, active: activeTab)))
+            .modifier(SlideMove(pane: inside, state: state))
     }
 
     /// Build 59: no space between the panes.

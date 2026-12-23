@@ -49,7 +49,7 @@ final class SlideChoice: ObservableObject {
     private var owed: SlideScreen.Kept?
     private var keeping: Task<Void, Never>?
 
-    /// Ways 2 and 3 and Light rows make the lists anew, so the scroll positions are put back by hand.
+    /// Ways 2, 3 and 4 and Light rows make the lists anew, so the scroll positions are put back by hand.
     func choose(_ way: SlideWay, light: Bool) {
         guard way != self.way || light != self.light else { return }
         let kept = owed ?? SlideScreen.shared.keep()
@@ -95,36 +95,106 @@ struct SlidePane: Equatable {
     let light: Bool
     /// Way 4: the line where pane B starts is part of its layer, so that it comes in with the pane.
     let line: Bool
+    /// The newest switch goes to tabs: way 4 is way 0 then.
+    let toTabs: Bool
+    /// An older slide was still running at the newest switch.
+    let again: Bool
 
     /// The other places are beside the pane area.
     var onScreen: Bool { place.minX >= 0 && place.minX < area.width }
+    /// Way 4: a pane that comes in or stays has its new place and size at once.
+    var atOnce: Bool { way == .layer && onScreen && !toTabs }
     var wide: Bool { area.width > area.height }
 }
 
-/// Moves a pane, as `PaneSlide` alone did. Way 2 makes one piece of the pane first. Way 4 gives a pane that comes in or
-/// stays its new place and size at once; one that leaves moves as now.
+/// Gives a pane its size, as `.frame` alone did. Way 4 has its own.
+struct SlideSize: ViewModifier {
+    let pane: SlidePane
+    let state: SlideState
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if pane.way == .layer {
+            content
+                .modifier(SlideExactSize(width: pane.place.width, height: pane.place.height, pane: pane, state: state))
+                .modifier(SlideAtOnce(pane: pane, state: state))
+        } else {
+            content.frame(width: pane.place.width, height: pane.place.height)
+        }
+    }
+}
+
+/// Moves a pane, as `PaneSlide` alone did. Way 2 makes one piece of the pane first. Way 4 has its own.
 struct SlideMove: ViewModifier {
     let pane: SlidePane
     let state: SlideState
 
-    func body(content: Content) -> some View {
-        moved(content)
-            .transaction(value: state.tabs) { change in
-                if atOnce && !state.tabs { change.animation = nil }
-            }
-            .transaction(value: state.active) { change in
-                if atOnce && state.tabs { change.animation = nil }
-            }
-    }
-
-    private var atOnce: Bool { pane.way == .layer && pane.onScreen }
-
-    @ViewBuilder private func moved(_ content: Content) -> some View {
-        if pane.way == .group {
+    @ViewBuilder func body(content: Content) -> some View {
+        switch pane.way {
+        case .group:
             content.geometryGroup().modifier(PaneSlide(x: pane.place.minX, y: pane.place.minY))
-        } else {
+        case .layer:
+            content
+                .modifier(SlideExactPlace(x: pane.place.minX, y: pane.place.minY, pane: pane, state: state))
+                .modifier(SlideAtOnce(pane: pane, state: state))
+        default:
             content.modifier(PaneSlide(x: pane.place.minX, y: pane.place.minY))
         }
+    }
+}
+
+/// Way 4: a pane that comes in or stays takes its new place without animation. SwiftUI would let an older slide of the
+/// pane run on in that case and add it to the new place, so a very short spring takes that one over.
+struct SlideAtOnce: ViewModifier {
+    let pane: SlidePane
+    let state: SlideState
+
+    func body(content: Content) -> some View {
+        content.transaction(value: state) { change in
+            if pane.atOnce { change.animation = pane.again ? .spring(response: 0.05, dampingFraction: 1) : nil }
+        }
+    }
+}
+
+/// Way 4: the size follows the animation while the pane leaves. When it comes in or stays, only the new size counts.
+struct SlideExactSize: ViewModifier, Animatable {
+    var width: CGFloat
+    var height: CGFloat
+    let pane: SlidePane
+    let state: SlideState
+
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(width, height) }
+        set { width = newValue.first; height = newValue.second }
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .frame(width: pane.atOnce ? pane.place.width : width, height: pane.atOnce ? pane.place.height : height)
+            .transaction(value: state) { change in
+                if pane.atOnce { change.animation = nil }
+            }
+    }
+}
+
+/// Way 4: the same for the place.
+struct SlideExactPlace: ViewModifier, Animatable {
+    var x: CGFloat
+    var y: CGFloat
+    let pane: SlidePane
+    let state: SlideState
+
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(x, y) }
+        set { x = newValue.first; y = newValue.second }
+    }
+
+    func body(content: Content) -> some View {
+        // `.offset` is animatable itself, so it gets no animation here. The pane inside has its own rule in SlideSize.
+        content
+            .offset(x: pane.atOnce ? pane.place.minX : x, y: pane.atOnce ? pane.place.minY : y)
+            .transaction(value: state) { change in
+                if pane.atOnce { change.animation = nil }
+            }
     }
 }
 
@@ -216,6 +286,14 @@ struct SlideMarker: UIViewRepresentable {
         case area
         case top(SlidePane)
         case bottom(String)
+
+        var name: String {
+            switch self {
+            case .area: return "area"
+            case let .top(pane): return "top " + pane.label
+            case let .bottom(label): return "bottom " + label
+            }
+        }
     }
 
     let role: Role
@@ -224,6 +302,7 @@ struct SlideMarker: UIViewRepresentable {
         let view = SlideMarkerView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
         view.isUserInteractionEnabled = false
         view.isAccessibilityElement = false
+        SlideScreen.shared.add(view)
         return view
     }
 
@@ -231,7 +310,11 @@ struct SlideMarker: UIViewRepresentable {
 }
 
 final class SlideMarkerView: UIView {
-    var pane: SlidePane?
+    var role: SlideMarker.Role?
+    var pane: SlidePane? {
+        if case let .top(pane)? = role { return pane }
+        return nil
+    }
     /// Runs once in the next layout pass. SwiftUI has placed its views by then, and nothing has been shown yet.
     var afterLayout: (() -> Void)?
 
@@ -302,33 +385,36 @@ final class SlideScreen {
     }
 
     var control: SlideControl?
-    private weak var area: SlideMarkerView?
-    private var tops: [String: Held<SlideMarkerView>] = [:]
-    private var bottoms: [String: Held<SlideMarkerView>] = [:]
+    private var markers: [Held<SlideMarkerView>] = []
     private var lists: [String: Held<UICollectionView>] = [:]
     private var layers: [String: Held<UIView>] = [:]
     /// Way 4's animations so far. The name of the newest one is "slide-" with this number.
     private(set) var slides = 0
 
+    // MARK: Markers
+
+    func add(_ view: SlideMarkerView) {
+        markers.removeAll { $0.view == nil }
+        markers.append(Held(view: view))
+    }
+
+    /// The markers on the screen, the newest last. A way that makes the views anew has old and new ones for a moment.
+    private var present: [SlideMarkerView] { markers.compactMap { $0.view }.filter { $0.window != nil } }
+    private func marker(_ name: String) -> SlideMarkerView? { present.last { $0.role?.name == name } }
+    private var area: SlideMarkerView? { marker("area") }
+    private func top(_ label: String) -> SlideMarkerView? { marker("top " + label) }
+
     // MARK: Way 4
 
     /// Called by SwiftUI in the update that gives a pane its new place.
     func update(_ view: SlideMarkerView, _ role: SlideMarker.Role) {
-        switch role {
-        case .area:
-            area = view
-        case let .bottom(label):
-            bottoms[label] = Held(view: view)
-        case let .top(pane):
-            tops[pane.label] = Held(view: view)
-            let before = view.pane
-            view.pane = pane
-            guard pane.way == .layer, !pane.quiet, let before, !before.onScreen, pane.onScreen else { return }
-            // SwiftUI hasn't moved anything yet. A pane that is still leaving starts from where it is now.
-            let from = layer(pane.label, size: before.place.size).flatMap { origin($0) } ?? before.place.origin
-            view.afterLayout = { [weak self] in self?.slideIn(pane, from: from, oldSize: before.place.size) }
-            view.setNeedsLayout()
-        }
+        let before = view.pane
+        view.role = role
+        guard case let .top(pane) = role, let before, pane.atOnce, !pane.quiet, !before.onScreen else { return }
+        // SwiftUI hasn't moved anything yet. A pane that is still leaving starts from where it is now.
+        let from = layer(pane.label, size: before.place.size).flatMap { origin($0) } ?? before.place.origin
+        view.afterLayout = { [weak self] in self?.slideIn(pane, from: from, oldSize: before.place.size) }
+        view.setNeedsLayout()
     }
 
     /// The pane has its new place. Core Animation moves its finished layer there from the side, in the same commit. A slide
@@ -360,17 +446,23 @@ final class SlideScreen {
     /// The first view above a pane's marker that has the pane's size and holds its list. None if that view holds another
     /// pane too: then it is the pane area, and iOS has no layer for the pane alone.
     func layer(_ label: String, size: CGSize) -> UIView? {
-        guard let list = list(label) else { return nil }
-        var up = tops[label]?.view?.superview
+        guard let list = list(label), let view = above(label).first(where: {
+            abs($0.bounds.width - size.width) < 1 && abs($0.bounds.height - size.height) < 1 && list.isDescendant(of: $0)
+        }) else { return nil }
+        let others = present.filter { $0.pane != nil && $0.pane?.label != label } as [UIView]
+            + lists.filter { $0.key != label }.compactMap { $0.value.view as UIView? }
+        return others.contains { $0.isDescendant(of: view) } ? nil : view
+    }
+
+    /// The views above a pane's marker, up to the window.
+    func above(_ label: String) -> [UIView] {
+        var views: [UIView] = []
+        var up = top(label)?.superview
         while let view = up, !(view is UIWindow) {
-            if abs(view.bounds.width - size.width) < 1, abs(view.bounds.height - size.height) < 1, list.isDescendant(of: view) {
-                let others = tops.filter { $0.key != label }.compactMap { $0.value.view as UIView? }
-                    + lists.filter { $0.key != label }.compactMap { $0.value.view as UIView? }
-                return others.contains { $0.isDescendant(of: view) } ? nil : view
-            }
+            views.append(view)
             up = view.superview
         }
-        return nil
+        return views
     }
 
     /// Where a view is in the pane area, without what Core Animation adds.
@@ -385,19 +477,19 @@ final class SlideScreen {
     func list(_ label: String) -> UICollectionView? {
         let known = lists[label]?.view
         if let known, known.window != nil { return known }
-        guard let top = tops[label]?.view, top.window != nil else { return known }
-        var up = top.superview
-        while let view = up, !(view is UIWindow) {
+        guard let top = top(label) else { return known }
+        // Below the pane there may be another one.
+        let height = top.pane?.place.height ?? .infinity
+        for view in above(label) {
             var found: [(list: UICollectionView, y: CGFloat)] = []
             Self.collect(in: view) { list in
                 let frame = list.convert(list.bounds, to: top)
-                if abs(frame.minX) < 2, frame.minY > -2 { found.append((list, frame.minY)) }
+                if abs(frame.minX) < 2, frame.minY > -2, frame.minY < height { found.append((list, frame.minY)) }
             }
             if let nearest = found.min(by: { $0.y < $1.y }) {
                 lists[label] = Held(view: nearest.list)
                 return nearest.list
             }
-            up = view.superview
         }
         return known
     }
@@ -428,9 +520,10 @@ final class SlideScreen {
     /// Where every pane and its list are now. `anew` looks for the panes' own layers again, at the start of a slide.
     func spots(anew: Bool = false) -> [String: Spot] {
         var out: [String: Spot] = [:]
-        for (label, held) in tops {
-            guard let top = held.view else { continue }
-            if anew { layers[label] = Held(view: top.pane.flatMap { layer(label, size: $0.place.size) }) }
+        for top in present {
+            guard let pane = top.pane else { continue }
+            let label = pane.label
+            if anew { layers[label] = Held(view: layer(label, size: pane.place.size)) }
             let own = layers[label]?.view
             out[label] = Spot(pane: shown(own?.window == nil ? top : own), list: shown(list(label)))
         }
@@ -453,13 +546,13 @@ final class SlideScreen {
 
     /// The place of a pane in the pane area, from its two corners. For the tests.
     func frame(_ label: String) -> CGRect? {
-        guard let area = shown(area), let top = shown(tops[label]?.view), let bottom = shown(bottoms[label]?.view) else { return nil }
+        guard let area = shown(area), let top = shown(top(label)), let bottom = shown(marker("bottom " + label)) else { return nil }
         return CGRect(x: top.minX - area.minX, y: top.minY - area.minY,
                       width: bottom.maxX - top.minX, height: bottom.maxY - top.minY)
     }
 
     /// What SwiftUI last told a pane's marker. For the tests.
-    func pane(_ label: String) -> SlidePane? { tops[label]?.view?.pane }
+    func pane(_ label: String) -> SlidePane? { top(label)?.pane }
 
     var window: UIWindow? { area?.window }
 
@@ -476,8 +569,9 @@ final class SlideScreen {
 
     func scroll(_ label: String) -> Scroll? {
         guard let list = list(label), list.contentOffset.y + list.adjustedContentInset.top > 1,
-              let row = list.indexPathsForVisibleItems.min(),
-              let frame = list.layoutAttributesForItem(at: row)?.frame else { return nil }
+              let (row, frame) = list.indexPathsForVisibleItems.sorted().lazy
+                  .compactMap({ row in list.layoutAttributesForItem(at: row).map { (row, $0.frame) } })
+                  .first(where: { $0.1.maxY > list.contentOffset.y + list.adjustedContentInset.top + 0.5 }) else { return nil }
         return Scroll(row: row, hidden: list.contentOffset.y - frame.minY)
     }
 
@@ -559,6 +653,11 @@ final class SlideMeter: NSObject {
     private var counting = false
     private var build = Build()
 
+    /// The newest switch goes to tabs.
+    private(set) var toTabs = false
+    /// An older slide was still running at the newest switch.
+    private(set) var again = false
+
     /// A slide runs, or its records aren't written yet.
     var running: Bool { slide != nil }
 
@@ -582,6 +681,8 @@ final class SlideMeter: NSObject {
             waiting.append(old)
         }
         let kind = to.tabs ? (from.tabs ? 2 : 0) : 1
+        toTabs = kind == 0
+        again = running
         let incoming: String?
         switch kind {
         case 0: incoming = nil

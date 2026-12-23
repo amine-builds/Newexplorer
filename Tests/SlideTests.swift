@@ -269,7 +269,10 @@ final class SlideTests: XCTestCase {
                     }
                 }
             }
-            // A second tap during the slide: both switches are written once the second one is over.
+            // A second tap during the slide: both switches are written once the second one is over. As now, because way 4
+            // doesn't slide where iOS has no layer for the pane, and then nothing is still running.
+            await choose(.asNow)
+            await show(tab1, control)
             let last = try await lastRecord()
             control.show(panes)
             try await wait(0.15)
@@ -311,9 +314,38 @@ final class SlideTests: XCTestCase {
                     XCTAssertEqual(start.y, old.minY - new.minY, accuracy: 1)
                     note("Way 4, pane \(label): layer found, it starts at \(Int(start.x)), \(Int(start.y)) from its place")
                 }
+                let list = screen.list(label), other = screen.list(label == "A" ? "B" : "A")
+                let above = screen.above(label).prefix(12).map { view in
+                    "\(String(describing: type(of: view)).prefix(28)) \(Int(view.bounds.width))x\(Int(view.bounds.height))"
+                        + (list?.isDescendant(of: view) == true ? ", its list" : "") + (other?.isDescendant(of: view) == true ? ", the other list" : "")
+                }
+                note("Way 4, pane \(label) of \(Int(new.width))x\(Int(new.height)), the views above its marker: " + above.joined(separator: " | "))
                 await meter.idle()
                 try checkPlaces(to, "way 4 to \(to)")
             }
+
+            // A second tap while pane B is still leaving: both panes have their new size at once, and where iOS has no layer
+            // for the pane, pane B is in its place at once too. The slide it was in doesn't go on.
+            await show(panes, control)
+            let goal = try ["A", "B"].map { try XCTUnwrap(screen.pane($0)).place }, count = screen.slides
+            control.show(tab1)
+            try await wait(0.15)
+            control.show(panes)
+            for _ in 0..<100 where screen.pane("B")?.place != goal[1] { try await wait(0.01) }
+            try await wait(0.1)
+            var off = CGSize.zero, away = CGSize.zero
+            while meter.running {
+                let (a, b) = (try XCTUnwrap(screen.frame("A")), try XCTUnwrap(screen.frame("B")))
+                off.width = max(off.width, abs(a.width - goal[0].width), abs(b.width - goal[1].width))
+                off.height = max(off.height, abs(a.height - goal[0].height), abs(b.height - goal[1].height))
+                away.width = max(away.width, abs(b.minX - goal[1].minX))
+                away.height = max(away.height, abs(b.minY - goal[1].minY))
+                try await wait(0.03)
+            }
+            note("Way 4, second tap after 0.15 s: sizes at most \(off.width) x \(off.height) off, pane B at most \(away.width), \(away.height) away")
+            XCTAssertLessThan(max(off.width, off.height), 3, "the panes have their new size at once")
+            if screen.slides == count { XCTAssertLessThan(max(away.width, away.height), 3, "pane B is in its place at once") }
+            try checkPlaces(panes, "way 4 after a second tap")
         }
     }
 
@@ -409,7 +441,8 @@ final class SlideTests: XCTestCase {
     }
 
     private func wait(_ seconds: Double) async throws { try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
-    private func note(_ text: String) { XCTContext.runActivity(named: text) { _ in } }
+    /// The workflow's step "Slide trace" prints these.
+    private func note(_ text: String) { XCTContext.runActivity(named: "Note: " + text) { _ in } }
     private func numbered(_ start: String, _ number: Int, _ end: String) -> String { start + "-" + String(format: "%03d", number) + end }
 
     private func choose(_ way: SlideWay, light: Bool = true) async {

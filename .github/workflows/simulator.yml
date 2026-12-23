@@ -149,7 +149,14 @@ jobs:
         if: always()
         run: |
           # NX081-slide: the records of the slide tests (numbers only). They show, for example, whether way 4 found its
-          # layer in the simulator. Times in the simulator say nothing about an iPhone.
+          # layer in the simulator. Times in the simulator say nothing about an iPhone. First, what the slide tests noted.
+          if [ -d SimulatorTests.xcresult ]; then
+            for test in $(grep -oE 'func test[A-Za-z0-9]+' Tests/SlideTests.swift | cut -c6-); do
+              echo "== $test"
+              xcrun xcresulttool get test-results activities --path SimulatorTests.xcresult --test-id "SlideTests/$test()" \
+                | grep -oE '"title" : "Note: [^"]*"' | cut -c18- || true
+            done
+          fi
           data=$(xcrun simctl get_app_container "$SIMULATOR_ID" com.example.newexplorer data 2>/dev/null) || exit 0
           for f in "$data/Library/Application Support/Diagnostics/previous.jsonl" "$data/Library/Application Support/Diagnostics/recent.jsonl"; do
             [ -f "$f" ] && python3 -c '
