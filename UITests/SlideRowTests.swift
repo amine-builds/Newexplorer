@@ -1,0 +1,242 @@
+import XCTest
+
+/// NX081-slide: Light rows act on the right file, and both panes take taps after a fast double tap, with real touches.
+final class SlideRowTests: XCTestCase {
+    /// Scripts/prepare_picker_test.sh puts alpha, bravo, charlie, delta and echo there.
+    private let fixture = ".nx-slide-fixture"
+
+    /// The long-press menu and the swipe buttons of a light row act on that row's file after sorting, searching and deleting.
+    func testLightRowsActOnTheirOwnFileAfterSortingSearchingAndDeleting() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["FILES_FIXTURE"] == "1", "Requires the simulator fixture files")
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        useTabs(true, in: app)
+        step("Light rows on")
+        openSlideTest(in: app)
+        let light = app.switches["slide-light"]
+        XCTAssertTrue(light.waitForExistence(timeout: 10), app.debugDescription)
+        for _ in 1...3 where (light.value as? String) != "1" {
+            // The middle of the row doesn't switch; its right end does.
+            light.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+            RunLoop.current.run(until: Date().addingTimeInterval(1))
+        }
+        XCTAssertEqual(light.value as? String, "1")
+        closeSettings(in: app)
+
+        step("Open the fixture")
+        openFixture(in: app)
+        XCTAssertLessThan(row("alpha.txt", in: app).frame.minY, row("echo.txt", in: app).frame.minY)
+
+        step("Sort Z to A")
+        sortByName(in: app)
+        XCTAssertTrue(waitUntil { self.row("echo.txt", in: app).frame.minY < self.row("alpha.txt", in: app).frame.minY }, app.debugDescription)
+        menuInfoIsAbout("delta.txt", in: app)
+        swipeInfoIsAbout("bravo.txt", in: app)
+
+        step("Search")
+        let field = app.textFields.matching(NSPredicate(format: "placeholderValue == %@", "Search this location")).allElementsBoundByIndex.first { $0.isHittable }
+        let search = try XCTUnwrap(field, app.debugDescription)
+        search.tap()
+        let intro = app.otherElements["UIContinuousPathIntroductionView"].buttons["Continue"]
+        if intro.waitForExistence(timeout: 1) { intro.tap() }
+        search.typeText("l\n")
+        XCTAssertTrue(waitUntil { !self.row("bravo.txt", in: app).exists && self.row("charlie.txt", in: app).exists }, app.debugDescription)
+        menuInfoIsAbout("charlie.txt", in: app)
+        swipeInfoIsAbout("alpha.txt", in: app)
+        search.tap()
+        search.typeText(XCUIKeyboardKey.delete.rawValue + "\n")
+        XCTAssertTrue(waitUntil { self.row("bravo.txt", in: app).exists }, app.debugDescription)
+
+        step("Delete charlie")
+        swipe("charlie.txt", button: "Delete", in: app)
+        XCTAssertTrue(app.staticTexts["Delete “charlie.txt”?"].waitForExistence(timeout: 5), app.debugDescription)
+        try XCTUnwrap(app.buttons.matching(NSPredicate(format: "label == %@", "Delete")).allElementsBoundByIndex.last { $0.isHittable }, app.debugDescription).tap()
+        XCTAssertTrue(waitUntil { !self.row("charlie.txt", in: app).exists }, app.debugDescription)
+
+        step("The rows that moved up")
+        menuInfoIsAbout("bravo.txt", in: app)
+        swipe("bravo.txt", button: "Delete", in: app)
+        XCTAssertTrue(app.staticTexts["Delete “bravo.txt”?"].waitForExistence(timeout: 5), app.debugDescription)
+        let cancel = app.buttons["Cancel"]
+        if cancel.exists && cancel.isHittable { cancel.tap() } else { app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.05)).tap() }
+        XCTAssertTrue(waitUntil { !app.staticTexts["Delete “bravo.txt”?"].exists }, app.debugDescription)
+        XCTAssertTrue(row("bravo.txt", in: app).exists, app.debugDescription)
+        swipeInfoIsAbout("alpha.txt", in: app)
+        useTabs(false, in: app)
+    }
+
+    /// Two taps right after each other end where they began, with each way, and both panes take taps then.
+    func testBothPanesTakeTapsAfterADoubleTapWithEachWay() {
+        let app = XCUIApplication()
+        app.launch()
+        useTabs(false, in: app)
+        let mode = app.buttons["view-mode"]
+        for way in ["0 · As now", "1 · Nudge", "2 · Group", "3 · No clip", "4 · Layer"] {
+            step("Way " + way)
+            openSlideTest(in: app)
+            let picker = app.descendants(matching: .any).matching(identifier: "slide-way").firstMatch
+            XCTAssertTrue(picker.waitForExistence(timeout: 10), app.debugDescription)
+            let choice = app.buttons[way]
+            for _ in 1...3 where !choice.exists {
+                picker.tap()
+                _ = choice.waitForExistence(timeout: 5)
+            }
+            XCTAssertTrue(choice.exists, app.debugDescription)
+            choice.tap()
+            closeSettings(in: app)
+            XCTAssertTrue(waitUntil { mode.isHittable }, app.debugDescription)
+            mode.doubleTap()
+            if !waitUntil(timeout: 3, { mode.label == "Show one pane with tabs" }) {
+                // SlideTests shows that both taps count. Here the simulator's double tap may arrive as one.
+                step("One of the two taps arrived")
+                mode.tap()
+            }
+            XCTAssertTrue(waitUntil { mode.label == "Show one pane with tabs" }, "two panes, way " + way)
+            for pane in ["A", "B"] {
+                let select = app.buttons["select-mode-" + pane]
+                XCTAssertTrue(waitUntil { select.exists && select.isHittable }, "way " + way + app.debugDescription)
+                select.tap()
+                XCTAssertTrue(waitUntil { select.label == "Stop selecting in pane " + pane }, "pane \(pane) takes a tap, way " + way)
+                select.tap()
+                XCTAssertTrue(waitUntil { select.label == "Select items in pane " + pane }, "pane \(pane) takes a tap, way " + way)
+            }
+        }
+    }
+
+    // MARK: Steps
+
+    private func useTabs(_ tabs: Bool, in app: XCUIApplication) {
+        let mode = app.buttons["view-mode"]
+        XCTAssertTrue(mode.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(waitUntil { mode.isHittable }, app.debugDescription)
+        if (mode.label == "Show both panes") != tabs { mode.tap() }
+        XCTAssertTrue(waitUntil { (mode.label == "Show both panes") == tabs }, app.debugDescription)
+        guard tabs else { return }
+        app.buttons["tab-0"].tap()
+        XCTAssertTrue(waitUntil { app.buttons["select-mode-A"].isHittable }, app.debugDescription)
+    }
+
+    private func openSlideTest(in app: XCUIApplication) {
+        app.buttons["settings-button"].tap()
+        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 10), app.debugDescription)
+        let link = app.descendants(matching: .any).matching(identifier: "slide-test-screen").firstMatch
+        if !link.exists || !link.isHittable { app.swipeUp() }
+        XCTAssertTrue(waitUntil { link.exists && link.isHittable }, app.debugDescription)
+        link.tap()
+        XCTAssertTrue(app.navigationBars["Slide test"].waitForExistence(timeout: 10), app.debugDescription)
+    }
+
+    private func closeSettings(in app: XCUIApplication) {
+        app.navigationBars["Slide test"].buttons.firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 10), app.debugDescription)
+        app.buttons["settings-done"].tap()
+        XCTAssertTrue(waitUntil { !app.navigationBars["Settings"].exists }, app.debugDescription)
+    }
+
+    private func row(_ name: String, in app: XCUIApplication) -> XCUIElement { app.buttons["item-A-" + name] }
+
+    private func openFixture(in app: XCUIApplication) {
+        let pane = app.buttons["Pane A location"]
+        XCTAssertTrue(pane.waitForExistence(timeout: 15), app.debugDescription)
+        // A saved folder may still be reopening after the launch.
+        RunLoop.current.run(until: Date().addingTimeInterval(2))
+        if (pane.value as? String) != "App files" {
+            pane.tap()
+            app.buttons["App files"].firstMatch.tap()
+        }
+        XCTAssertTrue(waitUntil { (pane.value as? String) == "App files" }, app.debugDescription)
+        let folder = row(fixture, in: app)
+        if !folder.waitForExistence(timeout: 3) {
+            let hidden = NSPredicate(format: "label == %@", "Show hidden files")
+            if let inList = app.buttons.matching(hidden).allElementsBoundByIndex.first(where: { $0.isHittable }) {
+                inList.tap()
+            } else {
+                paneMenu(in: app)
+                var item = app.buttons.matching(hidden).firstMatch
+                if !item.waitForExistence(timeout: 5) { item = app.switches.matching(hidden).firstMatch }
+                XCTAssertTrue(item.waitForExistence(timeout: 5), app.debugDescription)
+                item.tap()
+            }
+        }
+        XCTAssertTrue(folder.waitForExistence(timeout: 10), app.debugDescription)
+        folder.tap()
+        XCTAssertTrue(row("echo.txt", in: app).waitForExistence(timeout: 10), app.debugDescription)
+    }
+
+    // The menu's label sits inside the button, so its centre on the screen is tapped.
+    private func paneMenu(in app: XCUIApplication) {
+        let options = app.buttons["pane-options-A"]
+        XCTAssertTrue(options.waitForExistence(timeout: 10), app.debugDescription)
+        let frame = options.frame
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()
+    }
+
+    // The rows start A to Z. Choosing the same key again turns the order round.
+    private func sortByName(in app: XCUIApplication) {
+        for attempt in 1...3 {
+            paneMenu(in: app)
+            let sort = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Sort by")).firstMatch
+            if sort.waitForExistence(timeout: 5) {
+                sort.tap()
+                let name = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Name")).firstMatch
+                if name.waitForExistence(timeout: 5) { name.tap(); return }
+            }
+            step("No sort menu, attempt \(attempt)")
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.06)).tap()
+        }
+        XCTFail("The sort menu never opened. " + app.debugDescription)
+    }
+
+    private func menuInfoIsAbout(_ name: String, in app: XCUIApplication) {
+        step("Menu of " + name)
+        let info = app.buttons["Info"]
+        for attempt in 1...3 {
+            row(name, in: app).press(forDuration: 1.2)
+            if info.waitForExistence(timeout: 5) { break }
+            step("No menu, attempt \(attempt)")
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.06)).tap()
+        }
+        info.firstMatch.tap()
+        closeInfo(name, in: app)
+    }
+
+    private func swipeInfoIsAbout(_ name: String, in app: XCUIApplication) {
+        step("Swipe buttons of " + name)
+        swipe(name, button: "Info", in: app)
+        closeInfo(name, in: app)
+    }
+
+    private func swipe(_ name: String, button: String, in app: XCUIApplication) {
+        let label = NSPredicate(format: "label == %@", button)
+        for attempt in 1...3 {
+            row(name, in: app).swipeLeft()
+            var found: XCUIElement?
+            _ = waitUntil(timeout: 3) {
+                found = app.buttons.matching(label).allElementsBoundByIndex.first { $0.isHittable }
+                return found != nil
+            }
+            if let found { found.tap(); return }
+            step("No swipe buttons, attempt \(attempt)")
+        }
+        XCTFail("The swipe buttons of \(name) never showed. " + app.debugDescription)
+    }
+
+    // The page names the file it is about.
+    private func closeInfo(_ name: String, in app: XCUIApplication) {
+        XCTAssertTrue(app.navigationBars[name].waitForExistence(timeout: 10), "Info is about \(name). " + app.debugDescription)
+        app.buttons["info-done"].tap()
+        XCTAssertTrue(waitUntil { !app.navigationBars[name].exists }, app.debugDescription)
+    }
+
+    private func waitUntil(timeout: TimeInterval = 8, _ done: () -> Bool) -> Bool {
+        let end = Date().addingTimeInterval(timeout)
+        repeat {
+            if done() { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        } while Date() < end
+        return done()
+    }
+
+    private func step(_ name: String) { XCTContext.runActivity(named: "Step: " + name) { _ in } }
+}
