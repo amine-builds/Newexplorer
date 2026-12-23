@@ -121,6 +121,7 @@ struct WebDAVCapabilities: Sendable, Equatable {
     var companionVersion: String? = nil
     var serverHostname: String? = nil
     var rootName: String? = nil
+    var rootStamp: String? = nil
     var maxStreams: Int = 1
     var chunkSize: Int = 4 * 1024 * 1024
     var supportsRanges: Bool = false
@@ -134,6 +135,29 @@ struct WebDAVCapabilities: Sendable, Equatable {
     var supportsThumbnails: Bool = false
     /// The PC Companion takes a newer version of itself over the USB cable (`/_nx/v1/companion/update`).
     var supportsSelfUpdate: Bool = false
+    /// The PC refuses a Replace when the file changed after it was approved (`dest-revision`:
+    /// MOVE `X-NX-Dest-Revision` and upload/init `revision`). Older Companions don't offer it.
+    var supportsDestRevision: Bool = false
+    /// Build 74: the PC hands its diagnostic records to the iPhone's report (`/_nx/v1/diagnostics`).
+    var supportsDiagnostics: Bool = false
+    /// Build 80 (NX080-05): Send report: `POST /_nx/v1/diagnostics/report` writes a report into the PC's report folder.
+    var supportsReport: Bool = false
+    /// Build 76 (NX076-09): trusting this iPhone needs Approve on the PC, with a matching code (`pairing-v2`).
+    /// An iPhone asks to trust only a PC that offers it; older Companions trusted any key they were sent.
+    var supportsPairing: Bool = false
+    /// Build 75 (NX075-03): which PC this is: its certificate's SHA-256, 64 upper-case hex digits
+    /// (`X-NX-Peer-Id`). The same over the cable and over Wi-Fi. Nil from an older Companion.
+    var peerID: String? = nil
+    /// Build 75 (NX075-03): which shared folder, the same after a restart (`X-NX-Root-Id`), unlike `rootStamp`.
+    var rootID: String? = nil
+    /// Build 75: the PC can carry on a transfer on another route (cable or Wi-Fi) from where it stopped.
+    var supportsResumableSwitch: Bool = false
+    /// Build 75: resumable chunked uploads with a status and a commit receipt.
+    var supportsUploadV2: Bool = false
+    /// Build 75: screen-size picture previews (`/_nx/v1/preview`).
+    var supportsPreview: Bool = false
+    /// Build 76 (NX076-04): test sessions in a folder the PC owns (`/_nx/v1/bench/*`), for the Testing screen.
+    var supportsBench: Bool = false
 
     var summaryText: String {
         if isCompanion {
@@ -141,6 +165,39 @@ struct WebDAVCapabilities: Sendable, Equatable {
             return "NewExplorer Companion\(ver) · \(maxStreams)-stream fast mode"
         }
         return "Standard WebDAV (RFC 4918)"
+    }
+}
+
+/// Build 75 (NX075-03): which PC a Companion is. Its peer id is its certificate's SHA-256, the value the
+/// iPhone already pins (written there with colons), so two PCs are told apart by their keys, never by
+/// their names: two PCs called the same are two peers.
+enum CompanionPeer {
+    /// 64 upper-case hex digits, with any colons taken out, or nil.
+    static func normalized(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let raw = value.replacingOccurrences(of: ":", with: "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard raw.count == 64, raw.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+        return raw
+    }
+
+    /// The Companion's peer id is this saved PC's pin, byte for byte once the colons are out.
+    static func same(_ peerID: String?, pinned: String?) -> Bool {
+        guard let a = normalized(peerID), let b = normalized(pinned) else { return false }
+        return a == b
+    }
+
+    /// The trusted PC on the other end of the cable. A Companion that gives its peer id is matched only
+    /// by it: no pin equal to it, no PC. An older Companion (no peer id) is matched the Build 58 way, by
+    /// name or as the only trusted PC; that match is never used to move a transfer between routes.
+    static func trustedMatch(peerID: String?, pcName: String, trusted: [SavedWebDAVServer]) -> SavedWebDAVServer? {
+        if let peerID {
+            guard normalized(peerID) != nil else { return nil }
+            return trusted.first { same(peerID, pinned: $0.pinnedCertSHA256) }
+        }
+        let name = pcName.lowercased()
+        guard !name.isEmpty else { return trusted.count == 1 ? trusted.first : nil }
+        return trusted.first { $0.title.lowercased().contains(name) || name.contains($0.title.lowercased()) }
+            ?? (trusted.count == 1 ? trusted.first : nil)
     }
 }
 
@@ -199,6 +256,9 @@ private final class StreamingDownloadState: @unchecked Sendable {
             return true
         }
     }
+
+    /// Bytes this attempt wrote and counted (build 75 review, FIX-07: taken off the bar when it is sent again).
+    var written: Int64 { lock.withLock { bytesWritten } }
 
     func receiveData(_ data: Data) -> Bool {
         lock.withLock {
@@ -430,7 +490,20 @@ final class SavedWebDAVServers: ObservableObject {
         return stored
     }
 
+    /// How to open this server's files. Build 76 review (B76-03): a NewExplorer Companion this iPhone is
+    /// paired with is opened with this iPhone's own grant; the saved Wi-Fi password then only pairs.
     func auth(for server: SavedWebDAVServer) -> WebDAVAuth? {
+        if server.isCompanion, server.authKind == .token,
+           let fp = TrustedPCs.fingerprint(of: server),
+           let grant = TrustedPCGrants.shared.grant(for: fp) {
+            return .token(grant)
+        }
+        return savedAuth(for: server)
+    }
+
+    /// The password or token saved for this server, as typed or scanned. Pairing with the PC, the Wi-Fi
+    /// link and editing the server use it; opening files uses `auth(for:)`.
+    func savedAuth(for server: SavedWebDAVServer) -> WebDAVAuth? {
         switch server.authKind {
         case .none:
             return WebDAVAuth.none
@@ -532,6 +605,18 @@ final class WebDAVXMLParser: NSObject, XMLParserDelegate {
         return entries
     }
 
+    /// The single item a Depth 0 lookup answers for, under the name that was asked for.
+    static func parseItem(data: Data, name: String) throws -> Entry? {
+        let delegate = WebDAVXMLParser()
+        let parser = XMLParser(data: data)
+        parser.shouldProcessNamespaces = true
+        parser.delegate = delegate
+        guard parser.parse() else { throw ExplorerError("Could not read the WebDAV answer.") }
+        guard delegate.responses.count == 1, let row = delegate.responses.first, !row.href.isEmpty else { return nil }
+        return Entry(id: name, name: name, isFolder: row.isCollection,
+                     bytes: row.isCollection ? nil : row.contentLength, date: row.modified)
+    }
+
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
                 qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
         let local = elementName.lowercased()
@@ -631,10 +716,13 @@ private struct CompanionCapsJSON: Decodable {
     let max_streams: Int?
     let chunk_size: Int?
     let features: [String]?
+    /// Build 75 (NX075-03).
+    let peer_id: String?
+    let root_id: String?
 
     private enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol"
-        case version, hostname, root_name, max_streams, chunk_size, features
+        case version, hostname, root_name, max_streams, chunk_size, features, peer_id, root_id
     }
 }
 
@@ -680,10 +768,38 @@ private struct CompanionUploadInitJSON: Decodable {
     let max_streams: Int?
 }
 
+/// The PC refused a Replace because the file there changed after the person chose Replace
+/// (HTTP 409/412 with `X-NX-Refusal: destination-changed`). Nothing was replaced; the source is kept.
+struct ReplaceRefused: LocalizedError, Equatable {
+    var name: String?
+    var errorDescription: String? {
+        if let name { return "“\(name)” changed on the PC after you chose Replace. Nothing was replaced." }
+        return "The file changed on the PC after you chose Replace. Nothing was replaced."
+    }
+}
+
+/// Build 75 (NX075-02): HTTP 409 or 412 with no refusal header, which is how a server (the Companion
+/// included) says the name is already there. Typed, so a transfer that used a listing kept from earlier
+/// in its batch can list the folder again and ask. The text is the same as before.
+struct NameTakenOnServer: LocalizedError, Equatable {
+    var message = "That name already exists on the server."
+    var errorDescription: String? { message }
+}
+
 private struct CompanionUploadCommitJSON: Decodable {
     let ok: Bool
     let size: Int64
     let sha256: String
+}
+
+/// Build 75 (NX075-04): `GET /_nx/v1/upload/{id}/status`.
+struct CompanionUploadStatusJSON: Decodable {
+    let state: String
+    let expected_size: Int64
+    let received_ranges: [[Int64]]
+    let commit_sha256: String?
+
+    var received: USBByteRanges? { USBByteRanges(json: received_ranges) }
 }
 
 // MARK: - WebDAV Benchmark Result
@@ -715,6 +831,19 @@ final class WebDAVSession: @unchecked Sendable {
     private let delegate: WebDAVSessionDelegate
     private let sessionLock = NSLock()
     private var isDisconnected = false
+    /// Build 75 (NX075-05): another session to the same PC and the same shared folder that requests go over
+    /// now, on the cable or on Wi-Fi. Nil: this session's own route. This session's address and key still
+    /// name the PC and the folder; only the way there changes.
+    private var detour: WebDAVSession?
+    /// Earlier detours, kept until this session ends so a request still running on one finishes there.
+    private var retired: [WebDAVSession] = []
+    /// Build 75 (NX075-05): moves this session's transfers between the cable and Wi-Fi. Nil for a plain
+    /// WebDAV server or a Companion that can't carry a transfer over to the other route.
+    let router: CompanionTransportRouter?
+    /// Build 76 (NX076-04): the PC test a session made for the Testing screen serves (`X-NX-Bench`). Its
+    /// requests reach only that test's folder on the PC, never the shared folder. Nil for every other session.
+    private var benchID: String?
+    private let benchLock = NSLock()
 
     private init(baseURL: URL, baseURLString: String, auth: WebDAVAuth,
                  pinnedCertSHA256: String?, displayName: String,
@@ -729,6 +858,8 @@ final class WebDAVSession: @unchecked Sendable {
         self.capabilities = capabilities
         self.urlSession = urlSession
         self.delegate = delegate
+        self.router = capabilities.supportsResumableSwitch && capabilities.peerID != nil && capabilities.rootID != nil
+            ? CompanionTransportRouter() : nil
     }
 
     deinit {
@@ -793,6 +924,7 @@ final class WebDAVSession: @unchecked Sendable {
 
     func sameServer(as other: WebDAVSession) -> Bool {
         if self === other { return true }
+        guard capabilities.rootStamp == other.capabilities.rootStamp else { return false }
         return baseURLString.caseInsensitiveCompare(other.baseURLString) == .orderedSame
             && auth.kind == other.auth.kind
             && auth.username.caseInsensitiveCompare(other.auth.username) == .orderedSame
@@ -844,6 +976,68 @@ final class WebDAVSession: @unchecked Sendable {
         return host == "localhost" || host == "::1" || host.hasPrefix("127.")
     }
 
+    // MARK: Build 75 (NX075-05): the route requests go over
+
+    /// The link this session itself was opened on: the cable (a loopback address) or Wi-Fi.
+    var ownLink: CompanionLink { CompanionLink.of(baseURL) }
+
+    /// The link requests go over now.
+    var activeLink: CompanionLink { sessionLock.withLock { (detour ?? self).ownLink } }
+
+    /// The address requests go to now; the connection indicator shows its route.
+    var activeHost: String? { sessionLock.withLock { (detour ?? self).baseURL.host } }
+
+    /// Sends requests over `other` from now on. The router checks first that `other` is the same PC, the
+    /// same run of NewExplorer Companion and the same shared folder. A session on this session's own
+    /// address and key ends the detour.
+    func adoptRoute(_ other: WebDAVSession) {
+        let unused: WebDAVSession? = sessionLock.withLock {
+            guard !isDisconnected else { return other }
+            if let current = detour { retired.append(current) }
+            if other.baseURLString == baseURLString && other.auth == auth {
+                detour = nil
+                return other
+            }
+            detour = other
+            return nil
+        }
+        unused?.disconnect()
+    }
+
+    /// The URLSession and delegate of the route requests go over now, with the request pointed at it.
+    /// Called with `sessionLock` held.
+    private func routedLocked(_ req: URLRequest) -> (URLSession, WebDAVSessionDelegate, URLRequest) {
+        guard let via = detour else { return (urlSession, delegate, req) }
+        return (via.urlSession, via.delegate, Self.pointed(req, to: via.baseURL, auth: via.auth))
+    }
+
+    /// The same request on another route to the same PC: only the scheme, host and port change, and the
+    /// key is that route's. The path stays, since both routes share the same base path.
+    static func pointed(_ req: URLRequest, to route: URL, auth: WebDAVAuth) -> URLRequest {
+        var out = req
+        func moved(_ url: URL) -> URL? {
+            guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+            comps.scheme = route.scheme
+            comps.host = route.host
+            comps.port = route.port
+            return comps.url
+        }
+        if let url = req.url, let to = moved(url) { out.url = to }
+        if let destination = req.value(forHTTPHeaderField: "Destination"),
+           let url = URL(string: destination), let to = moved(url) {
+            out.setValue(to.absoluteString, forHTTPHeaderField: "Destination")
+        }
+        out.setValue(auth.authorizationHeader, forHTTPHeaderField: "Authorization")
+        return out
+    }
+
+    /// A short check that the route requests go over now still answers.
+    func activeRouteAnswers() async -> Bool {
+        let req = makeRequest(url: companionAPIURL("caps"), method: "GET", timeout: 3)
+        guard let (_, http) = try? await sendData(req) else { return false }
+        return (200...299).contains(http.statusCode)
+    }
+
     func publishTransferStatus(_ query: [URLQueryItem]) async {
         guard supportsTransferStatus else { return }
         let url = companionAPIURL("transfer/status", queryItems: query)
@@ -854,9 +1048,46 @@ final class WebDAVSession: @unchecked Sendable {
         _ = try? await sendData(req)
     }
 
+    /// Build 76 (NX076-04): from now on this session's requests go to the PC test `id`. Only for a session
+    /// the Testing screen made for itself; it never moves to another route.
+    func serveBench(_ id: String) {
+        benchLock.withLock { benchID = id }
+    }
+
+    var servesBench: Bool { benchLock.withLock { benchID != nil } }
+
+    /// One bounded, authenticated Testing round trip. The response must match every byte.
+    func memoryProbe(_ id: String, block: Data) async throws {
+        guard NXBench.validID(id), block.count == 262144 else { throw ExplorerError("Invalid test request.") }
+        var req = makeRequest(url: companionAPIURL("bench/\(id)/memory", queryItems: []), method: "POST")
+        req.setValue(nil, forHTTPHeaderField: "X-NX-Bench")
+        req.httpBody = block
+        let (data, reply) = try await sendData(req)
+        guard reply.statusCode == 200, data == block else { throw ExplorerError("Transport test failed. Check both versions.") }
+    }
+
+    /// Build 76 (NX076-04): a request to the PC's test endpoints (`/_nx/v1/bench/...`), which never carries
+    /// `X-NX-Bench`. Returns the status and the body.
+    func benchControl(_ method: String, _ sub: String, query: [URLQueryItem] = [],
+                      json: [String: Any]? = nil) async throws -> (Int, Data) {
+        var req = makeRequest(url: companionAPIURL(sub, queryItems: query), method: method)
+        req.setValue(nil, forHTTPHeaderField: "X-NX-Bench")
+        if let json {
+            req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: json)
+        }
+        let (data, http) = try await sendData(req)
+        return (http.statusCode, data)
+    }
+
     private func makeRequest(url: URL, method: String, timeout: TimeInterval = 30) -> URLRequest {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.httpMethod = method
+        if let root = capabilities.rootStamp { req.setValue(root, forHTTPHeaderField: "X-NX-Root") }
+        if let bench = benchLock.withLock({ benchID }) { req.setValue(bench, forHTTPHeaderField: "X-NX-Bench") }
+        if capabilities.isCompanion, !NXDiagnostics.operation.isEmpty {
+            req.setValue(NXDiagnostics.operation, forHTTPHeaderField: "X-NX-Operation")
+        }
         if let hdr = auth.authorizationHeader {
             req.setValue(hdr, forHTTPHeaderField: "Authorization")
         }
@@ -870,10 +1101,11 @@ final class WebDAVSession: @unchecked Sendable {
                 let created: URLSessionDataTask? = autoreleasepool {
                     sessionLock.withLock {
                         guard !isDisconnected else { return nil }
-                        let task = urlSession.dataTask(with: req) { [delegate] data, response, error in
+                        let (wire, wireDelegate, routed) = routedLocked(req)
+                        let task = wire.dataTask(with: routed) { [wireDelegate] data, response, error in
                             autoreleasepool {
                                 if let error {
-                                    if let challenge = delegate.consumeCertificateChallenge() {
+                                    if let challenge = wireDelegate.consumeCertificateChallenge() {
                                         continuation.resume(throwing: challenge)
                                     } else {
                                         continuation.resume(throwing: error)
@@ -912,10 +1144,11 @@ final class WebDAVSession: @unchecked Sendable {
                 let created: URLSessionUploadTask? = autoreleasepool {
                     sessionLock.withLock {
                         guard !isDisconnected else { return nil }
-                        let task = urlSession.uploadTask(with: req, from: body) { [delegate] data, response, error in
+                        let (wire, wireDelegate, routed) = routedLocked(req)
+                        let task = wire.uploadTask(with: routed, from: body) { [wireDelegate] data, response, error in
                             autoreleasepool {
                                 if let error {
-                                    if let challenge = delegate.consumeCertificateChallenge() {
+                                    if let challenge = wireDelegate.consumeCertificateChallenge() {
                                         continuation.resume(throwing: challenge)
                                     } else {
                                         continuation.resume(throwing: error)
@@ -970,12 +1203,42 @@ final class WebDAVSession: @unchecked Sendable {
         return false
     }
 
-    /// Build 58: how long a piece of a parallel transfer may go without data before it is retried.
+    /// Build 75 review (FIX-01): a broken piece on a movable session whose cable has no live connection
+    /// left: retrying on the cable only waits; the caller moves the transfer instead.
+    static func cableIsOut(hasRouter: Bool, link: CompanionLink, error: Error, standbyLive: () -> Bool) -> Bool {
+        hasRouter && link == .usb && mayResume(error) && !standbyLive()
+    }
+
+    /// Build 58: how long a piece of a parallel transfer may go without data before it is retried. Build 80: the
+    /// media player's `readRange` keeps it; copies use `pieceTimeout`, which gives a slow link more time.
     static let pieceIdleTimeout: TimeInterval = 12
 
+    /// Build 80 (R1-08): this PC and the route in use now, the key a copy's speed is kept under.
+    func speedKey() -> String? {
+        NXPieceTimeout.key(peer: capabilities.peerID, route: activeLink.rawValue)
+    }
+
+    /// Build 80 (NX080-06 f): how long a copy's piece may go without news on this try. The speed is this copy's own
+    /// once 1 MiB and 2 s have passed, else the last one measured with this PC over this route since the app started.
+    /// Build 80 (R1-08): the copy's speed is kept only while the route is the one it started on (`startKey`).
+    func pieceTimeout(pieceBytes: Int64, connections: Int, meter: TransferMeter?, attempt: Int, startKey: String?) -> TimeInterval {
+        let key = speedKey()
+        var speed: Double?
+        if let meter, let own = NXPieceTimeout.speed(of: meter) {
+            if let startKey, startKey == key { NXPieceTimeout.remember(own, for: key) }
+            speed = own
+        } else {
+            speed = NXPieceTimeout.last(for: key)
+        }
+        return NXPieceTimeout.seconds(pieceBytes: pieceBytes, connections: connections, speed: speed, attempt: attempt)
+    }
+
+    /// Build 76 (NX076-01): `pieceBytes` is the piece's length, counted in the timing record each time
+    /// the piece has to be asked for or sent again.
     private func runChunkWithRetry(
         allowed: ClosedRange<Int> = 200...299,
         maxAttempts: Int = 4,
+        pieceBytes: Int64 = 0,
         meter: TransferMeter?,
         operation: () async throws -> (Data, HTTPURLResponse)
     ) async throws -> (Data, HTTPURLResponse) {
@@ -992,6 +1255,8 @@ final class WebDAVSession: @unchecked Sendable {
                 }
                 let err = Self.httpError(for: http, data: data)
                 if attempt < maxAttempts && Self.shouldRetryChunkStatus(http.statusCode) {
+                    NXDiagnostics.shared.event("retry_http", item: attempt, code: http.statusCode)
+                    NXRunFacts.shared.retried(bytes: pieceBytes)
                     let delay = backoffsNs[min(attempt - 1, backoffsNs.count - 1)]
                     try await Task.sleep(nanoseconds: delay)
                     continue
@@ -1002,10 +1267,18 @@ final class WebDAVSession: @unchecked Sendable {
                     throw CancellationError()
                 }
                 let disconnected = sessionLock.withLock { isDisconnected }
+                // Build 75 review (FIX-01): the cable is out (the PC has no live connection waiting on it),
+                // so the piece goes straight to the route settle instead of three tries on a dead cable.
+                if Self.cableIsOut(hasRouter: router != nil, link: activeLink, error: error,
+                                   standbyLive: { USBBridgeService.cableStandbyLive() }) {
+                    throw error
+                }
                 if (error as? URLError)?.code == .timedOut {
-                    NSLog("NewExplorer: a transfer piece got no data for %.0f s (try %d), asking for it again", Self.pieceIdleTimeout, attempt)
+                    NSLog("NewExplorer: a transfer piece got no data in time (try %d), asking for it again", attempt)
                 }
                 if !disconnected && attempt < maxAttempts && Self.shouldRetryChunkError(error) {
+                    NXDiagnostics.shared.event("retry_io", item: attempt, code: (error as NSError).code)
+                    NXRunFacts.shared.retried(bytes: pieceBytes)
                     let delay = backoffsNs[min(attempt - 1, backoffsNs.count - 1)]
                     try await Task.sleep(nanoseconds: delay)
                     continue
@@ -1015,22 +1288,64 @@ final class WebDAVSession: @unchecked Sendable {
         }
     }
 
+    /// The Companion's comma-separated feature list from OPTIONS `X-NewExplorer-Capabilities`.
+    /// Unknown names are kept and simply never asked about.
+    static func companionFeatures(_ header: String?) -> Set<String> {
+        Set((header ?? "").split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+            .filter { !$0.isEmpty })
+    }
+
+    /// A revision as the Companion sends it in `X-NX-Revision`: exactly 64 hex digits.
+    static func isRevision(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 70) || ($0 >= 97 && $0 <= 102) }
+    }
+
+    /// Why the Companion refused a request, from its `X-NX-Refusal` header (never from the text).
+    static func refusal(of response: HTTPURLResponse) -> String? {
+        guard response.statusCode == 409 || response.statusCode == 412 else { return nil }
+        return response.value(forHTTPHeaderField: "X-NX-Refusal")?
+            .trimmingCharacters(in: .whitespaces).lowercased()
+    }
+
+    /// Build 76 review (B76-03): how the PC says why it refused the share.
+    static let shareHeader = "X-NX-Share"
+    static let sharePairMessage = "This PC opens its shared folder only for iPhones it approved. Open PC Connection, tap Trust this PC and approve it in NewExplorer Companion on the PC."
+    static let shareCheckMessage = "This PC no longer accepts this iPhone. Open PC Connection to see whether the PC revoked or disconnected it."
+
     static func httpError(for response: HTTPURLResponse, data: Data? = nil) -> Error {
         let body = data.flatMap { String(data: $0, encoding: .utf8) }?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        switch response.statusCode {
+        switch refusal(of: response) {
+        case "destination-changed": return ReplaceRefused(name: nil)
+        case "root-changed": return ExplorerError("Shared folder changed. Reconnect to the PC.", status: response.statusCode)
+        default: break
+        }
+        let status = response.statusCode
+        switch status {
         case 401:
-            return ExplorerError("Authentication failed (401). Check your token or username and password.")
+            // B76-03: the PC no longer takes this iPhone's grant (revoked, disconnected or replaced there):
+            // ask it how the pairing stands, so Trust this PC shows it.
+            if response.value(forHTTPHeaderField: shareHeader)?.lowercased() == "check" {
+                Task { @MainActor in await USBBridgeService.shared.syncTrust() }
+                return ExplorerError(shareCheckMessage, status: status)
+            }
+            return ExplorerError("Authentication failed (401). Check your token or username and password.", status: status)
         case 403:
-            return ExplorerError(body.isEmpty ? "Access denied by server (403)." : body)
+            if response.value(forHTTPHeaderField: shareHeader)?.lowercased() == "pair" {
+                // A PC paired before it gave grants: fetch this iPhone's grant if it has one now.
+                Task { @MainActor in await USBBridgeService.shared.syncTrust() }
+                return ExplorerError(sharePairMessage, status: status)
+            }
+            return ExplorerError(body.isEmpty ? "Access denied by server (403)." : body, status: status)
         case 404:
-            return ExplorerError("Item not found on server (404).")
+            return ExplorerError("Item not found on server (404).", status: status)
         case 409:
-            return ExplorerError(body.isEmpty ? "Conflict on server (409). That name may already exist." : body)
+            return NameTakenOnServer(message: body.isEmpty ? "Conflict on server (409). That name may already exist." : body)
         case 412:
-            return ExplorerError("That name already exists on the server.")
+            return NameTakenOnServer()
         default:
-            return ExplorerError(body.isEmpty ? "WebDAV server returned HTTP \(response.statusCode)." : "HTTP \(response.statusCode): \(body)")
+            return ExplorerError(body.isEmpty ? "WebDAV server returned HTTP \(status)." : "HTTP \(status): \(body)", status: status)
         }
     }
 
@@ -1100,11 +1415,9 @@ final class WebDAVSession: @unchecked Sendable {
         let companionFlag = optResp.value(forHTTPHeaderField: "X-NewExplorer-Companion")
         if companionFlag == "1" {
             caps.isCompanion = true
+            caps.rootStamp = optResp.value(forHTTPHeaderField: "X-NX-Root")
             caps.companionVersion = optResp.value(forHTTPHeaderField: "X-NewExplorer-Version")
-            let rawFeatures = (optResp.value(forHTTPHeaderField: "X-NewExplorer-Capabilities") ?? "")
-                .split(separator: ",")
-                .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
-            let set = Set(rawFeatures)
+            let set = companionFeatures(optResp.value(forHTTPHeaderField: "X-NewExplorer-Capabilities"))
             caps.supportsFastList = set.contains("fast-list")
             caps.supportsRangeDownload = set.contains("range-download")
             caps.supportsChunkedUpload = set.contains("chunked-upload")
@@ -1113,6 +1426,16 @@ final class WebDAVSession: @unchecked Sendable {
             caps.supportsSHA256 = set.contains("sha256")
             caps.supportsThumbnails = set.contains("thumbnail")
             caps.supportsSelfUpdate = set.contains("self-update")
+            caps.supportsDestRevision = set.contains("dest-revision")
+            caps.supportsDiagnostics = set.contains("diagnostics")
+            caps.supportsPairing = set.contains("pairing-v2")
+            caps.supportsResumableSwitch = set.contains("resumable-switch")
+            caps.supportsUploadV2 = set.contains("upload-v2")
+            caps.supportsPreview = set.contains("preview")
+            caps.supportsBench = set.contains("bench-v1")
+            caps.supportsReport = set.contains("report-v1")
+            caps.peerID = CompanionPeer.normalized(optResp.value(forHTTPHeaderField: "X-NX-Peer-Id"))
+            caps.rootID = CompanionPeer.normalized(optResp.value(forHTTPHeaderField: "X-NX-Root-Id"))
             caps.maxStreams = 4
 
             // Query /_nx/v1/caps for exact stream count, chunk size, hostname, and root name.
@@ -1135,6 +1458,18 @@ final class WebDAVSession: @unchecked Sendable {
                     if let features = parsed.features.map({ Set($0.map { $0.lowercased() }) }) {
                         caps.supportsThumbnails = caps.supportsThumbnails || features.contains("thumbnail")
                         caps.supportsSelfUpdate = caps.supportsSelfUpdate || features.contains("self-update")
+                        caps.supportsResumableSwitch = caps.supportsResumableSwitch || features.contains("resumable-switch")
+                        caps.supportsUploadV2 = caps.supportsUploadV2 || features.contains("upload-v2")
+                        caps.supportsPreview = caps.supportsPreview || features.contains("preview")
+                        caps.supportsBench = caps.supportsBench || features.contains("bench-v1")
+                        caps.supportsReport = caps.supportsReport || features.contains("report-v1")
+                    }
+                    // OPTIONS and /caps must agree; when they don't, neither is trusted.
+                    if let id = parsed.peer_id.flatMap(CompanionPeer.normalized) {
+                        if caps.peerID == nil { caps.peerID = id } else if caps.peerID != id { caps.peerID = nil }
+                    }
+                    if let id = parsed.root_id.flatMap(CompanionPeer.normalized) {
+                        if caps.rootID == nil { caps.rootID = id } else if caps.rootID != id { caps.rootID = nil }
                     }
                 }
             }
@@ -1186,16 +1521,34 @@ final class WebDAVSession: @unchecked Sendable {
     }
 
     func disconnect() {
-        sessionLock.withLock {
-            guard !isDisconnected else { return }
+        let routes: [WebDAVSession] = sessionLock.withLock {
+            guard !isDisconnected else { return [] }
             isDisconnected = true
             urlSession.invalidateAndCancel()
+            let all = retired + (detour.map { [$0] } ?? [])
+            detour = nil
+            retired = []
+            return all
         }
+        // Outside the lock: each detour has a lock of its own.
+        for route in routes { route.disconnect() }
     }
 
     // MARK: Directory Listing & Metadata
 
+    // Startup owns its one retry so it can validate the grant before repeating the read.
+    @TaskLocal static var restoringPane = false
     func entries(_ path: String, mode: WebDAVTransportMode? = nil) async throws -> [Entry] {
+        do {
+            return try await entriesOnce(path, mode: mode)
+        } catch let error where Self.mayResume(error) {
+            // Build 75 (NX075-05): a listing is safe to ask for again, once, on the route that answers now.
+            guard !Self.restoringPane, try await settleRoute(meter: nil) else { throw error }
+            return try await entriesOnce(path, mode: mode)
+        }
+    }
+
+    private func entriesOnce(_ path: String, mode: WebDAVTransportMode?) async throws -> [Entry] {
         let effective = mode ?? WebDAVSettings.currentMode()
         let norm = Self.normalizePath(path)
         if effective == .auto && capabilities.supportsFastList {
@@ -1236,6 +1589,47 @@ final class WebDAVSession: @unchecked Sendable {
         return try WebDAVXMLParser.parse(data: data, requestedPath: norm, basePath: basePath)
     }
 
+    /// One item by its path, including a hidden `.NX-` name that listings leave out. Nil when the server
+    /// answers 404. Build 74 review: used by recovery to find a recorded backup or stage.
+    func item(atPath path: String) async throws -> Entry? {
+        let norm = Self.normalizePath(path)
+        // Build 75 review (MED-05): where listings come from the Companion's fast list (dates to the
+        // millisecond), the item comes from its stat too, so recovery compares like with like and can
+        // prove a backup is the original.
+        if capabilities.isCompanion, capabilities.supportsFastList, WebDAVSettings.currentMode() == .auto {
+            let url = companionAPIURL("stat", queryItems: [URLQueryItem(name: "path", value: companionPath(norm))])
+            let (data, http) = try await sendData(makeRequest(url: url, method: "GET"))
+            if http.statusCode == 404 { return nil }
+            try Self.checkHTTP(http, data: data)
+            return try Self.entry(fromStat: data, name: (norm as NSString).lastPathComponent)
+        }
+        var req = makeRequest(url: itemURL(forPath: norm), method: "PROPFIND")
+        req.setValue("0", forHTTPHeaderField: "Depth")
+        req.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Data("""
+        <?xml version="1.0" encoding="utf-8"?>
+        <D:propfind xmlns:D="DAV:">
+          <D:prop>
+            <D:getcontentlength/>
+            <D:getlastmodified/>
+            <D:resourcetype/>
+          </D:prop>
+        </D:propfind>
+        """.utf8)
+        let (data, http) = try await sendData(req)
+        if http.statusCode == 404 { return nil }
+        try Self.checkHTTP(http, data: data, allowed: 200...299)
+        return try WebDAVXMLParser.parseItem(data: data, name: (norm as NSString).lastPathComponent)
+    }
+
+    /// One item from the Companion's `/_nx/v1/stat` answer, with the same fields a fast-list row gives.
+    static func entry(fromStat data: Data, name: String) throws -> Entry {
+        let row = try JSONDecoder().decode(CompanionStatJSON.self, from: data)
+        return Entry(id: name, name: name, isFolder: row.is_dir,
+                     bytes: row.is_dir ? nil : row.size,
+                     date: row.mtime.map { Date(timeIntervalSince1970: $0) })
+    }
+
     func fileSize(atPath path: String) async throws -> Int64? {
         let url = itemURL(forPath: path)
         let req = makeRequest(url: url, method: "HEAD")
@@ -1274,23 +1668,83 @@ final class WebDAVSession: @unchecked Sendable {
         return data.isEmpty ? nil : data
     }
 
-    /// Sends a newer NewExplorer Companion to the PC over the USB cable. The PC checks the file (SHA-256,
-    /// Windows program, version, never older) before it replaces itself and restarts.
-    /// Returns true when the PC said it restarts by itself.
-    /// Build 58 "Trust this PC": hands the PC this iPhone's key (sent over the USB tunnel), so the
-    /// PC's dashboard reaches this iPhone without the pairing PIN. Older Companions answer 404.
-    func sendPhoneKey(_ key: String, identity: PhoneWiFiLinkIdentity) async throws {
+    /// Build 75 (NX075-07): a screen-size JPEG of a picture, made on the PC (`/_nx/v1/preview`), at most
+    /// `maxPixels` on its longer side (the PC caps it at 2048). nil when this PC has no previews, or none
+    /// for this file, so the viewer reads the file itself instead. Cancelling the task cancels the request.
+    func preview(atPath path: String, maxPixels: Int) async throws -> Data? {
+        guard WebDAVSettings.currentMode() == .auto, capabilities.supportsPreview else { return nil }
+        let url = companionAPIURL("preview", queryItems: [
+            URLQueryItem(name: "path", value: companionPath(Self.normalizePath(path))),
+            URLQueryItem(name: "max", value: String(max(256, min(maxPixels, 2048)))),
+        ])
+        let (data, http) = try await sendData(makeRequest(url: url, method: "GET", timeout: 30))
+        if http.statusCode == 404 || http.statusCode == 501 { return nil }
+        try Self.checkHTTP(http, data: data)
+        return data.isEmpty ? nil : data
+    }
+
+    /// Build 76 (NX076-09): asks the PC to trust this iPhone, for one pairing (`pairingID`, `key`). The PC
+    /// keeps the request as pending and shows the same 6-digit code as this iPhone; nothing is trusted
+    /// until someone approves it in the Companion window. Asking again with the same pairing is safe.
+    func offerPairing(pairingID: String, key: String, identity: PhoneWiFiLinkIdentity) async throws -> PairingAnswer {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
         let enc: (String) -> String = { $0.addingPercentEncoding(withAllowedCharacters: allowed) ?? "" }
         var req = makeRequest(url: companionAPIURL("phone-key"), method: "POST", timeout: 10)
         req.setValue(enc(identity.id), forHTTPHeaderField: "X-NX-Phone-Id")
         req.setValue(enc(identity.name), forHTTPHeaderField: "X-NX-Phone-Name")
         req.setValue(enc(identity.version), forHTTPHeaderField: "X-NX-Phone-Version")
+        req.setValue(pairingID, forHTTPHeaderField: "X-NX-Pairing-Id")
         req.setValue(key, forHTTPHeaderField: "X-NX-Phone-Key")
         let (data, http) = try await sendData(req)
-        guard http.statusCode == 204 else { throw Self.httpError(for: http, data: data) }
+        return try Self.pairingAnswer(http, data: data)
     }
 
+    /// Build 76 (NX076-09): how this pairing stands on the PC. The key proves it is this iPhone's.
+    func pairingStatus(pairingID: String, key: String) async throws -> PairingAnswer {
+        var req = makeRequest(url: companionAPIURL("pairing"), method: "GET", timeout: 10)
+        req.setValue(pairingID, forHTTPHeaderField: "X-NX-Pairing-Id")
+        req.setValue(key, forHTTPHeaderField: "X-NX-Phone-Key")
+        let (data, http) = try await sendData(req)
+        return try Self.pairingAnswer(http, data: data)
+    }
+
+    /// Build 76 (NX076-09): tells the PC that this iPhone revoked the pairing. The PC ends it and the key.
+    func revokePairing(pairingID: String, key: String) async throws -> PairingAnswer {
+        var req = makeRequest(url: companionAPIURL("pairing/revoke"), method: "POST", timeout: 10)
+        req.setValue(pairingID, forHTTPHeaderField: "X-NX-Pairing-Id")
+        req.setValue(key, forHTTPHeaderField: "X-NX-Phone-Key")
+        let (data, http) = try await sendData(req)
+        return try Self.pairingAnswer(http, data: data)
+    }
+
+    /// The PC's answer about a pairing: 200 pending or approved, 403 revoked or declined, 404 unknown here,
+    /// 409 a Companion that wants an update. Anything else is an error, and nothing changes.
+    static func pairingAnswer(_ http: HTTPURLResponse, data: Data) throws -> PairingAnswer {
+        struct Reply: Decodable {
+            var state: String?; var code: String?; var paused: Bool?
+            // B76-03: this iPhone's own grant to the share, given while approved.
+            var share_grant: String?
+        }
+        let reply = try? JSONDecoder().decode(Reply.self, from: data)
+        switch http.statusCode {
+        case 200:
+            switch reply?.state {
+            case "pending": return PairingAnswer(state: .pending, code: reply?.code)
+            case "approved": return PairingAnswer(state: .approved, paused: reply?.paused ?? false,
+                                                  grant: TrustedPCGrants.valid(reply?.share_grant))
+            case "revoked": return PairingAnswer(state: .revoked)
+            default: throw Self.httpError(for: http, data: data)
+            }
+        case 403: return PairingAnswer(state: .revoked)
+        case 404: return PairingAnswer(state: .unknown)
+        case 409: return PairingAnswer(state: .outdated)
+        default: throw Self.httpError(for: http, data: data)
+        }
+    }
+
+    /// Sends a newer NewExplorer Companion to the PC over the USB cable. The PC checks the file (SHA-256,
+    /// Windows program, version, never older) before it replaces itself and restarts.
+    /// Returns true when the PC said it restarts by itself.
     func installCompanionUpdate(_ exe: Data, version: String) async throws -> Bool {
         let digest = SHA256.hash(data: exe).map { String(format: "%02x", $0) }.joined()
         // Build 57: a PC Companion in Program Files waits up to 2 minutes for Yes on its administrator prompt.
@@ -1302,6 +1756,29 @@ final class WebDAVSession: @unchecked Sendable {
         guard http.statusCode == 202 else { throw Self.httpError(for: http, data: data) }
         let reply = try? JSONDecoder().decode(CompanionUpdateReplyJSON.self, from: data)
         return reply?.restarting ?? true
+    }
+
+    /// Build 74: the PC's diagnostic records (JSONL) for the iPhone's diagnostics report.
+    /// Only a Companion that advertises `diagnostics` is asked; older ones are left alone.
+    func companionDiagnostics() async throws -> Data {
+        guard capabilities.isCompanion, capabilities.supportsDiagnostics else {
+            throw ExplorerError("This PC's Companion can't send diagnostics.")
+        }
+        let req = makeRequest(url: companionAPIURL("diagnostics"), method: "GET", timeout: 20)
+        let (data, http) = try await sendData(req)
+        guard http.statusCode == 200 else { throw Self.httpError(for: http, data: data) }
+        return data
+    }
+
+    /// Build 80 (NX080-05): hands this iPhone's report body to the PC, which writes the report into its report folder.
+    /// The PC's answer is told in words by `NXSendReport.outcome`.
+    func sendDiagnosticsReport(_ body: Data) async throws -> NXSendReport.Outcome {
+        guard capabilities.isCompanion, capabilities.supportsReport else { return .olderCompanion }
+        var req = makeRequest(url: companionAPIURL("diagnostics/report"), method: "POST", timeout: 30)
+        req.setValue("application/x-ndjson", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body
+        let (data, http) = try await sendData(req)
+        return NXSendReport.outcome(status: http.statusCode, body: data)
     }
 
     func measure(atPath path: String) async throws -> Files.Measure {
@@ -1432,11 +1909,131 @@ final class WebDAVSession: @unchecked Sendable {
         try Self.checkHTTP(http, data: data)
     }
 
-    func remove(atPath path: String) async throws {
+    func revision(at path: String) async throws -> String? {
+        guard capabilities.rootStamp != nil else { return nil }
+        let (data, http) = try await sendData(makeRequest(url: itemURL(forPath: path), method: "HEAD"))
+        try Self.checkHTTP(http, data: data)
+        guard let result = http.value(forHTTPHeaderField: "X-NX-Revision"), !result.isEmpty else {
+            throw ExplorerError("Could not verify the file on the PC.")
+        }
+        return result
+    }
+
+    enum DestinationProbe: Equatable {
+        case file(String)
+        /// The server answered HEAD with 404: nothing is there now.
+        case missing
+    }
+
+    /// The destination's revision before the Replace question, on a Companion that checks it.
+    /// Throws when it can't be verified (no support, a folder, another status or a bad revision).
+    func destinationRevision(at path: String) async throws -> DestinationProbe {
+        guard capabilities.isCompanion, capabilities.supportsDestRevision else {
+            throw ExplorerError("Could not verify the file on the PC.")
+        }
+        let (data, http) = try await sendData(makeRequest(url: itemURL(forPath: path), method: "HEAD"))
+        if http.statusCode == 404 { return .missing }
+        try Self.checkHTTP(http, data: data)
+        guard let result = http.value(forHTTPHeaderField: "X-NX-Revision")?.trimmingCharacters(in: .whitespaces),
+              Self.isRevision(result) else {
+            throw ExplorerError("Could not verify the file on the PC.")
+        }
+        return .file(result)
+    }
+
+    func remove(atPath path: String, revision: String? = nil) async throws {
         let url = itemURL(forPath: path)
-        let req = makeRequest(url: url, method: "DELETE")
+        var req = makeRequest(url: url, method: "DELETE")
+        if let revision { req.setValue(revision, forHTTPHeaderField: "X-NX-Revision") }
         let (data, http) = try await sendData(req)
         try Self.checkHTTP(http, data: data)
+    }
+
+    // MARK: Build 75 NX075-06: byte ranges for the media player
+
+    /// The file's size and version for the media player. A server that doesn't take byte ranges
+    /// throws `notSupported`, and the viewer downloads the file as before.
+    func mediaInfo(atPath path: String) async throws -> (size: Int64, revision: String) {
+        let url = itemURL(forPath: path)
+        let (data, http) = try await sendMediaRequest { self.makeRequest(url: url, method: "HEAD", timeout: 15) }
+        try Self.checkHTTP(http, data: data)
+        let ranges = http.value(forHTTPHeaderField: "Accept-Ranges")?.lowercased().contains("bytes") == true
+        guard capabilities.supportsRangeDownload || ranges,
+              let raw = http.value(forHTTPHeaderField: "Content-Length"), let size = Int64(raw), size >= 0 else {
+            throw RemoteMediaError.notSupported
+        }
+        return (size, Self.mediaRevision(http) ?? "size:\(size)")
+    }
+
+    /// One byte range for the media player. A piece from another version of the file is refused
+    /// (`revisionChanged`), so two versions are never spliced together.
+    func readRange(atPath path: String, offset: Int64, length: Int, revision: String) async throws -> RemoteChunk {
+        guard offset >= 0, length > 0 else { throw RemoteMediaError.badRange }
+        let url = itemURL(forPath: path)
+        let last = offset + Int64(length) - 1
+        let (data, http) = try await sendMediaRequest {
+            var req = self.makeRequest(url: url, method: "GET", timeout: Self.pieceIdleTimeout)
+            req.setValue("bytes=\(offset)-\(last)", forHTTPHeaderField: "Range")
+            if Self.isRevision(revision) { req.setValue(revision, forHTTPHeaderField: "X-NX-Revision") }
+            return req
+        }
+        switch http.statusCode {
+        case 206:
+            guard let range = Self.contentRange(http), range.start == offset,
+                  range.end >= range.start, Int64(data.count) == range.end - range.start + 1 else {
+                throw URLError(.networkConnectionLost)
+            }
+            if let now = Self.mediaRevision(http), now != revision { throw RemoteMediaError.revisionChanged }
+            if revision.hasPrefix("size:"), revision != "size:\(range.total)" { throw RemoteMediaError.revisionChanged }
+            return RemoteChunk(data: data, size: range.total, revision: revision)
+        case 416:
+            // Past the end: nothing to read. The size the server names is kept.
+            let total = Self.contentRange(http)?.total ?? offset
+            return RemoteChunk(data: Data(), size: total, revision: revision)
+        case 409, 412:
+            throw RemoteMediaError.revisionChanged
+        case 200:
+            // The server sent the whole file instead of the range asked for.
+            throw RemoteMediaError.notSupported
+        default:
+            try Self.checkHTTP(http, data: data)
+            throw RemoteMediaError.notSupported
+        }
+    }
+
+    /// A media request over the route in use. On a Companion with both routes, a broken link waits for the
+    /// cable or Wi-Fi to the same PC (NX075-05) and asks once more; anything else fails as it is.
+    private func sendMediaRequest(_ build: () -> URLRequest) async throws -> (Data, HTTPURLResponse) {
+        do {
+            return try await sendData(build())
+        } catch {
+            guard router != nil, !Task.isCancelled, Self.mayResume(error) else { throw error }
+            guard try await settleRoute(meter: nil) else { throw error }
+            return try await sendData(build())
+        }
+    }
+
+    /// The file's version as the server names it: the Companion's revision, else the ETag or the modified time.
+    static func mediaRevision(_ http: HTTPURLResponse) -> String? {
+        for key in ["X-NX-Revision", "ETag", "Last-Modified"] {
+            if let value = http.value(forHTTPHeaderField: key)?.trimmingCharacters(in: .whitespaces), !value.isEmpty {
+                return value
+            }
+        }
+        return nil
+    }
+
+    /// `Content-Range: bytes 0-99/1000` or `bytes */1000` (start and end are -1 for the second).
+    static func contentRange(_ http: HTTPURLResponse) -> (start: Int64, end: Int64, total: Int64)? {
+        guard let raw = http.value(forHTTPHeaderField: "Content-Range")?.trimmingCharacters(in: .whitespaces),
+              raw.lowercased().hasPrefix("bytes ") else { return nil }
+        let body = raw.dropFirst(6)
+        let parts = body.split(separator: "/", maxSplits: 1)
+        guard parts.count == 2, let total = Int64(parts[1]), total >= 0 else { return nil }
+        if parts[0] == "*" { return (-1, -1, total) }
+        let bounds = parts[0].split(separator: "-", maxSplits: 1)
+        guard bounds.count == 2, let start = Int64(bounds[0]), let end = Int64(bounds[1]) else { return nil }
+        return (start, end, total)
     }
 
     // MARK: Streaming & Parallel Fast Downloads
@@ -1463,27 +2060,62 @@ final class WebDAVSession: @unchecked Sendable {
            size >= parallelThreshold {
             try await downloadParallel(atPath: path, to: localURL, totalSize: size, meter: meter, trace: trace)
         } else {
+            NXRunFacts.shared.engine(.downloadSingle, chunk: 0, workers: 1)
             try await downloadStreaming(atPath: path, to: localURL, meter: meter, trace: trace)
         }
+        // Build 76 (NX076-01): a download is checked for its length and version, not by hash.
+        NXRunFacts.shared.fileDone(checked: false)
     }
 
     private func downloadStreaming(atPath path: String, to localURL: URL,
                                    meter: TransferMeter?,
                                    trace: (@Sendable (String) -> Void)?) async throws {
+        // Build 75 review (FIX-07): a file under 4 MiB whose cable came out mid-way is asked for again on
+        // Wi-Fi to the same PC, from the start, instead of failing. A GET is safe to send again.
+        try await againOnNewRoute(meter: meter) {
+            try await self.downloadStreamingOnce(atPath: path, to: localURL, meter: meter, trace: trace)
+        }
+    }
+
+    private func downloadStreamingOnce(atPath path: String, to localURL: URL,
+                                       meter: TransferMeter?,
+                                       trace: (@Sendable (String) -> Void)?) async throws {
         let started = ProcessInfo.processInfo.systemUptime
         let url = itemURL(forPath: path)
         let req = makeRequest(url: url, method: "GET", timeout: 120)
         let taskHolder = TaskBox<URLSessionDataTask>()
-        let (_, bytesWritten) = try await withTaskCancellationHandler {
+        let stateHolder = TaskBox<StreamingDownloadState>()
+        let outcome: (HTTPURLResponse, Int64)
+        do {
+            outcome = try await streamDownload(req, to: localURL, meter: meter, task: taskHolder, state: stateHolder)
+        } catch {
+            // What this attempt counted comes off the bar, so a second attempt doesn't count it twice.
+            if let written = stateHolder.get()?.written, written > 0 { meter?.add(-written, transferred: false) }
+            throw error
+        }
+        let (response, bytesWritten) = outcome
+        let elapsed = max(ProcessInfo.processInfo.systemUptime - started, 0.0001)
+        if response.expectedContentLength >= 0 && bytesWritten != response.expectedContentLength {
+            throw ExplorerError("Incomplete download. The source has been kept.")
+        }
+        trace?(String(format: "engine=webdav-standard (1 stream), bytes=%lld, total=%.3fs", bytesWritten, elapsed))
+    }
+
+    private func streamDownload(_ req: URLRequest, to localURL: URL, meter: TransferMeter?,
+                                task taskHolder: TaskBox<URLSessionDataTask>,
+                                state stateHolder: TaskBox<StreamingDownloadState>) async throws -> (HTTPURLResponse, Int64) {
+        try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(HTTPURLResponse, Int64), Error>) in
                 let created: URLSessionDataTask? = sessionLock.withLock {
                     guard !isDisconnected else { return nil }
-                    let task = urlSession.dataTask(with: req)
+                    let (wire, wireDelegate, routed) = routedLocked(req)
+                    let task = wire.dataTask(with: routed)
                     taskHolder.set(task)
                     let state = StreamingDownloadState(localURL: localURL, meter: meter) { result in
                         continuation.resume(with: result)
                     }
-                    delegate.registerStreamDownload(taskID: task.taskIdentifier, state: state)
+                    stateHolder.set(state)
+                    wireDelegate.registerStreamDownload(taskID: task.taskIdentifier, state: state)
                     task.resume()
                     return task
                 }
@@ -1498,20 +2130,26 @@ final class WebDAVSession: @unchecked Sendable {
         } onCancel: {
             taskHolder.get()?.cancel()
         }
-        let elapsed = max(ProcessInfo.processInfo.systemUptime - started, 0.0001)
-        trace?(String(format: "engine=webdav-standard (1 stream), bytes=%lld, total=%.3fs", bytesWritten, elapsed))
     }
 
     private func downloadParallel(atPath path: String, to localURL: URL, totalSize: Int64,
                                   meter: TransferMeter?,
                                   trace: (@Sendable (String) -> Void)?) async throws {
         let started = ProcessInfo.processInfo.systemUptime
-        let streamCount = max(2, min(capabilities.maxStreams, 6))
+        let startKey = speedKey()
+        // Build 75 review (FIX-07): the first HEAD also waits for Wi-Fi when the cable came out between files.
+        let version = try await againOnNewRoute(meter: meter) { try await self.revision(at: path) }
+        NXDiagnostics.shared.event("range_begin", total: totalSize)
         let minChunk = 1_048_576
         let maxChunk = 4_194_304
-        let clampedChunk = max(minChunk, min(capabilities.chunkSize, maxChunk))
+        // Build 76 (NX076-05): the Build 75 values below, unless Advanced or a test chose others for this job.
+        let plan = NXTuning.plan(.download, defaultChunk: max(minChunk, min(capabilities.chunkSize, maxChunk)),
+                                 defaultWorkers: max(2, min(capabilities.maxStreams, 6)), maxStreams: capabilities.maxStreams)
+        let streamCount = plan.workers
+        let clampedChunk = plan.chunk
         let chunkSize = Int64(clampedChunk)
         let url = itemURL(forPath: path)
+        NXRunFacts.shared.engine(.downloadRanges, chunk: clampedChunk, workers: streamCount)
 
         let fd = Darwin.open(localURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
         guard fd >= 0 else {
@@ -1532,44 +2170,95 @@ final class WebDAVSession: @unchecked Sendable {
             ranges.append((cursor, end))
             cursor = end + 1
         }
-        let rangeQueue = RangeQueue(ranges)
         let chunkCount = ranges.count
+        // Build 75 (NX075-04): the pieces already written to the `.part` file. After a broken connection only
+        // the rest is asked for, once the PC shows the file is still the same version.
+        let written = RangeLedger()
+        var resumes = 0
 
         do {
-            try await withThrowingTaskGroup(of: Void.self) { group in
-                for _ in 0..<min(streamCount, chunkCount) {
-                    group.addTask { [self] in
-                        while let (start, end) = rangeQueue.next() {
-                            try meter?.check()
-                            try Task.checkCancellation()
-                            let expectedLen = Int(end - start + 1)
-                            let (data, _) = try await self.runChunkWithRetry(allowed: 200...206, meter: meter) {
-                                let req = autoreleasepool { () -> URLRequest in
-                                    // Build 58: a piece that gets no data for 12 s is dropped and asked for
-                                    // again (it used to wait 35 s, shown as "Waiting for data…").
-                                    var r = self.makeRequest(url: url, method: "GET", timeout: Self.pieceIdleTimeout)
-                                    r.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
-                                    return r
+            while true {
+                let rangeQueue = RangeQueue(ranges.filter { !written.contains($0.0) })
+                do {
+                    try await withThrowingTaskGroup(of: Void.self) { group in
+                        for _ in 0..<min(streamCount, chunkCount) {
+                            group.addTask { [self] in
+                                while let (start, end) = rangeQueue.next() {
+                                    try meter?.check()
+                                    try Task.checkCancellation()
+                                    // Build 75 (NX075-05): back to the cable at a piece boundary once it returns.
+                                    await self.preferCableRoute()
+                                    let expectedLen = Int(end - start + 1)
+                                    // Build 76 (NX076-05): one memory budget for every piece in flight.
+                                    let held = try await plan.hold(expectedLen)
+                                    defer { plan.release(held) }
+                                    // Build 76 (NX076-01): the copy phase starts when the first range is asked for.
+                                    meter?.sending()
+                                    var attempt = 0
+                                    let (data, _) = try await self.runChunkWithRetry(allowed: 200...206,
+                                                                                     pieceBytes: Int64(expectedLen), meter: meter) {
+                                        attempt += 1
+                                        let timeout = self.pieceTimeout(pieceBytes: Int64(expectedLen), connections: streamCount,
+                                                                        meter: meter, attempt: attempt, startKey: startKey)
+                                        let req = autoreleasepool { () -> URLRequest in
+                                            // Build 58: a piece that gets no data for 12 s is dropped and asked for
+                                            // again (it used to wait 35 s, shown as "Waiting for data…"). Build 80: up to
+                                            // 60 s on a slow link (NX080-06 f).
+                                            var r = self.makeRequest(url: url, method: "GET", timeout: timeout)
+                                            if let version { r.setValue(version, forHTTPHeaderField: "X-NX-Revision") }
+                                            r.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+                                            return r
+                                        }
+                                        let (chunkData, http) = try await self.sendData(req)
+                                        if (200...206).contains(http.statusCode) {
+                                            guard http.statusCode == 206,
+                                                  http.value(forHTTPHeaderField: "Content-Range") == "bytes \(start)-\(end)/\(totalSize)",
+                                                  version == nil || http.value(forHTTPHeaderField: "X-NX-Revision") == version else {
+                                                throw ExplorerError("The requested range or file changed. No file was published.")
+                                            }
+                                        }
+                                        if (200...206).contains(http.statusCode) && chunkData.count != expectedLen {
+                                            throw URLError(.networkConnectionLost)
+                                        }
+                                        return (chunkData, http)
+                                    }
+                                    guard data.count == expectedLen else {
+                                        throw ExplorerError("Incomplete byte range from server (got \(data.count), expected \(expectedLen)).")
+                                    }
+                                    try Self.pwriteAll(fd: fd, data: data, offset: start)
+                                    written.insert(start, length: Int64(data.count))
+                                    meter?.add(Int64(data.count))
                                 }
-                                let (chunkData, http) = try await self.sendData(req)
-                                if (200...206).contains(http.statusCode) && chunkData.count != expectedLen {
-                                    throw URLError(.networkConnectionLost)
-                                }
-                                return (chunkData, http)
                             }
-                            guard data.count == expectedLen else {
-                                throw ExplorerError("Incomplete byte range from server (got \(data.count), expected \(expectedLen)).")
-                            }
-                            try Self.pwriteAll(fd: fd, data: data, offset: start)
-                            meter?.add(Int64(data.count))
                         }
+                        try await group.waitForAll()
+                    }
+                    break
+                } catch {
+                    // Only a broken connection is resumed, and only when the PC names the file's version.
+                    guard let version, resumes < 2, Self.mayResume(error), meter?.isCancelled != true, !Task.isCancelled else {
+                        throw error
+                    }
+                    resumes += 1
+                    NXRunFacts.shared.retried(bytes: 0)
+                    NXDiagnostics.shared.event("range_resume", bytes: written.bytes, total: totalSize, item: resumes)
+                    // Build 75 (NX075-05): waits for the cable or Wi-Fi to the same PC; a plain server waits 1 s.
+                    let rerouted = try await settleRoute(meter: meter)
+                    if !rerouted { try await Task.sleep(nanoseconds: 1_000_000_000) }
+                    guard (try? await revision(at: path)) == version else {
+                        throw ExplorerError("The source changed during download.")
                     }
                 }
-                try await group.waitForAll()
             }
-            Darwin.fsync(fd)
+            if let version {
+                guard try await revision(at: path) == version else { throw ExplorerError("The source changed during download.") }
+            }
+            guard Darwin.fsync(fd) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             Darwin.close(fd)
             let elapsed = max(ProcessInfo.processInfo.systemUptime - started, 0.0001)
+            plan.finished(bytes: totalSize, seconds: elapsed, trouble: resumes > 0)
+            // Build 80 (R1-08): the next copy to this PC over this route starts with this one's speed.
+            NXPieceTimeout.keep(meter, startKey: startKey, endKey: self.speedKey())
             trace?(String(
                 format: "engine=webdav-companion (%d streams, %d chunks), chunk=%lld, bytes=%lld, total=%.3fs",
                 min(streamCount, chunkCount), chunkCount, chunkSize, totalSize, elapsed
@@ -1599,6 +2288,25 @@ final class WebDAVSession: @unchecked Sendable {
 
     /// Reads up to `maxBytes` via pure POSIX `Darwin.read` into a directly owned `malloc` buffer
     /// (zero Objective-C `NSFileHandle` / `NSData` autorelease accumulation across multi-GB loops).
+    /// Build 76 review (B76-15): reads the file on from `offset` to `size` for its hash after a broken upload,
+    /// one piece at a time, each piece held in `plan`'s memory budget while it is read and hashed. Returns the
+    /// new offset (`size`).
+    static func hashRest(fd: Int32, from offset: Int64, size: Int64, chunk: Int, plan: NXTunePlan,
+                         check: () throws -> Void, update: (Data) -> Void) async throws -> Int64 {
+        var offset = offset
+        while offset < size {
+            try check()
+            let toRead = Int(min(Int64(chunk), size - offset))
+            let held = try await plan.hold(toRead)
+            defer { plan.release(held) }
+            let data = try readPOSIXChunk(fd: fd, maxBytes: toRead)
+            guard !data.isEmpty else { throw ExplorerError("Unexpected end of local file during upload.") }
+            update(data)
+            offset += Int64(data.count)
+        }
+        return offset
+    }
+
     static func readPOSIXChunk(fd: Int32, maxBytes: Int) throws -> Data {
         guard maxBytes > 0 else { return Data() }
         guard let ptr = Darwin.malloc(maxBytes) else {
@@ -1625,11 +2333,21 @@ final class WebDAVSession: @unchecked Sendable {
 
     // MARK: Streaming & Parallel Chunked Fast Uploads
 
+    /// `expectedRevision` is the destination revision the person approved for Replace. The PC
+    /// refuses the upload if that file changed since; nil keeps the earlier behaviour.
     func uploadFile(at localURL: URL, toPath remotePath: String, replacing: Bool,
                     meter: TransferMeter? = nil,
                     mode: WebDAVTransportMode? = nil,
-                    trace: (@Sendable (String) -> Void)? = nil) async throws {
+                    trace: (@Sendable (String) -> Void)? = nil,
+                    expectedRevision: String? = nil,
+                    reportsUnknownMove: Bool = false) async throws {
         try meter?.check()
+        if let expectedRevision {
+            guard replacing, capabilities.isCompanion, capabilities.supportsDestRevision,
+                  Self.isRevision(expectedRevision) else {
+                throw ExplorerError("Could not verify the file on the PC.")
+            }
+        }
         let attrs = try localURL.resourceValues(forKeys: [.fileSizeKey])
         let fileSize = Int64(attrs.fileSize ?? 0)
         let effective = mode ?? WebDAVSettings.currentMode()
@@ -1638,14 +2356,39 @@ final class WebDAVSession: @unchecked Sendable {
         if effective == .auto,
            capabilities.supportsChunkedUpload,
            fileSize >= parallelThreshold {
-            try await uploadChunkedParallel(at: localURL, toPath: remotePath, fileSize: fileSize, replacing: replacing, meter: meter, trace: trace)
+            try await uploadChunkedParallel(at: localURL, toPath: remotePath, fileSize: fileSize, replacing: replacing,
+                                            expectedRevision: expectedRevision, meter: meter, trace: trace)
+            // Build 76 (NX076-01): the PC compared the whole file's SHA-256 before it kept it.
+            NXRunFacts.shared.fileDone(checked: true)
         } else {
-            try await uploadStandardStreaming(at: localURL, toPath: remotePath, fileSize: fileSize, replacing: replacing, meter: meter, trace: trace)
+            NXRunFacts.shared.engine(.uploadSingle, chunk: 0, workers: 1)
+            try await uploadStandardStreaming(at: localURL, toPath: remotePath, fileSize: fileSize, replacing: replacing,
+                                              expectedRevision: expectedRevision,
+                                              reportsUnknownMove: reportsUnknownMove && capabilities.isCompanion,
+                                              meter: meter, trace: trace)
+            NXRunFacts.shared.fileDone(checked: false)
         }
+    }
+
+    /// Gives a refusal from the PC the name of the file it was about.
+    /// Build 75 (NX075-02, F-08): clean-up after a failed or cancelled transfer. Cancel now cancels the
+    /// transfer's task, and a request made from a cancelled task would be cancelled before it is sent, so
+    /// the clean-up runs on its own task. After Cancel the transfer doesn't wait for it; after any other
+    /// failure it does, as before.
+    static func cleanUp(_ work: @escaping @Sendable () async -> Void) async {
+        let task = Task.detached(operation: work)
+        if !Task.isCancelled { await task.value }
+    }
+
+    private static func named(_ error: Error, _ remotePath: String) -> Error {
+        guard let refused = error as? ReplaceRefused, refused.name == nil else { return error }
+        return ReplaceRefused(name: (normalizePath(remotePath) as NSString).lastPathComponent)
     }
 
     private func uploadStandardStreaming(at localURL: URL, toPath remotePath: String,
                                          fileSize: Int64, replacing: Bool,
+                                         expectedRevision: String?,
+                                         reportsUnknownMove: Bool,
                                          meter: TransferMeter?,
                                          trace: (@Sendable (String) -> Void)?) async throws {
         let started = ProcessInfo.processInfo.systemUptime
@@ -1664,22 +2407,45 @@ final class WebDAVSession: @unchecked Sendable {
         }
 
         let counter = ByteCounter()
+        let putReq = req
         do {
-            let (data, http) = try await uploadFileStream(req, fromFile: localURL, meter: meter) { sent in
-                meter?.add(counter.delta(to: sent))
+            let put = {
+                try await self.uploadFileStream(putReq, fromFile: localURL, meter: meter) { sent in
+                    meter?.add(counter.delta(to: sent))
+                }
             }
+            // Build 75 review (FIX-07): the PUT to the hidden staging name is safe to send again on Wi-Fi when
+            // the cable came out (the counter keeps the bar from counting it twice). A PUT straight to the
+            // final name is not, and the MOVE below never is: a lost MOVE answer stays "not sure".
+            let (data, http) = try await (useStaged ? againOnNewRoute(meter: meter, put) : put())
             try Self.checkHTTP(http, data: data)
             try meter?.check()
-            if useStaged {
+            if useStaged && expectedRevision == nil && !reportsUnknownMove {
+                // Third-party servers and editor saves keep the original final MOVE.
                 try await rename(at: stagePath, to: norm, overwrite: replacing)
+            } else if useStaged {
+                var move = makeRequest(url: itemURL(forPath: stagePath), method: "MOVE")
+                move.setValue(itemURL(forPath: norm).absoluteString, forHTTPHeaderField: "Destination")
+                move.setValue(replacing ? "T" : "F", forHTTPHeaderField: "Overwrite")
+                if let expectedRevision { move.setValue(expectedRevision, forHTTPHeaderField: "X-NX-Dest-Revision") }
+                // From here a missing reply can't tell whether the PC published the file.
+                let moved: (Data, HTTPURLResponse)
+                do { moved = try await sendData(move) }
+                catch {
+                    NXDiagnostics.shared.event("move_unknown", total: fileSize, code: (error as NSError).code)
+                    throw TransferUncertain()
+                }
+                try Self.checkHTTP(moved.1, data: moved.0)
             }
             let elapsed = max(ProcessInfo.processInfo.systemUptime - started, 0.0001)
             trace?(String(format: "engine=webdav-standard (1 stream), bytes=%lld, total=%.3fs", fileSize, elapsed))
         } catch {
             if useStaged {
-                try? await remove(atPath: stagePath)
+                await Self.cleanUp { [self] in try? await self.remove(atPath: stagePath) }
             }
             if let challenge = delegate.consumeCertificateChallenge() { throw challenge }
+            // A refusal or an unknown result is reported as such, even if Cancel was pressed meanwhile.
+            if error is TransferUncertain || error is ReplaceRefused { throw Self.named(error, remotePath) }
             if meter?.isCancelled == true { throw CancellationError() }
             throw error
         }
@@ -1695,10 +2461,11 @@ final class WebDAVSession: @unchecked Sendable {
                 let taskIDHolder = TaskBox<Int>()
                 let created: URLSessionUploadTask? = sessionLock.withLock {
                     guard !isDisconnected else { return nil }
-                    let task = urlSession.uploadTask(with: request, fromFile: fileURL) { [delegate] data, response, error in
+                    let (wire, wireDelegate, routed) = routedLocked(request)
+                    let task = wire.uploadTask(with: routed, fromFile: fileURL) { [wireDelegate] data, response, error in
                         cancelWatcher.get()?.cancel()
                         if let tid = taskIDHolder.get() {
-                            delegate.unregisterUploadProgress(taskID: tid)
+                            wireDelegate.unregisterUploadProgress(taskID: tid)
                         }
                         if let error {
                             continuation.resume(throwing: error)
@@ -1713,7 +2480,7 @@ final class WebDAVSession: @unchecked Sendable {
                     let tid = task.taskIdentifier
                     taskIDHolder.set(tid)
                     taskHolder.set(task)
-                    delegate.registerUploadProgress(taskID: tid) { sent, _ in
+                    wireDelegate.registerUploadProgress(taskID: tid) { sent, _ in
                         if meter?.isCancelled == true {
                             task.cancel()
                             return
@@ -1749,29 +2516,42 @@ final class WebDAVSession: @unchecked Sendable {
 
     private func uploadChunkedParallel(at localURL: URL, toPath remotePath: String,
                                        fileSize: Int64, replacing: Bool,
+                                       expectedRevision: String?,
                                        meter: TransferMeter?,
                                        trace: (@Sendable (String) -> Void)?) async throws {
         let started = ProcessInfo.processInfo.systemUptime
+        let startKey = speedKey()
         let apiPath = companionPath(remotePath)
 
         // 1. Initialize upload session on Companion.
         var initReq = makeRequest(url: companionAPIURL("upload/init"), method: "POST")
         initReq.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        let initPayload: [String: Any] = ["path": apiPath, "size": fileSize, "overwrite": replacing]
+        var initPayload: [String: Any] = ["path": apiPath, "size": fileSize, "overwrite": replacing]
+        if let expectedRevision { initPayload["revision"] = expectedRevision }
         initReq.httpBody = try JSONSerialization.data(withJSONObject: initPayload)
-        let (initData, initHTTP) = try await sendData(initReq)
-        try Self.checkHTTP(initHTTP, data: initData)
+        // Build 75 review (FIX-07): upload/init only opens a session, so it is asked again on Wi-Fi when the
+        // cable came out between files; a session left behind by a lost answer expires on the PC.
+        let initRequest = initReq
+        let (initData, initHTTP) = try await againOnNewRoute(meter: meter) { try await self.sendData(initRequest) }
+        do { try Self.checkHTTP(initHTTP, data: initData) } catch { throw Self.named(error, remotePath) }
         let initInfo = try JSONDecoder().decode(CompanionUploadInitJSON.self, from: initData)
 
+        NXDiagnostics.shared.event("upload_begin", total: fileSize)
         let uploadID = initInfo.id
         let minUploadChunk = 524_288
         let maxUploadChunk = 8_388_608
-        let chunkSize = max(minUploadChunk, min(initInfo.chunk_size, maxUploadChunk))
-        let maxStreams = max(1, min(initInfo.max_streams ?? capabilities.maxStreams, 6))
+        // Build 76 (NX076-05): the Build 75 values below, unless Advanced or a test chose others for this job.
+        // The PC takes a piece of any length at any offset inside the file, so 1, 2 and 4 MiB all fit.
+        let serverStreams = initInfo.max_streams ?? capabilities.maxStreams
+        let plan = NXTuning.plan(.upload, defaultChunk: max(minUploadChunk, min(initInfo.chunk_size, maxUploadChunk)),
+                                 defaultWorkers: max(1, min(serverStreams, 6)), maxStreams: serverStreams)
+        let chunkSize = plan.chunk
+        let maxStreams = plan.workers
+        NXRunFacts.shared.engine(.uploadChunked, chunk: chunkSize, workers: maxStreams)
 
         let abortRemote: () async -> Void = {
             let delReq = self.makeRequest(url: self.companionAPIURL("upload/\(uploadID)"), method: "DELETE")
-            _ = try? await self.sendData(delReq)
+            await Self.cleanUp { [self] in _ = try? await self.sendData(delReq) }
         }
 
         do {
@@ -1782,49 +2562,85 @@ final class WebDAVSession: @unchecked Sendable {
             defer { Darwin.close(fd) }
             var hasher = SHA256()
             var chunkCount = 0
+            var offset: Int64 = 0
+            // Build 75 (NX075-04): a pass that breaks is not the end. The rest of the file is still read for
+            // its hash, and the Companion's status says which pieces to send again.
+            var broken: Error?
 
-            try await withThrowingTaskGroup(of: Void.self) { group in
-                var offset: Int64 = 0
-                var inFlight = 0
-                while offset < fileSize {
-                    try meter?.check()
-                    try Task.checkCancellation()
+            do {
+                try await withThrowingTaskGroup(of: Void.self) { group in
+                    var inFlight = 0
+                    while offset < fileSize {
+                        try meter?.check()
+                        try Task.checkCancellation()
 
-                    // Wait for a worker slot BEFORE reading the next chunk so RAM stays bounded at
-                    // maxStreams * chunkSize (<= 16 MiB) even for 10+ GB uploads.
-                    if inFlight >= maxStreams {
-                        try await group.next()
-                        inFlight -= 1
-                    }
-
-                    let toRead = Int(min(Int64(chunkSize), fileSize - offset))
-                    let chunk = try Self.readPOSIXChunk(fd: fd, maxBytes: toRead)
-                    guard !chunk.isEmpty else {
-                        throw ExplorerError("Unexpected end of local file during upload.")
-                    }
-                    hasher.update(data: chunk)
-                    let chunkOffset = offset
-                    let chunkBytes = Int64(chunk.count)
-                    offset += chunkBytes
-                    chunkCount += 1
-
-                    inFlight += 1
-                    group.addTask { [self] in
-                        _ = try await self.runChunkWithRetry(meter: meter) {
-                            let req = autoreleasepool { () -> URLRequest in
-                                let url = self.companionAPIURL("upload/\(uploadID)", queryItems: [
-                                    URLQueryItem(name: "offset", value: String(chunkOffset)),
-                                ])
-                                var r = self.makeRequest(url: url, method: "PUT", timeout: Self.pieceIdleTimeout)
-                                r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-                                return r
-                            }
-                            return try await self.sendUploadChunk(req, body: chunk)
+                        // Wait for a worker slot BEFORE reading the next chunk so RAM stays bounded at
+                        // maxStreams * chunkSize (<= 16 MiB) even for 10+ GB uploads.
+                        if inFlight >= maxStreams {
+                            try await group.next()
+                            inFlight -= 1
                         }
-                        meter?.add(chunkBytes)
+
+                        let toRead = Int(min(Int64(chunkSize), fileSize - offset))
+                        // Build 76 (NX076-05): one memory budget for every piece in flight.
+                        let held = try await plan.hold(toRead)
+                        let chunk: Data
+                        do { chunk = try Self.readPOSIXChunk(fd: fd, maxBytes: toRead) } catch {
+                            plan.release(held)
+                            throw error
+                        }
+                        guard !chunk.isEmpty else {
+                            plan.release(held)
+                            throw ExplorerError("Unexpected end of local file during upload.")
+                        }
+                        hasher.update(data: chunk)
+                        let chunkOffset = offset
+                        let chunkBytes = Int64(chunk.count)
+                        offset += chunkBytes
+                        chunkCount += 1
+
+                        inFlight += 1
+                        // Build 75 (NX075-05): back to the cable at a piece boundary once it returns.
+                        await preferCableRoute()
+                        // Build 76 (NX076-01): the copy phase starts when the first piece leaves, not when
+                        // the PC confirms it, so a file of one piece has a real copy time.
+                        meter?.sending()
+                        group.addTask { [self] in
+                            defer { plan.release(held) }
+                            var attempt = 0
+                            _ = try await self.runChunkWithRetry(pieceBytes: chunkBytes, meter: meter) {
+                                attempt += 1
+                                let timeout = self.pieceTimeout(pieceBytes: chunkBytes, connections: maxStreams, meter: meter, attempt: attempt,
+                                                                startKey: startKey)
+                                let req = autoreleasepool { () -> URLRequest in
+                                    let url = self.companionAPIURL("upload/\(uploadID)", queryItems: [
+                                        URLQueryItem(name: "offset", value: String(chunkOffset)),
+                                    ])
+                                    var r = self.makeRequest(url: url, method: "PUT", timeout: timeout)
+                                    r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+                                    return r
+                                }
+                                return try await self.sendUploadChunk(req, body: chunk)
+                            }
+                            meter?.add(chunkBytes)
+                        }
                     }
+                    try await group.waitForAll()
                 }
-                try await group.waitForAll()
+            } catch {
+                guard capabilities.supportsUploadV2, Self.mayResume(error), meter?.isCancelled != true,
+                      !Task.isCancelled else { throw error }
+                broken = error
+                NXDiagnostics.shared.event("upload_resume", bytes: offset, total: fileSize)
+            }
+            if let broken {
+                // Build 76 review (B76-15): the rest of the file is read for its hash inside the same budget.
+                offset = try await Self.hashRest(fd: fd, from: offset, size: fileSize, chunk: chunkSize, plan: plan,
+                                                 check: { try meter?.check() }, update: { hasher.update(data: $0) })
+                // Build 75 (NX075-05): the cable or Wi-Fi to the same PC first; a plain server goes on as before.
+                _ = try await settleRoute(meter: meter)
+                try await sendMissingPieces(uploadID: uploadID, fd: fd, fileSize: fileSize, chunkSize: chunkSize,
+                                            meter: meter, broken: broken, plan: plan)
             }
 
             try meter?.check()
@@ -1834,23 +2650,292 @@ final class WebDAVSession: @unchecked Sendable {
             var commitReq = makeRequest(url: companionAPIURL("upload/\(uploadID)/commit"), method: "POST", timeout: 600)
             commitReq.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
             commitReq.httpBody = try JSONSerialization.data(withJSONObject: ["sha256": digestHex])
-            let (commitData, commitHTTP) = try await sendData(commitReq)
-            try Self.checkHTTP(commitHTTP, data: commitData)
-            let commitInfo = try JSONDecoder().decode(CompanionUploadCommitJSON.self, from: commitData)
-            guard commitInfo.ok && commitInfo.size == fileSize else {
-                throw ExplorerError("Companion upload commit verification failed.")
+            NXDiagnostics.shared.event("commit_requested", total: fileSize)
+            // Build 75 (NX075-08): the bar says "Verifying…" while the PC checks the file.
+            meter?.setVerifying(true)
+            defer { meter?.setVerifying(false) }
+            let commitData: Data
+            let commitHTTP: HTTPURLResponse
+            do { (commitData, commitHTTP) = try await sendData(commitReq) }
+            catch {
+                NXDiagnostics.shared.event("commit_unknown", total: fileSize, code: (error as NSError).code)
+                // Build 75 (NX075-04): the Companion remembers how the upload ended, so a lost answer is
+                // settled there and the file is never sent or published twice.
+                guard capabilities.supportsUploadV2 else { throw TransferUncertain() }
+                // Build 75 (NX075-05): asks on the route that answers now; the PC can't be asked otherwise.
+                if Self.mayResume(error) {
+                    do { _ = try await settleRoute(meter: meter) } catch { throw TransferUncertain() }
+                }
+                guard try await confirmCommit(uploadID: uploadID, digest: digestHex, size: fileSize,
+                                              commit: commitReq, meter: meter) else { throw TransferUncertain() }
+                NXDiagnostics.shared.event("committed", bytes: fileSize)
+                // Build 76 review (B76-15): the file arrived, but only after a lost answer: Adaptive hears of it.
+                plan.finished(bytes: fileSize, seconds: max(ProcessInfo.processInfo.systemUptime - started, 0.0001), trouble: true)
+                return
             }
+            try Self.checkHTTP(commitHTTP, data: commitData)
+            guard let commitInfo = try? JSONDecoder().decode(CompanionUploadCommitJSON.self, from: commitData),
+                  commitInfo.ok, commitInfo.size == fileSize else { throw TransferUncertain() }
+            NXDiagnostics.shared.event("committed", bytes: fileSize)
 
             let elapsed = max(ProcessInfo.processInfo.systemUptime - started, 0.0001)
+            plan.finished(bytes: fileSize, seconds: elapsed, trouble: broken != nil)
+            // Build 80 (R1-08): the next copy to this PC over this route starts with this one's speed. A copy that sent
+            // pieces again after a route change keeps none.
+            NXPieceTimeout.keep(meter, startKey: broken == nil ? startKey : nil, endKey: self.speedKey())
             trace?(String(
                 format: "engine=webdav-companion (%d streams, %d chunks), chunk=%d, bytes=%lld, sha256=ok, total=%.3fs",
                 min(maxStreams, max(chunkCount, 1)), chunkCount, chunkSize, fileSize, elapsed
             ))
+        } catch is TransferUncertain {
+            throw TransferUncertain()
+        } catch let refused as ReplaceRefused {
+            await abortRemote()
+            throw Self.named(refused, remotePath)
         } catch {
             await abortRemote()
             if meter?.isCancelled == true { throw CancellationError() }
             throw error
         }
+    }
+
+    /// Build 75 (NX075-04): a broken connection or a piece that timed out can be resumed; a refusal can't.
+    static func mayResume(_ error: Error) -> Bool {
+        if error is CancellationError || error is ReplaceRefused { return false }
+        if let url = error as? URLError {
+            return [.networkConnectionLost, .timedOut, .notConnectedToInternet, .cannotConnectToHost,
+                    .cannotFindHost, .dnsLookupFailed, .secureConnectionFailed].contains(url.code)
+        }
+        return (error as NSError).domain == NSPOSIXErrorDomain
+    }
+
+    private func uploadStatus(uploadID: String) async throws -> CompanionUploadStatusJSON {
+        let req = makeRequest(url: companionAPIURL("upload/\(uploadID)/status"), method: "GET")
+        let (data, http) = try await sendData(req)
+        try Self.checkHTTP(http, data: data)
+        return try JSONDecoder().decode(CompanionUploadStatusJSON.self, from: data)
+    }
+
+    /// Sends only the pieces the Companion says it is missing, up to three rounds. The pass's own error
+    /// is thrown when the Companion can't say.
+    private func sendMissingPieces(uploadID: String, fd: Int32, fileSize: Int64, chunkSize: Int,
+                                   meter: TransferMeter?, broken: Error, plan: NXTunePlan) async throws {
+        for _ in 0..<3 {
+            try meter?.check()
+            let status: CompanionUploadStatusJSON
+            do {
+                status = try await uploadStatus(uploadID: uploadID)
+            } catch {
+                // Build 75 (NX075-05): the route went away again; ask once the cable or Wi-Fi answers.
+                guard Self.mayResume(error), try await settleRoute(meter: meter) else { throw broken }
+                continue
+            }
+            guard status.state == "open", status.expected_size == fileSize, let received = status.received else { throw broken }
+            let missing = received.missing(size: fileSize)
+            if missing.isEmpty { return }
+            do {
+                try await sendPieces(missing, uploadID: uploadID, fd: fd, chunkSize: chunkSize, meter: meter, plan: plan)
+            } catch {
+                guard Self.mayResume(error), try await settleRoute(meter: meter) else { throw error }
+            }
+        }
+        guard let status = try? await uploadStatus(uploadID: uploadID), status.state == "open",
+              status.received?.isComplete(size: fileSize) == true else { throw broken }
+    }
+
+    private func sendPieces(_ missing: [USBByteRanges.Span], uploadID: String, fd: Int32, chunkSize: Int,
+                            meter: TransferMeter?, plan: NXTunePlan) async throws {
+        try await Self.walkPieces(missing, chunkSize: chunkSize, check: { try meter?.check() },
+                                  // Build 75 review (FIX-07): a resumed upload goes back to the cable once it returns.
+                                  beforePiece: { await self.preferCableRoute() },
+                                  send: { pieceOffset, count in
+            // Build 76 review (B76-15): a piece sent again is held in the same memory budget as the first try.
+            let held = try await plan.hold(count)
+            defer { plan.release(held) }
+            let piece = try Self.preadPOSIX(fd: fd, offset: pieceOffset, count: count)
+            // Build 76 (NX076-01): a piece the PC didn't get is sent a second time.
+            NXRunFacts.shared.retried(bytes: Int64(count))
+            var attempt = 0
+            _ = try await self.runChunkWithRetry(pieceBytes: Int64(count), meter: meter) {
+                attempt += 1
+                let url = self.companionAPIURL("upload/\(uploadID)", queryItems: [
+                    URLQueryItem(name: "offset", value: String(pieceOffset)),
+                ])
+                var r = self.makeRequest(url: url, method: "PUT",
+                                         timeout: self.pieceTimeout(pieceBytes: Int64(count), connections: 1, meter: meter, attempt: attempt,
+                                                                    startKey: nil))
+                r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+                return try await self.sendUploadChunk(r, body: piece)
+            }
+            meter?.add(Int64(count))
+        })
+    }
+
+    /// Build 75 review (FIX-07): the pieces of `missing`, `chunkSize` at most each, in order. `beforePiece`
+    /// runs before every piece (a resumed upload switches back to the cable there).
+    static func walkPieces(_ missing: [USBByteRanges.Span], chunkSize: Int,
+                           check: () throws -> Void,
+                           beforePiece: () async -> Void,
+                           send: (_ offset: Int64, _ count: Int) async throws -> Void) async throws {
+        let size = Int64(max(1, chunkSize))
+        for span in missing {
+            var at = span.start
+            while at < span.end {
+                try check()
+                let count = Int(min(size, span.end - at))
+                await beforePiece()
+                try await send(at, count)
+                at += Int64(count)
+            }
+        }
+    }
+
+    /// Build 75 review (FIX-07): runs a step that is safe to send again (a GET or HEAD, the PUT to a staging
+    /// name, upload/init). When the route to a Companion broke, it waits for the cable or Wi-Fi to the same
+    /// PC (`settle`) and sends the step again, at most `times` more. Cancel, a refusal, a plain server and
+    /// any other error end it as before.
+    static func againOnNewRoute<T>(times: Int = 2, hasRouter: Bool, meter: TransferMeter?,
+                                   settle: () async throws -> Bool,
+                                   _ step: () async throws -> T) async throws -> T {
+        var left = times
+        while true {
+            do {
+                return try await step()
+            } catch {
+                guard hasRouter, left > 0, mayResume(error), meter?.isCancelled != true, !Task.isCancelled else {
+                    throw error
+                }
+                left -= 1
+                guard try await settle() else { throw error }
+            }
+        }
+    }
+
+    private func againOnNewRoute<T>(meter: TransferMeter?, _ step: () async throws -> T) async throws -> T {
+        try await Self.againOnNewRoute(hasRouter: router != nil, meter: meter,
+                                       settle: { try await self.settleRoute(meter: meter) }, step)
+    }
+
+    /// After a lost commit answer: true when the Companion kept the upload with this digest. Throws
+    /// `TransferUncertain` when it can't say, and the Companion's refusal when it refused.
+    private func confirmCommit(uploadID: String, digest: String, size: Int64, commit: URLRequest,
+                               meter: TransferMeter?) async throws -> Bool {
+        let kept = try await Self.settleLostCommit(
+            digest: digest, size: size,
+            check: { try meter?.check() },
+            status: {
+                do { return try await self.uploadStatus(uploadID: uploadID) } catch {
+                    if Self.mayResume(error) { _ = try? await self.settleRoute(meter: meter) }
+                    return nil
+                }
+            },
+            recommit: {
+                NXDiagnostics.shared.event("commit_requested", total: size)
+                do {
+                    let (data, http) = try await self.sendData(commit)
+                    try Self.checkHTTP(http, data: data)
+                    guard let info = try? JSONDecoder().decode(CompanionUploadCommitJSON.self, from: data),
+                          info.ok, info.size == size else { throw TransferUncertain() }
+                    return true
+                } catch {
+                    guard Self.mayResume(error) else { throw error }
+                    _ = try? await self.settleRoute(meter: meter)
+                    return nil
+                }
+            })
+        if kept { NXDiagnostics.shared.event("commit_confirmed") }
+        return kept
+    }
+
+    /// Build 75 review (FIX-06): what one look at the upload's status says after a lost commit answer.
+    enum LostCommitStep: Equatable {
+        /// Kept with our digest.
+        case kept
+        /// The Companion stopped the upload.
+        case stopped
+        /// Still hashing and saving: look again.
+        case wait
+        /// Every byte is there but the commit never arrived: send it again (it is idempotent).
+        case recommit
+        /// Anything else: the outcome can't be told.
+        case unknown
+    }
+
+    static func lostCommitStep(_ status: CompanionUploadStatusJSON, digest: String, size: Int64) -> LostCommitStep {
+        switch status.state {
+        case "committed":
+            return status.commit_sha256?.lowercased() == digest.lowercased() ? .kept : .unknown
+        case "aborted":
+            return .stopped
+        case "committing":
+            return .wait
+        case "open":
+            guard status.expected_size == size, status.received?.isComplete(size: size) == true else { return .unknown }
+            return .recommit
+        default:
+            return .unknown
+        }
+    }
+
+    /// Settles a commit whose answer was lost, from the upload's status: "committing" is waited on for up
+    /// to `wait` (a large file takes a while to hash), Cancel is looked at between looks, and a commit that
+    /// never arrived is sent again (at most twice). The file's bytes are never sent again.
+    static func settleLostCommit(digest: String, size: Int64,
+                                 poll: UInt64 = 1_500_000_000, wait: TimeInterval = 120,
+                                 check: () throws -> Void,
+                                 status: () async -> CompanionUploadStatusJSON?,
+                                 recommit: () async throws -> Bool?) async throws -> Bool {
+        let start = ProcessInfo.processInfo.systemUptime
+        var unreachable = 0
+        var resends = 0
+        var first = true
+        while true {
+            if !first { try await Task.sleep(nanoseconds: poll) }
+            first = false
+            try check()
+            try Task.checkCancellation()
+            guard let look = await status() else {
+                unreachable += 1
+                if unreachable >= 4 { throw TransferUncertain() }
+                continue
+            }
+            unreachable = 0
+            switch lostCommitStep(look, digest: digest, size: size) {
+            case .kept:
+                return true
+            case .stopped:
+                throw ExplorerError("The PC didn't keep the file. It is still on this iPhone.")
+            case .wait:
+                if ProcessInfo.processInfo.systemUptime - start >= wait { throw TransferUncertain() }
+            case .recommit:
+                guard resends < 2 else { throw TransferUncertain() }
+                resends += 1
+                if let kept = try await recommit() { return kept }
+            case .unknown:
+                throw TransferUncertain()
+            }
+        }
+    }
+
+    /// Reads `count` bytes at `offset` without moving the file position.
+    static func preadPOSIX(fd: Int32, offset: Int64, count: Int) throws -> Data {
+        var data = Data(count: count)
+        let got = try data.withUnsafeMutableBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return 0 }
+            var total = 0
+            while total < count {
+                let n = Darwin.pread(fd, base.advanced(by: total), count - total, off_t(offset) + off_t(total))
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                if n == 0 { break }
+                total += n
+            }
+            return total
+        }
+        guard got == count else { throw ExplorerError("The file on this iPhone got shorter during the upload.") }
+        return data
     }
 
     // MARK: Bidirectional WebDAV / Companion Speed Benchmark
@@ -1928,6 +3013,22 @@ private final class RangeQueue: @unchecked Sendable {
             return item
         }
     }
+}
+
+/// Build 75 (NX075-04): the starts of the byte ranges a download has written.
+/// The pieces of a ranged download already in the `.part` file. B76-13: it also adds up their real
+/// lengths, so a short last piece is never counted as a whole one.
+final class RangeLedger: @unchecked Sendable {
+    private let lock = NSLock()
+    private var starts = Set<Int64>()
+    private var total: Int64 = 0
+    func insert(_ start: Int64, length: Int64) {
+        lock.withLock { if starts.insert(start).inserted { total += max(length, 0) } }
+    }
+    func contains(_ start: Int64) -> Bool { lock.withLock { starts.contains(start) } }
+    var count: Int { lock.withLock { starts.count } }
+    /// The bytes written so far.
+    var bytes: Int64 { lock.withLock { total } }
 }
 
 private final class TaskBox<T>: @unchecked Sendable {
@@ -2283,7 +3384,7 @@ struct WebDAVConnectionSheet: View {
         authKind = item.authKind
         username = item.username
         displayName = item.displayName ?? ""
-        if let stored = saved.auth(for: item) {
+        if let stored = saved.savedAuth(for: item) {
             switch stored {
             case .none: token = ""; password = ""
             case let .token(t): token = t; password = ""
@@ -2310,13 +3411,17 @@ struct WebDAVConnectionSheet: View {
             $0.urlString.caseInsensitiveCompare(currentURL.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame
         }?.pinnedCertSHA256
         let pin = trustFingerprint ?? existingPin
+        // B76-03: a PC this iPhone is paired with opens its folder with this iPhone's own grant; the
+        // password typed here is what gets saved.
+        let grant = authKind == .token ? pin.flatMap { TrustedPCGrants.shared.grant(for: $0) } : nil
+        let connectAuth: WebDAVAuth = grant.map { .token($0) } ?? auth
 
         connectTask = Task {
             defer { busy = false }
             do {
                 let session = try await WebDAVSession.connect(
                     url: currentURL,
-                    auth: auth,
+                    auth: connectAuth,
                     pinnedCertSHA256: pin,
                     displayName: customName.isEmpty ? nil : customName
                 )
@@ -2337,11 +3442,10 @@ struct WebDAVConnectionSheet: View {
                         isCompanion: session.capabilities.isCompanion
                     )
                     saved.remember(record, auth: auth)
-                    // Build 58: a PC added here is trusted (no PIN, Wi-Fi link starts by itself).
+                    // Build 76 (NX076-09): a PC added here is not trusted by that alone (Build 58 trusted it);
+                    // "Trust this PC" in PC Connection asks, and someone approves it on the PC.
                     if PhoneWiFiLinkTarget.eligible(record) {
-                        TrustedPCs.shared.setTrusted(true, for: record)
                         USBSettings.shared.wifiLinkServerID = record.id
-                        USBBridgeService.shared.startTrustedLinkIfPossible()
                     }
                 }
                 connected(session)

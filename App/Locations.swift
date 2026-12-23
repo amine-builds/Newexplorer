@@ -4,7 +4,12 @@ import Photos
 
 struct ExplorerError: LocalizedError {
     let errorDescription: String?
-    init(_ message: String) { errorDescription = message }
+    /// Build 79 (NX079-08): the status of the server's answer, when a refusal is what this error is about.
+    let status: Int?
+    init(_ message: String, status: Int? = nil) {
+        errorDescription = message
+        self.status = status
+    }
 }
 
 func safeName(_ name: String) throws -> String {
@@ -113,6 +118,8 @@ final class Share {
     }
     func entries(_ path: String) async throws -> [Entry] {
         try await ShareRecovery.shared.recover(in: ShareFolder(self, path), remote: SMBDirectory(server: self, path: path))
+        // Build 74: interrupted batch renames are settled too. A failure leaves the record for the next listing.
+        _ = try? await OperationRecovery.shared.recover(in: .share(self, path), directory: SMBOperationDirectory(server: self, path: path))
         return try await backend.contentsOfDirectory(atPath: path).compactMap { row in
             guard (try? safeName(row.name)) != nil else { return nil }
             return Entry(id: row.name, name: row.name, isFolder: row.isDirectory, bytes: row.size, date: row.modified)
@@ -403,14 +410,27 @@ enum Directory {
     }
     static func list(_ location: Location) async throws -> [Entry] {
         let items: [Entry]
+        // Build 74: the first listing after launch settles interrupted changes in every folder it can reach,
+        // and each listing settles the folder it opens. Records of operations still running are skipped.
+        Task.detached(priority: .utility) { OperationRecovery.shared.sweepLocalOnce() }
         switch location {
         case let .folder(grant, url):
             items = try await Task.detached {
-                try withExtendedLifetime(grant) { try Files.read(url) { try localEntries($0) } }
+                try withExtendedLifetime(grant) {
+                    OperationRecovery.shared.recoverLocalQuietly(in: url)
+                    return try Files.read(url) { try localEntries($0) }
+                }
             }.value
         case let .share(server, path): items = try await server.entries(path)
-        case let .sftp(session, path): items = try await session.entries(path)
-        case let .webdav(session, path): items = try await session.entries(path)
+        case let .sftp(session, path):
+            _ = try? await OperationRecovery.shared.recover(in: .sftp(session, path),
+                                                            directory: SFTPOperationDirectory(session: session, path: path))
+            items = try await session.entries(path)
+        case let .webdav(session, path):
+            // Build 75: a Companion or WebDAV folder settles its interrupted replaces when it opens, like SFTP.
+            _ = try? await OperationRecovery.shared.recover(in: .webDAV(session, path),
+                                                            directory: WebDAVOperationDirectory(session: session, path: path))
+            items = try await session.entries(path)
         case let .selectedFiles(grants):
             items = grants.map { grant in
                 let info = try? grant.url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .ubiquitousItemDownloadingStatusKey])
@@ -418,7 +438,11 @@ enum Directory {
                              bytes: info?.fileSize.map { Int64($0) }, date: info?.contentModificationDate,
                              inCloud: info?.ubiquitousItemDownloadingStatus == .notDownloaded)
             }
-        case let .place(place): items = try await Places.shared.entries(for: place)
+        case let .place(place):
+            if let root = await Places.shared.root(place) {
+                await Task.detached { withExtendedLifetime(root) { OperationRecovery.shared.recoverLocalQuietly(in: root.url) } }.value
+            }
+            items = try await Places.shared.entries(for: place)
         case let .photos(folder):
             if let folder { return try await PhotosAccess.list(folder) }
             return try await PhotosAccess.folders()

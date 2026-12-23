@@ -1,8 +1,27 @@
 # <img src="docs/media/icon.png" width="44" alt=""> NewExplorer
 
-**NewExplorer for iPhone** and **NewExplorer Companion for Windows** are independent dual-pane file managers. On iPhone, view SCAD, STEP, STP, IGES, IGS, STL, OBJ, 3MF, DXF and G-code, and browse ZIP, RAR, 7Z, TAR, TGZ, TAR.GZ and ISO archives. On Windows, work across drives in two panes or tabs, open the same files in built-in viewers and see 3D models, drawings and toolpaths. Pair the apps for Wi-Fi or USB transfers.
+**NewExplorer for iPhone** and **Companion for Windows** work independently as dual-pane file managers. Pair them to transfer files over Wi-Fi or USB. Browse archives and preview drawings, 3D models and G-code on either device.
 
-[Website](https://amine-builds.github.io/Newexplorer/) · [Supported files and limits](#supported-files-and-limits) · [Installation](#installation) · [User guide](#usage) · [Technical documentation](#technical-documentation)
+[Version history](#version-history) · [Website](https://amine-builds.github.io/Newexplorer/) · [Supported files and limits](#supported-files-and-limits) · [Installation](#installation) · [User guide](#usage) · [Technical documentation](#technical-documentation)
+
+## Version history
+
+**2.0.71** is the published prerelease. Builds **72–80** are development snapshots. Use the same build on both devices when testing. The downloads below contain 2.0.71.
+
+| Version | What changed |
+| --- | --- |
+| [2.0.80](CHANGELOG.md#2080-build-80) | Open the right window from the Windows tray, keep one Companion window and sort the iPhone's files there. Send one report of both apps to a PC folder. Find the best setting faster on slow links, and show the files at once when switching to two panes on iPhone. Development build. |
+| [2.0.79](CHANGELOG.md#2079-build-79) | Pause, resume and cancel Save to PC, also from the iPhone, and return a save to the cable. Check every saved file before it gets its name. Cancel duplicate searches safely, run speed tests on Windows again and open Settings, Testing and Logs as pages. Development build. |
+| [2.0.78](CHANGELOG.md#2078-build-78) | Recover browsing over Wi-Fi and in both USB directions after sleep. Verify access before showing Connected and restore the same authorized folder or album. Local candidate. |
+| [2.0.77](CHANGELOG.md#2077-build-77) | Keep selection and navigation together, check local replacements, preview iPhone files before saving and compare storage and transport under Testing. Local candidate. |
+| [2.0.76](CHANGELOG.md#2076-build-76) | Approve trust on both devices, revoke one device at a time, inspect connection details, benchmark transfers, compare settings before applying them, and swipe through supported local photos. |
+| [2.0.75](CHANGELOG.md#2075-build-75) | Resume interrupted copies, switch between USB and Wi-Fi on the same PC, stream remote media and preview photos before loading originals. |
+| [2.0.74](CHANGELOG.md#2074-build-74) | Recover interrupted file operations, act on a selection, check remote edits before saving and export diagnostics from both apps together. |
+| [2.0.73](CHANGELOG.md#2073-build-73) | Recheck each PC destination after Replace or Replace All and keep the source when a move cannot be confirmed. |
+| [2.0.72](CHANGELOG.md#2072-build-72) | Protect changed destinations, recover partial batch renames, detect incomplete ZIP data and export diagnostics. |
+| [2.0.71](CHANGELOG.md#2071-version-2071) | Customize the iPhone layout and search text in photos. Browse Windows files, archives and models without connecting a phone. |
+
+[Full version history and earlier builds](CHANGELOG.md)
 
 ## Downloads
 
@@ -17,13 +36,6 @@
 
 > **Before signing the IPA** — Keep the same bundle ID for updates and make sure your profile covers it. The app may open and show its own files even when some Files selections fail. [Check signing and folder access](#signing-and-the-bundle-id).
 
-## What’s new in 2.0.71
-
-Version 2.0.71 brings together builds 57 to 70.
-
-- **iPhone** — A new frosted-glass look with a background you choose, **Trust this PC** (no PIN, the Wi-Fi link starts by itself), simpler connections and settings, 2 to 6 tiles per row, search that finds words in pictures, and a section cut through one selected part with solid cut faces.
-- **Windows Companion** — Now a full explorer: a built-in viewer (pictures, video, music, PDF, Markdown, text), archives as folders (ZIP, 7Z, RAR, TAR, TGZ, ISO), a 3D view for STL, OBJ, 3MF, STEP and IGES with Measure, Section cut and Parts, OpenSCAD with the Customizer and export, G-code and DXF viewers, a 3MF Print panel, Sort by, compare folders, find duplicates and a Compact layout.
-
 ## Screenshots
 
 | iPhone · Files and Photos | Windows Companion · This PC |
@@ -31,31 +43,6 @@ Version 2.0.71 brings together builds 57 to 70.
 | <img src="docs/media/iphone.webp" alt="Two iPhone panes with Files locations and photo albums" width="185"> | <img src="docs/media/thispc.webp" alt="Two folders open in the Windows desktop app" width="575"> |
 
 [More screenshots](https://amine-builds.github.io/Newexplorer/#screenshots) · Windows pictures are from the installed 2.0.71 app with demo data; the iPhone picture is from an earlier build.
-
-## Version history
-
-| Build | Highlights |
-| --- | --- |
-| [2.0.71](CHANGELOG.md#2071-version-2071) | Version 2.0.71: builds 57 to 70 merged into `main` and published as one release |
-| [1.0.70](CHANGELOG.md#1070-build-70) | Windows: globe turns freely like the iPhone's, Compact layout with a Normal/Compact button, 3MF Print panel (printer, plates, bed with 1 cm grid, colors, settings, time and weight when sliced) |
-| [1.0.69](CHANGELOG.md#1069-build-69) | Windows: G-code viewer (layers, travel, summary, Code, plates of sliced 3MF) and DXF viewer (sheets, layers, measure, pictures, text, 3D) |
-| [1.0.68](CHANGELOG.md#1068-build-68) | Both apps: cut only the selected part, filled cut faces with holes left open, Measure on a cut model. Windows: globe no longer jumps while dragging |
-| [1.0.67](CHANGELOG.md#1067-build-67) | Windows: 3D globe like the iPhone's, iPhone-style icons and thumbnails (pictures, PDF, 3D), ISO opens inside the app, app logo, whole iPhone photos with retry and logging, Open log folder |
-| [1.0.66](CHANGELOG.md#1066-build-66) | Windows 3D view: OpenSCAD files with the Customizer and presets, Save values, code and console, export to STEP, STP and STL |
-| [1.0.65](CHANGELOG.md#1065-build-65) | Windows 3D view: measure (Point, Face, Circle, Edge), section cut, camera views, parts list with hide and isolate |
-| [1.0.64](CHANGELOG.md#1064-build-64) | Windows: 3D view for STL, OBJ, 3MF, STEP and IGES (turn, move, zoom, Fit, edges, size) |
-| [1.0.63](CHANGELOG.md#1063-build-63) | Fixes: engine no longer stops and restarts itself, This PC works without the iPhone, still rows, viewer Close, single click option, Shift and box selection, iPhone keyboard closes |
-| [1.0.62](CHANGELOG.md#1062-build-62) | Windows: viewer for pictures, video, sound, PDF, Markdown and text; ZIP, 7Z, RAR and TAR open like folders; ISO; compare folders; find duplicates |
-| [1.0.61](CHANGELOG.md#1061-build-61) | Grid size on iPhone and Windows, Sort by on Windows, text in pictures search, clearer search box, iPhone PNG thumbnails |
-| [1.0.60](CHANGELOG.md#1060-build-60) | Windows: grid tiles show their names, readable drive and tab titles, Settings ordered Connections, Appearance, Sounds, About |
-| [1.0.59](CHANGELOG.md#1059-build-59) | New look: edge-to-edge glass panes and bars with no gaps, a background picker (sample, plain or your own photo), the Companion's blue |
-| [1.0.58](CHANGELOG.md#1058-build-58) | Trust this PC (no PIN, Wi-Fi link starts by itself), one PC section in the menu, fewer settings, frozen transfer pieces retried in seconds |
-| [1.0.57](CHANGELOG.md#1057-build-57) | Companion installs in Program Files, Wi-Fi shared-folder status, iPhone updates with an administrator prompt |
-| [1.0.56](CHANGELOG.md#1056-build-56) | Connection status, 3D thumbnails, PIN handling and Windows transfer progress |
-| [1.0.55](CHANGELOG.md#1055-build-55) | New Tauri desktop window, appearance and sound settings, WebView2 setup |
-| [1.0.54](CHANGELOG.md#1054-build-54) | Two-pane Windows file browsing, ZIP operations and checksums |
-
-[Full version history](CHANGELOG.md)
 
 ## Features
 
@@ -107,7 +94,7 @@ NewExplorer also checks the file type reported by iOS. A recognized extension al
 | OpenSCAD | SCAD | 3D view with the Customizer and presets, Code and Console, and export to STL, STEP or STP. |
 | Toolpaths | GCODE, GCO, G, NC, CNC, TAP, MPF, sliced .gcode.3mf | Layers with travel moves, the slicer's summary and a Code tab (first 2 MB). Sliced 3MF opens by plate. |
 | Drawings | Text and binary DXF | Sheets and layouts, layers, Measure, pictures, text and a 3D view. No DWG or 3D solids. |
-| **iPhone Files** and **Photos** when paired | Pictures and videos | Browse, preview and save to the PC. Photos are downloaded whole, picking up where they stopped. |
+| **iPhone Files** and **Photos** when paired | Pictures and videos | Browse, preview and save to the PC. When saving originals, wait for the full download to finish. |
 
 ## Installation
 
@@ -122,7 +109,7 @@ NewExplorer also checks the file type reported by iOS. A recognized extension al
 1. Download the [Windows setup program](#downloads) and compare its SHA-256 hash with the published checksum. This installer is unsigned.
 2. Run setup and click **Yes** on the Windows administrator prompt. From 1.0.57 it installs the desktop window, the transfer engine and, if needed, WebView2 in `C:\Program Files\NewExplorer Companion`. An older copy installed for your account is removed. Your settings and shared folder stay in `%APPDATA%\NewExplorer`. Running setup again over an installed copy updates it and says from which version.
 3. Open **This PC** to start managing local files. No phone or pairing is required.
-4. **Optional iPhone connection** — For USB, install the Apple device driver via Apple Devices or iTunes. For Wi-Fi, use the pairing options on the Home page.
+4. **Optional iPhone connection** — See [Connect an iPhone and a PC](#connect-an-iphone-and-a-pc) for USB drivers and Wi-Fi setup.
 
 ### Signing and the bundle ID
 
@@ -167,13 +154,13 @@ For updates, keep the same signing identity and bundle ID when possible. If a fo
 
 ## Usage
 
-Open the location menu in each pane and choose a source and destination. Select files, tap **Copy**, then tap **Paste here** in the other pane. For a PC connection, see [Wi-Fi and WebDAV](#webdav--fast-companion) or [USB and pairing](#wired-usb-c-mode-both-directions-zero-cli-on-windows).
+Open the location menu in each pane and choose a source and destination. Select files, tap **Copy**, then tap **Paste here** in the other pane. See [Companion setup](#connect-an-iphone-and-a-pc) or [WebDAV](#webdav-servers) for remote locations.
 
 ### Two panes or tabs
 
 - Two independent panes, each with its own location, folder, search, sort order and selection. They stack in portrait and sit side by side in landscape.
 - **Tab mode**: the button next to the ⚙︎ gear shows one pane over the whole screen, with a Chrome-style tab for each pane at the bottom, labelled with its address. Both panes stay loaded, so each tab keeps its folder and scroll position. Tap the button again to see both panes. The app remembers the mode.
-- On first launch both panes show **App files**. While it's empty, a pane lists the places it can open.
+- On first launch both panes show **App files**. While it's empty, a pane lists the places it can open. Once you added a folder to **On My iPhone**, a pane that was never used starts there.
 
 ### Address bar and location menu
 
@@ -194,8 +181,8 @@ Open the location menu in each pane and choose a source and destination. Select 
 | Photos | The photo library in folders: All, Pictures, Videos, Screenshots, Others and your albums. |
 | Windows share | A shared folder on a PC, Mac or NAS drive, over SMB. |
 | SFTP server | A remote SSH/SFTP server browsed directly inside either pane (Password or SSH private key auth, Keychain saved servers, strict TOFU SHA-256 host-key verification before sending credentials). |
-| WebDAV / Companion | Any standard RFC 4918 WebDAV server (Nextcloud, Synology, Caddy, Apache, rclone) or the portable zero-dependency Rust Windows `newexplorer-companion.exe` with auto-detected 4-stream parallel transfers, instant server-side search, folder measurement and server-side SHA-256. |
-| Wired USB-C (`USB Cable Mode`) | Bidirectional USB-C transfer with Windows via Apple `usbmuxd` — browse/search/save iPhone Photos (by real albums) & Files from a zero-CLI Windows desktop companion, AND browse your Windows shared folder inside NewExplorer on iPhone over USB with Wi-Fi off. |
+| WebDAV / Companion | Connect to a WebDAV server or browse the Windows folder shared by Companion. Compatible Companion transfers support parallel pieces and server-side checksums. |
+| USB | Use a data cable and Companion to browse iPhone Files and Photos from the PC, or open the PC share from the iPhone. |
 | Archive | A ZIP, 7z (including password-protected), RAR, TAR, TGZ or ISO file opened read-only like a folder. |
 
 What you can do in each:
@@ -316,10 +303,10 @@ What you can do in each:
 - Tap ✓ at the top of a pane to show the selection circles, tick items, then tap **Copy** or **Cut**. In the other pane, tap **Paste here**. Tap ✓ again to hide the circles and clear the ticks. The ⋯ menu also has **Select visible items** and **Clear selection**.
 - **Cut** moves the items. Inside one storage area, it only renames: for example inside On My iPhone, or inside one shared folder on a PC, even when the two panes opened that share separately. Elsewhere it copies and then deletes the original. Photos, archives and selected files can only be copied.
 - A folder can't be moved into itself or one of its own folders, and can't be replaced by an item that's inside it.
-- Copies go straight into the destination under a hidden `.NX-` name and get their real name when complete. On the same drive, files are cloned instantly; elsewhere they're copied in 4 MB chunks.
-- When a name is taken, choose **Replace**, **Keep both** (adds a number) or **Skip**, the same for all remaining items, or **Stop**. Replace keeps the old item as a hidden backup until the new one has its name, so a dropped connection doesn't lose it.
+- A temporary name such as `.NX-` can appear while a copy is in progress. Keep the original until the destination is verified. From Build 74, review any `Recovered-` items after an interruption.
+- When a name is taken, choose **Replace**, **Keep both**, **Skip** or **Stop** where available. If a conflict changes during a transfer, refresh and check both files before retrying.
 - If a paste fails, or you cancel or stop it, the clipboard keeps only the items that weren't finished, and **Paste here** carries on from there.
-- Copies, moves, pastes and **Send to** keep running after you leave NewExplorer. On iOS 26 and later the system shows their progress with a Stop button, which cancels like **Cancel**; swiping NewExplorer away in the app switcher stops them.
+- Keep NewExplorer open for long transfers. iOS may suspend work in the background. On supported versions you can stop an active transfer from the system progress display.
 - The bar under the panes shows MB, percent, rolling effective transfer speed and estimated time remaining when the byte total is known. It has **Cancel** and suppresses the ETA during a conflict, stall or unknown-size operation. You can keep browsing while it runs. Only panes that show a changed folder reload, and they keep their scroll position.
 - Long-press an item for **Send to** *(the other pane's address)*, **Share**, **Info**, **Rename**, **Delete…**, **Extract here** and **Create ZIP**. Send isn't offered when the other pane shows Photos, iCloud Drive, Selected files, an archive or the item's own folder.
 
@@ -329,32 +316,37 @@ What you can do in each:
 - The benchmark uploads and downloads random data through the existing SMB connection, verifies the round-trip SHA-256 and deletes its own temporary file. Cancel is available; if cleanup is interrupted, reopen the same shared folder with the same account to reconcile the journal.
 - Results report each direction in MB/s and Mbps. This measures effective SMB throughput, including storage/cache and protocol overhead, not raw Wi-Fi or internet speed. Compare with a separate LAN benchmark under the same conditions.
 
-### WebDAV & Fast Companion
+<a id="webdav--fast-companion" name="webdav--fast-companion"></a>
+<a id="wired-usb-c-mode-both-directions-zero-cli-on-windows" name="wired-usb-c-mode-both-directions-zero-cli-on-windows"></a>
 
-- **Connect to WebDAV / Companion** works with any standard RFC 4918 WebDAV server (Nextcloud, Synology, Caddy, Apache, rclone) over HTTP on your local network or HTTPS with strict trust-on-first-use (TOFU) SHA-256 certificate pinning for self-signed LAN certificates. Supports **Companion Token**, **Username & Password** (HTTP Basic), or **No Authentication**, with Keychain saved servers and Bonjour LAN discovery (`_newexplorer._tcp`, `_webdav._tcp`, `_webdavs._tcp`).
-- For maximum LAN transfer speed to a Windows PC without SMB overhead, run the portable zero-dependency Rust companion binary (`newexplorer-companion.exe`, about 1 MB zipped, no runtime or DLLs needed):
+### Connect an iPhone and a PC
 
-  ```powershell
-  .\newexplorer-companion.exe --root D:\Shared
-  ```
+**For the published 2.0.71 pair**, open Companion on Windows and choose the folder to share. On iPhone, choose **Add a PC** and scan the QR code shown by Companion. In this version, adding a PC by QR code grants trust automatically. Scan only a computer you control. Open **PC Connection** to review the trust switch beside its name.
 
-  (Or drag-and-drop a folder onto `newexplorer-companion.exe`.) It prints the LAN URL and a random pairing token.
-- **Over Wi-Fi the Companion speaks HTTPS only** (1.0.49 and later). Its LAN URL starts with `https://`, and its dashboard and console show the certificate's SHA-256 fingerprint. The first time NewExplorer connects it shows the same fingerprint: check that the two match, then trust it. Typing the old `http://` address also works: NewExplorer moves to `https://` by itself. The certificate is made once and kept next to the Companion's settings, so the fingerprint stays the same. USB and `127.0.0.1` stay on plain HTTP because they never leave the PC. When NewExplorer connects, it automatically detects `X-NewExplorer-Companion: 1` (`GET /_nx/v1/caps`) and unlocks 4-stream parallel byte-range downloads, 4-stream parallel chunked uploads with SHA-256 commit verification, fast JSON directory listings, instant server-side subfolder search, server-side folder measurement, and server-side SHA-256 checksums in **ⓘ Info**.
-- In a NewExplorer Companion folder on a Windows PC, photos, videos and PDFs show the thumbnails Windows makes for them.
-- From 1.0.58 the app always uses **Auto (Companion Fast)**, which falls back to standard WebDAV by itself; the **⚙︎ → WebDAV mode** setting is gone. **⋯ → WebDAV speed test…** still benchmarks both modes side by side against the raw TCP LAN peer (`py -3 Scripts/lan_peer.py`). Network shares (SMB) always use the Rust engine; the engine picker is gone too.
+- **Wi-Fi** — Companion uses HTTPS with certificate pinning. If an existing connection reports a certificate change, verify the PC before pairing it again. Connect both devices to the same trusted local network. Allow local network access on iPhone. Keep the app open.
+- **USB** — Use a data cable and the Apple device driver supplied by Apple Devices or iTunes on Windows. Unlock the phone and complete any iOS trust prompt. Open **PC Connection**. For a wired transfer check that USB is the active route.
+- **On the PC** — **This PC** works without a phone. Use **iPhone Files** or **Photos** for paired browsing. The iPhone sees the folder shared by Companion.
 
-### Wired USB-C Mode (Both Directions, Zero-CLI on Windows)
+**For paired Build 76**, choose **Trust this PC** on the iPhone, compare the six digits on both screens and approve on the PC only if they match. Use the short device ID to distinguish identical names. Confirm trust again if an older pairing requires it. **Disconnect** keeps the pairing. **Revoke trust** removes that device’s grant. Check any warning about a change that could not be saved.
 
-- **No CMD/PowerShell needed:** From 1.0.50, run `NewExplorer-Companion-Setup.exe` once; it installs NewExplorer Companion with its native Windows window and everything it needs. It runs quietly in the Windows System Tray (with a one-click **Start automatically with Windows** toggle). Older versions are a single `newexplorer-companion.exe` with a WebView2 window. USB needs Apple's standard USB driver (**Apple Devices** from the Microsoft Store, or **iTunes**).
-- **Direction 1 — Browse iPhone Photos & Files from Windows over USB:** Plug in a USB-C cable, tap the USB Cable icon in NewExplorer (or **Location menu → Connect via USB Cable**), and enter the 6-digit pairing PIN in the Windows companion. Browse Photos by real albums (**All**, **Pictures**, **Videos**, **Screenshots**, **Others** and custom albums) with thumbnails, search, video playback, optional **HEIC → JPEG** conversion, direct **Save to PC Folder**, and streaming **Download ZIP** — plus browse, search, upload, rename and delete inside **App files**, **On My iPhone**, **iCloud Drive**, and open **Pane A / B** folders (or mount via WebDAV at `http://127.0.0.1:8089/iphone/dav/`).
-- **Direction 2 — Browse Windows PC from NewExplorer on iPhone over USB (Wi-Fi off):** Choose your shared Windows folder inside the desktop companion's visual folder picker (persisted across reboots). In NewExplorer's **USB Cable Mode** sheet, tap **Open `<PC>` in Pane A / B** to browse and transfer files at full USB-C speed using the 4-stream parallel Fast Companion engine with Wi-Fi turned off.
-- **Security:** NewExplorer's USB server binds strictly to `127.0.0.1` (unreachable from Wi-Fi), requires explicit **USB Cable Mode** + the 6-digit pairing PIN, and keeps the screen awake automatically while active.
-- **PIN:** the PIN only travels in request headers, never in links. After 10 different wrong PINs the iPhone makes a new PIN and says so in **USB Cable Mode**. WebDAV apps on the PC sign in at `http://127.0.0.1:8089/iphone/dav/` with any user name and the PIN as password (Windows Explorer refuses that over plain HTTP unless its WebClient setting allows it).
-- **Dashboard:** the local dashboard only answers its own page, so other websites can't use it. **Share over Wi-Fi** turns the Wi-Fi side of the Companion off and on; USB keeps working either way.
-- **Without the cable (1.0.50 and later):** turn on **Let my PC browse over Wi-Fi** in **USB Cable Mode** and pick the PC. From 1.0.51 the switch is always shown, and if no PC is saved yet, **Scan QR code on PC** adds it from the QR code on the Companion's Home page. The iPhone keeps a few encrypted connections open to that PC's Companion, and the PC uses them in place of the cable. From 1.0.52 the switch works on its own: it doesn't start the USB part of USB Cable Mode, and the screen stays awake while it is on. From 1.0.53 the switch is off each time the app starts, and opening USB Cable Mode starts nothing until you pick USB or Wi-Fi. The PIN is still needed, and nothing on the iPhone listens on Wi-Fi. Keep NewExplorer open on the iPhone.
-- **Trust this PC (1.0.58 and later):** the switch is replaced by **Trust this PC** for each saved PC in **PC Connection**. A PC added with its QR code is trusted, and PCs saved before 1.0.58 are trusted once on the update. The iPhone gives a trusted PC its own key, so the PC needs no PIN, and the Wi-Fi link to it starts by itself when NewExplorer opens on the same Wi-Fi. Turning trust off, or **Forget this PC**, deletes the key and the PC asks for the PIN again. The PIN stays for a PC you don't trust and for other PC apps such as WinSCP or rclone. If the iPhone isn't on Wi-Fi it says so, and a saved PC that got a new IP address is found again on Wi-Fi. The plug icon at the top only shows how the PC is connected.
-- **This PC (1.0.54 and later):** the Companion's **This PC** page browses the whole PC: every drive, plus Desktop, Documents, Downloads, Pictures, Music, Videos and your user folder. It shows two panes side by side or one pane at a time with a tab for each (**Two panes** | **Tabs**). Each pane has Back, Up, a clickable address, **Type a folder's address**, search (tick **Subfolders** for the first 500 matches below), and a ⋯ menu with **Paste here**, **New folder**, **Select all**, **Refresh**, **Show hidden files** and **Sort by** Name, Date modified, Size or Kind (pick the current order again to reverse it). Right-click items for **Open**, **Extract here** (ZIP), **Copy**, **Cut**, **Rename**, **Create ZIP**, **Send to iPhone** (to the folder open on the iPhone Files page), **Info** (with SHA-256 and MD5, automatic up to 64 MB) and **Delete** (to the Recycle Bin, asks first). Ctrl+C, Ctrl+X, Ctrl+V, F2, Delete, Enter, Backspace and F5 work in the list. Copies show size, percent, speed and time left with **Cancel**; a taken name asks **Replace**, **Keep both** or **Skip**. Double-click opens a file in its usual Windows app. Each pane reopens its folder after a restart. The iPhone still sees only the shared folder.
-- **Updating the Companion:** the IPA carries the matching Windows Companion. When the PC's Companion is older, **USB Cable Mode** offers **Update PC Companion** over the cable; the PC checks the file (SHA-256, 64-bit Windows program, version, never older) before it swaps itself and restarts. A Companion older than 1.0.41 has to be replaced by hand once. From 1.0.57 the Companion lives in Program Files, so the PC shows the Windows administrator prompt during the update. Click **Yes** on the PC within 2 minutes; if you click **No** or nobody answers, nothing changes and the iPhone says so.
+### Windows files and updates
+
+In **This PC**, choose **Two panes** or **Tabs** and use the address bar to open a drive or folder. Right-click a file for actions including **Info**, **Create ZIP** and **Send to iPhone**. Check the destination in **iPhone Files** before sending. Ctrl+C, Ctrl+X, Ctrl+V, F2 and F5 work in the file list.
+
+For a full Windows update, run the matching installer over the installed version. If **PC Connection** offers **Update PC Companion** over USB, check the version on both screens and approve the Windows administrator prompt on the PC.
+
+### Transfer testing in Build 76
+
+1. Open **Settings → Testing** in the app starting the copy. Check the device, route, direction and single-file or batch workload. Review recent copies or share a diagnostic report after checking it for personal information. On the iPhone both are under **Settings → Logs**.
+2. Run a benchmark with temporary files. **Auto optimize** compares available piece sizes and connection counts against the current profile. If there is no clear improvement, keep the current settings.
+3. Review the proposed setting and choose **Apply** to turn on Advanced and save it for future copies. Each app controls the transfers it starts. Available settings depend on the transfer method and peer capabilities. **Save to PC** uses a fixed stream.
+4. **Advanced** lets you choose supported values manually. **Adaptive** changes piece size between files in a batch. Switching Advanced off returns to Build 75 behavior and keeps saved choices. **Restore Build 75 defaults** clears them.
+
+These results measure file transfers, including storage and verification. A result on one route or device does not predict performance on another.
+
+### WebDAV servers
+
+Use **WebDAV server** for third-party servers. Check the address, credentials and certificate before connecting. Standard WebDAV servers have their own capabilities. In Build 76, access to the PC share from other WebDAV apps using a shared password is disabled by default. Enabling it creates a separate access path that remains independent of individual iPhone grants.
 
 ### Archives
 
@@ -392,12 +384,14 @@ What you can do in each:
   - **Find duplicates and empty folders**
 - Folders stay on top, and each pane keeps its own order. Photos keeps its own order: newest first by default, and no Size.
 - Long-press an item to edit text, rename or delete it.
-- The ⚙︎ menu shows the version and has **Clear temporary transfer files**.
+- ⚙︎ opens **Settings** with transfer options, the background, **Quick SFTP transfer**, **Clear temporary transfer files**, **Testing**, **Logs** and the version.
+- The sun button beside it keeps the screen awake until you leave NewExplorer.
 
 ### Storage review
 
 - **Find duplicates and empty folders** works in **On My iPhone** and **iCloud Drive** roots (scanning their top-level items plus added app folders while skipping undownloaded iCloud stubs) as well as **App files** and **Files folders**. It lists files with identical contents (same size and SHA-256), the space their extra copies take, the top 25 **Largest files**, and **Empty folders**.
-- Tick multiple duplicate copies, large files or empty folders (or use **Select extra copies** to keep one preferred copy per duplicate group automatically), tap any file name to preview it in the viewer, then tap **Delete selected…** to remove them all in a single confirmed pass.
+- Tick multiple duplicate copies, large files or empty folders (or use **Select extra copies** to keep one preferred copy per duplicate group automatically), tap any file name to preview it in the viewer, then tap **Delete selected…** to remove them all in a single confirmed pass. A file that changed since the search is kept, and so is the last copy when the one you wanted to keep is gone.
+- The search shows what it is doing and can be cancelled. Keep NewExplorer on the screen: the search stops when you leave the app.
 
 ### Permissions
 
@@ -414,7 +408,7 @@ What you can do in each:
 | --- | --- |
 | iPhone | iOS 18 or later. File access depends on the selected folder permissions and matching signing profile. |
 | Windows Companion | x64-compatible Windows 10 version 1809 (build 17763) or later, including Windows 11. WebView2 is required. Its bootstrapper needs internet access if the runtime is missing. |
-| USB | Data cable, Apple device driver on Windows and PIN pairing. |
+| USB | Data cable, Apple device driver on Windows and a trusted connection. |
 | Wi-Fi | Both devices on the same trusted network. Keep NewExplorer open while connected. |
 
 ## Limits and known issues
@@ -426,7 +420,7 @@ See [file formats by platform](#supported-files-and-limits) and [why only some f
 - Check the location and selection before deleting. Some iPhone operations cannot be undone. On Windows, This PC uses the Recycle Bin for supported deletions.
 - iOS gives each app folder in On My iPhone and iCloud Drive as its own grant, so add each one once.
 - Find devices doesn't find a PC whose firewall blocks file sharing. Type its name or IP address instead.
-- Drag and drop between panes (build 43) still needs a check on an iPhone; in build 40 an earlier version broke taps, long presses and the Files picker in the simulator tests.
+- Check drag and drop between panes on a physical iPhone before relying on it for large moves.
 - Undo after Delete covers deletes and renames only, not moves.
 - In 3D, lines are thin and solid: dashes and line widths show only in 2D, and a DXF drawing shows only its first 2,000 fills and 1,000 texts. DXF 3D solids, multileaders and DWG files can't be shown, and IGES colors aren't used.
 
@@ -471,7 +465,7 @@ Notes:
   - PLzmaSDK 1.6.2 for 7z extraction (MIT and LZMA SDK)
   - Citadel 0.12.1 for SSH and SFTP (MIT)
 - `smb2` 0.43.4 (`vdavid/smb2`, MIT OR Apache-2.0) provides the optional pure-Rust **Rust (smb2)** SMB2/3 engine (`RustSMB/`, built by `Scripts/build_rust_smb.sh` and statically linked into the app).
-- `Companion/` builds `newexplorer-companion` (zero external crate dependencies) for Windows, macOS and Linux using `cargo build --release --manifest-path Companion/Cargo.toml`.
+- `Companion/` contains the Rust transfer service and bundled web interface. `Windows/` contains the desktop host, CAD helper and installer. The Windows package also requires WebView2.
 - Manifold 3.0.1 (Apache-2.0) and Clipper2 1.5.2 (Boost-1.0) evaluate interactive OpenSCAD 3D CSG previews, 2D offsets and STL exports (`Scripts/prepare_manifold.sh`).
 - Open CASCADE Technology 7.9.3 reads STEP and IGES files and exports OpenSCAD B-Rep `.step`/`.stp` CAD solids (LGPL-2.1 with the Open CASCADE exception). `Scripts/build_occt.sh` builds it and the app links it in.
 
@@ -500,21 +494,8 @@ Notes:
   - Photos folders, the viewer (swipe, Info, Send, swipe back from the left edge), Cut, long-press Info and archives
 - The workflow allows warnings for three timing-sensitive tests covering folder reopening, Photos and queued actions. The single-file picker has a separate expected failure. See the [workflow](.github/workflows/simulator.yml) for the precise criteria.
 
-### Companion roadmap
-
-I’m bringing the iPhone app’s features to Windows Companion in six milestones. See the [full plan](HANDOVER.md#companion-roadmap-milestones-1-to-6).
-
-| Milestone | Scope | Status |
-| --- | --- | --- |
-| 1 | PC explorer (This PC) | Done in build 54, rebuilt in the new window in build 55 |
-| 2 | Built-in viewer for file formats supported on iPhone, archive browsing and file tools | Next milestone |
-| 3 | 3D view for STEP, STP, IGES, IGS, STL, 3MF and OBJ | Not started |
-| 4 | 3D tools, OpenSCAD (.scad) and export to STL, STEP and STP | Not started |
-| 5 | DXF and G-code | Not started |
-| 6 | Content search | Scope undecided |
-
 ## License and contributions
 
 The repository has no project-wide license file. See the [bundled third-party notices](App/ThirdPartyNotices.txt), [Companion manifest](Companion/Cargo.toml) and [Inter font license](docs/media/Inter-LICENSE.txt) for component-specific terms.
 
-[Report an issue](https://github.com/amine-builds/Newexplorer/issues) with your platform, build number, steps and expected result. Remove personal information and credentials from logs. Read [AGENTS.md](AGENTS.md) and the [handover](HANDOVER.md) before proposing a code change.
+[Report an issue](https://github.com/amine-builds/Newexplorer/issues) with your platform, build number, steps and expected result. Remove personal information and credentials from logs. See [contributing](CONTRIBUTING.md), [project rules](AGENTS.md) and [current engineering status](HANDOVER.md).

@@ -1,3 +1,5 @@
+import CryptoKit
+import AVFoundation
 import Darwin
 import Foundation
 import Photos
@@ -100,6 +102,149 @@ private func usbRunThrowingAsyncBlocking<T>(_ work: @escaping () async throws ->
     }
     sem.wait()
     return try box.value!.get()
+}
+
+// MARK: - Build 75 (NX075-06): video files for the PC's player
+
+/// Videos the PC plays from the iPhone's Photos. A video Photos keeps on the iPhone, unedited, is served
+/// from that file with nothing copied. Any other video is exported once and kept for the PC's next byte
+/// ranges: at most 2 videos and 512 MiB, removed after 5 minutes unused, on a memory warning, or when a
+/// newer export needs the room. A file being sent is never removed under it.
+final class PhotoAssetExportCache: @unchecked Sendable {
+    static let shared = PhotoAssetExportCache()
+    static let maxFiles = 2
+    static let maxBytes: Int64 = 512 * 1024 * 1024
+    static let idleSeconds: TimeInterval = 300
+
+    struct Lease {
+        let key: String
+        let url: URL
+    }
+
+    private struct Kept {
+        let folder: URL?
+        let url: URL
+        let bytes: Int64
+        var used: Date
+        var leases: Int
+    }
+
+    private let lock = NSLock()
+    /// One export at a time, so ranges asked for together wait for the same export.
+    private let exportLock = NSLock()
+    private var kept: [String: Kept] = [:]
+    private var memoryWarning: NSObjectProtocol?
+
+    private init() {
+        memoryWarning = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.sweep(all: true)
+        }
+    }
+
+    /// The video's file, held until `release`. `export` writes a copy into the folder it is given.
+    func lease(_ asset: PHAsset, export: (URL) throws -> URL) throws -> Lease {
+        let stamp = asset.modificationDate?.timeIntervalSince1970 ?? 0
+        let key = "\(asset.localIdentifier)|\(stamp)"
+        exportLock.lock()
+        defer { exportLock.unlock() }
+        sweep(all: false)
+        if let hit = take(key) { return hit }
+        if let resident = Self.residentFile(asset) {
+            return keep(key, Kept(folder: nil, url: resident, bytes: 0, used: Date(), leases: 1))
+        }
+        let folder = try Files.workspace()
+        Files.protectWorkspace(folder)
+        do {
+            let url = try export(folder)
+            let bytes = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            return keep(key, Kept(folder: folder, url: url, bytes: bytes, used: Date(), leases: 1))
+        } catch {
+            Files.releaseWorkspace(folder)
+            try? Files.fm.removeItem(at: folder)
+            throw error
+        }
+    }
+
+    func release(_ lease: Lease) {
+        lock.lock()
+        if var item = kept[lease.key] {
+            item.leases = max(0, item.leases - 1)
+            item.used = Date()
+            kept[lease.key] = item
+        }
+        lock.unlock()
+        sweep(all: false)
+    }
+
+    /// For the tests: how many videos are kept and their bytes on disk.
+    var usage: (files: Int, bytes: Int64) {
+        lock.lock(); defer { lock.unlock() }
+        return (kept.count, kept.values.reduce(0) { $0 + $1.bytes })
+    }
+
+    private func take(_ key: String) -> Lease? {
+        lock.lock(); defer { lock.unlock() }
+        guard var item = kept[key], Files.fm.fileExists(atPath: item.url.path) else { return nil }
+        item.leases += 1
+        item.used = Date()
+        kept[key] = item
+        return Lease(key: key, url: item.url)
+    }
+
+    private func keep(_ key: String, _ item: Kept) -> Lease {
+        lock.lock()
+        kept[key] = item
+        lock.unlock()
+        sweep(all: false)
+        return Lease(key: key, url: item.url)
+    }
+
+    /// Build 76 review (B76-17): every copy no PC is reading now, when trust in a PC ends.
+    func dropUnused() { sweep(all: true) }
+
+    /// Removes unused copies: all of them, or those idle too long and the oldest past the limits.
+    private func sweep(all: Bool) {
+        var removed: [Kept] = []
+        lock.lock()
+        let now = Date()
+        for (key, item) in kept where item.leases == 0 && (all || now.timeIntervalSince(item.used) > Self.idleSeconds) {
+            removed.append(item)
+            kept.removeValue(forKey: key)
+        }
+        func over() -> Bool {
+            kept.count > Self.maxFiles || kept.values.reduce(0) { $0 + $1.bytes } > Self.maxBytes
+        }
+        while over(), let oldest = kept.filter({ $0.value.leases == 0 }).min(by: { $0.value.used < $1.value.used }) {
+            removed.append(oldest.value)
+            kept.removeValue(forKey: oldest.key)
+        }
+        lock.unlock()
+        for item in removed {
+            guard let folder = item.folder else { continue }
+            Files.releaseWorkspace(folder)
+            try? Files.fm.removeItem(at: folder)
+        }
+    }
+
+    /// The video's own file in Photos, when it is on the iPhone and not edited (Photos gives an edited or
+    /// slow-motion video as a composition instead of a file).
+    private static func residentFile(_ asset: PHAsset) -> URL? {
+        let options = PHVideoRequestOptions()
+        options.isNetworkAccessAllowed = false
+        options.version = .current
+        options.deliveryMode = .highQualityFormat
+        let found = USBResultBox<URL>()
+        let done = DispatchSemaphore(value: 0)
+        PHImageManager.default().requestAVAsset(forVideo: asset, options: options) { avAsset, _, _ in
+            if let url = (avAsset as? AVURLAsset)?.url, url.isFileURL, Files.fm.isReadableFile(atPath: url.path) {
+                found.value = url
+            }
+            done.signal()
+        }
+        guard done.wait(timeout: .now() + 10) == .success else { return nil }
+        return found.value
+    }
 }
 
 // MARK: - POSIX Loopback Socket Primitives (127.0.0.1 only, never exposed to Wi-Fi)
@@ -263,14 +408,58 @@ private enum LoopbackSocket {
 
 struct USBPeerInfo: Sendable, Equatable {
     let pcName: String
+    /// The PC's shared Wi-Fi password. Build 76 review (B76-03): alone it only lets this iPhone pair.
     let token: String
+    /// The PC's certificate fingerprint (64 hex digits), so a paired iPhone uses its own grant. Nil from
+    /// a Companion before the review fix, or one without HTTPS.
+    var fingerprint: String? = nil
+    /// A grant for this cable session, made by the PC while its window is unlocked with this iPhone's PIN.
+    var session: String? = nil
+
+    /// What opens the PC's shared folder over the cable: this iPhone's own grant for the PC, else the
+    /// cable session, else the shared password (which the PC may take only for pairing).
+    var shareToken: String {
+        if let fp = fingerprint, let grant = TrustedPCGrants.shared.grant(for: fp) { return grant }
+        return session ?? token
+    }
+
+    /// Reads the PC's first line: `NX-REV 1 <name, base64> <token>` (before the Build 76 review fix) or
+    /// `NX-REV 2 <name, base64> <token> <fingerprint or -> <cable session or ->`. Nil when it's neither.
+    static func parseGreeting(_ text: String) -> USBPeerInfo? {
+        let parts = text.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+        guard parts.first == "NX-REV",
+              (parts.count == 4 && parts[1] == "1") || (parts.count == 6 && parts[1] == "2") else { return nil }
+        let pcName: String
+        if let decoded = Data(base64Encoded: parts[2]),
+           let nameStr = String(data: decoded, encoding: .utf8),
+           !nameStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            pcName = nameStr
+        } else {
+            pcName = "Windows PC"
+        }
+        var info = USBPeerInfo(pcName: pcName, token: parts[3])
+        if parts.count == 6 {
+            let fp = TrustedPCs.normalized(parts[4])
+            info.fingerprint = fp.isEmpty ? nil : fp
+            info.session = TrustedPCGrants.valid(parts[5])
+        }
+        return info
+    }
 }
 
 private final class USBReverseTunnel: @unchecked Sendable {
     private let condition = NSCondition()
     private var running = false
-    private var reverseExitSem: DispatchSemaphore?
-    private var proxyExitSem: DispatchSemaphore?
+    private var reverse: USBHTTPListener?
+    private var proxy: USBHTTPListener?
+    private let onChange: @Sendable () -> Void
+
+    var listening: Bool { reverse?.generation != nil && proxy?.generation != nil }
+
+    func checkListeners() {
+        reverse?.checkSocket()
+        proxy?.checkSocket()
+    }
     private var idlePool: [Int32] = []
     private var activeFDs: Set<Int32> = []
     private var peerInfo: USBPeerInfo?
@@ -279,51 +468,56 @@ private final class USBReverseTunnel: @unchecked Sendable {
     private(set) var reversePort: UInt16 = 0
     private(set) var localProxyPort: UInt16 = 0
 
-    init(onPeerChange: @escaping @Sendable (USBPeerInfo?, Int) -> Void) {
+    init(onChange: @escaping @Sendable () -> Void = {},
+         onPeerChange: @escaping @Sendable (USBPeerInfo?, Int) -> Void) {
+        self.onChange = onChange
         self.onPeerChange = onPeerChange
     }
 
     func start(reversePort requestedPort: UInt16) throws {
-        let (revFD, revPort) = try LoopbackSocket.bindAndListen(port: requestedPort)
+        condition.withLock { running = true }
         do {
-            let (prxFD, prxPort) = try LoopbackSocket.bindAndListen(port: 0)
-            let revSem = DispatchSemaphore(value: 0)
-            let prxSem = DispatchSemaphore(value: 0)
-            condition.lock()
-            running = true
-            reverseExitSem = revSem
-            proxyExitSem = prxSem
-            reversePort = revPort
-            localProxyPort = prxPort
-            condition.unlock()
-
-            Thread.detachNewThread { [weak self] in
-                defer {
-                    Darwin.close(revFD)
-                    revSem.signal()
-                }
-                self?.acceptReverseLoop(listenFD: revFD)
+            let rev = try USBHTTPListener(port: requestedPort, role: .reverse, onChange: onChange) { [weak self] fd in
+                guard let self else { Darwin.close(fd); return }
+                self.handleIncomingReverse(fd)
             }
-            Thread.detachNewThread { [weak self] in
-                defer {
-                    Darwin.close(prxFD)
-                    prxSem.signal()
-                }
-                self?.acceptLocalProxyLoop(listenFD: prxFD)
+            reverse = rev
+            reversePort = rev.port
+            let prx = try USBHTTPListener(port: 0, role: .proxy, onChange: onChange) { [weak self] fd in
+                guard let self else { Darwin.close(fd); return }
+                self.handleLocalProxy(fd)
             }
+            proxy = prx
+            localProxyPort = prx.port
         } catch {
-            Darwin.close(revFD)
+            stop()
             throw error
         }
+    }
+
+    /// Build 75 review (FIX-01): how many waiting connections from the PC are still alive. Dead ones
+    /// (the cable came out) are closed; with none left and none in use, the PC counts as gone.
+    func liveStandby() -> Int {
+        var dead: [Int32] = []
+        condition.lock()
+        idlePool.removeAll { fd in
+            if LoopbackSocket.isAlive(fd) { return false }
+            dead.append(fd)
+            return true
+        }
+        let count = idlePool.count
+        let gone = running && count == 0 && activeFDs.isEmpty && peerInfo != nil
+        if gone { peerInfo = nil }
+        let peer = peerInfo
+        condition.unlock()
+        for fd in dead { Darwin.close(fd) }
+        if gone || !dead.isEmpty { onPeerChange(peer, count) }
+        return count
     }
 
     func stop() {
         condition.lock()
         running = false
-        let revSem = reverseExitSem
-        let prxSem = proxyExitSem
-        reverseExitSem = nil
-        proxyExitSem = nil
         let pooled = idlePool
         idlePool.removeAll()
         let active = Array(activeFDs)
@@ -333,54 +527,14 @@ private final class USBReverseTunnel: @unchecked Sendable {
 
         for fd in active { Darwin.shutdown(fd, SHUT_RDWR) }
         for fd in pooled { Darwin.close(fd) }
-        _ = revSem?.wait(timeout: .now() + 0.5)
-        _ = prxSem?.wait(timeout: .now() + 0.5)
+        reverse?.stop()
+        proxy?.stop()
         onPeerChange(nil, 0)
-    }
-
-    private func isRunning() -> Bool {
-        condition.lock()
-        let r = running
-        condition.unlock()
-        return r
-    }
-
-    private func acceptReverseLoop(listenFD: Int32) {
-        while isRunning() {
-            var pfd = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
-            let rc = Darwin.poll(&pfd, 1, 25)
-            if rc == 0 { continue }
-            if rc < 0 {
-                if errno == EINTR { continue }
-                break
-            }
-            if (pfd.revents & Int16(POLLNVAL | POLLERR)) != 0 { break }
-            if (pfd.revents & Int16(POLLIN)) == 0 { continue }
-
-            var addr = sockaddr_in()
-            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let client = withUnsafeMutablePointer(to: &addr) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    Darwin.accept(listenFD, sa, &len)
-                }
-            }
-            if client < 0 {
-                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
-                break
-            }
-            Thread.detachNewThread { [weak self] in
-                guard let self else {
-                    Darwin.close(client)
-                    return
-                }
-                self.handleIncomingReverse(client)
-            }
-        }
     }
 
     private func handleIncomingReverse(_ fd: Int32) {
         LoopbackSocket.configureAccepted(fd, timeoutSeconds: 10)
-        // Read 1-line greeting: "NX-REV 1 <pc_name_b64> <token>\r\n"
+        // Read 1-line greeting: "NX-REV 2 <pc_name_b64> <token> <fingerprint|-> <session|->\r\n" (or NX-REV 1)
         var line = Data()
         var byte: UInt8 = 0
         while line.count < 1024 {
@@ -396,24 +550,13 @@ private final class USBReverseTunnel: @unchecked Sendable {
             Darwin.close(fd)
             return
         }
-        let parts = text.split(separator: " ", omittingEmptySubsequences: true)
-        guard parts.count == 4, parts[0] == "NX-REV", parts[1] == "1" else {
+        guard let info = USBPeerInfo.parseGreeting(text) else {
             Darwin.close(fd)
             return
         }
-        let pcName: String
-        if let decoded = Data(base64Encoded: String(parts[2])),
-           let nameStr = String(data: decoded, encoding: .utf8),
-           !nameStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            pcName = nameStr
-        } else {
-            pcName = "Windows PC"
-        }
-        let token = String(parts[3])
         // Clear handshake timeout while sitting idle in standby pool; active timeout is applied on splice.
         LoopbackSocket.configureAccepted(fd, timeoutSeconds: 0)
 
-        let info = USBPeerInfo(pcName: pcName, token: token)
         var dropped: [Int32] = []
         condition.lock()
         let count: Int
@@ -450,6 +593,7 @@ private final class USBReverseTunnel: @unchecked Sendable {
             var currentPeer: USBPeerInfo?
             var dead: [Int32] = []
             var shouldExit = false
+            var cleared = false
 
             condition.lock()
             if !running {
@@ -465,6 +609,11 @@ private final class USBReverseTunnel: @unchecked Sendable {
                     }
                 }
                 remaining = idlePool.count
+                // Build 75 review (FIX-01): every waiting connection died and none is in use: the cable is out.
+                if candidate == nil, !dead.isEmpty, idlePool.isEmpty, activeFDs.isEmpty, peerInfo != nil {
+                    peerInfo = nil
+                    cleared = true
+                }
                 currentPeer = peerInfo
                 if candidate == nil {
                     if Date() >= deadline {
@@ -477,6 +626,7 @@ private final class USBReverseTunnel: @unchecked Sendable {
             condition.unlock()
 
             for d in dead { Darwin.close(d) }
+            if cleared { onPeerChange(nil, 0) }
             if let fd = candidate {
                 onPeerChange(currentPeer, remaining)
                 var goByte: UInt8 = 0x01
@@ -490,59 +640,30 @@ private final class USBReverseTunnel: @unchecked Sendable {
         }
     }
 
-    private func acceptLocalProxyLoop(listenFD: Int32) {
-        while isRunning() {
-            var pfd = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
-            let rc = Darwin.poll(&pfd, 1, 25)
-            if rc == 0 { continue }
-            if rc < 0 {
-                if errno == EINTR { continue }
-                break
-            }
-            if (pfd.revents & Int16(POLLNVAL | POLLERR)) != 0 { break }
-            if (pfd.revents & Int16(POLLIN)) == 0 { continue }
+    private func handleLocalProxy(_ localClient: Int32) {
+        LoopbackSocket.configureAccepted(localClient, timeoutSeconds: 300)
+        guard let usbFD = self.popReverseConnection(waitSeconds: 8.0) else {
+            Darwin.close(localClient)
+            return
+        }
+        LoopbackSocket.configureAccepted(usbFD, timeoutSeconds: 300)
+        self.condition.lock()
+        if !self.running {
+            self.condition.unlock()
+            Darwin.close(localClient)
+            Darwin.close(usbFD)
+            return
+        }
+        self.activeFDs.insert(localClient)
+        self.activeFDs.insert(usbFD)
+        self.condition.unlock()
 
-            var addr = sockaddr_in()
-            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let localClient = withUnsafeMutablePointer(to: &addr) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    Darwin.accept(listenFD, sa, &len)
-                }
-            }
-            if localClient < 0 {
-                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
-                break
-            }
-            Thread.detachNewThread { [weak self] in
-                guard let self else {
-                    Darwin.close(localClient)
-                    return
-                }
-                LoopbackSocket.configureAccepted(localClient, timeoutSeconds: 300)
-                guard let usbFD = self.popReverseConnection(waitSeconds: 8.0) else {
-                    Darwin.close(localClient)
-                    return
-                }
-                LoopbackSocket.configureAccepted(usbFD, timeoutSeconds: 300)
-                self.condition.lock()
-                if !self.running {
-                    self.condition.unlock()
-                    Darwin.close(localClient)
-                    Darwin.close(usbFD)
-                    return
-                }
-                self.activeFDs.insert(localClient)
-                self.activeFDs.insert(usbFD)
-                self.condition.unlock()
-
-                LoopbackSocket.spliceBidirectional(localClient, usbFD) { [weak self] in
-                    guard let self else { return }
-                    self.condition.lock()
-                    self.activeFDs.remove(localClient)
-                    self.activeFDs.remove(usbFD)
-                    self.condition.unlock()
-                }
-            }
+        LoopbackSocket.spliceBidirectional(localClient, usbFD) { [weak self] in
+            guard let self else { return }
+            self.condition.lock()
+            self.activeFDs.remove(localClient)
+            self.activeFDs.remove(usbFD)
+            self.condition.unlock()
         }
     }
 }
@@ -576,61 +697,41 @@ private struct ParsedHTTPRequest {
     }
 }
 
-// Receiver-reported USB Save to PC progress; bytes are written on the PC,
- // not estimated from preview reads or the phone's socket send buffer.
-struct USBPCTransferSnapshot: Sendable, Equatable {
-    let id: String
-    let started: UInt64
-    let name: String
-    let index: Int
-    let count: Int
-    let bytes: Int64
-    let total: Int64?
-    let speed: Int64
-    let state: String
-    let direction: String
-
-    var active: Bool { state == "preparing" || state == "copying" }
-    var fraction: Double? {
-        guard let total, total > 0 else { return nil }
-        return min(1, max(0, Double(bytes) / Double(total)))
-    }
-
-    init?(query: [String: String]) {
-        guard let id = query["id"], !id.isEmpty, id.count <= 128,
-              let started = query["started"].flatMap(UInt64.init),
-              let index = query["index"].flatMap(Int.init),
-              let count = query["count"].flatMap(Int.init), index > 0, index <= count,
-              let bytes = query["bytes"].flatMap(Int64.init), bytes >= 0,
-              let speed = query["speed"].flatMap(Int64.init), speed >= 0,
-              let state = query["state"], ["preparing", "copying", "done", "failed", "cancelled"].contains(state)
-        else { return nil }
-        self.id = id
-        self.started = started
-        self.name = String((query["name"] ?? "File").prefix(512))
-        self.index = index
-        self.count = count
-        self.bytes = bytes
-        self.total = query["total"].flatMap(Int64.init).flatMap { $0 >= 0 ? $0 : nil }
-        self.speed = speed
-        self.state = state
-        self.direction = query["direction"] == "PC to iPhone" ? "PC to iPhone" : "iPhone to PC"
-    }
-}
-
 struct USBPCTransferBar: View {
     let snapshot: USBPCTransferSnapshot
+    /// Build 79 (NX079-04): the save's own controls, for a PC that answers to them.
+    var save: USBPCSaves.Row? = nil
     @ObservedObject private var bridge = USBBridgeService.shared
+    /// What stands after the amounts: the phase or the end. Nil while bytes move, for the speed.
+    private var words: String? {
+        if let save { return save.line }
+        return snapshot.open ? snapshot.phaseText : snapshot.state.capitalized
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Label {
-                Text((snapshot.direction == "PC to iPhone" ? "PC to iPhone" : "Save to PC") + " · " + snapshot.name).lineLimit(1)
-            } icon: {
-                Image(systemName: bridge.pcLinkIsWiFiOnly ? "wifi" : "cable.connector")
-                    .foregroundStyle(Seaglass.accent)
-                    .symbolEffect(.pulse, isActive: snapshot.active)
+            HStack {
+                Label {
+                    Text((snapshot.direction == "PC to iPhone" ? "PC to iPhone" : "Save to PC") + " · " + snapshot.name).lineLimit(1)
+                } icon: {
+                    Image(systemName: bridge.pcLinkIsWiFiOnly ? "wifi" : "cable.connector")
+                        .foregroundStyle(Seaglass.accent)
+                        .symbolEffect(.pulse, isActive: save?.awake ?? snapshot.active)
+                }
+                .font(.caption.weight(.semibold))
+                if let save, save.canHide {
+                    Spacer()
+                    Button("Hide") { bridge.hidePCSave(save.id) }
+                        .buttonStyle(.borderless).font(.caption)
+                        .accessibilityIdentifier("pc-save-hide")
+                } else if let save, save.canCancel || save.cancelling {
+                    Spacer()
+                    Button("Cancel", role: .destructive) { bridge.cancelPCSave(save.id) }
+                        .buttonStyle(.borderless).font(.caption)
+                        .disabled(save.cancelling)
+                        .accessibilityLabel("Cancel Save to PC")
+                        .accessibilityIdentifier("pc-save-cancel")
+                }
             }
-            .font(.caption.weight(.semibold))
             if let fraction = snapshot.fraction {
                 ProgressView(value: fraction).tint(Seaglass.accent).animation(.linear(duration: 0.25), value: fraction)
             }
@@ -639,7 +740,7 @@ struct USBPCTransferBar: View {
             let total = snapshot.total.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "—"
             let percent = snapshot.fraction.map { String(format: " · %.0f%%", $0 * 100) } ?? ""
             let speed = String(format: " · %.2f MB/s", Double(snapshot.speed) / 1_000_000)
-            Text("\(snapshot.index)/\(snapshot.count) · \(bytes) / \(total)" + percent + (snapshot.active ? speed : " · " + snapshot.state.capitalized))
+            Text("\(snapshot.index)/\(snapshot.count) · \(bytes) / \(total)" + percent + (words.map { " · " + $0 } ?? speed))
                 .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
         }
         .padding(.horizontal, 12).padding(.vertical, 6)
@@ -673,13 +774,13 @@ private final class USBIncomingUpload: @unchecked Sendable {
         self.index = index
         self.count = count
         self.total = total
-        self.started = UInt64(Date().timeIntervalSince1970 * 1000)
+        self.started = DispatchTime.now().uptimeNanoseconds
     }
 
     var isCancelled: Bool { lock.withLock { cancelled } }
     func cancel() -> Bool {
         lock.withLock {
-            guard state == "copying" else { return false }
+            guard state == "copying" || state == "verifying" else { return false }
             cancelled = true
             return true
         }
@@ -707,6 +808,10 @@ private final class USBIncomingUpload: @unchecked Sendable {
     func finish(success: Bool) {
         lock.withLock { state = success ? "done" : cancelled ? "cancelled" : "failed" }
     }
+    /// Build 75 (NX075-08): every byte has arrived; the copy is being written to disk and checked.
+    func verifying() {
+        lock.withLock { if state == "copying" { state = "verifying" } }
+    }
 }
 
 // How a staged upload from the PC ends when it can't be kept: a cancel from the PC is 409, a broken stream 400.
@@ -719,34 +824,314 @@ enum USBUploadOutcome {
     }
 }
 
+/// Build 74 (NX074-05): the PC sends the SHA-256 of the file it means to send. The iPhone publishes
+/// the received copy only if it has exactly those bytes; otherwise the copy is discarded.
+enum USBUploadDigest {
+    static let header = "x-nx-sha256"
+
+    /// A digest the PC sent, or nil when it sent none (an older Companion). A malformed one is refused.
+    static func expected(_ value: String?) throws -> String? {
+        guard let value else { return nil }
+        let clean = value.trimmingCharacters(in: .whitespaces).lowercased()
+        guard clean.count == 64, clean.allSatisfy({ $0.isHexDigit }) else { throw ExplorerError("The PC sent a bad file check.") }
+        return clean
+    }
+
+    static func sha256Hex(of url: URL, onProgress: () -> Void = {}) throws -> String {
+        var hasher = SHA256()
+        try Files.pieces(of: url) { piece in
+            hasher.update(data: piece)
+            onProgress()
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Nil when the staged copy may be published.
+    static func failure(expected: String?, staged: URL, onProgress: () -> Void = {}) -> USBUploadOutcome.Failure? {
+        guard let expected else { return nil }
+        guard let actual = try? sha256Hex(of: staged, onProgress: onProgress), actual == expected else {
+            return USBUploadOutcome.Failure(status: 422, reason: "Unprocessable Content",
+                                            body: "The file changed or was damaged on the way, so the iPhone kept nothing.")
+        }
+        return nil
+    }
+}
+
+/// Build 74 (NX074-06): names the exact bytes of an exported photo, so a resumed read on the PC
+/// can tell whether the rest comes from the same export.
+enum USBPhotoVersion {
+    static func of(_ url: URL) throws -> String {
+        String(try USBUploadDigest.sha256Hex(of: url).prefix(32))
+    }
+}
+
+/// Build 75 (NX075-03): what `/_nx_usb/ping` and `/_nx_usb/caps` say about this iPhone.
+enum USBPhoneIdentity {
+    static func protectRootFile(_ entry: Entry, row: inout [String: Any],
+                                stamp: (URL, Bool) throws -> String) throws {
+        guard !entry.isFolder else { return }
+        guard entry.placeRole == .rootItem, let url = entry.url else { throw LocalRevision.refused }
+        row["scope"] = try stamp(url.deletingLastPathComponent(), true)
+        row["version"] = try stamp(url, false)
+    }
+
+    static func payload(version: String, phoneID: String, epoch: String,
+                        features: [String], asList: Bool) -> [String: Any] {
+        var payload: [String: Any] = ["app": "NewExplorer", "version": version, "requires_pin": true,
+                                      "server_epoch": epoch]
+        if !phoneID.isEmpty { payload["phone_id"] = phoneID }
+        payload["features"] = asList ? features as Any : features.joined(separator: ",") as Any
+        return payload
+    }
+}
+
+/// Build 76 (NX076-08): which authenticated requests count as the PC browsing this iPhone. The PIN check
+/// (`/_nx_usb/roots`), capability probes, transfer status and the PC's speed tests (`/_nx_usb/bench/*`,
+/// B76-18) are not browsing.
+enum USBBrowsingActivity {
+    static let quiet: Set<String> = ["/_nx_usb/ping", "/_nx_usb/caps", "/_nx_usb/roots", "/_nx_usb/transfer-status",
+                                     "/_nx_usb/upload-status", "/_nx_usb/upload-cancel", "/_nx_usb/diagnostics"]
+    static func counts(path: String) -> Bool { !quiet.contains(path) && path != "/_nx_usb/bench" && !path.hasPrefix("/_nx_usb/bench/") }
+}
+
+/// A failed listen socket is replaceable. The server, accepted streams, upload
+/// sessions, PIN and epoch outlive it. Only the accept thread closes or rebinds it.
+final class USBHTTPListener: @unchecked Sendable {
+    let port: UInt16
+    private let lock = NSLock()
+    private let stopped = DispatchSemaphore(value: 0)
+    private let exited = DispatchSemaphore(value: 0)
+    private var running = true
+    private var serial = 1
+    private var listening = true
+    private var checking: Int?
+    private var checkRequested = false
+    // Diagnostic role codes. Interruptions add the reason in the units digit.
+    enum Role: Int { case http, reverse, proxy }
+    private let role: Role
+    private let onChange: @Sendable () -> Void
+    private let serve: @Sendable (Int32) -> Void
+
+    var generation: Int? { lock.withLock { running && listening ? serial : nil } }
+
+    init(port: UInt16, role: Role = .http, onChange: @escaping @Sendable () -> Void = {},
+         serve: @escaping @Sendable (Int32) -> Void) throws {
+        self.role = role
+        self.onChange = onChange
+        let socket = try LoopbackSocket.bindAndListen(port: port)
+        self.port = socket.actualPort
+        self.serve = serve
+        Thread.detachNewThread { [self] in supervise(socket.fd) }
+        NXDiagnostics.shared.event("listener_started", code: role.rawValue)
+    }
+
+    func stop() {
+        let wasRunning = lock.withLock { let old = running; running = false; return old }
+        guard wasRunning else { return }
+        stopped.signal()
+        _ = exited.wait(timeout: .now() + 0.5)
+    }
+
+    /// A socket may still look open after sleep. Check the entire local HTTP
+    /// path once, without credentials, caching, a shared cookie jar or a main-thread wait.
+    func check(epoch: String) {
+        let ticket = lock.withLock { () -> Int? in
+            guard running, listening, checking != serial else { return nil }
+            checking = serial
+            return serial
+        }
+        guard let ticket else { return }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForResource = 3
+        let session = URLSession(configuration: config)
+        let url = URL(string: "http://127.0.0.1:\(port)/_nx_usb/ping")!
+        session.dataTask(with: url) { [weak self] data, response, _ in
+            guard let self else { return }
+            let body = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let ok = (response as? HTTPURLResponse)?.statusCode == 200 && body?["server_epoch"] as? String == epoch
+            guard self.lock.withLock({
+                guard self.checking == ticket else { return false }
+                self.checking = nil
+                return self.running && self.listening && self.serial == ticket
+            }) else { return }
+            if ok { NXDiagnostics.shared.event("listener_probe_ok") }
+            else { self.invalidate(ticket) }
+        }.resume()
+        session.finishTasksAndInvalidate()
+    }
+
+    func invalidate(_ ticket: Int) {
+        let changed = lock.withLock {
+            guard running, listening, ticket == serial else { return false }
+            listening = false
+            return true
+        }
+        if changed {
+            onChange()
+            NXDiagnostics.shared.event("listener_probe_failed", code: role.rawValue)
+        }
+    }
+
+    private func supervise(_ initial: Int32) {
+        defer { exited.signal() }
+        var fd = initial
+        while true {
+            let reason = acceptLoop(fd)
+            let changed = lock.withLock {
+                let wasListening = listening
+                listening = false
+                checkRequested = false
+                return wasListening && running
+            }
+            if changed { onChange() }
+            Darwin.close(fd)
+            guard lock.withLock({ running }) else { return }
+            NXDiagnostics.shared.event("listener_interrupted", code: 10 * role.rawValue + reason)
+            var delay = 0.1
+            repeat {
+                if stopped.wait(timeout: .now() + delay) == .success { return }
+                do {
+                    fd = try LoopbackSocket.bindAndListen(port: port).fd
+                    lock.withLock { serial &+= 1; listening = true }
+                    onChange()
+                    NXDiagnostics.shared.event("listener_restored", code: role.rawValue)
+                    break
+                } catch {
+                    if delay == 0.1 { NXDiagnostics.shared.event("listener_bind_failed", code: role.rawValue) }
+                    delay = min(5, delay * 2)
+                }
+            } while true
+        }
+    }
+
+    /// Only the accept thread owns the probe descriptor. Match its exact
+    /// loopback endpoint before dispatch so no probe consumes a standby stream.
+    func checkSocket() {
+        lock.withLock { if running && listening { checkRequested = true } }
+    }
+
+    private struct Probe {
+        let fd: Int32
+        let source: sockaddr_in
+        let deadline = DispatchTime.now() + 2
+
+        init?(port: UInt16) {
+            let client = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            guard client >= 0 else { return nil }
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_addr = in_addr(s_addr: UInt32(INADDR_LOOPBACK).bigEndian)
+            addr.sin_port = port.bigEndian
+            var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let ok = withUnsafeMutablePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    guard fcntl(client, F_SETFL, O_NONBLOCK) == 0,
+                          Darwin.connect(client, sa, size) == 0 || errno == EINPROGRESS else { return false }
+                    return Darwin.getsockname(client, sa, &size) == 0
+                }
+            }
+            guard ok else { Darwin.close(client); return nil }
+            fd = client
+            source = addr
+        }
+    }
+
+    private func acceptLoop(_ fd: Int32) -> Int {
+        var probe: Probe?
+        defer { if let probe { Darwin.close(probe.fd) } }
+        while generation != nil {
+            if role != .http, probe == nil, lock.withLock({
+                defer { checkRequested = false }
+                return checkRequested
+            }) {
+                guard let attempt = Probe(port: port) else { return 4 }
+                probe = attempt
+            }
+            if let probe, DispatchTime.now() >= probe.deadline { return 5 }
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let rc = Darwin.poll(&pfd, 1, 25)
+            if rc == 0 { continue }
+            if rc < 0 {
+                if errno == EINTR { continue }
+                return 1
+            }
+            if (pfd.revents & Int16(POLLNVAL | POLLERR | POLLHUP)) != 0 { return 2 }
+            if (pfd.revents & Int16(POLLIN)) == 0 { continue }
+            var peer = sockaddr_in()
+            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let client = withUnsafeMutablePointer(to: &peer) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.accept(fd, $0, &length) }
+            }
+            if client < 0 {
+                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED { continue }
+                return 3
+            }
+            if let pending = probe, pending.source.sin_port == peer.sin_port,
+               pending.source.sin_addr.s_addr == peer.sin_addr.s_addr {
+                Darwin.close(client)
+                Darwin.close(pending.fd)
+                probe = nil
+                NXDiagnostics.shared.event("listener_probe_ok", code: role.rawValue)
+                continue
+            }
+            Thread.detachNewThread { [serve] in serve(client) }
+        }
+        return 0
+    }
+}
+
 private final class USBHTTPServer: @unchecked Sendable {
     private let uploadLock = NSLock()
     private var uploads: [String: USBIncomingUpload] = [:]
+    /// Build 75 (NX075-04): uploads from the PC sent in pieces.
+    private let resumable = USBResumableUploads()
     /// After this many different wrong PINs the iPhone makes a new PIN (the same wrong PIN sent again counts once).
     static let maxDifferentWrongPins = 10
 
     private let lock = NSLock()
-    private var running = false
-    private var exitSem: DispatchSemaphore?
+    private var listener: USBHTTPListener?
     private var pin: String
     private var wrongPins = Set<String>()
     private let paneProvider: @MainActor () -> [USBPaneFolderSnapshot]
     private let onActivity: @Sendable () -> Void
     private let onPinRotated: @Sendable (String) -> Void
     private let onTransferStatus: @Sendable (USBPCTransferSnapshot) -> Void
+    /// Build 79 (NX079-04): a report from a PC that reads the answer; it is answered on this thread.
+    private let onSaveReport: @Sendable (USBPCTransferSnapshot) -> USBPCSaves.Reply
 
-    private(set) var port: UInt16 = 0
+    var port: UInt16 { listener?.port ?? 0 }
+    var listening: Bool { listener?.generation != nil }
+
+    /// Build 75 (NX075-03): this iPhone's own id, the same one it sends over Wi-Fi (`X-NX-Phone-Id`).
+    let phoneID: String
+    /// Build 75 (NX075-03): new each time the server starts, so the PC knows an upload it began here is gone.
+    let serverEpoch = UUID().uuidString
+    /// Build 75: what this iPhone's server offers. Each Build 75 item adds its word when it is in place.
+    /// Build 75: "resumable-switch" (NX075-05): an upload to this iPhone carries on over the cable or the Wi-Fi
+    /// link from where it stopped, while the app keeps running (same server epoch).
+    /// Build 75: "photo-preview" (NX075-07): `/_nx_usb/photos/preview` sends a screen-size picture of a library photo.
+    /// Build 76: "bench-v1" (NX076-04): the PC's Testing tab copies into a hidden test folder this app owns
+    /// (`/_nx_usb/bench/*`), never into a shared folder.
+    /// Build 79: "save-control-v1" (NX079-04): a Save to PC can be cancelled here, and its Build 79 states are known.
+    /// Build 80: "report-v1" (NX080-05): `GET /_nx_usb/diagnostics` gives the PC this iPhone's part of a report, the same
+    /// bytes "Send report to PC" sends.
+    static let features: [String] = ["upload-v2", "resumable-switch", "photo-preview", "bench-v1", USBPCSaves.feature, "report-v1"]
 
     init(pin: String,
+         phoneID: String = "",
          paneProvider: @escaping @MainActor () -> [USBPaneFolderSnapshot],
          onActivity: @escaping @Sendable () -> Void,
          onPinRotated: @escaping @Sendable (String) -> Void,
-         onTransferStatus: @escaping @Sendable (USBPCTransferSnapshot) -> Void) {
+         onTransferStatus: @escaping @Sendable (USBPCTransferSnapshot) -> Void,
+         onSaveReport: @escaping @Sendable (USBPCTransferSnapshot) -> USBPCSaves.Reply) {
         self.pin = pin
+        self.phoneID = phoneID
         self.paneProvider = paneProvider
         self.onActivity = onActivity
         self.onPinRotated = onPinRotated
         self.onTransferStatus = onTransferStatus
+        self.onSaveReport = onSaveReport
     }
 
     func updatePin(_ newPin: String) {
@@ -777,80 +1162,38 @@ private final class USBHTTPServer: @unchecked Sendable {
         return ok
     }
 
-    func start(port requestedPort: UInt16) throws {
-        let (fd, actualPort) = try LoopbackSocket.bindAndListen(port: requestedPort)
-        let sem = DispatchSemaphore(value: 0)
-        lock.withLock {
-            running = true
-            exitSem = sem
-            port = actualPort
-        }
-        Thread.detachNewThread { [weak self] in
-            defer {
-                Darwin.close(fd)
-                sem.signal()
-            }
-            self?.acceptLoop(listenFD: fd)
+    func start(port requestedPort: UInt16, onChange: @escaping @Sendable () -> Void) throws {
+        listener = try USBHTTPListener(port: requestedPort, onChange: onChange) { [weak self] client in
+            LoopbackSocket.configureAccepted(client, timeoutSeconds: 180)
+            self?.handleClient(client)
+            LoopbackSocket.gracefulClose(client)
         }
     }
 
     func stop() {
-        let sem = lock.withLock { () -> DispatchSemaphore? in
-            running = false
-            let old = exitSem
-            exitSem = nil
-            return old
-        }
-        _ = sem?.wait(timeout: .now() + 0.5)
+        listener?.stop()
+        // Only an intentional stop ends the upload sessions.
+        for session in resumable.drainAll() { finishResumable(session, success: false) }
     }
 
-    private func isRunning() -> Bool {
-        lock.withLock { running }
-    }
-
-    private func acceptLoop(listenFD: Int32) {
-        while isRunning() {
-            var pfd = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
-            let rc = Darwin.poll(&pfd, 1, 25)
-            if rc == 0 { continue }
-            if rc < 0 {
-                if errno == EINTR { continue }
-                break
-            }
-            if (pfd.revents & Int16(POLLNVAL | POLLERR)) != 0 { break }
-            if (pfd.revents & Int16(POLLIN)) == 0 { continue }
-
-            var addr = sockaddr_in()
-            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let client = withUnsafeMutablePointer(to: &addr) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    Darwin.accept(listenFD, sa, &len)
-                }
-            }
-            if client < 0 {
-                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
-                break
-            }
-            Thread.detachNewThread { [weak self] in
-                guard let self else {
-                    Darwin.close(client)
-                    return
-                }
-                LoopbackSocket.configureAccepted(client, timeoutSeconds: 180)
-                self.handleClient(client)
-                LoopbackSocket.gracefulClose(client)
-            }
-        }
-    }
+    func checkListener(expected: String? = nil) { listener?.check(epoch: expected ?? serverEpoch) }
 
     private func handleClient(_ fd: Int32) {
         guard let req = readRequestHeader(fd: fd) else { return }
+        let operation = req.query["job"] ?? req.header("x-nx-operation") ?? ""
+        NXDiagnostics.$operation.withValue(operation) { serve(fd, req: req) }
+    }
+
+    private func serve(_ fd: Int32, req: ParsedHTTPRequest) {
 
         // 1. Unauthenticated minimal health probe (reveals zero user data).
-        if req.method == "GET" && req.path == "/_nx_usb/ping" {
-            let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.71"
-            let payload: [String: Any] = ["app": "NewExplorer", "version": ver, "requires_pin": true]
-            sendJSON(fd: fd, status: 200, object: payload)
+        // Build 75 (NX075-03): it also says which iPhone this is (a random id made by this app, on a server
+        // that only listens on the iPhone itself) and what it offers. In the ping `features` is text, so
+        // a Build 74 Companion's flat reader still finds the version; `/_nx_usb/caps` gives a list.
+        if req.method == "GET" && (req.path == "/_nx_usb/ping" || req.path == "/_nx_usb/caps") {
+            sendJSON(fd: fd, status: 200, object: USBPhoneIdentity.payload(
+                version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.80",
+                phoneID: phoneID, epoch: serverEpoch, features: Self.features, asList: req.path == "/_nx_usb/caps"))
             return
         }
 
@@ -859,6 +1202,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         let isDAV = req.path == "/dav" || req.path.hasPrefix("/dav/")
         guard let supplied = Self.suppliedPin(xNXPin: req.header("x-nx-pin"), authorization: req.header("authorization")),
               pinMatches(supplied) else {
+            NXDiagnostics.shared.event("phone_auth_denied", code: 401)
             // WebDAV apps on the PC ask for a password when they see this challenge; the dashboard's own
             // requests get no challenge, so the browser doesn't show its sign-in box.
             let challenge = isDAV ? ["WWW-Authenticate": "Basic realm=\"NewExplorer iPhone (USB)\", charset=\"UTF-8\""] : [:]
@@ -867,11 +1211,31 @@ private final class USBHTTPServer: @unchecked Sendable {
             return
         }
 
-        onActivity()
+        // Reject a stale download even before Companion's next capabilities poll.
+        if let expected = req.query["server_epoch"], expected != serverEpoch {
+            sendText(fd: fd, status: 409, reason: "Conflict", body: "The phone session changed. Refresh first.")
+            return
+        }
+
+        // Build 76 (NX076-08): only real browsing counts as the PC browsing this iPhone, not the PIN check
+        // (`/_nx_usb/roots` with no folder open yet is how the Companion checks a PIN) or status traffic.
+        if USBBrowsingActivity.counts(path: req.path) { onActivity() }
 
         // 3. WebDAV over USB (`/dav` or `/dav/...`).
         if isDAV {
             handleWebDAV(fd: fd, req: req)
+            return
+        }
+
+        // Build 75 (NX075-04): uploads sent in pieces.
+        if req.path.hasPrefix("/_nx_usb/upload/") {
+            handleResumableUpload(fd: fd, req: req)
+            return
+        }
+
+        // Build 76 (NX076-04): the PC's Testing tab, in this app's own hidden test folders.
+        if req.path == "/_nx_usb/bench" || req.path.hasPrefix("/_nx_usb/bench/") {
+            handleBench(fd: fd, req: req)
             return
         }
 
@@ -880,6 +1244,10 @@ private final class USBHTTPServer: @unchecked Sendable {
         case ("POST", "/_nx_usb/transfer-status"):
             guard let snapshot = USBPCTransferSnapshot(query: req.query) else {
                 sendText(fd: fd, status: 400, reason: "Bad Request", body: "Invalid transfer snapshot.")
+                return
+            }
+            if snapshot.control, snapshot.direction == "iPhone to PC" {
+                sendJSON(fd: fd, status: 200, object: onSaveReport(snapshot).json)
                 return
             }
             onTransferStatus(snapshot)
@@ -892,10 +1260,21 @@ private final class USBHTTPServer: @unchecked Sendable {
             handlePhotoItems(fd: fd, req: req)
         case ("GET", "/_nx_usb/photos/thumb"):
             handlePhotoThumb(fd: fd, req: req)
+        case ("GET", "/_nx_usb/photos/preview"):
+            handlePhotoPreview(fd: fd, req: req)
         case ("GET", "/_nx_usb/photos/download"), ("HEAD", "/_nx_usb/photos/download"):
             handlePhotoDownload(fd: fd, req: req, headOnly: req.method == "HEAD")
+        case ("GET", "/_nx_usb/files/check"):
+            handleFileCheck(fd: fd, req: req)
         case ("GET", "/_nx_usb/files/list"):
             handleFilesList(fd: fd, req: req)
+        case ("GET", "/_nx_usb/diagnostics"):
+            // Build 80 (NX080-05): behind the same PIN or key as `/_nx_usb/files/list`, checked above.
+            guard let body = usbRunAsyncBlocking({ await NXReportSource.shared.body() }) else {
+                sendText(fd: fd, status: 503, reason: "Service Unavailable", body: "The report isn't ready yet.")
+                return
+            }
+            sendBytes(fd: fd, status: 200, reason: "OK", contentType: "application/x-ndjson; charset=utf-8", data: body)
         case ("GET", "/_nx_usb/files/search"):
             handleFilesSearch(fd: fd, req: req)
         case ("GET", "/_nx_usb/files/download"), ("HEAD", "/_nx_usb/files/download"):
@@ -924,6 +1303,74 @@ private final class USBHTTPServer: @unchecked Sendable {
             sendText(fd: fd, status: 404, reason: "Not Found", body: "Not Found")
         }
     }
+
+    // MARK: Build 76 (NX076-04): tests the PC starts
+
+    /// `POST bench/open?bytes=N` opens a test session ({session}); `POST bench/{s}/trial` makes an empty
+    /// trial folder ({folder, scope}); `GET bench/{s}/manifest?folder=` lists it ({files, staging});
+    /// `DELETE bench/{s}/trial?folder=` removes it; `DELETE bench/{s}` closes the session and its folder.
+    /// Answers carry short fixed reasons only, never a path.
+    private func handleBench(fd: Int32, req: ParsedHTTPRequest) {
+        func refuse(_ status: Int, _ reason: String, _ why: String) {
+            let data = (try? JSONSerialization.data(withJSONObject: ["error": why])) ?? Data("{}".utf8)
+            sendBytes(fd: fd, status: status, reason: reason, contentType: "application/json; charset=utf-8", data: data)
+        }
+        let rest = req.path.dropFirst("/_nx_usb/bench".count).split(separator: "/").map(String.init)
+        if req.method == "POST", rest == ["open"] {
+            guard let bytes = req.query["bytes"].flatMap({ Int64($0) }) else {
+                refuse(400, "Bad Request", "The test needs its size.")
+                return
+            }
+            do {
+                let session = try NXUSBBench.shared.open(bytes: bytes)
+                sendJSON(fd: fd, status: 201, object: ["session": session])
+            } catch {
+                refuse(409, "Conflict", (error as? ExplorerError)?.errorDescription ?? "The test couldn't start.")
+            }
+            return
+        }
+        guard let id = rest.first, NXBench.validID(id), NXUSBBench.shared.root(id) != nil else {
+            refuse(404, "Not Found", "This test isn't open on the iPhone.")
+            return
+        }
+        let action = rest.dropFirst().joined(separator: "/")
+        let folder = req.query["folder"] ?? ""
+        switch (req.method, action) {
+        case ("POST", "trial"):
+            do {
+                let made = try NXUSBBench.shared.trial(id)
+                let scope = try stamp(made.url, folder: true)
+                sendJSON(fd: fd, status: 201, object: ["folder": made.folder, "scope": scope])
+            } catch {
+                refuse(409, "Conflict", "The test folder couldn't be made.")
+            }
+        case ("GET", "manifest"):
+            guard let url = NXUSBBench.shared.trialURL(id, folder: folder) else {
+                refuse(409, "Conflict", "That isn't a test folder.")
+                return
+            }
+            do {
+                let listed = try NXBenchFiles.scan(url)
+                // B76-09: the iPhone's heat state (0 nominal … 3 critical); the PC leaves a hot run out.
+                sendJSON(fd: fd, status: 200, object: ["files": listed.files.map { $0.json }, "staging": listed.other,
+                                                       "thermal": ProcessInfo.processInfo.thermalState.rawValue])
+            } catch {
+                refuse(409, "Conflict", "The test folder couldn't be read.")
+            }
+        case ("DELETE", "trial"):
+            if NXUSBBench.shared.removeTrial(id, folder: folder) {
+                sendJSON(fd: fd, status: 200, object: ["ok": true])
+            } else {
+                refuse(409, "Conflict", "That isn't a test folder.")
+            }
+        case ("DELETE", ""):
+            NXUSBBench.shared.close(id)
+            sendJSON(fd: fd, status: 200, object: ["ok": true])
+        default:
+            refuse(404, "Not Found", "Unknown test request.")
+        }
+    }
+
 
     // MARK: Roots & Path Resolution
 
@@ -973,6 +1420,11 @@ private final class USBHTTPServer: @unchecked Sendable {
             guard policy.shareICloudDrive else { return nil }
             return .place(.iCloudDrive, title: "iCloud Drive")
         default:
+            // Build 76 (NX076-04): an open test's hidden folder. It is never listed with the shared places.
+            if let bench = NXUSBBench.session(ofRoot: rootID) {
+                guard let url = NXUSBBench.shared.root(bench) else { return nil }
+                return .folder(url: url, grant: nil, title: "Test")
+            }
             let provider = paneProvider
             let panes = usbRunAsyncBlocking { await MainActor.run { provider() } }
             if let matched = panes.first(where: { $0.id == rootID }) {
@@ -1055,9 +1507,22 @@ private final class USBHTTPServer: @unchecked Sendable {
 
     // MARK: REST API Handlers
 
+    /// Build 79 (NX079-05): the place the PC opens when nobody has chosen one there yet: On My iPhone, once a folder was
+    /// added to it, and nothing otherwise, so the PC starts with its first place as before. It is only where browsing
+    /// starts; it opens no access, and files sent without a chosen folder still go to App files.
+    private func startRoot() -> String? {
+        guard USBSettings.currentPolicy().shareOnMyIPhone else { return nil }
+        let added = usbRunAsyncBlocking { await MainActor.run { Places.shared.isAdded(.onMyIPhone) } }
+        return added ? "on_my_iphone" : nil
+    }
+
     private func handleRoots(fd: Int32) {
-        let list = availableRoots()
-        let jsonList: [[String: Any]] = list.map { ["id": $0.id, "title": $0.title, "is_photos": $0.isPhotos] }
+        let list = availableRoots(), start = startRoot()
+        let jsonList: [[String: Any]] = list.map {
+            var root: [String: Any] = ["id": $0.id, "title": $0.title, "is_photos": $0.isPhotos]
+            if $0.id == start { root["start"] = true }
+            return root
+        }
         sendJSON(fd: fd, status: 200, object: ["roots": jsonList])
     }
 
@@ -1184,18 +1649,33 @@ private final class USBHTTPServer: @unchecked Sendable {
 
     /// A small JPEG of the photo. With `network` false, only what is saved on this iPhone is used.
     static func photoThumbJPEG(asset: PHAsset, size: Int, network: Bool, timeout: TimeInterval) -> Data? {
+        photoJPEG(asset: asset, size: size, preview: false, network: network, timeout: timeout, alive: nil)
+    }
+
+    /// Build 75 (NX075-07): a screen-size JPEG of a library photo for the PC's viewer, never more than `side`
+    /// pixels on its longer edge. Waiting stops early once `alive` says the PC left.
+    static func photoPreviewJPEG(asset: PHAsset, side: Int, network: Bool, timeout: TimeInterval, alive: @escaping () -> Bool) -> Data? {
+        photoJPEG(asset: asset, size: side, preview: true, network: network, timeout: timeout, alive: alive)
+    }
+
+    /// A picture of a library photo as JPEG: a square-filling thumbnail, or (`preview`) the whole photo fitted in
+    /// `size` × `size`. A request that runs out of time, or whose PC left, is cancelled so Photos stops working on it.
+    private static func photoJPEG(asset: PHAsset, size: Int, preview: Bool, network: Bool, timeout: TimeInterval,
+                                  alive: (() -> Bool)?) -> Data? {
         let box = USBResultBox<Data>()
         let sem = DispatchSemaphore(value: 0)
         let resumed = USBOnceFlag()
         let opts = PHImageRequestOptions()
         opts.deliveryMode = .highQualityFormat
-        opts.resizeMode = .fast
+        // A preview must not come back larger than asked, so it is resized exactly.
+        opts.resizeMode = preview ? .exact : .fast
         opts.isNetworkAccessAllowed = network
         opts.isSynchronous = false
-        PHImageManager.default().requestImage(
+        if preview { opts.version = .current }
+        let requestID = PHImageManager.default().requestImage(
             for: asset,
             targetSize: CGSize(width: size, height: size),
-            contentMode: .aspectFill,
+            contentMode: preview ? .aspectFit : .aspectFill,
             options: opts
         ) { image, info in
             let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) == true
@@ -1203,11 +1683,86 @@ private final class USBHTTPServer: @unchecked Sendable {
             let hasError = info?[PHImageErrorKey] != nil
             if degraded && !cancelled && !hasError && network { return }
             guard resumed.claim() else { return }
-            box.value = image?.jpegData(compressionQuality: 0.78)
+            if preview, let image {
+                box.value = Self.boundedJPEG(image, side: size, quality: 0.85)
+            } else {
+                box.value = image?.jpegData(compressionQuality: 0.78)
+            }
             sem.signal()
         }
-        _ = sem.wait(timeout: .now() + timeout)
+        let deadline = DispatchTime.now() + timeout
+        var finished = false
+        if let alive {
+            // Build 75 (NX075-07): look at the PC every 100 ms, so a photo the window moved past isn't made.
+            while DispatchTime.now() < deadline {
+                if sem.wait(timeout: min(deadline, .now() + 0.1)) == .success { finished = true; break }
+                if !alive() { break }
+            }
+        } else {
+            finished = sem.wait(timeout: deadline) == .success
+        }
+        if !finished {
+            if resumed.claim() {
+                PHImageManager.default().cancelImageRequest(requestID)
+                return nil
+            }
+            // The answer came just now and is being made into a JPEG.
+            _ = sem.wait(timeout: .now() + 2)
+        }
         return box.value
+    }
+
+    /// Build 75 (NX075-07): the picture as JPEG with its longer edge at most `side` pixels, drawn smaller if Photos
+    /// sent it larger.
+    static func boundedJPEG(_ image: UIImage, side: Int, quality: CGFloat) -> Data? {
+        let pixels = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
+        let longest = max(pixels.width, pixels.height)
+        guard longest > CGFloat(side), longest > 0 else { return image.jpegData(compressionQuality: quality) }
+        let factor = CGFloat(side) / longest
+        let target = CGSize(width: max(1, (pixels.width * factor).rounded(.down)), height: max(1, (pixels.height * factor).rounded(.down)))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let drawn = UIGraphicsImageRenderer(size: target, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+        return drawn.jpegData(compressionQuality: quality)
+    }
+
+    /// Build 75 (NX075-07): `GET /_nx_usb/photos/preview?id=…&max=2048`: a library photo fitted in `max` × `max`
+    /// pixels (256 to 2048) as JPEG, for the PC's viewer. Photos makes it from what it keeps on this iPhone first,
+    /// then from iCloud. When the PC closes the connection while it waits (the window moved on), the request is
+    /// cancelled and nothing is sent. The photo itself is never changed.
+    private func handlePhotoPreview(fd: Int32, req: ParsedHTTPRequest) {
+        guard let assetID = req.query["id"], !assetID.isEmpty else {
+            sendText(fd: fd, status: 400, reason: "Bad Request", body: "Missing photo id.")
+            return
+        }
+        let side = max(256, min(Int(req.query["max"] ?? "2048") ?? 2048, 2048))
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [assetID], options: nil).firstObject else {
+            sendText(fd: fd, status: 404, reason: "Not Found", body: "Photo not found.")
+            return
+        }
+        guard asset.mediaType == .image else {
+            sendText(fd: fd, status: 415, reason: "Unsupported Media Type", body: "Only photos have previews.")
+            return
+        }
+        let alive: () -> Bool = { LoopbackSocket.isAlive(fd) }
+        var jpeg = Self.photoPreviewJPEG(asset: asset, side: side, network: false, timeout: 10, alive: alive)
+        if jpeg == nil, alive() {
+            jpeg = Self.photoPreviewJPEG(asset: asset, side: side, network: true, timeout: 30, alive: alive)
+        }
+        guard alive() else {
+            if !NXDiagnostics.operation.isEmpty { NXDiagnostics.shared.event("photo_preview_abandoned") }
+            return
+        }
+        guard let jpeg else {
+            sendText(fd: fd, status: 404, reason: "Not Found", body: "Preview unavailable.")
+            return
+        }
+        sendBytes(fd: fd, status: 200, reason: "OK", contentType: "image/jpeg", data: jpeg, extraHeaders: [
+            "Cache-Control": "private, max-age=300",
+        ])
     }
 
     private func handlePhotoThumb(fd: Int32, req: ParsedHTTPRequest) {
@@ -1248,6 +1803,28 @@ private final class USBHTTPServer: @unchecked Sendable {
             return
         }
 
+        // Build 75 (NX075-06): a video the PC plays asks for many byte ranges. It is served from the file
+        // Photos keeps on the iPhone, or exported once and kept for the next ranges, never once per range.
+        if asset.mediaType == .video {
+            do {
+                let lease = try PhotoAssetExportCache.shared.lease(asset) { folder in
+                    let entry = Entry(id: asset.localIdentifier, name: asset.localIdentifier, isFolder: false,
+                                      bytes: nil, date: asset.creationDate, isPhoto: true)
+                    if !NXDiagnostics.operation.isEmpty { NXDiagnostics.shared.event("photo_export") }
+                    return try usbRunThrowingAsyncBlocking { try await PhotosAccess.export(entry, into: folder) }
+                }
+                defer { PhotoAssetExportCache.shared.release(lease) }
+                var headers: [String: String] = [:]
+                if req.header("x-nx-want-version") == "1" {
+                    headers["X-NX-Version"] = try USBPhotoVersion.of(lease.url)
+                }
+                streamLocalFile(fd: fd, url: lease.url, req: req, headOnly: headOnly, asAttachment: asAttachment, extraHeaders: headers)
+            } catch {
+                sendText(fd: fd, status: 500, reason: "Internal Server Error", body: error.localizedDescription)
+            }
+            return
+        }
+
         do {
             let ws = try Files.workspace()
             Files.protectWorkspace(ws)
@@ -1263,6 +1840,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                 date: asset.creationDate,
                 isPhoto: true
             )
+            if !NXDiagnostics.operation.isEmpty { NXDiagnostics.shared.event("photo_export") }
             var fileURL = try usbRunThrowingAsyncBlocking { try await PhotosAccess.export(entry, into: ws) }
             if format == "jpeg",
                asset.mediaType == .image,
@@ -1272,10 +1850,67 @@ private final class USBHTTPServer: @unchecked Sendable {
                     fileURL = jpgURL
                 }
             }
-            streamLocalFile(fd: fd, url: fileURL, req: req, headOnly: headOnly, asAttachment: asAttachment)
+            // Build 74 (NX074-06): each try exports the photo again, so the PC can ask which bytes it got
+            // and never joins pieces of two different exports.
+            var headers: [String: String] = [:]
+            if req.header("x-nx-want-version") == "1" {
+                headers["X-NX-Version"] = try USBPhotoVersion.of(fileURL)
+            }
+            streamLocalFile(fd: fd, url: fileURL, req: req, headOnly: headOnly, asAttachment: asAttachment, extraHeaders: headers)
         } catch {
             sendText(fd: fd, status: 500, reason: "Internal Server Error", body: error.localizedDescription)
         }
+    }
+
+    // Tokens are local to one running server. Reopening a pane on a different directory
+    // or reconnecting to a different device invalidates the old UI's write authority.
+    private let listingSalt = UUID().uuidString
+    private func stamp(_ url: URL, folder: Bool = false) throws -> String {
+        let file = url.standardizedFileURL
+        let a = try Files.fm.attributesOfItem(atPath: file.path)
+        guard let device = a[.systemNumber] as? NSNumber, let inode = a[.systemFileNumber] as? NSNumber,
+              let type = a[.type] as? FileAttributeType, type != .typeSymbolicLink,
+              !folder || type == .typeDirectory else { throw ExplorerError("Refresh this folder first.") }
+        var data = "\(listingSalt)|\(device)|\(inode)|\(file.path)"
+        if !folder {
+            let time = (a[.modificationDate] as? Date)?.timeIntervalSince1970.bitPattern ?? 0
+            data += "|\(time)|\((a[.size] as? NSNumber)?.uint64Value ?? 0)"
+        }
+        return SHA256.hash(data: Data(data.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func validateScope(_ req: ParsedHTTPRequest, target: URL) throws {
+        try validateScope(query: req.query, target: target)
+    }
+
+    private func validateScope(query: [String: String], target: URL) throws {
+        guard let scope = query["scope"] else { return } // legacy create or DAV
+        var parent = target.deletingLastPathComponent()
+        let depth = Int(query["depth"] ?? "0") ?? -1
+        guard (0...128).contains(depth) else { throw ExplorerError("Invalid folder depth.") }
+        for _ in 0..<depth { parent.deleteLastPathComponent() }
+        guard try stamp(parent, folder: true) == scope else {
+            throw ExplorerError("The destination changed. Refresh the iPhone folder.")
+        }
+    }
+
+    private func handleFileCheck(fd: Int32, req: ParsedHTTPRequest) {
+        do {
+            let t = try resolveTarget(rootID: req.query["root"] ?? "", logicalPath: req.query["path"] ?? "")
+            guard case let .local(url, keep, norm) = t, norm != "/" else { throw ExplorerError("Invalid destination.") }
+            defer { withExtendedLifetime(keep) {} }
+            try validateScope(req, target: url)
+            var dir: ObjCBool = false
+            let exists = Files.fm.fileExists(atPath: url.path, isDirectory: &dir)
+            let size = (try? Files.fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
+            let revision = exists ? try stamp(url) : ""
+            var answer: [String: Any] = ["version": revision, "folder": dir.boolValue, "size": size]
+            // Build 74: after a lost answer the PC asks whether the file it sent arrived whole.
+            if req.query["digest"] == "1", exists, !dir.boolValue {
+                answer["sha256"] = try USBUploadDigest.sha256Hex(of: url)
+            }
+            sendJSON(fd: fd, status: 200, object: answer)
+        } catch { sendText(fd: fd, status: 409, reason: "Conflict", body: error.localizedDescription) }
     }
 
     private func handleFilesList(fd: Int32, req: ParsedHTTPRequest) {
@@ -1283,11 +1918,12 @@ private final class USBHTTPServer: @unchecked Sendable {
         let path = req.query["path"] ?? "/"
         do {
             let target = try resolveTarget(rootID: rootID, logicalPath: path)
+            var scope = ""
             let rows: [[String: Any]]
             switch target {
             case let .placeVirtualRoot(place):
                 let entries = try usbRunThrowingAsyncBlocking { try await Places.shared.entries(for: place) }
-                rows = entries.filter { !$0.name.hasPrefix(".NX-") }.map { e in
+                rows = entries.filter { !$0.name.hasPrefix(".NX-") }.compactMap { e in
                     var d: [String: Any] = [
                         "name": e.name,
                         "path": "/" + e.name,
@@ -1297,16 +1933,20 @@ private final class USBHTTPServer: @unchecked Sendable {
                     ]
                     if let dt = e.date { d["mtime"] = dt.timeIntervalSince1970 }
                     if let note = e.note { d["note"] = note }
+                    do { try USBPhoneIdentity.protectRootFile(e, row: &d, stamp: stamp) }
+                    catch { return nil }
                     return d
                 }
             case let .local(url, keep, norm):
-                _ = keep
+                defer { withExtendedLifetime(keep) {} }
+                scope = try stamp(url, folder: true)
                 let items = try Files.read(url) { try Directory.localEntries($0) }
                 rows = items.filter { !$0.name.hasPrefix(".NX-") }.map { e in
                     let itemPath = norm == "/" ? "/" + e.name : norm + "/" + e.name
                     var d: [String: Any] = [
                         "name": e.name,
                         "path": itemPath,
+                        "version": (try? stamp(url.appendingPathComponent(e.name))) ?? "",
                         "is_dir": e.isFolder,
                         "size": e.bytes ?? 0,
                         "in_cloud": e.inCloud,
@@ -1315,7 +1955,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                     return d
                 }
             }
-            sendJSON(fd: fd, status: 200, object: ["entries": rows])
+            sendJSON(fd: fd, status: 200, object: ["entries": rows, "scope": scope])
         } catch {
             sendText(fd: fd, status: 400, reason: "Bad Request", body: error.localizedDescription)
         }
@@ -1346,6 +1986,8 @@ private final class USBHTTPServer: @unchecked Sendable {
                             "note": place.title,
                         ]
                         if let dt = e.date { d["mtime"] = dt.timeIntervalSince1970 }
+                        do { try USBPhoneIdentity.protectRootFile(e, row: &d, stamp: stamp) }
+                        catch { continue }
                         results.append(d)
                     }
                     if e.isFolder,
@@ -1369,6 +2011,8 @@ private final class USBHTTPServer: @unchecked Sendable {
                         var d: [String: Any] = [
                             "name": item.name,
                             "path": childPath,
+                            "scope": (try? stamp(current.url, folder: true)) ?? "",
+                            "version": (try? stamp(current.url.appendingPathComponent(item.name))) ?? "",
                             "is_dir": item.isFolder,
                             "size": item.bytes ?? 0,
                             "note": current.rel,
@@ -1401,8 +2045,27 @@ private final class USBHTTPServer: @unchecked Sendable {
                 sendText(fd: fd, status: 400, reason: "Bad Request", body: "Cannot download a virtual root.")
                 return
             }
+            defer { withExtendedLifetime(keep) {} }
+            do {
+                if let expected = req.query["version"], !expected.isEmpty {
+                    guard try stamp(url) == expected else { throw LocalRevision.refused }
+                }
+                try validateScope(req, target: url)
+            } catch {
+                var info = stat()
+                if lstat(url.path, &info) != 0 && (errno == ENOENT || errno == ENOTDIR) {
+                    sendText(fd: fd, status: 404, reason: "Not Found", body: "File not found.")
+                } else {
+                    sendText(fd: fd, status: 409, reason: "Conflict", body: "The file or folder changed. Refresh first.")
+                }
+                return
+            }
+            // Build 75 (NX075-04): names this version of the file, so a Save to PC that broke goes on from
+            // where it stopped only while the file is unchanged.
+            var extra: [String: String] = [:]
+            if req.header("x-nx-want-version") == "1", let version = try? stamp(url) { extra["X-NX-Version"] = version }
             withExtendedLifetime(keep) {
-                streamLocalFile(fd: fd, url: url, req: req, headOnly: headOnly, asAttachment: asAttachment)
+                streamLocalFile(fd: fd, url: url, req: req, headOnly: headOnly, asAttachment: asAttachment, extraHeaders: extra)
             }
         } catch {
             sendText(fd: fd, status: 404, reason: "Not Found", body: error.localizedDescription)
@@ -1418,12 +2081,26 @@ private final class USBHTTPServer: @unchecked Sendable {
         } else {
             overwrite = req.header("overwrite")?.uppercased() != "F"
         }
+        // Build 76 (NX076-04): a test copy counts against its session's limit and the free space.
+        if let bench = NXUSBBench.session(ofRoot: rootID) {
+            guard !overwrite, let length = req.contentLength, NXUSBBench.shared.reserve(bench, bytes: length) else {
+                sendText(fd: fd, status: 507, reason: "Insufficient Storage", body: "The test is out of room.")
+                return
+            }
+        }
         performStagedUpload(fd: fd, req: req, rootID: rootID, logicalPath: path, overwrite: overwrite)
     }
 
     private func performStagedUpload(fd: Int32, req: ParsedHTTPRequest, rootID: String, logicalPath: String, overwrite: Bool) {
         let upload = USBIncomingUpload(query: req.query, name: (logicalPath as NSString).lastPathComponent, total: req.contentLength)
         var success = false
+        let operation = req.query["job"] ?? req.header("x-nx-operation") ?? ""
+        let started = ProcessInfo.processInfo.systemUptime
+        NXDiagnostics.shared.event("receive_start", id: operation, total: req.contentLength ?? -1)
+        defer {
+            NXDiagnostics.shared.event(success ? "receive_committed" : "receive_failed", id: operation,
+                                       total: req.contentLength ?? -1, elapsed: ProcessInfo.processInfo.systemUptime - started)
+        }
         if let upload, let id = req.query["job"] {
             let accepted = uploadLock.withLock {
                 uploads = uploads.filter { $0.value.snapshot().active }
@@ -1449,15 +2126,24 @@ private final class USBHTTPServer: @unchecked Sendable {
                 sendText(fd: fd, status: 403, reason: "Forbidden", body: "Choose a target file path inside a writable folder.")
                 return
             }
-            _ = keep
+            defer { withExtendedLifetime(keep) {} }
+            try validateScope(req, target: destURL)
             let parentDir = destURL.deletingLastPathComponent()
             var isDir: ObjCBool = false
             guard Files.fm.fileExists(atPath: parentDir.path, isDirectory: &isDir), isDir.boolValue else {
                 sendText(fd: fd, status: 409, reason: "Conflict", body: "Parent folder does not exist.")
                 return
             }
-            let existed = Files.fm.fileExists(atPath: destURL.path)
-            if existed && !overwrite {
+            var isFolder: ObjCBool = false
+            let existed = Files.fm.fileExists(atPath: destURL.path, isDirectory: &isFolder)
+            if isFolder.boolValue {
+                sendText(fd: fd, status: 409, reason: "Conflict", body: "A file cannot replace a folder.")
+                return
+            }
+            let approved = existed ? try stamp(destURL) : nil
+            let expectedDigest = try USBUploadDigest.expected(req.header(USBUploadDigest.header))
+            let dav = req.path.hasPrefix("/dav/")
+            if existed && (!overwrite || (!dav && req.query["version"] != approved)) {
                 sendText(fd: fd, status: 412, reason: "Precondition Failed", body: "Destination file already exists.")
                 return
             }
@@ -1467,42 +2153,52 @@ private final class USBHTTPServer: @unchecked Sendable {
             }
 
             let stageURL = parentDir.appendingPathComponent(".NX-usb-\(UUID().uuidString)")
-            let outFD = Darwin.open(stageURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+            let outFD = Darwin.open(stageURL.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
             guard outFD >= 0 else {
                 sendText(fd: fd, status: 500, reason: "Internal Server Error", body: "Could not create staged upload file.")
                 return
             }
+            let stillAllowed = Self.credentialCheck(req)
             let writeOk = streamRequestBodyToFD(clientFD: fd, req: req, outFD: outFD, onWrite: { count in
                 if let upload, upload.advance(count) { onTransferStatus(upload.snapshot()) }
-                return upload?.isCancelled != true
+                return upload?.isCancelled != true && stillAllowed()
             })
+            if writeOk, let upload {
+                upload.verifying()
+                onTransferStatus(upload.snapshot())
+            }
             let syncOk = Darwin.fsync(outFD) == 0
+            if !syncOk { NXDiagnostics.shared.event("receive_sync_failed", id: operation, code: Int(errno)) }
             Darwin.close(outFD)
-            if let failure = USBUploadOutcome.failure(cancelled: upload?.isCancelled == true, written: writeOk, synced: syncOk) {
+            if let failure = USBUploadOutcome.failure(cancelled: upload?.isCancelled == true, written: writeOk, synced: syncOk)
+                ?? USBUploadDigest.failure(expected: expectedDigest, staged: stageURL) {
                 // Nothing is kept. A cancel from the PC is reported as a cancel, not as a broken upload.
                 try? Files.fm.removeItem(at: stageURL)
+                if failure.status == 422 { NXDiagnostics.shared.event("receive_digest_mismatch", id: operation) }
                 sendText(fd: fd, status: failure.status, reason: failure.reason, body: failure.body)
                 return
             }
 
-            // Atomic replace with backup & rollback so existing files are preserved on failure.
+            defer { try? Files.fm.removeItem(at: stageURL) }
+            try validateScope(req, target: destURL)
+            // Never promote permission for the original file to a different file or folder.
+            var nowFolder: ObjCBool = false
+            let stillExists = Files.fm.fileExists(atPath: destURL.path, isDirectory: &nowFolder)
+            let current = stillExists ? try stamp(destURL) : nil
+            guard !nowFolder.boolValue, current == approved, upload?.isCancelled != true, stillAllowed() else {
+                sendText(fd: fd, status: 412, reason: "Precondition Failed", body: "The destination changed or the transfer was cancelled.")
+                return
+            }
             if Files.fm.fileExists(atPath: destURL.path) {
                 if !overwrite {
                     try? Files.fm.removeItem(at: stageURL)
                     sendText(fd: fd, status: 412, reason: "Precondition Failed", body: "Destination file already exists.")
                     return
                 }
-                let backupURL = parentDir.appendingPathComponent(".NX-bak-\(UUID().uuidString)")
+                // Build 74 review: the same recorded replace as on this iPhone, so a crash between moving the
+                // original aside and publishing the upload is finished or undone at the next launch.
                 do {
-                    try Files.fm.moveItem(at: destURL, to: backupURL)
-                    do {
-                        try Files.fm.moveItem(at: stageURL, to: destURL)
-                        try? Files.fm.removeItem(at: backupURL)
-                    } catch {
-                        try? Files.fm.moveItem(at: backupURL, to: destURL)
-                        try? Files.fm.removeItem(at: stageURL)
-                        throw error
-                    }
+                    try Files.place(stageURL, at: destURL, replacing: true)
                 } catch {
                     try? Files.fm.removeItem(at: stageURL)
                     throw error
@@ -1518,6 +2214,284 @@ private final class USBHTTPServer: @unchecked Sendable {
         }
     }
 
+    // MARK: Build 75 (NX075-04) uploads in pieces
+
+    /// `POST /_nx_usb/upload/init`, `PUT /_nx_usb/upload/{id}?offset=`, `GET /_nx_usb/upload/{id}/status`,
+    /// `POST /_nx_usb/upload/{id}/commit` and `DELETE /_nx_usb/upload/{id}`.
+    private func handleResumableUpload(fd: Int32, req: ParsedHTTPRequest) {
+        let rest = req.path.dropFirst("/_nx_usb/upload/".count).split(separator: "/", omittingEmptySubsequences: false)
+        if req.method == "POST" && rest == ["init"] {
+            resumableInit(fd: fd, req: req)
+            return
+        }
+        guard let first = rest.first, USBResumableUploads.validID(String(first)) else {
+            sendText(fd: fd, status: 404, reason: "Not Found", body: "Not Found")
+            return
+        }
+        let id = String(first)
+        switch (req.method, rest.count == 2 ? String(rest[1]) : (rest.count == 1 ? "" : "?")) {
+        case ("PUT", ""):
+            resumableWrite(fd: fd, req: req, id: id)
+        case ("GET", "status"):
+            guard let status = resumable.status(id: id) else {
+                sendText(fd: fd, status: 404, reason: "Not Found", body: "This iPhone has no such upload.")
+                return
+            }
+            sendJSON(fd: fd, status: 200, object: status.json)
+        case ("POST", "commit"):
+            resumableCommit(fd: fd, req: req, id: id)
+        case ("DELETE", ""):
+            if let stopped = resumable.abort(id: id) {
+                // Build 75 review (MED-04): the PC's cancel shows as Cancelled, not Failed.
+                for case let progress as USBIncomingUpload in stopped.session.holds { _ = progress.cancel() }
+                if stopped.closed { finishResumable(stopped.session, success: false) }
+                sendJSON(fd: fd, status: 200, object: ["ok": true])
+            } else {
+                sendText(fd: fd, status: 404, reason: "Not Found", body: "This iPhone has no such upload.")
+            }
+        default:
+            sendText(fd: fd, status: 404, reason: "Not Found", body: "Not Found")
+        }
+    }
+
+    private func resumableInit(fd: Int32, req: ParsedHTTPRequest) {
+        let path = req.query["path"] ?? "/"
+        guard let size = req.query["size"].flatMap(Int64.init), size >= 0 else {
+            sendText(fd: fd, status: 400, reason: "Bad Request", body: "The upload needs its size.")
+            return
+        }
+        let overwrite = req.query["overwrite"] == "1" || req.query["overwrite"]?.lowercased() == "true"
+        do {
+            let target = try resolveTarget(rootID: req.query["root"] ?? "app_files", logicalPath: path)
+            guard case let .local(destURL, keep, norm) = target, norm != "/" else {
+                sendText(fd: fd, status: 403, reason: "Forbidden", body: "Choose a target file path inside a writable folder.")
+                return
+            }
+            try validateScope(req, target: destURL)
+            let parentDir = destURL.deletingLastPathComponent()
+            var isDir: ObjCBool = false
+            guard Files.fm.fileExists(atPath: parentDir.path, isDirectory: &isDir), isDir.boolValue else {
+                sendText(fd: fd, status: 409, reason: "Conflict", body: "Parent folder does not exist.")
+                return
+            }
+            var isFolder: ObjCBool = false
+            let existed = Files.fm.fileExists(atPath: destURL.path, isDirectory: &isFolder)
+            if isFolder.boolValue {
+                sendText(fd: fd, status: 409, reason: "Conflict", body: "A file cannot replace a folder.")
+                return
+            }
+            // Build 76 (NX076-04): a test copy counts against its session's limit and the free space.
+            if let bench = NXUSBBench.session(ofRoot: req.query["root"] ?? "") {
+                guard !existed, NXUSBBench.shared.reserve(bench, bytes: size) else {
+                    sendText(fd: fd, status: 507, reason: "Insufficient Storage", body: "The test is out of room.")
+                    return
+                }
+            }
+            // The same approval as a whole-file upload: a replace names the version the user approved.
+            let approved = existed ? try stamp(destURL) : nil
+            if existed && (!overwrite || req.query["version"] != approved) {
+                sendText(fd: fd, status: 412, reason: "Precondition Failed", body: "Destination file already exists.")
+                return
+            }
+            let id = UUID().uuidString
+            let stageURL = parentDir.appendingPathComponent(".NX-usb-up-\(id)")
+            let stageFD = Darwin.open(stageURL.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+            guard stageFD >= 0 else {
+                sendText(fd: fd, status: 500, reason: "Internal Server Error", body: "Could not create staged upload file.")
+                return
+            }
+            Darwin.close(stageFD)
+            var holds: [AnyObject] = []
+            if let keep { holds.append(keep) }
+            if let progress = USBIncomingUpload(query: req.query, name: (norm as NSString).lastPathComponent, total: size),
+               let job = req.query["job"] {
+                uploadLock.withLock {
+                    uploads = uploads.filter { $0.value.snapshot().active }
+                    uploads[job] = progress
+                }
+                onTransferStatus(progress.snapshot())
+                holds.append(progress)
+            }
+            var kept = req.query
+            kept["path"] = norm
+            let session = USBResumableUploads.Session(id: id, stage: stageURL, destination: destURL, path: norm, size: size,
+                                                      overwrite: overwrite, approved: approved, query: kept, holds: holds)
+            let (opened, dropped) = resumable.open(session)
+            for old in dropped { finishResumable(old, success: false) }
+            guard opened else {
+                finishResumable(session, success: false)
+                sendText(fd: fd, status: 503, reason: "Service Unavailable", body: "Too many uploads are open. Try again shortly.")
+                return
+            }
+            NXDiagnostics.shared.event("receive_start", id: req.query["job"] ?? "", total: size)
+            sendJSON(fd: fd, status: 201, object: ["id": id, "expected_size": size])
+        } catch {
+            sendText(fd: fd, status: 409, reason: "Conflict", body: error.localizedDescription)
+        }
+    }
+
+    private func resumableWrite(fd: Int32, req: ParsedHTTPRequest, id: String) {
+        guard !req.isChunked, let length = req.contentLength,
+              let offset = req.query["offset"].flatMap(Int64.init) else {
+            sendText(fd: fd, status: 411, reason: "Length Required", body: "A piece needs its offset and length.")
+            return
+        }
+        let session: USBResumableUploads.Session
+        switch resumable.beginWrite(id: id, offset: offset, length: length) {
+        case .success(let s): session = s
+        case .failure(.unknown):
+            sendText(fd: fd, status: 404, reason: "Not Found", body: "This iPhone has no such upload.")
+            return
+        case .failure(.outOfRange):
+            sendText(fd: fd, status: 416, reason: "Range Not Satisfiable", body: "The piece is outside the file.")
+            return
+        case .failure(.busy):
+            sendText(fd: fd, status: 409, reason: "Conflict", body: "This upload is being finished or was stopped.")
+            return
+        }
+        var written: Int64 = 0
+        defer {
+            resumable.endWrite(session, offset: offset, written: written)
+            if resumable.closeIfStopped(session) { finishResumable(session, success: false) }
+        }
+        let progress = session.holds.lazy.compactMap { $0 as? USBIncomingUpload }.first
+        let outFD = Darwin.open(session.stage.path, O_WRONLY)
+        guard outFD >= 0 else {
+            sendText(fd: fd, status: 500, reason: "Internal Server Error", body: "The staged upload is gone.")
+            return
+        }
+        defer { Darwin.close(outFD) }
+        guard Darwin.lseek(outFD, off_t(offset), SEEK_SET) == off_t(offset) else {
+            sendText(fd: fd, status: 500, reason: "Internal Server Error", body: "Could not write the piece.")
+            return
+        }
+        if req.header("expect")?.lowercased().contains("100-continue") == true {
+            _ = LoopbackSocket.writeAll(fd: fd, data: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8))
+        }
+        let stillAllowed = Self.credentialCheck(req)
+        let ok = streamRequestBodyToFD(clientFD: fd, req: req, outFD: outFD, onWrite: { count in
+            written += Int64(count)
+            if let progress, progress.advance(count) { onTransferStatus(progress.snapshot()) }
+            return progress?.isCancelled != true && !resumable.shouldStop(session) && stillAllowed()
+        })
+        guard ok, written == length else {
+            sendText(fd: fd, status: 400, reason: "Bad Request", body: "Incomplete piece. Ask for the status and send the rest.")
+            return
+        }
+        sendJSON(fd: fd, status: 200, object: ["ok": true, "written": written])
+    }
+
+    private func resumableCommit(fd: Int32, req: ParsedHTTPRequest, id: String) {
+        guard let sha = try? USBUploadDigest.expected(req.header(USBUploadDigest.header)) else {
+            sendText(fd: fd, status: 400, reason: "Bad Request", body: "A commit needs the file's SHA-256.")
+            return
+        }
+        let session: USBResumableUploads.Session
+        switch resumable.beginCommit(id: id, sha256: sha) {
+        case let .receipt(size, digest):
+            sendJSON(fd: fd, status: 200, object: ["ok": true, "size": size, "sha256": digest, "receipt": true])
+            return
+        case .mismatch:
+            sendText(fd: fd, status: 422, reason: "Unprocessable Content", body: "This upload was published with other bytes.")
+            return
+        case .stopped:
+            sendText(fd: fd, status: 409, reason: "Conflict", body: "This upload was stopped. Nothing was published.")
+            return
+        case .missing(let count):
+            sendText(fd: fd, status: 409, reason: "Conflict", body: "The upload is missing \(count) byte(s). Send them, then commit again.")
+            return
+        case .busy:
+            sendText(fd: fd, status: 409, reason: "Conflict", body: "A piece is still being written.")
+            return
+        case .unknown:
+            sendText(fd: fd, status: 404, reason: "Not Found", body: "This iPhone has no such upload.")
+            return
+        case .proceed(let s):
+            session = s
+        }
+        let started = ProcessInfo.processInfo.systemUptime
+        var published = false
+        // Build 75 review (FIX-06): the receipt is kept as soon as the file is published, before the
+        // answer goes out, so a PC that lost the answer finds it over Wi-Fi too. Ended once only.
+        var ended = false
+        defer {
+            if !ended { resumable.finishCommit(session, sha256: published ? sha : nil) }
+            finishResumable(session, success: published)
+            NXDiagnostics.shared.event(published ? "receive_committed" : "receive_failed", id: session.query["job"] ?? "",
+                                       total: session.size, elapsed: ProcessInfo.processInfo.systemUptime - started)
+        }
+        // Build 75 review (MED-03): the banner says "Verifying" and keeps being told about the copy while
+        // a large file is saved and checked, so it (and the screen kept awake) doesn't time out.
+        let progress = session.holds.compactMap { $0 as? USBIncomingUpload }
+        for p in progress {
+            p.verifying()
+            onTransferStatus(p.snapshot())
+        }
+        var lastBeat = ProcessInfo.processInfo.systemUptime
+        let heartbeat = {
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - lastBeat >= 2 else { return }
+            lastBeat = now
+            for p in progress { self.onTransferStatus(p.snapshot()) }
+        }
+        // Every byte reaches storage first, then the stored copy is read back and checked.
+        let syncFD = Darwin.open(session.stage.path, O_WRONLY)
+        let synced = syncFD >= 0 && Darwin.fsync(syncFD) == 0
+        if syncFD >= 0 { Darwin.close(syncFD) }
+        guard synced else {
+            NXDiagnostics.shared.event("receive_sync_failed", id: session.query["job"] ?? "", code: Int(errno))
+            sendText(fd: fd, status: 500, reason: "Internal Server Error", body: "The iPhone could not save the file.")
+            return
+        }
+        if let failure = USBUploadDigest.failure(expected: sha, staged: session.stage, onProgress: heartbeat) {
+            NXDiagnostics.shared.event("receive_digest_mismatch", id: session.query["job"] ?? "")
+            sendText(fd: fd, status: failure.status, reason: failure.reason, body: failure.body)
+            return
+        }
+        let cancelled = session.holds.contains { ($0 as? USBIncomingUpload)?.isCancelled == true }
+        // Build 76 (NX076-09): a commit sent with a key withdrawn since it started publishes nothing.
+        guard !resumable.shouldStop(session), !cancelled, Self.credentialCheck(req)() else {
+            sendText(fd: fd, status: 409, reason: "Conflict", body: "Upload cancelled.")
+            return
+        }
+        do {
+            // The destination must still be what the user approved.
+            try validateScope(query: session.query, target: session.destination)
+            var nowFolder: ObjCBool = false
+            let stillExists = Files.fm.fileExists(atPath: session.destination.path, isDirectory: &nowFolder)
+            let current = stillExists ? try stamp(session.destination) : nil
+            guard !nowFolder.boolValue, current == session.approved else {
+                sendText(fd: fd, status: 412, reason: "Precondition Failed", body: "The destination changed. Nothing was replaced.")
+                return
+            }
+            if stillExists {
+                guard session.overwrite else {
+                    sendText(fd: fd, status: 412, reason: "Precondition Failed", body: "Destination file already exists.")
+                    return
+                }
+                try Files.place(session.stage, at: session.destination, replacing: true)
+            } else {
+                try Files.fm.moveItem(at: session.stage, to: session.destination)
+            }
+            published = true
+            resumable.finishCommit(session, sha256: sha)
+            ended = true
+            sendJSON(fd: fd, status: stillExists ? 200 : 201,
+                     object: ["ok": true, "path": session.path, "size": session.size, "sha256": sha])
+        } catch {
+            sendText(fd: fd, status: 412, reason: "Precondition Failed", body: error.localizedDescription)
+        }
+    }
+
+    /// Deletes what is left of a staged upload and closes its progress line.
+    private func finishResumable(_ session: USBResumableUploads.Session, success: Bool) {
+        if !success { try? Files.fm.removeItem(at: session.stage) }
+        for case let progress as USBIncomingUpload in session.holds {
+            progress.finish(success: success)
+            onTransferStatus(progress.snapshot())
+        }
+    }
+
     private func handleFilesMkdir(fd: Int32, req: ParsedHTTPRequest) {
         let rootID = req.query["root"] ?? "app_files"
         let path = req.query["path"] ?? "/"
@@ -1527,8 +2501,14 @@ private final class USBHTTPServer: @unchecked Sendable {
                 sendText(fd: fd, status: 403, reason: "Forbidden", body: "Invalid folder path.")
                 return
             }
-            _ = keep
-            if Files.fm.fileExists(atPath: url.path) {
+            defer { withExtendedLifetime(keep) {} }
+            try validateScope(req, target: url)
+            var directory: ObjCBool = false
+            if Files.fm.fileExists(atPath: url.path, isDirectory: &directory) {
+                guard directory.boolValue else {
+                    sendText(fd: fd, status: 412, reason: "Precondition Failed", body: "A file blocks the folder.")
+                    return
+                }
                 sendText(fd: fd, status: 409, reason: "Conflict", body: "Folder already exists.")
                 return
             }
@@ -1543,10 +2523,10 @@ private final class USBHTTPServer: @unchecked Sendable {
         let rootID = req.query["root"] ?? "app_files"
         let fromPath = req.query["from"] ?? ""
         let toPath = req.query["to"] ?? ""
-        performMove(fd: fd, rootID: rootID, fromPath: fromPath, toPath: toPath, overwrite: false)
+        performMove(fd: fd, rootID: rootID, fromPath: fromPath, toPath: toPath, overwrite: false, version: req.query["version"])
     }
 
-    private func performMove(fd: Int32, rootID: String, fromPath: String, toPath: String, overwrite: Bool) {
+    private func performMove(fd: Int32, rootID: String, fromPath: String, toPath: String, overwrite: Bool, version: String? = nil) {
         do {
             let srcTarget = try resolveTarget(rootID: rootID, logicalPath: fromPath)
             let dstTarget = try resolveTarget(rootID: rootID, logicalPath: toPath)
@@ -1556,27 +2536,26 @@ private final class USBHTTPServer: @unchecked Sendable {
                 sendText(fd: fd, status: 403, reason: "Forbidden", body: "Cannot rename root location.")
                 return
             }
-            _ = (keep1, keep2)
+            defer { withExtendedLifetime((keep1, keep2)) {} }
             guard Files.fm.fileExists(atPath: srcURL.path) else {
                 sendText(fd: fd, status: 404, reason: "Not Found", body: "Source item not found.")
                 return
+            }
+            if let version {
+                guard try stamp(srcURL) == version, srcURL.deletingLastPathComponent().standardizedFileURL.path == dstURL.deletingLastPathComponent().standardizedFileURL.path else {
+                    throw ExplorerError("The item changed. Refresh the folder.")
+                }
             }
             if srcNorm == dstNorm {
                 sendJSON(fd: fd, status: 200, object: ["ok": true])
                 return
             }
-            // Case-only rename on APFS: two-phase rename via temp name preserving requested leaf casing.
+            // Case-only rename on APFS. Build 75: the shared recorded rename, so a crash between the two
+            // steps puts the item back under its name on the next listing instead of leaving a hidden copy.
             if srcNorm.caseInsensitiveCompare(dstNorm) == .orderedSame {
                 let desiredLeaf = (dstNorm as NSString).lastPathComponent
                 let exactDst = dstURL.deletingLastPathComponent().appendingPathComponent(desiredLeaf)
-                let tmpURL = dstURL.deletingLastPathComponent().appendingPathComponent(".NX-case-\(UUID().uuidString)")
-                try Files.fm.moveItem(at: srcURL, to: tmpURL)
-                do {
-                    try Files.fm.moveItem(at: tmpURL, to: exactDst)
-                } catch {
-                    try? Files.fm.moveItem(at: tmpURL, to: srcURL)
-                    throw error
-                }
+                try FileActions.renameLocal(from: srcURL, to: exactDst)
                 sendJSON(fd: fd, status: 200, object: ["ok": true])
                 return
             }
@@ -1586,15 +2565,8 @@ private final class USBHTTPServer: @unchecked Sendable {
                 return
             }
             if existed {
-                let backup = dstURL.deletingLastPathComponent().appendingPathComponent(".NX-bak-\(UUID().uuidString)")
-                try Files.fm.moveItem(at: dstURL, to: backup)
-                do {
-                    try Files.fm.moveItem(at: srcURL, to: dstURL)
-                    try? Files.fm.removeItem(at: backup)
-                } catch {
-                    try? Files.fm.moveItem(at: backup, to: dstURL)
-                    throw error
-                }
+                // Build 74 review: recorded like every other replace, so a crash can't leave only a hidden copy.
+                try Files.place(srcURL, at: dstURL, replacing: true)
             } else {
                 try Files.fm.moveItem(at: srcURL, to: dstURL)
             }
@@ -1613,10 +2585,15 @@ private final class USBHTTPServer: @unchecked Sendable {
                 sendText(fd: fd, status: 403, reason: "Forbidden", body: "Cannot delete root location.")
                 return
             }
-            _ = keep
+            defer { withExtendedLifetime(keep) {} }
             guard Files.fm.fileExists(atPath: url.path) else {
                 sendText(fd: fd, status: 404, reason: "Not Found", body: "Item not found.")
                 return
+            }
+            if let version = req.query["version"] {
+                guard try stamp(url) == version else { throw ExplorerError("The item changed. Refresh the folder.") }
+            } else if !req.path.hasPrefix("/dav/") {
+                throw ExplorerError("Refresh with an updated Companion before deleting.")
             }
             try Files.fm.removeItem(at: url)
             sendText(fd: fd, status: 204, reason: "No Content", body: "")
@@ -1684,7 +2661,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                         }
                     }
                 case let .local(url, keep, norm):
-                    _ = keep
+                    defer { withExtendedLifetime(keep) {} }
                     var isDir: ObjCBool = false
                     guard Files.fm.fileExists(atPath: url.path, isDirectory: &isDir) else {
                         sendText(fd: fd, status: 404, reason: "Not Found", body: "Not Found")
@@ -1720,7 +2697,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                     sendText(fd: fd, status: 405, reason: "Method Not Allowed", body: "Directory cannot be downloaded.")
                     return
                 }
-                _ = keep
+                defer { withExtendedLifetime(keep) {} }
                 streamLocalFile(fd: fd, url: url, req: req, headOnly: req.method == "HEAD", asAttachment: false)
             } catch {
                 sendText(fd: fd, status: 404, reason: "Not Found", body: error.localizedDescription)
@@ -1740,7 +2717,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         case "DELETE":
             let syntheticReq = ParsedHTTPRequest(
                 method: "DELETE",
-                path: "/_nx_usb/files/item",
+                path: req.path,
                 query: ["root": rootID, "path": innerPath],
                 headers: req.headers,
                 leftoverBody: Data()
@@ -1914,7 +2891,8 @@ private final class USBHTTPServer: @unchecked Sendable {
         return true
     }
 
-    private func streamLocalFile(fd: Int32, url: URL, req: ParsedHTTPRequest, headOnly: Bool, asAttachment: Bool) {
+    private func streamLocalFile(fd: Int32, url: URL, req: ParsedHTTPRequest, headOnly: Bool, asAttachment: Bool,
+                                 extraHeaders: [String: String] = [:]) {
         var isDir: ObjCBool = false
         guard Files.fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
             sendText(fd: fd, status: 404, reason: "Not Found", body: "File not found.")
@@ -1938,7 +2916,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         var end: Int64 = max(totalSize - 1, 0)
         var status = 200
         var reason = "OK"
-        var extra: [String: String] = ["Accept-Ranges": "bytes"]
+        var extra: [String: String] = extraHeaders.merging(["Accept-Ranges": "bytes"]) { _, own in own }
 
         if asAttachment {
             let safeDisp = url.lastPathComponent.replacingOccurrences(of: "\"", with: "_")
@@ -1976,6 +2954,17 @@ private final class USBHTTPServer: @unchecked Sendable {
         let buf = UnsafeMutableRawPointer.allocate(byteCount: bufSize, alignment: 16)
         defer { buf.deallocate() }
         var remaining = sendLen
+        // Build 76 review (B76-11): a file or photo sent with a PC's pairing key stops when this iPhone revokes
+        // or disconnects that PC, even partway (files/download, photos/download and every other route here).
+        var access = NXAccessWatch(Self.credentialCheck(req))
+        let began = ProcessInfo.processInfo.systemUptime
+        if !NXDiagnostics.operation.isEmpty { NXDiagnostics.shared.event("send_start", total: sendLen, code: status) }
+        defer {
+            if remaining > 0 || !NXDiagnostics.operation.isEmpty {
+                NXDiagnostics.shared.event(remaining == 0 ? "send_written" : "send_short", bytes: sendLen - remaining, total: sendLen,
+                                           code: status, elapsed: ProcessInfo.processInfo.systemUptime - began)
+            }
+        }
         while remaining > 0 {
             let toRead = Int(min(Int64(bufSize), remaining))
             let n = Darwin.read(fileFD, buf, toRead)
@@ -1984,6 +2973,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                 break
             }
             if n == 0 { break }
+            if access.ended(after: n) { break }
             if !LoopbackSocket.writeAll(fd: fd, bytes: buf, count: n) { break }
             remaining -= Int64(n)
         }
@@ -2000,6 +2990,7 @@ private final class USBHTTPServer: @unchecked Sendable {
     }
 
     private func sendBytes(fd: Int32, status: Int, reason: String, contentType: String, data: Data, extraHeaders: [String: String] = [:]) {
+        if status >= 400 { NXDiagnostics.shared.event("phone_http_error", code: status) }
         var hdr = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(contentType)\r\nContent-Length: \(data.count)\r\nConnection: close\r\n"
         for (k, v) in extraHeaders {
             hdr += "\(k): \(v)\r\n"
@@ -2013,6 +3004,15 @@ private final class USBHTTPServer: @unchecked Sendable {
 
     /// The PIN from `X-NX-Pin`, `Authorization: Bearer <PIN>` or `Authorization: Basic` (any user name, the PIN as
     /// password). A `pin` in the link is ignored, so the PIN never ends up in browser history or logs.
+    /// Build 76 (NX076-09): whether the request's credential still holds, checked while it writes. A pairing
+    /// key (32 characters or more) stops holding when its trust is revoked or disconnected on this iPhone, so
+    /// a write in progress stops and its file isn't published; a PIN is checked when the request starts, as before.
+    static func credentialCheck(_ req: ParsedHTTPRequest) -> () -> Bool {
+        guard let supplied = suppliedPin(xNXPin: req.header("x-nx-pin"), authorization: req.header("authorization")),
+              supplied.count >= 32 else { return { true } }
+        return { TrustedPCKeys.shared.matches(supplied) }
+    }
+
     static func suppliedPin(xNXPin: String?, authorization: String?) -> String? {
         // The iPhone shows the PIN as "123 456", so spaces typed with it are ignored.
         func clean(_ raw: Substring) -> String? {
@@ -2149,6 +3149,26 @@ private final class USBOnceFlag: @unchecked Sendable {
 
 // MARK: - USB Bridge Service Singleton (Coordinates Both Directions + ScreenWakeLock)
 
+/// Build 75 (NX075-08): holds one screen wake token while a copy runs and none otherwise.
+@MainActor
+final class TransferWakeHolder {
+    private let lock: ScreenWakeLock
+    private var token: UUID?
+
+    init(lock: ScreenWakeLock) { self.lock = lock }
+
+    var isHolding: Bool { token != nil }
+
+    func update(active: Bool) {
+        if active, token == nil {
+            token = lock.acquire()
+        } else if !active, let held = token {
+            lock.release(held)
+            token = nil
+        }
+    }
+}
+
 @MainActor
 final class USBBridgeService: ObservableObject {
     static let shared = USBBridgeService()
@@ -2164,6 +3184,18 @@ final class USBBridgeService: ObservableObject {
     @Published private(set) var localProxyPort: UInt16 = 0
     @Published private(set) var connectedPeer: USBPeerInfo?
     @Published private(set) var standbyStreams = 0
+    /// Build 75 review (FIX-01): the running tunnel, readable off the main actor.
+    private final class TunnelBox: @unchecked Sendable {
+        let lock = NSLock()
+        var tunnel: USBReverseTunnel?
+    }
+    private nonisolated static let liveTunnel = TunnelBox()
+
+    /// True when the PC has at least one live connection waiting on the cable. Cheap, off the main actor.
+    nonisolated static func cableStandbyLive() -> Bool {
+        guard let tunnel = liveTunnel.lock.withLock({ liveTunnel.tunnel }) else { return false }
+        return tunnel.liveStandby() > 0
+    }
     @Published private(set) var lastError: String?
     @Published private(set) var lastActivity: Date?
     /// The NewExplorer Companion version on the PC at the other end of the cable, once known.
@@ -2172,7 +3204,19 @@ final class USBBridgeService: ObservableObject {
     @Published private(set) var peerCanSelfUpdate = false
     @Published private(set) var companionUpdateBusy = false
     @Published private(set) var companionUpdateMessage: String?
-    @Published private(set) var pcTransfer: USBPCTransferSnapshot?
+    @Published private(set) var pcTransfer: USBPCTransferSnapshot? {
+        // Build 75 (NX075-08): the screen stays awake only while the PC is copying to or from this iPhone.
+        didSet { transferWake.update(active: pcCopying) }
+    }
+    /// Build 79 (NX079-04): the saves of a PC that takes a Cancel from here, each with a bar of its own.
+    @Published private(set) var pcSaves: [USBPCSaves.Row] = [] {
+        didSet { transferWake.update(active: pcCopying) }
+    }
+    private let saves = USBPCSaves()
+    private var savesClock: Task<Void, Never>?
+    /// The PC copies to or from this iPhone right now. A paused save isn't that, though it is still open.
+    var pcCopying: Bool { pcTransfer?.active == true || pcSaves.contains(where: \.awake) }
+    private var reportOrder = USBPCReportOrder()
     private var pcTransferExpiry: Task<Void, Never>?
     /// The Wi-Fi link to the PC (to a trusted PC), while it runs.
     @Published private(set) var wifiLinkState: PhoneWiFiLinkState = .off
@@ -2181,10 +3225,62 @@ final class USBBridgeService: ObservableObject {
 
     private var httpServer: USBHTTPServer?
     private var reverseTunnel: USBReverseTunnel?
-    private var wakeToken: UUID?
+    private let transferWake: TransferWakeHolder
+    /// Build 75 (NX075-08): the app is in the background, so an idle Wi-Fi link stays paused.
+    private(set) var inBackground = false
     private var generation: UInt64 = 0
     private var httpGeneration: UInt64 = 0
     private var paneProvider: @MainActor () -> [USBPaneFolderSnapshot] = { [] }
+
+    /// Build 75 (NX075-08): tests pass their own wake lock, so the real screen is never touched.
+    init(wakeLock: ScreenWakeLock? = nil) {
+        transferWake = TransferWakeHolder(lock: wakeLock ?? .shared)
+    }
+
+    // MARK: Build 79 (NX079-04): Save to PC jobs that can be cancelled here
+
+    /// Cancel on a Save to PC. The PC hears it in the answer to its next report and says how it ended.
+    func cancelPCSave(_ job: String) {
+        guard saves.cancel(job) else { return }
+        NXDiagnostics.shared.event("pc_save_cancel", id: job)
+        showSaves()
+    }
+
+    /// Puts away the bar of a save that isn't heard of any more.
+    func hidePCSave(_ job: String) {
+        saves.hide(job)
+        showSaves()
+    }
+
+    /// The bars follow the reports, and once a second the time, since a report that doesn't come changes them too.
+    private func showSaves() {
+        let rows = saves.rows()
+        if rows != pcSaves { pcSaves = rows }
+        if rows.isEmpty {
+            savesClock?.cancel()
+            savesClock = nil
+        } else if savesClock == nil {
+            savesClock = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    guard !Task.isCancelled, let self else { return }
+                    self.showSaves()
+                }
+            }
+        }
+    }
+
+    private func forgetSaves() {
+        savesClock?.cancel()
+        savesClock = nil
+        saves.removeAll()
+        pcSaves = []
+    }
+
+    /// Build 75 (NX075-08): for tests, takes a PC copy's progress report as the local server would.
+    func receiveTransferStatusForTests(_ snapshot: USBPCTransferSnapshot?) {
+        pcTransfer = snapshot
+    }
 
     var formattedPin: String {
         guard pairingPin.count == 6 else { return pairingPin }
@@ -2203,7 +3299,7 @@ final class USBBridgeService: ObservableObject {
         let gen = httpGeneration
         let pin = Self.generateSixDigitPin()
 
-        let http = USBHTTPServer(pin: pin, paneProvider: { [weak self] in
+        let http = USBHTTPServer(pin: pin, phoneID: PhoneWiFiLinkIdentity.current().id, paneProvider: { [weak self] in
             self?.paneProvider() ?? []
         }, onActivity: { [weak self] in
             Task { @MainActor [weak self] in
@@ -2220,7 +3316,7 @@ final class USBBridgeService: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, self.httpGeneration == gen else { return }
                 // A late terminal report from the previous queue item must not replace a newer job.
-                if let current = self.pcTransfer, current.started > snapshot.started { return }
+                guard self.reportOrder.accept(snapshot) else { return }
                 self.pcTransfer = snapshot
                 self.pcTransferExpiry?.cancel()
                 self.pcTransferExpiry = Task { [weak self] in
@@ -2229,19 +3325,34 @@ final class USBBridgeService: ObservableObject {
                     self?.pcTransfer = nil
                 }
             }
+        }, onSaveReport: { [weak self, saves] snapshot in
+            let reply = saves.receive(snapshot)
+            if reply.settled != 0 { NXDiagnostics.shared.event("pc_save_cancel_end", id: snapshot.id, item: snapshot.saved, code: reply.settled) }
+            Task { @MainActor [weak self] in
+                guard let self, self.httpGeneration == gen else { return }
+                self.showSaves()
+            }
+            return reply
         })
         do {
-            try http.start(port: reqIPhone)
+            try http.start(port: reqIPhone) { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.httpGeneration == gen else { return }
+                    // Sample again on the main actor, even if callbacks arrived out of order.
+                    self.isServing = self.httpServer?.listening == true
+                }
+            }
         } catch {
             lastError = error.localizedDescription
             throw error
         }
         httpServer = http
+        isServing = http.listening
         pairingPin = pin
         pinRotatedAfterWrongTries = false
         iphonePort = http.port
-        // The screen stays awake while the PC can reach this iPhone, over the cable or Wi-Fi.
-        wakeToken = ScreenWakeLock.shared.acquire()
+        // Build 75 (NX075-08): no wake token here any more. An idle link lets the screen lock as usual;
+        // `pcTransfer` holds one only while a copy runs.
     }
 
     /// Stops the local server once neither the cable nor Wi-Fi needs it.
@@ -2250,15 +3361,14 @@ final class USBBridgeService: ObservableObject {
         httpGeneration &+= 1
         httpServer?.stop()
         httpServer = nil
-        if let token = wakeToken {
-            ScreenWakeLock.shared.release(token)
-            wakeToken = nil
-        }
+        isServing = false
         iphonePort = 0
         pinRotatedAfterWrongTries = false
         pcTransferExpiry?.cancel()
         pcTransferExpiry = nil
+        reportOrder = USBPCReportOrder()
         pcTransfer = nil
+        forgetSaves()
     }
 
     /// Starts USB Cable Mode: the local server plus the USB listener and tunnel to the PC Companion.
@@ -2271,7 +3381,12 @@ final class USBBridgeService: ObservableObject {
         let hadServer = httpServer != nil
         try ensureHTTPServer(port: reqIPhone)
 
-        let rev = USBReverseTunnel { [weak self] peer, count in
+        let rev = USBReverseTunnel(onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == gen else { return }
+                self.reverseReady = self.reverseTunnel?.listening == true
+            }
+        }) { [weak self] peer, count in
             Task { @MainActor [weak self] in
                 guard let self, self.generation == gen else { return }
                 let changed = self.connectedPeer != peer
@@ -2280,7 +3395,7 @@ final class USBBridgeService: ObservableObject {
                 if changed, peer != nil {
                     Task {
                         await self.refreshPeerCompanion()
-                        await self.sendTrustKeyOverUSB()
+                        await self.syncTrust()
                     }
                 }
             }
@@ -2294,6 +3409,8 @@ final class USBBridgeService: ObservableObject {
         }
 
         reverseTunnel = rev
+        reverseReady = rev.listening
+        Self.liveTunnel.lock.withLock { Self.liveTunnel.tunnel = rev }
         reversePort = rev.reversePort
         localProxyPort = rev.localProxyPort
         isRunning = true
@@ -2312,11 +3429,16 @@ final class USBBridgeService: ObservableObject {
         let candidates = wifiLinkCandidates
         let server = candidates.first { $0.id == settings.wifiLinkServerID } ?? candidates.first
         var target: PhoneWiFiLinkTarget?
-        if settings.wifiLink, let server, case let .token(token)? = SavedWebDAVServers.shared.auth(for: server) {
+        // B76-03: the link to the PC uses the saved Wi-Fi password, which the PC takes for the link.
+        if settings.wifiLink, let server, case let .token(token)? = SavedWebDAVServers.shared.savedAuth(for: server) {
             target = PhoneWiFiLinkTarget(server: server, token: token)
-            target?.trustKey = TrustedPCs.shared.key(for: server)
         }
-        if let current = wifiLink, current.target == target, httpServer != nil { return }
+        // B76-10: a link the PC held with Disconnect starts again once the PC's pairing is no longer paused.
+        if let current = wifiLink,
+           Self.keepsWiFiLink(sameTarget: current.target == target, serverRunning: httpServer != nil,
+                              heldByPC: current.isHeldByPC, pcPaused: server.flatMap { TrustedPCs.shared.record(for: $0) }?.pcPaused == true) {
+            return
+        }
         wifiLink?.stop()
         wifiLink = nil
         wifiLinkState = .off
@@ -2331,9 +3453,15 @@ final class USBBridgeService: ObservableObject {
             wifiLinkState = .failed(error.localizedDescription)
             return
         }
-        guard iphonePort > 0 else { return }
+        guard iphonePort > 0, let httpServer else { return }
         let gen = httpGeneration
-        let link = PhoneWiFiLink(target: target, identity: .current(), localPort: iphonePort) { [weak self] state in
+        let link = PhoneWiFiLink(target: target, identity: .current(), localPort: iphonePort, onPairing: { [weak self] hold in
+            // Build 76 (NX076-09): the PC turned the link away over this iPhone's pairing: ask it how it stands.
+            // B76-10: "paused" too, so this iPhone keeps the PC's Disconnect and sees its Connect later.
+            guard hold == "check" || hold == "paused" else { return }
+            Task { @MainActor [weak self] in await self?.syncTrust() }
+        }, canServe: { [weak httpServer] in httpServer?.listening == true },
+           onLocalFailure: { [weak httpServer] in httpServer?.checkListener() }) { [weak self] state in
             Task { @MainActor [weak self] in
                 guard let self, self.httpGeneration == gen, self.wifiLink?.target == target else { return }
                 self.wifiLinkState = state
@@ -2343,14 +3471,63 @@ final class USBBridgeService: ObservableObject {
         wifiLinkPCName = target.pcName
         wifiLinkState = .connecting
         link.start()
+        if inBackground && !pcCopying { link.pause() }
     }
+
+    /// Build 75 (NX075-08, F-14): in the background with nothing copying, the Wi-Fi link stops keeping
+    /// connections open to the PC, so iOS isn't asked to reconnect again and again.
+    func enterBackground(busy: Bool) {
+        inBackground = true
+        guard !busy, !pcCopying else { return }
+        wifiLink?.pause()
+    }
+
+    func enterForeground() {
+        let woke = inBackground
+        inBackground = false
+        httpServer?.checkListener()
+        reverseTunnel?.checkListeners()
+        wifiLink?.resume(refreshIdle: woke)
+    }
+
+    /// Exercise the real probe and its published transitions without opening a LAN connection.
+    func simulateStaleListenerForTests() {
+        wifiLinkState = .ready(1)
+        httpServer?.checkListener(expected: "obsolete")
+    }
+
+    /// Build 75 (NX075-08): for tests, the number of wake tokens this service holds.
+    var holdsWakeToken: Bool { transferWake.isHolding }
 
     /// Build 58: when a trusted PC is saved, the link to it starts by itself (app start, back to
     /// the app, trust turned on), only while this iPhone is on Wi-Fi. A PC that isn't trusted
     /// still needs the link started by hand.
+    /// Build 76 (NX076-09): "trusted" means approved on both sides and not disconnected here. Each time,
+    /// the pairings are first settled with their PCs (an approval, a revocation from either side).
+    /// Build 76 review (B76-10): the link starts only after that settling has finished, so a PC that revoked
+    /// this iPhone while it was away gets no file traffic with the old key. A PC that can't be reached is
+    /// given up on after a few seconds (`trustSession`).
     func startTrustedLinkIfPossible(settings given: USBSettings? = nil) {
+        Task {
+            await Self.afterTrustSync(sync: { await self.syncTrust() }, start: { self.startTrustedLink(settings: given) })
+        }
+    }
+
+    /// B76-10: the order used above, kept apart so a test can check it: settle the pairings, then start.
+    static func afterTrustSync(sync: @MainActor () async -> Void, start: @MainActor () -> Void) async {
+        await sync()
+        start()
+    }
+
+    /// B76-10: whether the running Wi-Fi link can stay as it is. A link held by the PC's Disconnect is
+    /// replaced once this iPhone has seen the PC say Connect (the pairing is no longer paused).
+    nonisolated static func keepsWiFiLink(sameTarget: Bool, serverRunning: Bool, heldByPC: Bool, pcPaused: Bool) -> Bool {
+        guard sameTarget, serverRunning else { return false }
+        return !heldByPC || pcPaused
+    }
+
+    private func startTrustedLink(settings given: USBSettings? = nil) {
         let settings = given ?? .shared
-        TrustedPCs.shared.migrateOnce(SavedWebDAVServers.shared.all)
         guard WiFiStatus.shared.isOnWiFi,
               let server = TrustedPCs.shared.preferredServer(in: wifiLinkCandidates, lastUsedID: settings.wifiLinkServerID)
         else { return }
@@ -2362,8 +3539,8 @@ final class USBBridgeService: ObservableObject {
     /// The Wi-Fi link is running (the switch is on and a PC is chosen).
     var wifiLinkActive: Bool { wifiLink != nil }
 
-    /// The Wi-Fi link is connected to the PC.
-    var wifiLinkReady: Bool {
+    // Outbound WebDAV does not use this iPhone's HTTP listener.
+    var wifiOutboundReady: Bool {
         if case .ready = wifiLinkState { return true }
         return false
     }
@@ -2372,13 +3549,22 @@ final class USBBridgeService: ObservableObject {
     var pcLinkIsWiFiOnly: Bool { connectedPeer == nil && wifiLinkActive }
 
     /// The PC can reach this iPhone (over the cable, Wi-Fi or both), so the pairing PIN matters.
-    var isServing: Bool { httpServer != nil }
+    @Published private(set) var isServing = false
+    @Published private(set) var reverseReady = false
+    var inboundWiFiState: PhoneWiFiLinkState {
+        wifiOutboundReady && !isServing ? .connecting : wifiLinkState
+    }
+    var wifiLinkReady: Bool { wifiOutboundReady && isServing }
+    var usbOutboundReady: Bool { connectedPeer != nil && reverseReady }
+    var usbLinkReady: Bool { usbOutboundReady && isServing }
 
     /// Stops USB Cable Mode. The Wi-Fi link keeps running if its switch is on.
     func stop() {
         generation &+= 1
+        Self.liveTunnel.lock.withLock { Self.liveTunnel.tunnel = nil }
         reverseTunnel?.stop()
         reverseTunnel = nil
+        reverseReady = false
         isRunning = false
         reversePort = 0
         localProxyPort = 0
@@ -2408,46 +3594,188 @@ final class USBBridgeService: ObservableObject {
     }
 
     /// Opens a full Fast Companion WebDAVSession routed directly over the Reverse USB Tunnel!
-    func makeUSBWebDAVSession() async throws -> WebDAVSession {
+    /// Build 76 review (B76-03): with this iPhone's own grant or the cable session; `pairing` uses the
+    /// PC's shared password, which the PC takes for pairing calls.
+    func makeUSBWebDAVSession(pairing: Bool = false) async throws -> WebDAVSession {
         guard isRunning, localProxyPort > 0 else {
             throw ExplorerError("Start USB Cable Mode first.")
         }
-        guard let peer = connectedPeer else {
+        guard reverseReady, let peer = connectedPeer else {
             throw ExplorerError("Waiting for NewExplorer Companion on your Windows PC over USB.")
         }
         return try await WebDAVSession.connect(
             url: "http://127.0.0.1:\(localProxyPort)",
-            auth: .token(peer.token),
+            auth: .token(pairing ? peer.token : peer.shareToken),
             displayName: "\(peer.pcName) (USB)"
         )
     }
 
+    /// Build 75 (B74-7): a session to the PC the Wi-Fi link goes to, so a diagnostics report shared with
+    /// no PC pane open and no cable still holds the PC's sanitized log. Same pinned certificate as the link.
+    func makeWiFiLinkWebDAVSession() async throws -> WebDAVSession {
+        guard wifiOutboundReady else { throw ExplorerError("The Wi-Fi link to the PC is not connected.") }
+        let candidates = wifiLinkCandidates
+        guard let server = candidates.first(where: { $0.id == USBSettings.shared.wifiLinkServerID }) ?? candidates.first,
+              let auth = SavedWebDAVServers.shared.auth(for: server) else {
+            throw ExplorerError("The PC for the Wi-Fi link is not saved on this iPhone.")
+        }
+        return try await WebDAVSession.connect(url: server.urlString, auth: auth,
+                                               pinnedCertSHA256: server.pinnedCertSHA256, displayName: server.title)
+    }
+
     /// Asks the PC Companion at the other end of the cable for its version.
     func refreshPeerCompanion() async {
-        guard connectedPeer != nil else { return }
+        guard usbOutboundReady else { return }
         guard let session = try? await makeUSBWebDAVSession() else { return }
         peerCompanionVersion = session.capabilities.companionVersion
         peerCanSelfUpdate = session.capabilities.supportsSelfUpdate
         session.disconnect()
     }
 
-    /// Build 58: a trusted PC on the cable gets this iPhone's key, so its dashboard needs no PIN.
-    /// The PC is matched by name (the saved PC's title holds the PC's name), or it's the only trusted PC.
-    func sendTrustKeyOverUSB() async {
-        guard let peer = connectedPeer else { return }
-        TrustedPCs.shared.migrateOnce(SavedWebDAVServers.shared.all)
-        let trusted = wifiLinkCandidates.filter { TrustedPCs.shared.isTrusted($0) }
-        let name = peer.pcName.lowercased()
-        let match = trusted.first { $0.title.lowercased().contains(name) || name.contains($0.title.lowercased()) }
-            ?? (trusted.count == 1 ? trusted.first : nil)
-        guard let server = match, let key = TrustedPCs.shared.key(for: server),
-              let session = try? await makeUSBWebDAVSession() else { return }
-        defer { session.disconnect() }
-        do {
-            try await session.sendPhoneKey(key, identity: .current())
-        } catch {
-            NSLog("NewExplorer: couldn't hand the trust key to \(peer.pcName) over USB: \(error.localizedDescription)")
+    // MARK: Build 76 (NX076-09): two-sided trust
+
+    /// B76-10: the pairing sync that is running, if any.
+    private var trustSyncTask: Task<Void, Never>?
+
+    /// A connection to the PC with this certificate, for its pairing: over the cable when that PC is on
+    /// it, else over Wi-Fi with its saved token and certificate. Nil when it can't be reached now.
+    func trustSession(for fingerprint: String) async -> WebDAVSession? {
+        // B76-03: pairing calls use the PC's shared password, which works even when a grant was revoked.
+        if usbOutboundReady, let usb = await Self.connectWithin(Self.trustConnectSeconds, { try await self.makeUSBWebDAVSession(pairing: true) }) {
+            if CompanionPeer.same(usb.capabilities.peerID, pinned: fingerprint) { return usb }
+            usb.disconnect()
         }
+        guard WiFiStatus.shared.isOnWiFi,
+              let server = wifiLinkCandidates.first(where: { TrustedPCs.fingerprint(of: $0) == fingerprint }),
+              let auth = SavedWebDAVServers.shared.savedAuth(for: server) else { return nil }
+        // B76-10: a PC that is off or away is given up on after a few seconds, so the link waits no longer.
+        guard let session = await Self.connectWithin(Self.trustConnectSeconds, {
+            try await WebDAVSession.connect(url: server.urlString, auth: auth,
+                                            pinnedCertSHA256: server.pinnedCertSHA256, displayName: server.title)
+        }) else { return nil }
+        guard CompanionPeer.same(session.capabilities.peerID, pinned: fingerprint) else {
+            session.disconnect()
+            return nil
+        }
+        return session
+    }
+
+    /// Settles each open pairing with its PC: an approval there, a revocation from either side, a request
+    /// the PC lost. Runs when the cable connects, when NewExplorer opens or comes back, when PC Connection
+    /// opens and when the PC turns the Wi-Fi link away; never during a transfer's pieces. A PC that can't be
+    /// reached is left as it is: a revocation here already holds on this iPhone.
+    func syncTrust() async {
+        // B76-10: a caller that comes while a sync runs waits for it, so whatever starts after `syncTrust()`
+        // starts after the pairings were settled.
+        if let running = trustSyncTask {
+            await running.value
+            return
+        }
+        let task = Task { await self.runTrustSync() }
+        trustSyncTask = task
+        await task.value
+        trustSyncTask = nil
+    }
+
+    /// B76-10: how long a pairing check waits for the PC to answer before leaving the pairing as it is.
+    static let trustConnectSeconds: UInt64 = 5
+
+    /// B76-10: the session `make` opens, or nil when it fails or takes longer than `seconds`.
+    static func connectWithin(_ seconds: UInt64, _ make: @escaping @MainActor () async throws -> WebDAVSession) async -> WebDAVSession? {
+        let work = Task { try await make() }
+        let timer = Task {
+            try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+            work.cancel()
+        }
+        defer { timer.cancel() }
+        return try? await work.value
+    }
+
+    private func runTrustSync() async {
+        var changed = false
+        for record in TrustedPCs.shared.needsSync {
+            guard let session = await trustSession(for: record.fingerprint) else { continue }
+            if await settleTrust(record.fingerprint, with: session) { changed = true }
+            session.disconnect()
+        }
+        if changed { trustChanged() }
+    }
+
+    private func settleTrust(_ fingerprint: String, with session: WebDAVSession) async -> Bool {
+        let trust = TrustedPCs.shared
+        guard session.capabilities.supportsPairing, let record = trust.records[fingerprint],
+              let cred = trust.credentials(for: fingerprint) else { return false }
+        do {
+            var answer: PairingAnswer
+            switch record.state {
+            case .revokedHere:
+                answer = try await session.revokePairing(pairingID: cred.pairingID, key: cred.key)
+            case .pending:
+                answer = try await session.pairingStatus(pairingID: cred.pairingID, key: cred.key)
+                if answer.state == .unknown {
+                    // The PC lost the request (it keeps only a few): ask again. It still needs Approve there.
+                    answer = try await session.offerPairing(pairingID: cred.pairingID, key: cred.key, identity: .current())
+                }
+            case .trusted:
+                answer = try await session.pairingStatus(pairingID: cred.pairingID, key: cred.key)
+            case .legacy, .revoked, .declined:
+                return false
+            }
+            return trust.apply(answer, fingerprint: fingerprint, pairingID: cred.pairingID)
+        } catch {
+            return false
+        }
+    }
+
+    /// "Trust this PC": a new pairing, sent to the PC, where it waits for Approve next to the same code.
+    func requestTrust(_ server: SavedWebDAVServer) async throws {
+        guard let fingerprint = TrustedPCs.fingerprint(of: server) else {
+            throw ExplorerError("Add this PC again with its QR code to trust it.")
+        }
+        guard let session = await trustSession(for: fingerprint) else {
+            throw ExplorerError("\(server.title) can't be reached now. Connect the cable, or join the same Wi-Fi as the PC, and open NewExplorer Companion there.")
+        }
+        defer { session.disconnect() }
+        guard session.capabilities.supportsPairing else {
+            throw ExplorerError("Update NewExplorer Companion on \(server.title) to 2.0.76 or later to trust it.")
+        }
+        guard let record = TrustedPCs.shared.beginPairing(for: server),
+              let cred = TrustedPCs.shared.credentials(for: fingerprint) else {
+            throw ExplorerError("This iPhone couldn't keep the pairing key. Try again.")
+        }
+        // If the answer is lost, the request stays pending here and is sent again on the next sync.
+        let answer = try await session.offerPairing(pairingID: record.pairingID, key: cred.key, identity: .current())
+        if answer.state == .outdated {
+            throw ExplorerError("Update NewExplorer Companion on \(server.title) to 2.0.76 or later to trust it.")
+        }
+        if TrustedPCs.shared.apply(answer, fingerprint: fingerprint, pairingID: record.pairingID) { trustChanged() }
+    }
+
+    /// "Revoke trust" here: nothing more is accepted from the PC at once, its Wi-Fi link stops and doesn't
+    /// start by itself, and the PC is told now if it can be reached, else on the next sync.
+    func revokeTrust(_ server: SavedWebDAVServer) {
+        TrustedPCs.shared.revoke(server)
+        trustChanged()
+        Task { await syncTrust() }
+    }
+
+    /// "Disconnect" (true) or "Connect" (false) here, for a trusted PC.
+    func setTrustDisconnected(_ on: Bool, for server: SavedWebDAVServer) {
+        TrustedPCs.shared.setDisconnected(on, for: server)
+        trustChanged()
+    }
+
+    /// After a pairing changed: the Wi-Fi link to a PC revoked on either side, declined, or disconnected
+    /// here stops (also one started by hand), and the link to a trusted PC starts by itself.
+    private func trustChanged() {
+        let settings = USBSettings.shared
+        if settings.wifiLink, let server = wifiLinkCandidates.first(where: { $0.id == settings.wifiLinkServerID }),
+           let record = TrustedPCs.shared.record(for: server),
+           ([.revokedHere, .revoked, .declined] as [PCTrustState]).contains(record.state) || (record.state == .trusted && record.disconnected) {
+            settings.wifiLink = false
+            refreshWiFiLink(settings: settings)
+        }
+        startTrustedLink(settings: settings)
     }
 
     /// The Companion in this app is newer than the one on the PC.
@@ -2503,6 +3831,69 @@ final class USBBridgeService: ObservableObject {
     }
 }
 
+/// Build 75 (NX075-05): the routes a transfer may move to. The cable when NewExplorer Companion is on it,
+/// and Wi-Fi only to a saved PC that is trusted, whose pinned certificate is the PC's peer id and that has a
+/// Companion key. The router still checks each one before it is used.
+struct USBCompanionRouteSource: CompanionRouteSource {
+    /// Build 75 review (FIX-01): the PC has a live connection waiting on the cable. Without one the cable
+    /// is not tried at all, so a pulled cable costs nothing instead of an 8-second wait per look.
+    var cableStandbyLive: @Sendable () -> Bool = { USBBridgeService.cableStandbyLive() }
+
+    func session(_ link: CompanionLink, peerID: String) async -> WebDAVSession? {
+        switch link {
+        case .usb:
+            guard cableStandbyLive() else { return nil }
+            return try? await USBBridgeService.shared.makeUSBWebDAVSession()
+        case .wifi:
+            let found: (SavedWebDAVServer, WebDAVAuth)? = await MainActor.run {
+                guard let server = Self.trustedServer(peerID: peerID),
+                      let auth = SavedWebDAVServers.shared.auth(for: server) else { return nil }
+                return (server, auth)
+            }
+            guard let found else { return nil }
+            return try? await WebDAVSession.connect(url: found.0.urlString, auth: found.1,
+                                                    pinnedCertSHA256: found.0.pinnedCertSHA256, displayName: found.0.title)
+        }
+    }
+
+    func trustedOverWiFi(_ session: WebDAVSession) async -> Bool {
+        guard let peer = session.capabilities.peerID,
+              CompanionPeer.same(peer, pinned: session.pinnedCertSHA256) else { return false }
+        return await MainActor.run { Self.trustedServer(peerID: peer) != nil }
+    }
+
+    /// Build 76 (NX076-09): a PC trusted on both sides, or trusted by an earlier version and not revoked,
+    /// keeps Build 75's route switching. A revoked or declined PC never gets a transfer moved to Wi-Fi.
+    @MainActor
+    private static func trustedServer(peerID: String) -> SavedWebDAVServer? {
+        SavedWebDAVServers.shared.all.first {
+            $0.authKind == .token && CompanionPeer.same(peerID, pinned: $0.pinnedCertSHA256)
+                && TrustedPCs.shared.allowsRoute($0)
+        }
+    }
+}
+
+/// Build 76 review (B76-11): checks, once per MiB sent, whether the credential a download started with still
+/// holds. A PIN always holds (it is checked when the request starts); a PC's pairing key stops holding when
+/// this iPhone revokes or disconnects that PC, and the download ends there.
+struct NXAccessWatch {
+    static let every = 1 << 20
+    private let allowed: () -> Bool
+    private var since = 0
+
+    init(_ allowed: @escaping () -> Bool) {
+        self.allowed = allowed
+    }
+
+    /// True when the download must stop: `n` more bytes are ready and the credential no longer holds.
+    mutating func ended(after n: Int) -> Bool {
+        since += n
+        guard since >= Self.every else { return false }
+        since = 0
+        return !allowed()
+    }
+}
+
 /// The top line of the USB Cable Mode sheet: says whether the cable, Wi-Fi or neither is on.
 enum USBBridgeStatusText {
     static func headline(usbPeer: String?, usbOn: Bool, wifiOn: Bool, wifiReady: Bool, wifiPC: String?) -> String {
@@ -2527,15 +3918,52 @@ enum USBBridgeStatusText {
         return icon(usbConnected: usbConnected, wifiReady: wifiReady)
     }
 
-    /// A plug until the PC is connected: a cable over USB, Wi-Fi over Wi-Fi.
+    /// The broken chain until the PC is connected: a cable over USB, Wi-Fi over Wi-Fi.
+    /// Build 76: no plug anywhere (Amine). Names starting with "conn-" are asset-catalog images, the rest SF Symbols.
     static func icon(usbConnected: Bool, wifiReady: Bool) -> String {
         if usbConnected { return "cable.connector.horizontal" }
         if wifiReady { return "wifi" }
-        return "powerplug"
+        return ConnectionIndicator.Glyph.off.asset
     }
 }
 
 // MARK: - USB Cable Mode Sheet UI
+
+/// Build 76 (NX076-09): what PC Connection says about this iPhone's trust in one PC.
+enum PCTrustCaption {
+    static func text(record: PCTrustRecord?, pcName: String, onWiFi: Bool, linkPC: Bool, linkState: PhoneWiFiLinkState) -> String {
+        guard let record else { return "Not trusted: this PC can browse the iPhone only with the PIN." }
+        switch record.state {
+        case .pending:
+            return "Check that NewExplorer Companion on \(pcName) shows this code, then approve it there. Waiting for the PC."
+        case .legacy:
+            return "Trusted by an earlier version · awaiting confirmation. Trust now needs both sides: choose Trust this PC, then approve it on the PC."
+        case .revokedHere:
+            if record.cancelledRequest {
+                return "Request cancelled here. The PC is told when it can be reached. Trust this PC asks again."
+            }
+            return "Revoked here · confirmation pending. The PC is told when it can be reached; nothing is accepted from it meanwhile."
+        case .revoked:
+            if record.cancelledRequest { return "Request cancelled. Trust this PC asks again." }
+            return record.revokedBy == "pc" ? "Revoked on the PC. Trust this PC asks again." : "Revoked here. Trust this PC asks again."
+        case .declined:
+            return "The PC declined. Trust this PC asks again."
+        case .trusted:
+            if record.disconnected { return "Disconnected here. The PC needs the PIN until you choose Connect." }
+            if record.pcPaused { return "Disconnected on the PC. Choose Connect for this iPhone in NewExplorer Companion." }
+            guard onWiFi else { return WiFiStatus.notOnWiFiMessage }
+            guard linkPC else { return "Trusted on both sides. Connects over Wi-Fi when NewExplorer opens." }
+            switch linkState {
+            case .off, .connecting:
+                return "Connecting over Wi-Fi…"
+            case .ready:
+                return "Connected over Wi-Fi. The PC can browse this iPhone with no PIN."
+            case let .failed(message):
+                return message
+            }
+        }
+    }
+}
 
 struct USBModeSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -2552,6 +3980,10 @@ struct USBModeSheet: View {
     @State private var scanningPC = false
     @State private var scannedPC: CompanionPairingCode?
     @State private var pairingPC = false
+    /// Build 76 (NX076-09): the PC whose "Trust this PC" request is being sent.
+    @State private var askingTrust: String?
+    /// Build 76 (NX076-09): the PC waiting for the one Revoke trust confirmation.
+    @State private var revokeTarget: SavedWebDAVServer?
 
     var body: some View {
         NavigationStack {
@@ -2560,9 +3992,19 @@ struct USBModeSheet: View {
                 Group {
                 Section("Status") {
                     HStack(spacing: 12) {
-                        Image(systemName: statusIcon)
-                            .font(.title2)
-                            .foregroundStyle(statusColor)
+                        Group {
+                            if statusIcon.hasPrefix("conn-") {
+                                Image(statusIcon)
+                                    .renderingMode(.template)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: 28, height: 28)
+                            } else {
+                                Image(systemName: statusIcon)
+                                    .font(.title2)
+                            }
+                        }
+                        .foregroundStyle(statusColor)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(statusHeadline)
                                 .font(.headline)
@@ -2589,8 +4031,11 @@ struct USBModeSheet: View {
                     }
                 }
 
-                if let snapshot = bridge.pcTransfer {
-                    Section("PC transfer") { USBPCTransferBar(snapshot: snapshot) }
+                if bridge.pcTransfer != nil || !bridge.pcSaves.isEmpty {
+                    Section("PC transfer") {
+                        if let snapshot = bridge.pcTransfer { USBPCTransferBar(snapshot: snapshot) }
+                        ForEach(bridge.pcSaves) { USBPCTransferBar(snapshot: $0.snapshot, save: $0) }
+                    }
                 }
                 if bridge.isServing {
                     Section("PIN for other PC apps") {
@@ -2637,7 +4082,7 @@ struct USBModeSheet: View {
                 }
                 if bridge.isRunning {
                     Section("Browse the PC on this iPhone") {
-                        if let peer = bridge.connectedPeer {
+                        if bridge.usbOutboundReady, let peer = bridge.connectedPeer {
                             HStack {
                                 Label("\(peer.pcName) ready over USB", systemImage: "laptopcomputer")
                                     .foregroundStyle(.green)
@@ -2741,11 +4186,25 @@ struct USBModeSheet: View {
             .sheet(isPresented: $scanningPC, onDismiss: pairScannedPC) {
                 CompanionQRScanSheet { code in scannedPC = code }
             }
+            // Build 76 (NX076-09): opening PC Connection settles each pairing with its PC.
+            .task { await bridge.syncTrust() }
+            .confirmationDialog(revokeTarget.map { "Revoke trust for \($0.title)?" } ?? "Revoke trust?",
+                                isPresented: Binding(get: { revokeTarget != nil }, set: { if !$0 { revokeTarget = nil } }),
+                                titleVisibility: .visible, presenting: revokeTarget) { server in
+                Button("Revoke trust", role: .destructive) {
+                    bridge.revokeTrust(server)
+                    revokeTarget = nil
+                }
+                .accessibilityIdentifier("pc-trust-revoke-confirm")
+                Button("Cancel", role: .cancel) { revokeTarget = nil }
+            } message: { server in
+                Text(revokeMessage(for: server))
+            }
         }
         .presentationBackground(Seaglass.glass(reduceTransparency))
     }
 
-    /// Saves the PC from its QR code, then starts the Wi-Fi link to it.
+    /// Saves the PC from its QR code. Build 76 (NX076-09): that alone doesn't trust it.
     private func pairScannedPC() {
         guard let code = scannedPC else { return }
         scannedPC = nil
@@ -2754,40 +4213,31 @@ struct USBModeSheet: View {
         Task {
             defer { pairingPC = false }
             do {
-                // Pairing trusts the PC and starts the Wi-Fi link to it (build 58).
                 _ = try await CompanionPairing.pair(code)
-                await bridge.sendTrustKeyOverUSB()
             } catch {
                 errorMessage = error.localizedDescription
             }
         }
     }
 
-    /// Build 58: one row per saved PC with "Trust this PC". The Wi-Fi link runs to a trusted PC by
-    /// itself while this iPhone is on Wi-Fi; there is no separate Wi-Fi switch or PIN for it.
+    /// Build 58: one row per saved PC. Build 76 (NX076-09): each row says how this iPhone's trust in the PC
+    /// stands, with what can be done: Trust this PC (the PC approves it next to the same code), Disconnect or
+    /// Connect, Revoke trust (one confirmation), and Forget once it is no longer trusted.
     @ViewBuilder
     private var wifiLinkRows: some View {
         let candidates = bridge.wifiLinkCandidates
         ForEach(candidates) { server in
-            Toggle(isOn: Binding(
-                get: { trusted.isTrusted(server) },
-                set: { setTrust($0, for: server) }
-            )) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Trust \(server.title)")
-                    Text(trustCaption(for: server))
-                        .font(.footnote)
-                        .foregroundStyle(linkFailed(for: server) ? .orange : .secondary)
-                        .accessibilityIdentifier("usb-wifi-link-status")
+            trustRow(server)
+                .swipeActions {
+                    if canForget(server) {
+                        Button("Forget", role: .destructive) { forget(server) }
+                    }
                 }
-            }
-            .accessibilityIdentifier("pc-trust-toggle")
-            .swipeActions {
-                Button("Forget", role: .destructive) { forget(server) }
-            }
-            .contextMenu {
-                Button("Forget this PC", systemImage: "trash", role: .destructive) { forget(server) }
-            }
+                .contextMenu {
+                    if canForget(server) {
+                        Button("Forget this PC", systemImage: "trash", role: .destructive) { forget(server) }
+                    }
+                }
         }
         .onChange(of: savedServers.all) { _, _ in
             bridge.refreshWiFiLink()
@@ -2805,31 +4255,108 @@ struct USBModeSheet: View {
         .accessibilityIdentifier("usb-wifi-link-scan")
         Text(candidates.isEmpty
              ? "Open NewExplorer Companion on the PC and scan the QR code on its Home page."
-             : "A trusted PC reaches this iPhone over Wi-Fi with no PIN, through an encrypted connection this iPhone makes to it. It starts by itself when NewExplorer opens on the same Wi-Fi. Keep NewExplorer open.")
+             : "A trusted PC reaches this iPhone with no PIN, over the cable or through an encrypted Wi-Fi connection this iPhone makes to it. Trust needs both sides: ask here, then approve on the PC when it shows the same code. Keep NewExplorer open. This iPhone's ID: \(NXShortID.of(PhoneWiFiLinkIdentity.current().id)), which the PC shows beside this iPhone's name when two iPhones have the same name.")
             .font(.footnote)
             .foregroundStyle(.secondary)
     }
 
-    private func setTrust(_ on: Bool, for server: SavedWebDAVServer) {
-        trusted.setTrusted(on, for: server)
-        if on {
-            settings.wifiLinkServerID = server.id
-            bridge.startTrustedLinkIfPossible()
-            Task { await bridge.sendTrustKeyOverUSB() }
-        } else {
-            if let next = trusted.preferredServer(in: bridge.wifiLinkCandidates, lastUsedID: settings.wifiLinkServerID) {
-                settings.wifiLinkServerID = next.id
-                bridge.startTrustedLinkIfPossible()
-            } else {
-                settings.wifiLink = false
-                bridge.refreshWiFiLink()
+    @ViewBuilder
+    private func trustRow(_ server: SavedWebDAVServer) -> some View {
+        let record = trusted.record(for: server)
+        // Build 76 review (B76-17): two PCs with the same name each show their ID, which the PC shows in
+        // Settings → Connections.
+        let tag = NXShortID.tag(name: server.title, id: TrustedPCs.fingerprint(of: server) ?? "",
+                                names: bridge.wifiLinkCandidates.map(\.title))
+        VStack(alignment: .leading, spacing: 6) {
+            Text(tag.map { "\(server.title) · \($0)" } ?? server.title)
+            Text(trustCaption(for: server))
+                .font(.footnote)
+                .foregroundStyle(linkFailed(for: server) || record?.pcPaused == true ? .orange : .secondary)
+                .accessibilityIdentifier("usb-wifi-link-status")
+            if let code = trusted.code(for: server) {
+                Text("\(code.prefix(3)) \(code.suffix(3))")
+                    .font(.system(.title2, design: .monospaced).weight(.semibold))
+                    .accessibilityLabel("Pairing code \(code.map(String.init).joined(separator: " "))")
+                    .accessibilityIdentifier("pc-trust-code")
+            }
+            HStack(spacing: 18) {
+                switch record?.state {
+                case .trusted?:
+                    Button(record?.disconnected == true ? "Connect" : "Disconnect") {
+                        bridge.setTrustDisconnected(record?.disconnected != true, for: server)
+                    }
+                        .accessibilityIdentifier("pc-trust-disconnect")
+                    Button("Revoke trust", role: .destructive) { revokeTarget = server }
+                        .accessibilityIdentifier("pc-trust-revoke")
+                case .pending?:
+                    Button("Check again") { Task { await bridge.syncTrust() } }
+                        .accessibilityIdentifier("pc-trust-check")
+                    Button("Cancel request", role: .destructive) { bridge.revokeTrust(server) }
+                        .accessibilityIdentifier("pc-trust-cancel")
+                case .revokedHere? where record?.cancelledRequest != true:
+                    Button("Forget", role: .destructive) { forget(server) }
+                        .accessibilityIdentifier("pc-trust-forget")
+                default:
+                    Button {
+                        ask(server)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text("Trust this PC")
+                            if askingTrust == server.id { ProgressView() }
+                        }
+                    }
+                    .disabled(askingTrust != nil)
+                    .accessibilityIdentifier("pc-trust-ask")
+                    if record != nil {
+                        Button("Forget", role: .destructive) { forget(server) }
+                            .accessibilityIdentifier("pc-trust-forget")
+                    }
+                }
+            }
+            .buttonStyle(.borderless)
+            .font(.subheadline)
+        }
+        .padding(.vertical, 4)
+        .accessibilityIdentifier("pc-trust-row")
+    }
+
+    private func ask(_ server: SavedWebDAVServer) {
+        errorMessage = nil
+        askingTrust = server.id
+        Task {
+            defer { askingTrust = nil }
+            do {
+                try await bridge.requestTrust(server)
+            } catch {
+                errorMessage = error.localizedDescription
             }
         }
     }
 
+    /// No longer trusted (or never): the saved PC and its entry can go.
+    private func canForget(_ server: SavedWebDAVServer) -> Bool {
+        guard let state = trusted.record(for: server)?.state else { return true }
+        return state != .trusted && state != .pending
+    }
+
     private func forget(_ server: SavedWebDAVServer) {
-        setTrust(false, for: server)
+        guard canForget(server) else { return }
+        trusted.forget(server)
+        if settings.wifiLinkServerID == server.id, settings.wifiLink {
+            settings.wifiLink = false
+            bridge.refreshWiFiLink()
+        }
         savedServers.forget(server)
+    }
+
+    private func revokeMessage(for server: SavedWebDAVServer) -> String {
+        let name = server.title
+        var text = "\(name) can no longer reach this iPhone without the PIN, and the Wi-Fi link to it stops. The PC is told as soon as it can be reached."
+        if bridge.holdsWakeToken {
+            text += " A transfer is running now: if the PC is copying to or from this iPhone, it stops."
+        }
+        text += " The PC's shared folder stays saved here until you forget the PC."
+        return text
     }
 
     private func isLinkPC(_ server: SavedWebDAVServer) -> Bool {
@@ -2841,19 +4368,8 @@ struct USBModeSheet: View {
     }
 
     private func trustCaption(for server: SavedWebDAVServer) -> String {
-        guard trusted.isTrusted(server) else {
-            return "Not trusted: this PC can browse the iPhone only with the cable and the PIN."
-        }
-        guard WiFiStatus.shared.isOnWiFi else { return WiFiStatus.notOnWiFiMessage }
-        guard isLinkPC(server) else { return "Trusted. Connects over Wi-Fi when NewExplorer opens." }
-        switch bridge.wifiLinkState {
-        case .off, .connecting:
-            return "Connecting over Wi-Fi…"
-        case .ready:
-            return "Connected over Wi-Fi. The PC can browse this iPhone with no PIN."
-        case let .failed(message):
-            return message
-        }
+        PCTrustCaption.text(record: trusted.record(for: server), pcName: server.title,
+                            onWiFi: WiFiStatus.shared.isOnWiFi, linkPC: isLinkPC(server), linkState: bridge.inboundWiFiState)
     }
 
     private var wifiLinkFailed: Bool {
@@ -2864,7 +4380,7 @@ struct USBModeSheet: View {
     private var wifiReady: Bool { bridge.wifiLinkReady }
 
     private var statusHeadline: String {
-        USBBridgeStatusText.headline(usbPeer: bridge.connectedPeer?.pcName,
+        USBBridgeStatusText.headline(usbPeer: bridge.usbLinkReady ? bridge.connectedPeer?.pcName : nil,
                                      usbOn: bridge.isRunning,
                                      wifiOn: bridge.wifiLinkActive,
                                      wifiReady: wifiReady,
@@ -2872,21 +4388,25 @@ struct USBModeSheet: View {
     }
 
     private var statusSubtitle: String {
-        if bridge.connectedPeer != nil {
-            return "Wired USB-C active · Wi-Fi not required · Screen stays awake"
+        if (bridge.isRunning && (!bridge.isServing || !bridge.reverseReady)) ||
+            (bridge.wifiLinkActive && !bridge.isServing) {
+            return "Reconnecting to Companion…"
+        }
+        if bridge.usbLinkReady {
+            return "Wired USB-C active · Wi-Fi not required · Screen stays awake while copying"
         }
         if bridge.isRunning {
-            return "Listening on USB (loopback only) · Screen stays awake while active"
+            return "Listening on USB (loopback only) · Screen stays awake while copying"
         }
         if bridge.wifiLinkActive {
-            return "Wi-Fi only · USB is off · Screen stays awake while connected"
+            return "Wi-Fi only · USB is off · Screen stays awake while copying"
         }
         return "Connect your iPhone and Windows PC with a USB-C cable."
     }
 
-    private var statusIcon: String { USBBridgeStatusText.icon(usbConnected: bridge.connectedPeer != nil, wifiReady: wifiReady) }
+    private var statusIcon: String { USBBridgeStatusText.icon(usbConnected: bridge.usbLinkReady, wifiReady: wifiReady) }
 
-    private var statusColor: Color { bridge.connectedPeer != nil || wifiReady ? .green : .secondary }
+    private var statusColor: Color { bridge.usbLinkReady || wifiReady ? .green : .secondary }
 
     private func startBridge() {
         errorMessage = nil

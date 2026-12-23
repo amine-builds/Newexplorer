@@ -14,7 +14,7 @@
 <div class="toast" id="toast" role="status"><i></i><span></span></div>
 <div class="scrim" id="scrim" hidden><div class="dlg" role="dialog" aria-modal="true" aria-labelledby="dlgT"><h3 id="dlgT"></h3><p id="dlgP"></p><div class="acts"><button class="btn gray" id="dlgNo" style="height:38px">Cancel</button><button class="btn red" id="dlgYes" style="height:38px">Delete</button></div></div></div>
 <div class="scrim" id="ask" hidden><div class="dlg conflict" role="dialog" aria-modal="true" aria-labelledby="askT"><h3 id="askT"></h3><p id="askP"></p><label class="all"><span class="sw"><input type="checkbox" id="askAll"><span></span></span>Do this for every conflict</label><div class="acts wrap"><button class="btn gray" data-c="skip" style="height:38px">Skip</button><button class="btn gray" data-c="keep" style="height:38px">Keep both</button><button class="btn green" data-c="replace" style="height:38px">Replace</button></div></div></div>
-<div class="viewer" id="viewer" hidden><div class="vbar"><b id="vName"></b><button class="btn green sm" id="vSave">Save to PC</button><button class="btn gray sm vx" id="vClose" title="Close (Esc)"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>Close</button></div><div class="vbody" id="vBody"></div></div>
+<div class="viewer" id="viewer" hidden><div class="vbar"><b id="vName"></b><button class="btn gray sm" id="vFull" hidden>Load original</button><button class="btn green sm" id="vSave">Save to PC</button><button class="btn gray sm vx" id="vClose" title="Close (Esc)"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>Close</button></div><div class="vbody" id="vBody"></div></div>
 <div class="viewer pcv" id="pcv" hidden><div class="vbar"><b id="pvName"></b><span class="pvpos" id="pvPos"></span><div class="pvzoom" id="pvZoom" hidden><button class="ib" data-z="out" aria-label="Zoom out">−</button><span id="pvPct">100%</span><button class="ib" data-z="in" aria-label="Zoom in">+</button><button class="btn gray sm" data-z="fit">Fit</button></div><div class="pv3d" id="pv3d" hidden><span id="pv3dSize"></span><button class="btn gray sm" id="pv3dFit">Fit</button></div><label class="pvfind" id="pvFind" hidden><input type="search" id="pvQ" placeholder="Find" aria-label="Find in this file"><span id="pvHits"></span><button class="ib" data-f="-1" aria-label="Previous match">↑</button><button class="ib" data-f="1" aria-label="Next match">↓</button></label><button class="ib" id="pvPrev" aria-label="Previous file">‹</button><button class="ib" id="pvNext" aria-label="Next file">›</button><button class="btn gray sm" id="pvWin">Open with Windows</button><button class="btn gray sm vx" id="pvClose" title="Close (Esc)"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>Close</button></div><div class="vbody" id="pvBody"></div></div>
 <div class="viewer tool" id="tool" hidden><div class="vbar"><button class="ib" id="tlClose" aria-label="Close"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M15 6l-6 6 6 6"></path></svg></button><b id="tlName"></b><div class="tlacts" id="tlActs"></div></div><div class="tlbody scroll-y" id="tlBody"></div></div>
 <div class="scrim" id="pw" hidden><div class="dlg" role="dialog" aria-modal="true" aria-labelledby="pwT"><h3 id="pwT">Password needed</h3><p id="pwP"></p><input type="password" id="pwIn" class="pwin" autocomplete="off" aria-label="Password"><div class="acts"><button class="btn gray" id="pwNo" style="height:38px">Cancel</button><button class="btn green" id="pwYes" style="height:38px">Open</button></div></div></div>
@@ -42,18 +42,19 @@
     </div>
 
     <section class="card rise" style="padding: 24px 28px; display: flex; flex-direction: column; gap: 18px; animation-delay: .08s">
-      <div style="display: flex; align-items: center; gap: 28px">
+      <div style="display: flex; align-items: center; gap: 18px 28px; flex-wrap: wrap">
       <div class="device" style="width: 76px; height: 76px; border-radius: 24px; background: rgba(0,122,255,.12); display: flex; align-items: center; justify-content: center; flex-shrink: 0">
         <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#007AFF" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6.5" y="2" width="11" height="20" rx="3"></rect><path d="M10.5 18.5h3"></path></svg>
       </div>
-      <div style="flex-grow: 1; display: flex; flex-direction: column; gap: 8px">
-        <div style="display: flex; align-items: center; gap: 12px">
+      <div style="flex: 1 1 220px; min-width: 0; display: flex; flex-direction: column; gap: 8px">
+        <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap">
           <h2 style="margin: 0; font-size: 22px; font-weight: 600">iPhone</h2>
           <span style="padding: 4px 10px; border-radius: 999px; background: rgba(52,199,89,.14); color: #1E7B34; font-size: 12px; font-weight: 600">Connected · Wi-Fi</span>
         </div>
         <p id="devNote" style="margin: 0; font-size: 14px; color: #6E6E73">Photos, App files, On My iPhone and iCloud Drive are shared with this PC.</p>
       </div>
-      <div style="display: flex; gap: 10px; flex-shrink: 0">
+      <div style="display: flex; gap: 10px; flex-wrap: wrap">
+        <button class="btn gray" id="btnTrust">Manage trust</button>
         <button class="btn gray">Switch to USB</button>
         <button class="btn green">Disconnect</button>
       </div>
@@ -68,6 +69,10 @@
         <label style="display: flex; align-items: center; gap: 14px; cursor: pointer">
           <div style="flex-grow: 1"><div style="font-size: 14px; font-weight: 500">Open the Companion when Windows starts</div><div style="font-size: 12px; color: #6E6E73; margin-top: 2px">Sits in the tray, ready when the iPhone connects.</div></div>
           <span class="sw"><input type="checkbox" id="swAuto"><span></span></span>
+        </label>
+        <label style="display: flex; align-items: center; gap: 14px; cursor: pointer; grid-column: 1 / -1">
+          <div style="flex-grow: 1"><div style="font-size: 14px; font-weight: 500">Allow other WebDAV apps (shared password)</div><div style="font-size: 12px; color: #6E6E73; margin-top: 2px">Off: only iPhones you approved can open the shared folder, and the password just lets an iPhone ask to pair. On: any app with the password can open it.</div></div>
+          <span class="sw"><input type="checkbox" id="swShared"><span></span></span>
         </label>
       </div>
     </section>
@@ -190,11 +195,12 @@
 <section class="card rise pcard" style="animation-delay: .08s; gap: 10px"><div class="lock" data-lock hidden><h2 data-lock-t>Connect your iPhone</h2><p data-lock-p>Open NewExplorer on your iPhone and connect it by cable or over Wi-Fi.</p>
 <div class="tools" data-lock-pin hidden><input class="field" inputmode="numeric" autocomplete="off" maxlength="12" placeholder="PIN" aria-label="PIN from your iPhone" style="width:150px;letter-spacing:.2em;text-align:center"><button class="btn green sm">Unlock</button></div></div><div data-files style="display:flex;flex-direction:column;gap:10px;flex:1;min-height:0">
 <div style="display: flex; align-items: center; gap: 4px"><button class="ib" id="fiBack" aria-label="Back"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6l-6 6 6 6"></path></svg></button>
-<div id="fiCrumbs" style="display: flex; align-items: center; gap: 4px; font-size: 13px; flex-grow: 1; min-width: 0; overflow: hidden; white-space: nowrap; margin-left: 6px"></div></div>
+<div id="fiCrumbs" style="display: flex; align-items: center; gap: 4px; font-size: 13px; flex-grow: 1; min-width: 0; overflow: hidden; white-space: nowrap; margin-left: 6px"></div>
+<button class="ib" id="fiMore" aria-label="More"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.7"></circle><circle cx="12" cy="12" r="1.7"></circle><circle cx="19" cy="12" r="1.7"></circle></svg></button></div>
 <div class="rhead" aria-hidden="true"><span>Name</span><span class="rc rdate">Date modified</span><span class="rc rtype">Type</span><span class="rc rsize">Size</span></div><div class="list scroll-y" id="fiList" style="flex:1;min-height:0"></div></div></section></main></div><div class="pg" data-pg="settings"><main class="scroll-y" style="flex-grow: 1; min-width: 0; box-sizing: border-box; padding: 36px 48px; display: flex; flex-direction: column; gap: 22px">
 <div class="rise" data-tauri-drag-region style="display: flex; align-items: flex-end; justify-content: space-between; gap: 20px">
-  <div><h1 style="margin: 0; font-size: 32px; font-weight: 700; letter-spacing: -0.02em">Settings</h1><p style="margin: 6px 0 0; font-size: 15px; color: #6E6E73">The connection, how the window looks, sounds, and about the app.</p></div>
-  <div class="seg seg2"><input type="radio" name="sview" id="segConn" checked><label for="segConn">Connections</label><input type="radio" name="sview" id="segAppear"><label for="segAppear">Appearance</label><input type="radio" name="sview" id="segSounds"><label for="segSounds">Sounds</label><input type="radio" name="sview" id="segAbout"><label for="segAbout">About</label><span class="pill"></span></div>
+  <div><h1 style="margin: 0; font-size: 32px; font-weight: 700; letter-spacing: -0.02em">Settings</h1><p style="margin: 6px 0 0; font-size: 15px; color: #6E6E73">The connection, how the window looks, sounds, about the app, and transfer testing.</p></div>
+  <div class="seg seg2"><input type="radio" name="sview" id="segConn" checked><label for="segConn">Connections</label><input type="radio" name="sview" id="segAppear"><label for="segAppear">Appearance</label><input type="radio" name="sview" id="segSounds"><label for="segSounds">Sounds</label><input type="radio" name="sview" id="segAbout"><label for="segAbout">About</label><input type="radio" name="sview" id="segTest"><label for="segTest">Testing</label><span class="pill"></span></div>
 </div>
 <div class="spane" id="paneSounds">
   <section class="card mcard">
@@ -228,13 +234,47 @@
     <div class="mrow"><div class="nm">Shared folder<small>Where photos and files from your iPhone are saved.</small><div class="path sel-text" id="cRoot"></div></div><button class="btn gray" id="cRootBtn" style="height: 38px">Change</button></div>
     <div class="mrow"><div class="nm">Pair over Wi-Fi<small>In NewExplorer on your iPhone, choose PC Connection, then scan this code.</small><div class="path" id="cQrNote"></div></div><div class="qr" id="cQr"><img alt="Pairing code for NewExplorer on your iPhone" id="cQrImg" hidden></div></div>
   </section>
+  <section class="card mcard" id="trustCard">
+    <div class="mrow"><div class="nm">Trusted devices<small>An iPhone you approve here can reach this PC without a PIN. Revoke ends that trust on both sides.</small><div class="path" id="trustNote" hidden></div></div><span></span></div>
+    <div id="trustList"></div>
+  </section>
+</div>
+<div class="spane" id="paneTest">
+  <section class="card mcard">
+    <div class="mrow"><div class="nm">Advanced transfer settings<small>Off: every copy uses the Build 75 settings. On: copies this PC sends to the iPhone use the settings you applied below. A change applies to the next copy; a copy in progress keeps its settings.</small><div class="path" id="tOwner"></div></div><label class="sw"><input type="checkbox" id="tAdv"><span></span></label></div>
+    <div class="mrow"><div class="nm">Restore Build 75 defaults<small>Turns Advanced off and removes every applied setting on this PC. Works without the iPhone.</small></div><button class="btn gray" id="tRestore" style="height: 38px">Restore Build 75 defaults</button></div>
+    <div id="tNotHere"></div>
+  </section>
+  <section class="card mcard">
+    <div class="mrow"><div class="nm">Logs and diagnostics<small>Recent copies with their phases and route, and the tests run from this tab. Export saves cleaned records only: no paths, names or keys.</small><div class="path" id="tVers"></div></div><div class="logacts"><button class="btn gray" id="tExport">Export diagnostics</button><button class="btn gray" id="tClear">Clear test history</button></div></div>
+    <div class="mrow"><div class="nm">Report folder<small>Choose a folder that Google Drive syncs. Any AI model that can read your Drive can then read the report. It names no files, folders, addresses or passwords.</small><div class="path sel-text" id="tRepPath">Not chosen yet</div><div class="path" id="tRepLast"></div></div><div class="logacts"><button class="btn gray" id="tRepPick">Choose…</button><button class="btn gray" id="tRepSend">Send report</button></div></div>
+    <div class="tlist" id="tRecent"></div>
+    <div class="tlist" id="tHist"></div>
+  </section>
+  <section class="card mcard">
+    <div class="mrow"><div class="nm">Benchmark<small>Copies random test files from this PC to a hidden test folder in NewExplorer on the iPhone, checks every file, then removes them. Your files and folders are never used.</small><div class="path" id="tBenchEst"></div></div><span></span></div>
+    <div class="mrow2"><div class="nm">Route and workload<small>A test runs only on the route in use now and stops if the route changes.</small></div><div class="tctl"><select class="field" id="tRoute" aria-label="Route"><option value="usb">USB cable</option><option value="wifi">Wi-Fi</option></select><select class="field" id="tWork" aria-label="Workload"></select></div></div>
+    <div class="mrow2"><div class="nm" id="tRunNm">Ready<small id="tRunSub">Send to iPhone, started on this PC.</small></div><div class="tctl"><button class="btn green" id="tStart" style="height: 38px">Start</button><button class="btn gray" id="tStop" style="height: 38px" disabled>Stop</button></div></div>
+    <div class="tlist" id="tLast"></div>
+  </section>
+  <section class="card mcard">
+    <div class="mrow"><div class="nm">Auto optimize<small>Tries each supported piece size and connection count, then compares the best ones with the current setting in alternating runs. Nothing changes until you press Apply.</small><div class="path" id="tOptEst"></div></div><span></span></div>
+    <div class="mrow2"><div class="nm">Workload<small>Starts with a quick run of each setting; the finalists are confirmed with a longer workload.</small></div><div class="tctl"><select class="field" id="tOptWork" aria-label="Workload to optimize"></select><button class="btn green" id="tOpt" style="height: 38px">Start</button></div></div>
+    <div class="tlist" id="tOptRes"></div>
+    <div class="mrow2" id="tRec" hidden><div class="nm" id="tRecNm"></div><div class="tctl"><button class="btn green" id="tRecApply" style="height: 38px">Apply</button><button class="btn gray" id="tRecDrop" style="height: 38px">Discard</button></div></div>
+  </section>
+  <section class="card mcard" id="tManCard">
+    <div class="mrow"><div class="nm">Advanced and manual<small id="tManSub">Choose a setting for each workload, try it, then apply it.</small><div class="path" id="tLimits"></div></div><span></span></div>
+    <div id="tMan"></div>
+    <div id="tNotOff"></div>
+  </section>
 </div>
 <div class="spane" id="paneAbout">
   <section class="card mcard about">
     <div class="mrow"><div class="nm">NewExplorer Companion<small>A file explorer for your PC, with or without the iPhone: browse This PC, open pictures, videos, PDFs, archives and 3D models, and open your iPhone's photos and files. Over a USB cable or Wi-Fi it also lets NewExplorer on your iPhone browse this PC.</small></div><span></span></div>
     <div class="mrow"><div class="nm">Project page<small class="sel-text" id="abRepo">github.com/amine-builds/Newexplorer</small></div><button class="btn gray" id="abOpen" style="height: 38px">Open</button></div>
     <div class="mrow"><div class="nm">Version<small id="cVer"></small></div><span></span></div>
-    <div class="mrow"><div class="nm">Log file<small>Send this file with your test notes.</small><div class="path sel-text" id="abLog"></div></div><button class="btn gray" id="abLogs" style="height: 38px">Open log folder</button></div>
+    <div class="mrow"><div class="nm">Log file<small>Export recent events from the engine and window. Review before sharing.</small><div class="path sel-text" id="abLog"></div></div><div class="logacts"><button class="btn gray" id="abExport">Export diagnostics</button><button class="btn gray" id="abLogs">Open log folder</button></div></div>
   </section>
 </div>
 </main></div></div>

@@ -1,4 +1,4 @@
-//! NewExplorer Companion v2.0.71 — Zero-CLI Wired USB + Fast LAN Companion for NewExplorer.
+//! NewExplorer Companion v2.0.77 — Zero-CLI Wired USB + Fast LAN Companion for NewExplorer.
 //!
 //! Double-click `newexplorer-companion.exe` on Windows (no CMD/PowerShell needed!):
 //!   - Runs quietly in the Windows System Tray and opens a standalone WebView2 desktop window.
@@ -14,11 +14,15 @@
 
 mod config;
 mod crypto;
+mod file_id;
 mod fs_ops;
 mod jobs;
+mod launch;
 mod nxlog;
+mod optimize;
 mod ocr;
 mod archive;
+mod bench;
 mod iso9660;
 mod viewer;
 mod model3d;
@@ -29,11 +33,18 @@ mod tools;
 mod pc_files;
 mod phone_tunnel;
 mod protocol;
+mod report;
+mod save_job;
 mod self_update;
 mod server;
+mod stages;
 mod thumbs;
 mod filethumbs;
 mod tls;
+mod trust;
+mod testing;
+mod tuning;
+mod preview_spool;
 mod usb_bridge;
 mod usbmux;
 mod windows_tray;
@@ -109,16 +120,7 @@ fn detect_hostname() -> String {
 /// where), and only that thread ends. Before, the whole engine stopped without a word.
 fn install_panic_log() {
     std::panic::set_hook(Box::new(|info| {
-        let what = info
-            .payload()
-            .downcast_ref::<&str>()
-            .map(|s| s.to_string())
-            .or_else(|| info.payload().downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "unknown error".to_string());
-        let place = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
-        let thread = std::thread::current();
-        let name = thread.name().unwrap_or("worker");
-        nxlog::log(&format!("Error on {name} thread at {place}: {what}"));
+        nxlog::panic_at(info.location().map(|l| l.line()).unwrap_or(0));
     }));
 }
 
@@ -297,6 +299,8 @@ fn main() {
             lan_token: token
                 .clone()
                 .unwrap_or_else(|| generate_pairing_token().unwrap_or_else(|_| "NEWEXPLORER".into())),
+            // Command-line servers (CI tests, scripts) are run with a password chosen for them.
+            allow_shared_webdav: true,
         }
     };
 
@@ -329,7 +333,8 @@ fn main() {
 
     // Hide the console window when double-clicked from Explorer or launched at Windows Startup.
     if gui_tray_mode {
-        windows_tray::detach_console_if_owned();
+        #[cfg(windows)]
+        launch::let_go_of_own_console();
     }
 
     let canonical = match fs::canonicalize(&app_cfg.shared_root) {
@@ -365,6 +370,9 @@ fn main() {
     let shared_root = Arc::new(RwLock::new(canonical.clone()));
     // "Share over Wi-Fi" from the saved settings; command-line servers always share.
     let lan_enabled = Arc::new(AtomicBool::new(!gui_tray_mode || app_cfg.lan_enabled));
+    // Build 76 review (B76-03): "Allow other WebDAV apps (shared password)", off unless turned on in the
+    // Companion window. Command-line servers are started with their password on purpose and keep it.
+    let shared_password = Arc::new(AtomicBool::new(!gui_tray_mode || app_cfg.allow_shared_webdav));
     let self_update_target = match update_test_target {
         Some(path) => Some(SelfUpdateTarget {
             exe_path: path,
@@ -374,12 +382,13 @@ fn main() {
     };
     let phone_transfers: server::SharedPhoneTransfers = Default::default();
     let phone_tunnels = phone_tunnel::PhoneTunnels::new();
-    phone_tunnels.use_key_store(tls::default_dir(&cfg_path).join("trusted-phones.json"));
     // HTTPS for Wi-Fi, with a certificate kept beside the settings so its fingerprint stays the same.
     let tls = match tls::CompanionTls::load_or_create(&tls::default_dir(&cfg_path)) {
         Ok(t) => Some(Arc::new(t)),
         Err(e) => {
-            eprintln!("warning: HTTPS is off, Wi-Fi uses plain HTTP: {e}");
+            eprintln!("HTTPS setup failed. LAN sharing disabled: {e}");
+            nxlog::log("TLS setup failed. LAN sharing disabled");
+            lan_enabled.store(false, std::sync::atomic::Ordering::SeqCst);
             None
         }
     };
@@ -395,17 +404,23 @@ fn main() {
         self_update: self_update_target.clone(),
         tls: tls.clone(),
         phone_tunnels: phone_tunnels.clone(),
+        peer_id: tls::peer_id(tls.as_deref(), &tls::default_dir(&cfg_path)),
+        // Build 75 (NX075-07): screen-size pictures for the iPhone viewer, where the Shell can make them.
+        previews: thumbs::supported()
+            .then(|| Arc::new(server::PreviewCache::new(server::PREVIEW_CACHE_BYTES, thumbs::preview_jpeg))),
+        shared_password: shared_password.clone(),
+        gate: server::Gate::Open,
     };
 
     let dav_port = port.unwrap_or(app_cfg.lan_port);
-    let primary_bind = format!("{bind}:{dav_port}");
+    let primary_bind = if tls.is_none() { format!("127.0.0.1:{dav_port}") } else { format!("{bind}:{dav_port}") };
     let srv = match CompanionServer::bind(&primary_bind, dav_cfg.clone()) {
         Ok(s) => s,
         Err(e) if gui_tray_mode => {
             // In Zero-CLI mode, never fail to launch just because 8088 is in use — fall back to an ephemeral port!
             // The iPhone saved the usual port, so Wi-Fi can't reach this engine until that port is free.
-            nxlog::log(&format!("could not open the Wi-Fi port {primary_bind}: {e}; using a spare port, so the iPhone can't reach this PC over Wi-Fi"));
-            CompanionServer::bind("0.0.0.0:0", dav_cfg).unwrap_or_else(|_| {
+            nxlog::log(&format!("Wi-Fi bind failed: {:?}, using spare port", e.kind()));
+            CompanionServer::bind(if tls.is_none() { "127.0.0.1:0" } else { "0.0.0.0:0" }, dav_cfg).unwrap_or_else(|_| {
                 eprintln!("error: failed to bind WebDAV server: {e}");
                 process::exit(1);
             })
@@ -426,6 +441,18 @@ fn main() {
     let scheme = if tls.is_some() { "https" } else { "http" };
     let lan_url = format!("{scheme}://{display_ip}:{}", actual_dav_addr.port());
     let lan_fingerprint = tls.as_ref().map(|t| t.fingerprint().to_string()).unwrap_or_default();
+    // Build 76 (NX076-09): the trusted iPhones, approved on both sides, with their keys protected for
+    // this Windows account. A Build 58-75 list is turned into entries that wait for a new pairing.
+    phone_tunnels.use_trust_store(&tls::default_dir(&cfg_path), &lan_fingerprint);
+    // Build 76 (NX076-05): the Testing tab's transfer settings; with Advanced off (the default) copies
+    // run with the Build 75 values.
+    tuning::init(&tls::default_dir(&cfg_path));
+    // Build 76 (NX076-04): test sessions live beside the settings; a crash's leftovers are removed now.
+    bench::init(&tls::default_dir(&cfg_path));
+    stages::init(&tls::default_dir(&cfg_path));
+    testing::init(&tls::default_dir(&cfg_path));
+    // Build 80 (NX080-05): the folder that Send report writes into.
+    report::init(&tls::default_dir(&cfg_path));
     let local_dav_connect = format!("127.0.0.1:{}", actual_dav_addr.port())
         .parse()
         .unwrap();
@@ -465,13 +492,14 @@ fn main() {
             lan_token: reverse_token.clone(),
             lan_fingerprint: lan_fingerprint.clone(),
             lan_enabled: lan_enabled.clone(),
+            shared_password: shared_password.clone(),
             phone_tunnels: phone_tunnels.clone(),
         };
         match UsbBridge::start(&ui_bind, bridge_cfg) {
             Ok(b) => Some(b),
             Err(e) => {
                 eprintln!("warning: could not bind USB dashboard on {ui_bind}: {e}");
-                nxlog::log(&format!("could not open the dashboard port {ui_bind}: {e}"));
+                nxlog::log(&format!("dashboard bind failed: {:?}",e.kind()));
                 None
             }
         }

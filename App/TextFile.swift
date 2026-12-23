@@ -961,16 +961,28 @@ struct TextEditorRequest: Identifiable {
     let keep: AnyObject?
     let displayName: String?
     let remoteSave: ((URL) async throws -> Void)?
+    /// Build 74: uploads the edits next to the original under a new name and returns that name.
+    let remoteSaveCopy: ((URL) async throws -> String)?
     let onSaved: @MainActor () -> Void
 
     init(url: URL, keep: AnyObject?, displayName: String? = nil,
          remoteSave: ((URL) async throws -> Void)? = nil,
+         remoteSaveCopy: ((URL) async throws -> String)? = nil,
          onSaved: @escaping @MainActor () -> Void) {
         self.url = url
         self.keep = keep
         self.displayName = displayName
         self.remoteSave = remoteSave
+        self.remoteSaveCopy = remoteSaveCopy
         self.onSaved = onSaved
+    }
+
+    /// A text file from a PC or a server, checked before each save (Build 74).
+    init(url: URL, displayName: String, remote: RemoteTextTarget, onSaved: @escaping @MainActor () -> Void) {
+        self.init(url: url, keep: nil, displayName: displayName,
+                  remoteSave: { try await remote.save($0) },
+                  remoteSaveCopy: { try await remote.saveCopy($0) },
+                  onSaved: onSaved)
     }
 }
 
@@ -987,6 +999,7 @@ struct TextEditorSheet: View {
     @State private var statsTask: Task<Void, Never>?
     @State private var saving = false
     @State private var failure: String?
+    @State private var conflict: RemoteFileChanged?
     @State private var loadError: String?
     @State private var confirmingDiscard = false
 
@@ -1101,6 +1114,17 @@ struct TextEditorSheet: View {
         .alert("Couldn’t save \(name)", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
             Button("OK") { failure = nil }
         } message: { Text(failure ?? "") }
+        .alert("\(name) wasn’t replaced", isPresented: Binding(get: { conflict != nil }, set: { if !$0 { conflict = nil } })) {
+            if request.remoteSaveCopy != nil {
+                Button("Save a copy") { conflict = nil; saveCopy() }
+                    .accessibilityIdentifier("editor-save-copy")
+            }
+            Button("Keep editing", role: .cancel) { conflict = nil }
+                .accessibilityIdentifier("editor-keep-editing")
+        } message: {
+            Text((conflict?.errorDescription ?? "")
+                 + (request.remoteSaveCopy != nil ? " You can save your edits as a copy next to it." : ""))
+        }
         .onChange(of: findQuery) { _, _ in recomputeMatches(jumpToFirst: true) }
         .onChange(of: caseSensitive) { _, _ in recomputeMatches(jumpToFirst: true) }
         .onDisappear { statsTask?.cancel() }
@@ -1262,6 +1286,33 @@ struct TextEditorSheet: View {
                 if let remoteSave {
                     try await remoteSave(url)
                 }
+                text = saved.text
+                isDirty = false
+                request.onSaved()
+                dismiss()
+            } catch let changed as RemoteFileChanged {
+                conflict = changed
+            } catch {
+                failure = error.localizedDescription
+            }
+        }
+    }
+
+    /// Build 74: after a conflict, uploads the edits (already saved in the local copy) under a new name.
+    @MainActor private func saveCopy() {
+        guard let remoteSaveCopy = request.remoteSaveCopy, let current = document, !saving else { return }
+        saving = true
+        let edited = text
+        let url = request.url
+        let keep = request.keep
+        Task {
+            defer { saving = false }
+            do {
+                let saved = try await Task.detached {
+                    try withExtendedLifetime(keep) { try PlainTextFile.save(edited, to: url, document: current) }
+                }.value
+                document = saved
+                _ = try await remoteSaveCopy(url)
                 text = saved.text
                 isDirty = false
                 request.onSaved()

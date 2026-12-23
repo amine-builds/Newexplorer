@@ -13,13 +13,13 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::tls::Conn;
+use crate::trust::{DeviceView, PeerView, TrustError, TrustStore};
 
 /// A waiting connection is closed after this long unused; the iPhone opens a fresh one.
 pub(crate) const IDLE_LIMIT: Duration = Duration::from_secs(50);
@@ -57,57 +57,6 @@ pub struct PhoneInfo {
     pub key: Option<String>,
 }
 
-/// An iPhone that trusts this PC: the key it sent over its Wi-Fi link or `POST /_nx/v1/phone-key`.
-#[derive(Clone, Debug, PartialEq)]
-struct TrustedPhone {
-    id: String,
-    name: String,
-    key: String,
-}
-
-/// The trusted iPhones, newest last, kept in `trusted-phones.json` beside the settings.
-#[derive(Default)]
-struct KeyStore {
-    path: Option<PathBuf>,
-    phones: Vec<TrustedPhone>,
-}
-
-impl KeyStore {
-    fn load(path: PathBuf) -> KeyStore {
-        let phones = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| v.get("phones").and_then(|p| p.as_array()).cloned())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|p| {
-                let id = p.get("id")?.as_str()?.to_string();
-                let key = clean_key(p.get("key")?.as_str())?;
-                let name = p.get("name").and_then(|n| n.as_str()).unwrap_or("iPhone").to_string();
-                Some(TrustedPhone { id, name, key })
-            })
-            .collect();
-        KeyStore { path: Some(path), phones }
-    }
-
-    fn save(&self) {
-        let Some(path) = &self.path else { return };
-        let list: Vec<serde_json::Value> = self
-            .phones
-            .iter()
-            .map(|p| serde_json::json!({ "id": p.id, "name": p.name, "key": p.key }))
-            .collect();
-        let body = serde_json::json!({ "phones": list }).to_string();
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, body).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
-    }
-}
-
 /// A key as the iPhone sends it: 32 to 128 letters, digits, `-` or `_`.
 pub fn clean_key(raw: Option<&str>) -> Option<String> {
     let key = raw?.trim();
@@ -140,18 +89,42 @@ struct Inner {
     stale_streak: u32,
     /// Build 63: after several failures in a row, requests fail at once until then.
     cool_until: Option<Instant>,
+    /// Build 76 (NX076-09): waiting connections ended by a revocation or Disconnect, already
+    /// taken off the counts.
+    cut: Vec<u64>,
+    /// Build 76 review (B76-11): connections passing bytes now, with the iPhone each one belongs to and
+    /// this side's socket, so a revocation or Disconnect can end them mid-transfer.
+    active: Vec<(u64, String, TcpStream)>,
+    /// Build 76 review (B76-11): busy connections a revocation or Disconnect ended; their end doesn't
+    /// count as the iPhone being seen.
+    cut_busy: Vec<u64>,
 }
+
+type OnCut = Box<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Default)]
 pub struct PhoneTunnels {
+    on_cut: Mutex<Option<OnCut>>,
     inner: Mutex<Inner>,
     /// Signalled whenever the iPhone sends a new waiting connection.
     arrived: Condvar,
     /// Devices on Wi-Fi that browsed this PC (NewExplorer's Browse PC), by address, with the time
     /// of their last request, so the dashboard can show that the iPhone is connected.
     visitors: Mutex<HashMap<IpAddr, Instant>>,
-    /// iPhones that trust this PC, so the dashboard needs no PIN for them.
-    keys: Mutex<KeyStore>,
+    /// Build 76 (NX076-09): the iPhones this PC trusts, approved on both sides.
+    trust: Mutex<TrustStore>,
+    /// Build 76 review (B76-03): the grant for one cable session of an iPhone that isn't paired, made
+    /// only while the Companion window is unlocked with that iPhone's PIN. It works only over the cable
+    /// and ends when the PIN is cleared, the iPhone leaves the cable or another one is plugged in.
+    usb_session: Mutex<Option<UsbSession>>,
+    /// Build 76 review (B76-03): the iPhone whose PIN the Companion window was unlocked with over the cable.
+    usb_unlocked: Mutex<Option<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct UsbSession {
+    phone_id: String,
+    grant: String,
 }
 
 /// How long after its last request a device still shows as browsing this PC over Wi-Fi.
@@ -162,6 +135,8 @@ pub(crate) const VISITOR_GRACE: Duration = Duration::from_secs(40);
 /// An iPhone that can be reached over Wi-Fi now.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PresentPhone {
+    /// Build 75 (NX075-03): the iPhone's own id (`X-NX-Phone-Id`), the same one it gives over the cable.
+    pub id: String,
     pub name: String,
     pub version: String,
 }
@@ -171,57 +146,255 @@ impl PhoneTunnels {
         Arc::new(Self::default())
     }
 
-    /// Keeps trusted iPhones' keys in `path` from now on, starting with the ones saved there.
-    pub fn use_key_store(&self, path: PathBuf) {
-        *self.keys.lock().unwrap_or_else(|p| p.into_inner()) = KeyStore::load(path);
+    /// Build 76 (NX076-09): keeps the trusted iPhones in `dir` from now on, starting with the ones
+    /// saved there. `fingerprint` is this PC's certificate, for the matching code.
+    pub fn use_trust_store(&self, dir: &std::path::Path, fingerprint: &str) {
+        let store = TrustStore::load(dir, fingerprint, Box::new(crate::trust::SystemProtector));
+        if let Some(notice) = store.notice {
+            crate::nxlog::log(notice);
+        }
+        *self.trust() = store;
     }
 
-    /// Notes the key an iPhone sent; saved only when it's new or changed.
-    pub fn remember_key(&self, phone: &PhoneInfo) {
-        let Some(key) = phone.key.clone() else { return };
-        let mut store = self.keys.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(i) = store.phones.iter().position(|p| p.id == phone.id) {
-            if store.phones[i].key == key && store.phones[i].name == phone.name {
-                return;
+    /// For tests: a store with a known certificate fingerprint, never saved.
+    #[cfg(test)]
+    pub fn use_trust_in_memory(&self, fingerprint: &str) {
+        *self.trust() = TrustStore::in_memory(fingerprint);
+    }
+
+    fn trust(&self) -> std::sync::MutexGuard<'_, TrustStore> {
+        self.trust.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The iPhone asks to pair (`POST /_nx/v1/phone-key`). Kept as pending; nothing is trusted by it.
+    pub fn offer_pairing(&self, pairing_id: &str, phone: &PhoneInfo) -> Result<PeerView, TrustError> {
+        let key = phone.key.as_deref().ok_or(TrustError::Invalid)?;
+        let out = self.trust().offer(pairing_id, &phone.id, &phone.name, key);
+        if matches!(out, Ok(PeerView::Pending { .. })) {
+            crate::nxlog::log("An iPhone asked to pair; waiting for approval in the Companion window");
+        }
+        out
+    }
+
+    /// What the iPhone is told about its own pairing, with its key as proof.
+    pub fn pairing_status(&self, pairing_id: &str, key: &str) -> PeerView {
+        self.trust().status(pairing_id, key)
+    }
+
+    /// The iPhone revoked its pairing (with its key as proof): its links here end now.
+    pub fn phone_revoked(&self, pairing_id: &str, key: &str) -> bool {
+        let phone = self.trust().phone_of(pairing_id);
+        let done = self.trust().phone_revoked(pairing_id, key);
+        if done {
+            crate::nxlog::log("An iPhone revoked its trust in this PC");
+            if let Some(phone) = phone {
+                self.cut_phone(&phone);
             }
-            store.phones.remove(i);
         }
-        store.phones.push(TrustedPhone { id: phone.id.clone(), name: phone.name.clone(), key });
-        if store.phones.len() > 8 {
-            store.phones.remove(0);
-        }
-        crate::nxlog::log(&format!("Trusted iPhone saved: {}", phone.name));
-        store.save();
+        done
     }
 
-    /// The key to send to the iPhone in place of the PIN: the one of the iPhone connected over
-    /// Wi-Fi now, else the iPhone that trusted this PC most recently.
-    pub fn trusted_key(&self) -> Option<String> {
-        let present = {
-            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            inner
-                .phones
-                .iter()
-                .filter(|(_, p)| p.idle > 0 || p.busy > 0 || p.last_seen.elapsed() < PRESENT_GRACE)
-                .max_by_key(|(_, p)| p.last_seen)
-                .map(|(id, _)| id.clone())
+    /// A change made in the Companion window: approve, decline, revoke, disconnect, connect or forget.
+    pub fn change_trust(&self, action: &str, pairing_id: &str) -> Result<(), TrustError> {
+        let phone = self.trust().phone_of(pairing_id).ok_or(TrustError::Unknown)?;
+        let out = {
+            let mut t = self.trust();
+            match action {
+                "approve" => t.approve(pairing_id),
+                "decline" => t.decline(pairing_id),
+                "revoke" => t.revoke(pairing_id),
+                "disconnect" => t.set_paused(pairing_id, true),
+                "connect" => t.set_paused(pairing_id, false),
+                "forget" => t.forget(pairing_id),
+                _ => Err(TrustError::Invalid),
+            }
         };
-        let store = self.keys.lock().unwrap_or_else(|p| p.into_inner());
-        present
-            .and_then(|id| store.phones.iter().find(|p| p.id == id))
-            .or_else(|| store.phones.last())
-            .map(|p| p.key.clone())
+        // Revoking or disconnecting takes effect at once, even when it couldn't be saved.
+        if matches!(action, "revoke" | "disconnect") {
+            self.cut_phone(&phone);
+        }
+        crate::nxlog::log(&format!("Trusted devices: {action} {}", if out.is_ok() { "done" } else { "failed" }));
+        out
     }
 
-    /// The iPhone turned down this key (it no longer trusts this PC): forget it, so the dashboard
-    /// asks for the PIN again.
-    pub fn forget_key(&self, key: &str) {
-        let mut store = self.keys.lock().unwrap_or_else(|p| p.into_inner());
-        let before = store.phones.len();
-        store.phones.retain(|p| p.key != key);
-        if store.phones.len() != before {
+    /// Build 76 review (B76-03): the share grant given with "approved" (`/_nx/v1/pairing`).
+    pub fn share_grant(&self, pairing_id: &str, key: &str) -> Option<String> {
+        self.trust().share_grant(pairing_id, key)
+    }
+
+    /// Build 76 review (B76-03): the approved, connected pairing whose share grant this is.
+    pub fn grant_owner(&self, presented: &str) -> Option<crate::trust::GrantOwner> {
+        crate::trust::clean_grant(presented)?;
+        self.trust().grant_owner(presented)
+    }
+
+    /// Build 76 review (B76-03): true while this grant still opens the share for its pairing.
+    pub fn grant_live(&self, pairing_id: &str, grant: &str) -> bool {
+        self.trust().grant_live(pairing_id, grant)
+    }
+
+    /// Build 76 review (B76-03): keeps the cable session's grant in step with the Companion window. With
+    /// `phone` (an iPhone on the cable, not paired here, while the window is unlocked with its PIN) the
+    /// same grant is kept for as long as that stays true; anything else ends it. Returns the grant.
+    pub fn sync_usb_session(&self, phone: Option<&str>) -> Option<String> {
+        let unlocked = self.usb_unlocked.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let mut slot = self.usb_session.lock().unwrap_or_else(|p| p.into_inner());
+        // A paired iPhone uses its own grant; one revoked or disconnected here gets no cable session.
+        let wanted = phone.filter(|id| {
+            let t = self.trust();
+            !id.is_empty() && unlocked.as_deref() == Some(*id) && !t.approved_phone(id) && !t.phone_shut_out(id)
+        });
+        match (wanted, slot.as_ref()) {
+            (None, _) => {
+                *slot = None;
+                None
+            }
+            (Some(id), Some(s)) if s.phone_id == id => Some(s.grant.clone()),
+            (Some(id), _) => {
+                let mut raw = [0u8; 32];
+                *slot = crate::crypto::fill_random(&mut raw)
+                    .ok()
+                    .map(|_| UsbSession { phone_id: id.to_string(), grant: crate::crypto::to_hex(&raw) });
+                slot.as_ref().map(|s| s.grant.clone())
+            }
+        }
+    }
+
+    /// Build 76 review (B76-03): the Companion window was unlocked with the PIN of `phone` on the cable,
+    /// or the PIN was cleared (`None`). The cable session follows at the next `sync_usb_session`.
+    pub fn set_usb_unlocked(&self, phone: Option<String>) {
+        *self.usb_unlocked.lock().unwrap_or_else(|p| p.into_inner()) = phone;
+        if self.usb_unlocked.lock().unwrap_or_else(|p| p.into_inner()).is_none() {
+            *self.usb_session.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+
+    /// Build 76 review (B76-11): the iPhone the Companion window was unlocked for with its PIN over the cable.
+    pub fn usb_unlocked_phone(&self) -> Option<String> {
+        self.usb_unlocked.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Build 76 review (B76-11): the iPhone a pairing belongs to.
+    pub fn phone_of_pairing(&self, pairing_id: &str) -> Option<String> {
+        self.trust().phone_of(pairing_id)
+    }
+
+    /// Build 76 review (B76-03): the cable session's grant now, if there is one.
+    pub fn usb_session_grant(&self) -> Option<String> {
+        self.usb_session.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|s| s.grant.clone())
+    }
+
+    /// Build 76 review (B76-03): true when `presented` is the cable session's grant now.
+    pub fn usb_session_live(&self, presented: &str) -> bool {
+        let presented = presented.trim();
+        self.usb_session
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|s| crate::crypto::constant_time_eq(s.grant.as_bytes(), presented.as_bytes()))
+    }
+
+    /// The trusted devices, for the Companion window. Never holds a key.
+    pub fn trusted_devices(&self) -> (Vec<DeviceView>, Option<&'static str>) {
+        let t = self.trust();
+        (t.list(), t.notice)
+    }
+
+    /// The key to send in place of the PIN to the iPhone with this id: only an approved, connected
+    /// pairing of that iPhone. Never another iPhone's, and never the last one used.
+    pub fn key_for(&self, phone_id: &str) -> Option<String> {
+        self.trust().key_for(phone_id)
+    }
+
+    /// True when `pin` is a key that no longer belongs to an approved, connected pairing, so work that
+    /// started with it stops before it changes anything else. A typed PIN is never withdrawn.
+    pub fn key_withdrawn(&self, pin: &str) -> bool {
+        clean_key(Some(pin)).is_some() && !self.trust().key_in_use(pin)
+    }
+
+    /// The iPhone turned this key down (it no longer trusts this PC): the pairing ends here too, so
+    /// the dashboard asks for the PIN again.
+    /// Build 76 review (B76-11): only when the answer can have come from the key's own iPhone: none is on
+    /// Wi-Fi (the cable), or it is the one the Wi-Fi requests go to. Another iPhone's refusal never ends a
+    /// pairing; the pairing check settles it.
+    pub fn key_turned_down(&self, key: &str) {
+        let Some(owner) = self.trust().owner_of_key(key) else { return };
+        if self.present_phone().is_some_and(|p| p.id != owner) {
+            crate::nxlog::log("A key was turned down while another iPhone was on Wi-Fi; the pairing is kept");
+            return;
+        }
+        if self.trust().turned_down(key) {
             crate::nxlog::log("A trusted iPhone turned down its key; the PIN is needed again");
-            store.save();
+        }
+    }
+
+    /// B76-11: this iPhone's Wi-Fi links are turned away now (revoked here or disconnected).
+    fn withdrawn(&self, phone_id: &str) -> bool {
+        self.turned_away(phone_id).is_some()
+    }
+
+    /// Why this iPhone's Wi-Fi links are turned away now: "paused" (Disconnect in the window) or
+    /// "check" (revoked here; it should ask `/_nx/v1/pairing`).
+    pub fn turned_away(&self, phone_id: &str) -> Option<&'static str> {
+        self.trust().turned_away(phone_id)
+    }
+
+    pub fn on_cut(&self, callback: OnCut) {
+        *self.on_cut.lock().unwrap() = Some(callback);
+    }
+
+    /// Ends this iPhone's Wi-Fi connections, so nothing more goes through them.
+    /// Build 76 review (B76-11): the ones passing bytes end too, and the iPhone no longer shows as
+    /// connected (no 12 s grace, no wait for its next connection).
+    fn cut_phone(&self, phone_id: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut cut = Vec::new();
+        inner.waiting.retain(|w| {
+            let mine = w.phone == phone_id;
+            if mine {
+                cut.push(w.tunnel);
+            }
+            !mine
+        });
+        let mut ended = Vec::new();
+        for (tunnel, phone, sock) in inner.active.iter() {
+            if phone == phone_id {
+                let _ = sock.shutdown(Shutdown::Both);
+                ended.push(*tunnel);
+            }
+        }
+        if let Some(p) = inner.phones.get_mut(phone_id) {
+            p.idle = p.idle.saturating_sub(cut.len());
+            if let Some(gone) = Instant::now().checked_sub(PRESENT_GRACE * 2) {
+                p.last_seen = gone;
+            }
+        }
+        inner.cut.extend(cut);
+        inner.cut_busy.extend(ended);
+        drop(inner);
+        self.arrived.notify_all();
+        // Notify the window for withdrawals initiated at either end, never a transport drop.
+        if let Some(notify) = self.on_cut.lock().unwrap().as_ref() {
+            notify(phone_id);
+        }
+    }
+
+    /// B76-11: a connection starts passing bytes (`sock` is a copy of this side's end).
+    fn track(&self, tunnel: u64, phone: &str, sock: TcpStream) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.active.push((tunnel, phone.to_string(), sock));
+    }
+
+    /// B76-11: the connection stopped passing bytes. True when a revocation or Disconnect ended it.
+    fn untrack(&self, tunnel: u64) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.active.retain(|(t, _, _)| *t != tunnel);
+        match inner.cut_busy.iter().position(|t| *t == tunnel) {
+            Some(i) => {
+                inner.cut_busy.remove(i);
+                true
+            }
+            None => false,
         }
     }
 
@@ -249,10 +422,10 @@ impl PhoneTunnels {
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner
             .phones
-            .values()
-            .filter(|p| p.idle > 0 || p.busy > 0 || p.last_seen.elapsed() < PRESENT_GRACE)
-            .max_by_key(|p| p.last_seen)
-            .map(|p| PresentPhone { name: p.name.clone(), version: p.version.clone() })
+            .iter()
+            .filter(|(_, p)| p.idle > 0 || p.busy > 0 || p.last_seen.elapsed() < PRESENT_GRACE)
+            .max_by_key(|(_, p)| p.last_seen)
+            .map(|(id, p)| PresentPhone { id: id.clone(), name: p.name.clone(), version: p.version.clone() })
     }
 
     /// How many iPhones are connected over Wi-Fi.
@@ -273,7 +446,36 @@ impl PhoneTunnels {
 
     /// Like `open`, waiting up to `wait` for a free connection while an iPhone is connected.
     pub fn open_within(&self, wait: Duration) -> Option<TcpStream> {
-        let preferred = self.present_phone().map(|p| p.name);
+        self.open_matching(wait, None)
+    }
+
+    /// Build 75 (NX075-05): a connection from this iPhone only (by its id), never from another one,
+    /// so a transfer moved from the cable to Wi-Fi reaches the same iPhone.
+    pub fn open_from(&self, phone_id: &str) -> Option<TcpStream> {
+        self.open_matching(OPEN_WAIT, Some(phone_id))
+    }
+
+    /// Build 75 (NX075-05): this iPhone has connections here now.
+    pub fn is_present(&self, phone_id: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.phones.get(phone_id).is_some_and(|p| p.idle > 0 || p.busy > 0 || p.last_seen.elapsed() < PRESENT_GRACE)
+    }
+
+    /// Presence includes a grace interval for routing. During that interval
+    /// the last HTTP answer is stale if there are no tunnels left.
+    pub fn has_tunnel(&self, id: &str) -> bool {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).phones.get(id)
+            .is_some_and(|p| p.idle > 0 || p.busy > 0)
+    }
+
+    fn open_matching(&self, wait: Duration, only: Option<&str>) -> Option<TcpStream> {
+        // Build 76 review (B76-11): the iPhone is picked by its id, never by its name, and a request for
+        // one iPhone never goes to another: two iPhones can have the same name.
+        let preferred: Option<String> = match only {
+            Some(id) => Some(id.to_string()),
+            None => self.present_phone().map(|p| p.id),
+        };
+        let only = preferred.as_deref();
         let deadline = Instant::now() + wait;
         if self.cooling() {
             return None;
@@ -282,11 +484,10 @@ impl PhoneTunnels {
             let next = {
                 let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                 let index = loop {
-                    let pick = inner
-                        .waiting
-                        .iter()
-                        .rposition(|w| preferred.as_ref().is_none_or(|name| inner.phones.get(&w.phone).is_some_and(|p| &p.name == name)))
-                        .or_else(|| if inner.waiting.is_empty() { None } else { Some(inner.waiting.len() - 1) });
+                    let pick = match only {
+                        Some(id) => inner.waiting.iter().rposition(|w| w.phone == id),
+                        None => inner.waiting.len().checked_sub(1),
+                    };
                     if let Some(index) = pick {
                         break index;
                     }
@@ -294,8 +495,9 @@ impl PhoneTunnels {
                     // each one is used. With no iPhone there is nothing to wait for.
                     let phone_here = inner
                         .phones
-                        .values()
-                        .any(|p| p.idle > 0 || p.busy > 0 || p.last_seen.elapsed() < PRESENT_GRACE);
+                        .iter()
+                        .filter(|(id, _)| only.is_none_or(|o| o == id.as_str()))
+                        .any(|(_, p)| p.idle > 0 || p.busy > 0 || p.last_seen.elapsed() < PRESENT_GRACE);
                     let now = Instant::now();
                     if !phone_here || now >= deadline {
                         return None;
@@ -335,7 +537,7 @@ impl PhoneTunnels {
     }
 
     /// True while requests should fail at once (build 63).
-    fn cooling(&self) -> bool {
+    pub(crate) fn cooling(&self) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         match inner.cool_until {
             Some(until) if Instant::now() < until => true,
@@ -380,10 +582,6 @@ impl PhoneTunnels {
         if entry.idle >= MAX_IDLE_PER_PHONE {
             return None;
         }
-        drop(inner);
-        self.remember_key(phone);
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let entry = inner.phones.get_mut(&phone.id)?;
         entry.name = phone.name.clone();
         entry.version = phone.version.clone();
         entry.idle += 1;
@@ -401,6 +599,11 @@ impl PhoneTunnels {
     /// the meantime, it was counted as busy by then.
     fn dropped(&self, tunnel: u64, phone: &str) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(i) = inner.cut.iter().position(|t| *t == tunnel) {
+            inner.cut.remove(i);
+            Self::forget_gone(&mut inner);
+            return;
+        }
         let was_waiting = match inner.waiting.iter().position(|w| w.tunnel == tunnel) {
             Some(index) => {
                 inner.waiting.remove(index);
@@ -419,12 +622,15 @@ impl PhoneTunnels {
         Self::forget_gone(&mut inner);
     }
 
-    /// A connection that was taken by `open` has ended (used, or failed the handshake).
-    fn finished(&self, phone: &str) {
+    /// A connection that was taken by `open` has ended (used, or failed the handshake). `seen` is false
+    /// for one a revocation or Disconnect ended (B76-11): the iPhone isn't shown as connected again by it.
+    fn finished(&self, phone: &str, seen: bool) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(p) = inner.phones.get_mut(phone) {
             p.busy = p.busy.saturating_sub(1);
-            p.last_seen = Instant::now();
+            if seen {
+                p.last_seen = Instant::now();
+            }
         }
         Self::forget_gone(&mut inner);
     }
@@ -476,18 +682,27 @@ pub(crate) fn park(mut conn: Conn, tunnels: &PhoneTunnels, phone: &PhoneInfo) {
         conn.finish();
         return;
     };
-    let ready = handshake(&mut conn).and_then(|()| local_pair());
+    let ready = handshake(&mut conn).and_then(|()| local_pair().map_err(|_| "bridge"));
     match ready {
         Ok((ours, theirs)) => {
-            if reply.send(Some(theirs)).is_ok() {
+            // B76-11: kept so a revocation or Disconnect can end this transfer.
+            if let Ok(copy) = ours.try_clone() {
+                tunnels.track(tunnel, &phone.id, copy);
+            }
+            if tunnels.withdrawn(&phone.id) {
+                let _ = ours.shutdown(Shutdown::Both);
+                let _ = reply.send(None);
+            } else if reply.send(Some(theirs)).is_ok() {
                 pump(&mut conn, ours);
             }
         }
-        Err(_) => {
+        Err(kind) => {
+            crate::nxlog::event("tunnel_failed", "", serde_json::json!({"kind": kind}));
             let _ = reply.send(None);
         }
     }
-    tunnels.finished(&phone.id);
+    let was_cut = tunnels.untrack(tunnel);
+    tunnels.finished(&phone.id, !was_cut);
     conn.finish();
 }
 
@@ -505,19 +720,22 @@ fn peer_left(sock: &TcpStream) -> bool {
     left
 }
 
-fn handshake(conn: &mut Conn) -> io::Result<()> {
+fn handshake(conn: &mut Conn) -> Result<(), &'static str> {
     conn.with_socket(|sock| -> io::Result<()> {
         sock.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
         sock.set_read_timeout(Some(HANDSHAKE_TIMEOUT))
-    })?;
-    conn.write_all(b"G")?;
-    conn.flush()?;
+    }).map_err(|_| "socket")?;
+    conn.write_all(b"G").and_then(|_| conn.flush()).map_err(|_| "send")?;
     let mut answer = [0u8; 1];
-    conn.read_exact(&mut answer)?;
-    if answer[0] != b'K' {
-        return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "the iPhone could not reach its server"));
+    conn.read_exact(&mut answer).map_err(|e| match e.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "timeout",
+        _ => "closed",
+    })?;
+    match answer[0] {
+        b'K' => Ok(()),
+        b'N' => Err("local_refused"),
+        _ => Err("protocol"),
     }
-    Ok(())
 }
 
 /// Two connected local sockets. The dashboard gets one; this thread keeps the other.
@@ -544,8 +762,17 @@ fn local_pair() -> io::Result<(TcpStream, TcpStream)> {
     }
 }
 
-/// Passes bytes both ways until either side is done. Both sockets are read without waiting, and
+/// Build 75: how long the PC may keep sending after the iPhone finished its side.
+const POST_FIN_DRAIN: Duration = Duration::from_secs(2);
+
+/// Passes bytes both ways until both sides are done. Both sockets are read without waiting, and
 /// written with waiting, so a full buffer on one side slows the other instead of losing data.
+/// Build 75 (NX075-02, F-10): when neither side has anything, the thread waits on the kernel for
+/// either socket to become readable (`poll`, or `WSAPoll` on Windows) instead of sleeping, so a byte
+/// that arrives is passed on within microseconds. A TLS connection's buffered plaintext is always read
+/// before waiting, because a read returns it without touching the socket.
+/// When one side finishes sending, the other side's writing half is closed (`Shutdown::Write`) and the
+/// answer still in flight keeps flowing until that side finishes too.
 fn pump(conn: &mut Conn, local: TcpStream) {
     conn.with_socket(|sock| {
         let _ = sock.set_read_timeout(None);
@@ -559,30 +786,39 @@ fn pump(conn: &mut Conn, local: TcpStream) {
     let mut local_writer = local;
     let mut buf = vec![0u8; 64 * 1024];
     let mut pc_done = false;
-    let mut nap = 0u64;
+    let mut phone_done = false;
     let mut last_move = Instant::now();
-    loop {
+    while !(pc_done && phone_done) {
         // Nothing left to wait for, or a connection nobody is using any more.
         let quiet = last_move.elapsed();
-        if (pc_done && quiet > Duration::from_secs(120)) || quiet > Duration::from_secs(600) {
+        // After the iPhone finishes, the PC gets a short drain to finish too; before Build 75 the tunnel
+        // ended at once, and a PC that keeps its end open must not hold this thread for minutes.
+        if (phone_done && quiet > POST_FIN_DRAIN) || (pc_done && quiet > Duration::from_secs(120)) || quiet > Duration::from_secs(600) {
             break;
         }
         let mut moved = false;
 
         // iPhone -> PC
-        conn.with_socket(|sock| sock.set_nonblocking(true)).ok();
-        let from_phone = conn.read(&mut buf);
-        conn.with_socket(|sock| sock.set_nonblocking(false)).ok();
-        match from_phone {
-            Ok(0) => break,
-            Ok(n) => {
-                if local_writer.write_all(&buf[..n]).is_err() {
-                    break;
+        if !phone_done {
+            conn.with_socket(|sock| sock.set_nonblocking(true)).ok();
+            let from_phone = conn.read(&mut buf);
+            conn.with_socket(|sock| sock.set_nonblocking(false)).ok();
+            match from_phone {
+                Ok(0) => {
+                    // The iPhone finished: the PC side reads to its end, and may still be sending.
+                    phone_done = true;
+                    let _ = local_writer.shutdown(Shutdown::Write);
+                    moved = true;
                 }
-                moved = true;
+                Ok(n) => {
+                    if local_writer.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                    moved = true;
+                }
+                Err(e) if is_wait(&e) => {}
+                Err(_) => break,
             }
-            Err(e) if is_wait(&e) => {}
-            Err(_) => break,
         }
 
         // PC -> iPhone
@@ -591,9 +827,14 @@ fn pump(conn: &mut Conn, local: TcpStream) {
             let from_pc = local_reader.read(&mut buf);
             let _ = local_reader.set_nonblocking(false);
             match from_pc {
-                // The PC finished sending; keep passing the iPhone's answer until it closes.
-                Ok(0) => pc_done = true,
+                // The PC finished sending: tell the iPhone, and keep passing its answer until it closes.
+                Ok(0) => {
+                    pc_done = true;
+                    conn.close_write();
+                    moved = true;
+                }
                 Ok(n) => {
+                    // The iPhone may have finished sending and still be reading: keep passing.
                     if conn.write_all(&buf[..n]).and_then(|()| conn.flush()).is_err() {
                         break;
                     }
@@ -605,14 +846,108 @@ fn pump(conn: &mut Conn, local: TcpStream) {
         }
 
         if moved {
-            nap = 0;
             last_move = Instant::now();
-        } else {
-            nap = (nap + 1).min(4);
-            thread::sleep(Duration::from_millis(nap));
+            continue;
+        }
+        // Wait for either socket, at most a second so the quiet limits above are checked.
+        let phone_sock = if phone_done { None } else { Some(conn.with_socket(raw_socket)) };
+        let pc_sock = if pc_done { None } else { Some(raw_socket(&local_reader)) };
+        if wait_readable(phone_sock, pc_sock, 1000).is_err() {
+            break;
         }
     }
-    let _ = local_writer.shutdown(Shutdown::Both);
+    let _ = local_writer.shutdown(Shutdown::Write);
+}
+
+#[cfg(unix)]
+type RawSock = std::os::fd::RawFd;
+#[cfg(windows)]
+type RawSock = std::os::windows::io::RawSocket;
+
+fn raw_socket(sock: &TcpStream) -> RawSock {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        sock.as_raw_fd()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        sock.as_raw_socket()
+    }
+}
+
+/// Waits until one of the sockets can be read (data, end of stream or an error) or `timeout_ms`
+/// passes. Returns early with nothing to do when both are None.
+fn wait_readable(a: Option<RawSock>, b: Option<RawSock>, timeout_ms: i32) -> io::Result<()> {
+    let socks: Vec<RawSock> = [a, b].into_iter().flatten().collect();
+    if socks.is_empty() {
+        return Ok(());
+    }
+    sys_poll::wait(&socks, timeout_ms)
+}
+
+#[cfg(unix)]
+mod sys_poll {
+    use std::io;
+    use std::os::raw::{c_int, c_short};
+
+    #[repr(C)]
+    struct PollFd {
+        fd: c_int,
+        events: c_short,
+        revents: c_short,
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    type Nfds = std::os::raw::c_ulong;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    type Nfds = std::os::raw::c_uint;
+    const POLLIN: c_short = 0x1;
+
+    extern "C" {
+        fn poll(fds: *mut PollFd, nfds: Nfds, timeout: c_int) -> c_int;
+    }
+
+    pub(super) fn wait(socks: &[super::RawSock], timeout_ms: i32) -> io::Result<()> {
+        let mut fds: Vec<PollFd> = socks.iter().map(|&fd| PollFd { fd, events: POLLIN, revents: 0 }).collect();
+        // SAFETY: `fds` is a valid array of `fds.len()` pollfd records for the whole call.
+        let rc = unsafe { poll(fds.as_mut_ptr(), fds.len() as Nfds, timeout_ms) };
+        if rc < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted { return Ok(()); }
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod sys_poll {
+    use std::io;
+
+    #[repr(C)]
+    struct WsaPollFd {
+        fd: usize,
+        events: i16,
+        revents: i16,
+    }
+    /// POLLRDNORM | POLLRDBAND, which is POLLIN in winsock2.h.
+    const POLLIN: i16 = 0x0300;
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAPoll(fdarray: *mut WsaPollFd, fds: u32, timeout: i32) -> i32;
+    }
+
+    pub(super) fn wait(socks: &[super::RawSock], timeout_ms: i32) -> io::Result<()> {
+        let mut fds: Vec<WsaPollFd> = socks.iter().map(|&s| WsaPollFd { fd: s as usize, events: POLLIN, revents: 0 }).collect();
+        // SAFETY: `fds` is a valid array of `fds.len()` WSAPOLLFD records for the whole call.
+        let rc = unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, timeout_ms) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 fn is_wait(e: &io::Error) -> bool {
@@ -694,6 +1029,63 @@ mod tests {
         parker.join().unwrap();
         // Used tunnels aren't reused.
         assert!(tunnels.open_within(Duration::from_millis(200)).is_none());
+    }
+
+    /// Build 75 (NX075-02, F-10): the PC sends a large body and closes its writing half; the answer,
+    /// written only after the iPhone's server has read every byte, still arrives whole, with no sleeps.
+    #[test]
+    fn b75_half_close_delivers_every_byte_both_ways() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut s, _) = server.accept().unwrap();
+            let mut got = Vec::new();
+            s.read_to_end(&mut got).unwrap();
+            let sum: u64 = got.iter().map(|b| *b as u64).sum();
+            let reply: Vec<u8> = (0..4_000_000u32).map(|i| (i % 239) as u8).collect();
+            s.write_all(format!("{}:{}\n", got.len(), sum).as_bytes()).unwrap();
+            s.write_all(&reply).unwrap();
+        });
+        let tunnels = PhoneTunnels::new();
+        let parker = fake_phone_tunnel(tunnels.clone(), addr, phone("p3", "Half-close phone"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tunnels.present_count() == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let mut s = tunnels.open().expect("tunnel opens");
+        let body: Vec<u8> = (0..5_000_000u32).map(|i| (i % 253) as u8).collect();
+        let expected_sum: u64 = body.iter().map(|b| *b as u64).sum();
+        let started = Instant::now();
+        s.write_all(&body).unwrap();
+        s.shutdown(Shutdown::Write).unwrap();
+        let mut back = Vec::new();
+        s.read_to_end(&mut back).unwrap();
+        let head_end = back.iter().position(|b| *b == b'\n').unwrap();
+        assert_eq!(std::str::from_utf8(&back[..head_end]).unwrap(), format!("{}:{}", body.len(), expected_sum));
+        let rest = &back[head_end + 1..];
+        assert_eq!(rest.len(), 4_000_000);
+        assert!(rest.iter().enumerate().all(|(i, b)| *b == (i % 239) as u8));
+        assert!(started.elapsed() < Duration::from_secs(20));
+        parker.join().unwrap();
+    }
+
+    #[test]
+    fn b75_pump_never_sleeps() {
+        let src = include_str!("phone_tunnel.rs");
+        let start = src.find("fn pump(").unwrap();
+        let end = start + src[start..].find("\nfn is_wait").unwrap();
+        assert!(!src[start..end].contains(&["thread", "::sleep"].concat()));
+    }
+
+    #[test]
+    fn wake_handshake_distinguishes_listener_refusal_from_stale_tunnel() {
+        for (answer, expected) in [(b"N".as_slice(), Err("local_refused")), (b"", Err("closed")),
+                                   (b"?", Err("protocol")), (b"K", Ok(()))] {
+            let (mut peer, local) = local_pair().unwrap();
+            peer.write_all(answer).unwrap();
+            peer.shutdown(Shutdown::Write).unwrap();
+            assert_eq!(handshake(&mut Conn::Plain(local)), expected);
+        }
     }
 
     #[test]
@@ -851,31 +1243,77 @@ mod tests {
         assert_eq!(tunnels.recent_visitors(), vec![b]);
     }
 
+    /// Build 76 (NX076-09): a pairing request grants nothing; revoking iPhone A ends A's waiting links
+    /// and its key at once, while iPhone B, with the same name, keeps working.
     #[test]
-    fn trusted_keys_are_kept_used_and_forgotten() {
-        let dir = std::env::temp_dir().join(format!("nx-keys-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("trusted-phones.json");
+    fn b76_revoking_one_iphone_ends_only_its_links_and_its_key() {
         let tunnels = PhoneTunnels::new();
-        tunnels.use_key_store(path.clone());
-        assert_eq!(tunnels.trusted_key(), None);
+        tunnels.use_trust_in_memory("AB:CD");
         let key_a = "a".repeat(43);
         let key_b = "b".repeat(43);
-        tunnels.remember_key(&PhoneInfo { key: Some(key_a.clone()), ..phone("A", "iPhone A") });
-        tunnels.remember_key(&PhoneInfo { key: Some(key_b.clone()), ..phone("B", "iPhone B") });
-        assert_eq!(tunnels.trusted_key().as_deref(), Some(key_b.as_str()));
-        // Kept across a restart.
-        let again = PhoneTunnels::new();
-        again.use_key_store(path.clone());
-        assert_eq!(again.trusted_key().as_deref(), Some(key_b.as_str()));
-        again.forget_key(&key_b);
-        assert_eq!(again.trusted_key().as_deref(), Some(key_a.as_str()));
-        let third = PhoneTunnels::new();
-        third.use_key_store(path);
-        assert_eq!(third.trusted_key().as_deref(), Some(key_a.as_str()));
+        let pa = PhoneInfo { key: Some(key_a.clone()), ..phone("A", "iPhone") };
+        let pb = PhoneInfo { key: Some(key_b.clone()), ..phone("B", "iPhone") };
+        let (pid_a, pid_b) = ("pair-a-000000000000000000000001", "pair-b-000000000000000000000001");
+        assert!(matches!(tunnels.offer_pairing(pid_a, &pa), Ok(PeerView::Pending { .. })));
+        assert!(matches!(tunnels.offer_pairing(pid_b, &pb), Ok(PeerView::Pending { .. })));
+        assert_eq!(tunnels.key_for("A"), None);
+        assert!(tunnels.key_withdrawn(&key_a));
+        tunnels.change_trust("approve", pid_a).unwrap();
+        tunnels.change_trust("approve", pid_b).unwrap();
+        assert_eq!(tunnels.key_for("A").as_deref(), Some(key_a.as_str()));
+
+        let (tunnel_a, asks_a) = tunnels.register(&pa).unwrap();
+        let (_tunnel_b, asks_b) = tunnels.register(&pb).unwrap();
+        assert_eq!(tunnels.present_count(), 2);
+        tunnels.change_trust("revoke", pid_a).unwrap();
+        assert_eq!(tunnels.key_for("A"), None);
+        assert!(tunnels.key_withdrawn(&key_a));
+        assert_eq!(tunnels.turned_away("A"), Some("check"));
+        // A's waiting link is ended (its thread sees the channel close); B's still waits.
+        assert!(matches!(asks_a.recv_timeout(Duration::from_millis(200)), Err(RecvTimeoutError::Disconnected)));
+        assert!(matches!(asks_b.recv_timeout(Duration::from_millis(50)), Err(RecvTimeoutError::Timeout)));
+        tunnels.dropped(tunnel_a, "A");
+        {
+            let inner = tunnels.inner.lock().unwrap();
+            assert_eq!(inner.phones.get("A").map(|p| (p.idle, p.busy)), Some((0, 0)));
+            assert_eq!(inner.phones.get("B").map(|p| (p.idle, p.busy)), Some((1, 0)));
+            assert!(inner.cut.is_empty());
+        }
+        assert_eq!(tunnels.key_for("B").as_deref(), Some(key_b.as_str()));
+        assert!(!tunnels.key_withdrawn(&key_b));
+        // A typed PIN is never taken for a withdrawn key.
+        assert!(!tunnels.key_withdrawn("2468"));
+        // The iPhone asks with its key and is told; the PC then stops turning it away.
+        assert_eq!(tunnels.pairing_status(pid_a, &key_a), PeerView::Revoked);
+        assert_eq!(tunnels.turned_away("A"), None);
+        // B revokes from its side with its key; a wrong key does nothing.
+        assert!(!tunnels.phone_revoked(pid_b, &key_a));
+        assert!(tunnels.phone_revoked(pid_b, &key_b));
+        assert_eq!(tunnels.key_for("B"), None);
         assert!(clean_key(Some("short")).is_none());
         assert!(clean_key(Some(&format!("{}!", "a".repeat(40)))).is_none());
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Build 76 (NX076-09): Disconnect keeps the pairing, stops using it and turns its links away.
+    #[test]
+    fn b76_disconnect_turns_links_away_until_connect() {
+        let tunnels = PhoneTunnels::new();
+        tunnels.use_trust_in_memory("AB:CD");
+        let key = "c".repeat(43);
+        let pa = PhoneInfo { key: Some(key.clone()), ..phone("A", "iPhone") };
+        let pid = "pair-a-000000000000000000000009";
+        tunnels.offer_pairing(pid, &pa).unwrap();
+        tunnels.change_trust("approve", pid).unwrap();
+        let (_t, asks) = tunnels.register(&pa).unwrap();
+        tunnels.change_trust("disconnect", pid).unwrap();
+        assert!(matches!(asks.recv_timeout(Duration::from_millis(200)), Err(RecvTimeoutError::Disconnected)));
+        assert_eq!(tunnels.turned_away("A"), Some("paused"));
+        assert_eq!(tunnels.key_for("A"), None);
+        assert_eq!(tunnels.pairing_status(pid, &key), PeerView::Approved { paused: true });
+        tunnels.change_trust("connect", pid).unwrap();
+        assert_eq!(tunnels.turned_away("A"), None);
+        assert_eq!(tunnels.key_for("A").as_deref(), Some(key.as_str()));
+        assert_eq!(tunnels.change_trust("approve", "pair-unknown-0000000000000"), Err(TrustError::Unknown));
     }
 
     #[test]
@@ -885,5 +1323,71 @@ mod tests {
         assert!(phone_info(None, Some("x"), None).is_none());
         assert!(phone_info(Some(" "), None, None).is_none());
         assert_eq!(phone_info(Some("a"), None, None).unwrap().name, "iPhone");
+    }
+
+    /// Build 76 review (B76-11): two iPhones with the same name. A request goes to the iPhone picked by
+    /// its id, never to the other one; a refusal can't end the other iPhone's pairing; revoking A ends A's
+    /// waiting and busy connections and shows A as gone at once, while B keeps everything.
+    #[test]
+    fn b76_11_same_named_iphones_never_get_each_others_requests_or_revocations() {
+        let tunnels = PhoneTunnels::new();
+        tunnels.use_trust_in_memory("AB:CD");
+        let key_a = "a".repeat(43);
+        let key_b = "b".repeat(43);
+        let pa = PhoneInfo { key: Some(key_a.clone()), ..phone("A", "iPhone") };
+        let pb = PhoneInfo { key: Some(key_b.clone()), ..phone("B", "iPhone") };
+        let (pid_a, pid_b) = ("pair-a-000000000000000000000011", "pair-b-000000000000000000000011");
+        tunnels.offer_pairing(pid_a, &pa).unwrap();
+        tunnels.offer_pairing(pid_b, &pb).unwrap();
+        tunnels.change_trust("approve", pid_a).unwrap();
+        tunnels.change_trust("approve", pid_b).unwrap();
+
+        // Waiting connections in the order A, B, A; B is the iPhone seen most recently.
+        let (_a1, asks_a1) = tunnels.register(&pa).unwrap();
+        let (_b1, asks_b1) = tunnels.register(&pb).unwrap();
+        let (_a2, asks_a2) = tunnels.register(&pa).unwrap();
+        {
+            let mut inner = tunnels.inner.lock().unwrap();
+            let past = Instant::now() - Duration::from_secs(1);
+            inner.phones.get_mut("A").unwrap().last_seen = past;
+        }
+        assert_eq!(tunnels.present_phone().map(|p| p.id).as_deref(), Some("B"));
+        // The name used to pick the last waiting one (A's). Now B's is asked, and only B's.
+        let answer = thread::spawn(move || {
+            let reply = asks_b1.recv_timeout(Duration::from_secs(3)).expect("B is asked");
+            let (ours, theirs) = local_pair().unwrap();
+            reply.send(Some(theirs)).unwrap();
+            ours
+        });
+        let stream = tunnels.open_within(Duration::from_secs(2));
+        assert!(stream.is_some());
+        let _ours = answer.join().unwrap();
+        assert!(matches!(asks_a1.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(matches!(asks_a2.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        // A refusal of A's key while requests go to B can't have come from A: A keeps its pairing.
+        tunnels.key_turned_down(&key_a);
+        assert_eq!(tunnels.key_for("A").as_deref(), Some(key_a.as_str()));
+
+        // A has a connection passing bytes. Revoking A ends it and A's waiting ones, and A is gone at once.
+        let (busy_ours, mut busy_theirs) = local_pair().unwrap();
+        tunnels.track(99, "A", busy_ours.try_clone().unwrap());
+        tunnels.change_trust("revoke", pid_a).unwrap();
+        assert!(!tunnels.is_present("A"), "no 12 s grace after a revocation");
+        let mut probe = [0u8; 1];
+        busy_theirs.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert!(matches!(busy_theirs.read(&mut probe), Ok(0) | Err(_)), "A's busy connection is ended");
+        assert!(tunnels.untrack(99), "its end is a revocation, not the iPhone being seen");
+        assert!(matches!(asks_a1.recv_timeout(Duration::from_millis(200)), Err(RecvTimeoutError::Disconnected)));
+        assert!(matches!(asks_a2.recv_timeout(Duration::from_millis(200)), Err(RecvTimeoutError::Disconnected)));
+        // B keeps its key and shows as connected.
+        assert_eq!(tunnels.key_for("B").as_deref(), Some(key_b.as_str()));
+        assert!(tunnels.is_present("B"));
+        // A connection taken after the revocation is refused before any byte passes.
+        assert!(tunnels.withdrawn("A"));
+        assert!(!tunnels.withdrawn("B"));
+        // B's own refusal, with B the iPhone requests go to, ends B's pairing as before.
+        tunnels.key_turned_down(&key_b);
+        assert_eq!(tunnels.key_for("B"), None);
     }
 }

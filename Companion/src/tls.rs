@@ -17,6 +17,10 @@ use crate::crypto::Sha256;
 
 const CERT_FILE: &str = "companion-tls-cert.der";
 const KEY_FILE: &str = "companion-tls-key.der";
+const PEER_ID_FILE: &str = "peer-id.txt";
+
+/// Build 75 review (FIX-02): the longest `Conn::finish` spends sending the closing alert.
+const FINISH_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The first byte of a TLS connection (a handshake record).
 pub(crate) const TLS_HANDSHAKE: u8 = 0x16;
@@ -69,6 +73,12 @@ impl CompanionTls {
         &self.fingerprint
     }
 
+    /// Build 75 (NX075-03): the certificate's SHA-256 as 64 upper-case hex digits, the iPhone's pin
+    /// without its colons. The iPhone matches it to the PC it trusts, never the PC's name.
+    pub fn peer_id(&self) -> String {
+        self.fingerprint.replace(':', "")
+    }
+
     pub(crate) fn accept(&self, stream: TcpStream) -> io::Result<Conn> {
         let conn = ServerConnection::new(self.config.clone())
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
@@ -79,6 +89,32 @@ impl CompanionTls {
 /// The folder the certificate is kept in: next to the settings file.
 pub fn default_dir(config_path: &Path) -> PathBuf {
     config_path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Build 75 (NX075-03): who this Companion is. With HTTPS it is the certificate's SHA-256. Without it
+/// (Wi-Fi sharing is then off) a random id kept in `peer-id.txt` beside the settings, which can never
+/// match a pin, so it is never taken for a PC trusted over Wi-Fi. Empty when neither can be had: the
+/// iPhone then treats this Companion as an older one and never switches routes with it.
+pub fn peer_id(tls: Option<&CompanionTls>, dir: &Path) -> String {
+    if let Some(t) = tls {
+        return t.peer_id();
+    }
+    let path = dir.join(PEER_ID_FILE);
+    if let Ok(text) = fs::read_to_string(&path) {
+        let id = text.trim().to_ascii_uppercase();
+        if id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return id;
+        }
+    }
+    let mut raw = [0u8; 32];
+    if crate::crypto::fill_random(&mut raw).is_err() {
+        return String::new();
+    }
+    let id = crate::crypto::to_hex(&raw).to_ascii_uppercase();
+    if fs::create_dir_all(dir).and_then(|_| fs::write(&path, &id)).is_err() {
+        return String::new();
+    }
+    id
 }
 
 pub(crate) fn fingerprint(der: &[u8]) -> String {
@@ -124,13 +160,38 @@ impl Conn {
         }
     }
 
+    /// Build 75 (NX075-02): closes only the writing half, so the other side still sends its answer.
+    /// TLS sends close_notify; the connection can still be read after it.
+    pub(crate) fn close_write(&self) {
+        match self {
+            Conn::Plain(s) => {
+                let _ = s.shutdown(std::net::Shutdown::Write);
+            }
+            Conn::Tls(s) => {
+                let mut s = s.borrow_mut();
+                s.conn.send_close_notify();
+                let _ = s.flush();
+            }
+        }
+    }
+
     /// Ends a TLS connection properly; a plain one just closes.
+    /// Build 75 review (FIX-02): only writes the closing alert, for 2 s at most. `complete_io` also waited to
+    /// read from the iPhone with no time limit, so after `close_write` (when the alert had already gone) a
+    /// silent iPhone kept the tunnel thread and its socket forever.
     pub(crate) fn finish(&self) {
         if let Conn::Tls(s) = self {
             let mut s = s.borrow_mut();
-            s.conn.send_close_notify();
             let StreamOwned { conn, sock } = &mut *s;
-            let _ = conn.complete_io(sock);
+            let _ = sock.set_write_timeout(Some(FINISH_LIMIT));
+            conn.send_close_notify();
+            let started = std::time::Instant::now();
+            while conn.wants_write() && started.elapsed() < FINISH_LIMIT {
+                if conn.write_tls(sock).is_err() {
+                    break;
+                }
+            }
+            let _ = sock.flush();
         }
     }
 }
@@ -157,5 +218,93 @@ impl Write for Conn {
             Conn::Plain(s) => s.flush(),
             Conn::Tls(s) => s.borrow_mut().flush(),
         }
+    }
+}
+
+#[cfg(test)]
+mod b75r_tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    #[derive(Debug)]
+    struct AnyCert(Arc<rustls::crypto::CryptoProvider>);
+
+    impl rustls::client::danger::ServerCertVerifier for AnyCert {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            m: &[u8],
+            c: &CertificateDer<'_>,
+            d: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(m, c, d, &self.0.signature_verification_algorithms)
+        }
+        fn verify_tls13_signature(
+            &self,
+            m: &[u8],
+            c: &CertificateDer<'_>,
+            d: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(m, c, d, &self.0.signature_verification_algorithms)
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    /// FIX-02: after `close_write`, `finish` returns quickly even when the iPhone never answers.
+    #[test]
+    fn b75r_finish_after_close_write_never_waits_for_a_silent_peer() {
+        let dir = std::env::temp_dir().join(crate::crypto::generate_hex_id().unwrap());
+        let tls = CompanionTls::load_or_create(&dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let client = std::thread::spawn(move || {
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AnyCert(provider)))
+                .with_no_client_auth();
+            let name = rustls::pki_types::ServerName::try_from("newexplorer-companion").unwrap();
+            let conn = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+            let sock = TcpStream::connect(addr).unwrap();
+            let mut stream = rustls::StreamOwned::new(conn, sock);
+            stream.write_all(b"x").unwrap();
+            stream.flush().unwrap();
+            // Silent from here: no reply and no closing alert, the socket stays open.
+            let _ = hold.recv_timeout(Duration::from_secs(10));
+        });
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let mut conn = tls.accept(sock).unwrap();
+            let mut one = [0u8; 1];
+            conn.read_exact(&mut one).unwrap();
+            conn.with_socket(|s| s.set_read_timeout(None)).unwrap();
+            conn.close_write();
+            let started = Instant::now();
+            conn.finish();
+            let _ = done.send(started.elapsed());
+        });
+        let took = finished.recv_timeout(Duration::from_secs(8));
+        let _ = release.send(());
+        client.join().unwrap();
+        let _ = fs::remove_dir_all(dir);
+        let took = took.expect("finish() still waiting for the silent peer");
+        assert!(took < Duration::from_millis(2500), "{took:?}");
     }
 }

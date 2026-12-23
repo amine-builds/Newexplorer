@@ -734,7 +734,7 @@ fn mount_hidden(iso: &Path) -> Result<PathBuf, String> {
     let vol = powershell(script, iso)?;
     let vol = vol.lines().map(str::trim).find(|l| l.starts_with("\\\\?\\")).ok_or_else(|| "Windows mounted it, but didn't say where.".to_string())?;
     let v = PathBuf::from(if vol.ends_with('\\') { vol.to_string() } else { format!("{vol}\\") });
-    crate::nxlog::log(&format!("ISO: mounted {} without a drive letter at {}", shown(iso), v.display()));
+    crate::nxlog::log("ISO mounted");
     hidden_mounts().lock().unwrap().insert(iso.to_path_buf(), v.clone());
     Ok(v)
 }

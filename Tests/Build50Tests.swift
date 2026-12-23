@@ -97,11 +97,17 @@ final class Build50Tests: XCTestCase {
     }
 
     func testThePCReachesThisIPhonesServerThroughAWaitingConnection() throws {
-        // This iPhone's own server: answers PING with PONG.
+        // Hold the reply across a foreground refresh. The busy exchange must survive.
+        let received = expectation(description: "request reached the phone")
+        let release = DispatchSemaphore(value: 0)
         let phoneServer = try LoopbackListener { conn in
             receive(conn, until: Data("PING".utf8)) { _ in
-                conn.send(content: Data("PONG".utf8), contentContext: .finalMessage, isComplete: true,
-                          completion: .contentProcessed { _ in })
+                received.fulfill()
+                DispatchQueue.global().async {
+                    _ = release.wait(timeout: .now() + 10)
+                    conn.send(content: Data("PONG".utf8), contentContext: .finalMessage, isComplete: true,
+                              completion: .contentProcessed { _ in })
+                }
             }
         }
         try phoneServer.start()
@@ -145,12 +151,182 @@ final class Build50Tests: XCTestCase {
             states.withLock { seen.value.append(state) }
         }
         link.start()
-        wait(for: [checkedRequest, answered], timeout: 15)
+        wait(for: [checkedRequest, received], timeout: 15)
+        link.resume(refreshIdle: true)
+        _ = link.laneConnectionCount() // drain the serial queue before the answer
+        release.signal()
+        wait(for: [answered], timeout: 10)
         // The used connection was replaced, so the PC still has one waiting on each lane.
         let deadline = Date().addingTimeInterval(5)
         while link.waitingCount() < 2, Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
         XCTAssertEqual(link.waitingCount(), 2)
         XCTAssertTrue(states.withLock { seen.value.contains { if case .ready = $0 { return true } else { return false } } })
+        link.stop()
+    }
+
+    func testSilentTunnelOpenExpiresAndRenewsItsLane() throws {
+        let lock = NSLock()
+        let connections = Box<[NWConnection]>([])
+        let parked = expectation(description: "a replacement lane is ready")
+        parked.assertForOverFulfill = false
+        let pc = try LoopbackListener { conn in
+            receive(conn, until: Data("\r\n\r\n".utf8)) { _ in
+                let first = lock.withLock {
+                    connections.value.append(conn)
+                    return connections.value.count == 1
+                }
+                // Retain the first TCP connection but never finish its handshake.
+                guard !first else { return }
+                conn.send(content: Data("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".utf8),
+                          completion: .contentProcessed { _ in })
+            }
+        }
+        try pc.start()
+        var target = PhoneWiFiLinkTarget(host: "127.0.0.1", port: pc.port, token: "TOKEN-1",
+                                         pinnedSHA256: "", pcName: "TEST-PC")
+        target.plainLoopbackForTests = true
+        let started = ProcessInfo.processInfo.systemUptime
+        let link = PhoneWiFiLink(target: target, identity: identity, localPort: 9, slots: 1) { state in
+            if case .ready = state { parked.fulfill() }
+        }
+        defer {
+            link.stop()
+            lock.withLock { connections.value }.forEach { $0.cancel() }
+        }
+        link.start()
+        wait(for: [parked], timeout: 22)
+        XCTAssertGreaterThanOrEqual(ProcessInfo.processInfo.systemUptime - started, 12)
+        XCTAssertEqual(lock.withLock { connections.value.count }, 2)
+        XCTAssertEqual(link.waitingCount(), 1)
+        withExtendedLifetime(pc) {}
+    }
+
+    func testUnavailableLocalListenerNeverAcknowledgesATunnel() throws {
+        for failsAfterDial in [false, true] {
+            let rejected = expectation(description: "PC receives N instead of K")
+            let localFailure = expectation(description: "only a failed dial triggers the local check")
+            localFailure.isInverted = !failsAfterDial
+            let local = try LoopbackListener { conn in conn.cancel() }
+            try local.start()
+            let lock = NSLock()
+            let used = Box(false)
+            let pc = try LoopbackListener { conn in
+                receive(conn, until: Data("\r\n\r\n".utf8)) { _ in
+                    let first = lock.withLock {
+                        defer { used.value = true }
+                        return !used.value
+                    }
+                    conn.send(content: Data("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".utf8),
+                              completion: .contentProcessed { _ in })
+                    guard first else { return }
+                    conn.send(content: Data("G".utf8), completion: .contentProcessed { _ in })
+                    receive(conn, until: Data("N".utf8)) { reply in
+                        XCTAssertEqual(reply.first, UInt8(ascii: "N"))
+                        rejected.fulfill()
+                    }
+                }
+            }
+            try pc.start()
+            var target = PhoneWiFiLinkTarget(host: "127.0.0.1", port: pc.port, token: "TOKEN-1",
+                                             pinnedSHA256: "", pcName: "TEST-PC")
+            target.plainLoopbackForTests = true
+            let checked = Box(false)
+            let link = PhoneWiFiLink(target: target, identity: identity, localPort: local.port, slots: 1,
+                                     canServe: {
+                lock.withLock {
+                    defer { checked.value = true }
+                    return failsAfterDial && !checked.value
+                }
+            }, onLocalFailure: { localFailure.fulfill() }) { _ in }
+            defer { link.stop() }
+            link.start()
+            wait(for: [rejected], timeout: 8)
+            wait(for: [localFailure], timeout: failsAfterDial ? 2 : 0.2)
+            withExtendedLifetime((pc, local)) {}
+        }
+    }
+
+    /// Build 75 (NX075-08, F-14): in the background with nothing to send, no connection waits at the PC and
+    /// none is opened again; back in the app, every lane opens again.
+    func testAPausedLinkClosesItsWaitingConnectionsAndOpensThemAgainOnResume() throws {
+        let opened = NSLock()
+        let count = Box(0)
+        let pc = try LoopbackListener { conn in
+            receive(conn, until: Data("\r\n\r\n".utf8)) { _ in
+                opened.withLock { count.value += 1 }
+                conn.send(content: Data("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".utf8), completion: .contentProcessed { _ in })
+            }
+        }
+        try pc.start()
+        var lanTarget = PhoneWiFiLinkTarget(host: "127.0.0.1", port: pc.port, token: "TOKEN-1",
+                                            pinnedSHA256: "", pcName: "TEST-PC")
+        lanTarget.plainLoopbackForTests = true
+        let link = PhoneWiFiLink(target: lanTarget, identity: identity, localPort: 9, slots: 2) { _ in }
+        link.start()
+        func waitUntil(_ condition: () -> Bool) {
+            let deadline = Date().addingTimeInterval(5)
+            while !condition(), Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
+        }
+        waitUntil { link.waitingCount() == 2 }
+        XCTAssertEqual(link.waitingCount(), 2)
+
+        link.pause()
+        waitUntil { link.waitingCount() == 0 }
+        XCTAssertTrue(link.isPaused())
+        XCTAssertEqual(link.waitingCount(), 0, "no connection waits at the PC while paused")
+        let before = opened.withLock { count.value }
+        Thread.sleep(forTimeInterval: 1)
+        XCTAssertEqual(opened.withLock { count.value }, before, "a paused link doesn't reconnect")
+
+        link.resume()
+        waitUntil { link.waitingCount() == 2 }
+        XCTAssertFalse(link.isPaused())
+        XCTAssertEqual(link.waitingCount(), 2, "both lanes open again on resume")
+        let old = opened.withLock { count.value }
+        link.resume(refreshIdle: true) // busy background skipped pause
+        waitUntil { opened.withLock { count.value >= old + 2 } && link.waitingCount() == 2 }
+        XCTAssertEqual(opened.withLock { count.value }, old + 2)
+        XCTAssertEqual(link.laneConnectionCount(), 2)
+        link.stop()
+    }
+
+    /// Build 75 review (FIX-08): a pause and a resume in quick succession, while connections are still being
+    /// made, never leave a lane open twice. Before, an open timer set before the pause fired after the
+    /// resume, and a connection cancelled by the pause opened its lane again.
+    func testAQuickPauseAndResumeNeverOpensMoreLanesThanSlots() throws {
+        let pc = try LoopbackListener { conn in
+            receive(conn, until: Data("\r\n\r\n".utf8)) { _ in
+                conn.send(content: Data("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".utf8), completion: .contentProcessed { _ in })
+            }
+        }
+        try pc.start()
+        var lanTarget = PhoneWiFiLinkTarget(host: "127.0.0.1", port: pc.port, token: "TOKEN-1",
+                                            pinnedSHA256: "", pcName: "TEST-PC")
+        lanTarget.plainLoopbackForTests = true
+        let slots = 3
+        let link = PhoneWiFiLink(target: lanTarget, identity: identity, localPort: 9, slots: slots) { _ in }
+        link.start()
+        var most = 0
+        // Starts pausing while the lanes are still opening (they open 0.1 s apart).
+        for round in 0..<6 {
+            link.pause()
+            Thread.sleep(forTimeInterval: round.isMultiple(of: 2) ? 0.02 : 0.15)
+            link.resume()
+            Thread.sleep(forTimeInterval: 0.05)
+            most = max(most, link.laneConnectionCount())
+        }
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
+            most = max(most, link.laneConnectionCount())
+            if link.waitingCount() == slots { break }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        // Old timers may still fire; give them time, then look again.
+        Thread.sleep(forTimeInterval: 0.6)
+        most = max(most, link.laneConnectionCount())
+        XCTAssertLessThanOrEqual(most, slots, "never more lane connections than slots")
+        XCTAssertEqual(link.waitingCount(), slots, "every lane is open again after the last resume")
+        XCTAssertEqual(link.laneConnectionCount(), slots)
         link.stop()
     }
 }

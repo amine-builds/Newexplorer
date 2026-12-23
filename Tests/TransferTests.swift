@@ -404,3 +404,227 @@ extension TransferTests {
         XCTAssertFalse(Places.needsAlias("GarageBand"))
     }
 }
+
+extension TransferTests {
+    @MainActor func testLocalConsentCannotFollowAnEditedRemovedOrRecreatedTarget() async throws {
+        for move in [false, true] {
+            for change in ["edit", "remove", "recreate", "replaceAll"] {
+                let folder = try Files.workspace()
+                defer { try? Files.fm.removeItem(at: folder) }
+                let out = folder.appendingPathComponent("out")
+                try Files.fm.createDirectory(at: out, withIntermediateDirectories: false)
+                let source = folder.appendingPathComponent("same")
+                let target = out.appendingPathComponent("same")
+                try Data([1]).write(to: source)
+                try Data([2]).write(to: target)
+                let entry = try XCTUnwrap(try Directory.localEntries(folder).first { $0.name == "same" })
+                var hooks = TransferHooks()
+                if change == "replaceAll" {
+                    var memo = ReplaceBaselineMemo()
+                    let states = await Transfer.replaceBaseline([(entry, .local(folder))], to: .local(out), meter: hooks.meter, memo: &memo)
+                    guard case let .file(revision)? = states?["same"] else { return XCTFail("Missing baseline") }
+                    hooks.approvedRevision = { _ in revision }
+                    try Data([3]).write(to: target, options: .atomic)
+                } else {
+                    hooks.resolve = { _ in
+                        do {
+                            if change != "edit" { try Files.fm.removeItem(at: target) }
+                            if change != "remove" { try Data([3]).write(to: target) }
+                        } catch { XCTFail("Fixture mutation failed") }
+                        return .replace
+                    }
+                }
+                do {
+                    try await Transfer.run(entry, from: .local(folder), to: .local(out), move: move, hooks: hooks)
+                    XCTFail("Stale consent")
+                } catch is ExplorerError {}
+                XCTAssertEqual(try Data(contentsOf: source), Data([1]))
+                if change == "remove" { XCTAssertFalse(Files.fm.fileExists(atPath: target.path)) }
+                else { XCTAssertEqual(try Data(contentsOf: target), Data([3])) }
+            }
+        }
+    }
+}
+
+extension TransferTests {
+    func testPCLateProgressCannotRestartCompletedTransfer() throws {
+        func sample(_ state: String, _ bytes: Int) throws -> USBPCTransferSnapshot {
+            try XCTUnwrap(USBPCTransferSnapshot(query: ["id":"a", "started":"1", "count":"1", "index":"1",
+                                                       "state":state, "bytes":String(bytes), "speed":"0"]))
+        }
+        let late = try sample("copying", 1)
+        XCTAssertFalse(late.follows(try sample("done", 2)))
+        XCTAssertFalse(late.follows(try sample("copying", 2)))
+        XCTAssertTrue(try sample("cancelled", 1).follows(late))
+        func send(_ index: Int, _ state: String) throws -> USBPCTransferSnapshot {
+            try XCTUnwrap(USBPCTransferSnapshot(query: ["id":"batch", "started":String(index), "count":"2",
+                "index":String(index), "state":state, "bytes":"1", "speed":"0", "direction":"PC to iPhone"]))
+        }
+        let next = try send(2, "copying")
+        XCTAssertTrue(next.follows(try send(1, "done")))
+        XCTAssertFalse(next.follows(try send(1, "cancelled")))
+        XCTAssertFalse(try send(1, "done").follows(next))
+        XCTAssertFalse(next.follows(try send(2, "done")))
+    }
+}
+
+extension TransferTests {
+    func testCancelledZipKeepsSourceAndExistingArchive() throws {
+        let dir = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: dir) }
+        let source = dir.appendingPathComponent("a"), archive = dir.appendingPathComponent("a.zip")
+        try Data([1]).write(to: source)
+        try Data([2]).write(to: archive)
+        let progress = Progress(totalUnitCount: 1)
+        progress.cancel()
+        XCTAssertThrowsError(try Files.zip(source, progress: progress))
+        XCTAssertThrowsError(try Files.zip([source, archive], named: "a.zip", in: dir, progress: progress))
+        XCTAssertEqual(try Data(contentsOf: archive), Data([2]))
+        XCTAssertEqual(try Data(contentsOf: source), Data([1]))
+        XCTAssertEqual(try Files.fm.contentsOfDirectory(atPath: dir.path).count, 2)
+    }
+}
+
+extension TransferTests {
+    func testPhotoBackdropUsesImageCoordinates() {
+        let frame = CGRect(x: 0, y: 0, width: 320, height: 120)
+        XCTAssertTrue(ZoomImageController.outsidePhoto(CGPoint(x: 40, y: -1), bounds: frame))
+        XCTAssertFalse(ZoomImageController.outsidePhoto(CGPoint(x: 40, y: 60), bounds: frame))
+        XCTAssertFalse(ZoomImageController.outsidePhoto(.zero, bounds: .zero))
+    }
+}
+
+extension TransferTests {
+    func testScrollWindowCountsDelaysAtActualRefreshRate() {
+        var sample = ScrollWindow()
+        sample.add(gap: 1.0 / 60, interval: 1.0 / 60)
+        sample.add(gap: 1.0 / 60, interval: 1.0 / 120)
+        sample.add(gap: 0.12, interval: 1.0 / 60)
+        XCTAssertEqual(sample.frames, 3)
+        XCTAssertEqual(sample.delayed, 2)
+        XCTAssertEqual(sample.worstMS, 120)
+    }
+}
+
+extension TransferTests {
+    @MainActor func testUnchangedLocalReplacePublishesTheRightBytesForCopyAndMove() async throws {
+        for move in [false, true] {
+            let dir = try Files.workspace()
+            defer { try? Files.fm.removeItem(at: dir) }
+            let out = dir.appendingPathComponent("out")
+            try Files.fm.createDirectory(at: out, withIntermediateDirectories: false)
+            let source = dir.appendingPathComponent("same"), target = out.appendingPathComponent("same")
+            try Data([1]).write(to: source)
+            try Data([2]).write(to: target)
+            let row = try XCTUnwrap(try Directory.localEntries(dir).first { $0.name == "same" })
+            var hooks = TransferHooks()
+            hooks.resolve = { _ in .replace }
+            try await Transfer.run(row, from: .local(dir), to: .local(out), move: move, hooks: hooks)
+            XCTAssertEqual(try Data(contentsOf: target), Data([1]))
+            XCTAssertEqual(Files.fm.fileExists(atPath: source.path), !move)
+            if !move { XCTAssertEqual(try Data(contentsOf: source), Data([1])) }
+            XCTAssertEqual(try Files.fm.contentsOfDirectory(atPath: out.path), ["same"])
+        }
+    }
+
+    func testChangedBackupSurvivesPublicationAndRelaunch() throws {
+        let dir = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: dir) }
+        let journal = dir.appendingPathComponent("journal")
+        let recovery = OperationRecovery(directory: journal)
+        let old = dir.appendingPathComponent("same"), incoming = dir.appendingPathComponent("incoming")
+        try Data([1]).write(to: old)
+        try Data([2]).write(to: incoming)
+        recovery.checkpoint = { point in
+            if point == "replace.before-cleanup" {
+                let name = try XCTUnwrap(try Files.fm.contentsOfDirectory(atPath: dir.path).first { $0.hasPrefix(".NX-old-") })
+                try Data([3]).write(to: dir.appendingPathComponent(name))
+            }
+        }
+        XCTAssertThrowsError(try Files.place(incoming, at: old, replacing: true,
+                                            expected: LocalRevision.read(old).token, recovery: recovery))
+        try OperationRecovery(directory: journal).recoverLocal(in: dir)
+        let kept = try XCTUnwrap(try Files.fm.contentsOfDirectory(atPath: dir.path).first { $0.hasPrefix("Recovered-") })
+        XCTAssertEqual(try Data(contentsOf: old), Data([2]))
+        XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent(kept)), Data([3]))
+    }
+
+    func testCancelDuringDirectoryZipCleansOnlyTheStage() throws {
+        let dir = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: dir) }
+        let tree = dir.appendingPathComponent("tree"), archive = dir.appendingPathComponent("existing.zip")
+        try Files.fm.createDirectory(at: tree, withIntermediateDirectories: false)
+        let file = tree.appendingPathComponent("large"), data = Data(repeating: 7, count: 4 << 20)
+        try data.write(to: file)
+        try Data([8]).write(to: archive)
+        let progress = Progress(totalUnitCount: 0)
+        let token = progress.observe(\.completedUnitCount, options: [.new]) { progress, _ in
+            if progress.completedUnitCount > 0 { progress.cancel() }
+        }
+        defer { token.invalidate() }
+        XCTAssertThrowsError(try Files.zip([tree, archive], named: "existing.zip", in: dir, progress: progress))
+        XCTAssertTrue(progress.isCancelled)
+        XCTAssertEqual(try Data(contentsOf: file), data)
+        XCTAssertEqual(try Data(contentsOf: archive), Data([8]))
+        XCTAssertEqual(try Files.fm.contentsOfDirectory(atPath: dir.path).sorted(), ["existing.zip", "tree"])
+    }
+}
+
+extension TransferTests {
+    func testLocalBaselineGuardsAliasesNamesAndUnfinishedWalks() throws {
+        let folder = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: folder) }
+        let meter = TransferMeter()
+        func probe(_ names: [String], _ current: String? = nil, sensitive: Bool = false,
+                   budget: Int = 2048) throws -> [String: ReplaceBaselineState] {
+            try Transfer.localBaseline(names, in: folder, excluding: current, caseSensitive: sensitive,
+                                       known: [:], meter: meter, visitLimit: budget)
+        }
+        try Data([7]).write(to: folder.appendingPathComponent("a"))
+        let sub = folder.appendingPathComponent("tree")
+        try Files.fm.createDirectory(at: sub, withIntermediateDirectories: false)
+        try Data([8]).write(to: sub.appendingPathComponent("child"))
+        XCTAssertThrowsError(try probe(["../a"]))
+        XCTAssertThrowsError(try probe(["a/b"]))
+        XCTAssertEqual(try probe(["a"], "A")["a"], .unverifiable)
+        XCTAssertEqual(try probe(["a","A"]), ["a":.unverifiable, "A":.unverifiable])
+        XCTAssertEqual(try probe(["É","e\u{301}"])["É"], .unverifiable)
+        XCTAssertEqual(try probe(["tree"], budget: 1)["tree"], .unverifiable)
+        guard case .file? = try probe(["a"], "A", sensitive: true)["a"] else { return XCTFail() }
+        guard case let .file(token)? = try probe(["tree"])["tree"] else { return XCTFail() }
+        try Data([8,9]).write(to: sub.appendingPathComponent("child"))
+        XCTAssertThrowsError(try LocalRevision.check(sub, expected: token))
+        meter.cancel()
+        XCTAssertThrowsError(try probe(["a"]))
+    }
+}
+
+extension TransferTests {
+    func testSaveReportsRestartAndRejectStaleAttemptsAndCrossClockCompletions() throws {
+        func sample(_ id: String, _ start: Int, _ attempt: Int, _ report: Int, _ bytes: Int,
+                    _ state: String = "copying", send: Bool = false, total: String = "100",
+                    count: Int = 1) throws -> USBPCTransferSnapshot {
+            try XCTUnwrap(USBPCTransferSnapshot(query: ["id":id,"started":String(start),"index":"1","count":String(count),
+                "attempt":String(attempt),"report":String(report),"bytes":String(bytes),"total":total,"speed":"0",
+                "state":state,"direction":send ? "PC to iPhone" : "iPhone to PC"]))
+        }
+        var order = USBPCReportOrder()
+        XCTAssertTrue(try order.accept(sample("A",700,0,1,90)))
+        XCTAssertFalse(try order.accept(sample("A",700,0,2,4)))
+        XCTAssertTrue(try order.accept(sample("A",700,1,3,4)))
+        XCTAssertFalse(try order.accept(sample("A",700,0,4,100,"done")))
+        XCTAssertFalse(try order.accept(sample("A",700,1,2,95)))
+        XCTAssertFalse(try order.accept(sample("A",700,1,5,4,"done")))
+        XCTAssertFalse(try order.accept(sample("A",700,1,5,4,"done",total:"")))
+        XCTAssertFalse(try order.accept(sample("A",700,1,5,4,"done",total:"4")))
+        XCTAssertFalse(try sample("D",702,0,1,1,"done",total:"0").follows(nil))
+        XCTAssertTrue(try sample("D",702,0,1,0,"done",total:"0").follows(nil))
+        XCTAssertFalse(try sample("D",702,0,1,100,"done",count:2).follows(nil))
+        XCTAssertTrue(try order.accept(sample("B",2,0,0,3,send:true)))
+        XCTAssertFalse(try order.accept(sample("A",700,1,6,100,"done")))
+        XCTAssertTrue(try order.accept(sample("C",701,0,1,1)))
+        XCTAssertFalse(try order.accept(sample("A",700,1,7,100,"done")))
+        XCTAssertTrue(try order.accept(sample("C",701,0,2,100,"done")))
+        XCTAssertFalse(try order.accept(sample("C",701,1,3,0)))
+    }
+}

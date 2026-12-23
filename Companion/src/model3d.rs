@@ -882,10 +882,10 @@ fn read_cad_with(path: &Path, kind: Kind, gate: &Mutex<()>, limit: Duration) -> 
     let data = fs::read(&out);
     let _ = fs::remove_file(&out);
     let Some(status) = status else {
-        crate::nxlog::log(&format!("3D reader stopped after {} s: {}", limit.as_secs(), path.display()));
+        crate::nxlog::log(&format!("3D reader stopped after {} s", limit.as_secs()));
         return Err(format!("This model took too long to read (over {}).", wait_text(limit)));
     };
-    crate::nxlog::log(&format!("3D reader: {} in {} ms ({status})", path.display(), started.elapsed().as_millis()));
+    crate::nxlog::log(&format!("3D reader: in {} ms ({status})", started.elapsed().as_millis()));
     let data = data.map_err(|_| "The 3D reader stopped without an answer. The file may be damaged.".to_string())?;
     decode_cad(&data)
 }
@@ -1024,11 +1024,11 @@ fn read_scad_with(path: &Path, set: &str, gate: &Mutex<()>, limit: Duration) -> 
     let result = match status {
         Err(e) => Err(e),
         Ok(None) => {
-            crate::nxlog::log(&format!("OpenSCAD stopped after {} s: {}", limit.as_secs(), path.display()));
+            crate::nxlog::log(&format!("OpenSCAD stopped after {} s", limit.as_secs()));
             Err(format!("This OpenSCAD file took too long to draw (over {}).", wait_text(limit)))
         }
         Ok(Some(st)) => {
-            crate::nxlog::log(&format!("OpenSCAD: {} in {} ms ({st})", path.display(), started.elapsed().as_millis()));
+            crate::nxlog::log(&format!("OpenSCAD: in {} ms ({st})", started.elapsed().as_millis()));
             match data {
                 Ok(d) => decode_cad(&d),
                 Err(_) => Err("The 3D reader stopped without an answer. The file may use more memory than the PC has.".into()),
@@ -1211,7 +1211,7 @@ fn export(scad: &Path, set: &serde_json::Value, format: &str) -> Result<serde_js
     if let Err(e) = fs::rename(&staged, &target) {
         return fail(io_err(e));
     }
-    crate::nxlog::log(&format!("OpenSCAD export: {} in {} ms", target.display(), started.elapsed().as_millis()));
+    crate::nxlog::log(&format!("OpenSCAD export: in {} ms", started.elapsed().as_millis()));
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     Ok(serde_json::json!({ "path": target.to_string_lossy(), "name": name, "console": info.get("console").cloned().unwrap_or(serde_json::json!([])) }))
 }
@@ -1259,7 +1259,7 @@ pub fn serve_model<W: Write>(head: &HttpRequestHead, w: &mut W) -> io::Result<()
     if kind_of(path) == Some(Kind::Scad) {
         // Build 66: always an answer with the Customizer's parameters, also when the model can't be drawn.
         let body = scad_reply(path, head.query.get("set").map(|s| s.as_str()).unwrap_or("{}"));
-        crate::nxlog::log(&format!("3D view: OpenSCAD {} in {} ms", path.display(), started.elapsed().as_millis()));
+        crate::nxlog::log(&format!("3D view: OpenSCAD in {} ms", started.elapsed().as_millis()));
         write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n", body.len())?;
         w.write_all(&body)?;
         return w.flush();
@@ -1267,7 +1267,7 @@ pub fn serve_model<W: Write>(head: &HttpRequestHead, w: &mut W) -> io::Result<()
     match read(path) {
         Ok(m) => {
             let body = m.encode();
-            crate::nxlog::log(&format!("3D view: {} triangles from {} in {} ms", m.triangles(), path.display(), started.elapsed().as_millis()));
+            crate::nxlog::log(&format!("3D view: {} triangles in {} ms", m.triangles(), started.elapsed().as_millis()));
             write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n", body.len())?;
             w.write_all(&body)?;
             w.flush()

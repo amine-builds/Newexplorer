@@ -36,6 +36,8 @@ async function api(path, opt = {}) {
   else if (opt.body !== undefined) { init.body = opt.body; if (opt.type) init.headers["Content-Type"] = opt.type; }
   if (opt.signal) init.signal = opt.signal;
   if (opt.headers) Object.assign(init.headers, opt.headers);
+  if ((path.startsWith("/api/iphone/") || path.startsWith("/_nx_ui/iphone-") || path.startsWith("/_nx_ui/save-from-iphone") || path === "/_nx_ui/zip-from-iphone") && ST?.browse_id)
+    init.headers["X-NX-Browse"] = ST.browse_id;
   let r;
   try { r = await fetch(path, init); } catch (e) { if (e.name === "AbortError") throw e; throw new ApiError(0, "The Companion engine isn't answering."); }
   if (!r.ok) { let t = ""; try { t = (await r.text()).trim(); } catch (e) {} if (t.startsWith("{")) { try { t = JSON.parse(t).error || t; } catch (e) {} } throw new ApiError(r.status, t || "Something went wrong (" + r.status + ")."); }
@@ -256,6 +258,8 @@ applyLayout.nav = () => placeNav(false);
 const firstShow = {}, onShow = {};
 function go(name, quiet) {
   if (name === cur || !pages[name]) return;
+  if (listingRetry?.page === "photos" && PH.items.length) PH.more = true;
+  clearListingRetry();
   const a = pages[cur], b = pages[name], dir = ORDER.indexOf(name) > ORDER.indexOf(cur) ? 1 : -1; const was = cur; cur = name;
   navs.forEach(n => { n.classList.toggle("navon", n.dataset.nav === name); n.toggleAttribute("aria-current", n.dataset.nav === name); });
   placeNav(true); if (!quiet) sfx("nav");
@@ -285,8 +289,25 @@ ws.addEventListener("click", e => { if (e.target.closest(".btn, .ib")) sfx("btn"
 /* ================= CONNECTION ================= */
 const homeMain = pages.home;
 const devCard = $(".device", homeMain).closest("section");
-const chip = $("h2 + span", devCard); chip.classList.add("swap");
-const [btnUsb, btnDisc] = $$(".btn", devCard).filter(b => b.id !== "pinGo");
+// Build 76 (NX076-08): the status chip carries the same 24-unit line symbol as the iPhone, before its words.
+// The words live in their own span, so swapText changes them without removing the symbol.
+const CONN_SVG = (inner, extra = "") => `<svg class="cicon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"${extra}>${inner}</svg>`;
+const CONN_ICON = {
+  wifi: CONN_SVG('<path d="M2 8a15.3 15.3 0 0 1 20 0M5.55 11.84a9.95 9.95 0 0 1 12.9 0M9 15.62a4.65 4.65 0 0 1 6 0" stroke-width="2.35"/><circle cx="12" cy="19.3" r="1.68" fill="currentColor" stroke="none"/>'),
+  usb: CONN_SVG('<path d="M12 19V5m0 12-5.2-3.6a2.5 2.5 0 0 1-1.2-2.2V9.6M12 13.4l5.2-3.3a2.4 2.4 0 0 0 1.2-2.2V7"/><g fill="currentColor" stroke="none"><circle cx="12" cy="19.9" r="2.65"/><circle cx="5.6" cy="8.4" r="2.25"/><rect x="16.25" y="3.7" width="4.3" height="4.3" rx=".65"/><path d="M11.54 1.3q.46-.8.92 0l2.89 4.57q.3.58-.35.58H9q-.66 0-.35-.58Z"/></g>'),
+  off: CONN_SVG('<g transform="rotate(-45 12 12)"><path d="M9.8 8.6H6.1a3.4 3.4 0 0 0 0 6.8h3.7m4.4-6.8h3.7a3.4 3.4 0 0 1 0 6.8h-3.7M12 4.2v2M12 17.8v2"/></g>'),
+  warn: CONN_SVG('<path d="M20.9 9A9.2 9.2 0 0 0 4 7m17-3v5h-5M3.1 15A9.2 9.2 0 0 0 20 17M3 20v-5h5"/>'),
+  lock: CONN_SVG('<rect x="4.8" y="10" width="14.4" height="11" rx="2.8"/><path d="M7.6 10V7a4.4 4.4 0 1 1 8.8 0v3m-4.4 4v3"/>'),
+  share: CONN_SVG('<path d="M2.3 9V5.4a2 2 0 0 1 2-2h4.2L11.2 6h8.4a2 2 0 0 1 2 2v3m-19.3-2v9a2 2 0 0 0 2 2h7M14 17h8m-3.5-3.5L22 17l-3.5 3.5"/>'),
+};
+const chip = $("h2 + span", devCard); chip.classList.add("cchip");
+const chipIcon = document.createElement("span"); chipIcon.className = "cic"; chipIcon.innerHTML = CONN_ICON.wifi;
+const chipTxt = document.createElement("span"); chipTxt.className = "swap"; chipTxt.textContent = chip.textContent.trim();
+chip.replaceChildren(chipIcon, chipTxt);
+const btnTrust = $("#btnTrust", devCard);
+// Build 76 (NX076-08): Manage trust opens Settings → Connections, where the trusted devices are listed.
+btnTrust.addEventListener("click", () => { go("settings"); settingsTab("conn", true); const t = $("#trustCard", pages.settings); if (t) t.scrollIntoView({ block: "nearest", behavior: "smooth" }); });
+const [btnUsb, btnDisc] = $$(".btn", devCard).filter(b => b.id !== "pinGo" && b.id !== "btnTrust");
 [btnUsb, btnDisc].forEach(b => { const t = [...b.childNodes].find(n => n.nodeType === 3 && n.textContent.trim()); const s = document.createElement("span"); s.className = "swap"; s.textContent = t.textContent.trim(); t.replaceWith(s); });
 const pill = aside.lastElementChild; const pillTxt = (() => { const t = [...pill.childNodes].find(n => n.nodeType === 3 && n.textContent.trim()); const s = document.createElement("span"); s.className = "swap"; s.textContent = t.textContent.trim(); t.replaceWith(s); return s; })();
 // Build 70: Compact shows only the dot, so the words show on hover.
@@ -311,17 +332,32 @@ function pillTransfer(t) {
 const devNote = $("#devNote"), DEV_NOTE = devNote.textContent;
 const pinRow = $("#pinRow"), pinIn = $("#pinIn"), pinMsg = $("#pinMsg"), PIN_MSG = pinMsg.textContent;
 let conn = null, ST = null, lostT = 0, everConnected = false;
-function swapText(el, txt) { if (!el || el.textContent === txt) return; el.classList.add("out"); setTimeout(() => { el.textContent = txt; el.classList.remove("out"); }, 160); }
+function swapText(el, txt) {
+  if (!el) return;
+  clearTimeout(el.swapTimer);
+  if (el.textContent === txt) { el.classList.remove("out"); return; }
+  el.classList.add("out");
+  el.swapTimer = setTimeout(() => { el.textContent = txt; el.classList.remove("out"); }, 160);
+}
 const CONN_T = { wifi: ["Connected · Wi-Fi", "Connected over Wi-Fi"], usb: ["Connected · USB", "Connected over USB"], off: ["Not connected", "Not connected"], warn: ["Reconnecting…", "Reconnecting…"], lock: ["Waiting for PIN", "Enter the PIN"], share: ["Using shared folder · Wi-Fi", "Using shared folder · Wi-Fi"] };
 // Build 57: the iPhone is using this PC's shared folder over Wi-Fi, but it hasn't connected so the
 // PC can browse it (this PC isn't trusted on the iPhone, or the link isn't up). Photos and iPhone Files stay locked.
 const SHARE_NOTE = "To see its photos and files here, turn on Trust this PC in PC Connection on the iPhone.";
 const offLike = s => s === "off" || s === "share";
 const sharing = st => !!(st && st.wifi_visitors && st.wifi_visitors.length);
+function visibleConnection() {
+  return phoneLinked() && !phoneOk() ? "warn" : conn || "off";
+}
 function setConn(state, sound) {
-  const was = conn; conn = state; clearTimeout(lostT);
+  const was = conn; conn = state; clearTimeout(lostT); lostT = 0;
+  if (state !== "wifi" && state !== "usb") clearListingRetry();
+  displayConn(visibleConnection(), was);
+  if (sound) sfx(...sound);
+  phoneStateChanged(was, state);
+}
+function displayConn(state, was) {
   const T = CONN_T[state];
-  swapText(chip, T[0]); pillConn = T[1]; if (!pillBusy) swapText(pillTxt, T[1]); const dm = $("#drives .drive.iphone .meta"); if (dm) swapText(dm, T[1]);
+  swapText(chipTxt, T[0]); if (chip.dataset.icon !== state) { chip.dataset.icon = state; chipIcon.innerHTML = CONN_ICON[state]; } pillConn = T[1]; if (!pillBusy) swapText(pillTxt, T[1]); const dm = $("#drives .drive.iphone .meta"); if (dm) swapText(dm, T[1]);
   const warn = state === "warn" || state === "lock";
   chip.classList.toggle("chip-off", offLike(state)); chip.classList.toggle("chip-warn", warn);
   pill.classList.toggle("pill-off", offLike(state)); pill.classList.toggle("pill-warn", warn);
@@ -336,8 +372,6 @@ function setConn(state, sound) {
   if (!showPin) pinRow.hidden = true;
   const dev = $(".device", devCard);
   if ((state === "wifi" || state === "usb") && was !== state) { dev.classList.remove("bounce", "ring"); dev.offsetWidth; dev.classList.add("bounce", "ring"); }
-  if (sound) sfx(...sound);
-  phoneStateChanged(was, state);
 }
 btnUsb.addEventListener("click", () => {
   toast("warn", conn === "usb" ? "To use Wi-Fi, unplug the cable and choose Wi-Fi in NewExplorer on your iPhone." : "To use USB, plug the iPhone into this PC and choose USB in NewExplorer on your iPhone.");
@@ -359,7 +393,8 @@ async function unlock(input, msgEl) {
     try { await api("/_nx_ui/pin", { method: "POST", json: { pin }, signal: stop.signal }); }
     catch (e) { if (e.name === "AbortError") throw new ApiError(0, "The iPhone didn't answer. Open NewExplorer on the iPhone, keep it on screen, and try again."); throw e; }
     input.value = ""; if (msgEl) msgEl.textContent = PIN_MSG;
-    ST.pin_set = true; setConn(ST.link === "usb" ? "usb" : "wifi", ["connected", ST.link === "usb" ? "usb" : "wifi"]);
+    // A successful unlock changes the binding. Never start a listing with the old one.
+    deniedBrowse = null; await pollStatus();
   } catch (e) {
     const t = e.status === 401 ? "That PIN didn't work. Check the PIN in NewExplorer on your iPhone." : e.message;
     if (msgEl) msgEl.textContent = t; else toast("error", t);
@@ -371,12 +406,13 @@ pinIn.addEventListener("keydown", e => { if (e.key === "Enter") unlock(pinIn, pi
 // Lock panels on Photos and iPhone Files
 $$("[data-lock]").forEach(l => { const inp = $("input", l), b = $("button", l); b.onclick = () => unlock(inp, $("[data-lock-p]", l)); inp.addEventListener("keydown", e => { if (e.key === "Enter") unlock(inp, $("[data-lock-p]", l)); }); });
 function lockPanels() {
-  const ok = conn === "wifi" || conn === "usb";
+  const ok = phoneOk();
+  const reconnecting = visibleConnection() === "warn";
   $$("[data-lock]").forEach(l => {
     l.hidden = ok;
     $("[data-lock-pin]", l).hidden = conn !== "lock";
-    $("[data-lock-t]", l).textContent = conn === "lock" ? "Enter the PIN from your iPhone" : "Connect your iPhone";
-    $("[data-lock-p]", l).textContent = conn === "lock" ? "NewExplorer on your iPhone shows the PIN in PC Connection. Turn on Trust this PC there and no PIN is needed." : conn === "warn" ? "The iPhone stopped answering. Waiting for it to come back." : conn === "share" ? SHARE_NOTE : "Open NewExplorer on your iPhone and connect it by cable or over Wi-Fi.";
+    $("[data-lock-t]", l).textContent = reconnecting ? "Reconnecting…" : conn === "lock" ? "Enter the PIN from your iPhone" : "Connect your iPhone";
+    $("[data-lock-p]", l).textContent = conn === "lock" ? "NewExplorer on your iPhone shows the PIN in PC Connection. Turn on Trust this PC there and no PIN is needed." : reconnecting ? "The iPhone stopped answering. Waiting for it to come back." : conn === "share" ? SHARE_NOTE : "Open NewExplorer on your iPhone and connect it by cable or over Wi-Fi.";
   });
   $("#phTools").classList.toggle("dis", !ok); $("#fiTools").classList.toggle("dis", !ok);
   $("#phScroll").hidden = !ok; $("[data-files]").hidden = !ok;
@@ -384,26 +420,100 @@ function lockPanels() {
 function phoneStateChanged(was, now) {
   lockPanels();
   const ok = s => s === "wifi" || s === "usb";
+  if (ok(was) && !ok(now)) resetPhone();
   if (ok(now) && !ok(was)) { phoneReady(); }
 }
 function linkOf(st) { return st.link === "usb" ? "usb" : "wifi"; }
-async function pollStatus() {
-  let st;
-  try { st = await api("/_nx_ui/status"); } catch (e) { return; }
-  const first = !ST; const prev = ST; ST = st;
-  const present = st.usb_state === "connected";
-  if (first) {
-    swLan.checked = !!st.lan_enabled; swAuto.checked = !!st.autostart;
-    setConn(!present ? (sharing(st) ? "share" : "off") : !st.pin_set ? "lock" : linkOf(st));
-    everConnected = present; connInfo(); return;
+let statusSeq = 0, resumeRead = false, deniedBrowse = null;
+let verifyAfter = 0, verifyDelay = 1500;
+let needsReadiness = false, pausedNavigation = null;
+
+// Keep only navigation hints in memory during an identity gap. The opaque browse_id
+// binds the phone, credential, unlock generation, PC root and phone server epoch.
+function changeBrowseSession(prev, st) {
+  if (prev?.browse_id && !pausedNavigation) {
+    pausedNavigation = !st.browse_id && prev.pin_set && prev.browse_id !== deniedBrowse ? {
+      id: prev.browse_id, serial: prev.device_serial, share: prev.shared_root,
+      folder: FI.resumeFolder || FI.lastFolder, album: UIS.photos?.album
+    } : null;
   }
-  if (prev.lan_enabled !== st.lan_enabled) swLan.checked = !!st.lan_enabled;
-  if (prev.autostart !== st.autostart) swAuto.checked = !!st.autostart;
-  if (prev.shared_root !== st.shared_root || prev.lan_url !== st.lan_url) connInfo();
+  // Never use persisted, unbound settings to navigate a newly opened dashboard.
+  delete UIS.files; delete UIS.photos;
+  FI.lastFolder = FI.resumeFolder = null;
+  phAlbum.replaceChildren(); fiRoot.replaceChildren(); fiCrumbs.replaceChildren();
+  phSearch.value = ""; fiSearch.value = "";
+  resetPhone();
+}
+function resumeNavigation(st, roots) {
+  const saved = pausedNavigation;
+  pausedNavigation = null;
+  if (!saved || !st.pin_set || saved.id !== st.browse_id ||
+      saved.serial !== st.device_serial || saved.share !== st.shared_root) return;
+  const folder = saved.folder;
+  if (folder && roots.some(r => !r.is_photos && r.id === folder.root) &&
+      (folder.path === "/" || folder.scope)) FI.resumeFolder = folder;
+  if (saved.album && roots.some(r => r.is_photos && r.id === "photos"))
+    UIS.photos = { album: saved.album }; // loadAlbums checks the fresh album list.
+}
+async function pollStatus() {
+  const seq = ++statusSeq;
+  let st;
+  try { st = await api("/_nx_ui/status", { signal: AbortSignal.timeout(6000) }); }
+  catch (e) {
+    if (seq === statusSeq && phoneLinked()) setConn("warn");
+    return;
+  }
+  if (seq !== statusSeq) return;
+  const first = !ST; const prev = ST; ST = st;
+  const changed = prev && (prev.browse_id !== st.browse_id || prev.device_serial !== st.device_serial || prev.shared_root !== st.shared_root);
+  // The engine may still report the same rejected PIN until it is replaced.
+  if (changed && st.browse_id && st.browse_id !== deniedBrowse) deniedBrowse = null;
+  if (deniedBrowse && st.browse_id === deniedBrowse) st.pin_set = false;
+  const resume = resumeRead; resumeRead = false;
+  if (first || changed) changeBrowseSession(prev, st);
+  const saved = pausedNavigation;
+  if (saved && ((st.browse_id && (st.browse_id !== saved.id || !st.pin_set)) ||
+      (st.device_serial && st.device_serial !== saved.serial) ||
+      (st.shared_root != null && st.shared_root !== saved.share))) pausedNavigation = null;
+  const present = st.usb_state === "connected";
+  if (first || prev.lan_enabled !== st.lan_enabled) swLan.checked = !!st.lan_enabled;
+  if (first || prev.autostart !== st.autostart) swAuto.checked = !!st.autostart;
+  if (first || prev.allow_shared_webdav !== st.allow_shared_webdav) swShared.checked = !!st.allow_shared_webdav;
+  if (first || prev.shared_root !== st.shared_root || prev.lan_url !== st.lan_url) connInfo();
+  if (first && !present) { setConn(sharing(st) ? "share" : "off"); return; }
   if (present) {
+    clearTimeout(lostT); lostT = 0;
     everConnected = true;
+    // The watcher keeps routing information during short drops for live jobs.
+    // Presence, cached capabilities and a saved credential alone cannot unlock the UI.
+    if (changed || resume) { verifyAfter = 0; verifyDelay = 1500; }
+    if (st.browse_reachable === false || (st.pin_set && !st.browse_id)) {
+      if ((!listingRetry || !st.pin_set) && conn !== "warn") setConn("warn");
+      return;
+    }
     const want = !st.pin_set ? "lock" : linkOf(st);
-    if (want === conn) return;
+    if (want !== "lock" && !listingRetry &&
+        (needsReadiness || first || changed || resume || !phoneLinked() || prev.link !== st.link)) {
+      if (conn !== "warn") setConn("warn");
+      if (document.hidden || Date.now() < verifyAfter) return;
+      try {
+        const r = await listingRead("/_nx_usb/roots", undefined, 8000);
+        if (seq !== statusSeq) return;
+        if (!Array.isArray(r.roots)) throw new ApiError(0, "Incomplete folder list.");
+        resumeNavigation(st, r.roots);
+        needsReadiness = false;
+        verifyAfter = 0; verifyDelay = 1500;
+      } catch (e) {
+        if (seq !== statusSeq) return;
+        if (e.status === 401 || e.status === 403) { pausedNavigation = null; deniedBrowse = st.browse_id; setConn("lock"); }
+        else { verifyAfter = Date.now() + verifyDelay; verifyDelay = Math.min(12000, verifyDelay * 2); }
+        return;
+      }
+    }
+    if (want === conn) {
+      if (!changed && !resume && st.pin_set && listingRetry && Date.now() >= listingRetry.due) retryListing();
+      return;
+    }
     if (offLike(conn) || conn === "warn") setConn(want, want === "lock" ? ["connected"] : ["connected", want]);
     else if (want === "lock") setConn("lock");
     else if (conn === "lock") setConn(want, ["connected", want]);
@@ -411,24 +521,26 @@ async function pollStatus() {
   } else if (offLike(conn)) {
     const want = sharing(st) ? "share" : "off";
     if (want !== conn) setConn(want);
-  } else if (conn !== "warn") {
+  } else if (!lostT) {
     // a short drop is shown as Reconnecting; after a while it counts as disconnected
     setConn("warn", ["lost"]);
     lostT = setTimeout(() => { if (conn === "warn") setConn(sharing(ST) ? "share" : "off", ["disconnected"]); }, 8000);
   }
 }
-const swLan = $("#swLan"), swAuto = $("#swAuto");
+const swLan = $("#swLan"), swAuto = $("#swAuto"), swShared = $("#swShared");
 async function setCfg(sw, key) {
   try { await api("/_nx_ui/config", { method: "POST", json: { [key]: sw.checked } }); if (ST) ST[key] = sw.checked; }
   catch (e) { sw.checked = !sw.checked; fail(e, "Couldn't change that setting"); }
 }
 swLan.addEventListener("change", () => setCfg(swLan, "lan_enabled"));
 swAuto.addEventListener("change", () => setCfg(swAuto, "autostart"));
+// Build 76 review (B76-03): off by default; on lets other WebDAV apps use the Wi-Fi password.
+swShared.addEventListener("change", () => setCfg(swShared, "allow_shared_webdav"));
 
 
 /* ================= FORMATTING ================= */
 function fmtSize(n) { n = +n || 0; if (n < 1024) return n + (n === 1 ? " byte" : " bytes"); const u = ["KB", "MB", "GB", "TB"]; let i = -1; do { n /= 1024; i++; } while (n >= 1024 && i < u.length - 1); return (n >= 100 || i === 0 ? Math.round(n) : n.toFixed(1)) + " " + u[i]; }
-function fmtSpeed(b) { return b > 0 ? fmtSize(b).replace(/ bytes?$/, " B") + "/s" : ""; }
+function fmtSpeed(b) { return b > 0 ? (b / 1000000).toFixed(2) + " MB/s" : ""; }
 function fmtDate(sec) {
   if (!sec) return ""; const d = new Date(sec * 1000), now = new Date();
   const t = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
@@ -448,8 +560,27 @@ const trTpl = [...trSec.children].slice(1).map(r => r.outerHTML);
 const TRM = new Map(); // key -> row
 const FILE_KINDS = new Set(["copy", "move", "extract", "dupes"]);
 function groupOf(t) { if (t.src === "job" && (FILE_KINDS.has(t.kind) || (t.kind === "zip" && !/iPhone/.test(t.label)))) return "file"; return "tr"; }
-function normState(s) { return s === "preparing" || s === "copying" ? "running" : s; }
+// Build 75 (NX075-08): the phases of a running save are all "running"; the phase itself is shown in the row.
+const PHASES = { preparing: "Preparing…", reconnecting: "Reconnecting…", switching: "Moving to the cable…", pausing: "Pausing…",
+  finishing: "Finishing…", verifying: "Verifying…", publishing: "Finishing…" };
+// Build 79 (NX079-04): only these three end a row. Any other word, also one this window doesn't know yet, is a
+// transfer that goes on, so its row and its Cancel stay.
+const ENDED = new Set(["done", "failed", "cancelled"]);
+function normState(s) { return ENDED.has(s) || s === "paused" || s === "conflict" ? s : "running"; }
 const ACTIVE = new Set(["running", "paused", "conflict"]);
+// Why a save stands still, in a few words; the row's tooltip and a message have the whole sentence.
+const HELD = { away: "iPhone not reachable", changed: "changed on the iPhone", denied: "the iPhone refused", restarted: "NewExplorer was restarted",
+  disk: "couldn't write", busy: "in use by another program" };
+// What the first button of a row does now: icon, words, action. Null: no button.
+function pauseOf(t) {
+  if (t.src === "phone" || ENDED.has(t.state) || t.cancelling) return null;
+  if (t.state === "paused" && t.reason === "changed") return ["retry", "Start again", "again"];
+  if (t.state === "paused" && t.reason === "check") return ["retry", "Check again", "resume"];
+  if (t.state === "paused" || t.phase === "pausing") return ["play", "Resume", "resume"];
+  if (t.src === "save") return t.can_pause ? ["pause", "Pause", "pause"] : null;
+  if (t.pause === "no" || (t.pause === "item" && t.index >= t.count)) return null;
+  return ["pause", t.pause === "item" ? "Pause after this file" : "Pause", "pause"];
+}
 function trTitle(t) {
   if (t.src === "job") return t.label || t.name;
   const more = t.count > 1 ? ` (${t.index} of ${t.count})` : "";
@@ -459,11 +590,14 @@ function trTitle(t) {
 function pctOf(t) { return t.total > 0 ? Math.min(100, 100 * t.bytes / t.total) : 0; }
 function statText(t) {
   const p = Math.floor(pctOf(t));
-  if (t.state === "paused") return `${p}% · Paused`;
+  if (t.cancelling && !ENDED.has(t.state)) return "Cancelling…";
+  if (t.state === "paused" && t.reason === "check") return "Copied · not checked yet";
+  if (t.state === "paused") return `${p}% · Paused` + (HELD[t.reason] ? " · " + HELD[t.reason] : "");
   if (t.state === "conflict") return "Waiting for your choice";
   if (t.state === "failed") return "Failed" + (t.error ? " · " + t.error : "");
   if (t.state === "cancelled") return "Cancelled";
   const parts = [];
+  if (PHASES[t.phase]) parts.push(PHASES[t.phase]);
   if (t.count > 3 && t.src === "job") parts.push(`${Math.max(0, t.index - 1)} of ${t.count}`); else if (t.total > 0) parts.push(p + "%");
   if (t.speed > 0) { parts.push(fmtSpeed(t.speed)); if (t.total > t.bytes) { const s = Math.round((t.total - t.bytes) / t.speed); parts.push(s < 60 ? `${Math.max(1, s)} s left` : `${Math.round(s / 60)} min left`); } }
   return parts.join(" · ") || "Starting…";
@@ -480,7 +614,6 @@ function makeTrRow(t) {
   ctl.querySelector(".tp").onclick = () => trControl(r, "pause");
   ctl.querySelector(".tc").onclick = () => trControl(r, "cancel");
   if (t.src === "phone") ctl.hidden = true;
-  if (t.src === "save") ctl.querySelector(".tp").hidden = true;
   trSec.children[0].after(el);
   const h = el.offsetHeight; el.classList.add("collapse"); el.style.height = "0px"; el.style.opacity = "0"; el.style.marginBottom = "-16px"; el.offsetWidth;
   el.style.height = h + "px"; el.style.opacity = "1"; el.style.marginBottom = "0px"; setTimeout(() => { el.classList.remove("collapse"); el.style.height = ""; }, 360);
@@ -491,12 +624,16 @@ async function trControl(r, what) {
   try {
     if (what === "pause") {
       if (t.state === "failed") { trRemove(r); return; }
-      await api(`/_nx_ui/jobs/control?id=${q(t.id)}&action=${t.state === "paused" ? "resume" : "pause"}`, { method: "POST" });
+      const c = pauseOf(t); if (!c) return;
+      await api(t.src === "save" ? `/_nx_ui/transfer/${c[2]}?id=${q(t.id)}` : `/_nx_ui/jobs/control?id=${q(t.id)}&action=${c[2]}`, { method: "POST" });
     } else if (t.state === "failed" || t.state === "done" || t.state === "cancelled") trRemove(r);
     else if (t.src === "job") await api(`/_nx_ui/jobs/control?id=${q(t.id)}&action=cancel`, { method: "POST" });
     else if (t.src === "save") await api(`/_nx_ui/transfer/cancel?id=${q(t.id)}`, { method: "POST" });
     pollSoon();
-  } catch (e) { fail(e); }
+  } catch (e) {
+    // The engine says what is true: too late to cancel, not at this moment, no iPhone to go on with.
+    if (e.status === 409) { toast("warn", e.message); pollSoon(); } else fail(e);
+  }
 }
 function trRemove(r) {
   if (r.gone) return; r.gone = true; const el = r.el; el.style.height = el.offsetHeight + "px"; el.classList.add("collapse"); el.offsetWidth;
@@ -506,7 +643,8 @@ function trRemove(r) {
 function trCountText() {
   const rs = [...TRM.values()].filter(r => !r.gone && r.t.group === "tr" || !r.gone && r.t.src === "job");
   const run = rs.filter(r => ACTIVE.has(r.t.state)).length, done = rs.filter(r => r.t.state === "done").length;
-  trCount.textContent = run ? `${run} running` : done ? "All done" : "Nothing running";
+  const waiting = rs.some(r => r.t.state === "unknown");
+  trCount.textContent = waiting ? "Waiting for status" : run ? `${run} running` : done && done === rs.length ? "All done" : rs.length ? `${done} of ${rs.length} completed` : "Nothing running";
 }
 function paintTr(r) {
   const t = r.t, el = r.el;
@@ -516,9 +654,19 @@ function paintTr(r) {
   if (t.state === "done") { if (!el.classList.contains("done")) { el.classList.add("done"); r.stat.innerHTML = `<span class="st">${SVG.chk}Done</span>`; } r.bar.style.width = "100%"; return; }
   r.bar.style.width = (t.count > 3 && t.src === "job" && !(t.total > 0) ? 100 * Math.max(0, t.index - 1) / t.count : pctOf(t)) + "%";
   r.stat.textContent = statText(t);
-  const tp = el.querySelector(".tp");
-  if (t.state === "failed") { tp.innerHTML = SVG.x; tp.setAttribute("aria-label", "Dismiss"); el.querySelector(".tc").hidden = true; }
-  else { tp.innerHTML = t.state === "paused" ? SVG.play : SVG.pause; tp.setAttribute("aria-label", t.state === "paused" ? "Resume" : "Pause"); }
+  r.stat.title = t.note || "";
+  // Standing still, the buttons stay in sight: nothing goes on by itself.
+  el.classList.toggle("show-ctl", t.state === "paused");
+  const tp = el.querySelector(".tp"), c = pauseOf(t);
+  if (t.state === "failed") { tp.hidden = false; tp.innerHTML = SVG.x; tp.setAttribute("aria-label", "Dismiss"); el.querySelector(".tc").hidden = true; }
+  else {
+    tp.hidden = !c;
+    if (c && tp.dataset.as !== c[1]) { tp.dataset.as = c[1]; tp.innerHTML = SVG[c[0]]; tp.setAttribute("aria-label", c[1]); tp.title = c[1]; }
+  }
+  // Once for each time a save stops for a reason of its own.
+  const why = t.state === "paused" && t.reason !== "asked" && t.note ? t.reason : "";
+  if (why && r.why !== why) toast("warn", t.note);
+  r.why = why;
 }
 // One sound per real state change the engine reports.
 function trSound(t, from) {
@@ -537,20 +685,28 @@ function trSound(t, from) {
 }
 let quietPoll = true, pendingOp = null;
 const jobWaiters = new Map(); // job id -> resolve(final job)
-function onJobEnd(id) { return new Promise(res => jobWaiters.set(id, res)); }
-function ingest(list) {
+const endedJobs = new Map();
+function onJobEnd(id) {
+  const result = endedJobs.get("j" + id);
+  return result ? Promise.resolve(result) : new Promise(res => jobWaiters.set(id, res));
+}
+function ingest(list, reported = new Set()) {
   const seen = new Set();
   for (const t of list) {
+    if (!t.id || endedJobs.has(t.key)) continue;
     seen.add(t.key); t.group = groupOf(t);
     let r = TRM.get(t.key);
     if (!r) {
       if (!ACTIVE.has(t.state) && !(t.src === "job")) continue; // old finished iPhone transfers aren't news
       r = makeTrRow(t); TRM.set(t.key, r); trSound(t, ACTIVE.has(t.state) ? undefined : "running");
     } else { const from = r.t.state; r.t = t; trSound(t, from); }
+    r.missing = 0;
     if (r.gone) continue;
     paintTr(r);
     if (!ACTIVE.has(t.state) && !r.ended) {
       r.ended = true;
+      endedJobs.set(t.key, t);
+      if (endedJobs.size > 256) endedJobs.delete(endedJobs.keys().next().value);
       if (t.src === "job") { api(`/_nx_ui/jobs/control?id=${q(t.id)}&action=dismiss`, { method: "POST" }).catch(() => {}); const w = jobWaiters.get(t.id); if (w) { jobWaiters.delete(t.id); w(t); } }
       setTimeout(() => trRemove(r), t.state === "done" ? 12000 : t.state === "cancelled" ? 3000 : 30000);
     }
@@ -558,25 +714,39 @@ function ingest(list) {
     let mine = false; if (t.id === pendingOp) { pendingOp = null; OPID = null; mine = true; }
     if (OPID === t.id || (!OPID && t.src === "job" && (mine || ACTIVE.has(t.state)))) showOp(t);
   }
+  for (const [key, r] of TRM) {
+    if (r.gone || r.ended || seen.has(key) || !reported.has(r.t.src)) continue;
+    // One absent result is not completion. Keep the ID available for a later authoritative result.
+    r.missing = (r.missing || 0) + 1;
+    if (r.missing >= 2) {
+      r.t = {...r.t, state:"unknown", speed:0};
+      r.stat.textContent = "Waiting for status";
+      if (OPID === r.t.id) cbStat.textContent = r.stat.textContent;
+    }
+  }
   // keep at most five rows
   const rows = [...TRM.values()].filter(r => !r.gone);
-  rows.filter(r => !ACTIVE.has(r.t.state)).slice(0, Math.max(0, rows.length - 5)).forEach(trRemove);
+  rows.filter(r => r.ended).slice(0, Math.max(0, rows.length - 5)).forEach(trRemove);
   trCountText(); quietPoll = false;
   const running = [...TRM.values()].find(r => !r.gone && ACTIVE.has(r.t.state));
   pillTransfer(running ? running.t : null);
 }
-let pollT = 0, lastActive = 0;
+let pollT = 0, lastActive = 0, pollSequence = 0, appliedPoll = 0;
 function pollSoon() { clearTimeout(pollT); pollT = setTimeout(pollTransfers, 150); }
 async function pollTransfers() {
+  const sequence = ++pollSequence;
   clearTimeout(pollT);
   const list = [];
   try {
-    const [j, s, p] = await Promise.all([api("/_nx_ui/jobs"), api("/_nx_ui/transfer").catch(() => null), api("/_nx_ui/phone-transfers").catch(() => [])]);
-    for (const x of j.jobs || []) list.push({ key: "j" + x.id, src: "job", id: x.id, kind: x.kind, label: x.label, name: x.name, index: x.index, count: x.count, bytes: x.bytes, total: x.total, speed: x.speed, state: x.state, error: x.error, result: x.result, conflict: x.conflict });
-    if (s && s.id && s.state !== "idle") list.push({ key: "s" + s.id, src: "save", id: s.id, kind: "save", name: s.name, index: s.index, count: s.count, bytes: s.bytes, total: s.total || 0, speed: s.speed, state: normState(s.state) });
-    for (const x of Array.isArray(p) ? p : []) list.push({ key: "p" + x.id, src: "phone", id: x.id, kind: "phone", name: x.name, direction: x.direction, index: x.index, count: x.count, bytes: x.bytes, total: x.total || 0, speed: x.speed, state: normState(x.state) });
-    ingest(list);
+    const [j, s, p] = await Promise.all([api("/_nx_ui/jobs"), api("/_nx_ui/transfer").catch(() => null), api("/_nx_ui/phone-transfers").catch(() => null)]);
+    if (sequence <= appliedPoll) return;
+    appliedPoll = sequence;
+    for (const x of j.jobs || []) list.push({ key: "j" + x.id, src: "job", id: x.id, kind: x.kind, label: x.label, name: x.name, index: x.index, count: x.count, bytes: x.bytes, total: x.total, speed: x.speed, phase: x.state, state: normState(x.state), pause: x.pause, error: x.error, result: x.result, conflict: x.conflict });
+    if (s && s.id && s.state !== "idle") list.push({ key: "s" + s.id, src: "save", id: s.id, kind: "save", name: s.name, index: s.index, count: s.count, bytes: s.bytes, total: s.total || 0, speed: s.speed, phase: s.state, state: normState(s.state), reason: s.reason, note: s.note, can_pause: s.can_pause, cancelling: s.cancel_requested });
+    for (const x of Array.isArray(p) ? p : []) list.push({ key: "p" + x.id, src: "phone", id: x.id, kind: "phone", name: x.name, direction: x.direction, index: x.index, count: x.count, bytes: x.bytes, total: x.total || 0, speed: x.speed, phase: x.state, state: normState(x.state) });
+    ingest(list, new Set(["job", ...(s ? ["save"] : []), ...(Array.isArray(p) ? ["phone"] : [])]));
   } catch (e) {}
+  if (sequence !== pollSequence) return;
   const busy = list.some(t => ACTIVE.has(t.state)); if (busy) lastActive = Date.now();
   pollT = setTimeout(pollTransfers, document.hidden ? 5000 : Date.now() - lastActive < 4000 ? 500 : 2000);
 }
@@ -856,10 +1026,17 @@ function sortItems(a, s) {
   const f = SORTS[s && s.key] || byName, d = s && s.desc ? -1 : 1;
   return a.sort((x, y) => (y.dir - x.dir) || d * (f(x, y) || (f === byName ? 0 : byName(x, y))));
 }
+// Build 80 (NX080-04): one "Sort by" for This PC and the iPhone's files. A second click turns the order round;
+// Date and Size start with the newest and largest.
+const SORT_LABELS = { name: "Name", date: "Date modified", size: "Size", kind: "Kind" };
+const nextSort = (s, key) => s.key === key ? { key, desc: !s.desc } : { key, desc: key === "date" || key === "size" };
+function sortMenuHTML(s) {
+  return '<hr><div class="mh">Sort by</div>' + Object.keys(SORT_LABELS).map(k => MB("sort-" + k, `<span class="ck">${s.key === k ? "✓" : ""}</span>${SORT_LABELS[k]}${s.key === k ? `<span class="dir">${s.desc ? "↓" : "↑"}</span>` : ""}`)).join("");
+}
 function setSort(p, key) {
-  p.sort = p.sort.key === key ? { key, desc: !p.sort.desc } : { key, desc: key === "date" || key === "size" };
-  if (p.path) sortItems(p.items, p.sort);
+  p.sort = nextSort(p.sort, key);
   const sel = new Set(selItems(p).map(i => i.path));
+  if (p.path) sortItems(p.items, p.sort);
   renderBody(p, p.search.value.trim() && p.path ? sortItems(p.view.slice(), p.sort) : (p.search.value.trim() ? p.view : p.items));
   $$(".row,.thumb", p.body).forEach(n => { n.style.animation = "none"; if (sel.has(itemOf(p, n)?.path)) n.classList.add("sel"); });
   savePc();
@@ -870,6 +1047,7 @@ function rootItems() {
   return pl.concat(dr);
 }
 function renderBody(p, items, emptyText) {
+  p.anchor = undefined;
   p.view = items;
   if (!items.length) p.body.innerHTML = `<div class="empty">${esc(emptyText || "This folder is empty.")}</div>`;
   else p.body.innerHTML = items.map((it, i) => (p.kind === "list" ? rowHTML(it, i) : thumbHTML(it, i))).join("");
@@ -877,8 +1055,20 @@ function renderBody(p, items, emptyText) {
   $$(p.kind === "grid" ? ".thumb.ph" : ".rthumb.ph", p.body).forEach(t => { const it = p.view[+t.dataset.i]; t.dataset.src = `/_nx_ui/pc/thumb?path=${q(it.path)}&px=${p.kind === "grid" ? 256 : 96}`; });
   watchThumbs(p.body);
 }
-async function load(p) {
+async function load(p, path = p.path, fade = Promise.resolve()) {
   const my = ++p.seq;
+  p.loading = true;
+  p.ocrBtn.classList.remove("busy");
+  try {
+    // Commit the returned folder and its listing together, after both awaits.
+    const draft = {path, sort:p.sort, get seq() { return p.seq; }};
+    const [ok] = await Promise.all([readListing(draft, my), fade.catch(() => {})]);
+    if (!ok || p.seq !== my) return false;
+    p.path = draft.path; p.items = draft.items;
+    return true;
+  } finally { if (my === p.seq) p.loading = false; }
+}
+async function readListing(p, my) {
   if (!p.path) { p.items = rootItems(); return true; }
   if (isArc(p.path)) {
     const { file, inner } = arcParts(p.path);
@@ -894,9 +1084,11 @@ async function load(p) {
 async function nav(p, path, dir, push) {
   const old = p.path; p.scroll[old] = p.body.scrollTop;
   const fade = anim(p.body, [{ opacity: 1, transform: "none" }, { opacity: 0, transform: `translateX(${-14 * dir}px)` }], 120, { fill: "forwards" }).finished;
-  p.path = path;
-  const [ok] = await Promise.all([load(p), fade]);
-  if (!ok) { p.path = old; p.body.getAnimations && p.body.getAnimations().forEach(a => a.cancel()); return; }
+  const my = p.seq + 1;
+  const ok = await load(p, path, fade);
+  if (p.seq !== my) return;
+  if (!ok) { p.body.getAnimations && p.body.getAnimations().forEach(a => a.cancel()); return; }
+  if (!push && p.hist.at(-1) === path) p.hist.pop();
   if (push && old !== p.path) p.hist.push(old);
   p.search.value = ""; renderBody(p, p.items); p.body.scrollTop = p.scroll[p.path] || 0;
   setCrumbs(p, p.path); p.search.placeholder = "Search " + paneLabel(p);
@@ -906,6 +1098,7 @@ async function nav(p, path, dir, push) {
   placeTabInd(true); savePc(); ejectUnused(old);
 }
 async function refresh(p) {
+  if (p.loading || !P.includes(p)) return;
   if (p.search.value.trim()) return paneSearch(p);
   const top = p.body.scrollTop, sel = new Set($$(".sel", p.body).map(n => p.view[+n.dataset.i]?.path));
   if (isArc(p.path)) ARC.delete(arcParts(p.path).file);
@@ -915,6 +1108,8 @@ async function refresh(p) {
 }
 function refreshPath(dir) { const d = String(dir || "").toLowerCase(); P.forEach(p => { if (p.path && (!d || p.path.toLowerCase() === d)) refresh(p); }); }
 async function paneSearch(p) {
+  if (p.loading) return;
+  ++p.seq; p.ocrBtn.classList.remove("busy");
   const text = p.search.value.trim();
   if (!text) { renderBody(p, p.items); return; }
   if (isArc(p.path)) {
@@ -924,7 +1119,7 @@ async function paneSearch(p) {
     renderBody(p, sortItems(found, p.sort), `Nothing in ${paneLabel(p)} matches “${text}”.`); return;
   }
   if (!p.path || text.length < 2) { const t = text.toLowerCase(); renderBody(p, p.items.filter(i => i.name.toLowerCase().includes(t)), `Nothing here matches “${text}”.`); return; }
-  const my = ++p.seq, ocr = p.ocr;
+  const my = p.seq, ocr = p.ocr;
   if (ocr) p.ocrBtn.classList.add("busy");
   try {
     const r = await api(`/_nx_ui/pc/search?path=${q(p.path)}&q=${q(text)}${ocr ? "&ocr=1" : ""}`);
@@ -936,8 +1131,8 @@ async function paneSearch(p) {
   } catch (e) { fail(e); }
   finally { if (my === p.seq) p.ocrBtn.classList.remove("busy"); }
 }
-function paneBack(p) { const h = p.hist.pop(); if (h !== undefined) nav(p, h, -1, false); else bump(p.back); }
-function itemOf(p, el) { return el ? p.view[+el.dataset.i] : null; }
+function paneBack(p) { const h = p.hist.at(-1); if (h !== undefined) nav(p, h, -1, false); else bump(p.back); }
+function itemOf(p, el) { return el && p.body.contains(el) ? p.view[+el.dataset.i] : null; }
 function openItem(p, el) {
   const it = itemOf(p, el); if (!it) return;
   if (it.dir) { nav(p, it.open || it.path, 1, true); return; }
@@ -967,13 +1162,13 @@ function renderDrives() {
   }).join("");
   const box = document.createElement("div"); box.innerHTML = drvTpl[3]; const ic = box.firstElementChild;
   ic.classList.add("iphone"); ic.style.animationDelay = (0.06 * (ROOTS.drives.length + 1)).toFixed(2) + "s"; ic.setAttribute("role", "button"); ic.tabIndex = 0;
-  $(".meta", ic).textContent = CONN_T[conn || "off"][1];
+  $(".meta", ic).textContent = CONN_T[visibleConnection()][1];
   drivesEl.innerHTML = h + ic.outerHTML;
 }
 drivesEl.addEventListener("click", e => {
   const c = e.target.closest(".drive"); if (!c) return;
   if (c.classList.contains("iphone")) { go("files"); return; }
-  const p = lastPane && !lastPane.el.classList.contains("hid") ? lastPane : P[mode === "tabs" ? active : 0];
+  const p = commandPane();
   nav(p, c.dataset.path, 1, true);
 });
 drivesEl.addEventListener("keydown", e => { if ((e.key === "Enter" || e.key === " ") && e.target.closest(".drive")) { e.preventDefault(); e.target.closest(".drive").click(); } });
@@ -986,6 +1181,7 @@ function layoutPanes(animate = true) {
   panesEl.classList.toggle("instant", !animate);
   P.forEach((p, i) => {
     const vis = two ? i < 2 : i === active;
+    p.el.inert = !vis || !!p.closing;
     p.el.style.width = (vis ? (two ? W2 : cw) : 0) + "px";
     p.el.style.marginRight = (two && i === 0 ? 16 : 0) + "px";
     p.el.classList.toggle("hid", !vis); p.el.setAttribute("aria-hidden", !vis);
@@ -1039,9 +1235,15 @@ async function addTab() {
   renderTabs(); P[P.length - 1].tab.classList.add("new"); layoutPanes(false); switchTab(P.length - 1, true); sfx("tabOpen"); savePc();
 }
 function closeTab(i) {
-  const p = P[i], t = p.tab; t.classList.add("closing"); sfx("tabClose");
-  const next = i === active ? Math.max(0, i - 1) : (active > i ? active - 1 : active);
-  setTimeout(() => { p.el.remove(); P.splice(i, 1); active = next; renderTabs(); layoutPanes(false); placeTabInd(false); anim(P[active].pin, [{ opacity: 0, transform: "translateX(-22px)" }, { opacity: 1, transform: "none" }], 260); savePc(); }, 280);
+  const p = P[i]; if (!p || i < 2 || p.closing) return;
+  p.closing = p.el.inert = true; ++p.seq; const t = p.tab; t.classList.add("closing"); sfx("tabClose");
+  setTimeout(() => {
+    const index = P.indexOf(p), current = P[active];
+    if (index < 0) return;
+    p.el.remove(); P.splice(index, 1);
+    active = current === p ? Math.max(0, index - 1) : P.indexOf(current);
+    if (p === lastPane) lastPane = null;
+    renderTabs(); layoutPanes(false); placeTabInd(false); anim(P[active].pin, [{ opacity: 0, transform: "translateX(-22px)" }, { opacity: 1, transform: "none" }], 260); savePc(); }, 280);
 }
 tabsEl.addEventListener("click", e => {
   if (e.target.closest(".tx")) { closeTab(+e.target.closest(".tab").dataset.i); return; }
@@ -1054,6 +1256,15 @@ function savePc() { if (!P.length) return; UIS.pc = { mode, active, panes: P.map
 
 /* selection, open, context menu, rename, delete, new folder, drag and drop */
 let lastPane = null, menuEl = null;
+let pcClipboard = null;
+function commandPane() {
+  const current = mode === "tabs" ? P[active] : P.slice(0, 2).includes(lastPane) ? lastPane : P[0];
+  return current && current.el.isConnected && !current.el.inert ? current : null;
+}
+panesEl.addEventListener("focusin", e => {
+  const pane = e.target.closest(".pane");
+  if (pane && !pane.inert) lastPane = pane._p;
+});
 function selectEl(p, el, add) {
   if (!add) $$(".sel", p.body).forEach(n => n !== el && n.classList.remove("sel"));
   if (el) { el.classList.toggle("sel", add ? !el.classList.contains("sel") : true); anim(el, [{ transform: "scale(.985)" }, { transform: "none" }], 220, { easing: SPRING }); }
@@ -1130,10 +1341,7 @@ function paneMenu(p, el, cx, cy) {
       h += '<hr><div class="mh">Grid size</div>' + MB("glarge", "Larger tiles") + MB("gsmall", "Smaller tiles");
       if (p.cols) h += MB("gfit", "Fit to width");
     }
-    if (real || arc) {
-      const lab = { name: "Name", date: "Date modified", size: "Size", kind: "Kind" };
-      h += '<hr><div class="mh">Sort by</div>' + Object.keys(lab).map(k => MB("sort-" + k, `<span class="ck">${p.sort.key === k ? "✓" : ""}</span>${lab[k]}${p.sort.key === k ? `<span class="dir">${p.sort.desc ? "↓" : "↑"}</span>` : ""}`)).join("");
-    }
+    if (real || arc) h += sortMenuHTML(p.sort);
     if (arc) h += "<hr>" + MB("xall", "Extract all here") + (on ? MB("xallto", `Extract all to ${esc(on)}`) : "");
     if (real) h += '<hr><div class="mh">Tools</div>' + (on && o.path.toLowerCase() !== p.path.toLowerCase() ? MB("cmp", `Compare with ${esc(on)}`) : "") + MB("dupes", "Find duplicate files");
     if (isoOf(p)) h += "<hr>" + MB("eject", "Eject ISO");
@@ -1190,8 +1398,9 @@ function refreshOthers(p) { P.forEach(x => { if (x !== p && x.path && x.path.toL
 async function del(p, items, permanent) {
   items = items.filter(Boolean); if (!items.length || !realPath(p)) return;
   const n = items.length === 1 ? `“${items[0].name}”` : `${items.length} items`;
+  const view = p.view;
   const ok = await confirmDlg(`Delete ${n}?`, permanent ? "It's deleted for good. You can't restore it." : "It goes to the Recycle Bin, so you can restore it later.", "Delete");
-  if (!ok) return;
+  if (!ok || view !== p.view || p.el.inert || !realPath(p)) return;
   try {
     await api("/_nx_ui/pc/delete", { method: "POST", json: { paths: items.map(i => i.path), permanent: !!permanent } });
     const paths = new Set(items.map(i => i.path));
@@ -1284,7 +1493,19 @@ document.addEventListener("drop", e => { if (!e.defaultPrevented) e.preventDefau
 document.addEventListener("keydown", e => {
   if (!e.target.closest) return;
   if (cur !== "thispc" || e.target.closest("input,select,textarea") || !scrim.hidden || !askEl.hidden || menuEl || !pcv.hidden || !toolEl.hidden || !pwEl.hidden) return;
-  const p = lastPane || P[mode === "tabs" ? active : 0]; if (!p) return; const sel = $$(".sel", p.body);
+  if (e.defaultPrevented || e.isComposing || e.target.isContentEditable || e.target.closest("button,[role=button]") && e.key === "Enter") return;
+  const p = commandPane(); if (!p || p.loading) return;
+  const sel = $$(".sel", p.body);
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
+    if (e.key.toLowerCase() === "c") {
+      e.preventDefault();
+      pcClipboard = realPath(p) && sel.length ? {path:p.path, items:selItems(p)} : null;
+      return;
+    }
+    if (e.key.toLowerCase() === "v" && pcClipboard && realPath(p) && !p.search.value.trim()) {
+      e.preventDefault(); fileOp("copy", pcClipboard, pcClipboard.items, p); return;
+    }
+  }
   if (e.key === "Delete" && sel.length) { e.preventDefault(); del(p, selItems(p), e.shiftKey); }
   else if (e.key === "F2" && sel[0]) { e.preventDefault(); rename(p, sel[0]); }
   else if (e.key === "Enter" && sel[0]) { e.preventDefault(); openItem(p, sel[0]); }
@@ -1321,54 +1542,136 @@ const phAlbum = $("#phAlbum"), phKind = $("#phKind"), phSearch = $("#phSearch"),
 const phScroll = $("#phScroll"), phGrid = $("#phGrid"), phEmpty = $("#phEmpty");
 const PH = { items: [], offset: 0, more: false, loading: false, seq: 0, sel: new Set(), albums: [], ctrl: null };
 const KIND_Q = { all: "all", photos: "photo", videos: "video" };
-const phoneOk = () => conn === "wifi" || conn === "usb";
+const phoneLinked = () => conn === "wifi" || conn === "usb";
+const phoneOk = () => phoneLinked() && !listingRetry && !needsReadiness;
 function durText(s) { s = Math.round(+s || 0); const m = Math.floor(s / 60), x = s % 60; return m >= 60 ? `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")}:${String(x).padStart(2, "0")}` : `${m}:${String(x).padStart(2, "0")}`; }
-function phoneFail(e, what) { if (e && e.status === 401) { if (ST) ST.pin_set = false; setConn("lock"); return; } fail(e, what); }
+function phoneFail(e, what) { if (e && e.status === 401) { if (ST) { deniedBrowse = ST.browse_id; ST.pin_set = false; } setConn("lock"); return; } fail(e, what); }
+
+// Only the four GET listing entry points below supply a continuation. Keep
+// one visible request, bound to the original grant, view and folder revision.
+// The existing status loop drives retries, with no background timer or write queue.
+let listingRetry = null;
+async function listingRead(path, signal, timeout = 30000) {
+  const deadline = AbortSignal.timeout(timeout);
+  try {
+    return await api(phone(path), { signal: signal ? AbortSignal.any([signal, deadline]) : deadline });
+  } catch (e) {
+    if (signal?.aborted) throw e;
+    // A wire conflict on a bound listing means the session changed. The
+    // separate folder-scope check runs after a successful response in fiLoad.
+    if (e.status === 409 && ST?.browse_id) throw new ApiError(0, "The iPhone session changed.");
+    if (deadline.aborted || e instanceof TypeError || e instanceof SyntaxError)
+      throw new ApiError(0, "The iPhone reply was interrupted.");
+    throw e;
+  }
+}
+function clearListingRetry(page, verified = false) {
+  if (!listingRetry || (page && listingRetry.page !== page)) return;
+  const pending = listingRetry;
+  pending.button.remove();
+  listingRetry = null;
+  if (!phoneLinked()) return;
+  // Removing a button or abandoning a page says nothing about browsing readiness.
+  // Only a successful, current listing or a fresh bound roots GET can clear the outage.
+  needsReadiness = !(verified && pending.busy && cur === pending.page && ST?.pin_set &&
+    ST.browse_reachable !== false && ST.browse_id === pending.binding && pending.epoch === FI.epoch);
+  if (!needsReadiness) displayConn(conn, conn);
+  lockPanels();
+}
+function listingFailed(page, e, current, read) {
+  if (cur !== page || document.hidden || !ST?.browse_id || !phoneLinked() ||
+      ![0, 408, 502, 503, 504].includes(e.status) || !current()) return false;
+  const attempt = (listingRetry?.attempt || 0) + 1;
+  const button = listingRetry?.button || document.createElement("button");
+  button.className = "btn sm"; button.dataset.listRetry = ""; button.disabled = false;
+  button.textContent = page === "files" ? "Retry folder" : "Retry photos";
+  const due = Date.now() + (attempt === 1 ? 0 : Math.min(12000, 1500 * 2 ** Math.min(3, attempt - 2)));
+  listingRetry = { page, button, attempt, due, binding: ST.browse_id, epoch: FI.epoch, current, read };
+  button.onclick = () => { if (listingRetry?.button === button) retryListing(); };
+  $("[data-lock]", pages[page]).appendChild(button);
+  displayConn("warn", conn); lockPanels();
+  return true;
+}
+async function retryListing() {
+  const pending = listingRetry;
+  if (!pending || pending.busy || document.hidden || ST?.browse_reachable === false) return;
+  if (cur !== pending.page || !phoneLinked() || !ST?.pin_set || pending.binding !== ST.browse_id ||
+      pending.epoch !== FI.epoch || !pending.current()) { clearListingRetry(); return; }
+  pending.busy = pending.button.disabled = true;
+  try { await pending.read(); }
+  finally { if (listingRetry === pending) clearListingRetry(); }
+}
 
 // Cells keep a fixed size from the start, so the grid never jumps while pictures arrive.
 const phIO = new IntersectionObserver(ents => { ents.forEach(e => { if (e.isIntersecting) { phIO.unobserve(e.target); PHT.q.push(e.target); } }); PHT.pump(); }, { root: phScroll, rootMargin: "300px" });
 // Build 63: leaving Photos stops its picture loads; coming back picks up the cells still waiting.
 function stopPhotoLoads() { PHT.stop(); }
-function resumePhotoLoads() { $$(".thumb.ph[data-src]", phGrid).forEach(t => phIO.observe(t)); }
+function resumePhotoLoads() { if (PH.more && PH.items.length && phScroll.scrollHeight <= phScroll.scrollTop + phScroll.clientHeight + 600) loadPhotos(false); $$(".thumb.ph[data-src]", phGrid).forEach(t => phIO.observe(t)); }
 const phEnd = document.createElement("div"); phEnd.style.height = "1px"; phScroll.appendChild(phEnd);
 const endIO = new IntersectionObserver(ents => { if (ents.some(e => e.isIntersecting)) loadPhotos(false); }, { root: phScroll, rootMargin: "600px" });
 endIO.observe(phEnd);
 function cellHTML(it, i) {
   return `<div class="thumb ph" data-i="${i}" data-src="${phone(`/_nx_usb/photos/thumb?id=${q(it.id)}&size=320`)}" title="${esc(it.name)}" role="button" tabindex="-1">${it.is_video ? `<span class="vd">${durText(it.duration)}</span>` : ""}</div>`;
 }
-async function loadAlbums() {
+async function loadAlbums(retried) {
+  if (!retried) clearListingRetry("photos");
+  const epoch = FI.epoch, seq = PH.seq;
   try {
-    const r = await api(phone("/_nx_usb/photos/albums"));
+    const r = await listingRead("/_nx_usb/photos/albums");
+    if (epoch !== FI.epoch || seq !== PH.seq || !phoneLinked()) return false;
     PH.albums = r.albums || [];
     const keep = phAlbum.value || (UIS.photos && UIS.photos.album) || "all";
     phAlbum.innerHTML = PH.albums.map(a => `<option value="${esc(a.id)}">${esc(a.title)}${a.count != null ? ` (${a.count})` : ""}</option>`).join("") || '<option value="all">All photos</option>';
     phAlbum.value = PH.albums.some(a => a.id === keep) ? keep : (PH.albums[0] ? PH.albums[0].id : "all");
+    if (UIS.photos && UIS.photos.album !== phAlbum.value) delete UIS.photos;
     return true;
-  } catch (e) { phoneFail(e, "Couldn't load your albums"); return false; }
+  } catch (e) {
+    if (epoch === FI.epoch && seq === PH.seq &&
+        !listingFailed("photos", e, () => seq === PH.seq, () => startPhotos(true))) phoneFail(e, "Couldn't load your albums");
+    return false;
+  }
 }
-async function loadPhotos(reset) {
-  if (!phoneOk()) return;
+async function loadPhotos(reset, retried = false) {
+  if (!phoneLinked() || (!retried && (listingRetry || needsReadiness))) return;
   if (reset) {
-    if (PH.ctrl) PH.ctrl.abort(); PH.seq++; PH.items = []; PH.offset = 0; PH.more = true; PH.loading = false; PH.sel.clear();
+    if (vItem) closeViewer();
+    if (PH.ctrl) PH.ctrl.abort(); PH.seq++; phLast = -1; PH.items = []; PH.offset = 0; PH.more = true; PH.loading = false; PH.sel.clear();
     PHT.stop(); phGrid.innerHTML = ""; phEmpty.hidden = true; phScroll.scrollTop = 0; phSelUI();
   }
-  if (PH.loading || !PH.more) return;
+  if (!reset && cur !== "photos") return;
+  if (PH.loading) return PH.page;
+  if (!PH.more) return;
+  if (!retried) clearListingRetry("photos");
+  const album = phAlbum.value, kind = phKind.value, search = phSearch.value, offset = PH.offset;
+  let finishPage;
+  PH.page = new Promise(resolve => { finishPage = resolve; });
   PH.loading = true; const my = PH.seq; PH.ctrl = new AbortController();
   const url = `/_nx_usb/photos/items?album=${q(phAlbum.value || "all")}&offset=${PH.offset}&limit=120&kind=${KIND_Q[phKind.value] || "all"}&q=${q(phSearch.value.trim())}`;
   // Placeholders first, in the final layout.
   const holders = document.createElement("div"); holders.style.display = "contents";
   if (reset) { holders.innerHTML = '<div class="thumb ph"></div>'.repeat(24); phGrid.appendChild(holders); }
   try {
-    const r = await api(phone(url), { signal: PH.ctrl.signal });
+    const r = await listingRead(url, PH.ctrl.signal);
     if (my !== PH.seq) return;
+    if (!Array.isArray(r.items)) throw new ApiError(0, "Incomplete photo list.");
     holders.remove();
-    const items = r.items || [], base = PH.items.length;
+    const items = r.items, base = PH.items.length;
     PH.items.push(...items); PH.offset += items.length; PH.more = !!r.has_more && items.length > 0;
+    if (retried) clearListingRetry("photos", true);
     phGrid.insertAdjacentHTML("beforeend", items.map((it, i) => cellHTML(it, base + i)).join(""));
     $$(".thumb.ph[data-src]", phGrid).forEach(t => { if (!t._w) { t._w = 1; phIO.observe(t); } });
     if (!PH.items.length) { phEmpty.hidden = false; phEmpty.textContent = phSearch.value.trim() ? `No photos match “${phSearch.value.trim()}”.` : "This album is empty."; }
-  } catch (e) { holders.remove(); if (my === PH.seq) { PH.more = false; phoneFail(e, "Couldn't load photos"); } }
-  finally { if (my === PH.seq) PH.loading = false; }
+  } catch (e) {
+    holders.remove();
+    if (my === PH.seq) {
+      PH.more = false;
+      const current = () => my === PH.seq && offset === PH.offset && album === phAlbum.value &&
+        kind === phKind.value && search === phSearch.value;
+      if (!listingFailed("photos", e, current, () => { PH.more = true; return loadPhotos(false, true); }))
+        phoneFail(e, "Couldn't load photos");
+    }
+  }
+  finally { if (my === PH.seq) PH.loading = false; finishPage(); }
   // A tall window may need a second page straight away.
   if (my === PH.seq && PH.more && phScroll.scrollHeight <= phScroll.clientHeight + 600) loadPhotos(false);
 }
@@ -1409,56 +1712,160 @@ phKind.addEventListener("change", () => loadPhotos(true));
 let phST = 0; phSearch.addEventListener("input", () => { clearTimeout(phST); phST = setTimeout(() => loadPhotos(true), 350); });
 
 /* viewer: pictures as JPEG (Windows can't show HEIC in the window), videos as they are */
-const viewer = $("#viewer"), vBody = $("#vBody"), vName = $("#vName"); let vItem = null, vFiles = null;
+const viewer = $("#viewer"), vBody = $("#vBody"), vName = $("#vName"), vFull = $("#vFull"); let vItem = null, vFiles = null;
+/* Build 75 (NX075-07): a library photo shows in three steps: the grid's thumbnail at once, then a screen-size
+   picture from the iPhone (at most 2048 px), then the whole photo only on "Load original" (Save to PC always
+   saves the original). Opening another item or closing aborts whatever is still loading, so nothing piles up. */
+let vAbort = null, vCloseT = 0, viewerContext = null, viewerGeneration = 0;
+function stopViewerLoads() { if (vAbort) { vAbort.abort(); vAbort = null; } }
 function openViewer(it, fileItem) {
-  if (!it && !fileItem) return; vItem = it || null; vFiles = fileItem || null;
-  vName.textContent = (it || fileItem).name;
+  if (!it && !fileItem) return; stopViewerLoads();
+  viewerGeneration++;
+  viewerContext = {binding:ST?.browse_id, epoch:FI.epoch, root:FI.root, scope:FI.scope, seq:it ? PH.seq : FI.seq};
+  // Build 75 review (MED-08): a close still finishing must not hide this viewer or drop its picture.
+  if (vCloseT) { clearTimeout(vCloseT); vCloseT = 0; }
+  vItem = it || null; vFiles = fileItem || null;
+  vName.textContent = (it || fileItem).name; vFull.hidden = true; vFull.disabled = false; vFull.textContent = "Load original";
   dropBlob();
   if (it && it.is_video) vBody.innerHTML = `<video controls autoplay src="${phone(`/_nx_usb/photos/download?id=${q(it.id)}&format=original`)}"></video>`;
   // Build 67: a photo comes whole from the engine, which goes on from where the link stopped.
   else if (it) { vBody.innerHTML = '<div class="empty">Loading…</div>'; showLibraryPhoto(it); }
   else if (fileItem.video) vBody.innerHTML = `<video controls autoplay src="${fileItem.url}"></video>`;
+  else if (fileItem.document) showDocument(fileItem);
+  else if (fileItem.unsupported) viewerNote("This file cannot be previewed here. Use Save to PC to keep a copy.");
   else { vBody.innerHTML = '<div class="empty">Loading…</div>'; showFilePicture(fileItem); }
-  const m = $("img,video", vBody); if (m) m.addEventListener("error", () => { vBody.innerHTML = '<div class="empty">This item can\'t be shown here. Save it to the PC to open it.</div>'; }, { once: true });
+  const m = $("video", vBody); if (m) m.addEventListener("error", () => { if (!m.isConnected) return; vBody.innerHTML = '<div class="empty">This item can\'t be shown here. Save it to the PC to open it.</div>'; }, { once: true });
   viewer.hidden = false; requestAnimationFrame(() => viewer.classList.add("on")); $("#vClose").focus();
 }
 /* pictures from iPhone Files: the engine fetches them the way Save to PC does (build 56) */
 let vBlob = "";
 function dropBlob() { if (vBlob) { URL.revokeObjectURL(vBlob); vBlob = ""; } }
+function viewerNote(text) { const d = document.createElement("div"); d.className = "empty"; d.textContent = text; vBody.innerHTML = ""; vBody.appendChild(d); }
+// The small thumbnail is drawn as large as the photo will be, softened, until a sharper picture arrives.
+function fitUp(img) {
+  const w = img.naturalWidth, h = img.naturalHeight, bw = vBody.clientWidth - 48, bh = vBody.clientHeight - 24;
+  if (!w || !h || bw <= 0 || bh <= 0) return;
+  const k = Math.min(bw / w, bh / h); img.style.width = Math.round(w * k) + "px"; img.style.height = Math.round(h * k) + "px";
+}
+// Shows a picture that arrived, once it is decoded, in place of what is there; false when the viewer moved on.
+async function swapPicture(owner, blob, request) {
+  const url = URL.createObjectURL(blob), img = new Image(); img.alt = ""; img.src = url;
+  try { await img.decode(); } catch (e) { URL.revokeObjectURL(url); throw new Error("bad picture"); }
+  if (request !== vAbort || (vItem !== owner && vFiles !== owner)) { URL.revokeObjectURL(url); return false; }
+  dropBlob(); vBlob = url; vBody.innerHTML = ""; vBody.appendChild(img); return true;
+}
+async function viewerBlob(path, signal) { const r = await api(path, { raw: true, signal }); return r.blob(); }
 async function showLibraryPhoto(it) {
+  const ab = vAbort = new AbortController();
+  // Tier 1: the grid's thumbnail, which the window usually has already.
+  const low = new Image(); low.alt = ""; low.className = "vlow";
+  low.onload = () => { if (vItem === it && low.isConnected) fitUp(low); };
+  low.onerror = () => low.remove();
+  low.src = phone(`/_nx_usb/photos/thumb?id=${q(it.id)}&size=320`);
+  vBody.innerHTML = ""; vBody.appendChild(low);
+  // Tier 2: a screen-size picture. An iPhone without it (501) or a failure falls back to the whole photo.
   try {
-    const r = await api(`/_nx_ui/iphone-photo?id=${q(it.id)}&format=jpeg`, { raw: true }), b = await r.blob();
-    if (vItem !== it) return;
-    vBlob = URL.createObjectURL(b);
-    vBody.innerHTML = ""; const img = new Image(); img.alt = "";
-    img.onerror = () => { if (vItem === it) vBody.innerHTML = '<div class="empty">This photo arrived but can\'t be shown here. Save it to the PC to open it.</div>'; };
-    img.src = vBlob; vBody.appendChild(img);
+    const b = await viewerBlob(`/_nx_ui/iphone-photo-preview?id=${q(it.id)}&max=2048`, ab.signal);
+    if (await swapPicture(it, b, ab)) vFull.hidden = false;
+    return;
   } catch (err) {
-    if (vItem !== it) return;
-    const d = document.createElement("div"); d.className = "empty"; d.textContent = err.message || "This photo couldn't be loaded."; vBody.innerHTML = ""; vBody.appendChild(d);
+    if (err.name === "AbortError" || vItem !== it || vAbort !== ab) return;
+  }
+  await showWholePhoto(it, ab);
+}
+// Tier 3: the whole photo (as JPEG for the window).
+async function showWholePhoto(it, ab) {
+  try {
+    const b = await viewerBlob(`/_nx_ui/iphone-photo?id=${q(it.id)}&format=jpeg`, ab.signal);
+    if (await swapPicture(it, b, ab)) vFull.hidden = true;
+  } catch (err) {
+    if (err.name === "AbortError" || vItem !== it || vAbort !== ab) return;
+    if (err.message === "bad picture") viewerNote("This photo arrived but can't be shown here. Save it to the PC to open it.");
+    else viewerNote(err.message || "This photo couldn't be loaded.");
   }
 }
+vFull.onclick = async () => {
+  const it = vItem; if (!it || !vAbort) return;
+  vFull.disabled = true; vFull.textContent = "Loading…";
+  const ab = vAbort;
+  try {
+    const b = await viewerBlob(`/_nx_ui/iphone-photo?id=${q(it.id)}&format=jpeg`, ab.signal);
+    if (await swapPicture(it, b, ab)) vFull.hidden = true;
+  } catch (err) {
+    if (err.name === "AbortError" || vItem !== it || vAbort !== ab) return;
+    vFull.disabled = false; vFull.textContent = "Load original";
+    toast("warn", err.message === "bad picture" ? "The original can't be shown here. Save it to the PC to open it." : (err.message || "The original couldn't be loaded."));
+  }
+};
 async function showFilePicture(fileItem) {
   dropBlob();
-  const e = fileItem.entry, src = `/_nx_ui/iphone-picture?root=${q(FI.root)}&path=${q(e.path)}`;
+  const ab = vAbort = new AbortController();
+  const e = fileItem.entry, src = `/_nx_ui/iphone-picture?root=${q(FI.root)}&path=${q(e.path)}` + fileGuard(e);
   try {
-    const r = await api(src, { raw: true }), b = await r.blob();
-    if (vFiles !== fileItem) return;
-    vBlob = URL.createObjectURL(b);
-    vBody.innerHTML = ""; const img = new Image(); img.alt = "";
-    img.onerror = () => { vBody.innerHTML = '<div class="empty">This picture can\'t be shown here. Save it to the PC to open it.</div>'; };
-    img.src = vBlob; vBody.appendChild(img);
+    const b = await viewerBlob(src, ab.signal);
+    await swapPicture(fileItem, b, ab);
   } catch (err) {
-    if (vFiles !== fileItem) return;
-    const d = document.createElement("div"); d.className = "empty"; d.textContent = err.message || "This picture couldn't be loaded."; vBody.innerHTML = ""; vBody.appendChild(d);
+    if (err.name === "AbortError" || vFiles !== fileItem) return;
+    viewerNote(err.message === "bad picture" ? "This picture can't be shown here. Save it to the PC to open it." : (err.message || "This picture couldn't be loaded."));
   }
 }
-function closeViewer() { viewer.classList.remove("on"); const v = $("video", vBody); if (v) v.pause(); setTimeout(() => { viewer.hidden = true; vBody.innerHTML = ""; dropBlob(); }, 200); }
+// Build 75 review (MED-08): closing forgets the item, so a picture still decoding is dropped, not kept.
+function closeViewer() {
+  ++viewerGeneration; viewerContext = null;
+  stopViewerLoads(); vItem = null; vFiles = null; viewer.classList.remove("on");
+  const v = $("video", vBody); if (v) v.pause();
+  if (vCloseT) clearTimeout(vCloseT);
+  vCloseT = setTimeout(() => { vCloseT = 0; viewer.hidden = true; vBody.innerHTML = ""; dropBlob(); }, 200);
+}
+async function showDocument(owner) {
+  const abort = vAbort = new AbortController(), entry = owner.entry;
+  viewerNote("Loading…");
+  if (!entry.version || !entry.scope || !ST?.browse_id || entry.size > 8 * 1024 * 1024) {
+    viewerNote("Preview unavailable. Refresh the folder or choose Save to PC."); return;
+  }
+  try {
+    const path = `/_nx_ui/iphone-document?root=${q(FI.root)}&path=${q(entry.path)}` + fileGuard(entry);
+    const blob = await viewerBlob(path, abort.signal);
+    const text = await blob.text();
+    if (abort !== vAbort || !viewerCurrent()) return;
+    const pre = document.createElement("pre");
+    pre.className = "phoneDocument"; pre.tabIndex = 0; pre.textContent = text;
+    vBody.replaceChildren(pre);
+  } catch (e) {
+    if (abort === vAbort) viewerNote(e.status === 404 ? "This file is no longer on the iPhone." :
+      e.status === 409 ? "Refresh the folder and try again." : "Preview unavailable. Refresh the folder or choose Save to PC.");
+  }
+}
+async function stepPhoneViewer(delta) {
+  if (!viewerCurrent()) { closeViewer(); return; }
+  if (vFiles) {
+    const visible = FI.view.filter(x => !x.dir && (VIEW_IMG.has(ext(x.name)) || VIEW_VID.has(ext(x.name)) || x === vFiles.entry));
+    const next = visible[visible.indexOf(vFiles.entry) + delta];
+    if (next) fiOpen(next);
+    return;
+  }
+  const index = PH.items.indexOf(vItem) + delta;
+  const generation = ++viewerGeneration;
+  if (index >= PH.items.length && PH.more) await loadPhotos(false);
+  if (generation === viewerGeneration && viewerCurrent() && PH.items[index]) openViewer(PH.items[index]);
+}
 $("#vClose").onclick = closeViewer;
 // Build 63: a click on the empty space around the picture closes it too.
 vBody.addEventListener("click", e => { if (e.target === vBody) closeViewer(); });
-document.addEventListener("keydown", e => { if (!viewer.hidden && e.key === "Escape") closeViewer(); });
-$("#vSave").onclick = () => { if (vItem) savePhotos([vItem]); else if (vFiles) saveFiles([vFiles.entry]); };
+document.addEventListener("keydown", e => {
+  if (viewer.hidden || !viewerContext || e.defaultPrevented) return;
+  if (e.key === "Escape") { closeViewer(); return; }
+  if (e.altKey || e.metaKey || e.ctrlKey || e.target.isContentEditable || e.target.closest?.("input,select,textarea,video,.phoneDocument")) return;
+  if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+    e.preventDefault(); stepPhoneViewer(e.key === "ArrowLeft" ? -1 : 1);
+  }
+});
+function viewerCurrent() {
+  const c = viewerContext;
+  return c && phoneOk() && c.binding === ST?.browse_id && c.epoch === FI.epoch && (vItem ? c.seq === PH.seq && PH.items.includes(vItem) :
+    vFiles && FI.ready && c.seq === FI.seq && c.root === FI.root && c.scope === FI.scope && FI.view.includes(vFiles.entry));
+}
+$("#vSave").onclick = () => { if (!viewerCurrent()) { closeViewer(); return; } if (vItem) savePhotos([vItem]); else if (vFiles) saveFiles([vFiles.entry]); };
 
 /* save: to the shared folder, or one ZIP in a folder you choose */
 const photoItem = it => ({ kind: "photo", id: it.id, name: it.name, format: "original" });
@@ -1469,8 +1876,11 @@ async function saveToPc(items, what) {
   try {
     const r = await api("/_nx_ui/save-from-iphone", { method: "POST", json: { items } });
     toast("ok", `Saved ${r.saved === 1 ? "1 item" : `${r.saved} items`} to ${baseName(r.destination)}`);
-  } catch (e) { if (e.status === 409 || /cancel/i.test(e.message)) return; phoneFail(e, `Couldn't save ${what}`); }
-  pollSoon();
+  } catch (e) {
+    if (e.status === 409 && e.message === "Save to PC cancelled.") toast("warn", e.message);
+    else if (e.status === 409) toast("warn", e.message || "Save to PC is busy.");
+    else phoneFail(e, `Couldn't save ${what}`);
+  } finally { pollSoon(); }
 }
 function savePhotos(list) { return saveToPc(list.map(photoItem), list.length === 1 ? "the photo" : "the photos"); }
 phSave.onclick = () => savePhotos(selPhotos());
@@ -1481,38 +1891,70 @@ async function pickFolder(title) {
 function zipName(kind) { const d = new Date(); const p = n => String(n).padStart(2, "0"); return `iPhone ${kind} ${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}.${p(d.getMinutes())}.zip`; }
 async function zipToPc(items, kind) {
   if (!items.length) return;
+  const epoch = FI.epoch, binding = ST?.browse_id, seq = kind === "files" ? FI.seq : PH.seq;
   const dir = await pickFolder("Save the ZIP in"); if (!dir) return;
+  if (!phoneOk() || FI.epoch !== epoch || binding !== ST?.browse_id || seq !== (kind === "files" ? FI.seq : PH.seq)) {
+    toast("warn", "The iPhone selection changed. Refresh and select the items again."); return;
+  }
   await startJob("/_nx_ui/zip-from-iphone", { items, dest: child(dir, zipName(kind)) }, "Couldn't make the ZIP");
 }
 phZip.onclick = () => zipToPc(selPhotos().map(photoItem), "photos");
 
-async function startPhotos() {
-  if (!phoneOk()) return;
-  if (!PH.albums.length && !(await loadAlbums())) return;
-  if (!PH.items.length && !PH.loading) loadPhotos(true);
+async function startPhotos(retried = false) {
+  if (!phoneLinked() || needsReadiness) return;
+  if (!PH.albums.length && !(await loadAlbums(retried))) return;
+  if (!PH.items.length && !PH.loading) return loadPhotos(true, retried);
 }
 onShow.photos = () => startPhotos();
 
 
 /* ================= IPHONE FILES ================= */
 const fiRoot = $("#fiRoot"), fiSearch = $("#fiSearch"), fiSel = $("#fiSel"), fiNew = $("#fiNew"), fiUp = $("#fiUp"), fiZip = $("#fiZip"), fiSave = $("#fiSave");
-const fiBack = $("#fiBack"), fiCrumbs = $("#fiCrumbs"), fiList = $("#fiList"), filePick = $("#filePick");
-const FI = { roots: [], root: "", path: "/", hist: [], items: [], view: [], seq: 0 };
+const fiBack = $("#fiBack"), fiCrumbs = $("#fiCrumbs"), fiList = $("#fiList"), filePick = $("#filePick"), fiMore = $("#fiMore");
+const FI = { ready: false, scope: "", lastFolder: null, resumeFolder: null, epoch: 0, roots: [], root: "", path: "/", hist: [], items: [], view: [], seq: 0 };
 const fiJoin = (dir, name) => (dir === "/" ? "/" : dir.replace(/\/+$/, "") + "/") + name;
 const fiParent = p => { const s = p.replace(/\/+$/, ""); const i = s.lastIndexOf("/"); return i <= 0 ? "/" : s.slice(0, i); };
-const fiEntry = e => ({ name: e.name, path: e.path, dir: !!e.is_dir, size: e.size, mtime: e.mtime, note: e.note, phone: true });
+// Build 80 (NX080-04): the order of the iPhone's files, kept apart from UIS.files (which another iPhone clears).
+// An unknown saved key falls back to Name.
+const fiSort = () => { const s = UIS.filesSort; return s && typeof s.key === "string" && Object.hasOwn(SORT_LABELS, s.key) ? { key: s.key, desc: !!s.desc } : { key: "name", desc: false }; };
+const fiEntry = e => ({ scope: e.scope || FI.scope, version: e.version || "", name: e.name, path: e.path, dir: !!e.is_dir, size: e.size, mtime: e.mtime, note: e.note, phone: true });
 const VIEW_IMG = new Set(["jpg", "jpeg", "png", "gif", "webp", "bmp"]), VIEW_VID = new Set(["mp4", "m4v", "mov", "webm"]);
-async function loadRoots() {
+function fiInvalidate(retried = false) {
+  if (!retried) clearListingRetry("files");
+  if (vFiles) closeViewer();
+  FI.ready = false; FI.scope = ""; FI.items = []; FI.view = []; FI.seq++;
+  fiList.innerHTML = ""; fiSelUI();
+}
+function fiTarget() {
+  if (!phoneOk() || !FI.ready || !FI.root || !FI.scope) {
+    toast("warn", "Open a writable folder on an updated iPhone first."); return null;
+  }
+  return { root: FI.root, folder: FI.path, scope: FI.scope, epoch: FI.epoch, items: FI.items.slice() };
+}
+async function loadRoots(retried = false) {
+  fiInvalidate(retried);
+  const epoch = FI.epoch, seq = FI.seq;
   try {
-    const r = await api(phone("/_nx_usb/roots"));
-    FI.roots = (r.roots || []).filter(x => !x.is_photos);
-    const keep = FI.root || (UIS.files && UIS.files.root) || "";
+    const r = await listingRead("/_nx_usb/roots");
+    if (epoch !== FI.epoch || seq !== FI.seq) return false;
+    if (!Array.isArray(r.roots)) throw new ApiError(0, "Incomplete folder list.");
+    FI.roots = r.roots.filter(x => !x.is_photos);
+    if (FI.resumeFolder && !FI.roots.some(r => r.id === FI.resumeFolder.root)) FI.resumeFolder = null;
+    const keep = FI.root || FI.resumeFolder?.root || UIS.files?.root || "";
     fiRoot.innerHTML = FI.roots.map(x => `<option value="${esc(x.id)}">${esc(x.title)}</option>`).join("");
-    FI.root = FI.roots.some(x => x.id === keep) ? keep : (FI.roots[0] ? FI.roots[0].id : "");
+    // Build 79 (NX079-05): nothing chosen yet: the place the iPhone names for it (On My iPhone, once a folder
+    // was added there), else its first one, NewExplorer's own files.
+    const start = FI.roots.find(x => x.start === true) || FI.roots[0];
+    FI.root = FI.roots.some(x => x.id === keep) ? keep : (start ? start.id : "");
     fiRoot.value = FI.root;
     if (!FI.roots.length) { fiList.innerHTML = '<div class="empty">No folders are shared from the iPhone. Turn on file sharing in NewExplorer on your iPhone.</div>'; }
+    if (retried && !FI.roots.length) clearListingRetry("files", true);
     return FI.roots.length > 0;
-  } catch (e) { phoneFail(e, "Couldn't load the iPhone folders"); return false; }
+  } catch (e) {
+    if (epoch === FI.epoch && seq === FI.seq &&
+        !listingFailed("files", e, () => seq === FI.seq, () => startFiles(true))) phoneFail(e, "Couldn't load the iPhone folders");
+    return false;
+  }
 }
 function fiCrumbsHTML() {
   const rt = FI.roots.find(x => x.id === FI.root); const parts = FI.path.split("/").filter(Boolean);
@@ -1522,47 +1964,89 @@ function fiCrumbsHTML() {
   const end = () => { fiCrumbs.scrollLeft = fiCrumbs.scrollWidth; }; end(); requestAnimationFrame(end);
 }
 function fiRender(items, emptyText) {
+  fiAnchor = undefined;
   FI.view = items;
   fiList.innerHTML = items.length ? items.map((it, i) => rowHTML(it, i)).join("") : `<div class="empty">${esc(emptyText || "This folder is empty.")}</div>`;
   $$(".row", fiList).forEach(r => r.draggable = false);
   fiSelUI();
 }
-async function fiLoad(path, dir = 1, push = false) {
-  if (!phoneOk() || !FI.root) return;
-  const my = ++FI.seq, old = FI.path;
+async function fiLoad(path, dir = 1, push = false, retryScope = null) {
+  if (!phoneLinked() || !FI.root || (retryScope === null && !phoneOk())) return;
+  const root = FI.root, search = fiSearch.value;
+  const scope = retryScope ?? (path === FI.path ? FI.scope : "");
+  fiInvalidate(retryScope !== null);
+  const my = FI.seq, old = FI.path;
   const fade = anim(fiList, [{ opacity: 1, transform: "none" }, { opacity: 0, transform: `translateX(${-14 * dir}px)` }], 120, { fill: "forwards" }).finished;
   try {
-    const [r] = await Promise.all([api(phone(`/_nx_usb/files/list?root=${q(FI.root)}&path=${q(path)}`)), fade]);
+    const [r] = await Promise.all([listingRead(`/_nx_usb/files/list?root=${q(FI.root)}&path=${q(path)}`), fade]);
     if (my !== FI.seq) return;
+    if (!Array.isArray(r.entries)) throw new ApiError(0, "Incomplete folder list.");
+    if (retryScope && r.scope !== retryScope) throw new ApiError(409, "The folder changed. Open it again.");
     if (push && old !== path) FI.hist.push(old);
-    FI.path = path; FI.items = sortItems((r.entries || []).map(fiEntry)); fiSearch.value = "";
+    FI.path = path; FI.scope = r.scope || ""; FI.ready = true; FI.items = sortItems((r.entries || []).map(fiEntry), fiSort()); fiSearch.value = "";
     fiRender(FI.items); fiCrumbsHTML();
+    FI.resumeFolder = null;
+    FI.lastFolder = { root, path, scope: FI.scope };
     UIS.files = { root: FI.root, path: FI.path }; persist();
-  } catch (e) { if (my === FI.seq) { if (path !== "/" && !FI.items.length && e.status !== 401) { fiLoad("/", 1, false); return; } phoneFail(e, "Couldn't open that folder"); } }
+    if (retryScope !== null) clearListingRetry("files", true);
+  } catch (e) {
+    if (my !== FI.seq) return;
+    if (FI.resumeFolder && (e.status === 404 || e.status === 409)) {
+      FI.resumeFolder = FI.lastFolder = null;
+      return fiLoad("/", 1, false, "");
+    }
+    if (path !== "/" && e.status === 404 && dir === 1 && !push && !retryScope) return fiLoad("/", 1, false, retryScope);
+    const current = () => my === FI.seq && FI.root === root && FI.path === old && !FI.scope && fiSearch.value === search;
+    if (!listingFailed("files", e, current, () => fiLoad(path, dir, push, scope)))
+      phoneFail(e, "Couldn't open that folder");
+  }
+  if (my !== FI.seq) return;
   fiList.getAnimations && fiList.getAnimations().forEach(a => a.cancel());
   anim(fiList, [{ opacity: 0, transform: `translateX(${14 * dir}px)` }, { opacity: 1, transform: "none" }], 240);
 }
 const fiRefresh = () => fiLoad(FI.path, 0, false);
-fiRoot.addEventListener("change", () => { FI.root = fiRoot.value; FI.hist = []; fiLoad("/", 1, false); });
+fiRoot.addEventListener("change", async () => {
+  FI.resumeFolder = FI.lastFolder = null;
+  FI.root = fiRoot.value; FI.scope = ""; FI.hist = [];
+  if (listingRetry?.page !== "files") return fiLoad("/", 1, false);
+  // The new root's authenticated read replaces the abandoned retry. A late
+  // completion for the previous root cannot clear it or unlock the panel.
+  const pending = listingRetry = { ...listingRetry, attempt: 0, busy: true };
+  pending.button.disabled = true;
+  try { await fiLoad("/", 1, false, ""); }
+  finally { if (listingRetry === pending) clearListingRetry(); }
+});
 fiBack.onclick = () => { const h = FI.hist.pop(); if (h !== undefined) fiLoad(h, -1, false); else if (FI.path !== "/") fiLoad(fiParent(FI.path), -1, false); else bump(fiBack); };
 fiCrumbs.addEventListener("click", e => { const c = e.target.closest(".crumb"); if (c && c.dataset.p !== FI.path) fiLoad(c.dataset.p, -1, true); });
 let fiST = 0;
 fiSearch.addEventListener("input", () => { clearTimeout(fiST); fiST = setTimeout(fiDoSearch, 300); });
 fiSearch.addEventListener("keydown", e => { if (e.key === "Escape") { fiSearch.value = ""; fiRender(FI.items); } });
 async function fiDoSearch() {
+  if (!FI.ready) return;
   const t = fiSearch.value.trim(); if (!t) { fiRender(FI.items); return; }
   if (t.length < 2) { const l = t.toLowerCase(); fiRender(FI.items.filter(i => i.name.toLowerCase().includes(l)), `Nothing here matches “${t}”.`); return; }
   const my = ++FI.seq;
-  try { const r = await api(phone(`/_nx_usb/files/search?root=${q(FI.root)}&path=${q(FI.path)}&q=${q(t)}`)); if (my !== FI.seq || fiSearch.value.trim() !== t) return; fiRender(sortItems((r.results || []).map(fiEntry)), `Nothing matches “${t}”.`); }
+  try { const r = await api(phone(`/_nx_usb/files/search?root=${q(FI.root)}&path=${q(FI.path)}&q=${q(t)}`)); if (my !== FI.seq || fiSearch.value.trim() !== t) return; fiRender(sortItems((r.results || []).map(fiEntry), fiSort()), `Nothing matches “${t}”.`); }
   catch (e) { phoneFail(e, "Couldn't search"); }
 }
 const fiSelItems = () => $$(".row.sel", fiList).map(n => FI.view[+n.dataset.i]).filter(Boolean);
+// Build 80 (NX080-04): sorts what is shown at once, without asking the iPhone again, and keeps the selection.
+function fiSetSort(key) {
+  const s = nextSort(fiSort(), key); UIS.filesSort = s; persist();
+  if (!FI.ready) return;
+  const sel = new Set(fiSelItems().map(i => i.path)), searching = FI.view !== FI.items;
+  sortItems(FI.items, s);
+  if (!FI.view.length) return;
+  fiRender(searching ? sortItems(FI.view.slice(), s) : FI.items, fiList.querySelector(".empty")?.textContent);
+  $$(".row", fiList).forEach(n => { n.style.animation = "none"; if (sel.has(FI.view[+n.dataset.i]?.path)) n.classList.add("sel"); });
+  fiSelUI();
+}
 function fiSelUI() {
   const s = fiSelItems(), ok = phoneOk();
   fiSel.textContent = s.length ? (s.length === 1 ? "1 selected" : `${s.length} selected`) : "";
   const files = s.length && s.every(x => !x.dir);
   fiSave.disabled = fiZip.disabled = !files || !ok;
-  fiNew.disabled = fiUp.disabled = !ok || !FI.root;
+  fiNew.disabled = fiUp.disabled = !ok || !FI.ready || !FI.scope;
 }
 let fiAnchor;
 fiList.addEventListener("click", e => {
@@ -1573,33 +2057,39 @@ fiList.addEventListener("click", e => {
   if (A.click1 && !(e.ctrlKey || e.metaKey)) { fiOpen(FI.view[+r.dataset.i]); return; }
   if (!(e.ctrlKey || e.metaKey)) $$(".row.sel", fiList).forEach(n => n !== r && n.classList.remove("sel"));
   r.classList.toggle("sel", (e.ctrlKey || e.metaKey) ? !r.classList.contains("sel") : true);
-  anim(r, [{ transform: "scale(.985)" }, { transform: "none" }], 220, { easing: SPRING }); sfx("sel"); fiSelUI();
+  sfx("sel"); fiSelUI();
 });
 fiList.addEventListener("dblclick", e => { if (A.click1) return; const r = e.target.closest(".row"); if (r && !e.target.closest("input")) fiOpen(FI.view[+r.dataset.i]); });
+function fileGuard(it) {
+  return (it.version ? "&version=" + q(it.version) : "") + (it.scope ? "&scope=" + q(it.scope) : "");
+}
 function fiOpen(it) {
   if (!it) return;
   if (it.dir) { fiLoad(it.path, 1, true); return; }
-  const x = ext(it.name), url = phone(`/_nx_usb/files/download?root=${q(FI.root)}&path=${q(it.path)}`);
+  const x = ext(it.name), url = phone(`/_nx_usb/files/download?root=${q(FI.root)}&path=${q(it.path)}` + fileGuard(it));
   if (VIEW_IMG.has(x) || VIEW_VID.has(x)) openViewer(null, { name: it.name, url, video: VIEW_VID.has(x), entry: it });
-  else saveFiles([it]);
+  else {
+    const document = ["txt","md","log","json","csv"].includes(x);
+    openViewer(null, { name: it.name, entry: it, document, unsupported: !document });
+  }
 }
-const fileItem = it => ({ kind: "file", root: FI.root, path: it.path, name: it.name });
+const fileItem = it => ({ kind: "file", root: FI.root, path: it.path, name: it.name, version: it.version, scope: it.scope || FI.scope });
 function saveFiles(list) { return saveToPc(list.filter(i => !i.dir).map(fileItem), list.length === 1 ? `“${list[0].name}”` : "the files"); }
 fiSave.onclick = () => saveFiles(fiSelItems());
 fiZip.onclick = () => zipToPc(fiSelItems().filter(i => !i.dir).map(fileItem), "files");
 fiNew.onclick = async () => {
-  if (!phoneOk()) return;
+  const dest = fiTarget(); if (!dest) return;
   let name = "New folder", n = 2; const names = new Set(FI.items.map(i => i.name.toLowerCase()));
   while (names.has(name.toLowerCase())) name = `New folder ${n++}`;
   try {
-    await api(phone(`/_nx_usb/files/mkdir?root=${q(FI.root)}&path=${q(fiJoin(FI.path, name))}`), { method: "POST" });
+    await api(phone(`/_nx_usb/files/mkdir?root=${q(dest.root)}&scope=${q(dest.scope)}&path=${q(fiJoin(FI.path, name))}`), { method: "POST" });
     sfx("fFolder"); await fiRefresh();
     const i = FI.view.findIndex(x => x.name === name), row = $(`.row[data-i="${i}"]`, fiList);
     if (row) { row.classList.add("add", "sel"); row.scrollIntoView({ block: "nearest" }); setTimeout(() => fiRename(row), 200); }
   } catch (e) { phoneFail(e, "Couldn't create the folder"); }
 };
 function fiRename(row) {
-  const it = FI.view[+row.dataset.i]; if (!it) return;
+  const root = FI.root, it = FI.view[+row.dataset.i]; if (!FI.ready || !it || !it.version || !row.isConnected) return;
   const nm = row.children[1].firstElementChild, old = it.name, inp = document.createElement("input"); inp.className = "ren"; inp.value = old; inp.setAttribute("aria-label", "New name");
   nm.textContent = ""; nm.appendChild(inp); inp.focus(); const dot = it.dir ? -1 : old.lastIndexOf("."); inp.setSelectionRange(0, dot > 0 ? dot : old.length);
   let done = false;
@@ -1607,24 +2097,32 @@ function fiRename(row) {
     if (done) return; done = true; const v = inp.value.trim(); nm.textContent = ok && v ? v : old;
     if (!(ok && v && v !== old)) return;
     if (/[\\/]/.test(v)) { nm.textContent = old; toast("warn", "A name can't contain / or \\."); return; }
-    try { await api(phone(`/_nx_usb/files/rename?root=${q(FI.root)}&from=${q(it.path)}&to=${q(fiJoin(fiParent(it.path), v))}`), { method: "POST" }); sfx("fRename"); fiRefresh(); }
+    try { await api(phone(`/_nx_usb/files/rename?root=${q(root)}&version=${q(it.version)}&from=${q(it.path)}&to=${q(fiJoin(fiParent(it.path), v))}`), { method: "POST" }); sfx("fRename"); fiRefresh(); }
     catch (e) { nm.textContent = old; phoneFail(e, "Couldn't rename"); }
   };
   inp.addEventListener("keydown", e => { e.stopPropagation(); if (e.key === "Enter") fin(true); if (e.key === "Escape") fin(false); });
   inp.addEventListener("blur", () => fin(true));
 }
 async function fiDelete(items) {
-  if (!items.length) return;
-  const n = items.length === 1 ? `“${items[0].name}”` : `${items.length} items`;
-  if (!(await confirmDlg(`Delete ${n} from the iPhone?`, "It's removed from the iPhone.", "Delete"))) return;
+  if (!items.length || !FI.ready || !phoneOk()) return;
+  if (items.some(it => !it.version || !FI.view.includes(it))) { toast("warn", "Refresh the folder on an updated iPhone first."); return; }
+  const root = FI.root, epoch = FI.epoch, seq = FI.seq;
+  const batch = items.map(({path, version}) => ({path, version}));
+  const n = items.length === 1 ? '“' + items[0].name + '”' : items.length + " items";
+  if (!(await confirmDlg("Delete " + n + " from the iPhone?", "It's removed from the iPhone.", "Delete"))) return;
   let ok = 0;
-  for (const it of items) { try { await api(phone(`/_nx_usb/files/item?root=${q(FI.root)}&path=${q(it.path)}`), { method: "DELETE" }); ok++; } catch (e) { phoneFail(e, `Couldn't delete “${it.name}”`); break; } }
-  if (ok) { sfx("fDelete"); $$(".row.sel", fiList).forEach(removeItem); setTimeout(fiRefresh, 340); }
+  for (const it of batch) {
+    if (epoch !== FI.epoch || !phoneOk()) { toast("warn", "The phone connection changed. Deletion stopped."); break; }
+    try {
+      await api(phone("/_nx_usb/files/item?root=" + q(root) + "&path=" + q(it.path) + "&version=" + q(it.version)), {method: "DELETE"});
+      ok++;
+    } catch (e) { phoneFail(e, "Couldn't delete the selected item"); break; }
+  }
+  if (ok) sfx("fDelete");
+  if (seq === FI.seq && FI.ready) await fiRefresh();
 }
-fiList.addEventListener("contextmenu", e => {
-  e.preventDefault(); const r = e.target.closest(".row");
-  if (r && !r.classList.contains("sel")) { $$(".row.sel", fiList).forEach(n => n.classList.remove("sel")); r.classList.add("sel"); fiSelUI(); }
-  const s = fiSelItems(), one = s.length === 1 ? s[0] : null; closeMenu();
+function fiMenu(s, cx, cy) {
+  const one = s.length === 1 ? s[0] : null; closeMenu();
   const m = document.createElement("div"); m.className = "menu"; m.setAttribute("role", "menu");
   let h = "";
   if (s.length) {
@@ -1632,18 +2130,31 @@ fiList.addEventListener("contextmenu", e => {
     if (s.every(x => !x.dir)) h += MB("save", "Save to PC") + MB("zip", "Save as ZIP");
     if (one) h += MB("rename", "Rename");
     h += "<hr>" + MB("delete", "Delete", "danger");
-  } else h += MB("newf", "New folder") + MB("add", "Add files") + MB("refresh", "Refresh");
-  m.innerHTML = h; const wr = ws.getBoundingClientRect(); placeMenu(m, e.clientX - wr.left, e.clientY - wr.top);
+  } else h += MB("newf", "New folder") + MB("add", "Add files") + MB("refresh", "Refresh") + sortMenuHTML(fiSort());
+  m.innerHTML = h; const wr = ws.getBoundingClientRect(); placeMenu(m, cx - wr.left, cy - wr.top);
   m.addEventListener("click", ev => {
     const a = ev.target.closest("button")?.dataset.a; if (!a) return; closeMenu();
     if (a === "open") fiOpen(one); if (a === "save") saveFiles(s); if (a === "zip") fiZip.onclick();
     if (a === "rename") fiRename($(".row.sel", fiList)); if (a === "delete") fiDelete(s);
     if (a === "newf") fiNew.onclick(); if (a === "add") fiUp.onclick(); if (a === "refresh") fiRefresh();
+    if (a.startsWith("sort-")) fiSetSort(a.slice(5));
   });
+}
+fiList.addEventListener("contextmenu", e => {
+  e.preventDefault(); const r = e.target.closest(".row");
+  if (r && !r.classList.contains("sel")) { $$(".row.sel", fiList).forEach(n => n.classList.remove("sel")); r.classList.add("sel"); fiSelUI(); }
+  // Build 80 (R1-11): an empty place opens the folder's menu, as in This PC; the selection stays.
+  fiMenu(r ? fiSelItems() : [], e.clientX, e.clientY);
 });
+// Build 80 (NX080-04): ⋯ at the end of the path row opens the menu of the empty list, as in This PC's panes.
+fiMore.onclick = e => { e.stopPropagation(); if (!phoneOk()) return; const r = fiMore.getBoundingClientRect(); fiMenu([], r.left, r.bottom + 4); };
 document.addEventListener("keydown", e => {
   if (!e.target.closest) return;
   if (cur !== "files" || e.target.closest("input,select,textarea") || !scrim.hidden || !viewer.hidden || menuEl) return;
+  if (!phoneOk()) {
+    if (e.key === "F5" || e.key === "Backspace") e.preventDefault();
+    return;
+  }
   const s = fiSelItems();
   if (e.key === "Delete" && s.length) { e.preventDefault(); fiDelete(s); }
   else if (e.key === "F2" && s.length === 1) { e.preventDefault(); fiRename($(".row.sel", fiList)); }
@@ -1659,47 +2170,78 @@ document.addEventListener("keydown", e => {
 });
 
 /* sending to the iPhone: picked files go through the engine (progress, pause, cancel on Home); dropped files upload directly */
-async function sendToIphone(paths) {
-  if (!paths.length) return;
-  if (!phoneOk()) { toast("warn", "Connect your iPhone first."); return; }
-  if (!FI.roots.length) await loadRoots();
-  const root = FI.root || (FI.roots[0] && FI.roots[0].id); if (!root) { toast("warn", "No folders are shared from the iPhone."); return; }
-  const id = await startJob("/_nx_ui/send-to-iphone", { root, folder: FI.root === root ? FI.path : "/", files: paths }, "Couldn't send to the iPhone");
+// Build 79 (NX079-05): Send to iPhone from This PC goes to the folder open in iPhone Files. With none open that can
+// take files (nothing chosen yet, or the list of places) it goes to NewExplorer's own files, as it always did.
+async function sendTarget() {
+  if (FI.ready && FI.root && FI.scope) return fiTarget();
+  const epoch = FI.epoch;
+  try {
+    const r = await listingRead("/_nx_usb/files/list?root=app_files&path=%2F");
+    if (epoch !== FI.epoch) return null;
+    if (r.scope) return { root: "app_files", folder: "/", scope: r.scope, epoch, items: (r.entries || []).map(fiEntry) };
+  } catch (e) {
+    // App files may not be shared: then a folder has to be open.
+    if (epoch !== FI.epoch) return null;
+    if (e.status === 401 || e.status === 0) { phoneFail(e, "Couldn't send to the iPhone"); return null; }
+  }
+  return fiTarget();
+}
+async function sendToIphone(paths, dest) {
+  if (!paths.length || !phoneOk()) return;
+  dest = dest || await sendTarget();
+  if (!dest || dest.epoch !== FI.epoch) return;
+  const {root,folder,scope} = dest;
+  const id = await startJob("/_nx_ui/send-to-iphone", {root, folder, scope, files: paths}, "Couldn't send to the iPhone");
   if (id) onJobEnd(id).then(() => { if (cur === "files") fiRefresh(); });
 }
 fiUp.onclick = async () => {
-  if (!phoneOk()) return;
+  const dest = fiTarget(); if (!dest) return;
   if (TAURI && TAURI.dialog) {
     let r; try { r = await TAURI.dialog.open({ multiple: true, title: "Add files to the iPhone" }); } catch (e) { return; }
-    const paths = Array.isArray(r) ? r : r ? [r] : []; if (paths.length) sendToIphone(paths);
-  } else filePick.click();
+    const paths = Array.isArray(r) ? r : r ? [r] : []; if (paths.length) sendToIphone(paths, dest);
+  } else { filePick.destination = dest; filePick.click(); }
 };
-filePick.addEventListener("change", () => { const f = [...filePick.files]; filePick.value = ""; uploadFiles(f); });
+filePick.addEventListener("change", () => { const f = [...filePick.files]; filePick.value = ""; uploadFiles(f, filePick.destination); });
 const fiCard = fiList.closest(".pcard");
 fiCard.addEventListener("dragover", e => { if (!phoneOk() || !e.dataTransfer || ![...e.dataTransfer.types].includes("Files")) return; e.preventDefault(); e.dataTransfer.dropEffect = "copy"; fiCard.classList.add("drop"); });
 fiCard.addEventListener("dragleave", e => { if (!fiCard.contains(e.relatedTarget)) fiCard.classList.remove("drop"); });
 fiCard.addEventListener("drop", e => { fiCard.classList.remove("drop"); if (!phoneOk()) return; e.preventDefault(); uploadFiles([...e.dataTransfer.files]); });
-async function uploadFiles(files) {
-  files = files.filter(f => f && f.size >= 0); if (!files.length || !FI.root) return;
-  const names = new Set(FI.items.map(i => i.name.toLowerCase()));
-  const clash = files.filter(f => names.has(f.name.toLowerCase()));
-  let replace = true;
-  if (clash.length) replace = await confirmDlg(clash.length === 1 ? `Replace “${clash[0].name}” on the iPhone?` : `Replace ${clash.length} files on the iPhone?`, "Files with the same names are already in this folder.", "Replace", "Keep both");
-  const job = Math.random().toString(16).slice(2, 14); let ok = 0;
-  toast("ok", files.length === 1 ? `Sending “${files[0].name}” to the iPhone…` : `Sending ${files.length} files to the iPhone…`);
-  for (let i = 0; i < files.length; i++) {
-    const f = files[i]; let name = f.name;
-    if (!replace && names.has(name.toLowerCase())) { const d = name.lastIndexOf("."); const b = d > 0 ? name.slice(0, d) : name, x = d > 0 ? name.slice(d) : ""; let n = 2; while (names.has(`${b} (${n})${x}`.toLowerCase())) n++; name = `${b} (${n})${x}`; }
-    try { await api(phone(`/_nx_usb/files/upload?root=${q(FI.root)}&path=${q(fiJoin(FI.path, name))}&overwrite=1&job=${job}&index=${i + 1}&count=${files.length}`), { method: "PUT", body: f, type: "application/octet-stream" }); ok++; names.add(name.toLowerCase()); }
-    catch (e) { phoneFail(e, `Couldn't send “${f.name}”`); break; }
+async function uploadFiles(files, dest = fiTarget()) {
+  files = files.filter(f => f && f.size >= 0);
+  if (!files.length || !dest) return;
+  const reserved = new Map(dest.items.map(it => [it.name.toLowerCase(), it]));
+  const job = crypto.randomUUID().replaceAll("-", "");
+  let ok = 0;
+  for (const f of files) {
+    let name = f.name, version = "";
+    const conflict = reserved.get(name.toLowerCase());
+    if (conflict) {
+      if (!conflict.dir && conflict.version && await confirmDlg("Replace “" + name + "” on the iPhone?", "Replace only this file.", "Replace", "Keep both")) {
+        version = conflict.version;
+      } else {
+        const d = name.lastIndexOf("."), b = d > 0 ? name.slice(0,d) : name, ext = name.slice(b.length);
+        let n = 2;
+        do { name = b + " (" + (n++) + ")" + ext; } while (reserved.has(name.toLowerCase()));
+      }
+    }
+    if (!phoneOk() || dest.epoch !== FI.epoch) { toast("warn", "The phone connection changed. Upload stopped."); break; }
+    const query = new URLSearchParams({root:dest.root, path:fiJoin(dest.folder, name), scope:dest.scope, version,
+      overwrite: version ? "1" : "0", job, index:String(ok + 1), count:String(files.length)});
+    try {
+      await api(phone("/_nx_usb/files/upload?" + query.toString().replaceAll("+","%20")), {method:"PUT", body:f, type:"application/octet-stream"});
+      reserved.set(name.toLowerCase(), {}); ok++;
+    } catch (e) { phoneFail(e, "Couldn't send “" + f.name + "”"); break; }
   }
-  if (ok) { sfx(ok === files.length ? "tDone" : "tFail"); toast(ok === files.length ? "ok" : "warn", ok === 1 ? `Sent “${files[0].name}” to the iPhone` : `Sent ${ok} of ${files.length} files to the iPhone`); fiRefresh(); }
+  if (ok) { sfx(ok === files.length ? "tDone" : "tFail"); toast(ok === files.length ? "ok" : "warn", "Sent " + ok + " of " + files.length + " files"); }
+  if (dest.scope === FI.scope && FI.ready) await fiRefresh();
 }
 
-async function startFiles() {
-  if (!phoneOk()) return;
-  if (!FI.roots.length && !(await loadRoots())) return;
-  if (!FI.items.length) { const s = UIS.files || {}; fiLoad(s.root === FI.root && s.path ? s.path : "/", 1, false); }
+async function startFiles(retried = false) {
+  if (!phoneLinked() || needsReadiness) return;
+  if (!FI.roots.length && !(await loadRoots(retried))) return;
+  const saved = FI.resumeFolder;
+  if (saved && saved.root === FI.root) return fiLoad(saved.path, 1, false, saved.scope);
+  if (!FI.items.length) { const s = UIS.files || {}; return fiLoad(s.root === FI.root && s.path ? s.path : "/", 1, false, retried ? "" : null); }
 }
 onShow.files = () => startFiles();
 
@@ -1797,25 +2339,313 @@ $("#cRootBtn", sp).addEventListener("click", async () => {
   catch (e) { fail(e, "Couldn't change the folder"); }
 });
 
+/* Build 76 (NX076-09): trusted devices. An iPhone asks from its PC Connection sheet; it shows a code,
+   you check the same code here and approve. Revoke ends the trust on both sides. Never shows a key. */
+const trustList = $("#trustList", sp), trustNote = $("#trustNote", sp);
+let trustBusy = false, trustSig = "";
+const TRUST_STATE = {
+  pending: d => `Asks to be trusted · check that the iPhone shows ${d.code || "the same code"}`,
+  approved: d => d.paused ? "Trusted · disconnected until you connect it again" : "Trusted",
+  legacy: () => "Saved by an earlier version · pair again from the iPhone",
+  revoked: d => d.revoked_by === "phone" ? "Revoked on the iPhone" : d.peer_confirmed ? "Revoked here" : "Revoked here · confirmation pending"
+};
+const TRUST_BTNS = {
+  pending: () => [["approve", "Approve", ""], ["decline", "Decline", "gray"]],
+  approved: d => [[d.paused ? "connect" : "disconnect", d.paused ? "Connect" : "Disconnect", "gray"], ["revoke", "Revoke", "gray"]],
+  legacy: () => [["forget", "Forget", "gray"]],
+  revoked: () => [["forget", "Forget", "gray"]]
+};
+function trustRender(j) {
+  const sig = JSON.stringify(j); if (sig === trustSig) return; trustSig = sig;
+  trustNote.hidden = !j.notice; trustNote.textContent = j.notice || "";
+  const devs = j.devices || [];
+  // Build 76 review (B76-17): this PC's own ID, which the iPhone shows beside a PC name that two PCs share.
+  const ours = shortId((ST && ST.lan_fingerprint) || "");
+  const own = ours ? `<div class="mrow"><div class="nm"><small>This PC's ID: ${esc(ours)}. An iPhone shows it beside this PC's name when two PCs have the same name.</small></div><span></span></div>` : "";
+  if (!devs.length) { trustList.innerHTML = `<div class="mrow"><div class="nm"><small>No iPhone is trusted yet. On the iPhone, open PC Connection and choose Trust this PC.</small></div><span></span></div>` + own; return; }
+  const named = n => devs.filter(x => (x.name || "iPhone").toLowerCase() === n.toLowerCase()).length;
+  trustList.innerHTML = devs.map(d => {
+    const st = (TRUST_STATE[d.state] || (() => d.state))(d), btns = (TRUST_BTNS[d.state] || (() => []))(d);
+    const code = d.state === "pending" && d.code ? `<b class="tcode">${esc(d.code)}</b>` : "";
+    // Two iPhones with the same name each show their ID, which the iPhone shows in its PC Connection.
+    const tag = d.short_id && named(d.name || "iPhone") > 1 ? ` <span class="tid">· ID ${esc(d.short_id)}</span>` : "";
+    return `<div class="mrow"><div class="nm">${esc(d.name || "iPhone")}${tag}${d.connected ? ' <span class="tlive">connected</span>' : ""}<small>${esc(st)}</small>${code}</div><div class="logacts">${btns.map(([a, l, c]) => `<button class="btn ${c}" data-act="${a}" data-pid="${esc(d.pairing_id)}" style="height: 38px">${esc(l)}</button>`).join("")}</div></div>`;
+  }).join("") + own;
+}
+// Build 76 review (B76-17): the same short ID as the Companion's `trust::short_id`.
+function shortId(stable) { return String(stable).replace(/[^A-Za-z0-9]/g, "").slice(0, 4).toUpperCase(); }
+async function trustLoad() {
+  if (trustBusy) return;
+  try { trustRender(await api("/_nx_ui/trust")); } catch (e) {}
+}
+function trustRunning() { return [...TRM.values()].some(r => !r.gone && ACTIVE.has(r.t.state)); }
+trustList.addEventListener("click", async e => {
+  const b = e.target.closest("button[data-act]"); if (!b || trustBusy) return;
+  const act = b.dataset.act, pid = b.dataset.pid;
+  const d = (JSON.parse(trustSig || "{}").devices || []).find(x => x.pairing_id === pid) || {};
+  const name = d.name || "this iPhone";
+  const running = d.connected && trustRunning() ? `\nA transfer is running now and will stop.` : "";
+  if (act === "revoke" && !(await confirmDlg(`Revoke trust for ${name}?`,
+    `${name} can no longer reach this PC with its key, and its links end now. The iPhone is told the next time it connects.${running}\nIt can still open this PC's shared folder with the Wi-Fi pairing code or a cable until you change the shared password.`, "Revoke"))) return;
+  if (act === "disconnect" && !(await confirmDlg(`Disconnect ${name}?`, `${name} stays trusted, but it can't reach this PC until you choose Connect.${running}`, "Disconnect"))) return;
+  if (act === "forget" && !(await confirmDlg(`Forget ${name}?`, "It leaves this list. To trust it again, ask from the iPhone and approve here.", "Forget"))) return;
+  trustBusy = true; b.disabled = true;
+  try {
+    const j = await api("/_nx_ui/trust", { method: "POST", json: { action: act, pairing_id: pid } });
+    trustSig = ""; trustRender(j);
+    const said = { approve: `${name} is trusted`, decline: "Request declined", revoke: `Trust for ${name} revoked`, disconnect: `${name} disconnected`, connect: `${name} can connect again`, forget: `${name} forgotten` }[act];
+    if (said) toast("ok", said);
+  } catch (err) { fail(err, "Couldn't change trust"); trustSig = ""; }
+  finally {
+    trustBusy = false; b.disabled = false; trustLoad();
+    // Build 76 review (B76-17): revoking or disconnecting the iPhone in use closes a picture of it in the
+    // viewer, also when the change holds but couldn't be saved.
+    if ((act === "revoke" || act === "disconnect") && d.connected && (vItem || vFiles)) closeViewer();
+  }
+});
+setInterval(() => { if (cur === "settings" && $("#paneConn", sp).classList.contains("cur") && !document.hidden) trustLoad(); }, 3000);
+onShow.settings = () => { if ($("#paneConn", sp).classList.contains("cur")) trustLoad(); if ($("#paneTest", sp).classList.contains("cur")) { testLoad(); testRecent(); repLoad(); } };
+
 // Build 60: Connections first, then Appearance, Sounds and About.
-const SEG = { conn: "#paneConn", appear: "#paneAppear", sounds: "#paneSounds", about: "#paneAbout" };
+const SEG = { conn: "#paneConn", appear: "#paneAppear", sounds: "#paneSounds", about: "#paneAbout", test: "#paneTest" };
 function settingsTab(which, quiet) {
   $("#segConn", sp).checked = which === "conn"; $("#segAppear", sp).checked = which === "appear";
   $("#segSounds", sp).checked = which === "sounds"; $("#segAbout", sp).checked = which === "about";
+  $("#segTest", sp).checked = which === "test";
   for (const k in SEG) $(SEG[k], sp).classList.toggle("cur", k === which);
   if (which === "conn" || which === "about") connInfo();
+  if (which === "conn") trustLoad();
   if (which === "about") logInfo();
+  if (which === "test") { testLoad(); testRecent(); repLoad(); }
   if (!quiet) sfx("tabSwitch");
 }
 $("#segSounds", sp).addEventListener("change", () => settingsTab("sounds"));
 $("#segAppear", sp).addEventListener("change", () => settingsTab("appear"));
 $("#segConn", sp).addEventListener("change", () => settingsTab("conn"));
 $("#segAbout", sp).addEventListener("change", () => settingsTab("about"));
+$("#segTest", sp).addEventListener("change", () => settingsTab("test"));
 // Build 67: where companion.log is, and a button that opens its folder with the file selected.
+$("#abExport", sp).addEventListener("click", async () => {
+  // Build 75 (NX075-11): one export at a time, and the answer says whether any records were saved.
+  const btn = $("#abExport", sp);
+  if (btn.disabled) return;
+  btn.disabled = true;
+  try {
+    // Build 80 (NX080-08): saved is saved; File Explorer not showing the file is no failure.
+    const r = await api("/_nx_ui/pc/export-logs",{method:"POST"});
+    const saved = r && r.records === 0 ? "Diagnostics saved. There are no records yet, so the file is empty." : "Diagnostics saved.";
+    if (r && r.shown === false) await confirmDlg(saved, "Saved as NewExplorer-Diagnostics.jsonl in the log folder.\n" + (r.path || ""), "OK", null);
+    else toast("ok", saved);
+  }
+  catch(e) { fail(e,"Could not export diagnostics"); }
+  finally { btn.disabled = false; }
+});
 $("#abLogs", sp).addEventListener("click", async () => {
   try { await api("/_nx_ui/pc/open-logs", { method: "POST" }); }
   catch (e) { fail(e, "Couldn't open the log folder"); }
 });
+/* Build 76 (NX076-03): Settings > Testing. This PC owns only the copies it sends to the iPhone
+   (pc_upload_v2); the iPhone's own copies are tested in its Testing tab. Advanced is off on install and
+   upgrade, nothing runs by itself, and an applied setting is used from the next copy on. */
+const tEl = id => $("#" + id, sp);
+const TST = { j: null, busy: false, wasRunning: false, sig: "" };
+const MIB = 1048576;
+function tMiB(n) { return (n / MIB) + " MiB"; }
+function tChunk(c, lim) { return c === "default" ? `${tMiB(lim.default_chunk)} (Build 75)` : c === "adaptive" ? "Adaptive" : typeof c === "number" ? tMiB(c) : "?"; }
+function tWorkers(w, lim) { return w === "default" ? `${lim.default_workers} connections (Build 75)` : `${w} connections`; }
+function tProfile(p, lim) { return p ? `${tChunk(p.chunk, lim)} · ${tWorkers(p.workers, lim)}` : "Build 75 settings"; }
+function tWhen(secs) { if (!secs) return ""; const d = new Date(secs * 1000); return d.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + " " + d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }); }
+function tRouteWord(r) { return r === "usb" ? "USB" : r === "wifi" ? "Wi-Fi" : (r || ""); }
+function tPct(x) { return (x >= 0 ? "+" : "") + (x * 100).toFixed(1) + "%"; }
+function tTable(head, rows) { return `<table><tr>${head.map(h => `<th>${esc(h)}</th>`).join("")}</tr>${rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join("")}</tr>`).join("")}</table>`; }
+function tWork(id) { return ((TST.j && TST.j.workloads) || []).find(w => w.id === id); }
+function tLim() { const t = TST.j && TST.j.target; return t && t.ok ? t.limits : null; }
+
+async function testLoad() {
+  try { TST.j = await api("/_nx_ui/testing"); testRender(); }
+  catch (e) { tEl("tOwner").textContent = "The Companion engine isn't answering."; }
+}
+async function testRecent() {
+  try {
+    const r = await api("/_nx_ui/testing/recent");
+    const rows = (r.recent || []).map(x => {
+      const d = x.data || {};
+      const ok = d.outcome === "done" && d.verified;
+      return [esc(tWhen((x.at_ms || 0) / 1000)), esc(`${d.kind || ""} · ${d.initiator === "iphone" ? "iPhone" : "PC"}`), esc(String(d.route_seq || d.transport || "").replace(/_/g, " → ").replace(/usb/g, "USB").replace(/wifi/g, "Wi-Fi")),
+        esc(`${d.prep_ms || 0} / ${d.xfer_ms || 0} / ${d.final_ms || 0} ms`), esc(fmtSize(d.bytes || 0)),
+        esc(`${d.chunk_eff ? tMiB(d.chunk_eff) : "-"} × ${d.workers_eff || "-"}${d.adaptive ? " adaptive" : ""}`),
+        `<span class="${ok ? "tok" : d.outcome === "done" ? "tmid" : "tbad"}">${esc(d.outcome || "")}${d.retries ? ` · ${d.retries} retries` : ""}</span>`];
+    });
+    tEl("tRecent").innerHTML = rows.length ? `<div class="cap">Recent copies</div>` + tTable(["When", "Copy", "Route", "Prepare / transfer / finish", "Size", "Setting", "Result"], rows) : `<p class="note">No copies recorded yet.</p>`;
+  } catch (e) { tEl("tRecent").innerHTML = `<p class="note">Recent copies can't be read right now.</p>`; }
+}
+
+function testRender() {
+  const j = TST.j; if (!j) return;
+  const t = j.target || {}, lim = tLim(), runs = j.runs || {}, running = runs.running;
+  tEl("tAdv").checked = !!j.advanced;
+  tEl("tOwner").textContent = t.ok ? `This PC tunes copies it sends to the iPhone over ${tRouteWord(t.route)}. ${j.saved_count ? j.saved_count + " applied setting" + (j.saved_count > 1 ? "s" : "") + " saved." : "No applied settings."}` : (t.why || "Connect the iPhone to test.");
+  tEl("tNotHere").innerHTML = (j.not_here || []).map(n => `<div class="mrow2"><div class="nm">${n.engine === "iphone" ? "Copies the iPhone starts" : "Save to PC"}<small>${esc(n.why)}</small></div><span></span></div>`).join("");
+  tEl("tVers").textContent = `Companion ${(ST && ST.version) || NATIVE.build || ""}${ST && ST.iphone_version ? ` · iPhone app ${ST.iphone_version}` : " · iPhone app not connected"}`;
+
+  // Benchmark choices: every workload, the full Build 75 ones marked.
+  const works = j.workloads || [];
+  const wsel = tEl("tWork"), wsig = works.map(w => w.id).join();
+  if (wsel.dataset.sig !== wsig) {
+    wsel.innerHTML = works.map(w => `<option value="${esc(w.id)}">${esc(w.title)} · ${esc(fmtSize(w.bytes))}${w.stage === "full" ? " (full Build 75 workload)" : ""}</option>`).join("");
+    wsel.dataset.sig = wsig;
+    const osel = tEl("tOptWork");
+    osel.innerHTML = works.filter(w => w.stage === "screen").map(w => `<option value="${esc(w.id)}">${esc(w.title)}</option>`).join("");
+  }
+  if (t.ok && !running && tEl("tRoute").dataset.set !== t.route) { tEl("tRoute").value = t.route; tEl("tRoute").dataset.set = t.route; }
+  const w = tWork(wsel.value);
+  tEl("tBenchEst").textContent = w ? `Sends ${fmtSize(w.bytes)} in ${w.files} file${w.files > 1 ? "s" : ""}${w.folders ? ` across ${w.folders} folders` : ""}. Needs ${fmtSize(w.space)} free on each device, and keeps 2 GB free.` : "";
+
+  // Run state.
+  const can = t.ok && !running;
+  tEl("tStart").disabled = !can; tEl("tOpt").disabled = !can; tEl("tStop").disabled = !running;
+  tEl("tRunNm").firstChild.textContent = running ? (running.kind === "optimize" ? "Auto optimize running" : "Benchmark running") : "Ready";
+  tEl("tRunSub").textContent = running ? running.doing : "Send to iPhone, started on this PC.";
+  const last = runs.last;
+  tEl("tLast").innerHTML = last ? `<div class="cap">Last result</div>` + tTable(["When", "Test", "Route", "Workload", "Setting", "Result", "Speed"], [tHistRow(last, lim)]) : "";
+  // The PC keeps history newest first (testing.rs inserts at 0), so the first 10 are the newest.
+  const hist = (runs.history || []).slice(0, 10);
+  tEl("tHist").innerHTML = hist.length ? `<div class="cap">Tests run from this tab</div>` + tTable(["When", "Test", "Route", "Workload", "Setting", "Result", "Speed"], hist.map(h => tHistRow(h, lim))) : "";
+
+  // Auto optimize: what it will cost, then each setting's result.
+  const ow = tWork(tEl("tOptWork").value), cw = ow && tWork(ow.confirm), ob = j.optimize_budget;
+  if (ow && cw && ob) {
+    const b = ow.workload === "batch" ? ob.batch : ob.one, n = b[0], max = b[1];
+    const conf = Math.max(0, max - 2 * n);
+    tEl("tOptEst").textContent = `${n} settings to compare. Between ${n} and ${max} runs: one quick run of ${fmtSize(ow.bytes)} per setting (a second if the first isn't usable), then up to ${conf} confirmation runs of ${fmtSize(cw.bytes)}. From ${fmtSize(n * ow.bytes)} to ${fmtSize(2 * n * ow.bytes + conf * cw.bytes)} of test data. Needs ${fmtSize(ow.space)} free on each device.`;
+  } else tEl("tOptEst").textContent = t.ok ? "" : "Connect the iPhone to see what Auto optimize would run.";
+  const o = runs.optimize;
+  if (o && lim) {
+    // B76-04: optimize.rs sends `excluded` as a list ([] when nothing was excluded). Show the
+    // speed or verdict whenever there is one, with any exclusion reasons beside it.
+    const rows = (o.screen || []).map(r => { const ex = tExcluded(r.excluded);
+      const val = r.score ? esc((r.score / 1e6).toFixed(1) + " MB/s") + (ex.length ? ` <span class="why">(${esc(ex.join("; "))})</span>` : "") : (ex.length ? `<span class="why">${esc(ex.join("; "))}</span>` : "…");
+      return [esc(r.effective) + (r.current ? " (current)" : ""), esc(tProfile(r.profile, lim)), val]; });
+    const fins = (o.finalists || []).map(f => { const ex = tExcluded(f.excluded);
+      const verdict = f.verdict ? (f.verdict.recommend ? `<span class="tok">Better</span>` : (f.verdict.why ? esc(f.verdict.why) : "Not better enough")) + (ex.length ? ` <span class="why">(${esc(ex.join("; "))})</span>` : "") : (ex.length ? `<span class="why">${esc(ex.join("; "))}</span>` : "");
+      return [esc(tProfile(f.profile, lim)), esc(String((f.pairs || []).length)), f.verdict ? esc(`${tPct(f.verdict.median_gain)} (noise ${(f.verdict.noise * 100).toFixed(1)}%), faster in ${f.verdict.faster} of ${f.verdict.pairs}`) : "…", verdict]; });
+    const e = o.ending || {};
+    const end = e.state === "recommend" ? `<p class="note tok">Recommended: ${esc(tProfile(e.profile, lim))}, ${esc(tPct(e.median_gain))} against the current setting.</p>`
+      : e.state === "keep" ? `<p class="note">Keeping the current setting: ${esc(e.why)}</p>` : e.state === "failed" ? `<p class="note tbad">Stopped: ${esc(e.why)}</p>` : e.state === "stopped" ? `<p class="note">Stopped. Nothing changed.</p>` : "";
+    tEl("tOptRes").innerHTML = `<div class="cap">Quick runs (current: ${esc(tProfile(o.current, lim))})</div>` + tTable(["Effective", "Setting", "Result"], rows) + (fins.length ? `<div class="cap">Confirmation pairs</div>` + tTable(["Setting", "Pairs", "Median gain", "Verdict"], fins) : "") + end;
+  } else tEl("tOptRes").innerHTML = "";
+  const rec = runs.recommendation;
+  tEl("tRec").hidden = !rec;
+  if (rec && lim) {
+    tEl("tRecNm").innerHTML = `Recommended for ${esc(rec.workload === "batch" ? "batches" : "one large file")} over ${esc(tRouteWord(rec.route))}<small>${esc(tProfile(rec.profile, lim))} instead of ${esc(tProfile(rec.baseline, lim))}, ${esc(tPct(rec.gain))}. ${j.advanced ? "Apply uses it from the next copy." : (j.saved_count ? "Apply turns Advanced on, so your other applied settings are used again too, from the next copy." : "Apply turns Advanced on and uses it from the next copy.")} The ${esc(rec.workload === "batch" ? "Batches of files" : "One large file")} row below shows it before you apply.</small>`;
+  }
+
+  // Advanced and manual: one row per workload with every supported choice.
+  tEl("tManCard").classList.toggle("off", !j.advanced);
+  tEl("tManSub").textContent = j.advanced ? "Choose a setting for each workload, try it with a benchmark, then apply it. Reset goes back to Build 75 for that workload." : "Advanced is off, so copies use Build 75 settings. You can still try a setting; turn Advanced on to apply one.";
+  if (!lim) { tEl("tMan").innerHTML = ""; tEl("tLimits").textContent = t.ok ? "" : (t.why || ""); tEl("tNotOff").innerHTML = ""; return; }
+  const bud = j.budget || {};
+  tEl("tLimits").textContent = `Build 75: ${tMiB(lim.default_chunk)} pieces on ${lim.default_workers} connections, up to ${fmtSize(lim.default_peak)} in memory. Shared limit for tuned copies ${fmtSize(bud.cap || lim.budget)}; in use ${fmtSize(bud.used || 0)}, highest ${fmtSize(bud.high || 0)}, ${bud.waits || 0} waits for memory.`;
+  // B76-14: a waiting recommendation is previewed in its row (pickers set to it, not applied yet).
+  const sig = JSON.stringify([t.one, t.batch, j.advanced, lim, !!running, rec ? [rec.id, rec.workload] : null]);
+  if (sig !== TST.sig) {
+    TST.sig = sig;
+    tEl("tMan").innerHTML = ["one", "batch"].map(wk => {
+      const cur = t[wk] || {}, recHere = rec && rec.workload === wk ? rec : null;
+      const p = recHere ? recHere.profile : (cur.saved && j.advanced) ? cur.saved : (cur.profile || { chunk: "default", workers: "default" });
+      const chunks = ["default", ...lim.chunks, ...(lim.adaptive && wk === "batch" ? ["adaptive"] : [])];
+      const workers = ["default", ...lim.workers];
+      const src = cur.source === "optimized" ? "applied from Auto optimize" : cur.source === "manual" ? "applied by hand" : "Build 75";
+      // B76-07: a setting saved with another iPhone or Companion build is not used until it is tested again.
+      const note = (cur.fell_back ? " The applied setting was saved with another build or no longer fits this iPhone, so Build 75 is used until you test it again." : "")
+        + (recHere ? ` Preview: ${tProfile(recHere.profile, lim)} from Auto optimize, not applied yet.` : "");
+      return `<div class="tman" data-wk="${wk}"><div class="nm">${wk === "batch" ? "Batches of files" : "One large file"}<small>Now: ${esc(tProfile(cur.profile, lim))} (${esc(src)}).${esc(note)} Piece size can be fixed or adaptive${wk === "one" ? " (adaptive changes only between files, so one file uses a fixed size)" : ""}; connections are fixed.</small></div>
+        <div class="tctl"><select class="field" data-k="chunk" aria-label="Piece size">${chunks.map(c => `<option value="${c}"${String(c) === String(p.chunk) ? " selected" : ""}>${esc(tChunk(c, lim))}</option>`).join("")}</select>
+        <select class="field" data-k="workers" aria-label="Connections">${workers.map(c => `<option value="${c}"${String(c) === String(p.workers) ? " selected" : ""}>${esc(tWorkers(c, lim))}</option>`).join("")}</select>
+        <button class="btn gray" data-act="try" style="height:38px"${running ? " disabled" : ""}>Try</button><button class="btn green" data-act="apply" style="height:38px"${j.advanced ? "" : " disabled"}>Apply</button><button class="btn gray" data-act="reset" style="height:38px"${j.advanced ? "" : " disabled"}>Reset</button></div></div>`;
+    }).join("");
+    tEl("tNotOff").innerHTML = (lim.not_offered || []).map(n => `<div class="mrow2"><div class="nm">${esc(n.what)}<small>${esc(n.why)}</small></div><span></span></div>`).join("") + (lim.fixed_reason ? `<div class="mrow2"><div class="nm">Fixed<small>${esc(lim.fixed_reason)}</small></div><span></span></div>` : "")
+      + `<div class="mrow2"><div class="nm">Adaptive connections<small>Not offered: the number of connections stays fixed for a whole copy.</small></div><span></span></div>`;
+  }
+}
+function tExcluded(x) { return Array.isArray(x) ? x.filter(Boolean).map(String) : (x ? [String(x)] : []); }
+function tHistRow(h, lim) {
+  // An Auto optimize row ends in recommend or keep, which are results, not errors.
+  const res = h.result === "done" ? `<span class="tok">Done</span>` : h.result === "recommend" ? `<span class="tok">Recommended</span>` : h.result === "keep" ? "Kept current setting"
+    : h.result === "inconclusive" ? `<span class="tmid">Inconclusive</span>` : h.result === "stopped" ? "Stopped" : h.result === "failed" ? `<span class="tbad">Failed</span>` : `<span class="tbad">${esc(h.result || "")}</span>`;
+  const work = tWork(h.workload);
+  return [esc(tWhen(h.at)), esc(h.kind === "optimize" ? "Auto optimize" : "Benchmark"), esc(tRouteWord(h.route)), esc(work ? work.title : h.workload || ""),
+    esc(lim ? tProfile(h.profile, lim) : ""), res + (h.why ? ` <span class="why">${esc(h.why)}</span>` : ""), esc(h.mb_s ? h.mb_s.toFixed(1) + " MB/s" : "")];
+}
+function tManValue(row, k) { const v = $(`[data-k="${k}"]`, row).value; return v === "default" || v === "adaptive" ? v : +v; }
+async function tPost(path, json, ok) {
+  if (TST.busy) return; TST.busy = true;
+  try { await api("/_nx_ui/testing" + path, { method: "POST", json: json || {} }); if (ok) toast("ok", ok); }
+  catch (e) { fail(e, "Couldn't do that"); }
+  finally { TST.busy = false; TST.sig = ""; testLoad(); }
+}
+tEl("tAdv").addEventListener("change", e => tPost("/advanced", { on: e.target.checked }, e.target.checked ? "Advanced on: applied settings are used from the next copy" : "Advanced off: copies use Build 75 settings"));
+tEl("tRestore").addEventListener("click", () => tPost("/restore", {}, "Build 75 defaults restored"));
+tEl("tStart").addEventListener("click", () => tPost("/bench", { route: tEl("tRoute").value, workload: tEl("tWork").value }));
+tEl("tStop").addEventListener("click", () => tPost("/stop", {}, "Stopping. The test files are being removed."));
+tEl("tOpt").addEventListener("click", () => tPost("/optimize", { route: tEl("tRoute").value, workload: tEl("tOptWork").value }));
+tEl("tRecApply").addEventListener("click", () => { const r = TST.j && TST.j.runs && TST.j.runs.recommendation; if (r) tPost("/optimize/apply", { id: r.id }, "Applied. The next copy uses it."); });
+tEl("tRecDrop").addEventListener("click", () => tPost("/optimize/discard", {}, "Recommendation discarded"));
+tEl("tClear").addEventListener("click", async () => { if (await confirmDlg("Clear the test history?", "This removes the list of tests run from this tab. Saved settings stay as they are.", "Clear", "Cancel")) tPost("/history/clear", {}, "Test history cleared"); });
+tEl("tExport").addEventListener("click", () => $("#abExport", sp).click());
+/* Build 80 (NX080-05): Send report writes a report into a folder chosen here once, usually one that Google Drive
+   syncs. Only this window can choose it. The engine answers with numbers and fixed words, never the path. */
+const REP_RESULT = { saved: "saved", pc_only: "saved with the PC's part only", no_folder: "no folder was chosen",
+  folder_missing: "the folder wasn't there", name_taken: "another file has its name", write_failed: "it couldn't be written" };
+const REP_ERROR = { no_folder: "Choose a report folder first.", folder_missing: "The report folder isn't there. Is Google Drive running?",
+  not_writable: "That folder doesn't take new files. Choose another one.",
+  name_taken: "There is already a file named LATEST-REPORT.md in that folder that NewExplorer didn't make. Rename it or choose another folder.", write_failed: "The report couldn't be written in that folder.",
+  too_soon: "A report was sent a moment ago. Try again in a few seconds." };
+function repShow(r) {
+  tEl("tRepPath").textContent = r && r.folder ? r.folder + (r.present ? "" : " (not there now)") : "Not chosen yet";
+  const l = r && r.last;
+  tEl("tRepLast").textContent = l ? `Last report: ${new Date(l.utc_ms).toLocaleString()}, from the ${l.from === "iphone" ? "iPhone" : "PC"}, ${REP_RESULT[l.result] || l.result}.` : "No report sent yet.";
+}
+async function repLoad() { try { repShow(await api("/_nx_ui/report")); } catch (e) {} }
+const repFail = (e, what) => fail(REP_ERROR[e && e.message] ? new Error(REP_ERROR[e.message]) : e, what);
+async function repPick() {
+  if (!(TAURI && TAURI.dialog)) { toast("warn", "Choose the report folder in the NewExplorer Companion window."); return false; }
+  const dir = await pickFolder("Choose the report folder"); if (!dir) return false;
+  try { repShow(await api("/_nx_ui/report/folder", { method: "POST", json: { path: dir } })); return true; }
+  catch (e) { repFail(e, "Couldn't use that folder"); return false; }
+}
+tEl("tRepPick").addEventListener("click", repPick);
+tEl("tRepSend").addEventListener("click", async () => {
+  const btn = tEl("tRepSend"); if (btn.disabled) return;
+  btn.disabled = true;
+  try {
+    let st = null; try { st = await api("/_nx_ui/report"); } catch (e) {}
+    // Without a folder, Send report opens Choose… first.
+    if (!st || !st.folder) { if (!await repPick()) return; }
+    const r = await api("/_nx_ui/report/send", { method: "POST" });
+    toast("ok", (r && r.pc_only ? "Report saved with the PC's part only. " : "Report saved. ") + "Google Drive uploads it when it is running and online.");
+  }
+  catch (e) { repFail(e, "Couldn't send the report"); }
+  finally { btn.disabled = false; repLoad(); }
+});
+tEl("tWork").addEventListener("change", testRender);
+tEl("tOptWork").addEventListener("change", testRender);
+tEl("tMan").addEventListener("click", e => {
+  const b = e.target.closest("button[data-act]"); if (!b) return;
+  const row = b.closest(".tman"), wk = row.dataset.wk, chunk = tManValue(row, "chunk"), workers = tManValue(row, "workers");
+  if (b.dataset.act === "reset") return tPost("/reset", { workload: wk }, "Back to Build 75 for this workload");
+  if (b.dataset.act === "apply") return tPost("/apply", { workload: wk, chunk, workers }, "Applied. The next copy uses it.");
+  const quick = ((TST.j && TST.j.workloads) || []).find(w => w.stage === "screen" && w.workload === wk);
+  if (quick) tPost("/bench", { route: tEl("tRoute").value, workload: quick.id, chunk, workers });
+});
+setInterval(() => {
+  if (cur !== "settings" || document.hidden || !$("#paneTest", sp).classList.contains("cur")) return;
+  const running = !!(TST.j && TST.j.runs && TST.j.runs.running);
+  if (running || (TST.tick = (TST.tick || 0) + 1) % 4 === 0) testLoad();
+  if (TST.wasRunning && !running) testRecent();
+  TST.wasRunning = running;
+}, 1000);
+
 function logInfo() { api("/_nx_ui/pc/log-path").then(r => { if (r && r.path) $("#abLog", sp).textContent = r.path; }).catch(() => {}); }
 $("#abOpen", sp).addEventListener("click", async () => {
   try { await api("/_nx_ui/open-repo", { method: "POST" }); }
@@ -1824,17 +2654,31 @@ $("#abOpen", sp).addEventListener("click", async () => {
 
 
 /* ================= START ================= */
-function phoneReady() {
+function resetPhone() {
+  clearListingRetry();
+  if (vItem || vFiles) { closeViewer(); vBody.replaceChildren(); dropBlob(); viewer.hidden = true; }
+  stopPhotoLoads(); PH.loading = PH.more = false; phLast = -1;
   // A fresh connection may be a different iPhone or a changed library: start Photos and Files over.
   if (PH.ctrl) PH.ctrl.abort(); PH.albums = []; PH.items = []; PH.sel.clear(); PH.seq++; phGrid.innerHTML = ""; phSelUI();
-  FI.roots = []; FI.items = []; FI.hist = []; FI.seq++;
+  FI.epoch++; fiInvalidate(); FI.roots = []; FI.hist = []; FI.root = ""; FI.path = "/";
+}
+function phoneReady() {
+  resetPhone();
   if (cur === "photos") startPhotos(); else if (cur === "files") startFiles();
 }
 const _lockPanels = lockPanels;
 lockPanels = function () { _lockPanels(); phSelUI(); fiSelUI(); };
 let statusT = 0;
-async function statusLoop() { clearTimeout(statusT); await pollStatus(); statusT = setTimeout(statusLoop, document.hidden ? 5000 : 1500); }
-document.addEventListener("visibilitychange", () => { if (!document.hidden) { statusLoop(); pollSoon(); } });
+async function statusLoop() {
+  clearTimeout(statusT);
+  try { await pollStatus(); }
+  finally { clearTimeout(statusT); statusT = setTimeout(statusLoop, document.hidden ? 5000 : 1500); }
+}
+document.addEventListener("visibilitychange", () => {
+  ++statusSeq;
+  if (document.hidden) { resumeRead = true; resetPhone(); return; }
+  resumeRead = true; statusLoop(); pollSoon();
+});
 (async () => {
   try { const u = await api("/_nx_ui/ui-settings"); if (u && typeof u === "object") UIS = u; } catch (e) {}
   S = loadSound(UIS.sound); A = { ...DEF_A, ...(UIS.appear || {}) };
@@ -1845,6 +2689,7 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) { st
   await startPc();
   const want = asked || location.hash.slice(1); if (pages[want]) go(want, true);
   started = true;
+  askLeftovers();
   // CI only (Scripts/windows_screenshots.ps1): open one file in the viewer at start, to take its picture.
   if (typeof UIS.openOnStart === "string" && UIS.openOnStart) {
     const path = UIS.openOnStart, it = { name: path.split(/[\\/]/).pop(), path, dir: false, size: 0 };
@@ -1858,6 +2703,18 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) { st
     delete UIS.openOnStart; delete UIS.openCut; delete UIS.openPlan; delete UIS.openPrint; delete UIS.openGlobe; persist(); openPcViewer({ view: [it] }, it);
   }
 })();
+// Build 79 (NX079-06): a Save to PC that was cut off by a shutdown leaves its unfinished copy hidden in the shared
+// folder. The engine knows which file it was; it is removed only when you say so.
+async function askLeftovers() {
+  try {
+    const files = (await api("/_nx_ui/leftovers")).files || []; if (!files.length) return;
+    const size = fmtSize(files.reduce((n, f) => n + (+f.size || 0), 0));
+    if (!await confirmDlg(files.length === 1 ? "An unfinished copy was left behind" : `${files.length} unfinished copies were left behind`,
+      `A Save to PC didn't finish before the Companion closed. What it had copied takes ${size} in the shared folder and can't be used.\n\nRemove it?`, "Remove", "Not now")) return;
+    const r = await api("/_nx_ui/leftovers", { method: "POST", json: { action: "remove", ids: files.map(f => f.id) } });
+    toast(r.left ? "warn" : "ok", r.left ? "Some of it is in use and couldn't be removed." : `Removed ${size}.`);
+  } catch (e) {}
+}
 // The window calls this when it is started again with --page. A page asked for while the window is
 // still starting is opened when it's ready, so the start doesn't switch back to its own page.
 let started = false, asked = "";
@@ -1870,7 +2727,7 @@ function arcParts(path) { const i = path.indexOf(ARC_SEP); return { file: path.s
 const ARC_RE = /\.(zip|7z|rar|tar|tgz|tar\.gz|iso)$/i;
 const isArchiveFile = it => !!it && !it.dir && !it.arc && ARC_RE.test(it.name);
 const isIso = it => !!it && !it.dir && !it.arc && ext(it.name) === "iso";
-const realPath = p => !!(p && p.path) && !isArc(p.path);
+const realPath = p => !!(p && p.path && !p.loading && !p.closing) && !isArc(p.path);
 function parentOf(path) {
   const s = sepOf(path), t = String(path).replace(/[\\/]+$/, ""), i = t.lastIndexOf(s);
   if (i < 0) return "";

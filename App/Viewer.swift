@@ -30,9 +30,13 @@ final class ViewerModel: ObservableObject {
     @Published private(set) var downloadedIDs = Set<String>()
     private var scratch: URL?
     private var prepared: [String: URL] = [:]
+    /// Build 74: remote text files that can be edited, with the state they had when downloaded.
+    private var remoteTargets: [String: RemoteTextTarget] = [:]
     private var inFlight: [String: Task<URL, Error>] = [:]
     private var activeMeters: [String: TransferMeter] = [:]
     private var closed = false
+    /// Build 75 (NX075-06): the local server remote audio and video play through, made on first use.
+    private var mediaProxy: RemoteMediaProxy?
 
     init(_ request: ViewerRequest) {
         items = request.items
@@ -79,7 +83,25 @@ final class ViewerModel: ObservableObject {
 
     private func content(for entry: Entry) async throws -> PageContent {
         if isPhotos { return try await photoContent(entry) }
+        if let streamed = try await streamedMedia(for: entry) { return streamed }
+        if let picture = progressivePicture(for: entry) { return .picture(picture) }
         let url = try await file(for: entry)
+        // In a folder with neighbours, use the same swipe and zoom handling as Photos.
+        // A one-item preview still gets Quick Look, as do unsupported or animated images.
+        if items.count > 1, case .folder = source,
+           ["png", "jpg", "jpeg", "jpe"].contains(url.pathExtension.lowercased()) {
+            try Task.checkCancellation()
+            let still = await Task.detached(priority: .userInitiated) {
+                try? Files.read(url) { BoundedImage.localStill($0) }
+            }.value
+            try Task.checkCancellation()
+            if let still {
+                if !still.needsOriginal { return .image(still.preview) }
+                return .picture(ProgressivePicture(placeholder: nil, preview: { _ in still.preview }, original: {
+                    try await BoundedImage.decode(url: url, maxPixels: BoundedImage.originalPixels)
+                }))
+            }
+        }
         // DXF drawings open in Newexplorer's own drawing viewer; pictures they use are looked for next to them.
         if DXFDrawing.handles(url.lastPathComponent) {
             let drawing = try await Task.detached(priority: .userInitiated) { try DXFDrawing.load(url) }.value
@@ -167,6 +189,103 @@ final class ViewerModel: ObservableObject {
         return .file(url)
     }
 
+    /// Build 75 (NX075-06): remote audio and video play through a local proxy that reads only the parts the
+    /// player asks for, so a file larger than the iPhone's free space still plays and seeks, and nothing is
+    /// downloaded first. A server or engine that can't read part of a file falls back to the download below,
+    /// which also reports a missing file as before.
+    private func streamedMedia(for entry: Entry) async throws -> PageContent? {
+        guard !entry.isFolder, !closed else { return nil }
+        let ext = (entry.name as NSString).pathExtension.lowercased()
+        // Build 75 review (FIX-12): MKV, DTS, AVI, WMV, FLV and WebM can't be played here, so a remote one
+        // shows the message and Save to iPhone at once instead of being downloaded whole first.
+        if StreamProblem.unplayableExtensions.contains(ext), try mediaSource(for: entry) != nil {
+            return .unplayable({ [weak self] in
+                guard let self else { throw CancellationError() }
+                return try await self.file(for: entry)
+            })
+        }
+        guard let type = UTType(filenameExtension: ext),
+              type.conforms(to: .audiovisualContent),
+              let source = try mediaSource(for: entry) else { return nil }
+        let proxy: RemoteMediaProxy
+        if let existing = mediaProxy {
+            proxy = existing
+        } else {
+            proxy = RemoteMediaProxy()
+            mediaProxy = proxy
+        }
+        do {
+            let url = try await proxy.url(for: source, name: entry.name)
+            try Task.checkCancellation()
+            let save: () async throws -> URL = { [weak self] in
+                guard let self else { throw CancellationError() }
+                return try await self.file(for: entry)
+            }
+            return .stream(url, save)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return nil
+        }
+    }
+
+    /// Pictures the viewer shows in three steps (NX075-07). GIFs stay with Quick Look, which animates them.
+    nonisolated static let progressiveExtensions: Set<String> = [
+        "jpg", "jpeg", "jpe", "heic", "heif", "png", "tif", "tiff", "bmp", "webp", "avif", "dng",
+    ]
+
+    /// Build 75 (NX075-07): a picture on a PC or server shows the grid's thumbnail at once, then a screen-size
+    /// picture, then the original only when it's asked for. In a NewExplorer Companion folder the PC makes the
+    /// screen-size picture, so the file isn't sent whole; on a share, an SFTP server or a plain WebDAV
+    /// server the file is read and decoded at screen size, so a 48 MP photo never becomes a full-size bitmap.
+    /// Share, Save, Send and Info use `file(for:)`, the original file as it is.
+    private func progressivePicture(for entry: Entry) -> ProgressivePicture? {
+        guard !entry.isFolder, !closed,
+              Self.progressiveExtensions.contains((entry.name as NSString).pathExtension.lowercased()) else { return nil }
+        let version: String
+        var companion: (session: WebDAVSession, path: String)?
+        switch source {
+        case let .webdav(session, folder):
+            guard let name = try? safeName(entry.name) else { return nil }
+            version = Thumbnail.remoteVersion(session, path: session.child(folder, entry.name), row: entry)
+            if session.capabilities.supportsPreview { companion = (session, session.child(folder, name)) }
+        case .share, .sftp:
+            version = Thumbnail.fetchedVersion(place: source.addressText, row: entry)
+        default:
+            return nil
+        }
+        let found = companion
+        let preview: @MainActor (Int) async throws -> UIImage = { [weak self] side in
+            if let found, let data = try await found.session.preview(atPath: found.path, maxPixels: side) {
+                return try await BoundedImage.decode(data: data, maxPixels: side)
+            }
+            guard let self else { throw CancellationError() }
+            let url = try await self.file(for: entry)
+            return try await BoundedImage.decode(url: url, maxPixels: side)
+        }
+        let original: @MainActor () async throws -> UIImage = { [weak self] in
+            guard let self else { throw CancellationError() }
+            let url = try await self.file(for: entry)
+            return try await BoundedImage.decode(url: url, maxPixels: BoundedImage.originalPixels)
+        }
+        return ProgressivePicture(placeholder: Thumbnail.cached(version: version), preview: preview, original: original,
+                                  previewReadsWholeFile: found == nil)
+    }
+
+    private func mediaSource(for entry: Entry) throws -> (any RemoteByteSource)? {
+        let name = try safeName(entry.name)
+        switch source {
+        case let .share(server, path):
+            return SMBByteSource(backend: server.backend, path: server.child(path, name))
+        case let .sftp(session, path):
+            return SFTPByteSource(session: session, path: session.child(path, name))
+        case let .webdav(session, path):
+            return WebDAVByteSource(session: session, path: session.child(path, name))
+        default:
+            return nil
+        }
+    }
+
     // Photos show as Photos shows them: the edited version, and a Live Photo as its still image.
     private func photoContent(_ entry: Entry) async throws -> PageContent {
         guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [entry.id], options: nil).firstObject else {
@@ -240,17 +359,29 @@ final class ViewerModel: ObservableObject {
                 let folder = try workspace().appendingPathComponent(UUID().uuidString)
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 let target = folder.appendingPathComponent(try safeName(entry.name))
+                if Self.mayEditRemotely(entry) {
+                    let remote = RemoteTextTarget.sftp(session: session, folder: path, name: try safeName(entry.name))
+                    await remote.open()
+                    remoteTargets[entry.id] = remote
+                }
                 try await withTaskCancellationHandler {
                     try await Transfer.downloadSFTP(entry, session: session, from: path, to: target, meter: meter)
                 } onCancel: { meter.cancel() }
+                await remoteTargets[entry.id]?.downloaded(target)
                 url = target
             case let .webdav(session, path):
                 let folder = try workspace().appendingPathComponent(UUID().uuidString)
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 let target = folder.appendingPathComponent(try safeName(entry.name))
+                if Self.mayEditRemotely(entry) {
+                    let remote = RemoteTextTarget.webDAV(session: session, folder: path, name: try safeName(entry.name))
+                    await remote.open()
+                    remoteTargets[entry.id] = remote
+                }
                 try await withTaskCancellationHandler {
                     try await Transfer.downloadWebDAV(entry, session: session, from: path, to: target, meter: meter)
                 } onCancel: { meter.cancel() }
+                await remoteTargets[entry.id]?.downloaded(target)
                 url = target
             default:
                 guard let local = source.fileURL(for: entry) else { throw ExplorerError("“\(entry.name)” can’t be opened here.") }
@@ -314,23 +445,17 @@ final class ViewerModel: ObservableObject {
         }
     }
 
-    func remoteEditTarget(for entry: Entry) -> (url: URL, remoteSave: (URL) async throws -> Void)? {
-        guard !entry.isFolder, PlainTextFile.canEdit(entry.name),
-              (entry.bytes ?? 0) <= Int64(PlainTextFile.maxBytes),
-              let localURL = prepared[entry.id] else { return nil }
-        if case let .sftp(session, path) = source {
-            let remotePath = session.child(path, entry.name)
-            return (localURL, { updatedURL in
-                try await session.uploadFile(at: updatedURL, toPath: remotePath, replacing: true)
-            })
+    private static func mayEditRemotely(_ entry: Entry) -> Bool {
+        !entry.isFolder && PlainTextFile.canEdit(entry.name) && (entry.bytes ?? 0) <= Int64(PlainTextFile.maxBytes)
+    }
+
+    func remoteEditTarget(for entry: Entry) -> (url: URL, remote: RemoteTextTarget)? {
+        guard Self.mayEditRemotely(entry), let localURL = prepared[entry.id],
+              let remote = remoteTargets[entry.id] else { return nil }
+        switch source {
+        case .sftp, .webdav: return (localURL, remote)
+        default: return nil
         }
-        if case let .webdav(session, path) = source {
-            let remotePath = session.child(path, entry.name)
-            return (localURL, { updatedURL in
-                try await session.uploadFile(at: updatedURL, toPath: remotePath, replacing: true)
-            })
-        }
-        return nil
     }
 
     func markEdited(_ entry: Entry) {
@@ -356,6 +481,11 @@ final class ViewerModel: ObservableObject {
     // once the queue is empty, because a Send from the viewer copies the prepared file.
     func cleanup(deferringRemovalTo transfers: TransferCenter? = nil) {
         closed = true
+        // Build 75 (NX075-06): every range still being read for the player is cancelled now.
+        if let proxy = mediaProxy {
+            mediaProxy = nil
+            Task { await proxy.stop() }
+        }
         for meter in activeMeters.values { meter.cancel() }
         activeMeters.removeAll()
         let pending = Array(inFlight.values)
@@ -443,8 +573,7 @@ struct ViewerView: View {
                         } else if let remote = model.remoteEditTarget(for: entry) {
                             let current = entry
                             Button {
-                                editing = TextEditorRequest(url: remote.url, keep: nil, displayName: current.name,
-                                                            remoteSave: remote.remoteSave) {
+                                editing = TextEditorRequest(url: remote.url, displayName: current.name, remote: remote.remote) {
                                     model.markEdited(current)
                                 }
                             } label: { Image(systemName: "square.and.pencil") }
@@ -517,12 +646,13 @@ struct ViewerView: View {
     }
 
     @ViewBuilder private var bottomBar: some View {
-        if showsSend || problem != nil || transfers.running || usbBridge.pcTransfer != nil {
+        if showsSend || problem != nil || transfers.running || usbBridge.pcTransfer != nil || !usbBridge.pcSaves.isEmpty {
             VStack(spacing: 6) {
                 if let problem {
                     Text(problem).font(.footnote).foregroundStyle(.red).multilineTextAlignment(.center)
                 }
                 if let snapshot = usbBridge.pcTransfer { USBPCTransferBar(snapshot: snapshot) }
+                ForEach(usbBridge.pcSaves) { USBPCTransferBar(snapshot: $0.snapshot, save: $0) }
                 if transfers.running {
                     TransferBar(center: transfers)
                 }
@@ -709,14 +839,90 @@ enum PageContent {
     case markdown(PlainTextDocument, String)
     case gcode(PlainTextDocument, GCodeModel, GCodeViewExtras)
     case image(UIImage)
+    /// Build 75 (NX075-07): a remote picture shown thumbnail first, then screen size, then the original.
+    case picture(ProgressivePicture)
     case video(AVPlayerItem)
+    /// Build 75 (NX075-06): remote audio or video played through the local proxy, and how to download it
+    /// when the format can't be played.
+    case stream(URL, () async throws -> URL)
+    /// Build 75 review (FIX-12): a remote file in a format the player can't open, with how to download it.
+    case unplayable(() async throws -> URL)
     case drawing(DXFDrawing, URL?)
     case scad(SCADPagePayload)
     case model(Model3DContent, URL?)
     case failure(String)
 }
 
-final class PageController: UIViewController, UIGestureRecognizerDelegate {
+/// Build 75 review (FIX-12): why a streamed file stopped. Only a format the player can't decode is
+/// "unsupported"; a changed file and a broken connection say so and can be opened again.
+enum StreamProblem: Equatable {
+    /// The file changed on the server while it played (the proxy's 409).
+    case changed
+    /// The connection or the server failed (5xx, a network error, or anything not known to be the format).
+    case retry
+    /// The player can't decode this format.
+    case unsupported
+
+    /// Containers and codecs AVPlayer doesn't play.
+    static let unplayableExtensions: Set<String> = ["mkv", "dts", "avi", "wmv", "flv", "webm"]
+
+    /// AVFoundation errors that mean the format itself can't be played.
+    static let formatCodes: Set<Int> = [
+        AVError.Code.fileFormatNotRecognized.rawValue, AVError.Code.failedToParse.rawValue,
+        AVError.Code.decoderNotFound.rawValue, AVError.Code.decodeFailed.rawValue,
+        AVError.Code.operationNotSupportedForAsset.rawValue, AVError.Code.formatUnsupported.rawValue,
+    ]
+
+    /// Reads the player item's last error-log status (an HTTP status, or a code with "HTTP 409" in its
+    /// comment) and its error, including the errors it wraps.
+    static func classify(status: Int?, comment: String?, error: Error?) -> StreamProblem {
+        var http = status.flatMap { (100...599).contains($0) ? $0 : nil }
+        if http == nil, let comment, let match = comment.range(of: #"HTTP (\d{3})"#, options: .regularExpression) {
+            http = Int(comment[match].dropFirst(5))
+        }
+        if http == 409 { return .changed }
+        if let http, http >= 500 { return .retry }
+        var next = error.map { $0 as NSError }
+        var depth = 0
+        while let current = next, depth < 6 {
+            if current.domain == NSURLErrorDomain || current.domain == NSPOSIXErrorDomain { return .retry }
+            if current.domain == AVFoundationErrorDomain, formatCodes.contains(current.code) { return .unsupported }
+            next = current.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+        return .retry
+    }
+
+    /// Build 75 review (FIX-10): where a streamed file opens again; nothing for a time that isn't a real one.
+    static func resumePoint(_ at: CMTime?) -> CMTime? {
+        guard let at, at.isValid, at.isNumeric, at > .zero else { return nil }
+        return at
+    }
+}
+
+/// Build 75 review (FIX-10): a streamed page lets go of its item when it is left, but not while its video
+/// is full screen (that presentation also makes the page disappear).
+struct StreamPageState: Equatable {
+    private(set) var fullScreen = false
+    private(set) var visible = false
+
+    mutating func beginFullScreen() { fullScreen = true }
+    mutating func endFullScreen() { fullScreen = false }
+    mutating func appeared() { visible = true }
+
+    /// The page disappeared: true when the player should pause and let go of its item.
+    mutating func disappeared() -> Bool {
+        guard !fullScreen else { return false }
+        visible = false
+        return true
+    }
+
+    /// Build 75 review (FIX-11): the item is made only for a page on screen, so a page loaded ahead of a
+    /// swipe doesn't start reading.
+    var attachesNow: Bool { visible || fullScreen }
+}
+
+final class PageController: UIViewController, UIGestureRecognizerDelegate, AVPlayerViewControllerDelegate {
     let index: Int
     // How many files the viewer has, and how to move to a neighbour; set by the pager.
     var count = 1
@@ -729,6 +935,14 @@ final class PageController: UIViewController, UIGestureRecognizerDelegate {
     private var task: Task<Void, Never>?
     private var player: AVPlayer?
     private var previewSource: QuickLookSource?
+    // Build 75 (NX075-06): a streamed file, where it was when the page was left, and the unsupported state.
+    private var streamURL: URL?
+    private var streamSave: (() async throws -> URL)?
+    private var streamWatch: NSKeyValueObservation?
+    private var streamResume: CMTime?
+    private var streamUnsupported = false
+    private var streamState = StreamPageState()
+    private var streamProblemView: UIView?
     private let spinner = UIActivityIndicatorView(style: .large)
     // Pull down to go back to the folder, for videos, documents and text as well as photos (build 44).
     private var pullDown: UIPanGestureRecognizer?
@@ -765,13 +979,48 @@ final class PageController: UIViewController, UIGestureRecognizerDelegate {
     }
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        streamState.appeared()
         if spinner.superview != nil && task == nil { startLoading() }
+        // A streamed file let go of its connections when the page was left, or wasn't opened while the page
+        // waited beside the one on screen; it opens now, where it was.
+        attachStreamIfNeeded()
     }
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        // Build 75 review (FIX-10): full screen also makes the page disappear; the video keeps playing then.
+        guard streamState.disappeared() else { return }
+        // Build 75 (NX075-06): the player closes its connections, so the proxy cancels the reads for it.
+        if streamURL != nil, let player {
+            if player.currentItem != nil { streamResume = player.currentTime() }
+            streamWatch = nil
+            player.replaceCurrentItem(with: nil)
+        }
         guard cancelWhenHidden else { return }
         task?.cancel()
         task = nil
+    }
+
+    /// Opens the streamed item for a page on screen that has none, where it was left.
+    private func attachStreamIfNeeded() {
+        guard let url = streamURL, !streamUnsupported, streamState.attachesNow,
+              let player, player.currentItem == nil else { return }
+        player.replaceCurrentItem(with: watched(AVPlayerItem(url: url)))
+        // Build 75 review (FIX-10): only a real time is sought to.
+        if let at = StreamProblem.resumePoint(streamResume) { player.seek(to: at) }
+    }
+
+    // Build 75 review (FIX-10): full screen keeps the item and keeps playing.
+    func playerViewController(_ playerViewController: AVPlayerViewController,
+                              willBeginFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator) {
+        streamState.beginFullScreen()
+    }
+    func playerViewController(_ playerViewController: AVPlayerViewController,
+                              willEndFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator) {
+        coordinator.animate(alongsideTransition: nil) { [weak self] context in
+            // A cancelled exit stays full screen.
+            guard let self, !context.isCancelled else { return }
+            self.streamState.endFullScreen()
+        }
     }
     private func startLoading() {
         spinner.startAnimating()
@@ -786,6 +1035,8 @@ final class PageController: UIViewController, UIGestureRecognizerDelegate {
     deinit { task?.cancel() }
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        // Build 75 review (FIX-10): not when the video goes full screen.
+        guard !streamState.fullScreen else { return }
         player?.pause()
     }
 
@@ -813,6 +1064,12 @@ final class PageController: UIViewController, UIGestureRecognizerDelegate {
             imageController.drag = { [weak self] offset in self?.drag?(offset) }
             imageController.toggleChrome = { [weak self] in self?.toggleChrome?() }
             embed(imageController)
+        case let .picture(picture):
+            let imageController = ZoomImageController(picture: picture)
+            imageController.close = { [weak self] in self?.close?() }
+            imageController.drag = { [weak self] offset in self?.drag?(offset) }
+            imageController.toggleChrome = { [weak self] in self?.toggleChrome?() }
+            embed(imageController)
         case let .drawing(drawing, folder):
             embed(DXFViewController(drawing: drawing, folder: folder))
         case let .scad(payload):
@@ -828,6 +1085,24 @@ final class PageController: UIViewController, UIGestureRecognizerDelegate {
             self.player = player
             embed(controller)
             addPullDown(.still)
+        case let .stream(url, save):
+            streamURL = url
+            streamSave = save
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try? AVAudioSession.sharedInstance().setActive(true)
+            let controller = AVPlayerViewController()
+            controller.delegate = self
+            // Build 75 review (FIX-11): the item is made when the page is on screen (now, or in viewWillAppear),
+            // so a page the pager loaded ahead doesn't start reading.
+            let player = AVPlayer()
+            controller.player = player
+            self.player = player
+            embed(controller)
+            addPullDown(.still)
+            attachStreamIfNeeded()
+        case let .unplayable(save):
+            streamSave = save
+            showUnsupported()
         case let .failure(message):
             let label = UILabel()
             label.text = message.isEmpty ? "This item can’t be shown." : message
@@ -912,6 +1187,142 @@ final class PageController: UIViewController, UIGestureRecognizerDelegate {
         return otherGestureRecognizer.view is UIScrollView
     }
 
+    /// Watches a streamed item. Build 75 review (FIX-12): only a format the player can't play shows the
+    /// unsupported message; a changed file or a broken connection says so and offers to open it again.
+    private func watched(_ item: AVPlayerItem) -> AVPlayerItem {
+        streamWatch = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            guard item.status == .failed else { return }
+            let last = item.errorLog()?.events.last
+            let problem = StreamProblem.classify(status: last?.errorStatusCode, comment: last?.errorComment, error: item.error)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                NXDiagnostics.shared.event("stream_failed", code: problem == .changed ? 409 : problem == .retry ? 502 : 415)
+                switch problem {
+                case .unsupported: self.showUnsupported()
+                case .changed: self.showStreamProblem(RemoteMediaError.revisionChanged.errorDescription
+                                                      ?? "The file changed on the server while it was playing. Open it again.")
+                case .retry: self.showStreamProblem("The video stopped because the connection to the server was lost.")
+                }
+            }
+        }
+        return item
+    }
+
+    /// Build 75 review (FIX-12): a stream that stopped for a reason other than its format. Nothing is
+    /// latched: Try Again opens the file afresh (a changed file is read at its new version).
+    private func showStreamProblem(_ message: String) {
+        guard !streamUnsupported, streamProblemView == nil else { return }
+        if let player, player.currentItem != nil { streamResume = player.currentTime() }
+        streamWatch = nil
+        player?.replaceCurrentItem(with: nil)
+        player = nil
+        streamURL = nil
+        clearChildren()
+        let label = UILabel()
+        label.text = message
+        label.numberOfLines = 0
+        label.textAlignment = .center
+        label.textColor = .secondaryLabel
+        var again = UIButton.Configuration.borderedProminent()
+        again.title = "Try Again"
+        let retry = UIButton(configuration: again, primaryAction: UIAction { [weak self] _ in self?.reloadStream() })
+        retry.accessibilityIdentifier = "viewer-stream-try-again"
+        var keep = UIButton.Configuration.bordered()
+        keep.title = "Save to iPhone"
+        let save = UIButton(configuration: keep, primaryAction: UIAction { [weak self] _ in self?.saveToPhone() })
+        save.accessibilityIdentifier = "viewer-save-to-iphone"
+        let stack = UIStackView(arrangedSubviews: [label, retry, save])
+        stack.axis = .vertical
+        stack.spacing = 16
+        stack.alignment = .center
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(stack)
+        NSLayoutConstraint.activate([stack.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+                                     stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
+                                     stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24)])
+        streamProblemView = stack
+    }
+
+    /// Loads the page again, as when it first opened.
+    private func reloadStream() {
+        streamProblemView?.removeFromSuperview()
+        streamProblemView = nil
+        task?.cancel()
+        task = nil
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(spinner)
+        NSLayoutConstraint.activate([spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+                                     spinner.centerYAnchor.constraint(equalTo: view.centerYAnchor)])
+        startLoading()
+    }
+
+    private func clearChildren() {
+        for child in children {
+            child.willMove(toParent: nil)
+            child.view.removeFromSuperview()
+            child.removeFromParent()
+        }
+    }
+
+    /// Build 75 (NX075-06): MKV, DTS and other formats AVPlayer can't play get a clear message and a way to
+    /// keep the file on the iPhone, to open it in another app.
+    private func showUnsupported() {
+        guard !streamUnsupported else { return }
+        streamUnsupported = true
+        streamWatch = nil
+        player?.replaceCurrentItem(with: nil)
+        player = nil
+        streamProblemView?.removeFromSuperview()
+        streamProblemView = nil
+        clearChildren()
+        let label = UILabel()
+        label.text = "This video or audio format can’t be played here. Save it to the iPhone to open it in another app."
+        label.numberOfLines = 0
+        label.textAlignment = .center
+        label.textColor = .secondaryLabel
+        var config = UIButton.Configuration.borderedProminent()
+        config.title = "Save to iPhone"
+        let button = UIButton(configuration: config, primaryAction: UIAction { [weak self] _ in self?.saveToPhone() })
+        button.accessibilityIdentifier = "viewer-save-to-iphone"
+        let stack = UIStackView(arrangedSubviews: [label, button])
+        stack.axis = .vertical
+        stack.spacing = 16
+        stack.alignment = .center
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(stack)
+        NSLayoutConstraint.activate([stack.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+                                     stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
+                                     stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24)])
+    }
+
+    /// Downloads the file as the viewer did before Build 75, then offers to save it in Files.
+    private func saveToPhone() {
+        guard let save = streamSave else { return }
+        // Its own indicator: the page's loading spinner being shown again would reload the page.
+        let saving = UIActivityIndicatorView(style: .medium)
+        saving.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(saving)
+        NSLayoutConstraint.activate([saving.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+                                     saving.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -32)])
+        saving.startAnimating()
+        Task { [weak self] in
+            let result: Result<URL, Error>
+            do { result = .success(try await save()) } catch { result = .failure(error) }
+            saving.stopAnimating()
+            saving.removeFromSuperview()
+            guard let self else { return }
+            switch result {
+            case let .success(url):
+                self.present(UIDocumentPickerViewController(forExporting: [url], asCopy: true), animated: true)
+            case let .failure(error):
+                guard !(error is CancellationError) else { return }
+                let alert = UIAlertController(title: "Couldn’t save", message: error.localizedDescription, preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: "OK", style: .default))
+                self.present(alert, animated: true)
+            }
+        }
+    }
+
     private func embed(_ child: UIViewController) {
         addChild(child)
         child.view.frame = view.bounds
@@ -928,10 +1339,19 @@ final class QuickLookSource: NSObject, QLPreviewControllerDataSource {
     func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem { url as NSURL }
 }
 
+// At fit size the outer page controller owns horizontal drags. Let UIKit handle
+// pinches and taps as usual, and let the image take pans once zoomed in.
+private final class PhotoScrollView: UIScrollView {
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === panGestureRecognizer, zoomScale <= minimumZoomScale { return false }
+        return super.gestureRecognizerShouldBegin(gestureRecognizer)
+    }
+}
+
 // A photo that fits the screen, zooms with two fingers and double-tap, and pages when not zoomed.
 // A single tap hides or shows the viewer's bars; pulling the photo down (when not zoomed) goes back to the folder.
 final class ZoomImageController: UIViewController, UIScrollViewDelegate, UIGestureRecognizerDelegate {
-    private let scroll = UIScrollView()
+    private let scroll = PhotoScrollView()
     private let imageView: UIImageView
     private var laidOutSize = CGSize.zero
     private let feedback = ThresholdFeedback()
@@ -939,9 +1359,20 @@ final class ZoomImageController: UIViewController, UIScrollViewDelegate, UIGestu
     var close: (() -> Void)?
     var drag: ((CGSize?) -> Void)?
     var toggleChrome: (() -> Void)?
+    // Build 75 (NX075-07): a remote picture loads in steps; nil for a photo that is already whole.
+    private let loader: ProgressiveImageLoader?
+    private let loading = UIActivityIndicatorView(style: .large)
+    private var originalButton: UIButton?
+    private var failureLabel: UILabel?
 
     init(image: UIImage) {
         imageView = UIImageView(image: image)
+        loader = nil
+        super.init(nibName: nil, bundle: nil)
+    }
+    init(picture: ProgressivePicture) {
+        imageView = UIImageView(image: nil)
+        loader = ProgressiveImageLoader(picture)
         super.init(nibName: nil, bundle: nil)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
@@ -951,6 +1382,7 @@ final class ZoomImageController: UIViewController, UIScrollViewDelegate, UIGestu
         scroll.frame = view.bounds
         scroll.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         scroll.delegate = self
+        scroll.accessibilityIdentifier = "viewer-photo"
         scroll.showsHorizontalScrollIndicator = false
         scroll.showsVerticalScrollIndicator = false
         scroll.contentInsetAdjustmentBehavior = .never
@@ -968,6 +1400,95 @@ final class ZoomImageController: UIViewController, UIScrollViewDelegate, UIGestu
         pull.delegate = self
         scroll.addGestureRecognizer(pull)
         pullDown = pull
+        if loader != nil { addProgressiveControls() }
+    }
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        loader?.appear(previewPixels: BoundedImage.previewSide(screen: view.bounds.size, scale: traitCollection.displayScale))
+    }
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        // Swiped away or closed: the screen-size and original reads stop at once.
+        loader?.disappear()
+    }
+    private func addProgressiveControls() {
+        loading.hidesWhenStopped = true
+        loading.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(loading)
+        var config = UIButton.Configuration.gray()
+        config.title = "Original"
+        config.image = UIImage(systemName: "arrow.up.left.and.arrow.down.right")
+        config.imagePadding = 6
+        config.cornerStyle = .capsule
+        config.buttonSize = .small
+        let button = UIButton(configuration: config, primaryAction: UIAction { [weak self] _ in self?.loader?.loadOriginal() })
+        button.accessibilityIdentifier = "viewer-load-original"
+        button.accessibilityLabel = "Load original"
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.isHidden = true
+        view.addSubview(button)
+        originalButton = button
+        NSLayoutConstraint.activate([
+            loading.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            loading.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            button.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            button.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -16),
+        ])
+        loader?.onImage = { [weak self] image, _ in self?.showStep(image) }
+        loader?.onBusy = { [weak self] _, _ in self?.updateProgressiveControls() }
+        loader?.onFailure = { [weak self] message, nothingShown in self?.showProblem(message, nothingShown: nothingShown) }
+    }
+    /// A sharper step replaces the picture without moving it, when it has the same shape.
+    private func showStep(_ image: UIImage) {
+        let previous = imageView.image?.size
+        imageView.image = image
+        failureLabel?.removeFromSuperview()
+        failureLabel = nil
+        if let previous, Self.sameShape(previous, image.size), imageView.bounds.width > 0 {
+            scroll.maximumZoomScale = max(4, image.size.width / imageView.bounds.width, scroll.zoomScale)
+        } else {
+            fit()
+        }
+        updateProgressiveControls()
+    }
+    private func updateProgressiveControls() {
+        guard let loader, let button = originalButton else { return }
+        let hasPicture = imageView.image != nil
+        if (loader.isLoadingPreview || loader.isLoadingOriginal) && loader.tier < .preview && failureLabel == nil {
+            loading.style = hasPicture ? .medium : .large
+            loading.startAnimating()
+        } else {
+            loading.stopAnimating()
+        }
+        button.isHidden = !(loader.tier == .placeholder || loader.tier == .preview) || failureLabel != nil
+        button.isEnabled = !loader.isLoadingOriginal
+        button.configuration?.showsActivityIndicator = loader.isLoadingOriginal
+    }
+    private func showProblem(_ message: String, nothingShown: Bool) {
+        guard nothingShown else {
+            let alert = UIAlertController(title: "Couldn’t load the original", message: message, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            present(alert, animated: true)
+            return
+        }
+        failureLabel?.removeFromSuperview()
+        imageView.image = nil
+        let label = UILabel()
+        label.text = message.isEmpty ? "This item can’t be shown." : message
+        label.numberOfLines = 0
+        label.textAlignment = .center
+        label.textColor = .secondaryLabel
+        label.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(label)
+        NSLayoutConstraint.activate([label.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+                                     label.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
+                                     label.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24)])
+        failureLabel = label
+        updateProgressiveControls()
+    }
+    nonisolated static func sameShape(_ a: CGSize, _ b: CGSize) -> Bool {
+        guard a.width > 0, a.height > 0, b.width > 0, b.height > 0 else { return false }
+        return abs(a.width / a.height - b.width / b.height) < 0.01
     }
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
@@ -988,7 +1509,11 @@ final class ZoomImageController: UIViewController, UIScrollViewDelegate, UIGestu
         center()
     }
     func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
-    func scrollViewDidZoom(_ scrollView: UIScrollView) { center() }
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        center()
+        // Build 75 (NX075-07): zooming in past 1.5× brings the original.
+        if let loader, ProgressiveImageLoader.wantsOriginal(zoomScale: scroll.zoomScale) { loader.loadOriginal() }
+    }
     private func center() {
         let bounds = scroll.bounds.size
         let content = scroll.contentSize
@@ -996,9 +1521,14 @@ final class ZoomImageController: UIViewController, UIScrollViewDelegate, UIGestu
         let y = max(0, (bounds.height - content.height) / 2)
         scroll.contentInset = UIEdgeInsets(top: y, left: x, bottom: y, right: x)
     }
-    // Build 42 closed the viewer on a tap beside the photo, which was easy to do by accident.
+    // Converting the tap into image coordinates includes the scroll view's zoom, pan and centering.
+    nonisolated static func outsidePhoto(_ point: CGPoint, bounds: CGRect) -> Bool {
+        !bounds.isEmpty && !bounds.contains(point)
+    }
     @objc private func tapped(_ gesture: UITapGestureRecognizer) {
-        toggleChrome?()
+        if imageView.image != nil, Self.outsidePhoto(gesture.location(in: imageView), bounds: imageView.bounds) {
+            close?()
+        } else { toggleChrome?() }
     }
     @objc private func pulled(_ pan: UIPanGestureRecognizer) {
         let distance = pan.translation(in: view).y

@@ -46,6 +46,8 @@ final class Places: ObservableObject {
     func root(_ place: Place) -> FolderGrant? { roots[place]?.grant }
     func hasRoot(_ place: Place) -> Bool { root(place) != nil }
     func hasFolders(_ place: Place) -> Bool { !(folders[place] ?? []).isEmpty }
+    /// Build 79 (NX079-05): the place shows something the person added and that can still be opened, not only this app.
+    func isAdded(_ place: Place) -> Bool { hasRoot(place) || (folders[place] ?? []).contains { $0.grant != nil } }
 
     @discardableResult
     func setRoot(_ url: URL) throws -> Place? {

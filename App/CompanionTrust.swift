@@ -1,16 +1,21 @@
+import CryptoKit
 import Foundation
 import Network
 import Security
 import SwiftUI
 
-// MARK: - Trust this PC (build 58)
+// MARK: - Trust this PC (build 58, two-sided from build 76)
 //
 // A PC added with its QR code (a saved NewExplorer Companion over https with its certificate saved)
-// can be trusted. This iPhone then makes a random key for that PC, keeps it in the Keychain and
-// hands it to the PC over the encrypted Wi-Fi link (`X-NX-Phone-Key`) or the USB tunnel
-// (`POST /_nx/v1/phone-key`). The PC sends the key in place of the pairing PIN, so a trusted PC
-// needs no PIN, and the Wi-Fi link to it starts by itself when NewExplorer opens on Wi-Fi.
-// Turning trust off deletes the key: the PC is then turned down and asks for the PIN again.
+// can be trusted. Build 76 (NX076-09): "Trust this PC" makes a new pairing: a random pairing id and a
+// random key, kept in the Keychain, sent to the PC (`POST /_nx/v1/phone-key`). Both sides show the same
+// 6-digit code (from the pairing, the key and the PC's certificate); the PC trusts this iPhone only
+// after someone checks the code and approves it in the Companion window, and this iPhone accepts the
+// key in place of the PIN only once the PC says it approved. Revoke here takes effect at once and the
+// PC is told (with the key as proof) as soon as it can be reached; until then the PC shows
+// "Revoked here · confirmation pending". A PC trusted by Build 58-75 is "awaiting confirmation": its
+// old key is deleted and it must be paired again. Nothing is trusted automatically, not from a QR code,
+// an old key, an app restart or the old migration.
 //
 // Trust is kept by the PC's certificate fingerprint, so it stays when the PC's address changes.
 
@@ -39,6 +44,32 @@ final class TrustedPCKeys: @unchecked Sendable {
     }
 }
 
+/// Build 76 review (B76-03): each trusted PC's grant to its shared folder, by the PC's certificate
+/// fingerprint. The PC gives a grant to each iPhone it approved, so this iPhone opens the share with its
+/// own grant instead of the PC's shared Wi-Fi password, and revoking it on the PC ends only this iPhone.
+/// Readable from any thread (the USB session is made off the main actor).
+final class TrustedPCGrants: @unchecked Sendable {
+    static let shared = TrustedPCGrants()
+    private let lock = NSLock()
+    private var grants: [String: String] = [:]
+
+    func set(_ byFingerprint: [String: String]) { lock.withLock { grants = byFingerprint } }
+
+    /// The grant for the PC with this certificate fingerprint (any form), or nil.
+    func grant(for fingerprint: String) -> String? {
+        let fp = TrustedPCs.normalized(fingerprint)
+        guard !fp.isEmpty else { return nil }
+        return lock.withLock { grants[fp] }
+    }
+
+    /// 32 bytes as 64 lower-case hex digits, the form the PC makes.
+    static func valid(_ grant: String?) -> String? {
+        guard let g = grant?.trimmingCharacters(in: .whitespaces), g.count == 64,
+              g.allSatisfy({ ("0"..."9").contains($0) || ("a"..."f").contains($0) }) else { return nil }
+        return g
+    }
+}
+
 /// Where the trusted PCs' keys are kept: the Keychain in the app, memory in tests.
 protocol TrustKeyStoring: Sendable {
     func get(account: String) -> String?
@@ -48,88 +79,369 @@ protocol TrustKeyStoring: Sendable {
 
 extension KeychainStore: TrustKeyStoring {}
 
+/// Build 76 (NX076-09): what the PC said about a pairing.
+struct PairingAnswer: Equatable, Sendable {
+    enum State: Equatable, Sendable {
+        /// Waiting for Approve on the PC.
+        case pending
+        case approved
+        /// Revoked or declined on the PC, or a pairing it refuses.
+        case revoked
+        /// The PC doesn't know this pairing (a request it dropped, or a pairing it lost).
+        case unknown
+        /// A Companion that needs updating before it can pair.
+        case outdated
+    }
+    var state: State
+    var code: String? = nil
+    var paused: Bool = false
+    /// Build 76 review (B76-03): this iPhone's own grant to the PC's shared folder, given when approved.
+    var grant: String? = nil
+}
+
+/// Build 76 (NX076-09): how this iPhone's trust in one PC stands.
+enum PCTrustState: String, Codable, Sendable {
+    /// Asked; waits for Approve on the PC, where the same code shows.
+    case pending
+    /// Approved on the PC; this iPhone accepts its key in place of the PIN.
+    case trusted
+    /// Trusted by Build 58-75, before both sides had to approve: awaiting confirmation, pair again.
+    case legacy
+    /// Revoked on this iPhone; the PC hasn't been told yet. Nothing is accepted from it meanwhile.
+    case revokedHere
+    /// Revoked here and the PC was told, or revoked on the PC.
+    case revoked
+    /// The PC turned the request down.
+    case declined
+}
+
+/// Build 76 review (B76-17): a short, stable ID shown beside a device name that another listed device also
+/// has: the first four letters or digits of its id, in capitals (a PC's certificate fingerprint, this
+/// iPhone's id). The same as the Companion's `trust::short_id`, so both sides show the same ID.
+enum NXShortID {
+    static func of(_ stable: String) -> String {
+        String(stable.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.prefix(4)).uppercased()
+    }
+
+    /// "ID AB12" when another name in `names` is the same, ignoring case; nil when the name is unique.
+    static func tag(name: String, id: String, names: [String]) -> String? {
+        let same = names.filter { $0.caseInsensitiveCompare(name) == .orderedSame }.count
+        let short = of(id)
+        return same > 1 && !short.isEmpty ? "ID " + short : nil
+    }
+}
+
+/// Build 76 (NX076-09): this iPhone's pairing with one PC. Public; the key is in the Keychain.
+struct PCTrustRecord: Codable, Equatable, Sendable {
+    /// The PC's certificate SHA-256: 64 upper-case hex digits, no colons.
+    var fingerprint: String
+    var name: String
+    /// Empty for a Build 58-75 entry, which has no pairing.
+    var pairingID: String
+    var state: PCTrustState
+    /// "phone" (revoked on this iPhone) or "pc".
+    var revokedBy: String? = nil
+    /// Disconnect on this iPhone: trust stays, nothing is accepted from the PC and the link doesn't
+    /// start by itself until Connect.
+    var disconnected: Bool = false
+    /// Disconnect on the PC: the PC doesn't use the pairing until Connect there.
+    var pcPaused: Bool = false
+
+    /// Build 76 review (B76-17): "Cancel request" on a pairing the PC never approved.
+    var cancelledRequest: Bool { revokedBy == "request" }
+
+    var keyAccount: String { "pair:" + pairingID }
+    /// Build 76 review (B76-03): where this pairing's share grant is kept in the Keychain.
+    var grantAccount: String { "grant:" + pairingID }
+}
+
 @MainActor
 final class TrustedPCs: ObservableObject {
     static let shared = TrustedPCs()
     nonisolated static let keychain = KeychainStore(service: "Newexplorer.TrustedPC")
-    nonisolated static let listKey = "trustedPCs.v1"
-    nonisolated static let migratedKey = "trustedPCs.migrated.v1"
+    /// Build 58-75: the trusted fingerprints ("AB:CD:…"), each with a key under its fingerprint.
+    nonisolated static let legacyListKey = "trustedPCs.v1"
+    nonisolated static let legacyMigratedKey = "trustedPCs.migrated.v1"
+    /// Build 76: the pairings, as JSON.
+    nonisolated static let listKey = "trustedPCs.v2"
 
     private let defaults: UserDefaults
     private let keys: any TrustKeyStoring
-    /// Fingerprints ("AB:CD:…") of the trusted PCs' certificates.
-    @Published private(set) var fingerprints: Set<String>
+    /// This iPhone's pairings, by the PC's fingerprint.
+    @Published private(set) var records: [String: PCTrustRecord] = [:]
 
     init(defaults: UserDefaults = .standard, keys: any TrustKeyStoring = TrustedPCs.keychain) {
         self.defaults = defaults
         self.keys = keys
-        fingerprints = Set(defaults.stringArray(forKey: Self.listKey) ?? [])
+        if let data = defaults.data(forKey: Self.listKey),
+           let list = try? JSONDecoder().decode([PCTrustRecord].self, from: data) {
+            for r in list { records[r.fingerprint] = r }
+        }
+        upgradeLegacy()
+        publishKeys()
     }
 
-    /// Build 58 upgrade: PCs already added with their QR code are trusted once, so the PC stops
-    /// asking for a PIN without pairing again. Turning trust off later sticks.
-    func migrateOnce(_ servers: [SavedWebDAVServer]) {
-        guard !defaults.bool(forKey: Self.migratedKey) else { publishKeys(); return }
-        defaults.set(true, forKey: Self.migratedKey)
-        for server in servers where PhoneWiFiLinkTarget.eligible(server) {
-            setTrusted(true, for: server)
+    /// Build 76: PCs trusted by Build 58-75 become "awaiting confirmation". Their old keys are deleted,
+    /// never sent again and never accepted again, so the PC asks for the PIN until both sides approve a
+    /// new pairing. The PC keeps such an entry as an earlier version's too and refuses its old key.
+    private func upgradeLegacy() {
+        guard let old = defaults.stringArray(forKey: Self.legacyListKey) else { return }
+        for fp in old {
+            keys.remove(account: fp)
+            let id = Self.normalized(fp)
+            guard !id.isEmpty, records[id] == nil else { continue }
+            records[id] = PCTrustRecord(fingerprint: id, name: "", pairingID: "", state: .legacy)
         }
-        publishKeys()
+        guard save() else { return }
+        defaults.removeObject(forKey: Self.legacyListKey)
+        defaults.removeObject(forKey: Self.legacyMigratedKey)
+    }
+
+    @discardableResult
+    private func save() -> Bool {
+        guard let data = try? JSONEncoder().encode(records.values.sorted { $0.fingerprint < $1.fingerprint }) else { return false }
+        defaults.set(data, forKey: Self.listKey)
+        return true
+    }
+
+    /// "AB:CD:…" or any case → 64 upper-case hex digits; empty when it isn't a SHA-256.
+    nonisolated static func normalized(_ fingerprint: String) -> String {
+        let hex = fingerprint.replacingOccurrences(of: ":", with: "").uppercased()
+        guard hex.count == 64, hex.allSatisfy({ $0.isHexDigit }) else { return "" }
+        return hex
     }
 
     static func fingerprint(of server: SavedWebDAVServer) -> String? {
         guard PhoneWiFiLinkTarget.eligible(server), let pin = server.pinnedCertSHA256 else { return nil }
-        return pin.uppercased()
+        let fp = normalized(pin)
+        return fp.isEmpty ? nil : fp
     }
 
+    func record(for server: SavedWebDAVServer) -> PCTrustRecord? {
+        Self.fingerprint(of: server).flatMap { records[$0] }
+    }
+
+    /// Trusted on both sides.
     func isTrusted(_ server: SavedWebDAVServer) -> Bool {
-        guard let fp = Self.fingerprint(of: server) else { return false }
-        return fingerprints.contains(fp)
+        record(for: server)?.state == .trusted
     }
 
-    func setTrusted(_ on: Bool, for server: SavedWebDAVServer) {
-        guard let fp = Self.fingerprint(of: server) else { return }
-        if on {
-            if keys.get(account: fp)?.isEmpty ?? true, !keys.set(Self.newKey(), account: fp) {
-                // No key could be kept, so the PC would still ask for a PIN: don't show it as trusted.
-                NSLog("Trust this PC: the key couldn't be saved in the Keychain")
-                return
-            }
-            fingerprints.insert(fp)
-        } else {
-            keys.remove(account: fp)
-            fingerprints.remove(fp)
+    /// Transfers may move to Wi-Fi for this PC (Build 75 route switching). Build 76 review (B76-10): only a PC
+    /// trusted on both sides and not disconnected on either side; a pairing from an earlier version waits for
+    /// confirmation first. Every connection still needs the PC's saved token and certificate.
+    func allowsRoute(_ server: SavedWebDAVServer) -> Bool {
+        guard let r = record(for: server) else { return false }
+        return r.state == .trusted && !r.disconnected && !r.pcPaused
+    }
+
+    /// The key for a PC trusted on both sides and not disconnected here, or nil.
+    func key(for server: SavedWebDAVServer) -> String? {
+        guard let r = record(for: server), r.state == .trusted, !r.disconnected else { return nil }
+        return keys.get(account: r.keyAccount)
+    }
+
+    /// The code both sides show for a pending pairing.
+    func code(for server: SavedWebDAVServer) -> String? {
+        guard let r = record(for: server), r.state == .pending, let key = keys.get(account: r.keyAccount) else { return nil }
+        return Self.pairingCode(pairingID: r.pairingID, key: key, fingerprint: r.fingerprint)
+    }
+
+    /// The pairing id and key to send to the PC, when there is one to send.
+    func credentials(for fingerprint: String) -> (pairingID: String, key: String)? {
+        guard let r = records[fingerprint], !r.pairingID.isEmpty, let key = keys.get(account: r.keyAccount) else { return nil }
+        return (r.pairingID, key)
+    }
+
+    /// "Trust this PC": a new pairing, pending until the PC approves it. Any earlier pairing with this
+    /// PC is replaced (it was revoked, declined or from an earlier version). Nil when the key couldn't be kept.
+    @discardableResult
+    func beginPairing(for server: SavedWebDAVServer) -> PCTrustRecord? {
+        guard let fp = Self.fingerprint(of: server) else { return nil }
+        // Build 76 review (B76-17): a request cancelled here never trusted anything, so asking again replaces
+        // it even before the PC is told; the PC drops an older request of this iPhone when the new one arrives.
+        if let old = records[fp], old.state == .trusted || (old.state == .revokedHere && !old.cancelledRequest) { return nil }
+        let record = PCTrustRecord(fingerprint: fp, name: server.title, pairingID: Self.newPairingID(), state: .pending)
+        guard keys.set(Self.newKey(), account: record.keyAccount), keys.get(account: record.keyAccount) != nil else {
+            NSLog("Trust this PC: the key couldn't be saved in the Keychain")
+            return nil
         }
-        defaults.set(Array(fingerprints).sorted(), forKey: Self.listKey)
+        if let old = records[fp], !old.pairingID.isEmpty {
+            keys.remove(account: old.keyAccount)
+            keys.remove(account: old.grantAccount)
+        }
+        records[fp] = record
+        guard save() else {
+            keys.remove(account: record.keyAccount)
+            records[fp] = nil
+            return nil
+        }
+        publishKeys()
+        return record
+    }
+
+    /// What the PC said about this iPhone's pairing. Returns true when anything changed.
+    @discardableResult
+    func apply(_ answer: PairingAnswer, fingerprint fp: String, pairingID: String) -> Bool {
+        guard var r = records[fp], r.pairingID == pairingID else { return false }
+        let before = r
+        var grantChanged = false
+        switch (r.state, answer.state) {
+        case (.pending, .approved), (.trusted, .approved):
+            r.state = .trusted
+            r.pcPaused = answer.paused
+            // B76-03: the PC's grant for this iPhone, kept with the key.
+            if let grant = TrustedPCGrants.valid(answer.grant), keys.get(account: r.grantAccount) != grant {
+                grantChanged = keys.set(grant, account: r.grantAccount)
+            }
+        case (.pending, .revoked):
+            keys.remove(account: r.keyAccount)
+            keys.remove(account: r.grantAccount)
+            r.state = .declined
+        case (.trusted, .revoked), (.trusted, .unknown):
+            // Revoked on the PC, or a pairing it no longer has: nothing is accepted from it any more.
+            keys.remove(account: r.keyAccount)
+            keys.remove(account: r.grantAccount)
+            r.state = .revoked
+            r.revokedBy = "pc"
+            r.disconnected = false
+            r.pcPaused = false
+            Self.clearPreviews()
+        case (.revokedHere, .revoked), (.revokedHere, .unknown):
+            // The PC knows (or never had it): the revocation is settled and the key goes.
+            keys.remove(account: r.keyAccount)
+            keys.remove(account: r.grantAccount)
+            r.state = .revoked
+        default:
+            return false
+        }
+        if grantChanged && r == before {
+            publishKeys()
+            return true
+        }
+        guard r != before else { return false }
+        records[fp] = r
+        save()
+        publishKeys()
+        return true
+    }
+
+    /// "Revoke trust" on this iPhone: at once, nothing more is accepted from the PC. The key is kept only
+    /// to tell the PC; a pairing from an earlier version has nothing to tell and ends here.
+    func revoke(_ server: SavedWebDAVServer) {
+        guard let fp = Self.fingerprint(of: server), var r = records[fp] else { return }
+        let wasPending = r.state == .pending
+        switch r.state {
+        case .trusted, .pending:
+            r.state = .revokedHere
+            // B76-03: the share grant is never used again; only the key stays, to tell the PC.
+            keys.remove(account: r.grantAccount)
+        case .legacy:
+            r.state = .revoked
+        case .revokedHere, .revoked, .declined:
+            return
+        }
+        // B76-17: "Cancel request" is told apart, so Trust this PC can ask again before the PC is reached.
+        r.revokedBy = wasPending ? "request" : "phone"
+        if !wasPending { Self.clearPreviews() }
+        r.disconnected = false
+        r.pcPaused = false
+        records[fp] = r
+        save()
         publishKeys()
     }
 
-    /// The key for a trusted PC, or nil when it isn't trusted.
-    func key(for server: SavedWebDAVServer) -> String? {
-        guard let fp = Self.fingerprint(of: server), fingerprints.contains(fp) else { return nil }
-        return keys.get(account: fp)
+    /// "Disconnect" (true) or "Connect" (false) here, for a trusted PC. The pairing stays.
+    func setDisconnected(_ on: Bool, for server: SavedWebDAVServer) {
+        guard let fp = Self.fingerprint(of: server), var r = records[fp], r.state == .trusted, r.disconnected != on else { return }
+        r.disconnected = on
+        records[fp] = r
+        save()
+        publishKeys()
+    }
+
+    /// "Forget": the entry leaves the list. Only after revoking, a decline, or for an earlier version's entry.
+    /// Forgotten before the PC was told of a revocation, the PC still learns of it: this iPhone turns its
+    /// key down, and the PC ends the pairing when that happens.
+    func forget(_ server: SavedWebDAVServer) {
+        guard let fp = Self.fingerprint(of: server), let r = records[fp],
+              ([.revoked, .revokedHere, .declined, .legacy] as [PCTrustState]).contains(r.state) else { return }
+        if !r.pairingID.isEmpty {
+            keys.remove(account: r.keyAccount)
+            keys.remove(account: r.grantAccount)
+        }
+        records[fp] = nil
+        save()
+        publishKeys()
+        Self.clearPreviews()
+    }
+
+    /// Build 76 review (B76-17): when trust in a PC ends, the pictures kept from PCs are dropped (thumbnails in
+    /// memory) and so are the copies of this iPhone's videos kept for a PC's player.
+    static func clearPreviews() {
+        ThumbnailCache.shared.removeAll()
+        PhotoAssetExportCache.shared.dropUnused()
     }
 
     /// The trusted PC among the saved ones: the one the Wi-Fi link last used, else the first.
     func preferredServer(in servers: [SavedWebDAVServer], lastUsedID: String) -> SavedWebDAVServer? {
-        let trusted = servers.filter { isTrusted($0) }
+        let trusted = servers.filter { isTrusted($0) && record(for: $0)?.disconnected != true }
         return trusted.first { $0.id == lastUsedID } ?? trusted.first
     }
 
+    /// Pairings that need a word with their PC: pending, trusted (still approved there?) and revoked here.
+    var needsSync: [PCTrustRecord] {
+        let open: Set<PCTrustState> = [.pending, .trusted, .revokedHere]
+        return records.values.filter { open.contains($0.state) }
+            .sorted { $0.fingerprint < $1.fingerprint }
+    }
+
     private func publishKeys() {
-        TrustedPCKeys.shared.set(fingerprints.compactMap { keys.get(account: $0) })
+        TrustedPCKeys.shared.set(records.values.filter { $0.state == .trusted && !$0.disconnected }
+            .compactMap { keys.get(account: $0.keyAccount) })
+        // B76-03: grants of PCs trusted on both sides. Disconnect here doesn't stop this iPhone opening
+        // the PC's folder when you choose it; Disconnect on the PC does (the PC refuses the grant).
+        var grants: [String: String] = [:]
+        for r in records.values where r.state == .trusted {
+            if let g = TrustedPCGrants.valid(keys.get(account: r.grantAccount)) { grants[r.fingerprint] = g }
+        }
+        TrustedPCGrants.shared.set(grants)
+    }
+
+    /// Build 76 review (B76-03): this iPhone's grant to the share of the PC with `fingerprint`, or nil.
+    func grant(forFingerprint fingerprint: String) -> String? {
+        let fp = Self.normalized(fingerprint)
+        guard let r = records[fp], r.state == .trusted else { return nil }
+        return TrustedPCGrants.valid(keys.get(account: r.grantAccount))
+    }
+
+    /// Build 76 (NX076-09): the 6-digit code both sides show for a pairing. The PC computes the same from
+    /// its own certificate, so a code that differs means another PC (or another pairing): don't approve.
+    nonisolated static func pairingCode(pairingID: String, key: String, fingerprint: String) -> String {
+        let fp = fingerprint.replacingOccurrences(of: ":", with: "").uppercased()
+        let digest = Array(SHA256.hash(data: Data("NX76-pair|\(pairingID)|\(key)|\(fp)".utf8)))
+        let n = (UInt32(digest[0]) << 24) | (UInt32(digest[1]) << 16) | (UInt32(digest[2]) << 8) | UInt32(digest[3])
+        return String(format: "%06u", n % 1_000_000)
+    }
+
+    /// 16 random bytes as 32 hex digits: a pairing id the PC accepts.
+    nonisolated static func newPairingID() -> String {
+        randomBytes(16).map { String(format: "%02x", $0) }.joined()
     }
 
     /// 32 random bytes as base64url: 43 characters the PC accepts as a key.
     nonisolated static func newKey() -> String {
-        var bytes = [UInt8](repeating: 0, count: 32)
-        if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) != errSecSuccess {
-            bytes = (0..<32).map { _ in UInt8.random(in: 0...255) }
-        }
-        return Data(bytes).base64EncodedString()
+        Data(randomBytes(32)).base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
+    }
+
+    private nonisolated static func randomBytes(_ count: Int) -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: count)
+        if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) != errSecSuccess {
+            bytes = (0..<count).map { _ in UInt8.random(in: 0...255) }
+        }
+        return bytes
     }
 }
 
@@ -214,8 +526,10 @@ enum PCRefinder {
             )
             let store = SavedWebDAVServers.shared
             if moved.id != server.id {
+                // B76-03: the saved Wi-Fi password is kept, never the grant used to connect.
+                let saved = store.savedAuth(for: server) ?? auth
                 store.forget(server)
-                store.remember(moved, auth: auth)
+                store.remember(moved, auth: saved)
                 if USBSettings.shared.wifiLinkServerID == server.id {
                     USBSettings.shared.wifiLinkServerID = moved.id
                 }

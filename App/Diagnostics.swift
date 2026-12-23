@@ -1,0 +1,367 @@
+import Foundation
+
+/// A bounded, local record of transitions. Only constant labels and numeric values are accepted.
+/// User text, free-form errors, server addresses and filenames never enter the recorder.
+final class NXDiagnostics: @unchecked Sendable {
+    static let shared = NXDiagnostics()
+    @TaskLocal static var operation = ""
+    /// Build 75 (B74-7): `Task.detached` drops task-local values, so events from file work done off the
+    /// caller's task lost their operation ID. This starts the detached task with the caller's ID.
+    static func detached<T: Sendable>(priority: TaskPriority? = nil,
+                                      _ body: @escaping @Sendable () throws -> T) -> Task<T, Error> {
+        let id = operation
+        return Task.detached(priority: priority) { try $operation.withValue(id) { try body() } }
+    }
+    static func newID() -> String { UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() }
+    static func validID(_ id: String) -> Bool {
+        id.utf8.count == 32 && id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) || (65...70).contains($0) }
+    }
+
+    private let queue = DispatchQueue(label: "NewExplorer.Diagnostics", qos: .utility)
+    private let slots = DispatchSemaphore(value: 256)
+    private let lock = NSLock()
+    private var lost = 0
+    private var seq: Int64 = 0
+    private let start = ProcessInfo.processInfo.systemUptime
+    private let dir: URL
+    private let limit: Int
+    private let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development"
+    init(directory: URL? = nil, limit: Int = 512 * 1024) {
+        dir = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Diagnostics", isDirectory: true)
+        self.limit = limit
+    }
+    private var active: URL { dir.appendingPathComponent("recent.jsonl") }
+    private var previous: URL { dir.appendingPathComponent("previous.jsonl") }
+
+    func event(_ stage: StaticString, id: String = NXDiagnostics.operation, bytes: Int64 = -1,
+               total: Int64 = -1, item: Int = 0, code: Int = 0, elapsed: Double = 0) {
+        write(stage, id: id, fields: ["bytes": bytes, "total": total, "item": item, "code": code,
+                                      "elapsed_ms": Int64(elapsed * 1000)])
+    }
+
+    /// Build 75 (NX075-09): one record per transfer for the benchmark: the time to the first payload byte,
+    /// the copy, the final commit and the total, the bytes, the route, route waits and the heat state
+    /// (`ProcessInfo.ThermalState` 0 to 3) at the start and the end. Numbers and fixed words only.
+    /// Build 76 (NX076-01): version 2 of the record adds the context the parser groups by (engine, who
+    /// started it, the whole route history, retries, settings, the PC's build) and says whether every file
+    /// was checked by hash. `switches` is the number of route changes, never the reconnect waits.
+    func timing(_ t: NXTransferTiming, id: String) {
+        var fields: [String: Any] = [
+            "timing_v": 2,
+            "kind": t.kind.rawValue, "outcome": t.outcome.rawValue, "transport": t.transport.rawValue,
+            "prep_ms": t.prepMs, "xfer_ms": t.xferMs, "final_ms": t.finalMs, "total_ms": t.totalMs,
+            "bytes": t.bytes, "switches": t.facts.routeChanges, "route_changes": t.facts.routeChanges,
+            "waits": t.waits, "thermal_start": t.thermalStart, "thermal_end": t.thermalEnd,
+            "engine": t.facts.engine, "initiator": "iphone", "route_seq": t.facts.routeSeq,
+            "retries": t.facts.retries, "retry_bytes": t.facts.retryBytes, "files": t.facts.files,
+            "verified": t.outcome == .done && t.facts.verified, "profile": t.facts.profile, "adaptive": t.facts.adaptive,
+            // B76-13: asked for (0 = Build 75 value, shown as the value used) and used, apart.
+            "chunk_req": t.facts.chunkReq == 0 ? t.facts.chunk : t.facts.chunkReq, "chunk_eff": t.facts.chunk,
+            "workers_req": t.facts.workersReq == 0 ? t.facts.workers : t.facts.workersReq, "workers_eff": t.facts.workers,
+            // B76-05: the workload the parser groups by.
+            "workload": t.facts.workload,
+        ]
+        if t.facts.adaptive { fields["adapt_changes"] = t.facts.adaptChanges }
+        if t.facts.memPeak > 0 { fields["mem_peak"] = t.facts.memPeak }
+        if let trial = t.facts.trial { fields["trial"] = trial }
+        if Self.validID(id) { fields["run"] = id.lowercased() }
+        if let peer = t.facts.peerBuild { fields["peer_build"] = peer }
+        write("transfer_timing", id: id, fields: fields)
+    }
+
+    private func write(_ stage: StaticString, id: String, fields: [String: Any]) {
+        guard slots.wait(timeout: .now()) == .success else {
+            lock.withLock { lost += 1 }
+            return
+        }
+        let timestamp = Int64(Date().timeIntervalSince1970 * 1000)
+        let uptime = Int64((ProcessInfo.processInfo.systemUptime - start) * 1000)
+        queue.async { [self] in
+            defer { slots.signal() }
+            seq += 1
+            var row: [String: Any] = [
+                "schema": 72, "component": "iphone", "build": build, "utc_ms": timestamp, "uptime_ms": uptime,
+                "pid": ProcessInfo.processInfo.processIdentifier, "seq": seq, "dropped": lock.withLock { lost },
+                "operation": Self.validID(id) ? id : "", "stage": stage.description
+            ]
+            row.merge(fields) { kept, _ in kept }
+            do {
+                var data = try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys])
+                data.append(10)
+                let fm = FileManager.default
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                let length = (try? active.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                if length + data.count > limit {
+                    if fm.fileExists(atPath: previous.path) { try fm.removeItem(at: previous) }
+                    try fm.moveItem(at: active, to: previous)
+                }
+                if !fm.fileExists(atPath: active.path) { try data.write(to: active, options: .atomic) }
+                else {
+                    let file = try FileHandle(forWritingTo: active)
+                    defer { try? file.close() }
+                    _ = try file.seekToEnd()
+                    try file.write(contentsOf: data)
+                }
+            } catch { lock.withLock { lost += 1 } }
+        }
+    }
+
+    /// Build 74: the saved records (previous then recent), one JSON object per line. Empty when nothing is saved.
+    func records() async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async { [self] in
+                do {
+                    var output = Data()
+                    for url in [previous, active] where FileManager.default.fileExists(atPath: url.path) {
+                        let data = try Data(contentsOf: url)
+                        for line in data.split(separator: 10) {
+                            guard (try? JSONSerialization.jsonObject(with: Data(line))) != nil else { continue }
+                            output.append(contentsOf: line)
+                            output.append(10)
+                        }
+                    }
+                    continuation.resume(returning: output)
+                } catch { continuation.resume(throwing: error) }
+            }
+        }
+    }
+
+    /// Build 76 (NX076-03): the last transfer timing records, newest first, for the Logs page. Only the
+    /// record's own fixed words and numbers are kept. Build 79 (NX079-09): only those written after `since`
+    /// (milliseconds since 1970), and a failed one gets the code of its error as `error_code`.
+    func recentTimings(limit: Int = 20, since: Int64 = 0) async -> [[String: Any]] {
+        guard let data = try? await records() else { return [] }
+        var out: [[String: Any]] = []
+        // Read from the newest: the error of a transfer comes a few records before its timing.
+        var open: [String: Int] = [:], more = 40
+        for line in data.split(separator: 10).reversed() {
+            guard let row = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any],
+                  let stage = row["stage"] as? String, stage == "transfer_timing" || stage == "transfer_error" else { continue }
+            let id = row["operation"] as? String ?? ""
+            if stage == "transfer_error" {
+                if let index = open.removeValue(forKey: id) { out[index]["error_code"] = row["code"] }
+                continue
+            }
+            if out.count >= limit {
+                // The error of the last one that fits may still come.
+                more -= 1
+                if open.isEmpty || more < 0 { break }
+                continue
+            }
+            guard ((row["utc_ms"] as? NSNumber)?.int64Value ?? 0) > since else { continue }
+            if row["outcome"] as? String == "failed", !id.isEmpty { open[id] = out.count }
+            out.append(row)
+        }
+        return out
+    }
+
+    /// Build 76 (NX076-03): removes the saved records. Build 79 (NX079-09): only by "Delete diagnostic records" on the
+    /// Logs page, with the copy that an export may have left; the new file starts by saying that it was done.
+    func clearHistory() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async { [self] in
+                for url in [previous, active, exported] { try? FileManager.default.removeItem(at: url) }
+                continuation.resume()
+            }
+        }
+        event("records_deleted")
+    }
+
+    private var exported: URL { dir.appendingPathComponent("NewExplorer-iPhone-Diagnostics.jsonl") }
+
+    func export() async throws -> URL {
+        let output = try await records()
+        guard !output.isEmpty else { throw CocoaError(.fileReadUnknown) }
+        let url = exported
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try output.write(to: url, options: .atomic)
+        return url
+    }
+}
+
+/// Build 75 (NX075-09): what the `transfer_timing` record holds. Fixed words only, never a name or address.
+struct NXTransferTiming: Equatable {
+    enum Kind: String { case toPC = "to_pc", toIPhone = "to_iphone", local }
+    enum Outcome: String { case done, cancelled, failed }
+    enum Transport: String { case usb, wifi, smb, sftp, local }
+
+    var kind: Kind
+    var outcome: Outcome
+    var transport: Transport
+    var prepMs: Int64
+    var xferMs: Int64
+    var finalMs: Int64
+    var totalMs: Int64
+    var bytes: Int64
+    /// Build 76 (NX076-01): how many times the transfer waited for its route to come back.
+    var waits: Int
+    var thermalStart: Int
+    var thermalEnd: Int
+    /// Build 76 (NX076-01): what the transfer did, collected while it ran.
+    var facts: NXRunFacts.Facts = .init()
+
+    /// Start to first byte, first to last byte, last byte to the end. With no byte it is all preparation.
+    /// Pauses for a conflict question are left out of the total and taken from the copy time.
+    static func split(start: TimeInterval, first: TimeInterval?, last: TimeInterval?, end: TimeInterval,
+                      paused: TimeInterval = 0) -> (prep: Int64, xfer: Int64, final: Int64, total: Int64) {
+        let ms = { (seconds: TimeInterval) in Int64((max(seconds, 0) * 1000).rounded()) }
+        let total = ms(end - start - paused)
+        guard let first, let last else { return (total, 0, 0, total) }
+        let prep = min(ms(first - start), total)
+        let xfer = min(ms(last - first - paused), total - prep)
+        return (prep, xfer, total - prep - xfer, total)
+    }
+}
+
+/// Build 76 (NX076-01): what one transfer did, collected while it runs, keyed by its operation ID, so the
+/// timing record can say which engine moved the bytes, every route it used, what was sent twice and
+/// whether every file was checked by hash. Fixed words and numbers only.
+final class NXRunFacts: @unchecked Sendable {
+    static let shared = NXRunFacts()
+
+    enum Engine: String {
+        case uploadChunked = "phone_upload_chunked", uploadSingle = "phone_upload_single"
+        case downloadRanges = "phone_download_ranges", downloadSingle = "phone_download_single"
+        case smb, sftp, local
+    }
+
+    struct Facts: Equatable {
+        var engines: [String] = []
+        var route: [String] = []
+        var retries = 0
+        var retryBytes: Int64 = 0
+        var files = 0
+        var checked = 0
+        var unchecked = 0
+        var chunk = 0
+        var workers = 0
+        var peerBuild: Int?
+        var profile = "default"
+        /// B76-05: `one`, `batch` or a speed test's workload id (`screen_one` …). Fixed words only.
+        var workload = "?"
+        /// B76-13: what the setting asked for (0 = the Build 75 value), adaptive pieces, the speed test this
+        /// run was, and the most memory its pieces held at once.
+        var chunkReq = 0
+        var workersReq = 0
+        var adaptive = false
+        var adaptChanges = 0
+        var trial: String?
+        var memPeak = 0
+        /// A speed test checked every file against its manifest (length and SHA-256).
+        var manifestVerified = false
+
+        /// One engine name, or `mixed` when files of one job went different ways.
+        var engine: String {
+            let set = Set(engines)
+            return set.count == 1 ? set.first! : (set.isEmpty ? "unknown" : "mixed")
+        }
+        /// Every route in order, joined with `_`; a long history ends in `more`.
+        var routeSeq: String {
+            route.count <= 6 ? route.joined(separator: "_") : (route.prefix(5) + ["more"]).joined(separator: "_")
+        }
+        var routeChanges: Int { max(route.count - 1, 0) }
+        /// Every completed file was checked against its SHA-256 before it was kept.
+        var verified: Bool { manifestVerified || (files > 0 && checked == files && unchecked == 0) }
+    }
+
+    /// The workload words a record may carry: `one`, `batch` and the speed tests' ids.
+    static func validWorkload(_ word: String) -> Bool {
+        (1...24).contains(word.utf8.count) && word.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 95 }
+    }
+
+    private let lock = NSLock()
+    private var runs: [String: Facts] = [:]
+
+    private func change(_ id: String, _ body: (inout Facts) -> Void) {
+        guard NXDiagnostics.validID(id) else { return }
+        lock.withLock {
+            // A transfer that never called `begin` (a preview, a single read) isn't tracked.
+            guard var facts = runs[id] else { return }
+            body(&facts)
+            runs[id] = facts
+        }
+    }
+
+    func begin(_ id: String, route: String, peerBuild: Int?) {
+        guard NXDiagnostics.validID(id) else { return }
+        lock.withLock {
+            if runs.count > 32 { runs.removeAll() }
+            runs[id] = Facts(route: [route], peerBuild: peerBuild)
+        }
+    }
+
+    func engine(_ engine: Engine, chunk: Int, workers: Int, id: String = NXDiagnostics.operation) {
+        change(id) { f in
+            f.engines.append(engine.rawValue)
+            if f.engines.count > 64 { f.engines.removeFirst() }
+            f.chunk = chunk
+            f.workers = workers
+        }
+    }
+
+    /// Build 76 (NX076-05): the transfer used a saved or tested setting ("manual", "optimized" or "trial")
+    /// instead of the Build 75 values. B76-13: adaptive pieces are recorded apart (`requested`), so the
+    /// source is never lost.
+    func profile(_ word: String, id: String = NXDiagnostics.operation) {
+        guard ["manual", "optimized", "trial"].contains(word) else { return }
+        change(id) { f in f.profile = word }
+    }
+
+    /// B76-13: the setting asked for (0 = the Build 75 value) and whether its pieces are adaptive.
+    func requested(chunk: Int, workers: Int, adaptive: Bool, trial: Bool, id: String = NXDiagnostics.operation) {
+        change(id) { f in
+            f.chunkReq = max(chunk, 0)
+            f.workersReq = max(workers, 0)
+            f.adaptive = f.adaptive || adaptive
+        }
+    }
+
+    /// B76-05: which workload this transfer was.
+    func workload(_ word: String, id: String = NXDiagnostics.operation) {
+        guard Self.validWorkload(word) else { return }
+        change(id) { f in f.workload = word }
+    }
+
+    /// B76-13: a speed test's own facts: its trial id, adaptive changes, the memory peak and whether the
+    /// manifest check passed.
+    func trialDone(trial: String?, adaptChanges: Int, memPeak: Int, verified: Bool, id: String) {
+        change(id) { f in
+            if let trial, NXDiagnostics.validID(trial) { f.trial = trial.lowercased() }
+            f.adaptChanges = max(adaptChanges, 0)
+            f.memPeak = max(f.memPeak, memPeak)
+            f.manifestVerified = verified
+        }
+    }
+
+    /// B76-13: the most memory this transfer's pieces held at once.
+    func memory(peak: Int, id: String = NXDiagnostics.operation) {
+        change(id) { f in f.memPeak = max(f.memPeak, peak) }
+    }
+
+    /// The transfer moved to another route ("usb" or "wifi").
+    func route(_ to: String, id: String = NXDiagnostics.operation) {
+        change(id) { f in if f.route.last != to { f.route.append(to) } }
+    }
+
+    /// A piece of `bytes` was asked for or sent again.
+    func retried(bytes: Int64, id: String = NXDiagnostics.operation) {
+        change(id) { f in f.retries += 1; f.retryBytes += max(bytes, 0) }
+    }
+
+    /// One file finished; `checked` when its SHA-256 was compared before it was kept.
+    func fileDone(checked: Bool, id: String = NXDiagnostics.operation) {
+        change(id) { f in
+            f.files += 1
+            if checked { f.checked += 1 } else { f.unchecked += 1 }
+        }
+    }
+
+    /// What a transfer has collected so far, without ending it.
+    func peek(_ id: String) -> Facts {
+        lock.withLock { runs[id] ?? Facts() }
+    }
+
+    func finish(_ id: String) -> Facts {
+        lock.withLock { runs.removeValue(forKey: id) ?? Facts() }
+    }
+}

@@ -200,6 +200,27 @@ enum Thumbnail {
     }
     // Pictures are made at the size shown, so a grid picture isn't a stretched list picture.
     static func cacheKey(_ key: String, side: CGFloat) -> String { key + "|" + String(Int(side)) }
+    /// The part of a cache key that names the file's version: its date and size.
+    static func stamp(_ row: Entry) -> String {
+        "|" + String(row.date?.timeIntervalSince1970 ?? 0) + "|" + String(row.bytes ?? -1)
+    }
+    /// A picture in a NewExplorer Companion folder, which the PC draws.
+    static func remoteVersion(_ session: WebDAVSession, path: String, row: Entry) -> String {
+        "remote|" + session.baseURLString + "|" + path + stamp(row)
+    }
+    /// A picture on a share, an SFTP server or in an archive, drawn from a copy.
+    static func fetchedVersion(place: String, row: Entry) -> String {
+        "fetched|" + place + "|" + row.id + "|" + row.name + stamp(row)
+    }
+    /// Build 75 (NX075-07): the largest thumbnail already made for this version of a file, which the viewer
+    /// shows at once while the screen-size picture loads. Only the sizes the list and grid use are looked at.
+    @MainActor static func cached(version: String) -> UIImage? {
+        let sides = Set((2...6).map { gridTile(columns: $0) } + [rowSide]).sorted(by: >)
+        for side in sides {
+            if let image = ThumbnailCache.shared.image(cacheKey(version, side: side)) { return image }
+        }
+        return nil
+    }
 }
 
 // Tiny high-contrast corner type badge overlaid on the bottom-right of thumbnail previews.
@@ -233,6 +254,13 @@ final class ThumbnailCache {
     func image(_ key: String) -> UIImage? { images.object(forKey: key as NSString) }
     func store(_ image: UIImage, _ key: String) { images.setObject(image, forKey: key as NSString) }
     func isMissing(_ key: String) -> Bool { missing.contains(key) }
+    /// Build 76 review (B76-17): everything, when trust in a PC ends.
+    func removeAll() {
+        images.removeAllObjects()
+        missing.removeAll()
+    }
+    /// Build 76 review (B76-17): for tests, whether any picture is kept for `key`.
+    func contains(_ key: String) -> Bool { image(key) != nil }
     func markMissing(_ key: String) {
         if missing.count >= 5000 { missing.removeAll() }
         missing.insert(key)
@@ -363,9 +391,9 @@ struct FileThumbnail: View {
 
     private var key: String? {
         guard !row.isFolder, !row.inCloud, FileIcon.hasThumbnail(row.name) else { return nil }
-        let stamp = "|" + String(row.date?.timeIntervalSince1970 ?? 0) + "|" + String(row.bytes ?? -1)
-        if let remote { return Thumbnail.cacheKey("remote|" + remote.session.baseURLString + "|" + remote.path + stamp, side: side) }
-        if let fetched { return Thumbnail.cacheKey("fetched|" + fetched.place + "|" + row.id + "|" + row.name + stamp, side: side) }
+        let stamp = Thumbnail.stamp(row)
+        if let remote { return Thumbnail.cacheKey(Thumbnail.remoteVersion(remote.session, path: remote.path, row: row), side: side) }
+        if let fetched { return Thumbnail.cacheKey(Thumbnail.fetchedVersion(place: fetched.place, row: row), side: side) }
         guard let url else { return nil }
         let version = url.path + stamp
         // Drawings and 3D models are rendered in light or dark mode colors.
@@ -390,7 +418,7 @@ struct FileThumbnail: View {
         }
         .frame(width: side, height: side)
         .animation(.easeOut(duration: 0.2), value: picture != nil)
-        .task(id: key) { await load() }
+        .task(id: key) { ScrollSample.shared.thumbnail(); await load() }
     }
     private func load() async {
         guard let key else { picture = nil; return }

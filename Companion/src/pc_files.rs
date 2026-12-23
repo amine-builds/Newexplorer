@@ -658,9 +658,7 @@ fn open_item(path: &Path, reveal: bool) -> Result<Value, Reply> {
         if reveal {
             use std::os::windows::process::CommandExt;
             let arg = format!("/select,\"{}\"", path.display());
-            std::process::Command::new("explorer.exe")
-                .raw_arg(arg)
-                .spawn()
+            crate::launch::detached(std::process::Command::new("explorer.exe").raw_arg(arg))
                 .map_err(|e| io_reply(e, "Couldn't open File Explorer"))?;
         } else if !win::open(path) {
             return Err(Reply::err(500, "Windows has no app to open this file."));
@@ -671,6 +669,19 @@ fn open_item(path: &Path, reveal: bool) -> Result<Value, Reply> {
         let _ = reveal;
     }
     Ok(json!({ "ok": true }))
+}
+
+/// Build 80 (NX080-08): "Export diagnostics" says what happened. Saving and showing the file in File Explorer are
+/// two steps: once the file is saved the answer is a success, with `shown` false when File Explorer couldn't
+/// select it. Only a file that wasn't saved is an error.
+fn export_answer(saved: io::Result<(PathBuf, usize)>, show: impl FnOnce(&Path) -> bool) -> Reply {
+    match saved {
+        Ok((file, records)) => {
+            let shown = show(&file);
+            Reply::json(json!({ "ok": true, "records": records, "shown": shown, "path": file.display().to_string() }))
+        }
+        Err(e) => io_reply(e, "Cannot export diagnostics"),
+    }
 }
 
 /// A file dropped into a pane from File Explorer, streamed into the folder under a free name.
@@ -684,14 +695,16 @@ pub fn receive_upload<R: Read>(head: &HttpRequestHead, reader: &mut BufReader<R>
         let _ = stream_request_body(reader, head, None, |_| Ok(()));
         return Reply::err(404, "That folder isn't there any more.");
     }
-    let stage = dir.join(format!(".NX-drop-{}", crate::crypto::generate_hex_id().unwrap_or_default()));
+    let stage = match crate::crypto::generate_hex_id() { Ok(id) => dir.join(format!(".NX-drop-{id}")), Err(e) => return io_reply(e, "Could not stage upload") };
+    let mut created = false;
     let result = (|| -> io::Result<PathBuf> {
-        let mut f = File::create(&stage)?;
+        let mut f = File::create_new(&stage)?;
+        created = true;
         stream_request_body(reader, head, None, |chunk| f.write_all(chunk))?;
         f.sync_all()?;
         drop(f);
         let target = unique_in(&dir, &name, false);
-        fs::rename(&stage, &target)?;
+        publish_new(&stage, &target)?;
         Ok(target)
     })();
     match result {
@@ -700,7 +713,7 @@ pub fn receive_upload<R: Read>(head: &HttpRequestHead, reader: &mut BufReader<R>
             Err(e) => io_reply(e, "Couldn't save the file"),
         },
         Err(e) => {
-            let _ = fs::remove_file(&stage);
+            if created { let _ = fs::remove_file(&stage); }
             io_reply(e, "Couldn't save the file")
         }
     }
@@ -754,8 +767,73 @@ fn inside(child: &Path, parent: &Path) -> bool {
     c == p || c.starts_with(&(p.trim_end_matches(['\\', '/']).to_string() + std::path::MAIN_SEPARATOR_STR))
 }
 
+// A normal rename replaces an item that appeared after the conflict prompt.
+// Publish a new name in one non-clobbering filesystem operation.
+#[cfg(windows)]
+pub(crate) fn publish_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" { fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32; }
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    let (a, b) = (wide(from), wide(to));
+    if a[..a.len()-1].contains(&0) || b[..b.len()-1].contains(&0) { return Err(io::ErrorKind::InvalidInput.into()); }
+    // No REPLACE_EXISTING or COPY_ALLOWED. A cross-volume move uses the staged copier.
+    if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), 0) } == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+#[cfg(unix)]
+pub(crate) fn publish_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let a = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let b = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    #[cfg(target_os = "linux")]
+    let rc = unsafe {
+        extern "C" { fn renameat2(a: i32, src: *const i8, b: i32, dst: *const i8, flags: u32) -> i32; }
+        renameat2(-100, a.as_ptr().cast(), -100, b.as_ptr().cast(), 1)
+    };
+    #[cfg(target_os = "macos")]
+    let rc = unsafe {
+        extern "C" { fn renamex_np(src: *const i8, dst: *const i8, flags: u32) -> i32; }
+        renamex_np(a.as_ptr(), b.as_ptr(), 4)
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let rc = { let _ = (a,b); fs::hard_link(from, to)?; fs::remove_file(from)?; 0 };
+    if rc != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+pub(crate) fn unchanged(old: &fs::Metadata, new: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (old.dev(),old.ino()) != (new.dev(),new.ino()) { return false; }
+    }
+    old.is_file() && new.is_file() && old.len() == new.len()
+        && old.created().ok() == new.created().ok() && old.modified().is_ok()
+        && old.modified().ok() == new.modified().ok()
+}
+
+/// Build 79 (NX079-06): what a copy or move says when another program changed the copy before it was finished.
+const COPY_TOUCHED: &str = "The copy was changed by another program before it was finished. The original was kept.";
+
+/// Build 79 (NX079-06): the half-made copy at `stage` is exactly the first `len` bytes of `src`. Read only when
+/// its time isn't as it was left: a virus scanner may touch that, and Windows may set it late.
+fn begins_like(src: &Path, stage: &Path, len: u64) -> bool {
+    let (Ok(a), Ok(b)) = (File::open(src), File::open(stage)) else { return false };
+    if !b.metadata().is_ok_and(|m| m.len() == len) { return false; }
+    let (mut a, mut b) = (a.take(len), b.take(len));
+    let (mut x, mut y) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    let mut left = len;
+    while left > 0 {
+        let n = left.min(x.len() as u64) as usize;
+        if a.read_exact(&mut x[..n]).is_err() || b.read_exact(&mut y[..n]).is_err() || x[..n] != y[..n] { return false; }
+        left -= n as u64;
+    }
+    true
+}
+
 impl<'a> Copier<'a> {
     fn err(e: io::Error, what: &Path) -> String {
+        crate::nxlog::event("copy_io_error","",json!({"kind":format!("{:?}",e.kind()),"os":e.raw_os_error()}));
         let name = what.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         match e.kind() {
             io::ErrorKind::PermissionDenied => format!("Windows didn't allow access to “{name}”."),
@@ -773,6 +851,8 @@ impl<'a> Copier<'a> {
         if is_dir && inside(dest_dir, src) {
             return Err(format!("“{name}” can't go inside itself."));
         }
+        if meta.file_type().is_symlink() || (!is_dir && !meta.is_file()) { return Err("Cannot safely copy a link or special file.".into()); }
+        let mut approved = None;
         let mut target = dest_dir.join(&name);
         if let Ok(existing) = fs::symlink_metadata(&target) {
             if same_path(&target, src) {
@@ -803,13 +883,14 @@ impl<'a> Copier<'a> {
                         return Ok(());
                     }
                     Choice::KeepBoth => target = unique_in(dest_dir, &name, is_dir),
-                    Choice::Replace => {}
+                    Choice::Replace if !is_dir && existing.is_file() => approved = Some(existing),
+                    Choice::Replace => return Err("A file and folder cannot replace one another.".into()),
                 }
             }
         }
         if self.moving {
             // Same drive: a rename is instant.
-            if fs::symlink_metadata(&target).is_err() && fs::rename(src, &target).is_ok() {
+            if approved.is_none() && publish_new(src, &target).is_ok() {
                 let t = if is_dir { measure(&target) } else { Totals { size: meta.len(), files: 1, folders: 0, complete: true } };
                 self.done_files += t.files as usize;
                 self.job.add_bytes(t.size);
@@ -820,16 +901,15 @@ impl<'a> Copier<'a> {
             fs::create_dir_all(&target).map_err(|e| Self::err(e, &target))?;
             self.dir_into(src, &target)
         } else {
-            self.file(src, &target, &meta)
+            self.file(src, &target, &meta, approved.as_ref())
         }
     }
 
     fn dir_into(&mut self, src: &Path, target: &Path) -> Result<(), String> {
         let entries: Vec<PathBuf> = fs::read_dir(src)
             .map_err(|e| Self::err(e, src))?
-            .flatten()
-            .map(|e| e.path())
-            .collect();
+            .map(|e| e.map(|v| v.path()))
+            .collect::<io::Result<_>>().map_err(|e| Self::err(e,src))?;
         for child in entries {
             self.job.checkpoint().map_err(|_| "Cancelled".to_string())?;
             self.item(&child, target)?;
@@ -840,33 +920,59 @@ impl<'a> Copier<'a> {
         Ok(())
     }
 
-    fn file(&mut self, src: &Path, target: &Path, meta: &fs::Metadata) -> Result<(), String> {
+    fn file(&mut self, src: &Path, target: &Path, meta: &fs::Metadata, approved: Option<&fs::Metadata>) -> Result<(), String> {
         let dir = target.parent().unwrap_or(Path::new("."));
-        let stage = dir.join(format!(".NX-{}.part", crate::crypto::generate_hex_id().unwrap_or_default()));
+        let stage = dir.join(format!(".NX-{}.part", crate::crypto::generate_hex_id().map_err(|e| Self::err(e, target))?));
         let index = self.done_files + self.skipped + 1;
         self.job.set_item(&src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), index);
         let res = (|| -> Result<(), String> {
             let mut input = File::open(src).map_err(|e| Self::err(e, src))?;
-            let mut out = File::create(&stage).map_err(|e| Self::err(e, target))?;
-            let _ = out.set_len(meta.len());
+            let mut out = File::create_new(&stage).map_err(|e| Self::err(e, target))?;
+            let mut written = 0u64;
             loop {
-                self.job.checkpoint().map_err(|_| "Cancelled".to_string())?;
+                // Build 79 (NX079-06): while the job is paused the half-made copy lies in a folder other programs
+                // can write to. If it isn't as it was left, it is thrown away and the original stays.
+                let (mut left, mut touched) = (None, false);
+                self.job.checkpoint_aside(&mut |aside| {
+                    if aside {
+                        let _ = out.sync_all();
+                        left = crate::file_id::file_identity(&out);
+                    } else if left != crate::file_id::file_identity(&out) {
+                        touched = true;
+                    }
+                }).map_err(|_| "Cancelled".to_string())?;
+                if touched && !begins_like(src, &stage, written) {
+                    return Err(COPY_TOUCHED.into());
+                }
                 let n = input.read(&mut self.buf).map_err(|e| Self::err(e, src))?;
                 if n == 0 {
                     break;
                 }
                 out.write_all(&self.buf[..n]).map_err(|e| Self::err(e, target))?;
+                written += n as u64;
                 self.job.add_bytes(n as u64);
+            }
+            if written != meta.len() || !unchanged(meta, &input.metadata().map_err(|e| Self::err(e,src))?) {
+                return Err("The source changed during the copy.".into());
             }
             if let Ok(m) = meta.modified() {
                 let _ = out.set_modified(m);
             }
-            out.sync_all().map_err(|e| Self::err(e, target))?;
-            drop(out);
-            if fs::symlink_metadata(target).is_ok() {
-                let _ = fs::remove_file(target);
+            let done = crate::file_id::Finished::close(&stage, out).map_err(|e| Self::err(e, target))?;
+            self.job.checkpoint().map_err(|_| "Cancelled".to_string())?;
+            // The same after the last byte: a changed copy is never kept, and a move never deletes the
+            // original for it.
+            if !done.intact() && !begins_like(src, &stage, written) {
+                return Err(COPY_TOUCHED.into());
             }
-            fs::rename(&stage, target).map_err(|e| Self::err(e, target))?;
+            if let Some(old) = approved {
+                let current = fs::symlink_metadata(target).map_err(|e| Self::err(e,target))?;
+                if !unchanged(old, &current) { return Err("Destination changed after confirmation.".into()); }
+                // A same-directory file rename replaces atomically or leaves the old file intact.
+                fs::rename(&stage, target).map_err(|e| Self::err(e,target))?;
+            } else {
+                publish_new(&stage, target).map_err(|e| Self::err(e,target))?;
+            }
             #[cfg(windows)]
             if meta.permissions().readonly() {
                 let mut p = fs::metadata(target).map(|m| m.permissions()).map_err(|e| Self::err(e, target))?;
@@ -880,6 +986,9 @@ impl<'a> Copier<'a> {
         }
         res?;
         if self.moving {
+            if !unchanged(meta, &fs::symlink_metadata(src).map_err(|e| Self::err(e,src))?) {
+                return Err("Source changed. The copy was saved and the source was kept.".into());
+            }
             fs::remove_file(src).map_err(|e| Self::err(e, src))?;
         }
         self.done_files += 1;
@@ -1199,7 +1308,7 @@ fn start_zip(jobs: &SharedJobs, sources: Vec<PathBuf>, dest: PathBuf) -> Result<
             }
             let file = zip.finish()?;
             file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-            fs::rename(&stage, &dest)
+            publish_new(&stage, &dest)
         })();
         match res {
             Ok(()) => {
@@ -1218,6 +1327,7 @@ fn start_zip(jobs: &SharedJobs, sources: Vec<PathBuf>, dest: PathBuf) -> Result<
 // MARK: - Extract
 
 struct CdItem {
+    crc: u32,
     name: String,
     method: u16,
     csize: u64,
@@ -1245,6 +1355,7 @@ fn read_central_directory(f: &mut File) -> io::Result<Vec<CdItem>> {
     if start == 0xFFFF_FFFF || count == 0xFFFF {
         return Err(io::Error::other("ZIP files over 4 GB can't be extracted here yet."));
     }
+    if start + size > len || size > 64 << 20 { return Err(io::Error::other("Invalid or oversized ZIP directory.")); }
     f.seek(SeekFrom::Start(start))?;
     let mut cd = vec![0u8; size as usize];
     f.read_exact(&mut cd)?;
@@ -1268,9 +1379,11 @@ fn read_central_directory(f: &mut File) -> io::Result<Vec<CdItem>> {
         let offset = u32at(42);
         let raw = &cd[i + 46..(i + 46 + nlen).min(cd.len())];
         let name = if flags & 0x0800 != 0 { String::from_utf8_lossy(raw).into_owned() } else { raw.iter().map(|&b| cp437(b)).collect() };
-        items.push(CdItem { name, method, csize, usize_, offset, flags, time, date });
+        if i + 46 + nlen + xlen + clen > cd.len() { return Err(io::Error::other("Incomplete ZIP directory.")); }
+        items.push(CdItem { crc: u32at(16) as u32, name, method, csize, usize_, offset, flags, time, date });
         i += 46 + nlen + xlen + clen;
     }
+    if items.len() != count { return Err(io::Error::other("Incomplete ZIP directory.")); }
     Ok(items)
 }
 
@@ -1367,7 +1480,10 @@ fn start_extract(jobs: &SharedJobs, zip_path: PathBuf, dest: Option<PathBuf>) ->
                     _ => return Err(io::Error::other(format!("“{}” uses a ZIP method this app can't read.", it.name))),
                 };
                 let out_path = unique_in(out_path.parent().unwrap_or(&target), &parts[parts.len() - 1], false);
-                let mut out = File::create(&out_path)?;
+                let stage = out_path.with_file_name(format!(".NX-{}.part", crate::crypto::generate_hex_id()?));
+                let mut out = File::create_new(&stage)?;
+                let result = (|| -> io::Result<()> {
+                let mut decoded = 0u64;
                 let mut crc = Crc32::new();
                 loop {
                     job.checkpoint().map_err(|_| stop_err())?;
@@ -1375,6 +1491,8 @@ fn start_extract(jobs: &SharedJobs, zip_path: PathBuf, dest: Option<PathBuf>) ->
                     if n == 0 {
                         break;
                     }
+                    decoded += n as u64;
+                    if decoded > it.usize_ { return Err(io::Error::other("ZIP entry too long.")); }
                     crc.update(&buf[..n]);
                     out.write_all(&buf[..n])?;
                     job.add_bytes(n as u64);
@@ -1382,7 +1500,15 @@ fn start_extract(jobs: &SharedJobs, zip_path: PathBuf, dest: Option<PathBuf>) ->
                 if let Some(t) = dos_to_system(it.time, it.date) {
                     let _ = out.set_modified(t);
                 }
-                let _ = crc.finalize();
+                if decoded != it.usize_ || crc.finalize() != it.crc {
+                    return Err(io::Error::other("ZIP entry size or checksum mismatch."));
+                }
+                out.sync_all()?;
+                drop(out);
+                publish_new(&stage, &out_path)
+                })();
+                if result.is_err() { let _ = fs::remove_file(&stage); }
+                result?;
             }
             Ok(done)
         })();
@@ -1477,6 +1603,8 @@ pub fn route(head: &HttpRequestHead, body: &[u8], jobs: &SharedJobs) -> Reply {
         }
         // Build 67: Settings > About shows where companion.log is and opens its folder.
         ("GET", "log-path") => Reply::json(json!({ "path": crate::nxlog::path().display().to_string() })),
+        // Build 75 (NX075-11): the answer says how many records were saved, so the window can tell an empty export apart.
+        ("POST", "export-logs") => export_answer(crate::nxlog::export(), |file| open_item(file, true).is_ok()),
         ("POST", "open-logs") => {
             let file = crate::nxlog::path();
             if fs::metadata(&file).is_err() {
@@ -1606,6 +1734,23 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    /// Build 80 (NX080-08): a saved file is a success whether or not File Explorer could show it; only a
+    /// file that wasn't saved is an error.
+    #[test]
+    fn b80_export_is_a_success_once_the_file_is_saved() {
+        let file = PathBuf::from("logs").join("NewExplorer-Diagnostics.jsonl");
+        let shown = export_answer(Ok((file.clone(), 3)), |_| true);
+        let v: Value = serde_json::from_slice(&shown.body).unwrap();
+        assert_eq!((shown.code, v["ok"].as_bool(), v["records"].as_u64(), v["shown"].as_bool()), (200, Some(true), Some(3), Some(true)));
+        assert_eq!(v["path"].as_str(), Some(file.display().to_string().as_str()));
+        let hidden = export_answer(Ok((file.clone(), 0)), |_| false);
+        let v: Value = serde_json::from_slice(&hidden.body).unwrap();
+        assert_eq!((hidden.code, v["ok"].as_bool(), v["records"].as_u64(), v["shown"].as_bool()), (200, Some(true), Some(0), Some(false)));
+        let mut asked = false;
+        let failed = export_answer(Err(io::Error::new(io::ErrorKind::PermissionDenied, "no")), |_| { asked = true; true });
+        assert!(failed.code >= 400 && !asked, "nothing saved: an error, and nothing to show");
+    }
+
     /// A link folder opens the folder it points to.
     #[cfg(unix)]
     #[test]
@@ -1676,6 +1821,45 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         panic!("job did not finish");
+    }
+
+    #[test]
+    fn late_conflict_and_invalid_overwrite_keep_originals() {
+        let dir = tmpdir("late");
+        let old = dir.join("old");
+        let new = dir.join("new");
+        fs::write(&old, b"original").unwrap();
+        fs::write(&new, b"replacement").unwrap();
+        assert!(publish_new(&new,&old).is_err());
+        assert_eq!(fs::read(&old).unwrap(), b"original");
+        assert_eq!(fs::read(&new).unwrap(), b"replacement");
+        let folder = dir.join("folder");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("child"), b"sentinel").unwrap();
+        assert!(crate::fs_ops::publish_file(&new,&folder,true).is_err());
+        assert_eq!(fs::read(folder.join("child")).unwrap(),b"sentinel");
+        let before = fs::metadata(&new).unwrap();
+        fs::write(&new,b"x").unwrap();
+        assert!(!unchanged(&before,&fs::metadata(&new).unwrap()));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bad_crc_does_not_publish_entry() {
+        let dir=tmpdir("crc");
+        let path=dir.join("bad.zip");
+        let mut z=ZipWriter::new(File::create(&path).unwrap());
+        z.add_file("café.txt",Ok(SystemTime::now()),&b"test"[..],false,|_|Ok(())).unwrap();
+        drop(z.finish().unwrap());
+        let mut bytes=fs::read(&path).unwrap();
+        let pos=bytes.windows(4).position(|w| w==b"PK\x01\x02").unwrap();
+        bytes[pos+16] ^= 1;
+        fs::write(&path,bytes).unwrap();
+        let jobs=new_jobs();
+        let r=start_extract(&jobs,path,None).unwrap();
+        assert_eq!(wait(&jobs,r["id"].as_str().unwrap())["state"],"failed");
+        assert!(!dir.join("bad/café.txt").exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1755,6 +1939,26 @@ mod tests {
     }
 
     #[test]
+    fn b77_paste_uses_the_explicit_source_and_destination() {
+        let d = tmpdir("tabs");
+        let jobs = new_jobs();
+        for (folder, bytes) in [("A", b"original".as_slice()), ("B", b"other")] {
+            fs::create_dir(d.join(folder)).unwrap();
+            fs::write(d.join(folder).join("same.png"), bytes).unwrap();
+        }
+        let dest = d.join("out");
+        fs::create_dir(&dest).unwrap();
+        let body = json!({"op":"copy","sources":[d.join("B/same.png")],"dest":dest}).to_string();
+        let reply = route(&head("POST", "/_nx_ui/pc/transfer", &[]), body.as_bytes(), &jobs);
+        let result = serde_json::from_slice::<Value>(&reply.body).unwrap();
+        assert_eq!(wait(&jobs, result["id"].as_str().unwrap())["state"], "done");
+        assert_eq!(fs::read(d.join("A/same.png")).unwrap(), b"original");
+        assert_eq!(fs::read(d.join("B/same.png")).unwrap(), b"other");
+        assert_eq!(fs::read(dest.join("same.png")).unwrap(), b"other");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
     fn copy_asks_about_clashes_and_move_empties_the_source() {
         let jobs = new_jobs();
         let d = tmpdir("copy");
@@ -1801,6 +2005,78 @@ mod tests {
         assert_eq!(wait(&jobs, &id)["state"], "done");
         assert!(!src.exists());
         assert_eq!(fs::read(moved.join("src/inner/two.txt")).unwrap(), b"22");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// NX079-06: a move paused in the middle of a file whose copy another program then changes keeps the
+    /// original, keeps nothing at the destination and leaves nothing behind. Left alone, or with only its time
+    /// touched, it finishes.
+    #[test]
+    fn b79_a_paused_move_never_trusts_a_copy_that_was_changed() {
+        for what in ["changed", "touched", "left alone"] {
+            let change = what == "changed";
+            let jobs = new_jobs();
+            let d = tmpdir("pausedmove");
+            let (src, dst) = (d.join("big.bin"), d.join("out"));
+            fs::create_dir(&dst).unwrap();
+            let bytes: Vec<u8> = (0..3_000_000u32).map(|i| (i % 253) as u8).collect();
+            fs::write(&src, &bytes).unwrap();
+            let job = jobs.start("move", "Moving");
+            assert_eq!(jobs_route(&head("POST", "/_nx_ui/jobs/control", &[("id", &job.id), ("action", "pause")]), b"", &jobs).code, 200);
+            let mover = {
+                let (job, src, target) = (job.clone(), src.clone(), dst.join("big.bin"));
+                thread::spawn(move || {
+                    let meta = fs::symlink_metadata(&src).unwrap();
+                    Copier { job: &job, moving: true, done_files: 0, skipped: 0, buf: vec![0u8; 1 << 20] }.file(&src, &target, &meta, None)
+                })
+            };
+            for _ in 0..500 {
+                if jobs.json().contains("\"state\":\"paused\"") { break; }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let stage = fs::read_dir(&dst).unwrap().next().unwrap().unwrap().path();
+            let mut other = fs::OpenOptions::new().append(true).open(&stage).unwrap();
+            match what {
+                "changed" => other.write_all(b"not ours").unwrap(),
+                "touched" => other.set_modified(SystemTime::now() + Duration::from_secs(5)).unwrap(),
+                _ => {}
+            }
+            drop(other);
+            assert_eq!(jobs_route(&head("POST", "/_nx_ui/jobs/control", &[("id", &job.id), ("action", "resume")]), b"", &jobs).code, 200);
+            let result = mover.join().unwrap();
+            if change {
+                assert_eq!(result.unwrap_err(), COPY_TOUCHED);
+                assert_eq!(fs::read(&src).unwrap(), bytes, "the original stays");
+                assert_eq!(fs::read_dir(&dst).unwrap().count(), 0);
+            } else {
+                result.unwrap();
+                assert!(!src.exists());
+                assert_eq!(fs::read(dst.join("big.bin")).unwrap(), bytes);
+            }
+            fs::remove_dir_all(&d).unwrap();
+        }
+    }
+
+    /// NX079-06: a half-made copy whose time was touched is judged by its bytes and its length.
+    #[test]
+    fn b79_a_half_made_copy_is_judged_by_its_bytes() {
+        let d = tmpdir("beginslike");
+        let bytes: Vec<u8> = (0..2_500_000u32).map(|i| (i % 249) as u8).collect();
+        let (src, stage) = (d.join("whole.bin"), d.join("half.bin"));
+        fs::write(&src, &bytes).unwrap();
+        let half = 1_800_000usize;
+        fs::write(&stage, &bytes[..half]).unwrap();
+        assert!(begins_like(&src, &stage, half as u64));
+        assert!(!begins_like(&src, &stage, half as u64 - 1) && !begins_like(&src, &stage, half as u64 + 1), "another length");
+        for at in [0, 1 << 20, half - 1] {
+            let mut edited = bytes[..half].to_vec();
+            edited[at] ^= 1;
+            fs::write(&stage, &edited).unwrap();
+            assert!(!begins_like(&src, &stage, half as u64), "a byte changed at {at}");
+        }
+        fs::write(&stage, b"").unwrap();
+        assert!(begins_like(&src, &stage, 0));
+        assert!(!begins_like(&src, &d.join("gone"), 0));
         fs::remove_dir_all(&d).unwrap();
     }
 

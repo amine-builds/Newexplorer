@@ -5,7 +5,8 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::crypto::{generate_hex_id, Sha256};
@@ -13,6 +14,8 @@ use crate::crypto::{generate_hex_id, Sha256};
 pub const DEFAULT_UPLOAD_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 pub const MAX_UPLOAD_SESSIONS: usize = 64;
 const STALE_UPLOAD_TTL: Duration = Duration::from_secs(3600);
+/// Build 76 review (B76-03): why a commit or a download stopped after the sender's access was withdrawn.
+pub const WITHDRAWN: &str = "This iPhone's access to the PC was withdrawn. Nothing was published.";
 
 #[derive(Debug, Clone)]
 pub struct FsEntry {
@@ -45,6 +48,10 @@ pub enum FsError {
     NotFound(String),
     Conflict(String),
     BadRequest(String),
+    /// A destination revision the client pinned no longer matches (HTTP 412).
+    PreconditionFailed(String),
+    /// The destination of a chunked upload changed before commit (HTTP 409, kept for older apps).
+    DestinationChanged(String),
     Io(io::Error),
 }
 
@@ -59,13 +66,39 @@ impl From<io::Error> for FsError {
     }
 }
 
+impl FsError {
+    /// Build 79 (NX079-03): why, as one fixed word for the log. Never the message, which can come from
+    /// Windows and name a file.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            FsError::Forbidden(m) => match m.as_str() {
+                "Path escapes shared root." | "Resolved path escapes shared root." | "Path traversal is not allowed." => "outside_root",
+                "Symbolic links are not accessible over WebDAV." | "Symbolic links are unsupported." => "link",
+                "Invalid path characters." | "Control characters in path." | "Invalid Windows filename character."
+                | "Invalid path segment." => "name",
+                WITHDRAWN => "access_withdrawn",
+                "Cannot delete shared root." | "Cannot move the shared root." | "Cannot copy the shared root." => "root_itself",
+                _ => "refused_by_system",
+            },
+            FsError::NotFound(_) => "not_found",
+            FsError::Conflict(_) => "conflict",
+            FsError::BadRequest(_) => "bad_request",
+            FsError::PreconditionFailed(_) => "revision_changed",
+            FsError::DestinationChanged(_) => "destination_changed",
+            FsError::Io(_) => "io",
+        }
+    }
+}
+
 impl std::fmt::Display for FsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             FsError::Forbidden(m)
             | FsError::NotFound(m)
             | FsError::Conflict(m)
-            | FsError::BadRequest(m) => f.write_str(m),
+            | FsError::BadRequest(m)
+            | FsError::PreconditionFailed(m)
+            | FsError::DestinationChanged(m) => f.write_str(m),
             FsError::Io(e) => write!(f, "{e}"),
         }
     }
@@ -215,11 +248,20 @@ pub fn stat_entry(canonical_root: &Path, logical: &str) -> Result<FsEntry, FsErr
 }
 
 pub fn sha256_file(path: &Path) -> io::Result<(String, u64)> {
+    sha256_file_cancellable(path, None)
+}
+
+/// Build 75 (NX075-02): 1 MiB reads, and a cancel flag checked between reads so an aborted commit
+/// stops hashing at once instead of reading a multi-GiB file to the end.
+pub fn sha256_file_cancellable(path: &Path, cancelled: Option<&AtomicBool>) -> io::Result<(String, u64)> {
     let mut f = File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut buf = vec![0u8; 1024 * 1024];
     let mut total = 0u64;
     loop {
+        if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Upload cancelled."));
+        }
         let n = f.read(&mut buf)?;
         if n == 0 {
             break;
@@ -397,14 +439,116 @@ fn remove_path_safe(path: &Path, depth: usize) -> io::Result<()> {
     fs::remove_file(path)
 }
 
-/// Moves or renames an item, respecting `overwrite` and handling Windows/macOS case-only renames
-/// and rollback-safe replacements.
+/// Salted revision of a resolved path and its metadata. A new shared path or engine process
+/// gives a new value, so a client must ask the server for it (HEAD `X-NX-Revision`).
+pub fn resource_stamp(path: &Path, meta: Option<&fs::Metadata>) -> String {
+    static SALT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let salt = SALT.get_or_init(||crate::crypto::generate_hex_id().unwrap_or_default());
+    let mut h = Sha256::new();
+    h.update(salt.as_bytes());
+    h.update(path.as_os_str().as_encoded_bytes());
+    if let Some(m) = meta {
+        h.update(&m.len().to_le_bytes());
+        h.update(format!("{:?}{:?}",m.modified().ok(),m.created().ok()).as_bytes());
+        #[cfg(unix)]
+        { use std::os::unix::fs::MetadataExt; h.update(&m.ino().to_le_bytes()); }
+    }
+    h.finalize_hex()
+}
+
+/// Build 75 (NX075-03): which shared folder this is, the same after the PC or the Companion restarts.
+/// Unlike `resource_stamp` it has no per-process salt: the canonical path and the disk it is on, so another
+/// folder, or the same path on another disk, gives another id. 64 upper-case hex digits.
+pub fn stable_root_id(path: &Path) -> String {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut h = Sha256::new();
+    h.update(b"nx-root-id-v1\0");
+    h.update(canonical.as_os_str().as_encoded_bytes());
+    h.update(b"\0");
+    h.update(&volume_id(&canonical).to_le_bytes());
+    h.finalize_hex().to_ascii_uppercase()
+}
+
+#[cfg(unix)]
+fn volume_id(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).map(|m| m.dev()).unwrap_or(0)
+}
+
+/// The volume serial number of the disk the folder is on (0 when Windows can't say).
+#[cfg(windows)]
+fn volume_id(path: &Path) -> u64 {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetVolumePathNameW(file: *const u16, out: *mut u16, out_len: u32) -> i32;
+        fn GetVolumeInformationW(root: *const u16, name: *mut u16, name_len: u32, serial: *mut u32, max_comp: *mut u32, flags: *mut u32, fs: *mut u16, fs_len: u32) -> i32;
+    }
+    // `canonicalize` gives `\\?\C:\...` or `\\?\UNC\server\share\...`; ask with the plain form.
+    let raw = path.as_os_str().to_string_lossy();
+    let plain = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") { format!(r"\\{rest}") }
+        else { raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string() };
+    let wide: Vec<u16> = std::ffi::OsStr::new(&plain).encode_wide().chain(std::iter::once(0)).collect();
+    let mut root = [0u16; 1024];
+    if unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+        return 0;
+    }
+    let mut serial: u32 = 0;
+    let ok = unsafe {
+        GetVolumeInformationW(root.as_ptr(), std::ptr::null_mut(), 0, &mut serial, std::ptr::null_mut(),
+                              std::ptr::null_mut(), std::ptr::null_mut(), 0)
+    };
+    if ok == 0 { 0 } else { serial as u64 }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn volume_id(_path: &Path) -> u64 { 0 }
+
+/// A destination revision sent by the app: exactly 64 hex digits.
+pub fn is_revision(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The destination the user approved for Replace must still be the same file.
+/// A missing, replaced, edited or non-file destination is refused, never treated as new.
+pub fn check_dest_revision(path: &Path, expected: &str) -> Result<fs::Metadata, FsError> {
+    let refused = || FsError::PreconditionFailed(
+        "The destination changed after Replace was chosen. Nothing was replaced.".to_string());
+    let meta = fs::symlink_metadata(path).map_err(|_| refused())?;
+    if !meta.is_file() || !resource_stamp(path, Some(&meta)).eq_ignore_ascii_case(expected) {
+        return Err(refused());
+    }
+    Ok(meta)
+}
+
+/// Exercise legacy, unpinned MOVE requests in the filesystem tests.
+#[cfg(test)]
 pub fn move_item(
     canonical_root: &Path,
     src_logical: &str,
     dst_logical: &str,
     overwrite: bool,
 ) -> Result<bool, FsError> {
+    move_item_expecting(canonical_root, src_logical, dst_logical, overwrite, None)
+}
+
+/// Moves or renames an item. For pinned replacements, verify the approved
+/// destination revision immediately before publishing the staged file.
+pub fn move_item_expecting(
+    canonical_root: &Path,
+    src_logical: &str,
+    dst_logical: &str,
+    overwrite: bool,
+    expected_dest: Option<&str>,
+) -> Result<bool, FsError> {
+    if let Some(rev) = expected_dest {
+        if !is_revision(rev) {
+            return Err(FsError::BadRequest("Invalid destination revision.".to_string()));
+        }
+        if !overwrite {
+            return Err(FsError::BadRequest("A destination revision needs Overwrite: T.".to_string()));
+        }
+    }
     let (src_norm, src_path) = resolve_jailed_path(canonical_root, src_logical)?;
     let (dst_norm, dst_path) = resolve_jailed_path(canonical_root, dst_logical)?;
     if src_norm == "/" || dst_norm == "/" {
@@ -438,21 +582,31 @@ pub fn move_item(
     // Use the exact logical leaf name because fs::canonicalize returns the old on-disk casing on
     // case-insensitive filesystems (macOS APFS / Windows NTFS).
     if src_norm.eq_ignore_ascii_case(&dst_norm) {
+        if expected_dest.is_some() {
+            return Err(FsError::BadRequest(
+                "A destination revision does not apply to a case-only rename.".to_string(),
+            ));
+        }
         let id = generate_hex_id().map_err(FsError::Io)?;
         let temp = dst_parent.join(format!(".NX-case-{id}"));
-        fs::rename(&src_path, &temp)?;
-        if let Err(e) = fs::rename(&temp, &target_with_casing) {
-            let _ = fs::rename(&temp, &src_path);
+        crate::pc_files::publish_new(&src_path, &temp)?;
+        if let Err(e) = crate::pc_files::publish_new(&temp, &target_with_casing) {
+            let _ = crate::pc_files::publish_new(&temp, &src_path);
             return Err(FsError::from(e));
         }
         return Ok(true);
     }
 
+    if let Some(rev) = expected_dest {
+        check_dest_revision(&dst_path, rev)?;
+        publish_file(&src_path, &target_with_casing, true)?;
+        return Ok(true);
+    }
     let existed = dst_path.exists();
     if existed && !overwrite {
         return Err(FsError::Conflict("Destination already exists.".to_string()));
     }
-    replace_atomically(&src_path, &target_with_casing)?;
+    publish_file(&src_path, &target_with_casing, existed && overwrite)?;
     Ok(existed)
 }
 
@@ -487,36 +641,21 @@ pub fn copy_item(
         let _ = fs::remove_file(&staged);
         return Err(FsError::from(e));
     }
-    if let Err(e) = replace_atomically(&staged, &dst_path) {
+    if let Err(e) = publish_file(&staged, &dst_path, existed && overwrite) {
         let _ = fs::remove_file(&staged);
         return Err(e);
     }
     Ok(existed)
 }
 
-/// Atomically moves `staged` to `dst`, preserving any existing `dst` via a temporary backup
-/// if the rename fails (critical for both crash safety and Windows rename semantics).
-pub fn replace_atomically(staged: &Path, dst: &Path) -> Result<(), FsError> {
-    if !dst.exists() {
-        fs::rename(staged, dst)?;
-        return Ok(());
+/// Same-volume replacement must leave the old destination intact on failure.
+pub fn publish_file(staged: &Path, dst: &Path, replacing: bool) -> Result<(), FsError> {
+    if !replacing || !dst.exists() { return crate::pc_files::publish_new(staged,dst).map_err(Into::into); }
+    if !fs::symlink_metadata(staged)?.is_file() || !fs::symlink_metadata(dst)?.is_file() {
+        return Err(FsError::Conflict("Cannot replace a folder. Choose a new name.".into()));
     }
-    let parent = dst
-        .parent()
-        .ok_or_else(|| FsError::BadRequest("Missing parent path.".to_string()))?;
-    let id = generate_hex_id().map_err(FsError::Io)?;
-    let backup = parent.join(format!(".NX-bak-{id}"));
-    fs::rename(dst, &backup)?;
-    match fs::rename(staged, dst) {
-        Ok(()) => {
-            let _ = remove_path_safe(&backup, 0);
-            Ok(())
-        }
-        Err(e) => {
-            let _ = fs::rename(&backup, dst);
-            Err(FsError::from(e))
-        }
-    }
+    fs::rename(staged,dst)?;
+    Ok(())
 }
 
 pub fn mtime_epoch(time: Option<SystemTime>) -> Option<f64> {
@@ -527,13 +666,110 @@ pub fn mtime_epoch(time: Option<SystemTime>) -> Option<f64> {
 /// Manages active parallel chunked uploads (`/_nx/v1/upload/*`).
 pub struct UploadManager {
     sessions: Mutex<HashMap<String, std::sync::Arc<UploadSession>>>,
+    /// Build 75 (NX075-02): uploads being hashed and published. An abort meanwhile sets the flag, and
+    /// the commit deletes the staged file and leaves the destination as it was.
+    /// Build 75 (NX075-04): with the upload's size, for its status.
+    committing: Mutex<HashMap<String, (Arc<AtomicBool>, u64)>>,
+    /// Build 75 (NX075-04): how recent uploads ended, kept for `UPLOAD_RECEIPT_TTL`. A committed one is
+    /// its receipt: a commit whose answer was lost is confirmed from here, never written twice.
+    ended: Mutex<HashMap<String, UploadEnd>>,
+}
+
+/// Build 75 (NX075-04): how long the end of an upload is remembered.
+pub const UPLOAD_RECEIPT_TTL: Duration = Duration::from_secs(600);
+const MAX_UPLOAD_RECEIPTS: usize = 512;
+
+#[derive(Clone, Debug)]
+struct UploadEnd {
+    committed: bool,
+    size: u64,
+    sha256: Option<String>,
+    at: Instant,
+}
+
+/// Build 75 (NX075-04): the byte ranges a receiver has written, sorted and merged, as `[start, end)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ByteRanges(Vec<(u64, u64)>);
+
+impl ByteRanges {
+    pub fn add(&mut self, start: u64, end: u64) {
+        if end <= start {
+            return;
+        }
+        self.0.push((start, end));
+        self.0.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(self.0.len());
+        for &(a, b) in &self.0 {
+            match merged.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        self.0 = merged;
+    }
+
+    pub fn list(&self) -> &[(u64, u64)] {
+        &self.0
+    }
+
+    pub fn covered(&self) -> u64 {
+        self.0.iter().map(|(a, b)| b - a).sum()
+    }
+
+    /// Every byte of a file of `size` bytes is here.
+    pub fn is_complete(&self, size: u64) -> bool {
+        size == 0 || self.0 == [(0, size)]
+    }
+
+    /// The ranges of a file of `size` bytes still to send.
+    pub fn missing(&self, size: u64) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        let mut at = 0u64;
+        for &(a, b) in &self.0 {
+            if a >= size {
+                break;
+            }
+            if a > at {
+                out.push((at, a));
+            }
+            at = at.max(b);
+        }
+        if at < size {
+            out.push((at, size));
+        }
+        out
+    }
+}
+
+/// Build 75 (NX075-04): where an upload stands, as `GET /_nx/v1/upload/{id}/status` gives it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UploadStatus {
+    /// "open", "committing", "committed" or "aborted".
+    pub state: &'static str,
+    pub expected_size: u64,
+    pub received: ByteRanges,
+    pub commit_sha256: Option<String>,
+}
+
+impl UploadStatus {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "state": self.state,
+            "expected_size": self.expected_size,
+            "received_ranges": self.received.list().iter().map(|(a, b)| [*a, *b]).collect::<Vec<_>>(),
+            "confirmed_bytes": self.received.covered(),
+            "commit_sha256": self.commit_sha256,
+        })
+    }
 }
 
 pub struct UploadSession {
     pub target_path: PathBuf,
     pub staged_path: PathBuf,
     pub expected_size: u64,
-    pub overwrite: bool,
+    original: Option<fs::Metadata>,
+    /// The destination revision the app pinned at init (Replace was approved for that file).
+    expected_dest: Option<String>,
     pub last_activity: Mutex<Instant>,
     /// Single open handle for the staged file, locked only around short disk seek+write slices
     /// (never while waiting on network reads) and dropped before commit/abort rename on Windows.
@@ -541,6 +777,8 @@ pub struct UploadSession {
     /// Shared lock held for reading during chunk writes, and exclusively during commit/abort
     /// so zero Windows file handles remain open when renaming or deleting `staged_path`.
     pub io_gate: RwLock<bool>,
+    /// Build 75 (NX075-04): the bytes written so far, counted only once a write succeeded.
+    received: Mutex<ByteRanges>,
 }
 
 impl UploadSession {
@@ -557,9 +795,12 @@ impl UploadManager {
     pub fn new() -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            committing: Mutex::new(HashMap::new()),
+            ended: Mutex::new(HashMap::new()),
         }
     }
 
+    #[cfg(test)]
     pub fn init_upload(
         &self,
         canonical_root: &Path,
@@ -567,6 +808,26 @@ impl UploadManager {
         expected_size: u64,
         overwrite: bool,
     ) -> Result<String, FsError> {
+        self.init_upload_expecting(canonical_root, logical_path, expected_size, overwrite, None)
+    }
+
+    /// For a pinned upload, verify the destination before staging and again at commit.
+    pub fn init_upload_expecting(
+        &self,
+        canonical_root: &Path,
+        logical_path: &str,
+        expected_size: u64,
+        overwrite: bool,
+        expected_dest: Option<&str>,
+    ) -> Result<String, FsError> {
+        if let Some(rev) = expected_dest {
+            if !is_revision(rev) {
+                return Err(FsError::BadRequest("Invalid destination revision.".to_string()));
+            }
+            if !overwrite {
+                return Err(FsError::BadRequest("A destination revision needs overwrite.".to_string()));
+            }
+        }
         self.cleanup_stale();
         let (norm, target_path) = resolve_jailed_path(canonical_root, logical_path)?;
         if norm == "/" {
@@ -575,6 +836,12 @@ impl UploadManager {
         let parent = target_path
             .parent()
             .ok_or_else(|| FsError::Conflict("Missing parent directory.".to_string()))?;
+        // A pinned replace is refused as "destination changed" before any other check, so a file
+        // that became a folder or went away gets the same 412 as one that was edited.
+        let pinned = match expected_dest {
+            Some(rev) => Some(check_dest_revision(&target_path, rev)?),
+            None => None,
+        };
         if !parent.exists() {
             return Err(FsError::Conflict("Parent directory does not exist.".to_string()));
         }
@@ -585,6 +852,11 @@ impl UploadManager {
             return Err(FsError::Conflict("Target path is a directory.".to_string()));
         }
 
+        let original = match pinned {
+            Some(meta) => Some(meta),
+            None if overwrite => fs::symlink_metadata(&target_path).ok(),
+            None => None,
+        };
         let id = generate_hex_id().map_err(FsError::Io)?;
         let staged_path = parent.join(format!(".NX-up-{id}"));
         let file = OpenOptions::new()
@@ -603,10 +875,12 @@ impl UploadManager {
             target_path,
             staged_path,
             expected_size,
-            overwrite,
+            original,
+            expected_dest: expected_dest.map(str::to_string),
             last_activity: Mutex::new(Instant::now()),
             file: Mutex::new(Some(file)),
             io_gate: RwLock::new(true),
+            received: Mutex::new(ByteRanges::default()),
         });
 
         let mut map = self.sessions.lock().unwrap();
@@ -675,27 +949,172 @@ impl UploadManager {
         if let Ok(mut ts) = session.last_activity.lock() {
             *ts = Instant::now();
         }
+        // Build 75 (NX075-04): only bytes that reached the file count as received.
+        let reached = written.min(chunk_len);
+        session.received.lock().unwrap_or_else(|p| p.into_inner()).add(offset, offset + reached);
         Ok(written)
     }
 
-    pub fn commit_upload(
+    /// Build 75 (NX075-04): where an upload stands. None: this Companion never had it, or forgot it.
+    pub fn upload_status(&self, id: &str) -> Option<UploadStatus> {
+        if let Some(session) = self.sessions.lock().unwrap_or_else(|p| p.into_inner()).get(id) {
+            return Some(UploadStatus {
+                state: "open",
+                expected_size: session.expected_size,
+                received: session.received.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+                commit_sha256: None,
+            });
+        }
+        if let Some((_, size)) = self.committing.lock().unwrap_or_else(|p| p.into_inner()).get(id) {
+            let mut all = ByteRanges::default();
+            all.add(0, *size);
+            return Some(UploadStatus { state: "committing", expected_size: *size, received: all, commit_sha256: None });
+        }
+        let mut ended = self.ended.lock().unwrap_or_else(|p| p.into_inner());
+        ended.retain(|_, e| e.at.elapsed() < UPLOAD_RECEIPT_TTL);
+        ended.get(id).map(|e| {
+            let mut got = ByteRanges::default();
+            if e.committed {
+                got.add(0, e.size);
+            }
+            UploadStatus {
+                state: if e.committed { "committed" } else { "aborted" },
+                expected_size: e.size,
+                received: got,
+                commit_sha256: e.sha256.clone(),
+            }
+        })
+    }
+
+    fn remember_end(&self, id: &str, committed: bool, size: u64, sha256: Option<String>) {
+        let mut ended = self.ended.lock().unwrap_or_else(|p| p.into_inner());
+        ended.retain(|_, e| e.at.elapsed() < UPLOAD_RECEIPT_TTL);
+        if ended.len() >= MAX_UPLOAD_RECEIPTS {
+            if let Some(oldest) = ended.iter().min_by_key(|(_, e)| e.at).map(|(k, _)| k.clone()) {
+                ended.remove(&oldest);
+            }
+        }
+        ended.insert(id.to_string(), UploadEnd { committed, size, sha256, at: Instant::now() });
+    }
+
+    /// Build 75 (NX075-04): commits an upload; a repeated commit of one already published is answered
+    /// from its receipt (when the digests agree), so a lost answer never writes the file twice.
+    /// Build 75 review (FIX-03): an upload is always in exactly one of open, committing or ended (in that
+    /// lock order), so `/status` never answers 404 in between and a stop during the commit is honoured.
+    #[cfg(test)]
+    pub fn commit_upload(&self, id: &str, expected_sha256: Option<&str>) -> Result<(u64, String), FsError> {
+        self.commit_upload_if(id, expected_sha256, &|| true)
+    }
+
+    /// Build 76 review (B76-03): `commit_upload`, publishing only while `allowed()` holds (the sender's
+    /// access to the share was not withdrawn meanwhile). It is asked again right before the file is
+    /// published, after the long checksum, so a revocation that wins the race leaves nothing published.
+    pub fn commit_upload_if(&self, id: &str, expected_sha256: Option<&str>, allowed: &dyn Fn() -> bool) -> Result<(u64, String), FsError> {
+        if let Some(answer) = self.answer_from_receipt(id, expected_sha256) {
+            return answer;
+        }
+        if self.committing.lock().unwrap_or_else(|p| p.into_inner()).contains_key(id) {
+            return Err(FsError::Conflict("This upload is being committed. Ask for its status.".to_string()));
+        }
+        // Missing bytes: the upload stays open so the sender can send them and commit again.
+        if let Some(session) = self.sessions.lock().unwrap_or_else(|p| p.into_inner()).get(id) {
+            let got = session.received.lock().unwrap_or_else(|p| p.into_inner());
+            if !got.is_complete(session.expected_size) {
+                return Err(FsError::Conflict(format!(
+                    "Upload is missing {} byte(s). Send them, then commit again.",
+                    session.expected_size.saturating_sub(got.covered())
+                )));
+            }
+        }
+        if !allowed() {
+            return Err(FsError::Forbidden(WITHDRAWN.to_string()));
+        }
+        match self.commit_upload_once(id, expected_sha256, allowed) {
+            // Another commit finished (or started) in between: answer as that one did.
+            Err(FsError::NotFound(msg)) => match self.answer_from_receipt(id, expected_sha256) {
+                Some(answer) => answer,
+                None if self.committing.lock().unwrap_or_else(|p| p.into_inner()).contains_key(id) => {
+                    Err(FsError::Conflict("This upload is being committed. Ask for its status.".to_string()))
+                }
+                None => Err(FsError::NotFound(msg)),
+            },
+            other => other,
+        }
+    }
+
+    fn answer_from_receipt(&self, id: &str, expected_sha256: Option<&str>) -> Option<Result<(u64, String), FsError>> {
+        let end = {
+            let mut ended = self.ended.lock().unwrap_or_else(|p| p.into_inner());
+            ended.retain(|_, e| e.at.elapsed() < UPLOAD_RECEIPT_TTL);
+            ended.get(id).cloned()
+        }?;
+        let want = expected_sha256.map(str::trim).filter(|w| !w.is_empty());
+        Some(match (&end.sha256, end.committed) {
+            (Some(sha), true) if want.is_none_or(|w| w.eq_ignore_ascii_case(sha)) => Ok((end.size, sha.clone())),
+            (_, true) => Err(FsError::BadRequest("SHA-256 checksum mismatch on upload commit.".to_string())),
+            _ => Err(FsError::Conflict("This upload was stopped. Nothing was published.".to_string())),
+        })
+    }
+
+    fn commit_upload_once(
         &self,
         id: &str,
         expected_sha256: Option<&str>,
+        allowed: &dyn Fn() -> bool,
     ) -> Result<(u64, String), FsError> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        // Lock order: sessions, then committing. The upload moves from one to the other with no gap.
         let session = {
-            let mut map = self.sessions.lock().unwrap();
-            map.remove(id)
+            let mut map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(session) = map.remove(id) else {
+                return Err(FsError::NotFound("Upload session not found.".to_string()));
+            };
+            self.committing
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(id.to_string(), (cancel.clone(), session.expected_size));
+            session
+        };
+        struct Committing<'a>(&'a Mutex<HashMap<String, (Arc<AtomicBool>, u64)>>, &'a str);
+        impl Drop for Committing<'_> {
+            fn drop(&mut self) { self.0.lock().unwrap_or_else(|p| p.into_inner()).remove(self.1); }
         }
-        .ok_or_else(|| FsError::NotFound("Upload session not found.".to_string()))?;
+        let _committing = Committing(&self.committing, id);
+        let result = self.publish_upload(&session, &cancel, expected_sha256, allowed);
+        // The receipt is written before the upload leaves `committing` (the guard drops after this).
+        match &result {
+            Ok((size, sha)) => self.remember_end(id, true, *size, Some(sha.clone())),
+            Err(_) => self.remember_end(id, false, session.expected_size, None),
+        }
+        result
+    }
 
+    fn publish_upload(
+        &self,
+        session: &UploadSession,
+        cancel: &Arc<AtomicBool>,
+        expected_sha256: Option<&str>,
+        allowed: &dyn Fn() -> bool,
+    ) -> Result<(u64, String), FsError> {
+        let stopped = || -> Result<(u64, String), FsError> {
+            let _ = fs::remove_file(&session.staged_path);
+            Err(FsError::from(io::Error::new(io::ErrorKind::Interrupted, "Upload cancelled.")))
+        };
         // Wait for any in-flight chunk writes to finish and close the file handle cleanly before
         // hashing and renaming (required on Windows where open handles block rename/delete).
-        let mut active = session.io_gate.write().unwrap();
-        *active = false;
+        {
+            let mut active = session.io_gate.write().unwrap_or_else(|p| p.into_inner());
+            *active = false;
+        }
+        let synced = session.file.lock().unwrap_or_else(|p|p.into_inner()).as_ref()
+            .ok_or_else(||io::Error::other("Closed upload")).and_then(File::sync_all);
         session.close_file();
+        if let Err(e) = synced { let _ = fs::remove_file(&session.staged_path); return Err(e.into()); }
+        if cancel.load(Ordering::Relaxed) {
+            return stopped();
+        }
 
-        let (actual_sha, actual_size) = match sha256_file(&session.staged_path) {
+        let (actual_sha, actual_size) = match sha256_file_cancellable(&session.staged_path, Some(cancel)) {
             Ok(pair) => pair,
             Err(e) => {
                 let _ = fs::remove_file(&session.staged_path);
@@ -721,12 +1140,28 @@ impl UploadManager {
             }
         }
 
-        if session.target_path.exists() && !session.overwrite {
+        // Build 76 review (B76-03): asked again after the checksum, just before anything is published.
+        if !allowed() {
             let _ = fs::remove_file(&session.staged_path);
-            return Err(FsError::Conflict("Target file already exists.".to_string()));
+            return Err(FsError::Forbidden(WITHDRAWN.to_string()));
         }
-
-        if let Err(e) = replace_atomically(&session.staged_path, &session.target_path) {
+        if let Some(rev) = &session.expected_dest {
+            if let Err(e) = check_dest_revision(&session.target_path, rev) {
+                let _ = fs::remove_file(&session.staged_path);
+                return Err(e);
+            }
+        }
+        if let Some(old) = &session.original {
+            if !fs::symlink_metadata(&session.target_path).is_ok_and(|m| crate::pc_files::unchanged(old,&m)) {
+                let _=fs::remove_file(&session.staged_path);
+                let msg = "The destination changed during upload.".to_string();
+                return Err(if session.expected_dest.is_some() { FsError::PreconditionFailed(msg) } else { FsError::DestinationChanged(msg) });
+            }
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return stopped();
+        }
+        if let Err(e) = publish_file(&session.staged_path, &session.target_path, session.original.is_some()) {
             let _ = fs::remove_file(&session.staged_path);
             return Err(e);
         }
@@ -735,8 +1170,14 @@ impl UploadManager {
     }
 
     pub fn abort_upload(&self, id: &str) -> bool {
+        // Build 75 review (FIX-03): same lock order as the commit (sessions, then committing), so an
+        // upload moving between the two is always found in one of them.
         let session = {
-            let mut map = self.sessions.lock().unwrap();
+            let mut map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((flag, _)) = self.committing.lock().unwrap_or_else(|p| p.into_inner()).get(id) {
+                flag.store(true, Ordering::Relaxed);
+                return true;
+            }
             map.remove(id)
         };
         if let Some(session) = session {
@@ -744,6 +1185,7 @@ impl UploadManager {
             *active = false;
             session.close_file();
             let _ = fs::remove_file(&session.staged_path);
+            self.remember_end(id, false, session.expected_size, None);
             true
         } else {
             false
@@ -792,6 +1234,168 @@ impl Drop for UploadManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build 75 (NX075-04): an upload missing bytes stays open and says what it lacks; a repeated
+    /// commit is answered from its receipt; a stopped upload never publishes.
+    #[test]
+    fn b75_upload_status_ranges_and_commit_receipts() {
+        let tmp = std::env::temp_dir().join(format!("nx-b75-up-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(&tmp).unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+        let mgr = UploadManager::new();
+        let data: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        let mut h = Sha256::new();
+        h.update(&data);
+        let sha = h.finalize_hex();
+
+        let id = mgr.init_upload(&root, "/r.bin", data.len() as u64, true).unwrap();
+        mgr.write_chunk(&id, 12_000, 8_000, |sink| { sink(&data[12_000..])?; Ok(8_000) }).unwrap();
+        let st = mgr.upload_status(&id).unwrap();
+        assert_eq!(st.state, "open");
+        assert_eq!(st.received.list(), &[(12_000, 20_000)]);
+        assert_eq!(st.received.missing(20_000), vec![(0, 12_000)]);
+        assert_eq!(st.to_json()["received_ranges"], serde_json::json!([[12_000, 20_000]]));
+
+        // Missing bytes: a conflict, and the upload stays open.
+        assert!(matches!(mgr.commit_upload(&id, Some(&sha)), Err(FsError::Conflict(_))));
+        assert_eq!(mgr.upload_status(&id).unwrap().state, "open");
+        assert!(!root.join("r.bin").exists());
+
+        mgr.write_chunk(&id, 0, 12_000, |sink| { sink(&data[..12_000])?; Ok(12_000) }).unwrap();
+        assert!(mgr.upload_status(&id).unwrap().received.is_complete(20_000));
+        assert_eq!(mgr.commit_upload(&id, Some(&sha)).unwrap(), (20_000, sha.clone()));
+        assert_eq!(fs::read(root.join("r.bin")).unwrap(), data);
+
+        // The same commit again: the receipt, nothing written twice. Another digest: refused.
+        fs::write(root.join("r.bin"), b"changed after").unwrap();
+        assert_eq!(mgr.commit_upload(&id, Some(&sha.to_lowercase())).unwrap(), (20_000, sha.clone()));
+        assert_eq!(fs::read(root.join("r.bin")).unwrap(), b"changed after");
+        assert!(mgr.commit_upload(&id, Some(&"0".repeat(64))).is_err());
+        let done = mgr.upload_status(&id).unwrap();
+        assert_eq!(done.state, "committed");
+        assert_eq!(done.commit_sha256.as_deref(), Some(sha.as_str()));
+        assert!(done.received.is_complete(20_000));
+
+        // A stopped upload: aborted in its status, and a later commit publishes nothing.
+        let id2 = mgr.init_upload(&root, "/s.bin", 10, true).unwrap();
+        mgr.write_chunk(&id2, 0, 10, |sink| { sink(&[1u8; 10])?; Ok(10) }).unwrap();
+        assert!(mgr.abort_upload(&id2));
+        assert_eq!(mgr.upload_status(&id2).unwrap().state, "aborted");
+        assert!(matches!(mgr.commit_upload(&id2, None), Err(FsError::Conflict(_))));
+        assert!(!root.join("s.bin").exists());
+        assert!(mgr.upload_status("never-seen").is_none());
+
+        let mut r = ByteRanges::default();
+        r.add(10, 20);
+        r.add(30, 40);
+        r.add(15, 32);
+        assert_eq!(r.list(), &[(10, 40)]);
+        assert_eq!(r.missing(50), vec![(0, 10), (40, 50)]);
+        assert_eq!(ByteRanges::default().missing(0), Vec::<(u64, u64)>::new());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Build 75 review (FIX-03): while a commit hashes and publishes, the status goes open, committing,
+    /// then committed or aborted, with no gap; a stop during the commit publishes nothing; a second
+    /// commit at the same time is a conflict, not "not found".
+    #[test]
+    fn b75r_commit_status_has_no_gaps_and_a_stop_during_commit_wins() {
+        let tmp = std::env::temp_dir().join(format!("nx-b75r-up-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(&tmp).unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+        let mgr = UploadManager::new();
+        const SIZE: u64 = 96 << 20;
+        let block = vec![7u8; 1 << 20];
+        let fill = |id: &str| {
+            for i in 0..(SIZE >> 20) {
+                mgr.write_chunk(id, i << 20, 1 << 20, |sink| { sink(&block)?; Ok(1 << 20) }).unwrap();
+            }
+        };
+        let rank = |st: Option<&str>| match st { Some("open") => 0, Some("committing") => 1, Some(_) => 2, None => 9 };
+
+        // 1. A commit watched from another thread: every answer is a state, never None, never backwards.
+        let id = mgr.init_upload(&root, "/big.bin", SIZE, true).unwrap();
+        fill(&id);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let seen = std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                let mut seen = Vec::new();
+                while !done.load(Ordering::Relaxed) {
+                    seen.push(mgr.upload_status(&id).map(|s| s.state));
+                }
+                seen.push(mgr.upload_status(&id).map(|s| s.state));
+                seen
+            });
+            let second = scope.spawn(|| {
+                // Wait until the first commit is under way, then try a second one.
+                while mgr.upload_status(&id).map(|s| s.state) == Some("open") { std::hint::spin_loop(); }
+                mgr.commit_upload(&id, None)
+            });
+            let first = mgr.commit_upload(&id, None);
+            done.store(true, Ordering::Relaxed);
+            assert!(first.is_ok(), "{first:?}");
+            let second = second.join().unwrap();
+            assert!(matches!(second, Ok(_) | Err(FsError::Conflict(_))), "second commit: {second:?}");
+            watcher.join().unwrap()
+        });
+        assert!(seen.iter().all(|s| s.is_some()), "a gap in the status");
+        assert!(seen.windows(2).all(|w| rank(w[0]) <= rank(w[1])), "status went backwards");
+        assert_eq!(*seen.last().unwrap(), Some("committed"));
+        assert_eq!(fs::metadata(root.join("big.bin")).unwrap().len(), SIZE);
+
+        // 2. A stop while it commits: nothing published, the receipt keeps the real size.
+        let id2 = mgr.init_upload(&root, "/stop.bin", SIZE, true).unwrap();
+        fill(&id2);
+        std::thread::scope(|scope| {
+            let stopper = scope.spawn(|| {
+                while mgr.upload_status(&id2).map(|s| s.state) != Some("committing") { std::hint::spin_loop(); }
+                mgr.abort_upload(&id2)
+            });
+            let result = mgr.commit_upload(&id2, None);
+            assert!(stopper.join().unwrap(), "the stop was not taken during the commit");
+            assert!(result.is_err(), "a stopped upload was published");
+        });
+        assert!(!root.join("stop.bin").exists());
+        let st = mgr.upload_status(&id2).unwrap();
+        assert_eq!((st.state, st.expected_size), ("aborted", SIZE));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn b75_sha256_file_stops_when_cancelled() {
+        let dir = std::env::temp_dir().join(crate::crypto::generate_hex_id().unwrap());
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.bin");
+        fs::write(&path, vec![7u8; 3 * 1024 * 1024 + 5]).unwrap();
+        let (hex, n) = sha256_file(&path).unwrap();
+        assert_eq!(n, 3 * 1024 * 1024 + 5);
+        let mut h = Sha256::new();
+        h.update(&vec![7u8; 3 * 1024 * 1024 + 5]);
+        assert_eq!(hex, h.finalize_hex());
+        let stop = AtomicBool::new(true);
+        let err = sha256_file_cancellable(&path, Some(&stop)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_late_destination_and_lost_move_response_keep_both_payloads() {
+        let tmp=std::env::temp_dir().join(generate_hex_id().unwrap());
+        fs::create_dir_all(&tmp).unwrap();
+        let root=fs::canonicalize(&tmp).unwrap();
+        let mgr=UploadManager::new();
+        let id=mgr.init_upload(&root,"/late",0,true).unwrap();
+        fs::write(root.join("late"),b"keep").unwrap();
+        assert!(mgr.commit_upload(&id,None).is_err());
+        assert_eq!(fs::read(root.join("late")).unwrap(),b"keep");
+        fs::write(root.join("new"),b"new").unwrap();
+        move_item(&root,"/late","/backup",false).unwrap();
+        move_item(&root,"/new","/late",false).unwrap();
+        assert!(move_item(&root,"/backup","/late",false).is_err());
+        assert_eq!(fs::read(root.join("late")).unwrap(),b"new");
+        assert_eq!(fs::read(root.join("backup")).unwrap(),b"keep");
+        fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[test]
     fn path_jail_blocks_traversal_and_resolves_clean_paths() {
@@ -861,5 +1465,245 @@ mod tests {
         assert_eq!(fs::read(root.join("big.bin")).unwrap(), expected);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // NX073-02 F1: the destination revision approved for Replace is checked on the PC.
+    fn replace_root() -> (PathBuf, PathBuf) {
+        let tmp = std::env::temp_dir().join(format!("nx-rev-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(&tmp).unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+        (tmp, root)
+    }
+
+    fn stamp_of(root: &Path, name: &str) -> String {
+        let p = root.join(name);
+        resource_stamp(&p, Some(&fs::symlink_metadata(&p).unwrap()))
+    }
+
+    fn no_staged_files(root: &Path) -> bool {
+        fs::read_dir(root).unwrap().flatten()
+            .all(|e| !e.file_name().to_string_lossy().starts_with(".NX-"))
+    }
+
+    #[test]
+    fn f1_move_replaces_only_the_approved_destination() {
+        let (tmp, root) = replace_root();
+        fs::write(root.join("test.txt"), b"old").unwrap();
+        fs::write(root.join(".NX-put-a"), b"new").unwrap();
+        let rev = stamp_of(&root, "test.txt");
+        assert!(move_item_expecting(&root, "/.NX-put-a", "/test.txt", true, Some(&rev)).unwrap());
+        assert_eq!(fs::read(root.join("test.txt")).unwrap(), b"new");
+        assert!(no_staged_files(&root));
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn f1_move_refuses_an_edited_deleted_recreated_or_folder_destination() {
+        let (tmp, root) = replace_root();
+        // Edited after approval.
+        fs::write(root.join("a.txt"), b"old").unwrap();
+        let rev = stamp_of(&root, "a.txt");
+        fs::write(root.join("a.txt"), b"edited on the PC").unwrap();
+        fs::write(root.join(".NX-put-a"), b"new").unwrap();
+        let err = move_item_expecting(&root, "/.NX-put-a", "/a.txt", true, Some(&rev)).unwrap_err();
+        assert!(matches!(err, FsError::PreconditionFailed(_)));
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"edited on the PC");
+        assert_eq!(fs::read(root.join(".NX-put-a")).unwrap(), b"new");
+
+        // Deleted after approval: refused, not created as a new file.
+        fs::write(root.join("b.txt"), b"old").unwrap();
+        let rev = stamp_of(&root, "b.txt");
+        fs::remove_file(root.join("b.txt")).unwrap();
+        fs::write(root.join(".NX-put-b"), b"new").unwrap();
+        let err = move_item_expecting(&root, "/.NX-put-b", "/b.txt", true, Some(&rev)).unwrap_err();
+        assert!(matches!(err, FsError::PreconditionFailed(_)));
+        assert!(!root.join("b.txt").exists());
+        assert!(root.join(".NX-put-b").exists());
+
+        // Recreated with the same bytes under the same name.
+        fs::write(root.join("c.txt"), b"same").unwrap();
+        let rev = stamp_of(&root, "c.txt");
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(root.join("c.tmp"), b"same").unwrap();
+        fs::rename(root.join("c.tmp"), root.join("c.txt")).unwrap();
+        fs::write(root.join(".NX-put-c"), b"new").unwrap();
+        let err = move_item_expecting(&root, "/.NX-put-c", "/c.txt", true, Some(&rev)).unwrap_err();
+        assert!(matches!(err, FsError::PreconditionFailed(_)));
+        assert_eq!(fs::read(root.join("c.txt")).unwrap(), b"same");
+
+        // A folder now stands at the approved name.
+        fs::write(root.join("d"), b"old").unwrap();
+        let rev = stamp_of(&root, "d");
+        fs::remove_file(root.join("d")).unwrap();
+        fs::create_dir(root.join("d")).unwrap();
+        fs::write(root.join(".NX-put-d"), b"new").unwrap();
+        let err = move_item_expecting(&root, "/.NX-put-d", "/d", true, Some(&rev)).unwrap_err();
+        assert!(matches!(err, FsError::PreconditionFailed(_)));
+        assert!(root.join("d").is_dir());
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn f1_malformed_revisions_are_rejected_not_ignored() {
+        let (tmp, root) = replace_root();
+        fs::write(root.join("a.txt"), b"old").unwrap();
+        fs::write(root.join(".NX-put-a"), b"new").unwrap();
+        let good = stamp_of(&root, "a.txt");
+        let bad_values = ["".to_string(), "abc".into(), "zz".into(), "g".repeat(64), "a".repeat(63), "a".repeat(65)];
+        for bad in &bad_values {
+            let err = move_item_expecting(&root, "/.NX-put-a", "/a.txt", true, Some(bad.as_str())).unwrap_err();
+            assert!(matches!(err, FsError::BadRequest(_)), "{bad:?}");
+        }
+        let err = move_item_expecting(&root, "/.NX-put-a", "/a.txt", false, Some(&good)).unwrap_err();
+        assert!(matches!(err, FsError::BadRequest(_)));
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"old");
+        assert!(is_revision(&good));
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn f1_unpinned_move_keeps_its_old_behaviour() {
+        let (tmp, root) = replace_root();
+        fs::write(root.join("a.txt"), b"old").unwrap();
+        fs::write(root.join(".NX-put-a"), b"new").unwrap();
+        assert!(move_item(&root, "/.NX-put-a", "/a.txt", true).unwrap());
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"new");
+        fs::write(root.join(".NX-put-b"), b"two").unwrap();
+        assert!(matches!(move_item(&root, "/.NX-put-b", "/a.txt", false), Err(FsError::Conflict(_))));
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    fn upload_bytes(mgr: &UploadManager, id: &str, bytes: &[u8]) {
+        mgr.write_chunk(id, 0, bytes.len() as u64, |sink| { sink(bytes)?; Ok(bytes.len() as u64) }).unwrap();
+    }
+
+    #[test]
+    fn f1_chunked_upload_checks_the_revision_at_init_and_commit() {
+        let (tmp, root) = replace_root();
+        let mgr = UploadManager::new();
+
+        // Matching revision: replaced.
+        fs::write(root.join("big.bin"), b"old").unwrap();
+        let rev = stamp_of(&root, "big.bin");
+        let id = mgr.init_upload_expecting(&root, "/big.bin", 4, true, Some(&rev)).unwrap();
+        upload_bytes(&mgr, &id, b"new!");
+        mgr.commit_upload(&id, None).unwrap();
+        assert_eq!(fs::read(root.join("big.bin")).unwrap(), b"new!");
+
+        // Changed before init: refused before anything is staged.
+        let rev = stamp_of(&root, "big.bin");
+        fs::write(root.join("big.bin"), b"edited").unwrap();
+        let err = mgr.init_upload_expecting(&root, "/big.bin", 4, true, Some(&rev)).unwrap_err();
+        assert!(matches!(err, FsError::PreconditionFailed(_)));
+        assert!(no_staged_files(&root));
+
+        // Deleted before init: refused, not created.
+        let rev = stamp_of(&root, "big.bin");
+        fs::remove_file(root.join("big.bin")).unwrap();
+        let err = mgr.init_upload_expecting(&root, "/big.bin", 4, true, Some(&rev)).unwrap_err();
+        assert!(matches!(err, FsError::PreconditionFailed(_)));
+        assert!(!root.join("big.bin").exists());
+
+        // Changed during the upload: refused at commit, PC copy and nothing staged left.
+        fs::write(root.join("big.bin"), b"old").unwrap();
+        let rev = stamp_of(&root, "big.bin");
+        let id = mgr.init_upload_expecting(&root, "/big.bin", 4, true, Some(&rev)).unwrap();
+        upload_bytes(&mgr, &id, b"new!");
+        fs::write(root.join("big.bin"), b"edited during upload").unwrap();
+        let err = mgr.commit_upload(&id, None).unwrap_err();
+        assert!(matches!(err, FsError::PreconditionFailed(_)));
+        assert_eq!(fs::read(root.join("big.bin")).unwrap(), b"edited during upload");
+        assert!(no_staged_files(&root));
+
+        // Malformed revision: rejected.
+        assert!(matches!(mgr.init_upload_expecting(&root, "/big.bin", 4, true, Some("nope")),
+            Err(FsError::BadRequest(_))));
+        assert!(matches!(mgr.init_upload_expecting(&root, "/big.bin", 4, false, Some(&rev)),
+            Err(FsError::BadRequest(_))));
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn nx073_03_pinned_init_refuses_a_file_that_became_a_folder_with_412() {
+        let (tmp, root) = replace_root();
+        let mgr = UploadManager::new();
+        fs::write(root.join("big.bin"), b"old").unwrap();
+        let rev = stamp_of(&root, "big.bin");
+        fs::remove_file(root.join("big.bin")).unwrap();
+        fs::create_dir(root.join("big.bin")).unwrap();
+        fs::write(root.join("big.bin").join("inside.txt"), b"keep").unwrap();
+        let err = mgr.init_upload_expecting(&root, "/big.bin", 4, true, Some(&rev)).unwrap_err();
+        assert!(matches!(err, FsError::PreconditionFailed(_)), "{err:?}");
+        assert!(no_staged_files(&root));
+        assert!(root.join("big.bin").is_dir());
+        assert_eq!(fs::read(root.join("big.bin").join("inside.txt")).unwrap(), b"keep");
+        assert!(mgr.sessions.lock().unwrap().is_empty());
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn nx073_03_unpinned_init_keeps_its_original_responses() {
+        let (tmp, root) = replace_root();
+        let mgr = UploadManager::new();
+        // A folder at the name: the same 409 Conflict as before.
+        fs::create_dir(root.join("dir")).unwrap();
+        let err = mgr.init_upload(&root, "/dir", 4, true).unwrap_err();
+        assert!(matches!(err, FsError::Conflict(_)), "{err:?}");
+        // An existing file without overwrite: 409 Conflict as before.
+        fs::write(root.join("a.bin"), b"old").unwrap();
+        let err = mgr.init_upload(&root, "/a.bin", 4, false).unwrap_err();
+        assert!(matches!(err, FsError::Conflict(_)), "{err:?}");
+        // A missing parent: 409 Conflict as before.
+        let err = mgr.init_upload(&root, "/missing/a.bin", 4, true).unwrap_err();
+        assert!(matches!(err, FsError::Conflict(_)), "{err:?}");
+        assert!(no_staged_files(&root));
+        // A plain new file still starts.
+        assert!(mgr.init_upload(&root, "/new.bin", 4, false).is_ok());
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn f1_unpinned_commit_still_refuses_a_changed_destination_with_409() {
+        let (tmp, root) = replace_root();
+        let mgr = UploadManager::new();
+        fs::write(root.join("big.bin"), b"old").unwrap();
+        let id = mgr.init_upload(&root, "/big.bin", 4, true).unwrap();
+        upload_bytes(&mgr, &id, b"new!");
+        fs::write(root.join("big.bin"), b"edited during upload").unwrap();
+        assert!(matches!(mgr.commit_upload(&id, None), Err(FsError::DestinationChanged(_))));
+        assert_eq!(fs::read(root.join("big.bin")).unwrap(), b"edited during upload");
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// Build 76 review (B76-03): an upload whose iPhone loses access publishes nothing, whether access
+    /// ends before the commit starts or while the file is being checked.
+    #[test]
+    fn b76_03_commit_after_access_ends_publishes_nothing() {
+        let tmp = std::env::temp_dir().join(format!("nx-b76-03-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(&tmp).unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+        let mgr = UploadManager::new();
+        let data = vec![9u8; 50_000];
+
+        let id = mgr.init_upload(&root, "/before.bin", data.len() as u64, true).unwrap();
+        mgr.write_chunk(&id, 0, 50_000, |sink| { sink(&data)?; Ok(50_000) }).unwrap();
+        assert!(matches!(mgr.commit_upload_if(&id, None, &|| false), Err(FsError::Forbidden(m)) if m == WITHDRAWN));
+        assert!(!root.join("before.bin").exists());
+
+        // Allowed when the commit starts, withdrawn by the time hashing ends.
+        let id = mgr.init_upload(&root, "/during.bin", data.len() as u64, true).unwrap();
+        mgr.write_chunk(&id, 0, 50_000, |sink| { sink(&data)?; Ok(50_000) }).unwrap();
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let allowed = || asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+        assert!(matches!(mgr.commit_upload_if(&id, None, &allowed), Err(FsError::Forbidden(_))));
+        assert!(asked.load(std::sync::atomic::Ordering::SeqCst) >= 2, "checked again after hashing");
+        assert!(!root.join("during.bin").exists());
+
+        // Still allowed: published as before.
+        let id = mgr.init_upload(&root, "/kept.bin", data.len() as u64, true).unwrap();
+        mgr.write_chunk(&id, 0, 50_000, |sink| { sink(&data)?; Ok(50_000) }).unwrap();
+        assert!(mgr.commit_upload_if(&id, None, &|| true).is_ok());
+        assert_eq!(fs::read(root.join("kept.bin")).unwrap(), data);
+        fs::remove_dir_all(tmp).unwrap();
     }
 }

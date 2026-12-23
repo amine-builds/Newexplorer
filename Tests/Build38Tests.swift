@@ -160,6 +160,54 @@ final class Build38Tests: XCTestCase {
         let preservedHash = try sha256Hex(of: scratch.appendingPathComponent("FromPC/big.bin"))
         XCTAssertEqual(preservedHash, expectedHash)
 
+        var folderClash = URLRequest(url: url("/_nx_usb/files/upload?root=pane_a&path=/FromPC&overwrite=1"))
+        folderClash.httpMethod = "PUT"
+        folderClash.setValue(pin, forHTTPHeaderField: "X-NX-Pin")
+        folderClash.httpBody = Data("cannot replace folder".utf8)
+        let (_, clash) = try await client.data(for: folderClash)
+        XCTAssertEqual((clash as? HTTPURLResponse)?.statusCode, 409)
+        let sentinel = scratch.appendingPathComponent("FromPC/big.bin")
+        XCTAssertEqual(try sha256Hex(of: sentinel), expectedHash)
+
+        var stale = URLRequest(url: url("/_nx_usb/files/item?root=pane_a&path=/FromPC/big.bin&version=stale"))
+        stale.httpMethod = "DELETE"
+        stale.setValue(pin, forHTTPHeaderField: "X-NX-Pin")
+        let (_, staleReply) = try await client.data(for: stale)
+        XCTAssertEqual((staleReply as? HTTPURLResponse)?.statusCode, 400)
+        XCTAssertEqual(try sha256Hex(of: sentinel), expectedHash)
+
+        var list = URLRequest(url: url("/_nx_usb/files/list?root=pane_a&path=/FromPC"))
+        list.setValue(pin, forHTTPHeaderField: "X-NX-Pin")
+        let (listing, _) = try await client.data(for: list)
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: listing) as? [String: Any])
+        let scope = try XCTUnwrap(obj["scope"] as? String)
+        XCTAssertEqual(scope.count, 32)
+        var checked = URLRequest(url: url("/_nx_usb/files/check?root=pane_a&path=/FromPC/big.bin&scope=\(scope)"))
+        checked.setValue(pin, forHTTPHeaderField: "X-NX-Pin")
+        let (result, checkedResponse) = try await client.data(for: checked)
+        XCTAssertEqual((checkedResponse as? HTTPURLResponse)?.statusCode, 200)
+        let check = try XCTUnwrap(JSONSerialization.jsonObject(with: result) as? [String:Any])
+        let fingerprint = try XCTUnwrap(check["version"] as? String)
+        XCTAssertEqual(fingerprint.count,32)
+        for (path, expected) in [("big.bin&version=stale",409), ("big.bin&scope=stale",409),
+                                 ("missing.bin&version=stale",404), ("big.bin&server_epoch=old",409),
+                                 ("big.bin&scope=\(scope)&version=\(fingerprint)",200)] {
+            var request = URLRequest(url: url("/_nx_usb/files/download?root=pane_a&path=/FromPC/\(path)"))
+            request.setValue(pin, forHTTPHeaderField: "X-NX-Pin")
+            request.httpMethod = "HEAD"
+            let (_, response) = try await client.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, expected)
+        }
+        var virtual: [String: Any] = [:]
+        let rootFile = Entry(id: "a", name: "a", isFolder: false, bytes: 1, date: nil, url: sentinel, placeRole: .rootItem)
+        try USBPhoneIdentity.protectRootFile(rootFile, row: &virtual) { url, folder in
+            XCTAssertEqual(url.path, folder ? sentinel.deletingLastPathComponent().path : sentinel.path)
+            return folder ? scope : fingerprint
+        }
+        XCTAssertEqual(virtual["version"] as? String, fingerprint)
+        XCTAssertEqual(virtual["scope"] as? String, scope)
+        XCTAssertThrowsError(try USBPhoneIdentity.protectRootFile(rootFile, row: &virtual) { _, _ in throw LocalRevision.refused })
+
         // 8. Search & case-only rename (`big.bin` -> `BIG.bin`).
         var searchReq = URLRequest(url: url("/_nx_usb/files/search?root=pane_a&path=/&q=big"))
         searchReq.setValue(pin, forHTTPHeaderField: "X-NX-Pin")
@@ -168,8 +216,11 @@ final class Build38Tests: XCTestCase {
         let searchJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: searchData) as? [String: Any])
         let hits = try XCTUnwrap(searchJSON["results"] as? [[String: Any]])
         XCTAssertEqual(hits.first?["name"] as? String, "big.bin")
+        XCTAssertEqual(hits.first?["scope"] as? String, scope)
+        XCTAssertEqual(hits.first?["version"] as? String, fingerprint)
 
         var renReq = URLRequest(url: url("/_nx_usb/files/rename?root=pane_a&from=/FromPC/big.bin&to=/FromPC/BIG.bin"))
+        renReq.url = url("/_nx_usb/files/rename?root=pane_a&from=/FromPC/big.bin&to=/FromPC/BIG.bin&version=\(fingerprint)")
         renReq.httpMethod = "POST"
         renReq.setValue(pin, forHTTPHeaderField: "X-NX-Pin")
         let (_, renResp) = try await client.data(for: renReq)
@@ -474,8 +525,15 @@ final class Build38Tests: XCTestCase {
         }
 
         // Clean up remote test folder while the reverse USB tunnel is still open (no detached Task leak).
-        let folderEntry = Entry(id: folderName, name: folderName, isFolder: true, bytes: nil, date: nil)
-        _ = try? await FileActions.perform(.delete([folderEntry]), at: rootLoc)
+        // Delete requires the live listing metadata, including for this test-owned folder.
+        do {
+            if let folderEntry = try await session.entries("/").first(where: { $0.name == folderName && $0.isFolder }) {
+                try await FileActions.perform(.delete([folderEntry]), at: rootLoc)
+            }
+        } catch {
+            guard testError != nil else { throw error }
+            XCTFail("Remote fixture cleanup also failed")
+        }
         if let testError {
             throw testError
         }

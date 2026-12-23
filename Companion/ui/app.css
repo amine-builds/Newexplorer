@@ -305,6 +305,10 @@ html.web .drag,html.web .caps{display:none}
 @keyframes pulseW{0%{box-shadow:0 0 0 0 rgba(255,159,10,.5)}70%{box-shadow:0 0 0 8px rgba(255,159,10,0)}100%{box-shadow:0 0 0 0 rgba(255,159,10,0)}}
 .pill-off{background:linear-gradient(115deg,rgba(255,255,255,.7),rgba(240,243,248,.6))!important;color:#5b6b82!important}
 .pill-warn{background:linear-gradient(115deg,#fff6e6,#ffe9c7)!important;color:#8a4b00!important}
+/* Build 76 (NX076-08): the status chip's symbol, the same line art as the iPhone icons. */
+.cchip{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.cchip .cic{display:inline-flex;flex-shrink:0;width:16px;height:16px}
+.cchip .cic svg{display:block}
 .chip-off{background:rgba(118,118,128,.14)!important;color:#5b6b82!important}
 .chip-warn{background:rgba(255,159,10,.16)!important;color:#8a4b00!important}
 .bounce{animation:bounce .5s var(--spring)}
@@ -408,6 +412,7 @@ html.web .drag,html.web .caps{display:none}
 #segAppear:checked~.pill{transform:translateX(112px)}
 #segSounds:checked~.pill{transform:translateX(224px)}
 #segAbout:checked~.pill{transform:translateX(336px)}
+#segTest:checked~.pill{transform:translateX(448px)}
 .about p{margin:0;font-size:14px;line-height:1.5;color:#485c76}
 .set{display:flex;flex-direction:column;gap:16px;padding-bottom:24px}
 .sgrp{padding:0!important;overflow:hidden}
@@ -493,7 +498,9 @@ html.noanim *,html.noanim *::before,html.noanim *::after{transition:none!importa
 .pgrid .thumb{border-radius:18px;animation:none;contain:strict}
 .pcard{flex:1;min-height:0;display:flex;flex-direction:column;padding:16px!important}
 .pcard>.scroll-y{flex:1;min-height:0;padding:4px}
-.selinfo{font-size:13px;color:#485c76}
+.selinfo{font-size:13px;color:#485c76;flex:0 0 14ch;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;min-height:1.3em}
+#fiList{overflow-x:hidden;scrollbar-gutter:stable}
+#fiList .row:hover,#fiList .row:active{transform:none!important}
 .lock{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;flex:1;text-align:center;padding:40px}
 .lock h2{margin:0;font-size:20px}
 .lock p{margin:0;font-size:14px;color:#485c76;max-width:420px}
@@ -504,12 +511,25 @@ html.noanim *,html.noanim *::before,html.noanim *::after{transition:none!importa
 .viewer .vbar b{flex:1;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .viewer .vbody{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;padding:0 24px 24px}
 .viewer img,.viewer video{max-width:100%;max-height:100%;border-radius:14px;box-shadow:0 12px 40px rgba(18,40,80,.18)}
+/* Build 75 (NX075-07): the grid's small thumbnail, shown large and softened until the sharper picture arrives */
+.viewer img.vlow{filter:blur(6px);transform:scale(1.002)}
+.viewer .vbar #vFull{flex-shrink:0}
 .conflict p b{color:#12223b}
 .dlg .acts.wrap{flex-wrap:wrap}
 .dlg label.all{display:flex;align-items:center;gap:8px;font-size:13px;color:#485c76;margin:-8px 0 16px}
 .qr{width:180px;height:180px;border-radius:18px;background:#fff;padding:10px;box-shadow:inset 0 0 0 1px rgba(18,34,59,.06)}
 .qr img{width:100%;height:100%}
 .path{font-size:13px;color:#485c76;word-break:break-all}
+/* Build 75 (NX075-11): the Log file row's two buttons sit together beside the path and wrap below it when narrow. */
+.logacts{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+/* Build 76 (NX076-09): trusted devices */
+#trustList .tcode{display:inline-block;margin-top:6px;font:600 20px/1.2 ui-monospace,Consolas,monospace;letter-spacing:.12em}
+#trustList .tlive{font-size:11px;font-weight:500;color:#1f8f3a;margin-left:6px}
+#trustList .tid{font-size:11px;font-weight:500;opacity:.7;margin-left:4px}
+#trustCard .mrow+#trustList .mrow,#trustList .mrow+.mrow{border-top:1px solid rgba(18,34,59,.06)}
+.logacts .btn{height:38px;white-space:nowrap}
+html.compact .logacts .btn{height:30px}
+@media (max-width:720px){.mrow:has(.logacts){grid-template-columns:minmax(0,1fr)}.logacts{justify-content:flex-start}}
 
 /* build 56: the sidebar pill shows a running transfer */
 .pill-tr{position:relative;overflow:hidden;cursor:pointer;background:rgba(0,122,255,.09)!important;color:#0a4fa8!important}
@@ -784,6 +804,7 @@ html.compact .seg label,html.compact .seg .pill{width:84px;height:24px;font-size
 html.compact #segTabs:checked~.pill,html.compact #segAppear:checked~.pill,html.compact #aLayC:checked~.pill{transform:translateX(84px)}
 html.compact #segSounds:checked~.pill{transform:translateX(168px)}
 html.compact #segAbout:checked~.pill{transform:translateX(252px)}
+html.compact #segTest:checked~.pill{transform:translateX(336px)}
 html.compact .card{border-radius:12px!important}
 html.compact .pane{border-radius:12px!important}
 html.compact section.card:not(.pane):not(.mcard){padding:8px 10px!important;gap:8px!important}
@@ -840,3 +861,22 @@ html.compact .grid{gap:6px!important}
 .pcv .m3prow{display:flex;align-items:center;gap:8px;padding:2px 0}
 .pcv .m3prow small{margin-left:auto;color:#8a96a8;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:130px}
 .pcv .m3sw{width:12px;height:12px;border-radius:50%;flex:none;box-shadow:0 0 0 1px rgba(18,34,59,.2);display:inline-block}
+
+/* Build 76 (NX076-03): Settings > Testing */
+.tctl{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+.tctl select.field{height:38px;min-width:150px;padding:0 10px;border-radius:10px}
+.tlist{padding:0 22px}
+.tlist:empty{display:none}
+.tlist table{width:100%;border-collapse:collapse;font-size:12px;margin:4px 0 10px}
+.tlist th{text-align:left;font-weight:600;color:#485c76;padding:4px 6px;border-bottom:1px solid rgba(18,34,59,.08)}
+.tlist td{padding:4px 6px;border-bottom:1px solid rgba(18,34,59,.05);vertical-align:top}
+.tlist .cap{font-size:12px;font-weight:600;margin:8px 0 2px}
+.tlist .why{color:#8a4b00}
+.tok{color:#1b7f3b}.tbad{color:#b3261e}.tmid{color:#8a4b00}
+.tman{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;align-items:center;padding:8px 22px;border-top:1px solid rgba(18,34,59,.06)}
+.tman .nm{font-size:14px;font-weight:500}.tman .nm small{display:block;font-size:12px;color:#485c76;font-weight:400;margin-top:2px}
+#tManCard.off .tman select,#tManCard.off .tman button{opacity:.5}
+html.compact .tctl select.field{height:30px}
+
+.viewer .phoneDocument{align-self:stretch;flex:1;min-width:0;max-height:100%;overflow:auto;user-select:text;white-space:pre-wrap;overflow-wrap:anywhere;background:#fff;color:#12223b;padding:18px;border-radius:12px}
+@media(prefers-color-scheme:dark){.viewer .phoneDocument{background:#12223b;color:#fff}}

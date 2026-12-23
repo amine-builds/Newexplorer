@@ -121,6 +121,8 @@ final class BackgroundTransfer {
     private let useGracePeriod: Bool
     private var job: Job?
     private var onExpire: (@MainActor () -> Void)?
+    /// Build 75 (NX075-08): told when the short background time runs out with no continued task.
+    private var onGraceEnd: (@MainActor () -> Void)?
     private var title = ""
     private var subtitle = ""
     private var completedUnits: Int64 = 0
@@ -129,21 +131,29 @@ final class BackgroundTransfer {
     private var shownSubtitle = ""
     private var lastRetitle: TimeInterval = 0
     private var grace: UIBackgroundTaskIdentifier = .invalid
+    /// Build 75 review (MED-09): the notification still being handed to iOS when the grace period ends.
+    private let pendingNotification: (@MainActor () -> Task<Void, Never>?)?
+    /// The longest the ended grace period is held for that notification.
+    static let notificationHold: TimeInterval = 1.5
 
     init(scheduler: ContinuedTaskScheduler = SystemContinuedTaskScheduler(),
          identifierPrefix: String? = BackgroundTransfer.appIdentifierPrefix,
-         useGracePeriod: Bool = true) {
+         useGracePeriod: Bool = true,
+         pendingNotification: (@MainActor () -> Task<Void, Never>?)? = nil) {
         self.scheduler = scheduler
         self.prefix = identifierPrefix
         self.useGracePeriod = useGracePeriod
+        self.pendingNotification = pendingNotification
     }
 
     /// True while the system holds a task for the current transfer (submitted or running).
     var isHoldingTask: Bool { job != nil }
 
     /// A transfer starts. A transfer that was queued behind another keeps the task that is already there.
-    func begin(title: String, onExpire: @escaping @MainActor () -> Void) {
+    func begin(title: String, onExpire: @escaping @MainActor () -> Void,
+               onGraceEnd: (@MainActor () -> Void)? = nil) {
         self.onExpire = onExpire
+        self.onGraceEnd = onGraceEnd
         self.title = title
         subtitle = ""
         completedUnits = 0
@@ -153,7 +163,12 @@ final class BackgroundTransfer {
             push(force: true)
             return
         }
-        guard let prefix else { return }
+        guard let prefix else {
+            // Build 75 (NX075-08): this build can't ask iOS for a continued task (the bundle ID and the
+            // permitted identifiers don't match, as with a re-signed IPA), so only the grace period applies.
+            NXDiagnostics.shared.event("background_unavailable")
+            return
+        }
         let id = prefix + "." + String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12))
         job = Job(id: id, task: nil)
         let submitted = scheduler.submit(id: id, title: title, subtitle: "Starting…", launched: { [weak self] task in
@@ -161,7 +176,11 @@ final class BackgroundTransfer {
         }, expired: { [weak self] in
             self?.expired(id: id)
         })
-        if !submitted, job?.id == id { job = nil }
+        if !submitted, job?.id == id {
+            job = nil
+            // Before iOS 26 there is no such request; on iOS 26 the system refused it.
+            NXDiagnostics.shared.event("background_refused")
+        }
     }
 
     /// Progress of the running transfer; `fraction` is nil while the size isn't known yet.
@@ -178,9 +197,27 @@ final class BackgroundTransfer {
         push(force: false)
     }
 
+    /// Build 79 (NX079-06): the transfer stands still on purpose. iOS isn't asked for time any more, so its running out
+    /// ends nothing; `begin` asks again when the transfer goes on.
+    func pause(title: String, subtitle: String) {
+        onExpire = nil
+        onGraceEnd = nil
+        if let current = job {
+            job = nil
+            if let task = current.task {
+                task.retitle(title, subtitle: subtitle)
+                task.finish(success: true)
+            } else {
+                scheduler.cancel(id: current.id)
+            }
+        }
+        endGracePeriod()
+    }
+
     /// The transfer (and any queued behind it) ended.
     func end(success: Bool) {
         onExpire = nil
+        onGraceEnd = nil
         if let current = job {
             job = nil
             if let task = current.task {
@@ -208,6 +245,8 @@ final class BackgroundTransfer {
     private func expired(id: String) {
         guard let current = job, current.id == id else { return }
         job = nil
+        // Build 75 (NX075-08): code 1 = the continued task was stopped (Stop outside the app, or by iOS).
+        NXDiagnostics.shared.event("background_expired", code: 1)
         current.task?.finish(success: false)
         let stop = onExpire
         onExpire = nil
@@ -233,8 +272,48 @@ final class BackgroundTransfer {
             // iOS calls this on the main thread when the grace period runs out.
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.endGracePeriod()
+                self.graceRanOut()
             }
+        }
+    }
+
+    /// Build 75 (NX075-08): the short background time ran out. With no continued task, the transfer
+    /// waits until the app is opened again; the person is told if they allowed notifications.
+    func graceRanOut() {
+        if job?.task == nil, let told = onGraceEnd {
+            // Code 2 = the grace period ended while the transfer still ran.
+            NXDiagnostics.shared.event("background_expired", code: 2)
+            onGraceEnd = nil
+            told()
+            // Build 75 review (MED-09): the grace period ends once iOS has the notification (1.5 s at most),
+            // so the app isn't suspended before it is posted.
+            let id = grace
+            grace = .invalid
+            guard id != .invalid else { return }
+            let work = pendingNotification?() ?? TransferNotifications.shared.posting
+            Self.whenPosted(work, hold: Self.notificationHold) {
+                UIApplication.shared.endBackgroundTask(id)
+            }
+            return
+        }
+        endGracePeriod()
+    }
+
+    /// Runs `end` once, when `work` finishes or `hold` seconds pass, whichever comes first (at once with no work).
+    static func whenPosted(_ work: Task<Void, Never>?, hold: TimeInterval,
+                           _ end: @escaping @MainActor () -> Void) {
+        guard let work else {
+            end()
+            return
+        }
+        let once = ResumeOnceFlag()
+        Task { @MainActor in
+            await work.value
+            if once.first() { end() }
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(hold * 1_000_000_000))
+            if once.first() { end() }
         }
     }
 
@@ -242,5 +321,17 @@ final class BackgroundTransfer {
         guard grace != .invalid else { return }
         UIApplication.shared.endBackgroundTask(grace)
         grace = .invalid
+    }
+}
+
+/// True the first time it is asked, false after.
+private final class ResumeOnceFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    func first() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if done { return false }
+        done = true
+        return true
     }
 }

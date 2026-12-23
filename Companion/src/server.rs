@@ -1,9 +1,9 @@
 //! Multi-threaded HTTP/1.1 keep-alive RFC 4918 WebDAV + `/_nx/v1/*` Fast Companion server.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::collections::HashMap;
@@ -12,8 +12,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::crypto::{base64_decode, constant_time_eq, generate_hex_id, Sha256};
 use crate::fs_ops::{
-    copy_item, create_dir, list_directory, measure_directory, move_item, mtime_epoch,
-    normalize_logical_path, remove_item, replace_atomically, resolve_jailed_path, search_files,
+    copy_item, create_dir, is_revision, list_directory, measure_directory, move_item_expecting,
+    mtime_epoch, normalize_logical_path, remove_item, publish_file, resolve_jailed_path,
+    resource_stamp, search_files, stable_root_id,
     sha256_file, stat_entry, FsError, UploadManager, DEFAULT_UPLOAD_CHUNK_SIZE,
 };
 use crate::protocol::{
@@ -34,8 +35,9 @@ pub const COMPANION_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Rotate persistent HTTP/1.1 connections periodically so no single `usbmuxd` or TCP socket
 /// accumulates gigabytes of state without refreshing onto a clean channel.
-pub(crate) const MAX_KEEPALIVE_REQUESTS: u64 = 32;
-pub(crate) const MAX_KEEPALIVE_BYTES: u64 = 128 * 1024 * 1024;
+/// Build 75 (NX075-02): 512 requests and 1 GiB, so a batch of small files reuses one connection.
+pub(crate) const MAX_KEEPALIVE_REQUESTS: u64 = 512;
+pub(crate) const MAX_KEEPALIVE_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub enum AuthMode {
@@ -102,18 +104,185 @@ pub struct ServerConfig {
     pub tls: Option<Arc<CompanionTls>>,
     /// Connections the iPhone leaves here so the dashboard can reach it over Wi-Fi.
     pub phone_tunnels: SharedPhoneTunnels,
+    /// Build 75 (NX075-03): who this Companion is (`tls::peer_id`). Empty: not offered.
+    pub peer_id: String,
+    /// Build 75 (NX075-07): screen-size pictures for the iPhone viewer at `/_nx/v1/preview`, kept in a
+    /// bounded cache. None where the PC can't make them (then the iPhone downloads the original).
+    pub previews: Option<Arc<PreviewCache>>,
+    /// Build 76 review (B76-03): "Allow other WebDAV apps (shared password)". Off: the shared password
+    /// (`lan_token`) only reaches pairing; each NewExplorer iPhone uses its own grant. On: the shared
+    /// password opens the share too, for other WebDAV apps.
+    pub shared_password: Arc<AtomicBool>,
+    /// Build 76 review (B76-03): what the request being served may reach (set for each request).
+    pub gate: Gate,
+}
+
+/// Build 76 review (B76-03): what one request may reach, and on whose behalf.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Gate {
+    /// No password set (`--allow-anonymous`) or a user name and password set on the command line.
+    #[default]
+    Open,
+    /// The shared password while "Allow other WebDAV apps (shared password)" is on.
+    Shared,
+    /// One iPhone's own grant, given when this PC approved its pairing.
+    Grant { pairing_id: String, grant: String },
+    /// The cable session of an iPhone that isn't paired, while the Companion window is unlocked with
+    /// its PIN. Only over the cable (loopback).
+    UsbSession(String),
+    /// The shared password while the switch is off: pairing and the Companion's description only.
+    PairingOnly,
+}
+
+impl Gate {
+    /// Build 79 (NX079-08): whose test session a request may use: one iPhone's pairing, its cable session,
+    /// or anyone with the password.
+    fn bench_owner(&self) -> String {
+        match self {
+            Gate::Grant { pairing_id, .. } => format!("pairing {pairing_id}"),
+            Gate::UsbSession(_) => "cable".into(),
+            Gate::Open | Gate::Shared | Gate::PairingOnly => String::new(),
+        }
+    }
+}
+
+/// Build 76 review (B76-03): sent with a refusal so NewExplorer can say why: "pair" (pair this iPhone
+/// first) or "check" (this iPhone's grant no longer opens the share: ask `/_nx/v1/pairing`).
+pub const SHARE_HEADER: &str = "X-NX-Share";
+
+/// Build 75 (NX075-07): how a preview is made. Windows uses the Shell (`thumbs::preview_jpeg`); tests use
+/// their own. It reads the file and returns a JPEG whose longer edge is at most the size given.
+pub type PreviewRenderer = fn(&Path, u32) -> Result<Vec<u8>, ThumbError>;
+
+/// Build 75 (NX075-07): the most bytes of previews kept at once.
+pub const PREVIEW_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Build 75 (NX075-07): previews already made, least recently used dropped first, never more than `limit`
+/// bytes in all. A preview belongs to one version of a file (its path, size and time), so a changed file is
+/// never answered with the old picture.
+pub struct PreviewCache {
+    limit: usize,
+    render: PreviewRenderer,
+    inner: Mutex<PreviewLru>,
+}
+
+#[derive(Default)]
+struct PreviewLru {
+    entries: HashMap<(PathBuf, u64, u128, u32), (u64, Arc<Vec<u8>>)>,
+    bytes: usize,
+    tick: u64,
+}
+
+impl PreviewCache {
+    pub fn new(limit: usize, render: PreviewRenderer) -> Self {
+        Self { limit, render, inner: Mutex::new(PreviewLru::default()) }
+    }
+
+    /// The preview of `full` at `px`, made once per file version. The picture is made outside the lock, so
+    /// two different files never wait for each other.
+    pub fn get_or_render(&self, full: &Path, meta: &fs::Metadata, px: u32) -> Result<Arc<Vec<u8>>, ThumbError> {
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let key = (full.to_path_buf(), meta.len(), modified, px);
+        {
+            let mut lru = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            lru.tick += 1;
+            let tick = lru.tick;
+            if let Some(entry) = lru.entries.get_mut(&key) {
+                entry.0 = tick;
+                return Ok(entry.1.clone());
+            }
+        }
+        let jpeg = Arc::new((self.render)(full, px)?);
+        let mut lru = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if jpeg.len() > self.limit || lru.entries.contains_key(&key) {
+            return Ok(jpeg);
+        }
+        // Older versions of the same file at the same size are no use any more.
+        let stale: Vec<_> = lru
+            .entries
+            .keys()
+            .filter(|k| k.0 == key.0 && k.3 == px)
+            .cloned()
+            .collect();
+        for k in stale {
+            if let Some((_, old)) = lru.entries.remove(&k) {
+                lru.bytes -= old.len();
+            }
+        }
+        while lru.bytes + jpeg.len() > self.limit {
+            let Some(oldest) = lru.entries.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            if let Some((_, old)) = lru.entries.remove(&oldest) {
+                lru.bytes -= old.len();
+            }
+        }
+        lru.tick += 1;
+        let tick = lru.tick;
+        lru.bytes += jpeg.len();
+        lru.entries.insert(key, (tick, jpeg.clone()));
+        Ok(jpeg)
+    }
+
+    /// Bytes kept now, and how many previews.
+    #[cfg(test)]
+    pub fn usage(&self) -> (usize, usize) {
+        let lru = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        (lru.bytes, lru.entries.len())
+    }
 }
 
 impl ServerConfig {
+    /// Build 76 review (B76-03): true while the request's access still holds. Checked again during
+    /// long downloads and right before an upload or a PUT is published.
+    pub(crate) fn access_live(&self) -> bool {
+        match &self.gate {
+            Gate::Open => true,
+            Gate::Shared => self.shared_password.load(Ordering::Relaxed),
+            Gate::Grant { pairing_id, grant } => self.phone_tunnels.grant_live(pairing_id, grant),
+            Gate::UsbSession(grant) => self.phone_tunnels.usb_session_live(grant),
+            Gate::PairingOnly => false,
+        }
+    }
+
     pub fn current_root(&self) -> PathBuf {
         self.root.read().unwrap().clone()
     }
 
     /// The Fast Companion features this server offers, as advertised in OPTIONS and `/caps`.
     pub fn feature_list(&self) -> Vec<&'static str> {
-        let mut features = vec!["fast-list", "sha256", "range-download", "chunked-upload", "search", "measure"];
+        let mut features = vec![
+            "fast-list", "sha256", "range-download", "chunked-upload", "search", "measure",
+            // MOVE `X-NX-Dest-Revision` and upload/init `revision` are checked before replacing.
+            "dest-revision",
+            // Build 74: `GET /_nx/v1/diagnostics` hands the PC's diagnostic records to the iPhone's report.
+            "diagnostics",
+            // Build 75 (NX075-04): `GET /_nx/v1/upload/{id}/status`, commits checked for missing bytes and
+            // answered from a 10-minute receipt when the answer was lost.
+            "upload-v2",
+            // Build 75 (NX075-05): a transfer started on the cable or Wi-Fi carries on over the other one
+            // from where it stopped, while this Companion keeps running (same `X-NX-Root`).
+            "resumable-switch",
+            // Build 76 (NX076-09): pairing needs Approve on this PC (`/_nx/v1/phone-key` with a pairing id,
+            // `/_nx/v1/pairing`, `/_nx/v1/pairing/revoke`). An iPhone asks to trust only a PC that offers it.
+            "pairing-v2",
+            // Build 76 (NX076-04): `/_nx/v1/bench/*` test sessions in a folder this PC owns, used with the
+            // `X-NX-Bench` header by the iPhone's Testing tab. Never the shared folder.
+            "bench-v1",
+            // Build 80 (NX080-05): `POST /_nx/v1/diagnostics/report` writes a report into the folder chosen here.
+            crate::report::FEATURE,
+        ];
         if self.thumbnails {
             features.push("thumbnail");
+        }
+        // Build 75 (NX075-07): `GET /_nx/v1/preview` makes screen-size pictures for the viewer.
+        if self.previews.is_some() {
+            features.push("preview");
         }
         if self.self_update.is_some() {
             features.push("self-update");
@@ -146,10 +315,14 @@ pub struct CompanionServer {
     addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
     slots: ConnectionSlots,
+    #[cfg(test)]
+    test_peer: Option<SocketAddr>,
 }
 
 impl CompanionServer {
     pub fn bind(bind_addr: &str, config: ServerConfig) -> io::Result<Self> {
+        #[cfg(test)]
+        let bind_addr = tests::loopback_only(bind_addr)?;
         let current = config.current_root();
         let canonical_root = fs::canonicalize(&current)?;
         if !canonical_root.is_dir() {
@@ -168,6 +341,8 @@ impl CompanionServer {
             addr,
             shutdown: Arc::new(AtomicBool::new(false)),
             slots: ConnectionSlots::new(MAX_CONNECTIONS),
+            #[cfg(test)]
+            test_peer: None,
         })
     }
 
@@ -195,10 +370,10 @@ impl CompanionServer {
             match stream_res {
                 Ok(stream) => {
                     if !self.config.lan_enabled.load(Ordering::Relaxed) {
-                        let local = stream
-                            .peer_addr()
-                            .map(|a| a.ip().is_loopback())
-                            .unwrap_or(false);
+                        let peer = stream.peer_addr();
+                        #[cfg(test)]
+                        let peer = self.test_peer.map(Ok).unwrap_or(peer);
+                        let local = peer.map(|a| a.ip().is_loopback()).unwrap_or(false);
                         if !local {
                             let _ = stream.shutdown(Shutdown::Both);
                             continue;
@@ -212,9 +387,11 @@ impl CompanionServer {
                     };
                     let config = self.config.clone();
                     let uploads = self.uploads.clone();
+                    #[cfg(test)]
+                    let test_peer = self.test_peer;
                     thread::spawn(move || {
                         let _slot = slot;
-                        let _ = handle_connection(stream, config, uploads);
+                        let _ = handle_connection(stream, config, uploads, #[cfg(test)] test_peer);
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -318,16 +495,100 @@ fn refuse_plain(mut stream: TcpStream) {
     let _ = stream.read(&mut request);
 }
 
+const MEMORY_ECHO_BYTES: usize = 256 * 1024;
+
+// Only an already disconnected write half after a completed flush is benign.
+// In particular, propagate reset (including Windows 10054), abort and write errors.
+fn finish_write(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),
+        other => other,
+    }
+}
+
+// The protocol parser may read ahead into this body or the next request.
+// Count input below BufReader and subtract its unconsumed bytes. Response
+// payload_bytes cannot tell us whether a refusal preceded a request read.
+struct HttpInput {
+    conn: Conn,
+    received: u64,
+}
+
+impl HttpInput {
+    fn reader(conn: Conn) -> BufReader<Self> {
+        BufReader::with_capacity(64 * 1024, Self { conn, received: 0 })
+    }
+
+    fn position(reader: &BufReader<Self>) -> u64 {
+        reader.get_ref().received - reader.buffer().len() as u64
+    }
+
+    fn remaining(reader: &BufReader<Self>, start: u64, length: u64) -> u64 {
+        length.saturating_sub(Self::position(reader) - start)
+    }
+}
+
+impl Read for HttpInput {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.conn.read(buf)?;
+        self.received += n as u64;
+        Ok(n)
+    }
+}
+
+fn finish_denial(reader: &mut BufReader<HttpInput>, writer: &mut Conn, length: u64) -> io::Result<()> {
+    // Preserve the OS error. A failed CI fixture should identify the exact
+    // socket operation without needing to dump headers or request contents.
+    fn checked<T>(_phase: &str, result: io::Result<T>) -> io::Result<T> {
+        #[cfg(test)]
+        if let Err(e) = &result { eprintln!("denial phase={_phase} os={:?}", e.raw_os_error()); }
+        result
+    }
+
+    checked("flush", writer.flush())?;
+    writer.finish();
+    if let Conn::Plain(socket) = writer {
+        // Flush the complete response first, but keep our write half open
+        // while setting read timeouts. With peer FIN already received, Darwin
+        // can reject setsockopt after SHUT_WR because both halves are closed.
+        let deadline = Instant::now() + Duration::from_millis(150);
+        let mut remaining = length.min(MEMORY_ECHO_BYTES as u64) as usize;
+        let buffered = remaining.min(reader.buffer().len());
+        reader.consume(buffered);
+        remaining -= buffered;
+        let mut buffer = [0u8; 4096];
+        while remaining != 0 {
+            let Some(wait) = deadline.checked_duration_since(Instant::now()) else { break };
+            if wait.is_zero() { break; }
+            checked("set_read_timeout", reader.get_ref().conn.with_socket(|s| s.set_read_timeout(Some(wait))))?;
+            let len = remaining.min(buffer.len());
+            // The buffer is empty. Read directly to avoid prefetch past the cap.
+            match reader.get_mut().read(&mut buffer[..len]) {
+                Ok(0) => break,
+                Ok(n) => remaining -= n,
+                Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => break,
+                Err(e) => return checked("read", Err(e)),
+            }
+        }
+        checked("shutdown_write", finish_write(socket.shutdown(Shutdown::Write)))?;
+    }
+    Ok(())
+}
+
 fn handle_connection(
     stream: TcpStream,
     config: Arc<ServerConfig>,
     uploads: Arc<UploadManager>,
+    #[cfg(test)] test_peer: Option<SocketAddr>,
 ) -> io::Result<()> {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(90)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(90)));
     // Requests through the reverse USB tunnel arrive from loopback; Wi-Fi requests don't.
-    let peer_ip = stream.peer_addr().map(|a| a.ip()).ok();
+    let peer = stream.peer_addr();
+    #[cfg(test)]
+    let peer = test_peer.map(Ok).unwrap_or(peer);
+    let peer_ip = peer.map(|a| a.ip()).ok();
     let from_loopback = peer_ip.map(|ip| ip.is_loopback()).unwrap_or(false);
 
     let conn = match &config.tls {
@@ -347,7 +608,7 @@ fn handle_connection(
         None => Conn::Plain(stream),
     };
     let mut writer = conn.try_clone()?;
-    let mut reader = BufReader::with_capacity(64 * 1024, conn);
+    let mut reader = HttpInput::reader(conn);
     let mut requests_served: u64 = 0;
     let mut bytes_transferred: u64 = 0;
 
@@ -383,23 +644,30 @@ fn handle_connection(
 
         requests_served = requests_served.saturating_add(1);
         let req_body_len = head.content_length().unwrap_or(0);
+        // A Transfer-Encoding body has no trustworthy fixed length to drain.
+        let fixed_len = if head.header("transfer-encoding").is_none() { req_body_len } else { 0 };
         let keep_alive = head.wants_keep_alive()
             && requests_served < MAX_KEEPALIVE_REQUESTS
             && bytes_transferred.saturating_add(req_body_len) < MAX_KEEPALIVE_BYTES;
 
-        if !is_authorized(&head, &config.auth) {
-            // Drain small unauthenticated bodies or close connection cleanly.
+        let Some(gate) = authorize(&head, &config, from_loopback) else {
+            // Answer first. Never wait for an unauthenticated upload before denying it.
             let www_auth = match &config.auth {
                 AuthMode::Token(_) => "Basic realm=\"NewExplorer Companion\", charset=\"UTF-8\"",
                 AuthMode::Basic { .. } => "Basic realm=\"NewExplorer Companion\", charset=\"UTF-8\"",
                 AuthMode::Anonymous => "",
             };
-            let extra = if www_auth.is_empty() {
+            let mut extra = if www_auth.is_empty() {
                 vec![]
             } else {
                 vec![("WWW-Authenticate", www_auth)]
             };
-            let _ = write_simple_response(
+            // B76-03: a grant this PC no longer accepts (revoked, disconnected or replaced): the iPhone
+            // asks `/_nx/v1/pairing` how it stands.
+            if presented_secrets(&head).iter().any(|g| crate::trust::clean_grant(g).is_some()) {
+                extra.push((SHARE_HEADER, "check"));
+            }
+            write_simple_response(
                 &mut writer,
                 401,
                 "Unauthorized",
@@ -407,17 +675,20 @@ fn handle_connection(
                 b"Authentication required.",
                 false,
                 &extra,
-            );
-            break;
-        }
+            )?;
+            finish_denial(&mut reader, &mut writer, fixed_len)?;
+            return Ok(());
+        };
 
         if let Some(ip) = peer_ip.filter(|_| !from_loopback) {
             config.phone_tunnels.visited(ip);
         }
 
         if head.method == "POST" && head.path == "/_nx/v1/phone-key" {
-            // "Trust this PC" (build 58): the iPhone hands this PC its key, so the dashboard can
-            // reach it without the pairing PIN. Sent with the token, over HTTPS or the USB tunnel.
+            // Build 76 (NX076-09): the iPhone asks to pair, with a new pairing id and key. The PC keeps
+            // the request as pending and shows the matching code; nothing is trusted until someone
+            // approves it in the Companion window. An iPhone that sends no pairing id (Build 58-75)
+            // is told to update, and its key is never saved.
             let _ = read_small_body(&mut reader, &head);
             let info = phone_tunnel::phone_info(
                 head.header("x-nx-phone-id"),
@@ -429,14 +700,54 @@ fn handle_connection(
                 i
             })
             .filter(|i| i.key.is_some());
-            let (code, reason, body): (u16, &str, &[u8]) = match info {
-                Some(info) => {
-                    config.phone_tunnels.remember_key(&info);
-                    (204, "No Content", b"")
-                }
-                None => (400, "Bad Request", b"The phone's id and key are needed."),
+            let pairing = crate::trust::clean_pairing_id(head.header("x-nx-pairing-id"));
+            let (code, reason, body) = match (info, pairing) {
+                (Some(info), Some(pairing)) => pairing_answer(config.phone_tunnels.offer_pairing(&pairing, &info)),
+                (Some(_), None) => (409, "Conflict", "Update NewExplorer on the iPhone to pair with this PC.".to_string()),
+                _ => (400, "Bad Request", "The phone's id, pairing and key are needed.".to_string()),
             };
-            write_simple_response(&mut writer, code, reason, "text/plain; charset=utf-8", body, keep_alive, &[])?;
+            let ctype = if body.starts_with('{') { "application/json" } else { "text/plain; charset=utf-8" };
+            write_simple_response(&mut writer, code, reason, ctype, body.as_bytes(), keep_alive, &[])?;
+            if !keep_alive {
+                break;
+            }
+            continue;
+        }
+
+        if (head.method == "GET" || head.method == "POST")
+            && (head.path == "/_nx/v1/pairing" || head.path == "/_nx/v1/pairing/revoke")
+        {
+            // Build 76 (NX076-09): the iPhone asks how its pairing stands, or revokes it. Either needs
+            // its key for that pairing as proof, so nobody else can read or end it.
+            let _ = read_small_body(&mut reader, &head);
+            let pairing = crate::trust::clean_pairing_id(head.header("x-nx-pairing-id"));
+            let key = phone_tunnel::clean_key(head.header("x-nx-phone-key"));
+            let (code, reason, body) = match (pairing, key) {
+                (Some(pairing), Some(key)) if head.path == "/_nx/v1/pairing" => {
+                    let view = config.phone_tunnels.pairing_status(&pairing, &key);
+                    // B76-03: an approved iPhone is given its own grant to the share, with its key as
+                    // proof, over HTTPS or the cable only (plain Wi-Fi is refused above).
+                    let grant = matches!(view, crate::trust::PeerView::Approved { .. })
+                        .then(|| config.phone_tunnels.share_grant(&pairing, &key))
+                        .flatten();
+                    let (code, reason, mut body) = pairing_answer(Ok(view));
+                    if let (Some(grant), Ok(mut json)) = (grant, serde_json::from_str::<serde_json::Value>(&body)) {
+                        json["share_grant"] = serde_json::Value::String(grant);
+                        body = json.to_string();
+                    }
+                    (code, reason, body)
+                }
+                (Some(pairing), Some(key)) if head.method == "POST" => {
+                    if config.phone_tunnels.phone_revoked(&pairing, &key) {
+                        (200, "OK", serde_json::json!({"state": "revoked"}).to_string())
+                    } else {
+                        // Unknown here: there is nothing left to revoke on this PC.
+                        pairing_answer(Ok(config.phone_tunnels.pairing_status(&pairing, &key)))
+                    }
+                }
+                _ => (400, "Bad Request", "{\"state\":\"invalid\"}".to_string()),
+            };
+            write_simple_response(&mut writer, code, reason, "application/json", body.as_bytes(), keep_alive, &[])?;
             if !keep_alive {
                 break;
             }
@@ -446,7 +757,7 @@ fn handle_connection(
         if head.method == "POST" && head.path == "/_nx/v1/phone-tunnel" {
             // The iPhone leaves this connection here for the dashboard ("Let my PC browse over
             // Wi-Fi"). Only over HTTPS, so its traffic can't be read on the network.
-            let is_tls = matches!(reader.get_ref(), Conn::Tls(_));
+            let is_tls = matches!(reader.get_ref().conn, Conn::Tls(_));
             let _ = read_small_body(&mut reader, &head);
             let info = phone_tunnel::phone_info(
                 head.header("x-nx-phone-id"),
@@ -457,6 +768,20 @@ fn handle_connection(
                 i.key = phone_tunnel::clean_key(head.header("x-nx-phone-key"));
                 i
             });
+            // Build 76 (NX076-09): an iPhone disconnected in the Companion window, or revoked here and
+            // not yet told, is turned away; it then asks `/_nx/v1/pairing` with its key.
+            if let Some(why) = info.as_ref().and_then(|i| config.phone_tunnels.turned_away(&i.id)) {
+                let _ = write_simple_response(
+                    &mut writer,
+                    403,
+                    "Forbidden",
+                    "text/plain; charset=utf-8",
+                    b"This PC turned the Wi-Fi link away.",
+                    false,
+                    &[("X-NX-Pairing", why)],
+                );
+                break;
+            }
             let Some(info) = info.filter(|_| (is_tls || from_loopback) && reader.buffer().is_empty()) else {
                 let _ = write_simple_response(
                     &mut writer,
@@ -472,16 +797,35 @@ fn handle_connection(
             writer.write_all(b"HTTP/1.1 200 OK\r\nX-NewExplorer-Tunnel: 1\r\nContent-Length: 0\r\n\r\n")?;
             writer.flush()?;
             drop(writer);
-            phone_tunnel::park(reader.into_inner(), &config.phone_tunnels, &info);
+            phone_tunnel::park(reader.into_inner().conn, &config.phone_tunnels, &info);
             return Ok(());
         }
 
+        // B76-03: with the shared password and the switch off, only the Companion's description is
+        // served; the share needs this iPhone's own grant (pair it first) or the switch on.
+        let described = head.method == "OPTIONS" || (head.method == "GET" && head.path == "/_nx/v1/caps");
+        if gate == Gate::PairingOnly && !described {
+            write_simple_response(
+                &mut writer,
+                403,
+                "Forbidden",
+                "text/plain; charset=utf-8",
+                b"Pair this iPhone with the PC first (Trust this PC in NewExplorer). Other WebDAV apps need \"Allow other WebDAV apps (shared password)\" on in NewExplorer Companion.",
+                false,
+                &[(SHARE_HEADER, "pair")],
+            )?;
+            finish_denial(&mut reader, &mut writer, fixed_len)?;
+            return Ok(());
+        }
+        let request_config = ServerConfig { gate, ..(*config).clone() };
+
         let started = std::time::Instant::now();
+        let body_start = HttpInput::position(&reader);
         let (cont, payload_bytes) = match dispatch_request(
             &head,
             &mut reader,
             &mut writer,
-            &config,
+            &request_config,
             &uploads,
             keep_alive,
             from_loopback,
@@ -491,23 +835,93 @@ fn handle_connection(
                 // Build 58: a transfer piece that stops partway is logged, so a stall the iPhone
                 // shows as "Waiting for data…" can be matched with what the PC saw.
                 if head.method == "PUT" || head.header("range").is_some() || head.path.contains("/chunk") {
-                    crate::nxlog::log(&format!(
-                        "Transfer piece stopped after {} ms ({} {}): {e}",
-                        started.elapsed().as_millis(),
-                        head.method,
-                        if head.header("range").is_some() { "range read" } else { "upload" },
-                    ));
+                    crate::nxlog::event("piece_error", head.header("x-nx-operation").unwrap_or(""),
+                        serde_json::json!({"ms":started.elapsed().as_millis() as u64, "range":head.header("range").is_some(),"os":e.raw_os_error(),"kind":format!("{:?}",e.kind())}));
                 }
                 return Err(e);
             }
         };
+        // Early rejections can occur before dispatch reads anything (e.g.
+        // benchmark restrictions) or after a partial upload. Never drain a
+        // completed body again or parse a rejected body as the next request.
+        let remaining = HttpInput::remaining(&reader, body_start, fixed_len);
+        if remaining != 0 {
+            return finish_denial(&mut reader, &mut writer, remaining);
+        }
         bytes_transferred = bytes_transferred.saturating_add(payload_bytes);
         if !cont || !keep_alive {
             break;
         }
     }
+    // Explicit FIN before the cloned plain sockets are dropped on Windows.
+    if let Conn::Plain(socket) = &mut writer {
+        socket.flush()?;
+        finish_write(socket.shutdown(Shutdown::Write))?;
+    }
     writer.finish();
     Ok(())
+}
+
+/// Build 76 (NX076-09): what the iPhone is told about its pairing, as JSON. The code is shown only while
+/// the request waits for an answer; a key is never sent back.
+fn pairing_answer(view: Result<crate::trust::PeerView, crate::trust::TrustError>) -> (u16, &'static str, String) {
+    use crate::trust::{PeerView, TrustError};
+    match view {
+        Ok(PeerView::Pending { code }) => (200, "OK", serde_json::json!({"state": "pending", "code": code}).to_string()),
+        Ok(PeerView::Approved { paused }) => (200, "OK", serde_json::json!({"state": "approved", "paused": paused}).to_string()),
+        Ok(PeerView::Revoked) | Err(TrustError::Refused) => (403, "Forbidden", serde_json::json!({"state": "revoked"}).to_string()),
+        Ok(PeerView::Unknown) => (404, "Not Found", serde_json::json!({"state": "unknown"}).to_string()),
+        Err(TrustError::Full) => (507, "Insufficient Storage", "Too many devices are listed on the PC.".to_string()),
+        Err(_) => (500, "Internal Server Error", "The PC couldn't save this pairing.".to_string()),
+    }
+}
+
+/// Build 76 review (B76-03): the secrets a request presents: a bearer token, a Basic password or
+/// `X-NewExplorer-Token`.
+fn presented_secrets(head: &HttpRequestHead) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(auth) = head.header("authorization") {
+        if let Some(bearer) = strip_prefix_ignore_ascii_case(auth.trim(), "bearer ") {
+            out.push(bearer.trim().to_string());
+        }
+        if let Some(b64) = strip_prefix_ignore_ascii_case(auth.trim(), "basic ") {
+            if let Some(pair) = base64_decode(b64.trim()).and_then(|d| String::from_utf8(d).ok()) {
+                if let Some((_user, pass)) = pair.split_once(':') {
+                    out.push(pass.to_string());
+                }
+            }
+        }
+    }
+    if let Some(hdr) = head.header("x-newexplorer-token") {
+        out.push(hdr.trim().to_string());
+    }
+    out
+}
+
+/// Build 76 review (B76-03): what this request may reach, or None (401). An iPhone's own grant opens
+/// the share while its pairing is approved and connected; the cable session's grant only over the
+/// cable; the shared password only pairing, unless "Allow other WebDAV apps (shared password)" is on.
+fn authorize(head: &HttpRequestHead, config: &ServerConfig, from_loopback: bool) -> Option<Gate> {
+    match &config.auth {
+        AuthMode::Anonymous => Some(Gate::Open),
+        AuthMode::Basic { .. } => is_authorized(head, &config.auth).then_some(Gate::Open),
+        AuthMode::Token(expected) => {
+            let given = presented_secrets(head);
+            for g in &given {
+                if let Some(owner) = config.phone_tunnels.grant_owner(g) {
+                    return Some(Gate::Grant { pairing_id: owner.pairing_id, grant: g.clone() });
+                }
+            }
+            if from_loopback {
+                if let Some(g) = given.iter().find(|g| config.phone_tunnels.usb_session_live(g)) {
+                    return Some(Gate::UsbSession(g.clone()));
+                }
+            }
+            given.iter().any(|g| token_matches(g, expected)).then(|| {
+                if config.shared_password.load(Ordering::Relaxed) { Gate::Shared } else { Gate::PairingOnly }
+            })
+        }
+    }
 }
 
 fn is_authorized(head: &HttpRequestHead, mode: &AuthMode) -> bool {
@@ -582,16 +996,102 @@ fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
     }
 }
 
+// A new shared path or engine process requires a fresh session (`resource_stamp` in fs_ops).
+
+/// Sent with 409/412 so the app can tell a refusal from other errors without reading the text.
+const REFUSAL_HEADER: &str = "X-NX-Refusal";
+
+thread_local! {
+    /// Build 79 (NX079-03): the operation id of the request this thread is answering, so a refusal is logged
+    /// with the copy it belongs to.
+    static OPERATION: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Build 76 (NX076-04): what a request with `X-NX-Bench` may do: list, read, write and remove inside
+/// the test's folder, the way the copy engines do. Settings, pairing, updates and the test endpoints
+/// themselves are refused.
+fn bench_request_allowed(head: &HttpRequestHead) -> bool {
+    let Some(sub) = head.path.strip_prefix("/_nx/v1/") else {
+        return match head.method.as_str() {
+            "OPTIONS" | "PROPFIND" | "GET" | "HEAD" | "PUT" | "MKCOL" | "DELETE" => true,
+            "MOVE" => bench_rename_allowed(head),
+            _ => false,
+        };
+    };
+    matches!(sub, "caps" | "list" | "stat" | "transfer/status") || sub.starts_with("upload/")
+}
+
+/// Build 79 (NX079-08): the iPhone sends a small file under a hidden name (`.NX-put-…`) and then gives it its
+/// own name. Only that rename belongs to a test: in the same folder, to a name that isn't hidden, never over
+/// another file.
+fn bench_rename_allowed(head: &HttpRequestHead) -> bool {
+    let (Ok(from), Some(to)) = (normalize_logical_path(&head.path), head.header("destination").map(extract_destination_path)) else {
+        return false;
+    };
+    let (Some((from_folder, from_name)), Some((to_folder, to_name))) = (from.rsplit_once('/'), to.rsplit_once('/')) else {
+        return false;
+    };
+    from_name.starts_with(".NX-put-") && from_folder == to_folder && !to_name.is_empty() && !to_name.starts_with(".NX-")
+        && head.header("overwrite").is_some_and(|v| v.trim().eq_ignore_ascii_case("F"))
+}
+
 /// Returns `Ok((can_keep_alive, payload_bytes))` for keep-alive rotation accounting.
 fn dispatch_request(
     head: &HttpRequestHead,
-    reader: &mut BufReader<Conn>,
+    reader: &mut BufReader<HttpInput>,
     writer: &mut Conn,
     config: &ServerConfig,
     uploads: &UploadManager,
     keep_alive: bool,
     from_loopback: bool,
 ) -> io::Result<(bool, u64)> {
+    OPERATION.with(|o| *o.borrow_mut() = head.header("x-nx-operation").unwrap_or("").to_string());
+    let snapshot;
+    let config = if let Some(session) = head.header("x-nx-bench") {
+        // Build 76 (NX076-04): a test request is served from that test's own folder, only for the
+        // iPhone that holds this share (its X-NX-Root must be this share's) and never for settings.
+        let root = config.current_root();
+        if head.header("x-nx-root") != Some(resource_stamp(&root,None).as_str()) {
+            write_simple_response(writer,409,"Conflict","text/plain",b"Shared folder changed. Reconnect to the PC.",false,&[(REFUSAL_HEADER,"root-changed")])?;
+            return Ok((false,0));
+        }
+        if !bench_request_allowed(head) {
+            crate::nxlog::event("test_refused",head.header("x-nx-operation").unwrap_or(""),serde_json::json!({"status":403,"reason":"not_part_of_a_test"}));
+            write_simple_response(writer,403,"Forbidden","text/plain",b"Not part of a test.",false,&[])?;
+            return Ok((false,0));
+        }
+        // Build 79 (NX079-08): only the iPhone that opened the test, and only its own folder there now.
+        let sessions = crate::bench::sessions();
+        let Some(dir) = Some(session).filter(|s| sessions.belongs(s, &config.gate.bench_owner())).and_then(|s| sessions.root(s)) else {
+            crate::nxlog::event("test_refused",head.header("x-nx-operation").unwrap_or(""),serde_json::json!({"status":404,"reason":"test_not_open"}));
+            write_simple_response(writer,404,"Not Found","text/plain",b"This test isn't open on the PC.",false,&[(REFUSAL_HEADER,"bench-closed")])?;
+            return Ok((false,0));
+        };
+        // Build 79 (NX079-08): an upload in pieces is this test's own, or out of its reach.
+        let upload = head.path.strip_prefix("/_nx/v1/upload/").and_then(|rest| rest.split('/').next()).filter(|id| *id != "init");
+        if upload.is_some_and(|id| !sessions.owns_upload(session, id)) {
+            write_simple_response(writer,404,"Not Found","text/plain",b"No such upload here.",false,&[])?;
+            return Ok((false,0));
+        }
+        if head.method == "PUT" && !head.path.starts_with("/_nx/") {
+            let fits = head.content_length().is_some_and(|n| crate::bench::sessions().reserve(session, n));
+            if !fits {
+                write_simple_response(writer,507,"Insufficient Storage","text/plain",b"The test is larger than it said.",false,&[])?;
+                return Ok((false,0));
+            }
+        }
+        snapshot = ServerConfig { root: Arc::new(RwLock::new(dir)), ..config.clone() };
+        &snapshot
+    } else if let Some(pinned) = head.header("x-nx-root") {
+        let root = config.current_root();
+        if pinned != resource_stamp(&root,None) {
+            crate::nxlog::event("root_changed",head.header("x-nx-operation").unwrap_or(""),serde_json::json!({}));
+            write_simple_response(writer,409,"Conflict","text/plain",b"Shared folder changed. Reconnect to the PC.",false,&[(REFUSAL_HEADER,"root-changed")])?;
+            return Ok((false,0));
+        }
+        snapshot = ServerConfig { root: Arc::new(RwLock::new(root)), ..config.clone() };
+        &snapshot
+    } else { config };
     // Fast Companion extensions under `/_nx/v1/`
     if head.path.starts_with("/_nx/v1/") {
         if !config.fast_extensions {
@@ -612,6 +1112,8 @@ fn dispatch_request(
     match head.method.as_str() {
         "OPTIONS" => {
             let _ = read_small_body(reader, head);
+            let root_stamp = resource_stamp(&config.current_root(),None);
+            let root_id = stable_root_id(&config.current_root());
             let capabilities = config.feature_list().join(",");
             let mut extra: Vec<(&str, &str)> = vec![
                 ("DAV", "1, 2"),
@@ -624,8 +1126,14 @@ fn dispatch_request(
             ];
             if config.fast_extensions {
                 extra.push(("X-NewExplorer-Companion", "1"));
+                extra.push(("X-NX-Root", root_stamp.as_str()));
                 extra.push(("X-NewExplorer-Version", COMPANION_VERSION));
                 extra.push(("X-NewExplorer-Capabilities", capabilities.as_str()));
+                // Build 75 (NX075-03): stable ids beside the per-process X-NX-Root stamp.
+                if !config.peer_id.is_empty() {
+                    extra.push(("X-NX-Peer-Id", config.peer_id.as_str()));
+                }
+                extra.push(("X-NX-Root-Id", root_id.as_str()));
             }
             write_simple_response(writer, 200, "OK", "text/plain", b"", keep_alive, &extra)?;
             Ok((keep_alive, 0))
@@ -658,6 +1166,14 @@ fn dispatch_request(
         }
         "DELETE" => {
             let _ = read_small_body(reader, head);
+            if let Some(expected) = head.header("x-nx-revision") {
+                let current = resolve_jailed_path(&config.current_root(),&head.path).ok()
+                    .and_then(|(_,p)|fs::symlink_metadata(&p).ok().map(|m|resource_stamp(&p,Some(&m))));
+                if current.as_deref() != Some(expected) {
+                    write_simple_response(writer,412,"Precondition Failed","text/plain",b"Source changed. Original kept.",false,&[])?;
+                    return Ok((false,0));
+                }
+            }
             match remove_item(&config.current_root(), &head.path) {
                 Ok(()) => write_simple_response(
                     writer,
@@ -691,8 +1207,22 @@ fn dispatch_request(
                 .header("overwrite")
                 .map(|v| !v.trim().eq_ignore_ascii_case("F"))
                 .unwrap_or(true);
+            // A present but malformed revision is an error, never treated as absent.
+            let dest_revision = head.header("x-nx-dest-revision").map(str::trim);
+            if dest_revision.is_some_and(|v| head.method != "MOVE" || !is_revision(v)) {
+                write_simple_response(
+                    writer,
+                    400,
+                    "Bad Request",
+                    "text/plain; charset=utf-8",
+                    b"Invalid X-NX-Dest-Revision.",
+                    keep_alive,
+                    &[],
+                )?;
+                return Ok((keep_alive, 0));
+            }
             let res = if head.method == "MOVE" {
-                move_item(&config.current_root(), &head.path, &dest_path, overwrite)
+                move_item_expecting(&config.current_root(), &head.path, &dest_path, overwrite, dest_revision)
             } else {
                 copy_item(&config.current_root(), &head.path, &dest_path, overwrite)
             };
@@ -724,9 +1254,85 @@ fn dispatch_request(
     }
 }
 
+/// Build 76 (NX076-04): the iPhone's test sessions on this PC.
+/// `POST bench/open` `{"direction":"receive","workload":ID}` (this PC writes that payload for the
+/// iPhone to download) or `{"direction":"send","bytes":N}` (an empty folder the iPhone uploads up to N
+/// bytes into); `GET bench/{id}` its state (and the payload's manifest once ready);
+/// `GET bench/{id}/manifest?folder=` the files there now; `POST bench/{id}/clear`; `DELETE bench/{id}`.
+/// Answers never hold a path.
+/// Build 79 (NX079-08): `owner` is who asks; a test answers only the one that opened it. Clearing or closing
+/// a test ends its uploads first, and closing says whether its folder is gone (`cleaned`).
+fn handle_bench(method: &str, sub: &str, query: &HashMap<String, String>, body: &[u8], owner: &str, uploads: &UploadManager) -> (u16, String) {
+    use crate::bench::{self, Sessions};
+    let sessions = bench::sessions();
+    let err = |code: u16, why: &str| (code, serde_json::json!({ "error": why }).to_string());
+    let rest = sub.strip_prefix("bench").unwrap_or("").trim_start_matches('/');
+    if method == "POST" && rest == "open" {
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else { return err(400, "Invalid JSON body.") };
+        let opened = match v["direction"].as_str() {
+            Some("receive") => match v["workload"].as_str().and_then(bench::spec) {
+                Some(spec) => sessions.open_for(owner, Some(spec), 0),
+                None => return err(400, "Unknown workload."),
+            },
+            Some("send") => match v["bytes"].as_u64() {
+                Some(n) => sessions.open_for(owner, None, n),
+                None => return err(400, "Missing bytes."),
+            },
+            _ => return err(400, "Unknown direction."),
+        };
+        return match opened {
+            Ok((id, state)) => {
+                let mut out = Sessions::state_json(&state);
+                out["id"] = serde_json::json!(id);
+                (201, out.to_string())
+            }
+            Err(why) => err(409, &why),
+        };
+    }
+    let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
+    if !bench::valid_id(id) || !sessions.belongs(id, owner) {
+        return err(404, "This test isn't open on the PC.");
+    }
+    let end_uploads = || for upload in sessions.uploads(id) { uploads.abort_upload(&upload); };
+    match (method, action) {
+        ("POST", "storage") if sessions.root(id).is_some() => {
+            match bench::base().and_then(|base| bench::storage_probe(&base).ok()) {
+                Some(report) => (200, report.to_string()),
+                None => err(409, "Storage probe stopped or could not be verified."),
+            }
+        }
+        ("GET", "") => match sessions.state(id) {
+            Some(state) => (200, Sessions::state_json(&state).to_string()),
+            None => err(404, "This test isn't open on the PC."),
+        },
+        ("GET", "manifest") => match sessions.scan(id, query.get("folder").map(String::as_str).filter(|f| !f.is_empty())) {
+            Ok((files, staging)) => (200, serde_json::json!({ "files": bench::manifest_json(&files), "staging": staging }).to_string()),
+            Err(why) => err(409, &why),
+        },
+        ("POST", "clear") => {
+            end_uploads();
+            match sessions.clear(id) {
+                Ok(()) => (200, "{}".into()),
+                Err(why) => err(409, &why),
+            }
+        }
+        ("DELETE", "") => {
+            end_uploads();
+            match sessions.close(id) {
+                Some(cleaned) => {
+                    if !cleaned { crate::nxlog::event("test_left_behind", "", serde_json::json!({"reason":"folder_in_use"})); }
+                    (200, serde_json::json!({ "cleaned": cleaned }).to_string())
+                }
+                None => err(404, "This test isn't open on the PC."),
+            }
+        }
+        _ => err(404, "Unknown test request."),
+    }
+}
+
 fn handle_fast_api(
     head: &HttpRequestHead,
-    reader: &mut BufReader<Conn>,
+    reader: &mut BufReader<HttpInput>,
     writer: &mut Conn,
     config: &ServerConfig,
     uploads: &UploadManager,
@@ -752,10 +1358,12 @@ fn handle_fast_api(
             .collect::<Vec<_>>()
             .join(",");
         let body = format!(
-            "{{\"protocol\":1,\"version\":{},\"hostname\":{},\"root_name\":{},\"max_streams\":{},\"chunk_size\":{},\"features\":[{}]}}",
+            "{{\"protocol\":1,\"version\":{},\"hostname\":{},\"root_name\":{},\"peer_id\":{},\"root_id\":{},\"max_streams\":{},\"chunk_size\":{},\"features\":[{}]}}",
             json_escape(COMPANION_VERSION),
             json_escape(&config.hostname),
             json_escape(&config.current_root_name()),
+            if config.peer_id.is_empty() { "null".to_string() } else { json_escape(&config.peer_id) },
+            json_escape(&stable_root_id(&config.current_root())),
             config.max_streams,
             DEFAULT_UPLOAD_CHUNK_SIZE,
             features
@@ -769,6 +1377,59 @@ fn handle_fast_api(
             keep_alive,
             &[],
         )?;
+        return Ok((keep_alive, 0));
+    }
+
+    if sub == "bench" || sub.starts_with("bench/") {
+        let body = read_small_body(reader, head)?;
+        if let Some(id) = sub.strip_prefix("bench/").and_then(|part| part.strip_suffix("/memory")) {
+            if head.method == "POST" && body.len() == MEMORY_ECHO_BYTES
+                && crate::bench::sessions().belongs(id, &config.gate.bench_owner()) && crate::bench::sessions().root(id).is_some()
+                && !crate::bench::resources().1 {
+                return memory_echo(writer, &body, keep_alive);
+            }
+            write_simple_response(writer, 409, "Conflict", "text/plain", b"Probe unavailable", false, &[])?;
+            return Ok((false, 0));
+        }
+        let (code, text) = handle_bench(&head.method, sub, &head.query, &body, &config.gate.bench_owner(), uploads);
+        let reason = match code { 200 => "OK", 201 => "Created", 400 => "Bad Request", 404 => "Not Found", 409 => "Conflict", 507 => "Insufficient Storage", _ => "Error" };
+        write_simple_response(writer, code, reason, "application/json; charset=utf-8", text.as_bytes(), keep_alive, &[])?;
+        return Ok((keep_alive, 0));
+    }
+
+    // Build 80 (NX080-05): Send report from the iPhone. A trusted iPhone, the cable session and an open server may;
+    // the shared password may not. The answer has numbers only and never the folder's path.
+    if sub == "diagnostics/report" {
+        if head.method != "POST" {
+            let _ = read_small_body(reader, head);
+            write_simple_response(writer, 405, "Method Not Allowed", "application/json", b"{\"error\":\"post\"}", keep_alive, &[])?;
+            return Ok((keep_alive, 0));
+        }
+        if matches!(config.gate, Gate::Shared | Gate::PairingOnly) {
+            let _ = read_small_body(reader, head);
+            write_simple_response(writer, 403, "Forbidden", "application/json", b"{\"error\":\"not_trusted\"}", keep_alive, &[])?;
+            return Ok((keep_alive, 0));
+        }
+        let Ok(body) = read_small_body(reader, head) else {
+            write_simple_response(writer, 413, "Payload Too Large", "application/json", b"{\"error\":\"too_large\"}", false, &[])?;
+            return Ok((false, 0));
+        };
+        let (code, answer) = crate::report::from_phone(&body, from_loopback);
+        let reason = match code { 200 => "OK", 400 => "Bad Request", 409 => "Conflict", 429 => "Too Many Requests", 507 => "Insufficient Storage", _ => "Error" };
+        write_simple_response(writer, code, reason, "application/json; charset=utf-8", answer.to_string().as_bytes(), keep_alive, &[])?;
+        return Ok((keep_alive, 0));
+    }
+
+    if head.method == "GET" && sub == "diagnostics" {
+        let _ = read_small_body(reader, head);
+        // Same records as the PC's own export: fixed stages and numbers only, no paths or names.
+        match crate::nxlog::export_text() {
+            Ok(text) => write_simple_response(writer, 200, "OK", "application/x-ndjson; charset=utf-8",
+                text.as_bytes(), keep_alive, &[])?,
+            Err(_) => write_simple_response(writer, 503, "Service Unavailable", "application/json",
+                b"{\"error\":\"diagnostics unavailable\"}", keep_alive, &[])?,
+        }
+        crate::nxlog::event("diagnostics_sent", "", serde_json::json!({}));
         return Ok((keep_alive, 0));
     }
 
@@ -937,6 +1598,11 @@ fn handle_fast_api(
         return handle_thumbnail(head, writer, config, keep_alive);
     }
 
+    if head.method == "GET" && sub == "preview" {
+        let _ = read_small_body(reader, head);
+        return handle_preview(head, writer, config, keep_alive);
+    }
+
     if head.method == "POST" && sub == "companion/update" {
         return handle_companion_update(head, reader, writer, config, from_loopback);
     }
@@ -984,8 +1650,34 @@ fn handle_fast_api(
             }
         };
         let overwrite = matches!(obj.get("overwrite"), Some(JsonVal::Bool(true)));
-        match uploads.init_upload(&config.current_root(), path, size, overwrite) {
+        // A present but malformed revision is an error, never treated as absent.
+        let revision = match obj.get("revision") {
+            None => None,
+            Some(JsonVal::Str(v)) if is_revision(v.trim()) => Some(v.trim()),
+            Some(_) => {
+                write_simple_response(
+                    writer,
+                    400,
+                    "Bad Request",
+                    "text/plain; charset=utf-8",
+                    b"Invalid revision.",
+                    keep_alive,
+                    &[],
+                )?;
+                return Ok((keep_alive, 0));
+            }
+        };
+        if let Some(session) = head.header("x-nx-bench") {
+            if overwrite || !crate::bench::sessions().reserve(session, size) {
+                write_simple_response(writer, 507, "Insufficient Storage", "text/plain; charset=utf-8",
+                    b"The test is larger than it said.", keep_alive, &[])?;
+                return Ok((keep_alive, 0));
+            }
+        }
+        crate::nxlog::event("upload_init",head.header("x-nx-operation").unwrap_or(""),serde_json::json!({"expected":size,"overwrite":overwrite,"pinned":revision.is_some()}));
+        match uploads.init_upload_expecting(&config.current_root(), path, size, overwrite, revision) {
             Ok(id) => {
+                if let Some(session) = head.header("x-nx-bench") { crate::bench::sessions().note_upload(session, &id); }
                 let json = format!(
                     "{{\"id\":{},\"chunk_size\":{},\"max_streams\":{}}}",
                     json_escape(&id),
@@ -1008,6 +1700,21 @@ fn handle_fast_api(
     }
 
     if let Some(rest) = sub.strip_prefix("upload/") {
+        // Build 75 (NX075-04): what this Companion has of an upload, so a sender that lost its route or
+        // the commit's answer sends only what is missing, or learns that the file is already published.
+        if head.method == "GET" && rest.ends_with("/status") {
+            let _ = read_small_body(reader, head);
+            let id = &rest[..rest.len() - "/status".len()];
+            match uploads.upload_status(id) {
+                Some(status) => {
+                    let body = status.to_json().to_string();
+                    write_simple_response(writer, 200, "OK", "application/json; charset=utf-8", body.as_bytes(), keep_alive, &[])?;
+                }
+                None => write_simple_response(writer, 404, "Not Found", "text/plain; charset=utf-8",
+                                              b"No such upload here.", keep_alive, &[])?,
+            }
+            return Ok((keep_alive, 0));
+        }
         if head.method == "POST" && rest.ends_with("/commit") {
             let id = &rest[..rest.len() - "/commit".len()];
             let body = read_small_body(reader, head)?;
@@ -1016,7 +1723,14 @@ fn handle_fast_api(
                 Some(JsonVal::Str(s)) => Some(s.clone()),
                 _ => None,
             });
-            match uploads.commit_upload(id, want_sha.as_deref()) {
+            let op = head.header("x-nx-operation").unwrap_or("");
+            let timer=std::time::Instant::now();
+            crate::nxlog::event("commit_hash",op,serde_json::json!({}));
+            // B76-03: published only while the sender's access still holds.
+            let result=uploads.commit_upload_if(id, want_sha.as_deref(), &|| config.access_live());
+            crate::nxlog::event(if result.is_ok() {"committed"} else {"commit_failed"},op,
+                serde_json::json!({"ms":timer.elapsed().as_millis() as u64,"bytes":result.as_ref().ok().map(|r|r.0)}));
+            match result {
                 Ok((size, sha256)) => {
                     let json = format!(
                         "{{\"ok\":true,\"size\":{},\"sha256\":{}}}",
@@ -1094,7 +1808,12 @@ fn handle_fast_api(
 
         if head.method == "DELETE" && !rest.contains('/') {
             let _ = read_small_body(reader, head);
-            let _ = uploads.abort_upload(rest);
+            let cancelled = uploads.abort_upload(rest);
+            crate::nxlog::event(if cancelled {"abort_acknowledged"} else {"abort_unknown"},head.header("x-nx-operation").unwrap_or(""),serde_json::json!({}));
+            if !cancelled {
+                write_simple_response(writer,409,"Conflict","text/plain",b"Upload no longer active. Check the destination.",keep_alive,&[])?;
+                return Ok((keep_alive,0));
+            }
             write_simple_response(
                 writer,
                 204,
@@ -1108,6 +1827,9 @@ fn handle_fast_api(
         }
     }
 
+    // No handler consumed this body. A bodyless miss can still be reused.
+    let keep_alive = keep_alive && head.content_length().unwrap_or(0) == 0
+        && head.header("transfer-encoding").is_none();
     write_simple_response(
         writer,
         404,
@@ -1195,12 +1917,73 @@ fn handle_thumbnail(
     }
 }
 
+/// Build 75 (NX075-07): `GET /_nx/v1/preview?path=…&max=2048`: a picture for the iPhone viewer whose longer
+/// edge is at most `max` (256 to 2048), as JPEG, so a 48 MP photo shows without sending all of it. The file is
+/// only read. 404 means none can be made, and the iPhone then downloads the original as before.
+fn handle_preview(
+    head: &HttpRequestHead,
+    writer: &mut Conn,
+    config: &ServerConfig,
+    keep_alive: bool,
+) -> io::Result<(bool, u64)> {
+    let not_found = |writer: &mut Conn, msg: &str| {
+        write_simple_response(writer, 404, "Not Found", "text/plain; charset=utf-8", msg.as_bytes(), keep_alive, &[])
+    };
+    let target = head.query.get("path").map(|s| s.as_str()).unwrap_or("/");
+    let px = thumbs::clamp_preview_px(head.query.get("max").and_then(|v| v.parse::<u32>().ok()));
+    // The path is checked first, so a path outside the shared folder is refused the same way everywhere.
+    let full = match resolve_jailed_path(&config.current_root(), target) {
+        Ok((_, full)) => full,
+        Err(e) => {
+            write_fs_error(writer, e, keep_alive)?;
+            return Ok((keep_alive, 0));
+        }
+    };
+    let meta = match fs::symlink_metadata(&full) {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => {
+            not_found(writer, "Only files have previews.")?;
+            return Ok((keep_alive, 0));
+        }
+        Err(e) => {
+            write_fs_error(writer, FsError::from(e), keep_alive)?;
+            return Ok((keep_alive, 0));
+        }
+    };
+    let Some(cache) = config.previews.as_ref() else {
+        not_found(writer, "Previews aren't available on this computer.")?;
+        return Ok((keep_alive, 0));
+    };
+    match cache.get_or_render(&full, &meta, px) {
+        Ok(jpeg) => {
+            write_simple_response(
+                writer,
+                200,
+                "OK",
+                "image/jpeg",
+                &jpeg,
+                keep_alive,
+                &[("Cache-Control", "private, max-age=3600"), ("X-NX-Preview-Max", &px.to_string())],
+            )?;
+            Ok((keep_alive, jpeg.len() as u64))
+        }
+        Err(ThumbError::Failed(msg)) => {
+            write_simple_response(writer, 500, "Internal Server Error", "text/plain; charset=utf-8", msg.as_bytes(), keep_alive, &[])?;
+            Ok((keep_alive, 0))
+        }
+        Err(other) => {
+            not_found(writer, &other.to_string())?;
+            Ok((keep_alive, 0))
+        }
+    }
+}
+
 /// `POST /_nx/v1/companion/update`: replace this Companion with a newer build sent by NewExplorer
 /// over the USB cable. Headers: `X-Companion-Version`, `X-Content-SHA256`, `Content-Length`.
 /// Every refusal closes the connection, so an unread body is never taken as the next request.
 fn handle_companion_update(
     head: &HttpRequestHead,
-    reader: &mut BufReader<Conn>,
+    reader: &mut BufReader<HttpInput>,
     writer: &mut Conn,
     config: &ServerConfig,
     from_loopback: bool,
@@ -1217,20 +2000,13 @@ fn handle_companion_update(
         )
         .map(|_| (false, 0u64))
     };
-    // A refusal before the body is read still takes it in (bounded), so the client sees the
-    // answer instead of a reset connection.
-    let refuse_unread = |reader: &mut BufReader<Conn>, writer: &mut Conn, code: u16, reason: &str, msg: &str| {
-        if head.content_length().is_some_and(|n| n <= MAX_UPDATE_BYTES) {
-            let _ = stream_request_body(reader, head, Some(MAX_UPDATE_BYTES), |_| Ok(()));
-        }
-        refuse(writer, code, reason, msg)
-    };
+    // Reject before reading, including Expect: 100-continue. The connection
+    // loop bounds cleanup of any bytes already on their way.
     let Some(target) = config.self_update.clone() else {
-        return refuse_unread(reader, writer, 404, "Not Found", "This Companion can't be updated from the phone.");
+        return refuse(writer, 404, "Not Found", "This Companion can't be updated from the phone.");
     };
     if !from_loopback {
-        return refuse_unread(
-            reader,
+        return refuse(
             writer,
             403,
             "Forbidden",
@@ -1239,18 +2015,18 @@ fn handle_companion_update(
     }
     let version = head.header("x-companion-version").unwrap_or("").trim().to_string();
     if parse_version(&version).is_none() {
-        return refuse_unread(reader, writer, 400, "Bad Request", "Missing or invalid X-Companion-Version.");
+        return refuse(writer, 400, "Bad Request", "Missing or invalid X-Companion-Version.");
     }
     if !is_newer(&version, COMPANION_VERSION) {
         let msg = format!("This Companion is already {COMPANION_VERSION}; it only installs newer versions.");
-        return refuse_unread(reader, writer, 409, "Conflict", &msg);
+        return refuse(writer, 409, "Conflict", &msg);
     }
     let expected = head
         .header("x-content-sha256")
         .map(|v| v.trim().to_ascii_lowercase())
         .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()));
     let Some(expected) = expected else {
-        return refuse_unread(reader, writer, 400, "Bad Request", "Missing or invalid X-Content-SHA256.");
+        return refuse(writer, 400, "Bad Request", "Missing or invalid X-Content-SHA256.");
     };
     let Some(length) = head.content_length() else {
         return refuse(writer, 411, "Length Required", "Content-Length is required.");
@@ -1279,9 +2055,9 @@ fn handle_companion_update(
     }
     if target.relaunch && needs_elevation(&target) {
         // Build 57: installed in Program Files. Windows asks for administrator rights on the PC.
-        crate::nxlog::log(&format!("Update: {version} from the iPhone waits for Yes on the administrator prompt"));
+        crate::nxlog::log("Update waiting for administrator approval");
         let outcome = install_with_elevation(&target, &bytes, &version, &actual, ELEVATION_WAIT);
-        crate::nxlog::log(&format!("Update: administrator prompt answer: {outcome:?}"));
+        crate::nxlog::log("Update approval prompt closed");
         match outcome {
             Elevation::Installed => {}
             Elevation::Declined => {
@@ -1484,6 +2260,11 @@ fn handle_get_or_head(
             return Ok((keep_alive, 0));
         }
     };
+    let revision = resource_stamp(&path,Some(&file.metadata()?));
+    if head.header("x-nx-revision").is_some_and(|v| v != revision) || revision != resource_stamp(&path,Some(&meta)) {
+        write_simple_response(writer,412,"Precondition Failed","text/plain",b"File changed during transfer.",false,&[])?;
+        return Ok((false,0));
+    }
     if start > 0 {
         file.seek(SeekFrom::Start(start))?;
     }
@@ -1494,6 +2275,7 @@ fn handle_get_or_head(
         "{status_line}\r\nDate: {}\r\nLast-Modified: {modified}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: {length}\r\nConnection: {conn_hdr}\r\n",
         format_http_date(SystemTime::now())
     );
+    header_buf.push_str(&format!("X-NX-Revision: {revision}\r\n"));
     if let Some(cr) = content_range_hdr {
         header_buf.push_str(&format!("Content-Range: {cr}\r\n"));
     }
@@ -1507,7 +2289,14 @@ fn handle_get_or_head(
 
     let mut buf = vec![0u8; 256 * 1024];
     let mut remaining = length;
+    let mut pieces: u32 = 0;
     while remaining > 0 {
+        // Build 76 review (B76-03): a revocation or Disconnect ends a download in progress (every 4 MiB).
+        pieces = pieces.wrapping_add(1);
+        if pieces % 16 == 0 && !config.access_live() {
+            crate::nxlog::event("access_withdrawn", head.header("x-nx-operation").unwrap_or(""), serde_json::json!({"sent": length - remaining}));
+            return Ok((false, length.saturating_sub(remaining)));
+        }
         let to_read = (remaining as usize).min(buf.len());
         let n = file.read(&mut buf[..to_read])?;
         if n == 0 {
@@ -1522,7 +2311,7 @@ fn handle_get_or_head(
 
 fn handle_webdav_put(
     head: &HttpRequestHead,
-    reader: &mut BufReader<Conn>,
+    reader: &mut BufReader<HttpInput>,
     writer: &mut Conn,
     config: &ServerConfig,
     keep_alive: bool,
@@ -1606,7 +2395,7 @@ fn handle_webdav_put(
             hasher.update(chunk);
             file.write_all(chunk)
         })?;
-        file.flush()?;
+        file.sync_all()?;
         Ok(written)
     })();
 
@@ -1644,7 +2433,13 @@ fn handle_webdav_put(
         }
     }
 
-    if let Err(e) = replace_atomically(&staged, &target_path) {
+    // Build 76 review (B76-03): a revocation or Disconnect during the upload leaves nothing published.
+    if !config.access_live() {
+        let _ = fs::remove_file(&staged);
+        write_fs_error(writer, FsError::Forbidden(crate::fs_ops::WITHDRAWN.to_string()), false)?;
+        return Ok((false, written));
+    }
+    if let Err(e) = publish_file(&staged, &target_path, overwrite && existed) {
         let _ = fs::remove_file(&staged);
         write_fs_error(writer, e, keep_alive)?;
         return Ok((keep_alive, written));
@@ -1692,8 +2487,18 @@ fn write_fs_error(writer: &mut Conn, err: FsError, keep_alive: bool) -> io::Resu
         FsError::NotFound(_) => (404, "Not Found"),
         FsError::Conflict(_) => (409, "Conflict"),
         FsError::BadRequest(_) => (400, "Bad Request"),
+        FsError::PreconditionFailed(_) => (412, "Precondition Failed"),
+        FsError::DestinationChanged(_) => (409, "Conflict"),
         FsError::Io(_) => (500, "Internal Server Error"),
     };
+    let refusal: &[(&str, &str)] = match &err {
+        FsError::PreconditionFailed(_) | FsError::DestinationChanged(_) => &[(REFUSAL_HEADER, "destination-changed")],
+        _ => &[],
+    };
+    let os = if let FsError::Io(e)=&err {e.raw_os_error()} else {None};
+    // Build 79 (NX079-03): with the copy it belongs to and why, in fixed words.
+    let op = OPERATION.with(|o| o.borrow().clone());
+    crate::nxlog::event("filesystem_error",&op,serde_json::json!({"status":code,"os":os,"reason":err.reason()}));
     let msg = err.to_string();
     write_simple_response(
         writer,
@@ -1702,8 +2507,13 @@ fn write_fs_error(writer: &mut Conn, err: FsError, keep_alive: bool) -> io::Resu
         "text/plain; charset=utf-8",
         msg.as_bytes(),
         keep_alive,
-        &[],
+        refusal,
     )
+}
+
+fn memory_echo(writer: &mut Conn, body: &[u8], keep_alive: bool) -> io::Result<(bool, u64)> {
+    write_simple_response(writer, 200, "OK", "application/octet-stream", body, keep_alive, &[])?;
+    Ok((keep_alive, body.len() as u64))
 }
 
 fn write_simple_response(
@@ -1748,11 +2558,63 @@ mod tests {
     use super::*;
     use crate::crypto::base64_encode;
 
+    // Validate a numeric address before bind, including for tests outside this module.
+    pub(super) fn loopback_only(bind: &str) -> io::Result<SocketAddr> {
+        bind.parse::<SocketAddr>().ok().filter(|a| a.ip().is_loopback())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "tests require a loopback listener"))
+    }
+
+    #[test]
+    fn test_listener_guard_accepts_only_numeric_loopback() {
+        for bind in ["0.0.0.0:0", "[::]:0", "192.0.2.1:0", "[2001:db8::1]:0", "localhost:0"] {
+            assert!(loopback_only(bind).is_err(), "{bind}");
+        }
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            assert_eq!(loopback_only(bind).unwrap().to_string(), bind);
+        }
+    }
+
+    struct TestListener {
+        config: Arc<ServerConfig>,
+        stop: Arc<AtomicBool>,
+        addr: SocketAddr,
+        task: Option<thread::JoinHandle<io::Result<()>>>,
+    }
+
+    impl TestListener {
+        fn start(server: CompanionServer) -> Self {
+            let addr = server.local_addr();
+            let config = server.config.clone();
+            let stop = server.shutdown_handle();
+            let task = Some(thread::spawn(move || server.serve()));
+            Self { config, stop, addr, task }
+        }
+
+        // A second real loopback socket shares the root, trust state and TLS identity.
+        // Only the peer address seen by the LAN and request checks is synthetic.
+        fn wifi_peer(&self) -> Self {
+            let mut server = CompanionServer::bind("127.0.0.1:0", (*self.config).clone()).unwrap();
+            server.test_peer = Some(SocketAddr::from(([192, 0, 2, 1], 12345)));
+            Self::start(server)
+        }
+    }
+
+    impl Drop for TestListener {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            // serve blocks in accept. Wake it even after a failed assertion.
+            if TcpStream::connect_timeout(&self.addr, Duration::from_secs(1)).is_ok() {
+                let result = self.task.take().unwrap().join();
+                if !thread::panicking() { result.unwrap().unwrap(); }
+            }
+        }
+    }
+
     fn start_test_server(
         auth: AuthMode,
         fast_extensions: bool,
-    ) -> (PathBuf, SocketAddr, Arc<AtomicBool>) {
-        start_configured_server("127.0.0.1:0", auth, fast_extensions, true, None)
+    ) -> (PathBuf, SocketAddr, TestListener) {
+        start_server_with_tls(auth, fast_extensions, true, None, None)
     }
 
     #[test]
@@ -1786,6 +2648,10 @@ mod tests {
             self_update: None,
             tls: None,
             phone_tunnels: Default::default(),
+            peer_id: String::new(),
+            previews: None,
+            shared_password: Arc::new(AtomicBool::new(true)),
+            gate: Gate::Open,
         };
         let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap().with_connection_limit(1);
         let addr = server.local_addr();
@@ -1829,24 +2695,248 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    fn start_configured_server(
-        bind: &str,
-        auth: AuthMode,
-        fast_extensions: bool,
-        lan_enabled: bool,
-        self_update: Option<SelfUpdateTarget>,
-    ) -> (PathBuf, SocketAddr, Arc<AtomicBool>) {
-        start_server_with_tls(bind, auth, fast_extensions, lan_enabled, self_update, None)
+    fn b75_ask(addr: SocketAddr, request: &str) -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(request.as_bytes()).unwrap();
+        let mut text = String::new();
+        let _ = s.read_to_string(&mut text);
+        text
+    }
+
+    fn b75_header(reply: &str, name: &str) -> Option<String> {
+        reply.split("\r\n\r\n").next().unwrap_or("").lines()
+            .find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()))
+    }
+
+    fn b75_serve(root: &std::path::Path, peer_id: &str) -> (SocketAddr, Arc<AtomicBool>, Arc<RwLock<PathBuf>>) {
+        let shared = Arc::new(RwLock::new(root.to_path_buf()));
+        let cfg = ServerConfig {
+            phone_transfers: Default::default(),
+            root: shared.clone(),
+            hostname: "SAME-NAME-PC".to_string(),
+            auth: AuthMode::Anonymous,
+            fast_extensions: true,
+            max_streams: 4,
+            lan_enabled: Arc::new(AtomicBool::new(true)),
+            thumbnails: false,
+            self_update: None,
+            tls: None,
+            phone_tunnels: Default::default(),
+            peer_id: peer_id.to_string(),
+            previews: None,
+            shared_password: Arc::new(AtomicBool::new(true)),
+            gate: Gate::Open,
+        };
+        let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap();
+        let addr = server.local_addr();
+        let flag = server.shutdown_handle();
+        thread::spawn(move || { let _ = server.serve(); });
+        (addr, flag, shared)
+    }
+
+    static B75_PREVIEW_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static B75_PREVIEW_PX: AtomicUsize = AtomicUsize::new(0);
+
+    /// Stands in for the Shell: records the size asked for and answers with it and the file's bytes.
+    fn b75_fake_preview(path: &Path, px: u32) -> Result<Vec<u8>, ThumbError> {
+        B75_PREVIEW_CALLS.fetch_add(1, Ordering::SeqCst);
+        B75_PREVIEW_PX.store(px as usize, Ordering::SeqCst);
+        let content = fs::read(path).map_err(|e| ThumbError::Failed(e.to_string()))?;
+        let mut out = format!("JPEG:{px}:").into_bytes();
+        out.extend_from_slice(&content);
+        Ok(out)
+    }
+
+    /// Build 75 (NX075-07): `/_nx/v1/preview` is offered only with a cache, never asks for more than 2048 px,
+    /// keeps paths inside the shared folder, answers a second request from the cache and a changed file anew.
+    #[test]
+    fn b75_preview_endpoint_caps_size_jails_paths_and_follows_changes() {
+        let root = std::env::temp_dir().join(format!("nx-b75-preview-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("photo.jpg"), b"one").unwrap();
+        let cfg = ServerConfig {
+            phone_transfers: Default::default(),
+            root: Arc::new(RwLock::new(root.clone())),
+            hostname: "test-pc".to_string(),
+            auth: AuthMode::Anonymous,
+            fast_extensions: true,
+            max_streams: 4,
+            lan_enabled: Arc::new(AtomicBool::new(true)),
+            thumbnails: false,
+            self_update: None,
+            tls: None,
+            phone_tunnels: Default::default(),
+            peer_id: String::new(),
+            previews: Some(Arc::new(PreviewCache::new(PREVIEW_CACHE_BYTES, b75_fake_preview))),
+            shared_password: Arc::new(AtomicBool::new(true)),
+            gate: Gate::Open,
+        };
+        let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap();
+        let addr = server.local_addr();
+        let listener = TestListener::start(server);
+
+        let (_, headers, _) = raw_request(addr, "OPTIONS", "/", &[], b"");
+        assert!(headers.contains("preview"), "OPTIONS offers preview");
+        let (_, _, caps) = raw_request(addr, "GET", "/_nx/v1/caps", &[], b"");
+        assert!(String::from_utf8_lossy(&caps).contains("\"preview\""));
+
+        let (code, headers, body) = raw_request(addr, "GET", "/_nx/v1/preview?path=/photo.jpg&max=9000", &[], b"");
+        assert_eq!(code, 200);
+        assert!(headers.to_ascii_lowercase().contains("content-type: image/jpeg"));
+        assert!(headers.contains("X-NX-Preview-Max: 2048"));
+        assert_eq!(body, b"JPEG:2048:one");
+        assert_eq!(B75_PREVIEW_PX.load(Ordering::SeqCst), 2048, "never more than 2048 px");
+        let calls = B75_PREVIEW_CALLS.load(Ordering::SeqCst);
+
+        let (code, _, body) = raw_request(addr, "GET", "/_nx/v1/preview?path=/photo.jpg", &[], b"");
+        assert_eq!((code, body.as_slice()), (200, &b"JPEG:2048:one"[..]));
+        assert_eq!(B75_PREVIEW_CALLS.load(Ordering::SeqCst), calls, "the same version comes from the cache");
+
+        let (code, _, body) = raw_request(addr, "GET", "/_nx/v1/preview?path=/photo.jpg&max=10", &[], b"");
+        assert_eq!((code, body.as_slice()), (200, &b"JPEG:256:one"[..]), "a tiny size is raised to 256");
+
+        let before = B75_PREVIEW_CALLS.load(Ordering::SeqCst);
+        for bad in ["/../outside.jpg", "/sub/../../outside.jpg", "/%2e%2e/outside.jpg"] {
+            let (code, _, _) = raw_request(addr, "GET", &format!("/_nx/v1/preview?path={bad}"), &[], b"");
+            assert!(code == 403 || code == 400 || code == 404, "{bad} stays jailed (got {code})");
+        }
+        let (code, _, _) = raw_request(addr, "GET", "/_nx/v1/preview?path=/sub", &[], b"");
+        assert_eq!(code, 404, "folders have no preview");
+        let (code, _, _) = raw_request(addr, "GET", "/_nx/v1/preview?path=/missing.jpg", &[], b"");
+        assert_eq!(code, 404);
+        assert_eq!(B75_PREVIEW_CALLS.load(Ordering::SeqCst), before, "nothing outside or missing is read");
+
+        fs::write(root.join("photo.jpg"), b"two!").unwrap();
+        let (code, _, body) = raw_request(addr, "GET", "/_nx/v1/preview?path=/photo.jpg", &[], b"");
+        assert_eq!((code, body.as_slice()), (200, &b"JPEG:2048:two!"[..]), "a changed file is never answered from the cache");
+        assert_eq!(fs::read(root.join("photo.jpg")).unwrap(), b"two!", "the file itself is untouched");
+
+        drop(listener);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Build 75 (NX075-07): a Companion that can't make previews doesn't offer them and answers 404, so the
+    /// iPhone downloads the original.
+    #[test]
+    fn b75_preview_absent_without_a_cache() {
+        let (dir, addr, shutdown) = start_test_server(AuthMode::Anonymous, true);
+        fs::write(dir.join("p.jpg"), b"x").unwrap();
+        let (_, headers, _) = raw_request(addr, "OPTIONS", "/", &[], b"");
+        assert!(!headers.contains("preview"));
+        let (code, _, _) = raw_request(addr, "GET", "/_nx/v1/preview?path=/p.jpg", &[], b"");
+        assert_eq!(code, 404);
+        drop(shutdown);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    static B75_BOUND_CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn b75_fixed_preview(_: &Path, _: u32) -> Result<Vec<u8>, ThumbError> {
+        B75_BOUND_CALLS.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![7u8; 100_000])
+    }
+
+    /// Build 75 (NX075-07): the cache never holds more than its limit, drops the least recently used first,
+    /// and doesn't keep a preview larger than the whole limit.
+    #[test]
+    fn b75_preview_cache_stays_within_its_limit() {
+        let root = std::env::temp_dir().join(format!("nx-b75-lru-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(&root).unwrap();
+        let cache = PreviewCache::new(250_000, b75_fixed_preview);
+        let files: Vec<PathBuf> = (0..5).map(|i| {
+            let p = root.join(format!("{i}.jpg"));
+            fs::write(&p, [i as u8]).unwrap();
+            p
+        }).collect();
+        for f in &files {
+            let meta = fs::metadata(f).unwrap();
+            assert_eq!(cache.get_or_render(f, &meta, 2048).unwrap().len(), 100_000);
+            let (bytes, count) = cache.usage();
+            assert!(bytes <= 250_000 && count <= 2, "{bytes} bytes in {count} previews");
+        }
+        let calls = B75_BOUND_CALLS.load(Ordering::SeqCst);
+        let last = &files[4];
+        cache.get_or_render(last, &fs::metadata(last).unwrap(), 2048).unwrap();
+        assert_eq!(B75_BOUND_CALLS.load(Ordering::SeqCst), calls, "the newest is still kept");
+        let first = &files[0];
+        cache.get_or_render(first, &fs::metadata(first).unwrap(), 2048).unwrap();
+        assert_eq!(B75_BOUND_CALLS.load(Ordering::SeqCst), calls + 1, "the oldest was dropped");
+
+        let tiny = PreviewCache::new(50_000, b75_fixed_preview);
+        tiny.get_or_render(first, &fs::metadata(first).unwrap(), 2048).unwrap();
+        assert_eq!(tiny.usage(), (0, 0), "a preview larger than the limit isn't kept");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Build 75 (NX075-03): the PC's id is its certificate's SHA-256 and survives a restart; the folder's id
+    /// survives a restart and changes with the folder; both are in OPTIONS and /caps beside X-NX-Root.
+    #[test]
+    fn b75_peer_and_root_ids_are_stable_and_offered() {
+        let base = std::env::temp_dir().join(format!("nx-b75-peer-{}", generate_hex_id().unwrap()));
+        let conf = base.join("conf");
+        let folder_a = base.join("A");
+        let folder_b = base.join("B");
+        fs::create_dir_all(&folder_a).unwrap();
+        fs::create_dir_all(&folder_b).unwrap();
+
+        let tls = CompanionTls::load_or_create(&conf).unwrap();
+        let peer = crate::tls::peer_id(Some(&tls), &conf);
+        assert_eq!(peer.len(), 64);
+        assert!(peer.bytes().all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b)), "{peer}");
+        assert_eq!(peer, tls.fingerprint().replace(':', ""), "the iPhone's pin without colons");
+        let again = CompanionTls::load_or_create(&conf).unwrap();
+        assert_eq!(crate::tls::peer_id(Some(&again), &conf), peer, "same certificate after a restart");
+
+        // No HTTPS: a kept random id, the same after a restart, never the certificate's.
+        let plain = crate::tls::peer_id(None, &base.join("plain"));
+        assert_eq!(plain.len(), 64);
+        assert_eq!(crate::tls::peer_id(None, &base.join("plain")), plain);
+        assert_ne!(plain, peer);
+
+        let (addr, flag, shared) = b75_serve(&folder_a, &peer);
+        let options = b75_ask(addr, "OPTIONS / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        assert_eq!(b75_header(&options, "X-NX-Peer-Id").as_deref(), Some(peer.as_str()), "{options}");
+        let root_a = b75_header(&options, "X-NX-Root-Id").expect("root id");
+        assert_eq!(root_a.len(), 64);
+        assert!(b75_header(&options, "X-NX-Root").is_some(), "the old stamp stays");
+        let caps = b75_ask(addr, "GET /_nx/v1/caps HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        let body: serde_json::Value = serde_json::from_str(caps.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["peer_id"], peer.as_str());
+        assert_eq!(body["root_id"], root_a.as_str());
+
+        // The user picks another folder: another id.
+        *shared.write().unwrap() = folder_b.clone();
+        let options_b = b75_ask(addr, "OPTIONS / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        let root_b = b75_header(&options_b, "X-NX-Root-Id").unwrap();
+        assert_ne!(root_b, root_a);
+        flag.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+
+        // A restarted Companion on the first folder: the same ids as before.
+        let (addr2, flag2, _) = b75_serve(&folder_a, &peer);
+        let restarted = b75_ask(addr2, "OPTIONS / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        assert_eq!(b75_header(&restarted, "X-NX-Root-Id").as_deref(), Some(root_a.as_str()));
+        assert_eq!(b75_header(&restarted, "X-NX-Peer-Id").as_deref(), Some(peer.as_str()));
+        assert_eq!(stable_root_id(&folder_a.join(".").join("..").join("A")), root_a, "one folder, one id");
+        flag2.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr2);
+
+        // An older-style Companion with no id leaves the header out (the iPhone treats it as old).
+        let (addr3, flag3, _) = b75_serve(&folder_a, "");
+        let none = b75_ask(addr3, "OPTIONS / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        assert!(b75_header(&none, "X-NX-Peer-Id").is_none());
+        flag3.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr3);
+        let _ = fs::remove_dir_all(&base);
     }
 
     fn start_server_with_tls(
-        bind: &str,
         auth: AuthMode,
         fast_extensions: bool,
         lan_enabled: bool,
         self_update: Option<SelfUpdateTarget>,
         tls: Option<Arc<CompanionTls>>,
-    ) -> (PathBuf, SocketAddr, Arc<AtomicBool>) {
+    ) -> (PathBuf, SocketAddr, TestListener) {
         let dir = std::env::temp_dir().join(format!("nx-srv-{}", generate_hex_id().unwrap()));
         fs::create_dir_all(&dir).unwrap();
         let cfg = ServerConfig {
@@ -1861,22 +2951,15 @@ mod tests {
             self_update,
             tls,
             phone_tunnels: Default::default(),
+            peer_id: String::new(),
+            previews: None,
+            shared_password: Arc::new(AtomicBool::new(true)),
+            gate: Gate::Open,
         };
-        let server = CompanionServer::bind(bind, cfg).unwrap();
+        let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap();
         let addr = server.local_addr();
-        let flag = server.shutdown_handle();
-        thread::spawn(move || {
-            let _ = server.serve();
-        });
-        (dir, addr, flag)
-    }
-
-    /// This machine's non-loopback IPv4 address, when it has one.
-    fn network_ip() -> Option<std::net::IpAddr> {
-        let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-        sock.connect("192.0.2.1:80").ok()?;
-        let ip = sock.local_addr().ok()?.ip();
-        (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+        let listener = TestListener::start(server);
+        (dir, addr, listener)
     }
 
     /// Accepts only the server certificate with this SHA-256, as the iPhone app does after you trust it.
@@ -1974,6 +3057,10 @@ mod tests {
                 self_update: None,
                 tls: Some(tls),
                 phone_tunnels: tunnels.clone(),
+                peer_id: String::new(),
+                previews: None,
+                shared_password: Arc::new(AtomicBool::new(true)),
+                gate: Gate::Open,
             },
         )
         .unwrap();
@@ -2094,9 +3181,8 @@ mod tests {
         let tls_dir = std::env::temp_dir().join(format!("nx-tls-{}", generate_hex_id().unwrap()));
         let tls = Arc::new(CompanionTls::load_or_create(&tls_dir).unwrap());
         let fingerprint = tls.fingerprint().to_string();
-        let (dir, addr, shutdown) =
-            start_server_with_tls("0.0.0.0:0", AuthMode::Token("TLS".to_string()), true, true, None, Some(tls));
-        let local = SocketAddr::from(([127, 0, 0, 1], addr.port()));
+        let (dir, local, shutdown) =
+            start_server_with_tls(AuthMode::Token("TLS".to_string()), true, true, None, Some(tls));
         let request = b"OPTIONS / HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer TLS\r\nConnection: close\r\n\r\n";
         // The USB tunnel arrives on loopback in plain HTTP.
         let (code, headers, _) = raw_request(local, "OPTIONS", "/", &[("Authorization", "Bearer TLS")], b"");
@@ -2109,9 +3195,9 @@ mod tests {
         // A different certificate is not accepted by a client that trusted this one.
         assert!(tls_request(local, "00:11", request).is_err());
         // From the network, plain HTTP is told to use https and gets nothing else.
-        if let Some(ip) = network_ip() {
-            let wifi = SocketAddr::new(ip, addr.port());
-            let mut s = TcpStream::connect(wifi).unwrap();
+        {
+            let wifi = shutdown.wifi_peer();
+            let mut s = TcpStream::connect(wifi.addr).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             s.write_all(request).unwrap();
             let mut resp = Vec::new();
@@ -2120,36 +3206,39 @@ mod tests {
             assert!(resp.starts_with("HTTP/1.1 426"), "{resp}");
             assert!(resp.contains("X-NewExplorer-Companion: 1"));
             assert!(!resp.contains("DAV:"), "no WebDAV answer over plain Wi-Fi");
-            let answer = tls_request(wifi, &fingerprint, request).unwrap();
+            let answer = tls_request(wifi.addr, &fingerprint, request).unwrap();
             assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         }
-        shutdown.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(local);
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&tls_dir);
     }
 
     #[test]
     fn lan_switch_off_serves_loopback_and_closes_network_connections() {
-        let (dir, addr, shutdown) = start_configured_server(
-            "0.0.0.0:0",
+        let (dir, local, shutdown) = start_server_with_tls(
             AuthMode::Token("LAN".to_string()),
             true,
             false,
             None,
+            None,
         );
-        let local = SocketAddr::from(([127, 0, 0, 1], addr.port()));
         let (code, _, _) = raw_request(local, "OPTIONS", "/", &[("Authorization", "Bearer LAN")], b"");
         assert_eq!(code, 200, "loopback (USB tunnel) keeps working with Wi-Fi sharing off");
-        if let Some(ip) = network_ip() {
-            let mut s = TcpStream::connect(SocketAddr::new(ip, addr.port())).unwrap();
+        {
+            let wifi = shutdown.wifi_peer();
+            let mut s = TcpStream::connect(wifi.addr).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let _ = s.write_all(b"OPTIONS / HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer LAN\r\n\r\n");
             let mut resp = Vec::new();
-            let _ = s.read_to_end(&mut resp);
+            let result = s.read_to_end(&mut resp);
+            if let Err(error) = result {
+                assert!(matches!(error.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted),
+                        "expected close or reset, got {error:?}");
+            }
             assert!(resp.is_empty(), "a network peer must get no response when Wi-Fi sharing is off");
         }
-        shutdown.store(true, Ordering::SeqCst);
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2187,7 +3276,7 @@ mod tests {
             &exe,
         );
         assert_eq!(code, 404);
-        shutdown.store(true, Ordering::SeqCst);
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2199,14 +3288,13 @@ mod tests {
         fs::write(&exe_path, b"running build").unwrap();
         let target = SelfUpdateTarget { exe_path: exe_path.clone(), relaunch: false };
         let token = ("Authorization", "Bearer UPD");
-        let (dir, addr, shutdown) = start_configured_server(
-            "0.0.0.0:0",
+        let (dir, local, shutdown) = start_server_with_tls(
             AuthMode::Token("UPD".to_string()),
             true,
             true,
             Some(target.clone()),
+            None,
         );
-        let local = SocketAddr::from(([127, 0, 0, 1], addr.port()));
         let (_, headers, caps) = raw_request(local, "GET", "/_nx/v1/caps", &[token], b"");
         assert!(String::from_utf8_lossy(&caps).contains("\"self-update\""), "{headers}");
 
@@ -2252,9 +3340,10 @@ mod tests {
         assert_eq!(fs::read(&exe_path).unwrap(), b"running build", "refused updates change nothing");
 
         // Over Wi-Fi the update is refused even with the right token.
-        if let Some(ip) = network_ip() {
+        {
+            let wifi = shutdown.wifi_peer();
             let (code, _, _) = raw_request(
-                SocketAddr::new(ip, addr.port()),
+                wifi.addr,
                 "POST",
                 "/_nx/v1/companion/update",
                 &[token, ("X-Companion-Version", "99.0.0"), ("X-Content-SHA256", &newer_sha)],
@@ -2273,11 +3362,304 @@ mod tests {
         assert_eq!(fs::read(&exe_path).unwrap(), newer);
         assert_eq!(fs::read(target.old_path()).unwrap(), b"running build");
 
-        shutdown.store(true, Ordering::SeqCst);
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&work);
     }
 
+    fn framed(method: &str, response: &[u8]) -> Option<(u16, usize, usize)> {
+        let end = response.windows(4).position(|x| x == b"\r\n\r\n")? + 4;
+        let text = std::str::from_utf8(&response[..end]).ok()?;
+        let mut lines = text.lines();
+        let status = lines.next()?.split_whitespace().nth(1)?.parse::<u16>().ok()?;
+        let mut length = None;
+        for line in lines.filter(|l| !l.is_empty()) {
+            let (name, value) = line.split_once(':')?;
+            if name.eq_ignore_ascii_case("transfer-encoding") { return None; }
+            if name.eq_ignore_ascii_case("content-length") {
+                if length.is_some() { return None; }
+                length = Some(value.trim().parse::<usize>().ok()?);
+            }
+        }
+        let empty = method == "HEAD" || matches!(status, 100..=199 | 204 | 304);
+        Some((status, end, if empty { 0 } else { length? }))
+    }
+
+    #[test]
+    fn b77_denial_precedes_delayed_body_and_publishes_nothing() {
+        let (root, addr, shutdown) = start_test_server(AuthMode::Token("refuse".into()), true);
+        for method in ["PUT", "POST"] {
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            write!(client, "{method} /denied HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 4\r\nConnection: close\r\n\r\n").unwrap();
+            // A response byte is the barrier: parsing and rejection precede the body.
+            let mut first = [0; 1];
+            client.read_exact(&mut first).unwrap();
+            client.write_all(b"late").unwrap();
+            let mut reply = first.to_vec();
+            client.read_to_end(&mut reply).unwrap();
+            let (status, offset, length) = framed(method, &reply).unwrap();
+            assert_eq!((status, reply.len() - offset), (401, length));
+            assert!(!root.join("denied").exists());
+        }
+        drop(shutdown);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // Wait for the final status line before sending any body. A premature FIN
+    // can reset these writes even when the response frame arrived intact.
+    fn delayed_rejection(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str)],
+                         declared: u64, sent: usize, expected: u16) {
+        let mut client = TcpStream::connect(addr).unwrap();
+        let timeout = Some(Duration::from_secs(3));
+        client.set_read_timeout(timeout).unwrap();
+        client.set_write_timeout(timeout).unwrap();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {declared}\r\n");
+        for (k, v) in headers { req.push_str(&format!("{k}: {v}\r\n")); }
+        req.push_str("Expect: 100-continue\r\nConnection: keep-alive\r\n\r\n");
+        client.write_all(req.as_bytes()).unwrap();
+        let mut reply = vec![0; 12];
+        client.read_exact(&mut reply).expect("final rejection before body");
+        assert_eq!(reply, format!("HTTP/1.1 {expected}").as_bytes());
+        for chunk in vec![7; sent].chunks(4096) {
+            client.write_all(chunk).unwrap_or_else(|e| panic!("{expected} delayed body write: {e}"));
+        }
+        client.read_to_end(&mut reply).expect("rejection EOF");
+        let (code, offset, len) = framed(method, &reply).unwrap();
+        assert_eq!((code, reply.len() - offset), (expected, len));
+        let headers = std::str::from_utf8(&reply[..offset]).unwrap();
+        assert_eq!(header_value(headers, "Connection").as_deref(), Some("close"));
+    }
+
+    #[test]
+    fn b77_early_rejections_discard_only_inflight_bodies() {
+        let (dir, addr, shutdown) = start_test_server(AuthMode::Token("TEST".into()), true);
+        let auth = ("Authorization", "Bearer TEST");
+        let (_, headers, _) = raw_request(addr, "OPTIONS", "/", &[auth], &[]);
+        let stamp = header_value(&headers, "X-NX-Root").unwrap();
+        let root = ("X-NX-Root", stamp.as_str());
+        let (status, _, body) = raw_request(addr, "POST", "/_nx/v1/bench/open", &[auth],
+            br#"{"direction":"send","bytes":10000}"#);
+        assert_eq!(status, 201);
+        let session: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let id = session["id"].as_str().unwrap();
+        let bench = ("X-NX-Bench", id);
+        let active = [auth, bench, root];
+        let update = "/_nx/v1/companion/update";
+        let size = 262144;
+        let (code, _, message) = raw_request(addr, "POST", update, &active, b"x");
+        assert_eq!(code, 403);
+        assert_eq!(message, b"Not part of a test.");
+        delayed_rejection(addr, "POST", update, &active, 1, 1, 403);
+        delayed_rejection(addr, "POST", update, &active, size, size as usize, 403);
+        delayed_rejection(addr, "PUT", "/blocked", &[], size, 65536, 401);
+        delayed_rejection(addr, "PUT", "/blocked", &[auth, bench], size, 65536, 409);
+        delayed_rejection(addr, "PUT", "/blocked", &[auth, ("X-NX-Root", "old")], size, 1, 409);
+        delayed_rejection(addr, "PUT", "/blocked", &active, u64::MAX, size as usize, 507);
+        // Unlike an early PUT refusal, upload/init has consumed the JSON by
+        // the time it replies 507. The pipelined OPTIONS must still be intact.
+        let mut pipeline = TcpStream::connect(addr).unwrap();
+        let timeout = Some(Duration::from_secs(3));
+        pipeline.set_read_timeout(timeout).unwrap();
+        pipeline.set_write_timeout(timeout).unwrap();
+        let json = r#"{"path":"/blocked","size":20000}"#;
+        let requests = format!(concat!(
+            "POST /_nx/v1/upload/init HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer TEST\r\n",
+            "X-NX-Bench: {}\r\nX-NX-Root: {}\r\nContent-Length: {}\r\n\r\n{}",
+            "OPTIONS / HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer TEST\r\nConnection: close\r\n\r\n"
+        ), id, stamp, json.len(), json);
+        pipeline.write_all(requests.as_bytes()).unwrap();
+        let mut replies = Vec::new();
+        pipeline.read_to_end(&mut replies).unwrap();
+        let (code, start, len) = framed("POST", &replies).unwrap();
+        assert_eq!(code, 507);
+        let second = &replies[start + len..];
+        let (code, start, len) = framed("OPTIONS", second).unwrap();
+        assert_eq!((code, start + len), (200, second.len()));
+        assert!(!crate::bench::sessions().root(id).unwrap().join("blocked").exists());
+        assert_eq!(raw_request(addr, "DELETE", &format!("/_nx/v1/bench/{id}"), &[auth], &[]).0, 200);
+        delayed_rejection(addr, "PUT", "/blocked", &active, size, size as usize, 404);
+        delayed_rejection(addr, "PUT", "/missing/blocked", &[auth], size, 1, 409);
+        assert!(!dir.join("blocked").exists() && !dir.join("missing").exists());
+        drop(shutdown);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn b77_early_update_and_unknown_api_reject_before_continue() {
+        let (dir, addr, shutdown) = start_test_server(AuthMode::Token("TEST".into()), true);
+        let auth = [("Authorization", "Bearer TEST")];
+        delayed_rejection(addr, "POST", "/_nx/v1/companion/update", &auth, 1024, 1024, 404);
+        delayed_rejection(addr, "POST", "/_nx/v1/unknown", &auth, 1024, 1024, 404);
+        drop(shutdown);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn b77_denied_echo_keeps_the_complete_challenge() {
+        let (root, addr, shutdown) = start_test_server(AuthMode::Token("deny".into()), true);
+        let path = "/_nx/v1/bench/denied/memory";
+        for size in [1, 65536, 65537, 262144] {
+            let (status, headers, body) = raw_request(addr, "POST", path, &[], &vec![7; size]);
+            assert_eq!(status, 401, "size {size}");
+            assert_eq!(header_value(&headers, "Connection").as_deref(), Some("close"));
+            assert!(header_value(&headers, "WWW-Authenticate").is_some());
+            assert_eq!(body, b"Authentication required.");
+        }
+
+        // Wait for the rejection before sending the rest of a probe. A write
+        // failure here must not be mistaken for a truncated response or EOF.
+        let mut client = TcpStream::connect(addr).unwrap();
+        let timeout = Some(Duration::from_secs(3));
+        client.set_read_timeout(timeout).unwrap();
+        client.set_write_timeout(timeout).unwrap();
+        write!(client, "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 262144\r\nExpect: 100-continue\r\n\r\n").unwrap();
+        let mut first = [0; 1];
+        client.read_exact(&mut first).expect("denial before body");
+        for _ in 0..64 {
+            client.write_all(&[7; 4096]).expect("delayed probe write");
+        }
+        let mut reply = first.to_vec();
+        client.read_to_end(&mut reply).expect("clean denial EOF");
+        let (status, start, length) = framed("POST", &reply).unwrap();
+        assert_eq!((status, length), (401, reply.len() - start));
+        assert_eq!(&reply[start..], b"Authentication required.");
+        assert_eq!(raw_request(addr, "PUT", "/denied", &[], &vec![7; 262144]).0, 401);
+
+        // Partial uploads keep their write half open. Even an oversized claim
+        // must get one complete 401 and EOF without a second request.
+        for declared in [262144, u64::MAX] {
+            let mut stalled = TcpStream::connect(addr).unwrap();
+            stalled.set_read_timeout(timeout).unwrap();
+            stalled.set_write_timeout(timeout).unwrap();
+            write!(stalled, "PUT /denied HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {declared}\r\n\r\npart").unwrap();
+            let mut response = Vec::new();
+            stalled.read_to_end(&mut response).expect("partial upload denial EOF");
+            let (code, offset, len) = framed("PUT", &response).unwrap();
+            assert_eq!((code, response.len() - offset), (401, len));
+            assert_eq!(&response[offset..], b"Authentication required.");
+        }
+        drop(shutdown);
+        assert!(!root.join("denied").exists());
+        assert!(!root.join("_nx").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn b77_denial_cleanup_respects_the_declared_length_and_probe_limit() {
+        // Inspect the reader before the socket drops. A successful client write
+        // alone cannot tell whether the server discarded unread bytes at close.
+        for (declared, expected) in [(4, 4), (65536, 65536), (262144, 262144), (u64::MAX, 262144)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut writer = Conn::Plain(socket.try_clone().unwrap());
+            let mut reader = HttpInput::reader(Conn::Plain(socket));
+            let sender = thread::spawn(move || {
+                client.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+                client.write_all(&vec![7; expected]).unwrap();
+                client.write_all(b"!").unwrap();
+                client // Keep the peer alive until we check the marker.
+            });
+            // Simulate bytes buffered during header parsing.
+            assert!(!std::io::BufRead::fill_buf(&mut reader).unwrap().is_empty());
+            finish_denial(&mut reader, &mut writer, declared).unwrap();
+            let mut next = [0];
+            reader.read_exact(&mut next).unwrap();
+            let mut client = sender.join().unwrap();
+            assert_eq!(next, *b"!", "incorrect drain for length {declared}");
+            client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            assert_eq!(client.read(&mut next).unwrap(), 0, "server FIN");
+        }
+    }
+
+    #[test]
+    fn b77_denial_after_partial_read_preserves_the_next_byte() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let timeout = Some(Duration::from_secs(3));
+        client.set_write_timeout(timeout).unwrap();
+        socket.set_read_timeout(timeout).unwrap();
+        let mut writer = Conn::Plain(socket.try_clone().unwrap());
+        let mut reader = HttpInput::reader(Conn::Plain(socket));
+        client.write_all(b"PUT / HTTP/1.1\r\nContent-Length: 6\r\n\r\nabcdeF!").unwrap();
+        let head = read_request_head(&mut reader).unwrap().unwrap();
+        let start = HttpInput::position(&reader);
+        let mut prefix = [0; 3];
+        reader.read_exact(&mut prefix).unwrap();
+        assert_eq!(&prefix, b"abc");
+        let left = HttpInput::remaining(&reader, start, head.content_length().unwrap());
+        assert_eq!(left, 3);
+        finish_denial(&mut reader, &mut writer, left).unwrap();
+        assert_eq!(HttpInput::remaining(&reader, start, 6), 0);
+        let mut next = [0];
+        reader.read_exact(&mut next).unwrap();
+        assert_eq!(&next, b"!");
+    }
+
+    #[test]
+    fn b77_denial_cleanup_after_peer_fin() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut writer = Conn::Plain(socket.try_clone().unwrap());
+        let mut reader = HttpInput::reader(Conn::Plain(socket));
+        client.write_all(b"partial").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        // Observe peer FIN before cleanup, with the declared body incomplete.
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"partial");
+        writer.write_all(b"reply").unwrap();
+        finish_denial(&mut reader, &mut writer, 262144 - 7).unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, b"reply");
+    }
+
+    #[test]
+    fn b77_denial_cleanup_releases_a_stalled_sender() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        client.write_all(b"partial").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let mut writer = Conn::Plain(socket.try_clone().unwrap());
+            let mut reader = HttpInput::reader(Conn::Plain(socket));
+            finish_denial(&mut reader, &mut writer, 262144).unwrap();
+            tx.send(()).unwrap();
+        });
+        // No client FIN. The server must release the connection on its own.
+        rx.recv_timeout(Duration::from_secs(2)).expect("denial cleanup stalled");
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn b77_framing_detects_truncation_even_after_valid_headers() {
+        let short = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc";
+        let (_, offset, expected) = framed("GET", short).unwrap();
+        assert_ne!(short.len() - offset, expected);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.write_all(short).unwrap();
+        peer.shutdown(Shutdown::Write).unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        let (_, start, len) = framed("GET", &response).unwrap();
+        assert_ne!(response.len() - start, len, "clean EOF cannot complete a short body");
+        assert_eq!(framed("HEAD", short).unwrap().2, 0);
+        assert!(framed("GET", &short[..20]).is_none());
+        assert_eq!(framed("GET", b"HTTP/1.1 204 No Content\r\n\r\n").unwrap().2, 0);
+    }
+
+    #[track_caller]
     fn raw_request(
         addr: SocketAddr,
         method: &str,
@@ -2285,8 +3667,11 @@ mod tests {
         headers: &[(&str, &str)],
         body: &[u8],
     ) -> (u16, String, Vec<u8>) {
-        let mut s = TcpStream::connect(addr).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        static REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let ordinal = REQUEST.fetch_add(1, Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        let mut s = TcpStream::connect(addr).expect("raw request connect");
+        s.set_read_timeout(Some(Duration::from_secs(10))).expect("raw request read timeout");
         let mut req = format!("{method} {target} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
         for (k, v) in headers {
             req.push_str(&format!("{k}: {v}\r\n"));
@@ -2295,14 +3680,21 @@ mod tests {
             req.push_str(&format!("Content-Length: {}\r\n", body.len()));
         }
         req.push_str("\r\n");
-        s.write_all(req.as_bytes()).unwrap();
+        s.write_all(req.as_bytes()).expect("raw request header write");
         if !body.is_empty() {
-            s.write_all(body).unwrap();
+            s.write_all(body).expect("raw request body write");
         }
-        s.flush().unwrap();
+        s.flush().expect("raw request flush");
 
         let mut resp = Vec::new();
-        s.read_to_end(&mut resp).unwrap();
+        let closed = s.read_to_end(&mut resp);
+        let frame = framed(method, &resp);
+        let complete = frame.is_some_and(|(_, offset, len)| resp.len() - offset == len);
+        let route = if target.starts_with("/_nx/v1/preview") { "preview" }
+            else if target.starts_with("/_nx/") { "api" } else { "dav" };
+        assert!(closed.is_ok() && complete,
+            "B77 trace #{ordinal} {method} {route} ms={} sent={} received={} frame={frame:?} complete={complete} error={:?}",
+            started.elapsed().as_millis(), body.len(), resp.len(), closed.err().and_then(|e| e.raw_os_error()));
         let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let header_text = String::from_utf8_lossy(&resp[..split]).to_string();
         let status = header_text
@@ -2372,6 +3764,14 @@ mod tests {
         assert!(xml_str.contains("/Projects/note.txt"));
         assert!(xml_str.contains("<D:getcontentlength>36</D:getcontentlength>"));
 
+        // A changed shared folder or revision must never retarget a read or deletion.
+        assert!(hdrs.contains("X-NX-Root:"));
+        let path = "/Projects/note.txt";
+        assert_eq!(raw_request(addr,"DELETE",path,&[auth,("X-NX-Root","old")],b"").0,409);
+        assert_eq!(raw_request(addr,"DELETE",path,&[auth,("X-NX-Revision","old")],b"").0,412);
+        assert_eq!(raw_request(addr,"GET",path,&[auth,("X-NX-Revision","old"),("Range","bytes=1-2")],b"").0,412);
+        assert_eq!(fs::read(dir.join("Projects/note.txt")).unwrap(),payload);
+
         // Byte-range download
         let (code, hdrs, part) = raw_request(
             addr,
@@ -2406,8 +3806,7 @@ mod tests {
         assert_eq!(code, 204);
         assert!(!dir.join("Projects").exists());
 
-        shutdown.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(addr);
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2499,8 +3898,7 @@ mod tests {
         assert_eq!(code, 200);
         assert!(String::from_utf8_lossy(&body).contains("\"files\":2"));
 
-        shutdown.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(addr);
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2515,9 +3913,33 @@ mod tests {
         let (code, _, _) = raw_request(addr, "GET", "/_nx/v1/caps", &[], b"");
         assert_eq!(code, 404);
 
-        shutdown.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(addr);
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b77_finish_write_preserves_resets_and_echo_counts_the_payload() {
+        finish_write(Err(io::ErrorKind::NotConnected.into())).unwrap();
+        for kind in [io::ErrorKind::ConnectionReset, io::ErrorKind::ConnectionAborted, io::ErrorKind::BrokenPipe] {
+            assert_eq!(finish_write(Err(kind.into())).unwrap_err().kind(), kind);
+        }
+        assert_eq!(finish_write(Err(io::Error::from_raw_os_error(10054))).unwrap_err().raw_os_error(), Some(10054));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let receiver = std::thread::spawn(move || {
+            let mut wire = Vec::new();
+            peer.read_to_end(&mut wire).unwrap();
+            wire
+        });
+        let mut writer = Conn::Plain(listener.accept().unwrap().0);
+        let data = vec![0x6a; 262144];
+        let (keep, count) = memory_echo(&mut writer, &data, true).unwrap();
+        drop(writer);
+        let wire = receiver.join().unwrap();
+        let start = wire.windows(4).position(|p| p == b"\r\n\r\n").unwrap() + 4;
+        assert!(keep);
+        assert_eq!(count, data.len() as u64);
+        assert_eq!(&wire[start..], data.as_slice());
     }
 
     #[test]
@@ -2576,8 +3998,592 @@ mod tests {
         let mut extra = [0u8; 1];
         assert_eq!(reader.read(&mut extra).unwrap(), 0);
 
-        shutdown.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(addr);
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // NX073-02 S1-S8: Replace is checked against the destination revision the user approved.
+    fn header_value(headers: &str, name: &str) -> Option<String> {
+        headers.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+        })
+    }
+
+    fn head_revision(addr: SocketAddr, auth: (&str, &str), path: &str) -> String {
+        let (code, hdrs, _) = raw_request(addr, "HEAD", path, &[auth], b"");
+        assert_eq!(code, 200, "HEAD {path}");
+        header_value(&hdrs, "X-NX-Revision").expect("X-NX-Revision")
+    }
+
+    fn pinned_move(addr: SocketAddr, auth: (&str, &str), from: &str, to: &str, rev: &str) -> (u16, String) {
+        let dest = format!("http://{addr}{to}");
+        let (code, hdrs, _) = raw_request(addr, "MOVE", from,
+            &[auth, ("Destination", &dest), ("Overwrite", "T"), ("X-NX-Dest-Revision", rev)], b"");
+        (code, hdrs)
+    }
+
+    fn chunked_init(addr: SocketAddr, auth: (&str, &str), body: &str) -> (u16, String, String) {
+        let (code, hdrs, resp) = raw_request(addr, "POST", "/_nx/v1/upload/init", &[auth], body.as_bytes());
+        let id = parse_flat_json_object(&String::from_utf8_lossy(&resp))
+            .and_then(|m| match m.get("id") { Some(JsonVal::Str(s)) => Some(s.clone()), _ => None })
+            .unwrap_or_default();
+        (code, hdrs, id)
+    }
+
+    fn chunked_finish(addr: SocketAddr, auth: (&str, &str), id: &str, bytes: &[u8]) -> (u16, String) {
+        let (code, _, _) = raw_request(addr, "PUT", &format!("/_nx/v1/upload/{id}?offset=0"), &[auth], bytes);
+        assert_eq!(code, 200);
+        let (code, hdrs, _) = raw_request(addr, "POST", &format!("/_nx/v1/upload/{id}/commit"), &[auth], b"{}");
+        (code, hdrs)
+    }
+
+    #[test]
+    fn s1_options_advertises_dest_revision() {
+        let (dir, addr, shutdown) = start_test_server(AuthMode::Token("REV".to_string()), true);
+        let (code, hdrs, _) = raw_request(addr, "OPTIONS", "/", &[("Authorization", "Bearer REV")], b"");
+        assert_eq!(code, 200);
+        let caps = header_value(&hdrs, "X-NewExplorer-Capabilities").unwrap();
+        assert!(caps.split(',').any(|c| c.trim() == "dest-revision"), "{caps}");
+        drop(shutdown);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diagnostics_endpoint_is_advertised_and_needs_the_key() {
+        let (dir, addr, shutdown) = start_test_server(AuthMode::Token("DIAG".to_string()), true);
+        let (code, hdrs, _) = raw_request(addr, "OPTIONS", "/", &[("Authorization", "Bearer DIAG")], b"");
+        assert_eq!(code, 200);
+        let caps = header_value(&hdrs, "X-NewExplorer-Capabilities").unwrap();
+        assert!(caps.split(',').any(|c| c.trim() == "diagnostics"), "{caps}");
+        // Build 76 (NX076-09): an iPhone asks to trust only a PC that needs Approve here.
+        assert!(caps.split(',').any(|c| c.trim() == "pairing-v2"), "{caps}");
+        let (code, _, _) = raw_request(addr, "GET", "/_nx/v1/diagnostics", &[], b"");
+        assert_eq!(code, 401);
+        let (code, hdrs, body) = raw_request(addr, "GET", "/_nx/v1/diagnostics", &[("Authorization", "Bearer DIAG")], b"");
+        assert_eq!(code, 200);
+        assert!(header_value(&hdrs, "Content-Type").unwrap().starts_with("application/x-ndjson"));
+        for line in String::from_utf8(body).unwrap().lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(v["schema"], 72);
+        }
+        drop(shutdown);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s2_to_s6_pinned_move_replaces_only_the_approved_file() {
+        let (dir, addr, shutdown) = start_test_server(AuthMode::Token("REV".to_string()), true);
+        let auth = ("Authorization", "Bearer REV");
+
+        // S2: unchanged destination is replaced.
+        fs::write(dir.join("test.txt"), b"old").unwrap();
+        fs::write(dir.join(".NX-put-1"), b"new").unwrap();
+        let rev = head_revision(addr, auth, "/test.txt");
+        let (code, _) = pinned_move(addr, auth, "/.NX-put-1", "/test.txt", &rev);
+        assert_eq!(code, 204);
+        assert_eq!(fs::read(dir.join("test.txt")).unwrap(), b"new");
+
+        // S3: edited after approval: 412 with the refusal header, both copies kept.
+        let rev = head_revision(addr, auth, "/test.txt");
+        fs::write(dir.join("test.txt"), b"edited on the PC").unwrap();
+        fs::write(dir.join(".NX-put-2"), b"newer").unwrap();
+        let (code, hdrs) = pinned_move(addr, auth, "/.NX-put-2", "/test.txt", &rev);
+        assert_eq!(code, 412);
+        assert_eq!(header_value(&hdrs, "X-NX-Refusal").as_deref(), Some("destination-changed"));
+        assert_eq!(fs::read(dir.join("test.txt")).unwrap(), b"edited on the PC");
+        assert_eq!(fs::read(dir.join(".NX-put-2")).unwrap(), b"newer");
+
+        // S4: deleted after approval: 412, nothing created at the approved name.
+        let rev = head_revision(addr, auth, "/test.txt");
+        fs::remove_file(dir.join("test.txt")).unwrap();
+        let (code, hdrs) = pinned_move(addr, auth, "/.NX-put-2", "/test.txt", &rev);
+        assert_eq!(code, 412);
+        assert_eq!(header_value(&hdrs, "X-NX-Refusal").as_deref(), Some("destination-changed"));
+        assert!(!dir.join("test.txt").exists());
+
+        // S5: recreated under the same name: 412.
+        fs::write(dir.join("test.txt"), b"same").unwrap();
+        let rev = head_revision(addr, auth, "/test.txt");
+        thread::sleep(Duration::from_millis(20));
+        fs::write(dir.join("test.tmp"), b"same").unwrap();
+        fs::rename(dir.join("test.tmp"), dir.join("test.txt")).unwrap();
+        let (code, _) = pinned_move(addr, auth, "/.NX-put-2", "/test.txt", &rev);
+        assert_eq!(code, 412);
+        assert_eq!(fs::read(dir.join("test.txt")).unwrap(), b"same");
+
+        // S6: malformed revisions are refused with 400, never treated as absent.
+        let rev = head_revision(addr, auth, "/test.txt");
+        for bad in ["", "abc", "not-a-revision-not-a-revision-not-a-revision-not-a-revision-xx"] {
+            let (code, _) = pinned_move(addr, auth, "/.NX-put-2", "/test.txt", bad);
+            assert_eq!(code, 400, "{bad:?}");
+        }
+        let dest = format!("http://{addr}/copy.txt");
+        let (code, _, _) = raw_request(addr, "COPY", "/test.txt",
+            &[auth, ("Destination", &dest), ("X-NX-Dest-Revision", &rev)], b"");
+        assert_eq!(code, 400);
+        assert_eq!(fs::read(dir.join("test.txt")).unwrap(), b"same");
+        assert_eq!(fs::read(dir.join(".NX-put-2")).unwrap(), b"newer");
+
+        // Unpinned MOVE keeps its old behaviour, with no refusal header on a plain conflict.
+        let dest = format!("http://{addr}/test.txt");
+        let (code, hdrs, _) = raw_request(addr, "MOVE", "/.NX-put-2",
+            &[auth, ("Destination", &dest), ("Overwrite", "F")], b"");
+        assert_eq!(code, 409);
+        assert!(header_value(&hdrs, "X-NX-Refusal").is_none());
+        let (code, _, _) = raw_request(addr, "MOVE", "/.NX-put-2",
+            &[auth, ("Destination", &dest), ("Overwrite", "T")], b"");
+        assert_eq!(code, 204);
+        assert_eq!(fs::read(dir.join("test.txt")).unwrap(), b"newer");
+
+        drop(shutdown);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s7_pinned_chunked_upload_is_checked_at_init_and_commit() {
+        let (dir, addr, shutdown) = start_test_server(AuthMode::Token("REV".to_string()), true);
+        let auth = ("Authorization", "Bearer REV");
+
+        fs::write(dir.join("big.bin"), b"old").unwrap();
+        let rev = head_revision(addr, auth, "/big.bin");
+        let (code, _, id) = chunked_init(addr, auth,
+            &format!(r#"{{"path":"/big.bin","size":4,"overwrite":true,"revision":"{rev}"}}"#));
+        assert_eq!(code, 201);
+        assert_eq!(chunked_finish(addr, auth, &id, b"new!").0, 200);
+        assert_eq!(fs::read(dir.join("big.bin")).unwrap(), b"new!");
+
+        // Changed before init: refused before staging.
+        let rev = head_revision(addr, auth, "/big.bin");
+        fs::write(dir.join("big.bin"), b"edited").unwrap();
+        let (code, hdrs, _) = chunked_init(addr, auth,
+            &format!(r#"{{"path":"/big.bin","size":4,"overwrite":true,"revision":"{rev}"}}"#));
+        assert_eq!(code, 412);
+        assert_eq!(header_value(&hdrs, "X-NX-Refusal").as_deref(), Some("destination-changed"));
+
+        // Changed during the upload: refused at commit with the header; PC copy kept.
+        let rev = head_revision(addr, auth, "/big.bin");
+        let (code, _, id) = chunked_init(addr, auth,
+            &format!(r#"{{"path":"/big.bin","size":4,"overwrite":true,"revision":"{rev}"}}"#));
+        assert_eq!(code, 201);
+        fs::write(dir.join("big.bin"), b"edited during upload").unwrap();
+        let (code, hdrs) = chunked_finish(addr, auth, &id, b"new!");
+        assert_eq!(code, 412);
+        assert_eq!(header_value(&hdrs, "X-NX-Refusal").as_deref(), Some("destination-changed"));
+        assert_eq!(fs::read(dir.join("big.bin")).unwrap(), b"edited during upload");
+
+        // Deleted before init: refused, not created.
+        let rev = head_revision(addr, auth, "/big.bin");
+        fs::remove_file(dir.join("big.bin")).unwrap();
+        let (code, _, _) = chunked_init(addr, auth,
+            &format!(r#"{{"path":"/big.bin","size":4,"overwrite":true,"revision":"{rev}"}}"#));
+        assert_eq!(code, 412);
+        assert!(!dir.join("big.bin").exists());
+
+        // Malformed revision values: 400.
+        for bad in [r#""revision":"abc""#, r#""revision":12"#, r#""revision":true"#, r#""revision":"""#] {
+            let (code, _, _) = chunked_init(addr, auth,
+                &format!(r#"{{"path":"/big.bin","size":4,"overwrite":true,{bad}}}"#));
+            assert_eq!(code, 400, "{bad}");
+        }
+        assert!(fs::read_dir(&dir).unwrap().flatten()
+            .all(|e| !e.file_name().to_string_lossy().starts_with(".NX-up-")));
+
+        drop(shutdown);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nx073_03_pinned_init_on_a_file_that_became_a_folder_is_412_unpinned_is_409() {
+        let (dir, addr, shutdown) = start_test_server(AuthMode::Token("REV".to_string()), true);
+        let auth = ("Authorization", "Bearer REV");
+
+        // Pinned: the approved file became a folder before init. 412 with the refusal, nothing staged.
+        fs::write(dir.join("big.bin"), b"old").unwrap();
+        let rev = head_revision(addr, auth, "/big.bin");
+        fs::remove_file(dir.join("big.bin")).unwrap();
+        fs::create_dir(dir.join("big.bin")).unwrap();
+        let (code, hdrs, _) = chunked_init(addr, auth,
+            &format!(r#"{{"path":"/big.bin","size":4,"overwrite":true,"revision":"{rev}"}}"#));
+        assert_eq!(code, 412);
+        assert_eq!(header_value(&hdrs, "X-NX-Refusal").as_deref(), Some("destination-changed"));
+        assert!(dir.join("big.bin").is_dir());
+        assert!(fs::read_dir(&dir).unwrap().flatten()
+            .all(|e| !e.file_name().to_string_lossy().starts_with(".NX-up-")));
+
+        // Unpinned: the original 409 for a folder at the name, without the refusal header.
+        let (code, hdrs, _) = chunked_init(addr, auth, r#"{"path":"/big.bin","size":4,"overwrite":true}"#);
+        assert_eq!(code, 409);
+        assert_eq!(header_value(&hdrs, "X-NX-Refusal"), None);
+
+        drop(shutdown);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s8_older_requests_keep_their_status_and_gain_refusal_headers() {
+        let (dir, addr, shutdown) = start_test_server(AuthMode::Token("REV".to_string()), true);
+        let auth = ("Authorization", "Bearer REV");
+
+        // Unpinned chunked upload whose destination changes: still 409, now with the header.
+        fs::write(dir.join("big.bin"), b"old").unwrap();
+        let (code, _, id) = chunked_init(addr, auth, r#"{"path":"/big.bin","size":4,"overwrite":true}"#);
+        assert_eq!(code, 201);
+        fs::write(dir.join("big.bin"), b"edited during upload").unwrap();
+        let (code, hdrs) = chunked_finish(addr, auth, &id, b"new!");
+        assert_eq!(code, 409);
+        assert_eq!(header_value(&hdrs, "X-NX-Refusal").as_deref(), Some("destination-changed"));
+        assert_eq!(fs::read(dir.join("big.bin")).unwrap(), b"edited during upload");
+
+        // A changed shared folder is labelled separately.
+        let (code, hdrs, _) = raw_request(addr, "DELETE", "/big.bin", &[auth, ("X-NX-Root", "old")], b"");
+        assert_eq!(code, 409);
+        assert_eq!(header_value(&hdrs, "X-NX-Refusal").as_deref(), Some("root-changed"));
+
+        drop(shutdown);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Build 76 (NX076-04): a test session is a folder this PC owns. Requests with `X-NX-Bench` reach
+    /// only it, only with this share's X-NX-Root, only within the size declared, and never settings.
+    #[test]
+    fn b76_bench_sessions_are_separate_from_the_share() {
+        let (dir, addr, shutdown) = start_test_server(AuthMode::Token("BENCH".to_string()), true);
+        let auth = ("Authorization", "Bearer BENCH");
+        let bench_dir = crate::bench::base().expect("test sessions folder");
+        fs::write(dir.join("secret.txt"), b"user file").unwrap();
+
+        let (code, hdrs, _) = raw_request(addr, "OPTIONS", "/", &[auth], b"");
+        assert_eq!(code, 200);
+        let caps = header_value(&hdrs, "X-NewExplorer-Capabilities").unwrap();
+        assert!(caps.split(',').any(|c| c.trim() == "bench-v1"), "{caps}");
+        let stamp = header_value(&hdrs, "X-NX-Root").unwrap();
+
+        // Opening needs the key.
+        assert_eq!(raw_request(addr, "POST", "/_nx/v1/bench/open", &[], br#"{"direction":"send","bytes":10000}"#).0, 401);
+        let (code, _, body) = raw_request(addr, "POST", "/_nx/v1/bench/open", &[auth], br#"{"direction":"send","bytes":10000}"#);
+        assert_eq!(code, 201);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let id = v["id"].as_str().unwrap().to_string();
+        assert_eq!(v["state"], "ready");
+        assert!(!String::from_utf8_lossy(&body).contains(&*bench_dir.to_string_lossy()), "no path in answers");
+        let bench = ("X-NX-Bench", id.as_str());
+        let root = ("X-NX-Root", stamp.as_str());
+
+        // A test upload lands in the test folder, never in the share.
+        assert_eq!(raw_request(addr, "PUT", "/f0000.bin", &[auth, bench, root], &[7u8; 4000]).0, 201);
+        assert!(!dir.join("f0000.bin").exists());
+        assert!(bench_dir.join(&id).join("f0000.bin").exists());
+        // Without this share's X-NX-Root, past the size declared, or for settings: refused.
+        assert_eq!(raw_request(addr, "PUT", "/f0001.bin", &[auth, bench], &[7u8; 10]).0, 409);
+        assert_eq!(raw_request(addr, "PUT", "/f0001.bin", &[auth, bench, root], &[7u8; 7000]).0, 507);
+        assert_eq!(raw_request(addr, "POST", "/_nx/v1/upload/init", &[auth, bench, root], br#"{"path":"/f9.bin","size":7000}"#).0, 507);
+        assert_eq!(raw_request(addr, "POST", "/_nx/v1/companion/update", &[auth, bench, root], b"x").0, 403);
+        assert_eq!(raw_request(addr, "POST", "/_nx/v1/bench/open", &[auth, bench, root], b"{}").0, 403);
+        // The share's files can't be read through a test.
+        assert_eq!(raw_request(addr, "GET", "/secret.txt", &[auth, bench, root], b"").0, 404);
+
+        // NX079-08: a small file is sent under a hidden name and then renamed; no other move is a test's.
+        assert_eq!(raw_request(addr, "PUT", "/.NX-put-1", &[auth, bench, root], &[3u8; 100]).0, 201);
+        let to = |d: &'static str, o: &'static str| [auth, bench, root, ("Destination", d), ("Overwrite", o)];
+        assert_eq!(raw_request(addr, "MOVE", "/.NX-put-1", &to("http://pc/f0000.bin", "T"), b"").0, 403, "never over a file");
+        assert_eq!(raw_request(addr, "MOVE", "/.NX-put-1", &to("http://pc/d/f0003.bin", "F"), b"").0, 403, "same folder only");
+        assert_eq!(raw_request(addr, "MOVE", "/.NX-put-1", &to("http://pc/.NX-up-x", "F"), b"").0, 403, "to a visible name");
+        assert_eq!(raw_request(addr, "MOVE", "/f0000.bin", &to("http://pc/f0003.bin", "F"), b"").0, 403, "from a hidden name");
+        assert_eq!(raw_request(addr, "COPY", "/.NX-put-1", &to("http://pc/f0003.bin", "F"), b"").0, 403);
+        assert_eq!(raw_request(addr, "MOVE", "/.NX-put-1", &to("http://pc/f0000.bin", "F"), b"").0, 409, "taken");
+        assert_eq!(raw_request(addr, "MOVE", "/.NX-put-1", &to("http://pc/f0003.bin", "F"), b"").0, 201);
+        assert_eq!(fs::read(bench_dir.join(&id).join("f0003.bin")).unwrap(), [3u8; 100]);
+        assert_eq!(raw_request(addr, "DELETE", "/f0003.bin", &[auth, bench, root], b"").0, 204);
+
+        // NX079-08: folders in folders, an upload in pieces there, and reading it back (all refused by Build
+        // 78 on Windows). An upload into the share is out of a test's reach.
+        assert_eq!(raw_request(addr, "MKCOL", "/t1", &[auth, bench, root], b"").0, 201);
+        assert_eq!(raw_request(addr, "MKCOL", "/t1/d00", &[auth, bench, root], b"").0, 201);
+        let (code, _, body) = raw_request(addr, "POST", "/_nx/v1/upload/init", &[auth, bench, root], br#"{"path":"/t1/d00/a.bin","size":3}"#);
+        assert_eq!(code, 201);
+        let up = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
+        assert_eq!(raw_request(addr, "PUT", &format!("/_nx/v1/upload/{up}?offset=0"), &[auth, bench, root], b"abc").0, 200);
+        assert_eq!(raw_request(addr, "POST", &format!("/_nx/v1/upload/{up}/commit"), &[auth, bench, root], b"{}").0, 200);
+        assert_eq!(raw_request(addr, "GET", "/t1/d00/a.bin", &[auth, bench, root], b"").2, b"abc");
+        let (_, _, body) = raw_request(addr, "POST", "/_nx/v1/upload/init", &[auth, root], br#"{"path":"/mine.bin","size":3}"#);
+        let mine = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
+        assert_eq!(raw_request(addr, "PUT", &format!("/_nx/v1/upload/{mine}?offset=0"), &[auth, bench, root], b"xyz").0, 404);
+        assert_eq!(raw_request(addr, "DELETE", &format!("/_nx/v1/upload/{mine}"), &[auth, bench, root], b"").0, 404);
+        assert_eq!(raw_request(addr, "DELETE", &format!("/_nx/v1/upload/{mine}"), &[auth, root], b"").0, 204);
+        assert_eq!(raw_request(addr, "DELETE", "/t1", &[auth, bench, root], b"").0, 204);
+
+        // What the test folder holds, by relative path, length and digest.
+        let echo = format!("/_nx/v1/bench/{id}/memory");
+        let data = vec![0xab; 262144];
+        assert_eq!(raw_request(addr, "POST", &echo, &[], &data).0, 401);
+        assert_eq!(raw_request(addr, "POST", &echo, &[auth], b"short").0, 409);
+        let (code, _, returned) = raw_request(addr, "POST", &echo, &[auth], &data);
+        assert_eq!((code, returned), (200, data));
+        let (code, _, body) = raw_request(addr, "GET", &format!("/_nx/v1/bench/{id}/manifest"), &[auth], b"");
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let files = crate::bench::manifest_from_json(&v["files"]).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!((files[0].path.as_str(), files[0].len), ("f0000.bin", 4000));
+        assert_eq!(raw_request(addr, "GET", &format!("/_nx/v1/bench/{id}/manifest?folder=..%2Fx"), &[auth], b"").0, 409);
+
+        // Closing ends an upload still open, removes the folder and says so; the session is gone.
+        let (_, _, body) = raw_request(addr, "POST", "/_nx/v1/upload/init", &[auth, bench, root], br#"{"path":"/late.bin","size":3}"#);
+        let late = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
+        let (code, _, body) = raw_request(addr, "DELETE", &format!("/_nx/v1/bench/{id}"), &[auth], b"");
+        assert_eq!((code, body.as_slice()), (200, br#"{"cleaned":true}"#.as_slice()));
+        assert_eq!(raw_request(addr, "PUT", &format!("/_nx/v1/upload/{late}?offset=0"), &[auth, root], b"abc").0, 404);
+        assert_eq!(raw_request(addr, "DELETE", &format!("/_nx/v1/bench/{id}"), &[auth], b"").0, 404);
+        assert!(!bench_dir.join(&id).exists());
+        assert_eq!(raw_request(addr, "PUT", "/f0002.bin", &[auth, bench, root], &[1u8; 5]).0, 404);
+        assert_eq!(raw_request(addr, "GET", "/_nx/v1/bench/0123456789abcdef0123456789abcdef", &[auth], b"").0, 404);
+        assert_eq!(fs::read(dir.join("secret.txt")).unwrap(), b"user file");
+
+        drop(shutdown);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Build 76 review (B76-03): a server with the Wi-Fi password `LANPASS`, HTTPS, the trust store in
+    /// memory and "Allow other WebDAV apps (shared password)" as given.
+    fn start_gated_server(shared: bool) -> (PathBuf, SocketAddr, TestListener, SharedPhoneTunnels, Arc<AtomicBool>, String, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("nx-gate-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let tls_dir = std::env::temp_dir().join(format!("nx-gate-tls-{}", generate_hex_id().unwrap()));
+        let tls = Arc::new(CompanionTls::load_or_create(&tls_dir).unwrap());
+        let fingerprint = tls.fingerprint().to_string();
+        let tunnels: SharedPhoneTunnels = Default::default();
+        tunnels.use_trust_in_memory(&fingerprint);
+        let switch = Arc::new(AtomicBool::new(shared));
+        let cfg = ServerConfig {
+            phone_transfers: Default::default(),
+            root: Arc::new(RwLock::new(dir.clone())),
+            hostname: "test-pc".to_string(),
+            auth: AuthMode::Token("LANPASS".to_string()),
+            fast_extensions: true,
+            max_streams: 4,
+            lan_enabled: Arc::new(AtomicBool::new(true)),
+            thumbnails: false,
+            self_update: None,
+            tls: Some(tls),
+            phone_tunnels: tunnels.clone(),
+            peer_id: String::new(),
+            previews: None,
+            shared_password: switch.clone(),
+            gate: Gate::Open,
+        };
+        let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap();
+        let addr = server.local_addr();
+        let listener = TestListener::start(server);
+        (dir, addr, listener, tunnels, switch, fingerprint, tls_dir)
+    }
+
+    /// Pairs a phone named "iPhone" with this id and key, approves it on the PC and returns its grant.
+    fn pair_and_approve(addr: SocketAddr, tunnels: &SharedPhoneTunnels, phone_id: &str, key: &str, pairing: &str) -> String {
+        let lan = ("Authorization", "Bearer LANPASS");
+        let (code, _, _) = raw_request(addr, "POST", "/_nx/v1/phone-key", &[lan,
+            ("X-NX-Phone-Id", phone_id), ("X-NX-Phone-Name", "iPhone"), ("X-NX-Phone-Version", "2.0.76"),
+            ("X-NX-Phone-Key", key), ("X-NX-Pairing-Id", pairing)], b"");
+        assert_eq!(code, 200);
+        // Before Approve there is no grant.
+        let (_, _, body) = raw_request(addr, "GET", "/_nx/v1/pairing", &[lan, ("X-NX-Phone-Key", key), ("X-NX-Pairing-Id", pairing)], b"");
+        assert!(!String::from_utf8_lossy(&body).contains("share_grant"));
+        tunnels.change_trust("approve", pairing).unwrap();
+        let (code, _, body) = raw_request(addr, "GET", "/_nx/v1/pairing", &[lan, ("X-NX-Phone-Key", key), ("X-NX-Pairing-Id", pairing)], b"");
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let grant = v["share_grant"].as_str().expect("approved: grant given").to_string();
+        assert!(crate::trust::clean_grant(&grant).is_some());
+        // Another key for the same pairing gets nothing.
+        let other = "z".repeat(43);
+        let (_, _, body) = raw_request(addr, "GET", "/_nx/v1/pairing", &[lan, ("X-NX-Phone-Key", &other), ("X-NX-Pairing-Id", pairing)], b"");
+        assert!(!String::from_utf8_lossy(&body).contains(&grant));
+        grant
+    }
+
+    fn tls_status(addr: SocketAddr, fingerprint: &str, method: &str, path: &str, bearer: &str) -> String {
+        let req = format!("{method} {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {bearer}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let answer = tls_request(addr, fingerprint, req.as_bytes()).unwrap();
+        answer.lines().next().unwrap_or("").to_string()
+    }
+
+    /// Build 76 review (B76-03): two iPhones with the same name each get their own grant. Revoking one
+    /// ends its every way into the share, over the cable (plain loopback) and HTTPS, and nothing else;
+    /// the shared Wi-Fi password only lets an iPhone pair while "Allow other WebDAV apps" is off.
+    #[test]
+    fn b76_03_revoking_one_iphone_ends_its_share_access_only() {
+        let (dir, addr, shutdown, tunnels, switch, fp, tls_dir) = start_gated_server(false);
+        fs::write(dir.join("doc.txt"), b"hello").unwrap();
+        let grant_a = pair_and_approve(addr, &tunnels, "PHONE-A", &"a".repeat(43), "pair-a-000000000000000000000001");
+        let grant_b = pair_and_approve(addr, &tunnels, "PHONE-B", &"b".repeat(43), "pair-b-000000000000000000000001");
+        assert_ne!(grant_a, grant_b);
+        let ba = format!("Bearer {grant_a}");
+        let bb = format!("Bearer {grant_b}");
+        let a = ("Authorization", ba.as_str());
+        let b = ("Authorization", bb.as_str());
+
+        // Each grant opens the share.
+        assert_eq!(raw_request(addr, "GET", "/doc.txt", &[a], b"").0, 200);
+        assert_eq!(raw_request(addr, "PUT", "/a.txt", &[a], b"from A").0, 201);
+        assert_eq!(raw_request(addr, "MKCOL", "/folder-a", &[a], b"").0, 201);
+        assert_eq!(raw_request(addr, "GET", "/doc.txt", &[b], b"").0, 200);
+        assert!(tls_status(addr, &fp, "GET", "/doc.txt", &grant_a).contains(" 200 "));
+
+        // The shared password with the switch off: pairing and the description only.
+        let lan = ("Authorization", "Bearer LANPASS");
+        let (code, hdrs, _) = raw_request(addr, "GET", "/doc.txt", &[lan], b"");
+        assert_eq!(code, 403);
+        assert!(hdrs.contains("X-NX-Share: pair"), "{hdrs}");
+        assert_eq!(raw_request(addr, "PUT", "/x.txt", &[lan], b"x").0, 403);
+        assert_eq!(raw_request(addr, "POST", "/_nx/v1/bench/open", &[lan], br#"{"direction":"send","bytes":10000}"#).0, 403);
+        assert_eq!(raw_request(addr, "OPTIONS", "/", &[lan], b"").0, 200);
+        assert_eq!(raw_request(addr, "GET", "/_nx/v1/caps", &[lan], b"").0, 200);
+        assert!(!dir.join("x.txt").exists());
+        // Switched on in the Companion window: other WebDAV apps work with it again.
+        switch.store(true, Ordering::SeqCst);
+        assert_eq!(raw_request(addr, "GET", "/doc.txt", &[lan], b"").0, 200);
+        switch.store(false, Ordering::SeqCst);
+
+        // Revoke A on the PC.
+        tunnels.change_trust("revoke", "pair-a-000000000000000000000001").unwrap();
+        for (method, path, body) in [
+            ("GET", "/doc.txt", &b""[..]),
+            ("PUT", "/a2.txt", &b"late"[..]),
+            ("DELETE", "/a.txt", &b""[..]),
+            ("MKCOL", "/folder-a2", &b""[..]),
+            ("PROPFIND", "/", &b""[..]),
+            ("POST", "/_nx/v1/upload/init", &br#"{"path":"/u.bin","size":10}"#[..]),
+            ("POST", "/_nx/v1/bench/open", &br#"{"direction":"send","bytes":10000}"#[..]),
+        ] {
+            let (code, hdrs, _) = raw_request(addr, method, path, &[a], body);
+            assert_eq!(code, 401, "{method} {path} after revoke");
+            assert!(hdrs.contains("X-NX-Share: check"), "{hdrs}");
+            assert!(tls_status(addr, &fp, method, path, &grant_a).contains(" 401 "), "{method} {path} over HTTPS");
+        }
+        assert!(dir.join("a.txt").exists() && !dir.join("a2.txt").exists() && !dir.join("folder-a2").exists());
+        // B is untouched.
+        assert_eq!(raw_request(addr, "GET", "/doc.txt", &[b], b"").0, 200);
+        assert!(tls_status(addr, &fp, "GET", "/doc.txt", &grant_b).contains(" 200 "));
+        // A, paired again later, gets a new grant; the old one stays dead.
+        let grant_a2 = pair_and_approve(addr, &tunnels, "PHONE-A", &"c".repeat(43), "pair-a-000000000000000000000002");
+        assert_ne!(grant_a2, grant_a);
+        assert_eq!(raw_request(addr, "GET", "/doc.txt", &[a], b"").0, 401);
+        // Disconnect (pause) ends it too, Connect brings it back.
+        tunnels.change_trust("disconnect", "pair-b-000000000000000000000001").unwrap();
+        assert_eq!(raw_request(addr, "GET", "/doc.txt", &[b], b"").0, 401);
+        tunnels.change_trust("connect", "pair-b-000000000000000000000001").unwrap();
+        assert_eq!(raw_request(addr, "GET", "/doc.txt", &[b], b"").0, 200);
+
+        drop(shutdown);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&tls_dir);
+    }
+
+    /// Build 76 review (B76-03): a download that started before Revoke stops within a few MiB.
+    #[test]
+    fn b76_03_a_download_stops_when_its_iphone_is_revoked() {
+        let (dir, addr, shutdown, tunnels, _switch, _fp, tls_dir) = start_gated_server(false);
+        let size: usize = 96 * 1024 * 1024;
+        fs::write(dir.join("big.bin"), vec![5u8; size]).unwrap();
+        let grant = pair_and_approve(addr, &tunnels, "PHONE-A", &"a".repeat(43), "pair-a-000000000000000000000001");
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        s.write_all(format!("GET /big.bin HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {grant}\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+        let mut first = vec![0u8; 1024 * 1024];
+        s.read_exact(&mut first).unwrap();
+        assert!(String::from_utf8_lossy(&first[..64]).starts_with("HTTP/1.1 200"));
+        tunnels.change_trust("revoke", "pair-a-000000000000000000000001").unwrap();
+        let mut rest = Vec::new();
+        let _ = s.read_to_end(&mut rest);
+        let got = first.len() + rest.len();
+        assert!(got < size / 2, "stopped early, got {got} of {size}");
+        drop(shutdown);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&tls_dir);
+    }
+
+    /// Build 80 (NX080-05): Send report from the iPhone. A trusted iPhone and the cable session may; the shared
+    /// password, no key and a GET may not. One report at a time, one every 5 s, and the body stays small.
+    #[test]
+    fn b80_report_route_gates_and_answers() {
+        let (dir, addr, shutdown, tunnels, switch, _fp, tls_dir) = start_gated_server(true);
+        let caps = header_value(&raw_request(addr, "OPTIONS", "/", &[("Authorization", "Bearer LANPASS")], b"").1, "X-NewExplorer-Capabilities").unwrap();
+        assert!(caps.split(',').any(|c| c.trim() == "report-v1"), "{caps}");
+        let body = br#"{"kind":"nx_report_summary","schema":80,"app_version":"2.0.80"}"#;
+        let route = "/_nx/v1/diagnostics/report";
+        assert_eq!(raw_request(addr, "POST", route, &[("Authorization", "Bearer LANPASS")], body).0, 403, "the shared password may not");
+        switch.store(false, Ordering::SeqCst);
+        assert_eq!(raw_request(addr, "POST", route, &[("Authorization", "Bearer LANPASS")], body).0, 403);
+        assert_eq!(raw_request(addr, "POST", route, &[], body).0, 401);
+        let grant = pair_and_approve(addr, &tunnels, "PHONE-R", &"r".repeat(43), "pair-r-000000000000000000000001");
+        let trusted = format!("Bearer {grant}");
+        let auth = ("Authorization", trusted.as_str());
+        assert_eq!(raw_request(addr, "GET", route, &[auth], b"").0, 405);
+        // A body that is too big is refused from its length, before it is read. Only the length is sent, because the
+        // server may close the connection while a client is still writing the body (a broken pipe on macOS).
+        let too_big = (crate::protocol::MAX_SMALL_BODY_BYTES + 1).to_string();
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(format!("POST {route} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {trusted}\r\nContent-Length: {too_big}\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+        let mut answer = Vec::new();
+        let _ = s.read_to_end(&mut answer);
+        assert!(String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 413"), "{}", String::from_utf8_lossy(&answer));
+        // No folder chosen in tests: 409 no_folder, and the answer has no path.
+        let (code, _, answer) = raw_request(addr, "POST", route, &[auth], body);
+        assert_eq!(code, 409);
+        assert_eq!(String::from_utf8_lossy(&answer), r#"{"error":"no_folder"}"#);
+        // At once again: too soon. The cable session gets as far.
+        assert_eq!(raw_request(addr, "POST", route, &[auth], body).0, 429);
+        tunnels.set_usb_unlocked(Some("PHONE-C".to_string()));
+        let session = tunnels.sync_usb_session(Some("PHONE-C")).unwrap();
+        let cable = format!("Bearer {session}");
+        assert_eq!(raw_request(addr, "POST", route, &[("Authorization", cable.as_str())], body).0, 429);
+        drop(shutdown);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&tls_dir);
+    }
+
+    /// Build 76 review (B76-03): an iPhone that isn't paired reaches the share over the cable only while
+    /// the Companion window is unlocked with its PIN, and only from loopback (the cable).
+    #[test]
+    fn b76_03_cable_session_needs_the_pin_and_the_cable() {
+        let (dir, addr, shutdown, tunnels, _switch, fp, tls_dir) = start_gated_server(false);
+        fs::write(dir.join("doc.txt"), b"hello").unwrap();
+        // On the cable but the window isn't unlocked: no session.
+        assert_eq!(tunnels.sync_usb_session(Some("PHONE-C")), None);
+        tunnels.set_usb_unlocked(Some("PHONE-C".to_string()));
+        // Unlocked for another phone than the one on the cable: none either.
+        assert_eq!(tunnels.sync_usb_session(Some("PHONE-D")), None);
+        let session = tunnels.sync_usb_session(Some("PHONE-C")).expect("session while unlocked");
+        assert_eq!(tunnels.sync_usb_session(Some("PHONE-C")).as_deref(), Some(session.as_str()), "kept while true");
+        let bearer = format!("Bearer {session}");
+        assert_eq!(raw_request(addr, "GET", "/doc.txt", &[("Authorization", bearer.as_str())], b"").0, 200);
+        {
+            let wifi = shutdown.wifi_peer();
+            // The same cable grant works over local TLS but not over Wi-Fi.
+            assert!(tls_status(addr, &fp, "GET", "/doc.txt", &session).contains(" 200 "));
+            assert!(tls_status(wifi.addr, &fp, "GET", "/doc.txt", &session).contains(" 401 "));
+        }
+        // Unplugged: it ends, and plugging in again makes a new one.
+        assert_eq!(tunnels.sync_usb_session(None), None);
+        assert_eq!(raw_request(addr, "GET", "/doc.txt", &[("Authorization", bearer.as_str())], b"").0, 401);
+        let again = tunnels.sync_usb_session(Some("PHONE-C")).unwrap();
+        assert_ne!(again, session);
+        // PIN cleared: it ends at once.
+        tunnels.set_usb_unlocked(None);
+        let bearer = format!("Bearer {again}");
+        assert_eq!(raw_request(addr, "GET", "/doc.txt", &[("Authorization", bearer.as_str())], b"").0, 401);
+        // A paired iPhone uses its own grant, never a cable session.
+        let grant = pair_and_approve(addr, &tunnels, "PHONE-C", &"c".repeat(43), "pair-c-000000000000000000000001");
+        tunnels.set_usb_unlocked(Some("PHONE-C".to_string()));
+        assert_eq!(tunnels.sync_usb_session(Some("PHONE-C")), None);
+        let bearer = format!("Bearer {grant}");
+        assert_eq!(raw_request(addr, "GET", "/doc.txt", &[("Authorization", bearer.as_str())], b"").0, 200);
+        // Revoked here: no cable session for it either.
+        tunnels.change_trust("revoke", "pair-c-000000000000000000000001").unwrap();
+        assert_eq!(tunnels.sync_usb_session(Some("PHONE-C")), None);
+        drop(shutdown);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&tls_dir);
     }
 }

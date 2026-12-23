@@ -1,0 +1,302 @@
+import Foundation
+
+// Build 75 (NX075-05): a transfer between this iPhone and a PC keeps going when the USB cable comes out,
+// over Wi-Fi to the same PC, and goes back to the cable when it is plugged in again. It moves only to the
+// same PC, the same run of NewExplorer Companion and the same shared folder; anything else stops it with
+// nothing replaced.
+
+/// The link a Companion session's requests go over.
+enum CompanionLink: String, Sendable {
+    case usb, wifi
+
+    /// A Companion session on a loopback address runs through the USB cable; any other is Wi-Fi.
+    static func of(_ url: URL) -> CompanionLink { WebDAVSession.isLoopbackHost(url.host) ? .usb : .wifi }
+
+    /// The number written to the diagnostics record (`item` and `code` of the route events).
+    var recordNumber: Int { self == .usb ? 1 : 2 }
+}
+
+/// What the router compares before it moves a transfer to another route.
+struct CompanionRouteFacts: Sendable, Equatable {
+    var link: CompanionLink
+    var supportsResumableSwitch: Bool
+    var peerID: String?
+    var rootID: String?
+    /// Changes each time NewExplorer Companion starts, so a restarted Companion is a different run.
+    var rootStamp: String?
+    var basePath: String
+    /// Wi-Fi only: the certificate this iPhone pins for the PC.
+    var pinnedCertSHA256: String?
+    /// Wi-Fi only: the saved PC is trusted and has a Companion key.
+    var trustedWithToken: Bool
+
+    init(link: CompanionLink, supportsResumableSwitch: Bool, peerID: String?, rootID: String?, rootStamp: String?,
+         basePath: String, pinnedCertSHA256: String?, trustedWithToken: Bool) {
+        self.link = link
+        self.supportsResumableSwitch = supportsResumableSwitch
+        self.peerID = peerID
+        self.rootID = rootID
+        self.rootStamp = rootStamp
+        self.basePath = basePath
+        self.pinnedCertSHA256 = pinnedCertSHA256
+        self.trustedWithToken = trustedWithToken
+    }
+
+    init(_ session: WebDAVSession, trustedWithToken: Bool) {
+        self.init(link: session.ownLink, supportsResumableSwitch: session.capabilities.supportsResumableSwitch,
+                  peerID: session.capabilities.peerID, rootID: session.capabilities.rootID,
+                  rootStamp: session.capabilities.rootStamp, basePath: session.basePath,
+                  pinnedCertSHA256: session.pinnedCertSHA256,
+                  trustedWithToken: trustedWithToken && session.auth.kind == .token)
+    }
+}
+
+/// Where the router finds the other route to the PC. USB Cable Mode sets it when the app starts.
+protocol CompanionRouteSource: Sendable {
+    /// A new, connected session to the PC with this peer id over `link`, or nil when that link is down.
+    func session(_ link: CompanionLink, peerID: String) async -> WebDAVSession?
+    /// The Wi-Fi session is to a saved PC that is trusted, with a pinned certificate and a Companion key.
+    func trustedOverWiFi(_ session: WebDAVSession) async -> Bool
+}
+
+/// The session the router works on, as plain steps, so the decisions can be tested without a PC.
+struct CompanionRouteTarget: Sendable {
+    /// The session's own identity: the PC, the run and the folder it was opened to.
+    var facts: CompanionRouteFacts
+    var activeLink: @Sendable () -> CompanionLink
+    var answers: @Sendable () async -> Bool
+    /// A new route over `link`: its facts, the step that sends requests over it and the step that drops it.
+    var candidate: @Sendable (CompanionLink) async -> CompanionRouteCandidate?
+}
+
+struct CompanionRouteCandidate: Sendable {
+    var facts: CompanionRouteFacts
+    var adopt: @Sendable () -> Void
+    var drop: @Sendable () -> Void
+}
+
+actor CompanionTransportRouter {
+    enum Check: Equatable { case same, other }
+
+    /// How long a lost cable is waited for before Wi-Fi is tried.
+    static let usbGrace: TimeInterval = 2
+    /// How long the transfer waits, cancellable, when neither the cable nor Wi-Fi answers.
+    static let bothDownWait: TimeInterval = 60
+    /// The most often a transfer on Wi-Fi looks for the cable.
+    static let cableLookInterval: TimeInterval = 5
+
+    static let refusedMessage = "A different PC answered, or NewExplorer Companion restarted on the PC, so the transfer was not moved. Nothing was replaced; send it again."
+    static let lostMessage = "NewExplorer Companion on the PC could not be reached over the cable or Wi-Fi for 60 seconds."
+
+    private final class SourceBox: @unchecked Sendable {
+        let lock = NSLock()
+        var value: CompanionRouteSource?
+    }
+    private static let installed = SourceBox()
+    static var source: CompanionRouteSource? {
+        get { installed.lock.withLock { installed.value } }
+        set { installed.lock.withLock { installed.value = newValue } }
+    }
+
+    let grace: TimeInterval
+    let wait: TimeInterval
+    let pause: UInt64
+    private var settling: Task<Void, Never>?
+    /// Build 75 review (FIX-08): every transfer waiting on the current settle, with its meter. One that
+    /// leaves (Cancel) never stops the others; the settle stops only when none is left.
+    private var waiters: [Int: TransferMeter?] = [:]
+    private var nextWaiter = 0
+    private var settleRound = 0
+    private var outcomes: [Int: Result<Void, Error>] = [:]
+    private var reconnectingShown = false
+    private var lastCableLook: TimeInterval = -.infinity
+    /// Build 75 review (FIX-01): a look for the cable is under way.
+    private var lookingForCable = false
+
+    init(grace: TimeInterval = CompanionTransportRouter.usbGrace, wait: TimeInterval = CompanionTransportRouter.bothDownWait,
+         pause: UInt64 = 250_000_000) {
+        self.grace = grace
+        self.wait = wait
+        self.pause = pause
+    }
+
+    /// A transfer moves only when both routes can carry it on, the cable's peer id is the certificate
+    /// pinned for Wi-Fi, the Wi-Fi entry is trusted with a pinned certificate and a key, and the shared
+    /// folder, the run of NewExplorer Companion and the base path are the same.
+    static func check(_ a: CompanionRouteFacts, _ b: CompanionRouteFacts) -> Check {
+        guard a.supportsResumableSwitch, b.supportsResumableSwitch,
+              let peer = CompanionPeer.normalized(a.peerID), peer == CompanionPeer.normalized(b.peerID),
+              let root = CompanionPeer.normalized(a.rootID), root == CompanionPeer.normalized(b.rootID),
+              let stamp = a.rootStamp, !stamp.isEmpty, stamp == b.rootStamp,
+              WebDAVSession.samePath(a.basePath, b.basePath) else { return .other }
+        for side in [a, b] where side.link == .wifi {
+            guard side.trustedWithToken, CompanionPeer.same(peer, pinned: side.pinnedCertSHA256) else { return .other }
+        }
+        return .same
+    }
+
+    /// After a broken connection: returns once requests go over a route that answers, on the same link or
+    /// the other. Waits up to the grace for the cable, then tries Wi-Fi, then waits up to 60 seconds for
+    /// either. Throws when another PC or a restarted Companion answers, when nothing answers in time, or on
+    /// Cancel. Transfers that break together share one wait; each can leave it on its own Cancel.
+    func settle(_ target: CompanionRouteTarget, meter: TransferMeter?) async throws {
+        let id = nextWaiter
+        nextWaiter += 1
+        waiters.updateValue(meter, forKey: id)
+        if reconnectingShown { meter?.setReconnecting(true) }
+        if settling == nil {
+            settleRound += 1
+            let round = settleRound
+            settling = Task { [weak self] in
+                guard let self else { return }
+                let outcome: Result<Void, Error>
+                do {
+                    try await self.reroute(target)
+                    outcome = .success(())
+                } catch {
+                    outcome = .failure(error)
+                }
+                await self.finish(round, outcome)
+            }
+        }
+        let round = settleRound
+        defer { leave(id, round: round) }
+        while true {
+            if let outcome = outcomes[round] { return try outcome.get() }
+            try meter?.check()
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+    }
+
+    private func leave(_ id: Int, round: Int) {
+        if let meter = waiters.removeValue(forKey: id) { meter?.setReconnecting(false) }
+        if waiters.isEmpty { outcomes = outcomes.filter { $0.key > round } }
+    }
+
+    private func finish(_ round: Int, _ outcome: Result<Void, Error>) {
+        outcomes[round] = outcome
+        settling = nil
+        reconnectingShown = false
+        for meter in waiters.values { meter?.setReconnecting(false) }
+    }
+
+    /// The transfers still waiting; a cancelled one is let go here too.
+    private func stillWaiting() -> Bool {
+        for (id, meter) in waiters where meter?.isCancelled == true {
+            waiters.removeValue(forKey: id)
+            meter?.setReconnecting(false)
+        }
+        return !waiters.isEmpty
+    }
+
+    /// True at most once every `cableLookInterval`, counted from the end of the last look, never while
+    /// another look runs, and not while a route is being settled. A true answer is closed with
+    /// `cableLookDone`, so a slow look is not started again by the next piece.
+    func mayLookForCable(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard settling == nil, !lookingForCable, now - lastCableLook >= Self.cableLookInterval else { return false }
+        lookingForCable = true
+        lastCableLook = now
+        return true
+    }
+
+    /// Build 75 review (FIX-01): the look for the cable ended; the next one waits from now.
+    func cableLookDone(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lookingForCable = false
+        lastCableLook = max(lastCableLook, now)
+    }
+
+    /// At a piece boundary, on Wi-Fi: goes back to the cable when it is the same PC again.
+    func preferCable(_ target: CompanionRouteTarget) async {
+        guard settling == nil, target.activeLink() == .wifi else { return }
+        guard let cable = await target.candidate(.usb) else { return }
+        if Self.check(target.facts, cable.facts) == .same {
+            cable.adopt()
+            NXDiagnostics.shared.event("route_switched", item: CompanionLink.usb.recordNumber, code: CompanionLink.wifi.recordNumber)
+            NXRunFacts.shared.route(CompanionLink.usb.rawValue)
+        } else {
+            cable.drop()
+        }
+    }
+
+    private func reroute(_ target: CompanionRouteTarget) async throws {
+        let started = ProcessInfo.processInfo.systemUptime
+        let from = target.activeLink()
+        var told = false
+        while true {
+            guard stillWaiting() else { throw CancellationError() }
+            try Task.checkCancellation()
+            let waited = ProcessInfo.processInfo.systemUptime - started
+            if await target.answers() { return }
+            // The cable first, then Wi-Fi once the cable has had its grace.
+            var links: [CompanionLink] = [.usb]
+            if from == .wifi || waited >= grace { links.append(.wifi) }
+            for link in links {
+                guard let next = await target.candidate(link) else { continue }
+                guard Self.check(target.facts, next.facts) == .same else {
+                    next.drop()
+                    NXDiagnostics.shared.event("route_refused", item: link.recordNumber, code: from.recordNumber)
+                    throw ExplorerError(Self.refusedMessage)
+                }
+                next.adopt()
+                NXDiagnostics.shared.event("route_switched", item: link.recordNumber, code: from.recordNumber,
+                                           elapsed: waited)
+                // Build 76 (NX076-01): the route history of the transfer, for its timing record.
+                NXRunFacts.shared.route(link.rawValue)
+                return
+            }
+            if waited >= grace && !told {
+                told = true
+                reconnectingShown = true
+                for meter in waiters.values { meter?.setReconnecting(true) }
+                NXDiagnostics.shared.event("route_reconnecting", code: from.recordNumber)
+            }
+            if waited >= grace + wait { throw ExplorerError(Self.lostMessage) }
+            try await Task.sleep(nanoseconds: pause)
+        }
+    }
+}
+
+extension WebDAVSession {
+    /// The steps the router uses on this session, with the routes from `source`.
+    func routeTarget(source: CompanionRouteSource) async -> CompanionRouteTarget {
+        let trusted = ownLink == .wifi ? await source.trustedOverWiFi(self) : false
+        let facts = CompanionRouteFacts(self, trustedWithToken: trusted)
+        return CompanionRouteTarget(
+            facts: facts,
+            activeLink: { [weak self] in self?.activeLink ?? facts.link },
+            answers: { [weak self] in
+                guard let self else { return false }
+                return await self.activeRouteAnswers()
+            },
+            candidate: { [weak self] link in
+                guard let self, let peer = facts.peerID, let next = await source.session(link, peerID: peer) else { return nil }
+                let nextTrusted = link == .wifi ? await source.trustedOverWiFi(next) : false
+                return CompanionRouteCandidate(
+                    facts: CompanionRouteFacts(next, trustedWithToken: nextTrusted),
+                    adopt: { [weak self] in
+                        if let self { self.adoptRoute(next) } else { next.disconnect() }
+                    },
+                    drop: { next.disconnect() })
+            })
+    }
+
+    /// Build 75 (NX075-05): after a broken connection, waits for a route to the same PC (the cable, then
+    /// Wi-Fi). True when the transfer can resume; false when this session can't move (a plain WebDAV
+    /// server, an older Companion or no route source). Throws when the transfer must stop.
+    func settleRoute(meter: TransferMeter?) async throws -> Bool {
+        // Build 76 (NX076-04): a test stays on its route; a break leaves the trial out instead.
+        guard !servesBench else { return false }
+        guard let router, let source = CompanionTransportRouter.source else { return false }
+        try await router.settle(await routeTarget(source: source), meter: meter)
+        return true
+    }
+
+    /// Build 75 (NX075-05): at a piece boundary on Wi-Fi, goes back to the cable once it is the same PC.
+    func preferCableRoute() async {
+        guard !servesBench else { return }
+        guard let router, activeLink == .wifi, let source = CompanionTransportRouter.source,
+              await router.mayLookForCable() else { return }
+        await router.preferCable(await routeTarget(source: source))
+        await router.cableLookDone()
+    }
+}

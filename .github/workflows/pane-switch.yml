@@ -1,0 +1,123 @@
+name: Pane switch
+# Build 80 (NX080-02): films the switch between two panes and tabs on iOS 27.2 and measures how long a pane's files stay
+# blank. The apps are built as in simulator.yml, because the lag depends on the iOS the app runs on, not on Xcode.
+# It runs when one of the files below changes on a build branch, or by hand once it is on main.
+on:
+  workflow_dispatch:
+  push:
+    branches: ['dev/build*']
+    paths:
+      - .github/workflows/pane-switch.yml
+      - Scripts/pane_switch_*
+      - App/Browser.swift
+permissions:
+  contents: read
+concurrency:
+  group: pane-switch-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  app:
+    runs-on: macos-15
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - { name: now, ref: '' }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.ref || github.sha }}
+      - name: Get the measuring scripts of this commit
+        uses: actions/checkout@v5
+        with:
+          path: measuring
+      - name: Prepare the libraries
+        run: |
+          bash Scripts/prepare_amsmb2.sh
+          bash Scripts/prepare_citadel.sh
+          bash Scripts/prepare_manifold.sh
+      - name: Restore Rust SMB client
+        id: rust_smb
+        uses: actions/cache/restore@v4
+        with:
+          path: Vendor/rust-smb
+          key: rust-smb-${{ hashFiles('Scripts/build_rust_smb.sh', 'RustSMB/Cargo.toml', 'RustSMB/src/**', 'RustSMB/include/**') }}
+      - name: Build Rust SMB client
+        if: steps.rust_smb.outputs.cache-hit != 'true'
+        run: bash Scripts/build_rust_smb.sh
+      - name: Restore Open CASCADE
+        id: occt
+        uses: actions/cache/restore@v4
+        with:
+          path: Vendor/occt
+          key: occt-${{ hashFiles('Scripts/build_occt.sh') }}
+      - name: Build Open CASCADE for iPhone and simulator
+        if: steps.occt.outputs.cache-hit != 'true'
+        run: bash Scripts/build_occt.sh
+      - name: Pick an installed iPhone simulator
+        run: |
+          device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; runtimes=json.load(sys.stdin)["devices"]; print(next(d["udid"] for runtime,devices in reversed(list(runtimes.items())) if "iOS-" in runtime for d in devices if d["name"].startswith("iPhone") and d["isAvailable"]))')
+          echo "SIMULATOR_ID=$device" >> "$GITHUB_ENV"
+      - name: Build the app with the probe
+        run: |
+          mkdir -p pane-app
+          python3 measuring/Scripts/pane_switch_probe.py App/Browser.swift | tee pane-app/ways.txt
+          xcodebuild -quiet build -project Newexplorer.xcodeproj -scheme Newexplorer \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -derivedDataPath build/simulator CODE_SIGNING_ALLOWED=NO
+          tar -C build/simulator/Build/Products/Debug-iphonesimulator -cf pane-app/app.tar Newexplorer.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pane-app-${{ matrix.name }}
+          path: pane-app
+          if-no-files-found: error
+          retention-days: 3
+  film:
+    needs: app
+    if: ${{ !cancelled() }}
+    runs-on: xcode-27
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pane-app-*
+          path: apps
+      - name: Film the switches on iOS 27.2
+        run: bash Scripts/pane_switch_record.sh apps videos
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pane-switch-videos
+          path: videos/*.mp4
+          if-no-files-found: error
+          retention-days: 7
+  measure:
+    needs: film
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: pane-switch-videos
+          path: videos
+      - name: Measure the films
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg python3-numpy
+          /usr/bin/python3 Scripts/pane_switch_measure.py --selftest
+          status=0
+          /usr/bin/python3 Scripts/pane_switch_measure.py --runs videos --out results || status=$?
+          cat results/pane-switch.md >> "$GITHUB_STEP_SUMMARY"
+          exit $status
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pane-switch-results
+          path: results
+          if-no-files-found: warn
+          retention-days: 30

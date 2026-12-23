@@ -1,6 +1,6 @@
 [package]
 name = "newexplorer-companion"
-version = "2.0.71"
+version = "2.0.80"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Portable USB + WebDAV Fast Companion for NewExplorer on iPhone (Windows window uses the WebView2 Runtime)"
@@ -15,6 +15,8 @@ path = "src/main.rs"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde_json = "1"
+# Build 75 (NX075-02): hardware SHA-256. Already in the lock file through rustls and rcgen.
+ring = "0.17"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # Build 62: open archives like folders (read-only) and extract them, with passwords for ZIP and 7Z.

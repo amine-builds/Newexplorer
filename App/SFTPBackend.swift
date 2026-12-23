@@ -346,7 +346,8 @@ final class SFTPSession: @unchecked Sendable {
         } catch {
             // Do not reconnect on normal SFTP status errors (like permission denied / not found).
             if case SFTPError.errorStatus = error { throw error }
-            if error is SFTPMessage.Status || error is ExplorerError { throw error }
+            // Build 75 review (MED-10): a media answer (not streamable, file changed) isn't a broken SSH link.
+            if error is SFTPMessage.Status || error is ExplorerError || error is RemoteMediaError { throw error }
             let fresh = try await reconnect()
             return try await body(fresh)
         }
@@ -425,6 +426,33 @@ final class SFTPSession: @unchecked Sendable {
         try await removeRecursive(atPath: path, isFolder: entry.isFolder)
     }
 
+    /// Build 75 NX075-06: one byte range for the media player, without downloading the whole file.
+    /// The version is the size and the modified time, so a file replaced during playback is noticed.
+    func readRange(atPath remotePath: String, offset: Int64, length: Int) async throws -> RemoteChunk {
+        guard offset >= 0, length >= 0 else { throw RemoteMediaError.badRange }
+        return try await withClient { client in
+            try await client.withFile(filePath: remotePath, flags: .read) { file -> RemoteChunk in
+                let attributes = try await file.readAttributes()
+                guard let rawSize = attributes.size else { throw RemoteMediaError.notSupported }
+                let size = Int64(min(rawSize, UInt64(Int64.max)))
+                let stamp = attributes.accessModificationTime?.modificationTime.timeIntervalSince1970 ?? 0
+                let end = min(UInt64(offset) + UInt64(length), UInt64(size))
+                var cursor = UInt64(offset)
+                var data = Data()
+                // Servers answer one read with at most a few hundred KiB, so a range takes several reads.
+                while cursor < end {
+                    try Task.checkCancellation()
+                    let want = UInt32(min(end - cursor, 262_144))
+                    let buffer = try await file.read(from: cursor, length: want)
+                    guard buffer.readableBytes > 0 else { break }
+                    data.append(contentsOf: buffer.readableBytesView)
+                    cursor += UInt64(buffer.readableBytes)
+                }
+                return RemoteChunk(data: data, size: size, revision: "sftp:\(size):\(stamp)")
+            }
+        }
+    }
+
     func downloadFile(atPath remotePath: String, to output: URL, meter: TransferMeter = TransferMeter()) async throws {
         try meter.check()
         try await withClient { client in
@@ -495,8 +523,27 @@ final class SFTPSession: @unchecked Sendable {
 
     func uploadSingleFile(_ localURL: URL, toDirectory directory: String, as name: String, replacing: Bool, meter: TransferMeter) async throws {
         let target = child(directory, try safeName(name))
-        let temporary = child(directory, ".NX-" + UUID().uuidString)
+        let temporaryName = ".NX-" + UUID().uuidString
+        let temporary = child(directory, temporaryName)
+        // Build 74 review: a replace is recorded before the original moves aside, like a folder replace, so a
+        // termination between the two renames is finished or undone later instead of stranding a hidden copy.
+        let recovery = OperationRecovery.shared
+        let place = SFTPOperationDirectory(session: self, path: directory)
+        var record: OperationRecord?
+        if replacing {
+            try await recovery.recover(in: .sftp(self, directory), directory: place)
+            if let original = try await place.items().first(where: { $0.name == name }) {
+                let made = OperationRecord.replace(in: .sftp(self, directory), name: name, backupPrefix: ".NX-bak-",
+                                                   stage: temporaryName, original: original.identity, incoming: nil,
+                                                   launch: recovery.launch)
+                try recovery.begin(made)
+                record = made
+            }
+        }
+        var movedAside = false
         try await withClient { client in
+            // A reconnect retries this body; once the original may have moved, only recovery decides.
+            if movedAside { throw ExplorerError("The connection was lost while “\(name)” was replaced. Reopen the folder to check it.") }
             let remote = try await client.openFile(filePath: temporary, flags: [.write, .create, .forceCreate])
             do {
                 let reader = try FileHandle(forReadingFrom: localURL)
@@ -506,25 +553,42 @@ final class SFTPSession: @unchecked Sendable {
                 }
                 try await remote.close()
                 try meter.check()
-                if replacing {
-                    let backup = child(directory, ".NX-bak-" + UUID().uuidString)
-                    var backedUp = false
-                    if (try? await client.rename(at: target, to: backup)) != nil {
-                        backedUp = true
-                    }
+                if replacing, var current = record {
+                    current.incoming = try await place.items().first { $0.name == temporaryName }?.identity
+                    try recovery.update(current)
+                    record = current
+                    let backup = child(directory, current.backup)
+                    movedAside = true
+                    try await client.rename(at: target, to: backup)
                     do {
                         try await client.rename(at: temporary, to: target)
-                        if backedUp { try? await client.remove(at: backup) }
                     } catch {
-                        if backedUp { try? await client.rename(at: backup, to: target) }
+                        // The rename may have happened with its reply lost; recovery keeps what it can't prove.
+                        try? await client.rename(at: backup, to: target)
                         throw error
                     }
+                    recovery.commit(&current)
+                    if (try? await client.remove(at: backup)) != nil {
+                        recovery.finish(current.id)
+                    } else {
+                        recovery.release(current.id)
+                    }
+                } else if replacing {
+                    // Nothing to replace was there when the record would have been made.
+                    try await client.rename(at: temporary, to: target)
                 } else {
                     try await client.rename(at: temporary, to: target)
                 }
             } catch {
                 try? await remote.close()
-                try? await client.remove(at: temporary)
+                if let record, movedAside {
+                    // Recovery restores the original or keeps both copies when it can't prove which is which.
+                    if recovery.isPending(record.id) { _ = await recovery.settle(record, directory: place) }
+                } else {
+                    // Nothing moved: the partial upload is ours and is removed.
+                    try? await client.remove(at: temporary)
+                    if let record { recovery.finish(record.id) }
+                }
                 throw error
             }
         }
