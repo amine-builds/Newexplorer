@@ -1,3 +1,5 @@
+// These tests need App/SlideCheck.swift, which is only in Debug builds. GitHub builds its tests in Debug, so they all run there.
+#if DEBUG
 import SwiftUI
 import UIKit
 import XCTest
@@ -425,3 +427,4 @@ final class SlideTests: XCTestCase {
         }
     }
 }
+#endif
