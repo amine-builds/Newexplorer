@@ -385,9 +385,20 @@ struct Entry: Identifiable {
 
 enum Directory {
     static let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey, .ubiquitousItemDownloadingStatusKey]
-    static func localEntries(_ url: URL) throws -> [Entry] {
-        let rows: [Entry] = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: Array(keys)).compactMap { child in
-            let info = try? child.resourceValues(forKeys: keys)
+    /// Build 81: what a list shows of every file. iOS answers these from the folder itself. For the iCloud state it asks another process
+    /// about every single file, so 153 files took 0.35 s on an iPhone 17 Pro Max instead of 0.01 s.
+    static let listKeys = keys.subtracting([.ubiquitousItemDownloadingStatusKey])
+    static func downloadState(_ url: URL) -> URLUbiquitousItemDownloadingStatus? {
+        (try? url.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]))?.ubiquitousItemDownloadingStatus
+    }
+    /// The file system marks a file whose content isn't on the iPhone, so iOS is asked for the state of those only.
+    private static func isMarkedAsAway(_ url: URL) -> Bool {
+        var item = stat()
+        return lstat(url.path, &item) == 0 && item.st_flags & UInt32(SF_DATALESS) != 0
+    }
+    static func localEntries(_ url: URL, state: (URL) -> URLUbiquitousItemDownloadingStatus? = downloadState) throws -> [Entry] {
+        let rows: [Entry] = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: Array(listKeys)).compactMap { child in
+            let info = try? child.resourceValues(forKeys: listKeys)
             guard info?.isSymbolicLink != true else { return nil }
             let raw = child.lastPathComponent
             if let name = cloudStubName(raw) {
@@ -396,7 +407,7 @@ enum Directory {
             let isFolder = info?.isDirectory ?? child.hasDirectoryPath
             if !isFolder && info?.isRegularFile == false { return nil }
             return Entry(id: raw, name: raw, isFolder: isFolder, bytes: info?.fileSize.map { Int64($0) },
-                         date: info?.contentModificationDate, inCloud: info?.ubiquitousItemDownloadingStatus == .notDownloaded)
+                         date: info?.contentModificationDate, inCloud: isMarkedAsAway(child) && state(child) == .notDownloaded)
         }
         // A file that finished downloading can briefly sit next to its stub.
         var seen = Set<String>()

@@ -83,7 +83,7 @@ final class Build34Tests: XCTestCase {
         XCTAssertNil(pane.pendingScrollTarget)
 
         // Mark a scrolled row visible in Gamma before descending into Deep.
-        pane.rowAppeared("note.txt")
+        pane.rowAppeared("note.txt", in: pane.generation)
         await pane.open(deepLoc, fromRowID: "Deep")
         XCTAssertTrue(pane.canGoBack)
 
@@ -96,7 +96,7 @@ final class Build34Tests: XCTestCase {
         // Consume scroll target, simulate scrolling to note.txt, then Parent -> Root restores Gamma.
         if let token = pane.pendingScrollTarget?.token { pane.consumePendingScrollTarget(token) }
         XCTAssertNil(pane.pendingScrollTarget)
-        pane.rowAppeared("note.txt")
+        pane.rowAppeared("note.txt", in: pane.generation)
         await pane.goToParent()
         XCTAssertEqual(pane.location.navigationKey, rootLoc.navigationKey)
         XCTAssertEqual(pane.pendingScrollTarget?.rowID, "Gamma")
@@ -123,6 +123,57 @@ final class Build34Tests: XCTestCase {
         XCTAssertEqual(cold.location.navigationKey, gammaLoc.navigationKey)
         XCTAssertEqual(cold.pendingScrollTarget?.rowID, "Deep")
         XCTAssertEqual(cold.pendingScrollTarget?.highlight, true)
+    }
+
+    /// The old list is still fading out when a fast folder is there, so its rows say goodbye last, with the same names.
+    @MainActor func testRowsOfTheListBeforeDoNotCountForTheNewOne() async throws {
+        let root = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: root) }
+        try Data("a".utf8).write(to: root.appendingPathComponent("a.txt"))
+        try Data("b".utf8).write(to: root.appendingPathComponent("b.txt"))
+        let pane = Pane(label: "ListingTest.\(UUID().uuidString)")
+        await pane.open(.local(root), recordHistory: false)
+        let before = pane.generation
+        pane.rowAppeared("b.txt", in: before)
+        XCTAssertEqual(pane.visibleTopRowID(), "b.txt")
+
+        await pane.refresh()
+        XCTAssertNotEqual(pane.generation, before)
+        XCTAssertNil(pane.visibleTopRowID())
+        pane.rowAppeared("a.txt", in: pane.generation)
+        pane.rowAppeared("b.txt", in: before)
+        pane.rowDisappeared("a.txt", in: before)
+        XCTAssertTrue(pane.isInView("a.txt"))
+        XCTAssertFalse(pane.isInView("b.txt"))
+
+        // Rows that change in place stay in the same list.
+        let now = pane.generation
+        await pane.reload()
+        XCTAssertEqual(pane.generation, now)
+        XCTAssertTrue(pane.isInView("a.txt"))
+        pane.rowDisappeared("a.txt", in: now)
+        XCTAssertFalse(pane.isInView("a.txt"))
+    }
+
+    @MainActor func testRefreshKeepsThePlaceInTheList() async throws {
+        let root = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: root) }
+        for name in ["a.txt", "b.txt", "c.txt"] { try Data("a".utf8).write(to: root.appendingPathComponent(name)) }
+        let pane = Pane(label: "RefreshTest.\(UUID().uuidString)")
+        await pane.open(.local(root), recordHistory: false)
+        let names = pane.listed.map(\.id)
+        XCTAssertEqual(names.count, 3)
+
+        // At its start, the list stays at its start: what is above the first file stays in view.
+        for name in names { pane.rowAppeared(name, in: pane.generation) }
+        await pane.refreshInPlace()
+        XCTAssertNil(pane.pendingScrollTarget)
+
+        // Scrolled down by one file, it comes back to the second one, without the tint of a folder you come from.
+        for name in names.dropFirst() { pane.rowAppeared(name, in: pane.generation) }
+        await pane.refreshInPlace()
+        XCTAssertEqual(pane.pendingScrollTarget?.rowID, names[1])
+        XCTAssertEqual(pane.pendingScrollTarget?.highlight, false)
     }
 
     func testFileTypeStylesAndLegacySymbols() {

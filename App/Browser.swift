@@ -128,7 +128,8 @@ final class Pane: ObservableObject {
     @Published var loadingMore = false
     // True when every photo of the open Photos folder is in the list.
     @Published private(set) var photosComplete = true
-    private var generation = UUID()
+    /// Stands for one listing. It changes when a folder is opened or refreshed, not when its rows change in place.
+    private(set) var generation = UUID()
     private let savedFolderKey: String
     private var restoreKey: String { savedFolderKey + ".active" }
     @Published private(set) var savedFolderName: String?
@@ -351,8 +352,9 @@ final class Pane: ObservableObject {
     }
 
     // Navigation state tracking for scroll position restoration and Back/Forward.
-    func rowAppeared(_ id: String) { visibleRowIDs.insert(id) }
-    func rowDisappeared(_ id: String) { visibleRowIDs.remove(id) }
+    // Build 81: the old list still fades out when the new one is there. Its rows report last and may have the same names, so only this listing's rows count.
+    func rowAppeared(_ id: String, in listing: UUID) { if listing == generation { visibleRowIDs.insert(id) } }
+    func rowDisappeared(_ id: String, in listing: UUID) { if listing == generation { visibleRowIDs.remove(id) } }
     func isInView(_ id: String) -> Bool { visibleRowIDs.contains(id) }
     func visibleTopRowID() -> String? {
         guard !visibleRowIDs.isEmpty else { return nil }
@@ -919,6 +921,11 @@ final class Pane: ObservableObject {
         } catch {
             if generation == ticket { retryableListing = Self.retryListing(error); message = "Couldn’t open \(location.title). \(error.localizedDescription)" }
         }
+    }
+    /// The Refresh button. A refreshed folder has a new list, so this goes back to the file that was at the top.
+    func refreshInPlace() async {
+        let top = visibleTopRowID().flatMap { $0 == listed.first?.id ? nil : $0 }
+        await refresh(restoreScrollTo: top.map { ScrollRestore(rowID: $0, highlight: false) })
     }
 }
 
@@ -2163,6 +2170,13 @@ struct PaneSlide: ViewModifier, Animatable {
     func body(content: Content) -> some View { content.offset(x: x, y: y) }
 }
 
+/// Puts a menu or a preview together when it opens, not when its row is built.
+struct WhenOpened<Content: View>: View {
+    private let content: () -> Content
+    init(@ViewBuilder _ content: @escaping () -> Content) { self.content = content }
+    var body: some View { content() }
+}
+
 struct PaneView: View {
     @Namespace private var viewerZoom
     @Environment(\.openURL) private var openURL
@@ -2612,7 +2626,7 @@ struct PaneView: View {
                     if pane.canGoForward {
                         Button("Forward", systemImage: "chevron.right") { Task { await pane.goForward() } }
                     }
-                    Button("Refresh", systemImage: "arrow.clockwise") { Task { await pane.refresh() } }
+                    Button("Refresh", systemImage: "arrow.clockwise") { Task { await pane.refreshInPlace() } }
                     if case let .share(server, path) = pane.location {
                         Button("SMB speed test…", systemImage: "speedometer") { testSpeed(server, path) }
                             .disabled(!canTestSpeed || pane.busy)
@@ -2811,7 +2825,6 @@ struct PaneView: View {
                                         Color.clear.frame(maxWidth: .infinity)
                                     }
                                 }
-                                .id(chunk.id)
                                 .listRowSeparator(.hidden)
                                 .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
                                 .listRowBackground(Color.clear)
@@ -2854,8 +2867,9 @@ struct PaneView: View {
                     .scrollDismissesKeyboard(.immediately)
                     .onAppear { restoreScroll(using: proxy) }
                     .onChange(of: pane.pendingScrollTarget) { _, _ in restoreScroll(using: proxy) }
-                    .onDisappear { highlightTask?.cancel() }
                 }
+                // Build 81: every listing has a list of its own. Without this, SwiftUI took the old one back while it faded, and a new folder started scrolled down.
+                .id(pane.generation)
                 .transition(.opacity)
             }
             Divider()
@@ -3038,7 +3052,9 @@ struct PaneView: View {
         thumbnail(row, side: side)
             .matchedTransitionSource(id: row.id, in: viewerZoom) { $0.clipShape(Thumbnail.shape(side)) }
     }
+    // Build 81: no `.id` here. ForEach gives a row its identity already, and with a second one the list builds every row, not only those in view.
     @ViewBuilder private func rowView(_ row: Entry) -> some View {
+        let listing = pane.generation
         HStack {
             if pane.selecting && selectable(row) {
                 Button { toggle(row.id) } label: {
@@ -3066,17 +3082,17 @@ struct PaneView: View {
                 .contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityIdentifier("item-" + label + "-" + row.name)
         }
-        .id(row.id)
         .listRowBackground(Seaglass.accent.opacity(highlightedRowID == row.id ? 0.16 : marked(row) ? 0.10 : 0))
-        .onAppear { pane.rowAppeared(row.id) }
-        .onDisappear { pane.rowDisappeared(row.id) }
-        .contextMenu { menu(for: row) } preview: { preview(row) }
+        .onAppear { pane.rowAppeared(row.id, in: listing) }
+        .onDisappear { pane.rowDisappeared(row.id, in: listing) }
+        .contextMenu { WhenOpened { menu(for: row) } } preview: { WhenOpened { preview(row) } }
         .background { deleteQuestion(at: row.id) }
         .swipeActions(edge: .leading, allowsFullSwipe: false) { swipeSend(row) }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) { swipeTrailing(row) }
         .onDrag { dragItem(for: row) }
     }
     @ViewBuilder private func cell(_ row: Entry) -> some View {
+        let listing = pane.generation
         Button { tap(row) } label: {
             VStack(spacing: 6) {
                 ZStack(alignment: .topTrailing) {
@@ -3106,9 +3122,9 @@ struct PaneView: View {
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("item-" + label + "-" + row.name)
-        .onAppear { pane.rowAppeared(row.id) }
-        .onDisappear { pane.rowDisappeared(row.id) }
-        .contextMenu { menu(for: row) } preview: { preview(row) }
+        .onAppear { pane.rowAppeared(row.id, in: listing) }
+        .onDisappear { pane.rowDisappeared(row.id, in: listing) }
+        .contextMenu { WhenOpened { menu(for: row) } } preview: { WhenOpened { preview(row) } }
         .background { deleteQuestion(at: row.id) }
         .onDrag { dragItem(for: row) }
     }
