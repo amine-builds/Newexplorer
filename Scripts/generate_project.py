@@ -27,7 +27,10 @@ for n,url,v in [('AMSMB2','amosavian/AMSMB2','4.0.3'),('ZIPFoundation','weichsel
     if n in ('Citadel', 'AMSMB2'):
         ref=obj(n+'ref','XCLocalSwiftPackageReference',relativePath='Vendor/'+n)
     else:
-        ref=obj(n+'ref','XCRemoteSwiftPackageReference',repositoryURL='https://github.com/'+url+'.git',requirement={'kind':'exactVersion','version':v})
+        # PLzmaSDK sets compiler options that Xcode 27 calls unsafe and accepts only from a package named by its commit.
+        # This is the commit of 1.6.2, so its code and its options stay the same.
+        pin={'kind':'revision','revision':'4dbac7ac03ffd7f69ea5b03ec149683a351c37a9'} if n=='PLzmaSDK' else {'kind':'exactVersion','version':v}
+        ref=obj(n+'ref','XCRemoteSwiftPackageReference',repositoryURL='https://github.com/'+url+'.git',requirement=pin)
     packs.append(ref)
     dep=obj(n+'prod','XCSwiftPackageProductDependency',package=ref,productName=n)
     obj(n+'link','PBXBuildFile',productRef=dep)

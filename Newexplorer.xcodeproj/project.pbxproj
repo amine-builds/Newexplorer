@@ -80,8 +80,8 @@
 			"isa" = "XCRemoteSwiftPackageReference";
 			"repositoryURL" = "https://github.com/OlehKulykov/PLzmaSDK.git";
 			"requirement" = {
-				"kind" = "exactVersion";
-				"version" = "1.6.2";
+				"kind" = "revision";
+				"revision" = "4dbac7ac03ffd7f69ea5b03ec149683a351c37a9";
 			};
 		};
 		"2A6C2000FD79B4EFED34419D" = {
