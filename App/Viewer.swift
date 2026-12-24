@@ -82,6 +82,9 @@ final class ViewerModel: ObservableObject {
     }
 
     private func content(for entry: Entry) async throws -> PageContent {
+        #if true
+        if let page = DebugScreens.page(for: entry) { return page }
+        #endif
         if isPhotos { return try await photoContent(entry) }
         if let streamed = try await streamedMedia(for: entry) { return streamed }
         if let picture = progressivePicture(for: entry) { return .picture(picture) }

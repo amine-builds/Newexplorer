@@ -105,6 +105,10 @@ final class BackgroundOpCenter: ObservableObject {
         start(title: title, onCancel: { control.stop(.cancelled) }, onLeave: { control.stop(.interrupted) },
               status: { control.status() }, work: {
             found = try await NXDiagnostics.detached { try ScanReport.scan(roots, control: control) }.value
+            #if true
+            // For the pictures of every screen: the second search stands still once it has read everything.
+            if DebugScreens.has("search-again"), title.hasSuffix("again…") { try await DebugScreens.hold() }
+            #endif
         }, onSuccess: {
             if let found { onSuccess(found) }
         }, onFailure: onFailure)

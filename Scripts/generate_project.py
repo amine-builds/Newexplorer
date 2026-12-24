@@ -17,6 +17,8 @@ def lst(k,settings):
         if k=='root':
             d.update(SWIFT_OPTIMIZATION_LEVEL='-Onone' if env=='Debug' else '-O',ENABLE_TESTABILITY='YES' if env=='Debug' else 'NO', ONLY_ACTIVE_ARCH='YES' if env=='Debug' else 'NO',
                      DEBUG_INFORMATION_FORMAT='dwarf' if env=='Debug' else 'dwarf-with-dsym')
+            # `#if DEBUG` is code for the pictures of every screen (App/DebugScreens.swift); the IPA is a Release build.
+            if env=='Debug':d['SWIFT_ACTIVE_COMPILATION_CONDITIONS']='DEBUG'
         ls.append(obj(k+env,'XCBuildConfiguration',name=env,buildSettings=d))
     return obj(k+'cfg','XCConfigurationList',buildConfigurations=ls,defaultConfigurationIsVisible=0,defaultConfigurationName='Release')
 rootCfg=lst('root',dict(SDKROOT='iphoneos',IPHONEOS_DEPLOYMENT_TARGET='18.0',SWIFT_VERSION='5.0',CLANG_ENABLE_MODULES='YES',TARGETED_DEVICE_FAMILY='1',SUPPORTED_PLATFORMS='iphoneos iphonesimulator',SUPPORTS_MACCATALYST='NO'))

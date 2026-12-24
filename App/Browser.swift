@@ -924,6 +924,9 @@ final class Pane: ObservableObject {
 @main
 struct NewexplorerApp: App {
     init() {
+        #if true
+        DebugScreens.prepare()
+        #endif
         NXDiagnostics.shared.event("launch")
         NXMetricCollector.shared.start()
         // Build 75 (NX075-05): transfers with a PC may move between the cable and Wi-Fi.
@@ -1418,6 +1421,9 @@ struct ExplorerView: View {
                 }
                 return out
             }
+            #if true
+            showDebugScreen()
+            #endif
         }
     }
 
@@ -3449,3 +3455,98 @@ final class ScrollSample: NSObject {
         if now >= end { stop() }
     }
 }
+
+#if true
+extension ExplorerView {
+    /// For the pictures of every screen: what `DebugScreens` was asked for, in this screen's own bars and pages.
+    private func showDebugScreen() {
+        guard DebugScreens.on else { return }
+        let bridge = usbBridge
+        if let kind = DebugScreens.value("connected") {
+            // Once more after the app has looked for its trusted PC, which could change these values.
+            Task {
+                bridge.showForScreens(kind)
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                bridge.showForScreens(kind)
+            }
+        }
+        if DebugScreens.has("pc-transfer") { bridge.showTransferForScreens() }
+        if DebugScreens.has("transfer") { transfers.showForScreens() }
+        if DebugScreens.has("work") {
+            bgOps.start(title: "Find duplicates and empty folders in “Long names”",
+                        status: { BackgroundOpStatus(line: "Comparing contents · 1,204 of 3,870 files · 6.4 GB read", fraction: 0.31) },
+                        work: { try await DebugScreens.hold() })
+        }
+        if DebugScreens.has("undo") {
+            undoOffer = UndoOffer(text: "Deleting “\(DebugScreens.longName)”", symbol: "trash", undo: {})
+        }
+        if DebugScreens.has("message") {
+            transferStatus = "Copied 12 to Drawings and models of the workshop · 48.2 MB/s avg · skipped 2"
+        }
+        if DebugScreens.has("notice") {
+            notice = "Copied, but could not verify every source item. The original was kept. Verify both locations.\n“\(DebugScreens.longName)” already exists. Choose a different folder."
+        }
+        if DebugScreens.has("target") {
+            testing.connect(findTarget: { DebugScreens.testTarget() }, blocker: { nil })
+        }
+        if DebugScreens.has("recommendation") { testing.showResultForScreens(DebugScreens.testTarget()) }
+        if DebugScreens.has("testing-notice") {
+            testing.notice = "The PC is copying to or from this iPhone. Wait until it has finished, or cancel it first."
+        }
+        if DebugScreens.has("report") { NXReportSender.shared.notice = NXSendReport.Outcome.nameTaken.text }
+        if let request = DebugScreens.value("sheet") {
+            Task {
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                showDebugSheet(request)
+            }
+        }
+        // A real connection to the Companion that runs on the same Mac.
+        let environment = ProcessInfo.processInfo.environment
+        if DebugScreens.has("companion"), let url = environment["NX_SCREEN_PC"], let token = environment["NX_SCREEN_TOKEN"] {
+            let pane = second
+            Task {
+                if let session = try? await WebDAVSession.connect(url: url, auth: .token(token)) {
+                    await pane.open(.webdav(session, "/"))
+                }
+            }
+        }
+    }
+
+    private func showDebugSheet(_ request: String) {
+        let files = Location.documents
+        switch request {
+        case "alias":
+            folderAliasSession = FolderAliasSession(requests: [
+                FolderAliasRequest(id: "screen", place: .onMyIPhone, name: "Documents", original: "Documents", suggested: true),
+                FolderAliasRequest(id: "screen-2", place: .iCloudDrive, name: "Workshop", original: "Workshop", suggested: false),
+            ])
+        case "receive-one":
+            receiving = Receiving(urls: [files.appendingPathComponent("Long names").appendingPathComponent(DebugScreens.longName)])
+        case "receive-many":
+            let folder = files.appendingPathComponent("Long names")
+            let names = ((try? Files.fm.contentsOfDirectory(atPath: folder.path)) ?? []).sorted().prefix(6)
+            receiving = Receiving(urls: names.map { folder.appendingPathComponent($0) })
+        case "smb-speed":
+            guard let server = try? Share(host: "workshop.example.com", share: "Drawings", user: "reader", password: "") else { return }
+            server.displayName = "WORKSHOP"
+            shareSpeed = ShareSpeedRequest(server: server, path: "/Models of the workshop shelf/Third version")
+        case "edit-fails", "edit-changed":
+            // The file on this iPhone is a copy; saving it to its server is what fails.
+            let name = "Notes about the workshop shelf and its brackets.txt"
+            guard let copy = try? Files.workspace().appendingPathComponent(name) else { return }
+            try? Data("One line of text.\n".utf8).write(to: copy)
+            if request == "edit-changed" {
+                editingFile = TextEditorRequest(url: copy, keep: nil, displayName: name, remoteSave: { _ in
+                    throw RemoteFileChanged(name: name, reason: .unknown)
+                }, remoteSaveCopy: { _ in name }, onSaved: {})
+            } else {
+                editingFile = TextEditorRequest(url: copy, keep: nil, displayName: name, remoteSave: { _ in
+                    throw ExplorerError("The connection to the server was lost while the file was sent. The file on the server wasn’t changed, and your edits are still here.")
+                }, onSaved: {})
+            }
+        default:
+            break
+        }
+    }
+}
+#endif

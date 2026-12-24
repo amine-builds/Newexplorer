@@ -23,6 +23,9 @@ final class DeviceFinder: ObservableObject {
         stop()
         devices = []
         note = nil
+        #if true
+        if let found = DebugScreens.devices { devices = found; return }
+        #endif
         running = true
         browse()
         work = Task { [weak self] in

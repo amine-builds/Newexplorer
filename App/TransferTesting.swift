@@ -1245,3 +1245,30 @@ private struct NXManualRow: View {
         }
     }
 }
+
+#if true
+extension NXPhoneTesting {
+    /// For the pictures of every screen: Auto optimize has ended with a recommendation.
+    func showResultForScreens(_ target: NXTestTarget) {
+        guard let scope = target.scope(.upload, .one) else { return }
+        let limits = target.limits(.upload)
+        let faster = NXTuneProfile(chunk: 4 * NXTuneLimits.mib, workers: 4)
+        let all = NXOptimize.candidates(limits, current: .standard, largest: 128 * NXBench.mib, files: 1)
+        var run = NXOptimize.Optimizer.withSpeedCheck(current: .standard, normal: all, small: all)
+        var speed = 58_000_000.0
+        // The same steps a real run takes, with made-up times.
+        for _ in 0..<200 {
+            guard let step = run.next() else { break }
+            speed += 150_000
+            let gain = step.profile == faster ? 1.21 : 1.0
+            run.record(step, .done(bytes: 512 * NXBench.mib, secs: Double(512 * NXBench.mib) / (speed * gain)))
+        }
+        place = .optimize
+        optimizer = run
+        optimizeLimits = limits
+        optimizeLargest = 128 * NXBench.mib
+        recommendation = (faster, .standard, scope, target.peerBuild, 0.21)
+        lastResult = "\(faster.title) was 21% faster in 6 of 6 pairs. Nothing changed yet."
+    }
+}
+#endif

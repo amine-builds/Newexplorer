@@ -1361,6 +1361,9 @@ final class WebDAVSession: @unchecked Sendable {
                         pinnedCertSHA256: String? = nil,
                         displayName: String? = nil) async throws -> WebDAVSession {
         let (canonicalURL, canonicalString) = try canonicalBaseURL(rawURL)
+        #if true
+        try DebugScreens.certificate(for: canonicalString)
+        #endif
         let delegate = WebDAVSessionDelegate(pinnedCertSHA256: pinnedCertSHA256)
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 60
@@ -2943,6 +2946,12 @@ final class WebDAVSession: @unchecked Sendable {
     func benchmark(path: String, bytes: Int64, meter: TransferMeter,
                    mode: WebDAVTransportMode,
                    phase: @escaping @MainActor (String) -> Void) async throws -> WebDAVBenchmarkResult {
+        #if true
+        if DebugScreens.value("speed") == "running" {
+            await phase("Uploading (Companion Fast)…")
+            try await DebugScreens.hold()
+        }
+        #endif
         let workspace = try Files.workspace()
         defer { try? Files.fm.removeItem(at: workspace) }
         let source = workspace.appendingPathComponent("upload.bin")

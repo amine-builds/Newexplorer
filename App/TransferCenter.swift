@@ -889,3 +889,20 @@ struct ConflictQuestion: ViewModifier {
 extension View {
     func conflictQuestion(_ center: TransferCenter) -> some View { modifier(ConflictQuestion(center: center)) }
 }
+
+#if true
+extension TransferCenter {
+    /// For the pictures of every screen: the bar of a transfer with a queue that stands still.
+    func showForScreens() {
+        let names = [DebugScreens.longName, "Drawings", "Photo 1.jpg", "Photo 2.jpg", "Notes.txt"]
+        items = names.map { Entry(id: $0, name: $0, isFolder: false, bytes: 780_000_000, date: nil) }
+        position = 0
+        running = true
+        title = "Copying 1 of 5 · " + names[0]
+        fraction = 0.46
+        detail = "1.8 GB of 3.9 GB · 46%"
+        timing = TransferPhase.transferring(.usb).text + " · 48.2 MB/s · 44 s remaining"
+        waiting = ["Copy Photo 7.jpg → Tab 2", "Move Drawings → On My iPhone"].map { Waiting(title: $0, begin: {}, removed: {}) }
+    }
+}
+#endif

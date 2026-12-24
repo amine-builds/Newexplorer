@@ -127,15 +127,69 @@ jobs:
           done
           cat "$RUNNER_TEMP/webdav.log"
           exit 1
-      - name: Test the app
+      - name: Build the app and its tests
         run: |
           xcodebuild -quiet build-for-testing -project Newexplorer.xcodeproj -scheme Newexplorer \
             -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
             -derivedDataPath build/simulator CODE_SIGNING_ALLOWED=NO
+          # The text that Scripts/package_ipa.py must not find in the IPA is in the Debug app.
+          grep -rqa nx-debug-screens-only build/simulator/Build/Products/Debug-iphonesimulator/Newexplorer.app
+      # Light and dark, portrait and landscape, on the iPhone that the app is made for. The pictures can be looked at while
+      # the other tests still run. A missing picture makes the run red at the end of this job, not here.
+      - name: Take the pictures of every screen
+        if: startsWith(github.ref, 'refs/heads/dev/build')
+        continue-on-error: true
+        timeout-minutes: 170
+        run: |
+          echo "SHORT_SHA=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          files="$RUNNER_TEMP/nx-screen-files"
+          python3 Scripts/make_screen_files.py "$files"
+          cp -R "$files/Server" "$RUNNER_TEMP/newexplorer-sftp/Screens"
+          mkdir -p screens
+          runtime=$(xcrun simctl list devices -j | python3 -c '
+          import json, os, sys
+          print(next(name for name, devices in json.load(sys.stdin)["devices"].items()
+                     if any(d["udid"] == os.environ["SIMULATOR_ID"] for d in devices)))
+          ')
+          # One simulator at a time.
+          xcrun simctl shutdown "$SIMULATOR_ID" || true
+          device=$(xcrun simctl create "iPhone 17 Pro Max" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro-Max "$runtime")
+          echo "TOUR_ID=$device" >> "$GITHUB_ENV"
+          xcrun simctl bootstatus "$device" -b
+          xcrun simctl install "$device" build/simulator/Build/Products/Debug-iphonesimulator/Newexplorer.app
+          xcrun simctl privacy "$device" grant photos com.example.newexplorer
+          xcrun simctl addmedia "$device" "$files/Backgrounds/dark.jpg" "$files/Backgrounds/bright.jpg" "$files/Documents/Viewer/Pictures/Photo 2.jpg" "$files/Documents/Viewer/Pictures/Photo 3.jpg"
+          # Without the page that explains the keyboard the first time.
+          xcrun simctl spawn "$device" defaults write com.apple.keyboard.preferences DidShowContinuousPathIntroduction -bool true
+          TEST_RUNNER_NX_SCREENS_DIR="$PWD/screens" TEST_RUNNER_NX_SCREEN_FILES="$files" \
+            xcodebuild -quiet test-without-building -derivedDataPath build/simulator -project Newexplorer.xcodeproj -scheme Newexplorer \
+            -destination "platform=iOS Simulator,id=$device" -only-testing:NewexplorerUITests/ScreenTourTests \
+            -resultBundlePath ScreenTour.xcresult -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO \
+            || echo "::notice::The tour of the screens reported failures; the last step of this job says which pictures are missing."
+          python3 Scripts/check_screen_tour.py screens || true
+      - name: Save the pictures of every screen
+        if: always() && startsWith(github.ref, 'refs/heads/dev/build') && env.SHORT_SHA != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: screens-${{ env.SHORT_SHA }}
+          path: screens
+          if-no-files-found: warn
+      - name: Go back to the iPhone 17 Pro
+        if: startsWith(github.ref, 'refs/heads/dev/build')
+        run: |
+          rm -rf "$RUNNER_TEMP/newexplorer-sftp/Screens"
+          if [ -n "$TOUR_ID" ]; then
+            xcrun simctl shutdown "$TOUR_ID" || true
+            xcrun simctl delete "$TOUR_ID"
+          fi
+          xcrun simctl bootstatus "$SIMULATOR_ID" -b
+      - name: Test the app
+        run: |
           bash Scripts/prepare_picker_test.sh build/simulator/Build/Products/Debug-iphonesimulator/Newexplorer.app "$SIMULATOR_ID"
           status=0
           TEST_RUNNER_FILES_FIXTURE=1 xcodebuild -quiet test-without-building -derivedDataPath build/simulator -project Newexplorer.xcodeproj -scheme Newexplorer \
             -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -skip-testing:NewexplorerUITests/ScreenTourTests \
             -resultBundlePath SimulatorTests.xcresult -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO || status=$?
           xcrun xcresulttool get test-results activities --path SimulatorTests.xcresult \
             --test-id 'LocationChoiceTests/testSystemFilesPickerDeliversSingleFile()' \
@@ -160,7 +214,8 @@ jobs:
           assert failed <= reported, ("Failed tests", sorted(failed - reported))
           assert result["skippedTests"] == 0, result
           import pathlib, re
-          expected = sum(len(re.findall(r"\bfunc test\w*\(", p.read_text())) for folder in ["Tests", "UITests"] for p in pathlib.Path(folder).glob("*.swift"))
+          expected = sum(len(re.findall(r"\bfunc test\w*\(", p.read_text())) for folder in ["Tests", "UITests"] for p in pathlib.Path(folder).glob("*.swift")
+                         if p.name != "ScreenTourTests.swift")  # The pictures of every screen have their own step.
           assert result["passedTests"] + result.get("expectedFailures", 0) + len(failed) >= expected, result
           assert os.environ["STATUS"] == "0" or failed, ("Tests stopped without a failed test", result)
           '
@@ -252,6 +307,9 @@ jobs:
           path: output/NewExplorer-v2.0.80-xcode27-*-unsigned.ipa
           archive: false
           if-no-files-found: error
+      - name: Check that no picture of a screen is missing
+        if: always() && startsWith(github.ref, 'refs/heads/dev/build') && env.SHORT_SHA != ''
+        run: python3 Scripts/check_screen_tour.py screens
 
   # Build 64: nx-cad.exe, the STEP and IGES reader for the PC app's 3D view, built with Open CASCADE for Windows.
   # The first build of Open CASCADE takes about an hour; after that it comes from the cache.

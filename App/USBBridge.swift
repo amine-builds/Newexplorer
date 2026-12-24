@@ -4432,3 +4432,33 @@ struct USBModeSheet: View {
         }
     }
 }
+
+#if true
+extension USBBridgeService {
+    /// For the pictures of every screen: a PC on the cable and over Wi-Fi, or USB Cable Mode after an error. Nothing runs.
+    func showForScreens(_ kind: String) {
+        if kind == "error" {
+            lastError = "USB Cable Mode couldn’t start because another app uses its port on this iPhone. Close that app, or restart the iPhone, then start USB Cable Mode again."
+            return
+        }
+        isRunning = true
+        isServing = true
+        reverseReady = true
+        pairingPin = "482913"
+        connectedPeer = USBPeerInfo(pcName: DebugScreens.pcName, token: "")
+        standbyStreams = 6
+        peerCompanionVersion = SettingsView.version
+        wifiLinkState = .ready(6)
+        wifiLinkPCName = DebugScreens.pcName
+    }
+
+    /// A copy that was started on the PC and a save to the PC with its own Cancel, both standing still.
+    func showTransferForScreens() {
+        pcTransfer = DebugScreens.pcSnapshot(direction: "PC to iPhone", state: "copying")
+        if let save = DebugScreens.pcSnapshot(direction: "iPhone to PC", state: "verifying") {
+            pcSaves = [USBPCSaves.Row(snapshot: save, line: save.phaseText, canCancel: true, cancelling: false,
+                                      canHide: false, awake: true)]
+        }
+    }
+}
+#endif

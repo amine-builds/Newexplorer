@@ -18,6 +18,12 @@ assert "iPhoneOS" in info["CFBundleSupportedPlatforms"]
 binary = app / info["CFBundleExecutable"]
 assert "arm64" in subprocess.check_output(["lipo", "-archs", str(binary)], text=True)
 
+# The page for the pictures of every screen (App/DebugScreens.swift) exists only in Debug builds.
+for file in app.rglob("*"):
+    if file.is_file():
+        assert b"nx-debug-screens-only" not in file.read_bytes(), f"{file.name} holds the Debug page"
+print("The Debug page for the pictures isn't in the app")
+
 # iOS 17 supplies the Swift runtime in /usr/lib/swift. The SDK publishes
 # link stubs for these libraries even though the device stores them in dyld's cache.
 sdk = Path(subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip())
