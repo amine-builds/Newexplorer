@@ -7400,6 +7400,7 @@ mod tests {
             while !mock_stop_c.load(Ordering::Relaxed) {
                 match mock_iphone_listener.accept() {
                     Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
                         let payload = sample_payload_c.clone();
                         let downloads = downloads_c.clone();
                         let changed = changed_c.clone();
