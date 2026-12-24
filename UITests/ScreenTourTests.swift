@@ -823,11 +823,12 @@ final class ScreenTourTests: XCTestCase {
             pause(1)
         }
         shoot("24-info-full", files, until: info, steps: full)
-        let sum = app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "[0-9a-fA-F]{64}")).firstMatch
+        // Asked anew each time, because every state starts the app again.
+        let sum = { [unowned self] in app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "[0-9a-fA-F]{64}")).firstMatch }
         let check: (Bool) throws -> Void = { [unowned self] right in
             try full()
             try scroll(to: item("info-verify-checksum-input"), "Verify checksum")
-            let shown = app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "[0-9a-fA-F]{64}")).firstMatch
+            let shown = sum()
             guard shown.waitForExistence(timeout: 5) else { throw NotThere(what: "SHA-256") }
             let value = shown.label
             try type((right ? value : String(value.dropLast(2)) + "00") + "\n", into: item("info-verify-checksum-input"), "Verify checksum")
@@ -839,8 +840,8 @@ final class ScreenTourTests: XCTestCase {
         shoot("24-info-copy-menu", files, until: { [unowned self] in button("Copy SHA-256").exists }) { [unowned self] in
             try full()
             try scroll(to: item("info-verify-checksum-input"), "Verify checksum")
-            _ = sum.waitForExistence(timeout: 5)
-            sum.press(forDuration: 1.2)
+            _ = sum().waitForExistence(timeout: 5)
+            sum().press(forDuration: 1.2)
         }
     }
 
