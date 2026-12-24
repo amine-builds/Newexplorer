@@ -4188,18 +4188,6 @@ struct USBModeSheet: View {
             }
             // Build 76 (NX076-09): opening PC Connection settles each pairing with its PC.
             .task { await bridge.syncTrust() }
-            .confirmationDialog(revokeTarget.map { "Revoke trust for \($0.title)?" } ?? "Revoke trust?",
-                                isPresented: Binding(get: { revokeTarget != nil }, set: { if !$0 { revokeTarget = nil } }),
-                                titleVisibility: .visible, presenting: revokeTarget) { server in
-                Button("Revoke trust", role: .destructive) {
-                    bridge.revokeTrust(server)
-                    revokeTarget = nil
-                }
-                .accessibilityIdentifier("pc-trust-revoke-confirm")
-                Button("Cancel", role: .cancel) { revokeTarget = nil }
-            } message: { server in
-                Text(revokeMessage(for: server))
-            }
         }
         .presentationBackground(Seaglass.glass(reduceTransparency))
     }
@@ -4288,6 +4276,19 @@ struct USBModeSheet: View {
                         .accessibilityIdentifier("pc-trust-disconnect")
                     Button("Revoke trust", role: .destructive) { revokeTarget = server }
                         .accessibilityIdentifier("pc-trust-revoke")
+                        // Build 81: at the button, because since iOS 26 a question points to the view it belongs to.
+                        .confirmationDialog("Revoke trust for \(server.title)?",
+                                            isPresented: Binding(get: { revokeTarget?.id == server.id }, set: { if !$0 { revokeTarget = nil } }),
+                                            titleVisibility: .visible) {
+                            Button("Revoke trust", role: .destructive) {
+                                bridge.revokeTrust(server)
+                                revokeTarget = nil
+                            }
+                            .accessibilityIdentifier("pc-trust-revoke-confirm")
+                            Button("Cancel", role: .cancel) { revokeTarget = nil }
+                        } message: {
+                            Text(revokeMessage(for: server))
+                        }
                 case .pending?:
                     Button("Check again") { Task { await bridge.syncTrust() } }
                         .accessibilityIdentifier("pc-trust-check")

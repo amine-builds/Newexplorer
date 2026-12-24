@@ -1062,6 +1062,11 @@ struct TextEditorSheet: View {
                     Button("Cancel") {
                         if isDirty { confirmingDiscard = true } else { dismiss() }
                     }.disabled(saving).accessibilityIdentifier("text-editor-cancel")
+                    // Build 81: at the button, because since iOS 26 a question points to the view it belongs to.
+                    .confirmationDialog("Discard unsaved changes?", isPresented: $confirmingDiscard, titleVisibility: .visible) {
+                        Button("Discard changes", role: .destructive) { dismiss() }
+                        Button("Keep editing", role: .cancel) {}
+                    }
                 }
                 if document != nil {
                     ToolbarItemGroup(placement: .primaryAction) {
@@ -1096,10 +1101,6 @@ struct TextEditorSheet: View {
             }
         }
         .interactiveDismissDisabled(isDirty || saving)
-        .confirmationDialog("Discard unsaved changes?", isPresented: $confirmingDiscard, titleVisibility: .visible) {
-            Button("Discard changes", role: .destructive) { dismiss() }
-            Button("Keep editing", role: .cancel) {}
-        }
         .alert("Go to line", isPresented: $showingGoToLine) {
             TextField("Line number (1–\(lineCount))", text: $goToLineInput)
                 .keyboardType(.numberPad)

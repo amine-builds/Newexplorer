@@ -353,6 +353,7 @@ final class Pane: ObservableObject {
     // Navigation state tracking for scroll position restoration and Back/Forward.
     func rowAppeared(_ id: String) { visibleRowIDs.insert(id) }
     func rowDisappeared(_ id: String) { visibleRowIDs.remove(id) }
+    func isInView(_ id: String) -> Bool { visibleRowIDs.contains(id) }
     func visibleTopRowID() -> String? {
         guard !visibleRowIDs.isEmpty else { return nil }
         return listed.first(where: { visibleRowIDs.contains($0.id) })?.id
@@ -1317,7 +1318,7 @@ struct ExplorerView: View {
         }
         // Build 80 (NX080-05): Send report's hooks, in one modifier so that the compiler can still check this body.
         .modifier(SendReportHooks(bridge: usbBridge, scenePhase: scenePhase, makeBody: { await makeReportBody() },
-                                  findPC: { await findReportCompanion(fresh: $0) }, share: { shareDiagnosticsReport() }))
+                                  findPC: { await findReportCompanion(fresh: $0) }))
         // A Shortcut or Siri asked to open a favorite location: it opens in the pane in front once the panes are ready.
         .onChange(of: panesStarted) { _, _ in openShortcutRequest() }
         .onChange(of: shortcuts.favorite) { _, _ in openShortcutRequest() }
@@ -1351,7 +1352,6 @@ struct ExplorerView: View {
                 }
             }
         }
-        .conflictQuestion(transfers)
         // Files from other apps: Open in or Copy to Newexplorer, or a file opened from Files.
         .onOpenURL { url in
             if receiving == nil { receiving = Receiving(urls: [url]) }
@@ -2134,7 +2134,6 @@ private struct SendReportHooks: ViewModifier {
     let scenePhase: ScenePhase
     let makeBody: @MainActor () async -> Data
     let findPC: @MainActor (Bool) async -> NXReportTarget?
-    let share: @MainActor () -> Void
 
     func body(content: Content) -> some View {
         content
@@ -2147,7 +2146,7 @@ private struct SendReportHooks: ViewModifier {
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active, bridge.usbLinkReady || bridge.wifiLinkReady { NXReportSender.shared.linkReady() }
             }
-            .modifier(SendReportPrompts(sender: NXReportSender.shared, place: .pane, share: share))
+            .modifier(SendReportNotice(sender: NXReportSender.shared) { if case .pane = $0 { return true }; return false })
     }
 }
 
@@ -2233,9 +2232,11 @@ struct PaneView: View {
     @State private var creatingFile = false
     @State private var newFileName = ""
     @State private var deletion: DeleteConfirmation?
+    /// The row that was swiped or long-pressed for "Delete …?". Nil when it belongs to the pane's menu.
+    @State private var deletionRow: String?
     @State private var preparingDelete: UUID?
 
-    private func requestDelete(_ rows: [Entry]) {
+    private func requestDelete(_ rows: [Entry], at row: Entry? = nil) {
         guard preparingDelete == nil, deletion == nil else { return }
         let ticket = UUID()
         preparingDelete = ticket
@@ -2246,12 +2247,33 @@ struct PaneView: View {
                 guard let selection else { throw DeleteSelection.refused }
                 let request = try await selection.prepare(in: pane)
                 guard preparingDelete == ticket, scenePhase == .active else { return }
+                // A row that has left the list meanwhile can't carry the question.
+                deletionRow = row.flatMap { pane.isInView($0.id) ? $0.id : nil }
                 deletion = request
             } catch {
                 guard preparingDelete == ticket else { return }
                 pane.info = DeleteSelection.refused.localizedDescription
                 await pane.reload()
             }
+        }
+    }
+    /// Build 81: since iOS 26 a question points to the view it belongs to. So the row that was swiped or long-pressed
+    /// carries "Delete …?", or the pane's menu, and only while it is asked: no other row has anything of it.
+    @ViewBuilder private func deleteQuestion(at row: String?) -> some View {
+        if let deletion, deletionRow == row {
+            Color.clear
+                .confirmationDialog(
+                    deletion.title,
+                    isPresented: Binding(get: { self.deletion != nil }, set: { if !$0 { self.deletion = nil } }),
+                    titleVisibility: .visible, presenting: deletion
+                ) { request in
+                    Button("Delete", role: .destructive) { confirmDelete(request) }
+                    Button("Cancel", role: .cancel) {}
+                } message: { request in
+                    Text(request.fromPhotos ? "Deleting from Photos also deletes the items from iCloud Photos and synced devices. Photos controls recovery in Recently Deleted." : "Files and folders will be permanently removed from this location. Check your selection before continuing.")
+                }
+                // A row that leaves the list takes its question along.
+                .onDisappear { if deletionRow == row { self.deletion = nil } }
         }
     }
     @State private var downloading: String?
@@ -2689,13 +2711,15 @@ struct PaneView: View {
                     }
                     Divider()
                     // Build 80 (NX080-05): the report into the PC's report folder.
-                    Button("Send report to PC", systemImage: "paperplane") { NXReportSender.shared.send(from: .pane) }
+                    Button("Send report to PC", systemImage: "paperplane") { NXReportSender.shared.send(from: .pane(label)) }
                         .accessibilityIdentifier("pane-send-report-" + label)
                     Button("Share diagnostics report…", systemImage: "stethoscope") { shareDiagnostics() }
                         .accessibilityIdentifier("pane-export-diagnostics-" + label)
                 } label: { Image(systemName: "ellipsis.circle") }.accessibilityLabel("Pane options")
                     // Build 75 review (MED-01): the menu button itself carries the pane, for UI tests.
                     .accessibilityIdentifier("pane-options-" + label)
+                    .background { deleteQuestion(at: nil) }
+                    .modifier(SendReportQuestion(sender: NXReportSender.shared, place: .pane(label), share: shareDiagnostics))
             }.padding(.horizontal, 10).padding(.vertical, 8)
             .background(Seaglass.accent.opacity(0.055))
             Divider()
@@ -2944,16 +2968,6 @@ struct PaneView: View {
         .onChange(of: places.revision) { _, _ in
             if currentPlace != nil { Task { await pane.reload() } }
         }
-        .confirmationDialog(
-            deletion?.title ?? "Delete?",
-            isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }),
-            titleVisibility: .visible, presenting: deletion
-        ) { request in
-            Button("Delete", role: .destructive) { confirmDelete(request) }
-            Button("Cancel", role: .cancel) {}
-        } message: { request in
-            Text(request.fromPhotos ? "Deleting from Photos also deletes the items from iCloud Photos and synced devices. Photos controls recovery in Recently Deleted." : "Files and folders will be permanently removed from this location. Check your selection before continuing.")
-        }
         .alert("Extract archive", isPresented: Binding(get: { decrypting != nil }, set: { if !$0 { decrypting = nil } }), presenting: decrypting) { row in
             SecureField("Password", text: $archivePassword)
             Button("Extract") { archive(row, true, archivePassword); archivePassword = "" }
@@ -3057,6 +3071,7 @@ struct PaneView: View {
         .onAppear { pane.rowAppeared(row.id) }
         .onDisappear { pane.rowDisappeared(row.id) }
         .contextMenu { menu(for: row) } preview: { preview(row) }
+        .background { deleteQuestion(at: row.id) }
         .swipeActions(edge: .leading, allowsFullSwipe: false) { swipeSend(row) }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) { swipeTrailing(row) }
         .onDrag { dragItem(for: row) }
@@ -3094,6 +3109,7 @@ struct PaneView: View {
         .onAppear { pane.rowAppeared(row.id) }
         .onDisappear { pane.rowDisappeared(row.id) }
         .contextMenu { menu(for: row) } preview: { preview(row) }
+        .background { deleteQuestion(at: row.id) }
         .onDrag { dragItem(for: row) }
     }
     // The long-press preview: a large thumbnail with the name and details. Build 79 (NX079-07): with several items
@@ -3134,7 +3150,7 @@ struct PaneView: View {
     }
     @ViewBuilder private func swipeTrailing(_ row: Entry) -> some View {
         if home(row) == nil && !pane.location.isFileSelection && !archiveLocation && selectable(row) && (row.placeRole ?? .rootItem) == .rootItem {
-            Button { requestDelete(pane.deleteTargets(forContextRow: row)) } label: { Label("Delete", systemImage: "trash") }
+            Button { requestDelete(pane.deleteTargets(forContextRow: row), at: row) } label: { Label("Delete", systemImage: "trash") }
                 .tint(.red)
         }
         if row.placeRole != .unavailable {
@@ -3194,7 +3210,7 @@ struct PaneView: View {
             Button(plan.shareTitle, systemImage: "square.and.arrow.up") { share(plan.items) }
                 .disabled(!plan.canShare || downloading != nil)
             Button(plan.deleteTitle, systemImage: "trash", role: .destructive) {
-                requestDelete(plan.deleteTargets)
+                requestDelete(plan.deleteTargets, at: row)
             }
             .disabled(!plan.canDelete)
         } else {
@@ -3239,7 +3255,7 @@ struct PaneView: View {
             }
             if plan.canDelete {
                 Button("Delete…", systemImage: "trash", role: .destructive) {
-                    requestDelete(pane.deleteTargets(forContextRow: row))
+                    requestDelete(pane.deleteTargets(forContextRow: row), at: row)
                 }
             }
             if writesNext(to: row) {

@@ -611,7 +611,6 @@ struct ViewerView: View {
         .presentationBackground(.clear)
         .onAppear { withAnimation(Motion.spring(reduceMotion)) { shown = true } }
         .onChange(of: model.index) { _, _ in problem = nil }
-        .conflictQuestion(transfers)
         .sheet(isPresented: $showingInfo) { InfoView(entry: entry, model: model) }
         .sheet(item: $editing) { TextEditorSheet(request: $0) }
         .sheet(item: $sharing) { ActivityView(items: [$0.url]).presentationDetents([.medium, .large]) }

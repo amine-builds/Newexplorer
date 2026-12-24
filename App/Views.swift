@@ -570,20 +570,21 @@ struct ReportView: View {
                         .controlSize(.large)
                         .disabled(busy)
                         .accessibilityIdentifier("report-delete-selected")
+                        // Build 81: at the button, because since iOS 26 a question points to the view it belongs to.
+                        .confirmationDialog(deleteTitle, isPresented: $confirmingDelete, titleVisibility: .visible) {
+                            Button("Delete \(totalSelected) \(totalSelected == 1 ? "item" : "items")", role: .destructive) {
+                                performBatchDelete()
+                            }
+                            Button("Cancel", role: .cancel) {}
+                        } message: {
+                            Text(deleteMessage)
+                        }
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
                     .background(.bar)
                 }
             }
-        }
-        .confirmationDialog(deleteTitle, isPresented: $confirmingDelete, titleVisibility: .visible) {
-            Button("Delete \(totalSelected) \(totalSelected == 1 ? "item" : "items")", role: .destructive) {
-                performBatchDelete()
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text(deleteMessage)
         }
         .alert("Storage review", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button("OK") { error = nil }

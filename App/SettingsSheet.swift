@@ -83,7 +83,7 @@ struct SettingsView: View {
                     }
                     .accessibilityIdentifier("logs-screen")
                     // Build 80 (NX080-05): above the share button.
-                    SendReportButton(sender: NXReportSender.shared, place: .settings)
+                    SendReportButton(sender: NXReportSender.shared, place: .settings) { shareReport() }
                         .accessibilityIdentifier("send-report")
                     DiagnosticsReportButton(makeReport: makeReport, model: testing)
                         .accessibilityIdentifier("export-diagnostics")
@@ -95,7 +95,7 @@ struct SettingsView: View {
                 }
             }
             .modifier(TestingBar(model: testing))
-            .modifier(SendReportPrompts(sender: NXReportSender.shared, place: .settings, share: { shareReport() }))
+            .modifier(SendReportNotice(sender: NXReportSender.shared) { $0 == .settings })
             .sheet(item: $reportFile) { ActivityView(items: [$0.url]) }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
@@ -183,7 +183,12 @@ struct NXLogsView: View {
         Form {
             Section {
                 // Build 80 (NX080-05): above the share button.
-                SendReportButton(sender: NXReportSender.shared, place: .logs)
+                SendReportButton(sender: NXReportSender.shared, place: .logs) {
+                    Task {
+                        do { reportFile = SharedFile(url: try await makeReport()) }
+                        catch { model.notice = "Could not make the diagnostics report. Check storage and try again." }
+                    }
+                }
                     .accessibilityIdentifier("logs-send-report")
                 DiagnosticsReportButton(makeReport: makeReport, model: model)
                     .accessibilityIdentifier("testing-share-diagnostics")
@@ -248,12 +253,7 @@ struct NXLogsView: View {
             }
         }
         .modifier(TestingBar(model: model))
-        .modifier(SendReportPrompts(sender: NXReportSender.shared, place: .logs, share: {
-            Task {
-                do { reportFile = SharedFile(url: try await makeReport()) }
-                catch { model.notice = "Could not make the diagnostics report. Check storage and try again." }
-            }
-        }))
+        .modifier(SendReportNotice(sender: NXReportSender.shared) { $0 == .logs })
         .sheet(item: $reportFile) { ActivityView(items: [$0.url]) }
         .navigationTitle("Logs")
         .navigationBarTitleDisplayMode(.inline)

@@ -853,14 +853,19 @@ struct TransferBar: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .seaglassSurface()
+        .conflictQuestion(center)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("transfer-bar")
     }
 }
 
 // Asks once per name that already exists; the "all" choices answer the rest of the transfer.
+// Build 81: it belongs to the bar of its transfer, because since iOS 26 a question points to the view it belongs to.
 struct ConflictQuestion: ViewModifier {
     @ObservedObject var center: TransferCenter
+    /// Since iOS 26 a question doesn't show a choice with the role "cancel", and Stop has to be seen. A tap beside the
+    /// question stops too, in every iOS.
+    private static var stop: ButtonRole? { if #available(iOS 26, *) { return nil } else { return .cancel } }
     func body(content: Content) -> some View {
         content.confirmationDialog(
             "Name already exists",
@@ -875,7 +880,7 @@ struct ConflictQuestion: ViewModifier {
                 Button("Keep both for all") { center.choose(.keepBoth, forAll: true) }
                 Button("Skip all") { center.choose(.skip, forAll: true) }
             }
-            Button("Stop", role: .cancel) { center.choose(.stop, forAll: false) }
+            Button("Stop", role: Self.stop) { center.choose(.stop, forAll: false) }
         } message: { prompt in
             if let note = prompt.note {
                 Text("“\(prompt.name)” already exists in \(prompt.place). \(note) Keep both adds a number to the new copy.")

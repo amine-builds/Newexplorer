@@ -179,13 +179,14 @@ final class NXReportSender: ObservableObject {
     static let shared = NXReportSender()
 
     /// Where the tap was, so the answer shows on that page.
-    enum Place: Equatable { case pane, settings, logs }
+    /// A pane's menu, with the pane's label, or one of the pages in Settings.
+    enum Place: Equatable { case pane(String), settings, logs }
 
     @Published private(set) var sending = false
     @Published var notice: String?
     /// No PC in reach: offer "Send when the PC connects" or "Share…".
     @Published var offerLater = false
-    @Published private(set) var place: Place = .pane
+    @Published private(set) var place: Place = .pane("A")
     /// One line of status while a mark waits.
     @Published private(set) var waiting = false
 
@@ -229,7 +230,7 @@ final class NXReportSender: ObservableObject {
         guard !sending else { return }
         guard NXSendReport.markWaits(defaults) else { waiting = false; return }
         sending = true
-        place = .pane
+        place = .pane("A")
         Task { await run(marked: true) }
     }
 
@@ -274,6 +275,7 @@ final class NXReportSender: ObservableObject {
 struct SendReportButton: View {
     @ObservedObject var sender: NXReportSender
     let place: NXReportSender.Place
+    let share: @MainActor () -> Void
 
     var body: some View {
         Button {
@@ -288,14 +290,30 @@ struct SendReportButton: View {
             }
         }
         .disabled(sender.sending)
+        .modifier(SendReportQuestion(sender: sender, place: place, share: share))
         if let line = sender.statusLine {
             Text(line).font(.footnote).foregroundStyle(.secondary)
         }
     }
 }
 
-/// The answer and the choice when no PC is in reach, shown on the page the tap came from.
-struct SendReportPrompts: ViewModifier {
+/// The answer, shown on the page the tap came from.
+struct SendReportNotice: ViewModifier {
+    @ObservedObject var sender: NXReportSender
+    let here: (NXReportSender.Place) -> Bool
+
+    func body(content: Content) -> some View {
+        content
+            .alert("Send report", isPresented: Binding(get: { sender.notice != nil && here(sender.place) },
+                                                       set: { if !$0 { sender.notice = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: { Text(sender.notice ?? "") }
+    }
+}
+
+/// The choice when no PC is in reach. Build 81: at the button or the menu that was tapped, because since iOS 26 a
+/// question points to the view it belongs to.
+struct SendReportQuestion: ViewModifier {
     @ObservedObject var sender: NXReportSender
     let place: NXReportSender.Place
     /// "Share…": the diagnostics report through the share sheet, as it is today.
@@ -312,9 +330,5 @@ struct SendReportPrompts: ViewModifier {
             } message: {
                 Text("Connect the PC by cable or Wi-Fi with NewExplorer Companion open, or share the report another way.")
             }
-            .alert("Send report", isPresented: Binding(get: { sender.notice != nil && sender.place == place },
-                                                       set: { if !$0 { sender.notice = nil } })) {
-                Button("OK", role: .cancel) {}
-            } message: { Text(sender.notice ?? "") }
     }
 }
