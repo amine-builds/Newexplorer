@@ -6,10 +6,21 @@ permissions:
   actions: read
 jobs:
   tests:
-    runs-on: macos-15
+    runs-on: xcode-27
     # The first build of Open CASCADE takes about an hour; after that it comes from the cache.
-    timeout-minutes: 150
+    timeout-minutes: 240
+    env:
+      # The default on this Mac is Xcode 27.1.
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
+      - name: Check for Xcode 27.2
+        run: |
+          version=$(xcodebuild -version)
+          echo "$version"
+          if [ "$(head -n 1 <<< "$version")" != "Xcode 27.2" ]; then
+            echo "::error::This job needs Xcode 27.2."
+            exit 1
+          fi
       - uses: actions/checkout@v5
       - name: Prepare SMB client
         run: bash Scripts/prepare_amsmb2.sh
@@ -50,10 +61,27 @@ jobs:
         with:
           path: Vendor/occt
           key: ${{ steps.occt.outputs.cache-primary-key }}
-      - name: Pick an installed iPhone simulator
+      - name: Start an iPhone 17 Pro with iOS 27.2
         run: |
-          device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; runtimes=json.load(sys.stdin)["devices"]; print(next(d["udid"] for runtime,devices in reversed(list(runtimes.items())) if "iOS-" in runtime for d in devices if d["name"].startswith("iPhone") and d["isAvailable"]))')
+          # This Mac has two iOS 27.2 versions, and one of them is only for the folding iPhone Duo.
+          device=$(xcrun simctl list runtimes -j | python3 -c '
+          import json, subprocess, sys
+          for runtime in json.load(sys.stdin)["runtimes"]:
+              if not runtime["isAvailable"] or ".iOS-" not in runtime["identifier"] or not (runtime["version"] + ".").startswith("27.2."):
+                  continue
+              for kind in runtime.get("supportedDeviceTypes", []):
+                  if kind["name"] == "iPhone 17 Pro":
+                      print(kind["name"], "with iOS", runtime["version"], runtime["buildversion"], file=sys.stderr)
+                      made = subprocess.run(["xcrun", "simctl", "create", kind["name"], kind["identifier"], runtime["identifier"]],
+                                            stdout=subprocess.PIPE, text=True, check=True)
+                      print(made.stdout.strip())
+                      sys.exit()
+          sys.exit("::error::This Mac has no iOS 27.2 for an iPhone 17 Pro.")
+          ') || { xcrun simctl list runtimes; exit 1; }
           echo "SIMULATOR_ID=$device" >> "$GITHUB_ENV"
+          # The first start takes about 5 minutes.
+          xcrun simctl bootstatus "$device" -b
+          xcrun simctl list devices booted
       - name: Start loopback SFTP test server
         run: |
           python3 -m venv "$RUNNER_TEMP/sftp-env"
@@ -205,14 +233,18 @@ jobs:
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
         env:
           BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
-        run: python3 Scripts/package_ipa.py
-      - uses: actions/upload-artifact@v4
+        run: |
+          python3 Scripts/package_ipa.py
+          # The file's name says which commit it is.
+          ipa="output/NewExplorer-v2.0.80-xcode27-${GITHUB_SHA::7}-unsigned.ipa"
+          mv output/NewExplorer-v2.0.80-unsigned.ipa "$ipa"
+          shasum -a 256 "$ipa"
+      # The IPA itself, without a ZIP around it. The artifact takes its name from the file.
+      - uses: actions/upload-artifact@v7
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
         with:
-          name: NewExplorer-v2.0.80-unsigned
-          path: |
-            output/*.ipa
-            output/SHA256.txt
+          path: output/NewExplorer-v2.0.80-xcode27-*-unsigned.ipa
+          archive: false
           if-no-files-found: error
 
   # Build 64: nx-cad.exe, the STEP and IGES reader for the PC app's 3D view, built with Open CASCADE for Windows.

@@ -441,7 +441,7 @@ In a fork, add the `BUNDLE_ID` secret first. GitHub also keeps workflows off in 
 
 #### Xcode
 
-You need a Mac with Xcode 16.3 or later, Rust 1.90 or later (`rustup`), and an iPhone with iOS 18 or later. The workflow runs on GitHub's macOS 15 runner, using the runner’s selected Xcode version.
+You need a Mac with Xcode 27.2, Rust 1.90 or later (`rustup`), and an iPhone with iOS 18 or later. The workflow runs on the runner `xcode-27` and also uses Xcode 27.2.
 
 1. Clone the repository and run `bash Scripts/prepare_amsmb2.sh`, `bash Scripts/prepare_citadel.sh`, `bash Scripts/prepare_manifold.sh` and `bash Scripts/build_rust_smb.sh` to prepare the pinned AMSMB2 client, SFTP client, Manifold + Clipper2 CSG sources, and pure-Rust `smb2` static library (`Vendor/rust-smb`).
 2. Install CMake (`brew install cmake`). In Terminal, in the repository folder, run `bash Scripts/build_occt.sh` once. It downloads Open CASCADE 7.9.3 and builds it for iPhone and simulator into `Vendor/occt`, which takes about an hour.

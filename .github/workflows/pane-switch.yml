@@ -1,15 +1,9 @@
 name: Pane switch
 # Build 80 (NX080-02): films the switch between two panes and tabs on iOS 27.2 and measures how long a pane's files stay
-# blank. The apps are built as in simulator.yml, because the lag depends on the iOS the app runs on, not on Xcode.
-# It runs when one of the files below changes on a build branch, or by hand once it is on main.
+# blank. The apps are built as in simulator.yml. It runs only by hand: films from an iPhone have replaced it, and the Macs
+# with Xcode 27 are rare.
 on:
   workflow_dispatch:
-  push:
-    branches: ['dev/build*']
-    paths:
-      - .github/workflows/pane-switch.yml
-      - Scripts/pane_switch_*
-      - App/Browser.swift
 permissions:
   contents: read
 concurrency:
@@ -17,8 +11,10 @@ concurrency:
   cancel-in-progress: false
 jobs:
   app:
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 90
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     strategy:
       fail-fast: false
       max-parallel: 3
