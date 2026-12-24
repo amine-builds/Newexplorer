@@ -45,3 +45,8 @@ app_data=$(xcrun simctl get_app_container "$device" com.example.newexplorer data
 mkdir -p "$app_data/Documents/.nx-viewer-fixture"
 cp "$photos_dir/nx-photo.png" "$app_data/Documents/.nx-viewer-fixture/nx-view-1.png"
 cp "$photos_dir/nx-photo-2.png" "$app_data/Documents/.nx-viewer-fixture/nx-view-2.png"
+
+# Two folders with a file of the same name, also in a hidden folder, for the tests of the questions.
+mkdir -p "$app_data/Documents/.nx-question-fixture/Here" "$app_data/Documents/.nx-question-fixture/There"
+echo "the file to copy" > "$app_data/Documents/.nx-question-fixture/Here/note.txt"
+echo "the file that was there" > "$app_data/Documents/.nx-question-fixture/There/note.txt"
