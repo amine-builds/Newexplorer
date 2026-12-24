@@ -139,7 +139,7 @@ jobs:
       - name: Take the pictures of every screen
         if: startsWith(github.ref, 'refs/heads/dev/build')
         continue-on-error: true
-        timeout-minutes: 170
+        timeout-minutes: 140
         run: |
           echo "SHORT_SHA=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
           files="$RUNNER_TEMP/nx-screen-files"
@@ -166,7 +166,7 @@ jobs:
             -destination "platform=iOS Simulator,id=$device" -only-testing:NewexplorerUITests/ScreenTourTests \
             -resultBundlePath ScreenTour.xcresult -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO \
             || echo "::notice::The tour of the screens reported failures; the last step of this job says which pictures are missing."
-          python3 Scripts/check_screen_tour.py screens || true
+          python3 Scripts/check_screen_tour.py screens --pack || true
       - name: Save the pictures of every screen
         if: always() && startsWith(github.ref, 'refs/heads/dev/build') && env.SHORT_SHA != ''
         uses: actions/upload-artifact@v4
