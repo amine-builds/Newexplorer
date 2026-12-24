@@ -1375,6 +1375,7 @@
 				"MARKETING_VERSION" = "2.0.80";
 				"CURRENT_PROJECT_VERSION" = "80";
 				"INFOPLIST_KEY_NSSupportsLiveActivities" = "YES";
+				"NX_COMMIT" = "local";
 				"ASSETCATALOG_COMPILER_APPICON_NAME" = "AppIcon";
 				"INFOPLIST_FILE" = "App/Info.plist";
 				"SWIFT_OBJC_BRIDGING_HEADER" = "App/Newexplorer-Bridging-Header.h";
@@ -1406,6 +1407,7 @@
 				"MARKETING_VERSION" = "2.0.80";
 				"CURRENT_PROJECT_VERSION" = "80";
 				"INFOPLIST_KEY_NSSupportsLiveActivities" = "YES";
+				"NX_COMMIT" = "local";
 				"ASSETCATALOG_COMPILER_APPICON_NAME" = "AppIcon";
 				"INFOPLIST_FILE" = "App/Info.plist";
 				"SWIFT_OBJC_BRIDGING_HEADER" = "App/Newexplorer-Bridging-Header.h";

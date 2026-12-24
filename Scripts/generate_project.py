@@ -129,6 +129,8 @@ for target,folder,ext,typ in targets:
         widget_proxy=obj('WidgetProxy','PBXContainerItemProxy',containerPortal=ID('project'),proxyType=1,remoteGlobalIDString=ID(widget_target),remoteInfo=widget_target)
         deps=[obj('WidgetDep','PBXTargetDependency',target=ID(widget_target),targetProxy=widget_proxy)]
         cfg.update(INFOPLIST_KEY_NSSupportsLiveActivities='YES')
+        # The commit in Info.plist. GitHub gives xcodebuild its own value.
+        cfg.update(NX_COMMIT='local')
         cfg.update(ASSETCATALOG_COMPILER_APPICON_NAME="AppIcon", INFOPLIST_FILE="App/Info.plist")
         cfg.update({'SWIFT_OBJC_BRIDGING_HEADER':'App/Newexplorer-Bridging-Header.h','CLANG_CXX_LANGUAGE_STANDARD':'c++17',
                     'LIBRARY_SEARCH_PATHS[sdk=iphoneos*]':['$(inherited)','$(SRCROOT)/Vendor/occt/iphoneos/lib','$(SRCROOT)/Vendor/rust-smb/iphoneos/lib'],

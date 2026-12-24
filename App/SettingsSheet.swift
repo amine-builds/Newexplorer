@@ -31,6 +31,12 @@ struct SettingsView: View {
     }
 
     static var version: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "" }
+    /// The version with the first 7 characters of the commit the app was built from, for the row in Settings only.
+    /// GitHub writes them into Info.plist. An app built anywhere else says "local".
+    static func versionLine(commit: String? = Bundle.main.object(forInfoDictionaryKey: "NXCommit") as? String) -> String {
+        let code = commit ?? ""
+        return version + " · " + (code.isEmpty ? "local" : code)
+    }
 
     var body: some View {
         NavigationStack {
@@ -85,7 +91,7 @@ struct SettingsView: View {
                     Text("Speed tests with your PC, recent results, and the report that helps to find a problem.")
                 }
                 Section {
-                    LabeledContent("Version", value: Self.version)
+                    LabeledContent("Version", value: Self.versionLine())
                 }
             }
             .modifier(TestingBar(model: testing))

@@ -527,6 +527,23 @@ final class DailyPolishTests: XCTestCase {
         XCTAssertEqual(parts.count, 3, "Expected <major>.<minor>.<build>, got \(shortVersion ?? "nil")")
         XCTAssertEqual(parts.last, build, "Expected CFBundleShortVersionString (\(shortVersion ?? "nil")) to end with CFBundleVersion (\(build ?? "nil"))")
     }
+
+    /// Settings > Version says which commit the app is. The codes are given here, so this passes in every build.
+    @MainActor
+    func testSettingsSayWhichCommitTheAppIs() {
+        let version = SettingsView.version
+        XCTAssertFalse(version.isEmpty)
+        XCTAssertFalse(version.contains("·"), "the code is never part of the version")
+        for code in ["1a2b3c4", "local", "f2cf225-laptop2"] {
+            XCTAssertEqual(SettingsView.versionLine(commit: code), version + " · " + code)
+        }
+        XCTAssertEqual(SettingsView.versionLine(commit: ""), version + " · local")
+        XCTAssertEqual(SettingsView.versionLine(commit: nil), version + " · local")
+        // The code of this build is in the row, whatever it is.
+        let code = Bundle.main.object(forInfoDictionaryKey: "NXCommit") as? String
+        XCTAssertNotNil(code)
+        XCTAssertEqual(SettingsView.versionLine(), SettingsView.versionLine(commit: code))
+    }
 }
 
 
