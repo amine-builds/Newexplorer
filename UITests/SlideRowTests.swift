@@ -1,9 +1,12 @@
 import XCTest
 
-/// Build 81: every row acts on its own file, and both panes take taps after a fast double tap, with real touches.
+/// Build 81: every row acts on its own file, both panes take taps after a fast double tap, and a list stands where it
+/// belongs, with real touches.
 final class SlideRowTests: XCTestCase {
     /// Scripts/prepare_picker_test.sh puts alpha, bravo, charlie, delta and echo there.
     private let fixture = ".nx-slide-fixture"
+    /// And here 40 folders, folder-00 to folder-39. In folder-33 are 60 files, in-00.txt to in-59.txt.
+    private let longFixture = ".nx-list-fixture"
 
     /// The long-press menu and the swipe buttons of a row act on that row's file after sorting, searching and deleting.
     func testRowsActOnTheirOwnFileAfterSortingSearchingAndDeleting() throws {
@@ -13,7 +16,7 @@ final class SlideRowTests: XCTestCase {
         app.launch()
         useTabs(true, in: app)
         step("Open the fixture")
-        openFixture(in: app)
+        openFixture(fixture, shows: "echo.txt", in: app)
         XCTAssertLessThan(row("alpha.txt", in: app).frame.minY, row("echo.txt", in: app).frame.minY)
 
         step("Sort Z to A")
@@ -79,7 +82,75 @@ final class SlideRowTests: XCTestCase {
         }
     }
 
+    /// A folder that is opened for the first time from a list that is scrolled down starts at its first file.
+    func testAFolderOpenedFromAScrolledListShowsItsFirstFile() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["FILES_FIXTURE"] == "1", "Requires the simulator fixture files")
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        useTabs(true, in: app)
+        openFixture(longFixture, shows: "folder-00", in: app)
+        XCTAssertEqual(try rowsInView(in: app).first?.name, "folder-00")
+        let folder = row("folder-33", in: app)
+        scrollDown(in: app) { folder.exists && folder.isHittable }
+        XCTAssertNotEqual(try rowsInView(in: app).first?.name, "folder-00", "the list is scrolled down")
+        folder.tap()
+        XCTAssertTrue(waitUntil { (try? self.rowsInView(in: app).first?.name.hasPrefix("in-")) == true }, app.debugDescription)
+        // The old list has faded out.
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertEqual(try rowsInView(in: app).first?.name, "in-00.txt", app.debugDescription)
+        useTabs(false, in: app)
+    }
+
+    /// The Refresh button in a list that is scrolled down leaves the list at its place.
+    func testRefreshInAScrolledListStaysAtItsPlace() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["FILES_FIXTURE"] == "1", "Requires the simulator fixture files")
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        useTabs(true, in: app)
+        openFixture(longFixture, shows: "folder-00", in: app)
+        scrollDown(in: app) { (try? self.rowsInView(in: app).first?.name) != "folder-00" }
+        // Refresh takes the ticks away. That shows when the new list is there.
+        app.buttons["select-mode-A"].tap()
+        XCTAssertTrue(waitUntil { app.buttons["select-mode-A"].label == "Stop selecting in pane A" }, app.debugDescription)
+        let before = try rowsInView(in: app).map(\.name)
+        XCTAssertGreaterThan(before.count, 4)
+        row(before[3], in: app).tap()
+        let copy = app.buttons["copy-A"]
+        XCTAssertTrue(waitUntil { copy.label == "Copy 1" }, app.debugDescription)
+        paneMenu(in: app)
+        let refresh = app.buttons["Refresh"]
+        XCTAssertTrue(refresh.waitForExistence(timeout: 5), app.debugDescription)
+        refresh.tap()
+        XCTAssertTrue(waitUntil { copy.label == "Copy" }, app.debugDescription)
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        let after = try rowsInView(in: app).map(\.name)
+        // A folder that was cut off at the top is there in full now, so the first one can be the one before it.
+        let first = try XCTUnwrap(before.first.flatMap { Int($0.suffix(2)) }), now = try XCTUnwrap(after.first.flatMap { Int($0.suffix(2)) })
+        XCTAssertLessThanOrEqual(abs(now - first), 1, "before \(before), after \(after)")
+        app.buttons["select-mode-A"].tap()
+        useTabs(false, in: app)
+    }
+
     // MARK: Steps
+
+    private func scrollDown(in app: XCUIApplication, until done: () -> Bool) {
+        for _ in 0..<8 where !done() { app.swipeUp() }
+        XCTAssertTrue(done(), app.debugDescription)
+    }
+
+    /// The rows of pane A below its search box, from top to bottom. Read in one go, so all of it is from the same moment.
+    private func rowsInView(in app: XCUIApplication) throws -> [(name: String, frame: CGRect)] {
+        let screen = try app.snapshot()
+        var open: [any XCUIElementSnapshot] = [screen], rows: [(name: String, frame: CGRect)] = [], top = CGFloat.infinity
+        while let view = open.popLast() {
+            if view.elementType == .textField, view.placeholderValue == "Search this location", screen.frame.contains(view.frame) { top = view.frame.maxY }
+            if view.identifier.hasPrefix("item-A-") { rows.append((String(view.identifier.dropFirst("item-A-".count)), view.frame)) }
+            open += view.children
+        }
+        return rows.filter { $0.frame.midY > top }.sorted { $0.frame.minY < $1.frame.minY }
+    }
 
     private func useTabs(_ tabs: Bool, in app: XCUIApplication) {
         let mode = app.buttons["view-mode"]
@@ -94,7 +165,7 @@ final class SlideRowTests: XCTestCase {
 
     private func row(_ name: String, in app: XCUIApplication) -> XCUIElement { app.buttons["item-A-" + name] }
 
-    private func openFixture(in app: XCUIApplication) {
+    private func openFixture(_ fixture: String, shows first: String, in app: XCUIApplication) {
         let pane = app.buttons["Pane A location"]
         XCTAssertTrue(pane.waitForExistence(timeout: 15), app.debugDescription)
         // A saved folder may still be reopening after the launch.
@@ -119,7 +190,7 @@ final class SlideRowTests: XCTestCase {
         }
         XCTAssertTrue(folder.waitForExistence(timeout: 10), app.debugDescription)
         folder.tap()
-        XCTAssertTrue(row("echo.txt", in: app).waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(row(first, in: app).waitForExistence(timeout: 10), app.debugDescription)
     }
 
     // The menu's label sits inside the button, so its centre on the screen is tapped.

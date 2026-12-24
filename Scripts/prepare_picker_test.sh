@@ -54,3 +54,7 @@ echo "the file that was there" > "$app_data/Documents/.nx-question-fixture/There
 # Five small text files, also in a hidden folder, for the test of the menu and the swipe buttons of the rows.
 mkdir -p "$app_data/Documents/.nx-slide-fixture"
 for name in alpha bravo charlie delta echo; do echo "$name" > "$app_data/Documents/.nx-slide-fixture/$name.txt"; done
+
+# 40 folders, one of them with 60 files, also in a hidden folder, for the tests of where a list starts and stays.
+for number in $(seq -w 0 39); do mkdir -p "$app_data/Documents/.nx-list-fixture/folder-$number"; done
+for number in $(seq -w 0 59); do echo "$number" > "$app_data/Documents/.nx-list-fixture/folder-33/in-$number.txt"; done
