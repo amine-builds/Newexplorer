@@ -7,6 +7,9 @@ import Foundation
 final class ActionLine {
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private var queued = 0
+    // A woken action hasn't looked yet. Swift doesn't promise that two woken ones go on in the order they were woken,
+    // so nobody else is woken until then.
+    private var looking = false
 
     var waiting: Int { queued }
 
@@ -22,13 +25,15 @@ final class ActionLine {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 if front { waiters.insert(continuation, at: 0) } else { waiters.append(continuation) }
             }
+            looking = false
             first = false
         }
     }
 
     // Lets the first waiting action check again. Called each time the app stops being busy.
     func wake() {
-        guard !waiters.isEmpty else { return }
+        guard !looking, !waiters.isEmpty else { return }
+        looking = true
         waiters.removeFirst().resume()
     }
 }
