@@ -2373,9 +2373,11 @@ struct PaneView: View {
         guard pane.listed.contains(where: { $0.id == target.rowID }) else { return }
         pane.consumePendingScrollTarget(target.token)
         let anchor: UnitPoint = target.highlight ? .center : .top
-        proxy.scrollTo(target.rowID, anchor: anchor)
+        // Build 81: a line of the grid holds several files under the name of its first one, and the list knows only lines.
+        let line = grid ? gridChunks.first { $0.rows.contains { $0.id == target.rowID } }?.id ?? target.rowID : target.rowID
+        proxy.scrollTo(line, anchor: anchor)
         DispatchQueue.main.async {
-            proxy.scrollTo(target.rowID, anchor: anchor)
+            proxy.scrollTo(line, anchor: anchor)
             if target.highlight {
                 withAnimation(.easeIn(duration: 0.15)) {
                     highlightedRowID = target.rowID

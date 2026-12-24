@@ -163,6 +163,30 @@ final class SlideTests: XCTestCase {
         }
     }
 
+    /// In the grid too, going back shows the folder you come from, in whichever column it is.
+    func testGoingBackInTheGridShowsTheFolderYouComeFrom() async throws {
+        try await onMainScreen { screen in
+            try await show(tab1, screen)
+            let first = screen.panes()[0].pane, parent = folder.appendingPathComponent("Parent")
+            for number in 0..<90 {
+                try Files.fm.createDirectory(at: parent.appendingPathComponent(numbered("folder", number, "")), withIntermediateDirectories: true)
+            }
+            PaneLayouts.shared.setGrid(true, for: "A")
+            defer { PaneLayouts.shared.setGrid(false, for: "A") }
+            let columns = PaneLayouts.shared.columns("A")
+            for number in 60..<60 + columns {
+                await first.open(.local(parent), recordHistory: false)
+                await first.open(first.location.subdirectory(numbered("folder", number, "")))
+                try await wait(0.6)
+                await first.goToParent()
+                try await wait(1)
+                let place = try XCTUnwrap(first.listed.firstIndex { $0.name == numbered("folder", number, "") })
+                let lines = try XCTUnwrap(list("A")).indexPathsForVisibleItems.map(\.item).sorted()
+                XCTAssertTrue(lines.contains(place / columns), "folder \(number), column \(place % columns + 1): lines \(lines) are in view")
+            }
+        }
+    }
+
     // MARK: Reduce Motion
 
     func testWithReduceMotionThePanesMoveWithoutABounce() async throws {
