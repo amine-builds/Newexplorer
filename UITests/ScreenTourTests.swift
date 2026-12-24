@@ -52,6 +52,7 @@ final class ScreenTourTests: XCTestCase {
     private func shoot(_ name: String, _ screen: String, until ready: @escaping () -> Bool, steps: () throws -> Void = {}) {
         Self.shot += 1
         guard Self.spent < Self.limit else { return note("open", name, "no time left") }
+        defer { clearQuestion(name) }
         // Apple's check runs on the dark picture too, unless the tour is late.
         let early = Self.spent <= Self.limit * Double(Self.shot) / Double(Self.states)
         var opened = false
@@ -80,6 +81,16 @@ final class ScreenTourTests: XCTestCase {
         note("open", name, "try \(attempt): the screen didn’t show")
         save("failed-\(name)-\(attempt)")
         return false
+    }
+
+    /// A question of iOS itself stays on the screen when the app is closed. It must not cover the next state as well.
+    private func clearQuestion(_ state: String) {
+        let question = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.firstMatch
+        guard question.exists else { return }
+        note("question", state, "iOS asked: " + question.label)
+        let no = question.buttons.matching(NSPredicate(format: "label BEGINSWITH %@ OR label IN %@", "Don", ["Not Now", "Cancel"])).firstMatch
+        (no.exists ? no : question.buttons.firstMatch).tap()
+        pause(0.5)
     }
 
     private func launch(_ screen: String) {

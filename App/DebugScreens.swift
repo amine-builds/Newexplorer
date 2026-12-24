@@ -38,6 +38,8 @@ enum DebugScreens {
         NSLog("%@", marker)
         let fm = FileManager.default
         if let domain = Bundle.main.bundleIdentifier { UserDefaults.standard.removePersistentDomain(forName: domain) }
+        // Otherwise iOS asks about notifications over the pictures, once a transfer has run for 3 seconds.
+        UserDefaults.standard.set(true, forKey: TransferNotifications.askedKey)
         let documents = Location.documents
         for name in (try? fm.contentsOfDirectory(atPath: documents.path)) ?? [] {
             let item = documents.appendingPathComponent(name)

@@ -13,7 +13,8 @@ final class QuestionTouchTests: XCTestCase {
         for (name, close) in [("Stop", { self.app.buttons["Stop"].tap() }), ("a tap beside", { self.besideTheQuestion.tap() })] {
             step(name)
             row("note.txt", "A").swipeRight()
-            let send = app.buttons.matching(NSPredicate(format: "label == %@", "Send"))
+            // The row's own button, not the pane's at the bottom.
+            let send = app.buttons.matching(NSPredicate(format: "label == %@ AND NOT identifier BEGINSWITH %@", "Send", "send-"))
             XCTAssertTrue(waitUntil { send.allElementsBoundByIndex.contains { $0.isHittable } }, app.debugDescription)
             send.allElementsBoundByIndex.first { $0.isHittable }?.tap()
             let question = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "already exists in")).firstMatch
@@ -64,6 +65,8 @@ final class QuestionTouchTests: XCTestCase {
     private func openFixture() throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["FILES_FIXTURE"] == "1", "Requires the simulator fixture files")
         continueAfterFailure = false
+        // The app has asked about notifications already. Otherwise iOS asks over the question that this test is about.
+        app.launchArguments += ["-transferNotificationsAsked.v1", "YES"]
         app.launch()
         let mode = app.buttons["view-mode"]
         XCTAssertTrue(mode.waitForExistence(timeout: 15), app.debugDescription)
