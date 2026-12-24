@@ -61,27 +61,6 @@ jobs:
         with:
           path: Vendor/occt
           key: ${{ steps.occt.outputs.cache-primary-key }}
-      - name: Start an iPhone 17 Pro with iOS 27.2
-        run: |
-          # This Mac has two iOS 27.2 versions, and one of them is only for the folding iPhone Duo.
-          device=$(xcrun simctl list runtimes -j | python3 -c '
-          import json, subprocess, sys
-          for runtime in json.load(sys.stdin)["runtimes"]:
-              if not runtime["isAvailable"] or ".iOS-" not in runtime["identifier"] or not (runtime["version"] + ".").startswith("27.2."):
-                  continue
-              for kind in runtime.get("supportedDeviceTypes", []):
-                  if kind["name"] == "iPhone 17 Pro":
-                      print(kind["name"], "with iOS", runtime["version"], runtime["buildversion"], file=sys.stderr)
-                      made = subprocess.run(["xcrun", "simctl", "create", kind["name"], kind["identifier"], runtime["identifier"]],
-                                            stdout=subprocess.PIPE, text=True, check=True)
-                      print(made.stdout.strip())
-                      sys.exit()
-          sys.exit("::error::This Mac has no iOS 27.2 for an iPhone 17 Pro.")
-          ') || { xcrun simctl list runtimes; exit 1; }
-          echo "SIMULATOR_ID=$device" >> "$GITHUB_ENV"
-          # The first start takes about 5 minutes.
-          xcrun simctl bootstatus "$device" -b
-          xcrun simctl list devices booted
       - name: Start loopback SFTP test server
         run: |
           python3 -m venv "$RUNNER_TEMP/sftp-env"
@@ -127,6 +106,28 @@ jobs:
           done
           cat "$RUNNER_TEMP/webdav.log"
           exit 1
+      # After the Companion's tests: some of them measure time, and a simulator that has just started keeps the Mac busy.
+      - name: Start an iPhone 17 Pro with iOS 27.2
+        run: |
+          # This Mac has two iOS 27.2 versions, and one of them is only for the folding iPhone Duo.
+          device=$(xcrun simctl list runtimes -j | python3 -c '
+          import json, subprocess, sys
+          for runtime in json.load(sys.stdin)["runtimes"]:
+              if not runtime["isAvailable"] or ".iOS-" not in runtime["identifier"] or not (runtime["version"] + ".").startswith("27.2."):
+                  continue
+              for kind in runtime.get("supportedDeviceTypes", []):
+                  if kind["name"] == "iPhone 17 Pro":
+                      print(kind["name"], "with iOS", runtime["version"], runtime["buildversion"], file=sys.stderr)
+                      made = subprocess.run(["xcrun", "simctl", "create", kind["name"], kind["identifier"], runtime["identifier"]],
+                                            stdout=subprocess.PIPE, text=True, check=True)
+                      print(made.stdout.strip())
+                      sys.exit()
+          sys.exit("::error::This Mac has no iOS 27.2 for an iPhone 17 Pro.")
+          ') || { xcrun simctl list runtimes; exit 1; }
+          echo "SIMULATOR_ID=$device" >> "$GITHUB_ENV"
+          # The first start takes about 5 minutes.
+          xcrun simctl bootstatus "$device" -b
+          xcrun simctl list devices booted
       - name: Build the app and its tests
         run: |
           xcodebuild -quiet build-for-testing -project Newexplorer.xcodeproj -scheme Newexplorer \
