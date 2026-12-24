@@ -90,6 +90,21 @@ final class LocationChoiceTests: XCTestCase {
         XCTAssertTrue(export.waitForExistence(timeout: 5), app.debugDescription)
     }
 
+    /// Build 81: the place where the tests here tap beside a menu lies below the Dynamic Island and closes the menu, also on
+    /// the iPhone 17 Pro, which is smaller than the iPhone 17 Pro Max.
+    func testATapBelowTheDynamicIslandClosesAMenu() {
+        let app = XCUIApplication()
+        app.launch()
+        let options = app.buttons["pane-options-A"]
+        XCTAssertTrue(options.waitForExistence(timeout: 15), app.debugDescription)
+        let frame = options.frame
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()
+        let item = app.buttons.matching(NSPredicate(format: "label == %@", "Share diagnostics report…")).firstMatch
+        XCTAssertTrue(item.waitForExistence(timeout: 5), app.debugDescription)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.06)).tap()
+        XCTAssertTrue(item.waitForNonExistence(timeout: 5), app.debugDescription)
+    }
+
     /// Build 79 (NX079-09, 10): the gear opens Settings as a page, with Testing and Logs below it. Going through them
     /// starts and clears nothing, and the main screen is as it was afterwards. Without a PC no test can be started here.
     func testSettingsOpensTestingAndLogsAndComesBack() {
@@ -616,7 +631,8 @@ final class LocationChoiceTests: XCTestCase {
         let menu = app.otherElements["LP.CaptionBar.TopCaption"]
         guard menu.exists else { return }
         XCTContext.runActivity(named: "Closing a menu the picker opened") { _ in }
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.03)).tap()
+        // Between the Dynamic Island, where a touch doesn't reach the app, and the picker's own bar with its buttons.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.07)).tap()
         for _ in 0..<6 where menu.exists { RunLoop.current.run(until: Date().addingTimeInterval(0.5)) }
     }
 
