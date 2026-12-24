@@ -529,7 +529,8 @@ struct ViewerView: View {
     // Bars hidden by a tap on a photo; the viewer follows the finger during a back swipe or pull-down.
     @State private var chromeHidden = false
     @State private var dragOffset = CGSize.zero
-    @State private var shown = false
+    // Set in init. With Xcode 27 a value given here as well would win over that one.
+    @State private var shown: Bool
     @State private var leaving = false
     @State private var size = CGSize.zero
     // Where the file's thumbnail is, so the viewer opens out of it and shrinks back into it (iOS 18 zoom).

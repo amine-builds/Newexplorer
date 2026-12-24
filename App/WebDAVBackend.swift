@@ -3164,12 +3164,13 @@ struct WebDAVConnectionSheet: View {
     @ObservedObject private var saved = SavedWebDAVServers.shared
     @StateObject private var discovery = WebDAVDiscovery()
 
-    @State private var urlString = ""
-    @State private var authKind: WebDAVAuthKind = .token
+    // These four get their values in init. With Xcode 27 a value given here as well would win over a saved server's.
+    @State private var urlString: String
+    @State private var authKind: WebDAVAuthKind
+    @State private var username: String
+    @State private var displayName: String
     @State private var token = ""
-    @State private var username = ""
     @State private var password = ""
-    @State private var displayName = ""
     @State private var remember = true
     @State private var busy = false
     @State private var error: String?
@@ -3186,13 +3187,10 @@ struct WebDAVConnectionSheet: View {
     init(prefill: SavedWebDAVServer? = nil, pcMode: Bool = true, connected: @escaping (WebDAVSession) -> Void) {
         self.connected = connected
         self.pcMode = prefill?.isCompanion ?? pcMode
-        _authKind = State(initialValue: (prefill?.isCompanion ?? pcMode) ? .token : .basic)
-        if let prefill {
-            _urlString = State(initialValue: prefill.urlString)
-            _authKind = State(initialValue: prefill.authKind)
-            _username = State(initialValue: prefill.username)
-            _displayName = State(initialValue: prefill.displayName ?? "")
-        }
+        _urlString = State(initialValue: prefill?.urlString ?? "")
+        _authKind = State(initialValue: prefill?.authKind ?? (pcMode ? .token : .basic))
+        _username = State(initialValue: prefill?.username ?? "")
+        _displayName = State(initialValue: prefill?.displayName ?? "")
     }
 
     var body: some View {
