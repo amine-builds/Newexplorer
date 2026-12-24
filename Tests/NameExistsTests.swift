@@ -38,4 +38,36 @@ final class NameExistsTests: XCTestCase {
             XCTAssertEqual(try Data(contentsOf: source), new, name)
         }
     }
+
+    @MainActor private final class CountingCenter: TransferNotificationCenter {
+        var asked = 0
+        func requestAuthorization() async -> Bool { asked += 1; return true }
+        func isAuthorized() async -> Bool { true }
+        func post(identifier: String, content: TransferNotificationContent) async {}
+    }
+
+    /// iOS's question about notifications waits until the person has chosen, and the time spent choosing doesn't count.
+    @MainActor func testIOSDoesntAskAboutNotificationsOverTheQuestion() async throws {
+        let base = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: base) }
+        let target = base.appendingPathComponent("Target")
+        try Files.fm.createDirectory(at: target, withIntermediateDirectories: false)
+        for folder in [base, target] { try Data("note".utf8).write(to: folder.appendingPathComponent("note.txt")) }
+        let row = Entry(id: "note.txt", name: "note.txt", isFolder: false, bytes: 4, date: nil)
+        let fake = CountingCenter(), suite = "B81-ask-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let center = TransferCenter(notifications: TransferNotifications(center: fake, defaults: defaults, inForeground: { true }))
+        let ended = expectation(description: "the copy has ended")
+        center.start([row], from: .local(base), to: .local(target), move: false) { _ in ended.fulfill() }
+        for _ in 0..<500 where !center.asking { try await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertTrue(center.asking)
+        try await Task.sleep(nanoseconds: UInt64((TransferNotifications.askAfter + 1.5) * 1_000_000_000))
+        XCTAssertTrue(center.asking, "the app's question is still open")
+        XCTAssertEqual(fake.asked, 0, "iOS doesn't ask over the app's question")
+        center.choose(.skip, forAll: false)
+        await fulfillment(of: [ended], timeout: 20)
+        XCTAssertEqual(fake.asked, 0, "the time spent choosing doesn't count")
+        XCTAssertFalse(defaults.bool(forKey: TransferNotifications.askedKey))
+    }
 }

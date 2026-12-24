@@ -708,8 +708,10 @@ final class TransferCenter: ObservableObject {
                 timing = (items[min(position, items.count - 1)].isFolder ? "Pausing after this folder" : "Pausing after this item") + " · " + timing
             }
         }
-        if running, now - startedAt > TransferNotifications.askAfter {
-            notifications.transferRunning(for: now - startedAt)
+        // iOS asks about notifications once. Not over the app's own question, and the time spent choosing doesn't count.
+        let worked = now - startedAt - pausedDuration
+        if running, prompt == nil, worked > TransferNotifications.askAfter {
+            notifications.transferRunning(for: worked)
         }
         let size = { (value: Int64) in ByteCountFormatter.string(fromByteCount: value, countStyle: .file) }
         if let total, total > 0 {
