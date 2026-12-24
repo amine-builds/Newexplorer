@@ -924,7 +924,7 @@ final class Pane: ObservableObject {
 @main
 struct NewexplorerApp: App {
     init() {
-        #if true
+        #if DEBUG
         DebugScreens.prepare()
         #endif
         NXDiagnostics.shared.event("launch")
@@ -1421,7 +1421,7 @@ struct ExplorerView: View {
                 }
                 return out
             }
-            #if true
+            #if DEBUG
             showDebugScreen()
             #endif
         }
@@ -3456,7 +3456,7 @@ final class ScrollSample: NSObject {
     }
 }
 
-#if true
+#if DEBUG
 extension ExplorerView {
     /// For the pictures of every screen: what `DebugScreens` was asked for, in this screen's own bars and pages.
     private func showDebugScreen() {

@@ -82,7 +82,7 @@ final class ViewerModel: ObservableObject {
     }
 
     private func content(for entry: Entry) async throws -> PageContent {
-        #if true
+        #if DEBUG
         if let page = DebugScreens.page(for: entry) { return page }
         #endif
         if isPhotos { return try await photoContent(entry) }

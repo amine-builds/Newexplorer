@@ -23,7 +23,7 @@ final class DeviceFinder: ObservableObject {
         stop()
         devices = []
         note = nil
-        #if true
+        #if DEBUG
         if let found = DebugScreens.devices { devices = found; return }
         #endif
         running = true

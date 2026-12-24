@@ -1246,7 +1246,7 @@ private struct NXManualRow: View {
     }
 }
 
-#if true
+#if DEBUG
 extension NXPhoneTesting {
     /// For the pictures of every screen: Auto optimize has ended with a recommendation.
     func showResultForScreens(_ target: NXTestTarget) {

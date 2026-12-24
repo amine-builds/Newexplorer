@@ -247,7 +247,7 @@ final class SFTPSession: @unchecked Sendable {
         guard (1...65535).contains(port) else {
             throw ExplorerError("Enter a port from 1 to 65535.")
         }
-        #if true
+        #if DEBUG
         try DebugScreens.hostKey(host: cleanHost, port: port)
         #endif
         let expected: NIOSSHPublicKey?

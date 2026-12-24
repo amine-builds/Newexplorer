@@ -1361,7 +1361,7 @@ final class WebDAVSession: @unchecked Sendable {
                         pinnedCertSHA256: String? = nil,
                         displayName: String? = nil) async throws -> WebDAVSession {
         let (canonicalURL, canonicalString) = try canonicalBaseURL(rawURL)
-        #if true
+        #if DEBUG
         try DebugScreens.certificate(for: canonicalString)
         #endif
         let delegate = WebDAVSessionDelegate(pinnedCertSHA256: pinnedCertSHA256)
@@ -2946,7 +2946,7 @@ final class WebDAVSession: @unchecked Sendable {
     func benchmark(path: String, bytes: Int64, meter: TransferMeter,
                    mode: WebDAVTransportMode,
                    phase: @escaping @MainActor (String) -> Void) async throws -> WebDAVBenchmarkResult {
-        #if true
+        #if DEBUG
         if DebugScreens.value("speed") == "running" {
             await phase("Uploading (Companion Fast)…")
             try await DebugScreens.hold()

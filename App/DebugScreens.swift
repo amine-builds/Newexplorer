@@ -1,4 +1,4 @@
-#if true
+#if DEBUG
 import SwiftUI
 
 // The pictures of every screen (UITests/ScreenTourTests.swift): this file and its hooks exist only in Debug builds, and

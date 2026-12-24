@@ -890,7 +890,7 @@ extension View {
     func conflictQuestion(_ center: TransferCenter) -> some View { modifier(ConflictQuestion(center: center)) }
 }
 
-#if true
+#if DEBUG
 extension TransferCenter {
     /// For the pictures of every screen: the bar of a transfer with a queue that stands still.
     func showForScreens() {

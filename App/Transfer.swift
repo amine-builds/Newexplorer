@@ -1392,7 +1392,7 @@ enum Transfer {
 
     static func benchmark(server: Share, path: String, bytes: Int64, meter: TransferMeter, compareReadSizes: Bool = false,
                           phase: @escaping @MainActor (String) -> Void) async throws -> BenchmarkResult {
-        #if true
+        #if DEBUG
         if let made = try await DebugScreens.smbSpeed(server, bytes: bytes, compare: compareReadSizes, phase: phase) { return made }
         #endif
         let directory = try Files.workspace()

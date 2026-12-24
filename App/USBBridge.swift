@@ -4433,7 +4433,7 @@ struct USBModeSheet: View {
     }
 }
 
-#if true
+#if DEBUG
 extension USBBridgeService {
     /// For the pictures of every screen: a PC on the cable and over Wi-Fi, or USB Cable Mode after an error. Nothing runs.
     func showForScreens(_ kind: String) {
