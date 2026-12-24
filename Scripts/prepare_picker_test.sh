@@ -50,3 +50,7 @@ cp "$photos_dir/nx-photo-2.png" "$app_data/Documents/.nx-viewer-fixture/nx-view-
 mkdir -p "$app_data/Documents/.nx-question-fixture/Here" "$app_data/Documents/.nx-question-fixture/There"
 echo "the file to copy" > "$app_data/Documents/.nx-question-fixture/Here/note.txt"
 echo "the file that was there" > "$app_data/Documents/.nx-question-fixture/There/note.txt"
+
+# Five small text files, also in a hidden folder, for the test of the menu and the swipe buttons of the rows.
+mkdir -p "$app_data/Documents/.nx-slide-fixture"
+for name in alpha bravo charlie delta echo; do echo "$name" > "$app_data/Documents/.nx-slide-fixture/$name.txt"; done

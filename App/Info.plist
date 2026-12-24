@@ -4,6 +4,8 @@
 <dict>
     <key>UIFileSharingEnabled</key>
     <true/>
+    <key>CADisableMinimumFrameDurationOnPhone</key>
+    <true/>
     <key>NXCommit</key>
     <string>$(NX_COMMIT)</string>
     <key>CFBundleDocumentTypes</key>

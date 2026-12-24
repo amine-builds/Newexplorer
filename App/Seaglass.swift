@@ -227,7 +227,10 @@ enum Motion {
     }
     /// A springy move that overshoots a little and settles, for switching tabs and pane layouts.
     static func bouncy(_ reduceMotion: Bool) -> Animation {
-        reduceMotion ? .easeInOut(duration: 0.2) : .spring(response: 0.5, dampingFraction: 0.68)
+        #if DEBUG
+        let reduceMotion = reduceMotion || SlideCheck.reduceMotion
+        #endif
+        return reduceMotion ? .easeInOut(duration: 0.2) : .spring(response: 0.5, dampingFraction: 0.68)
     }
     static func quick(_ reduceMotion: Bool) -> Animation {
         reduceMotion ? .easeInOut(duration: 0.15) : .snappy(duration: 0.25)

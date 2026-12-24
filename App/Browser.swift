@@ -267,6 +267,9 @@ final class Pane: ObservableObject {
     // Plans the long-press context menu for a list row or grid cell: selected rows offer group actions with counts;
     // unselected rows (or when no selection is active) keep single-item actions without altering marked items.
     func selectionMenuPlan(for row: Entry, hasPlaceRoot: Bool? = nil) -> SelectionMenuPlan {
+        #if DEBUG
+        SlideCheck.shared.plannedMenu()
+        #endif
         let selected = selectedListedRows
         let isGroup = selecting && isSelectable(row) && marked.contains(row.id) && selected.contains(where: { $0.id == row.id })
         let canWriteZipHere: Bool
@@ -1475,6 +1478,9 @@ struct ExplorerView: View {
             }
         }
         .frame(width: size.width, height: size.height, alignment: .topLeading)
+        #if DEBUG
+        .background(SlideMarker(label: SlideMarker.area, place: CGRect(origin: .zero, size: size), area: size))
+        #endif
         .clipped()
         .animation(Motion.bouncy(reduceMotion), value: tabMode)
         .animation(Motion.bouncy(reduceMotion), value: activeTab)
@@ -1489,6 +1495,9 @@ struct ExplorerView: View {
         let sideBySide = size.width > size.height
         return pane(model, label: label)
             .frame(width: place.width, height: place.height)
+            #if DEBUG
+            .background(SlideMarker(label: label, place: place, area: size))
+            #endif
             // Build 59: panes touch; a hairline marks where pane B starts.
             .overlay(alignment: sideBySide ? .leading : .top) {
                 if index == 1 && !tabMode {
@@ -1497,6 +1506,8 @@ struct ExplorerView: View {
                         .allowsHitTesting(false)
                 }
             }
+            // Build 81: the pane is one piece while it slides, so its files, its path and its menus come in with it.
+            .geometryGroup()
             .modifier(PaneSlide(x: place.minX, y: place.minY))
     }
 
@@ -3055,6 +3066,9 @@ struct PaneView: View {
     // Build 81: no `.id` here. ForEach gives a row its identity already, and with a second one the list builds every row, not only those in view.
     @ViewBuilder private func rowView(_ row: Entry) -> some View {
         let listing = pane.generation
+        #if DEBUG
+        let _ = SlideCheck.shared.builtRow()
+        #endif
         HStack {
             if pane.selecting && selectable(row) {
                 Button { toggle(row.id) } label: {
@@ -3093,6 +3107,9 @@ struct PaneView: View {
     }
     @ViewBuilder private func cell(_ row: Entry) -> some View {
         let listing = pane.generation
+        #if DEBUG
+        let _ = SlideCheck.shared.builtRow()
+        #endif
         Button { tap(row) } label: {
             VStack(spacing: 6) {
                 ZStack(alignment: .topTrailing) {
@@ -3490,8 +3507,12 @@ final class ScrollSample: NSObject {
 
 #if DEBUG
 extension ExplorerView {
-    /// For the pictures of every screen: what `DebugScreens` was asked for, in this screen's own bars and pages.
+    /// For the pictures of every screen: what `DebugScreens` was asked for, in this screen's own bars and pages. And for the
+    /// tests of the slide: this screen's panes.
     private func showDebugScreen() {
+        SlideCheck.shared.screen = SlideCheck.Screen(
+            panes: { [(label: "A", pane: first), (label: "B", pane: second)] },
+            show: { tabMode = $0.tabs; activeTab = $0.active })
         guard DebugScreens.on else { return }
         let bridge = usbBridge
         if let kind = DebugScreens.value("connected") {
