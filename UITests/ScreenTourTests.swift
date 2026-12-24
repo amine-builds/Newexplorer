@@ -29,6 +29,7 @@ final class ScreenTourTests: XCTestCase {
     override func setUp() {
         super.setUp()
         continueAfterFailure = true
+        _ = Self.start
     }
     override func tearDown() {
         app.terminate()
@@ -40,9 +41,19 @@ final class ScreenTourTests: XCTestCase {
 
     private struct NotThere: Error { let what: String }
 
+    /// The other tests and the IPA need their part of the job's time too. After this the tour opens nothing more, so that
+    /// it ends by itself, with a list of what is missing.
+    private static let start = Date(), limit: TimeInterval = 115 * 60, states = 198
+    private static var shot = 0
+    private static var spent: TimeInterval { Date().timeIntervalSince(start) }
+
     /// Starts the app for a state, opens it with `steps` and takes its four pictures. The screen stays open while the
     /// appearance and the direction change; what iOS closes by itself then (a menu) is opened again.
     private func shoot(_ name: String, _ screen: String, until ready: @escaping () -> Bool, steps: () throws -> Void = {}) {
+        Self.shot += 1
+        guard Self.spent < Self.limit else { return note("open", name, "no time left") }
+        // Apple's check runs on the dark picture too, unless the tour is late.
+        let early = Self.spent <= Self.limit * Double(Self.shot) / Double(Self.states)
         var opened = false
         for attempt in 1...2 where !opened {
             look(Self.looks[0])
@@ -54,7 +65,7 @@ final class ScreenTourTests: XCTestCase {
             if !wait(2, ready), !open(name, screen, ready, steps, 3) { continue }
             pause(0.4)
             save(name + "_" + one.name)
-            if one.direction == .portrait { audit(name + "_" + one.name) }
+            if one.direction == .portrait, one.appearance == .light || early { audit(name + "_" + one.name) }
         }
     }
 
@@ -1076,7 +1087,8 @@ final class ScreenTourTests: XCTestCase {
 
     // MARK: Questions and messages
 
-    func test35Questions() {
+    /// Among the first ones, because these are the likeliest to need a repair.
+    func test02Questions() {
         let files = "left=Questions;right=" + Self.otherSide
         let delete = { [unowned self] in text("permanently removed").exists }
         let swiped: (String, String) throws -> Void = { [unowned self] name, pane in
@@ -1237,6 +1249,7 @@ final class ScreenTourTests: XCTestCase {
 
     func test99Overviews() {
         guard let folder = Self.folder else { return }
+        note("time", "tour", "\(Int(Self.spent / 60)) minutes")
         let names = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).sorted()
         for one in Self.looks {
             let files = names.filter { $0.hasSuffix("_" + one.name + ".jpg") }
