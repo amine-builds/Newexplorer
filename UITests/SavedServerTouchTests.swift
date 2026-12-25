@@ -59,17 +59,19 @@ final class SavedServerTouchTests: XCTestCase {
         waitForAField("user-one")
         // The field for the key has several lines, so iOS lists it as a text view.
         let hint = "Paste OpenSSH private key (Ed25519 / RSA / ECDSA)"
-        let key = app.descendants(matching: .any).matching(NSPredicate(format: "elementType IN %@ AND (placeholderValue == %@ OR label == %@)",
-            [XCUIElement.ElementType.textView, .textField].map { NSNumber(value: $0.rawValue) }, hint, hint)).firstMatch
+        let kinds = [XCUIElement.ElementType.textView, .textField].map { NSNumber(value: $0.rawValue) }
+        let key = app.descendants(matching: .any).matching(NSPredicate(format: "elementType IN %@ AND (placeholderValue == %@ OR label == %@)", kinds, hint, hint)).firstMatch
         type("nx-fixture-key", into: key)
-        XCTAssertFalse(isEmpty(key, hint), app.debugDescription)
+        // With words in it, this field has no hint any more, so "key" finds it only while it is empty.
+        let filledKey = app.descendants(matching: .any).matching(NSPredicate(format: "elementType IN %@ AND value == %@", kinds, "nx-fixture-key")).firstMatch
+        XCTAssertTrue(filledKey.waitForExistence(timeout: 5), app.debugDescription)
         let passphrase = app.secureTextFields.firstMatch
         type("nx-fixture-secret", into: passphrase)
         XCTAssertFalse(isEmpty(passphrase, "Key passphrase (optional)"), app.debugDescription)
         tapServer("user-two@two.invalid")
         waitForAField("user-two")
         scroll(to: key)
-        XCTAssertTrue(isEmpty(key, hint), "the key of the server before is gone. " + app.debugDescription)
+        XCTAssertFalse(filledKey.exists, "the key of the server before is gone. " + app.debugDescription)
         scroll(to: passphrase)
         XCTAssertTrue(isEmpty(passphrase, "Key passphrase (optional)"), "and its passphrase too. " + app.debugDescription)
     }
