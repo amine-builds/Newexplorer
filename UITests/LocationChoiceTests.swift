@@ -619,32 +619,61 @@ final class LocationChoiceTests: XCTestCase {
         open(name, in: app)
     }
 
-    /// Opens or selects a file or folder in the picker. On iOS 27.2 a tap of XCTest did neither, on the name nor on the picture
-    /// of an item. So this also touches it as long as a finger does, tries the list instead of the pictures, and a double tap,
-    /// until the picker answers. The report says which way it was.
-    private func open(_ name: String, in app: XCUIApplication) {
-        let ways: [(String, (XCUIElement) -> Void)] = [
-            ("a touch of 0.15 s on its picture", { $0.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25)).press(forDuration: 0.15) }),
-            ("a tap in the list", { $0.tap() }),
-            ("a touch of 0.15 s in the list", { $0.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.5)).press(forDuration: 0.15) }),
-            ("a double tap", { $0.doubleTap() }),
-        ]
+    /// Opens or selects a file or folder in the picker. On iOS 27.2 no tap of XCTest did that: not in the pictures and not in the
+    /// list, not for 0.15 s and not twice, though the picker's own bar answers. So this also tries the other ways that the picker
+    /// offers, until it answers. The report says which way it was.
+    private func open(_ name: String, in app: XCUIApplication, until opened: (() -> Bool)? = nil) {
+        func item() -> XCUIElement? { visible(name, in: app, timeout: 3) }
+        func note(_ text: String) { XCTContext.runActivity(named: "Picker: " + text) { _ in } }
+        func pause(_ seconds: TimeInterval) { RunLoop.current.run(until: Date().addingTimeInterval(seconds)) }
         let confirm = app.buttons.matching(NSPredicate(format: "label IN %@ AND enabled == YES", ["Open", "Done"])).firstMatch
-        for (index, way) in ways.enumerated() {
-            if index == 1 { showAsList(in: app) }
-            guard let item = visible(name, in: app, timeout: 3), !item.isSelected else { return }
-            let couldOpen = confirm.exists
-            way.1(item)
-            let end = Date().addingTimeInterval(4)
-            while Date() < end {
-                RunLoop.current.run(until: Date().addingTimeInterval(0.5))
-                let shown = visible(name, in: app, timeout: 0)
-                if shown == nil || shown?.isSelected == true || (!couldOpen && confirm.exists) {
-                    XCTContext.runActivity(named: "Picker: \(name) answered to \(way.0)") { _ in }
-                    return
+        let ways: [(String, () -> Void)] = [
+            ("a tap", { item()?.tap() }),
+            ("the triangle in the list", {
+                self.showAsList(in: app)
+                guard let triangle = item()?.buttons["DisclosureTriangle"], triangle.exists else { return note("\(name) has no triangle") }
+                triangle.tap()
+            }),
+            ("the menu of a long touch", {
+                let before = Set(app.buttons.allElementsBoundByIndex.map { $0.label })
+                item()?.press(forDuration: 1.2)
+                pause(2)
+                let menu = app.buttons.allElementsBoundByIndex.filter { !before.contains($0.label) }
+                note("a long touch on \(name) shows " + (menu.isEmpty ? "no menu" : menu.map { $0.label }.joined(separator: ", ")))
+                if let open = menu.first(where: { $0.label.hasPrefix("Open") && $0.isHittable }) { open.tap() } else { self.closeMenu(in: app) }
+            }),
+            ("a tap below it", {
+                guard let start = item()?.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)) else { return }
+                for distance in [32, 64, 96, 128, 160] {
+                    start.withOffset(CGVector(dx: 0, dy: CGFloat(distance))).tap()
+                    pause(1.5)
+                    if self.visible(name, in: app, timeout: 0) == nil { return note("the item answered to a tap \(distance) points below it") }
                 }
+            }),
+            ("the keys of a keyboard", {
+                for _ in 0..<4 where self.visible(name, in: app, timeout: 0)?.isSelected == false {
+                    app.typeKey(.downArrow, modifierFlags: [])
+                    pause(1)
+                }
+                note("the arrow keys selected \(name): \(self.visible(name, in: app, timeout: 0)?.isSelected == true)")
+                if opened != nil { app.typeKey(.downArrow, modifierFlags: .command) }
+            }),
+        ]
+        for (way, act) in ways {
+            let couldOpen = confirm.exists
+            func answered() -> Bool {
+                if let opened { return opened() }
+                guard let shown = visible(name, in: app, timeout: 0) else { return true }
+                return shown.isSelected || (!couldOpen && confirm.exists)
             }
-            XCTContext.runActivity(named: "Picker: \(name) didn't answer to \(way.0)") { _ in }
+            if opened?() ?? (item()?.isSelected != false) { return }
+            act()
+            let end = Date().addingTimeInterval(4)
+            repeat {
+                pause(0.5)
+                if answered() { return note("\(name) answered to \(way)") }
+            } while Date() < end
+            note("\(name) didn't answer to \(way)")
         }
     }
 
@@ -703,7 +732,7 @@ final class LocationChoiceTests: XCTestCase {
             closeMenu(in: app)
             if visible("root-file", in: app, timeout: 2) != nil { return }
             showOnMyIPhone(in: app)
-            open("Folder Test Source", in: app)
+            open("Folder Test Source", in: app) { self.visible("root-file", in: app, timeout: 0) != nil }
             if visible("root-file", in: app) != nil { return }
             XCTContext.runActivity(named: "Fixture folder not shown, attempt \(attempt)") { _ in }
         }
