@@ -653,7 +653,7 @@ struct ViewerView: View {
         if showsSend || problem != nil || transfers.running || usbBridge.pcTransfer != nil || !usbBridge.pcSaves.isEmpty {
             VStack(spacing: 6) {
                 if let problem {
-                    Text(problem).font(.footnote).foregroundStyle(.red).multilineTextAlignment(.center)
+                    Text(problem).font(.footnote).foregroundStyle(Seaglass.red).multilineTextAlignment(.center)
                 }
                 if let snapshot = usbBridge.pcTransfer { USBPCTransferBar(snapshot: snapshot) }
                 ForEach(usbBridge.pcSaves) { USBPCTransferBar(snapshot: $0.snapshot, save: $0) }

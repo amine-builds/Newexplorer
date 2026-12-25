@@ -642,7 +642,7 @@ final class GCodePreviewController: UIViewController, UIScrollViewDelegate {
         showTravel.toggle()
         if var cfg = travelButton.configuration {
             cfg.baseBackgroundColor = showTravel ? .systemTeal.withAlphaComponent(0.25) : nil
-            cfg.baseForegroundColor = showTravel ? .systemTeal : .label
+            cfg.baseForegroundColor = showTravel ? Seaglass.uiTeal : .label
             travelButton.configuration = cfg
         }
         canvas.showTravel = showTravel

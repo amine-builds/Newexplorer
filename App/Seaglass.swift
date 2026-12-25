@@ -28,6 +28,21 @@ enum Seaglass {
     }
     static let hairline = Color.primary.opacity(0.10)
 
+    /// Red, orange, green and teal for words. On a light page iOS's plain ones are too faint to read (3.6 to 1 and about 2.2 to 1),
+    /// so from iOS 27 on words take the stronger ones that iOS keeps for "Increase Contrast".
+    static let uiRed = words(.systemRed), uiOrange = words(.systemOrange), uiGreen = words(.systemGreen), uiTeal = words(.systemTeal)
+    static let red = Color(uiColor: uiRed), orange = Color(uiColor: uiOrange), green = Color(uiColor: uiGreen), teal = Color(uiColor: uiTeal)
+    /// The faint grey of small signs like the "/" between folders: 1.7 to 1 on a light page, so from iOS 27 on the next stronger grey.
+    static var faint: HierarchicalShapeStyle {
+        if #available(iOS 27, *) { return .secondary }
+        return .tertiary
+    }
+
+    private static func words(_ plain: UIColor) -> UIColor {
+        guard #available(iOS 27, *) else { return plain }
+        return UIColor { traits in plain.resolvedColor(with: traits.modifyingTraits { $0.accessibilityContrast = .high }) }
+    }
+
     static let panel = Color(uiColor: UIColor { traits in
         traits.userInterfaceStyle == .dark ? UIColor(white: 0.15, alpha: 1) : .white
     })

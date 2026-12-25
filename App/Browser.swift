@@ -3062,7 +3062,7 @@ struct PaneView: View {
                     Spacer()
                     if downloading == row.id { ProgressView() }
                     else if row.inCloud { Image(systemName: "icloud.and.arrow.down").foregroundStyle(.secondary).accessibilityLabel("Not downloaded") }
-                    if row.isFolder { Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary) }
+                    if row.isFolder { Image(systemName: "chevron.right").font(.caption).foregroundStyle(Seaglass.faint) }
                 }
                 .padding(.vertical, 2)
                 .contentShape(Rectangle())

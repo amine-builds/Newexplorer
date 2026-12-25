@@ -550,7 +550,7 @@ struct SCADConsoleSheet: View {
                         HStack(alignment: .top, spacing: 8) {
                             Text("\(idx + 1)")
                                 .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(Seaglass.faint)
                                 .frame(minWidth: 22, alignment: .trailing)
                             Text(line)
                                 .font(.system(.footnote, design: .monospaced))
@@ -667,7 +667,7 @@ struct SCADParametersSheet: View {
                                     }
                                 } label: {
                                     Label("Delete Preset", systemImage: "trash")
-                                        .foregroundStyle(.red)
+                                        .foregroundStyle(Seaglass.red)
                                 }
                             }
                         }

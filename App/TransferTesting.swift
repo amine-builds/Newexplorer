@@ -1210,7 +1210,7 @@ private struct NXManualRow: View {
                         Text(limits.workers.contains(w) ? "Fixed \(w)" : "\(w) (not offered by this PC)").tag(w)
                     }
                 }
-                if let refusal { Text(refusal).font(.footnote).foregroundStyle(.orange) }
+                if let refusal { Text(refusal).font(.footnote).foregroundStyle(Seaglass.orange) }
                 Button("Test this setting", systemImage: "play.circle") {
                     let spec = NXBenchSpec.named(workload == .one ? "screen_one" : "screen_batch")!
                     model.benchmark(engine, spec: spec, profile: choice, from: .advanced)

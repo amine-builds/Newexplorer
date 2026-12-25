@@ -202,7 +202,7 @@ struct NXLogsView: View {
                 ForEach(model.recent) { run in
                     VStack(alignment: .leading, spacing: 2) {
                         Text(run.line)
-                        if let reason = run.reason { Text(reason).font(.footnote).foregroundStyle(.orange) }
+                        if let reason = run.reason { Text(reason).font(.footnote).foregroundStyle(Seaglass.orange) }
                         Text(run.detail).font(.caption).foregroundStyle(.secondary)
                     }
                 }

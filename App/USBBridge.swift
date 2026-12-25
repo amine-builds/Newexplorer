@@ -4072,7 +4072,7 @@ struct USBModeSheet: View {
                         if bridge.pinRotatedAfterWrongTries {
                             Label("Too many wrong PINs were tried, so iPhone made a new PIN.", systemImage: "exclamationmark.shield")
                                 .font(.footnote)
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(Seaglass.orange)
                                 .accessibilityIdentifier("usb-pin-rotated-notice")
                         }
                         Text("A trusted PC (below) needs no PIN. This PIN is only for a PC you don't trust, or for other PC apps such as WinSCP or rclone.")
@@ -4085,7 +4085,7 @@ struct USBModeSheet: View {
                         if bridge.usbOutboundReady, let peer = bridge.connectedPeer {
                             HStack {
                                 Label("\(peer.pcName) ready over USB", systemImage: "laptopcomputer")
-                                    .foregroundStyle(.green)
+                                    .foregroundStyle(Seaglass.green)
                                 Spacer()
                                 Text("\(bridge.standbyStreams) streams")
                                     .font(.caption)
@@ -4168,7 +4168,7 @@ struct USBModeSheet: View {
 
                 if let errorMessage = errorMessage ?? bridge.lastError {
                     Section {
-                        Text(errorMessage).foregroundStyle(.red).font(.callout)
+                        Text(errorMessage).foregroundStyle(Seaglass.red).font(.callout)
                     }
                 }
                 }
@@ -4259,7 +4259,7 @@ struct USBModeSheet: View {
             Text(tag.map { "\(server.title) · \($0)" } ?? server.title)
             Text(trustCaption(for: server))
                 .font(.footnote)
-                .foregroundStyle(linkFailed(for: server) || record?.pcPaused == true ? .orange : .secondary)
+                .foregroundStyle(linkFailed(for: server) || record?.pcPaused == true ? Seaglass.orange : .secondary)
                 .accessibilityIdentifier("usb-wifi-link-status")
             if let code = trusted.code(for: server) {
                 Text("\(code.prefix(3)) \(code.suffix(3))")
@@ -4407,7 +4407,7 @@ struct USBModeSheet: View {
 
     private var statusIcon: String { USBBridgeStatusText.icon(usbConnected: bridge.usbLinkReady, wifiReady: wifiReady) }
 
-    private var statusColor: Color { bridge.usbLinkReady || wifiReady ? .green : .secondary }
+    private var statusColor: Color { bridge.usbLinkReady || wifiReady ? Seaglass.green : .secondary }
 
     private func startBridge() {
         errorMessage = nil

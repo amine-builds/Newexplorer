@@ -3283,7 +3283,7 @@ struct WebDAVConnectionSheet: View {
                 Section(pcMode ? "PCs on this Wi-Fi" : "LAN discovery") {
                     if !WiFiStatus.shared.isOnWiFi {
                         Text(WiFiStatus.notOnWiFiMessage)
-                            .font(.footnote).foregroundStyle(.orange)
+                            .font(.footnote).foregroundStyle(Seaglass.orange)
                     } else if foundHere.isEmpty {
                         HStack {
                             Text(discovery.searching ? "Looking on Wi-Fi…" : "Nothing found yet.")
@@ -3313,7 +3313,7 @@ struct WebDAVConnectionSheet: View {
 
                 if let error {
                     Section {
-                        Text(error).foregroundStyle(.red).font(.callout)
+                        Text(error).foregroundStyle(Seaglass.red).font(.callout)
                     }
                 }
 
@@ -3584,7 +3584,7 @@ struct WebDAVSpeedSheet: View {
                         metric("iPhone → Server", rate: result.uploadRate, seconds: result.uploadSeconds)
                         metric("Server → iPhone", rate: result.downloadRate, seconds: result.downloadSeconds)
                         Label("SHA-256 verified · temporary file removed", systemImage: "checkmark.shield")
-                            .foregroundStyle(.green).font(.footnote)
+                            .foregroundStyle(Seaglass.green).font(.footnote)
                     }
                     if !result.diagnostics.isEmpty {
                         Section("Transfer details") {
@@ -3616,7 +3616,7 @@ struct WebDAVSpeedSheet: View {
                     }
                 }
 
-                if let error { Section { Text(error).foregroundStyle(.red).font(.callout) } }
+                if let error { Section { Text(error).foregroundStyle(Seaglass.red).font(.callout) } }
 
                 if !running && lanTask == nil {
                     Section {

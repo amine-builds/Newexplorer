@@ -456,9 +456,9 @@ enum TextSyntaxHighlighter {
 
         let kwColor = UIColor.systemPurple
         let numColor = UIColor.systemBlue
-        let strColor = UIColor.systemOrange
-        let cmtColor = UIColor.systemGreen
-        let keyColor = UIColor.systemTeal
+        let strColor = Seaglass.uiOrange
+        let cmtColor = Seaglass.uiGreen
+        let keyColor = Seaglass.uiTeal
 
         switch lang {
         case .none:

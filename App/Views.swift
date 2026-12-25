@@ -92,7 +92,7 @@ struct ConnectionView: View {
                 } footer: {
                     Text("Use the account password for the shared folder. Your Windows Hello PIN is for signing in on the laptop. A remembered password is kept in this iPhone’s Keychain.")
                 }
-                if let error { Text(error).foregroundStyle(.red) }
+                if let error { Text(error).foregroundStyle(Seaglass.red) }
                 Button { connect() } label: { if busy { ProgressView() } else { Text("Connect") } }
                     .disabled(busy || host.isEmpty || share.isEmpty || user.isEmpty)
             }
@@ -449,7 +449,7 @@ struct ReportView: View {
                                 if picked == group.count {
                                     Text("All copies selected")
                                         .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.orange)
+                                        .foregroundStyle(Seaglass.orange)
                                 } else if picked > 0 {
                                     Text("\(picked) selected · \(group.count - picked) kept")
                                         .font(.caption)
@@ -807,7 +807,7 @@ struct ShareSpeedSheet: View {
                             metric(title, rate: Double(result.bytes) / max(sample.seconds, 0.001), seconds: sample.seconds)
                         }
                         Label("SHA-256 verified · temporary file removed", systemImage: "checkmark.shield")
-                            .foregroundStyle(.green).font(.footnote)
+                            .foregroundStyle(Seaglass.green).font(.footnote)
                     }
                     Section("Request timings") { Text(result.diagnostics).font(.footnote).textSelection(.enabled) }
                     Section("Interpretation") {
@@ -837,7 +837,7 @@ struct ShareSpeedSheet: View {
                         .accessibilityIdentifier("speed-copy-report")
                     }
                 }
-                if let error { Section { Text(error).foregroundStyle(.red).font(.callout) } }
+                if let error { Section { Text(error).foregroundStyle(Seaglass.red).font(.callout) } }
                 if !running && lanTask == nil {
                     Section { Button("Start speed test", systemImage: "speedometer") { start() } }
                 }

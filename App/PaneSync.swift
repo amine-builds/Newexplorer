@@ -34,9 +34,9 @@ enum PaneCompareStatus: Equatable {
 
     var color: Color {
         switch self {
-        case .onlyLeft, .newerLeft: return .teal
+        case .onlyLeft, .newerLeft: return Seaglass.teal
         case .onlyRight, .newerRight: return .blue
-        case .differentSize: return .orange
+        case .differentSize: return Seaglass.orange
         case .identical: return .secondary
         }
     }
@@ -204,15 +204,15 @@ struct PaneCompareSheet: View {
                     LabeledContent("Left", value: request.left.location.addressText)
                     LabeledContent("Right", value: request.right.location.addressText)
                     HStack(spacing: 12) {
-                        summaryPill("Left only", count: onlyLeftCount, color: .teal)
-                        summaryPill("Newer L", count: newerLeftCount, color: .teal)
+                        summaryPill("Left only", count: onlyLeftCount, color: Seaglass.teal)
+                        summaryPill("Newer L", count: newerLeftCount, color: Seaglass.teal)
                         summaryPill("Right only", count: onlyRightCount, color: .blue)
                         summaryPill("Newer R", count: newerRightCount, color: .blue)
                     }
                     .padding(.vertical, 2)
                     if diffSizeCount > 0 {
                         Label("\(diffSizeCount) \(diffSizeCount == 1 ? "file has" : "files have") different sizes with matching timestamps", systemImage: "exclamationmark.triangle")
-                            .font(.caption).foregroundStyle(.orange)
+                            .font(.caption).foregroundStyle(Seaglass.orange)
                     }
                     Toggle("Show \(identicalCount) identical \(identicalCount == 1 ? "file" : "files")", isOn: $showIdentical)
                 }

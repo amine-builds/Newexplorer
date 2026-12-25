@@ -113,7 +113,7 @@ struct AddressBar: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 3) {
                     ForEach(crumbs) { crumb in
-                        if crumb.id > 0 { Text("/").foregroundStyle(.tertiary) }
+                        if crumb.id > 0 { Text("/").foregroundStyle(Seaglass.faint) }
                         if crumb.id == crumbs.count - 1 {
                             Text(crumb.title).fontWeight(.semibold).lineLimit(1)
                         } else if let target = crumb.target {

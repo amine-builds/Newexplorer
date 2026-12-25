@@ -686,7 +686,7 @@ struct SFTPConnectionSheet: View {
                     Text("Leave blank to verify the server’s SHA-256 fingerprint on first connection before credentials are sent.")
                 }
 
-                if let error { Text(error).foregroundStyle(.red).font(.callout) }
+                if let error { Text(error).foregroundStyle(Seaglass.red).font(.callout) }
 
                 Button {
                     startConnect(pinnedKey: hostPublicKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : hostPublicKey)
