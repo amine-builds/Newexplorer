@@ -140,7 +140,7 @@ jobs:
       - name: Take the pictures of every screen
         if: startsWith(github.ref, 'refs/heads/dev/build')
         continue-on-error: true
-        timeout-minutes: 130
+        timeout-minutes: 165
         run: |
           echo "SHORT_SHA=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
           files="$RUNNER_TEMP/nx-screen-files"

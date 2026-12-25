@@ -40,22 +40,33 @@ final class ScreenTourTests: XCTestCase {
     // MARK: One state
 
     private struct NotThere: Error { let what: String }
+    /// A way to a state inside the running app. A type of its own, so that the steps after `shoot(…)` stay the steps.
+    private struct Go {
+        let steps: () throws -> Void
+        init(_ steps: @escaping () throws -> Void) { self.steps = steps }
+    }
 
     /// The other tests and the IPA need their part of the job's time too. After this the tour opens nothing more, so that
     /// it ends by itself, with a list of what is missing.
-    private static let start = Date(), limit: TimeInterval = 115 * 60, states = 198
+    private static let start = Date(), limit: TimeInterval = 150 * 60, states = 198
     private static var shot = 0
     private static var spent: TimeInterval { Date().timeIntervalSince(start) }
+    /// What the app was started with, while it still shows the state before.
+    private var standing: String?
 
     /// Starts the app for a state, opens it with `steps` and takes its four pictures. The screen stays open while the
-    /// appearance and the direction change; what iOS closes by itself then (a menu) is opened again.
-    private func shoot(_ name: String, _ screen: String, until ready: @escaping () -> Bool, steps: () throws -> Void = {}) {
+    /// appearance and the direction change; what iOS closes by itself then (a menu) is opened again with `again`.
+    /// `going` saves a start of the app: it leads from the state before to this one.
+    private func shoot(_ name: String, _ screen: String, until ready: @escaping () -> Bool, going: Go? = nil, again: Go? = nil,
+                       steps: () throws -> Void = {}) {
         Self.shot += 1
         guard Self.spent < Self.limit else { return note("open", name, "no time left") }
         defer { clearQuestion(name) }
-        // Apple's check runs on the dark picture too, unless the tour is late.
-        let early = Self.spent <= Self.limit * Double(Self.shot) / Double(Self.states)
-        var opened = false
+        // Apple's check runs on the dark picture too, when the tour has time to spare.
+        let early = Self.spent <= 0.7 * Self.limit * Double(Self.shot) / Double(Self.states)
+        look(Self.looks[0])
+        var opened = standing == screen && goOn(going, ready)
+        standing = nil
         for attempt in 1...2 where !opened {
             look(Self.looks[0])
             opened = open(name, screen, ready, steps, attempt)
@@ -63,24 +74,45 @@ final class ScreenTourTests: XCTestCase {
         guard opened else { return }
         for one in Self.looks {
             look(one)
-            if !wait(2, ready), !open(name, screen, ready, steps, 3) { continue }
+            if !wait(2, ready), !goOn(again, ready), !open(name, screen, ready, steps, 3) { continue }
             pause(0.4)
             save(name + "_" + one.name)
             if one.direction == .portrait, one.appearance == .light || early { audit(name + "_" + one.name) }
         }
+        standing = screen
+    }
+
+    private func goOn(_ way: Go?, _ ready: () -> Bool) -> Bool {
+        guard let way, (try? way.steps()) != nil, wait(6, ready) else { return false }
+        pause(0.8)
+        return true
     }
 
     private func open(_ name: String, _ screen: String, _ ready: () -> Bool, _ steps: () throws -> Void, _ attempt: Int) -> Bool {
         launch(screen)
         do { try steps() } catch {
-            note("open", name, "try \(attempt): " + ((error as? NotThere).map { "“\($0.what)” isn’t there" } ?? "\(error)"))
+            note("open", name, "try \(attempt): " + ((error as? NotThere).map { "“\($0.what)” isn’t there" } ?? "\(error)") + shown())
             save("failed-\(name)-\(attempt)")
             return false
         }
         if wait(12, ready) { pause(0.8); return true }
-        note("open", name, "try \(attempt): the screen didn’t show")
+        note("open", name, "try \(attempt): the screen didn’t show" + shown())
         save("failed-\(name)-\(attempt)")
         return false
+    }
+
+    /// What the screen shows instead, for the list: titles, texts and buttons, from the front to the back.
+    private func shown() -> String {
+        guard let page = try? app.snapshot() else { return "" }
+        let kinds: Set<XCUIElement.ElementType> = [.navigationBar, .alert, .staticText, .button, .textField]
+        var words: [String] = []
+        func look(at element: XCUIElementSnapshot) {
+            let label = element.label.isEmpty ? element.identifier : element.label
+            if kinds.contains(element.elementType), !label.isEmpty, page.frame.intersects(element.frame), words.last != label { words.append(label) }
+            element.children.forEach(look(at:))
+        }
+        look(at: page)
+        return ". It shows: " + String(words.reversed().map { $0.prefix(60) }.joined(separator: " / ").prefix(900))
     }
 
     /// A question of iOS itself stays on the screen when the app is closed. It must not cover the next state as well.
@@ -166,7 +198,7 @@ final class ScreenTourTests: XCTestCase {
         do {
             try app.performAccessibilityAudit(for: [.contrast, .textClipped]) { [weak self] issue in
                 var what = "no element"
-                if let element = issue.element {
+                if let element = try? issue.element?.snapshot() {
                     let frame = element.frame
                     let place = "\(Int(frame.minX)),\(Int(frame.minY)) \(Int(frame.width))x\(Int(frame.height))"
                     what = "“" + String(element.label.prefix(80)) + "” " + String(element.identifier.prefix(60)) + " at " + place
@@ -214,7 +246,8 @@ final class ScreenTourTests: XCTestCase {
     private func bar(_ title: String) -> () -> Bool { { [unowned self] in app.navigationBars[title].exists } }
 
     /// Taps the middle of an element: XCTest calls a SwiftUI menu's button not hittable, though a finger opens it.
-    private func tap(_ element: XCUIElement, _ what: String, timeout: TimeInterval = 10) throws {
+    private func tap(_ any: XCUIElement, _ what: String, timeout: TimeInterval = 10) throws {
+        let element = any.firstMatch
         guard element.waitForExistence(timeout: timeout) else { throw NotThere(what: what) }
         _ = wait(1.5) { element.isHittable }
         if element.isHittable { element.tap() } else { point(element).tap() }
@@ -229,7 +262,8 @@ final class ScreenTourTests: XCTestCase {
         app.coordinate(withNormalizedOffset: CGVector(dx: dx, dy: dy))
     }
     /// Moves the page in front by most of its height until the element can be tapped.
-    private func scroll(to element: XCUIElement, _ what: String, times: Int = 12) throws {
+    private func scroll(to any: XCUIElement, _ what: String, times: Int = 12) throws {
+        let element = any.firstMatch
         for _ in 0..<times {
             if element.exists, element.isHittable { pause(0.4); return }
             let low: CGFloat = keyboard() ? 0.48 : 0.72
@@ -251,7 +285,24 @@ final class ScreenTourTests: XCTestCase {
         pause(0.4)
     }
     private func options(_ pane: String = "A") throws { try tap(app.buttons["pane-options-" + pane], "pane options") }
-    private func choose(_ label: String) throws { try tap(button(label), label) }
+    /// A menu that is taller than the screen allows scrolls, so its item may have to come into view first.
+    private func choose(_ label: String) throws {
+        let item = button(label)
+        guard item.waitForExistence(timeout: 10) else { throw NotThere(what: label) }
+        let listed = app.collectionViews.buttons.matching(NSPredicate(format: "label == %@", label)).firstMatch.exists
+        for _ in 0..<3 where listed && !wait(1, { item.isHittable }) {
+            let x = item.frame.midX, height = app.frame.height
+            let from = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: height * 0.55))
+            from.press(forDuration: 0.01, thenDragTo: from.withOffset(CGVector(dx: 0, dy: -height * 0.3)), withVelocity: .fast, thenHoldForDuration: 0)
+            pause(0.8)
+        }
+        try tap(item, label)
+    }
+    /// Closes a menu or a question: the app's name in the top bar, which is no button.
+    private func beside() {
+        at(0.25, 0.09).tap()
+        pause(0.6)
+    }
     private func places(_ pane: String = "A") throws { try tap(app.buttons["Pane \(pane) location"], "places") }
     private func tick(_ names: [String], _ pane: String = "A") throws {
         try tap(app.buttons["select-mode-" + pane], "select")
@@ -361,7 +412,7 @@ final class ScreenTourTests: XCTestCase {
         let transfer = { [unowned self] in app.buttons["transfer-pause"].exists }
         shoot("05-transfer-panes", two + ";transfer", until: transfer)
         shoot("05-transfer-tabs", tabs + ";transfer", until: transfer)
-        let fromPC = { [unowned self] in item("pc-save-cancel").exists }
+        let fromPC = { [unowned self] in button("Cancel Save to PC").exists }
         shoot("05-pc-transfer-panes", two + ";connected=pc;pc-transfer", until: fromPC)
         shoot("05-pc-transfer-tabs", tabs + ";connected=pc;pc-transfer", until: fromPC)
         let three = { [unowned self] in work() && undo() && transfer() && app.buttons["view-mode"].exists }
@@ -382,25 +433,35 @@ final class ScreenTourTests: XCTestCase {
 
     func test07Menus() {
         let two = "left=Long names;right=Questions;servers"
-        shoot("07-menu-places", two, until: { [unowned self] in button("PC Connection").exists }) { [unowned self] in try places() }
-        shoot("07-menu-places-b", two, until: { [unowned self] in button("PC Connection").exists }) { [unowned self] in try places("B") }
-        shoot("07-menu-other-connections", two, until: { [unowned self] in button("SFTP / SSH").exists }) { [unowned self] in
+        /// A menu closes when the iPhone is turned, and one tap opens the next one.
+        func menu(_ steps: @escaping () throws -> Void) -> (going: Go, again: Go, steps: () throws -> Void) {
+            (Go { [unowned self] in beside(); try steps() }, Go(steps), steps)
+        }
+        let first = menu { [unowned self] in try places() }
+        shoot("07-menu-places", two, until: { [unowned self] in button("PC Connection").exists }, again: first.again, steps: first.steps)
+        let second = menu { [unowned self] in try places("B") }
+        shoot("07-menu-places-b", two, until: { [unowned self] in button("PC Connection").exists }, going: second.going, again: second.again, steps: second.steps)
+        let other = menu { [unowned self] in
             try places()
             try choose("Other connections")
         }
-        shoot("07-menu-options", two, until: { [unowned self] in button("Refresh").exists }) { [unowned self] in try options() }
-        shoot("07-menu-sort", two, until: { [unowned self] in button("Folders on top").exists }) { [unowned self] in
+        shoot("07-menu-other-connections", two, until: { [unowned self] in button("SFTP / SSH").exists }, going: other.going, again: other.again, steps: other.steps)
+        let choices = menu { [unowned self] in try options() }
+        shoot("07-menu-options", two, until: { [unowned self] in button("Refresh").exists }, going: choices.going, again: choices.again, steps: choices.steps)
+        let sort = menu { [unowned self] in
             try options()
             try choose("Sort by")
         }
-        shoot("07-menu-grid-size", two + ";grid=3", until: { [unowned self] in button("6 per row").exists }) { [unowned self] in
+        shoot("07-menu-sort", two, until: { [unowned self] in button("Folders on top").exists }, going: sort.going, again: sort.again, steps: sort.steps)
+        let grid = menu { [unowned self] in
             try options()
             try choose("Grid size")
         }
-        shoot("07-menu-tabs", "tabs=2;third=Compare A;left=Long names;right=Questions", until: { [unowned self] in button("New tab").exists }) { [unowned self] in
-            try choose("Tab 3")
-        }
-        shoot("07-menu-send", "tabs=0;third=Compare A;left=Long names;right=Questions", until: { [unowned self] in button(starting: "Tab 2 ·").exists }) { [unowned self] in
+        shoot("07-menu-grid-size", two + ";grid=3", until: { [unowned self] in button("6 per row").exists }, again: grid.again, steps: grid.steps)
+        let tabs = menu { [unowned self] in try choose("Tab 3") }
+        shoot("07-menu-tabs", "tabs=2;third=Compare A;left=Long names;right=Questions", until: { [unowned self] in button("New tab").exists }, again: tabs.again, steps: tabs.steps)
+        shoot("07-menu-send", "tabs=0;third=Compare A;left=Long names;right=Questions", until: { [unowned self] in button(starting: "Tab 2 ·").exists },
+              again: Go { [unowned self] in try tap(app.buttons["send-A"], "Send") }) { [unowned self] in
             try tick(["A.txt"])
             try tap(app.buttons["send-A"], "Send")
         }
@@ -408,16 +469,19 @@ final class ScreenTourTests: XCTestCase {
 
     func test08LongPressAndSwipe() {
         let two = "left=Long names;right=Questions"
-        shoot("08-long-press-one", two, until: { [unowned self] in button("Create ZIP").exists }) { [unowned self] in try press(row("A.txt")) }
-        shoot("08-long-press-one-b", two, until: { [unowned self] in button("Create ZIP").exists }) { [unowned self] in try press(row("Letter.txt", "B")) }
-        shoot("08-long-press-three", "tabs=0;left=Long names;right=Questions", until: { [unowned self] in button("Copy 3").exists && button(starting: "Delete").exists }) { [unowned self] in
+        let one: () throws -> Void = { [unowned self] in try press(row("A.txt")) }
+        shoot("08-long-press-one", two, until: { [unowned self] in button("Create ZIP").exists }, again: Go(one), steps: one)
+        let oneB: () throws -> Void = { [unowned self] in try press(row("Letter.txt", "B")) }
+        shoot("08-long-press-one-b", two, until: { [unowned self] in button("Create ZIP").exists }, going: Go { [unowned self] in beside(); try oneB() }, again: Go(oneB), steps: oneB)
+        // The ticks stay when the iPhone is turned; not every row of the three is on the screen then.
+        shoot("08-long-press-three", "tabs=0;left=Long names;right=Questions", until: { [unowned self] in button("Copy 3").exists && button(starting: "Delete").exists }, again: Go(one)) { [unowned self] in
             try tick(Self.three)
-            try press(row("A.txt"))
+            try one()
         }
-        shoot("08-swipe-to-the-left", two, until: { [unowned self] in button("Info").exists && button("Delete").exists }) { [unowned self] in try swipe(row("A.txt"), left: true) }
-        shoot("08-swipe-to-the-right", two, until: { [unowned self] in app.buttons.matching(NSPredicate(format: "label == %@", "Send")).count > 2 }) { [unowned self] in
-            try swipe(row("A.txt"), left: false)
-        }
+        let left: () throws -> Void = { [unowned self] in try swipe(row("A.txt"), left: true) }
+        shoot("08-swipe-to-the-left", two, until: { [unowned self] in button("Info").exists && button("Delete").exists }, again: Go(left), steps: left)
+        let right: () throws -> Void = { [unowned self] in try swipe(row("A.txt"), left: false) }
+        shoot("08-swipe-to-the-right", two, until: { [unowned self] in app.buttons.matching(NSPredicate(format: "label == %@", "Send")).count > 2 }, again: Go(right), steps: right)
     }
     private func press(_ element: XCUIElement) throws {
         guard element.waitForExistence(timeout: 10) else { throw NotThere(what: "the row for a long press") }
@@ -450,8 +514,7 @@ final class ScreenTourTests: XCTestCase {
     func test10Testing() {
         shoot("10-testing-no-pc", "left=Long names", until: { [unowned self] in text("to run tests").exists }) { [unowned self] in try settings("testing-screen") }
         shoot("10-testing-pc", "target", until: { [unowned self] in text("Workshop PC").exists }) { [unowned self] in try settings("testing-screen") }
-        shoot("10-testing-advanced", "target", until: { [unowned self] in text("Memory for pieces").exists }) { [unowned self] in
-            try settings("testing-screen")
+        let more: () throws -> Void = { [unowned self] in
             let advanced = app.switches["testing-advanced-toggle"]
             try scroll(to: advanced, "Advanced")
             if (advanced.value as? String) != "1" { point(advanced, dx: 0.9).tap() }
@@ -460,6 +523,10 @@ final class ScreenTourTests: XCTestCase {
             try scroll(to: one, "iPhone to PC · One file")
             try tap(one, "iPhone to PC · One file")
             scroll(times: 1)
+        }
+        shoot("10-testing-advanced", "target", until: { [unowned self] in text("Memory for pieces").exists }, going: Go(more)) { [unowned self] in
+            try settings("testing-screen")
+            try more()
         }
         shoot("10-testing-running", "target", until: { [unowned self] in app.buttons["testing-stop"].exists }) { [unowned self] in
             try settings("testing-screen")
@@ -480,29 +547,37 @@ final class ScreenTourTests: XCTestCase {
     func test11Logs() {
         shoot("11-logs-empty", "left=Long names", until: { [unowned self] in text("No tests yet").exists }) { [unowned self] in try settings("logs-screen") }
         shoot("11-logs-entries", "results", until: { [unowned self] in text("To PC").exists }) { [unowned self] in try settings("logs-screen") }
-        shoot("11-logs-bottom", "results", until: { [unowned self] in app.buttons["logs-delete-records"].exists }) { [unowned self] in
+        let down: () throws -> Void = { [unowned self] in try scroll(to: app.buttons["logs-delete-records"], "Delete diagnostic records") }
+        shoot("11-logs-bottom", "results", until: { [unowned self] in app.buttons["logs-delete-records"].exists }, going: Go(down)) { [unowned self] in
             try settings("logs-screen")
-            try scroll(to: app.buttons["logs-delete-records"], "Delete diagnostic records")
+            try down()
         }
     }
 
     func test12Connection() {
         let open: () throws -> Void = { [unowned self] in try tap(app.buttons["connection-status"], "the connection's icon") }
-        let full: () throws -> Void = { [unowned self] in
+        let up: () throws -> Void = { [unowned self] in try pullUp(app.navigationBars["Connection"], "Connection") }
+        let full: () throws -> Void = {
             try open()
-            point(app.navigationBars["Connection"]).press(forDuration: 0.05, thenDragTo: at(0.5, 0.06))
-            pause(1)
+            try up()
         }
         shoot("12-connection-none-half", "left=Long names", until: bar("Connection"), steps: open)
-        shoot("12-connection-none-full", "left=Long names", until: bar("Connection"), steps: full)
+        shoot("12-connection-none-full", "left=Long names", until: bar("Connection"), going: Go(up), steps: full)
         shoot("12-connection-pc-half", "left=Long names;connected=pc", until: { [unowned self] in text("Workshop PC").exists }) { [unowned self] in
             pause(2)
             try open()
         }
-        shoot("12-connection-pc-full", "left=Long names;connected=pc", until: { [unowned self] in text("Workshop PC").exists }) { [unowned self] in
+        shoot("12-connection-pc-full", "left=Long names;connected=pc", until: { [unowned self] in text("Workshop PC").exists }, going: Go(up)) { [unowned self] in
             pause(2)
             try full()
         }
+    }
+
+    /// A half sheet becomes a full one when its title bar is pulled to the top.
+    private func pullUp(_ bar: XCUIElement, _ what: String) throws {
+        guard bar.waitForExistence(timeout: 5) else { throw NotThere(what: what) }
+        point(bar).press(forDuration: 0.05, thenDragTo: at(0.5, 0.06))
+        pause(1)
     }
 
     private func pcConnection() throws {
@@ -524,10 +599,11 @@ final class ScreenTourTests: XCTestCase {
             pause(2)
             try pcConnection()
         }
-        shoot("13-pc-connected-saved", connected, until: { [unowned self] in app.buttons["pc-trust-revoke"].exists }) { [unowned self] in
+        let saved: () throws -> Void = { [unowned self] in try scroll(to: app.buttons["pc-trust-revoke"], "Revoke trust") }
+        shoot("13-pc-connected-saved", connected, until: { [unowned self] in app.buttons["pc-trust-revoke"].exists }, going: Go(saved)) { [unowned self] in
             pause(2)
             try pcConnection()
-            try scroll(to: app.buttons["pc-trust-revoke"], "Revoke trust")
+            try saved()
         }
         shoot("13-pc-error", "left=Long names;connected=error", until: { [unowned self] in text("another app uses its port").exists }) { [unowned self] in
             pause(2)
@@ -569,33 +645,46 @@ final class ScreenTourTests: XCTestCase {
             try tap(button(starting: "WORKSHOP"), "a saved share")
         }
         shoot("15-share-filled", filled, until: { [unowned self] in text("Network storage in the cellar").exists }, steps: search)
-        shoot("15-share-error", filled, until: { [unowned self] in text("Enter the password for").exists }) { [unowned self] in
+        let error: () throws -> Void = { [unowned self] in try scroll(to: text("Enter the password for"), "the error") }
+        shoot("15-share-error", filled, until: { [unowned self] in text("Enter the password for").exists }, going: Go(error)) {
             try search()
-            try scroll(to: text("Enter the password for"), "the error")
+            try error()
         }
     }
 
     func test16SFTP() {
         shoot("16-sftp-server", "left=Long names;servers", until: bar("SFTP server")) { [unowned self] in try otherConnection("SFTP / SSH") }
-        shoot("16-sftp-server-error", "left=Long names;servers", until: { [unowned self] in text("Enter the credentials for").exists }) { [unowned self] in
-            try otherConnection("SFTP / SSH")
+        let wrong: () throws -> Void = { [unowned self] in
             try tap(button(starting: "maker@printer"), "a saved server")
             try scroll(to: text("Enter the credentials for"), "the error")
         }
-        shoot("16-quick-sftp", "left=Long names", until: bar("SFTP")) { [unowned self] in try quickSFTP(connect: false) }
-        shoot("16-quick-sftp-files", "left=Long names", until: { [unowned self] in button("Upload file…").exists }) { [unowned self] in try quickSFTP(connect: true) }
-        shoot("37-sftp", "left=Long names", until: alert("SFTP")) { [unowned self] in
-            try quickSFTP(connect: true)
+        shoot("16-sftp-server-error", "left=Long names;servers", until: { [unowned self] in text("Enter the credentials for").exists }, going: Go(wrong)) { [unowned self] in
+            try otherConnection("SFTP / SSH")
+            try wrong()
+        }
+        shoot("16-quick-sftp", "left=Long names", until: bar("SFTP")) { [unowned self] in try quickSFTP() }
+        shoot("16-quick-sftp-files", "left=Long names", until: { [unowned self] in button("Upload file…").exists }, going: Go { [unowned self] in try signInSFTP() }) { [unowned self] in
+            try quickSFTP()
+            try signInSFTP()
+        }
+        let refused: () throws -> Void = { [unowned self] in
             try scroll(to: button(Self.long + ".txt"), "the file with the long name")
             try tap(button(Self.long + ".txt"), "the file with the long name")
         }
+        shoot("37-sftp", "left=Long names", until: alert("SFTP"), going: Go(refused)) { [unowned self] in
+            try quickSFTP()
+            try signInSFTP()
+            try refused()
+        }
     }
-    /// The page of Settings > Quick SFTP transfer, signed in to the SFTP test server of this Mac.
-    private func quickSFTP(connect: Bool) throws {
+    /// The page of Settings > Quick SFTP transfer.
+    private func quickSFTP() throws {
         try settings()
         try scroll(to: button("Quick SFTP transfer…"), "Quick SFTP transfer")
         try choose("Quick SFTP transfer…")
-        guard connect else { return }
+    }
+    /// Signs in to the SFTP test server of this Mac.
+    private func signInSFTP() throws {
         guard let port = Self.setting("NX_SFTP_PORT"), let key = Self.setting("NX_SFTP_KEY") else { throw NotThere(what: "the SFTP test server") }
         try type("127.0.0.1", into: field("Hostname or IP address"), "host")
         let number = app.textFields.matching(NSPredicate(format: "value == %@", "22")).firstMatch
@@ -629,13 +718,13 @@ final class ScreenTourTests: XCTestCase {
             pause(3)
         }
         let failed = { [unowned self] in app.buttons["webdav-connect-button"].exists && app.buttons["webdav-connect-button"].label == "Connect" }
-        shoot("17-add-pc-error", "left=Long names;servers", until: failed) { [unowned self] in
+        shoot("17-add-pc-error", "left=Long names;servers", until: failed, going: Go(wrong)) { [unowned self] in
             try places()
             try choose("Add a PC")
             try wrong()
         }
         shoot("17-webdav-server", "left=Long names;servers", until: bar("WebDAV server")) { [unowned self] in try otherConnection("WebDAV server") }
-        shoot("17-webdav-server-error", "left=Long names;servers", until: failed) { [unowned self] in
+        shoot("17-webdav-server-error", "left=Long names;servers", until: failed, going: Go(wrong)) { [unowned self] in
             try otherConnection("WebDAV server")
             try wrong()
         }
@@ -668,7 +757,7 @@ final class ScreenTourTests: XCTestCase {
     func test18StorageReview() {
         let files = "left=Storage review;right=Questions"
         shoot("18-storage-review-top", files, until: { [unowned self] in app.buttons["report-select-extras"].exists }) { [unowned self] in try review() }
-        shoot("18-storage-review-groups", files, until: { [unowned self] in text(" copies · ").exists }) { [unowned self] in
+        shoot("18-storage-review-groups", files, until: { [unowned self] in text(" copies · ").exists }, going: Go { [unowned self] in scroll(times: 1) }) { [unowned self] in
             try review()
             scroll(times: 1)
         }
@@ -681,16 +770,17 @@ final class ScreenTourTests: XCTestCase {
             try tap(app.buttons["report-select-empty"], "Select all empty folders")
             scroll(times: 6)
         }
+        let delete: () throws -> Void = { [unowned self] in try tap(app.buttons["report-delete-selected"], "Delete selected") }
+        shoot("35-delete-storage-review", files, until: { [unowned self] in button("Delete 3 items").exists }, going: Go(delete)) { [unowned self] in
+            try review()
+            try tap(app.buttons["report-select-empty"], "Select all empty folders")
+            try delete()
+        }
         shoot("18-storage-review-searching", files + ";search-again", until: { [unowned self] in app.buttons["background-op-cancel"].exists }) { [unowned self] in
             try review()
             try tap(app.buttons["report-select-empty"], "Select all empty folders")
             try tap(app.buttons["report-delete-selected"], "Delete selected")
             try choose("Delete 3 items")
-        }
-        shoot("35-delete-storage-review", files, until: { [unowned self] in button("Delete 3 items").exists }) { [unowned self] in
-            try review()
-            try tap(app.buttons["report-select-empty"], "Select all empty folders")
-            try tap(app.buttons["report-delete-selected"], "Delete selected")
         }
         shoot("37-storage-review", "left=Read-only folder with a long name", until: alert("Storage review")) { [unowned self] in
             try review()
@@ -708,11 +798,12 @@ final class ScreenTourTests: XCTestCase {
             pause(1)
         }
         shoot("19-compare-top", files, until: bar("Compare & Sync"), steps: compare)
-        shoot("19-compare-ticked", files, until: { [unowned self] in button(starting: "Copy 8").exists || button(starting: "Copy 7").exists }) { [unowned self] in
+        shoot("19-compare-ticked", files, until: { [unowned self] in button(starting: "Copy 8").exists || button(starting: "Copy 7").exists },
+              going: Go { [unowned self] in scroll(times: 1) }) { [unowned self] in
             try compare()
             scroll(times: 1)
         }
-        shoot("19-compare-end", files, until: bar("Compare & Sync")) { [unowned self] in
+        shoot("19-compare-end", files, until: bar("Compare & Sync"), going: Go { [unowned self] in scroll(times: 6) }) { [unowned self] in
             try compare()
             scroll(times: 6)
         }
@@ -725,13 +816,16 @@ final class ScreenTourTests: XCTestCase {
             try choose("Batch rename selected…")
         }
         shoot("20-batch-rename-top", "tabs=0;left=Questions", until: { [unowned self] in item("batch-rename-find").exists }, steps: batch)
-        shoot("20-batch-rename-numbering", "tabs=0;left=Questions", until: { [unowned self] in text("Placement").exists || button(starting: "Placement").exists }) { [unowned self] in
-            try batch()
+        let number: () throws -> Void = { [unowned self] in
             let toggle = app.switches["Add sequence number"]
             try scroll(to: toggle, "Add sequence number")
             point(toggle, dx: 0.9).tap()
             pause(0.6)
             scroll(times: 1)
+        }
+        shoot("20-batch-rename-numbering", "tabs=0;left=Questions", until: { [unowned self] in text("Placement").exists || button(starting: "Placement").exists }, going: Go(number)) {
+            try batch()
+            try number()
         }
         shoot("20-batch-rename-conflict", "tabs=0;left=Questions", until: { [unowned self] in app.navigationBars.firstMatch.exists && !item("batch-rename-apply").isEnabled && !keyboard() }) { [unowned self] in
             try batch()
@@ -772,15 +866,18 @@ final class ScreenTourTests: XCTestCase {
             try choose("WebDAV speed test…")
         }
         shoot("21-webdav-speed-before", "left=Questions;companion", until: bar("WebDAV speed test"), steps: open)
-        shoot("21-webdav-speed-running", "left=Questions;companion;speed=running", until: { [unowned self] in button("Cancel test").exists }) { [unowned self] in
-            try open()
-            try start()
-        }
-        shoot("21-webdav-speed-results", "left=Questions;companion", until: { [unowned self] in !button("Cancel test").exists && text("Measured throughput").exists }) { [unowned self] in
-            try open()
+        let run: () throws -> Void = { [unowned self] in
             try start()
             guard wait(60, { !button("Cancel test").exists }) else { throw NotThere(what: "the end of the speed test") }
             try scroll(to: text("Measured throughput"), "the results")
+        }
+        shoot("21-webdav-speed-results", "left=Questions;companion", until: { [unowned self] in !button("Cancel test").exists && text("Measured throughput").exists }, going: Go(run)) {
+            try open()
+            try run()
+        }
+        shoot("21-webdav-speed-running", "left=Questions;companion;speed=running", until: { [unowned self] in button("Cancel test").exists }) { [unowned self] in
+            try open()
+            try start()
         }
     }
 
@@ -799,14 +896,22 @@ final class ScreenTourTests: XCTestCase {
         let files = "left=Viewer/Text;right=Questions", code = "Shelf planner for the workshop.py"
         let editor = { [unowned self] in item("text-editor-save").exists }
         shoot("23-editor-code", files, until: editor) { [unowned self] in try edit(code) }
+        shoot("23-editor-keyboard", files, until: { [unowned self] in keyboard() && editor() }, going: Go { [unowned self] in at(0.5, 0.4).tap() }) { [unowned self] in
+            try edit(code)
+            at(0.5, 0.4).tap()
+        }
+        let line: () throws -> Void = { [unowned self] in
+            try tap(button("Editor options"), "Editor options")
+            try choose("Go to line…")
+        }
+        shoot("36-go-to-line", files, until: { [unowned self] in alert("Go to line")() && keyboard() }, going: Go(line)) { [unowned self] in
+            try edit(code)
+            try line()
+        }
         shoot("23-editor-find", files, until: { [unowned self] in item("text-editor-replace-field").exists }) { [unowned self] in
             try edit(code)
             try tap(item("text-editor-find"), "Find and replace")
             try type("width\n", into: item("text-editor-find-field"), "Find")
-        }
-        shoot("23-editor-keyboard", files, until: { [unowned self] in keyboard() && editor() }) { [unowned self] in
-            try edit(code)
-            at(0.5, 0.4).tap()
         }
         shoot("35-discard-changes", files, until: { [unowned self] in button("Discard changes").exists }) { [unowned self] in
             try edit("Notes.txt")
@@ -814,11 +919,6 @@ final class ScreenTourTests: XCTestCase {
             app.typeText("One more line. ")
             pause(0.6)
             try tap(item("text-editor-cancel"), "Cancel")
-        }
-        shoot("36-go-to-line", files, until: { [unowned self] in alert("Go to line")() && keyboard() }) { [unowned self] in
-            try edit(code)
-            try tap(button("Editor options"), "Editor options")
-            try choose("Go to line…")
         }
         let change: () throws -> Void = { [unowned self] in
             guard item("text-editor-find").waitForExistence(timeout: 10) else { throw NotThere(what: "the text editor") }
@@ -839,14 +939,24 @@ final class ScreenTourTests: XCTestCase {
         }
         let info = { [unowned self] in app.buttons["info-done"].exists }
         shoot("24-info-half", files, until: info, steps: open)
-        let full: () throws -> Void = { [unowned self] in
+        let up: () throws -> Void = { [unowned self] in try pullUp(app.navigationBars.firstMatch, "Info") }
+        let full: () throws -> Void = {
             try open()
-            point(app.navigationBars.firstMatch).press(forDuration: 0.05, thenDragTo: at(0.5, 0.06))
-            pause(1)
+            try up()
         }
-        shoot("24-info-full", files, until: info, steps: full)
+        shoot("24-info-full", files, until: info, going: Go(up), steps: full)
         // Asked anew each time, because every state starts the app again.
         let sum = { [unowned self] in app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "[0-9a-fA-F]{64}")).firstMatch }
+        // A long press on the sum still offers "Copy SHA-256", though the text can be selected.
+        let press: () throws -> Void = { [unowned self] in
+            try scroll(to: item("info-verify-checksum-input"), "Verify checksum")
+            guard sum().waitForExistence(timeout: 5) else { throw NotThere(what: "SHA-256") }
+            sum().press(forDuration: 1.2)
+        }
+        shoot("24-info-copy-menu", files, until: { [unowned self] in button("Copy SHA-256").exists }, going: Go(press), again: Go(press)) {
+            try full()
+            try press()
+        }
         let check: (Bool) throws -> Void = { [unowned self] right in
             try full()
             try scroll(to: item("info-verify-checksum-input"), "Verify checksum")
@@ -858,13 +968,6 @@ final class ScreenTourTests: XCTestCase {
         }
         shoot("24-info-checksum-matches", files, until: { [unowned self] in item("info-verify-checksum-match").exists }) { try check(true) }
         shoot("24-info-checksum-differs", files, until: { [unowned self] in item("info-verify-checksum-mismatch").exists }) { try check(false) }
-        // A long press on the sum still offers "Copy SHA-256", though the text can be selected.
-        shoot("24-info-copy-menu", files, until: { [unowned self] in button("Copy SHA-256").exists }) { [unowned self] in
-            try full()
-            try scroll(to: item("info-verify-checksum-input"), "Verify checksum")
-            _ = sum().waitForExistence(timeout: 5)
-            sum().press(forDuration: 1.2)
-        }
     }
 
     // MARK: The viewer
@@ -881,10 +984,13 @@ final class ScreenTourTests: XCTestCase {
     func test25Pictures() {
         let files = "tabs=0;left=Viewer/Pictures;right=Questions", big = "Photo 1 of the workshop shelf with its new light.png"
         shoot("25-picture-whole", files, until: viewer, steps: open("Photo 2.jpg"))
-        shoot("25-picture-zoomed", files, until: viewer) { [unowned self] in
-            try view("Photo 2.jpg")
+        let zoom: () throws -> Void = { [unowned self] in
             at(0.5, 0.5).doubleTap()
             pause(1)
+        }
+        shoot("25-picture-zoomed", files, until: viewer, going: Go(zoom)) { [unowned self] in
+            try view("Photo 2.jpg")
+            try zoom()
         }
         shoot("25-picture-bars-hidden", files, until: { [unowned self] in !viewer() && app.scrollViews["viewer-photo"].exists }) { [unowned self] in
             try view("Photo 2.jpg")
@@ -901,16 +1007,18 @@ final class ScreenTourTests: XCTestCase {
     func test26Documents() {
         let files = "tabs=0;left=Viewer/Documents;right=Questions", report = "Report about the workshop shelf and its brackets, second edition.pdf"
         shoot("26-pdf-top", files, until: viewer, steps: open(report, 4))
-        shoot("26-pdf-scrolled", files, until: viewer) { [unowned self] in
-            try view(report, 4)
+        let down: () throws -> Void = { [unowned self] in
             at(0.5, 0.7).press(forDuration: 0.05, thenDragTo: at(0.5, 0.45))
             pause(1)
         }
+        shoot("26-pdf-scrolled", files, until: viewer, going: Go(down)) { [unowned self] in
+            try view(report, 4)
+            try down()
+        }
         shoot("26-document", files, until: viewer, steps: open("Letter.docx", 4))
-        shoot("26-document-scrolled", files, until: viewer) { [unowned self] in
+        shoot("26-document-scrolled", files, until: viewer, going: Go(down)) { [unowned self] in
             try view("Letter.docx", 4)
-            at(0.5, 0.7).press(forDuration: 0.05, thenDragTo: at(0.5, 0.45))
-            pause(1)
+            try down()
         }
     }
 
@@ -921,28 +1029,32 @@ final class ScreenTourTests: XCTestCase {
         }
         shoot("27-sound", files, until: viewer, steps: open("Sound of the saw.wav", 3))
         shoot("27-cannot-be-played", files + ";page=unplayable", until: { [unowned self] in app.buttons["viewer-save-to-iphone"].exists }, steps: open(film))
-        shoot("27-connection-lost", files + ";page=lost", until: { [unowned self] in app.buttons["viewer-stream-try-again"].exists }, steps: open(film, 3))
-        shoot("37-picture-not-saved", files + ";page=unplayable", until: alert("Couldn’t save")) { [unowned self] in
+        let keep: () throws -> Void = { [unowned self] in try tap(app.buttons["viewer-save-to-iphone"], "Save to iPhone") }
+        shoot("37-picture-not-saved", files + ";page=unplayable", until: alert("Couldn’t save"), going: Go(keep)) { [unowned self] in
             try view(film)
-            try tap(app.buttons["viewer-save-to-iphone"], "Save to iPhone")
+            try keep()
         }
+        shoot("27-connection-lost", files + ";page=lost", until: { [unowned self] in app.buttons["viewer-stream-try-again"].exists }, steps: open(film, 3))
     }
 
     func test28Text() {
         let files = "tabs=0;left=Viewer/Text;right=Questions", code = "Shelf planner for the workshop.py"
         let plan = "Plan for the workshop shelf with brackets.md"
         shoot("28-text-top", files, until: viewer, steps: open(code))
-        shoot("28-text-middle", files, until: viewer) { [unowned self] in
+        shoot("28-text-middle", files, until: viewer, going: Go { [unowned self] in scroll(times: 3) }) { [unowned self] in
             try view(code)
             scroll(times: 3)
         }
-        shoot("28-text-end", files, until: viewer) { [unowned self] in
-            try view(code)
+        let toTheEnd: () throws -> Void = { [unowned self] in
             for _ in 0..<14 { app.swipeUp(velocity: .fast) }
             pause(1.5)
         }
+        shoot("28-text-end", files, until: viewer, going: Go(toTheEnd)) { [unowned self] in
+            try view(code)
+            try toTheEnd()
+        }
         shoot("29-markdown-preview-top", files, until: viewer, steps: open(plan, 2.5))
-        shoot("29-markdown-preview-middle", files, until: viewer) { [unowned self] in
+        shoot("29-markdown-preview-middle", files, until: viewer, going: Go { [unowned self] in scroll(times: 2) }) { [unowned self] in
             try view(plan, 2.5)
             scroll(times: 2)
         }
@@ -951,7 +1063,7 @@ final class ScreenTourTests: XCTestCase {
             try tap(app.segmentedControls["markdown-mode-switch"].buttons["Raw"], "Raw")
         }
         shoot("29-markdown-raw-top", files, until: viewer, steps: raw)
-        shoot("29-markdown-raw-middle", files, until: viewer) { [unowned self] in
+        shoot("29-markdown-raw-middle", files, until: viewer, going: Go { [unowned self] in scroll(times: 2) }) { [unowned self] in
             try raw()
             scroll(times: 2)
         }
@@ -961,10 +1073,13 @@ final class ScreenTourTests: XCTestCase {
         let files = "tabs=0;left=Viewer/Drawings;right=Questions", drawing = "Drawing of the bracket with two sheets.dxf"
         let ready = { [unowned self] in item("dxf-mode").exists }
         shoot("30-dxf-2d", files, until: ready, steps: open(drawing))
-        shoot("30-dxf-3d", files, until: ready) { [unowned self] in
-            try view(drawing)
+        let solid: () throws -> Void = { [unowned self] in
             try tap(app.segmentedControls["dxf-mode"].buttons["3D"], "3D")
             pause(1.5)
+        }
+        shoot("30-dxf-3d", files, until: ready, going: Go(solid)) { [unowned self] in
+            try view(drawing)
+            try solid()
         }
         shoot("30-dxf-ruler", files, until: ready) { [unowned self] in
             try view(drawing)
@@ -981,24 +1096,29 @@ final class ScreenTourTests: XCTestCase {
         }
         let list = { [unowned self] in button("Hide All").exists }
         shoot("30-dxf-layers-half", files, until: list, steps: layers)
-        shoot("30-dxf-layers-full", files, until: list) { [unowned self] in
+        let up: () throws -> Void = { [unowned self] in
+            try pullUp(app.navigationBars.matching(NSPredicate(format: "identifier BEGINSWITH %@", "Layers")).firstMatch, "Layers")
+        }
+        shoot("30-dxf-layers-full", files, until: list, going: Go(up)) {
             try layers()
-            point(app.navigationBars.matching(NSPredicate(format: "identifier BEGINSWITH %@", "Layers")).firstMatch).press(forDuration: 0.05, thenDragTo: at(0.5, 0.06))
-            pause(1)
+            try up()
         }
     }
 
     func test31Models() {
         let files = "tabs=0;left=Viewer/Models;right=Questions", gauge = "Hole gauge.stl", assembly = "Assembly of the shelf with coloured parts.step"
         let tools = { [unowned self] in app.buttons["cad-measure"].exists }
+        let measured: () throws -> Void = { [unowned self] in
+            try tap(app.buttons["cad-measure"], "Measure")
+            at(0.5, 0.45).tap()
+            pause(0.8)
+            at(0.42, 0.5).tap()
+            pause(1)
+        }
         func measure(_ name: String) -> () throws -> Void {
             { [unowned self] in
                 try view(name, 3)
-                try tap(app.buttons["cad-measure"], "Measure")
-                at(0.5, 0.45).tap()
-                pause(0.8)
-                at(0.42, 0.5).tap()
-                pause(1)
+                try measured()
             }
         }
         func cut(_ name: String) -> () throws -> Void {
@@ -1011,10 +1131,10 @@ final class ScreenTourTests: XCTestCase {
         }
         let measuring = { [unowned self] in app.buttons["cad-measure-done"].exists }
         shoot("31-stl-tools", files, until: tools, steps: open(gauge, 3))
-        shoot("31-stl-measuring", files, until: measuring, steps: measure(gauge))
+        shoot("31-stl-measuring", files, until: measuring, going: Go(measured), steps: measure(gauge))
         shoot("31-stl-section", files, until: tools, steps: cut(gauge))
         shoot("31-step-tools", files, until: tools, steps: open(assembly, 5))
-        shoot("31-step-measuring", files, until: measuring, steps: measure(assembly))
+        shoot("31-step-measuring", files, until: measuring, going: Go(measured), steps: measure(assembly))
         shoot("31-step-section", files, until: tools, steps: cut(assembly))
         shoot("31-step-parts", files, until: { [unowned self] in app.navigationBars["Assembly"].exists }) { [unowned self] in
             try view(assembly, 5)
@@ -1027,22 +1147,28 @@ final class ScreenTourTests: XCTestCase {
         let files = "tabs=0;left=Viewer/OpenSCAD;right=Questions", bracket = "Bracket for the shelf.scad"
         let ready = { [unowned self] in app.buttons["scad-parameters"].exists }
         shoot("32-scad-3d", files, until: ready, steps: open(bracket, 3))
-        shoot("32-scad-code", files, until: ready) { [unowned self] in
+        let written: () throws -> Void = { [unowned self] in try tap(app.segmentedControls["scad-mode"].buttons["Code"], "Code") }
+        shoot("32-scad-code", files, until: ready, going: Go(written)) { [unowned self] in
             try view(bracket, 3)
-            try tap(app.segmentedControls["scad-mode"].buttons["Code"], "Code")
+            try written()
         }
         let parameters: () throws -> Void = { [unowned self] in
             try view(bracket, 3)
             try tap(app.buttons["scad-parameters"], "Parameters")
             pause(0.8)
         }
-        let full: () throws -> Void = { [unowned self] in
+        let up: () throws -> Void = { [unowned self] in try pullUp(app.navigationBars["Parameters"], "Parameters") }
+        let full: () throws -> Void = {
             try parameters()
-            point(app.navigationBars["Parameters"]).press(forDuration: 0.05, thenDragTo: at(0.5, 0.06))
-            pause(1)
+            try up()
         }
         shoot("32-scad-parameters-half", files, until: bar("Parameters"), steps: parameters)
-        shoot("32-scad-parameters-full", files, until: bar("Parameters"), steps: full)
+        shoot("32-scad-parameters-full", files, until: bar("Parameters"), going: Go(up), steps: full)
+        let preset: () throws -> Void = { [unowned self] in try choose("Save Current as Preset…") }
+        shoot("36-save-preset", files, until: { [unowned self] in alert("Save Preset")() && keyboard() }, going: Go(preset)) {
+            try full()
+            try preset()
+        }
         shoot("32-scad-console", files, until: { [unowned self] in button("Copy All").exists }) { [unowned self] in
             try view(bracket, 3)
             try tap(app.buttons["scad-console"], "OpenSCAD console")
@@ -1054,13 +1180,9 @@ final class ScreenTourTests: XCTestCase {
             try choose("Export STL (.stl)")
             pause(4)
         }
-        shoot("36-save-preset", files, until: { [unowned self] in alert("Save Preset")() && keyboard() }) { [unowned self] in
-            try full()
-            try choose("Save Current as Preset…")
-        }
         shoot("37-presets", "tabs=0;left=Read-only folder with a long name", until: alert("Presets")) { [unowned self] in
             try full()
-            try choose("Save Current as Preset…")
+            try preset()
             app.typeText("Wide shelf")
             try tap(app.alerts.firstMatch.buttons["Save"], "Save")
         }
@@ -1070,28 +1192,34 @@ final class ScreenTourTests: XCTestCase {
         let files = "tabs=0;left=Viewer/Print;right=Questions", code = "Bracket for the shelf, 40 layers.gcode", plates = "Brackets on two plates.gcode.3mf"
         let ready = { [unowned self] in item("gcode-mode").exists }
         shoot("33-gcode-preview", files, until: ready, steps: open(code, 2.5))
-        shoot("33-gcode-code", files, until: ready) { [unowned self] in
+        let written: () throws -> Void = { [unowned self] in try tap(app.segmentedControls["gcode-mode"].buttons["Code"], "Code") }
+        shoot("33-gcode-code", files, until: ready, going: Go(written)) { [unowned self] in
             try view(code, 2.5)
-            try tap(app.segmentedControls["gcode-mode"].buttons["Code"], "Code")
+            try written()
         }
         shoot("33-gcode-two-plates", files, until: { [unowned self] in app.buttons["gcode-plate"].exists }, steps: open(plates, 3))
-        shoot("33-gcode-plates-menu", files, until: { [unowned self] in button("Plate 2").exists }) { [unowned self] in
+        let menu: () throws -> Void = { [unowned self] in try tap(app.buttons["gcode-plate"], "Plate") }
+        shoot("33-gcode-plates-menu", files, until: { [unowned self] in button("Plate 2").exists }, going: Go(menu), again: Go(menu)) { [unowned self] in
             try view(plates, 3)
-            try tap(app.buttons["gcode-plate"], "Plate")
+            try menu()
         }
     }
 
     func test34ViewerBar() {
         let files = "left=Viewer/Pictures;right=", photo = "Photo 2.jpg"
         shoot("34-viewer-send", files, until: { [unowned self] in app.buttons["viewer-send"].exists }, steps: open(photo))
-        shoot("34-viewer-sent", files, until: { [unowned self] in app.buttons["viewer-send"].label.hasPrefix("Sent") }) { [unowned self] in
-            try view(photo)
+        let send: () throws -> Void = { [unowned self] in
+            _ = wait(5) { app.buttons["viewer-send"].isEnabled }
             try tap(app.buttons["viewer-send"], "Send to")
+        }
+        shoot("34-viewer-sent", files, until: { [unowned self] in app.buttons["viewer-send"].label.hasPrefix("Sent") }, going: Go(send)) { [unowned self] in
+            try view(photo)
+            try send()
         }
         shoot("34-viewer-transfer", files + ";transfer", until: { [unowned self] in app.buttons["transfer-cancel"].exists && viewer() }, steps: open(photo))
         shoot("34-viewer-error", "left=Viewer/Pictures;right=Read-only folder with a long name", until: { [unowned self] in app.buttons["viewer-send"].exists && app.buttons["viewer-send"].isEnabled }) { [unowned self] in
             try view(photo)
-            try tap(app.buttons["viewer-send"], "Send to")
+            try send()
             pause(3)
         }
     }
@@ -1107,32 +1235,37 @@ final class ScreenTourTests: XCTestCase {
             try tap(app.buttons.matching(NSPredicate(format: "label == %@", "Delete")).firstMatch, "Delete")
         }
         shoot("35-delete-swiped", files, until: delete) { try swiped("Drawing.txt", "A") }
-        shoot("35-delete-swiped-b", files, until: delete) { try swiped("Letter.txt", "B") }
-        shoot("35-delete-long-pressed", files, until: delete) { [unowned self] in
+        /// A tap beside the question before closes it.
+        func next(_ steps: @escaping () throws -> Void) -> Go { Go { [unowned self] in beside(); try steps() } }
+        shoot("35-delete-swiped-b", files, until: delete, going: next { try swiped("Letter.txt", "B") }) { try swiped("Letter.txt", "B") }
+        let pressed: () throws -> Void = { [unowned self] in
             try press(row(Self.long + ".txt"))
             try choose("Delete…")
         }
-        shoot("35-delete-ticked", files, until: delete) { [unowned self] in
+        shoot("35-delete-long-pressed", files, until: delete, going: next(pressed), steps: pressed)
+        let ticked: () throws -> Void = { [unowned self] in
             try tick(["Drawing.txt", Self.long + ".txt"])
             try options()
             try choose("Delete selected…")
         }
-        shoot("35-delete-grid", files + ";grid=3", until: delete) { [unowned self] in
-            try press(row("Drawing.txt"))
-            try choose("Delete…")
-        }
+        shoot("35-delete-ticked", files, until: delete, going: next(ticked), steps: ticked)
         let exists = { [unowned self] in text("already exists in").exists }
         let send: () throws -> Void = { [unowned self] in
             try tick(["Drawing.txt", Self.long + ".txt"])
             try tap(app.buttons["send-A"], "Send")
         }
-        shoot("35-name-exists", files, until: exists, steps: send)
+        shoot("35-name-exists", files, until: exists, going: next { [unowned self] in try tap(app.buttons["send-A"], "Send") }, steps: send)
+        shoot("35-delete-grid", files + ";grid=3", until: delete) { [unowned self] in
+            try press(row("Drawing.txt"))
+            try choose("Delete…")
+        }
         shoot("35-name-exists-tabs", "tabs=0;left=Questions;right=" + Self.otherSide, until: exists) { [unowned self] in
             try tick(Self.asked)
             try tap(app.buttons["send-A"], "Send")
         }
         shoot("35-name-exists-viewer", files, until: { [unowned self] in exists() && button("Skip").exists }) { [unowned self] in
             try view("Drawing.txt")
+            _ = wait(5) { app.buttons["viewer-send"].isEnabled }
             try tap(app.buttons["viewer-send"], "Send to")
         }
         let noPC = { [unowned self] in button("Send when the PC connects").exists }
@@ -1140,29 +1273,36 @@ final class ScreenTourTests: XCTestCase {
             try options()
             try choose("Send report to PC")
         }
-        shoot("35-no-pc-settings", files, until: noPC) { [unowned self] in
+        let fromSettings: () throws -> Void = { [unowned self] in
             try settings()
             try scroll(to: button("Send report to PC"), "Send report to PC")
             try choose("Send report to PC")
         }
+        shoot("35-no-pc-settings", files, until: noPC, going: next(fromSettings), steps: fromSettings)
         shoot("35-clear-results", "results", until: { [unowned self] in button("Clear results").exists }) { [unowned self] in
             try settings("logs-screen")
             try scroll(to: app.buttons["logs-clear-results"], "Clear results")
             try tap(app.buttons["logs-clear-results"], "Clear results")
         }
-        shoot("35-delete-records", "results", until: { [unowned self] in button("Delete records").exists }) { [unowned self] in
-            try settings("logs-screen")
+        let records: () throws -> Void = { [unowned self] in
             try scroll(to: app.buttons["logs-delete-records"], "Delete diagnostic records")
             try tap(app.buttons["logs-delete-records"], "Delete diagnostic records")
         }
-        shoot("35-full-test", "target", until: { [unowned self] in button("Start the full test").exists }) { [unowned self] in
+        shoot("35-delete-records", "results", until: { [unowned self] in button("Delete records").exists }, going: next(records)) { [unowned self] in
+            try settings("logs-screen")
+            try records()
+        }
+        let startFull: () throws -> Void = { [unowned self] in
+            try scroll(to: app.buttons["testing-start-benchmark"], "Start test")
+            try tap(app.buttons["testing-start-benchmark"], "Start test")
+        }
+        shoot("35-full-test", "target", until: { [unowned self] in button("Start the full test").exists }, again: Go(startFull)) { [unowned self] in
             try settings("testing-screen")
             let picker = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Test files")).firstMatch
             try scroll(to: picker, "Test files")
             try tap(picker, "Test files")
             try tap(button(starting: "Full · one 4 GB file"), "Full · one 4 GB file")
-            try scroll(to: app.buttons["testing-start-benchmark"], "Start test")
-            try tap(app.buttons["testing-start-benchmark"], "Start test")
+            try startFull()
         }
         shoot("35-revoke-trust", "left=Long names;servers", until: { [unowned self] in text("can no longer reach this iPhone").exists }) { [unowned self] in
             try pcConnection()
@@ -1187,25 +1327,32 @@ final class ScreenTourTests: XCTestCase {
             try choose("Compress selected items…")
             try field()
         }
-        shoot("36-new-folder", files, until: ready("New folder")) { [unowned self] in
-            try options()
-            try choose("New folder")
-            try field()
+        /// Closes the message before with its Cancel.
+        func next(_ steps: @escaping () throws -> Void) -> Go {
+            Go { [unowned self] in
+                try tap(app.alerts.firstMatch.buttons["Cancel"], "Cancel")
+                try steps()
+            }
         }
-        shoot("36-new-text-file", files, until: ready("New text file")) { [unowned self] in
-            try options()
-            try choose("New text file")
-            try field()
+        func make(_ label: String) -> () throws -> Void {
+            { [unowned self] in
+                try options()
+                try choose(label)
+                try field()
+            }
         }
+        shoot("36-new-folder", files, until: ready("New folder"), going: next(make("New folder")), steps: make("New folder"))
+        shoot("36-new-text-file", files, until: ready("New text file"), going: next(make("New text file")), steps: make("New text file"))
         shoot("36-extract-archive", "tabs=0;" + files, until: ready("Extract archive")) { [unowned self] in
             try press(row("Packed drawings.zip"))
             try choose("Extract with password…")
             try field()
         }
-        shoot("36-archive-password", "tabs=0;" + files, until: ready("Archive password")) { [unowned self] in
+        let locked: () throws -> Void = { [unowned self] in
             try tap(row("Locked drawings of the workshop.7z"), "Locked drawings of the workshop.7z")
             try field()
         }
+        shoot("36-archive-password", "tabs=0;" + files, until: ready("Archive password"), going: next(locked), steps: locked)
     }
 
     func test37Messages() {

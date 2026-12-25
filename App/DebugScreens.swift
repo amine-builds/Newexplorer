@@ -245,6 +245,9 @@ enum DebugScreens {
         can.companionVersion = SettingsView.version
         can.maxStreams = 6
         can.supportsBench = true
+        can.supportsRanges = true
+        can.supportsRangeDownload = true
+        can.supportsChunkedUpload = true
         can.peerID = fingerprint
         return NXTestTarget(name: pcName, peer: fingerprint, route: .usb, peerBuild: 80, version: SettingsView.version,
                             capabilities: can, connect: { try await hold(); throw CancellationError() })
