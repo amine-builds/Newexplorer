@@ -873,8 +873,7 @@ final class ScreenTourTests: XCTestCase {
             point(compare, dx: 0.9).tap()
             pause(0.5)
             try start()
-            pause(0.5)
-            at(0.5, 0.75).press(forDuration: 0.05, thenDragTo: at(0.5, 0.5))
+            try scroll(to: text("SHA-256 verified"), "the end of the results")
         }
         let open: () throws -> Void = { [unowned self] in
             // Pane B opens the Companion that runs on this Mac.
