@@ -671,7 +671,7 @@ struct ViewerView: View {
                             .contentTransition(.symbolEffect(.replace))
                             .onAccentWords()
                     }
-                    .buttonStyle(.borderedProminent)
+                    .filledButton()
                     .controlSize(.large)
                     .disabled(done || pending || other.busy)
                     .accessibilityIdentifier("viewer-send")

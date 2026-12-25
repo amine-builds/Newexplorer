@@ -71,6 +71,8 @@ enum Seaglass {
     }()
     private static let darkRed = UIColor(red: 0.80, green: 0.00, blue: 0.09, alpha: 1)
     static let uiOrange = words(.systemOrange), uiGreen = words(.systemGreen), uiTeal = words(.systemTeal), uiPurple = words(.systemPurple)
+    /// The grey words of a filled button that is off.
+    static let offWords = Color(uiColor: words(.secondaryLabel))
     static let red = Color(uiColor: uiRed), orange = Color(uiColor: uiOrange), green = Color(uiColor: uiGreen), teal = Color(uiColor: uiTeal)
     /// Under white words: a filled button that deletes. The same red in both looks.
     static let redFill: Color = {
@@ -126,6 +128,8 @@ extension View {
     func redWord() -> some View { modifier(RedWord()) }
     /// The words on a filled button in the app's blue: dark ones in the dark look, where that blue is a light one. While the button is off they are grey.
     func onAccentWords() -> some View { modifier(OnAccentWords()) }
+    /// A filled button that can still be read while it is off, like "Sent to …" in the viewer: iOS's own has 1.2 to 1 there in the light look.
+    func filledButton() -> some View { modifier(FilledButton()) }
     /// The words on a pale blue button, as `Seaglass.pale()` for the pages made with UIKit.
     func onPaleWords() -> some View { modifier(OnPaleWords()) }
     /// For a page that opens at half height. It lies on iOS's glass, and in the dark look a bright model or list behind it
@@ -157,8 +161,31 @@ private struct OnAccentWords: ViewModifier {
 
     func body(content: Content) -> some View {
         if #available(iOS 27, *) {
-            content.foregroundStyle(isEnabled ? AnyShapeStyle(Seaglass.onAccent) : AnyShapeStyle(Color.secondary))
+            content.foregroundStyle(isEnabled ? AnyShapeStyle(Seaglass.onAccent) : AnyShapeStyle(Seaglass.offWords))
         } else { content }
+    }
+}
+
+private struct FilledButton: ViewModifier {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func body(content: Content) -> some View {
+        if #available(iOS 27, *), !isEnabled { content.buttonStyle(OffButton()) } else { content.buttonStyle(.borderedProminent) }
+    }
+}
+
+/// As large as iOS's filled button, with the grey words on a light grey ground.
+private struct OffButton: ButtonStyle {
+    @Environment(\.controlSize) private var controlSize
+
+    func makeBody(configuration: Configuration) -> some View {
+        let large = controlSize == .large
+        configuration.label
+            .foregroundStyle(Seaglass.offWords)
+            .padding(.horizontal, large ? 20 : 12)
+            .padding(.vertical, large ? 14 : 6)
+            .frame(minHeight: large ? 50 : 34)
+            .background(Color(uiColor: .quaternarySystemFill), in: Capsule())
     }
 }
 

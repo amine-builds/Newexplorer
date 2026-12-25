@@ -81,7 +81,7 @@ final class ScreenTourTests: XCTestCase {
         // A question or a menu keeps the colours it was opened with. So that its dark pictures show what a person sees who uses
         // the dark look, it is opened anew after the change, upright, and both light pictures come first.
         var light = 0.0
-        let anew = name.hasPrefix("35-") || name.hasPrefix("37-") || name == "24-info-copy-menu"
+        let anew = ["35-", "36-", "37-"].contains(where: name.hasPrefix) || name == "24-info-copy-menu"
         for one in anew ? [Self.looks[0], Self.looks[3], Self.looks[1], Self.looks[2]] : Self.looks {
             look(one)
             if anew, one.name == Self.looks[1].name {
@@ -841,7 +841,7 @@ final class ScreenTourTests: XCTestCase {
         shoot("18-storage-review-end", files, until: { [unowned self] in app.buttons["report-delete-selected"].exists }) { [unowned self] in
             try review()
             try tap(app.buttons["report-select-empty"], "Select all empty folders")
-            scroll(times: 6)
+            scroll(times: 9)
         }
         let delete: () throws -> Void = { [unowned self] in try tap(app.buttons["report-delete-selected"], "Delete selected") }
         shoot("35-delete-storage-review", files, until: { [unowned self] in button("Delete 3 items").exists }, going: Go(delete)) { [unowned self] in

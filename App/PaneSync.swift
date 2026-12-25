@@ -294,7 +294,7 @@ struct PaneCompareSheet: View {
                                     .frame(maxWidth: .infinity)
                                     .onAccentWords()
                             }
-                            .buttonStyle(.borderedProminent)
+                            .filledButton()
                             .disabled(transfers.running)
                         }
                         if canWriteLeft && !selectedCopyLeft.isEmpty {
@@ -305,7 +305,7 @@ struct PaneCompareSheet: View {
                                     .frame(maxWidth: .infinity)
                                     .onAccentWords()
                             }
-                            .buttonStyle(.borderedProminent)
+                            .filledButton()
                             .tint(Seaglass.blue)
                             .disabled(transfers.running)
                         }

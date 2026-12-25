@@ -565,7 +565,7 @@ struct ReportView: View {
                             Label("Delete \(totalSelected) selected…", systemImage: "trash")
                                 .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .filledButton()
                         .tint(Seaglass.redFill)
                         .controlSize(.large)
                         .disabled(busy)
