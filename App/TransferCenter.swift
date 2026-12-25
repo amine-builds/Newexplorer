@@ -880,8 +880,11 @@ struct TransferBar: View {
 // Build 81: it belongs to the bar of its transfer, because since iOS 26 a question points to the view it belongs to. While a
 // viewer is open, only the viewer's own bar asks: the main screen can't show a question under it.
 // A page that lies over the bar (Settings, PC Connection, Info, a share sheet …) stays open. The transfer waits, and the
-// question comes when the page is closed. Only a question that was on the screen counts as Stop when it is closed.
+// question comes when the page is closed. The same goes for a menu, another question, and an app that isn't in front. Only a
+// question that was on the screen counts as Stop when it is closed.
 struct ConflictQuestion: ViewModifier {
+    /// Its title and one of its choices. No other question of the app has them, so QuestionPlace knows it by them.
+    static let title = "Name already exists", keepBoth = "Keep both"
     @ObservedObject var center: TransferCenter
     let inViewer: Bool
     @State private var place = QuestionPlace()
@@ -894,21 +897,20 @@ struct ConflictQuestion: ViewModifier {
                 set: { shown in
                     guard !shown, let id = open, id == center.prompt?.id else { return }
                     open = nil
-                    if seen || place.showsQuestion { center.asking = false }
+                    // Without a choice only the person can stop the transfer. Otherwise it is asked again.
+                    if QuestionTurn.stops(seen: seen || place.over == .question, active: QuestionPlace.isAppActive) { center.asking = false }
                 })
     }
-    /// Asks as soon as nothing lies over the bar.
-    @MainActor private func waitForItsTurn() async {
+    /// Asks as soon as nothing lies over the bar, and looks after the question until it is answered.
+    @MainActor private func askUntilAnswered() async {
         guard let id = center.prompt?.id else { return }
+        var turn = QuestionTurn()
         while !Task.isCancelled, center.prompt?.id == id, center.asking {
-            if open != id {
-                if inViewer == (center.viewers > 0), place.isFree { seen = false; open = id }
-            } else if place.showsQuestion {
-                seen = true
-                return
-            } else if place.isCovered {
-                // A page came first, so iOS didn't show the question.
-                open = nil
+            switch turn.next(open: open == id, over: place.over, isItsTurn: inViewer == (center.viewers > 0), active: QuestionPlace.isAppActive) {
+            case .wait: break
+            case .ask: seen = false; open = id
+            case .seen: if !seen { seen = true }
+            case .askAgain: open = nil
             }
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
@@ -919,15 +921,15 @@ struct ConflictQuestion: ViewModifier {
     func body(content: Content) -> some View {
         content
         .background { QuestionPlace.Marker(place: place).accessibilityHidden(true).allowsHitTesting(false) }
-        .task(id: center.prompt?.id) { await waitForItsTurn() }
+        .task(id: center.prompt?.id) { await askUntilAnswered() }
         .accentOnEveryPage()
         .confirmationDialog(
-            "Name already exists",
+            Self.title,
             isPresented: asking,
             titleVisibility: .visible, presenting: center.prompt
         ) { prompt in
             if prompt.canReplace { Button("Replace") { center.choose(.replace, forAll: false) } }
-            Button("Keep both") { center.choose(.keepBoth, forAll: false) }
+            Button(Self.keepBoth) { center.choose(.keepBoth, forAll: false) }
             Button("Skip") { center.choose(.skip, forAll: false) }
             if prompt.more {
                 if prompt.canReplace && prompt.canReplaceAll { Button("Replace all") { center.choose(.replace, forAll: true) } }
@@ -946,34 +948,54 @@ struct ConflictQuestion: ViewModifier {
     }
 }
 
-/// What lies over the view that asks a question.
-@MainActor final class QuestionPlace {
-    private weak var view: UIView?
-    private var top: UIViewController? {
-        var top = view?.window?.rootViewController
-        while let next = top?.presentedViewController { top = next }
-        return top
-    }
-    private func isOnTop(_ view: UIView, _ top: UIViewController) -> Bool { top.viewIfLoaded.map { view.isDescendant(of: $0) } ?? false }
+/// What the bar does with "Name already exists". It looks every 0.1 seconds until the question is answered.
+struct QuestionTurn {
+    enum Step { case wait, ask, seen, askAgain }
+    /// How often in a row nothing was over the bar although the question should be there.
+    private var missing = 0
 
-    /// Nothing lies over the view, and nothing is just opening or closing.
-    var isFree: Bool {
-        guard let view, let top, !top.isBeingPresented, !top.isBeingDismissed else { return false }
-        return isOnTop(view, top)
-    }
-    /// A question or a menu of iOS lies over the view.
-    var showsQuestion: Bool {
-        guard let view, let top, !isOnTop(view, top) else { return false }
-        if top is UIAlertController { return true }
-        switch top.modalPresentationStyle {
-        case .automatic, .pageSheet, .formSheet, .fullScreen: return false
-        default: return true
+    mutating func next(open: Bool, over: QuestionPlace.Over, isItsTurn: Bool, active: Bool) -> Step {
+        guard active else { missing = 0; return .wait }
+        missing = open && over == .nothing ? missing + 1 : 0
+        switch (open, over) {
+        case (false, .nothing): return isItsTurn ? .ask : .wait
+        case (false, _): return .wait
+        case (true, .question): return .seen
+        // Something else came first, so iOS didn't show the question.
+        case (true, .other): return .askAgain
+        // iOS may need a moment to show it, but not a second.
+        case (true, .nothing): return missing < 10 ? .wait : .askAgain
         }
     }
-    /// A page lies over the view.
-    var isCovered: Bool {
-        guard let view, let top else { return false }
-        return !isOnTop(view, top) && !showsQuestion
+    /// The question was closed without a choice: that is Stop only if it was on the screen and the app is active.
+    static func stops(seen: Bool, active: Bool) -> Bool { seen && active }
+}
+
+/// What lies over the view that asks "Name already exists".
+@MainActor final class QuestionPlace {
+    enum Over {
+        /// Nothing, and the view's own page isn't just opening or closing.
+        case nothing
+        /// The view's own question, also with something else on top of it.
+        case question
+        /// Only something else: a page, a menu or another question.
+        case other
+    }
+    private weak var view: UIView?
+    static var isAppActive: Bool { UIApplication.shared.applicationState == .active }
+
+    var over: Over {
+        guard let view, let root = view.window?.rootViewController else { return .other }
+        var pages = [root]
+        while let next = pages[pages.count - 1].presentedViewController { pages.append(next) }
+        guard let own = pages.lastIndex(where: { page in page.viewIfLoaded.map { view.isDescendant(of: $0) } ?? false }) else { return .other }
+        let above = pages[(own + 1)...]
+        if above.contains(where: { Self.isTheQuestion($0) }) { return .question }
+        return above.isEmpty && !pages[own].isBeingPresented && !pages[own].isBeingDismissed ? .nothing : .other
+    }
+    static func isTheQuestion(_ page: UIViewController) -> Bool {
+        guard let page = page as? UIAlertController else { return false }
+        return page.title == ConflictQuestion.title || page.actions.contains { $0.title == ConflictQuestion.keepBoth }
     }
 
     /// Lies behind the view and says where it is.

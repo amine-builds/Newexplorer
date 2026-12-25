@@ -87,6 +87,29 @@ final class QuestionTouchTests: XCTestCase {
         XCTAssertTrue(waitUntil { !question.exists && !self.app.buttons["transfer-cancel"].exists }, "the copy has ended. " + app.debugDescription)
     }
 
+    /// The copy would ask while the app isn't on the screen: it waits, the question is there when the app is opened again, and
+    /// it can be answered.
+    func testTheQuestionWaitsWhileTheAppIsAway() throws {
+        // The app then asks 8 seconds after Send, so it is away by then.
+        app.launchEnvironment["NX_SLOW_WORK"] = "1"
+        try openFixture()
+        step("Send, then Home")
+        send("note.txt")
+        let question = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "already exists in")).firstMatch
+        XCTAssertFalse(question.exists, "the app is away before the question comes. " + app.debugDescription)
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(waitUntil { self.app.state != .runningForeground })
+        RunLoop.current.run(until: Date().addingTimeInterval(10))
+        step("Open the app again")
+        app.activate()
+        XCTAssertTrue(question.waitForExistence(timeout: 20), "the copy waited. " + app.debugDescription)
+        for choice in ["Replace", "Keep both", "Skip", "Stop"] {
+            XCTAssertTrue(waitUntil { self.app.buttons[choice].exists && self.app.buttons[choice].isHittable }, "\(choice) can be tapped. " + app.debugDescription)
+        }
+        app.buttons["Skip"].tap()
+        XCTAssertTrue(waitUntil { !question.exists && !self.app.buttons["transfer-cancel"].exists }, "the copy has ended. " + app.debugDescription)
+    }
+
     /// "Delete …?" is near the row that was swiped, and a tap beside it deletes nothing.
     func testTheDeleteQuestionIsNearItsRow() throws {
         try openFixture()

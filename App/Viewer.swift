@@ -592,7 +592,8 @@ struct ViewerView: View {
                 }
                 .toolbar(chromeHidden ? .hidden : .visible, for: .navigationBar)
                 .safeAreaInset(edge: .bottom) {
-                    if !chromeHidden { bottomBar.transition(Motion.bar(reduceMotion)) }
+                    // The question "Name already exists" belongs to this bar, so the bar stays while the question waits.
+                    if !chromeHidden || transfers.asking { bottomBar.transition(Motion.bar(reduceMotion)) }
                 }
         }
         .background(Color(uiColor: .systemBackground))
