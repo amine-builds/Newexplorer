@@ -6,14 +6,44 @@ enum Seaglass {
     static let uiAccent = UIColor { traits in
         traits.userInterfaceStyle == .dark
             ? UIColor(red: 0.36, green: 0.63, blue: 1.00, alpha: 1)
-            : UIColor(red: 0.00, green: 0.396, blue: 0.863, alpha: 1)
+            : lightAccent
     }
+    /// Its words lie on the glass of the bars and on iOS's grey buttons. On those the older blue has 3.9 to 4.6 to 1, this one at least 4.5.
+    private static let lightAccent: UIColor = {
+        if #available(iOS 27, *) { return UIColor(red: 0.00, green: 0.353, blue: 0.776, alpha: 1) }
+        return UIColor(red: 0.00, green: 0.396, blue: 0.863, alpha: 1)
+    }()
     // Build 59: the Companion's blue, so the phone and the PC look like one app.
     static let accent = Color(uiColor: uiAccent)
     /// Text and symbols drawn on a solid accent fill.
-    static let onAccent = Color(uiColor: UIColor { traits in
+    static let uiOnAccent = UIColor { traits in
         traits.userInterfaceStyle == .dark ? UIColor(white: 0.06, alpha: 1) : .white
-    })
+    }
+    static let onAccent = Color(uiColor: uiOnAccent)
+    /// The same where the words were white in both looks.
+    static let onTint: Color = {
+        if #available(iOS 27, *) { return onAccent }
+        return .white
+    }()
+    /// The filled button of the pages made with UIKit. iOS's own blue has 3.5 to 1 under its white words.
+    static func filled() -> UIButton.Configuration {
+        var button = UIButton.Configuration.borderedProminent()
+        if #available(iOS 27, *) {
+            button.baseBackgroundColor = uiAccent
+            button.baseForegroundColor = uiOnAccent
+        }
+        return button
+    }
+    /// The pale blue button of the pages made with UIKit. In the dark look the app's blue has 3.4 to 1 on that ground, so there its words are white.
+    static func pale() -> UIButton.Configuration {
+        var button = UIButton.Configuration.tinted()
+        if #available(iOS 27, *) {
+            button.baseForegroundColor = UIColor { traits in
+                traits.userInterfaceStyle == .dark ? .white : uiAccent.resolvedColor(with: traits)
+            }
+        }
+        return button
+    }
 
     // The "Plain light" background.
     static let canvas = Color(uiColor: UIColor { traits in
@@ -23,10 +53,53 @@ enum Seaglass {
     })
 
     /// Frosted glass for bars, panes and sheets. With Reduce Transparency on it is a solid panel.
-    static func glass(_ reduceTransparency: Bool) -> AnyShapeStyle {
-        reduceTransparency ? AnyShapeStyle(panel) : AnyShapeStyle(.regularMaterial)
+    /// Over your own photo it is iOS's thicker glass from iOS 27 on: a dark photo made the thinner one so grey that blue words had 3 to 1.
+    static func glass(_ reduceTransparency: Bool, over background: BackgroundChoice = .sample) -> AnyShapeStyle {
+        if reduceTransparency { return AnyShapeStyle(panel) }
+        if #available(iOS 27, *), background == .photo { return AnyShapeStyle(.thickMaterial) }
+        return AnyShapeStyle(.regularMaterial)
     }
     static let hairline = Color.primary.opacity(0.10)
+
+    /// Red, orange, green and teal for words. On a light page iOS's plain ones are too faint to read (3.6 to 1 and about 2.2 to 1),
+    /// so from iOS 27 on words take the stronger ones that iOS keeps for "Increase Contrast".
+    /// Red also stands on the glass of the bars, where the stronger one still has only 3.5 to 1. So on a light page it is a darker one.
+    static let uiRed: UIColor = {
+        guard #available(iOS 27, *) else { return .systemRed }
+        let strong = words(.systemRed)
+        return UIColor { traits in traits.userInterfaceStyle == .dark ? strong.resolvedColor(with: traits) : darkRed }
+    }()
+    private static let darkRed = UIColor(red: 0.80, green: 0.00, blue: 0.09, alpha: 1)
+    static let uiOrange = words(.systemOrange), uiGreen = words(.systemGreen), uiTeal = words(.systemTeal), uiPurple = words(.systemPurple)
+    /// The grey words of a filled button that is off.
+    static let offWords = Color(uiColor: words(.secondaryLabel))
+    static let red = Color(uiColor: uiRed), orange = Color(uiColor: uiOrange), green = Color(uiColor: uiGreen), teal = Color(uiColor: uiTeal)
+    /// Under white words: a filled button that deletes. The same red in both looks.
+    static let redFill: Color = {
+        if #available(iOS 27, *) { return Color(uiColor: darkRed) }
+        return .red
+    }()
+    /// Blue words and buttons on pages that had iOS's own blue: that one has 3.5 to 1 on a light page.
+    static let uiBlue: UIColor = {
+        if #available(iOS 27, *) { return uiAccent }
+        return .systemBlue
+    }()
+    static let blue = Color(uiColor: uiBlue)
+    /// The grey second line inside a blue button. The plain `.secondary` makes it a pale blue there, 2.5 to 1.
+    static var grey: AnyShapeStyle {
+        if #available(iOS 27, *) { return AnyShapeStyle(Color.secondary) }
+        return AnyShapeStyle(.secondary)
+    }
+    /// The faint grey of small signs like the "/" between folders: 1.7 to 1 on a light page, so from iOS 27 on the next stronger grey.
+    static var faint: HierarchicalShapeStyle {
+        if #available(iOS 27, *) { return .secondary }
+        return .tertiary
+    }
+
+    private static func words(_ plain: UIColor) -> UIColor {
+        guard #available(iOS 27, *) else { return plain }
+        return UIColor { traits in plain.resolvedColor(with: traits.modifyingTraits { $0.accessibilityContrast = .high }) }
+    }
 
     static let panel = Color(uiColor: UIColor { traits in
         traits.userInterfaceStyle == .dark ? UIColor(white: 0.15, alpha: 1) : .white
@@ -37,11 +110,12 @@ enum Seaglass {
 // The glass also runs under the status bar or the home indicator when the bar touches that edge.
 private struct SeaglassSurface: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @ObservedObject private var background = AppBackground.shared
 
     func body(content: Content) -> some View {
         content
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Seaglass.glass(reduceTransparency))
+            .background(Seaglass.glass(reduceTransparency, over: background.shown))
             .overlay(alignment: .top) {
                 Rectangle().fill(Seaglass.hairline).frame(height: 0.5).allowsHitTesting(false)
             }
@@ -50,6 +124,88 @@ private struct SeaglassSurface: ViewModifier {
 
 extension View {
     func seaglassSurface() -> some View { modifier(SeaglassSurface()) }
+    /// The word of a button that takes something away, in the red that can be read on every bar and page. While the button is off, iOS's own pale one stays.
+    func redWord() -> some View { modifier(RedWord()) }
+    /// The words on a filled button in the app's blue: dark ones in the dark look, where that blue is a light one. While the button is off they are grey.
+    func onAccentWords() -> some View { modifier(OnAccentWords()) }
+    /// A filled button that can still be read while it is off, like "Sent to …" in the viewer: iOS's own has 1.2 to 1 there in the light look.
+    func filledButton() -> some View { modifier(FilledButton()) }
+    /// The words on a pale blue button, as `Seaglass.pale()` for the pages made with UIKit.
+    func onPaleWords() -> some View { modifier(OnPaleWords()) }
+    /// For a page that opens at half height. It lies on iOS's glass, and in the dark look a bright model or list behind it
+    /// made it so light that its words couldn't be read. There it gets the solid colour that iOS gives the same page at full height.
+    func solidInTheDark() -> some View { modifier(SolidInTheDark()) }
+    /// The app's blue for every page, also for those that open over the main screen.
+    @ViewBuilder func accentOnEveryPage() -> some View {
+        if #available(iOS 27, *) { tint(Seaglass.accent) } else { self }
+    }
+}
+
+extension UIView {
+    /// The app's blue for a page made with UIKit and for the buttons on it, as `accentOnEveryPage()` for the others.
+    func accentOnEveryButton() {
+        if #available(iOS 27, *) { tintColor = Seaglass.uiAccent }
+    }
+}
+
+private struct RedWord: ViewModifier {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func body(content: Content) -> some View {
+        if #available(iOS 27, *), isEnabled { content.foregroundStyle(Seaglass.red) } else { content }
+    }
+}
+
+private struct OnAccentWords: ViewModifier {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func body(content: Content) -> some View {
+        if #available(iOS 27, *) {
+            content.foregroundStyle(isEnabled ? AnyShapeStyle(Seaglass.onAccent) : AnyShapeStyle(Seaglass.offWords))
+        } else { content }
+    }
+}
+
+private struct FilledButton: ViewModifier {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func body(content: Content) -> some View {
+        if #available(iOS 27, *), !isEnabled { content.buttonStyle(OffButton()) } else { content.buttonStyle(.borderedProminent) }
+    }
+}
+
+/// As large as iOS's filled button, with the grey words on a light grey ground.
+private struct OffButton: ButtonStyle {
+    @Environment(\.controlSize) private var controlSize
+
+    func makeBody(configuration: Configuration) -> some View {
+        let large = controlSize == .large
+        configuration.label
+            .foregroundStyle(Seaglass.offWords)
+            .padding(.horizontal, large ? 20 : 12)
+            .padding(.vertical, large ? 14 : 6)
+            .frame(minHeight: large ? 50 : 34)
+            .background(Color(uiColor: .quaternarySystemFill), in: Capsule())
+    }
+}
+
+private struct OnPaleWords: ViewModifier {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        if #available(iOS 27, *), isEnabled, colorScheme == .dark { content.foregroundStyle(.white) } else { content }
+    }
+}
+
+private struct SolidInTheDark: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        content.background {
+            if #available(iOS 27, *), colorScheme == .dark { Color(uiColor: .systemGroupedBackground).ignoresSafeArea() }
+        }
+    }
 }
 
 // MARK: - Background behind the glass (build 59)

@@ -22,8 +22,19 @@ struct FilesPicker: UIViewControllerRepresentable {
         case .folder, .placeRoot: picker.allowsMultipleSelection = false
         }
         picker.delegate = context.coordinator
+        #if DEBUG
+        // For the UI tests, in the simulator of iOS 27.2 Apple's list answers to no touch of theirs: the folders in which the next pickers
+        // open, one after the other. An empty one opens where iOS wants.
+        if !Self.starts.isEmpty {
+            let start = Self.starts.removeFirst()
+            if !start.isEmpty { picker.directoryURL = URL(fileURLWithPath: start, isDirectory: true) }
+        }
+        #endif
         return picker
     }
+    #if DEBUG
+    @MainActor private static var starts = (ProcessInfo.processInfo.environment["NX_PICKER_STARTS"] ?? "").split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+    #endif
 
     func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
 

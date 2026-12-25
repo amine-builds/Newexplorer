@@ -56,7 +56,7 @@ struct ConnectionView: View {
                                 VStack(alignment: .leading) {
                                     Text(device.name ?? device.host)
                                     Text(device.name == nil ? device.kind : device.host + " · " + device.kind)
-                                        .font(.caption).foregroundStyle(.secondary)
+                                        .font(.caption).foregroundStyle(Seaglass.grey)
                                 }
                                 Spacer()
                                 if host == device.host { Image(systemName: "checkmark") }
@@ -92,7 +92,7 @@ struct ConnectionView: View {
                 } footer: {
                     Text("Use the account password for the shared folder. Your Windows Hello PIN is for signing in on the laptop. A remembered password is kept in this iPhone’s Keychain.")
                 }
-                if let error { Text(error).foregroundStyle(.red) }
+                if let error { Text(error).foregroundStyle(Seaglass.red) }
                 Button { connect() } label: { if busy { ProgressView() } else { Text("Connect") } }
                     .disabled(busy || host.isEmpty || share.isEmpty || user.isEmpty)
             }
@@ -449,7 +449,7 @@ struct ReportView: View {
                                 if picked == group.count {
                                     Text("All copies selected")
                                         .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.orange)
+                                        .foregroundStyle(Seaglass.orange)
                                 } else if picked > 0 {
                                     Text("\(picked) selected · \(group.count - picked) kept")
                                         .font(.caption)
@@ -461,7 +461,7 @@ struct ReportView: View {
                                     Button { toggleFile(path) } label: {
                                         Image(systemName: selectedFiles.contains(path) ? "checkmark.circle.fill" : "circle")
                                             .font(.title3)
-                                            .foregroundStyle(selectedFiles.contains(path) ? Color.teal : .secondary)
+                                            .foregroundStyle(selectedFiles.contains(path) ? Seaglass.teal : .secondary)
                                     }
                                     .buttonStyle(.borderless)
                                     .accessibilityLabel("Select \(path)")
@@ -492,7 +492,7 @@ struct ReportView: View {
                             Button { toggleFile(item.path) } label: {
                                 Image(systemName: selectedFiles.contains(item.path) ? "checkmark.circle.fill" : "circle")
                                     .font(.title3)
-                                    .foregroundStyle(selectedFiles.contains(item.path) ? Color.teal : .secondary)
+                                    .foregroundStyle(selectedFiles.contains(item.path) ? Seaglass.teal : .secondary)
                             }
                             .buttonStyle(.borderless)
                             .accessibilityLabel("Select \(item.path)")
@@ -521,7 +521,7 @@ struct ReportView: View {
                             HStack(spacing: 10) {
                                 Image(systemName: selectedFolders.contains(folder) ? "checkmark.circle.fill" : "circle")
                                     .font(.title3)
-                                    .foregroundStyle(selectedFolders.contains(folder) ? Color.teal : .secondary)
+                                    .foregroundStyle(selectedFolders.contains(folder) ? Seaglass.teal : .secondary)
                                 Label(folder, systemImage: "folder").font(.callout).foregroundStyle(.primary)
                                 Spacer()
                             }.contentShape(Rectangle())
@@ -565,8 +565,8 @@ struct ReportView: View {
                             Label("Delete \(totalSelected) selected…", systemImage: "trash")
                                 .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.red)
+                        .filledButton()
+                        .tint(Seaglass.redFill)
                         .controlSize(.large)
                         .disabled(busy)
                         .accessibilityIdentifier("report-delete-selected")
@@ -792,10 +792,10 @@ struct ShareSpeedSheet: View {
                         TimelineView(.periodic(from: .now, by: 0.3)) { _ in
                             ProgressView(value: min(1, Double(meter.bytes) / Double(Int64(size) * (compareReadSizes ? 5 : 2) * 1024 * 1024)))
                         }
-                        Button("Cancel test", role: .destructive) {
+                        Button(role: .destructive) {
                             cancelling = true
                             meter.cancel()
-                        }.disabled(cancelling)
+                        } label: { Text("Cancel test").redWord() }.disabled(cancelling)
                     }
                 }
                 if let result {
@@ -807,7 +807,7 @@ struct ShareSpeedSheet: View {
                             metric(title, rate: Double(result.bytes) / max(sample.seconds, 0.001), seconds: sample.seconds)
                         }
                         Label("SHA-256 verified · temporary file removed", systemImage: "checkmark.shield")
-                            .foregroundStyle(.green).font(.footnote)
+                            .foregroundStyle(Seaglass.green).font(.footnote)
                     }
                     Section("Request timings") { Text(result.diagnostics).font(.footnote).textSelection(.enabled) }
                     Section("Interpretation") {
@@ -837,7 +837,7 @@ struct ShareSpeedSheet: View {
                         .accessibilityIdentifier("speed-copy-report")
                     }
                 }
-                if let error { Section { Text(error).foregroundStyle(.red).font(.callout) } }
+                if let error { Section { Text(error).foregroundStyle(Seaglass.red).font(.callout) } }
                 if !running && lanTask == nil {
                     Section { Button("Start speed test", systemImage: "speedometer") { start() } }
                 }

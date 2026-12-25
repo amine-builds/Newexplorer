@@ -124,6 +124,9 @@ private enum MeshFind: Sendable {
         button.configuration = style
     }
 
+    /// How far the measuring bar sits above the tools; the 3D view sets it when the iPhone is turned.
+    private(set) var measureBottom: NSLayoutConstraint?
+
     func install(after doubleTap: UITapGestureRecognizer) {
         guard let scene, let view = host?.view else { return }
         status.numberOfLines = 3
@@ -178,6 +181,7 @@ private enum MeshFind: Sendable {
         done.cornerStyle = .capsule
         done.buttonSize = .small
         done.baseBackgroundColor = Seaglass.uiAccent
+        if #available(iOS 27, *) { done.baseForegroundColor = Seaglass.uiOnAccent }
         let doneButton = UIButton(configuration: done, primaryAction: UIAction { [weak self] _ in self?.toggleMeasurement() })
         doneButton.accessibilityIdentifier = "cad-measure-done"
         var shot = UIButton.Configuration.plain()
@@ -219,10 +223,12 @@ private enum MeshFind: Sendable {
             row.bottomAnchor.constraint(equalTo: measurePanel.contentView.bottomAnchor, constant: -8),
             row.leadingAnchor.constraint(equalTo: measurePanel.contentView.leadingAnchor, constant: 10),
             row.trailingAnchor.constraint(equalTo: measurePanel.contentView.trailingAnchor, constant: -10),
-            measurePanel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            // Clear of the globe, which reaches above the tool bar.
-            measurePanel.bottomAnchor.constraint(equalTo: toolbar.topAnchor, constant: -Self.aboveToolbar)
+            measurePanel.centerXAnchor.constraint(equalTo: view.centerXAnchor)
         ])
+        // Clear of the globe, which reaches above the tool bar.
+        let bottom = measurePanel.bottomAnchor.constraint(equalTo: toolbar.topAnchor, constant: -Self.aboveToolbar)
+        bottom.isActive = true
+        measureBottom = bottom
         let tap = UITapGestureRecognizer(target: self, action: #selector(pick(_:)))
         tap.require(toFail: doubleTap)
         scene.addGestureRecognizer(tap)
@@ -889,7 +895,9 @@ private enum MeshFind: Sendable {
             self?.measuring = false
             self?.select(id)
         }
-        host.present(UINavigationController(rootViewController: list), animated: true)
+        let page = UINavigationController(rootViewController: list)
+        page.view.accentOnEveryButton()
+        host.present(page, animated: true)
     }
 }
 

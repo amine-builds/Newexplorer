@@ -90,8 +90,8 @@ final class LocationChoiceTests: XCTestCase {
         XCTAssertTrue(export.waitForExistence(timeout: 5), app.debugDescription)
     }
 
-    /// Build 81: the place where the tests here tap beside a menu lies below the Dynamic Island and closes the menu, also on
-    /// the iPhone 17 Pro, which is smaller than the iPhone 17 Pro Max.
+    /// Build 81: the place where the tests here tap beside a menu closes the menu, also on the iPhone 17 Pro, which is smaller
+    /// than the iPhone 17 Pro Max.
     func testATapBelowTheDynamicIslandClosesAMenu() {
         let app = XCUIApplication()
         app.launch()
@@ -101,9 +101,13 @@ final class LocationChoiceTests: XCTestCase {
         app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()
         let item = app.buttons.matching(NSPredicate(format: "label == %@", "Share diagnostics report…")).firstMatch
         XCTAssertTrue(item.waitForExistence(timeout: 5), app.debugDescription)
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.06)).tap()
+        besideAMenu(in: app).tap()
         XCTAssertTrue(item.waitForNonExistence(timeout: 5), app.debugDescription)
     }
+
+    /// The app's name in the top bar: no button. On the iPhone 17 Pro a tap just below the Dynamic Island (0.06 of the height)
+    /// doesn't close a menu of iOS 27.
+    private func besideAMenu(in app: XCUIApplication) -> XCUICoordinate { app.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.09)) }
 
     /// Build 79 (NX079-09, 10): the gear opens Settings as a page, with Testing and Logs below it. Going through them
     /// starts and clears nothing, and the main screen is as it was afterwards. Without a PC no test can be started here.
@@ -151,10 +155,12 @@ final class LocationChoiceTests: XCTestCase {
         app.launch()
         let photos = app.buttons["open-photos-A"]
         XCTAssertTrue(photos.waitForExistence(timeout: 15))
+        // In the new design a row is 52 points high, so half a screen shows five of these six; the last one is reached by scrolling.
         for pane in ["A", "B"] {
-            for choice in ["place-onMyIPhone-", "place-iCloudDrive-", "choose-folder-", "browse-files-", "open-photos-", "connect-windows-"] {
+            for choice in ["place-onMyIPhone-", "place-iCloudDrive-", "choose-folder-", "browse-files-", "open-photos-"] {
                 XCTAssertTrue(app.buttons[choice + pane].exists, choice + pane)
             }
+            XCTAssertTrue(reveal("connect-windows-" + pane, below: app.buttons["Pane \(pane) location"], in: app), "connect-windows-" + pane)
         }
         XCTAssertTrue(app.buttons["deep-search-A"].exists, app.debugDescription)
         app.buttons["connect-windows-B"].tap()
@@ -162,6 +168,7 @@ final class LocationChoiceTests: XCTestCase {
         XCTAssertTrue(app.buttons["find-devices"].exists, app.debugDescription)
         XCTAssertTrue(app.buttons["list-shares"].exists, app.debugDescription)
         app.buttons["Cancel"].tap()
+        XCTAssertTrue(reveal("open-photos-A", below: app.buttons["Pane A location"], in: app, towardsEnd: false), app.debugDescription)
 
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         let alert = springboard.alerts.firstMatch
@@ -178,13 +185,14 @@ final class LocationChoiceTests: XCTestCase {
         XCTAssertTrue(deny.exists)
         deny.tap()
         XCTAssertTrue(app.buttons["Open Settings"].waitForExistence(timeout: 8))
-        XCTAssertTrue(app.buttons["choose-folder-B"].exists)
+        XCTAssertTrue(reveal("choose-folder-B", below: app.buttons["Pane B location"], in: app, towardsEnd: false))
     }
 
     func testFolderPickerReturnsExternalDownloadsToPaneBAndReopensAfterRelaunch() throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["FILES_FIXTURE"] == "1", "Requires the simulator Files fixture")
         continueAfterFailure = false
         let app = XCUIApplication()
+        startPickers(["", fixture, fixture + "/Downloads"], in: app)
         app.launch()
         let confirm = app.buttons.matching(NSPredicate(format: "label IN %@", ["Open", "Done"])).firstMatch
         let addedFolder = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND identifier != %@", "item-A-", "item-A-NewExplorer")).firstMatch
@@ -202,8 +210,10 @@ final class LocationChoiceTests: XCTestCase {
 
         // The top level does not include other apps' folders; add the fixture app's folder.
         app.buttons["place-add-A"].tap()
-        showOnMyIPhone(in: app)
-        tap("Folder Test Source", in: app)
+        if visible("root-file", in: app) == nil {
+            showOnMyIPhone(in: app)
+            tap("Folder Test Source", in: app)
+        }
         if visible("root-file", in: app, timeout: 2) != nil {
             XCTContext.runActivity(named: "Tapping a folder while adding opened it") { _ in }
         }
@@ -241,8 +251,10 @@ final class LocationChoiceTests: XCTestCase {
         let choose = app.buttons["choose-folder-B"]
         XCTAssertTrue(choose.waitForExistence(timeout: 15))
         choose.tap()
-        enterFixture(in: app)
-        tap("Downloads", in: app)
+        if visible("inside", in: app) == nil {
+            enterFixture(in: app)
+            tap("Downloads", in: app)
+        }
         XCTAssertTrue(confirm.waitForExistence(timeout: 5), app.debugDescription)
         open(confirm, until: app.buttons["item-B-inside.txt"], in: app)
         func checkFolder() {
@@ -267,6 +279,7 @@ final class LocationChoiceTests: XCTestCase {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["FILES_FIXTURE"] == "1", "Requires the simulator Files fixture")
         continueAfterFailure = false
         let app = XCUIApplication()
+        startPickers([fixture], in: app)
         app.launch()
         XCTAssertTrue(app.buttons["Pane A location"].waitForExistence(timeout: 15))
         let confirm = app.buttons.matching(NSPredicate(format: "label IN %@", ["Open", "Done"])).firstMatch
@@ -279,10 +292,10 @@ final class LocationChoiceTests: XCTestCase {
         for attempt in 1...3 {
             app.buttons["Pane A location"].tap()
             app.buttons["Browse Files locations"].firstMatch.tap()
-            enterFixture(in: app)
+            if visible("root-file", in: app) == nil { enterFixture(in: app) }
             if let file = visible("root-file", in: app) {
                 XCTContext.runActivity(named: "Picking '\(file.label)' [\(file.identifier)] type \(file.elementType.rawValue) at \(file.frame)") { _ in }
-                file.tap()
+                open("root-file", in: app)
             }
             let shown = confirm.waitForExistence(timeout: 5)
             XCTContext.runActivity(named: "Open button " + (shown ? (confirm.isEnabled ? "enabled" : "disabled") + " '\(confirm.label)'" : "missing")) { _ in }
@@ -326,9 +339,13 @@ final class LocationChoiceTests: XCTestCase {
             app.buttons["App files"].firstMatch.tap()
         }
         XCTAssertTrue(location("A", is: "App files", in: app).waitForExistence(timeout: 10), app.debugDescription)
-        let photosChoice = app.buttons["open-photos-B"]
-        if !photosChoice.exists { paneB.tap() }
-        photosChoice.firstMatch.tap()
+        // An empty pane offers it as its fifth row, which may have to come into view; any other pane in the menu of its place.
+        if (paneB.value as? String) == "App files", reveal("open-photos-B", below: paneB, in: app, timeout: 8) {
+            app.buttons["open-photos-B"].firstMatch.tap()
+        } else {
+            paneB.tap()
+            app.buttons["Open Photos"].firstMatch.tap()
+        }
         let alert = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.firstMatch
         XCTAssertTrue(alert.waitForExistence(timeout: 10), app.debugDescription)
         let allow = alert.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@ OR label CONTAINS[c] %@", "Full Access", "All Photos")).firstMatch
@@ -428,7 +445,11 @@ final class LocationChoiceTests: XCTestCase {
         XCTAssertTrue(size.waitForExistence(timeout: 15), app.debugDescription)
         // The Info sheet starts at medium height. Reveal the Image section if it is below the fold.
         let dimensions = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "Dimensions")).firstMatch
-        if !dimensions.exists { size.swipeUp() }
+        // The drag is longer than a row: on iOS 27.2 a shorter one leaves the sheet at half height.
+        for _ in 0..<3 where !dimensions.waitForExistence(timeout: 2) {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.85))
+                .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35)))
+        }
         XCTAssertTrue(dimensions.waitForExistence(timeout: 5), app.debugDescription)
         let expected = firstName == "nx-view-1.png" ? "96 × 64" : "64 × 48"
         let value = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", expected)).firstMatch
@@ -489,7 +510,7 @@ final class LocationChoiceTests: XCTestCase {
     // Lists show only the rows in view: scrolls the list under a pane's header until the row appears,
     // towards the end of the list or back towards its top.
     private func reveal(_ identifier: String, below header: XCUIElement, in app: XCUIApplication,
-                        towardsEnd: Bool = true, timeout: TimeInterval = 15) -> Bool {
+                        towardsEnd: Bool = true, timeout: TimeInterval = 25) -> Bool {
         let row = app.buttons[identifier]
         let deadline = Date().addingTimeInterval(timeout)
         var scrolls = 0
@@ -498,7 +519,14 @@ final class LocationChoiceTests: XCTestCase {
             let list = app.collectionViews.allElementsBoundByIndex.first { $0.frame.minY >= header.frame.maxY }
             if scrolls < 4, let list {
                 XCTContext.runActivity(named: "Scrolling to \(identifier)") { _ in }
-                if towardsEnd { list.swipeUp() } else { list.swipeDown() }
+                if identifier.hasPrefix("item-") {
+                    if towardsEnd { list.swipeUp() } else { list.swipeDown() }
+                } else {
+                    // A swipe throws the short page of an empty pane to its end, past the row. This moves it by half its height.
+                    let low = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
+                    let high = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3))
+                    (towardsEnd ? low : high).press(forDuration: 0.05, thenDragTo: towardsEnd ? high : low)
+                }
                 scrolls += 1
             }
         } while Date() < deadline
@@ -581,7 +609,7 @@ final class LocationChoiceTests: XCTestCase {
     private func visible(_ name: String, in app: XCUIApplication, timeout: TimeInterval = 8) -> XCUIElement? {
         // Files also puts the current folder name on the toolbar. Tapping that label
         // opens its location menu. Documents themselves are cells in both list and icon views.
-        let documents = ["Folder Test Source", "Downloads", "root-file"].contains(name)
+        let documents = ["Folder Test Source", "Downloads", "root-file", "inside"].contains(name)
         let candidates = documents ? app.cells : app.descendants(matching: .any)
         let query = candidates.matching(NSPredicate(format: "label == %@ OR label BEGINSWITH %@ OR identifier BEGINSWITH %@", name, name + ",", name + ","))
         let deadline = Date().addingTimeInterval(timeout)
@@ -593,8 +621,103 @@ final class LocationChoiceTests: XCTestCase {
     }
 
     private func tap(_ name: String, in app: XCUIApplication) {
-        guard let element = visible(name, in: app) else { return XCTFail("\(name) is not visible. " + app.debugDescription) }
-        element.tap()
+        guard visible(name, in: app) != nil else { return XCTFail("\(name) is not visible. " + app.debugDescription) }
+        open(name, in: app)
+    }
+
+    /// Opens or selects a file or folder in the picker. On iOS 27.2 no tap of XCTest did that: not in the pictures and not in the
+    /// list, not for 0.15 s and not twice, though the picker's own bar answers. So this also tries the other ways that the picker
+    /// offers, until it answers. The report says which way it was.
+    private func open(_ name: String, in app: XCUIApplication, until opened: (() -> Bool)? = nil) {
+        func item() -> XCUIElement? { visible(name, in: app, timeout: 3) }
+        func note(_ text: String) { XCTContext.runActivity(named: "Picker: " + text) { _ in } }
+        func pause(_ seconds: TimeInterval) { RunLoop.current.run(until: Date().addingTimeInterval(seconds)) }
+        // All in one look: a button that goes away while they are read one by one ends the test (run 355).
+        func buttons() -> [String] {
+            var words: [String] = []
+            func look(at element: XCUIElementSnapshot) {
+                if [.button, .menuItem].contains(element.elementType), !element.label.isEmpty { words.append(element.label) }
+                element.children.forEach(look(at:))
+            }
+            if let page = try? app.snapshot() { look(at: page) }
+            return words
+        }
+        let confirm = app.buttons.matching(NSPredicate(format: "label IN %@ AND enabled == YES", ["Open", "Done"])).firstMatch
+        let ways: [(String, () -> Void)] = [
+            ("a tap", { item()?.tap() }),
+            ("Select All in the picker's bar", {
+                let menu = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "DOC.itemCollectionMenuButton")).firstMatch
+                guard menu.exists, menu.isHittable else { return note("the bar has no menu") }
+                let before = Set(buttons())
+                menu.tap()
+                pause(1.5)
+                note("the bar's menu shows " + buttons().filter { !before.contains($0) }.joined(separator: ", "))
+                let select = app.buttons["Select"].firstMatch
+                guard select.exists, select.isHittable else { return app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6)).tap() }
+                select.tap()
+                pause(1.5)
+                note("after Select there is " + buttons().filter { !before.contains($0) }.joined(separator: ", "))
+                let all = app.buttons["Select All"].firstMatch
+                if all.exists, all.isHittable { all.tap() }
+            }),
+            ("the triangle in the list", {
+                self.showAsList(in: app)
+                guard let triangle = item()?.buttons["DisclosureTriangle"], triangle.exists else { return note("\(name) has no triangle") }
+                triangle.tap()
+            }),
+            ("the menu of a long touch", {
+                let before = Set(buttons())
+                item()?.press(forDuration: 1.2)
+                pause(2)
+                let menu = buttons().filter { !before.contains($0) }
+                note("a long touch on \(name) shows " + (menu.isEmpty ? "no menu" : menu.joined(separator: ", ")))
+                if let label = menu.first(where: { $0.hasPrefix("Open") }), app.buttons[label].firstMatch.isHittable {
+                    app.buttons[label].firstMatch.tap()
+                } else { self.closeMenu(in: app) }
+            }),
+            ("a tap below it", {
+                guard let start = item()?.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)) else { return }
+                for distance in [32, 64, 96, 128, 160] {
+                    start.withOffset(CGVector(dx: 0, dy: CGFloat(distance))).tap()
+                    pause(1.5)
+                    if self.visible(name, in: app, timeout: 0) == nil { return note("the item answered to a tap \(distance) points below it") }
+                }
+            }),
+            ("the keys of a keyboard", {
+                for _ in 0..<4 where self.visible(name, in: app, timeout: 0)?.isSelected == false {
+                    app.typeKey(.downArrow, modifierFlags: [])
+                    pause(1)
+                }
+                note("the arrow keys selected \(name): \(self.visible(name, in: app, timeout: 0)?.isSelected == true)")
+                if opened != nil { app.typeKey(.downArrow, modifierFlags: .command) }
+            }),
+        ]
+        for (way, act) in ways {
+            let couldOpen = confirm.exists
+            func answered() -> Bool {
+                if let opened { return opened() }
+                guard let shown = visible(name, in: app, timeout: 0) else { return true }
+                return shown.isSelected || (!couldOpen && confirm.exists)
+            }
+            if opened?() ?? (item()?.isSelected != false) { return }
+            act()
+            let end = Date().addingTimeInterval(4)
+            repeat {
+                pause(0.5)
+                if answered() { return note("\(name) answered to \(way)") }
+            } while Date() < end
+            note("\(name) didn't answer to \(way)")
+        }
+    }
+
+    private func showAsList(in app: XCUIApplication) {
+        let view = app.buttons["DOC.itemCollectionMenuButton.Icons"]
+        guard view.exists, view.isHittable else { return }
+        view.tap()
+        let list = app.buttons["List"].firstMatch
+        if list.waitForExistence(timeout: 4) { list.tap() }
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTContext.runActivity(named: "Picker: shows \(view.exists ? "pictures" : "a list")") { _ in }
     }
 
     // Shows On My iPhone in the picker, where the fixture app's folder is listed.
@@ -632,17 +755,25 @@ final class LocationChoiceTests: XCTestCase {
         guard menu.exists else { return }
         XCTContext.runActivity(named: "Closing a menu the picker opened") { _ in }
         // Between the Dynamic Island, where a touch doesn't reach the app, and the picker's own bar with its buttons.
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.07)).tap()
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.08)).tap()
         for _ in 0..<6 where menu.exists { RunLoop.current.run(until: Date().addingTimeInterval(0.5)) }
     }
 
     // The picker sometimes goes back to its top list after a tap; try the way in again.
+    /// Where the second app keeps its files in the simulator. Empty when the run doesn't say it.
+    private var fixture: String { ProcessInfo.processInfo.environment["NX_PICKER_FIXTURE"] ?? "" }
+    /// On iOS 27.2 the list in Apple's picker answers to no touch of a test, but its bar does. So a Debug build opens the pickers in these
+    /// folders, one after the other, and the test presses Open in the bar. An empty one opens where iOS wants.
+    private func startPickers(_ folders: [String], in app: XCUIApplication) {
+        guard !fixture.isEmpty else { return }
+        app.launchEnvironment["NX_PICKER_STARTS"] = folders.joined(separator: "|")
+    }
     private func enterFixture(in app: XCUIApplication) {
         for attempt in 1...3 {
             closeMenu(in: app)
             if visible("root-file", in: app, timeout: 2) != nil { return }
             showOnMyIPhone(in: app)
-            visible("Folder Test Source", in: app)?.tap()
+            open("Folder Test Source", in: app) { self.visible("root-file", in: app, timeout: 0) != nil }
             if visible("root-file", in: app) != nil { return }
             XCTContext.runActivity(named: "Fixture folder not shown, attempt \(attempt)") { _ in }
         }
@@ -673,7 +804,7 @@ final class LocationChoiceTests: XCTestCase {
             row.press(forDuration: 1.2)
             if item.waitForExistence(timeout: 5) { return item }
             XCTContext.runActivity(named: "No \(label) in the menu, attempt \(attempt)") { _ in }
-            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.06)).tap()
+            besideAMenu(in: app).tap()
         }
         XCTFail("The menu never showed \(label). " + app.debugDescription)
         return item

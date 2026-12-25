@@ -725,7 +725,7 @@ struct USBPCTransferBar: View {
                         .accessibilityIdentifier("pc-save-hide")
                 } else if let save, save.canCancel || save.cancelling {
                     Spacer()
-                    Button("Cancel", role: .destructive) { bridge.cancelPCSave(save.id) }
+                    Button(role: .destructive) { bridge.cancelPCSave(save.id) } label: { Text("Cancel").redWord() }
                         .buttonStyle(.borderless).font(.caption)
                         .disabled(save.cancelling)
                         .accessibilityLabel("Cancel Save to PC")
@@ -4016,9 +4016,9 @@ struct USBModeSheet: View {
                     .padding(.vertical, 4)
 
                     if bridge.isRunning {
-                        Button("Stop USB Cable Mode", role: .destructive) {
+                        Button(role: .destructive) {
                             bridge.stop()
-                        }
+                        } label: { Text("Stop USB Cable Mode").redWord() }
                         .accessibilityIdentifier("usb-stop-button")
                     } else {
                         Button {
@@ -4060,19 +4060,21 @@ struct USBModeSheet: View {
                                 Label(copiedPin ? "Copied" : "Copy", systemImage: copiedPin ? "checkmark" : "doc.on.doc")
                             }
                             .buttonStyle(.bordered)
+                            .onPaleWords()
                             Button {
                                 bridge.regeneratePin()
                             } label: {
                                 Image(systemName: "arrow.clockwise")
                             }
                             .buttonStyle(.bordered)
+                            .onPaleWords()
                             .accessibilityLabel("Generate new PIN")
                         }
                         .padding(.vertical, 4)
                         if bridge.pinRotatedAfterWrongTries {
                             Label("Too many wrong PINs were tried, so iPhone made a new PIN.", systemImage: "exclamationmark.shield")
                                 .font(.footnote)
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(Seaglass.orange)
                                 .accessibilityIdentifier("usb-pin-rotated-notice")
                         }
                         Text("A trusted PC (below) needs no PIN. This PIN is only for a PC you don't trust, or for other PC apps such as WinSCP or rclone.")
@@ -4085,7 +4087,7 @@ struct USBModeSheet: View {
                         if bridge.usbOutboundReady, let peer = bridge.connectedPeer {
                             HStack {
                                 Label("\(peer.pcName) ready over USB", systemImage: "laptopcomputer")
-                                    .foregroundStyle(.green)
+                                    .foregroundStyle(Seaglass.green)
                                 Spacer()
                                 Text("\(bridge.standbyStreams) streams")
                                     .font(.caption)
@@ -4168,7 +4170,7 @@ struct USBModeSheet: View {
 
                 if let errorMessage = errorMessage ?? bridge.lastError {
                     Section {
-                        Text(errorMessage).foregroundStyle(.red).font(.callout)
+                        Text(errorMessage).foregroundStyle(Seaglass.red).font(.callout)
                     }
                 }
                 }
@@ -4259,7 +4261,7 @@ struct USBModeSheet: View {
             Text(tag.map { "\(server.title) · \($0)" } ?? server.title)
             Text(trustCaption(for: server))
                 .font(.footnote)
-                .foregroundStyle(linkFailed(for: server) || record?.pcPaused == true ? .orange : .secondary)
+                .foregroundStyle(linkFailed(for: server) || record?.pcPaused == true ? Seaglass.orange : .secondary)
                 .accessibilityIdentifier("usb-wifi-link-status")
             if let code = trusted.code(for: server) {
                 Text("\(code.prefix(3)) \(code.suffix(3))")
@@ -4274,7 +4276,7 @@ struct USBModeSheet: View {
                         bridge.setTrustDisconnected(record?.disconnected != true, for: server)
                     }
                         .accessibilityIdentifier("pc-trust-disconnect")
-                    Button("Revoke trust", role: .destructive) { revokeTarget = server }
+                    Button(role: .destructive) { revokeTarget = server } label: { Text("Revoke trust").redWord() }
                         .accessibilityIdentifier("pc-trust-revoke")
                         // Build 81: at the button, because since iOS 26 a question points to the view it belongs to.
                         .confirmationDialog("Revoke trust for \(server.title)?",
@@ -4292,10 +4294,10 @@ struct USBModeSheet: View {
                 case .pending?:
                     Button("Check again") { Task { await bridge.syncTrust() } }
                         .accessibilityIdentifier("pc-trust-check")
-                    Button("Cancel request", role: .destructive) { bridge.revokeTrust(server) }
+                    Button(role: .destructive) { bridge.revokeTrust(server) } label: { Text("Cancel request").redWord() }
                         .accessibilityIdentifier("pc-trust-cancel")
                 case .revokedHere? where record?.cancelledRequest != true:
-                    Button("Forget", role: .destructive) { forget(server) }
+                    Button(role: .destructive) { forget(server) } label: { Text("Forget").redWord() }
                         .accessibilityIdentifier("pc-trust-forget")
                 default:
                     Button {
@@ -4309,7 +4311,7 @@ struct USBModeSheet: View {
                     .disabled(askingTrust != nil)
                     .accessibilityIdentifier("pc-trust-ask")
                     if record != nil {
-                        Button("Forget", role: .destructive) { forget(server) }
+                        Button(role: .destructive) { forget(server) } label: { Text("Forget").redWord() }
                             .accessibilityIdentifier("pc-trust-forget")
                     }
                 }
@@ -4407,7 +4409,7 @@ struct USBModeSheet: View {
 
     private var statusIcon: String { USBBridgeStatusText.icon(usbConnected: bridge.usbLinkReady, wifiReady: wifiReady) }
 
-    private var statusColor: Color { bridge.usbLinkReady || wifiReady ? .green : .secondary }
+    private var statusColor: Color { bridge.usbLinkReady || wifiReady ? Seaglass.green : .secondary }
 
     private func startBridge() {
         errorMessage = nil

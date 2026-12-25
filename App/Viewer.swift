@@ -610,6 +610,7 @@ struct ViewerView: View {
         .persistentSystemOverlays(chromeHidden ? .hidden : .automatic)
         .presentationBackground(.clear)
         .onAppear { withAnimation(Motion.spring(reduceMotion)) { shown = true } }
+        .modifier(AsksInViewer(transfers: transfers, chromeHidden: $chromeHidden))
         .onChange(of: model.index) { _, _ in problem = nil }
         .sheet(isPresented: $showingInfo) { InfoView(entry: entry, model: model) }
         .sheet(item: $editing) { TextEditorSheet(request: $0) }
@@ -652,7 +653,7 @@ struct ViewerView: View {
         if showsSend || problem != nil || transfers.running || usbBridge.pcTransfer != nil || !usbBridge.pcSaves.isEmpty {
             VStack(spacing: 6) {
                 if let problem {
-                    Text(problem).font(.footnote).foregroundStyle(.red).multilineTextAlignment(.center)
+                    Text(problem).font(.footnote).foregroundStyle(Seaglass.red).multilineTextAlignment(.center)
                 }
                 if let snapshot = usbBridge.pcTransfer { USBPCTransferBar(snapshot: snapshot) }
                 ForEach(usbBridge.pcSaves) { USBPCTransferBar(snapshot: $0.snapshot, save: $0) }
@@ -668,8 +669,9 @@ struct ViewerView: View {
                             .lineLimit(1)
                             .frame(maxWidth: .infinity)
                             .contentTransition(.symbolEffect(.replace))
+                            .onAccentWords()
                     }
-                    .buttonStyle(.borderedProminent)
+                    .filledButton()
                     .controlSize(.large)
                     .disabled(done || pending || other.busy)
                     .accessibilityIdentifier("viewer-send")
@@ -679,6 +681,7 @@ struct ViewerView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
             .background(.bar)
+            .conflictQuestion(transfers, inViewer: true)
         }
     }
 
@@ -711,6 +714,18 @@ struct ViewerView: View {
     }
 }
 
+// Build 81: while a viewer is open, its own bar asks "Name already exists" (ConflictQuestion), so that bar has to be there.
+private struct AsksInViewer: ViewModifier {
+    @ObservedObject var transfers: TransferCenter
+    @Binding var chromeHidden: Bool
+    func body(content: Content) -> some View {
+        content
+            .onAppear { transfers.viewers += 1 }
+            .onDisappear { transfers.viewers -= 1 }
+            .onChange(of: transfers.asking) { _, asking in if asking { chromeHidden = false } }
+    }
+}
+
 // Opens the viewer out of the file's thumbnail and closes it back into the thumbnail of the file shown.
 struct ViewerZoom: ViewModifier {
     let sourceID: String
@@ -736,6 +751,7 @@ struct PagerView: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> UIPageViewController {
         let pager = UIPageViewController(transitionStyle: .scroll, navigationOrientation: .horizontal,
                                          options: [.interPageSpacing: 16])
+        pager.view.accentOnEveryButton()
         pager.dataSource = context.coordinator
         pager.delegate = context.coordinator
         pager.setViewControllers([context.coordinator.make(index, in: pager)], direction: .forward, animated: false)
@@ -1226,7 +1242,7 @@ final class PageController: UIViewController, UIGestureRecognizerDelegate, AVPla
         label.numberOfLines = 0
         label.textAlignment = .center
         label.textColor = .secondaryLabel
-        var again = UIButton.Configuration.borderedProminent()
+        var again = Seaglass.filled()
         again.title = "Try Again"
         let retry = UIButton(configuration: again, primaryAction: UIAction { [weak self] _ in self?.reloadStream() })
         retry.accessibilityIdentifier = "viewer-stream-try-again"
@@ -1283,7 +1299,7 @@ final class PageController: UIViewController, UIGestureRecognizerDelegate, AVPla
         label.numberOfLines = 0
         label.textAlignment = .center
         label.textColor = .secondaryLabel
-        var config = UIButton.Configuration.borderedProminent()
+        var config = Seaglass.filled()
         config.title = "Save to iPhone"
         let button = UIButton(configuration: config, primaryAction: UIAction { [weak self] _ in self?.saveToPhone() })
         button.accessibilityIdentifier = "viewer-save-to-iphone"

@@ -36,6 +36,32 @@ final class QuestionTouchTests: XCTestCase {
         app.buttons["viewer-close"].tap()
     }
 
+    /// The same question for a file that is sent from the viewer, which lies over the main screen and its bar.
+    func testTheQuestionOpensInTheViewer() throws {
+        try openFixture()
+        step("Both panes")
+        let mode = app.buttons["view-mode"]
+        mode.tap()
+        XCTAssertTrue(waitUntil { mode.label != "Show both panes" && self.row("note.txt", "B").isHittable }, app.debugDescription)
+        step("Send from the viewer")
+        row("note.txt", "A").tap()
+        let send = app.buttons["viewer-send"]
+        XCTAssertTrue(send.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(waitUntil { send.isEnabled && send.isHittable }, app.debugDescription)
+        send.tap()
+        let question = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "already exists in")).firstMatch
+        XCTAssertTrue(question.waitForExistence(timeout: 15), app.debugDescription)
+        for choice in ["Replace", "Keep both", "Skip", "Stop"] {
+            XCTAssertTrue(waitUntil { self.app.buttons[choice].exists && self.app.buttons[choice].isHittable }, "\(choice) can be tapped. " + app.debugDescription)
+        }
+        app.buttons["Stop"].tap()
+        XCTAssertTrue(waitUntil { !question.exists && !self.app.buttons["transfer-cancel"].exists }, "the copy has ended. " + app.debugDescription)
+        step("Back on the main screen")
+        app.buttons["viewer-close"].tap()
+        XCTAssertTrue(waitUntil { self.row("note.txt", "B").exists && self.row("note.txt", "B").isHittable }, app.debugDescription)
+        XCTAssertEqual(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "item-B-")).count, 1, "nothing was added")
+    }
+
     /// "Delete …?" is near the row that was swiped, and a tap beside it deletes nothing.
     func testTheDeleteQuestionIsNearItsRow() throws {
         try openFixture()

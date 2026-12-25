@@ -454,11 +454,11 @@ enum TextSyntaxHighlighter {
             return rx.matches(in: text, options: [], range: full).map(\.range)
         }
 
-        let kwColor = UIColor.systemPurple
-        let numColor = UIColor.systemBlue
-        let strColor = UIColor.systemOrange
-        let cmtColor = UIColor.systemGreen
-        let keyColor = UIColor.systemTeal
+        let kwColor = Seaglass.uiPurple
+        let numColor = Seaglass.uiBlue
+        let strColor = Seaglass.uiOrange
+        let cmtColor = Seaglass.uiGreen
+        let keyColor = Seaglass.uiTeal
 
         switch lang {
         case .none:
@@ -807,6 +807,7 @@ private struct CodeTextEditor: UIViewRepresentable {
 
         func makeSymbolBar(for view: LineNumberTextView) -> UIView {
             let bar = UIInputView(frame: CGRect(x: 0, y: 0, width: 320, height: 42), inputViewStyle: .keyboard)
+            bar.accentOnEveryButton()
             let scroll = UIScrollView()
             scroll.showsHorizontalScrollIndicator = false
             scroll.translatesAutoresizingMaskIntoConstraints = false
@@ -1163,7 +1164,7 @@ struct TextEditorSheet: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 4)
                         .background(caseSensitive ? Color.accentColor : Color.secondary.opacity(0.18), in: RoundedRectangle(cornerRadius: 6))
-                        .foregroundStyle(caseSensitive ? .white : .primary)
+                        .foregroundStyle(caseSensitive ? Seaglass.onTint : .primary)
                 }
                 .accessibilityLabel("Case sensitive")
                 Text(matches.isEmpty ? "0" : "\(matchIndex + 1)/\(matches.count)")
@@ -1185,10 +1186,12 @@ struct TextEditorSheet: View {
                     .accessibilityIdentifier("text-editor-replace-field")
                 Button("Replace") { replaceCurrent() }
                     .buttonStyle(.bordered)
+                    .onPaleWords()
                     .controlSize(.small)
                     .disabled(matches.isEmpty)
                 Button("All") { replaceAll() }
                     .buttonStyle(.bordered)
+                    .onPaleWords()
                     .controlSize(.small)
                     .disabled(matches.isEmpty)
             }

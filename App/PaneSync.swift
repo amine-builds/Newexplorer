@@ -34,9 +34,9 @@ enum PaneCompareStatus: Equatable {
 
     var color: Color {
         switch self {
-        case .onlyLeft, .newerLeft: return .teal
-        case .onlyRight, .newerRight: return .blue
-        case .differentSize: return .orange
+        case .onlyLeft, .newerLeft: return Seaglass.teal
+        case .onlyRight, .newerRight: return Seaglass.blue
+        case .differentSize: return Seaglass.orange
         case .identical: return .secondary
         }
     }
@@ -204,15 +204,15 @@ struct PaneCompareSheet: View {
                     LabeledContent("Left", value: request.left.location.addressText)
                     LabeledContent("Right", value: request.right.location.addressText)
                     HStack(spacing: 12) {
-                        summaryPill("Left only", count: onlyLeftCount, color: .teal)
-                        summaryPill("Newer L", count: newerLeftCount, color: .teal)
-                        summaryPill("Right only", count: onlyRightCount, color: .blue)
-                        summaryPill("Newer R", count: newerRightCount, color: .blue)
+                        summaryPill("Left only", count: onlyLeftCount, color: Seaglass.teal)
+                        summaryPill("Newer L", count: newerLeftCount, color: Seaglass.teal)
+                        summaryPill("Right only", count: onlyRightCount, color: Seaglass.blue)
+                        summaryPill("Newer R", count: newerRightCount, color: Seaglass.blue)
                     }
                     .padding(.vertical, 2)
                     if diffSizeCount > 0 {
                         Label("\(diffSizeCount) \(diffSizeCount == 1 ? "file has" : "files have") different sizes with matching timestamps", systemImage: "exclamationmark.triangle")
-                            .font(.caption).foregroundStyle(.orange)
+                            .font(.caption).foregroundStyle(Seaglass.orange)
                     }
                     Toggle("Show \(identicalCount) identical \(identicalCount == 1 ? "file" : "files")", isOn: $showIdentical)
                 }
@@ -255,7 +255,7 @@ struct PaneCompareSheet: View {
                             HStack(spacing: 10) {
                                 if item.status.isDifference {
                                     Image(systemName: selectedIDs.contains(item.id) ? "checkmark.circle.fill" : "circle")
-                                        .foregroundStyle(selectedIDs.contains(item.id) ? Color.teal : .secondary)
+                                        .foregroundStyle(selectedIDs.contains(item.id) ? Seaglass.teal : .secondary)
                                 }
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(item.name).foregroundStyle(.primary).lineLimit(2)
@@ -292,8 +292,9 @@ struct PaneCompareSheet: View {
                             } label: {
                                 Label("Copy \(selectedCopyRight.count) → Right", systemImage: "arrow.right")
                                     .frame(maxWidth: .infinity)
+                                    .onAccentWords()
                             }
-                            .buttonStyle(.borderedProminent)
+                            .filledButton()
                             .disabled(transfers.running)
                         }
                         if canWriteLeft && !selectedCopyLeft.isEmpty {
@@ -302,9 +303,10 @@ struct PaneCompareSheet: View {
                             } label: {
                                 Label("Copy \(selectedCopyLeft.count) → Left", systemImage: "arrow.left")
                                     .frame(maxWidth: .infinity)
+                                    .onAccentWords()
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.blue)
+                            .filledButton()
+                            .tint(Seaglass.blue)
                             .disabled(transfers.running)
                         }
                     }

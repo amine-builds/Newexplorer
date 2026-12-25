@@ -130,6 +130,8 @@ final class DXFViewController: UIViewController, UIScrollViewDelegate {
             leftStack.trailingAnchor.constraint(lessThanOrEqualTo: modeSwitch.leadingAnchor, constant: -8)
         ])
         updateSheetMenu()
+        // Set while the first layout runs, the size stayed invisible until the iPhone was turned.
+        if #available(iOS 27, *) { updateCaption() }
         // The foreground color follows light and dark mode.
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _: UITraitCollection) in
             self.render()
@@ -141,6 +143,19 @@ final class DXFViewController: UIViewController, UIScrollViewDelegate {
         guard scroll.bounds.size != laidOutSize else { return }
         laidOutSize = scroll.bounds.size
         render()
+        placeBox()
+    }
+
+    // Drawing again (after a turn, or in the other look) must not bring back what 3D hides.
+    private var solid: Bool {
+        if #available(iOS 27, *) { return threeD != nil }
+        return false
+    }
+
+    // On an upright iPhone, the box with the model's size lay on the sheet button. It goes below the buttons.
+    private func placeBox() {
+        guard #available(iOS 27, *), let threeD else { return }
+        threeD.additionalSafeAreaInsets.top = view.bounds.width < view.bounds.height ? 40 : 0
     }
 
     private func updateSheetMenu() {
@@ -198,7 +213,7 @@ final class DXFViewController: UIViewController, UIScrollViewDelegate {
                 self?.render()
             }
         )
-        let host = UIHostingController(rootView: sheetView)
+        let host = UIHostingController(rootView: sheetView.solidInTheDark().accentOnEveryPage())
         if let detents = host.sheetPresentationController {
             detents.detents = [.medium(), .large()]
             detents.prefersGrabberVisible = true
@@ -219,12 +234,13 @@ final class DXFViewController: UIViewController, UIScrollViewDelegate {
 
     private func updateToolButtons() {
         var rCfg = measuring ? UIButton.Configuration.filled() : UIButton.Configuration.gray()
+        if #available(iOS 27, *), measuring { rCfg.baseForegroundColor = Seaglass.uiOnAccent }
         rCfg.cornerStyle = .capsule
         rCfg.buttonSize = .small
         rCfg.image = UIImage(systemName: "ruler")
         rulerButton.configuration = rCfg
 
-        var lCfg = hiddenLayers.isEmpty ? UIButton.Configuration.gray() : UIButton.Configuration.tinted()
+        var lCfg = hiddenLayers.isEmpty ? UIButton.Configuration.gray() : Seaglass.pale()
         lCfg.cornerStyle = .capsule
         lCfg.buttonSize = .small
         lCfg.image = UIImage(systemName: "square.3.layers.3d")
@@ -298,11 +314,11 @@ final class DXFViewController: UIViewController, UIScrollViewDelegate {
             } else {
                 caption.text = "  Tap first point to measure  "
             }
-            caption.isHidden = false
+            caption.isHidden = solid
             return
         }
         caption.text = current.isModel ? drawing.sizeText.map { "  \($0)  " } : nil
-        caption.isHidden = caption.text == nil
+        caption.isHidden = solid || caption.text == nil
     }
 
     // MARK: Drawing
@@ -349,7 +365,7 @@ final class DXFViewController: UIViewController, UIScrollViewDelegate {
         }
         draw(current.scene, into: canvas.layer, transform: world, scale: k, hidden: hiddenLayers, foreground: foreground)
         modeSwitch.isHidden = !current.isModel
-        layersButton.isHidden = currentLayers().isEmpty
+        layersButton.isHidden = solid || currentLayers().isEmpty
         updateToolButtons()
         redrawMeasurement()
         updateCaption()
@@ -534,6 +550,7 @@ final class DXFViewController: UIViewController, UIScrollViewDelegate {
         view.insertSubview(controller.view, aboveSubview: scroll)
         controller.didMove(toParent: self)
         threeD = controller
+        placeBox()
     }
 
     private func hide3D() {

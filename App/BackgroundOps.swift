@@ -125,7 +125,7 @@ struct BackgroundOpBar: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer()
-                Button("Cancel", role: .destructive) { center.cancel() }
+                Button(role: .destructive) { center.cancel() } label: { Text("Cancel").redWord() }
                     .disabled(center.cancelling)
                     .accessibilityIdentifier("background-op-cancel")
             }

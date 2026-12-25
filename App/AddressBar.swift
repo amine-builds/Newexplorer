@@ -113,7 +113,7 @@ struct AddressBar: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 3) {
                     ForEach(crumbs) { crumb in
-                        if crumb.id > 0 { Text("/").foregroundStyle(.tertiary) }
+                        if crumb.id > 0 { Text("/").foregroundStyle(Seaglass.faint) }
                         if crumb.id == crumbs.count - 1 {
                             Text(crumb.title).fontWeight(.semibold).lineLimit(1)
                         } else if let target = crumb.target {
@@ -125,6 +125,9 @@ struct AddressBar: View {
                     Color.clear.frame(width: 1, height: 1).id("end")
                 }
             }
+            // The current folder, at the end, is what has to be seen. A path that fits stays at the left.
+            .defaultScrollAnchor(.trailing, for: .initialOffset)
+            .defaultScrollAnchor(.trailing, for: .sizeChanges)
             .onAppear { proxy.scrollTo("end", anchor: .trailing) }
             .onChange(of: crumbs.map(\.title)) { _, _ in proxy.scrollTo("end", anchor: .trailing) }
         }

@@ -257,6 +257,8 @@ final class TransferCenter: ObservableObject {
             }
         }
     }
+    /// How many viewers are open. A viewer lies over the main screen, and both have a bar for the transfer.
+    @Published var viewers = 0
     private var answer: CheckedContinuation<ConflictChoice, Never>?
     private var always: ConflictChoice?
     // Replace all on a PC that checks revisions: what each remaining final name held when it was chosen.
@@ -830,7 +832,7 @@ struct TransferBar: View {
                         }
                     }
                 }
-                Button("Cancel", role: .destructive) { center.cancel() }.accessibilityIdentifier("transfer-cancel")
+                Button(role: .destructive) { center.cancel() } label: { Text("Cancel").redWord() }.accessibilityIdentifier("transfer-cancel")
             }
             if let fraction = center.fraction {
                 ProgressView(value: fraction).animation(.linear(duration: 0.25), value: fraction)
@@ -862,16 +864,21 @@ struct TransferBar: View {
 }
 
 // Asks once per name that already exists; the "all" choices answer the rest of the transfer.
-// Build 81: it belongs to the bar of its transfer, because since iOS 26 a question points to the view it belongs to.
+// Build 81: it belongs to the bar of its transfer, because since iOS 26 a question points to the view it belongs to. While a
+// viewer is open, only the viewer's own bar asks: the main screen can't show a question under it.
 struct ConflictQuestion: ViewModifier {
     @ObservedObject var center: TransferCenter
+    let inViewer: Bool
+    private var asking: Binding<Bool> {
+        Binding(get: { center.asking && inViewer == (center.viewers > 0) }, set: { center.asking = $0 })
+    }
     /// Since iOS 26 a question doesn't show a choice with the role "cancel", and Stop has to be seen. A tap beside the
     /// question stops too, in every iOS.
     private static var stop: ButtonRole? { if #available(iOS 26, *) { return nil } else { return .cancel } }
     func body(content: Content) -> some View {
         content.confirmationDialog(
             "Name already exists",
-            isPresented: $center.asking,
+            isPresented: asking,
             titleVisibility: .visible, presenting: center.prompt
         ) { prompt in
             if prompt.canReplace { Button("Replace") { center.choose(.replace, forAll: false) } }
@@ -894,7 +901,9 @@ struct ConflictQuestion: ViewModifier {
 }
 
 extension View {
-    func conflictQuestion(_ center: TransferCenter) -> some View { modifier(ConflictQuestion(center: center)) }
+    func conflictQuestion(_ center: TransferCenter, inViewer: Bool = false) -> some View {
+        modifier(ConflictQuestion(center: center, inViewer: inViewer))
+    }
 }
 
 #if DEBUG

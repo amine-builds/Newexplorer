@@ -102,7 +102,7 @@ struct CompanionQRScanSheet: View {
                         Image(systemName: "camera.fill").font(.largeTitle)
                         Text(problem).multilineTextAlignment(.center)
                         if problem == Self.cameraOffText, let settings = URL(string: UIApplication.openSettingsURLString) {
-                            Button("Open Settings") { UIApplication.shared.open(settings) }
+                            Button { UIApplication.shared.open(settings) } label: { Text("Open Settings").onAccentWords() }
                                 .buttonStyle(.borderedProminent)
                         }
                     }
