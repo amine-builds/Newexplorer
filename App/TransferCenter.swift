@@ -832,7 +832,7 @@ struct TransferBar: View {
                         }
                     }
                 }
-                Button("Cancel", role: .destructive) { center.cancel() }.accessibilityIdentifier("transfer-cancel")
+                Button(role: .destructive) { center.cancel() } label: { Text("Cancel").redWord() }.accessibilityIdentifier("transfer-cancel")
             }
             if let fraction = center.fraction {
                 ProgressView(value: fraction).animation(.linear(duration: 0.25), value: fraction)

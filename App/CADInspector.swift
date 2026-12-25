@@ -178,6 +178,7 @@ private enum MeshFind: Sendable {
         done.cornerStyle = .capsule
         done.buttonSize = .small
         done.baseBackgroundColor = Seaglass.uiAccent
+        if #available(iOS 27, *) { done.baseForegroundColor = Seaglass.uiOnAccent }
         let doneButton = UIButton(configuration: done, primaryAction: UIAction { [weak self] _ in self?.toggleMeasurement() })
         doneButton.accessibilityIdentifier = "cad-measure-done"
         var shot = UIButton.Configuration.plain()

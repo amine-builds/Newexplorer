@@ -599,6 +599,11 @@ final class SFTPSession: @unchecked Sendable {
 }
 
 struct SFTPConnectionSheet: View {
+    /// A fingerprint is there to be compared: in portrait one line cut its end off.
+    private static let fingerprintLines: Int = {
+        if #available(iOS 27, *) { return 2 }
+        return 1
+    }()
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var saved = SavedSFTPServers.shared
     @State private var host: String
@@ -637,8 +642,8 @@ struct SFTPConnectionSheet: View {
                                     Label(item.title, systemImage: "terminal")
                                     Text("\(item.authKind.title) · \(item.fingerprint)")
                                         .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
+                                        .foregroundStyle(Seaglass.grey)
+                                        .lineLimit(Self.fingerprintLines)
                                 }
                             }
                             .disabled(busy)

@@ -3227,10 +3227,10 @@ struct WebDAVConnectionSheet: View {
                             } label: {
                                 HStack {
                                     Image(systemName: item.isCompanion ? "bolt.horizontal.circle" : "globe")
-                                        .foregroundStyle(item.isCompanion ? .teal : .accentColor)
+                                        .foregroundStyle(item.isCompanion ? Seaglass.teal : .accentColor)
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(item.title).foregroundStyle(.primary)
-                                        Text(item.urlString).font(.caption).foregroundStyle(.secondary)
+                                        Text(item.urlString).font(.caption).foregroundStyle(Seaglass.grey)
                                     }
                                 }
                             }
@@ -3572,10 +3572,10 @@ struct WebDAVSpeedSheet: View {
                         TimelineView(.periodic(from: .now, by: 0.3)) { _ in
                             ProgressView(value: min(1, Double(meter.bytes) / Double(Int64(size) * 2 * 1024 * 1024)))
                         }
-                        Button("Cancel test", role: .destructive) {
+                        Button(role: .destructive) {
                             cancelling = true
                             meter.cancel()
-                        }.disabled(cancelling)
+                        } label: { Text("Cancel test").redWord() }.disabled(cancelling)
                     }
                 }
 

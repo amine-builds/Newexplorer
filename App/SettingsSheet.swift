@@ -57,7 +57,9 @@ struct SettingsView: View {
                     Button("Choose photo…", systemImage: "photo.on.rectangle") { choosingBackground = true }
                         .accessibilityIdentifier("choose-background-photo")
                     if appBackground.photo != nil {
-                        Button("Remove my photo", systemImage: "trash", role: .destructive) { appBackground.removePhoto() }
+                        Button(role: .destructive) { appBackground.removePhoto() } label: {
+                            Label { Text("Remove my photo").redWord() } icon: { Image(systemName: "trash") }
+                        }
                     }
                 }
                 Section("Tools") {
@@ -238,8 +240,10 @@ struct NXLogsView: View {
                     } message: {
                         Text("Empties the lists of recent transfers and tests on this page. The diagnostic records stay, so a report that you share later still has them.")
                     }
-                Button("Delete diagnostic records…", systemImage: "trash", role: .destructive) {
+                Button(role: .destructive) {
                     if let why = model.deleteRefusal() { model.notice = why } else { confirmRecords = true }
+                } label: {
+                    Label { Text("Delete diagnostic records…").redWord() } icon: { Image(systemName: "trash") }
                 }
                 .disabled(model.running)
                 .accessibilityIdentifier("logs-delete-records")

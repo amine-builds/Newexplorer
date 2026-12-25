@@ -56,7 +56,7 @@ struct ConnectionView: View {
                                 VStack(alignment: .leading) {
                                     Text(device.name ?? device.host)
                                     Text(device.name == nil ? device.kind : device.host + " · " + device.kind)
-                                        .font(.caption).foregroundStyle(.secondary)
+                                        .font(.caption).foregroundStyle(Seaglass.grey)
                                 }
                                 Spacer()
                                 if host == device.host { Image(systemName: "checkmark") }
@@ -461,7 +461,7 @@ struct ReportView: View {
                                     Button { toggleFile(path) } label: {
                                         Image(systemName: selectedFiles.contains(path) ? "checkmark.circle.fill" : "circle")
                                             .font(.title3)
-                                            .foregroundStyle(selectedFiles.contains(path) ? Color.teal : .secondary)
+                                            .foregroundStyle(selectedFiles.contains(path) ? Seaglass.teal : .secondary)
                                     }
                                     .buttonStyle(.borderless)
                                     .accessibilityLabel("Select \(path)")
@@ -492,7 +492,7 @@ struct ReportView: View {
                             Button { toggleFile(item.path) } label: {
                                 Image(systemName: selectedFiles.contains(item.path) ? "checkmark.circle.fill" : "circle")
                                     .font(.title3)
-                                    .foregroundStyle(selectedFiles.contains(item.path) ? Color.teal : .secondary)
+                                    .foregroundStyle(selectedFiles.contains(item.path) ? Seaglass.teal : .secondary)
                             }
                             .buttonStyle(.borderless)
                             .accessibilityLabel("Select \(item.path)")
@@ -521,7 +521,7 @@ struct ReportView: View {
                             HStack(spacing: 10) {
                                 Image(systemName: selectedFolders.contains(folder) ? "checkmark.circle.fill" : "circle")
                                     .font(.title3)
-                                    .foregroundStyle(selectedFolders.contains(folder) ? Color.teal : .secondary)
+                                    .foregroundStyle(selectedFolders.contains(folder) ? Seaglass.teal : .secondary)
                                 Label(folder, systemImage: "folder").font(.callout).foregroundStyle(.primary)
                                 Spacer()
                             }.contentShape(Rectangle())
@@ -566,7 +566,7 @@ struct ReportView: View {
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(.red)
+                        .tint(Seaglass.redFill)
                         .controlSize(.large)
                         .disabled(busy)
                         .accessibilityIdentifier("report-delete-selected")
@@ -792,10 +792,10 @@ struct ShareSpeedSheet: View {
                         TimelineView(.periodic(from: .now, by: 0.3)) { _ in
                             ProgressView(value: min(1, Double(meter.bytes) / Double(Int64(size) * (compareReadSizes ? 5 : 2) * 1024 * 1024)))
                         }
-                        Button("Cancel test", role: .destructive) {
+                        Button(role: .destructive) {
                             cancelling = true
                             meter.cancel()
-                        }.disabled(cancelling)
+                        } label: { Text("Cancel test").redWord() }.disabled(cancelling)
                     }
                 }
                 if let result {

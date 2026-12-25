@@ -725,7 +725,7 @@ struct USBPCTransferBar: View {
                         .accessibilityIdentifier("pc-save-hide")
                 } else if let save, save.canCancel || save.cancelling {
                     Spacer()
-                    Button("Cancel", role: .destructive) { bridge.cancelPCSave(save.id) }
+                    Button(role: .destructive) { bridge.cancelPCSave(save.id) } label: { Text("Cancel").redWord() }
                         .buttonStyle(.borderless).font(.caption)
                         .disabled(save.cancelling)
                         .accessibilityLabel("Cancel Save to PC")
@@ -4016,9 +4016,9 @@ struct USBModeSheet: View {
                     .padding(.vertical, 4)
 
                     if bridge.isRunning {
-                        Button("Stop USB Cable Mode", role: .destructive) {
+                        Button(role: .destructive) {
                             bridge.stop()
-                        }
+                        } label: { Text("Stop USB Cable Mode").redWord() }
                         .accessibilityIdentifier("usb-stop-button")
                     } else {
                         Button {
@@ -4274,7 +4274,7 @@ struct USBModeSheet: View {
                         bridge.setTrustDisconnected(record?.disconnected != true, for: server)
                     }
                         .accessibilityIdentifier("pc-trust-disconnect")
-                    Button("Revoke trust", role: .destructive) { revokeTarget = server }
+                    Button(role: .destructive) { revokeTarget = server } label: { Text("Revoke trust").redWord() }
                         .accessibilityIdentifier("pc-trust-revoke")
                         // Build 81: at the button, because since iOS 26 a question points to the view it belongs to.
                         .confirmationDialog("Revoke trust for \(server.title)?",
@@ -4292,10 +4292,10 @@ struct USBModeSheet: View {
                 case .pending?:
                     Button("Check again") { Task { await bridge.syncTrust() } }
                         .accessibilityIdentifier("pc-trust-check")
-                    Button("Cancel request", role: .destructive) { bridge.revokeTrust(server) }
+                    Button(role: .destructive) { bridge.revokeTrust(server) } label: { Text("Cancel request").redWord() }
                         .accessibilityIdentifier("pc-trust-cancel")
                 case .revokedHere? where record?.cancelledRequest != true:
-                    Button("Forget", role: .destructive) { forget(server) }
+                    Button(role: .destructive) { forget(server) } label: { Text("Forget").redWord() }
                         .accessibilityIdentifier("pc-trust-forget")
                 default:
                     Button {
@@ -4309,7 +4309,7 @@ struct USBModeSheet: View {
                     .disabled(askingTrust != nil)
                     .accessibilityIdentifier("pc-trust-ask")
                     if record != nil {
-                        Button("Forget", role: .destructive) { forget(server) }
+                        Button(role: .destructive) { forget(server) } label: { Text("Forget").redWord() }
                             .accessibilityIdentifier("pc-trust-forget")
                     }
                 }

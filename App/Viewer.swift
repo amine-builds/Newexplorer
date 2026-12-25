@@ -669,6 +669,7 @@ struct ViewerView: View {
                             .lineLimit(1)
                             .frame(maxWidth: .infinity)
                             .contentTransition(.symbolEffect(.replace))
+                            .onAccentWords()
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
@@ -1240,7 +1241,7 @@ final class PageController: UIViewController, UIGestureRecognizerDelegate, AVPla
         label.numberOfLines = 0
         label.textAlignment = .center
         label.textColor = .secondaryLabel
-        var again = UIButton.Configuration.borderedProminent()
+        var again = Seaglass.filled()
         again.title = "Try Again"
         let retry = UIButton(configuration: again, primaryAction: UIAction { [weak self] _ in self?.reloadStream() })
         retry.accessibilityIdentifier = "viewer-stream-try-again"
@@ -1297,7 +1298,7 @@ final class PageController: UIViewController, UIGestureRecognizerDelegate, AVPla
         label.numberOfLines = 0
         label.textAlignment = .center
         label.textColor = .secondaryLabel
-        var config = UIButton.Configuration.borderedProminent()
+        var config = Seaglass.filled()
         config.title = "Save to iPhone"
         let button = UIButton(configuration: config, primaryAction: UIAction { [weak self] _ in self?.saveToPhone() })
         button.accessibilityIdentifier = "viewer-save-to-iphone"

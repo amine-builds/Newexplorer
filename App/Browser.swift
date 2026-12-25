@@ -935,7 +935,7 @@ struct NewexplorerApp: App {
         // Build 76 (NX076-04): test files a crash or a forced quit left behind are removed at start.
         NXBench.sweepAtStart()
     }
-    var body: some Scene { WindowGroup { ExplorerView() } }
+    var body: some Scene { WindowGroup { ExplorerView().accentOnEveryPage() } }
 }
 
 struct ExplorerView: View {
@@ -985,6 +985,7 @@ struct ExplorerView: View {
     // A delete or rename that can still be undone for a few seconds.
     @State private var undoOffer: UndoOffer?
     @ObservedObject private var shortcuts = ShortcutRequests.shared
+    @ObservedObject private var background = AppBackground.shared
     @State private var panesStarted = false
 
     /// Build 76 (NX076-03): the PC the Testing screen tests against: the cable, the Wi-Fi link, then a pane.
@@ -1265,7 +1266,7 @@ struct ExplorerView: View {
                     .seaglassSurface()
                 }
                 // Glass under the home indicator, so the last bar reaches the bottom edge.
-                Color.clear.frame(height: 0).background(Seaglass.glass(reduceTransparency))
+                Color.clear.frame(height: 0).background(Seaglass.glass(reduceTransparency, over: background.shown))
             }
         }
         .background { SeaglassBackdrop() }
@@ -2203,6 +2204,7 @@ struct PaneView: View {
     @ObservedObject var favorites = FavoriteLocations.shared
     @ObservedObject var recents = RecentFiles.shared
     @ObservedObject var layouts = PaneLayouts.shared
+    @ObservedObject var background = AppBackground.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var dropTargeted = false
@@ -2900,7 +2902,7 @@ struct PaneView: View {
         paneStack
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // Build 59: the pane is edge-to-edge glass, with no rounded card or gap around it.
-        .background(Seaglass.glass(reduceTransparency))
+        .background(Seaglass.glass(reduceTransparency, over: background.shown))
         .clipped()
         .overlay {
             if dropTargeted {

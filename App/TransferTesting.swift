@@ -1009,7 +1009,9 @@ struct NXTestingView: View {
                     Text(model.runDetail).font(.footnote).foregroundStyle(.secondary)
                     ProgressView()
                 }
-                Button("Stop", systemImage: "stop.circle", role: .destructive) { model.stop() }
+                Button(role: .destructive) { model.stop() } label: {
+                    Label { Text("Stop").redWord() } icon: { Image(systemName: "stop.circle") }
+                }
                     .accessibilityIdentifier("testing-stop")
             } else if !model.lastResult.isEmpty {
                 Text(model.lastResult).font(.footnote).accessibilityIdentifier("testing-result")

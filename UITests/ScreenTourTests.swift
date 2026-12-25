@@ -1334,7 +1334,15 @@ final class ScreenTourTests: XCTestCase {
             try scroll(to: app.buttons["testing-start-benchmark"], "Start test")
             try tap(app.buttons["testing-start-benchmark"], "Start test")
         }
-        shoot("35-full-test", "target", until: { [unowned self] in button("Start the full test").exists }, again: Go(startFull)) { [unowned self] in
+        // Turned to landscape, the row can end up below the screen and its question with it. A tap beside closes it, and it is asked again.
+        let fullAgain: () throws -> Void = { [unowned self] in
+            if button("Start the full test").exists { app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.1)).tap(); pause(0.8) }
+            try startFull()
+        }
+        shoot("35-full-test", "target", until: { [unowned self] in
+            let start = button("Start the full test")
+            return start.exists && app.frame.contains(start.frame)
+        }, again: Go(fullAgain)) { [unowned self] in
             try settings("testing-screen")
             let picker = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Test files")).firstMatch
             try scroll(to: picker, "Test files")
