@@ -202,7 +202,8 @@ jobs:
         run: |
           bash Scripts/prepare_picker_test.sh build/simulator/Build/Products/Debug-iphonesimulator/Newexplorer.app "$SIMULATOR_ID"
           status=0
-          TEST_RUNNER_FILES_FIXTURE=1 xcodebuild -quiet test-without-building -derivedDataPath build/simulator -project Newexplorer.xcodeproj -scheme Newexplorer \
+          picker_fixture=$(xcrun simctl get_app_container "$SIMULATOR_ID" com.example.newexplorer-picker-fixture data)/Documents
+          TEST_RUNNER_NX_PICKER_FIXTURE="$picker_fixture" TEST_RUNNER_FILES_FIXTURE=1 xcodebuild -quiet test-without-building -derivedDataPath build/simulator -project Newexplorer.xcodeproj -scheme Newexplorer \
             -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
             -skip-testing:NewexplorerUITests/ScreenTourTests \
             -resultBundlePath SimulatorTests.xcresult -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO || status=$?
