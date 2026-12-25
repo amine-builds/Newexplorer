@@ -5,22 +5,21 @@ permissions:
   # The tests job reads the companion-windows job's artifact to put the Windows Companion in the IPA.
   actions: read
 jobs:
-  # On a dev/build branch this is four jobs side by side: "tests" runs the tests and makes the IPA, and the other three take
-  # the pictures of every screen, which together need longer than one job may take.
+  # Runs the tests and makes the IPA. It gets a Mac first and alone, because GitHub often has only one of these Macs.
   tests:
-    name: ${{ matrix.part == 'app' && 'tests' || format('pictures {0} of 3', matrix.part) }}
+    name: tests
     strategy:
-      fail-fast: false
       matrix:
-        part: ${{ fromJSON(startsWith(github.ref, 'refs/heads/dev/build') && '["app", "1", "2", "3"]' || '["app"]') }}
+        part: ["app"]
     runs-on: xcode-27
     # The first build of Open CASCADE takes about an hour; after that it comes from the cache.
     timeout-minutes: 240
-    env:
+    env: &mac
       PART: ${{ matrix.part }}
       # The default on this Mac is Xcode 27.1.
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
-    steps:
+    # "tour" below has the same steps. What only one of the two does says so with matrix.part.
+    steps: &steps
       - name: Check for Xcode 27.2
         run: |
           version=$(xcodebuild -version)
@@ -334,11 +333,26 @@ jobs:
           archive: false
           if-no-files-found: error
 
+  # On a dev/build branch: the pictures of every screen, once the tests are green. Three jobs side by side, because together they
+  # need longer than one job may take.
+  tour:
+    name: pictures ${{ matrix.part }} of 3
+    needs: tests
+    if: startsWith(github.ref, 'refs/heads/dev/build')
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["1", "2", "3"]
+    runs-on: xcode-27
+    timeout-minutes: 240
+    env: *mac
+    steps: *steps
+
   # Puts the pictures of the three jobs together, with one overview for each of the four looks. A missing one makes the run red,
   # and so does a dark one that is as bright as its light one.
   pictures:
-    needs: tests
-    if: always() && startsWith(github.ref, 'refs/heads/dev/build')
+    needs: tour
+    if: always() && needs.tour.result != 'skipped' && startsWith(github.ref, 'refs/heads/dev/build')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
