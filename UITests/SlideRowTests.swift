@@ -58,6 +58,30 @@ final class SlideRowTests: XCTestCase {
         useTabs(false, in: app)
     }
 
+    /// While the app really deletes a file, the panes are switched off. A page over them is not, so Done closes it.
+    func testInfoClosesWhileTheAppDeletes() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["FILES_FIXTURE"] == "1", "Requires the simulator fixture files")
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        // The Undo offer then stays for 15 seconds and the deletion takes 5, so there is time for the taps.
+        app.launchEnvironment["NX_SLOW_WORK"] = "1"
+        app.launch()
+        useTabs(true, in: app)
+        openFixture(longFixture, shows: "folder-00", in: app)
+        swipe("folder-01", button: "Delete", in: app)
+        XCTAssertTrue(app.staticTexts["Delete “folder-01”?"].waitForExistence(timeout: 5), app.debugDescription)
+        try XCTUnwrap(app.buttons.matching(NSPredicate(format: "label == %@", "Delete")).allElementsBoundByIndex.last { $0.isHittable }, app.debugDescription).tap()
+        swipe("folder-02", button: "Info", in: app)
+        XCTAssertTrue(app.navigationBars["folder-02"].waitForExistence(timeout: 10), app.debugDescription)
+        // The gear is off while the app works.
+        let gear = app.buttons["settings-button"]
+        XCTAssertTrue(waitUntil(timeout: 25) { !gear.isEnabled }, "The deletion never began. " + app.debugDescription)
+        app.buttons["info-done"].tap()
+        XCTAssertTrue(waitUntil(timeout: 2) { !app.navigationBars["folder-02"].exists }, "Done did nothing. " + app.debugDescription)
+        XCTAssertTrue(waitUntil(timeout: 15) { gear.isEnabled && !self.row("folder-01", in: app).exists }, app.debugDescription)
+        useTabs(false, in: app)
+    }
+
     /// Two taps right after each other end where they began, and both panes take taps then.
     func testBothPanesTakeTapsAfterADoubleTap() {
         let app = XCUIApplication()

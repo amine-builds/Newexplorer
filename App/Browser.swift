@@ -1213,7 +1213,6 @@ struct ExplorerView: View {
                 GeometryReader { area in
                     paneArea(size: area.size)
                 }
-                .disabled(working)
                 .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.7), trigger: activeTab)
                 .sensoryFeedback(.impact(flexibility: .solid, intensity: 0.8), trigger: tabMode)
                 // Bars slide up from the bottom when they appear and slide away when they finish.
@@ -1539,7 +1538,7 @@ struct ExplorerView: View {
         let targets: [SendTarget] = tabMode
             ? allTabTargets.filter { $0.pane !== model }
             : [SendTarget(id: otherLabel, label: "Pane " + otherLabel, pane: other)]
-        return PaneView(pane: model, other: other, targets: targets, transfers: transfers, label: label, canPaste: shelf != nil,
+        return PaneView(pane: model, other: other, targets: targets, transfers: transfers, label: label, off: working, canPaste: shelf != nil,
                         canTestSpeed: !transfers.running && !working && shareSpeed == nil && webdavSpeed == nil,
                         testSpeed: { server, path in
                             guard !transfers.running, !working, shareSpeed == nil, webdavSpeed == nil else { return }
@@ -1799,6 +1798,10 @@ struct ExplorerView: View {
                 working = false
                 actionLine.wake()
             }
+            #if DEBUG
+            // Time for a tap while the app works: UITests/SlideRowTests.swift.
+            if ProcessInfo.processInfo.environment["NX_SLOW_WORK"] != nil { try? await Task.sleep(nanoseconds: 5_000_000_000) }
+            #endif
             var done = false
             do {
                 if let note = try await FileActions.perform(action, at: location, pending: pending) { notice = note }
@@ -2072,7 +2075,11 @@ struct ExplorerView: View {
 
 // A change that can be undone for a few seconds from the bar at the bottom.
 struct UndoOffer: Identifiable {
+    #if DEBUG
+    static let seconds = ProcessInfo.processInfo.environment["NX_SLOW_WORK"] == nil ? 5.0 : 15.0
+    #else
     static let seconds = 5.0
+    #endif
     let id = UUID()
     let text: String
     var symbol = "arrow.uturn.backward"
@@ -2201,6 +2208,8 @@ struct PaneView: View {
     let targets: [SendTarget]
     @ObservedObject var transfers: TransferCenter
     let label: String
+    /// The app works on something: the pane takes no taps. The pages that lie over it still do.
+    let off: Bool
     let canPaste: Bool
     let canTestSpeed: Bool
     let testSpeed: (Share, String) -> Void
@@ -2950,6 +2959,9 @@ struct PaneView: View {
                   pane.message != nil || pane.rows.isEmpty else { return }
             Task { await pane.refresh() }
         }
+        // Build 81: here and not around the pages in `body`. SwiftUI switches a page off together with the view it belongs to, so Done, Close and the
+        // keyboard of an open page stopped while a deleted file really went.
+        .disabled(off)
     }
     var body: some View {
         framedPane
