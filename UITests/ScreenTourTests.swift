@@ -875,7 +875,7 @@ final class ScreenTourTests: XCTestCase {
             try open()
             try run()
         }
-        shoot("21-webdav-speed-running", "left=Questions;companion;speed=running", until: { [unowned self] in button("Cancel test").exists }) { [unowned self] in
+        shoot("21-webdav-speed-running", "left=Questions;companion;speed=running", until: { [unowned self] in button("Cancel test").exists }) {
             try open()
             try start()
         }
