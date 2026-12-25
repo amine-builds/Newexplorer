@@ -5,11 +5,19 @@ permissions:
   # The tests job reads the companion-windows job's artifact to put the Windows Companion in the IPA.
   actions: read
 jobs:
+  # On a dev/build branch this is four jobs side by side: "tests" runs the tests and makes the IPA, and the other three take
+  # the pictures of every screen, which together need longer than one job may take.
   tests:
+    name: ${{ matrix.part == 'app' && 'tests' || format('pictures {0} of 3', matrix.part) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(startsWith(github.ref, 'refs/heads/dev/build') && '["app", "1", "2", "3"]' || '["app"]') }}
     runs-on: xcode-27
     # The first build of Open CASCADE takes about an hour; after that it comes from the cache.
     timeout-minutes: 240
     env:
+      PART: ${{ matrix.part }}
       # The default on this Mac is Xcode 27.1.
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
@@ -73,6 +81,7 @@ jobs:
           cat "$RUNNER_TEMP/sftp.log"
           exit 1
       - name: Check Companion file actions with a simulated phone
+        if: matrix.part == 'app'
         run: |
           node Scripts/test_file_batches.cjs
           node Scripts/test_transfer_rows79.cjs
@@ -80,7 +89,7 @@ jobs:
           node Scripts/test_report_card80.cjs
       - name: Test and start loopback WebDAV Companion
         run: |
-          RUSTFLAGS="-D warnings" cargo test --locked --manifest-path Companion/Cargo.toml
+          if [ "$PART" = app ]; then RUSTFLAGS="-D warnings" cargo test --locked --manifest-path Companion/Cargo.toml; fi
           cargo build --locked --release --manifest-path Companion/Cargo.toml
           mkdir -p "$RUNNER_TEMP/newexplorer-webdav"
           token="nx-sim-companion-token-37"
@@ -107,22 +116,25 @@ jobs:
           cat "$RUNNER_TEMP/webdav.log"
           exit 1
       # After the Companion's tests: some of them measure time, and a simulator that has just started keeps the Mac busy.
-      - name: Start an iPhone 17 Pro with iOS 27.2
+      # The pictures show the iPhone that the app is made for, the tests run on the smaller one.
+      - name: Start an iPhone 17 Pro with iOS 27.2 (for the pictures a Pro Max)
+        env:
+          KIND: ${{ matrix.part == 'app' && 'iPhone 17 Pro' || 'iPhone 17 Pro Max' }}
         run: |
           # This Mac has two iOS 27.2 versions, and one of them is only for the folding iPhone Duo.
           device=$(xcrun simctl list runtimes -j | python3 -c '
-          import json, subprocess, sys
+          import json, os, subprocess, sys
           for runtime in json.load(sys.stdin)["runtimes"]:
               if not runtime["isAvailable"] or ".iOS-" not in runtime["identifier"] or not (runtime["version"] + ".").startswith("27.2."):
                   continue
               for kind in runtime.get("supportedDeviceTypes", []):
-                  if kind["name"] == "iPhone 17 Pro":
+                  if kind["name"] == os.environ["KIND"]:
                       print(kind["name"], "with iOS", runtime["version"], runtime["buildversion"], file=sys.stderr)
                       made = subprocess.run(["xcrun", "simctl", "create", kind["name"], kind["identifier"], runtime["identifier"]],
                                             stdout=subprocess.PIPE, text=True, check=True)
                       print(made.stdout.strip())
                       sys.exit()
-          sys.exit("::error::This Mac has no iOS 27.2 for an iPhone 17 Pro.")
+          sys.exit("::error::This Mac has no iOS 27.2 for an " + os.environ["KIND"] + ".")
           ') || { xcrun simctl list runtimes; exit 1; }
           echo "SIMULATOR_ID=$device" >> "$GITHUB_ENV"
           # The first start takes about 5 minutes.
@@ -135,58 +147,43 @@ jobs:
             -derivedDataPath build/simulator CODE_SIGNING_ALLOWED=NO
           # The text that Scripts/package_ipa.py must not find in the IPA is in the Debug app.
           grep -rqa nx-debug-screens-only build/simulator/Build/Products/Debug-iphonesimulator/Newexplorer.app
-      # Light and dark, portrait and landscape, on the iPhone that the app is made for. The pictures can be looked at while
-      # the other tests still run. A missing picture makes the run red at the end of this job, not here.
+      # Light and dark, portrait and landscape. A missing picture makes the job "pictures" at the end red, not this one.
       - name: Take the pictures of every screen
-        if: startsWith(github.ref, 'refs/heads/dev/build')
+        if: matrix.part != 'app'
         continue-on-error: true
-        timeout-minutes: 165
+        timeout-minutes: 175
         run: |
-          echo "SHORT_SHA=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
           files="$RUNNER_TEMP/nx-screen-files"
           python3 Scripts/make_screen_files.py "$files"
           cp -R "$files/Server" "$RUNNER_TEMP/newexplorer-sftp/Screens"
           mkdir -p screens
-          runtime=$(xcrun simctl list devices -j | python3 -c '
-          import json, os, sys
-          print(next(name for name, devices in json.load(sys.stdin)["devices"].items()
-                     if any(d["udid"] == os.environ["SIMULATOR_ID"] for d in devices)))
-          ')
-          # One simulator at a time.
-          xcrun simctl shutdown "$SIMULATOR_ID" || true
-          device=$(xcrun simctl create "iPhone 17 Pro Max" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro-Max "$runtime")
-          echo "TOUR_ID=$device" >> "$GITHUB_ENV"
-          xcrun simctl bootstatus "$device" -b
-          xcrun simctl install "$device" build/simulator/Build/Products/Debug-iphonesimulator/Newexplorer.app
-          xcrun simctl privacy "$device" grant photos com.example.newexplorer
-          xcrun simctl addmedia "$device" "$files/Backgrounds/dark.jpg" "$files/Backgrounds/bright.jpg" "$files/Documents/Viewer/Pictures/Photo 2.jpg" "$files/Documents/Viewer/Pictures/Photo 3.jpg"
+          app=build/simulator/Build/Products/Debug-iphonesimulator/Newexplorer.app
+          xcrun simctl install "$SIMULATOR_ID" "$app"
+          xcrun simctl privacy "$SIMULATOR_ID" grant photos com.example.newexplorer
+          xcrun simctl addmedia "$SIMULATOR_ID" "$files/Backgrounds/dark.jpg" "$files/Backgrounds/bright.jpg" "$files/Documents/Viewer/Pictures/Photo 2.jpg" "$files/Documents/Viewer/Pictures/Photo 3.jpg"
           # Without the page that explains the keyboard the first time.
-          xcrun simctl spawn "$device" defaults write com.apple.keyboard.preferences DidShowContinuousPathIntroduction -bool true
-          TEST_RUNNER_NX_SCREENS_DIR="$PWD/screens" TEST_RUNNER_NX_SCREEN_FILES="$files" \
+          xcrun simctl spawn "$SIMULATOR_ID" defaults write com.apple.keyboard.preferences DidShowContinuousPathIntroduction -bool true
+          tests=$(python3 Scripts/check_screen_tour.py --part "$PART")
+          states=$(python3 Scripts/check_screen_tour.py --states "$PART")
+          echo "$states states: $tests"
+          TEST_RUNNER_NX_SCREENS_DIR="$PWD/screens" TEST_RUNNER_NX_SCREEN_FILES="$files" TEST_RUNNER_NX_SCREEN_STATES="$states" \
             xcodebuild -quiet test-without-building -derivedDataPath build/simulator -project Newexplorer.xcodeproj -scheme Newexplorer \
-            -destination "platform=iOS Simulator,id=$device" -only-testing:NewexplorerUITests/ScreenTourTests \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" $tests \
             -resultBundlePath ScreenTour.xcresult -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO \
-            || echo "::notice::The tour of the screens reported failures; the last step of this job says which pictures are missing."
-      - name: List what is missing and pack the pictures
-        if: always() && startsWith(github.ref, 'refs/heads/dev/build') && env.SHORT_SHA != ''
-        run: python3 Scripts/check_screen_tour.py screens --pack || true
-      - name: Save the pictures of every screen
-        if: always() && startsWith(github.ref, 'refs/heads/dev/build') && env.SHORT_SHA != ''
+            || echo "::notice::The tour of the screens reported failures; the job for all pictures says which ones are missing."
+      - name: List what the tour noted
+        if: always() && matrix.part != 'app'
+        run: if [ -f screens/list.txt ]; then cat screens/list.txt; mv screens/list.txt "screens/list-$PART.txt"; fi
+      - name: Save this part of the pictures
+        if: always() && matrix.part != 'app'
         uses: actions/upload-artifact@v4
         with:
-          name: screens-${{ env.SHORT_SHA }}
+          name: tour-part-${{ matrix.part }}
           path: screens
           if-no-files-found: warn
-      - name: Go back to the iPhone 17 Pro
-        if: startsWith(github.ref, 'refs/heads/dev/build')
-        run: |
-          rm -rf "$RUNNER_TEMP/newexplorer-sftp/Screens"
-          if [ -n "$TOUR_ID" ]; then
-            xcrun simctl shutdown "$TOUR_ID" || true
-            xcrun simctl delete "$TOUR_ID"
-          fi
-          xcrun simctl bootstatus "$SIMULATOR_ID" -b
+          overwrite: true
       - name: Test the app
+        if: matrix.part == 'app'
         run: |
           bash Scripts/prepare_picker_test.sh build/simulator/Build/Products/Debug-iphonesimulator/Newexplorer.app "$SIMULATOR_ID"
           status=0
@@ -196,7 +193,7 @@ jobs:
             -resultBundlePath SimulatorTests.xcresult -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO || status=$?
           xcrun xcresulttool get test-results activities --path SimulatorTests.xcresult \
             --test-id 'LocationChoiceTests/testSystemFilesPickerDeliversSingleFile()' \
-            | grep -o '"title" : "[^"]*"' | grep -E 'Added folder|while adding|not delivered|Back to On My iPhone|Picking|Open button|Picker still|Step:' || true
+            | grep -o '"title" : "[^"]*"' | grep -E 'Picker: |Added folder|while adding|not delivered|Back to On My iPhone|Picking|Open button|Picker still|Step:' || true
           # The Photos integration test can hang in the simulator. The Files test marks
           # only its known system-picker delivery failure as expected.
           xcrun xcresulttool get test-results summary --path SimulatorTests.xcresult | STATUS="$status" python3 -c '
@@ -222,7 +219,7 @@ jobs:
           assert os.environ["STATUS"] == "0" or failed, ("Tests stopped without a failed test", result)
           '
       - name: Photos trace
-        if: always()
+        if: always() && matrix.part == 'app'
         run: |
           # Build 74 review: the app's own records for the Photos folders (numbers only), to tell a slow
           # fixture import, missing access, sorting or a list that never finished apart.
@@ -238,7 +235,7 @@ jobs:
           path: SimulatorTests.xcresult
           retention-days: 7
       - name: Report simulator test failures
-        if: failure()
+        if: failure() && matrix.part == 'app'
         run: |
           if [ -d SimulatorTests.xcresult ]; then
             xcrun xcresulttool get test-results summary --path SimulatorTests.xcresult
@@ -248,11 +245,11 @@ jobs:
             for id in $failed; do
               echo "== Steps of $id"
               xcrun xcresulttool get test-results activities --path SimulatorTests.xcresult --test-id "$id" \
-                | grep -o '"title" : "[^"]*"' | grep -vE 'Synthesize|Wait for|Find the|Check for|Requesting snapshot|Get all elements|Snapshot accessibility' | tail -40 || true
+                | grep -o '"title" : ".*' | cut -c1-240 | grep -vE 'Synthesize|Wait for|Find the|Check for|Requesting snapshot|Get all elements|Snapshot accessibility' | tail -60 || true
             done
           fi
       - name: Build unsigned iPhone app
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
+        if: matrix.part == 'app' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build'))
         env:
           # The App ID of your signing profile, kept in the repository secret BUNDLE_ID (README, Signing).
           BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
@@ -266,7 +263,7 @@ jobs:
             -configuration Release -destination 'generic/platform=iOS' \
             -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO NX_COMMIT="${GITHUB_SHA::7}"
       - name: Wait for the Windows Companion
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
+        if: matrix.part == 'app' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build'))
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -281,13 +278,13 @@ jobs:
           echo "::error::The Windows Companion artifact did not appear; check the companion-windows job."
           exit 1
       - name: Get the Windows Companion
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
+        if: matrix.part == 'app' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build'))
         uses: actions/download-artifact@v4
         with:
           name: newexplorer-companion-v2.0.80-windows-x86_64
           path: build/companion
       - name: Package and validate IPA
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
+        if: matrix.part == 'app' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build'))
         env:
           BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
         run: |
@@ -304,13 +301,40 @@ jobs:
           shasum -a 256 "$ipa"
       # The IPA itself, without a ZIP around it. The artifact takes its name from the file.
       - uses: actions/upload-artifact@v7
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
+        if: matrix.part == 'app' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build'))
         with:
           path: output/NewExplorer-v2.0.80-xcode27-*-unsigned.ipa
           archive: false
           if-no-files-found: error
+
+  # Puts the pictures of the three jobs together, with one overview for each of the four looks. A missing one makes the run red.
+  pictures:
+    needs: tests
+    if: always() && startsWith(github.ref, 'refs/heads/dev/build')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tour-part-*
+          path: screens
+          merge-multiple: true
+      - name: Put the pictures together
+        run: |
+          echo "SHORT_SHA=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          mkdir -p screens
+          for part in screens/list-*.txt; do if [ -f "$part" ]; then cat "$part" >> screens/list.txt; rm "$part"; fi; done
+          python3 -m venv "$RUNNER_TEMP/pictures"
+          "$RUNNER_TEMP/pictures/bin/pip" -q install pillow==11.3.0
+          "$RUNNER_TEMP/pictures/bin/python" Scripts/check_screen_tour.py screens --pack || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screens-${{ env.SHORT_SHA }}
+          path: screens
+          if-no-files-found: warn
+          overwrite: true
       - name: Check that no picture of a screen is missing
-        if: always() && startsWith(github.ref, 'refs/heads/dev/build') && env.SHORT_SHA != ''
         run: python3 Scripts/check_screen_tour.py screens
 
   # Build 64: nx-cad.exe, the STEP and IGES reader for the PC app's 3D view, built with Open CASCADE for Windows.

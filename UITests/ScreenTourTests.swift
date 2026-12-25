@@ -1,10 +1,10 @@
 import UIKit
 import XCTest
 
-/// The pictures of every screen: light and dark, portrait and landscape. A step of its own runs this class on an iPhone
-/// 17 Pro Max (.github/workflows/simulator.yml) and Scripts/check_screen_tour.py looks for missing pictures afterwards;
-/// it isn't part of the other tests. Every state is opened as a finger opens it. What the simulator can't reach comes
-/// from App/DebugScreens.swift, with the files of Scripts/make_screen_files.py.
+/// The pictures of every screen: light and dark, portrait and landscape. Three jobs of their own run this class on an iPhone
+/// 17 Pro Max, each a part of it (.github/workflows/simulator.yml). Scripts/check_screen_tour.py divides it, looks for missing
+/// pictures and makes the overviews; the class isn't part of the other tests. Every state is opened as a finger opens it.
+/// What the simulator can't reach comes from App/DebugScreens.swift, with the files of Scripts/make_screen_files.py.
 ///
 /// The text of a state's name is the name of its pictures, so each name stands here once and whole.
 final class ScreenTourTests: XCTestCase {
@@ -46,9 +46,9 @@ final class ScreenTourTests: XCTestCase {
         init(_ steps: @escaping () throws -> Void) { self.steps = steps }
     }
 
-    /// The other tests and the IPA need their part of the job's time too. After this the tour opens nothing more, so that
-    /// it ends by itself, with a list of what is missing.
-    private static let start = Date(), limit: TimeInterval = 150 * 60, states = 198
+    /// After this the tour opens nothing more, so that it ends by itself before the job's time is over, with a list of what
+    /// is missing.
+    private static let start = Date(), limit: TimeInterval = 150 * 60, states = Int(setting("NX_SCREEN_STATES") ?? "") ?? 198
     private static var shot = 0
     private static var spent: TimeInterval { Date().timeIntervalSince(start) }
     /// What the app was started with, while it still shows the state before.
@@ -62,8 +62,13 @@ final class ScreenTourTests: XCTestCase {
         Self.shot += 1
         guard Self.spent < Self.limit else { return note("open", name, "no time left") }
         defer { clearQuestion(name) }
-        // Apple's check runs on the dark picture too, when the tour has time to spare.
-        let early = Self.spent <= 0.7 * Self.limit * Double(Self.shot) / Double(Self.states)
+        let begun = Date()
+        var checking: TimeInterval = 0
+        reading = 0
+        // The pictures come first: Apple's check runs while the tour is in time, and on the dark picture too when it has
+        // time to spare. The list names the states without a check.
+        let share = Self.limit * Double(Self.shot) / Double(Self.states)
+        let early = Self.spent <= 0.7 * share, inTime = Self.spent <= 0.95 * share
         look(Self.looks[0])
         var opened = standing == screen && goOn(going, ready)
         standing = nil
@@ -72,14 +77,21 @@ final class ScreenTourTests: XCTestCase {
             opened = open(name, screen, ready, steps, attempt)
         }
         guard opened else { return }
+        let opening = Date().timeIntervalSince(begun)
         for one in Self.looks {
             look(one)
             if !wait(2, ready), !goOn(again, ready), !open(name, screen, ready, steps, 3) { continue }
             pause(0.4)
             save(name + "_" + one.name)
-            if one.direction == .portrait, one.appearance == .light || early { audit(name + "_" + one.name) }
+            guard one.direction == .portrait, one.appearance == .light ? inTime : early else { continue }
+            let from = Date()
+            audit(name + "_" + one.name)
+            checking += Date().timeIntervalSince(from)
         }
         standing = screen
+        if !inTime { note("audit", name, "no time left for it") }
+        note("time", name, String(format: "%.0f s to open, %.0f s for Apple's check (%.0f s to read what it found), %.0f s in all",
+                                  opening, checking, reading, Date().timeIntervalSince(begun)))
     }
 
     private func goOn(_ way: Go?, _ ready: () -> Bool) -> Bool {
@@ -107,12 +119,13 @@ final class ScreenTourTests: XCTestCase {
         let kinds: Set<XCUIElement.ElementType> = [.navigationBar, .alert, .staticText, .button, .textField]
         var words: [String] = []
         func look(at element: XCUIElementSnapshot) {
-            let label = element.label.isEmpty ? element.identifier : element.label
-            if kinds.contains(element.elementType), !label.isEmpty, page.frame.intersects(element.frame), words.last != label { words.append(label) }
+            let name = element.label.isEmpty || element.identifier.isEmpty ? element.label + element.identifier
+                : element.label.prefix(60) + " [" + element.identifier + "]"
+            if kinds.contains(element.elementType), !name.isEmpty, page.frame.intersects(element.frame), words.last != name { words.append(name) }
             element.children.forEach(look(at:))
         }
         look(at: page)
-        return ". It shows: " + String(words.reversed().map { $0.prefix(60) }.joined(separator: " / ").prefix(900))
+        return ". It shows: " + String(words.reversed().map { $0.prefix(90) }.joined(separator: " / ").prefix(1_500))
     }
 
     /// A question of iOS itself stays on the screen when the app is closed. It must not cover the next state as well.
@@ -194,9 +207,12 @@ final class ScreenTourTests: XCTestCase {
         try? (old + Data((line + "\n").utf8)).write(to: file)
     }
 
+    private var reading: TimeInterval = 0
     private func audit(_ state: String) {
         do {
             try app.performAccessibilityAudit(for: [.contrast, .textClipped]) { [weak self] issue in
+                let from = Date()
+                defer { self?.reading += Date().timeIntervalSince(from) }
                 var what = "no element"
                 if let element = try? issue.element?.snapshot() {
                     let frame = element.frame
@@ -230,6 +246,10 @@ final class ScreenTourTests: XCTestCase {
     }
     private func button(starting label: String) -> XCUIElement {
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", label)).firstMatch
+    }
+    /// By its words alone, for what iOS doesn't list as a button with the app's own name.
+    private func named(_ label: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).firstMatch
     }
     private func text(_ part: String) -> XCUIElement {
         app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", part)).firstMatch
@@ -502,7 +522,7 @@ final class ScreenTourTests: XCTestCase {
             try settings()
             scroll(times: 3)
         }
-        shoot("09-settings-test-running", "target", until: { [unowned self] in app.buttons["testing-bar-stop"].exists && app.navigationBars["Settings"].exists }) { [unowned self] in
+        shoot("09-settings-test-running", "target", until: { [unowned self] in named("Stop").exists && app.navigationBars["Settings"].exists }) { [unowned self] in
             try settings("testing-screen")
             try scroll(to: app.buttons["testing-start-benchmark"], "Start test")
             try tap(app.buttons["testing-start-benchmark"], "Start test")
@@ -599,8 +619,8 @@ final class ScreenTourTests: XCTestCase {
             pause(2)
             try pcConnection()
         }
-        let saved: () throws -> Void = { [unowned self] in try scroll(to: app.buttons["pc-trust-revoke"], "Revoke trust") }
-        shoot("13-pc-connected-saved", connected, until: { [unowned self] in app.buttons["pc-trust-revoke"].exists }, going: Go(saved)) { [unowned self] in
+        let saved: () throws -> Void = { [unowned self] in try scroll(to: named("Revoke trust"), "Revoke trust") }
+        shoot("13-pc-connected-saved", connected, until: { [unowned self] in named("Revoke trust").exists }, going: Go(saved)) { [unowned self] in
             pause(2)
             try pcConnection()
             try saved()
@@ -1306,8 +1326,8 @@ final class ScreenTourTests: XCTestCase {
         }
         shoot("35-revoke-trust", "left=Long names;servers", until: { [unowned self] in text("can no longer reach this iPhone").exists }) { [unowned self] in
             try pcConnection()
-            try scroll(to: app.buttons["pc-trust-revoke"], "Revoke trust")
-            try tap(app.buttons["pc-trust-revoke"], "Revoke trust")
+            try scroll(to: named("Revoke trust"), "Revoke trust")
+            try tap(named("Revoke trust"), "Revoke trust")
         }
     }
 
@@ -1400,41 +1420,6 @@ final class ScreenTourTests: XCTestCase {
             try settings()
             try scroll(to: item("choose-background-photo"), "Choose photo")
             try tap(item("choose-background-photo"), "Choose photo")
-        }
-    }
-
-    // MARK: One picture with all states for each look
-
-    func test99Overviews() {
-        guard let folder = Self.folder else { return }
-        note("time", "tour", "\(Int(Self.spent / 60)) minutes")
-        let names = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).sorted()
-        for one in Self.looks {
-            let files = names.filter { $0.hasSuffix("_" + one.name + ".jpg") }
-            guard !files.isEmpty else { continue }
-            let wide = one.direction != .portrait
-            let cell = wide ? CGSize(width: 478, height: 220) : CGSize(width: 220, height: 478)
-            let columns = wide ? 8 : 14, title: CGFloat = 26, gap: CGFloat = 10
-            let lines = (files.count + columns - 1) / columns
-            let size = CGSize(width: gap + CGFloat(columns) * (cell.width + gap), height: gap + CGFloat(lines) * (cell.height + title + gap))
-            let format = UIGraphicsImageRendererFormat()
-            format.scale = 1
-            format.opaque = true
-            let data = UIGraphicsImageRenderer(size: size, format: format).jpegData(withCompressionQuality: 0.75) { context in
-                UIColor(white: 0.5, alpha: 1).setFill()
-                context.fill(CGRect(origin: .zero, size: size))
-                for (index, file) in files.enumerated() {
-                    autoreleasepool {
-                        let x = gap + CGFloat(index % columns) * (cell.width + gap)
-                        let y = gap + CGFloat(index / columns) * (cell.height + title + gap)
-                        let label = file.replacingOccurrences(of: "_" + one.name + ".jpg", with: "")
-                        (label as NSString).draw(in: CGRect(x: x, y: y, width: cell.width, height: title), withAttributes: [
-                            .font: UIFont.systemFont(ofSize: 15, weight: .medium), .foregroundColor: UIColor.white])
-                        UIImage(contentsOfFile: folder.appendingPathComponent(file).path)?.draw(in: CGRect(x: x, y: y + title, width: cell.width, height: cell.height))
-                    }
-                }
-            }
-            keep(data, "overview_" + one.name + ".jpg")
         }
     }
 }
