@@ -109,29 +109,60 @@ struct AddressBar: View {
     let open: (Location) -> Void
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 3) {
-                    ForEach(crumbs) { crumb in
-                        if crumb.id > 0 { Text("/").foregroundStyle(Seaglass.faint) }
-                        if crumb.id == crumbs.count - 1 {
-                            Text(crumb.title).fontWeight(.semibold).lineLimit(1)
-                        } else if let target = crumb.target {
-                            Button(crumb.title) { open(target) }.lineLimit(1).buttonStyle(.borderless)
-                        } else {
-                            Text(crumb.title).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                    }
-                    Color.clear.frame(width: 1, height: 1).id("end")
+        Group {
+            if #available(iOS 27, *) {
+                ScrollView(.horizontal, showsIndicators: false) { path }
+                    .modifier(EndInView(path: crumbs.map(\.title)))
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) { path }
+                        .onAppear { proxy.scrollTo("end", anchor: .trailing) }
+                        .onChange(of: crumbs.map(\.title)) { _, _ in proxy.scrollTo("end", anchor: .trailing) }
                 }
             }
-            // The current folder, at the end, is what has to be seen. A path that fits stays at the left.
-            .defaultScrollAnchor(.trailing, for: .initialOffset)
-            .defaultScrollAnchor(.trailing, for: .sizeChanges)
-            .onAppear { proxy.scrollTo("end", anchor: .trailing) }
-            .onChange(of: crumbs.map(\.title)) { _, _ in proxy.scrollTo("end", anchor: .trailing) }
         }
         .font(.subheadline)
+    }
+
+    private var path: some View {
+        HStack(spacing: 3) {
+            ForEach(crumbs) { crumb in
+                if crumb.id > 0 { Text("/").foregroundStyle(Seaglass.faint) }
+                if crumb.id == crumbs.count - 1 {
+                    Text(crumb.title).fontWeight(.semibold).lineLimit(1)
+                } else if let target = crumb.target {
+                    Button(crumb.title) { open(target) }.lineLimit(1).buttonStyle(.borderless)
+                } else {
+                    Text(crumb.title).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            Color.clear.frame(width: 1, height: 1).id("end")
+        }
+    }
+}
+
+/// The current folder, at the end of the path, is what has to be seen. In the new design the bar often stood at the start of the
+/// path: it was told to scroll before the path and the bar had their new widths. So it goes to the end each time one of
+/// the two has changed. A path that fits stays at the left.
+@available(iOS 27, *)
+private struct EndInView: ViewModifier {
+    let path: [String]
+    @State private var position = ScrollPosition(edge: .trailing)
+
+    private struct Widths: Equatable {
+        let path: CGFloat, bar: CGFloat
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .scrollPosition($position)
+            .onScrollGeometryChange(for: Widths.self) { geometry in
+                Widths(path: geometry.contentSize.width, bar: geometry.containerSize.width)
+            } action: { _, now in
+                position.scrollTo(x: max(now.path - now.bar, 0))
+            }
+            // Another folder whose path is just as wide, after the path was moved with a finger.
+            .onChange(of: path) { _, _ in position.scrollTo(edge: .trailing) }
     }
 }
 

@@ -333,14 +333,16 @@ jobs:
           archive: false
           if-no-files-found: error
 
-  # On a dev/build branch: the pictures of every screen, once the tests are green. Three jobs side by side, because together they
-  # need longer than one job may take.
+  # On a dev/build branch: the pictures of every screen, once the tests are green. Three jobs, because together they need longer
+  # than one job may take. One after the other, because GitHub often has only one of these Macs, and a job that gets none
+  # within 15 minutes is cancelled.
   tour:
     name: pictures ${{ matrix.part }} of 3
     needs: tests
     if: startsWith(github.ref, 'refs/heads/dev/build')
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         part: ["1", "2", "3"]
     runs-on: xcode-27

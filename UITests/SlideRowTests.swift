@@ -1,7 +1,7 @@
 import XCTest
 
-/// Build 81: every row acts on its own file, both panes take taps after a fast double tap, and a list stands where it
-/// belongs, with real touches.
+/// Build 81: every row acts on its own file, both panes take taps after a fast double tap, a list stands where it
+/// belongs, and the open folder's name can be read in the address bar, with real touches.
 final class SlideRowTests: XCTestCase {
     /// Scripts/prepare_picker_test.sh puts alpha, bravo, charlie, delta and echo there.
     private let fixture = ".nx-slide-fixture"
@@ -157,7 +157,78 @@ final class SlideRowTests: XCTestCase {
         useTabs(false, in: app)
     }
 
+    /// The name of the open folder ends inside the address bar: after a tap on a folder, with a ticked file, after a turn and
+    /// back, and right after the start.
+    func testTheOpenFoldersNameEndsInsideTheAddressBar() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["FILES_FIXTURE"] == "1", "Requires the simulator fixture files")
+        continueAfterFailure = false
+        let app = XCUIApplication(), device = XCUIDevice.shared, folder = "folder-33"
+        device.orientation = .portrait
+        defer { device.orientation = .portrait }
+        app.launch()
+        useTabs(true, in: app)
+        openFixture(longFixture, shows: "folder-00", in: app)
+        nameEndsInTheBar(longFixture, "after a tap on a folder", in: app)
+        scrollDown(in: app) { self.row(folder, in: app).exists && self.row(folder, in: app).isHittable }
+        row(folder, in: app).tap()
+        XCTAssertTrue(row("in-00.txt", in: app).waitForExistence(timeout: 10), app.debugDescription)
+        nameEndsInTheBar(folder, "after a tap on a folder in it", in: app)
+
+        app.buttons["select-mode-A"].tap()
+        XCTAssertTrue(waitUntil { app.buttons["select-mode-A"].label == "Stop selecting in pane A" }, app.debugDescription)
+        row("in-00.txt", in: app).tap()
+        XCTAssertTrue(waitUntil { app.buttons["copy-A"].label == "Copy 1" }, app.debugDescription)
+        nameEndsInTheBar(folder, "with a ticked file", in: app)
+
+        // Side by side the panes and their bars are narrow.
+        useTabs(false, in: app)
+        nameEndsInTheBar(folder, "with both panes", in: app)
+        for (turn, wide) in [(UIDeviceOrientation.landscapeLeft, true), (.portrait, false)] {
+            device.orientation = turn
+            XCTAssertTrue(waitUntil(timeout: 15) { (app.frame.width > app.frame.height) == wide }, app.debugDescription)
+            nameEndsInTheBar(folder, wide ? "after a turn" : "after the turn back", in: app)
+        }
+        app.buttons["select-mode-A"].tap()
+        useTabs(true, in: app)
+
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(row("in-00.txt", in: app).waitForExistence(timeout: 20), app.debugDescription)
+        nameEndsInTheBar(folder, "after the start", in: app)
+        useTabs(false, in: app)
+    }
+
     // MARK: Steps
+
+    /// The path has a moment to move there, and then it has to stay.
+    private func nameEndsInTheBar(_ name: String, _ when: String, in app: XCUIApplication) {
+        step("The name “\(name)” " + when)
+        func inside() -> Bool {
+            guard let found = addressBar(with: name, in: app) else { return false }
+            return found.name.maxX <= found.bar.maxX + 1 && (found.name.minX >= found.bar.minX - 1 || found.name.width > found.bar.width)
+        }
+        XCTAssertTrue(waitUntil(timeout: 6, inside), "\(when): \(String(describing: addressBar(with: name, in: app))). " + app.debugDescription)
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertTrue(inside(), "\(when), a second later: \(String(describing: addressBar(with: name, in: app))). " + app.debugDescription)
+    }
+
+    /// The bar on the screen whose path ends with this name. Read in one go, so both frames are from the same moment.
+    private func addressBar(with name: String, in app: XCUIApplication) -> (bar: CGRect, name: CGRect)? {
+        guard let screen = try? app.snapshot() else { return nil }
+        var open: [any XCUIElementSnapshot] = [screen]
+        while let view = open.popLast() {
+            // The bar is one line high. The list of the files is a scroll view too.
+            if view.elementType == .scrollView, view.frame.height < 60, view.frame.width > 1, screen.frame.contains(view.frame) {
+                var parts: [any XCUIElementSnapshot] = [view]
+                while let part = parts.popLast() {
+                    if part.elementType == .staticText, part.label == name { return (view.frame, part.frame) }
+                    parts += part.children
+                }
+            }
+            open += view.children
+        }
+        return nil
+    }
 
     private func scrollDown(in app: XCUIApplication, until done: () -> Bool) {
         for _ in 0..<8 where !done() { app.swipeUp() }

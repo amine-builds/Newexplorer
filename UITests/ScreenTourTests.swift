@@ -1083,7 +1083,8 @@ final class ScreenTourTests: XCTestCase {
 
     func test26Documents() {
         let files = "tabs=0;left=Viewer/Documents;right=Questions", report = "Report about the workshop shelf and its brackets, second edition.pdf"
-        shoot("26-pdf-top", files, until: viewer, steps: open(report, 4))
+        // As much time as the document below: a page that came late wasn't in the picture.
+        shoot("26-pdf-top", files, until: viewer, steps: open(report, 12))
         let down: () throws -> Void = { [unowned self] in
             at(0.5, 0.7).press(forDuration: 0.05, thenDragTo: at(0.5, 0.45))
             pause(1)
@@ -1131,7 +1132,7 @@ final class ScreenTourTests: XCTestCase {
             try view(code)
             try toTheEnd()
         }
-        shoot("29-markdown-preview-top", files, until: viewer, steps: open(plan, 2.5))
+        shoot("29-markdown-preview-top", files, until: viewer, steps: open(plan, 12))
         shoot("29-markdown-preview-middle", files, until: viewer, going: Go { [unowned self] in scroll(times: 2) }) { [unowned self] in
             try view(plan, 2.5)
             scroll(times: 2)
