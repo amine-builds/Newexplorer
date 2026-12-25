@@ -454,8 +454,8 @@ enum TextSyntaxHighlighter {
             return rx.matches(in: text, options: [], range: full).map(\.range)
         }
 
-        let kwColor = UIColor.systemPurple
-        let numColor = UIColor.systemBlue
+        let kwColor = Seaglass.uiPurple
+        let numColor = Seaglass.uiBlue
         let strColor = Seaglass.uiOrange
         let cmtColor = Seaglass.uiGreen
         let keyColor = Seaglass.uiTeal
@@ -807,6 +807,7 @@ private struct CodeTextEditor: UIViewRepresentable {
 
         func makeSymbolBar(for view: LineNumberTextView) -> UIView {
             let bar = UIInputView(frame: CGRect(x: 0, y: 0, width: 320, height: 42), inputViewStyle: .keyboard)
+            bar.accentOnEveryButton()
             let scroll = UIScrollView()
             scroll.showsHorizontalScrollIndicator = false
             scroll.translatesAutoresizingMaskIntoConstraints = false

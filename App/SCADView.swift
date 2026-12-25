@@ -260,7 +260,7 @@ final class SCADViewController: UIViewController {
 
     @objc private func openConsole() {
         let lines = currentOutput?.console ?? []
-        let sheet = UIHostingController(rootView: SCADConsoleSheet(lines: lines))
+        let sheet = UIHostingController(rootView: SCADConsoleSheet(lines: lines).accentOnEveryPage())
         if let detents = sheet.sheetPresentationController {
             detents.detents = [.medium(), .large()]
             detents.prefersGrabberVisible = true
@@ -355,7 +355,7 @@ final class SCADViewController: UIViewController {
                 self?.applyParameters(newOverrides, saveToFile: saveToFile)
             }
         )
-        let host = UIHostingController(rootView: sheetView)
+        let host = UIHostingController(rootView: sheetView.accentOnEveryPage())
         if let sheet = host.sheetPresentationController {
             sheet.detents = [.medium(), .large()]
             sheet.prefersGrabberVisible = true

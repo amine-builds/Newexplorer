@@ -3,13 +3,14 @@ import UIKit
 import XCTest
 @testable import Newexplorer
 
-/// NX081-xcode27: red, orange, green and teal words can be read on a light and on a dark page.
+/// NX081-xcode27: coloured words can be read on a light and on a dark page.
 /// The measure is the one of the pictures: 4.5 to 1 for words, 3 to 1 for the grey ones.
 final class WordColorTests: XCTestCase {
     func testColouredWordsCanBeRead() {
         guard #available(iOS 27, *) else { return }
         for (style, page) in [(UIUserInterfaceStyle.light, UIColor.white), (.dark, UIColor(white: 0.15, alpha: 1))] {
-            for (name, color) in [("red", Seaglass.uiRed), ("orange", Seaglass.uiOrange), ("green", Seaglass.uiGreen), ("teal", Seaglass.uiTeal)] {
+            for (name, color) in [("red", Seaglass.uiRed), ("orange", Seaglass.uiOrange), ("green", Seaglass.uiGreen), ("teal", Seaglass.uiTeal),
+                                  ("purple", Seaglass.uiPurple), ("blue", Seaglass.uiBlue)] {
                 XCTAssertGreaterThanOrEqual(contrast(color, on: page, style), 4.5, "\(name), \(style == .light ? "light" : "dark")")
             }
         }

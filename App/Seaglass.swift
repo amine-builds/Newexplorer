@@ -55,7 +55,7 @@ enum Seaglass {
         return UIColor { traits in traits.userInterfaceStyle == .dark ? strong.resolvedColor(with: traits) : darkRed }
     }()
     private static let darkRed = UIColor(red: 0.80, green: 0.00, blue: 0.09, alpha: 1)
-    static let uiOrange = words(.systemOrange), uiGreen = words(.systemGreen), uiTeal = words(.systemTeal)
+    static let uiOrange = words(.systemOrange), uiGreen = words(.systemGreen), uiTeal = words(.systemTeal), uiPurple = words(.systemPurple)
     static let red = Color(uiColor: uiRed), orange = Color(uiColor: uiOrange), green = Color(uiColor: uiGreen), teal = Color(uiColor: uiTeal)
     /// Under white words: a filled button that deletes. The same red in both looks.
     static let redFill: Color = {
@@ -63,10 +63,11 @@ enum Seaglass {
         return .red
     }()
     /// Blue words and buttons on pages that had iOS's own blue: that one has 3.5 to 1 on a light page.
-    static let blue: Color = {
-        if #available(iOS 27, *) { return accent }
-        return .blue
+    static let uiBlue: UIColor = {
+        if #available(iOS 27, *) { return uiAccent }
+        return .systemBlue
     }()
+    static let blue = Color(uiColor: uiBlue)
     /// The grey second line inside a blue button. The plain `.secondary` makes it a pale blue there, 2.5 to 1.
     static var grey: AnyShapeStyle {
         if #available(iOS 27, *) { return AnyShapeStyle(Color.secondary) }
@@ -113,6 +114,13 @@ extension View {
     /// The app's blue for every page, also for those that open over the main screen.
     @ViewBuilder func accentOnEveryPage() -> some View {
         if #available(iOS 27, *) { tint(Seaglass.accent) } else { self }
+    }
+}
+
+extension UIView {
+    /// The app's blue for a page made with UIKit and for the buttons on it, as `accentOnEveryPage()` for the others.
+    func accentOnEveryButton() {
+        if #available(iOS 27, *) { tintColor = Seaglass.uiAccent }
     }
 }
 

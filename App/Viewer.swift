@@ -751,6 +751,7 @@ struct PagerView: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> UIPageViewController {
         let pager = UIPageViewController(transitionStyle: .scroll, navigationOrientation: .horizontal,
                                          options: [.interPageSpacing: 16])
+        pager.view.accentOnEveryButton()
         pager.dataSource = context.coordinator
         pager.delegate = context.coordinator
         pager.setViewControllers([context.coordinator.make(index, in: pager)], direction: .forward, animated: false)

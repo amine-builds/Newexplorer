@@ -890,7 +890,9 @@ private enum MeshFind: Sendable {
             self?.measuring = false
             self?.select(id)
         }
-        host.present(UINavigationController(rootViewController: list), animated: true)
+        let page = UINavigationController(rootViewController: list)
+        page.view.accentOnEveryButton()
+        host.present(page, animated: true)
     }
 }
 

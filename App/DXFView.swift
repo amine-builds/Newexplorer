@@ -198,7 +198,7 @@ final class DXFViewController: UIViewController, UIScrollViewDelegate {
                 self?.render()
             }
         )
-        let host = UIHostingController(rootView: sheetView)
+        let host = UIHostingController(rootView: sheetView.accentOnEveryPage())
         if let detents = host.sheetPresentationController {
             detents.detents = [.medium(), .large()]
             detents.prefersGrabberVisible = true
@@ -219,6 +219,7 @@ final class DXFViewController: UIViewController, UIScrollViewDelegate {
 
     private func updateToolButtons() {
         var rCfg = measuring ? UIButton.Configuration.filled() : UIButton.Configuration.gray()
+        if #available(iOS 27, *), measuring { rCfg.baseForegroundColor = Seaglass.uiOnAccent }
         rCfg.cornerStyle = .capsule
         rCfg.buttonSize = .small
         rCfg.image = UIImage(systemName: "ruler")
