@@ -23,7 +23,7 @@ from pathlib import Path
 LOOKS = ["light-portrait", "dark-portrait", "dark-landscape", "light-landscape"]
 APPLE = ["share-sheet", "files", "photo-picker"]
 # The last test of each part, by the number in its name. Each part takes about the same time.
-LAST = {1: 10, 2: 22, 3: 99}
+LAST = {1: 8, 2: 22, 3: 99}
 SOURCE = Path(__file__).resolve().parents[1] / "UITests/ScreenTourTests.swift"
 
 
