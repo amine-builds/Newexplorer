@@ -3393,11 +3393,14 @@ struct WebDAVConnectionSheet: View {
         authKind = item.authKind
         username = item.username
         displayName = item.displayName ?? ""
+        // Empty first: the password of the server before must not go to this one when its own isn't on the iPhone any more.
+        token = ""
+        password = ""
         if let stored = saved.savedAuth(for: item) {
             switch stored {
-            case .none: token = ""; password = ""
-            case let .token(t): token = t; password = ""
-            case let .basic(_, p): password = p; token = ""
+            case .none: break
+            case let .token(t): token = t
+            case let .basic(_, p): password = p
             }
         }
     }

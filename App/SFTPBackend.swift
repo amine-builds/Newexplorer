@@ -758,6 +758,10 @@ struct SFTPConnectionSheet: View {
             port = String(item.port)
             user = item.user
             authKind = item.authKind
+            // The password or key of the server before must not go to this one.
+            password = ""
+            privateKey = ""
+            passphrase = ""
             hostPublicKey = item.hostPublicKey
             error = "Enter the credentials for \(item.title)."
             return
