@@ -1164,7 +1164,7 @@ struct TextEditorSheet: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 4)
                         .background(caseSensitive ? Color.accentColor : Color.secondary.opacity(0.18), in: RoundedRectangle(cornerRadius: 6))
-                        .foregroundStyle(caseSensitive ? .white : .primary)
+                        .foregroundStyle(caseSensitive ? Seaglass.onTint : .primary)
                 }
                 .accessibilityLabel("Case sensitive")
                 Text(matches.isEmpty ? "0" : "\(matchIndex + 1)/\(matches.count)")

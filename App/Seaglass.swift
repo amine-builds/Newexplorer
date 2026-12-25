@@ -20,6 +20,11 @@ enum Seaglass {
         traits.userInterfaceStyle == .dark ? UIColor(white: 0.06, alpha: 1) : .white
     }
     static let onAccent = Color(uiColor: uiOnAccent)
+    /// The same where the words were white in both looks.
+    static let onTint: Color = {
+        if #available(iOS 27, *) { return onAccent }
+        return .white
+    }()
     /// The filled button of the pages made with UIKit. iOS's own blue has 3.5 to 1 under its white words.
     static func filled() -> UIButton.Configuration {
         var button = UIButton.Configuration.borderedProminent()
