@@ -236,7 +236,8 @@ final class SlideRowTests: XCTestCase {
                 if name.waitForExistence(timeout: 5) { name.tap(); return }
             }
             step("No sort menu, attempt \(attempt)")
-            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.06)).tap()
+            // The app's name in the top bar, which is no button and closes a menu on every iPhone.
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.09)).tap()
         }
         XCTFail("The sort menu never opened. " + app.debugDescription)
     }
@@ -248,7 +249,7 @@ final class SlideRowTests: XCTestCase {
             row(name, in: app).press(forDuration: 1.2)
             if info.waitForExistence(timeout: 5) { break }
             step("No menu, attempt \(attempt)")
-            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.06)).tap()
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.09)).tap()
         }
         info.firstMatch.tap()
         closeInfo(name, in: app)
