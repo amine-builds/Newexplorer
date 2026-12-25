@@ -628,13 +628,19 @@ final class TransferCenter: ObservableObject {
         }
     }
 
+    #if DEBUG
+    // Time to open a page before the question comes: UITests/QuestionTouchTests.swift.
+    private static func timeToOpenAPage() async {
+        if ProcessInfo.processInfo.environment["NX_SLOW_WORK"] != nil { try? await Task.sleep(nanoseconds: 8_000_000_000) }
+    }
+    #endif
+
     private func ask(_ name: String, place: String, more: Bool, companion: Bool) async -> ConflictChoice {
         // On a PC running NewExplorer, Replace all never answers a folder or a move within the PC, whichever
         // question it was chosen on: each of these is replaced only after its own Replace.
         if let always, !(always == .replace && (companion || replaceAllBaseline != nil)) { return always }
         #if DEBUG
-        // Time to open a page before the question comes: UITests/QuestionTouchTests.swift.
-        if ProcessInfo.processInfo.environment["NX_SLOW_WORK"] != nil { try? await Task.sleep(nanoseconds: 8_000_000_000) }
+        await Self.timeToOpenAPage()
         #endif
         if meter.isCancelled { return .stop }
         pendingBaseline = nil
@@ -650,6 +656,9 @@ final class TransferCenter: ObservableObject {
     private func askClash(_ question: ClashQuestion, place: String, more: Bool,
                           remaining: () -> [(Entry, Location)], destination: Location) async -> ConflictChoice {
         if let always, always != .replace { return always }
+        #if DEBUG
+        await Self.timeToOpenAPage()
+        #endif
         if meter.isCancelled { return .stop }
         pendingBaseline = nil
         if more && question.replaceUnavailable == nil {

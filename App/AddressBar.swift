@@ -150,7 +150,11 @@ private struct EndInView<Path: View>: UIViewRepresentable {
 
     func makeUIView(context: Context) -> PathScrollView { PathScrollView() }
     func updateUIView(_ view: PathScrollView, context: Context) {
-        view.show(AnyView(path.environment(\.self, context.environment)), names: names)
+        var environment = context.environment
+        // The value from the start says that nothing like VoiceOver runs, and nothing updates it here before another folder
+        // opens. The path then has no parts for VoiceOver.
+        environment.accessibilityEnabled = true
+        view.show(AnyView(path.environment(\.self, environment)), names: names)
     }
     /// As wide as it may be, and as high as the path.
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: PathScrollView, context: Context) -> CGSize? {
