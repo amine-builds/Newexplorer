@@ -610,6 +610,7 @@ struct ViewerView: View {
         .persistentSystemOverlays(chromeHidden ? .hidden : .automatic)
         .presentationBackground(.clear)
         .onAppear { withAnimation(Motion.spring(reduceMotion)) { shown = true } }
+        .modifier(AsksInViewer(transfers: transfers, chromeHidden: $chromeHidden))
         .onChange(of: model.index) { _, _ in problem = nil }
         .sheet(isPresented: $showingInfo) { InfoView(entry: entry, model: model) }
         .sheet(item: $editing) { TextEditorSheet(request: $0) }
@@ -679,6 +680,7 @@ struct ViewerView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
             .background(.bar)
+            .conflictQuestion(transfers, inViewer: true)
         }
     }
 
@@ -708,6 +710,18 @@ struct ViewerView: View {
             do { sharing = SharedFile(url: try await model.file(for: current)) }
             catch { problem = error.localizedDescription }
         }
+    }
+}
+
+// Build 81: while a viewer is open, its own bar asks "Name already exists" (ConflictQuestion), so that bar has to be there.
+private struct AsksInViewer: ViewModifier {
+    @ObservedObject var transfers: TransferCenter
+    @Binding var chromeHidden: Bool
+    func body(content: Content) -> some View {
+        content
+            .onAppear { transfers.viewers += 1 }
+            .onDisappear { transfers.viewers -= 1 }
+            .onChange(of: transfers.asking) { _, asking in if asking { chromeHidden = false } }
     }
 }
 
