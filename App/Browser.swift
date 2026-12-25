@@ -1384,9 +1384,11 @@ struct ExplorerView: View {
         }) { preview in
             ViewerView(request: preview.request, other: currentActivePane, transfers: transfers)
         }
+        .accentOnEveryPage()
         .alert("NewExplorer", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
             Button("OK") { notice = nil }
         } message: { Text(notice ?? "") }
+        .questionWords()
         .sheet(item: $diagnosticsFile) { file in ActivityView(items: [file.url]) }
         .sheet(item: $reportSession) { session in
             ReportView(session: session, otherPane: reportOtherPane ?? second, transfers: transfers) {
@@ -1584,11 +1586,9 @@ struct ExplorerView: View {
     }
 
     private func executeBatchRename(_ changes: [(entry: Entry, target: String)], in location: Location, pane: Pane?) {
-        guard !working, !changes.isEmpty else { return }
-        working = true
-        transferStatus = nil
-        Task {
-            defer { working = false }
+        guard !changes.isEmpty else { return }
+        inLine {
+            transferStatus = nil
             do {
                 let count = try await BatchRenameExecutor.execute(changes, at: location)
                 pane?.setSelecting(false)
@@ -1777,6 +1777,19 @@ struct ExplorerView: View {
             run(action, at: location)
         }
     }
+    /// Work on files that isn't a FileAction, after any action already running. A tap for it can come while the app works,
+    /// because a page or a question stays open then.
+    private func inLine(_ work: @escaping @MainActor () async -> Void) {
+        Task {
+            await actionLine.turn { working }
+            working = true
+            defer {
+                working = false
+                actionLine.wake()
+            }
+            await work()
+        }
+    }
     // Runs a file action at a fixed location, after any action already running, then reloads the panes showing it.
     private func run(_ action: FileAction, at location: Location, pending: PendingLocalAction? = nil, requireIdle: Bool = false, then finished: (@MainActor (Bool) async -> Void)? = nil) {
         let shelfID = shelf?.id
@@ -1862,19 +1875,16 @@ struct ExplorerView: View {
         offer.undo()
     }
     private func createAndEditTextFile(_ name: String, pane: Pane) {
-        guard !working else { return }
-        working = true
-        transferStatus = nil
         let location = pane.location
-        Task {
-            defer { working = false }
+        inLine {
+            transferStatus = nil
             do {
                 if case let .sftp(session, path) = location {
                     let normalized = try PlainTextFile.normalizedNewName(name)
                     try await FileActions.perform(.createFile(normalized), at: location)
                     await reloadPanes(showing: [location])
                     let entry = Entry(id: normalized, name: normalized, isFolder: false, bytes: 0, date: Date())
-                    working = false
+                    // The editor takes the next turn.
                     openRemoteSFTPTextEditor(entry, session: session, path: path, location: location)
                     return
                 }
@@ -1883,7 +1893,6 @@ struct ExplorerView: View {
                     try await FileActions.perform(.createFile(normalized), at: location)
                     await reloadPanes(showing: [location])
                     let entry = Entry(id: normalized, name: normalized, isFolder: false, bytes: 0, date: Date())
-                    working = false
                     openRemoteWebDAVTextEditor(entry, session: session, path: path, location: location)
                     return
                 }
@@ -1914,10 +1923,7 @@ struct ExplorerView: View {
         }
     }
     private func openRemoteWebDAVTextEditor(_ row: Entry, session: WebDAVSession, path: String, location: Location) {
-        guard !working else { return }
-        working = true
-        Task {
-            defer { working = false }
+        inLine {
             do {
                 let ws = try Files.workspace()
                 Files.protectWorkspace(ws)
@@ -1944,10 +1950,7 @@ struct ExplorerView: View {
         }
     }
     private func openRemoteSFTPTextEditor(_ row: Entry, session: SFTPSession, path: String, location: Location) {
-        guard !working else { return }
-        working = true
-        Task {
-            defer { working = false }
+        inLine {
             do {
                 let ws = try Files.workspace()
                 Files.protectWorkspace(ws)
@@ -2981,15 +2984,18 @@ struct PaneView: View {
             }
             shareTemporaries.removeAll()
         }) { ActivityView(items: $0.urls).presentationDetents([.medium, .large]) }
+        .accentOnEveryPage()
         .alert("Compress selected items", isPresented: $zipNaming) {
             TextField("ZIP name", text: $zipName)
             Button("Cancel", role: .cancel) { }
             Button("Create ZIP") { compress(selectedRows, zipName) }
                 .disabled(zipName.trimmingCharacters(in: .whitespaces).isEmpty)
         } message: { Text("One ZIP with the \(selectedRows.count) selected items is made in this folder.") }
+        .questionWords()
         .sheet(item: $renaming) { row in
             ItemRenameSheet(name: row.name) { action(.rename(row, $0)) }
         }
+        .accentOnEveryPage()
         .alert("New folder", isPresented: $naming) {
             TextField("Name", text: $newName)
             Button("Cancel", role: .cancel) { }
@@ -3006,9 +3012,11 @@ struct PaneView: View {
         } message: {
             Text("Adds .txt when no file extension is entered.")
         }
+        .questionWords()
         .onChange(of: places.revision) { _, _ in
             if currentPlace != nil { Task { await pane.reload() } }
         }
+        .accentOnEveryPage()
         .alert("Extract archive", isPresented: Binding(get: { decrypting != nil }, set: { if !$0 { decrypting = nil } }), presenting: decrypting) { row in
             SecureField("Password", text: $archivePassword)
             Button("Extract") { archive(row, true, archivePassword); archivePassword = "" }
@@ -3031,6 +3039,7 @@ struct PaneView: View {
         } message: {
             Text(pane.archivePasswordPrompt?.message ?? "Enter the password to open this archive.")
         }
+        .questionWords()
         // Each page gets its values by name: a value that is read only inside the page's closure can be the one from before the
         // tap when the page opens for the first time (Build 81: "WebDAV server" opened as "Add a PC").
         .sheet(isPresented: $connecting) { [prefill] in ConnectionView(prefill: prefill) { server in open(.share(server, "/")) } }

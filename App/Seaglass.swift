@@ -37,13 +37,14 @@ enum Seaglass {
     /// The pale blue button of the pages made with UIKit. In the dark look the app's blue has 3.4 to 1 on that ground, so there its words are white.
     static func pale() -> UIButton.Configuration {
         var button = UIButton.Configuration.tinted()
-        if #available(iOS 27, *) {
-            button.baseForegroundColor = UIColor { traits in
-                traits.userInterfaceStyle == .dark ? .white : uiAccent.resolvedColor(with: traits)
-            }
-        }
+        if #available(iOS 27, *) { button.baseForegroundColor = uiOnPale }
         return button
     }
+    /// White in the dark look, the app's blue in the light one.
+    private static let uiOnPale = UIColor { traits in
+        traits.userInterfaceStyle == .dark ? .white : uiAccent.resolvedColor(with: traits)
+    }
+    static let onPale = Color(uiColor: uiOnPale)
 
     // The "Plain light" background.
     static let canvas = Color(uiColor: UIColor { traits in
@@ -134,7 +135,14 @@ extension View {
     func onPaleWords() -> some View { modifier(OnPaleWords()) }
     /// For a page that opens at half height. It lies on iOS's glass, and in the dark look a bright model or list behind it
     /// made it so light that its words couldn't be read. There it gets the solid colour that iOS gives the same page at full height.
+    /// The viewer's pages also have it on their list, so that nothing of the page around the list lies over it.
     func solidInTheDark() -> some View { modifier(SolidInTheDark()) }
+    /// Directly behind a question of iOS (`.alert`, `.confirmationDialog`), with `accentOnEveryPage()` directly before it. iOS gives
+    /// the words on the question's buttons the colour around it. In the dark look the app's blue has 1.6 to 3.5 to 1 on
+    /// those buttons, so there they are white. What the question lies on keeps its blue.
+    @ViewBuilder func questionWords() -> some View {
+        if #available(iOS 27, *) { tint(Seaglass.onPale) } else { self }
+    }
     /// The app's blue for every page, also for those that open over the main screen.
     @ViewBuilder func accentOnEveryPage() -> some View {
         if #available(iOS 27, *) { tint(Seaglass.accent) } else { self }
@@ -202,9 +210,15 @@ private struct SolidInTheDark: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
 
     func body(content: Content) -> some View {
-        content.background {
-            if #available(iOS 27, *), colorScheme == .dark { Color(uiColor: .systemGroupedBackground).ignoresSafeArea() }
-        }
+        if #available(iOS 27, *) {
+            content
+                // On the viewer's pages, which UIKit opens, a list's own ground probably lay over this colour: they were #3B3B3D
+                // at half height, and Info and Connection #1C1C1E.
+                .scrollContentBackground(colorScheme == .dark ? .hidden : .automatic)
+                .background {
+                    if colorScheme == .dark { Color(uiColor: .systemGroupedBackground).ignoresSafeArea() }
+                }
+        } else { content }
     }
 }
 

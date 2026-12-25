@@ -586,9 +586,11 @@ struct ReportView: View {
                 }
             }
         }
+        .accentOnEveryPage()
         .alert("Storage review", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button("OK") { error = nil }
         } message: { Text(error ?? "") }
+        .questionWords()
         .fullScreenCover(item: $viewing, onDismiss: {
             if viewerOutcome?.downloaded == true || viewerOutcome?.modified == true {
                 refreshReport()

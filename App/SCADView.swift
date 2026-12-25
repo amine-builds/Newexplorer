@@ -218,7 +218,7 @@ final class SCADViewController: UIViewController {
         // can stand there: the tools, the globe and the bar for a cut. On its side there is only room beside the model's size.
         bannerUpright = [middle, banner.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -190)]
         bannerSideways = [banner.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
-                          banner.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 8),
+                          banner.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 3),
                           banner.trailingAnchor.constraint(lessThanOrEqualTo: view.centerXAnchor, constant: -150)]
         registerForTraitChanges([UITraitVerticalSizeClass.self]) { (self: Self, _: UITraitCollection) in self.placeBanner() }
     }
@@ -582,6 +582,7 @@ struct SCADConsoleSheet: View {
                     .listStyle(.plain)
                 }
             }
+            .solidInTheDark()
             .navigationTitle("Console (\(lines.count))")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -717,6 +718,7 @@ struct SCADParametersSheet: View {
                     }
                 }
             }
+            .solidInTheDark()
             .navigationTitle("Parameters")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -739,6 +741,7 @@ struct SCADParametersSheet: View {
                     .bold()
                 }
             }
+            .accentOnEveryPage()
             .alert("Save Preset", isPresented: $savingPreset) {
                 TextField("Preset name", text: $newPresetName)
                 Button("Save") { savePreset(named: newPresetName) }
@@ -750,6 +753,7 @@ struct SCADParametersSheet: View {
             .alert("Presets", isPresented: Binding(get: { presetError != nil }, set: { if !$0 { presetError = nil } })) {
                 Button("OK") { presetError = nil }
             } message: { Text(presetError ?? "") }
+            .questionWords()
             .task { loadPresetsFromDisk() }
         }
     }

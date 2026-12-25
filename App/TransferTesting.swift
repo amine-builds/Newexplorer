@@ -1062,10 +1062,12 @@ struct NXTestingView: View {
             }
             .disabled(model.running || model.target == nil)
             .accessibilityIdentifier("testing-start-benchmark")
+            .accentOnEveryPage()
             .confirmationDialog("This test copies \(NXBench.bytesText(spec.total)) and can take a long time.",
                                 isPresented: $confirmFull, titleVisibility: .visible) {
                 Button("Start the full test") { model.benchmark(benchEngine, spec: spec, profile: nil) }
             }
+            .questionWords()
             status(.benchmark)
         } header: {
             Text("Benchmarks")

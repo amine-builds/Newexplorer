@@ -3351,6 +3351,7 @@ struct WebDAVConnectionSheet: View {
             .sheet(isPresented: $scanning, onDismiss: connectScannedCode) {
                 CompanionQRScanSheet { code in scannedCode = code }
             }
+            .accentOnEveryPage()
             .alert(
                 pendingCert?.isMismatch == true ? "HTTPS certificate changed!" : "Trust self-signed HTTPS certificate?",
                 isPresented: Binding(get: { pendingCert != nil }, set: { if !$0 { pendingCert = nil } }),
@@ -3363,8 +3364,9 @@ struct WebDAVConnectionSheet: View {
                 }
                 Button("Cancel", role: .cancel) { pendingCert = nil }
             } message: { cert in
-                Text("\(cert.host):\(cert.port)\nSHA-256:\n\(cert.fingerprint)\n\nVerify this fingerprint on the server before sending credentials.")
+                Text("\(cert.host):\(String(cert.port))\nSHA-256:\n\(cert.fingerprint)\n\nVerify this fingerprint on the server before sending credentials.")
             }
+            .questionWords()
         }
     }
 

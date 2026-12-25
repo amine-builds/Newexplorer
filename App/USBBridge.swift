@@ -3965,6 +3965,29 @@ enum PCTrustCaption {
     }
 }
 
+/// A part of PC Connection with its heading. A plain list keeps the heading at the top while the rows scroll under it. In the
+/// new design it has no ground there, so "Your PCs" lay on the name of a PC. From iOS 27 on the heading scrolls along.
+private struct PCSection<Rows: View>: View {
+    let title: String
+    @ViewBuilder let rows: Rows
+
+    var body: some View {
+        if #available(iOS 27, *) {
+            Section {
+                Text(title)
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 10)
+                    .accessibilityAddTraits(.isHeader)
+                    .listRowSeparator(.hidden)
+                rows
+            }
+        } else {
+            Section(title) { rows }
+        }
+    }
+}
+
 struct USBModeSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -3990,7 +4013,7 @@ struct USBModeSheet: View {
             // Build 59: one full-height glass sheet; sections are split by lines, not grey cards.
             List {
                 Group {
-                Section("Status") {
+                PCSection(title: "Status") {
                     HStack(spacing: 12) {
                         Group {
                             if statusIcon.hasPrefix("conn-") {
@@ -4032,13 +4055,13 @@ struct USBModeSheet: View {
                 }
 
                 if bridge.pcTransfer != nil || !bridge.pcSaves.isEmpty {
-                    Section("PC transfer") {
+                    PCSection(title: "PC transfer") {
                         if let snapshot = bridge.pcTransfer { USBPCTransferBar(snapshot: snapshot) }
                         ForEach(bridge.pcSaves) { USBPCTransferBar(snapshot: $0.snapshot, save: $0) }
                     }
                 }
                 if bridge.isServing {
-                    Section("PIN for other PC apps") {
+                    PCSection(title: "PIN for other PC apps") {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Pairing PIN")
@@ -4083,7 +4106,7 @@ struct USBModeSheet: View {
                     }
                 }
                 if bridge.isRunning {
-                    Section("Browse the PC on this iPhone") {
+                    PCSection(title: "Browse the PC on this iPhone") {
                         if bridge.usbOutboundReady, let peer = bridge.connectedPeer {
                             HStack {
                                 Label("\(peer.pcName) ready over USB", systemImage: "laptopcomputer")
@@ -4150,13 +4173,9 @@ struct USBModeSheet: View {
                     }
                 }
 
-                Section {
-                    wifiLinkRows
-                } header: {
-                    Text("Your PCs")
-                }
+                PCSection(title: "Your PCs") { wifiLinkRows }
 
-                Section("iPhone Locations Shared with the PC") {
+                PCSection(title: "iPhone Locations Shared with the PC") {
                     Toggle("Photos & Albums", isOn: $settings.sharePhotos)
                     Toggle("App files", isOn: $settings.shareAppFiles)
                     Toggle("On My iPhone (granted folders)", isOn: $settings.shareOnMyIPhone)

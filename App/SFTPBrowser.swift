@@ -80,9 +80,11 @@ struct SFTPBrowser: View {
             .fileImporter(isPresented: $choosing, allowedContentTypes: [.item]) { result in
                 if let session { run { try await upload(try result.get(), to: session) } }
             }
+            .accentOnEveryPage()
             .alert("SFTP", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
                 Button("OK") { message = nil }
             } message: { Text(message ?? "") }
+            .questionWords()
             .onDisappear {
                 activeTask?.cancel()
                 activeTask = nil

@@ -719,6 +719,7 @@ struct SFTPConnectionSheet: View {
                     }
                 }
             }
+            .accentOnEveryPage()
             .alert(
                 challenge?.isMismatch == true ? "Host Key Changed!" : "Verify Server Fingerprint",
                 isPresented: Binding(get: { challenge != nil }, set: { if !$0 { challenge = nil } }),
@@ -741,11 +742,12 @@ struct SFTPConnectionSheet: View {
                 }
             } message: { info in
                 if info.isMismatch {
-                    Text("WARNING: The host key for \(info.host):\(info.port) does not match the saved key. No credentials were sent.\n\n\(info.algorithm)\n\(info.fingerprint)")
+                    Text("WARNING: The host key for \(info.host):\(String(info.port)) does not match the saved key. No credentials were sent.\n\n\(info.algorithm)\n\(info.fingerprint)")
                 } else {
-                    Text("No credentials have been sent yet. Confirm that this fingerprint matches \(info.host):\(info.port):\n\n\(info.algorithm)\n\(info.fingerprint)")
+                    Text("No credentials have been sent yet. Confirm that this fingerprint matches \(info.host):\(String(info.port)):\n\n\(info.algorithm)\n\(info.fingerprint)")
                 }
             }
+            .questionWords()
             .onDisappear { attempt?.cancel() }
         }
     }

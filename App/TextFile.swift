@@ -1102,6 +1102,7 @@ struct TextEditorSheet: View {
             }
         }
         .interactiveDismissDisabled(isDirty || saving)
+        .accentOnEveryPage()
         .alert("Go to line", isPresented: $showingGoToLine) {
             TextField("Line number (1–\(lineCount))", text: $goToLineInput)
                 .keyboardType(.numberPad)
@@ -1127,6 +1128,7 @@ struct TextEditorSheet: View {
             Text((conflict?.errorDescription ?? "")
                  + (request.remoteSaveCopy != nil ? " You can save your edits as a copy next to it." : ""))
         }
+        .questionWords()
         .onChange(of: findQuery) { _, _ in recomputeMatches(jumpToFirst: true) }
         .onChange(of: caseSensitive) { _, _ in recomputeMatches(jumpToFirst: true) }
         .onDisappear { statsTask?.cancel() }

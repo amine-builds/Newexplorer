@@ -12,11 +12,7 @@ final class QuestionTouchTests: XCTestCase {
         try openFixture()
         for (name, close) in [("Stop", { self.app.buttons["Stop"].tap() }), ("a tap beside", { self.besideTheQuestion.tap() })] {
             step(name)
-            row("note.txt", "A").swipeRight()
-            // The row's own button, not the pane's at the bottom.
-            let send = app.buttons.matching(NSPredicate(format: "label == %@ AND NOT identifier BEGINSWITH %@", "Send", "send-"))
-            XCTAssertTrue(waitUntil { send.allElementsBoundByIndex.contains { $0.isHittable } }, app.debugDescription)
-            send.allElementsBoundByIndex.first { $0.isHittable }?.tap()
+            send("note.txt")
             let question = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "already exists in")).firstMatch
             XCTAssertTrue(question.waitForExistence(timeout: 15), app.debugDescription)
             for choice in ["Replace", "Keep both", "Skip", "Stop"] {
@@ -60,6 +56,35 @@ final class QuestionTouchTests: XCTestCase {
         app.buttons["viewer-close"].tap()
         XCTAssertTrue(waitUntil { self.row("note.txt", "B").exists && self.row("note.txt", "B").isHittable }, app.debugDescription)
         XCTAssertEqual(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "item-B-")).count, 1, "nothing was added")
+    }
+
+    /// The question comes while Settings is open: Settings stays open, the copy waits, and the question comes when Settings
+    /// is closed.
+    func testTheQuestionWaitsUntilSettingsIsClosed() throws {
+        // The app then asks 8 seconds after Send, so there is time to open Settings.
+        app.launchEnvironment["NX_SLOW_WORK"] = "1"
+        try openFixture()
+        step("Send, then open Settings")
+        send("note.txt")
+        let gear = app.buttons["settings-button"]
+        XCTAssertTrue(waitUntil { gear.exists && gear.isHittable }, app.debugDescription)
+        gear.tap()
+        let done = app.buttons["settings-done"]
+        XCTAssertTrue(done.waitForExistence(timeout: 6), app.debugDescription)
+        let question = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "already exists in")).firstMatch
+        XCTAssertFalse(question.exists, "Settings was open before the question came. " + app.debugDescription)
+        step("Settings stays open")
+        RunLoop.current.run(until: Date().addingTimeInterval(11))
+        XCTAssertTrue(done.exists && done.isHittable, "Settings is still open. " + app.debugDescription)
+        XCTAssertFalse(question.exists, app.debugDescription)
+        step("The question comes")
+        done.tap()
+        XCTAssertTrue(question.waitForExistence(timeout: 10), "the copy waited. " + app.debugDescription)
+        for choice in ["Replace", "Keep both", "Skip", "Stop"] {
+            XCTAssertTrue(waitUntil { self.app.buttons[choice].exists && self.app.buttons[choice].isHittable }, "\(choice) can be tapped. " + app.debugDescription)
+        }
+        app.buttons["Skip"].tap()
+        XCTAssertTrue(waitUntil { !question.exists && !self.app.buttons["transfer-cancel"].exists }, "the copy has ended. " + app.debugDescription)
     }
 
     /// "Delete …?" is near the row that was swiped, and a tap beside it deletes nothing.
@@ -136,6 +161,15 @@ final class QuestionTouchTests: XCTestCase {
             row(name, pane).tap()
         }
         XCTAssertTrue(row("note.txt", pane).waitForExistence(timeout: 10), app.debugDescription)
+    }
+
+    /// Swipes the row in pane A and taps Send there.
+    private func send(_ name: String) {
+        row(name, "A").swipeRight()
+        // The row's own button, not the pane's at the bottom.
+        let send = app.buttons.matching(NSPredicate(format: "label == %@ AND NOT identifier BEGINSWITH %@", "Send", "send-"))
+        XCTAssertTrue(waitUntil { send.allElementsBoundByIndex.contains { $0.isHittable } }, app.debugDescription)
+        send.allElementsBoundByIndex.first { $0.isHittable }?.tap()
     }
 
     private func row(_ name: String, _ pane: String) -> XCUIElement { app.buttons["item-\(pane)-" + name] }

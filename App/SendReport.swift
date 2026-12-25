@@ -304,10 +304,12 @@ struct SendReportNotice: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+            .accentOnEveryPage()
             .alert("Send report", isPresented: Binding(get: { sender.notice != nil && here(sender.place) },
                                                        set: { if !$0 { sender.notice = nil } })) {
                 Button("OK", role: .cancel) {}
             } message: { Text(sender.notice ?? "") }
+            .questionWords()
     }
 }
 
@@ -321,6 +323,7 @@ struct SendReportQuestion: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+            .accentOnEveryPage()
             .confirmationDialog("No PC in reach", isPresented: Binding(get: { sender.offerLater && sender.place == place },
                                                                      set: { if !$0 { sender.offerLater = false } }),
                                 titleVisibility: .visible) {
@@ -330,5 +333,6 @@ struct SendReportQuestion: ViewModifier {
             } message: {
                 Text("Connect the PC by cable or Wi-Fi with NewExplorer Companion open, or share the report another way.")
             }
+            .questionWords()
     }
 }

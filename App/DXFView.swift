@@ -832,6 +832,7 @@ private struct DXFLayersSheet: View {
                     .buttonStyle(.plain)
                 }
             }
+            .solidInTheDark()
             .navigationTitle("Layers (\(layers.count))")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

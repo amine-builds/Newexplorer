@@ -109,9 +109,11 @@ struct SettingsView: View {
             .accessibilityIdentifier("settings-screen")
         }
         .modifier(BackgroundPhotoPicker(isPresented: $choosingBackground))
+        .accentOnEveryPage()
         .alert("Settings", isPresented: Binding(get: { testing.notice != nil }, set: { if !$0 { testing.notice = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(testing.notice ?? "") }
+        .questionWords()
         .interactiveDismissDisabled(testing.running)
     }
 }
