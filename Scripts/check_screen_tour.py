@@ -5,9 +5,10 @@
     python3 Scripts/check_screen_tour.py --part 1|2|3
     python3 Scripts/check_screen_tour.py --states 1|2|3
 
-With a folder: prints what is missing and what the tour noted, and ends with an error when a picture is missing or one of
-Apple's own pages didn't open and close. --pack first makes one overview for each look (it needs Pillow) and puts all
-pictures into FOLDER/zip, in files of about 4 MB, for whoever can't open hundreds of single files.
+With a folder: prints what is missing and what the tour noted, and ends with an error when a picture is missing, when a dark
+picture is as bright as its light one or when one of Apple's own pages didn't open and close. --pack first makes one overview
+for each look and puts all pictures into FOLDER/zip, in files of about 4 MB, for whoever can't open hundreds of single files.
+It needs Pillow.
 
 --part prints the tests of one of the three jobs that take the pictures, as options for xcodebuild; --states says how many
 states these tests open.
@@ -59,6 +60,23 @@ def overviews(folder):
         sheet.save(folder / ("overview_" + look + ".jpg"), quality=75)
 
 
+def bright(file):
+    from PIL import Image, ImageStat
+    return ImageStat.Stat(Image.open(file).convert("L").resize((80, 80))).mean[0]
+
+
+def not_dark(folder, states):
+    """The dark pictures that are as bright as their light ones. A page that is black in both, like the two of the camera,
+    can't get darker."""
+    found = []
+    for state in states:
+        for direction in ["portrait", "landscape"]:
+            light, dark = [folder / (state + "_" + look + "-" + direction + ".jpg") for look in ["light", "dark"]]
+            if light.is_file() and dark.is_file() and bright(light) > 60 and bright(dark) > bright(light) - 15:
+                found.append(state + "_dark-" + direction)
+    return found
+
+
 def pack(folder):
     (folder / "zip").mkdir(exist_ok=True)
     number, size = 0, float("inf")
@@ -82,6 +100,7 @@ def main():
         print(sum(len(names) for _, names in part(int(sys.argv[2]))))
         return
     folder = Path(sys.argv[1])
+    light = not_dark(folder, states)
     if "--pack" in sys.argv:
         overviews(folder)
         pack(folder)
@@ -96,8 +115,11 @@ def main():
         print("missing:", name)
     for page in pages:
         print("Apple's page didn't open and close:", page)
-    if missing or pages:
-        sys.exit("::error::%d pictures of the screens are missing, and %d of Apple's pages didn't open and close." % (len(missing), len(pages)))
+    for name in light:
+        print("as bright as its light picture:", name)
+    if missing or pages or light:
+        sys.exit("::error::%d pictures of the screens are missing, %d dark ones are as bright as their light ones, and %d of Apple's "
+                 "pages didn't open and close." % (len(missing), len(light), len(pages)))
 
 
 main()

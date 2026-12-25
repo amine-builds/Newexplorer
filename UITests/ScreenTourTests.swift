@@ -153,14 +153,33 @@ final class ScreenTourTests: XCTestCase {
 
     private func look(_ one: Look) {
         let device = XCUIDevice.shared
-        if device.appearance != one.appearance {
-            device.appearance = one.appearance
-            pause(0.8)
-        }
+        change(to: one.appearance)
         if device.orientation != one.direction {
             device.orientation = one.direction
             pause(1.4)
         }
+    }
+
+    /// What the simulator shows, "light" or "dark".
+    private static var appearance = "light"
+    /// Light or dark. On iOS 27.2 XCUIDevice.appearance changes nothing when xcodebuild runs the tests: every dark picture of
+    /// run 354 was a light one. So the Mac switches the simulator: the tour writes the word into a file and waits for the
+    /// answer in a second one. Without that folder XCUIDevice has to do.
+    private func change(to appearance: XCUIDevice.Appearance) {
+        guard let folder = Self.setting("NX_LOOK_DIR").map({ URL(fileURLWithPath: $0, isDirectory: true) }) else {
+            guard XCUIDevice.shared.appearance != appearance else { return }
+            XCUIDevice.shared.appearance = appearance
+            return pause(0.8)
+        }
+        let word = appearance == .dark ? "dark" : "light", answer = folder.appendingPathComponent("is")
+        guard Self.appearance != word else { return }
+        try? word.write(to: folder.appendingPathComponent("want"), atomically: true, encoding: .utf8)
+        if wait(20, { (try? String(contentsOf: answer, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) == word }) {
+            Self.appearance = word
+        } else {
+            note("look", word, "the Mac didn’t switch the simulator")
+        }
+        pause(0.8)
     }
 
     // MARK: Pictures and lists

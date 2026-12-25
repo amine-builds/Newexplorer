@@ -166,11 +166,26 @@ jobs:
           tests=$(python3 Scripts/check_screen_tour.py --part "$PART")
           states=$(python3 Scripts/check_screen_tour.py --states "$PART")
           echo "$states states: $tests"
+          # On iOS 27.2 the tests can't switch to dark themselves when xcodebuild runs them. So the tour writes "light" or "dark"
+          # into a file, this Mac switches the simulator and writes the word into a second file.
+          looks="$RUNNER_TEMP/nx-look"
+          mkdir -p "$looks"
+          xcrun simctl ui "$SIMULATOR_ID" appearance light
+          echo light > "$looks/is"
+          while sleep 0.2; do
+            want=$(cat "$looks/want" 2>/dev/null || true)
+            if [ -n "$want" ] && [ "$want" != "$(cat "$looks/is")" ]; then
+              if xcrun simctl ui "$SIMULATOR_ID" appearance "$want"; then echo "$want" > "$looks/is"; fi
+            fi
+          done &
+          switcher=$!
+          TEST_RUNNER_NX_LOOK_DIR="$looks" \
           TEST_RUNNER_NX_SCREENS_DIR="$PWD/screens" TEST_RUNNER_NX_SCREEN_FILES="$files" TEST_RUNNER_NX_SCREEN_STATES="$states" \
             xcodebuild -quiet test-without-building -derivedDataPath build/simulator -project Newexplorer.xcodeproj -scheme Newexplorer \
             -destination "platform=iOS Simulator,id=$SIMULATOR_ID" $tests \
             -resultBundlePath ScreenTour.xcresult -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO \
             || echo "::notice::The tour of the screens reported failures; the job for all pictures says which ones are missing."
+          kill "$switcher" || true
       - name: List what the tour noted
         if: always() && matrix.part != 'app'
         run: if [ -f screens/list.txt ]; then cat screens/list.txt; mv screens/list.txt "screens/list-$PART.txt"; fi
@@ -307,7 +322,8 @@ jobs:
           archive: false
           if-no-files-found: error
 
-  # Puts the pictures of the three jobs together, with one overview for each of the four looks. A missing one makes the run red.
+  # Puts the pictures of the three jobs together, with one overview for each of the four looks. A missing one makes the run red,
+  # and so does a dark one that is as bright as its light one.
   pictures:
     needs: tests
     if: always() && startsWith(github.ref, 'refs/heads/dev/build')
@@ -334,8 +350,8 @@ jobs:
           path: screens
           if-no-files-found: warn
           overwrite: true
-      - name: Check that no picture of a screen is missing
-        run: python3 Scripts/check_screen_tour.py screens
+      - name: Check that no picture of a screen is missing and that the dark ones are dark
+        run: '"$RUNNER_TEMP/pictures/bin/python" Scripts/check_screen_tour.py screens'
 
   # Build 64: nx-cad.exe, the STEP and IGES reader for the PC app's 3D view, built with Open CASCADE for Windows.
   # The first build of Open CASCADE takes about an hour; after that it comes from the cache.
