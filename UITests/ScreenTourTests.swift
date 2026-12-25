@@ -1004,8 +1004,13 @@ final class ScreenTourTests: XCTestCase {
             try type((right ? value : String(value.dropLast(2)) + "00") + "\n", into: item("info-verify-checksum-input"), "Verify checksum")
             scroll(times: 2)
         }
-        shoot("24-info-checksum-matches", files, until: { [unowned self] in item("info-verify-checksum-match").exists }) { try check(true) }
-        shoot("24-info-checksum-differs", files, until: { [unowned self] in item("info-verify-checksum-mismatch").exists }) { try check(false) }
+        // Turned to landscape, the page shows its top again. The answer has to be in the picture.
+        let answer: (String) -> () -> Bool = { [unowned self] name in
+            { [unowned self] in item(name).exists && app.frame.contains(item(name).frame) }
+        }
+        let down = Go { [unowned self] in scroll(times: 3) }
+        shoot("24-info-checksum-matches", files, until: answer("info-verify-checksum-match"), again: down) { try check(true) }
+        shoot("24-info-checksum-differs", files, until: answer("info-verify-checksum-mismatch"), again: down) { try check(false) }
     }
 
     // MARK: The viewer
@@ -1053,7 +1058,8 @@ final class ScreenTourTests: XCTestCase {
             try view(report, 4)
             try down()
         }
-        shoot("26-document", files, until: viewer, steps: open("Letter.docx", 4))
+        // The first document takes iOS longer: after 4 seconds the picture showed "Loading…".
+        shoot("26-document", files, until: viewer, steps: open("Letter.docx", 12))
         shoot("26-document-scrolled", files, until: viewer, going: Go(down)) { [unowned self] in
             try view("Letter.docx", 4)
             try down()

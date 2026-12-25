@@ -1088,7 +1088,10 @@ final class Model3DViewController: UIViewController {
     // Text as flat letter outlines, standing where the drawing puts it.
     private static func textNode(_ label: DXFLabel, offset: DXFVec, _ material: SCNMaterial) -> SCNNode? {
         guard let shape = DXFTextShape.local(label) else { return nil }
-        let geometry = SCNShape(path: UIBezierPath(cgPath: shape.path), extrusionDepth: 0)
+        // Some letters of iOS's font (a, e, 2) have outlines that cross themselves. SceneKit left those letters out.
+        var outline = shape.path
+        if #available(iOS 27, *) { outline = outline.normalized() }
+        let geometry = SCNShape(path: UIBezierPath(cgPath: outline), extrusionDepth: 0)
         geometry.materials = [material]
         let node = SCNNode(geometry: geometry)
         let x = label.xAxis * Double(shape.sx), y = label.yAxis * Double(shape.sy)
