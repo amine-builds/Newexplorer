@@ -535,6 +535,8 @@ final class GCodePreviewController: UIViewController, UIScrollViewDelegate {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        // After a turn the preview kept its old size and place: its frame, two views down, wasn't new yet.
+        if #available(iOS 27, *) { contentHost.layoutIfNeeded() }
         guard scroll.bounds.size != laidOutSize, scroll.bounds.width > 0, scroll.bounds.height > 0 else { return }
         laidOutSize = scroll.bounds.size
         scroll.zoomScale = 1

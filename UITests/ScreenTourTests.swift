@@ -48,7 +48,7 @@ final class ScreenTourTests: XCTestCase {
 
     /// After this the tour opens nothing more, so that it ends by itself before the job's time is over, with a list of what
     /// is missing.
-    private static let start = Date(), limit: TimeInterval = 150 * 60, states = Int(setting("NX_SCREEN_STATES") ?? "") ?? 198
+    private static let start = Date(), limit: TimeInterval = 150 * 60, states = Int(setting("NX_SCREEN_STATES") ?? "") ?? 200
     private static var shot = 0
     private static var spent: TimeInterval { Date().timeIntervalSince(start) }
     /// What the app was started with, while it still shows the state before.
@@ -78,11 +78,23 @@ final class ScreenTourTests: XCTestCase {
         }
         guard opened else { return }
         let opening = Date().timeIntervalSince(begun)
-        for one in Self.looks {
+        // A question or a menu keeps the colours it was opened with. So that its dark pictures show what a person sees who uses
+        // the dark look, it is opened anew after the change, upright, and both light pictures come first.
+        var light = 0.0
+        let anew = name.hasPrefix("35-") || name.hasPrefix("37-") || name == "24-info-copy-menu"
+        for one in anew ? [Self.looks[0], Self.looks[3], Self.looks[1], Self.looks[2]] : Self.looks {
             look(one)
-            if !wait(2, ready), !goOn(again, ready), !open(name, screen, ready, steps, 3) { continue }
+            if anew, one.name == Self.looks[1].name {
+                if !open(name, screen, ready, steps, 3), !open(name, screen, ready, steps, 4) { break }
+            } else if !wait(2, ready), !goOn(again, ready), !open(name, screen, ready, steps, 3) { continue }
             pause(0.4)
             save(name + "_" + one.name)
+            if one.name == Self.looks[0].name { light = brightness }
+            // On a busy Mac the screen can still show the light look, as 33-gcode-code did in run 356. The list is checked the same way.
+            for _ in 0..<3 where one.name == Self.looks[1].name && light > 60 && brightness > light - 15 {
+                pause(2)
+                save(name + "_" + one.name)
+            }
             guard one.direction == .portrait, one.appearance == .light ? inTime : early else { continue }
             let from = Date()
             audit(name + "_" + one.name)
@@ -184,10 +196,24 @@ final class ScreenTourTests: XCTestCase {
 
     // MARK: Pictures and lists
 
+    /// How bright the last picture is, from 0 to 255.
+    private var brightness = 0.0
+    private func measure(_ picture: UIImage) {
+        let side = 40
+        guard let image = picture.cgImage, let small = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side,
+                                                                 space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return }
+        small.interpolationQuality = .medium
+        small.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+        guard let data = small.data else { return }
+        let sum = UnsafeRawBufferPointer(start: data, count: side * side).reduce(0) { $0 + Int($1) }
+        brightness = Double(sum) / Double(side * side)
+    }
+
     /// The screen as a person sees it, upright, large enough for the smallest text.
     private func save(_ name: String) {
         autoreleasepool {
             let shot = XCUIScreen.main.screenshot().image
+            measure(shot)
             let sideways = XCUIDevice.shared.orientation.isLandscape && shot.size.width < shot.size.height
             let scale = 1_912 / max(shot.size.width, shot.size.height)
             let drawn = CGSize(width: (shot.size.width * scale).rounded(), height: (shot.size.height * scale).rounded())
@@ -359,6 +385,14 @@ final class ScreenTourTests: XCTestCase {
         { [unowned self] in app.alerts.matching(NSPredicate(format: "label CONTAINS %@", title)).firstMatch.exists }
     }
     private func keyboard() -> Bool { app.keyboards.firstMatch.exists }
+    /// iOS shows the keyboard with a message that has a field. Where it doesn't, or after a turn, a tap in the field does.
+    private func field() throws {
+        let first = app.alerts.firstMatch
+        guard first.waitForExistence(timeout: 6) else { throw NotThere(what: "the message") }
+        pause(0.8)
+        if !keyboard() { try tap(first.textFields.firstMatch.exists ? first.textFields.firstMatch : first.secureTextFields.firstMatch, "the field") }
+    }
+    private var turned: Go { Go { [unowned self] in try field() } }
 
     private static let long = "Drawing of the bracket for the workshop shelf, third version with rounded corners and longer slots (final)"
     private static let three = ["A.txt", "Annual overview of all measurements in the workshop including the corrections from the second half of the year.pdf",
@@ -942,7 +976,7 @@ final class ScreenTourTests: XCTestCase {
             try tap(button("Editor options"), "Editor options")
             try choose("Go to line…")
         }
-        shoot("36-go-to-line", files, until: { [unowned self] in alert("Go to line")() && keyboard() }, going: Go(line)) { [unowned self] in
+        shoot("36-go-to-line", files, until: { [unowned self] in alert("Go to line")() && keyboard() }, going: Go(line), again: turned) { [unowned self] in
             try edit(code)
             try line()
         }
@@ -1209,7 +1243,7 @@ final class ScreenTourTests: XCTestCase {
         shoot("32-scad-parameters-half", files, until: bar("Parameters"), steps: parameters)
         shoot("32-scad-parameters-full", files, until: bar("Parameters"), going: Go(up), steps: full)
         let preset: () throws -> Void = { [unowned self] in try choose("Save Current as Preset…") }
-        shoot("36-save-preset", files, until: { [unowned self] in alert("Save Preset")() && keyboard() }, going: Go(preset)) {
+        shoot("36-save-preset", files, until: { [unowned self] in alert("Save Preset")() && keyboard() }, going: Go(preset), again: turned) {
             try full()
             try preset()
         }
@@ -1223,6 +1257,21 @@ final class ScreenTourTests: XCTestCase {
             try tap(app.buttons["scad-export"], "Export")
             try choose("Export STL (.stl)")
             pause(4)
+        }
+        // The bar of this page takes room from the 3D view: with the iPhone on its side, the bars above the tools have to fit as well.
+        shoot("32-scad-measuring", files, until: { [unowned self] in app.buttons["cad-measure-done"].exists }) { [unowned self] in
+            try view(bracket, 3)
+            try tap(app.buttons["cad-measure"], "Measure")
+            at(0.4, 0.5).tap()
+            pause(0.8)
+            at(0.6, 0.55).tap()
+            pause(1)
+        }
+        shoot("32-scad-section", files, until: { [unowned self] in app.buttons["cad-measure"].exists }) { [unowned self] in
+            try view(bracket, 3)
+            try tap(app.buttons["cad-section"], "Section cut")
+            try choose("X Axis")
+            pause(1.2)
         }
         shoot("37-presets", "tabs=0;left=Read-only folder with a long name", until: alert("Presets")) { [unowned self] in
             try full()
@@ -1366,14 +1415,7 @@ final class ScreenTourTests: XCTestCase {
     func test36MessagesWithAField() {
         let files = "left=Questions;right=Long names"
         func ready(_ title: String) -> () -> Bool { { [unowned self] in alert(title)() && keyboard() } }
-        /// iOS shows the keyboard with the message; where it doesn't, a tap in the field does.
-        func field() throws {
-            let first = app.alerts.firstMatch
-            guard first.waitForExistence(timeout: 6) else { throw NotThere(what: "the message") }
-            pause(0.8)
-            if !keyboard() { try tap(first.textFields.firstMatch.exists ? first.textFields.firstMatch : first.secureTextFields.firstMatch, "the field") }
-        }
-        shoot("36-compress", files, until: ready("Compress selected items")) { [unowned self] in
+        shoot("36-compress", files, until: ready("Compress selected items"), again: turned) { [unowned self] in
             try tick(["Drawing.txt", Self.long + ".txt"])
             try options()
             try choose("Compress selected items…")
@@ -1393,9 +1435,9 @@ final class ScreenTourTests: XCTestCase {
                 try field()
             }
         }
-        shoot("36-new-folder", files, until: ready("New folder"), going: next(make("New folder")), steps: make("New folder"))
-        shoot("36-new-text-file", files, until: ready("New text file"), going: next(make("New text file")), steps: make("New text file"))
-        shoot("36-extract-archive", "tabs=0;" + files, until: ready("Extract archive")) { [unowned self] in
+        shoot("36-new-folder", files, until: ready("New folder"), going: next(make("New folder")), again: turned, steps: make("New folder"))
+        shoot("36-new-text-file", files, until: ready("New text file"), going: next(make("New text file")), again: turned, steps: make("New text file"))
+        shoot("36-extract-archive", "tabs=0;" + files, until: ready("Extract archive"), again: turned) { [unowned self] in
             try press(row("Packed drawings.zip"))
             try choose("Extract with password…")
             try field()
@@ -1404,7 +1446,7 @@ final class ScreenTourTests: XCTestCase {
             try tap(row("Locked drawings of the workshop.7z"), "Locked drawings of the workshop.7z")
             try field()
         }
-        shoot("36-archive-password", "tabs=0;" + files, until: ready("Archive password"), going: next(locked), steps: locked)
+        shoot("36-archive-password", "tabs=0;" + files, until: ready("Archive password"), going: next(locked), again: turned, steps: locked)
     }
 
     func test37Messages() {

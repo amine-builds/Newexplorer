@@ -124,6 +124,9 @@ private enum MeshFind: Sendable {
         button.configuration = style
     }
 
+    /// How far the measuring bar sits above the tools; the 3D view sets it when the iPhone is turned.
+    private(set) var measureBottom: NSLayoutConstraint?
+
     func install(after doubleTap: UITapGestureRecognizer) {
         guard let scene, let view = host?.view else { return }
         status.numberOfLines = 3
@@ -220,10 +223,12 @@ private enum MeshFind: Sendable {
             row.bottomAnchor.constraint(equalTo: measurePanel.contentView.bottomAnchor, constant: -8),
             row.leadingAnchor.constraint(equalTo: measurePanel.contentView.leadingAnchor, constant: 10),
             row.trailingAnchor.constraint(equalTo: measurePanel.contentView.trailingAnchor, constant: -10),
-            measurePanel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            // Clear of the globe, which reaches above the tool bar.
-            measurePanel.bottomAnchor.constraint(equalTo: toolbar.topAnchor, constant: -Self.aboveToolbar)
+            measurePanel.centerXAnchor.constraint(equalTo: view.centerXAnchor)
         ])
+        // Clear of the globe, which reaches above the tool bar.
+        let bottom = measurePanel.bottomAnchor.constraint(equalTo: toolbar.topAnchor, constant: -Self.aboveToolbar)
+        bottom.isActive = true
+        measureBottom = bottom
         let tap = UITapGestureRecognizer(target: self, action: #selector(pick(_:)))
         tap.require(toFail: doubleTap)
         scene.addGestureRecognizer(tap)

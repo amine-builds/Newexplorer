@@ -4,6 +4,7 @@
     python3 Scripts/check_screen_tour.py FOLDER [--pack]
     python3 Scripts/check_screen_tour.py --part 1|2|3
     python3 Scripts/check_screen_tour.py --states 1|2|3
+    python3 Scripts/check_screen_tour.py --again 1|2|3 FOLDER
 
 With a folder: prints what is missing and what the tour noted, and ends with an error when a picture is missing, when a dark
 picture is as bright as its light one or when one of Apple's own pages didn't open and close. --pack first makes one overview
@@ -11,7 +12,7 @@ for each look and puts all pictures into FOLDER/zip, in files of about 4 MB, for
 It needs Pillow.
 
 --part prints the tests of one of the three jobs that take the pictures, as options for xcodebuild; --states says how many
-states these tests open.
+states these tests open. --again prints only the tests of that part that left out a picture in the folder, for a second try.
 """
 import collections
 import re
@@ -95,6 +96,10 @@ def main():
     assert sum(len(names) for number in LAST for _, names in part(number)) == len(states), "A state is in no part"
     if sys.argv[1] == "--part":
         print(*["-only-testing:NewexplorerUITests/ScreenTourTests/" + name for name, _ in part(int(sys.argv[2]))])
+        return
+    if sys.argv[1] == "--again":
+        print(*["-only-testing:NewexplorerUITests/ScreenTourTests/" + name for name, names in part(int(sys.argv[2]))
+                if any(not (Path(sys.argv[3]) / (state + "_" + look + ".jpg")).is_file() for state in names for look in LOOKS)])
         return
     if sys.argv[1] == "--states":
         print(sum(len(names) for _, names in part(int(sys.argv[2]))))

@@ -183,7 +183,7 @@ final class SCADViewController: UIViewController {
         bannerLabel.textColor = .label
         bannerLabel.numberOfLines = 2
 
-        var shareCfg = UIButton.Configuration.tinted()
+        var shareCfg = Seaglass.pale()
         shareCfg.buttonSize = .mini
         shareCfg.cornerStyle = .capsule
         shareCfg.title = "Share"
@@ -206,11 +206,33 @@ final class SCADViewController: UIViewController {
             stack.leadingAnchor.constraint(equalTo: banner.contentView.leadingAnchor, constant: 12),
             stack.trailingAnchor.constraint(equalTo: banner.contentView.trailingAnchor, constant: -12),
 
-            banner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            banner.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
             banner.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
             banner.trailingAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16)
         ])
+        let middle = banner.centerXAnchor.constraint(equalTo: view.centerXAnchor)
+        guard #available(iOS 27, *) else {
+            NSLayoutConstraint.activate([middle, banner.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12)])
+            return
+        }
+        // The message stays until the next step, and it lay on the tools. On an upright iPhone it goes above everything that
+        // can stand there: the tools, the globe and the bar for a cut. On its side there is only room beside the model's size.
+        bannerUpright = [middle, banner.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -190)]
+        bannerSideways = [banner.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+                          banner.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 8),
+                          banner.trailingAnchor.constraint(lessThanOrEqualTo: view.centerXAnchor, constant: -150)]
+        registerForTraitChanges([UITraitVerticalSizeClass.self]) { (self: Self, _: UITraitCollection) in self.placeBanner() }
+    }
+
+    override func viewIsAppearing(_ animated: Bool) {
+        super.viewIsAppearing(animated)
+        if #available(iOS 27, *) { placeBanner() }
+    }
+
+    private var bannerUpright: [NSLayoutConstraint] = [], bannerSideways: [NSLayoutConstraint] = []
+    private func placeBanner() {
+        let sideways = traitCollection.verticalSizeClass == .compact
+        NSLayoutConstraint.deactivate(sideways ? bannerUpright : bannerSideways)
+        NSLayoutConstraint.activate(sideways ? bannerSideways : bannerUpright)
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -260,7 +282,7 @@ final class SCADViewController: UIViewController {
 
     @objc private func openConsole() {
         let lines = currentOutput?.console ?? []
-        let sheet = UIHostingController(rootView: SCADConsoleSheet(lines: lines).accentOnEveryPage())
+        let sheet = UIHostingController(rootView: SCADConsoleSheet(lines: lines).solidInTheDark().accentOnEveryPage())
         if let detents = sheet.sheetPresentationController {
             detents.detents = [.medium(), .large()]
             detents.prefersGrabberVisible = true
@@ -318,7 +340,7 @@ final class SCADViewController: UIViewController {
         label.textColor = .secondaryLabel
         label.font = .preferredFont(forTextStyle: .callout)
 
-        var btnCfg = UIButton.Configuration.tinted()
+        var btnCfg = Seaglass.pale()
         btnCfg.cornerStyle = .capsule
         btnCfg.title = "View OpenSCAD Code"
         let button = UIButton(configuration: btnCfg, primaryAction: UIAction { [weak self] _ in
@@ -355,7 +377,7 @@ final class SCADViewController: UIViewController {
                 self?.applyParameters(newOverrides, saveToFile: saveToFile)
             }
         )
-        let host = UIHostingController(rootView: sheetView.accentOnEveryPage())
+        let host = UIHostingController(rootView: sheetView.solidInTheDark().accentOnEveryPage())
         if let sheet = host.sheetPresentationController {
             sheet.detents = [.medium(), .large()]
             sheet.prefersGrabberVisible = true

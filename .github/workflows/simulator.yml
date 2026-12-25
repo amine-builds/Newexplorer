@@ -179,12 +179,21 @@ jobs:
             fi
           done &
           switcher=$!
-          TEST_RUNNER_NX_LOOK_DIR="$looks" \
-          TEST_RUNNER_NX_SCREENS_DIR="$PWD/screens" TEST_RUNNER_NX_SCREEN_FILES="$files" TEST_RUNNER_NX_SCREEN_STATES="$states" \
-            xcodebuild -quiet test-without-building -derivedDataPath build/simulator -project Newexplorer.xcodeproj -scheme Newexplorer \
-            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" $tests \
-            -resultBundlePath ScreenTour.xcresult -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO \
-            || echo "::notice::The tour of the screens reported failures; the job for all pictures says which ones are missing."
+          tour() {
+            TEST_RUNNER_NX_LOOK_DIR="$looks" \
+            TEST_RUNNER_NX_SCREENS_DIR="$PWD/screens" TEST_RUNNER_NX_SCREEN_FILES="$files" TEST_RUNNER_NX_SCREEN_STATES="$states" \
+              xcodebuild -quiet test-without-building -derivedDataPath build/simulator -project Newexplorer.xcodeproj -scheme Newexplorer \
+              -destination "platform=iOS Simulator,id=$SIMULATOR_ID" $2 \
+              -resultBundlePath "$1.xcresult" -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO \
+              || echo "::notice::The tour of the screens reported failures; the job for all pictures says which ones are missing."
+          }
+          tour ScreenTour "$tests"
+          # A test that broke off leaves out all of its screens after that one. It gets a second try while there is time.
+          tests=$(python3 Scripts/check_screen_tour.py --again "$PART" screens)
+          if [ -n "$tests" ] && [ "$SECONDS" -lt 7200 ]; then
+            echo "Once more: $tests"
+            tour ScreenTourAgain "$tests"
+          fi
           kill "$switcher" || true
       - name: List what the tour noted
         if: always() && matrix.part != 'app'

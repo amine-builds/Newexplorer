@@ -360,6 +360,7 @@ struct ConnectionDetailsSheet: View {
             }
         }
         .accessibilityIdentifier("connection-details")
+        .solidInTheDark()
         .presentationDetents([.medium, .large])
     }
 

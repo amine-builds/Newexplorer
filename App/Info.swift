@@ -112,6 +112,7 @@ struct InfoView: View {
                                             }
                                             .font(.caption.weight(.medium))
                                             .buttonStyle(.bordered)
+                                            .onPaleWords()
                                             .controlSize(.small)
                                             .accessibilityIdentifier("info-verify-checksum-paste")
                                         } else {
@@ -166,6 +167,7 @@ struct InfoView: View {
                 }
             }
         }
+        .solidInTheDark()
         .presentationDetents([.medium, .large])
         .task {
             do {

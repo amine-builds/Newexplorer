@@ -213,7 +213,7 @@ final class DXFViewController: UIViewController, UIScrollViewDelegate {
                 self?.render()
             }
         )
-        let host = UIHostingController(rootView: sheetView.accentOnEveryPage())
+        let host = UIHostingController(rootView: sheetView.solidInTheDark().accentOnEveryPage())
         if let detents = host.sheetPresentationController {
             detents.detents = [.medium(), .large()]
             detents.prefersGrabberVisible = true
@@ -240,7 +240,7 @@ final class DXFViewController: UIViewController, UIScrollViewDelegate {
         rCfg.image = UIImage(systemName: "ruler")
         rulerButton.configuration = rCfg
 
-        var lCfg = hiddenLayers.isEmpty ? UIButton.Configuration.gray() : UIButton.Configuration.tinted()
+        var lCfg = hiddenLayers.isEmpty ? UIButton.Configuration.gray() : Seaglass.pale()
         lCfg.cornerStyle = .capsule
         lCfg.buttonSize = .small
         lCfg.image = UIImage(systemName: "square.3.layers.3d")

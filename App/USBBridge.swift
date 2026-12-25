@@ -4060,12 +4060,14 @@ struct USBModeSheet: View {
                                 Label(copiedPin ? "Copied" : "Copy", systemImage: copiedPin ? "checkmark" : "doc.on.doc")
                             }
                             .buttonStyle(.bordered)
+                            .onPaleWords()
                             Button {
                                 bridge.regeneratePin()
                             } label: {
                                 Image(systemName: "arrow.clockwise")
                             }
                             .buttonStyle(.bordered)
+                            .onPaleWords()
                             .accessibilityLabel("Generate new PIN")
                         }
                         .padding(.vertical, 4)

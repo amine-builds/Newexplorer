@@ -34,6 +34,16 @@ enum Seaglass {
         }
         return button
     }
+    /// The pale blue button of the pages made with UIKit. In the dark look the app's blue has 3.4 to 1 on that ground, so there its words are white.
+    static func pale() -> UIButton.Configuration {
+        var button = UIButton.Configuration.tinted()
+        if #available(iOS 27, *) {
+            button.baseForegroundColor = UIColor { traits in
+                traits.userInterfaceStyle == .dark ? .white : uiAccent.resolvedColor(with: traits)
+            }
+        }
+        return button
+    }
 
     // The "Plain light" background.
     static let canvas = Color(uiColor: UIColor { traits in
@@ -116,6 +126,11 @@ extension View {
     func redWord() -> some View { modifier(RedWord()) }
     /// The words on a filled button in the app's blue: dark ones in the dark look, where that blue is a light one. While the button is off they are grey.
     func onAccentWords() -> some View { modifier(OnAccentWords()) }
+    /// The words on a pale blue button, as `Seaglass.pale()` for the pages made with UIKit.
+    func onPaleWords() -> some View { modifier(OnPaleWords()) }
+    /// For a page that opens at half height. It lies on iOS's glass, and in the dark look a bright model or list behind it
+    /// made it so light that its words couldn't be read. There it gets the solid colour that iOS gives the same page at full height.
+    func solidInTheDark() -> some View { modifier(SolidInTheDark()) }
     /// The app's blue for every page, also for those that open over the main screen.
     @ViewBuilder func accentOnEveryPage() -> some View {
         if #available(iOS 27, *) { tint(Seaglass.accent) } else { self }
@@ -144,6 +159,25 @@ private struct OnAccentWords: ViewModifier {
         if #available(iOS 27, *) {
             content.foregroundStyle(isEnabled ? AnyShapeStyle(Seaglass.onAccent) : AnyShapeStyle(Color.secondary))
         } else { content }
+    }
+}
+
+private struct OnPaleWords: ViewModifier {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        if #available(iOS 27, *), isEnabled, colorScheme == .dark { content.foregroundStyle(.white) } else { content }
+    }
+}
+
+private struct SolidInTheDark: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        content.background {
+            if #available(iOS 27, *), colorScheme == .dark { Color(uiColor: .systemGroupedBackground).ignoresSafeArea() }
+        }
     }
 }
 

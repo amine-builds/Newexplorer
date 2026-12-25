@@ -1186,10 +1186,12 @@ struct TextEditorSheet: View {
                     .accessibilityIdentifier("text-editor-replace-field")
                 Button("Replace") { replaceCurrent() }
                     .buttonStyle(.bordered)
+                    .onPaleWords()
                     .controlSize(.small)
                     .disabled(matches.isEmpty)
                 Button("All") { replaceAll() }
                     .buttonStyle(.bordered)
+                    .onPaleWords()
                     .controlSize(.small)
                     .disabled(matches.isEmpty)
             }
