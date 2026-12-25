@@ -224,8 +224,10 @@ jobs:
           xcrun xcresulttool get test-results summary --path SimulatorTests.xcresult | STATUS="$status" python3 -c '
           import json, os, sys
           result = json.load(sys.stdin)
-          # Timing-flaky on the GitHub Mac runner (Amine chose warnings, build 54).
+          # Timing-flaky on the GitHub Mac runner (Amine chose warnings, build 54). Build 81: the Files picker of the iOS 27.2
+          # simulator answers to no touch of a test, so its second test only warns too (Amine, 25 December 2026).
           reported = {"LocationChoiceTests/testPhotoFoldersAndSendToAppFiles()",
+                      "LocationChoiceTests/testSystemFilesPickerDeliversSingleFile()",
                       "LocationChoiceTests/testFolderPickerReturnsExternalDownloadsToPaneBAndReopensAfterRelaunch()"}
           failed = {f["testIdentifierString"] for f in result.get("testFailures", [])}
           for test in sorted(failed & reported):
