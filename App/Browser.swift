@@ -2990,13 +2990,15 @@ struct PaneView: View {
         } message: {
             Text(pane.archivePasswordPrompt?.message ?? "Enter the password to open this archive.")
         }
-        .sheet(isPresented: $connecting) { ConnectionView(prefill: prefill) { server in open(.share(server, "/")) } }
-        .sheet(isPresented: $connectingSFTP) {
+        // Each page gets its values by name: a value that is read only inside the page's closure can be the one from before the
+        // tap when the page opens for the first time (Build 81: "WebDAV server" opened as "Add a PC").
+        .sheet(isPresented: $connecting) { [prefill] in ConnectionView(prefill: prefill) { server in open(.share(server, "/")) } }
+        .sheet(isPresented: $connectingSFTP) { [sftpPrefill] in
             SFTPConnectionSheet(prefill: sftpPrefill) { session in
                 open(.sftp(session, session.homePath))
             }
         }
-        .sheet(isPresented: $connectingWebDAV) {
+        .sheet(isPresented: $connectingWebDAV) { [webdavPrefill, webdavPCMode] in
             WebDAVConnectionSheet(prefill: webdavPrefill, pcMode: webdavPCMode) { session in
                 open(.webdav(session, "/"))
             }
