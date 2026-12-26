@@ -425,6 +425,8 @@ final class SevenZipPasswordTests: XCTestCase {
         root.dismiss(animated: true)
         try await Self.until("the question is on the screen. Over the list: \(String(describing: root.presentedViewController))") { question() != nil }
         XCTAssertEqual(Set((question()?.actions ?? []).compactMap(\.title)), ["Open", "Cancel"])
+        // On an iPhone with saved passwords iOS's bubble with one of them lay over "Open" and got the first tap. A simulator has none.
+        XCTAssertEqual(question()?.textFields?.first?.textContentType, .oneTimeCode, "iOS offers no saved password here")
         XCTAssertEqual(pane.archiveQuestion?.id, first.id)
 
         // A new question takes the place of the one before it.

@@ -3026,7 +3026,8 @@ struct PaneView: View {
         }
         .accentOnEveryPage()
         .alert("Extract archive", isPresented: Binding(get: { decrypting != nil }, set: { if !$0 { decrypting = nil } }), presenting: decrypting) { row in
-            SecureField("Password", text: $archivePassword)
+            // No saved passwords, as in `archivePasswordQuestion`.
+            SecureField("Password", text: $archivePassword).textContentType(.oneTimeCode)
             Button("Extract") { archive(row, true, archivePassword); archivePassword = "" }
             Button("Cancel", role: .cancel) { archivePassword = "" }
         }

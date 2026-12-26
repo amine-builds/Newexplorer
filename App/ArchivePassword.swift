@@ -167,7 +167,8 @@ private struct ArchivePasswordQuestion: ViewModifier {
             .task(id: pane.archiveQuestion?.id) { await ask() }
             .onChange(of: hasPage) { _, opened in if opened { pane.dropOpening() } }
             .alert("Archive password", isPresented: isShown, presenting: shown) { question in
-                SecureField("Password", text: $password)
+                // Not a password of an account: iOS's bubble with a saved one lay over "Open" and got the tap.
+                SecureField("Password", text: $password).textContentType(.oneTimeCode)
                 Button("Open") {
                     let typed = password
                     password = ""
