@@ -2010,25 +2010,29 @@ struct ExplorerView: View {
         default: return nil
         }
     }
+    // Extract and Compress start after any file action already running, like every other work on files. A deletion that
+    // begins while a ZIP is made doesn't wait for it.
     private func archive(_ row: Entry, extract: Bool, pane: Pane, password: String = "") {
         let location = pane.location
         guard let spot = container(of: row, in: location) else { return }
         let (folder, keep) = spot
         let progress = Progress(totalUnitCount: 0)
-        bgOps.start(title: (extract ? "Extracting " : "Compressing ") + row.name, onCancel: { progress.cancel() }, reportsCommit: !extract, work: {
-            try await Task.detached {
-                try Task.checkCancellation()
-                try withExtendedLifetime(keep) {
-                    let item = folder.appendingPathComponent(row.name)
-                    if row.inCloud { try? Files.fm.startDownloadingUbiquitousItem(at: item) }
-                    if extract { try ArchiveTools.extract(item, password: password) } else { _ = try Files.zip(item, progress: progress) }
-                }
-            }.value
-        }, onSuccess: {
-            Task { await reloadPanes(showing: [location]) }
-        }, onFailure: { msg in
-            notice = msg
-        })
+        inLine {
+            bgOps.start(title: (extract ? "Extracting " : "Compressing ") + row.name, onCancel: { progress.cancel() }, reportsCommit: !extract, work: {
+                try await Task.detached {
+                    try Task.checkCancellation()
+                    try withExtendedLifetime(keep) {
+                        let item = folder.appendingPathComponent(row.name)
+                        if row.inCloud { try? Files.fm.startDownloadingUbiquitousItem(at: item) }
+                        if extract { try ArchiveTools.extract(item, password: password) } else { _ = try Files.zip(item, progress: progress) }
+                    }
+                }.value
+            }, onSuccess: {
+                Task { await reloadPanes(showing: [location]) }
+            }, onFailure: { msg in
+                notice = msg
+            })
+        }
     }
     private func compress(_ rows: [Entry], named name: String, pane: Pane) {
         guard let row = rows.first else { return }
@@ -2040,19 +2044,21 @@ struct ExplorerView: View {
         }
         let (folder, keep) = spot
         let progress = Progress(totalUnitCount: 0)
-        bgOps.start(title: "Compressing \(rows.count) \(rows.count == 1 ? "item" : "items")…", onCancel: { progress.cancel() }, reportsCommit: true, work: {
-            try await Task.detached {
-                try Task.checkCancellation()
-                try withExtendedLifetime(keep) {
-                    _ = try Files.zip(rows.map { folder.appendingPathComponent($0.name) }, named: name, in: folder, progress: progress)
-                }
-            }.value
-        }, onSuccess: {
-            pane.setSelecting(false)
-            Task { await reloadPanes(showing: [location]) }
-        }, onFailure: { msg in
-            notice = msg
-        })
+        inLine {
+            bgOps.start(title: "Compressing \(rows.count) \(rows.count == 1 ? "item" : "items")…", onCancel: { progress.cancel() }, reportsCommit: true, work: {
+                try await Task.detached {
+                    try Task.checkCancellation()
+                    try withExtendedLifetime(keep) {
+                        _ = try Files.zip(rows.map { folder.appendingPathComponent($0.name) }, named: name, in: folder, progress: progress)
+                    }
+                }.value
+            }, onSuccess: {
+                pane.setSelecting(false)
+                Task { await reloadPanes(showing: [location]) }
+            }, onFailure: { msg in
+                notice = msg
+            })
+        }
     }
     private func exportSCAD(_ row: Entry, format: SCADExportFormat, pane: Pane) {
         let location = pane.location

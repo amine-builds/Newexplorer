@@ -34,7 +34,24 @@ enum DebugScreens {
 
     // MARK: Before the first view
 
+    /// The files that a screen test brings along: NX_FILES = {"name": "its bytes in base64", …}. They come into the hidden folder
+    /// ".nx-made" in App files, which is empty at every such launch. A name with "/" at its end is a folder.
+    private static func makeFiles() {
+        guard let words = ProcessInfo.processInfo.environment["NX_FILES"],
+              let files = try? JSONDecoder().decode([String: String].self, from: Data(words.utf8)) else { return }
+        let fm = FileManager.default, folder = Location.documents.appendingPathComponent(".nx-made")
+        try? fm.removeItem(at: folder)
+        try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        for (name, bytes) in files {
+            let file = folder.appendingPathComponent(name)
+            if name.hasSuffix("/") { try? fm.createDirectory(at: file, withIntermediateDirectories: true); continue }
+            try? fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? Data(base64Encoded: bytes)?.write(to: file)
+        }
+    }
+
     static func prepare() {
+        makeFiles()
         guard on else { return }
         NSLog("%@", marker)
         let fm = FileManager.default
