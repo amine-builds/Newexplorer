@@ -13,7 +13,7 @@ Development build. The Windows Companion is the one of 2.0.80 with a new number.
 - **7z files with a password** open like every other archive. If the file names are locked, the question comes over the folder, and after Cancel you are where you were. If only the files are locked, the list opens, and the first tap, **Copy**, **Send**, **Share** or **Compare with** asks. One right password is enough for the whole archive while it is open, and a wrong one starts nothing. It also works for a 7z that another app hands over. The password stays in memory and is never saved.
 - The questions for an archive's password no longer offer your saved passwords. iOS's bubble with them could lie over **Open**.
 - Pictures in a locked 7z show their previews only after the password, and these previews are no longer saved on the iPhone. The previews saved by earlier builds are deleted once and come back by themselves, except those of locked pictures.
-- A tap on a saved server or on one found on the Wi-Fi never leaves the password, token or key of another server in the form.
+- A tap on a saved server, or on one found on the Wi-Fi with another address than the one in the form, empties the password, token or key that was there. An address that you change by hand keeps them, as before.
 - The pairing token of a PC no longer goes over the Wi-Fi without encryption. Up to 2.0.80 it did once when you added a PC that was found on the Wi-Fi, or typed its address without https://. Now it waits for the HTTPS connection.
 - **Trust** in the question about a changed SFTP key, and **Trust and connect** in the one about a server's certificate, go on with the server that the question is about. A new SFTP key is saved once the connection stands.
 - After a wrong SFTP password or a refused SSH key the app says so. It no longer says **Host Key Changed!** when the server's key is still the saved one.
@@ -22,6 +22,7 @@ Development build. The Windows Companion is the one of 2.0.80 with a new number.
 - iOS asks about notifications only after you have answered the app's own question.
 - Large folders open much faster, start at the right place, and **Refresh** keeps the place. Going back in the grid shows the folder you come from.
 - The files of a pane move along when you switch between tabs and two panes.
+- When you drag files to the other pane and open another folder in their own pane in the meantime, nothing is copied. Up to 2.0.80 a file with the same name in that folder could be copied instead.
 - Open pages, such as Info, can be used and closed while files are being deleted.
 - File actions start in the order you gave them. New text file, batch rename, **Create ZIP** and **Extract** wait until a deletion has ended.
 - On iOS 27, colored words can be read in the light and the dark look, also **Delete** and the other red words on iOS's questions. Buttons in Settings, Logs and Testing that are off are grey. The address bar shows the open folder's name, and nothing lies on each other in the drawing and 3D viewers.
