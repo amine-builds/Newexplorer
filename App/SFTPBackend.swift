@@ -297,7 +297,8 @@ final class SFTPSession: @unchecked Sendable {
                 reconnect: .never
             )
         } catch {
-            if let observed = verifier.observedKey {
+            // Only another key is a question about the key. After the expected one the server has refused the login, or the line broke.
+            if let observed = verifier.observedKey, observed != expected {
                 let openSSH = String(openSSHPublicKey: observed)
                 throw SFTPHostKeyChallenge(
                     host: cleanHost,
@@ -308,7 +309,16 @@ final class SFTPSession: @unchecked Sendable {
                     isMismatch: expected != nil
                 )
             }
-            throw error
+            switch error {
+            case SSHClientError.allAuthenticationOptionsFailed:
+                throw ExplorerError("Authentication failed. Check your username and \(auth.kind == .password ? "password" : "SSH key").")
+            case SSHClientError.unsupportedPasswordAuthentication:
+                throw ExplorerError("This server doesn’t accept passwords. Use an SSH key.")
+            case SSHClientError.unsupportedPrivateKeyAuthentication:
+                throw ExplorerError("This server doesn’t accept SSH keys. Use a password.")
+            default:
+                throw error
+            }
         }
 
         do {

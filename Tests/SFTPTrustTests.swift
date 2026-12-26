@@ -120,6 +120,21 @@ final class SFTPTrustTests: XCTestCase {
         connector.trust(try XCTUnwrap(connector.question)) { self.session = $0 }
         try await wait("the try has ended") { !self.connector.busy }
         XCTAssertNil(session)
+        XCTAssertNil(connector.question, "the new key was right, only the password wasn't")
+        XCTAssertEqual(store.all, [server])
+    }
+
+    /// The server has the saved key and only the password is wrong. That is no changed key: nothing asks to replace it, and the page
+    /// says what is wrong.
+    func testAWrongPasswordIsNotAChangedKey() async throws {
+        let server = SavedSFTPServer(host: "127.0.0.1", port: port, user: "fixture", authKind: .password, hostPublicKey: key,
+                                     fingerprint: SFTPKeyTools.fingerprint(for: key), displayName: "Saved one")
+        store.remember(server, secret: "wrong")
+        XCTAssertTrue(connector.open(server) { self.session = $0 })
+        try await wait("the try has ended") { !self.connector.busy }
+        XCTAssertNil(connector.question)
+        XCTAssertEqual(connector.error, "Authentication failed. Check your username and password.")
+        XCTAssertNil(session)
         XCTAssertEqual(store.all, [server])
     }
 
