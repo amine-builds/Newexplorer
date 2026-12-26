@@ -2807,41 +2807,46 @@ struct PaneView: View {
             if pane.busy { Spacer(); ProgressView(); Spacer() }
             else if let message = pane.message {
                 List {
-                    Text(message).font(.callout)
-                    if photoLocation && PHPhotoLibrary.authorizationStatus(for: .readWrite) == .denied {
-                        settingsButton
-                    }
-                    if case let .archive(ref, _) = pane.location, ref.isSevenZip {
-                        Button("Enter archive password…") { pane.askForPassword(of: ref, message: message) }
-                    }
-                    Button("Try again") { Task { await pane.refresh() } }
-                    if let place = currentPlace {
-                        Button("Open the top of \(place.title) again") { choose(.placeRoot(place)) }
-                    } else if archiveLocation, let parent = pane.location.parent {
-                        Button("Go back") { open(parent) }
-                    } else if !photoLocation {
-                        Button("Choose a folder again") { choose(.folder) }
-                        Button("Browse Files locations") { choose(.files) }
-                    }
-                }.listStyle(.plain)
+                    Group {
+                        Text(message).font(.callout)
+                        if photoLocation && PHPhotoLibrary.authorizationStatus(for: .readWrite) == .denied {
+                            settingsButton
+                        }
+                        if case let .archive(ref, _) = pane.location, ref.isSevenZip {
+                            Button("Enter archive password…") { pane.askForPassword(of: ref, message: message) }
+                        }
+                        Button("Try again") { Task { await pane.refresh() } }
+                        if let place = currentPlace {
+                            Button("Open the top of \(place.title) again") { choose(.placeRoot(place)) }
+                        } else if archiveLocation, let parent = pane.location.parent {
+                            Button("Go back") { open(parent) }
+                        } else if !photoLocation {
+                            Button("Choose a folder again") { choose(.folder) }
+                            Button("Browse Files locations") { choose(.files) }
+                        }
+                    }.listRowBackground(Color.clear)
+                }.listStyle(.plain).scrollContentBackground(.hidden)
             } else {
                 ScrollViewReader { proxy in
                     List {
-                        if let warning = pane.bookmarkWarning { Text(warning).font(.footnote) }
-                        if let info = pane.info { Text(info).font(.footnote) }
-                        if let place = currentPlace, pane.found == nil { placeHeader(place) }
-                        if pane.searching {
-                            HStack {
-                                Text(pane.contentSearch ? "Searching files, contents and pictures…" : "Searching subfolders…")
-                                Spacer()
-                                ProgressView()
-                            }.font(.footnote).foregroundStyle(.secondary)
-                        } else if let found = pane.found, !found.isEmpty {
-                            Text(found.count >= DeepSearch.limit ? "Showing the first \(DeepSearch.limit) matches in this folder and its subfolders."
-                                                                 : "\(found.count) \(found.count == 1 ? "match" : "matches") in this folder and its subfolders.")
-                                .font(.footnote).foregroundStyle(.secondary)
-                        }
-                        if pane.listed.isEmpty && !pane.searching { emptyRows }
+                        // What isn't a file lies on the glass too, like the files.
+                        Group {
+                            if let warning = pane.bookmarkWarning { Text(warning).font(.footnote) }
+                            if let info = pane.info { Text(info).font(.footnote) }
+                            if let place = currentPlace, pane.found == nil { placeHeader(place) }
+                            if pane.searching {
+                                HStack {
+                                    Text(pane.contentSearch ? "Searching files, contents and pictures…" : "Searching subfolders…")
+                                    Spacer()
+                                    ProgressView()
+                                }.font(.footnote).foregroundStyle(.secondary)
+                            } else if let found = pane.found, !found.isEmpty {
+                                Text(found.count >= DeepSearch.limit ? "Showing the first \(DeepSearch.limit) matches in this folder and its subfolders."
+                                                                     : "\(found.count) \(found.count == 1 ? "match" : "matches") in this folder and its subfolders.")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+                            if pane.listed.isEmpty && !pane.searching { emptyRows }
+                        }.listRowBackground(Color.clear)
                         if grid {
                             // Grid view: rows of cells, so the list still loads only what's in view.
                             ForEach(gridChunks) { chunk in
@@ -2858,24 +2863,26 @@ struct PaneView: View {
                         } else {
                             ForEach(pane.listed) { row in rowView(row) }
                         }
-                        if case .photos(.some) = pane.location, !pane.photosComplete {
-                            if pane.query.isEmpty {
-                                Button { Task { await pane.loadMorePhotos() } } label: {
-                                    HStack {
-                                        Text("Show more photos")
-                                        if pane.loadingMore { Spacer(); ProgressView() }
-                                    }
-                                }.disabled(pane.loadingMore).accessibilityIdentifier("show-more-" + label)
-                            } else {
-                                // A search covers the whole folder, so the rest of it is loaded first.
-                                Button { Task { await pane.loadAllPhotos() } } label: {
-                                    HStack {
-                                        Text(pane.loadingMore ? "Searching all photos…" : "Search all photos")
-                                        if pane.loadingMore { Spacer(); ProgressView() }
-                                    }
-                                }.disabled(pane.loadingMore).accessibilityIdentifier("search-all-" + label)
+                        Group {
+                            if case .photos(.some) = pane.location, !pane.photosComplete {
+                                if pane.query.isEmpty {
+                                    Button { Task { await pane.loadMorePhotos() } } label: {
+                                        HStack {
+                                            Text("Show more photos")
+                                            if pane.loadingMore { Spacer(); ProgressView() }
+                                        }
+                                    }.disabled(pane.loadingMore).accessibilityIdentifier("show-more-" + label)
+                                } else {
+                                    // A search covers the whole folder, so the rest of it is loaded first.
+                                    Button { Task { await pane.loadAllPhotos() } } label: {
+                                        HStack {
+                                            Text(pane.loadingMore ? "Searching all photos…" : "Search all photos")
+                                            if pane.loadingMore { Spacer(); ProgressView() }
+                                        }
+                                    }.disabled(pane.loadingMore).accessibilityIdentifier("search-all-" + label)
+                                }
                             }
-                        }
+                        }.listRowBackground(Color.clear)
                     }
                     .listStyle(.plain)
                     .scrollContentBackground(.hidden)
