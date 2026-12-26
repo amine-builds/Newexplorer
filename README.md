@@ -39,11 +39,11 @@
 
 ## Screenshots
 
-| iPhone · Files and Photos | Windows Companion · This PC |
+| iPhone · Two panes | Windows Companion · This PC |
 | :---: | :---: |
-| <img src="docs/media/iphone.webp" alt="Two iPhone panes with Files locations and photo albums" width="185"> | <img src="docs/media/thispc.webp" alt="Two folders open in the Windows desktop app" width="575"> |
+| <img src="docs/media/iphone.webp" alt="Two iPhone panes with a folder and its pictures" width="185"> | <img src="docs/media/thispc.webp" alt="Two folders open in the Windows desktop app" width="575"> |
 
-[More screenshots](https://amine-builds.github.io/Newexplorer/#screenshots) · Windows pictures are from the installed 2.0.71 app with demo data; the iPhone picture is from an earlier build.
+[More screenshots](https://amine-builds.github.io/Newexplorer/#screenshots) · The pictures show demo files. The iPhone pictures are from the iPhone simulator.
 
 ## Features
 

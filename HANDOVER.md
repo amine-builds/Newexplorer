@@ -79,11 +79,13 @@ Use disposable data for sleep, cancellation, revocation, a changed destination a
 
 | State | Reference | Meaning |
 | --- | --- | --- |
-| Published | [v2.0.81](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.81) | IPA, Windows installer and checksums. **Release assets** checks that the tag has the same files as the run, apart from documents. Before it: [v2.0.71](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71). |
+| Published | [v2.0.81](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.81) | A full release, not a prerelease (Amine, 27 December 2026). IPA, Windows installer and checksums. **Release assets** checks that the tag has the same files as the run, apart from documents. Before it: [v2.0.71](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71). |
 | Files and Companion | [Run 370](https://github.com/amine-builds/Newexplorer/actions/runs/52014142841) at `58c085bf227ec5e908bd95d4596182e9058e3470` | Green. The app, the installer, 343 Companion tests and the one app test that was red in run 369. |
 | Complete app tests | [Run 369](https://github.com/amine-builds/Newexplorer/actions/runs/51994424785) at `4aa6ad34bfccd37998078f7800590ae4ab61c9d0`, with the same app code | 734 tests on iOS 27.2, 731 passed. Two of the red ones use Apple's file picker and only warn. The third had a mistake in its own drag, was repaired and passed in run 370. |
 | iOS 18.6 and 26.5 | [Run 368](https://github.com/amine-builds/Newexplorer/actions/runs/51976432318) at `5774b6b9198461fe3f2248bc8b88b6f6417fc28d`, before the last small changes to **Add a PC** and the Companion's settings | On each, 688 code tests and 6 with a finger passed. 14 were skipped: 11 need GitHub's test servers, 3 need iOS 27. |
 | On an iPhone | iPhone 17 Pro Max, iOS 27.2.1 | 690 code tests passed at `b8f7005`, and all 28 tests with a finger at `4cfba7b`. Later repairs were tried one by one. With Companion 2.0.80 on a Windows PC, 2 GB and 200 small files each way over the cable arrived identical. The published files themselves haven't been tried on devices yet. |
+
+The website's pictures show demo files. The iPhone pages come from the simulator at `dc6be96`, the 3D and 3MF pages from run 370, and **Photos** and **iPhone Files** from the Companion at `58c085b` with the stand-in phone. **This PC** and **Compact** are still from 2.0.71 and look the same in 2.0.81. In run 370 they say **Reconnecting…**, because `Scripts/mock_iphone.py` sends no `phone_id` and no `server_epoch`. With both in its answer to `/_nx_usb/ping` the pages connect. That change to the script is open.
 
 Use the run SHA when comparing binaries. Later documentation changes do not create new binaries. The [previous detailed engineering log](https://github.com/amine-builds/Newexplorer/blob/build76/HANDOVER.md) is preserved at the original Build 76 snapshot. Its task status and proposed work are historical.
 
