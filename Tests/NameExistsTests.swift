@@ -388,7 +388,8 @@ final class NameExistsTests: XCTestCase {
                 let choices = (page as? UIAlertController)?.actions.map { $0.title ?? "without a name" } ?? Self.words(in: page.viewIfLoaded)
                 return "\(type(of: page)), title \(page.title ?? "none"), choices \(choices.prefix(20))"
             }
-            return above.isEmpty ? "nothing" : above.joined(separator: "; ")
+            let active = UIApplication.shared.applicationState == .active ? "" : ". The app isn't active: something of iOS lies over it"
+            return (above.isEmpty ? "nothing" : above.joined(separator: "; ")) + active
         }
         private static func words(in view: UIView?) -> [String] {
             guard let view else { return [] }

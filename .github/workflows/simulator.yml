@@ -421,16 +421,25 @@ jobs:
             -resultBundlePath Questions.xcresult -parallel-testing-enabled NO \
             -test-timeouts-enabled YES -default-test-execution-time-allowance 1200 > questions.log 2>&1 || true
           grep -vE '^    t = ' questions.log | tail -60
+          # The last steps of every test that failed.
+          grep -E '^    t = |^Test Case ' questions.log | awk '
+            / started\.$/ { n = 0 }
+            { line[n++] = substr($0, 1, 300) }
+            / failed \(/ { for (i = n > 60 ? n - 60 : 0; i < n; i++) print line[i] }'
           python3 Scripts/older_ios_tests.py questions Questions.xcresult
       # Nobody has tried the app on these two since the new compiler. A failed one is only named here.
       - name: Try the other code tests
         if: ${{ !cancelled() && env.SIMULATOR_ID != '' }}
         run: |
-          xcodebuild test-without-building -xctestrun build/simulator/Build/Products/*.xctestrun \
-            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" -only-testing:NewexplorerTests -skip-testing:NewexplorerTests/NameExistsTests \
-            -resultBundlePath Others.xcresult -parallel-testing-enabled NO \
-            -test-timeouts-enabled YES -default-test-execution-time-allowance 120 > others.log 2>&1 || true
-          tail -40 others.log
+          # A slow Mac sometimes doesn't start the tests at all. Then it tries once more.
+          for result in First Others; do
+            xcodebuild test-without-building -xctestrun build/simulator/Build/Products/*.xctestrun \
+              -destination "platform=iOS Simulator,id=$SIMULATOR_ID" -only-testing:NewexplorerTests -skip-testing:NewexplorerTests/NameExistsTests \
+              -resultBundlePath $result.xcresult -parallel-testing-enabled NO \
+              -test-timeouts-enabled YES -default-test-execution-time-allowance 120 > others.log 2>&1 || true
+            tail -40 others.log
+            if ! grep -q 'hung before establishing connection' others.log; then mv $result.xcresult Others.xcresult 2>/dev/null || true; break; fi
+          done
           python3 Scripts/older_ios_tests.py others Others.xcresult
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() && env.SIMULATOR_ID != '' }}

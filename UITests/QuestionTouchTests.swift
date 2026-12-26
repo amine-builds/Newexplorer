@@ -61,11 +61,12 @@ final class QuestionTouchTests: XCTestCase {
     /// The question comes while Settings is open: Settings stays open, the copy waits, and the question comes when Settings
     /// is closed.
     func testTheQuestionWaitsUntilSettingsIsClosed() throws {
-        // The app then asks 8 seconds after Send, so there is time to open Settings.
-        app.launchEnvironment["NX_SLOW_WORK"] = "1"
+        // The app then asks 20 seconds after Send, so there is time to open Settings on a slow Mac too.
+        app.launchEnvironment["NX_SLOW_WORK"] = "20"
         try openFixture()
         step("Send, then open Settings")
         send("note.txt")
+        let asks = Date().addingTimeInterval(20)
         let gear = app.buttons["settings-button"]
         XCTAssertTrue(waitUntil { gear.exists && gear.isHittable }, app.debugDescription)
         gear.tap()
@@ -74,7 +75,7 @@ final class QuestionTouchTests: XCTestCase {
         let question = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "already exists in")).firstMatch
         XCTAssertFalse(question.exists, "Settings was open before the question came. " + app.debugDescription)
         step("Settings stays open")
-        RunLoop.current.run(until: Date().addingTimeInterval(11))
+        RunLoop.current.run(until: asks.addingTimeInterval(3))
         XCTAssertTrue(done.exists && done.isHittable, "Settings is still open. " + app.debugDescription)
         XCTAssertFalse(question.exists, app.debugDescription)
         step("The question comes")

@@ -629,9 +629,10 @@ final class TransferCenter: ObservableObject {
     }
 
     #if DEBUG
-    // Time to open a page before the question comes: UITests/QuestionTouchTests.swift.
+    // Time to open a page before the question comes: UITests/QuestionTouchTests.swift. 8 seconds, or more when it says so.
     private static func timeToOpenAPage() async {
-        if ProcessInfo.processInfo.environment["NX_SLOW_WORK"] != nil { try? await Task.sleep(nanoseconds: 8_000_000_000) }
+        guard let slow = ProcessInfo.processInfo.environment["NX_SLOW_WORK"] else { return }
+        try? await Task.sleep(nanoseconds: max(UInt64(slow) ?? 0, 8) * 1_000_000_000)
     }
     #endif
 
