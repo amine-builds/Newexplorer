@@ -563,7 +563,7 @@ struct ViewerView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("Close") { dismiss() }.accessibilityIdentifier("viewer-close")
+                        Button("Close") { leaving = true; dismiss() }.accessibilityIdentifier("viewer-close")
                     }
                     ToolbarItemGroup(placement: .primaryAction) {
                         if let target = model.editableTarget(for: entry) {
@@ -626,7 +626,8 @@ struct ViewerView: View {
         if let offset { dragOffset = offset }
         else { withAnimation(Motion.spring(reduceMotion)) { dragOffset = .zero } }
     }
-    // A back swipe or pull-down that went far enough: the viewer carries on off the screen, then closes.
+    // A back swipe or pull-down that went far enough: the viewer carries on off the screen, then closes. From here on its bar
+    // doesn't ask "Name already exists" any more: the main screen does, once the viewer is gone.
     private func leave() {
         guard !leaving else { return }
         leaving = true
@@ -682,7 +683,7 @@ struct ViewerView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
             .background(.bar)
-            .conflictQuestion(transfers, inViewer: true)
+            .conflictQuestion(transfers, inViewer: true, leaving: $leaving)
         }
     }
 

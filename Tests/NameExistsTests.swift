@@ -88,8 +88,8 @@ final class NameExistsTests: XCTestCase {
 
     // MARK: Build 81, after the review: only the question itself counts as the question
 
-    /// What the bar does, without a window: it asks when it is free, asks again when the question didn't come, and does
-    /// nothing while the app isn't active.
+    /// What the bar does, without a window: it asks when it is free, asks again when the question didn't come, but not without
+    /// end, and does nothing while the app isn't active.
     func testWhatTheBarDoesWithItsQuestion() {
         var turn = QuestionTurn()
         func next(_ open: Bool, _ over: QuestionPlace.Over, isItsTurn: Bool = true, active: Bool = true) -> QuestionTurn.Step {
@@ -99,9 +99,10 @@ final class NameExistsTests: XCTestCase {
         XCTAssertEqual(next(false, .nothing, isItsTurn: false), .wait, "a viewer is open, and this is the bar under it")
         XCTAssertEqual(next(false, .question), .wait, "the question before is just closing")
         XCTAssertEqual(next(false, .other), .wait)
-        for isItsTurn in [true, false] {
-            XCTAssertEqual(next(true, .question, isItsTurn: isItsTurn), .seen)
-            XCTAssertEqual(next(true, .other, isItsTurn: isItsTurn), .askAgain)
+        XCTAssertEqual(next(true, .question), .seen)
+        XCTAssertEqual(next(true, .other), .askAgain)
+        for over in [QuestionPlace.Over.nothing, .question, .other] {
+            XCTAssertEqual(next(true, over, isItsTurn: false), .askAgain, "the other bar asks, and what lies there is its question")
         }
 
         // Nothing over the bar for a second: asked again, not earlier.
@@ -121,6 +122,34 @@ final class NameExistsTests: XCTestCase {
         }
         for _ in 1..<10 { XCTAssertEqual(next(true, .nothing), .wait) }
         XCTAssertEqual(next(true, .nothing), .askAgain)
+
+        // An iOS that shows the question in a form that the app doesn't know: asked again three times, then it stays open and
+        // counts as seen, whatever lies over the bar.
+        func isAskedAgain(_ over: QuestionPlace.Over, _ name: String) {
+            XCTAssertEqual(next(false, .nothing), .ask, name)
+            if over == .nothing { for _ in 1..<10 { XCTAssertEqual(next(true, over), .wait, name) } }
+            XCTAssertEqual(next(true, over), .askAgain, name)
+        }
+        func staysOpen(_ over: QuestionPlace.Over, _ name: String) {
+            XCTAssertEqual(next(false, .nothing), .ask, name)
+            if over == .nothing { for _ in 1..<10 { XCTAssertEqual(next(true, over), .wait, name) } }
+            for _ in 0..<50 { XCTAssertEqual(next(true, over), .seen, name) }
+        }
+        for over in [QuestionPlace.Over.other, .nothing] {
+            turn = QuestionTurn()
+            for time in 1...3 { isAskedAgain(over, "\(over), time \(time)") }
+            staysOpen(over, "\(over)")
+            XCTAssertEqual(next(true, over == .other ? .nothing : .other), over == .other ? .wait : .seen)
+            // Recognised in between: the count starts anew.
+            XCTAssertEqual(next(true, .question), .seen)
+            for time in 1...3 { isAskedAgain(over, "\(over) after it was recognised, time \(time)") }
+            staysOpen(over, "\(over) after it was recognised")
+            // While the other bar asks, nothing counts.
+            turn = QuestionTurn()
+            for _ in 0..<20 { XCTAssertEqual(next(true, over, isItsTurn: false), .askAgain) }
+            for time in 1...3 { isAskedAgain(over, "\(over) after the other bar, time \(time)") }
+            staysOpen(over, "\(over) after the other bar")
+        }
 
         // Closed without a choice.
         XCTAssertTrue(QuestionTurn.stops(seen: true, active: true))
@@ -181,7 +210,7 @@ final class NameExistsTests: XCTestCase {
         let question = try await copy.waitForTheQuestion("the copy")
         for look in 0..<60 {
             try await Task.sleep(nanoseconds: 50_000_000)
-            XCTAssertTrue(copy.pages.last === question, "look \(look)")
+            XCTAssertTrue(copy.pages.last === question, "look \(look). Over the bar: \(copy.above)")
             XCTAssertFalse(question.isBeingDismissed, "look \(look)")
         }
         XCTAssertTrue(copy.center.asking)
@@ -217,6 +246,53 @@ final class NameExistsTests: XCTestCase {
         try await copy.skip("in the viewer")
     }
 
+    /// The question is open in the viewer, and the viewer closes with it: that isn't Stop. The question comes on the main screen,
+    /// the copy still runs, and the file that was there is unchanged.
+    @MainActor func testAnOpenQuestionThatGoesWithItsViewerComesOnTheMainScreen() async throws {
+        let copy = try CopyInAWindow(underAViewer: true)
+        defer { copy.close() }
+        for zoom in [false, true] {
+            for pulled in [false, true] {
+                let name = (zoom ? "with the zoom" : "without the zoom") + (pulled ? ", a finger pulls the viewer" : "")
+                try await copy.openTheViewer(name, zoom: zoom)
+                if pulled { try copy.pager().drag(CGSize(width: 90, height: 0)) }
+                try await copy.start(name)
+                _ = try await copy.waitForTheQuestion(name)
+                XCTAssertEqual(copy.pages.count, 3, name + ": the question is over the viewer. " + copy.above)
+                try await Task.sleep(nanoseconds: 500_000_000)
+                let id = copy.center.prompt?.id
+                try copy.pager().close()
+                try await copy.checkTheMainScreenAsks(name, id)
+            }
+        }
+    }
+
+    /// The same for a question that comes while the viewer closes: the copy asks up to 0.2 seconds before the viewer begins to
+    /// close, and up to 0.2 seconds after that.
+    @MainActor func testAQuestionThatComesWhileTheViewerClosesComesOnTheMainScreen() async throws {
+        let copy = try CopyInAWindow(underAViewer: true)
+        defer { copy.close() }
+        for zoom in [false, true] {
+            for delay in stride(from: 0, through: 200, by: 50) {
+                let name = (zoom ? "with the zoom" : "without the zoom") + ", closed \(delay) ms after the copy asks"
+                try await copy.openTheViewer(name, zoom: zoom)
+                try await copy.start(name)
+                let id = copy.center.prompt?.id
+                try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000)
+                try copy.pager().close()
+                try await copy.checkTheMainScreenAsks(name, id)
+            }
+            for delay in stride(from: 0, through: 200, by: 50) {
+                let name = (zoom ? "with the zoom" : "without the zoom") + ", the copy starts \(delay) ms after the viewer begins to close"
+                try await copy.openTheViewer(name, zoom: zoom)
+                try copy.pager().close()
+                try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000)
+                try await copy.start(name)
+                try await copy.checkTheMainScreenAsks(name, copy.center.prompt?.id)
+            }
+        }
+    }
+
     @MainActor private static func controllers(in top: UIViewController) -> [UIViewController] {
         [top] + top.children.flatMap { controllers(in: $0) }
     }
@@ -240,16 +316,40 @@ final class NameExistsTests: XCTestCase {
         }
     }
 
+    @MainActor private final class OpenViewer: ObservableObject {
+        @Published var request: ViewerRequest?
+        var zooms = false
+        let pane = Pane(label: "NameExists")
+    }
+
+    /// The main screen in small with a viewer over it, as a tap on a file opens it.
+    private struct ScreenWithViewer: View {
+        @ObservedObject var center: TransferCenter
+        @ObservedObject var viewer: OpenViewer
+        @Namespace private var zoom
+        var body: some View {
+            VStack {
+                Text("Files")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .matchedTransitionSource(id: "note.txt", in: zoom)
+                if center.running { TransferBar(center: center) }
+            }
+            .fullScreenCover(item: $viewer.request) { request in
+                ViewerView(request: request, other: viewer.pane, transfers: center, zoom: viewer.zooms ? zoom : nil)
+            }
+        }
+    }
+
     /// A copy of a file whose name already exists, with its bar in a window of its own.
     @MainActor private final class CopyInAWindow {
-        let center = TransferCenter(), other = OtherQuestion()
+        let center = TransferCenter(), other = OtherQuestion(), viewer = OpenViewer()
         private let base: URL, target: URL, old = Data("the file that was there".utf8)
         private let row = Entry(id: "note.txt", name: "note.txt", isFolder: false, bytes: 4, date: nil)
         private let window: UIWindow, before: UIWindow?
         private var result: TransferCenter.Report?
         private var otherIsClosed = false
 
-        init(inViewer: Bool = false) throws {
+        init(inViewer: Bool = false, underAViewer: Bool = false) throws {
             XCTAssertEqual(UIApplication.shared.applicationState, .active, "nothing of iOS lies over the app")
             base = try Files.workspace()
             target = base.appendingPathComponent("Target")
@@ -262,6 +362,8 @@ final class NameExistsTests: XCTestCase {
             if inViewer {
                 let request = ViewerRequest(items: [row], start: 0, source: .local(base), outcome: ViewerOutcome())
                 window.rootViewController = UIHostingController(rootView: ViewerView(request: request, other: Pane(label: "NameExists"), transfers: center))
+            } else if underAViewer {
+                window.rootViewController = UIHostingController(rootView: ScreenWithViewer(center: center, viewer: viewer))
             } else {
                 window.rootViewController = UIHostingController(rootView: Screen(center: center, other: other))
             }
@@ -280,9 +382,54 @@ final class NameExistsTests: XCTestCase {
             while let next = pages.last?.presentedViewController { pages.append(next) }
             return pages
         }
-        func wait(_ what: String, _ done: () -> Bool) async throws {
+        /// What lies over the window's own page, for the message of a test: class, title and choices.
+        var above: String {
+            let above = pages.dropFirst().map { page in
+                let choices = (page as? UIAlertController)?.actions.map { $0.title ?? "without a name" } ?? Self.words(in: page.viewIfLoaded)
+                return "\(type(of: page)), title \(page.title ?? "none"), choices \(choices.prefix(20))"
+            }
+            return above.isEmpty ? "nothing" : above.joined(separator: "; ")
+        }
+        private static func words(in view: UIView?) -> [String] {
+            guard let view else { return [] }
+            let own = (view as? UILabel)?.text ?? view.accessibilityLabel
+            return (own.map { [$0] } ?? []) + view.subviews.flatMap { words(in: $0) }
+        }
+        func wait(_ what: @autoclosure () -> String, _ done: () -> Bool) async throws {
             for _ in 0..<500 where !done() { try await Task.sleep(nanoseconds: 20_000_000) }
-            _ = try XCTUnwrap(done() ? true : nil, what)
+            _ = try XCTUnwrap(done() ? true : nil, what())
+        }
+
+        func openTheViewer(_ name: String, zoom: Bool) async throws {
+            viewer.zooms = zoom
+            viewer.request = ViewerRequest(items: [row], start: 0, source: .local(base), outcome: ViewerOutcome())
+            try await wait(name + ": the viewer is open. " + self.above) {
+                self.pages.count == 2 && !self.pages[1].isBeingPresented && self.center.viewers == 1
+            }
+        }
+        /// The viewer's pager, which takes the back swipe and the pull-down.
+        func pager() throws -> PagerView {
+            let page = try XCTUnwrap(pages.dropFirst().first, "the viewer is open")
+            let pager = try XCTUnwrap(NameExistsTests.controllers(in: page).compactMap { $0 as? UIPageViewController }.first)
+            return try XCTUnwrap(pager.dataSource as? PagerView.Coordinator).parent
+        }
+        /// The viewer is gone, the same question is on the main screen, and nothing has been answered. Then Skip.
+        func checkTheMainScreenAsks(_ name: String, _ id: UUID?) async throws {
+            try await wait(name + ": the viewer is gone. " + self.above) {
+                self.center.viewers == 0 && self.viewer.request == nil && !self.pages.contains { !NameExistsTests.controllers(in: $0).filter { $0 is UIPageViewController }.isEmpty }
+            }
+            _ = try await waitForTheQuestion(name)
+            // It stays.
+            try await Task.sleep(nanoseconds: 500_000_000)
+            _ = try await waitForTheQuestion(name)
+            XCTAssertEqual(pages.count, 2, name + ": the question is over the main screen. " + above)
+            XCTAssertNotNil(id, name)
+            XCTAssertEqual(center.prompt?.id, id, name)
+            XCTAssertTrue(center.asking, name)
+            XCTAssertTrue(center.running, name)
+            XCTAssertNil(result, name + ": the copy still runs")
+            try checkTheFile(name)
+            try await skip(name)
         }
         /// Starts the copy and waits until it asks.
         func start(_ name: String) async throws {
@@ -291,7 +438,7 @@ final class NameExistsTests: XCTestCase {
             try await wait(name + ": the copy asks") { self.center.prompt != nil }
         }
         func waitForTheQuestion(_ name: String) async throws -> UIViewController {
-            try await wait(name + ": the question came") {
+            try await wait(name + ": the question came. Over the bar: " + self.above) {
                 self.pages.last.map { QuestionPlace.isTheQuestion($0) && !$0.isBeingPresented && !$0.isBeingDismissed } ?? false
             }
             return try XCTUnwrap(pages.last)
