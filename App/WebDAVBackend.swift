@@ -993,9 +993,13 @@ final class WebDAVSession: @unchecked Sendable {
         _ = try? await sendData(req)
     }
 
+    /// This iPhone itself. A name such as "127.local" can be another computer, so of all others only the addresses 127.x.x.x count.
     static func isLoopbackHost(_ host: String?) -> Bool {
         guard let host = host?.lowercased() else { return false }
-        return host == "localhost" || host == "::1" || host.hasPrefix("127.")
+        if host == "localhost" || host == "::1" { return true }
+        let numbers = host.split(separator: ".", omittingEmptySubsequences: false)
+        return numbers.count == 4 && numbers[0] == "127"
+            && numbers.allSatisfy { number in number.utf8.allSatisfy { (48...57).contains($0) } && UInt8(number) != nil }
     }
 
     // MARK: Build 75 (NX075-05): the route requests go over

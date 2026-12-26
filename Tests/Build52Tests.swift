@@ -49,7 +49,12 @@ final class Build52Tests: XCTestCase {
     func testPingsAreOnlyForWiFi() {
         XCTAssertTrue(WebDAVSession.isLoopbackHost("127.0.0.1"))
         XCTAssertTrue(WebDAVSession.isLoopbackHost("localhost"))
+        XCTAssertTrue(WebDAVSession.isLoopbackHost("127.1.2.3"))
         XCTAssertFalse(WebDAVSession.isLoopbackHost("192.168.100.6"))
+        // Names that only begin like an address of this iPhone.
+        for name in ["127.local", "127.0.0.1.local", "127.0.0.1.example.com", "127.0.0", "127.0.0.256", "127.0.0.+1", "127..0.1", "127."] {
+            XCTAssertFalse(WebDAVSession.isLoopbackHost(name), name)
+        }
         XCTAssertFalse(WebDAVSession.isLoopbackHost(nil))
     }
 }

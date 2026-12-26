@@ -25,7 +25,7 @@ final class CompanionHTTPSTests: XCTestCase {
             XCTAssertEqual(request.httpMethod, "OPTIONS")
             return request.value(forHTTPHeaderField: "Authorization")
         }
-        for address in ["http://192.168.1.20:8080", "HTTP://192.168.1.20:8080/", "http://desk-pc.local:8080", "http://[fe80::1]:8080"] {
+        for address in ["http://192.168.1.20:8080", "HTTP://192.168.1.20:8080/", "http://desk-pc.local:8080", "http://127.local:8080", "http://127.0.0.1.example.com:8080", "http://[fe80::1]:8080"] {
             XCTAssertNil(try sent(token, to: address), address)
             XCTAssertEqual(try sent(password, to: address), password.authorizationHeader, "a WebDAV server without HTTPS works as before")
         }
