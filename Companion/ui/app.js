@@ -479,7 +479,7 @@ async function pollStatus() {
   if (first || prev.lan_enabled !== st.lan_enabled) swLan.checked = !!st.lan_enabled;
   if (first || prev.autostart !== st.autostart) swAuto.checked = !!st.autostart;
   if (first || prev.allow_shared_webdav !== st.allow_shared_webdav) swShared.checked = !!st.allow_shared_webdav;
-  if (first || prev.shared_root !== st.shared_root || prev.lan_url !== st.lan_url) connInfo();
+  if (first || prev.shared_root !== st.shared_root || prev.lan_url !== st.lan_url || prev.lan_enabled !== st.lan_enabled) connInfo();
   if (first && !present) { setConn(sharing(st) ? "share" : "off"); return; }
   if (present) {
     clearTimeout(lostT); lostT = 0;
@@ -2317,19 +2317,24 @@ $("#apReset", sp).addEventListener("click", async () => {
 sysReduce.addEventListener && sysReduce.addEventListener("change", () => { applyA(); appearUI(); });
 
 /* connection */
-const cRoot = $("#cRoot", sp), cQrImg = $("#cQrImg", sp), cQrNote = $("#cQrNote", sp), cVer = $("#cVer", sp);
+const cRoot = $("#cRoot", sp), cQrImg = $("#cQrImg", sp), cQrNote = $("#cQrNote", sp), cQrToken = $("#cQrToken", sp), cVer = $("#cVer", sp);
 let qrUrl = "";
+// Build 81: the pairing token, for whoever types the address, comes and goes with the QR code, which holds it too.
+function codeShown(on) {
+  cQrImg.hidden = !on;
+  cQrToken.textContent = `Pairing token: ${ST.lan_token}`; cQrToken.hidden = !on || !ST.lan_token;
+}
 function connInfo() {
   if (!ST) return;
   cRoot.textContent = ST.shared_root || "Not set";
   cVer.textContent = `Companion ${ST.version || NATIVE.build || ""}${ST.iphone_version ? ` · iPhone app ${ST.iphone_version}` : ""} · ${ST.hostname || ""}`.replace(/ · $/, "");
-  if (!ST.lan_enabled) { cQrImg.hidden = true; cQrNote.textContent = "Turn on Wi-Fi connections on Home to pair over Wi-Fi."; return; }
+  if (!ST.lan_enabled) { codeShown(false); qrUrl = ""; cQrNote.textContent = "Turn on Share over Wi-Fi on Home to pair over Wi-Fi."; return; }
   cQrNote.textContent = ST.lan_url ? ST.lan_url : "";
   const want = "/_nx_ui/pair-qr?v=" + q((ST.lan_url || "") + (ST.lan_fingerprint || ""));
   if (want === qrUrl) return; qrUrl = want;
   const img = new Image();
-  img.onload = () => { cQrImg.src = img.src; cQrImg.hidden = false; anim(cQrImg, [{ opacity: 0, transform: "scale(.96)" }, { opacity: 1, transform: "none" }], 260); };
-  img.onerror = () => { cQrImg.hidden = true; cQrNote.textContent = "The pairing code isn't ready yet. Check that Wi-Fi connections are on."; qrUrl = ""; };
+  img.onload = () => { cQrImg.src = img.src; codeShown(true); anim(cQrImg, [{ opacity: 0, transform: "scale(.96)" }, { opacity: 1, transform: "none" }], 260); };
+  img.onerror = () => { codeShown(false); cQrNote.textContent = "The pairing code isn't ready yet. Check that Share over Wi-Fi is on."; qrUrl = ""; };
   img.src = want;
 }
 $("#cRootBtn", sp).addEventListener("click", async () => {
@@ -2404,7 +2409,7 @@ trustList.addEventListener("click", async e => {
   }
 });
 setInterval(() => { if (cur === "settings" && $("#paneConn", sp).classList.contains("cur") && !document.hidden) trustLoad(); }, 3000);
-onShow.settings = () => { if ($("#paneConn", sp).classList.contains("cur")) trustLoad(); if ($("#paneTest", sp).classList.contains("cur")) { testLoad(); testRecent(); repLoad(); } };
+onShow.settings = () => { if ($("#paneConn", sp).classList.contains("cur")) { connInfo(); trustLoad(); } if ($("#paneTest", sp).classList.contains("cur")) { testLoad(); testRecent(); repLoad(); } };
 
 // Build 60: Connections first, then Appearance, Sounds and About.
 const SEG = { conn: "#paneConn", appear: "#paneAppear", sounds: "#paneSounds", about: "#paneAbout", test: "#paneTest" };

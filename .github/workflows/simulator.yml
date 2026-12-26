@@ -92,6 +92,7 @@ jobs:
           node Scripts/test_transfer_rows79.cjs
           node Scripts/test_files_sort80.cjs
           node Scripts/test_report_card80.cjs
+          node Scripts/test_pairing_token81.cjs
       - name: Test and start loopback WebDAV Companion
         if: env.TRIAL != 'true'
         run: |
