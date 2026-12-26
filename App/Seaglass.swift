@@ -127,6 +127,11 @@ extension View {
     func seaglassSurface() -> some View { modifier(SeaglassSurface()) }
     /// The word of a button that takes something away, in the red that can be read on every bar and page. While the button is off, iOS's own pale one stays.
     func redWord() -> some View { modifier(RedWord()) }
+    /// For a list with buttons that have a symbol. Since iOS 27 such a button keeps its blue symbol and its black or white word while it is
+    /// off. With this both are grey then, as iOS does it for a button without a symbol. While it is on, nothing changes.
+    @ViewBuilder func greyWhileOff() -> some View {
+        if #available(iOS 27, *) { labelStyle(GreyWhileOff()) } else { self }
+    }
     /// The words on a filled button in the app's blue: dark ones in the dark look, where that blue is a light one. While the button is off they are grey.
     func onAccentWords() -> some View { modifier(OnAccentWords()) }
     /// A filled button that can still be read while it is off, like "Sent to …" in the viewer: iOS's own has 1.2 to 1 there in the light look.
@@ -161,6 +166,22 @@ private struct RedWord: ViewModifier {
 
     func body(content: Content) -> some View {
         if #available(iOS 27, *), isEnabled { content.foregroundStyle(Seaglass.red) } else { content }
+    }
+}
+
+private struct GreyWhileOff: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View { Row(label: configuration) }
+
+    private struct Row: View {
+        let label: LabelStyleConfiguration
+        @Environment(\.isEnabled) private var isEnabled
+
+        /// Both are the list's own label, so the symbol and the word stay at their places.
+        var body: some View {
+            if isEnabled { Label(label) } else {
+                Label { label.title.foregroundStyle(Color.primary.tertiary) } icon: { label.icon.foregroundStyle(Color.primary.tertiary) }
+            }
+        }
     }
 }
 

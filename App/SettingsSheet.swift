@@ -96,6 +96,7 @@ struct SettingsView: View {
                     LabeledContent("Version", value: Self.versionLine())
                 }
             }
+            .greyWhileOff()
             .modifier(TestingBar(model: testing))
             .modifier(SendReportNotice(sender: NXReportSender.shared) { $0 == .settings })
             .sheet(item: $reportFile) { ActivityView(items: [$0.url]) }
@@ -258,6 +259,7 @@ struct NXLogsView: View {
                 Text("Clearing results only empties the lists above. Deleting the records also removes what a report could show about a problem.")
             }
         }
+        .greyWhileOff()
         .modifier(TestingBar(model: model))
         .modifier(SendReportNotice(sender: NXReportSender.shared) { $0 == .logs })
         .sheet(item: $reportFile) { ActivityView(items: [$0.url]) }

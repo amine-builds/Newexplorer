@@ -986,6 +986,7 @@ struct NXTestingView: View {
                 Text("Earlier tests, recent transfers and the diagnostics report.")
             }
         }
+        .greyWhileOff()
         .navigationTitle("Testing")
         .navigationBarTitleDisplayMode(.inline)
         .task { await model.refresh() }
