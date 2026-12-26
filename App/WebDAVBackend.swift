@@ -3334,24 +3334,27 @@ struct WebDAVConnectionSheet: View {
                     Toggle("Remember server in Keychain", isOn: $remember)
                 }
 
-                Section(pcMode ? "PCs on this Wi-Fi" : "LAN discovery") {
-                    if !WiFiStatus.shared.isOnWiFi {
-                        Text(WiFiStatus.notOnWiFiMessage)
-                            .font(.footnote).foregroundStyle(Seaglass.orange)
-                    } else if foundHere.isEmpty {
-                        HStack {
-                            Text(discovery.searching ? "Looking on Wi-Fi…" : "Nothing found yet.")
-                                .font(.footnote).foregroundStyle(.secondary)
-                            if discovery.searching { Spacer(); ProgressView().controlSize(.small) }
-                        }
-                    } else {
-                        ForEach(foundHere) { item in
-                            Button {
-                                Task {
-                                    if let resolved = await WebDAVDiscovery.resolveURL(for: item) { applyFound(item, at: resolved) }
+                // Build 81: no Companion announces itself on the Wi-Fi yet, so "Add a PC" shows this only when it has something to say.
+                if !pcMode || !foundHere.isEmpty || !WiFiStatus.shared.isOnWiFi {
+                    Section(pcMode ? "PCs on this Wi-Fi" : "LAN discovery") {
+                        if !WiFiStatus.shared.isOnWiFi {
+                            Text(WiFiStatus.notOnWiFiMessage)
+                                .font(.footnote).foregroundStyle(Seaglass.orange)
+                        } else if foundHere.isEmpty {
+                            HStack {
+                                Text(discovery.searching ? "Looking on Wi-Fi…" : "Nothing found yet.")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                                if discovery.searching { Spacer(); ProgressView().controlSize(.small) }
+                            }
+                        } else {
+                            ForEach(foundHere) { item in
+                                Button {
+                                    Task {
+                                        if let resolved = await WebDAVDiscovery.resolveURL(for: item) { applyFound(item, at: resolved) }
+                                    }
+                                } label: {
+                                    Label(item.name, systemImage: item.isCompanion ? "bolt.horizontal.circle" : "globe")
                                 }
-                            } label: {
-                                Label(item.name, systemImage: item.isCompanion ? "bolt.horizontal.circle" : "globe")
                             }
                         }
                     }
