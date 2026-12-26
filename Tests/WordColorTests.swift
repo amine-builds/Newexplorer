@@ -34,9 +34,9 @@ final class WordColorTests: XCTestCase {
     }
 
     /// Red words on the buttons of iOS's questions. The greys are those buttons on an iPhone with iOS 27.2.1, 26 December 2026: of a question
-    /// at its button (in the dark look on `QuestionRed.ground`), and of one in the middle of the screen.
+    /// at its button (in the dark look with the glass of `QuestionRed`, over the file list), and of one in the middle of the screen.
     func testTheRedWordOfAQuestionCanBeRead() {
-        for (style, greys) in [(UIUserInterfaceStyle.dark, [(62, 62, 66), (80, 80, 81)]), (.light, [(214, 219, 222), (195, 195, 198)])] {
+        for (style, greys) in [(UIUserInterfaceStyle.dark, [(76, 74, 73), (80, 80, 81)]), (.light, [(214, 219, 222), (195, 195, 198)])] {
             for (red, green, blue) in greys {
                 let button = UIColor(red: CGFloat(red) / 255, green: CGFloat(green) / 255, blue: CGFloat(blue) / 255, alpha: 1)
                 XCTAssertGreaterThanOrEqual(contrast(Seaglass.uiQuestionRed, on: button, style), 4.5, "\(style == .light ? "light" : "dark"), \(red)")
@@ -62,7 +62,7 @@ final class WordColorTests: XCTestCase {
     }
 
     /// The app has only to ask, in both kinds of iOS's questions. The other words keep iOS's own colour. In the dark look a question at
-    /// its button also gets a solid ground, in the light look it keeps iOS's glass.
+    /// its button also gets iOS's darker glass, in the light look it keeps the usual one.
     @MainActor func testEveryQuestionComesWithTheClearRed() async throws {
         guard #available(iOS 27, *) else { throw XCTSkip("Before iOS 27 a question keeps iOS's own red") }
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
@@ -84,7 +84,8 @@ final class WordColorTests: XCTestCase {
             XCTAssertNil(keep.value(forKey: "titleTextColor"))
             if atTheButton {
                 let bubble = try XCTUnwrap(question.popoverPresentationController, "this question comes at its button")
-                XCTAssertEqual(bubble.backgroundColor == QuestionRed.ground, look == .dark, look == .dark ? "dark" : "light")
+                XCTAssertEqual(bubble.traitOverrides.contains(UITraitAccessibilityContrast.self), look == .dark, look == .dark ? "dark" : "light")
+                if look == .dark { XCTAssertEqual(question.traitCollection.accessibilityContrast, .high, "the question gets it from there") }
             }
             question.dismiss(animated: false)
             for _ in 0..<100 where root.presentedViewController != nil { try await Task.sleep(nanoseconds: 20_000_000) }

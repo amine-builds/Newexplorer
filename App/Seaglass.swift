@@ -164,10 +164,10 @@ extension View {
 /// it is (tried on iOS 27.2.1). UIKit keeps its colour as "titleTextColor" of the button's action, so every question of the app gets the
 /// clearer red just before it comes. If UIKit hasn't got that name any more, iOS's own red stays.
 /// A question at its button doesn't darken the page behind it. In the dark look its glass is so light that no red can be read
-/// there, so then it gets the solid colour that `solidInTheDark()` gives a page at half height.
+/// there, so then it gets the darker glass that iOS keeps for "Increase Contrast". A solid colour doesn't do: on the grey boxes of
+/// Settings it has no edge, and a question that grows out of a button in the top bar doesn't take it (tried on iOS 27.2.1).
 enum QuestionRed {
     private static let name = "titleTextColor"
-    static let ground = UIColor.secondarySystemBackground
 
     /// Once, when the app starts.
     @MainActor static func start() {
@@ -188,7 +188,7 @@ enum QuestionRed {
         red.forEach { $0.setValue(Seaglass.uiQuestionRed, forKey: name) }
         // The page that asks knows the look. The question itself gets it only when it is on the screen.
         let look = (question.presentingViewController ?? question).traitCollection.userInterfaceStyle
-        if look == .dark { question.popoverPresentationController?.backgroundColor = ground }
+        if look == .dark { question.popoverPresentationController?.traitOverrides.accessibilityContrast = .high }
     }
 }
 
