@@ -284,7 +284,7 @@ struct FetchedThumbnailSource {
     static let maxBytes: Int64 = 20 * 1024 * 1024
 
     // Pictures on a PC share, an SFTP server or in an archive get a thumbnail made from a copy of the file.
-    static func of(_ row: Entry, in origin: Location) -> FetchedThumbnailSource? {
+    @MainActor static func of(_ row: Entry, in origin: Location) -> FetchedThumbnailSource? {
         guard !row.isFolder, !row.inCloud, ImageFileThumbnail.isPicture(row.name),
               let bytes = row.bytes, bytes > 0, bytes <= maxBytes else { return nil }
         switch origin {

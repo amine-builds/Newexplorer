@@ -93,14 +93,16 @@ extension Pane {
         return ref
     }
 
-    /// "Open" in the question. A wrong password asks again, and nothing has happened.
-    func answer(_ question: ArchiveQuestion, with password: String) {
+    /// "Open" in the question. A wrong password asks again, and nothing has happened. After the right one it goes on when the
+    /// question has closed (`closed`), because a file that opens before that can get lost.
+    func answer(_ question: ArchiveQuestion, with password: String, closed: @escaping @MainActor () async -> Void = {}) {
         dropOpening()
         waitingRow = question.spinner
         let ticket = opening, ref = question.ref, rows = question.rows
         Task {
             var problem: Error?
             do { try await Task.detached { try ref.unlock(with: password, for: rows) }.value } catch { problem = error }
+            if problem == nil { await closed() }
             guard opening == ticket else { return }
             waitingRow = nil
             if problem is ArchivePasswordError {
@@ -155,6 +157,10 @@ private struct ArchivePasswordQuestion: ViewModifier {
         password = ""
         shown = question
     }
+    /// Waits until nothing lies over the list any more, but not for ever.
+    @MainActor private func closed() async {
+        for _ in 0..<60 where place.over != .nothing { try? await Task.sleep(nanoseconds: 50_000_000) }
+    }
     func body(content: Content) -> some View {
         content
             .background { QuestionPlace.Marker(place: place).accessibilityHidden(true).allowsHitTesting(false) }
@@ -165,7 +171,7 @@ private struct ArchivePasswordQuestion: ViewModifier {
                 Button("Open") {
                     let typed = password
                     password = ""
-                    pane.answer(question, with: typed)
+                    pane.answer(question, with: typed, closed: closed)
                 }
                 Button("Cancel", role: .cancel) { password = "" }
             } message: { question in

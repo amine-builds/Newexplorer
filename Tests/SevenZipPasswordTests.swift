@@ -192,19 +192,24 @@ final class SevenZipPasswordTests: XCTestCase {
         bench.checkTheFolder("after Cancel")
 
         let copy = try await receive()
-        let first = try await bench.question("the next archive")
-        pane.answer(first, with: "wrong")
-        pane.answer(try await bench.question("a wrong password", after: first), with: "fox")
+        // A function of its own, so nothing here keeps the archive afterwards.
+        func enterThePassword() async throws {
+            let first = try await bench.question("the next archive")
+            pane.answer(first, with: "wrong")
+            pane.answer(try await bench.question("a wrong password", after: first), with: "fox")
+        }
+        try await enterThePassword()
         try await Self.until("the archive is open") { pane.location.isArchive && !pane.busy }
         XCTAssertEqual(pane.rows.map(\.name), ["sample.txt"])
         XCTAssertTrue(isThere(copy))
-        do {
-            // As a tap on the file does it.
+        // As a tap on the file does it.
+        func readTheFile() async throws {
             let model = ViewerModel(ViewerRequest(items: pane.rows, start: 0, source: pane.location, outcome: ViewerOutcome()))
             let file = try await model.file(for: pane.rows[0])
             XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "NewExplorer archive fixture\n")
             model.cleanup()
         }
+        try await readTheFile()
         await pane.goBack()
         // Forward could still open it. After the next folder it is closed.
         await pane.open(.local(bench.other))
