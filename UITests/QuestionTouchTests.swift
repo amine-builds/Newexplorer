@@ -62,11 +62,9 @@ final class QuestionTouchTests: XCTestCase {
     /// is closed.
     func testTheQuestionWaitsUntilSettingsIsClosed() throws {
         // The app then asks 20 seconds after Send, so there is time to open Settings on a slow Mac too.
-        app.launchEnvironment["NX_SLOW_WORK"] = "20"
-        try openFixture()
-        step("Send, then open Settings")
-        send("note.txt")
+        try openFixtureAndSend(asksAfter: 20)
         let asks = Date().addingTimeInterval(20)
+        step("Open Settings")
         let gear = app.buttons["settings-button"]
         XCTAssertTrue(waitUntil { gear.exists && gear.isHittable }, app.debugDescription)
         gear.tap()
@@ -92,10 +90,8 @@ final class QuestionTouchTests: XCTestCase {
     /// it can be answered.
     func testTheQuestionWaitsWhileTheAppIsAway() throws {
         // The app then asks 8 seconds after Send, so it is away by then.
-        app.launchEnvironment["NX_SLOW_WORK"] = "1"
-        try openFixture()
-        step("Send, then Home")
-        send("note.txt")
+        try openFixtureAndSend(asksAfter: 8)
+        step("Home")
         let question = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "already exists in")).firstMatch
         XCTAssertFalse(question.exists, "the app is away before the question comes. " + app.debugDescription)
         XCUIDevice.shared.press(.home)
@@ -188,6 +184,20 @@ final class QuestionTouchTests: XCTestCase {
             row(name, pane).tap()
         }
         XCTAssertTrue(row("note.txt", pane).waitForExistence(timeout: 10), app.debugDescription)
+    }
+
+    /// Opens the folders and sends the file, and the app waits this long before it asks. In trial runs 2 and 4 on older iOS it once
+    /// asked at once, as if it had been started without this test's environment. Then there is no time to open something first, so
+    /// the app is started again. What a test proves begins after this.
+    private func openFixtureAndSend(asksAfter seconds: Int) throws {
+        app.launchEnvironment["NX_SLOW_WORK"] = String(seconds)
+        for time in 1...3 {
+            try openFixture()
+            step("Send, time \(time)")
+            send("note.txt")
+            if !app.buttons["Keep both"].waitForExistence(timeout: 1) { return }
+        }
+        XCTFail("The app asked at once three times. " + app.debugDescription)
     }
 
     /// Swipes the row in pane A and taps Send there.
