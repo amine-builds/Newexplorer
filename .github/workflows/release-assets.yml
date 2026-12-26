@@ -38,10 +38,26 @@ jobs:
             echo "IPA=NewExplorer-v$version-unsigned.ipa"
             echo "SETUP=NewExplorer-Companion-v$version-Setup.exe"
           } >> "$GITHUB_ENV"
-          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq '"\(.head_sha) (\(.name), \(.head_branch), \(.conclusion // .status))"')
-          echo "Commit of the run: $run"
+          IFS=$'\t' read -r made name result branch < <(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq '[.head_sha, .name, .conclusion // .status, .head_branch] | @tsv') || true
+          echo "Commit of the run: ${made:-unknown} (${name:-unknown}, ${branch:-unknown}, ${result:-unknown})"
+          [ "${name:-}" = "iPhone simulator" ] && [ "${result:-}" = success ] || { echo "::error::Run $RUN_ID isn't a green “iPhone simulator” run."; exit 1; }
           if commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$TAG" --jq .sha 2> /dev/null); then
             echo "Commit of the tag: $commit"
+            # The tag may stand on a later commit that only changes words, as v2.0.71 does. Everything else has to be the same.
+            files() {
+              gh api "repos/$GITHUB_REPOSITORY/git/trees/$1?recursive=1" \
+                --jq 'if .truncated then error("too many files") else .tree[] | select(.type != "tree") | "\(.path)\t\(.mode) \(.sha)" end' \
+                | awk -F '\t' '$1 !~ /^docs\// && $1 !~ /^[^\/]*[.]md$/ && $1 != ".github/workflows/release-assets.yml"' | LC_ALL=C sort > "$2"
+              [ -s "$2" ]
+            }
+            files "$made" run.txt
+            files "$commit" tag.txt
+            if ! cmp -s run.txt tag.txt; then
+              echo "::error::The run was made from other files than $TAG:"
+              diff run.txt tag.txt | cut -f1 | grep '^[<>]' | cut -c3- | LC_ALL=C sort -u | head -20
+              exit 1
+            fi
+            echo "Apart from the documents both have the same files."
           elif [ "$ONLY_TRY" = true ]; then
             echo "Commit of the tag: there is no tag $TAG yet"
           else
