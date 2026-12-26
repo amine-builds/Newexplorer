@@ -14,6 +14,14 @@ struct ArchiveQuestion: Identifiable {
     let next: @MainActor () -> Void
 }
 
+/// What "Send" copies, and where to.
+struct SendPlan {
+    let items: [Entry]
+    let origin: Location
+    let homes: [String: Location]
+    let destination: Location
+}
+
 extension Pane {
     /// Something else opens here: an archive that is still being read doesn't open any more, and its question doesn't come.
     func dropOpening() {
@@ -91,6 +99,15 @@ extension Pane {
         // Every row and every search result of an archive's list is in this one archive.
         guard case let .archive(ref, _) = location, ref.asksPassword(for: rows) else { return nil }
         return ref
+    }
+
+    /// Every way of "Send" comes here: the button, the swipe, a drop, and Compare & Sync. Locked files ask for the password first,
+    /// and where they go is settled before that, because the other pane can show another folder by then. False: they can't go there.
+    func send(_ rows: [Entry], to target: Pane, start: @escaping @MainActor (SendPlan) -> Void) -> Bool {
+        guard canSend(rows, to: target) else { return false }
+        let plan = SendPlan(items: rows, origin: location, homes: found == nil ? [:] : homes, destination: target.location)
+        withPassword(for: rows) { start(plan) }
+        return true
     }
 
     /// "Open" in the question. A wrong password asks again, and nothing has happened. After the right one it goes on when the

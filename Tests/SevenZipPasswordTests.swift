@@ -134,6 +134,39 @@ final class SevenZipPasswordTests: XCTestCase {
         XCTAssertEqual(bench.messages, [])
     }
 
+    /// "Send" waits for the password, and it goes to the folder that the other pane showed at the tap.
+    @MainActor func testSendGoesToTheFolderOfTheTap() async throws {
+        let bench = try await Bench(), pane = bench.pane, target = Pane(label: "SevenZip-target-" + UUID().uuidString)
+        defer { bench.close() }
+        await target.open(.local(bench.other))
+        _ = try await bench.open("files.7z")
+        let letter = try bench.row("letter.txt")
+        var plans: [SendPlan] = []
+
+        XCTAssertTrue(pane.send([letter], to: target) { plans.append($0) })
+        let first = try await bench.question("Send")
+        bench.cancel()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertTrue(plans.isEmpty, "nothing starts after Cancel")
+
+        XCTAssertTrue(pane.send([letter], to: target) { plans.append($0) })
+        let second = try await bench.question("Send again", after: first)
+        await target.open(.local(bench.folder))
+        pane.answer(second, with: "fox")
+        try await Self.until("Send goes on") { !plans.isEmpty }
+        let plan = try XCTUnwrap(plans.first)
+        XCTAssertTrue(plan.destination.sameContainer(as: .local(bench.other)), "the folder of the tap, not " + plan.destination.title)
+        XCTAssertEqual(plan.items.map(\.name), ["letter.txt"])
+        try await Transfer.copy(letter, from: plan.origin, to: plan.destination)
+        XCTAssertEqual(try String(contentsOf: bench.other.appendingPathComponent("letter.txt"), encoding: .utf8), Self.letter)
+
+        // With the password it starts at once.
+        XCTAssertTrue(pane.send([letter], to: target) { plans.append($0) })
+        XCTAssertEqual(plans.count, 2)
+        XCTAssertTrue(plans[1].destination.sameContainer(as: .local(bench.folder)))
+        XCTAssertNil(pane.archiveQuestion)
+    }
+
     /// Something else was opened in the meantime: no question comes, and nothing opens.
     @MainActor func testSomethingElseThatOpensTakesThePlaceOfTheArchive() async throws {
         let bench = try await Bench(), pane = bench.pane

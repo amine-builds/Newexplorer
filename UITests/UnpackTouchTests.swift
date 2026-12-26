@@ -137,6 +137,42 @@ final class UnpackTouchTests: XCTestCase {
         XCTAssertFalse(app.buttons["item-B-letter.txt"].exists, app.debugDescription)
     }
 
+    /// "Compare with…" copies from an archive too, so its locked files ask as well. After Cancel nothing was copied.
+    func testCompareAsksForThePasswordToo() throws {
+        openFiles(["Files.7z": try XCTUnwrap(Data(base64Encoded: lockedFiles)), "beside.txt": Data("beside".utf8)], shows: "Files.7z")
+        step("The same folder in the other pane")
+        app.buttons["tab-1"].tap()
+        openTheFolder(in: "B")
+        XCTAssertTrue(row("beside.txt", in: "B").waitForExistence(timeout: 10), app.debugDescription)
+        app.buttons["tab-0"].tap()
+        XCTAssertTrue(waitUntil { self.row("Files.7z").isHittable }, app.debugDescription)
+        row("Files.7z").tap()
+        XCTAssertTrue(row("letter.txt").waitForExistence(timeout: 15), app.debugDescription)
+        func copyWhatIsMissing() {
+            chooseInPaneMenu("Compare with \(fixture)…")
+            let copy = app.buttons["compare-sync-right"]
+            XCTAssertTrue(copy.waitForExistence(timeout: 10), app.debugDescription)
+            XCTAssertTrue(waitUntil { copy.isEnabled && copy.isHittable }, app.debugDescription)
+            copy.tap()
+        }
+        step("Cancel")
+        copyWhatIsMissing()
+        answer(nil)
+        XCTAssertFalse(app.buttons["transfer-cancel"].exists, "no copy has started. " + app.debugDescription)
+        app.buttons["tab-1"].tap()
+        XCTAssertTrue(waitUntil { self.row("beside.txt", in: "B").isHittable }, app.debugDescription)
+        for name in ["letter.txt", "picture.png"] { XCTAssertFalse(row(name, in: "B").exists, name + ". " + app.debugDescription) }
+        app.buttons["tab-0"].tap()
+        step("The password")
+        XCTAssertTrue(waitUntil { self.row("letter.txt").isHittable }, app.debugDescription)
+        copyWhatIsMissing()
+        answer("fox")
+        app.buttons["tab-1"].tap()
+        for name in ["letter.txt", "picture.png"] { XCTAssertTrue(row(name, in: "B").waitForExistence(timeout: 15), name + ". " + app.debugDescription) }
+        row("letter.txt", in: "B").tap()
+        look(at: nil, shows: "The password opened this letter.")
+    }
+
     /// Answers "Archive password": with a password and "Open", or with "Cancel".
     private func answer(_ password: String?, says words: String = "") {
         XCTAssertTrue(waitUntil(timeout: 15) { self.question.exists && (words.isEmpty || self.question.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", words)).firstMatch.exists) },
@@ -207,22 +243,27 @@ final class UnpackTouchTests: XCTestCase {
         app.buttons["tab-0"].tap()
         XCTAssertTrue(waitUntil { self.app.buttons["select-mode-A"].isHittable }, app.debugDescription)
         step("Open the files")
-        showAppFiles(in: "A")
-        if !row(fixture).waitForExistence(timeout: 3) {
+        openTheFolder(in: "A")
+        XCTAssertTrue(row(first).waitForExistence(timeout: 10), app.debugDescription)
+    }
+
+    /// Opens the folder with the files of this test.
+    private func openTheFolder(in pane: String) {
+        showAppFiles(in: pane)
+        if !row(fixture, in: pane).waitForExistence(timeout: 3) {
             let hidden = NSPredicate(format: "label == %@", "Show hidden files")
             if let inList = app.buttons.matching(hidden).allElementsBoundByIndex.first(where: { $0.isHittable }) {
                 inList.tap()
             } else {
-                openPaneMenu()
+                openPaneMenu(of: pane)
                 var item = app.buttons.matching(hidden).firstMatch
                 if !item.waitForExistence(timeout: 5) { item = app.switches.matching(hidden).firstMatch }
                 XCTAssertTrue(item.waitForExistence(timeout: 5), app.debugDescription)
                 item.tap()
             }
         }
-        XCTAssertTrue(row(fixture).waitForExistence(timeout: 10), app.debugDescription)
-        row(fixture).tap()
-        XCTAssertTrue(row(first).waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(row(fixture, in: pane).waitForExistence(timeout: 10), app.debugDescription)
+        row(fixture, in: pane).tap()
     }
 
     private func showAppFiles(in pane: String) {
@@ -237,7 +278,7 @@ final class UnpackTouchTests: XCTestCase {
         XCTAssertTrue(waitUntil { (place.value as? String) == "App files" }, app.debugDescription)
     }
 
-    private func row(_ name: String) -> XCUIElement { app.buttons["item-A-" + name] }
+    private func row(_ name: String, in pane: String = "A") -> XCUIElement { app.buttons["item-\(pane)-" + name] }
 
     /// Swipes the row, taps "Delete" and answers the question.
     private func delete(_ name: String) {
@@ -255,8 +296,8 @@ final class UnpackTouchTests: XCTestCase {
     }
 
     // The menu's label sits inside the button, so its centre on the screen is tapped.
-    private func openPaneMenu() {
-        let options = app.buttons["pane-options-A"]
+    private func openPaneMenu(of pane: String = "A") {
+        let options = app.buttons["pane-options-" + pane]
         XCTAssertTrue(options.waitForExistence(timeout: 10), app.debugDescription)
         let frame = options.frame
         app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()

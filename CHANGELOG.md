@@ -10,7 +10,7 @@ Builds 72–81 are development snapshots. The published prerelease is [2.0.71](h
 
 Development build. The Windows Companion is the one of 2.0.80 with a new number.
 
-- **7z files with a password** open like every other archive. If the file names are locked, the question comes over the folder, and after Cancel you are where you were. If only the files are locked, the list opens, and the first tap, **Copy**, **Send** or **Share** asks. One right password is enough for the whole archive while it is open, and a wrong one starts nothing. It also works for a 7z that another app hands over. The password stays in memory and is never saved.
+- **7z files with a password** open like every other archive. If the file names are locked, the question comes over the folder, and after Cancel you are where you were. If only the files are locked, the list opens, and the first tap, **Copy**, **Send**, **Share** or **Compare with** asks. One right password is enough for the whole archive while it is open, and a wrong one starts nothing. It also works for a 7z that another app hands over. The password stays in memory and is never saved.
 - The questions for an archive's password no longer offer your saved passwords. iOS's bubble with them could lie over **Open**.
 - Pictures in a locked 7z show their previews only after the password, and these previews are no longer saved on the iPhone. The previews saved by earlier builds are deleted once and come back by themselves, except those of locked pictures.
 - A tap on a saved server or on one found on the Wi-Fi never leaves the password, token or key of another server in the form.

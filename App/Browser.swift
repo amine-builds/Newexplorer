@@ -1583,8 +1583,8 @@ struct ExplorerView: View {
                             batchRenamePane = model
                             batchRenameRequest = BatchRenameRequest(entries: rows, allSiblings: model.rows.map(\.name), location: model.location)
                         },
-                        send: { items, target in model.withPassword(for: items) { send(items, from: model, to: target) } },
-                        receive: { items, source in source.withPassword(for: items) { send(items, from: source, to: model) } },
+                        send: { items, target in send(items, from: model, to: target) },
+                        receive: { items, source in send(items, from: source, to: model) },
                         archive: { archive($0, extract: $1, pane: model, password: $2) },
                         compress: { compress($0, named: $1, pane: model) },
                         createFile: { createAndEditTextFile($0, pane: model) },
@@ -1732,17 +1732,15 @@ struct ExplorerView: View {
     }
     private func send(_ items: [Entry], from source: Pane, to target: Pane) {
         guard shareSpeed == nil, webdavSpeed == nil, !items.isEmpty else { return }
-        guard source.canSend(items, to: target) else {
-            notice = "Some selected items cannot be sent to this folder. Check the selection and destination."
-            return
+        let possible = source.send(items, to: target) { plan in
+            transferStatus = nil
+            transfers.start(plan.items, from: plan.origin, homes: plan.homes, to: plan.destination, move: false) { report in
+                transferStatus = summary(report, move: false, to: plan.destination)
+                if let failure = report.failure { notice = failure }
+                Task { await reloadPanes(showing: [plan.destination]) }
+            }
         }
-        let origin = source.location, destination = target.location
-        transferStatus = nil
-        transfers.start(items, from: origin, homes: source.found == nil ? [:] : source.homes, to: destination, move: false) { report in
-            transferStatus = summary(report, move: false, to: destination)
-            if let failure = report.failure { notice = failure }
-            Task { await reloadPanes(showing: [destination]) }
-        }
+        if !possible { notice = "Some selected items cannot be sent to this folder. Check the selection and destination." }
     }
     private func localFolder(_ location: Location) -> URL? {
         switch location {

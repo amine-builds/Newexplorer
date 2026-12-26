@@ -353,7 +353,7 @@ Use **WebDAV server** for third-party servers. Check the address, credentials an
 
 - Tap a ZIP, 7z, RAR, TAR, TGZ (.tar.gz) or ISO file to browse it like a folder without extracting it. Files inside open in the viewer, and Copy then Paste unpacks only the selected items. Archives are read-only.
 - In App files, a Files folder or at the top of On My iPhone or iCloud Drive, long-press an archive for **Extract here**, or a file or folder for **Create ZIP**. If the name is taken, a number is added.
-- A 7z with a password asks for it when you tap the archive, or, if its file names are readable, when you first open, copy, send or share a locked file. The password counts while the archive is open and is never saved.
+- A 7z with a password asks for it when you tap the archive, or, if its file names are readable, when you first open, copy, send or share a locked file, or copy one with **Compare with**. The password counts while the archive is open and is never saved.
 - **Compress selected items…** in the ⋯ menu puts all ticked items into one ZIP that you name.
 - Long-press a local 7z file to extract it. To extract a password-protected 7z or ZIP as a whole, choose **Extract with password…**. Files inside a password-protected ZIP can’t be opened one by one. RAR encryption, multipart RAR and RAR creation remain unsupported.
 
