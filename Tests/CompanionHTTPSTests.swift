@@ -17,6 +17,23 @@ final class CompanionHTTPSTests: XCTestCase {
         XCTAssertFalse(WebDAVSession.companionWantsHTTPS(response(426, url: "https://192.168.1.20:8080", companion: true), url: https))
     }
 
+    /// Build 81: the first request over plain HTTP carries no token. Up to Build 80 it did, and the Companion's "use https" came too late.
+    func testNoTokenGoesOverTheNetworkWithoutEncryption() throws {
+        let token = WebDAVAuth.token("secret"), password = WebDAVAuth.basic(username: "user", password: "secret")
+        func sent(_ auth: WebDAVAuth, to address: String) throws -> String? {
+            let request = WebDAVSession.firstRequest(to: try XCTUnwrap(URL(string: address)), auth: auth)
+            XCTAssertEqual(request.httpMethod, "OPTIONS")
+            return request.value(forHTTPHeaderField: "Authorization")
+        }
+        for address in ["http://192.168.1.20:8080", "HTTP://192.168.1.20:8080/", "http://desk-pc.local:8080", "http://[fe80::1]:8080"] {
+            XCTAssertNil(try sent(token, to: address), address)
+            XCTAssertEqual(try sent(password, to: address), password.authorizationHeader, "a WebDAV server without HTTPS works as before")
+        }
+        for address in ["https://192.168.1.20:8080", "http://127.0.0.1:8080", "http://localhost:8080"] {
+            XCTAssertEqual(try sent(token, to: address), token.authorizationHeader, address)
+        }
+    }
+
     func testHTTPSCompanionAsksToTrustItsCertificateThenConnects() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let port = env["NX_WEBDAV_PORT"].flatMap(Int.init),

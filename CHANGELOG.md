@@ -14,6 +14,7 @@ Development build. The Windows Companion is the one of 2.0.80 with a new number.
 - The questions for an archive's password no longer offer your saved passwords. iOS's bubble with them could lie over **Open**.
 - Pictures in a locked 7z show their previews only after the password, and these previews are no longer saved on the iPhone. The previews saved by earlier builds are deleted once and come back by themselves, except those of locked pictures.
 - A tap on a saved server or on one found on the Wi-Fi never leaves the password, token or key of another server in the form.
+- The pairing token of a PC no longer goes over the Wi-Fi without encryption. Up to 2.0.80 it did once when you added a PC that was found on the Wi-Fi, or typed its address without https://. Now it waits for the HTTPS connection.
 - **Trust** in the question about a changed SFTP key goes on with the server that the question is about, and the new key is saved once the connection stands.
 - After a wrong SFTP password or a refused SSH key the app says so. It no longer says **Host Key Changed!** when the server's key is still the saved one.
 - **Name already exists** comes on the screen in front, also in the viewer, and waits while a page lies over it. **Stop** can be seen again on iOS 26 and later. A viewer that you close no longer stops the copy.

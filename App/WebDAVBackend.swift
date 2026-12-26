@@ -875,6 +875,22 @@ final class WebDAVSession: @unchecked Sendable {
             && response.value(forHTTPHeaderField: "X-NewExplorer-Companion") == "1"
     }
 
+    /// The token of a PC, or this iPhone's own grant, would go over the network without encryption. The USB cable is this iPhone itself.
+    private static func wouldShowItsToken(_ auth: WebDAVAuth, to url: URL) -> Bool {
+        auth.kind == .token && url.scheme?.lowercased() == "http" && !isLoopbackHost(url.host)
+    }
+
+    /// The first request to a server. A Companion answers it with "use https" when it comes over plain HTTP, and needs no token
+    /// for that. So the token waits for the encrypted connection.
+    static func firstRequest(to url: URL, auth: WebDAVAuth) -> URLRequest {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.httpMethod = "OPTIONS"
+        if !wouldShowItsToken(auth, to: url), let header = auth.authorizationHeader {
+            request.setValue(header, forHTTPHeaderField: "Authorization")
+        }
+        return request
+    }
+
     /// The same server, however the two addresses are written.
     static func isSameAddress(_ one: String, _ other: String) -> Bool {
         guard let one = try? canonicalBaseURL(one).string, let other = try? canonicalBaseURL(other).string else { return false }
@@ -1383,11 +1399,7 @@ final class WebDAVSession: @unchecked Sendable {
 
         var caps = WebDAVCapabilities()
         let probeURL = canonicalURL.absoluteString.hasSuffix("/") ? canonicalURL : canonicalURL.appendingPathComponent("")
-        var optReq = URLRequest(url: probeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
-        optReq.httpMethod = "OPTIONS"
-        if let hdr = auth.authorizationHeader {
-            optReq.setValue(hdr, forHTTPHeaderField: "Authorization")
-        }
+        let optReq = firstRequest(to: probeURL, auth: auth)
 
         let optResp: HTTPURLResponse
         var upgradeToHTTPS = false
@@ -1399,6 +1411,9 @@ final class WebDAVSession: @unchecked Sendable {
             }
             // NewExplorer Companion 1.0.49 and later answers Wi-Fi requests only over HTTPS.
             upgradeToHTTPS = Self.companionWantsHTTPS(http, url: canonicalURL)
+            if !upgradeToHTTPS, wouldShowItsToken(auth, to: canonicalURL) {
+                throw ExplorerError("No NewExplorer Companion with HTTPS answered at this address, so the token wasn't sent. Check the address, or update the Companion on the PC.")
+            }
             // Some third-party WebDAV servers answer 405 to OPTIONS; verify via PROPFIND Depth: 0 if needed.
             if http.statusCode == 401 || http.statusCode == 403 {
                 urlSession.invalidateAndCancel()
