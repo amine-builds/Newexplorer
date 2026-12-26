@@ -110,7 +110,8 @@ final class QuestionTouchTests: XCTestCase {
         XCTAssertTrue(waitUntil { !question.exists && !self.app.buttons["transfer-cancel"].exists }, "the copy has ended. " + app.debugDescription)
     }
 
-    /// "Delete …?" is near the row that was swiped, and a tap beside it deletes nothing.
+    /// "Delete …?" is near the row that was swiped, and a tap beside it deletes nothing. Before iOS 26 an iPhone shows such a
+    /// question at the bottom edge, so there only the second half counts.
     func testTheDeleteQuestionIsNearItsRow() throws {
         try openFixture()
         let note = row("note.txt", "A")
@@ -121,10 +122,12 @@ final class QuestionTouchTests: XCTestCase {
         let title = app.staticTexts["Delete “note.txt”?"]
         XCTAssertTrue(title.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(waitUntil { delete.allElementsBoundByIndex.contains { $0.isHittable } }, app.debugDescription)
-        // The question's text begins right under its row or ends right above it.
-        let (row, text) = (note.frame, title.frame)
-        let gap = text.minY >= row.maxY ? text.minY - row.maxY : row.minY - text.maxY
-        XCTAssertLessThan(gap, 250, "row \(row), question \(text)")
+        if #available(iOS 26, *) {
+            // The question's text begins right under its row or ends right above it.
+            let (row, text) = (note.frame, title.frame)
+            let gap = text.minY >= row.maxY ? text.minY - row.maxY : row.minY - text.maxY
+            XCTAssertLessThan(gap, 250, "row \(row), question \(text)")
+        }
         besideTheQuestion.tap()
         XCTAssertTrue(waitUntil { !title.exists }, app.debugDescription)
         XCTAssertTrue(self.row("note.txt", "A").exists, app.debugDescription)
