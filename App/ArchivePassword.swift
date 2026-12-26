@@ -10,6 +10,8 @@ struct ArchiveQuestion: Identifiable {
     /// This row shows a spinner while the password is tried.
     let spinner: String?
     let message: String
+    /// What comes next opens a page of its own: a file, or the share sheet. iOS would lose it under another page.
+    var opensPage = false
     /// What comes after the right password.
     let next: @MainActor () -> Void
 }
@@ -91,12 +93,12 @@ extension Pane {
     }
 
     /// Does `next` at once. With locked files of a 7z among the rows, or a folder with one in it, the password comes first.
-    func withPassword(for rows: [Entry], then next: @escaping @MainActor () -> Void) {
+    func withPassword(for rows: [Entry], opensPage: Bool = false, then next: @escaping @MainActor () -> Void) {
         guard let ref = lockedArchive(with: rows) else { next(); return }
         dropOpening()
         let what = rows.count == 1 && !rows[0].isFolder ? "“\(rows[0].name)” is password-protected." : "Some of these files are password-protected."
         archiveQuestion = ArchiveQuestion(ref: ref, rows: rows, spinner: rows.first?.id,
-                                          message: "\(what) Enter the password of “\(ref.name)”.", next: next)
+                                          message: "\(what) Enter the password of “\(ref.name)”.", opensPage: opensPage, next: next)
     }
     private func lockedArchive(with rows: [Entry]) -> ArchiveRef? {
         // Every row and every search result of an archive's list is in this one archive.
@@ -108,12 +110,12 @@ extension Pane {
     /// is tried.
     func view(_ row: Entry, open: @escaping @MainActor (ViewerFiles) -> Void) {
         let files = viewerFiles(for: row)
-        withPassword(for: [row]) { open(files) }
+        withPassword(for: [row], opensPage: true) { open(files) }
     }
     /// "Copy", "Cut" and "Share". What they are about is settled before the password too: the ticks can change, and a search can end.
-    func take(_ rows: [Entry], move: Bool = false, then: @escaping @MainActor (Shelf) -> Void) {
+    func take(_ rows: [Entry], move: Bool = false, opensPage: Bool = false, then: @escaping @MainActor (Shelf) -> Void) {
         let taken = Shelf(from: location, items: rows, move: move, homes: found == nil ? [:] : homes)
-        withPassword(for: rows) { then(taken) }
+        withPassword(for: rows, opensPage: opensPage) { then(taken) }
     }
 
     /// Every way of "Send" comes here: the button, the swipe, a drop, and Compare & Sync. Locked files ask for the password first,
@@ -125,21 +127,27 @@ extension Pane {
         return true
     }
 
-    /// "Open" in the question. A wrong password asks again, and nothing has happened. After the right one it goes on when the
-    /// question has closed (`closed`), because a file that opens before that can get lost.
-    func answer(_ question: ArchiveQuestion, with password: String, closed: @escaping @MainActor () async -> Void = {}) {
+    /// "Open" in the question. A wrong password asks again, and nothing has happened. After the right one it goes on when nothing lies
+    /// over the list any more (`isCovered`), because a file that opens before that can get lost. What still lies there after 3 seconds
+    /// is something else that was opened: then a file or the share sheet (`opensPage`) doesn't open any more, and the next tap doesn't
+    /// ask again. Everything else goes on, so a copy still starts.
+    func answer(_ question: ArchiveQuestion, with password: String, isCovered: @escaping @MainActor () -> Bool = { false }) {
         dropOpening()
         waitingRow = question.spinner
         let ticket = opening, ref = question.ref, rows = question.rows
         Task {
             var problem: Error?
             do { try await Task.detached { try ref.unlock(with: password, for: rows) }.value } catch { problem = error }
-            if problem == nil { await closed() }
+            if problem == nil {
+                for _ in 0..<60 where opening == ticket && isCovered() { try? await Task.sleep(nanoseconds: 50_000_000) }
+                if question.opensPage && opening == ticket && isCovered() { dropOpening() }
+            }
             guard opening == ticket else { return }
             waitingRow = nil
             if problem is ArchivePasswordError {
                 archiveQuestion = ArchiveQuestion(ref: ref, rows: rows, spinner: question.spinner,
-                                                  message: ArchivePasswordError.wrong.localizedDescription, next: question.next)
+                                                  message: ArchivePasswordError.wrong.localizedDescription, opensPage: question.opensPage,
+                                                  next: question.next)
             } else if let problem {
                 let words = "Couldn’t open \(ref.name). \(problem.localizedDescription)"
                 if message == nil { info = words } else { message = words }
@@ -189,10 +197,6 @@ private struct ArchivePasswordQuestion: ViewModifier {
         password = ""
         shown = question
     }
-    /// Waits until nothing lies over the list any more, but not for ever.
-    @MainActor private func closed() async {
-        for _ in 0..<60 where place.over != .nothing { try? await Task.sleep(nanoseconds: 50_000_000) }
-    }
     func body(content: Content) -> some View {
         content
             .background { QuestionPlace.Marker(place: place).accessibilityHidden(true).allowsHitTesting(false) }
@@ -204,7 +208,7 @@ private struct ArchivePasswordQuestion: ViewModifier {
                 Button("Open") {
                     let typed = password
                     password = ""
-                    pane.answer(question, with: typed, closed: closed)
+                    pane.answer(question, with: typed) { place.over != .nothing }
                 }
                 Button("Cancel", role: .cancel) { password = "" }
             } message: { question in

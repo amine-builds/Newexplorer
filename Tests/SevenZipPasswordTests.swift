@@ -305,6 +305,7 @@ final class SevenZipPasswordTests: XCTestCase {
             var changed = false
             pane.answer(question, with: "fox") {
                 if !changed { changed = true; change() }
+                return false
             }
             try await Self.until(name + ": it goes on") { changed && pane.waitingRow == nil }
         }
@@ -347,7 +348,7 @@ final class SevenZipPasswordTests: XCTestCase {
             taken = nil
             if name == "a result" { pane.view(note) { opened = $0 } } else { pane.take([note]) { taken = $0 } }
             let question = try await bench.question(name)
-            pane.answer(question, with: "fox") { pane.query = "" }
+            pane.answer(question, with: "fox") { pane.query = ""; return false }
             try await Self.until(name + ": it goes on") { opened != nil || taken != nil }
             XCTAssertNil(pane.found, "the search has ended")
             let source = try XCTUnwrap(opened?.source ?? taken.map { $0.homes[note.id] ?? $0.from })
@@ -355,6 +356,39 @@ final class SevenZipPasswordTests: XCTestCase {
             let file = try await Transfer.localFile(note, from: source)
             defer { if let temporary = file.temporary { try? Files.fm.removeItem(at: temporary) } }
             XCTAssertEqual(try String(contentsOf: file.url, encoding: .utf8), Self.note, name)
+        }
+        XCTAssertEqual(bench.messages, [])
+    }
+
+    /// The right password, but another page was opened in the meantime. When it closes, it goes on. When it stays, a file doesn't open
+    /// any more, but "Send" starts, once. The next tap doesn't ask for the password again.
+    @MainActor func testNothingOpensWhileAnotherPageStays() async throws {
+        let bench = try await Bench(), pane = bench.pane, target = Pane(label: "SevenZip-page-" + UUID().uuidString)
+        defer { bench.close() }
+        await target.open(.local(bench.other))
+        var began = 0
+        for (name, stays, starts) in [("a file", false, 1), ("a file", true, 0), ("Send", true, 1)] {
+            _ = try await bench.open("files.7z")
+            let letter = try bench.row("letter.txt"), before = began
+            func tap() {
+                if name == "Send" { XCTAssertTrue(pane.send([letter], to: target) { _ in began += 1 }) } else { pane.view(letter) { _ in began += 1 } }
+            }
+            tap()
+            let question = try await bench.question(name)
+            var looks = 0
+            pane.answer(question, with: "fox") {
+                looks += 1
+                return stays || looks < 10
+            }
+            XCTAssertEqual(pane.waitingRow, letter.id)
+            try await Self.until("it ends") { pane.waitingRow == nil }
+            try await Task.sleep(nanoseconds: 300_000_000)
+            XCTAssertEqual(began - before, starts, "\(name), and the page stays: \(stays)")
+            XCTAssertGreaterThanOrEqual(looks, 10, "it waited")
+            XCTAssertNil(pane.archiveQuestion)
+            tap()
+            XCTAssertEqual(began - before, starts + 1, "the password is known")
+            await pane.goBack()
         }
         XCTAssertEqual(bench.messages, [])
     }

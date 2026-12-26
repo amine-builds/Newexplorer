@@ -3400,7 +3400,7 @@ struct PaneView: View {
     private func share(_ row: Entry) { share([row]) }
     private func share(_ rows: [Entry]) {
         guard !rows.isEmpty, downloading == nil else { return }
-        pane.take(rows) { shareNow($0) }
+        pane.take(rows, opensPage: true) { shareNow($0) }
     }
     private func shareNow(_ taken: Shelf) {
         let rows = taken.items
