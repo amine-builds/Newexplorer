@@ -2317,12 +2317,13 @@ $("#apReset", sp).addEventListener("click", async () => {
 sysReduce.addEventListener && sysReduce.addEventListener("change", () => { applyA(); appearUI(); });
 
 /* connection */
-const cRoot = $("#cRoot", sp), cQrImg = $("#cQrImg", sp), cQrNote = $("#cQrNote", sp), cQrToken = $("#cQrToken", sp), cVer = $("#cVer", sp);
+const cRoot = $("#cRoot", sp), cQrImg = $("#cQrImg", sp), cQrNote = $("#cQrNote", sp), cQrToken = $("#cQrToken", sp), cQrCert = $("#cQrCert", sp), cVer = $("#cVer", sp);
 let qrUrl = "";
-// Build 81: the pairing token, for whoever types the address, comes and goes with the QR code, which holds it too.
+// Build 81: for whoever types the address, the pairing token and the certificate that the iPhone then asks about. They come and go with the QR code, which holds both too.
 function codeShown(on) {
   cQrImg.hidden = !on;
   cQrToken.textContent = `Pairing token: ${ST.lan_token}`; cQrToken.hidden = !on || !ST.lan_token;
+  cQrCert.textContent = `Certificate (SHA-256): ${ST.lan_fingerprint}`; cQrCert.hidden = !on || !ST.lan_fingerprint;
 }
 function connInfo() {
   if (!ST) return;

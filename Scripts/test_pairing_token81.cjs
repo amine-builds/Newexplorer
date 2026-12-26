@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Build 81. Run from the repository root with node Scripts/test_pairing_token81.cjs.
 // Settings > Connections > Pair over Wi-Fi in the Companion's window: the real code from app.js with a mock engine and window.
-// The pairing token stands under the address while the QR code is there. It goes and comes back together with the code.
+// The pairing token and the certificate stand under the address while the QR code is there. They go and come back together with the code.
 // The row follows "Share over Wi-Fi" when Settings is opened and when the engine's status says so, not only after a click on its tab.
 "use strict";
 const fs = require("fs"), path = require("path"), vm = require("vm"), assert = require("assert");
@@ -20,7 +20,9 @@ vm.runInContext(src.slice(a, b) + "\nthis.connInfo = connInfo;\n" + shown[0], ct
 const TOKEN = "K7JK-8BAZ-577T", engine = { lan_enabled: true, lan_url: "https://192.0.2.10:8443", lan_fingerprint: "AA:BB", lan_token: TOKEN };
 const status = change => { ctx.ST = { ...engine, ...change }; ctx.connInfo(); };
 const code = () => !els["#cQrImg"].hidden, token = () => els["#cQrToken"].hidden ? null : els["#cQrToken"].textContent, note = () => els["#cQrNote"].textContent;
-const both = (there, when) => { assert.equal(code(), there, "QR code " + when); assert.equal(token(), there ? "Pairing token: " + TOKEN : null, "token " + when); };
+const cert = () => els["#cQrCert"].hidden ? null : els["#cQrCert"].textContent;
+const both = (there, when) => { assert.equal(code(), there, "QR code " + when); assert.equal(token(), there ? "Pairing token: " + TOKEN : null, "token " + when);
+  assert.equal(cert(), there ? "Certificate (SHA-256): AA:BB" : null, "certificate " + when); };
 
 // Wi-Fi is shared: both come when the code is loaded, under the address.
 status(); both(false, "before the code is loaded");
@@ -43,6 +45,6 @@ status({ lan_url: "https://192.0.2.11:8443" }); asked.at(-1).onload(); both(true
 // Without a token from the engine there is no empty line.
 status({ lan_url: "https://192.0.2.12:8443", lan_token: "" }); asked.at(-1).onload(); assert.equal(token(), null); assert.equal(code(), true);
 // The page has the line, hidden at first and selectable, and both notes name the switch as Home does.
-assert.match(html, /<div class="path" id="cQrNote"><\/div><div class="path sel-text" id="cQrToken" hidden><\/div>/);
+assert.match(html, /<div class="path" id="cQrNote"><\/div><div class="path sel-text" id="cQrToken" hidden><\/div><div class="path sel-text" id="cQrCert" hidden><\/div>/);
 assert.ok(html.includes(">Share over Wi-Fi<"), "the switch on Home has another name");
 console.log("PAIRING TOKEN OK: with the code, Wi-Fi off and on again, Settings opened later, code not ready, no token");
