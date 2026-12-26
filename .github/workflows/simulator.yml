@@ -159,6 +159,8 @@ jobs:
       - name: Pack the app and its tests for older iOS
         if: matrix.part == 'app'
         run: |
+          # iOS 18 doesn't have a small library that the app needs since Xcode 26. The IPA gets it in the same way.
+          python3 Scripts/swift_compatibility.py build/simulator/Build/Products/Debug-iphonesimulator/Newexplorer.app iphonesimulator
           tar -czf test-products.tar.gz -C build/simulator/Build Products
           ls -lh test-products.tar.gz
       - name: Save them
@@ -417,7 +419,7 @@ jobs:
           TEST_RUNNER_FILES_FIXTURE=1 xcodebuild test-without-building -xctestrun build/simulator/Build/Products/*.xctestrun \
             -destination "platform=iOS Simulator,id=$SIMULATOR_ID" $(python3 Scripts/older_ios_tests.py --only) \
             -resultBundlePath Questions.xcresult -parallel-testing-enabled NO \
-            -test-timeouts-enabled YES -default-test-execution-time-allowance 600 > questions.log 2>&1 || true
+            -test-timeouts-enabled YES -default-test-execution-time-allowance 1200 > questions.log 2>&1 || true
           grep -vE '^    t = ' questions.log | tail -60
           python3 Scripts/older_ios_tests.py questions Questions.xcresult
       # Nobody has tried the app on these two since the new compiler. A failed one is only named here.

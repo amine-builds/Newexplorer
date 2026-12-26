@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import zipfile
 import hashlib
+import swift_compatibility
 
 app = Path("build/device/Build/Products/Release-iphoneos/Newexplorer.app")
 info = plistlib.loads((app / "Info.plist").read_bytes())
@@ -24,6 +25,9 @@ for file in app.rglob("*"):
         assert b"nx-debug-screens-only" not in file.read_bytes(), f"{file.name} holds the Debug page"
 print("The Debug page for the pictures isn't in the app")
 
+# Without this library the app doesn't start on iOS 18, and an iPhone with iOS 26 or later doesn't show it.
+swift_compatibility.embed(app, "iphoneos")
+
 # iOS 17 supplies the Swift runtime in /usr/lib/swift. The SDK publishes
 # link stubs for these libraries even though the device stores them in dyld's cache.
 sdk = Path(subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip())
@@ -35,7 +39,8 @@ def check_dependencies(binary):
         path = line.strip().split(" ", 1)[0]
         if path.startswith("@rpath/"):
             relative = path.removeprefix("@rpath/")
-            if relative in swift_stubs:
+            # The SDK has a stub of the compatibility libraries too, but iOS 18 doesn't have them.
+            if relative in swift_stubs and not relative.startswith("libswiftCompatibility"):
                 continue
             assert (app / "Frameworks" / relative).exists(), f"Missing embedded dependency {relative}"
     print("Verified dependencies", binary.name)
