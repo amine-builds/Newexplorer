@@ -1023,6 +1023,11 @@ struct QuestionTurn {
         if above.contains(where: { Self.isTheQuestion($0) }) { return .question }
         return above.isEmpty && !pages[own].isBeingPresented && !pages[own].isBeingDismissed ? .nothing : .other
     }
+    /// Another page lies over the view and isn't just closing. Questions don't count.
+    var isUnderPage: Bool {
+        guard let (pages, own) = place else { return false }
+        return pages[(own + 1)...].contains { !($0 is UIAlertController) && !$0.isBeingDismissed }
+    }
     static func isTheQuestion(_ page: UIViewController) -> Bool {
         guard let page = page as? UIAlertController else { return false }
         return page.title == ConflictQuestion.title || page.actions.contains { $0.title == ConflictQuestion.keepBoth }

@@ -279,7 +279,62 @@ struct FetchedThumbnailSource {
     let origin: Location
     // Names the place the picture comes from, for the cache key.
     let place: String
+    /// Build 81: a locked picture of a 7z is kept only here, with the open archive, and never on the disk.
+    var inMemory: NSCache<NSString, UIImage>? = nil
     static let maxBytes: Int64 = 20 * 1024 * 1024
+
+    // Pictures on a PC share, an SFTP server or in an archive get a thumbnail made from a copy of the file.
+    static func of(_ row: Entry, in origin: Location) -> FetchedThumbnailSource? {
+        guard !row.isFolder, !row.inCloud, ImageFileThumbnail.isPicture(row.name),
+              let bytes = row.bytes, bytes > 0, bytes <= maxBytes else { return nil }
+        switch origin {
+        case .share, .sftp: return FetchedThumbnailSource(origin: origin, place: origin.addressText)
+        case let .archive(ref, _):
+            guard ref.isLocked(row) else { return FetchedThumbnailSource(origin: origin, place: origin.addressText) }
+            // Without the password there is nothing to show yet.
+            return ref.password.isEmpty ? nil : FetchedThumbnailSource(origin: origin, place: origin.addressText, inMemory: ref.pictures)
+        default: return nil
+        }
+    }
+
+    /// The thumbnail that was made before, or a new one. Nil when there is none.
+    @MainActor func picture(of row: Entry, key: String, pixels: CGFloat) async -> UIImage? {
+        if let inMemory {
+            if let kept = inMemory.object(forKey: key as NSString) { return kept }
+        } else if let saved = await Task.detached(priority: .utility, operation: { ThumbnailDiskCache.image(key) }).value {
+            ThumbnailCache.shared.store(saved, key)
+            return saved
+        }
+        guard !ThumbnailCache.shared.isMissing(key) else { return nil }
+        let origin = self.origin
+        let result = await RemoteThumbnailGate.shared.run {
+            guard !Task.isCancelled else { return .failed }
+            do {
+                let (file, temporary) = try await Transfer.localFile(row, from: origin)
+                defer { if let temporary { try? FileManager.default.removeItem(at: temporary) } }
+                guard let made = ImageFileThumbnail.image(file, maxPixels: pixels), let data = made.pngData() else { return .missing }
+                return .image(data)
+            } catch {
+                return .failed
+            }
+        }
+        switch result {
+        case .image(let data):
+            guard let made = UIImage(data: data) else { ThumbnailCache.shared.markMissing(key); return nil }
+            if let inMemory {
+                inMemory.setObject(made, forKey: key as NSString)
+            } else {
+                ThumbnailCache.shared.store(made, key)
+                await Task.detached(priority: .utility) { ThumbnailDiskCache.store(data, key) }.value
+            }
+            return made
+        case .missing:
+            ThumbnailCache.shared.markMissing(key)
+        case .failed:
+            break
+        }
+        return nil
+    }
 }
 
 // Build 61: a picture's thumbnail drawn from the file itself with ImageIO, for when QuickLook gives nothing (often PNG).
@@ -319,6 +374,23 @@ enum ThumbnailDiskCache {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try? data.write(to: file, options: .atomic)
     }
+    /// Build 81: until 2.0.80 the previews of locked 7z pictures were saved here too, and nothing tells which they are. So the
+    /// folder is deleted once, and the other previews are made again. It is out of the way at once, before anything can read it.
+    static func forgetOldPictures(defaults: UserDefaults = .standard) {
+        guard !defaults.bool(forKey: forgottenKey), let folder else { return }
+        let old = folder.deletingLastPathComponent().appendingPathComponent("picture-thumbnails-old", isDirectory: true)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: folder.path) {
+            try? fm.removeItem(at: old)
+            guard (try? fm.moveItem(at: folder, to: old)) != nil else { return }
+        }
+        Task.detached(priority: .utility) {
+            try? fm.removeItem(at: old)
+            // Only now, so a start that ends too soon does it again.
+            if !fm.fileExists(atPath: old.path) { defaults.set(true, forKey: forgottenKey) }
+        }
+    }
+    static let forgottenKey = "pictureThumbnailsForgotten.v81"
 }
 
 enum RemoteThumbnailResult: Sendable {
@@ -422,7 +494,10 @@ struct FileThumbnail: View {
     }
     private func load() async {
         guard let key else { picture = nil; return }
-        if let cached = ThumbnailCache.shared.image(key) { picture = cached; return }
+        // A locked picture of a 7z is kept with its archive and nowhere else.
+        let kept: UIImage?
+        if let inMemory = fetched?.inMemory { kept = inMemory.object(forKey: key as NSString) } else { kept = ThumbnailCache.shared.image(key) }
+        if let kept { picture = kept; return }
         picture = nil
         if let remote {
             guard !ThumbnailCache.shared.isMissing(key) else { return }
@@ -451,37 +526,8 @@ struct FileThumbnail: View {
             return
         }
         if let fetched {
-            if let saved = await Task.detached(priority: .utility, operation: { ThumbnailDiskCache.image(key) }).value {
-                ThumbnailCache.shared.store(saved, key)
-                if !Task.isCancelled { picture = saved }
-                return
-            }
-            guard !ThumbnailCache.shared.isMissing(key) else { return }
-            let pixels = side * scale
-            let entry = row
-            let origin = fetched.origin
-            let result = await RemoteThumbnailGate.shared.run {
-                guard !Task.isCancelled else { return .failed }
-                do {
-                    let (file, temporary) = try await Transfer.localFile(entry, from: origin)
-                    defer { if let temporary { try? FileManager.default.removeItem(at: temporary) } }
-                    guard let made = ImageFileThumbnail.image(file, maxPixels: pixels), let data = made.pngData() else { return .missing }
-                    return .image(data)
-                } catch {
-                    return .failed
-                }
-            }
-            switch result {
-            case .image(let data):
-                guard let made = UIImage(data: data) else { ThumbnailCache.shared.markMissing(key); return }
-                ThumbnailCache.shared.store(made, key)
-                await Task.detached(priority: .utility) { ThumbnailDiskCache.store(data, key) }.value
-                if !Task.isCancelled { picture = made }
-            case .missing:
-                ThumbnailCache.shared.markMissing(key)
-            case .failed:
-                break
-            }
+            let made = await fetched.picture(of: row, key: key, pixels: side * scale)
+            if let made, !Task.isCancelled { picture = made }
             return
         }
         guard let url else { return }

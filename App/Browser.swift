@@ -123,7 +123,12 @@ final class Pane: ObservableObject {
     @Published var marked = Set<String>()
     @Published var busy = false
     @Published var message: String?
-    @Published var archivePasswordPrompt: (url: URL, parent: Location, message: String)?
+    /// "Archive password", and what comes after it (App/ArchivePassword.swift).
+    @Published var archiveQuestion: ArchiveQuestion?
+    /// The row whose archive is being read or whose password is being tried: it shows a spinner, and a second tap does nothing.
+    @Published var waitingRow: String?
+    /// Stands for what the pane is opening now. A result that comes for an older one isn't used.
+    var opening = UUID()
     @Published var photoLimit = 150
     @Published var loadingMore = false
     // True when every photo of the open Photos folder is in the list.
@@ -781,6 +786,7 @@ final class Pane: ObservableObject {
         info = parts.isEmpty ? nil : parts.joined(separator: " ")
     }
     func open(_ next: Location, fromRowID: String? = nil, recordHistory: Bool = true) async {
+        dropOpening()
         let previous = location
         let previousKey = previous.navigationKey
         let nextKey = next.navigationKey
@@ -900,7 +906,6 @@ final class Pane: ObservableObject {
         pendingScrollTarget = nil
         marked.removeAll()
         message = nil
-        archivePasswordPrompt = nil
         defer { if generation == ticket { busy = false } }
         do {
             let result = try await fetch()
@@ -917,9 +922,7 @@ final class Pane: ObservableObject {
         } catch let pwError as ArchivePasswordError {
             if generation == ticket {
                 message = pwError.localizedDescription
-                if case let .archive(ref, _) = location {
-                    archivePasswordPrompt = (ref.url, ref.parent, pwError.localizedDescription)
-                }
+                if case let .archive(ref, _) = location { askForPassword(of: ref, message: pwError.localizedDescription) }
             }
         } catch {
             if generation == ticket { retryableListing = Self.retryListing(error); message = "Couldn’t open \(location.title). \(error.localizedDescription)" }
@@ -944,6 +947,8 @@ struct NewexplorerApp: App {
         CompanionTransportRouter.source = USBCompanionRouteSource()
         // Build 76 (NX076-04): test files a crash or a forced quit left behind are removed at start.
         NXBench.sweepAtStart()
+        // Build 81: previews of locked 7z pictures don't stay on the disk any more.
+        ThumbnailDiskCache.forgetOldPictures()
     }
     var body: some Scene { WindowGroup { ExplorerView().accentOnEveryPage() } }
 }
@@ -1559,13 +1564,15 @@ struct ExplorerView: View {
                         },
                         pick: { pickerShowing = true; picker = FilesPickerRequest(mode: $0, pane: model) },
                         copy: { move in
-                            let selection = model.makeShelf(move: move)
-                            guard !move || selection.canCut else {
-                                notice = "Some selected items can only be copied. Deselect them to cut."
-                                return
+                            model.withPassword(for: model.selectedListedRows) {
+                                let selection = model.makeShelf(move: move)
+                                guard !move || selection.canCut else {
+                                    notice = "Some selected items can only be copied. Deselect them to cut."
+                                    return
+                                }
+                                shelf = selection
+                                transferStatus = nil
                             }
-                            shelf = selection
-                            transferStatus = nil
                         },
                         paste: { transfer(into: model) },
                         scan: { scan(model, other: other) },
@@ -1574,8 +1581,8 @@ struct ExplorerView: View {
                             batchRenamePane = model
                             batchRenameRequest = BatchRenameRequest(entries: rows, allSiblings: model.rows.map(\.name), location: model.location)
                         },
-                        send: { items, target in send(items, from: model, to: target) },
-                        receive: { items, source in send(items, from: source, to: model) },
+                        send: { items, target in model.withPassword(for: items) { send(items, from: model, to: target) } },
+                        receive: { items, source in source.withPassword(for: items) { send(items, from: source, to: model) } },
                         archive: { archive($0, extract: $1, pane: model, password: $2) },
                         compress: { compress($0, named: $1, pane: model) },
                         createFile: { createAndEditTextFile($0, pane: model) },
@@ -1624,14 +1631,14 @@ struct ExplorerView: View {
                     do {
                         let moved = tempFolder.appendingPathComponent(try safeName(url.lastPathComponent))
                         try Files.fm.moveItem(at: url, to: moved)
-                        await target.open(.archive(ArchiveRef(url: moved, parent: target.location, temporaryWorkspace: tempFolder), ""))
+                        await target.openArchive(ArchiveRef(url: moved, parent: target.location, temporaryWorkspace: tempFolder))
                     } catch {
                         try? Files.fm.removeItem(at: tempFolder)
                         throw error
                     }
                 } else {
                     let grant = FolderGrant(url)
-                    await target.open(.archive(ArchiveRef(url: grant.url, parent: .selectedFiles([grant])), ""))
+                    await target.openArchive(ArchiveRef(url: grant.url, parent: .selectedFiles([grant])))
                 }
             } catch {
                 Incoming.discard([url])
@@ -2268,7 +2275,6 @@ struct PaneView: View {
     @State private var shareTemporaries: [URL] = []
     @State private var decrypting: Entry?
     @State private var archivePassword = ""
-    @State private var archiveBrowsePassword = ""
     @State private var zipNaming = false
     @State private var zipName = ""
     @State private var newName = ""
@@ -2353,16 +2359,6 @@ struct PaneView: View {
     // The folder a search result is in; nil for rows of this folder.
     private func home(_ row: Entry) -> Location? { pane.found == nil ? nil : pane.homes[row.id] }
     private func base(_ row: Entry) -> Location { home(row) ?? pane.location }
-    // Build 61: pictures on a PC share, an SFTP server or in an archive get a thumbnail made from a copy of the file.
-    private func fetchedThumbnail(_ row: Entry) -> FetchedThumbnailSource? {
-        guard !row.isFolder, !row.inCloud, ImageFileThumbnail.isPicture(row.name),
-              let bytes = row.bytes, bytes > 0, bytes <= FetchedThumbnailSource.maxBytes else { return nil }
-        let origin = base(row)
-        switch origin {
-        case .share, .sftp, .archive: return FetchedThumbnailSource(origin: origin, place: origin.addressText)
-        default: return nil
-        }
-    }
     // In a NewExplorer Companion folder on a PC, the PC makes the thumbnails.
     private func remoteThumbnail(_ row: Entry) -> RemoteThumbnailSource? {
         guard !row.isFolder, case let .webdav(session, folder) = base(row), session.capabilities.supportsThumbnails else { return nil }
@@ -2815,11 +2811,8 @@ struct PaneView: View {
                     if photoLocation && PHPhotoLibrary.authorizationStatus(for: .readWrite) == .denied {
                         settingsButton
                     }
-                    if case let .archive(ref, _) = pane.location, ref.url.pathExtension.lowercased() == "7z" {
-                        Button("Enter archive password…") {
-                            archiveBrowsePassword = ""
-                            pane.archivePasswordPrompt = (ref.url, ref.parent, message)
-                        }
+                    if case let .archive(ref, _) = pane.location, ref.isSevenZip {
+                        Button("Enter archive password…") { pane.askForPassword(of: ref, message: message) }
                     }
                     Button("Try again") { Task { await pane.refresh() } }
                     if let place = currentPlace {
@@ -3028,23 +3021,7 @@ struct PaneView: View {
             Button("Extract") { archive(row, true, archivePassword); archivePassword = "" }
             Button("Cancel", role: .cancel) { archivePassword = "" }
         }
-        .alert("Archive password", isPresented: Binding(get: { pane.archivePasswordPrompt != nil }, set: { if !$0 { pane.archivePasswordPrompt = nil } })) {
-            SecureField("Password", text: $archiveBrowsePassword)
-            Button("Open") {
-                if let prompt = pane.archivePasswordPrompt {
-                    let pw = archiveBrowsePassword
-                    archiveBrowsePassword = ""
-                    pane.archivePasswordPrompt = nil
-                    open(.archive(ArchiveRef(url: prompt.url, parent: prompt.parent, password: pw), ""))
-                }
-            }
-            Button("Cancel", role: .cancel) {
-                archiveBrowsePassword = ""
-                pane.archivePasswordPrompt = nil
-            }
-        } message: {
-            Text(pane.archivePasswordPrompt?.message ?? "Enter the password to open this archive.")
-        }
+        .archivePasswordQuestion(pane, hasPage: hasPage)
         .questionWords()
         // Each page gets its values by name: a value that is read only inside the page's closure can be the one from before the
         // tap when the page opens for the first time (Build 81: "WebDAV server" opened as "Add a PC").
@@ -3083,13 +3060,18 @@ struct PaneView: View {
             return GridChunk(id: part[0].id, rows: part)
         }
     }
+    /// A page of this pane is open: something else than an archive that is still being read.
+    private var hasPage: Bool {
+        viewing != nil || info != nil || sharing != nil || connecting || connectingSFTP || connectingWebDAV
+    }
+    private func isWaiting(_ row: Entry) -> Bool { downloading == row.id || pane.waitingRow == row.id }
     private func marked(_ row: Entry) -> Bool { pane.selecting && pane.marked.contains(row.id) }
     private func tap(_ row: Entry) {
         if pane.selecting && selectable(row) { toggle(row.id) } else { activate(row) }
     }
     @ViewBuilder private func thumbnail(_ row: Entry, side: CGFloat) -> some View {
         if row.isPhoto { PhotoThumbnail(id: row.id, name: row.name, side: side) }
-        else { FileThumbnail(row: row, url: row.isFolder ? nil : base(row).fileURL(for: row), remote: remoteThumbnail(row), fetched: fetchedThumbnail(row), side: side) }
+        else { FileThumbnail(row: row, url: row.isFolder ? nil : base(row).fileURL(for: row), remote: remoteThumbnail(row), fetched: FetchedThumbnailSource.of(row, in: base(row)), side: side) }
     }
     // The viewer zooms out of this thumbnail and back into it.
     private func zoomThumbnail(_ row: Entry, side: CGFloat) -> some View {
@@ -3121,7 +3103,7 @@ struct PaneView: View {
                     // The separator lines up with the names, not the thumbnails.
                     .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
                     Spacer()
-                    if downloading == row.id { ProgressView() }
+                    if isWaiting(row) { ProgressView() }
                     else if row.inCloud { Image(systemName: "icloud.and.arrow.down").foregroundStyle(.secondary).accessibilityLabel("Not downloaded") }
                     if row.isFolder { Image(systemName: "chevron.right").font(.caption).foregroundStyle(Seaglass.faint) }
                 }
@@ -3162,7 +3144,7 @@ struct PaneView: View {
                     .foregroundStyle(.primary)
                     .lineLimit(2)
                     .multilineTextAlignment(.center)
-                if downloading == row.id { ProgressView().controlSize(.small) }
+                if isWaiting(row) { ProgressView().controlSize(.small) }
             }
             .frame(maxWidth: .infinity)
             .padding(6)
@@ -3351,9 +3333,16 @@ struct PaneView: View {
         viewing = request
     }
     private func activate(_ row: Entry) {
+        // Its archive is being read, or its password is being tried.
+        guard pane.waitingRow != row.id else { return }
+        pane.dropOpening()
+        guard row.isFolder else { pane.withPassword(for: [row]) { show(row) }; return }
+        show(row)
+    }
+    private func show(_ row: Entry) {
         if let folder = home(row) {
             if row.isFolder { open(folder.subdirectory(row.name)) }
-            else if !folder.isArchive && ArchiveTools.isBrowsable(row.name), let url = folder.fileURL(for: row) { openArchive(row, at: url, from: folder) }
+            else if !folder.isArchive && ArchiveTools.isBrowsable(row.name), let url = folder.fileURL(for: row) { pane.openArchive(row, at: url, from: folder) }
             else if let siblings = pane.viewerSiblings(for: row) {
                 // The viewer swipes through the results found in the exact same folder.
                 let outcome = ViewerOutcome()
@@ -3369,7 +3358,7 @@ struct PaneView: View {
                 if let folder = PhotoFolder(entry: row) { open(.photos(folder), fromRowID: row.id) }
             } else { open(pane.location.subdirectory(row.name), fromRowID: row.id) }
         } else if !photoLocation && !archiveLocation && ArchiveTools.isBrowsable(row.name), let url = pane.location.fileURL(for: row) {
-            openArchive(row, at: url)
+            pane.openArchive(row, at: url)
         } else if photoLocation || archiveLocation || isShare || isSFTP || isWebDAV || pane.location.fileURL(for: row) != nil {
             // The viewer swipes through the files of this list in the order shown.
             recents.note(row.name, in: pane)
@@ -3401,6 +3390,10 @@ struct PaneView: View {
     private func share(_ row: Entry) { share([row]) }
     private func share(_ rows: [Entry]) {
         guard !rows.isEmpty, downloading == nil else { return }
+        pane.withPassword(for: rows) { shareNow(rows) }
+    }
+    private func shareNow(_ rows: [Entry]) {
+        guard !rows.isEmpty, downloading == nil else { return }
         let location = pane.location
         let homes = pane.found == nil ? [:] : pane.homes
         downloading = rows[0].id
@@ -3431,26 +3424,6 @@ struct PaneView: View {
                 }
                 let subject = rows.count == 1 ? rows[0].name : "\(rows.count) items"
                 pane.info = "Couldn’t share \(subject). \(error.localizedDescription)"
-            }
-        }
-    }
-
-    // An archive opens like a folder; one still in iCloud downloads first.
-    private func openArchive(_ row: Entry, at url: URL, from folder: Location? = nil) {
-        let parent = folder ?? pane.location
-        let sourceRowID = folder == nil ? row.id : nil
-        guard row.inCloud else { open(.archive(ArchiveRef(url: url, parent: parent), ""), fromRowID: sourceRowID); return }
-        downloading = row.id
-        Task {
-            defer { downloading = nil }
-            do {
-                try await Task.detached {
-                    try? Files.fm.startDownloadingUbiquitousItem(at: url)
-                    try Files.read(url) { _ in }
-                }.value
-                open(.archive(ArchiveRef(url: url, parent: parent), ""), fromRowID: sourceRowID)
-            } catch {
-                pane.info = "Couldn’t download \(row.name). \(error.localizedDescription)"
             }
         }
     }

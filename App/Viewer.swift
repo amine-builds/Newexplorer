@@ -690,6 +690,11 @@ struct ViewerView: View {
     private func send() {
         let current = entry
         guard !pendingSends.contains(current.id), !sent.contains(current.id) else { return }
+        // A locked file of a 7z that was swiped to: its password is asked for in the list.
+        if case let .archive(ref, _) = model.source, ref.asksPassword(for: [current]) {
+            problem = ArchivePasswordError.locked(current.name).localizedDescription
+            return
+        }
         // A photo or file the viewer already loaded is sent from that copy, so it isn't downloaded or exported
         // again. The viewer's temporary files stay until the transfer queue is empty (see cleanup).
         let source = model.sendSource(for: current)

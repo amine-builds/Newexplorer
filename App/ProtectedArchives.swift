@@ -5,6 +5,13 @@ import CArchive
 struct ArchivePasswordError: LocalizedError {
     let errorDescription: String?
     init(_ message: String) { errorDescription = message }
+
+    /// The question comes again with these words.
+    static var wrong: ArchivePasswordError { ArchivePasswordError("That password didn’t work. Check the password and try again.") }
+    /// A locked file that is reached without a tap in the list: with a swipe in the viewer, or for its checksum in Info.
+    static func locked(_ name: String) -> ArchivePasswordError {
+        ArchivePasswordError("“\(name)” is password-protected. Tap it in the list to enter the password.")
+    }
 }
 
 enum ProtectedArchives {

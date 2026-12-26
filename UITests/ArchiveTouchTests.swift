@@ -31,6 +31,137 @@ final class ArchiveTouchTests: XCTestCase {
         XCTAssertTrue(row("three.txt").exists, app.debugDescription)
     }
 
+    // MARK: A 7z with a password
+
+    /// The names are locked too, and the password is "fox". In it: sample.txt.
+    private let lockedNames = "N3q8ryccAARTzkldoAAAAAAAAAAvAAAAAAAAAMzm9TsEqWh5jO+EpvjJvdSqLusuJVytChwyispabVfvHVznVWEWWH8beUyq3hCUKZeQYiwJTSyKBqW4BtF0L/9za9UsIRNE7mncfWDiAU0DIU6C9Ky9XzMbq1iz3oBOInvzpWxlf9b/LiYSao5kNy6PsEnG4z8DKUzE9J/taRC4F2BEAzLVj11OMwqu7/MmCkndXaiK4jyRPQUYNfg2+t37wg7UFwYgAQmAgAAHCwEAASQG8QcBElMPooBbtfv3GvAGik/oDmdS2AxyCgFvkI9XAAA="
+    /// Made with 7-Zip as it is: the names are readable and the files are locked with "fox". In it: letter.txt, picture.png and
+    /// a folder.
+    private let lockedFiles = "N3q8ryccAAQFcT9gWAEAAAAAAAAjAAAAAAAAAG9rovPdxWAty35/rFI486dJ1tTb3Zx2mDpaF9MtUyQZ3lvCMp8AYubC8KAsiEViZBSe+c3hlehuTsjKObpB3AyxdWwqMAL8zBeuEGrwmAX1uPtK9tDJreFI2ULbYjEEsTgNiyzT2TnDdaWfFN4VIaZgaoVpH3EWmx5nEvNb+I2C9cw0cEXmb0yCM7UL51V6o0mqIZNVUF+C9xUE8ZiNhu8xKcBoAACBMweuD9UwXPkXJNHP5AQoBS8Xg5No7JcD5DORhzK/gLipcMlOL44mYkMlWTjzp/yc3caGeDTg5AA81CZtH9o4+n8b8pls67uYVNmtURw76PdaOyuWqDOw9USwIlG6nowJOU7gGPhY/VyFpuRFINqhFYbC9DHrpH4lReHGYdmXlGEXEERy7jOiRUfvX4QnLs+xgot+yL9i8iqf1P+CtpBLo6xl70KzqYmci6ehj8xBnbWceAAAABcGgKABCYC4AAcLAQABIwMBAQVdABAAAAyBKgoB51KcIwAA"
+    private var question: XCUIElement { app.alerts["Archive password"] }
+
+    /// The question comes over the folder. After Cancel the folder is as it was, and a wrong password asks again.
+    func testALockedArchiveAsksOverItsFolder() throws {
+        openFiles(["Locked.7z": try XCTUnwrap(Data(base64Encoded: lockedNames)), "beside.txt": Data("beside".utf8)], shows: "Locked.7z")
+        step("Cancel")
+        row("Locked.7z").tap()
+        answer(nil)
+        checkTheFolder()
+        step("A wrong password")
+        row("Locked.7z").tap()
+        answer("wrong")
+        answer("fox", says: "Check the password")
+        step("The right password")
+        XCTAssertTrue(row("sample.txt").waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertFalse(question.exists, app.debugDescription)
+        look(at: "sample.txt", shows: "NewExplorer archive fixture")
+        step("Back")
+        app.buttons["nav-back-A"].tap()
+        checkTheFolder()
+    }
+
+    /// The list opens without a question. A tap, Copy, Send and Share ask for the password, and then no file asks any more.
+    func testLockedFilesAskOverTheirList() throws {
+        let archive = try XCTUnwrap(Data(base64Encoded: lockedFiles))
+        openFiles(["Files.7z": archive, "beside.txt": Data("beside".utf8)], shows: "Files.7z") {
+            // "Send" needs a second place.
+            self.app.buttons["tab-1"].tap()
+            self.showAppFiles(in: "B")
+        }
+        func openTheArchive() {
+            row("Files.7z").tap()
+            XCTAssertTrue(row("letter.txt").waitForExistence(timeout: 15), app.debugDescription)
+            XCTAssertFalse(question.exists, app.debugDescription)
+        }
+        step("Tap a locked file")
+        openTheArchive()
+        row("letter.txt").tap()
+        answer(nil)
+        XCTAssertTrue(waitUntil { self.row("letter.txt").isHittable && self.row("picture.png").isHittable }, app.debugDescription)
+        row("letter.txt").tap()
+        answer("wrong")
+        answer("fox", says: "Check the password")
+        look(at: nil, shows: "The password opened this letter.")
+        step("The next file")
+        row("picture.png").tap()
+        XCTAssertTrue(app.buttons["viewer-close"].waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertFalse(question.exists, app.debugDescription)
+        app.buttons["viewer-close"].tap()
+
+        // Opened again, the archive asks again.
+        step("Copy")
+        XCTAssertTrue(waitUntil { self.row("letter.txt").isHittable }, app.debugDescription)
+        app.buttons["nav-back-A"].tap()
+        checkTheFolder("Files.7z")
+        openTheArchive()
+        app.buttons["select-mode-A"].tap()
+        XCTAssertTrue(waitUntil { self.app.buttons["Select letter.txt"].exists }, app.debugDescription)
+        row("letter.txt").tap()
+        let copy = app.buttons["copy-A"]
+        XCTAssertTrue(waitUntil { copy.isEnabled }, app.debugDescription)
+        copy.tap()
+        answer(nil)
+        app.buttons["select-mode-A"].tap()
+        XCTAssertTrue(waitUntil { !self.app.buttons["Select letter.txt"].exists }, app.debugDescription)
+        step("Send")
+        row("letter.txt").swipeRight()
+        // The row's own button, not the pane's at the bottom.
+        let send = app.buttons.matching(NSPredicate(format: "label == %@ AND NOT identifier BEGINSWITH %@", "Send", "send-"))
+        XCTAssertTrue(waitUntil { send.allElementsBoundByIndex.contains { $0.isHittable } }, app.debugDescription)
+        send.allElementsBoundByIndex.first { $0.isHittable }?.tap()
+        answer(nil)
+        XCTAssertFalse(app.buttons["transfer-cancel"].exists, "no copy has started. " + app.debugDescription)
+        step("Share")
+        XCTAssertTrue(waitUntil { self.row("letter.txt").isHittable }, app.debugDescription)
+        row("letter.txt").press(forDuration: 1.2)
+        let share = app.buttons.matching(NSPredicate(format: "label == %@", "Share")).firstMatch
+        XCTAssertTrue(share.waitForExistence(timeout: 5), app.debugDescription)
+        share.tap()
+        answer(nil)
+        step("Nothing was copied")
+        app.buttons["nav-back-A"].tap()
+        checkTheFolder("Files.7z")
+        XCTAssertFalse(app.buttons["paste-A"].isEnabled, app.debugDescription)
+        app.buttons["tab-1"].tap()
+        XCTAssertTrue(waitUntil { self.app.buttons["Pane B location"].isHittable }, app.debugDescription)
+        XCTAssertFalse(app.buttons["item-B-letter.txt"].exists, app.debugDescription)
+    }
+
+    /// Answers "Archive password": with a password and "Open", or with "Cancel".
+    private func answer(_ password: String?, says words: String = "") {
+        XCTAssertTrue(waitUntil(timeout: 15) { self.question.exists && (words.isEmpty || self.question.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", words)).firstMatch.exists) },
+                      "Archive password \(words). " + app.debugDescription)
+        if let password {
+            let field = question.secureTextFields.firstMatch
+            XCTAssertTrue(field.waitForExistence(timeout: 5), app.debugDescription)
+            pause(0.8)
+            field.tap()
+            field.typeText(password)
+            question.buttons["Open"].tap()
+        } else {
+            question.buttons["Cancel"].tap()
+            XCTAssertTrue(question.waitForNonExistence(timeout: 5), app.debugDescription)
+        }
+    }
+
+    /// The folder with the archive and "beside.txt", without a message.
+    private func checkTheFolder(_ archive: String = "Locked.7z") {
+        XCTAssertTrue(waitUntil { self.row(archive).isHittable && self.row("beside.txt").isHittable }, app.debugDescription)
+        XCTAssertEqual(app.buttons["Pane A location"].value as? String, fixture)
+        XCTAssertFalse(app.buttons["Enter archive password…"].exists, app.debugDescription)
+        XCTAssertFalse(question.exists, app.debugDescription)
+    }
+
+    /// Opens the file, or waits for the one that opens, reads it and closes it.
+    private func look(at name: String?, shows words: String) {
+        if let name { row(name).tap() }
+        XCTAssertTrue(app.buttons["viewer-close"].waitForExistence(timeout: 15), app.debugDescription)
+        let text = NSPredicate(format: "value CONTAINS %@ OR label CONTAINS %@", words, words)
+        XCTAssertTrue(app.descendants(matching: .any).matching(text).firstMatch.waitForExistence(timeout: 15), app.debugDescription)
+        app.buttons["viewer-close"].tap()
+        XCTAssertTrue(app.buttons["viewer-close"].waitForNonExistence(timeout: 5), app.debugDescription)
+    }
+
     // MARK: Steps
 
     /// Taps the button of a question 17 seconds after "Delete", so in the middle of the deletion. Its work would be done at
@@ -48,7 +179,7 @@ final class ArchiveTouchTests: XCTestCase {
     }
 
     /// Opens the app in tab mode with these files in a folder of their own.
-    private func openFiles(_ files: [String: Data], shows first: String) {
+    private func openFiles(_ files: [String: Data], shows first: String, before: () -> Void = {}) {
         continueAfterFailure = false
         let words = (try? JSONEncoder().encode(files.mapValues { $0.base64EncodedString() })) ?? Data()
         app.launchEnvironment["NX_FILES"] = String(decoding: words, as: UTF8.self)
@@ -59,17 +190,11 @@ final class ArchiveTouchTests: XCTestCase {
         XCTAssertTrue(waitUntil { mode.isHittable }, app.debugDescription)
         if mode.label != "Show both panes" { mode.tap() }
         XCTAssertTrue(waitUntil { mode.label == "Show both panes" }, app.debugDescription)
+        before()
         app.buttons["tab-0"].tap()
         XCTAssertTrue(waitUntil { self.app.buttons["select-mode-A"].isHittable }, app.debugDescription)
         step("Open the files")
-        let place = app.buttons["Pane A location"]
-        // A saved folder may still be reopening after the launch.
-        pause(2)
-        if (place.value as? String) != "App files" {
-            place.tap()
-            app.buttons["App files"].firstMatch.tap()
-        }
-        XCTAssertTrue(waitUntil { (place.value as? String) == "App files" }, app.debugDescription)
+        showAppFiles(in: "A")
         if !row(fixture).waitForExistence(timeout: 3) {
             let hidden = NSPredicate(format: "label == %@", "Show hidden files")
             if let inList = app.buttons.matching(hidden).allElementsBoundByIndex.first(where: { $0.isHittable }) {
@@ -85,6 +210,18 @@ final class ArchiveTouchTests: XCTestCase {
         XCTAssertTrue(row(fixture).waitForExistence(timeout: 10), app.debugDescription)
         row(fixture).tap()
         XCTAssertTrue(row(first).waitForExistence(timeout: 10), app.debugDescription)
+    }
+
+    private func showAppFiles(in pane: String) {
+        let place = app.buttons["Pane \(pane) location"]
+        XCTAssertTrue(waitUntil { place.isHittable }, app.debugDescription)
+        // A saved folder may still be reopening after the launch.
+        pause(2)
+        if (place.value as? String) != "App files" {
+            place.tap()
+            app.buttons["App files"].firstMatch.tap()
+        }
+        XCTAssertTrue(waitUntil { (place.value as? String) == "App files" }, app.debugDescription)
     }
 
     private func row(_ name: String) -> XCUIElement { app.buttons["item-A-" + name] }

@@ -1,0 +1,175 @@
+import SwiftUI
+
+/// Build 81: "Archive password" comes over the list it is about, and only then something happens: the archive opens, a locked
+/// file opens, or a copy starts. It keeps the archive that is being opened, so nothing makes a second one for the password.
+struct ArchiveQuestion: Identifiable {
+    let id = UUID()
+    let ref: ArchiveRef
+    /// The rows that need the password. None stand for the archive itself.
+    let rows: [Entry]
+    /// This row shows a spinner while the password is tried.
+    let spinner: String?
+    let message: String
+    /// What comes after the right password.
+    let next: @MainActor () -> Void
+}
+
+extension Pane {
+    /// Something else opens here: an archive that is still being read doesn't open any more, and its question doesn't come.
+    func dropOpening() {
+        opening = UUID()
+        if waitingRow != nil { waitingRow = nil }
+        if archiveQuestion != nil { archiveQuestion = nil }
+    }
+
+    /// A tap on an archive in the list, or on a search result (then `folder` is the folder it is in).
+    func openArchive(_ row: Entry, at url: URL, from folder: Location? = nil) {
+        guard waitingRow != row.id else { return }
+        let ref = ArchiveRef(url: url, parent: folder ?? location)
+        // Set here and not in the task, so a second tap finds it.
+        dropOpening()
+        if row.inCloud || ref.isSevenZip { waitingRow = row.id }
+        let ticket = opening
+        Task { await openArchive(ref, ticket: ticket, fromRowID: folder == nil ? row.id : nil, inCloud: row.inCloud ? row.name : nil) }
+    }
+    /// An archive from another app.
+    func openArchive(_ ref: ArchiveRef) async {
+        dropOpening()
+        await openArchive(ref, ticket: opening, fromRowID: nil, inCloud: nil)
+    }
+    /// The one way into an archive. The list of a 7z is read first, while the folder stays on the screen, because it may need
+    /// the password. Every other problem stands on the archive's own page.
+    private func openArchive(_ ref: ArchiveRef, ticket: UUID, fromRowID: String?, inCloud name: String?) async {
+        if let name {
+            do {
+                try await Task.detached {
+                    try? Files.fm.startDownloadingUbiquitousItem(at: ref.url)
+                    try Files.read(ref.url) { _ in }
+                }.value
+            } catch {
+                guard opening == ticket else { return }
+                waitingRow = nil
+                info = "Couldn’t download \(name). \(error.localizedDescription)"
+                return
+            }
+        }
+        let open: @MainActor () -> Void = { [weak self] in
+            Task { await self?.open(.archive(ref, ""), fromRowID: fromRowID) }
+        }
+        if ref.isSevenZip {
+            do {
+                _ = try await Task.detached { try ref.items() }.value
+            } catch let locked as ArchivePasswordError {
+                guard opening == ticket else { return }
+                let row = waitingRow
+                waitingRow = nil
+                archiveQuestion = ArchiveQuestion(ref: ref, rows: [], spinner: row, message: locked.localizedDescription, next: open)
+                return
+            } catch {}
+        }
+        guard opening == ticket else { return }
+        await self.open(.archive(ref, ""), fromRowID: fromRowID)
+    }
+
+    /// The question of the error page: "Enter archive password…" and "Try again" keep the archive they are about.
+    func askForPassword(of ref: ArchiveRef, message: String) {
+        dropOpening()
+        archiveQuestion = ArchiveQuestion(ref: ref, rows: [], spinner: nil, message: message) { [weak self] in
+            Task { await self?.refresh() }
+        }
+    }
+
+    /// Does `next` at once. With locked files of a 7z among the rows, or a folder with one in it, the password comes first.
+    func withPassword(for rows: [Entry], then next: @escaping @MainActor () -> Void) {
+        guard let ref = lockedArchive(with: rows) else { next(); return }
+        dropOpening()
+        let what = rows.count == 1 && !rows[0].isFolder ? "“\(rows[0].name)” is password-protected." : "Some of these files are password-protected."
+        archiveQuestion = ArchiveQuestion(ref: ref, rows: rows, spinner: rows.first?.id,
+                                          message: "\(what) Enter the password of “\(ref.name)”.", next: next)
+    }
+    private func lockedArchive(with rows: [Entry]) -> ArchiveRef? {
+        // Every row and every search result of an archive's list is in this one archive.
+        guard case let .archive(ref, _) = location, ref.asksPassword(for: rows) else { return nil }
+        return ref
+    }
+
+    /// "Open" in the question. A wrong password asks again, and nothing has happened.
+    func answer(_ question: ArchiveQuestion, with password: String) {
+        dropOpening()
+        waitingRow = question.spinner
+        let ticket = opening, ref = question.ref, rows = question.rows
+        Task {
+            var problem: Error?
+            do { try await Task.detached { try ref.unlock(with: password, for: rows) }.value } catch { problem = error }
+            guard opening == ticket else { return }
+            waitingRow = nil
+            if problem is ArchivePasswordError {
+                archiveQuestion = ArchiveQuestion(ref: ref, rows: rows, spinner: question.spinner,
+                                                  message: ArchivePasswordError.wrong.localizedDescription, next: question.next)
+            } else if let problem {
+                let words = "Couldn’t open \(ref.name). \(problem.localizedDescription)"
+                if message == nil { info = words } else { message = words }
+            } else {
+                // The previews of locked pictures can come now.
+                objectWillChange.send()
+                question.next()
+            }
+        }
+    }
+}
+
+extension View {
+    /// Asks for the password of a 7z in this pane. `hasPage`: the pane has opened a page, for example a file.
+    func archivePasswordQuestion(_ pane: Pane, hasPage: Bool = false) -> some View {
+        modifier(ArchivePasswordQuestion(pane: pane, hasPage: hasPage))
+    }
+}
+
+private struct ArchivePasswordQuestion: ViewModifier {
+    @ObservedObject var pane: Pane
+    let hasPage: Bool
+    @State private var place = QuestionPlace()
+    /// The question that iOS shows now.
+    @State private var shown: ArchiveQuestion?
+    @State private var password = ""
+
+    private var isShown: Binding<Bool> {
+        Binding(get: { shown != nil }, set: { open in
+            guard !open else { return }
+            if let shown, pane.archiveQuestion?.id == shown.id { pane.archiveQuestion = nil }
+            shown = nil
+        })
+    }
+    /// iOS loses a question that comes while a page or the question before it is still closing, for example the page with
+    /// "Browse archive". So it waits for that. A page that stays is something else that was opened: then the question goes.
+    @MainActor private func ask() async {
+        shown = nil
+        guard let question = pane.archiveQuestion else { return }
+        var stays = 0
+        repeat {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            guard !Task.isCancelled else { return }
+            stays = place.isUnderPage ? stays + 1 : 0
+            if stays > 40 { pane.dropOpening(); return }
+        } while place.over != .nothing
+        password = ""
+        shown = question
+    }
+    func body(content: Content) -> some View {
+        content
+            .background { QuestionPlace.Marker(place: place).accessibilityHidden(true).allowsHitTesting(false) }
+            .task(id: pane.archiveQuestion?.id) { await ask() }
+            .onChange(of: hasPage) { _, opened in if opened { pane.dropOpening() } }
+            .alert("Archive password", isPresented: isShown, presenting: shown) { question in
+                SecureField("Password", text: $password)
+                Button("Open") {
+                    let typed = password
+                    password = ""
+                    pane.answer(question, with: typed)
+                }
+                Button("Cancel", role: .cancel) { password = "" }
+            } message: { question in
+                Text(question.message)
+            }
+    }
+}

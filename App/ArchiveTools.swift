@@ -1,6 +1,6 @@
 import CArchive
 import Darwin
-import Foundation
+import UIKit
 
 enum ArchiveTools {
     private static let localeLock = NSLock()
@@ -68,18 +68,23 @@ enum ArchiveTools {
 }
 
 // An archive opened like a folder. Its listing is read once and kept while the pane shows it.
+// Build 81: the password of a 7z belongs to this open archive and can come later. It stays in memory, here and nowhere else.
 final class ArchiveRef {
     let url: URL
     // Where the archive file lives; holds the folder access while the archive is browsed.
     let parent: Location
-    let password: String
+    /// Previews of locked pictures. They are never written to the disk, and they go away together with this archive.
+    let pictures = NSCache<NSString, UIImage>()
     private let temporaryWorkspace: URL?
     private let lock = NSLock()
+    private var secret: String
     private var cached: [ArchiveItem]?
+    /// The files of the list that need the password, by the path in the archive.
+    private var locked = Set<String>()
     init(url: URL, parent: Location, password: String = "", temporaryWorkspace: URL? = nil) {
         self.url = url
         self.parent = parent
-        self.password = password
+        self.secret = password
         self.temporaryWorkspace = temporaryWorkspace
         if let temporaryWorkspace { Files.protectWorkspace(temporaryWorkspace) }
     }
@@ -90,17 +95,91 @@ final class ArchiveRef {
         }
     }
     var name: String { url.lastPathComponent }
+    /// Only a 7z asks for its password while it is open.
+    var isSevenZip: Bool { url.pathExtension.lowercased() == "7z" }
+    var password: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return secret
+    }
     func items() throws -> [ArchiveItem] {
         lock.lock()
+        let password = secret
         if let cached { lock.unlock(); return cached }
         lock.unlock()
-        let loaded = try withExtendedLifetime(parent) {
+        let loaded = try list(with: password)
+        keep(loaded, password: nil)
+        return loaded
+    }
+    private func list(with password: String) throws -> [ArchiveItem] {
+        try withExtendedLifetime(parent) {
             try Files.read(url) { try ArchiveTools.items(in: $0, password: password) }
         }
+    }
+    private func keep(_ items: [ArchiveItem]?, password: String?) {
+        let needed = items.map { Set($0.lazy.filter { $0.encrypted && !$0.isFolder }.map(\.rawPath)) }
         lock.lock()
-        cached = loaded
+        if let items, let needed {
+            cached = items
+            locked = needed
+        }
+        if let password { secret = password }
         lock.unlock()
-        return loaded
+    }
+
+    /// A locked file of a 7z, with or without the password.
+    func isLocked(_ row: Entry) -> Bool {
+        guard isSevenZip, !row.isFolder else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        return locked.contains(row.id)
+    }
+    /// These rows are locked files of a 7z, or folders with one in them, and the password isn't there yet.
+    func asksPassword(for rows: [Entry]) -> Bool {
+        guard isSevenZip else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        guard secret.isEmpty, !locked.isEmpty, let cached else { return false }
+        let wanted = Wanted(rows)
+        return cached.contains { locked.contains($0.rawPath) && wanted.has($0) }
+    }
+    /// Sets the password if it is the right one for `rows`; no rows stand for the archive itself. Otherwise nothing changes.
+    func unlock(with password: String, for rows: [Entry]) throws {
+        guard !password.isEmpty else { throw ArchivePasswordError.wrong }
+        let readable: [ArchiveItem]?
+        do { readable = try items() } catch is ArchivePasswordError { readable = nil }
+        guard let readable else {
+            // The names are locked: the archive opens with this password or it doesn't, and that counts for its files too.
+            keep(try list(with: password), password: password)
+            return
+        }
+        // The names are readable, so one locked file has to prove it. An empty one proves nothing.
+        let files = readable.filter { $0.encrypted && !$0.isFolder && $0.size > 0 }
+        let wanted = Wanted(rows), mine = files.filter(wanted.has)
+        if let proof = (mine.isEmpty ? files : mine).min(by: { $0.size < $1.size }) { try unpack(proof, with: password) }
+        keep(nil, password: password)
+    }
+    /// Unpacks the file into a temporary folder that is deleted at once.
+    private func unpack(_ item: ArchiveItem, with password: String) throws {
+        let folder = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: folder) }
+        if let free = ArchiveTools.availableBytes(at: folder), item.size >= free {
+            throw ExplorerError("There is not enough free space to open “\((item.path as NSString).lastPathComponent)”.")
+        }
+        try withExtendedLifetime(parent) {
+            try Files.read(url) {
+                try ProtectedArchives.sevenZipUnpack($0, targets: [(item, folder.appendingPathComponent("proof"))], password: password)
+            }
+        }
+    }
+    private struct Wanted {
+        let files: Set<String>
+        let folders: [String]
+        init(_ rows: [Entry]) {
+            files = Set(rows.lazy.filter { !$0.isFolder }.map(\.id))
+            folders = rows.filter(\.isFolder).map { $0.id + "/" }
+        }
+        func has(_ item: ArchiveItem) -> Bool { files.contains(item.rawPath) || folders.contains { item.path.hasPrefix($0) } }
     }
 }
 
@@ -195,11 +274,9 @@ extension ArchiveTools {
             }
             files = [(item, target)]
         }
-        let ext = ref.url.pathExtension.lowercased()
+        let ext = ref.url.pathExtension.lowercased(), password = ref.password
         if ext == "7z" {
-            if ref.password.isEmpty && files.contains(where: { $0.0.encrypted }) {
-                throw ArchivePasswordError("“\(entry.name)” is password-protected. Reopen the 7z archive with its password or use Extract with password.")
-            }
+            if password.isEmpty && files.contains(where: { $0.0.encrypted }) { throw ArchivePasswordError.locked(entry.name) }
         } else if !files.allSatisfy({ !$0.0.encrypted }) {
             throw ExplorerError(ext == "zip"
                 ? "“\(entry.name)” is password-protected. Use Extract with password from the ZIP file’s menu."
@@ -222,7 +299,7 @@ extension ArchiveTools {
                 for directory in folders { try Files.fm.createDirectory(at: directory, withIntermediateDirectories: true) }
                 guard !files.isEmpty else { return }
                 if ext == "7z" {
-                    try ProtectedArchives.sevenZipUnpack(archiveURL, targets: files, password: ref.password, meter: meter)
+                    try ProtectedArchives.sevenZipUnpack(archiveURL, targets: files, password: password, meter: meter)
                     return
                 }
                 var remaining: [String: (ArchiveItem, URL)] = [:]
