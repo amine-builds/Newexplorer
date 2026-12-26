@@ -191,6 +191,41 @@ final class Build43Tests: XCTestCase {
         XCTAssertNil(PaneDrag.payload(for: "plain text from another app"))
     }
 
+    // A second finger can open another folder in the source pane during the drag. A file with the same name there isn't the dragged one.
+    @MainActor func testADropNeedsTheFolderWhereTheDragBegan() {
+        let pane = Pane(label: "Build43DropTest")
+        defer { UserDefaults.standard.removeObject(forKey: "savedFolder.Build43DropTest.spot") }
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let one = Location.local(base.appendingPathComponent("One")), two = Location.local(base.appendingPathComponent("Two"))
+        let letter = Entry(id: "letter.txt", name: "letter.txt", isFolder: false, bytes: 1, date: nil)
+        let note = Entry(id: "note.txt", name: "note.txt", isFolder: false, bytes: 1, date: nil)
+        func drag() -> PaneDrag.Payload { PaneDrag.Payload(items: [letter, note], source: pane, folder: nil, origin: pane.location) }
+
+        pane.location = one
+        let first = drag()
+        XCTAssertTrue(first.isStillThere)
+        pane.location = two
+        XCTAssertFalse(first.isStillThere, "another folder")
+        pane.location = one
+        XCTAssertTrue(first.isStillThere, "back again")
+
+        // A search result is in its own folder, and when the search is closed the pane shows another one.
+        pane.setSearchResults([Found(entry: letter, home: two), Found(entry: note, home: one)])
+        XCTAssertFalse(first.isStillThere, "the search has found a letter of another folder")
+        let hits = drag()
+        XCTAssertTrue(hits.isStillThere)
+        pane.query = "letter"
+        pane.query = ""
+        XCTAssertNil(pane.found)
+        XCTAssertFalse(hits.isStillThere, "the search is closed")
+        XCTAssertTrue(first.isStillThere)
+
+        // Files picked with Apple's picker are in no folder of the app, and a drag of them works as before.
+        pane.location = .selectedFiles([])
+        XCTAssertTrue(drag().isStillThere)
+        XCTAssertFalse(first.isStillThere)
+    }
+
     // MARK: - Look
 
     // Thumbnails are larger, and a grid picture isn't the list picture stretched.

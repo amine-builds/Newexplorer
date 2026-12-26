@@ -274,6 +274,11 @@ final class Pane: ObservableObject {
             return SendRule.allows(target.location, sourceFolder: origin.fileURL(for: row)?.deletingLastPathComponent(), origin: origin)
         }
     }
+    // Where these rows are right now: in the pane's folder, or a search result in its own one.
+    func places(of rows: [Entry]) -> [String] {
+        let here = location.navigationKey
+        return rows.map { row in found == nil ? here : homes[row.id]?.navigationKey ?? here }
+    }
     func makeShelf(move: Bool) -> Shelf {
         Shelf(from: location, items: selectedListedRows, move: move, homes: found == nil ? [:] : homes)
     }
@@ -3230,7 +3235,7 @@ struct PaneView: View {
     }
     private func receiveDrop(_ tokens: [String]) -> Bool {
         guard let token = tokens.first, let drag = PaneDrag.payload(for: token), drag.source !== pane,
-              !drag.items.isEmpty, pane.message == nil, !pane.busy,
+              !drag.items.isEmpty, drag.isStillThere, pane.message == nil, !pane.busy,
               SendRule.allows(pane.location, sourceFolder: drag.folder, origin: drag.origin) else { return false }
         receive(drag.items, drag.source)
         return true
