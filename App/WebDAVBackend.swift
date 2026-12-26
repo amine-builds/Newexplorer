@@ -3197,6 +3197,24 @@ final class WebDAVDiscovery: ObservableObject {
     }
 }
 
+/// Build 81: the address that the password or token in a form is for. It still counts when the address field was emptied, so a
+/// server that is tapped then doesn't get the password of another one.
+struct SecretOwner: Equatable {
+    /// The last address that stood in the form together with this secret.
+    private var last = ""
+
+    /// After every change in the form.
+    mutating func note(address: String, secret: String) {
+        let address = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if secret.isEmpty { last = "" } else if !address.isEmpty { last = address }
+    }
+    /// What the form holds, or held before the field was emptied. Empty: the secret was typed before any address was there.
+    func address(in field: String) -> String {
+        let typed = field.trimmingCharacters(in: .whitespacesAndNewlines)
+        return typed.isEmpty ? last : typed
+    }
+}
+
 // MARK: - Connect Sheet
 
 struct WebDAVConnectionSheet: View {
@@ -3211,6 +3229,7 @@ struct WebDAVConnectionSheet: View {
     @State private var displayName: String
     @State private var token = ""
     @State private var password = ""
+    @State private var owner = SecretOwner()
     @State private var remember = true
     @State private var busy = false
     @State private var error: String?
@@ -3360,6 +3379,7 @@ struct WebDAVConnectionSheet: View {
                     .accessibilityIdentifier("webdav-connect-button")
                 }
             }
+            .onChange(of: [urlString, token + password], initial: true) { _, form in owner.note(address: form[0], secret: form[1]) }
             .navigationTitle(pcMode ? "Add a PC" : "WebDAV server")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -3436,9 +3456,9 @@ struct WebDAVConnectionSheet: View {
     /// away from it.
     private func applyFound(_ item: DiscoveredWebDAVServer, at address: String) {
         if item.isCompanion { authKind = .token }
-        let typed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let typed = owner.address(in: urlString)
         guard !typed.isEmpty, !WebDAVSession.isSameAddress(typed, address) else {
-            if typed.isEmpty { urlString = address }
+            if urlString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { urlString = address }
             if displayName.isEmpty { displayName = item.name }
             return
         }

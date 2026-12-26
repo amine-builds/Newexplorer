@@ -10,6 +10,7 @@ struct ConnectionView: View {
     @State private var share: String
     @State private var user: String
     @State private var password = ""
+    @State private var owner = SecretOwner()
     @State private var remember = true
     @State private var error: String?
     @State private var busy = false
@@ -97,6 +98,7 @@ struct ConnectionView: View {
                     .disabled(busy || host.isEmpty || share.isEmpty || user.isEmpty)
             }
             .textInputAutocapitalization(.never).autocorrectionDisabled()
+            .onChange(of: [host, password], initial: true) { _, form in owner.note(address: form[0], secret: form[1]) }
             .navigationTitle("Windows share")
             // Cancel and swipe-down work even while connecting; the attempt is dropped.
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { attempt?.cancel(); listTask?.cancel(); dismiss() } } }
@@ -118,7 +120,7 @@ struct ConnectionView: View {
     }
     // A tap on a device that was found on this Wi-Fi. A password that was typed for another address stays away from it.
     private func choose(_ device: FoundDevice) {
-        let typed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let typed = owner.address(in: host)
         host = device.host
         picked = device
         guard !typed.isEmpty, typed.caseInsensitiveCompare(device.host) != .orderedSame else { return }

@@ -97,6 +97,15 @@ final class SavedServerTouchTests: XCTestCase {
         find("nx-user", further: .up)
         find("Fixture two", further: .up)
         find("http://192.0.2.22:8088", further: .up)
+        // Its address is deleted, but the password was for it.
+        type("nx-fixture-secret\n", into: password)
+        empty("http://192.0.2.22:8088")
+        checkStays(password, "Password", "only the address was deleted", further: .down)
+        tapFound("Fixture one")
+        says("Enter the password for Fixture one.")
+        bring(password, further: .up)
+        XCTAssertTrue(isEmpty(password, "Password"), "the password for the deleted address is gone. " + app.debugDescription)
+        find("http://192.0.2.21:8088", further: .up)
     }
 
     func testAFoundPCGetsNoTokenOfAnother() {
@@ -115,6 +124,15 @@ final class SavedServerTouchTests: XCTestCase {
         XCTAssertTrue(isEmpty(token, words), "the token for the PC before is gone. " + app.debugDescription)
         find("Fixture two", further: .up)
         find("http://192.0.2.22:8088", further: .up)
+        // Its address is deleted, but the token was for it.
+        type("NXFIXTURE\n", into: token)
+        empty("http://192.0.2.22:8088")
+        checkStays(token, words, "only the address was deleted", further: .down)
+        tapFound("Fixture one")
+        says("Enter the pairing token of Fixture one, or scan its QR code.")
+        bring(token, further: .up)
+        XCTAssertTrue(isEmpty(token, words), "the token for the deleted address is gone. " + app.debugDescription)
+        find("http://192.0.2.21:8088", further: .up)
     }
 
     func testAFoundWindowsShareGetsNoPasswordOfAnother() {
@@ -137,6 +155,15 @@ final class SavedServerTouchTests: XCTestCase {
         says("Enter the password for Fixture two.")
         find("nx-user", further: .up)
         find("192.0.2.22", further: .up)
+        // Its address is deleted, but the password was for it.
+        type("nx-fixture-secret\n", into: password)
+        empty("192.0.2.22")
+        checkStays(password, "Password", "only the address was deleted", further: .down)
+        tapFound("Fixture one", further: .up)
+        bring(password, further: .down)
+        XCTAssertTrue(isEmpty(password, "Password"), "the password for the deleted address is gone. " + app.debugDescription)
+        says("Enter the password for Fixture one.")
+        find("192.0.2.21", further: .up)
     }
 
     /// Two servers are found on the Wi-Fi, whatever is really there, and none is saved.
@@ -164,6 +191,22 @@ final class SavedServerTouchTests: XCTestCase {
     /// A field with these words in it.
     private func find(_ words: String, further way: Way) {
         bring(app.textFields.matching(NSPredicate(format: "value == %@", words)).firstMatch, further: way)
+    }
+
+    /// Deletes the words of the field that has them.
+    private func empty(_ words: String) {
+        step("Delete \(words)")
+        let field = app.textFields.matching(NSPredicate(format: "value == %@", words)).firstMatch
+        bring(field, further: .up)
+        // XCTest also takes a field for tappable that lies under the page's title, and then the tap hits the title.
+        let title = app.navigationBars.allElementsBoundByIndex.map(\.frame.maxY).max() ?? 0
+        for _ in 0..<4 where field.frame.minY < title { move(by: 0.25) }
+        // Behind the last letter.
+        field.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.5)).tap()
+        pause(0.5)
+        app.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: words.count) + "\n")
+        pause(0.5)
+        XCTAssertFalse(field.exists, app.debugDescription)
     }
 
     /// A field that is still empty.

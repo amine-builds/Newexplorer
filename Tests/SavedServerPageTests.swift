@@ -45,6 +45,22 @@ final class SavedServerPageTests: XCTestCase {
         }
     }
 
+    /// Build 81: the password in a form counts for the address it was typed with, also when that address was deleted afterwards.
+    func testASecretStaysWithItsAddress() {
+        var owner = SecretOwner()
+        owner.note(address: "", secret: "typed first")
+        XCTAssertEqual(owner.address(in: ""), "", "typed before any address was there: it may go to the server that is tapped")
+        owner.note(address: " http://one:8088 ", secret: "typed first")
+        XCTAssertEqual(owner.address(in: "http://two:8088"), "http://two:8088", "what stands in the field counts")
+        owner.note(address: "", secret: "typed first")
+        XCTAssertEqual(owner.address(in: " "), "http://one:8088", "the field was emptied, and the secret is still there")
+        owner.note(address: "", secret: "typed first, and changed")
+        XCTAssertEqual(owner.address(in: ""), "http://one:8088")
+        owner.note(address: "", secret: "")
+        owner.note(address: "", secret: "a new one")
+        XCTAssertEqual(owner.address(in: ""), "", "the old secret is gone, so nothing is left of its address")
+    }
+
     /// What the text fields of the page show, from top to bottom.
     private func fields(prefill: SavedWebDAVServer?, pcMode: Bool) async throws -> [String] {
         let page = UIHostingController(rootView: WebDAVConnectionSheet(prefill: prefill, pcMode: pcMode) { _ in })
