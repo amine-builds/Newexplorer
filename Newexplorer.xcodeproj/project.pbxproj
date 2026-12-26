@@ -1403,8 +1403,8 @@
 				"GENERATE_INFOPLIST_FILE" = "YES";
 				"CODE_SIGN_STYLE" = "Automatic";
 				"LD_RUNPATH_SEARCH_PATHS" = ("$(inherited)","@executable_path/Frameworks","@loader_path/Frameworks",);
-				"MARKETING_VERSION" = "2.0.80";
-				"CURRENT_PROJECT_VERSION" = "80";
+				"MARKETING_VERSION" = "2.0.81";
+				"CURRENT_PROJECT_VERSION" = "81";
 				"INFOPLIST_KEY_NSSupportsLiveActivities" = "YES";
 				"NX_COMMIT" = "local";
 				"ASSETCATALOG_COMPILER_APPICON_NAME" = "AppIcon";
@@ -1435,8 +1435,8 @@
 				"GENERATE_INFOPLIST_FILE" = "YES";
 				"CODE_SIGN_STYLE" = "Automatic";
 				"LD_RUNPATH_SEARCH_PATHS" = ("$(inherited)","@executable_path/Frameworks","@loader_path/Frameworks",);
-				"MARKETING_VERSION" = "2.0.80";
-				"CURRENT_PROJECT_VERSION" = "80";
+				"MARKETING_VERSION" = "2.0.81";
+				"CURRENT_PROJECT_VERSION" = "81";
 				"INFOPLIST_KEY_NSSupportsLiveActivities" = "YES";
 				"NX_COMMIT" = "local";
 				"ASSETCATALOG_COMPILER_APPICON_NAME" = "AppIcon";
@@ -2307,8 +2307,8 @@
 				"GENERATE_INFOPLIST_FILE" = "YES";
 				"CODE_SIGN_STYLE" = "Automatic";
 				"LD_RUNPATH_SEARCH_PATHS" = ("$(inherited)","@executable_path/Frameworks","@loader_path/Frameworks",);
-				"MARKETING_VERSION" = "2.0.80";
-				"CURRENT_PROJECT_VERSION" = "80";
+				"MARKETING_VERSION" = "2.0.81";
+				"CURRENT_PROJECT_VERSION" = "81";
 				"TEST_HOST" = "$(BUILT_PRODUCTS_DIR)/Newexplorer.app/Newexplorer";
 				"BUNDLE_LOADER" = "$(TEST_HOST)";
 			};
@@ -2322,8 +2322,8 @@
 				"GENERATE_INFOPLIST_FILE" = "YES";
 				"CODE_SIGN_STYLE" = "Automatic";
 				"LD_RUNPATH_SEARCH_PATHS" = ("$(inherited)","@executable_path/Frameworks","@loader_path/Frameworks",);
-				"MARKETING_VERSION" = "2.0.80";
-				"CURRENT_PROJECT_VERSION" = "80";
+				"MARKETING_VERSION" = "2.0.81";
+				"CURRENT_PROJECT_VERSION" = "81";
 				"TEST_HOST" = "$(BUILT_PRODUCTS_DIR)/Newexplorer.app/Newexplorer";
 				"BUNDLE_LOADER" = "$(TEST_HOST)";
 			};
@@ -2457,8 +2457,8 @@
 				"GENERATE_INFOPLIST_FILE" = "YES";
 				"CODE_SIGN_STYLE" = "Automatic";
 				"LD_RUNPATH_SEARCH_PATHS" = ("$(inherited)","@executable_path/Frameworks","@loader_path/Frameworks",);
-				"MARKETING_VERSION" = "2.0.80";
-				"CURRENT_PROJECT_VERSION" = "80";
+				"MARKETING_VERSION" = "2.0.81";
+				"CURRENT_PROJECT_VERSION" = "81";
 				"TEST_TARGET_NAME" = "Newexplorer";
 			};
 		};
@@ -2471,8 +2471,8 @@
 				"GENERATE_INFOPLIST_FILE" = "YES";
 				"CODE_SIGN_STYLE" = "Automatic";
 				"LD_RUNPATH_SEARCH_PATHS" = ("$(inherited)","@executable_path/Frameworks","@loader_path/Frameworks",);
-				"MARKETING_VERSION" = "2.0.80";
-				"CURRENT_PROJECT_VERSION" = "80";
+				"MARKETING_VERSION" = "2.0.81";
+				"CURRENT_PROJECT_VERSION" = "81";
 				"TEST_TARGET_NAME" = "Newexplorer";
 			};
 		};
@@ -2553,8 +2553,8 @@
 				"GENERATE_INFOPLIST_FILE" = "YES";
 				"CODE_SIGN_STYLE" = "Automatic";
 				"LD_RUNPATH_SEARCH_PATHS" = ("$(inherited)","@executable_path/Frameworks","@executable_path/../../Frameworks",);
-				"MARKETING_VERSION" = "2.0.80";
-				"CURRENT_PROJECT_VERSION" = "80";
+				"MARKETING_VERSION" = "2.0.81";
+				"CURRENT_PROJECT_VERSION" = "81";
 				"INFOPLIST_FILE" = "Widget/Info.plist";
 				"INFOPLIST_KEY_CFBundleDisplayName" = "NewExplorer Transfers";
 				"SKIP_INSTALL" = "YES";
@@ -2570,8 +2570,8 @@
 				"GENERATE_INFOPLIST_FILE" = "YES";
 				"CODE_SIGN_STYLE" = "Automatic";
 				"LD_RUNPATH_SEARCH_PATHS" = ("$(inherited)","@executable_path/Frameworks","@executable_path/../../Frameworks",);
-				"MARKETING_VERSION" = "2.0.80";
-				"CURRENT_PROJECT_VERSION" = "80";
+				"MARKETING_VERSION" = "2.0.81";
+				"CURRENT_PROJECT_VERSION" = "81";
 				"INFOPLIST_FILE" = "Widget/Info.plist";
 				"INFOPLIST_KEY_CFBundleDisplayName" = "NewExplorer Transfers";
 				"SKIP_INSTALL" = "YES";

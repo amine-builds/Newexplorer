@@ -1,6 +1,30 @@
 # NewExplorer engineering handover
 
-Updated 22 December 2026. Read [project rules](AGENTS.md) and [verification steps](CONTRIBUTING.md) before editing. See [version history](CHANGELOG.md) for user-visible changes.
+Updated 26 December 2026. Read [project rules](AGENTS.md) and [verification steps](CONTRIBUTING.md) before editing. See [version history](CHANGELOG.md) for user-visible changes.
+
+## Build 81 development build
+
+Branch `dev/build81-app2`, on top of Build 80 with the maintainer's authority for that branch only. It is made with Xcode 27.2 for iOS 18.0 and later. The tests run on an iPhone 17 Pro with iOS 27.2, and with `[older ios]` in the message of a push also on iOS 26.5 and iOS 18.6. The Windows Companion's code is the one of Build 80. Read the result of the last complete run before using its files.
+
+| Area | Where | What to know before changing it |
+| --- | --- | --- |
+| 7z with a password | `App/ArchivePassword.swift`, `App/ArchiveTools.swift` (`ArchiveRef`) | The password belongs to the open `ArchiveRef` and is set by `unlock`, which proves it first: with locked names by opening the list, otherwise by unpacking the smallest wanted file into a temporary folder. `ArchiveQuestion` keeps the archive and what comes after it. Never make a second `ArchiveRef` for the password: the end of the first one deletes the copy of an archive from another app. Every way in goes through `Pane.openArchive`, every action on locked files through `Pane.withPassword`. |
+| Results that come too late | `App/ArchivePassword.swift` (`dropOpening`), `Pane.open` | `opening` changes whenever something opens in the pane, so an archive that was still being read doesn't open over it. A question waits until the page before it has closed, and it goes when a page stays open. |
+| Previews of locked pictures | `App/Thumbnails.swift` (`FetchedThumbnailSource`, `forgetOldPictures`) | They live in `ArchiveRef.pictures` and never in `ThumbnailCache` or on the disk. The folder `picture-thumbnails` of earlier builds is deleted once. |
+| Name already exists | `App/TransferCenter.swift` (`QuestionTurn`, `QuestionPlace`, `ConflictQuestion`) | The bar looks every 0.1 s what lies over it. It knows its question by the title or the choice "Keep both", asks again at most three times, and only a question that was on the screen counts as Stop. While a viewer is open, only the viewer's bar asks. A new iOS can show questions in another way: run `[older ios]` and the newest one. |
+| Questions at their place | `App/Browser.swift` (`deleteQuestion`) | Since iOS 26 a question points to the view it is attached to and hides a choice with the role "cancel". |
+| A password stays with its server | `App/Views.swift`, `App/WebDAVBackend.swift` (`applyFound`), `App/SFTPBackend.swift` (`SFTPConnector`) | A tap on a saved or found server empties the secret fields when they were for another address. `SFTPConnector` repeats exactly the try that was refused, with the new key, and never reads the form for it. |
+| Lists | `App/Browser.swift` (rows, `.id(pane.generation)`), `App/Locations.swift` (`listKeys`) | Rows have no `.id` of their own, every listing has a list of its own, and iOS is asked for the iCloud state only of files that aren't on the iPhone. |
+| Pages over a pane | `App/Browser.swift` (`framedPane`, `.disabled(off)`) | SwiftUI switches a page off together with the view it belongs to, so the panes are switched off below their pages. |
+| File actions in line | `App/Browser.swift` (`inLine`) | New text file, batch rename, Create ZIP and Extract wait their turn. A deletion that begins while a ZIP is made doesn't wait. |
+| iOS 18 to 25 | `Scripts/swift_compatibility.py`, `Scripts/package_ipa.py` | Since Xcode 26 a program for iOS 18 needs `libswiftCompatibilitySpan.dylib` in the app, or it ends at its start there. iOS 26 and later have the library, so newer iPhones never show that it is missing. The script adds it when Xcode didn't, and the packaging step checks it. |
+| Words that can be read | `App/Seaglass.swift` | Changes for iOS 27 only. iOS 18 and 26 keep what they had. `greyWhileOff()` belongs to every list whose buttons have symbols. `QuestionRed` colours the red words on all of iOS's questions from one place. It uses `titleTextColor`, a name of UIKit's that isn't official, and looks first whether it is there: if not, iOS's own red stays. In the dark look a question at its button also gets the darker glass of "Increase Contrast" through `traitOverrides`, because no red can be read on the usual one. A new iOS needs a look at one question. |
+| Saved passwords | `App/ArchivePassword.swift`, `App/Browser.swift` ("Extract archive") | `.textContentType(.oneTimeCode)` keeps iOS's bubble with a saved password away. It got the first tap on "Open". A simulator has no saved passwords, so only an iPhone shows this. The fields for servers keep iOS's offer. |
+| GitHub | `.github/workflows/simulator.yml`, `Scripts/older_ios_tests.py`, `release-assets.yml` | The tests get a Mac first, pictures only with `[pictures]`. On older iOS only the tests of the questions are required, the others warn. The classes with a finger run in the order of the alphabet: `LocationChoiceTests` needs the app as it was installed, so a new class gets a name after it, like `UnpackTouchTests`. **Release assets** only tries unless its switch is off, and it never replaces a file. |
+
+Test helpers, only in Debug builds: `NX_FILES` brings files along, `NX_FOUND` shows found servers, `NX_SLOW_WORK` slows a deletion and the question of a copy down (its value is the seconds before that question, at least 8), and `NX_SCREEN` shows a page for the pictures.
+
+Known limits: the library for 7z can't tell a damaged archive from one with locked names, so both ask for a password. Files with different passwords in one archive: the first right password counts while the archive is open, and the others say so.
 
 ## Build 80 development build
 

@@ -1192,7 +1192,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         // a Build 74 Companion's flat reader still finds the version; `/_nx_usb/caps` gives a list.
         if req.method == "GET" && (req.path == "/_nx_usb/ping" || req.path == "/_nx_usb/caps") {
             sendJSON(fd: fd, status: 200, object: USBPhoneIdentity.payload(
-                version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.80",
+                version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.81",
                 phoneID: phoneID, epoch: serverEpoch, features: Self.features, asList: req.path == "/_nx_usb/caps"))
             return
         }

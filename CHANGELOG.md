@@ -4,7 +4,28 @@
 
 ## Version history
 
-Builds 72–80 are development snapshots. The published prerelease is [2.0.71](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71). Use matching iPhone and Windows builds for paired features.
+Builds 72–81 are development snapshots. The published prerelease is [2.0.71](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71). Use matching iPhone and Windows builds for paired features.
+
+### 2.0.81 (build 81)
+
+Development build. The Windows Companion is the one of 2.0.80 with a new number.
+
+- **7z files with a password** open like every other archive. If the file names are locked, the question comes over the folder, and after Cancel you are where you were. If only the files are locked, the list opens, and the first tap, **Copy**, **Send** or **Share** asks. One right password is enough for the whole archive while it is open, and a wrong one starts nothing. It also works for a 7z that another app hands over. The password stays in memory and is never saved.
+- The questions for an archive's password no longer offer your saved passwords. iOS's bubble with them could lie over **Open**.
+- Pictures in a locked 7z show their previews only after the password, and these previews are no longer saved on the iPhone. The previews saved by earlier builds are deleted once and come back by themselves, except those of locked pictures.
+- A tap on a saved server or on one found on the Wi-Fi never leaves the password, token or key of another server in the form.
+- **Trust** in the question about a changed SFTP key goes on with the server that the question is about, and the new key is saved once the connection stands.
+- **Name already exists** comes on the screen in front, also in the viewer, and waits while a page lies over it. **Stop** can be seen again on iOS 26 and later. A viewer that you close no longer stops the copy.
+- **Delete …?** and other questions open at the item or button they belong to on iOS 26 and later.
+- iOS asks about notifications only after you have answered the app's own question.
+- Large folders open much faster, start at the right place, and **Refresh** keeps the place. Going back in the grid shows the folder you come from.
+- The files of a pane move along when you switch between tabs and two panes.
+- Open pages, such as Info, can be used and closed while files are being deleted.
+- File actions start in the order you gave them. New text file, batch rename, **Create ZIP** and **Extract** wait until a deletion has ended.
+- On iOS 27, colored words can be read in the light and the dark look, also **Delete** and the other red words on iOS's questions. Buttons in Settings, Logs and Testing that are off are grey. The address bar shows the open folder's name, and nothing lies on each other in the drawing and 3D viewers.
+- Messages, notes and the places of an empty pane lie on the glass, like the files, and no longer in a white or black box.
+- **WebDAV server** no longer opens as **Add a PC** at the first tap.
+- Settings shows which commit the app was made from.
 
 ### 2.0.80 (build 80)
 

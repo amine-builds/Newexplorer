@@ -326,7 +326,7 @@ jobs:
           # The companion-windows job runs alongside this one and is normally done long before this step.
           for attempt in $(seq 1 60); do
             if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].name' \
-                | grep -qx "newexplorer-companion-v2.0.80-windows-x86_64"; then
+                | grep -qx "newexplorer-companion-v2.0.81-windows-x86_64"; then
               exit 0
             fi
             sleep 10
@@ -337,7 +337,7 @@ jobs:
         if: matrix.part == 'app' && env.TRIAL != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build'))
         uses: actions/download-artifact@v4
         with:
-          name: newexplorer-companion-v2.0.80-windows-x86_64
+          name: newexplorer-companion-v2.0.81-windows-x86_64
           path: build/companion
       - name: Package and validate IPA
         if: matrix.part == 'app' && env.TRIAL != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build'))
@@ -352,14 +352,14 @@ jobs:
           test "$(plutil -extract MinimumOSVersion raw "$info")" = 18.0
           python3 Scripts/package_ipa.py
           # The file's name says which commit it is, and so does the app.
-          ipa="output/NewExplorer-v2.0.80-xcode27-$commit-unsigned.ipa"
-          mv output/NewExplorer-v2.0.80-unsigned.ipa "$ipa"
+          ipa="output/NewExplorer-v2.0.81-xcode27-$commit-unsigned.ipa"
+          mv output/NewExplorer-v2.0.81-unsigned.ipa "$ipa"
           shasum -a 256 "$ipa"
       # The IPA itself, without a ZIP around it. The artifact takes its name from the file.
       - uses: actions/upload-artifact@v7
         if: matrix.part == 'app' && env.TRIAL != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build'))
         with:
-          path: output/NewExplorer-v2.0.80-xcode27-*-unsigned.ipa
+          path: output/NewExplorer-v2.0.81-xcode27-*-unsigned.ipa
           archive: false
           if-no-files-found: error
 
@@ -598,7 +598,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
         with:
-          name: newexplorer-companion-v2.0.80-windows-x86_64
+          name: newexplorer-companion-v2.0.81-windows-x86_64
           path: |
             output-companion/newexplorer-companion.exe
             output-companion/SHA256.txt
@@ -663,7 +663,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/build')
         with:
-          name: NewExplorer-Companion-Setup-v2.0.80
+          name: NewExplorer-Companion-Setup-v2.0.81
           path: |
             output-companion/NewExplorer-Companion-Setup.exe
             output-companion/SHA256-setup.txt

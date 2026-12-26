@@ -6,10 +6,11 @@
 
 ## Version history
 
-**2.0.71** is the published prerelease. Builds **72–80** are development snapshots. Use the same build on both devices when testing. The downloads below contain 2.0.71.
+**2.0.71** is the published prerelease. Builds **72–81** are development snapshots. Use the same build on both devices when testing. The downloads below contain 2.0.71.
 
 | Version | What changed |
 | --- | --- |
+| [2.0.81](CHANGELOG.md#2081-build-81) | Open 7z files with a password, also when only the files in them are locked, and copy, send or share from them. Keep every password with its server. Open large folders much faster, and read every word on iOS 27. Development build. |
 | [2.0.80](CHANGELOG.md#2080-build-80) | Open the right window from the Windows tray, keep one Companion window and sort the iPhone's files there. Send one report of both apps to a PC folder. Find the best setting faster on slow links, and show the files at once when switching to two panes on iPhone. Development build. |
 | [2.0.79](CHANGELOG.md#2079-build-79) | Pause, resume and cancel Save to PC, also from the iPhone, and return a save to the cable. Check every saved file before it gets its name. Cancel duplicate searches safely, run speed tests on Windows again and open Settings, Testing and Logs as pages. Development build. |
 | [2.0.78](CHANGELOG.md#2078-build-78) | Recover browsing over Wi-Fi and in both USB directions after sleep. Verify access before showing Connected and restore the same authorized folder or album. Local candidate. |
@@ -350,10 +351,11 @@ Use **WebDAV server** for third-party servers. Check the address, credentials an
 
 ### Archives
 
-- Tap a ZIP, RAR, TAR, TGZ (.tar.gz) or ISO file to browse it like a folder without extracting it. Files inside open in the viewer, and Copy then Paste unpacks only the selected items. Archives are read-only.
+- Tap a ZIP, 7z, RAR, TAR, TGZ (.tar.gz) or ISO file to browse it like a folder without extracting it. Files inside open in the viewer, and Copy then Paste unpacks only the selected items. Archives are read-only.
 - In App files, a Files folder or at the top of On My iPhone or iCloud Drive, long-press an archive for **Extract here**, or a file or folder for **Create ZIP**. If the name is taken, a number is added.
+- A 7z with a password asks for it when you tap the archive, or, if its file names are readable, when you first open, copy, send or share a locked file. The password counts while the archive is open and is never saved.
 - **Compress selected items…** in the ⋯ menu puts all ticked items into one ZIP that you name.
-- Long-press a local 7z file to extract it. For a password-protected 7z or ZIP, choose **Extract with password…**. RAR encryption, multipart RAR and RAR creation remain unsupported.
+- Long-press a local 7z file to extract it. To extract a password-protected 7z or ZIP as a whole, choose **Extract with password…**. Files inside a password-protected ZIP can’t be opened one by one. RAR encryption, multipart RAR and RAR creation remain unsupported.
 
 ### Search
 
@@ -363,7 +365,7 @@ Use **WebDAV server** for third-party servers. Check the address, credentials an
 
 ### Saving files from other apps
 
-- In another app's share sheet, choose NewExplorer (Open in or Copy to). Choose **Preview now** (or **Browse archive** for a single ZIP, RAR, TAR, TGZ or ISO) to inspect the file immediately without saving a copy first, or save to **App files** or an open pane location that accepts it. Photos takes only images and videos.
+- In another app's share sheet, choose NewExplorer (Open in or Copy to). Choose **Preview now** (or **Browse archive** for a single ZIP, 7z, RAR, TAR, TGZ or ISO) to inspect the file immediately without saving a copy first, or save to **App files** or an open pane location that accepts it. Photos takes only images and videos.
 - iOS's temporary Inbox copy is removed afterwards.
 
 ### Reopening where you were
