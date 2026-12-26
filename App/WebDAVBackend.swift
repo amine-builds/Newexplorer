@@ -3267,7 +3267,7 @@ struct WebDAVConnectionSheet: View {
                         .disabled(busy)
                         .accessibilityIdentifier("webdav-scan-qr")
                     } footer: {
-                        Text("NewExplorer Companion shows the code on its Home page. Scanning it fills in everything and trusts the PC, so nothing has to be typed and no PIN is needed.")
+                        Text("The QR code is in NewExplorer Companion on the PC, in Settings under Pair over Wi-Fi. Scanning it fills in everything. Then tap Trust this PC in PC Connection and approve it on the PC.")
                     }
                 }
 
@@ -3320,6 +3320,8 @@ struct WebDAVConnectionSheet: View {
                             .autocorrectionDisabled()
                             .font(.body.monospaced())
                             .accessibilityIdentifier("webdav-token-field")
+                        Text("The address and the pairing token are in NewExplorer Companion on the PC, in Settings under Pair over Wi-Fi.")
+                            .font(.footnote).foregroundStyle(.secondary)
                     case .basic:
                         TextField("Username", text: $username)
                             .textInputAutocapitalization(.never)
@@ -3352,10 +3354,6 @@ struct WebDAVConnectionSheet: View {
                                 Label(item.name, systemImage: item.isCompanion ? "bolt.horizontal.circle" : "globe")
                             }
                         }
-                    }
-                    if pcMode {
-                        Text("Open NewExplorer Companion on your PC, then scan its QR code above or type the address and pairing token from its Home page.")
-                            .font(.footnote).foregroundStyle(.secondary)
                     }
                 }
 

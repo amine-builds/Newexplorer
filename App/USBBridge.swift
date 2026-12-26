@@ -4263,7 +4263,7 @@ struct USBModeSheet: View {
         .disabled(pairingPC)
         .accessibilityIdentifier("usb-wifi-link-scan")
         Text(candidates.isEmpty
-             ? "Open NewExplorer Companion on the PC and scan the QR code on its Home page."
+             ? "Open NewExplorer Companion on the PC and scan the QR code in its Settings, under Pair over Wi-Fi."
              : "A trusted PC reaches this iPhone with no PIN, over the cable or through an encrypted Wi-Fi connection this iPhone makes to it. Trust needs both sides: ask here, then approve on the PC when it shows the same code. Keep NewExplorer open. This iPhone's ID: \(NXShortID.of(PhoneWiFiLinkIdentity.current().id)), which the PC shows beside this iPhone's name when two iPhones have the same name.")
             .font(.footnote)
             .foregroundStyle(.secondary)
