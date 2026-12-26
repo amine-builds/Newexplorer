@@ -6578,7 +6578,9 @@ mod tests {
         thread::sleep(Duration::from_millis(100));
         assert_eq!(got.load(Ordering::SeqCst), 0, "nothing reaches the iPhone while its route is gone");
         on_wifi.store(true, Ordering::SeqCst);
-        thread::sleep(Duration::from_millis(200));
+        // A busy machine may need longer than the 20 ms between two reports.
+        let end = Instant::now() + Duration::from_secs(4);
+        while got.load(Ordering::SeqCst) < 2 && Instant::now() < end { thread::sleep(Duration::from_millis(10)); }
         assert!(got.load(Ordering::SeqCst) >= 2, "progress goes on over the new route");
         progress.done();
         reporter.join().unwrap();
@@ -7400,6 +7402,7 @@ mod tests {
             while !mock_stop_c.load(Ordering::Relaxed) {
                 match mock_iphone_listener.accept() {
                     Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
                         let payload = sample_payload_c.clone();
                         let downloads = downloads_c.clone();
                         let changed = changed_c.clone();

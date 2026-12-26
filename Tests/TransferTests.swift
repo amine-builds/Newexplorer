@@ -151,6 +151,20 @@ extension TransferTests {
         XCTAssertTrue(Files.fm.fileExists(atPath: other.appendingPathComponent("game.sav").path))
     }
 
+    /// Asking iOS for the iCloud state of every file made each folder slow to open, also outside iCloud.
+    func testAListAsksForTheICloudStateOnlyOfFilesThatAreAway() throws {
+        let root = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: root) }
+        for name in ["a.txt", "b.txt", ".c.txt.icloud"] { try Data([1]).write(to: root.appendingPathComponent(name)) }
+        try Files.fm.createDirectory(at: root.appendingPathComponent("Folder"), withIntermediateDirectories: false)
+        var asked: [String] = []
+        let rows = try Directory.localEntries(root) { asked.append($0.lastPathComponent); return .notDownloaded }
+        XCTAssertEqual(asked, [])
+        XCTAssertEqual(Set(rows.map(\.name)), ["a.txt", "b.txt", "c.txt", "Folder"])
+        XCTAssertEqual(rows.filter(\.inCloud).map(\.name), ["c.txt"])
+        XCTAssertFalse(Directory.listKeys.contains(.ubiquitousItemDownloadingStatusKey))
+    }
+
     func testCloudStubsListUnderTheirRealName() throws {
         let root = try Files.workspace()
         defer { try? Files.fm.removeItem(at: root) }

@@ -257,6 +257,8 @@ final class TransferCenter: ObservableObject {
             }
         }
     }
+    /// How many viewers are open. A viewer lies over the main screen, and both have a bar for the transfer.
+    @Published var viewers = 0
     private var answer: CheckedContinuation<ConflictChoice, Never>?
     private var always: ConflictChoice?
     // Replace all on a PC that checks revisions: what each remaining final name held when it was chosen.
@@ -626,10 +628,21 @@ final class TransferCenter: ObservableObject {
         }
     }
 
+    #if DEBUG
+    // Time to open a page before the question comes: UITests/QuestionTouchTests.swift. 8 seconds, or more when it says so.
+    private static func timeToOpenAPage() async {
+        guard let slow = ProcessInfo.processInfo.environment["NX_SLOW_WORK"] else { return }
+        try? await Task.sleep(nanoseconds: max(UInt64(slow) ?? 0, 8) * 1_000_000_000)
+    }
+    #endif
+
     private func ask(_ name: String, place: String, more: Bool, companion: Bool) async -> ConflictChoice {
         // On a PC running NewExplorer, Replace all never answers a folder or a move within the PC, whichever
         // question it was chosen on: each of these is replaced only after its own Replace.
         if let always, !(always == .replace && (companion || replaceAllBaseline != nil)) { return always }
+        #if DEBUG
+        await Self.timeToOpenAPage()
+        #endif
         if meter.isCancelled { return .stop }
         pendingBaseline = nil
         return await withCheckedContinuation { continuation in
@@ -644,6 +657,9 @@ final class TransferCenter: ObservableObject {
     private func askClash(_ question: ClashQuestion, place: String, more: Bool,
                           remaining: () -> [(Entry, Location)], destination: Location) async -> ConflictChoice {
         if let always, always != .replace { return always }
+        #if DEBUG
+        await Self.timeToOpenAPage()
+        #endif
         if meter.isCancelled { return .stop }
         pendingBaseline = nil
         if more && question.replaceUnavailable == nil {
@@ -708,8 +724,10 @@ final class TransferCenter: ObservableObject {
                 timing = (items[min(position, items.count - 1)].isFolder ? "Pausing after this folder" : "Pausing after this item") + " · " + timing
             }
         }
-        if running, now - startedAt > TransferNotifications.askAfter {
-            notifications.transferRunning(for: now - startedAt)
+        // iOS asks about notifications once. Not over the app's own question, and the time spent choosing doesn't count.
+        let worked = now - startedAt - pausedDuration
+        if running, prompt == nil, worked > TransferNotifications.askAfter {
+            notifications.transferRunning(for: worked)
         }
         let size = { (value: Int64) in ByteCountFormatter.string(fromByteCount: value, countStyle: .file) }
         if let total, total > 0 {
@@ -828,7 +846,7 @@ struct TransferBar: View {
                         }
                     }
                 }
-                Button("Cancel", role: .destructive) { center.cancel() }.accessibilityIdentifier("transfer-cancel")
+                Button(role: .destructive) { center.cancel() } label: { Text("Cancel").redWord() }.accessibilityIdentifier("transfer-cancel")
             }
             if let fraction = center.fraction {
                 ProgressView(value: fraction).animation(.linear(duration: 0.25), value: fraction)
@@ -853,29 +871,82 @@ struct TransferBar: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .seaglassSurface()
+        .conflictQuestion(center)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("transfer-bar")
     }
 }
 
 // Asks once per name that already exists; the "all" choices answer the rest of the transfer.
+// Build 81: it belongs to the bar of its transfer, because since iOS 26 a question points to the view it belongs to. While a
+// viewer is open, only the viewer's own bar asks: the main screen can't show a question under it.
+// A page that lies over the bar (Settings, PC Connection, Info, a share sheet …) stays open. The transfer waits, and the
+// question comes when the page is closed. The same goes for a menu, another question, and an app that isn't in front. Only a
+// question that was on the screen counts as Stop when it is closed. A question that goes away together with its viewer isn't
+// Stop: the main screen asks it again.
 struct ConflictQuestion: ViewModifier {
+    /// Its title and one of its choices. No other question of the app has them, so QuestionPlace knows it by them.
+    static let title = "Name already exists", keepBoth = "Keep both"
     @ObservedObject var center: TransferCenter
+    let inViewer: Bool
+    /// The viewer of this bar is closing. Its bar asks nothing any more.
+    @Binding var leaving: Bool
+    @State private var place = QuestionPlace()
+    /// The question that iOS shows now or is asked to show.
+    @State private var open: UUID?
+    /// That question really was on the screen.
+    @State private var seen = false
+    private var isItsTurn: Bool { inViewer == (center.viewers > 0) }
+    private var asking: Binding<Bool> {
+        Binding(get: { center.asking && open != nil && open == center.prompt?.id && isItsTurn },
+                set: { shown in
+                    guard !shown, let id = open, id == center.prompt?.id else { return }
+                    open = nil
+                    // It went away together with its viewer. The main screen asks when the viewer is gone.
+                    if inViewer && (leaving || place.isClosing) { return }
+                    // Without a choice only the person can stop the transfer. Otherwise it is asked again.
+                    let wasSeen = seen || (isItsTurn && place.over == .question)
+                    if QuestionTurn.stops(seen: wasSeen, active: QuestionPlace.isAppActive) { center.asking = false }
+                })
+    }
+    /// Asks as soon as nothing lies over the bar, and looks after the question until it is answered.
+    @MainActor private func askUntilAnswered() async {
+        guard let id = center.prompt?.id else { return }
+        var turn = QuestionTurn()
+        while !Task.isCancelled, center.prompt?.id == id, center.asking {
+            // A question that is open when the viewer begins to close goes away with it.
+            let step = leaving ? .wait : turn.next(open: open == id, over: place.over, isItsTurn: isItsTurn, active: QuestionPlace.isAppActive)
+            switch step {
+            case .wait: break
+            case .ask: seen = false; open = id
+            case .seen: if !seen { seen = true }
+            case .askAgain: open = nil
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+    /// Since iOS 26 a question doesn't show a choice with the role "cancel", and Stop has to be seen. A tap beside the
+    /// question stops too, in every iOS.
+    private static var stop: ButtonRole? { if #available(iOS 26, *) { return nil } else { return .cancel } }
     func body(content: Content) -> some View {
-        content.confirmationDialog(
-            "Name already exists",
-            isPresented: $center.asking,
+        content
+        .background { QuestionPlace.Marker(place: place).accessibilityHidden(true).allowsHitTesting(false) }
+        .task(id: center.prompt?.id) { await askUntilAnswered() }
+        .accentOnEveryPage()
+        .confirmationDialog(
+            Self.title,
+            isPresented: asking,
             titleVisibility: .visible, presenting: center.prompt
         ) { prompt in
             if prompt.canReplace { Button("Replace") { center.choose(.replace, forAll: false) } }
-            Button("Keep both") { center.choose(.keepBoth, forAll: false) }
+            Button(Self.keepBoth) { center.choose(.keepBoth, forAll: false) }
             Button("Skip") { center.choose(.skip, forAll: false) }
             if prompt.more {
                 if prompt.canReplace && prompt.canReplaceAll { Button("Replace all") { center.choose(.replace, forAll: true) } }
                 Button("Keep both for all") { center.choose(.keepBoth, forAll: true) }
                 Button("Skip all") { center.choose(.skip, forAll: true) }
             }
-            Button("Stop", role: .cancel) { center.choose(.stop, forAll: false) }
+            Button("Stop", role: Self.stop) { center.choose(.stop, forAll: false) }
         } message: { prompt in
             if let note = prompt.note {
                 Text("“\(prompt.name)” already exists in \(prompt.place). \(note) Keep both adds a number to the new copy.")
@@ -883,9 +954,118 @@ struct ConflictQuestion: ViewModifier {
                 Text("“\(prompt.name)” already exists in \(prompt.place). Replace overwrites it; Keep both adds a number to the new copy.")
             }
         }
+        .questionWords()
+    }
+}
+
+/// What the bar does with "Name already exists". It looks every 0.1 seconds until the question is answered.
+struct QuestionTurn {
+    enum Step { case wait, ask, seen, askAgain }
+    /// So often the same question is asked again when the bar doesn't recognise it. Then it stays open and counts as seen.
+    /// Otherwise an iOS that shows it in an unknown form would see it close and open without end.
+    static let limit = 3
+    /// How often in a row nothing was over the bar although the question should be there.
+    private var missing = 0
+    /// How often the question was asked again since it was recognised.
+    private var again = 0
+
+    mutating func next(open: Bool, over: QuestionPlace.Over, isItsTurn: Bool, active: Bool) -> Step {
+        guard active else { missing = 0; return .wait }
+        missing = open && over == .nothing ? missing + 1 : 0
+        guard open else { return over == .nothing && isItsTurn ? .ask : .wait }
+        // The other bar asks now. What lies over this one isn't its own question.
+        guard isItsTurn else { return .askAgain }
+        switch over {
+        case .question:
+            again = 0
+            return .seen
+        // iOS may need a moment to show it, but not a second.
+        case .nothing where missing < 10: return .wait
+        // It didn't come, or something else came first, so iOS didn't show the question.
+        case .nothing, .other:
+            guard again < Self.limit else { return .seen }
+            again += 1
+            return .askAgain
+        }
+    }
+    /// The question was closed without a choice: that is Stop only if it was on the screen and the app is active.
+    static func stops(seen: Bool, active: Bool) -> Bool { seen && active }
+}
+
+/// What lies over the view that asks "Name already exists".
+@MainActor final class QuestionPlace {
+    enum Over {
+        /// Nothing, and the view's own page isn't just opening or closing.
+        case nothing
+        /// The view's own question, also with something else on top of it.
+        case question
+        /// Only something else: a page, a menu or another question.
+        case other
+    }
+    private weak var view: UIView?
+    static var isAppActive: Bool { UIApplication.shared.applicationState == .active }
+
+    /// The pages that lie over each other, and which one the view is on.
+    private var place: (pages: [UIViewController], own: Int)? {
+        guard let view, let root = view.window?.rootViewController else { return nil }
+        var pages = [root]
+        while let next = pages[pages.count - 1].presentedViewController { pages.append(next) }
+        guard let own = pages.lastIndex(where: { page in page.viewIfLoaded.map { view.isDescendant(of: $0) } ?? false }) else { return nil }
+        return (pages, own)
+    }
+    /// The page with the view is just closing, or it is gone.
+    var isClosing: Bool {
+        guard let (pages, own) = place else { return true }
+        return pages[...own].contains { $0.isBeingDismissed }
+    }
+    var over: Over {
+        guard let (pages, own) = place else { return .other }
+        let above = pages[(own + 1)...]
+        if above.contains(where: { Self.isTheQuestion($0) }) { return .question }
+        return above.isEmpty && !pages[own].isBeingPresented && !pages[own].isBeingDismissed ? .nothing : .other
+    }
+    /// Another page lies over the view and isn't just closing. Questions don't count.
+    var isUnderPage: Bool {
+        guard let (pages, own) = place else { return false }
+        return pages[(own + 1)...].contains { !($0 is UIAlertController) && !$0.isBeingDismissed }
+    }
+    static func isTheQuestion(_ page: UIViewController) -> Bool {
+        guard let page = page as? UIAlertController else { return false }
+        return page.title == ConflictQuestion.title || page.actions.contains { $0.title == ConflictQuestion.keepBoth }
+    }
+
+    /// Lies behind the view and says where it is.
+    struct Marker: UIViewRepresentable {
+        let place: QuestionPlace
+        func makeUIView(context: Context) -> UIView {
+            let view = UIView()
+            view.isUserInteractionEnabled = false
+            place.view = view
+            return view
+        }
+        func updateUIView(_ view: UIView, context: Context) { place.view = view }
     }
 }
 
 extension View {
-    func conflictQuestion(_ center: TransferCenter) -> some View { modifier(ConflictQuestion(center: center)) }
+    func conflictQuestion(_ center: TransferCenter, inViewer: Bool = false, leaving: Binding<Bool> = .constant(false)) -> some View {
+        modifier(ConflictQuestion(center: center, inViewer: inViewer, leaving: leaving))
+    }
 }
+
+#if DEBUG
+extension TransferCenter {
+    /// For the pictures of every screen: the bar of a transfer with a queue that stands still.
+    func showForScreens() {
+        let names = [DebugScreens.longName, "Drawings", "Photo 1.jpg", "Photo 2.jpg", "Notes.txt"]
+        items = names.map { Entry(id: $0, name: $0, isFolder: false, bytes: 780_000_000, date: nil) }
+        position = 0
+        running = true
+        title = "Copying 1 of 5 · " + names[0]
+        fraction = 0.46
+        detail = "1.8 GB of 3.9 GB · 46%"
+        timing = TransferPhase.transferring(.usb).text + " · 48.2 MB/s · 44 s remaining"
+        waiting = ["Copy Photo 7.jpg → Tab 2", "Move Drawings → On My iPhone"].map { Waiting(title: $0, begin: {}, removed: {}) }
+    }
+}
+#endif

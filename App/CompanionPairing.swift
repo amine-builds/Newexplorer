@@ -2,7 +2,7 @@ import AVFoundation
 import SwiftUI
 import UIKit
 
-/// What the QR code on NewExplorer Companion's Home page holds:
+/// What the QR code in NewExplorer Companion's Settings, under Pair over Wi-Fi, holds:
 /// `nxcompanion://pair?v=1&url=https://…&token=…&fp=<64 hex digits>&name=<PC name>`.
 /// Scanning it fills in the PC's address, pairing token and certificate fingerprint, so nothing
 /// has to be typed and no certificate question is asked.
@@ -102,7 +102,7 @@ struct CompanionQRScanSheet: View {
                         Image(systemName: "camera.fill").font(.largeTitle)
                         Text(problem).multilineTextAlignment(.center)
                         if problem == Self.cameraOffText, let settings = URL(string: UIApplication.openSettingsURLString) {
-                            Button("Open Settings") { UIApplication.shared.open(settings) }
+                            Button { UIApplication.shared.open(settings) } label: { Text("Open Settings").onAccentWords() }
                                 .buttonStyle(.borderedProminent)
                         }
                     }
@@ -115,7 +115,7 @@ struct CompanionQRScanSheet: View {
                             dismiss()
                             return true
                         }
-                        problem = "This QR code isn't from NewExplorer Companion. Scan the code on the Home page of NewExplorer Companion on your PC."
+                        problem = "This QR code isn't from NewExplorer Companion. Scan the one in NewExplorer Companion on your PC, in Settings under Pair over Wi-Fi."
                         return false
                     } failed: { message in
                         problem = message
@@ -127,7 +127,7 @@ struct CompanionQRScanSheet: View {
                         .allowsHitTesting(false)
                     VStack {
                         Spacer()
-                        Text("Point the camera at the QR code on your PC's NewExplorer Companion Home page.")
+                        Text("Point the camera at the QR code in NewExplorer Companion on your PC. It is in Settings, under Pair over Wi-Fi.")
                             .font(.callout)
                             .multilineTextAlignment(.center)
                             .foregroundStyle(.white)

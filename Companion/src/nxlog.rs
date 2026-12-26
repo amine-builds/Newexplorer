@@ -430,10 +430,14 @@ mod tests {
 
     #[test]
     fn writing_a_record_stays_cheap() {
-        let started = std::time::Instant::now();
-        for i in 0..20_000 { let _ = super::entry("overhead", "", serde_json::json!({"item": i})); }
+        // The best of 200 short rounds counts: a busy machine makes a round slower, but never faster than the work is.
+        let best = (0..200).map(|round| {
+            let started = std::time::Instant::now();
+            for i in 0..100 { let _ = super::entry("overhead", "", serde_json::json!({"item": round * 100 + i})); }
+            started.elapsed()
+        }).min().unwrap();
         // About 50 microseconds a record at most, even on a slow CI machine.
-        assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
+        assert!(best < std::time::Duration::from_millis(5), "{best:?}");
     }
     #[test]
     fn dates_come_out_right() {

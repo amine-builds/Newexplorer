@@ -112,6 +112,7 @@ struct InfoView: View {
                                             }
                                             .font(.caption.weight(.medium))
                                             .buttonStyle(.bordered)
+                                            .onPaleWords()
                                             .controlSize(.small)
                                             .accessibilityIdentifier("info-verify-checksum-paste")
                                         } else {
@@ -128,12 +129,12 @@ struct InfoView: View {
                                     case let .matched(algorithm):
                                         Label("Matches \(algorithm)", systemImage: "checkmark.seal.fill")
                                             .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.green)
+                                            .foregroundStyle(Seaglass.green)
                                             .accessibilityIdentifier("info-verify-checksum-match")
                                     case .mismatch:
                                         Label("Does not match SHA-256 or MD5", systemImage: "xmark.octagon.fill")
                                             .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.red)
+                                            .foregroundStyle(Seaglass.red)
                                             .accessibilityIdentifier("info-verify-checksum-mismatch")
                                     }
                                 }
@@ -166,6 +167,7 @@ struct InfoView: View {
                 }
             }
         }
+        .solidInTheDark()
         .presentationDetents([.medium, .large])
         .task {
             do {

@@ -82,6 +82,9 @@ final class ViewerModel: ObservableObject {
     }
 
     private func content(for entry: Entry) async throws -> PageContent {
+        #if DEBUG
+        if let page = DebugScreens.page(for: entry) { return page }
+        #endif
         if isPhotos { return try await photoContent(entry) }
         if let streamed = try await streamedMedia(for: entry) { return streamed }
         if let picture = progressivePicture(for: entry) { return .picture(picture) }
@@ -529,7 +532,8 @@ struct ViewerView: View {
     // Bars hidden by a tap on a photo; the viewer follows the finger during a back swipe or pull-down.
     @State private var chromeHidden = false
     @State private var dragOffset = CGSize.zero
-    @State private var shown = false
+    // Set in init. With Xcode 27 a value given here as well would win over that one.
+    @State private var shown: Bool
     @State private var leaving = false
     @State private var size = CGSize.zero
     // Where the file's thumbnail is, so the viewer opens out of it and shrinks back into it (iOS 18 zoom).
@@ -559,7 +563,7 @@ struct ViewerView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("Close") { dismiss() }.accessibilityIdentifier("viewer-close")
+                        Button("Close") { leaving = true; dismiss() }.accessibilityIdentifier("viewer-close")
                     }
                     ToolbarItemGroup(placement: .primaryAction) {
                         if let target = model.editableTarget(for: entry) {
@@ -588,7 +592,8 @@ struct ViewerView: View {
                 }
                 .toolbar(chromeHidden ? .hidden : .visible, for: .navigationBar)
                 .safeAreaInset(edge: .bottom) {
-                    if !chromeHidden { bottomBar.transition(Motion.bar(reduceMotion)) }
+                    // The question "Name already exists" belongs to this bar, so the bar stays while the question waits.
+                    if !chromeHidden || transfers.asking { bottomBar.transition(Motion.bar(reduceMotion)) }
                 }
         }
         .background(Color(uiColor: .systemBackground))
@@ -606,8 +611,8 @@ struct ViewerView: View {
         .persistentSystemOverlays(chromeHidden ? .hidden : .automatic)
         .presentationBackground(.clear)
         .onAppear { withAnimation(Motion.spring(reduceMotion)) { shown = true } }
+        .modifier(AsksInViewer(transfers: transfers, chromeHidden: $chromeHidden))
         .onChange(of: model.index) { _, _ in problem = nil }
-        .conflictQuestion(transfers)
         .sheet(isPresented: $showingInfo) { InfoView(entry: entry, model: model) }
         .sheet(item: $editing) { TextEditorSheet(request: $0) }
         .sheet(item: $sharing) { ActivityView(items: [$0.url]).presentationDetents([.medium, .large]) }
@@ -621,7 +626,8 @@ struct ViewerView: View {
         if let offset { dragOffset = offset }
         else { withAnimation(Motion.spring(reduceMotion)) { dragOffset = .zero } }
     }
-    // A back swipe or pull-down that went far enough: the viewer carries on off the screen, then closes.
+    // A back swipe or pull-down that went far enough: the viewer carries on off the screen, then closes. From here on its bar
+    // doesn't ask "Name already exists" any more: the main screen does, once the viewer is gone.
     private func leave() {
         guard !leaving else { return }
         leaving = true
@@ -649,7 +655,7 @@ struct ViewerView: View {
         if showsSend || problem != nil || transfers.running || usbBridge.pcTransfer != nil || !usbBridge.pcSaves.isEmpty {
             VStack(spacing: 6) {
                 if let problem {
-                    Text(problem).font(.footnote).foregroundStyle(.red).multilineTextAlignment(.center)
+                    Text(problem).font(.footnote).foregroundStyle(Seaglass.red).multilineTextAlignment(.center)
                 }
                 if let snapshot = usbBridge.pcTransfer { USBPCTransferBar(snapshot: snapshot) }
                 ForEach(usbBridge.pcSaves) { USBPCTransferBar(snapshot: $0.snapshot, save: $0) }
@@ -665,8 +671,9 @@ struct ViewerView: View {
                             .lineLimit(1)
                             .frame(maxWidth: .infinity)
                             .contentTransition(.symbolEffect(.replace))
+                            .onAccentWords()
                     }
-                    .buttonStyle(.borderedProminent)
+                    .filledButton()
                     .controlSize(.large)
                     .disabled(done || pending || other.busy)
                     .accessibilityIdentifier("viewer-send")
@@ -676,12 +683,18 @@ struct ViewerView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
             .background(.bar)
+            .conflictQuestion(transfers, inViewer: true, leaving: $leaving)
         }
     }
 
     private func send() {
         let current = entry
         guard !pendingSends.contains(current.id), !sent.contains(current.id) else { return }
+        // A locked file of a 7z that was swiped to: its password is asked for in the list.
+        if case let .archive(ref, _) = model.source, ref.asksPassword(for: [current]) {
+            problem = ArchivePasswordError.locked(current.name).localizedDescription
+            return
+        }
         // A photo or file the viewer already loaded is sent from that copy, so it isn't downloaded or exported
         // again. The viewer's temporary files stay until the transfer queue is empty (see cleanup).
         let source = model.sendSource(for: current)
@@ -705,6 +718,18 @@ struct ViewerView: View {
             do { sharing = SharedFile(url: try await model.file(for: current)) }
             catch { problem = error.localizedDescription }
         }
+    }
+}
+
+// Build 81: while a viewer is open, its own bar asks "Name already exists" (ConflictQuestion), so that bar has to be there.
+private struct AsksInViewer: ViewModifier {
+    @ObservedObject var transfers: TransferCenter
+    @Binding var chromeHidden: Bool
+    func body(content: Content) -> some View {
+        content
+            .onAppear { transfers.viewers += 1 }
+            .onDisappear { transfers.viewers -= 1 }
+            .onChange(of: transfers.asking) { _, asking in if asking { chromeHidden = false } }
     }
 }
 
@@ -733,6 +758,7 @@ struct PagerView: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> UIPageViewController {
         let pager = UIPageViewController(transitionStyle: .scroll, navigationOrientation: .horizontal,
                                          options: [.interPageSpacing: 16])
+        pager.view.accentOnEveryButton()
         pager.dataSource = context.coordinator
         pager.delegate = context.coordinator
         pager.setViewControllers([context.coordinator.make(index, in: pager)], direction: .forward, animated: false)
@@ -1223,7 +1249,7 @@ final class PageController: UIViewController, UIGestureRecognizerDelegate, AVPla
         label.numberOfLines = 0
         label.textAlignment = .center
         label.textColor = .secondaryLabel
-        var again = UIButton.Configuration.borderedProminent()
+        var again = Seaglass.filled()
         again.title = "Try Again"
         let retry = UIButton(configuration: again, primaryAction: UIAction { [weak self] _ in self?.reloadStream() })
         retry.accessibilityIdentifier = "viewer-stream-try-again"
@@ -1280,7 +1306,7 @@ final class PageController: UIViewController, UIGestureRecognizerDelegate, AVPla
         label.numberOfLines = 0
         label.textAlignment = .center
         label.textColor = .secondaryLabel
-        var config = UIButton.Configuration.borderedProminent()
+        var config = Seaglass.filled()
         config.title = "Save to iPhone"
         let button = UIButton(configuration: config, primaryAction: UIAction { [weak self] _ in self?.saveToPhone() })
         button.accessibilityIdentifier = "viewer-save-to-iphone"

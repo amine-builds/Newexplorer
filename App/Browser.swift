@@ -123,12 +123,18 @@ final class Pane: ObservableObject {
     @Published var marked = Set<String>()
     @Published var busy = false
     @Published var message: String?
-    @Published var archivePasswordPrompt: (url: URL, parent: Location, message: String)?
+    /// "Archive password", and what comes after it (App/ArchivePassword.swift).
+    @Published var archiveQuestion: ArchiveQuestion?
+    /// The row whose archive is being read or whose password is being tried: it shows a spinner, and a second tap does nothing.
+    @Published var waitingRow: String?
+    /// Stands for what the pane is opening now. A result that comes for an older one isn't used.
+    var opening = UUID()
     @Published var photoLimit = 150
     @Published var loadingMore = false
     // True when every photo of the open Photos folder is in the list.
     @Published private(set) var photosComplete = true
-    private var generation = UUID()
+    /// Stands for one listing. It changes when a folder is opened or refreshed, not when its rows change in place.
+    private(set) var generation = UUID()
     private let savedFolderKey: String
     private var restoreKey: String { savedFolderKey + ".active" }
     @Published private(set) var savedFolderName: String?
@@ -237,10 +243,18 @@ final class Pane: ObservableObject {
         found = sortOrder.sorted(results.map(\.entry))
     }
     // Deep-search results swipe only through files in the exact same folder, not unrelated folders with the same label.
-    func viewerSiblings(for row: Entry) -> (items: [Entry], start: Int, source: Location)? {
+    func viewerSiblings(for row: Entry) -> ViewerFiles? {
         guard found != nil, let folder = homes[row.id] else { return nil }
         let files = listed.filter { !$0.isFolder && (homes[$0.id]?.sameContainer(as: folder) == true) }
         return (files, files.firstIndex { $0.id == row.id } ?? 0, folder)
+    }
+    // Otherwise the viewer swipes through the files of the list in the order shown. A row that isn't in the list opens alone, never
+    // another file.
+    func viewerFiles(for row: Entry) -> ViewerFiles {
+        if let siblings = viewerSiblings(for: row) { return siblings }
+        let files = shown.filter { !$0.isFolder }
+        guard let start = files.firstIndex(where: { $0.id == row.id }) else { return ([row], 0, location) }
+        return (files, start, location)
     }
     // A row's own Delete menu item targets only that row without altering marked items; Delete selected uses the visible selection.
     func deleteTargets(forContextRow row: Entry?) -> [Entry] {
@@ -260,12 +274,20 @@ final class Pane: ObservableObject {
             return SendRule.allows(target.location, sourceFolder: origin.fileURL(for: row)?.deletingLastPathComponent(), origin: origin)
         }
     }
+    // Where these rows are right now: in the pane's folder, or a search result in its own one.
+    func places(of rows: [Entry]) -> [String] {
+        let here = location.navigationKey
+        return rows.map { row in found == nil ? here : homes[row.id]?.navigationKey ?? here }
+    }
     func makeShelf(move: Bool) -> Shelf {
         Shelf(from: location, items: selectedListedRows, move: move, homes: found == nil ? [:] : homes)
     }
     // Plans the long-press context menu for a list row or grid cell: selected rows offer group actions with counts;
     // unselected rows (or when no selection is active) keep single-item actions without altering marked items.
     func selectionMenuPlan(for row: Entry, hasPlaceRoot: Bool? = nil) -> SelectionMenuPlan {
+        #if DEBUG
+        SlideCheck.shared.plannedMenu()
+        #endif
         let selected = selectedListedRows
         let isGroup = selecting && isSelectable(row) && marked.contains(row.id) && selected.contains(where: { $0.id == row.id })
         let canWriteZipHere: Bool
@@ -351,8 +373,10 @@ final class Pane: ObservableObject {
     }
 
     // Navigation state tracking for scroll position restoration and Back/Forward.
-    func rowAppeared(_ id: String) { visibleRowIDs.insert(id) }
-    func rowDisappeared(_ id: String) { visibleRowIDs.remove(id) }
+    // Build 81: the old list still fades out when the new one is there. Its rows report last and may have the same names, so only this listing's rows count.
+    func rowAppeared(_ id: String, in listing: UUID) { if listing == generation { visibleRowIDs.insert(id) } }
+    func rowDisappeared(_ id: String, in listing: UUID) { if listing == generation { visibleRowIDs.remove(id) } }
+    func isInView(_ id: String) -> Bool { visibleRowIDs.contains(id) }
     func visibleTopRowID() -> String? {
         guard !visibleRowIDs.isEmpty else { return nil }
         return listed.first(where: { visibleRowIDs.contains($0.id) })?.id
@@ -775,6 +799,7 @@ final class Pane: ObservableObject {
         info = parts.isEmpty ? nil : parts.joined(separator: " ")
     }
     func open(_ next: Location, fromRowID: String? = nil, recordHistory: Bool = true) async {
+        dropOpening()
         let previous = location
         let previousKey = previous.navigationKey
         let nextKey = next.navigationKey
@@ -894,7 +919,6 @@ final class Pane: ObservableObject {
         pendingScrollTarget = nil
         marked.removeAll()
         message = nil
-        archivePasswordPrompt = nil
         defer { if generation == ticket { busy = false } }
         do {
             let result = try await fetch()
@@ -911,27 +935,37 @@ final class Pane: ObservableObject {
         } catch let pwError as ArchivePasswordError {
             if generation == ticket {
                 message = pwError.localizedDescription
-                if case let .archive(ref, _) = location {
-                    archivePasswordPrompt = (ref.url, ref.parent, pwError.localizedDescription)
-                }
+                if case let .archive(ref, _) = location { askForPassword(of: ref, message: pwError.localizedDescription) }
             }
         } catch {
             if generation == ticket { retryableListing = Self.retryListing(error); message = "Couldn’t open \(location.title). \(error.localizedDescription)" }
         }
+    }
+    /// The Refresh button. A refreshed folder has a new list, so this goes back to the file that was at the top.
+    func refreshInPlace() async {
+        let top = visibleTopRowID().flatMap { $0 == listed.first?.id ? nil : $0 }
+        await refresh(restoreScrollTo: top.map { ScrollRestore(rowID: $0, highlight: false) })
     }
 }
 
 @main
 struct NewexplorerApp: App {
     init() {
+        #if DEBUG
+        DebugScreens.prepare()
+        #endif
         NXDiagnostics.shared.event("launch")
         NXMetricCollector.shared.start()
+        // Build 81: "Delete" and the other red words on iOS's questions can be read.
+        QuestionRed.start()
         // Build 75 (NX075-05): transfers with a PC may move between the cable and Wi-Fi.
         CompanionTransportRouter.source = USBCompanionRouteSource()
         // Build 76 (NX076-04): test files a crash or a forced quit left behind are removed at start.
         NXBench.sweepAtStart()
+        // Build 81: previews of locked 7z pictures don't stay on the disk any more.
+        ThumbnailDiskCache.forgetOldPictures()
     }
-    var body: some Scene { WindowGroup { ExplorerView() } }
+    var body: some Scene { WindowGroup { ExplorerView().accentOnEveryPage() } }
 }
 
 struct ExplorerView: View {
@@ -981,6 +1015,7 @@ struct ExplorerView: View {
     // A delete or rename that can still be undone for a few seconds.
     @State private var undoOffer: UndoOffer?
     @ObservedObject private var shortcuts = ShortcutRequests.shared
+    @ObservedObject private var background = AppBackground.shared
     @State private var panesStarted = false
 
     /// Build 76 (NX076-03): the PC the Testing screen tests against: the cable, the Wi-Fi link, then a pane.
@@ -1199,7 +1234,6 @@ struct ExplorerView: View {
                 GeometryReader { area in
                     paneArea(size: area.size)
                 }
-                .disabled(working)
                 .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.7), trigger: activeTab)
                 .sensoryFeedback(.impact(flexibility: .solid, intensity: 0.8), trigger: tabMode)
                 // Bars slide up from the bottom when they appear and slide away when they finish.
@@ -1261,7 +1295,7 @@ struct ExplorerView: View {
                     .seaglassSurface()
                 }
                 // Glass under the home indicator, so the last bar reaches the bottom edge.
-                Color.clear.frame(height: 0).background(Seaglass.glass(reduceTransparency))
+                Color.clear.frame(height: 0).background(Seaglass.glass(reduceTransparency, over: background.shown))
             }
         }
         .background { SeaglassBackdrop() }
@@ -1314,7 +1348,7 @@ struct ExplorerView: View {
         }
         // Build 80 (NX080-05): Send report's hooks, in one modifier so that the compiler can still check this body.
         .modifier(SendReportHooks(bridge: usbBridge, scenePhase: scenePhase, makeBody: { await makeReportBody() },
-                                  findPC: { await findReportCompanion(fresh: $0) }, share: { shareDiagnosticsReport() }))
+                                  findPC: { await findReportCompanion(fresh: $0) }))
         // A Shortcut or Siri asked to open a favorite location: it opens in the pane in front once the panes are ready.
         .onChange(of: panesStarted) { _, _ in openShortcutRequest() }
         .onChange(of: shortcuts.favorite) { _, _ in openShortcutRequest() }
@@ -1348,7 +1382,6 @@ struct ExplorerView: View {
                 }
             }
         }
-        .conflictQuestion(transfers)
         // Files from other apps: Open in or Copy to Newexplorer, or a file opened from Files.
         .onOpenURL { url in
             if receiving == nil { receiving = Receiving(urls: [url]) }
@@ -1371,9 +1404,11 @@ struct ExplorerView: View {
         }) { preview in
             ViewerView(request: preview.request, other: currentActivePane, transfers: transfers)
         }
+        .accentOnEveryPage()
         .alert("NewExplorer", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
             Button("OK") { notice = nil }
         } message: { Text(notice ?? "") }
+        .questionWords()
         .sheet(item: $diagnosticsFile) { file in ActivityView(items: [file.url]) }
         .sheet(item: $reportSession) { session in
             ReportView(session: session, otherPane: reportOtherPane ?? second, transfers: transfers) {
@@ -1418,6 +1453,9 @@ struct ExplorerView: View {
                 }
                 return out
             }
+            #if DEBUG
+            showDebugScreen()
+            #endif
         }
     }
 
@@ -1462,6 +1500,9 @@ struct ExplorerView: View {
             }
         }
         .frame(width: size.width, height: size.height, alignment: .topLeading)
+        #if DEBUG
+        .background(SlideMarker(label: SlideMarker.area, place: CGRect(origin: .zero, size: size), area: size))
+        #endif
         .clipped()
         .animation(Motion.bouncy(reduceMotion), value: tabMode)
         .animation(Motion.bouncy(reduceMotion), value: activeTab)
@@ -1476,6 +1517,9 @@ struct ExplorerView: View {
         let sideBySide = size.width > size.height
         return pane(model, label: label)
             .frame(width: place.width, height: place.height)
+            #if DEBUG
+            .background(SlideMarker(label: label, place: place, area: size))
+            #endif
             // Build 59: panes touch; a hairline marks where pane B starts.
             .overlay(alignment: sideBySide ? .leading : .top) {
                 if index == 1 && !tabMode {
@@ -1484,6 +1528,8 @@ struct ExplorerView: View {
                         .allowsHitTesting(false)
                 }
             }
+            // Build 81: the pane is one piece while it slides, so its files, its path and its menus come in with it.
+            .geometryGroup()
             .modifier(PaneSlide(x: place.minX, y: place.minY))
     }
 
@@ -1515,7 +1561,7 @@ struct ExplorerView: View {
         let targets: [SendTarget] = tabMode
             ? allTabTargets.filter { $0.pane !== model }
             : [SendTarget(id: otherLabel, label: "Pane " + otherLabel, pane: other)]
-        return PaneView(pane: model, other: other, targets: targets, transfers: transfers, label: label, canPaste: shelf != nil,
+        return PaneView(pane: model, other: other, targets: targets, transfers: transfers, label: label, off: working, canPaste: shelf != nil,
                         canTestSpeed: !transfers.running && !working && shareSpeed == nil && webdavSpeed == nil,
                         testSpeed: { server, path in
                             guard !transfers.running, !working, shareSpeed == nil, webdavSpeed == nil else { return }
@@ -1533,13 +1579,14 @@ struct ExplorerView: View {
                         },
                         pick: { pickerShowing = true; picker = FilesPickerRequest(mode: $0, pane: model) },
                         copy: { move in
-                            let selection = model.makeShelf(move: move)
-                            guard !move || selection.canCut else {
-                                notice = "Some selected items can only be copied. Deselect them to cut."
-                                return
+                            model.take(model.selectedListedRows, move: move) { selection in
+                                guard !move || selection.canCut else {
+                                    notice = "Some selected items can only be copied. Deselect them to cut."
+                                    return
+                                }
+                                shelf = selection
+                                transferStatus = nil
                             }
-                            shelf = selection
-                            transferStatus = nil
                         },
                         paste: { transfer(into: model) },
                         scan: { scan(model, other: other) },
@@ -1560,11 +1607,9 @@ struct ExplorerView: View {
     }
 
     private func executeBatchRename(_ changes: [(entry: Entry, target: String)], in location: Location, pane: Pane?) {
-        guard !working, !changes.isEmpty else { return }
-        working = true
-        transferStatus = nil
-        Task {
-            defer { working = false }
+        guard !changes.isEmpty else { return }
+        inLine {
+            transferStatus = nil
             do {
                 let count = try await BatchRenameExecutor.execute(changes, at: location)
                 pane?.setSelecting(false)
@@ -1600,14 +1645,14 @@ struct ExplorerView: View {
                     do {
                         let moved = tempFolder.appendingPathComponent(try safeName(url.lastPathComponent))
                         try Files.fm.moveItem(at: url, to: moved)
-                        await target.open(.archive(ArchiveRef(url: moved, parent: target.location, temporaryWorkspace: tempFolder), ""))
+                        await target.openArchive(ArchiveRef(url: moved, parent: target.location, temporaryWorkspace: tempFolder))
                     } catch {
                         try? Files.fm.removeItem(at: tempFolder)
                         throw error
                     }
                 } else {
                     let grant = FolderGrant(url)
-                    await target.open(.archive(ArchiveRef(url: grant.url, parent: .selectedFiles([grant])), ""))
+                    await target.openArchive(ArchiveRef(url: grant.url, parent: .selectedFiles([grant])))
                 }
             } catch {
                 Incoming.discard([url])
@@ -1699,17 +1744,15 @@ struct ExplorerView: View {
     }
     private func send(_ items: [Entry], from source: Pane, to target: Pane) {
         guard shareSpeed == nil, webdavSpeed == nil, !items.isEmpty else { return }
-        guard source.canSend(items, to: target) else {
-            notice = "Some selected items cannot be sent to this folder. Check the selection and destination."
-            return
+        let possible = source.send(items, to: target) { plan in
+            transferStatus = nil
+            transfers.start(plan.items, from: plan.origin, homes: plan.homes, to: plan.destination, move: false) { report in
+                transferStatus = summary(report, move: false, to: plan.destination)
+                if let failure = report.failure { notice = failure }
+                Task { await reloadPanes(showing: [plan.destination]) }
+            }
         }
-        let origin = source.location, destination = target.location
-        transferStatus = nil
-        transfers.start(items, from: origin, homes: source.found == nil ? [:] : source.homes, to: destination, move: false) { report in
-            transferStatus = summary(report, move: false, to: destination)
-            if let failure = report.failure { notice = failure }
-            Task { await reloadPanes(showing: [destination]) }
-        }
+        if !possible { notice = "Some selected items cannot be sent to this folder. Check the selection and destination." }
     }
     private func localFolder(_ location: Location) -> URL? {
         switch location {
@@ -1753,6 +1796,19 @@ struct ExplorerView: View {
             run(action, at: location)
         }
     }
+    /// Work on files that isn't a FileAction, after any action already running. A tap for it can come while the app works,
+    /// because a page or a question stays open then.
+    private func inLine(_ work: @escaping @MainActor () async -> Void) {
+        Task {
+            await actionLine.turn { working }
+            working = true
+            defer {
+                working = false
+                actionLine.wake()
+            }
+            await work()
+        }
+    }
     // Runs a file action at a fixed location, after any action already running, then reloads the panes showing it.
     private func run(_ action: FileAction, at location: Location, pending: PendingLocalAction? = nil, requireIdle: Bool = false, then finished: (@MainActor (Bool) async -> Void)? = nil) {
         let shelfID = shelf?.id
@@ -1775,6 +1831,10 @@ struct ExplorerView: View {
                 working = false
                 actionLine.wake()
             }
+            #if DEBUG
+            // Time for a tap while the app works: UITests/SlideRowTests.swift.
+            if ProcessInfo.processInfo.environment["NX_SLOW_WORK"] != nil { try? await Task.sleep(nanoseconds: 5_000_000_000) }
+            #endif
             var done = false
             do {
                 if let note = try await FileActions.perform(action, at: location, pending: pending) { notice = note }
@@ -1834,19 +1894,16 @@ struct ExplorerView: View {
         offer.undo()
     }
     private func createAndEditTextFile(_ name: String, pane: Pane) {
-        guard !working else { return }
-        working = true
-        transferStatus = nil
         let location = pane.location
-        Task {
-            defer { working = false }
+        inLine {
+            transferStatus = nil
             do {
                 if case let .sftp(session, path) = location {
                     let normalized = try PlainTextFile.normalizedNewName(name)
                     try await FileActions.perform(.createFile(normalized), at: location)
                     await reloadPanes(showing: [location])
                     let entry = Entry(id: normalized, name: normalized, isFolder: false, bytes: 0, date: Date())
-                    working = false
+                    // The editor takes the next turn.
                     openRemoteSFTPTextEditor(entry, session: session, path: path, location: location)
                     return
                 }
@@ -1855,7 +1912,6 @@ struct ExplorerView: View {
                     try await FileActions.perform(.createFile(normalized), at: location)
                     await reloadPanes(showing: [location])
                     let entry = Entry(id: normalized, name: normalized, isFolder: false, bytes: 0, date: Date())
-                    working = false
                     openRemoteWebDAVTextEditor(entry, session: session, path: path, location: location)
                     return
                 }
@@ -1886,10 +1942,7 @@ struct ExplorerView: View {
         }
     }
     private func openRemoteWebDAVTextEditor(_ row: Entry, session: WebDAVSession, path: String, location: Location) {
-        guard !working else { return }
-        working = true
-        Task {
-            defer { working = false }
+        inLine {
             do {
                 let ws = try Files.workspace()
                 Files.protectWorkspace(ws)
@@ -1916,10 +1969,7 @@ struct ExplorerView: View {
         }
     }
     private func openRemoteSFTPTextEditor(_ row: Entry, session: SFTPSession, path: String, location: Location) {
-        guard !working else { return }
-        working = true
-        Task {
-            defer { working = false }
+        inLine {
             do {
                 let ws = try Files.workspace()
                 Files.protectWorkspace(ws)
@@ -1979,25 +2029,29 @@ struct ExplorerView: View {
         default: return nil
         }
     }
+    // Extract and Compress start after any file action already running, like every other work on files. A deletion that
+    // begins while a ZIP is made doesn't wait for it.
     private func archive(_ row: Entry, extract: Bool, pane: Pane, password: String = "") {
         let location = pane.location
         guard let spot = container(of: row, in: location) else { return }
         let (folder, keep) = spot
         let progress = Progress(totalUnitCount: 0)
-        bgOps.start(title: (extract ? "Extracting " : "Compressing ") + row.name, onCancel: { progress.cancel() }, reportsCommit: !extract, work: {
-            try await Task.detached {
-                try Task.checkCancellation()
-                try withExtendedLifetime(keep) {
-                    let item = folder.appendingPathComponent(row.name)
-                    if row.inCloud { try? Files.fm.startDownloadingUbiquitousItem(at: item) }
-                    if extract { try ArchiveTools.extract(item, password: password) } else { _ = try Files.zip(item, progress: progress) }
-                }
-            }.value
-        }, onSuccess: {
-            Task { await reloadPanes(showing: [location]) }
-        }, onFailure: { msg in
-            notice = msg
-        })
+        inLine {
+            bgOps.start(title: (extract ? "Extracting " : "Compressing ") + row.name, onCancel: { progress.cancel() }, reportsCommit: !extract, work: {
+                try await Task.detached {
+                    try Task.checkCancellation()
+                    try withExtendedLifetime(keep) {
+                        let item = folder.appendingPathComponent(row.name)
+                        if row.inCloud { try? Files.fm.startDownloadingUbiquitousItem(at: item) }
+                        if extract { try ArchiveTools.extract(item, password: password) } else { _ = try Files.zip(item, progress: progress) }
+                    }
+                }.value
+            }, onSuccess: {
+                Task { await reloadPanes(showing: [location]) }
+            }, onFailure: { msg in
+                notice = msg
+            })
+        }
     }
     private func compress(_ rows: [Entry], named name: String, pane: Pane) {
         guard let row = rows.first else { return }
@@ -2009,19 +2063,21 @@ struct ExplorerView: View {
         }
         let (folder, keep) = spot
         let progress = Progress(totalUnitCount: 0)
-        bgOps.start(title: "Compressing \(rows.count) \(rows.count == 1 ? "item" : "items")…", onCancel: { progress.cancel() }, reportsCommit: true, work: {
-            try await Task.detached {
-                try Task.checkCancellation()
-                try withExtendedLifetime(keep) {
-                    _ = try Files.zip(rows.map { folder.appendingPathComponent($0.name) }, named: name, in: folder, progress: progress)
-                }
-            }.value
-        }, onSuccess: {
-            pane.setSelecting(false)
-            Task { await reloadPanes(showing: [location]) }
-        }, onFailure: { msg in
-            notice = msg
-        })
+        inLine {
+            bgOps.start(title: "Compressing \(rows.count) \(rows.count == 1 ? "item" : "items")…", onCancel: { progress.cancel() }, reportsCommit: true, work: {
+                try await Task.detached {
+                    try Task.checkCancellation()
+                    try withExtendedLifetime(keep) {
+                        _ = try Files.zip(rows.map { folder.appendingPathComponent($0.name) }, named: name, in: folder, progress: progress)
+                    }
+                }.value
+            }, onSuccess: {
+                pane.setSelecting(false)
+                Task { await reloadPanes(showing: [location]) }
+            }, onFailure: { msg in
+                notice = msg
+            })
+        }
     }
     private func exportSCAD(_ row: Entry, format: SCADExportFormat, pane: Pane) {
         let location = pane.location
@@ -2048,7 +2104,12 @@ struct ExplorerView: View {
 
 // A change that can be undone for a few seconds from the bar at the bottom.
 struct UndoOffer: Identifiable {
+    #if DEBUG
+    // 15 seconds, or more when a test says so: UITests/UnpackTouchTests.swift.
+    static let seconds = ProcessInfo.processInfo.environment["NX_SLOW_WORK"].map { max(Double($0) ?? 0, 15) } ?? 5.0
+    #else
     static let seconds = 5.0
+    #endif
     let id = UUID()
     let text: String
     var symbol = "arrow.uturn.backward"
@@ -2128,7 +2189,6 @@ private struct SendReportHooks: ViewModifier {
     let scenePhase: ScenePhase
     let makeBody: @MainActor () async -> Data
     let findPC: @MainActor (Bool) async -> NXReportTarget?
-    let share: @MainActor () -> Void
 
     func body(content: Content) -> some View {
         content
@@ -2141,7 +2201,7 @@ private struct SendReportHooks: ViewModifier {
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active, bridge.usbLinkReady || bridge.wifiLinkReady { NXReportSender.shared.linkReady() }
             }
-            .modifier(SendReportPrompts(sender: NXReportSender.shared, place: .pane, share: share))
+            .modifier(SendReportNotice(sender: NXReportSender.shared) { if case .pane = $0 { return true }; return false })
     }
 }
 
@@ -2158,6 +2218,13 @@ struct PaneSlide: ViewModifier, Animatable {
     func body(content: Content) -> some View { content.offset(x: x, y: y) }
 }
 
+/// Puts a menu or a preview together when it opens, not when its row is built.
+struct WhenOpened<Content: View>: View {
+    private let content: () -> Content
+    init(@ViewBuilder _ content: @escaping () -> Content) { self.content = content }
+    var body: some View { content() }
+}
+
 struct PaneView: View {
     @Namespace private var viewerZoom
     @Environment(\.openURL) private var openURL
@@ -2171,6 +2238,8 @@ struct PaneView: View {
     let targets: [SendTarget]
     @ObservedObject var transfers: TransferCenter
     let label: String
+    /// The app works on something: the pane takes no taps. The pages that lie over it still do.
+    let off: Bool
     let canPaste: Bool
     let canTestSpeed: Bool
     let testSpeed: (Share, String) -> Void
@@ -2198,6 +2267,7 @@ struct PaneView: View {
     @ObservedObject var favorites = FavoriteLocations.shared
     @ObservedObject var recents = RecentFiles.shared
     @ObservedObject var layouts = PaneLayouts.shared
+    @ObservedObject var background = AppBackground.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var dropTargeted = false
@@ -2218,7 +2288,6 @@ struct PaneView: View {
     @State private var shareTemporaries: [URL] = []
     @State private var decrypting: Entry?
     @State private var archivePassword = ""
-    @State private var archiveBrowsePassword = ""
     @State private var zipNaming = false
     @State private var zipName = ""
     @State private var newName = ""
@@ -2227,9 +2296,11 @@ struct PaneView: View {
     @State private var creatingFile = false
     @State private var newFileName = ""
     @State private var deletion: DeleteConfirmation?
+    /// The row that was swiped or long-pressed for "Delete …?". Nil when it belongs to the pane's menu.
+    @State private var deletionRow: String?
     @State private var preparingDelete: UUID?
 
-    private func requestDelete(_ rows: [Entry]) {
+    private func requestDelete(_ rows: [Entry], at row: Entry? = nil) {
         guard preparingDelete == nil, deletion == nil else { return }
         let ticket = UUID()
         preparingDelete = ticket
@@ -2240,12 +2311,33 @@ struct PaneView: View {
                 guard let selection else { throw DeleteSelection.refused }
                 let request = try await selection.prepare(in: pane)
                 guard preparingDelete == ticket, scenePhase == .active else { return }
+                // A row that has left the list meanwhile can't carry the question.
+                deletionRow = row.flatMap { pane.isInView($0.id) ? $0.id : nil }
                 deletion = request
             } catch {
                 guard preparingDelete == ticket else { return }
                 pane.info = DeleteSelection.refused.localizedDescription
                 await pane.reload()
             }
+        }
+    }
+    /// Build 81: since iOS 26 a question points to the view it belongs to. So the row that was swiped or long-pressed
+    /// carries "Delete …?", or the pane's menu, and only while it is asked: no other row has anything of it.
+    @ViewBuilder private func deleteQuestion(at row: String?) -> some View {
+        if let deletion, deletionRow == row {
+            Color.clear
+                .confirmationDialog(
+                    deletion.title,
+                    isPresented: Binding(get: { self.deletion != nil }, set: { if !$0 { self.deletion = nil } }),
+                    titleVisibility: .visible, presenting: deletion
+                ) { request in
+                    Button("Delete", role: .destructive) { confirmDelete(request) }
+                    Button("Cancel", role: .cancel) {}
+                } message: { request in
+                    Text(request.fromPhotos ? "Deleting from Photos also deletes the items from iCloud Photos and synced devices. Photos controls recovery in Recently Deleted." : "Files and folders will be permanently removed from this location. Check your selection before continuing.")
+                }
+                // A row that leaves the list takes its question along.
+                .onDisappear { if deletionRow == row { self.deletion = nil } }
         }
     }
     @State private var downloading: String?
@@ -2280,16 +2372,6 @@ struct PaneView: View {
     // The folder a search result is in; nil for rows of this folder.
     private func home(_ row: Entry) -> Location? { pane.found == nil ? nil : pane.homes[row.id] }
     private func base(_ row: Entry) -> Location { home(row) ?? pane.location }
-    // Build 61: pictures on a PC share, an SFTP server or in an archive get a thumbnail made from a copy of the file.
-    private func fetchedThumbnail(_ row: Entry) -> FetchedThumbnailSource? {
-        guard !row.isFolder, !row.inCloud, ImageFileThumbnail.isPicture(row.name),
-              let bytes = row.bytes, bytes > 0, bytes <= FetchedThumbnailSource.maxBytes else { return nil }
-        let origin = base(row)
-        switch origin {
-        case .share, .sftp, .archive: return FetchedThumbnailSource(origin: origin, place: origin.addressText)
-        default: return nil
-        }
-    }
     // In a NewExplorer Companion folder on a PC, the PC makes the thumbnails.
     private func remoteThumbnail(_ row: Entry) -> RemoteThumbnailSource? {
         guard !row.isFolder, case let .webdav(session, folder) = base(row), session.capabilities.supportsThumbnails else { return nil }
@@ -2320,9 +2402,11 @@ struct PaneView: View {
         guard pane.listed.contains(where: { $0.id == target.rowID }) else { return }
         pane.consumePendingScrollTarget(target.token)
         let anchor: UnitPoint = target.highlight ? .center : .top
-        proxy.scrollTo(target.rowID, anchor: anchor)
+        // Build 81: a line of the grid holds several files under the name of its first one, and the list knows only lines.
+        let line = grid ? gridChunks.first { $0.rows.contains { $0.id == target.rowID } }?.id ?? target.rowID : target.rowID
+        proxy.scrollTo(line, anchor: anchor)
         DispatchQueue.main.async {
-            proxy.scrollTo(target.rowID, anchor: anchor)
+            proxy.scrollTo(line, anchor: anchor)
             if target.highlight {
                 withAnimation(.easeIn(duration: 0.15)) {
                     highlightedRowID = target.rowID
@@ -2584,7 +2668,7 @@ struct PaneView: View {
                     if pane.canGoForward {
                         Button("Forward", systemImage: "chevron.right") { Task { await pane.goForward() } }
                     }
-                    Button("Refresh", systemImage: "arrow.clockwise") { Task { await pane.refresh() } }
+                    Button("Refresh", systemImage: "arrow.clockwise") { Task { await pane.refreshInPlace() } }
                     if case let .share(server, path) = pane.location {
                         Button("SMB speed test…", systemImage: "speedometer") { testSpeed(server, path) }
                             .disabled(!canTestSpeed || pane.busy)
@@ -2683,13 +2767,15 @@ struct PaneView: View {
                     }
                     Divider()
                     // Build 80 (NX080-05): the report into the PC's report folder.
-                    Button("Send report to PC", systemImage: "paperplane") { NXReportSender.shared.send(from: .pane) }
+                    Button("Send report to PC", systemImage: "paperplane") { NXReportSender.shared.send(from: .pane(label)) }
                         .accessibilityIdentifier("pane-send-report-" + label)
                     Button("Share diagnostics report…", systemImage: "stethoscope") { shareDiagnostics() }
                         .accessibilityIdentifier("pane-export-diagnostics-" + label)
                 } label: { Image(systemName: "ellipsis.circle") }.accessibilityLabel("Pane options")
                     // Build 75 review (MED-01): the menu button itself carries the pane, for UI tests.
                     .accessibilityIdentifier("pane-options-" + label)
+                    .background { deleteQuestion(at: nil) }
+                    .modifier(SendReportQuestion(sender: NXReportSender.shared, place: .pane(label), share: shareDiagnostics))
             }.padding(.horizontal, 10).padding(.vertical, 8)
             .background(Seaglass.accent.opacity(0.055))
             Divider()
@@ -2734,44 +2820,46 @@ struct PaneView: View {
             if pane.busy { Spacer(); ProgressView(); Spacer() }
             else if let message = pane.message {
                 List {
-                    Text(message).font(.callout)
-                    if photoLocation && PHPhotoLibrary.authorizationStatus(for: .readWrite) == .denied {
-                        settingsButton
-                    }
-                    if case let .archive(ref, _) = pane.location, ref.url.pathExtension.lowercased() == "7z" {
-                        Button("Enter archive password…") {
-                            archiveBrowsePassword = ""
-                            pane.archivePasswordPrompt = (ref.url, ref.parent, message)
+                    Group {
+                        Text(message).font(.callout)
+                        if photoLocation && PHPhotoLibrary.authorizationStatus(for: .readWrite) == .denied {
+                            settingsButton
                         }
-                    }
-                    Button("Try again") { Task { await pane.refresh() } }
-                    if let place = currentPlace {
-                        Button("Open the top of \(place.title) again") { choose(.placeRoot(place)) }
-                    } else if archiveLocation, let parent = pane.location.parent {
-                        Button("Go back") { open(parent) }
-                    } else if !photoLocation {
-                        Button("Choose a folder again") { choose(.folder) }
-                        Button("Browse Files locations") { choose(.files) }
-                    }
-                }.listStyle(.plain)
+                        if case let .archive(ref, _) = pane.location, ref.isSevenZip {
+                            Button("Enter archive password…") { pane.askForPassword(of: ref, message: message) }
+                        }
+                        Button("Try again") { Task { await pane.refresh() } }
+                        if let place = currentPlace {
+                            Button("Open the top of \(place.title) again") { choose(.placeRoot(place)) }
+                        } else if archiveLocation, let parent = pane.location.parent {
+                            Button("Go back") { open(parent) }
+                        } else if !photoLocation {
+                            Button("Choose a folder again") { choose(.folder) }
+                            Button("Browse Files locations") { choose(.files) }
+                        }
+                    }.listRowBackground(Color.clear)
+                }.listStyle(.plain).scrollContentBackground(.hidden)
             } else {
                 ScrollViewReader { proxy in
                     List {
-                        if let warning = pane.bookmarkWarning { Text(warning).font(.footnote) }
-                        if let info = pane.info { Text(info).font(.footnote) }
-                        if let place = currentPlace, pane.found == nil { placeHeader(place) }
-                        if pane.searching {
-                            HStack {
-                                Text(pane.contentSearch ? "Searching files, contents and pictures…" : "Searching subfolders…")
-                                Spacer()
-                                ProgressView()
-                            }.font(.footnote).foregroundStyle(.secondary)
-                        } else if let found = pane.found, !found.isEmpty {
-                            Text(found.count >= DeepSearch.limit ? "Showing the first \(DeepSearch.limit) matches in this folder and its subfolders."
-                                                                 : "\(found.count) \(found.count == 1 ? "match" : "matches") in this folder and its subfolders.")
-                                .font(.footnote).foregroundStyle(.secondary)
-                        }
-                        if pane.listed.isEmpty && !pane.searching { emptyRows }
+                        // What isn't a file lies on the glass too, like the files.
+                        Group {
+                            if let warning = pane.bookmarkWarning { Text(warning).font(.footnote) }
+                            if let info = pane.info { Text(info).font(.footnote) }
+                            if let place = currentPlace, pane.found == nil { placeHeader(place) }
+                            if pane.searching {
+                                HStack {
+                                    Text(pane.contentSearch ? "Searching files, contents and pictures…" : "Searching subfolders…")
+                                    Spacer()
+                                    ProgressView()
+                                }.font(.footnote).foregroundStyle(.secondary)
+                            } else if let found = pane.found, !found.isEmpty {
+                                Text(found.count >= DeepSearch.limit ? "Showing the first \(DeepSearch.limit) matches in this folder and its subfolders."
+                                                                     : "\(found.count) \(found.count == 1 ? "match" : "matches") in this folder and its subfolders.")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+                            if pane.listed.isEmpty && !pane.searching { emptyRows }
+                        }.listRowBackground(Color.clear)
                         if grid {
                             // Grid view: rows of cells, so the list still loads only what's in view.
                             ForEach(gridChunks) { chunk in
@@ -2781,7 +2869,6 @@ struct PaneView: View {
                                         Color.clear.frame(maxWidth: .infinity)
                                     }
                                 }
-                                .id(chunk.id)
                                 .listRowSeparator(.hidden)
                                 .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
                                 .listRowBackground(Color.clear)
@@ -2789,24 +2876,26 @@ struct PaneView: View {
                         } else {
                             ForEach(pane.listed) { row in rowView(row) }
                         }
-                        if case .photos(.some) = pane.location, !pane.photosComplete {
-                            if pane.query.isEmpty {
-                                Button { Task { await pane.loadMorePhotos() } } label: {
-                                    HStack {
-                                        Text("Show more photos")
-                                        if pane.loadingMore { Spacer(); ProgressView() }
-                                    }
-                                }.disabled(pane.loadingMore).accessibilityIdentifier("show-more-" + label)
-                            } else {
-                                // A search covers the whole folder, so the rest of it is loaded first.
-                                Button { Task { await pane.loadAllPhotos() } } label: {
-                                    HStack {
-                                        Text(pane.loadingMore ? "Searching all photos…" : "Search all photos")
-                                        if pane.loadingMore { Spacer(); ProgressView() }
-                                    }
-                                }.disabled(pane.loadingMore).accessibilityIdentifier("search-all-" + label)
+                        Group {
+                            if case .photos(.some) = pane.location, !pane.photosComplete {
+                                if pane.query.isEmpty {
+                                    Button { Task { await pane.loadMorePhotos() } } label: {
+                                        HStack {
+                                            Text("Show more photos")
+                                            if pane.loadingMore { Spacer(); ProgressView() }
+                                        }
+                                    }.disabled(pane.loadingMore).accessibilityIdentifier("show-more-" + label)
+                                } else {
+                                    // A search covers the whole folder, so the rest of it is loaded first.
+                                    Button { Task { await pane.loadAllPhotos() } } label: {
+                                        HStack {
+                                            Text(pane.loadingMore ? "Searching all photos…" : "Search all photos")
+                                            if pane.loadingMore { Spacer(); ProgressView() }
+                                        }
+                                    }.disabled(pane.loadingMore).accessibilityIdentifier("search-all-" + label)
+                                }
                             }
-                        }
+                        }.listRowBackground(Color.clear)
                     }
                     .listStyle(.plain)
                     .scrollContentBackground(.hidden)
@@ -2824,8 +2913,9 @@ struct PaneView: View {
                     .scrollDismissesKeyboard(.immediately)
                     .onAppear { restoreScroll(using: proxy) }
                     .onChange(of: pane.pendingScrollTarget) { _, _ in restoreScroll(using: proxy) }
-                    .onDisappear { highlightTask?.cancel() }
                 }
+                // Build 81: every listing has a list of its own. Without this, SwiftUI took the old one back while it faded, and a new folder started scrolled down.
+                .id(pane.generation)
                 .transition(.opacity)
             }
             Divider()
@@ -2870,7 +2960,7 @@ struct PaneView: View {
         paneStack
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // Build 59: the pane is edge-to-edge glass, with no rounded card or gap around it.
-        .background(Seaglass.glass(reduceTransparency))
+        .background(Seaglass.glass(reduceTransparency, over: background.shown))
         .clipped()
         .overlay {
             if dropTargeted {
@@ -2893,6 +2983,9 @@ struct PaneView: View {
                   pane.message != nil || pane.rows.isEmpty else { return }
             Task { await pane.refresh() }
         }
+        // Build 81: here and not around the pages in `body`. SwiftUI switches a page off together with the view it belongs to, so Done, Close and the
+        // keyboard of an open page stopped while a deleted file really went.
+        .disabled(off)
     }
     var body: some View {
         framedPane
@@ -2910,15 +3003,18 @@ struct PaneView: View {
             }
             shareTemporaries.removeAll()
         }) { ActivityView(items: $0.urls).presentationDetents([.medium, .large]) }
+        .accentOnEveryPage()
         .alert("Compress selected items", isPresented: $zipNaming) {
             TextField("ZIP name", text: $zipName)
             Button("Cancel", role: .cancel) { }
             Button("Create ZIP") { compress(selectedRows, zipName) }
                 .disabled(zipName.trimmingCharacters(in: .whitespaces).isEmpty)
         } message: { Text("One ZIP with the \(selectedRows.count) selected items is made in this folder.") }
+        .questionWords()
         .sheet(item: $renaming) { row in
             ItemRenameSheet(name: row.name) { action(.rename(row, $0)) }
         }
+        .accentOnEveryPage()
         .alert("New folder", isPresented: $naming) {
             TextField("Name", text: $newName)
             Button("Cancel", role: .cancel) { }
@@ -2935,48 +3031,28 @@ struct PaneView: View {
         } message: {
             Text("Adds .txt when no file extension is entered.")
         }
+        .questionWords()
         .onChange(of: places.revision) { _, _ in
             if currentPlace != nil { Task { await pane.reload() } }
         }
-        .confirmationDialog(
-            deletion?.title ?? "Delete?",
-            isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }),
-            titleVisibility: .visible, presenting: deletion
-        ) { request in
-            Button("Delete", role: .destructive) { confirmDelete(request) }
-            Button("Cancel", role: .cancel) {}
-        } message: { request in
-            Text(request.fromPhotos ? "Deleting from Photos also deletes the items from iCloud Photos and synced devices. Photos controls recovery in Recently Deleted." : "Files and folders will be permanently removed from this location. Check your selection before continuing.")
-        }
+        .accentOnEveryPage()
         .alert("Extract archive", isPresented: Binding(get: { decrypting != nil }, set: { if !$0 { decrypting = nil } }), presenting: decrypting) { row in
-            SecureField("Password", text: $archivePassword)
+            // No saved passwords, as in `archivePasswordQuestion`.
+            SecureField("Password", text: $archivePassword).textContentType(.oneTimeCode)
             Button("Extract") { archive(row, true, archivePassword); archivePassword = "" }
             Button("Cancel", role: .cancel) { archivePassword = "" }
         }
-        .alert("Archive password", isPresented: Binding(get: { pane.archivePasswordPrompt != nil }, set: { if !$0 { pane.archivePasswordPrompt = nil } })) {
-            SecureField("Password", text: $archiveBrowsePassword)
-            Button("Open") {
-                if let prompt = pane.archivePasswordPrompt {
-                    let pw = archiveBrowsePassword
-                    archiveBrowsePassword = ""
-                    pane.archivePasswordPrompt = nil
-                    open(.archive(ArchiveRef(url: prompt.url, parent: prompt.parent, password: pw), ""))
-                }
-            }
-            Button("Cancel", role: .cancel) {
-                archiveBrowsePassword = ""
-                pane.archivePasswordPrompt = nil
-            }
-        } message: {
-            Text(pane.archivePasswordPrompt?.message ?? "Enter the password to open this archive.")
-        }
-        .sheet(isPresented: $connecting) { ConnectionView(prefill: prefill) { server in open(.share(server, "/")) } }
-        .sheet(isPresented: $connectingSFTP) {
+        .archivePasswordQuestion(pane, hasPage: hasPage)
+        .questionWords()
+        // Each page gets its values by name: a value that is read only inside the page's closure can be the one from before the
+        // tap when the page opens for the first time (Build 81: "WebDAV server" opened as "Add a PC").
+        .sheet(isPresented: $connecting) { [prefill] in ConnectionView(prefill: prefill) { server in open(.share(server, "/")) } }
+        .sheet(isPresented: $connectingSFTP) { [sftpPrefill] in
             SFTPConnectionSheet(prefill: sftpPrefill) { session in
                 open(.sftp(session, session.homePath))
             }
         }
-        .sheet(isPresented: $connectingWebDAV) {
+        .sheet(isPresented: $connectingWebDAV) { [webdavPrefill, webdavPCMode] in
             WebDAVConnectionSheet(prefill: webdavPrefill, pcMode: webdavPCMode) { session in
                 open(.webdav(session, "/"))
             }
@@ -3005,20 +3081,30 @@ struct PaneView: View {
             return GridChunk(id: part[0].id, rows: part)
         }
     }
+    /// A page of this pane is open: something else than an archive that is still being read.
+    private var hasPage: Bool {
+        viewing != nil || info != nil || sharing != nil || connecting || connectingSFTP || connectingWebDAV
+    }
+    private func isWaiting(_ row: Entry) -> Bool { downloading == row.id || pane.waitingRow == row.id }
     private func marked(_ row: Entry) -> Bool { pane.selecting && pane.marked.contains(row.id) }
     private func tap(_ row: Entry) {
         if pane.selecting && selectable(row) { toggle(row.id) } else { activate(row) }
     }
     @ViewBuilder private func thumbnail(_ row: Entry, side: CGFloat) -> some View {
         if row.isPhoto { PhotoThumbnail(id: row.id, name: row.name, side: side) }
-        else { FileThumbnail(row: row, url: row.isFolder ? nil : base(row).fileURL(for: row), remote: remoteThumbnail(row), fetched: fetchedThumbnail(row), side: side) }
+        else { FileThumbnail(row: row, url: row.isFolder ? nil : base(row).fileURL(for: row), remote: remoteThumbnail(row), fetched: FetchedThumbnailSource.of(row, in: base(row)), side: side) }
     }
     // The viewer zooms out of this thumbnail and back into it.
     private func zoomThumbnail(_ row: Entry, side: CGFloat) -> some View {
         thumbnail(row, side: side)
             .matchedTransitionSource(id: row.id, in: viewerZoom) { $0.clipShape(Thumbnail.shape(side)) }
     }
+    // Build 81: no `.id` here. ForEach gives a row its identity already, and with a second one the list builds every row, not only those in view.
     @ViewBuilder private func rowView(_ row: Entry) -> some View {
+        let listing = pane.generation
+        #if DEBUG
+        let _ = SlideCheck.shared.builtRow()
+        #endif
         HStack {
             if pane.selecting && selectable(row) {
                 Button { toggle(row.id) } label: {
@@ -3038,24 +3124,28 @@ struct PaneView: View {
                     // The separator lines up with the names, not the thumbnails.
                     .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
                     Spacer()
-                    if downloading == row.id { ProgressView() }
+                    if isWaiting(row) { ProgressView() }
                     else if row.inCloud { Image(systemName: "icloud.and.arrow.down").foregroundStyle(.secondary).accessibilityLabel("Not downloaded") }
-                    if row.isFolder { Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary) }
+                    if row.isFolder { Image(systemName: "chevron.right").font(.caption).foregroundStyle(Seaglass.faint) }
                 }
                 .padding(.vertical, 2)
                 .contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityIdentifier("item-" + label + "-" + row.name)
         }
-        .id(row.id)
         .listRowBackground(Seaglass.accent.opacity(highlightedRowID == row.id ? 0.16 : marked(row) ? 0.10 : 0))
-        .onAppear { pane.rowAppeared(row.id) }
-        .onDisappear { pane.rowDisappeared(row.id) }
-        .contextMenu { menu(for: row) } preview: { preview(row) }
+        .onAppear { pane.rowAppeared(row.id, in: listing) }
+        .onDisappear { pane.rowDisappeared(row.id, in: listing) }
+        .contextMenu { WhenOpened { menu(for: row) } } preview: { WhenOpened { preview(row) } }
+        .background { deleteQuestion(at: row.id) }
         .swipeActions(edge: .leading, allowsFullSwipe: false) { swipeSend(row) }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) { swipeTrailing(row) }
         .onDrag { dragItem(for: row) }
     }
     @ViewBuilder private func cell(_ row: Entry) -> some View {
+        let listing = pane.generation
+        #if DEBUG
+        let _ = SlideCheck.shared.builtRow()
+        #endif
         Button { tap(row) } label: {
             VStack(spacing: 6) {
                 ZStack(alignment: .topTrailing) {
@@ -3075,7 +3165,7 @@ struct PaneView: View {
                     .foregroundStyle(.primary)
                     .lineLimit(2)
                     .multilineTextAlignment(.center)
-                if downloading == row.id { ProgressView().controlSize(.small) }
+                if isWaiting(row) { ProgressView().controlSize(.small) }
             }
             .frame(maxWidth: .infinity)
             .padding(6)
@@ -3085,9 +3175,10 @@ struct PaneView: View {
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("item-" + label + "-" + row.name)
-        .onAppear { pane.rowAppeared(row.id) }
-        .onDisappear { pane.rowDisappeared(row.id) }
-        .contextMenu { menu(for: row) } preview: { preview(row) }
+        .onAppear { pane.rowAppeared(row.id, in: listing) }
+        .onDisappear { pane.rowDisappeared(row.id, in: listing) }
+        .contextMenu { WhenOpened { menu(for: row) } } preview: { WhenOpened { preview(row) } }
+        .background { deleteQuestion(at: row.id) }
         .onDrag { dragItem(for: row) }
     }
     // The long-press preview: a large thumbnail with the name and details. Build 79 (NX079-07): with several items
@@ -3128,7 +3219,7 @@ struct PaneView: View {
     }
     @ViewBuilder private func swipeTrailing(_ row: Entry) -> some View {
         if home(row) == nil && !pane.location.isFileSelection && !archiveLocation && selectable(row) && (row.placeRole ?? .rootItem) == .rootItem {
-            Button { requestDelete(pane.deleteTargets(forContextRow: row)) } label: { Label("Delete", systemImage: "trash") }
+            Button { requestDelete(pane.deleteTargets(forContextRow: row), at: row) } label: { Label("Delete", systemImage: "trash") }
                 .tint(.red)
         }
         if row.placeRole != .unavailable {
@@ -3144,7 +3235,7 @@ struct PaneView: View {
     }
     private func receiveDrop(_ tokens: [String]) -> Bool {
         guard let token = tokens.first, let drag = PaneDrag.payload(for: token), drag.source !== pane,
-              !drag.items.isEmpty, pane.message == nil, !pane.busy,
+              !drag.items.isEmpty, drag.isStillThere, pane.message == nil, !pane.busy,
               SendRule.allows(pane.location, sourceFolder: drag.folder, origin: drag.origin) else { return false }
         receive(drag.items, drag.source)
         return true
@@ -3188,7 +3279,7 @@ struct PaneView: View {
             Button(plan.shareTitle, systemImage: "square.and.arrow.up") { share(plan.items) }
                 .disabled(!plan.canShare || downloading != nil)
             Button(plan.deleteTitle, systemImage: "trash", role: .destructive) {
-                requestDelete(plan.deleteTargets)
+                requestDelete(plan.deleteTargets, at: row)
             }
             .disabled(!plan.canDelete)
         } else {
@@ -3233,7 +3324,7 @@ struct PaneView: View {
             }
             if plan.canDelete {
                 Button("Delete…", systemImage: "trash", role: .destructive) {
-                    requestDelete(pane.deleteTargets(forContextRow: row))
+                    requestDelete(pane.deleteTargets(forContextRow: row), at: row)
                 }
             }
             if writesNext(to: row) {
@@ -3263,15 +3354,13 @@ struct PaneView: View {
         viewing = request
     }
     private func activate(_ row: Entry) {
+        // Its archive is being read, or its password is being tried.
+        guard pane.waitingRow != row.id else { return }
+        pane.dropOpening()
         if let folder = home(row) {
             if row.isFolder { open(folder.subdirectory(row.name)) }
-            else if !folder.isArchive && ArchiveTools.isBrowsable(row.name), let url = folder.fileURL(for: row) { openArchive(row, at: url, from: folder) }
-            else if let siblings = pane.viewerSiblings(for: row) {
-                // The viewer swipes through the results found in the exact same folder.
-                let outcome = ViewerOutcome()
-                viewerOutcome = outcome
-                present(ViewerRequest(items: siblings.items, start: siblings.start, source: siblings.source, outcome: outcome))
-            }
+            else if !folder.isArchive && ArchiveTools.isBrowsable(row.name), let url = folder.fileURL(for: row) { pane.openArchive(row, at: url, from: folder) }
+            else { view(row) }
             return
         }
         if row.isFolder {
@@ -3281,18 +3370,21 @@ struct PaneView: View {
                 if let folder = PhotoFolder(entry: row) { open(.photos(folder), fromRowID: row.id) }
             } else { open(pane.location.subdirectory(row.name), fromRowID: row.id) }
         } else if !photoLocation && !archiveLocation && ArchiveTools.isBrowsable(row.name), let url = pane.location.fileURL(for: row) {
-            openArchive(row, at: url)
+            pane.openArchive(row, at: url)
         } else if photoLocation || archiveLocation || isShare || isSFTP || isWebDAV || pane.location.fileURL(for: row) != nil {
-            // The viewer swipes through the files of this list in the order shown.
             recents.note(row.name, in: pane)
-            let files = pane.shown.filter { !$0.isFolder }
-            let outcome = ViewerOutcome()
-            viewerOutcome = outcome
-            present(ViewerRequest(items: files, start: files.firstIndex { $0.id == row.id } ?? 0, source: pane.location, outcome: outcome))
+            view(row)
         } else {
             // Files that can't be previewed here are selected instead.
             pane.selecting = true
             toggle(row.id)
+        }
+    }
+    private func view(_ row: Entry) {
+        pane.view(row) { files in
+            let outcome = ViewerOutcome()
+            viewerOutcome = outcome
+            present(ViewerRequest(items: files.items, start: files.start, source: files.source, outcome: outcome))
         }
     }
 
@@ -3313,8 +3405,11 @@ struct PaneView: View {
     private func share(_ row: Entry) { share([row]) }
     private func share(_ rows: [Entry]) {
         guard !rows.isEmpty, downloading == nil else { return }
-        let location = pane.location
-        let homes = pane.found == nil ? [:] : pane.homes
+        pane.take(rows, opensPage: true) { shareNow($0) }
+    }
+    private func shareNow(_ taken: Shelf) {
+        let rows = taken.items
+        guard !rows.isEmpty, downloading == nil else { return }
         downloading = rows[0].id
         Task {
             defer { downloading = nil }
@@ -3323,7 +3418,7 @@ struct PaneView: View {
             do {
                 for item in rows {
                     downloading = item.id
-                    let (url, temporary) = try await Transfer.localFile(item, from: homes[item.id] ?? location)
+                    let (url, temporary) = try await Transfer.localFile(item, from: taken.homes[item.id] ?? taken.from)
                     if let temporary {
                         Files.protectWorkspace(temporary)
                         temporaries.append(temporary)
@@ -3343,26 +3438,6 @@ struct PaneView: View {
                 }
                 let subject = rows.count == 1 ? rows[0].name : "\(rows.count) items"
                 pane.info = "Couldn’t share \(subject). \(error.localizedDescription)"
-            }
-        }
-    }
-
-    // An archive opens like a folder; one still in iCloud downloads first.
-    private func openArchive(_ row: Entry, at url: URL, from folder: Location? = nil) {
-        let parent = folder ?? pane.location
-        let sourceRowID = folder == nil ? row.id : nil
-        guard row.inCloud else { open(.archive(ArchiveRef(url: url, parent: parent), ""), fromRowID: sourceRowID); return }
-        downloading = row.id
-        Task {
-            defer { downloading = nil }
-            do {
-                try await Task.detached {
-                    try? Files.fm.startDownloadingUbiquitousItem(at: url)
-                    try Files.read(url) { _ in }
-                }.value
-                open(.archive(ArchiveRef(url: url, parent: parent), ""), fromRowID: sourceRowID)
-            } catch {
-                pane.info = "Couldn’t download \(row.name). \(error.localizedDescription)"
             }
         }
     }
@@ -3449,3 +3524,102 @@ final class ScrollSample: NSObject {
         if now >= end { stop() }
     }
 }
+
+#if DEBUG
+extension ExplorerView {
+    /// For the pictures of every screen: what `DebugScreens` was asked for, in this screen's own bars and pages. And for the
+    /// tests of the slide: this screen's panes.
+    private func showDebugScreen() {
+        SlideCheck.shared.screen = SlideCheck.Screen(
+            panes: { [(label: "A", pane: first), (label: "B", pane: second)] },
+            show: { tabMode = $0.tabs; activeTab = $0.active })
+        guard DebugScreens.on else { return }
+        let bridge = usbBridge
+        if let kind = DebugScreens.value("connected") {
+            // Once more after the app has looked for its trusted PC, which could change these values.
+            Task {
+                bridge.showForScreens(kind)
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                bridge.showForScreens(kind)
+            }
+        }
+        if DebugScreens.has("pc-transfer") { bridge.showTransferForScreens() }
+        if DebugScreens.has("transfer") { transfers.showForScreens() }
+        if DebugScreens.has("work") {
+            bgOps.start(title: "Find duplicates and empty folders in “Long names”",
+                        status: { BackgroundOpStatus(line: "Comparing contents · 1,204 of 3,870 files · 6.4 GB read", fraction: 0.31) },
+                        work: { try await DebugScreens.hold() })
+        }
+        if DebugScreens.has("undo") {
+            undoOffer = UndoOffer(text: "Deleting “\(DebugScreens.longName)”", symbol: "trash", undo: {})
+        }
+        if DebugScreens.has("message") {
+            transferStatus = "Copied 12 to Drawings and models of the workshop · 48.2 MB/s avg · skipped 2"
+        }
+        if DebugScreens.has("notice") {
+            notice = "Copied, but could not verify every source item. The original was kept. Verify both locations.\n“\(DebugScreens.longName)” already exists. Choose a different folder."
+        }
+        if DebugScreens.has("target") {
+            testing.connect(findTarget: { DebugScreens.testTarget() }, blocker: { nil })
+        }
+        if DebugScreens.has("recommendation") { testing.showResultForScreens(DebugScreens.testTarget()) }
+        if DebugScreens.has("testing-notice") {
+            testing.notice = "The PC is copying to or from this iPhone. Wait until it has finished, or cancel it first."
+        }
+        if DebugScreens.has("report") { NXReportSender.shared.notice = NXSendReport.Outcome.nameTaken.text }
+        if let request = DebugScreens.value("sheet") {
+            Task {
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                showDebugSheet(request)
+            }
+        }
+        // A real connection to the Companion that runs on the same Mac.
+        let environment = ProcessInfo.processInfo.environment
+        if DebugScreens.has("companion"), let url = environment["NX_SCREEN_PC"], let token = environment["NX_SCREEN_TOKEN"] {
+            let pane = second
+            Task {
+                if let session = try? await WebDAVSession.connect(url: url, auth: .token(token)) {
+                    await pane.open(.webdav(session, "/"))
+                }
+            }
+        }
+    }
+
+    private func showDebugSheet(_ request: String) {
+        let files = Location.documents
+        switch request {
+        case "alias":
+            folderAliasSession = FolderAliasSession(requests: [
+                FolderAliasRequest(id: "screen", place: .onMyIPhone, name: "Documents", original: "Documents", suggested: true),
+                FolderAliasRequest(id: "screen-2", place: .iCloudDrive, name: "Workshop", original: "Workshop", suggested: false),
+            ])
+        case "receive-one":
+            receiving = Receiving(urls: [files.appendingPathComponent("Long names").appendingPathComponent(DebugScreens.longName)])
+        case "receive-many":
+            let folder = files.appendingPathComponent("Long names")
+            let names = ((try? Files.fm.contentsOfDirectory(atPath: folder.path)) ?? []).sorted().prefix(6)
+            receiving = Receiving(urls: names.map { folder.appendingPathComponent($0) })
+        case "smb-speed":
+            guard let server = try? Share(host: "workshop.example.com", share: "Drawings", user: "reader", password: "") else { return }
+            server.displayName = "WORKSHOP"
+            shareSpeed = ShareSpeedRequest(server: server, path: "/Models of the workshop shelf/Third version")
+        case "edit-fails", "edit-changed":
+            // The file on this iPhone is a copy; saving it to its server is what fails.
+            let name = "Notes about the workshop shelf and its brackets.txt"
+            guard let copy = try? Files.workspace().appendingPathComponent(name) else { return }
+            try? Data("One line of text.\n".utf8).write(to: copy)
+            if request == "edit-changed" {
+                editingFile = TextEditorRequest(url: copy, keep: nil, displayName: name, remoteSave: { _ in
+                    throw RemoteFileChanged(name: name, reason: .unknown)
+                }, remoteSaveCopy: { _ in name }, onSaved: {})
+            } else {
+                editingFile = TextEditorRequest(url: copy, keep: nil, displayName: name, remoteSave: { _ in
+                    throw ExplorerError("The connection to the server was lost while the file was sent. The file on the server wasn’t changed, and your edits are still here.")
+                }, onSaved: {})
+            }
+        default:
+            break
+        }
+    }
+}
+#endif

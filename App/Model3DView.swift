@@ -310,15 +310,42 @@ final class Model3DViewController: UIViewController {
         nextButton.accessibilityIdentifier = "model-next"
         NSLayoutConstraint.activate([
             previousButton.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 8),
-            previousButton.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            nextButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -8),
-            nextButton.centerYAnchor.constraint(equalTo: view.centerYAnchor)
+            nextButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -8)
         ])
+        placeButtons()
 
         // The background and the foreground color follow light and dark mode.
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _: UITraitCollection) in
             self.applyModeColors()
         }
+    }
+
+    /// The ‹ › buttons are halfway up. With the iPhone on its side they lay on the globe and on the bar for a cut there,
+    /// so from iOS 27 on they stay above both.
+    private func placeButtons() {
+        let middle = [previousButton, nextButton].map { $0.centerYAnchor.constraint(equalTo: view.centerYAnchor) }
+        if #available(iOS 27, *), let globe {
+            for one in middle { one.priority = .defaultHigh }
+            NSLayoutConstraint.activate([
+                previousButton.centerYAnchor.constraint(equalTo: nextButton.centerYAnchor),
+                nextButton.bottomAnchor.constraint(lessThanOrEqualTo: globe.topAnchor, constant: -4),
+                previousButton.bottomAnchor.constraint(lessThanOrEqualTo: sectionBar.topAnchor, constant: -4)
+            ])
+            registerForTraitChanges([UITraitVerticalSizeClass.self]) { (self: Self, _: UITraitCollection) in self.placeBars() }
+        }
+        NSLayoutConstraint.activate(middle)
+    }
+
+    private var sectionBottom: NSLayoutConstraint?, sectionTrailing: NSLayoutConstraint?
+    /// With the iPhone on its side the bars for measuring and for a cut lay on the box with the model's size when the
+    /// OpenSCAD bar takes room as well. There they sit right above the tools, and the long one ends beside the globe.
+    private func placeBars() {
+        guard let inspection, inspection.toolbar.superview != nil else { return }
+        let sideways = traitCollection.verticalSizeClass == .compact
+        let above = sideways ? 8 : CADInspector.aboveToolbar
+        inspection.measureBottom?.constant = -above
+        sectionBottom?.constant = -above
+        sectionTrailing?.constant = sideways ? -(Self.globeInset + Self.globeSize + 8) : -16
     }
 
     private func setupSectionBar() {
@@ -359,13 +386,16 @@ final class Model3DViewController: UIViewController {
             row.leadingAnchor.constraint(equalTo: sectionBar.contentView.leadingAnchor, constant: 12),
             row.trailingAnchor.constraint(equalTo: sectionBar.contentView.trailingAnchor, constant: -12),
 
-            sectionBar.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
-            sectionBar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
-            // Above the tool bar, where the thumb already is.
-            // Clear of the globe, which reaches above the tool bar.
-            sectionBar.bottomAnchor.constraint(equalTo: inspection?.toolbar.superview != nil ? inspection!.toolbar.topAnchor : view.safeAreaLayoutGuide.bottomAnchor,
-                                               constant: -CADInspector.aboveToolbar)
+            sectionBar.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16)
         ])
+        let trailing = sectionBar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16)
+        // Above the tool bar, where the thumb already is.
+        // Clear of the globe, which reaches above the tool bar.
+        let bottom = sectionBar.bottomAnchor.constraint(equalTo: inspection?.toolbar.superview != nil ? inspection!.toolbar.topAnchor : view.safeAreaLayoutGuide.bottomAnchor,
+                                                        constant: -CADInspector.aboveToolbar)
+        NSLayoutConstraint.activate([trailing, bottom])
+        sectionTrailing = trailing
+        sectionBottom = bottom
     }
 
     /// Where the main and the soft lights shine, in the camera's own space (the camera looks along -Z).
@@ -486,6 +516,11 @@ final class Model3DViewController: UIViewController {
         button.addTarget(self, action: action, for: .touchUpInside)
         button.isHidden = true
         view.addSubview(button)
+    }
+
+    override func viewIsAppearing(_ animated: Bool) {
+        super.viewIsAppearing(animated)
+        if #available(iOS 27, *) { placeBars() }
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -1088,7 +1123,10 @@ final class Model3DViewController: UIViewController {
     // Text as flat letter outlines, standing where the drawing puts it.
     private static func textNode(_ label: DXFLabel, offset: DXFVec, _ material: SCNMaterial) -> SCNNode? {
         guard let shape = DXFTextShape.local(label) else { return nil }
-        let geometry = SCNShape(path: UIBezierPath(cgPath: shape.path), extrusionDepth: 0)
+        // Some letters of iOS's font (a, e, 2) have outlines that cross themselves. SceneKit left those letters out.
+        var outline = shape.path
+        if #available(iOS 27, *) { outline = outline.normalized() }
+        let geometry = SCNShape(path: UIBezierPath(cgPath: outline), extrusionDepth: 0)
         geometry.materials = [material]
         let node = SCNNode(geometry: geometry)
         let x = label.xAxis * Double(shape.sx), y = label.yAxis * Double(shape.sy)

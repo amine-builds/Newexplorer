@@ -454,11 +454,11 @@ enum TextSyntaxHighlighter {
             return rx.matches(in: text, options: [], range: full).map(\.range)
         }
 
-        let kwColor = UIColor.systemPurple
-        let numColor = UIColor.systemBlue
-        let strColor = UIColor.systemOrange
-        let cmtColor = UIColor.systemGreen
-        let keyColor = UIColor.systemTeal
+        let kwColor = Seaglass.uiPurple
+        let numColor = Seaglass.uiBlue
+        let strColor = Seaglass.uiOrange
+        let cmtColor = Seaglass.uiGreen
+        let keyColor = Seaglass.uiTeal
 
         switch lang {
         case .none:
@@ -807,6 +807,7 @@ private struct CodeTextEditor: UIViewRepresentable {
 
         func makeSymbolBar(for view: LineNumberTextView) -> UIView {
             let bar = UIInputView(frame: CGRect(x: 0, y: 0, width: 320, height: 42), inputViewStyle: .keyboard)
+            bar.accentOnEveryButton()
             let scroll = UIScrollView()
             scroll.showsHorizontalScrollIndicator = false
             scroll.translatesAutoresizingMaskIntoConstraints = false
@@ -1062,6 +1063,11 @@ struct TextEditorSheet: View {
                     Button("Cancel") {
                         if isDirty { confirmingDiscard = true } else { dismiss() }
                     }.disabled(saving).accessibilityIdentifier("text-editor-cancel")
+                    // Build 81: at the button, because since iOS 26 a question points to the view it belongs to.
+                    .confirmationDialog("Discard unsaved changes?", isPresented: $confirmingDiscard, titleVisibility: .visible) {
+                        Button("Discard changes", role: .destructive) { dismiss() }
+                        Button("Keep editing", role: .cancel) {}
+                    }
                 }
                 if document != nil {
                     ToolbarItemGroup(placement: .primaryAction) {
@@ -1096,10 +1102,7 @@ struct TextEditorSheet: View {
             }
         }
         .interactiveDismissDisabled(isDirty || saving)
-        .confirmationDialog("Discard unsaved changes?", isPresented: $confirmingDiscard, titleVisibility: .visible) {
-            Button("Discard changes", role: .destructive) { dismiss() }
-            Button("Keep editing", role: .cancel) {}
-        }
+        .accentOnEveryPage()
         .alert("Go to line", isPresented: $showingGoToLine) {
             TextField("Line number (1–\(lineCount))", text: $goToLineInput)
                 .keyboardType(.numberPad)
@@ -1125,6 +1128,7 @@ struct TextEditorSheet: View {
             Text((conflict?.errorDescription ?? "")
                  + (request.remoteSaveCopy != nil ? " You can save your edits as a copy next to it." : ""))
         }
+        .questionWords()
         .onChange(of: findQuery) { _, _ in recomputeMatches(jumpToFirst: true) }
         .onChange(of: caseSensitive) { _, _ in recomputeMatches(jumpToFirst: true) }
         .onDisappear { statsTask?.cancel() }
@@ -1162,7 +1166,7 @@ struct TextEditorSheet: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 4)
                         .background(caseSensitive ? Color.accentColor : Color.secondary.opacity(0.18), in: RoundedRectangle(cornerRadius: 6))
-                        .foregroundStyle(caseSensitive ? .white : .primary)
+                        .foregroundStyle(caseSensitive ? Seaglass.onTint : .primary)
                 }
                 .accessibilityLabel("Case sensitive")
                 Text(matches.isEmpty ? "0" : "\(matchIndex + 1)/\(matches.count)")
@@ -1184,10 +1188,12 @@ struct TextEditorSheet: View {
                     .accessibilityIdentifier("text-editor-replace-field")
                 Button("Replace") { replaceCurrent() }
                     .buttonStyle(.bordered)
+                    .onPaleWords()
                     .controlSize(.small)
                     .disabled(matches.isEmpty)
                 Button("All") { replaceAll() }
                     .buttonStyle(.bordered)
+                    .onPaleWords()
                     .controlSize(.small)
                     .disabled(matches.isEmpty)
             }

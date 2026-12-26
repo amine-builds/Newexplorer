@@ -304,13 +304,13 @@ struct BatchRenameSheet: View {
                             HStack(spacing: 4) {
                                 Image(systemName: item.conflict != nil ? "exclamationmark.triangle.fill" : (item.changed ? "arrow.right" : "equal"))
                                     .font(.caption2)
-                                    .foregroundStyle(item.conflict != nil ? .red : (item.changed ? .teal : .secondary))
+                                    .foregroundStyle(item.conflict != nil ? Seaglass.red : (item.changed ? Seaglass.teal : .secondary))
                                 Text(item.targetName.isEmpty ? "(empty)" : item.targetName)
                                     .font(.callout.weight(item.changed ? .medium : .regular))
-                                    .foregroundStyle(item.conflict != nil ? .red : .primary)
+                                    .foregroundStyle(item.conflict != nil ? Seaglass.red : .primary)
                             }
                             if let conflict = item.conflict {
-                                Text(conflict).font(.caption2).foregroundStyle(.red)
+                                Text(conflict).font(.caption2).foregroundStyle(Seaglass.red)
                             }
                         }
                         .padding(.vertical, 2)

@@ -1346,11 +1346,16 @@ mod tests {
         // 2. A stop while it commits: nothing published, the receipt keeps the real size.
         let id2 = mgr.init_upload(&root, "/stop.bin", SIZE, true).unwrap();
         fill(&id2);
+        // The commit starts when the helper runs, and the helper waits only while the upload is open. Should the commit be
+        // faster all the same, the test fails and doesn't wait for ever.
+        let running = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
             let stopper = scope.spawn(|| {
-                while mgr.upload_status(&id2).map(|s| s.state) != Some("committing") { std::hint::spin_loop(); }
+                running.wait();
+                while mgr.upload_status(&id2).map(|s| s.state) == Some("open") { std::hint::spin_loop(); }
                 mgr.abort_upload(&id2)
             });
+            running.wait();
             let result = mgr.commit_upload(&id2, None);
             assert!(stopper.join().unwrap(), "the stop was not taken during the commit");
             assert!(result.is_err(), "a stopped upload was published");

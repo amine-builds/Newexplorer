@@ -875,6 +875,28 @@ final class WebDAVSession: @unchecked Sendable {
             && response.value(forHTTPHeaderField: "X-NewExplorer-Companion") == "1"
     }
 
+    /// The token of a PC, or this iPhone's own grant, would go over the network without encryption. The USB cable is this iPhone itself.
+    private static func wouldShowItsToken(_ auth: WebDAVAuth, to url: URL) -> Bool {
+        auth.kind == .token && url.scheme?.lowercased() == "http" && !isLoopbackHost(url.host)
+    }
+
+    /// The first request to a server. A Companion answers it with "use https" when it comes over plain HTTP, and needs no token
+    /// for that. So the token waits for the encrypted connection.
+    static func firstRequest(to url: URL, auth: WebDAVAuth) -> URLRequest {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.httpMethod = "OPTIONS"
+        if !wouldShowItsToken(auth, to: url), let header = auth.authorizationHeader {
+            request.setValue(header, forHTTPHeaderField: "Authorization")
+        }
+        return request
+    }
+
+    /// The same server, however the two addresses are written.
+    static func isSameAddress(_ one: String, _ other: String) -> Bool {
+        guard let one = try? canonicalBaseURL(one).string, let other = try? canonicalBaseURL(other).string else { return false }
+        return one.caseInsensitiveCompare(other) == .orderedSame
+    }
+
     static func canonicalBaseURL(_ rawInput: String) throws -> (url: URL, string: String) {
         var trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -971,9 +993,13 @@ final class WebDAVSession: @unchecked Sendable {
         _ = try? await sendData(req)
     }
 
+    /// This iPhone itself. A name such as "127.local" can be another computer, so of all others only the addresses 127.x.x.x count,
+    /// without a zero in front of a number ("127.0.0.09" isn't an address).
     static func isLoopbackHost(_ host: String?) -> Bool {
         guard let host = host?.lowercased() else { return false }
-        return host == "localhost" || host == "::1" || host.hasPrefix("127.")
+        if host == "localhost" || host == "::1" { return true }
+        let numbers = host.split(separator: ".", omittingEmptySubsequences: false)
+        return numbers.count == 4 && numbers[0] == "127" && numbers.allSatisfy { number in UInt8(number).map { "\($0)" } == String(number) }
     }
 
     // MARK: Build 75 (NX075-05): the route requests go over
@@ -1361,6 +1387,9 @@ final class WebDAVSession: @unchecked Sendable {
                         pinnedCertSHA256: String? = nil,
                         displayName: String? = nil) async throws -> WebDAVSession {
         let (canonicalURL, canonicalString) = try canonicalBaseURL(rawURL)
+        #if DEBUG
+        try DebugScreens.certificate(for: canonicalString)
+        #endif
         let delegate = WebDAVSessionDelegate(pinnedCertSHA256: pinnedCertSHA256)
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 60
@@ -1374,11 +1403,7 @@ final class WebDAVSession: @unchecked Sendable {
 
         var caps = WebDAVCapabilities()
         let probeURL = canonicalURL.absoluteString.hasSuffix("/") ? canonicalURL : canonicalURL.appendingPathComponent("")
-        var optReq = URLRequest(url: probeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
-        optReq.httpMethod = "OPTIONS"
-        if let hdr = auth.authorizationHeader {
-            optReq.setValue(hdr, forHTTPHeaderField: "Authorization")
-        }
+        let optReq = firstRequest(to: probeURL, auth: auth)
 
         let optResp: HTTPURLResponse
         var upgradeToHTTPS = false
@@ -1390,6 +1415,9 @@ final class WebDAVSession: @unchecked Sendable {
             }
             // NewExplorer Companion 1.0.49 and later answers Wi-Fi requests only over HTTPS.
             upgradeToHTTPS = Self.companionWantsHTTPS(http, url: canonicalURL)
+            if !upgradeToHTTPS, wouldShowItsToken(auth, to: canonicalURL) {
+                throw ExplorerError("No NewExplorer Companion with HTTPS answered at this address, so the token wasn't sent. Check the address, or update the Companion on the PC.")
+            }
             // Some third-party WebDAV servers answer 405 to OPTIONS; verify via PROPFIND Depth: 0 if needed.
             if http.statusCode == 401 || http.statusCode == 403 {
                 urlSession.invalidateAndCancel()
@@ -2943,6 +2971,12 @@ final class WebDAVSession: @unchecked Sendable {
     func benchmark(path: String, bytes: Int64, meter: TransferMeter,
                    mode: WebDAVTransportMode,
                    phase: @escaping @MainActor (String) -> Void) async throws -> WebDAVBenchmarkResult {
+        #if DEBUG
+        if DebugScreens.value("speed") == "running" {
+            await phase("Uploading (Companion Fast)…")
+            try await DebugScreens.hold()
+        }
+        #endif
         let workspace = try Files.workspace()
         defer { try? Files.fm.removeItem(at: workspace) }
         let source = workspace.appendingPathComponent("upload.bin")
@@ -3068,6 +3102,9 @@ final class WebDAVDiscovery: ObservableObject {
 
     func start() {
         stop()
+        #if DEBUG
+        if let made = DebugScreens.foundServers { found = made; return }
+        #endif
         searching = true
         let services: [(String, Bool)] = [
             ("_newexplorer._tcp", true),
@@ -3130,7 +3167,10 @@ final class WebDAVDiscovery: ObservableObject {
     }
 
     static func resolveURL(for server: DiscoveredWebDAVServer) async -> String? {
-        await withCheckedContinuation { continuation in
+        #if DEBUG
+        if let made = DebugScreens.address(of: server) { return made }
+        #endif
+        return await withCheckedContinuation { continuation in
             let conn = NWConnection(to: server.endpoint, using: .tcp)
             let resolver = OnceResolver(conn: conn, continuation: continuation)
             conn.stateUpdateHandler = { state in
@@ -3157,6 +3197,24 @@ final class WebDAVDiscovery: ObservableObject {
     }
 }
 
+/// Build 81: the address that the password or token in a form is for. It still counts when the address field was emptied, so a
+/// server that is tapped then doesn't get the password of another one.
+struct SecretOwner: Equatable {
+    /// The last address that stood in the form together with this secret.
+    private var last = ""
+
+    /// After every change in the form.
+    mutating func note(address: String, secret: String) {
+        let address = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if secret.isEmpty { last = "" } else if !address.isEmpty { last = address }
+    }
+    /// What the form holds, or held before the field was emptied. Empty: the secret was typed before any address was there.
+    func address(in field: String) -> String {
+        let typed = field.trimmingCharacters(in: .whitespacesAndNewlines)
+        return typed.isEmpty ? last : typed
+    }
+}
+
 // MARK: - Connect Sheet
 
 struct WebDAVConnectionSheet: View {
@@ -3164,16 +3222,20 @@ struct WebDAVConnectionSheet: View {
     @ObservedObject private var saved = SavedWebDAVServers.shared
     @StateObject private var discovery = WebDAVDiscovery()
 
-    @State private var urlString = ""
-    @State private var authKind: WebDAVAuthKind = .token
+    // These four get their values in init. With Xcode 27 a value given here as well would win over a saved server's.
+    @State private var urlString: String
+    @State private var authKind: WebDAVAuthKind
+    @State private var username: String
+    @State private var displayName: String
     @State private var token = ""
-    @State private var username = ""
     @State private var password = ""
-    @State private var displayName = ""
+    @State private var owner = SecretOwner()
     @State private var remember = true
     @State private var busy = false
     @State private var error: String?
     @State private var pendingCert: WebDAVCertificateChallenge?
+    /// The try that the question about a certificate belongs to.
+    @State private var asked: Attempt?
     @State private var connectTask: Task<Void, Never>?
     @State private var scanning = false
     @State private var scannedCode: CompanionPairingCode?
@@ -3186,13 +3248,10 @@ struct WebDAVConnectionSheet: View {
     init(prefill: SavedWebDAVServer? = nil, pcMode: Bool = true, connected: @escaping (WebDAVSession) -> Void) {
         self.connected = connected
         self.pcMode = prefill?.isCompanion ?? pcMode
-        _authKind = State(initialValue: (prefill?.isCompanion ?? pcMode) ? .token : .basic)
-        if let prefill {
-            _urlString = State(initialValue: prefill.urlString)
-            _authKind = State(initialValue: prefill.authKind)
-            _username = State(initialValue: prefill.username)
-            _displayName = State(initialValue: prefill.displayName ?? "")
-        }
+        _urlString = State(initialValue: prefill?.urlString ?? "")
+        _authKind = State(initialValue: prefill?.authKind ?? (pcMode ? .token : .basic))
+        _username = State(initialValue: prefill?.username ?? "")
+        _displayName = State(initialValue: prefill?.displayName ?? "")
     }
 
     var body: some View {
@@ -3208,7 +3267,7 @@ struct WebDAVConnectionSheet: View {
                         .disabled(busy)
                         .accessibilityIdentifier("webdav-scan-qr")
                     } footer: {
-                        Text("NewExplorer Companion shows the code on its Home page. Scanning it fills in everything and trusts the PC, so nothing has to be typed and no PIN is needed.")
+                        Text("The QR code is in NewExplorer Companion on the PC, in Settings under Pair over Wi-Fi. Scanning it fills in everything. Then tap Trust this PC in PC Connection and approve it on the PC.")
                     }
                 }
 
@@ -3220,10 +3279,10 @@ struct WebDAVConnectionSheet: View {
                             } label: {
                                 HStack {
                                     Image(systemName: item.isCompanion ? "bolt.horizontal.circle" : "globe")
-                                        .foregroundStyle(item.isCompanion ? .teal : .accentColor)
+                                        .foregroundStyle(item.isCompanion ? Seaglass.teal : .accentColor)
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(item.title).foregroundStyle(.primary)
-                                        Text(item.urlString).font(.caption).foregroundStyle(.secondary)
+                                        Text(item.urlString).font(.caption).foregroundStyle(Seaglass.grey)
                                     }
                                 }
                             }
@@ -3261,6 +3320,8 @@ struct WebDAVConnectionSheet: View {
                             .autocorrectionDisabled()
                             .font(.body.monospaced())
                             .accessibilityIdentifier("webdav-token-field")
+                        Text("The address and the pairing token are in NewExplorer Companion on the PC, in Settings under Pair over Wi-Fi.")
+                            .font(.footnote).foregroundStyle(.secondary)
                     case .basic:
                         TextField("Username", text: $username)
                             .textInputAutocapitalization(.never)
@@ -3273,40 +3334,35 @@ struct WebDAVConnectionSheet: View {
                     Toggle("Remember server in Keychain", isOn: $remember)
                 }
 
-                Section(pcMode ? "PCs on this Wi-Fi" : "LAN discovery") {
-                    if !WiFiStatus.shared.isOnWiFi {
-                        Text(WiFiStatus.notOnWiFiMessage)
-                            .font(.footnote).foregroundStyle(.orange)
-                    } else if foundHere.isEmpty {
-                        HStack {
-                            Text(discovery.searching ? "Looking on Wi-Fi…" : "Nothing found yet.")
-                                .font(.footnote).foregroundStyle(.secondary)
-                            if discovery.searching { Spacer(); ProgressView().controlSize(.small) }
-                        }
-                    } else {
-                        ForEach(foundHere) { item in
-                            Button {
-                                Task {
-                                    if let resolved = await WebDAVDiscovery.resolveURL(for: item) {
-                                        urlString = resolved
-                                        if displayName.isEmpty { displayName = item.name }
-                                        if item.isCompanion { authKind = .token }
+                // Build 81: no Companion announces itself on the Wi-Fi yet, so "Add a PC" shows this only when it has something to say.
+                if !pcMode || !foundHere.isEmpty || !WiFiStatus.shared.isOnWiFi {
+                    Section(pcMode ? "PCs on this Wi-Fi" : "LAN discovery") {
+                        if !WiFiStatus.shared.isOnWiFi {
+                            Text(WiFiStatus.notOnWiFiMessage)
+                                .font(.footnote).foregroundStyle(Seaglass.orange)
+                        } else if foundHere.isEmpty {
+                            HStack {
+                                Text(discovery.searching ? "Looking on Wi-Fi…" : "Nothing found yet.")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                                if discovery.searching { Spacer(); ProgressView().controlSize(.small) }
+                            }
+                        } else {
+                            ForEach(foundHere) { item in
+                                Button {
+                                    Task {
+                                        if let resolved = await WebDAVDiscovery.resolveURL(for: item) { applyFound(item, at: resolved) }
                                     }
+                                } label: {
+                                    Label(item.name, systemImage: item.isCompanion ? "bolt.horizontal.circle" : "globe")
                                 }
-                            } label: {
-                                Label(item.name, systemImage: item.isCompanion ? "bolt.horizontal.circle" : "globe")
                             }
                         }
-                    }
-                    if pcMode {
-                        Text("Open NewExplorer Companion on your PC, then scan its QR code above or type the address and pairing token from its Home page.")
-                            .font(.footnote).foregroundStyle(.secondary)
                     }
                 }
 
                 if let error {
                     Section {
-                        Text(error).foregroundStyle(.red).font(.callout)
+                        Text(error).foregroundStyle(Seaglass.red).font(.callout)
                     }
                 }
 
@@ -3326,6 +3382,7 @@ struct WebDAVConnectionSheet: View {
                     .accessibilityIdentifier("webdav-connect-button")
                 }
             }
+            .onChange(of: [urlString, token + password], initial: true) { _, form in owner.note(address: form[0], secret: form[1]) }
             .navigationTitle(pcMode ? "Add a PC" : "WebDAV server")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -3344,6 +3401,7 @@ struct WebDAVConnectionSheet: View {
             .sheet(isPresented: $scanning, onDismiss: connectScannedCode) {
                 CompanionQRScanSheet { code in scannedCode = code }
             }
+            .accentOnEveryPage()
             .alert(
                 pendingCert?.isMismatch == true ? "HTTPS certificate changed!" : "Trust self-signed HTTPS certificate?",
                 isPresented: Binding(get: { pendingCert != nil }, set: { if !$0 { pendingCert = nil } }),
@@ -3352,12 +3410,13 @@ struct WebDAVConnectionSheet: View {
                 Button("Trust and connect", role: cert.isMismatch ? .destructive : nil) {
                     let fp = cert.fingerprint
                     pendingCert = nil
-                    startConnect(trustFingerprint: fp)
+                    if let asked { connect(asked, trustFingerprint: fp) }
                 }
                 Button("Cancel", role: .cancel) { pendingCert = nil }
             } message: { cert in
-                Text("\(cert.host):\(cert.port)\nSHA-256:\n\(cert.fingerprint)\n\nVerify this fingerprint on the server before sending credentials.")
+                Text("\(cert.host):\(String(cert.port))\nSHA-256:\n\(cert.fingerprint)\n\nVerify this fingerprint on the server before sending credentials.")
             }
+            .questionWords()
         }
     }
 
@@ -3384,12 +3443,36 @@ struct WebDAVConnectionSheet: View {
         authKind = item.authKind
         username = item.username
         displayName = item.displayName ?? ""
+        // Empty first: the password of the server before must not go to this one when its own isn't on the iPhone any more.
+        token = ""
+        password = ""
         if let stored = saved.savedAuth(for: item) {
             switch stored {
-            case .none: token = ""; password = ""
-            case let .token(t): token = t; password = ""
-            case let .basic(_, p): password = p; token = ""
+            case .none: break
+            case let .token(t): token = t
+            case let .basic(_, p): password = p
             }
+        }
+    }
+
+    /// A tap on a server that was found on this Wi-Fi. A password or token in the form that was typed for another address stays
+    /// away from it.
+    private func applyFound(_ item: DiscoveredWebDAVServer, at address: String) {
+        if item.isCompanion { authKind = .token }
+        let typed = owner.address(in: urlString)
+        guard !typed.isEmpty, !WebDAVSession.isSameAddress(typed, address) else {
+            if urlString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { urlString = address }
+            if displayName.isEmpty { displayName = item.name }
+            return
+        }
+        urlString = address
+        displayName = item.name
+        token = ""
+        password = ""
+        switch authKind {
+        case .none: error = nil
+        case .token: error = "Enter the pairing token of \(item.name), or scan its QR code."
+        case .basic: error = "Enter the password for \(item.name)."
         }
     }
 
@@ -3401,19 +3484,33 @@ struct WebDAVConnectionSheet: View {
         }
     }
 
+    /// What a try began with. "Trust and connect" goes on with exactly this server and its own password or token, also when
+    /// another server was tapped meanwhile.
+    private struct Attempt {
+        let url: String
+        let auth: WebDAVAuth
+        let name: String
+        let remember: Bool
+    }
+
     private func startConnect(trustFingerprint: String?) {
+        connect(Attempt(url: urlString, auth: buildAuth(), name: displayName.trimmingCharacters(in: .whitespacesAndNewlines),
+                        remember: remember), trustFingerprint: trustFingerprint)
+    }
+
+    private func connect(_ attempt: Attempt, trustFingerprint: String?) {
         error = nil
         busy = true
-        let currentURL = urlString
-        let auth = buildAuth()
-        let customName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currentURL = attempt.url
+        let auth = attempt.auth
+        let customName = attempt.name
         let existingPin = saved.all.first {
             $0.urlString.caseInsensitiveCompare(currentURL.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame
         }?.pinnedCertSHA256
         let pin = trustFingerprint ?? existingPin
         // B76-03: a PC this iPhone is paired with opens its folder with this iPhone's own grant; the
         // password typed here is what gets saved.
-        let grant = authKind == .token ? pin.flatMap { TrustedPCGrants.shared.grant(for: $0) } : nil
+        let grant = auth.kind == .token ? pin.flatMap { TrustedPCGrants.shared.grant(for: $0) } : nil
         let connectAuth: WebDAVAuth = grant.map { .token($0) } ?? auth
 
         connectTask = Task {
@@ -3425,7 +3522,7 @@ struct WebDAVConnectionSheet: View {
                     pinnedCertSHA256: pin,
                     displayName: customName.isEmpty ? nil : customName
                 )
-                if remember {
+                if attempt.remember {
                     // Saved over plain HTTP before the Companion moved Wi-Fi to HTTPS: keep only the new address.
                     if let typed = try? WebDAVSession.canonicalBaseURL(currentURL).string,
                        typed.caseInsensitiveCompare(session.baseURLString) != .orderedSame {
@@ -3451,6 +3548,7 @@ struct WebDAVConnectionSheet: View {
                 connected(session)
                 dismiss()
             } catch let cert as WebDAVCertificateChallenge {
+                asked = attempt
                 pendingCert = cert
             } catch {
                 if !Task.isCancelled {
@@ -3565,10 +3663,10 @@ struct WebDAVSpeedSheet: View {
                         TimelineView(.periodic(from: .now, by: 0.3)) { _ in
                             ProgressView(value: min(1, Double(meter.bytes) / Double(Int64(size) * 2 * 1024 * 1024)))
                         }
-                        Button("Cancel test", role: .destructive) {
+                        Button(role: .destructive) {
                             cancelling = true
                             meter.cancel()
-                        }.disabled(cancelling)
+                        } label: { Text("Cancel test").redWord() }.disabled(cancelling)
                     }
                 }
 
@@ -3577,7 +3675,7 @@ struct WebDAVSpeedSheet: View {
                         metric("iPhone → Server", rate: result.uploadRate, seconds: result.uploadSeconds)
                         metric("Server → iPhone", rate: result.downloadRate, seconds: result.downloadSeconds)
                         Label("SHA-256 verified · temporary file removed", systemImage: "checkmark.shield")
-                            .foregroundStyle(.green).font(.footnote)
+                            .foregroundStyle(Seaglass.green).font(.footnote)
                     }
                     if !result.diagnostics.isEmpty {
                         Section("Transfer details") {
@@ -3609,7 +3707,7 @@ struct WebDAVSpeedSheet: View {
                     }
                 }
 
-                if let error { Section { Text(error).foregroundStyle(.red).font(.callout) } }
+                if let error { Section { Text(error).foregroundStyle(Seaglass.red).font(.callout) } }
 
                 if !running && lanTask == nil {
                     Section {

@@ -8,8 +8,8 @@ import UIKit
 // button outside the app. Swiping the app away in the app switcher still stops it. Every iOS version also gets
 // the usual short grace period, so a transfer that is about to finish isn't cut off.
 //
-// CI builds with the iOS 18.5 SDK, which doesn't declare BGContinuedProcessingTask, so the request is created
-// by name at run time and the task is reached through NSProgressReporting and `updateTitle:subtitle:`.
+// The request is created by name at run time, and the task is reached through NSProgressReporting and
+// `updateTitle:subtitle:`. That began with the iOS 18.5 SDK, which didn't declare BGContinuedProcessingTask.
 
 /// The running task the system shows while a transfer continues outside the app.
 protocol ContinuedTransferTask: AnyObject {

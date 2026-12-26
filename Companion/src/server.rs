@@ -3194,18 +3194,22 @@ mod tests {
         assert!(answer.contains("X-NewExplorer-Companion: 1"));
         // A different certificate is not accepted by a client that trusted this one.
         assert!(tls_request(local, "00:11", request).is_err());
-        // From the network, plain HTTP is told to use https and gets nothing else.
+        // From the network, plain HTTP is told to use https and gets nothing else. The app sends no token there since Build 81, so the
+        // answer has to be the same without one.
         {
             let wifi = shutdown.wifi_peer();
-            let mut s = TcpStream::connect(wifi.addr).unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            s.write_all(request).unwrap();
-            let mut resp = Vec::new();
-            let _ = s.read_to_end(&mut resp);
-            let resp = String::from_utf8_lossy(&resp);
-            assert!(resp.starts_with("HTTP/1.1 426"), "{resp}");
-            assert!(resp.contains("X-NewExplorer-Companion: 1"));
-            assert!(!resp.contains("DAV:"), "no WebDAV answer over plain Wi-Fi");
+            let without_token = b"OPTIONS / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+            for plain in [&request[..], &without_token[..]] {
+                let mut s = TcpStream::connect(wifi.addr).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                s.write_all(plain).unwrap();
+                let mut resp = Vec::new();
+                let _ = s.read_to_end(&mut resp);
+                let resp = String::from_utf8_lossy(&resp);
+                assert!(resp.starts_with("HTTP/1.1 426"), "{resp}");
+                assert!(resp.contains("X-NewExplorer-Companion: 1"));
+                assert!(!resp.contains("DAV:"), "no WebDAV answer over plain Wi-Fi");
+            }
             let answer = tls_request(wifi.addr, &fingerprint, request).unwrap();
             assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         }

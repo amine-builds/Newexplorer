@@ -40,7 +40,12 @@ final class SystemTransferNotificationCenter: TransferNotificationCenter {
     /// Build 75 CI fix: made with nothing to guard, so it can be a default argument outside the main actor.
     nonisolated init() {}
     func requestAuthorization() async -> Bool {
-        (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) ?? false
+        #if DEBUG
+        // The code tests run in the app. On a slow Mac a copy of theirs can take long enough for iOS to ask, nobody answers,
+        // and the app stays inactive under that question.
+        if NSClassFromString("XCTestCase") != nil { return false }
+        #endif
+        return (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) ?? false
     }
     func isAuthorized() async -> Bool {
         let settings = await UNUserNotificationCenter.current().notificationSettings()

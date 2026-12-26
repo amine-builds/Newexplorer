@@ -31,6 +31,12 @@ struct SettingsView: View {
     }
 
     static var version: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "" }
+    /// The version with the first 7 characters of the commit the app was built from, for the row in Settings only.
+    /// GitHub writes them into Info.plist. An app built anywhere else says "local".
+    static func versionLine(commit: String? = Bundle.main.object(forInfoDictionaryKey: "NXCommit") as? String) -> String {
+        let code = commit ?? ""
+        return version + " · " + (code.isEmpty ? "local" : code)
+    }
 
     var body: some View {
         NavigationStack {
@@ -51,7 +57,9 @@ struct SettingsView: View {
                     Button("Choose photo…", systemImage: "photo.on.rectangle") { choosingBackground = true }
                         .accessibilityIdentifier("choose-background-photo")
                     if appBackground.photo != nil {
-                        Button("Remove my photo", systemImage: "trash", role: .destructive) { appBackground.removePhoto() }
+                        Button(role: .destructive) { appBackground.removePhoto() } label: {
+                            Label { Text("Remove my photo").redWord() } icon: { Image(systemName: "trash") }
+                        }
                     }
                 }
                 Section("Tools") {
@@ -77,7 +85,7 @@ struct SettingsView: View {
                     }
                     .accessibilityIdentifier("logs-screen")
                     // Build 80 (NX080-05): above the share button.
-                    SendReportButton(sender: NXReportSender.shared, place: .settings)
+                    SendReportButton(sender: NXReportSender.shared, place: .settings) { shareReport() }
                         .accessibilityIdentifier("send-report")
                     DiagnosticsReportButton(makeReport: makeReport, model: testing)
                         .accessibilityIdentifier("export-diagnostics")
@@ -85,11 +93,12 @@ struct SettingsView: View {
                     Text("Speed tests with your PC, recent results, and the report that helps to find a problem.")
                 }
                 Section {
-                    LabeledContent("Version", value: Self.version)
+                    LabeledContent("Version", value: Self.versionLine())
                 }
             }
+            .greyWhileOff()
             .modifier(TestingBar(model: testing))
-            .modifier(SendReportPrompts(sender: NXReportSender.shared, place: .settings, share: { shareReport() }))
+            .modifier(SendReportNotice(sender: NXReportSender.shared) { $0 == .settings })
             .sheet(item: $reportFile) { ActivityView(items: [$0.url]) }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
@@ -101,9 +110,11 @@ struct SettingsView: View {
             .accessibilityIdentifier("settings-screen")
         }
         .modifier(BackgroundPhotoPicker(isPresented: $choosingBackground))
+        .accentOnEveryPage()
         .alert("Settings", isPresented: Binding(get: { testing.notice != nil }, set: { if !$0 { testing.notice = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(testing.notice ?? "") }
+        .questionWords()
         .interactiveDismissDisabled(testing.running)
     }
 }
@@ -177,7 +188,12 @@ struct NXLogsView: View {
         Form {
             Section {
                 // Build 80 (NX080-05): above the share button.
-                SendReportButton(sender: NXReportSender.shared, place: .logs)
+                SendReportButton(sender: NXReportSender.shared, place: .logs) {
+                    Task {
+                        do { reportFile = SharedFile(url: try await makeReport()) }
+                        catch { model.notice = "Could not make the diagnostics report. Check storage and try again." }
+                    }
+                }
                     .accessibilityIdentifier("logs-send-report")
                 DiagnosticsReportButton(makeReport: makeReport, model: model)
                     .accessibilityIdentifier("testing-share-diagnostics")
@@ -191,7 +207,7 @@ struct NXLogsView: View {
                 ForEach(model.recent) { run in
                     VStack(alignment: .leading, spacing: 2) {
                         Text(run.line)
-                        if let reason = run.reason { Text(reason).font(.footnote).foregroundStyle(.orange) }
+                        if let reason = run.reason { Text(reason).font(.footnote).foregroundStyle(Seaglass.orange) }
                         Text(run.detail).font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -227,8 +243,10 @@ struct NXLogsView: View {
                     } message: {
                         Text("Empties the lists of recent transfers and tests on this page. The diagnostic records stay, so a report that you share later still has them.")
                     }
-                Button("Delete diagnostic records…", systemImage: "trash", role: .destructive) {
+                Button(role: .destructive) {
                     if let why = model.deleteRefusal() { model.notice = why } else { confirmRecords = true }
+                } label: {
+                    Label { Text("Delete diagnostic records…").redWord() } icon: { Image(systemName: "trash") }
                 }
                 .disabled(model.running)
                 .accessibilityIdentifier("logs-delete-records")
@@ -241,13 +259,9 @@ struct NXLogsView: View {
                 Text("Clearing results only empties the lists above. Deleting the records also removes what a report could show about a problem.")
             }
         }
+        .greyWhileOff()
         .modifier(TestingBar(model: model))
-        .modifier(SendReportPrompts(sender: NXReportSender.shared, place: .logs, share: {
-            Task {
-                do { reportFile = SharedFile(url: try await makeReport()) }
-                catch { model.notice = "Could not make the diagnostics report. Check storage and try again." }
-            }
-        }))
+        .modifier(SendReportNotice(sender: NXReportSender.shared) { $0 == .logs })
         .sheet(item: $reportFile) { ActivityView(items: [$0.url]) }
         .navigationTitle("Logs")
         .navigationBarTitleDisplayMode(.inline)

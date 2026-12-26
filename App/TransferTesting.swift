@@ -986,6 +986,7 @@ struct NXTestingView: View {
                 Text("Earlier tests, recent transfers and the diagnostics report.")
             }
         }
+        .greyWhileOff()
         .navigationTitle("Testing")
         .navigationBarTitleDisplayMode(.inline)
         .task { await model.refresh() }
@@ -1009,7 +1010,9 @@ struct NXTestingView: View {
                     Text(model.runDetail).font(.footnote).foregroundStyle(.secondary)
                     ProgressView()
                 }
-                Button("Stop", systemImage: "stop.circle", role: .destructive) { model.stop() }
+                Button(role: .destructive) { model.stop() } label: {
+                    Label { Text("Stop").redWord() } icon: { Image(systemName: "stop.circle") }
+                }
                     .accessibilityIdentifier("testing-stop")
             } else if !model.lastResult.isEmpty {
                 Text(model.lastResult).font(.footnote).accessibilityIdentifier("testing-result")
@@ -1060,10 +1063,12 @@ struct NXTestingView: View {
             }
             .disabled(model.running || model.target == nil)
             .accessibilityIdentifier("testing-start-benchmark")
+            .accentOnEveryPage()
             .confirmationDialog("This test copies \(NXBench.bytesText(spec.total)) and can take a long time.",
                                 isPresented: $confirmFull, titleVisibility: .visible) {
                 Button("Start the full test") { model.benchmark(benchEngine, spec: spec, profile: nil) }
             }
+            .questionWords()
             status(.benchmark)
         } header: {
             Text("Benchmarks")
@@ -1210,7 +1215,7 @@ private struct NXManualRow: View {
                         Text(limits.workers.contains(w) ? "Fixed \(w)" : "\(w) (not offered by this PC)").tag(w)
                     }
                 }
-                if let refusal { Text(refusal).font(.footnote).foregroundStyle(.orange) }
+                if let refusal { Text(refusal).font(.footnote).foregroundStyle(Seaglass.orange) }
                 Button("Test this setting", systemImage: "play.circle") {
                     let spec = NXBenchSpec.named(workload == .one ? "screen_one" : "screen_batch")!
                     model.benchmark(engine, spec: spec, profile: choice, from: .advanced)
@@ -1245,3 +1250,30 @@ private struct NXManualRow: View {
         }
     }
 }
+
+#if DEBUG
+extension NXPhoneTesting {
+    /// For the pictures of every screen: Auto optimize has ended with a recommendation.
+    func showResultForScreens(_ target: NXTestTarget) {
+        guard let scope = target.scope(.upload, .one) else { return }
+        let limits = target.limits(.upload)
+        let faster = NXTuneProfile(chunk: 4 * NXTuneLimits.mib, workers: 4)
+        let all = NXOptimize.candidates(limits, current: .standard, largest: 128 * NXBench.mib, files: 1)
+        var run = NXOptimize.Optimizer.withSpeedCheck(current: .standard, normal: all, small: all)
+        var speed = 58_000_000.0
+        // The same steps a real run takes, with made-up times.
+        for _ in 0..<200 {
+            guard let step = run.next() else { break }
+            speed += 150_000
+            let gain = step.profile == faster ? 1.21 : 1.0
+            run.record(step, .done(bytes: 512 * NXBench.mib, secs: Double(512 * NXBench.mib) / (speed * gain)))
+        }
+        place = .optimize
+        optimizer = run
+        optimizeLimits = limits
+        optimizeLargest = 128 * NXBench.mib
+        recommendation = (faster, .standard, scope, target.peerBuild, 0.21)
+        lastResult = "\(faster.title) was 21% faster in 6 of 6 pairs. Nothing changed yet."
+    }
+}
+#endif

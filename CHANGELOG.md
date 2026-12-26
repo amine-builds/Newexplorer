@@ -4,7 +4,32 @@
 
 ## Version history
 
-Builds 72–80 are development snapshots. The published prerelease is [2.0.71](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71). Use matching iPhone and Windows builds for paired features.
+The published version is [2.0.81](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.81). Builds 72–80 were development snapshots after [2.0.71](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71), and their changes are in 2.0.81. Use matching iPhone and Windows versions for paired features.
+
+### 2.0.81 (build 81)
+
+Published in December 2026, with everything from builds 72–80. Since build 80 only **Pair over Wi-Fi** in Settings has changed in the Windows Companion: it also shows the pairing token and the certificate, and it follows **Share over Wi-Fi** at once.
+
+- **7z files with a password** open like every other archive. If the file names are locked, the question comes over the folder, and after Cancel you are where you were. If only the files are locked, the list opens, and the first tap, **Copy**, **Send**, **Share** or **Compare with** asks. One right password is enough for the whole archive while it is open, and a wrong one starts nothing. It also works for a 7z that another app hands over. The password stays in memory and is never saved.
+- The questions for an archive's password no longer offer your saved passwords. iOS's bubble with them could lie over **Open**.
+- Pictures in a locked 7z show their previews only after the password, and these previews are no longer saved on the iPhone. The previews saved by earlier builds are deleted once and come back by themselves, except those of locked pictures.
+- A tap on a saved server, or on one found on the Wi-Fi with another address than the one in the form, empties the password, token or key that was there. An address that you change by hand keeps them, as before.
+- The pairing token of a PC no longer goes over the Wi-Fi without encryption. Up to 2.0.80 it did once when you typed the PC's address without https://. Now it waits for the HTTPS connection.
+- **Trust** in the question about a changed SFTP key, and **Trust and connect** in the one about a server's certificate, go on with the server that the question is about. A new SFTP key is saved once the connection stands.
+- After a wrong SFTP password or a refused SSH key the app says so. It no longer says **Host Key Changed!** when the server's key is still the saved one.
+- **Name already exists** comes on the screen in front, also in the viewer, and waits while a page lies over it. **Stop** can be seen again on iOS 26 and later. A viewer that you close no longer stops the copy.
+- **Delete …?** and other questions open at the item or button they belong to on iOS 26 and later.
+- iOS asks about notifications only after you have answered the app's own question.
+- Large folders open much faster, start at the right place, and **Refresh** keeps the place. Going back in the grid shows the folder you come from.
+- The files of a pane move along when you switch between tabs and two panes.
+- When you drag files to the other pane and open another folder in their own pane in the meantime, nothing is copied. Up to 2.0.80 a file with the same name in that folder could be copied instead.
+- Open pages, such as Info, can be used and closed while files are being deleted.
+- File actions start in the order you gave them. New text file, batch rename, **Create ZIP** and **Extract** wait until a deletion has ended.
+- On iOS 27, colored words can be read in the light and the dark look, also **Delete** and the other red words on iOS's questions. Buttons in Settings, Logs and Testing that are off are grey. The address bar shows the open folder's name, and nothing lies on each other in the drawing and 3D viewers.
+- Messages, notes and the places of an empty pane lie on the glass, like the files, and no longer in a white or black box.
+- **WebDAV server** no longer opens as **Add a PC** at the first tap.
+- **Add a PC** says where the QR code is: in the Companion's **Settings**, under **Pair over Wi-Fi**. If you type the address, you find the pairing token there too, and the certificate that the iPhone asks about. **PCs on this Wi-Fi** only appears when a PC is in it.
+- Settings shows which commit the app was made from.
 
 ### 2.0.80 (build 80)
 

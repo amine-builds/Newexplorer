@@ -725,7 +725,7 @@ struct USBPCTransferBar: View {
                         .accessibilityIdentifier("pc-save-hide")
                 } else if let save, save.canCancel || save.cancelling {
                     Spacer()
-                    Button("Cancel", role: .destructive) { bridge.cancelPCSave(save.id) }
+                    Button(role: .destructive) { bridge.cancelPCSave(save.id) } label: { Text("Cancel").redWord() }
                         .buttonStyle(.borderless).font(.caption)
                         .disabled(save.cancelling)
                         .accessibilityLabel("Cancel Save to PC")
@@ -1192,7 +1192,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         // a Build 74 Companion's flat reader still finds the version; `/_nx_usb/caps` gives a list.
         if req.method == "GET" && (req.path == "/_nx_usb/ping" || req.path == "/_nx_usb/caps") {
             sendJSON(fd: fd, status: 200, object: USBPhoneIdentity.payload(
-                version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.80",
+                version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.81",
                 phoneID: phoneID, epoch: serverEpoch, features: Self.features, asList: req.path == "/_nx_usb/caps"))
             return
         }
@@ -3965,6 +3965,29 @@ enum PCTrustCaption {
     }
 }
 
+/// A part of PC Connection with its heading. A plain list keeps the heading at the top while the rows scroll under it. In the
+/// new design it has no ground there, so "Your PCs" lay on the name of a PC. From iOS 27 on the heading scrolls along.
+private struct PCSection<Rows: View>: View {
+    let title: String
+    @ViewBuilder let rows: Rows
+
+    var body: some View {
+        if #available(iOS 27, *) {
+            Section {
+                Text(title)
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 10)
+                    .accessibilityAddTraits(.isHeader)
+                    .listRowSeparator(.hidden)
+                rows
+            }
+        } else {
+            Section(title) { rows }
+        }
+    }
+}
+
 struct USBModeSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -3990,7 +4013,7 @@ struct USBModeSheet: View {
             // Build 59: one full-height glass sheet; sections are split by lines, not grey cards.
             List {
                 Group {
-                Section("Status") {
+                PCSection(title: "Status") {
                     HStack(spacing: 12) {
                         Group {
                             if statusIcon.hasPrefix("conn-") {
@@ -4016,9 +4039,9 @@ struct USBModeSheet: View {
                     .padding(.vertical, 4)
 
                     if bridge.isRunning {
-                        Button("Stop USB Cable Mode", role: .destructive) {
+                        Button(role: .destructive) {
                             bridge.stop()
-                        }
+                        } label: { Text("Stop USB Cable Mode").redWord() }
                         .accessibilityIdentifier("usb-stop-button")
                     } else {
                         Button {
@@ -4032,13 +4055,13 @@ struct USBModeSheet: View {
                 }
 
                 if bridge.pcTransfer != nil || !bridge.pcSaves.isEmpty {
-                    Section("PC transfer") {
+                    PCSection(title: "PC transfer") {
                         if let snapshot = bridge.pcTransfer { USBPCTransferBar(snapshot: snapshot) }
                         ForEach(bridge.pcSaves) { USBPCTransferBar(snapshot: $0.snapshot, save: $0) }
                     }
                 }
                 if bridge.isServing {
-                    Section("PIN for other PC apps") {
+                    PCSection(title: "PIN for other PC apps") {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Pairing PIN")
@@ -4060,19 +4083,21 @@ struct USBModeSheet: View {
                                 Label(copiedPin ? "Copied" : "Copy", systemImage: copiedPin ? "checkmark" : "doc.on.doc")
                             }
                             .buttonStyle(.bordered)
+                            .onPaleWords()
                             Button {
                                 bridge.regeneratePin()
                             } label: {
                                 Image(systemName: "arrow.clockwise")
                             }
                             .buttonStyle(.bordered)
+                            .onPaleWords()
                             .accessibilityLabel("Generate new PIN")
                         }
                         .padding(.vertical, 4)
                         if bridge.pinRotatedAfterWrongTries {
                             Label("Too many wrong PINs were tried, so iPhone made a new PIN.", systemImage: "exclamationmark.shield")
                                 .font(.footnote)
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(Seaglass.orange)
                                 .accessibilityIdentifier("usb-pin-rotated-notice")
                         }
                         Text("A trusted PC (below) needs no PIN. This PIN is only for a PC you don't trust, or for other PC apps such as WinSCP or rclone.")
@@ -4081,11 +4106,11 @@ struct USBModeSheet: View {
                     }
                 }
                 if bridge.isRunning {
-                    Section("Browse the PC on this iPhone") {
+                    PCSection(title: "Browse the PC on this iPhone") {
                         if bridge.usbOutboundReady, let peer = bridge.connectedPeer {
                             HStack {
                                 Label("\(peer.pcName) ready over USB", systemImage: "laptopcomputer")
-                                    .foregroundStyle(.green)
+                                    .foregroundStyle(Seaglass.green)
                                 Spacer()
                                 Text("\(bridge.standbyStreams) streams")
                                     .font(.caption)
@@ -4148,13 +4173,9 @@ struct USBModeSheet: View {
                     }
                 }
 
-                Section {
-                    wifiLinkRows
-                } header: {
-                    Text("Your PCs")
-                }
+                PCSection(title: "Your PCs") { wifiLinkRows }
 
-                Section("iPhone Locations Shared with the PC") {
+                PCSection(title: "iPhone Locations Shared with the PC") {
                     Toggle("Photos & Albums", isOn: $settings.sharePhotos)
                     Toggle("App files", isOn: $settings.shareAppFiles)
                     Toggle("On My iPhone (granted folders)", isOn: $settings.shareOnMyIPhone)
@@ -4168,7 +4189,7 @@ struct USBModeSheet: View {
 
                 if let errorMessage = errorMessage ?? bridge.lastError {
                     Section {
-                        Text(errorMessage).foregroundStyle(.red).font(.callout)
+                        Text(errorMessage).foregroundStyle(Seaglass.red).font(.callout)
                     }
                 }
                 }
@@ -4188,18 +4209,6 @@ struct USBModeSheet: View {
             }
             // Build 76 (NX076-09): opening PC Connection settles each pairing with its PC.
             .task { await bridge.syncTrust() }
-            .confirmationDialog(revokeTarget.map { "Revoke trust for \($0.title)?" } ?? "Revoke trust?",
-                                isPresented: Binding(get: { revokeTarget != nil }, set: { if !$0 { revokeTarget = nil } }),
-                                titleVisibility: .visible, presenting: revokeTarget) { server in
-                Button("Revoke trust", role: .destructive) {
-                    bridge.revokeTrust(server)
-                    revokeTarget = nil
-                }
-                .accessibilityIdentifier("pc-trust-revoke-confirm")
-                Button("Cancel", role: .cancel) { revokeTarget = nil }
-            } message: { server in
-                Text(revokeMessage(for: server))
-            }
         }
         .presentationBackground(Seaglass.glass(reduceTransparency))
     }
@@ -4254,7 +4263,7 @@ struct USBModeSheet: View {
         .disabled(pairingPC)
         .accessibilityIdentifier("usb-wifi-link-scan")
         Text(candidates.isEmpty
-             ? "Open NewExplorer Companion on the PC and scan the QR code on its Home page."
+             ? "Open NewExplorer Companion on the PC and scan the QR code in its Settings, under Pair over Wi-Fi."
              : "A trusted PC reaches this iPhone with no PIN, over the cable or through an encrypted Wi-Fi connection this iPhone makes to it. Trust needs both sides: ask here, then approve on the PC when it shows the same code. Keep NewExplorer open. This iPhone's ID: \(NXShortID.of(PhoneWiFiLinkIdentity.current().id)), which the PC shows beside this iPhone's name when two iPhones have the same name.")
             .font(.footnote)
             .foregroundStyle(.secondary)
@@ -4271,7 +4280,7 @@ struct USBModeSheet: View {
             Text(tag.map { "\(server.title) · \($0)" } ?? server.title)
             Text(trustCaption(for: server))
                 .font(.footnote)
-                .foregroundStyle(linkFailed(for: server) || record?.pcPaused == true ? .orange : .secondary)
+                .foregroundStyle(linkFailed(for: server) || record?.pcPaused == true ? Seaglass.orange : .secondary)
                 .accessibilityIdentifier("usb-wifi-link-status")
             if let code = trusted.code(for: server) {
                 Text("\(code.prefix(3)) \(code.suffix(3))")
@@ -4286,15 +4295,28 @@ struct USBModeSheet: View {
                         bridge.setTrustDisconnected(record?.disconnected != true, for: server)
                     }
                         .accessibilityIdentifier("pc-trust-disconnect")
-                    Button("Revoke trust", role: .destructive) { revokeTarget = server }
+                    Button(role: .destructive) { revokeTarget = server } label: { Text("Revoke trust").redWord() }
                         .accessibilityIdentifier("pc-trust-revoke")
+                        // Build 81: at the button, because since iOS 26 a question points to the view it belongs to.
+                        .confirmationDialog("Revoke trust for \(server.title)?",
+                                            isPresented: Binding(get: { revokeTarget?.id == server.id }, set: { if !$0 { revokeTarget = nil } }),
+                                            titleVisibility: .visible) {
+                            Button("Revoke trust", role: .destructive) {
+                                bridge.revokeTrust(server)
+                                revokeTarget = nil
+                            }
+                            .accessibilityIdentifier("pc-trust-revoke-confirm")
+                            Button("Cancel", role: .cancel) { revokeTarget = nil }
+                        } message: {
+                            Text(revokeMessage(for: server))
+                        }
                 case .pending?:
                     Button("Check again") { Task { await bridge.syncTrust() } }
                         .accessibilityIdentifier("pc-trust-check")
-                    Button("Cancel request", role: .destructive) { bridge.revokeTrust(server) }
+                    Button(role: .destructive) { bridge.revokeTrust(server) } label: { Text("Cancel request").redWord() }
                         .accessibilityIdentifier("pc-trust-cancel")
                 case .revokedHere? where record?.cancelledRequest != true:
-                    Button("Forget", role: .destructive) { forget(server) }
+                    Button(role: .destructive) { forget(server) } label: { Text("Forget").redWord() }
                         .accessibilityIdentifier("pc-trust-forget")
                 default:
                     Button {
@@ -4308,7 +4330,7 @@ struct USBModeSheet: View {
                     .disabled(askingTrust != nil)
                     .accessibilityIdentifier("pc-trust-ask")
                     if record != nil {
-                        Button("Forget", role: .destructive) { forget(server) }
+                        Button(role: .destructive) { forget(server) } label: { Text("Forget").redWord() }
                             .accessibilityIdentifier("pc-trust-forget")
                     }
                 }
@@ -4406,7 +4428,7 @@ struct USBModeSheet: View {
 
     private var statusIcon: String { USBBridgeStatusText.icon(usbConnected: bridge.usbLinkReady, wifiReady: wifiReady) }
 
-    private var statusColor: Color { bridge.usbLinkReady || wifiReady ? .green : .secondary }
+    private var statusColor: Color { bridge.usbLinkReady || wifiReady ? Seaglass.green : .secondary }
 
     private func startBridge() {
         errorMessage = nil
@@ -4432,3 +4454,33 @@ struct USBModeSheet: View {
         }
     }
 }
+
+#if DEBUG
+extension USBBridgeService {
+    /// For the pictures of every screen: a PC on the cable and over Wi-Fi, or USB Cable Mode after an error. Nothing runs.
+    func showForScreens(_ kind: String) {
+        if kind == "error" {
+            lastError = "USB Cable Mode couldn’t start because another app uses its port on this iPhone. Close that app, or restart the iPhone, then start USB Cable Mode again."
+            return
+        }
+        isRunning = true
+        isServing = true
+        reverseReady = true
+        pairingPin = "482913"
+        connectedPeer = USBPeerInfo(pcName: DebugScreens.pcName, token: "")
+        standbyStreams = 6
+        peerCompanionVersion = SettingsView.version
+        wifiLinkState = .ready(6)
+        wifiLinkPCName = DebugScreens.pcName
+    }
+
+    /// A copy that was started on the PC and a save to the PC with its own Cancel, both standing still.
+    func showTransferForScreens() {
+        pcTransfer = DebugScreens.pcSnapshot(direction: "PC to iPhone", state: "copying")
+        if let save = DebugScreens.pcSnapshot(direction: "iPhone to PC", state: "verifying") {
+            pcSaves = [USBPCSaves.Row(snapshot: save, line: save.phaseText, canCancel: true, cancelling: false,
+                                      canHide: false, awake: true)]
+        }
+    }
+}
+#endif

@@ -6,17 +6,27 @@ import shutil
 import subprocess
 import zipfile
 import hashlib
+import swift_compatibility
 
 app = Path("build/device/Build/Products/Release-iphoneos/Newexplorer.app")
 info = plistlib.loads((app / "Info.plist").read_bytes())
-assert info["CFBundleShortVersionString"] == "2.0.80"
-assert info["CFBundleVersion"] == "80"
+assert info["CFBundleShortVersionString"] == "2.0.81"
+assert info["CFBundleVersion"] == "81"
 # The bundle ID set for this build: the BUNDLE_ID secret, or the placeholder when it isn't set.
 assert info["CFBundleIdentifier"] == (os.environ.get("BUNDLE_ID") or "com.example.newexplorer"), "The app doesn't have the bundle ID set for this build"
 assert info["UIFileSharingEnabled"] and info["LSSupportsOpeningDocumentsInPlace"]
 assert "iPhoneOS" in info["CFBundleSupportedPlatforms"]
 binary = app / info["CFBundleExecutable"]
 assert "arm64" in subprocess.check_output(["lipo", "-archs", str(binary)], text=True)
+
+# The page for the pictures of every screen (App/DebugScreens.swift) exists only in Debug builds.
+for file in app.rglob("*"):
+    if file.is_file():
+        assert b"nx-debug-screens-only" not in file.read_bytes(), f"{file.name} holds the Debug page"
+print("The Debug page for the pictures isn't in the app")
+
+# Without this library the app doesn't start on iOS 18, and an iPhone with iOS 26 or later doesn't show it.
+swift_compatibility.embed(app, "iphoneos")
 
 # iOS 17 supplies the Swift runtime in /usr/lib/swift. The SDK publishes
 # link stubs for these libraries even though the device stores them in dyld's cache.
@@ -29,7 +39,8 @@ def check_dependencies(binary):
         path = line.strip().split(" ", 1)[0]
         if path.startswith("@rpath/"):
             relative = path.removeprefix("@rpath/")
-            if relative in swift_stubs:
+            # The SDK has a stub of the compatibility libraries too, but iOS 18 doesn't have them.
+            if relative in swift_stubs and not relative.startswith("libswiftCompatibility"):
                 continue
             assert (app / "Frameworks" / relative).exists(), f"Missing embedded dependency {relative}"
     print("Verified dependencies", binary.name)

@@ -154,12 +154,25 @@ final class PaneLayouts: ObservableObject {
 // Rows dragged from one pane to another. The drag carries only a token; the rows stay here.
 @MainActor
 enum PaneDrag {
-    struct Payload {
+    @MainActor struct Payload {
         let items: [Entry]
         let source: Pane
         // The folder the first row is in and its location, for the same Send rule as Send to.
         let folder: URL?
         let origin: Location
+        // Where each row was when the drag began.
+        private let places: [String]
+
+        init(items: [Entry], source: Pane, folder: URL?, origin: Location) {
+            self.items = items
+            self.source = source
+            self.folder = folder
+            self.origin = origin
+            places = source.places(of: items)
+        }
+        // A second finger can open another folder in the source pane during the drag, and a file with the same name there isn't
+        // the dragged one.
+        var isStillThere: Bool { source.places(of: items) == places }
     }
     static let prefix = "newexplorer-pane-drag:"
     private static var current: (token: String, payload: Payload)?

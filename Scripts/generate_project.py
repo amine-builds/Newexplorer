@@ -17,6 +17,8 @@ def lst(k,settings):
         if k=='root':
             d.update(SWIFT_OPTIMIZATION_LEVEL='-Onone' if env=='Debug' else '-O',ENABLE_TESTABILITY='YES' if env=='Debug' else 'NO', ONLY_ACTIVE_ARCH='YES' if env=='Debug' else 'NO',
                      DEBUG_INFORMATION_FORMAT='dwarf' if env=='Debug' else 'dwarf-with-dsym')
+            # `#if DEBUG` is code for the pictures of every screen (App/DebugScreens.swift); the IPA is a Release build.
+            if env=='Debug':d['SWIFT_ACTIVE_COMPILATION_CONDITIONS']='DEBUG'
         ls.append(obj(k+env,'XCBuildConfiguration',name=env,buildSettings=d))
     return obj(k+'cfg','XCConfigurationList',buildConfigurations=ls,defaultConfigurationIsVisible=0,defaultConfigurationName='Release')
 rootCfg=lst('root',dict(SDKROOT='iphoneos',IPHONEOS_DEPLOYMENT_TARGET='18.0',SWIFT_VERSION='5.0',CLANG_ENABLE_MODULES='YES',TARGETED_DEVICE_FAMILY='1',SUPPORTED_PLATFORMS='iphoneos iphonesimulator',SUPPORTS_MACCATALYST='NO'))
@@ -25,7 +27,10 @@ for n,url,v in [('AMSMB2','amosavian/AMSMB2','4.0.3'),('ZIPFoundation','weichsel
     if n in ('Citadel', 'AMSMB2'):
         ref=obj(n+'ref','XCLocalSwiftPackageReference',relativePath='Vendor/'+n)
     else:
-        ref=obj(n+'ref','XCRemoteSwiftPackageReference',repositoryURL='https://github.com/'+url+'.git',requirement={'kind':'exactVersion','version':v})
+        # PLzmaSDK sets compiler options that Xcode 27 calls unsafe and accepts only from a package named by its commit.
+        # This is the commit of 1.6.2, so its code and its options stay the same.
+        pin={'kind':'revision','revision':'4dbac7ac03ffd7f69ea5b03ec149683a351c37a9'} if n=='PLzmaSDK' else {'kind':'exactVersion','version':v}
+        ref=obj(n+'ref','XCRemoteSwiftPackageReference',repositoryURL='https://github.com/'+url+'.git',requirement=pin)
     packs.append(ref)
     dep=obj(n+'prod','XCSwiftPackageProductDependency',package=ref,productName=n)
     obj(n+'link','PBXBuildFile',productRef=dep)
@@ -116,8 +121,8 @@ for target,folder,ext,typ in targets:
     sources=obj(target+'src','PBXSourcesBuildPhase',buildActionMask=2147483647,files=builds,runOnlyForDeploymentPostprocessing=0)
     fw=obj(target+'fw','PBXFrameworksBuildPhase',buildActionMask=2147483647,files=[ID(n+'link') for n in ['AMSMB2','ZIPFoundation','LibArchive','PLzmaSDK','Citadel']] if app else [],runOnlyForDeploymentPostprocessing=0)
     suffix = {'App': '', 'Tests': '.tests', 'UITests': '.uitests', 'Widget': '.transferactivity'}[folder]
-    build_number = '80'
-    marketing_version = '2.0.80'
+    build_number = '81'
+    marketing_version = '2.0.81'
     cfg={'PRODUCT_BUNDLE_IDENTIFIER':bundle_id+suffix,'PRODUCT_NAME':'$(TARGET_NAME)','GENERATE_INFOPLIST_FILE':'YES','CODE_SIGN_STYLE':'Automatic','LD_RUNPATH_SEARCH_PATHS':['$(inherited)','@executable_path/Frameworks','@loader_path/Frameworks'],'MARKETING_VERSION':marketing_version,'CURRENT_PROJECT_VERSION':build_number}
     phases=[sources,fw,resourcePhase]
     deps=[]
@@ -129,6 +134,8 @@ for target,folder,ext,typ in targets:
         widget_proxy=obj('WidgetProxy','PBXContainerItemProxy',containerPortal=ID('project'),proxyType=1,remoteGlobalIDString=ID(widget_target),remoteInfo=widget_target)
         deps=[obj('WidgetDep','PBXTargetDependency',target=ID(widget_target),targetProxy=widget_proxy)]
         cfg.update(INFOPLIST_KEY_NSSupportsLiveActivities='YES')
+        # The commit in Info.plist. GitHub gives xcodebuild its own value.
+        cfg.update(NX_COMMIT='local')
         cfg.update(ASSETCATALOG_COMPILER_APPICON_NAME="AppIcon", INFOPLIST_FILE="App/Info.plist")
         cfg.update({'SWIFT_OBJC_BRIDGING_HEADER':'App/Newexplorer-Bridging-Header.h','CLANG_CXX_LANGUAGE_STANDARD':'c++17',
                     'LIBRARY_SEARCH_PATHS[sdk=iphoneos*]':['$(inherited)','$(SRCROOT)/Vendor/occt/iphoneos/lib','$(SRCROOT)/Vendor/rust-smb/iphoneos/lib'],

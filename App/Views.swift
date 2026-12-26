@@ -10,6 +10,7 @@ struct ConnectionView: View {
     @State private var share: String
     @State private var user: String
     @State private var password = ""
+    @State private var owner = SecretOwner()
     @State private var remember = true
     @State private var error: String?
     @State private var busy = false
@@ -51,12 +52,12 @@ struct ConnectionView: View {
                         }
                     }.accessibilityIdentifier("find-devices")
                     ForEach(finder.devices) { device in
-                        Button { host = device.host; picked = device } label: {
+                        Button { choose(device) } label: {
                             HStack {
                                 VStack(alignment: .leading) {
                                     Text(device.name ?? device.host)
                                     Text(device.name == nil ? device.kind : device.host + " · " + device.kind)
-                                        .font(.caption).foregroundStyle(.secondary)
+                                        .font(.caption).foregroundStyle(Seaglass.grey)
                                 }
                                 Spacer()
                                 if host == device.host { Image(systemName: "checkmark") }
@@ -92,11 +93,12 @@ struct ConnectionView: View {
                 } footer: {
                     Text("Use the account password for the shared folder. Your Windows Hello PIN is for signing in on the laptop. A remembered password is kept in this iPhone’s Keychain.")
                 }
-                if let error { Text(error).foregroundStyle(.red) }
+                if let error { Text(error).foregroundStyle(Seaglass.red) }
                 Button { connect() } label: { if busy { ProgressView() } else { Text("Connect") } }
                     .disabled(busy || host.isEmpty || share.isEmpty || user.isEmpty)
             }
             .textInputAutocapitalization(.never).autocorrectionDisabled()
+            .onChange(of: [host, password], initial: true) { _, form in owner.note(address: form[0], secret: form[1]) }
             .navigationTitle("Windows share")
             // Cancel and swipe-down work even while connecting; the attempt is dropped.
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { attempt?.cancel(); listTask?.cancel(); dismiss() } } }
@@ -115,6 +117,15 @@ struct ConnectionView: View {
             return
         }
         connect(host: item.host, share: item.share, user: item.user, password: stored, remembering: false, name: item.name)
+    }
+    // A tap on a device that was found on this Wi-Fi. A password that was typed for another address stays away from it.
+    private func choose(_ device: FoundDevice) {
+        let typed = owner.address(in: host)
+        host = device.host
+        picked = device
+        guard !typed.isEmpty, typed.caseInsensitiveCompare(device.host) != .orderedSame else { return }
+        password = ""
+        error = "Enter the password for \(device.name ?? device.host)."
     }
     private func connect() {
         let address = host.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -449,7 +460,7 @@ struct ReportView: View {
                                 if picked == group.count {
                                     Text("All copies selected")
                                         .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.orange)
+                                        .foregroundStyle(Seaglass.orange)
                                 } else if picked > 0 {
                                     Text("\(picked) selected · \(group.count - picked) kept")
                                         .font(.caption)
@@ -461,7 +472,7 @@ struct ReportView: View {
                                     Button { toggleFile(path) } label: {
                                         Image(systemName: selectedFiles.contains(path) ? "checkmark.circle.fill" : "circle")
                                             .font(.title3)
-                                            .foregroundStyle(selectedFiles.contains(path) ? Color.teal : .secondary)
+                                            .foregroundStyle(selectedFiles.contains(path) ? Seaglass.teal : .secondary)
                                     }
                                     .buttonStyle(.borderless)
                                     .accessibilityLabel("Select \(path)")
@@ -492,7 +503,7 @@ struct ReportView: View {
                             Button { toggleFile(item.path) } label: {
                                 Image(systemName: selectedFiles.contains(item.path) ? "checkmark.circle.fill" : "circle")
                                     .font(.title3)
-                                    .foregroundStyle(selectedFiles.contains(item.path) ? Color.teal : .secondary)
+                                    .foregroundStyle(selectedFiles.contains(item.path) ? Seaglass.teal : .secondary)
                             }
                             .buttonStyle(.borderless)
                             .accessibilityLabel("Select \(item.path)")
@@ -521,7 +532,7 @@ struct ReportView: View {
                             HStack(spacing: 10) {
                                 Image(systemName: selectedFolders.contains(folder) ? "checkmark.circle.fill" : "circle")
                                     .font(.title3)
-                                    .foregroundStyle(selectedFolders.contains(folder) ? Color.teal : .secondary)
+                                    .foregroundStyle(selectedFolders.contains(folder) ? Seaglass.teal : .secondary)
                                 Label(folder, systemImage: "folder").font(.callout).foregroundStyle(.primary)
                                 Spacer()
                             }.contentShape(Rectangle())
@@ -565,11 +576,20 @@ struct ReportView: View {
                             Label("Delete \(totalSelected) selected…", systemImage: "trash")
                                 .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.red)
+                        .filledButton()
+                        .tint(Seaglass.redFill)
                         .controlSize(.large)
                         .disabled(busy)
                         .accessibilityIdentifier("report-delete-selected")
+                        // Build 81: at the button, because since iOS 26 a question points to the view it belongs to.
+                        .confirmationDialog(deleteTitle, isPresented: $confirmingDelete, titleVisibility: .visible) {
+                            Button("Delete \(totalSelected) \(totalSelected == 1 ? "item" : "items")", role: .destructive) {
+                                performBatchDelete()
+                            }
+                            Button("Cancel", role: .cancel) {}
+                        } message: {
+                            Text(deleteMessage)
+                        }
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
@@ -577,17 +597,11 @@ struct ReportView: View {
                 }
             }
         }
-        .confirmationDialog(deleteTitle, isPresented: $confirmingDelete, titleVisibility: .visible) {
-            Button("Delete \(totalSelected) \(totalSelected == 1 ? "item" : "items")", role: .destructive) {
-                performBatchDelete()
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text(deleteMessage)
-        }
+        .accentOnEveryPage()
         .alert("Storage review", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button("OK") { error = nil }
         } message: { Text(error ?? "") }
+        .questionWords()
         .fullScreenCover(item: $viewing, onDismiss: {
             if viewerOutcome?.downloaded == true || viewerOutcome?.modified == true {
                 refreshReport()
@@ -791,10 +805,10 @@ struct ShareSpeedSheet: View {
                         TimelineView(.periodic(from: .now, by: 0.3)) { _ in
                             ProgressView(value: min(1, Double(meter.bytes) / Double(Int64(size) * (compareReadSizes ? 5 : 2) * 1024 * 1024)))
                         }
-                        Button("Cancel test", role: .destructive) {
+                        Button(role: .destructive) {
                             cancelling = true
                             meter.cancel()
-                        }.disabled(cancelling)
+                        } label: { Text("Cancel test").redWord() }.disabled(cancelling)
                     }
                 }
                 if let result {
@@ -806,7 +820,7 @@ struct ShareSpeedSheet: View {
                             metric(title, rate: Double(result.bytes) / max(sample.seconds, 0.001), seconds: sample.seconds)
                         }
                         Label("SHA-256 verified · temporary file removed", systemImage: "checkmark.shield")
-                            .foregroundStyle(.green).font(.footnote)
+                            .foregroundStyle(Seaglass.green).font(.footnote)
                     }
                     Section("Request timings") { Text(result.diagnostics).font(.footnote).textSelection(.enabled) }
                     Section("Interpretation") {
@@ -836,7 +850,7 @@ struct ShareSpeedSheet: View {
                         .accessibilityIdentifier("speed-copy-report")
                     }
                 }
-                if let error { Section { Text(error).foregroundStyle(.red).font(.callout) } }
+                if let error { Section { Text(error).foregroundStyle(Seaglass.red).font(.callout) } }
                 if !running && lanTask == nil {
                     Section { Button("Start speed test", systemImage: "speedometer") { start() } }
                 }

@@ -222,8 +222,8 @@ struct ConnectionGlyphView: View {
     static func color(_ tint: ConnectionIndicator.Tint) -> Color {
         switch tint {
         case .grey: return .secondary
-        case .amber: return .orange
-        case .green: return .green
+        case .amber: return Seaglass.orange
+        case .green: return Seaglass.green
         }
     }
 
@@ -360,6 +360,7 @@ struct ConnectionDetailsSheet: View {
             }
         }
         .accessibilityIdentifier("connection-details")
+        .solidInTheDark()
         .presentationDetents([.medium, .large])
     }
 
