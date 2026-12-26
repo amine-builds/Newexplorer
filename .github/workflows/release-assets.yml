@@ -1,65 +1,118 @@
 name: Release assets
-# Attaches the IPA and the Windows setup made by a green "iPhone simulator" run to a GitHub release,
-# with SHA256SUMS.txt. Started by hand (Actions > Release assets > Run workflow) once the release exists.
+# Makes the three public files of a release from a green "iPhone simulator" run: the IPA, the Windows setup and SHA256SUMS.txt.
+# Started by hand (Actions > Release assets > Run workflow). "Only try" is on by default: it makes the files, prints their names
+# and checksums and attaches nothing. Without it the release must exist, and a file that is already there is never replaced.
 on:
   workflow_dispatch:
     inputs:
       run_id:
         description: "Id of the green iPhone simulator run that made the files"
         required: true
-        default: "49610673189"
       tag:
-        description: "Tag of the release to attach them to (the release must exist)"
+        description: "Tag of the release, for example v2.0.NN"
         required: true
-        default: "v2.0.71"
-      version:
-        description: "Version, such as 2.0.71"
-        required: true
-        default: "2.0.71"
+      only_try:
+        description: "Only try: make the files, attach nothing"
+        type: boolean
+        default: true
 permissions:
   contents: write
   actions: read
 jobs:
   upload:
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ inputs.run_id }}
+      TAG: ${{ inputs.tag }}
+      ONLY_TRY: ${{ inputs.only_try }}
     steps:
-      - name: Download the IPA
-        uses: actions/download-artifact@v4
-        with:
-          name: NewExplorer-v${{ inputs.version }}-unsigned
-          path: ipa
-          run-id: ${{ inputs.run_id }}
-          github-token: ${{ github.token }}
-      - name: Download the Windows setup
-        uses: actions/download-artifact@v4
-        with:
-          name: NewExplorer-Companion-Setup-v${{ inputs.version }}
-          path: exe
-          run-id: ${{ inputs.run_id }}
-          github-token: ${{ github.token }}
-      - name: Name the files, make SHA256SUMS.txt and attach them
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ inputs.version }}
-          TAG: ${{ inputs.tag }}
+      - name: Check what was asked for
         run: |
           set -euo pipefail
-          RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq .id)
-          ls -lR ipa exe
-          [ "$(find ipa -name '*.ipa' | wc -l)" = 1 ] || { echo "Expected one IPA"; exit 1; }
-          [ "$(find exe -name '*.exe' | wc -l)" = 1 ] || { echo "Expected one setup EXE"; exit 1; }
-          mkdir out
-          cp "$(find ipa -name '*.ipa')" "out/NewExplorer-v${VERSION}-unsigned.ipa"
-          cp "$(find exe -name '*.exe')" "out/NewExplorer-Companion-v${VERSION}-Setup.exe"
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo "::error::The run is a number, not “$RUN_ID”."; exit 1; }
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::The tag looks like v2.0.NN, not “$TAG”."; exit 1; }
+          version="${TAG#v}"
+          {
+            echo "VERSION=$version"
+            echo "IPA=NewExplorer-v$version-unsigned.ipa"
+            echo "SETUP=NewExplorer-Companion-v$version-Setup.exe"
+          } >> "$GITHUB_ENV"
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq '"\(.head_sha) (\(.name), \(.head_branch), \(.conclusion // .status))"')
+          echo "Commit of the run: $run"
+          if commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$TAG" --jq .sha 2> /dev/null); then
+            echo "Commit of the tag: $commit"
+          elif [ "$ONLY_TRY" = true ]; then
+            echo "Commit of the tag: there is no tag $TAG yet"
+          else
+            echo "::error::There is no tag $TAG."; exit 1
+          fi
+      - name: Take the app and the Windows setup of the run
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.expired | not) | [.id, .name] | @tsv' > artifacts.txt
+          cat artifacts.txt
+          # one PATTERN WHAT: the id of the only one with such a name.
+          one() {
+            local found
+            found=$(awk -F '\t' -v pattern="$1" '$2 ~ pattern { print $1 }' artifacts.txt)
+            [ "$(printf '%s' "$found" | grep -c .)" = 1 ] || { echo "::error::Expected exactly one $2 of $VERSION in this run." >&2; return 1; }
+            printf '%s' "$found"
+          }
+          dots="${VERSION//./[.]}"
+          ipa=$(one "^NewExplorer-v$dots-.*unsigned[.]ipa\$" "app")
+          setup=$(one "^NewExplorer-Companion-Setup-v$dots\$" "Windows setup")
+          mkdir app exe out
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ipa/zip" > app.download
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$setup/zip" > setup.zip
+          # The app is saved without a ZIP around it. An IPA is a ZIP too, and "Payload" is in it.
+          if unzip -Z1 app.download | grep -q '^Payload/'; then mv app.download app/app.ipa; else unzip -q app.download -d app; fi
+          unzip -q setup.zip -d exe
+          [ "$(find app -type f -name '*.ipa' | wc -l)" = 1 ] || { echo "::error::Expected exactly one IPA."; exit 1; }
+          [ "$(find exe -type f -name '*.exe' | wc -l)" = 1 ] || { echo "::error::Expected exactly one setup EXE."; exit 1; }
+          cp "$(find app -type f -name '*.ipa')" "out/$IPA"
+          cp "$(find exe -type f -name '*.exe')" "out/$SETUP"
           cd out
-          sha256sum "NewExplorer-v${VERSION}-unsigned.ipa" "NewExplorer-Companion-v${VERSION}-Setup.exe" > SHA256SUMS.txt
+          sha256sum "$IPA" "$SETUP" > SHA256SUMS.txt
+          ls -l
           cat SHA256SUMS.txt
-          for f in "NewExplorer-v${VERSION}-unsigned.ipa" "NewExplorer-Companion-v${VERSION}-Setup.exe" SHA256SUMS.txt; do
+      - name: Check that the release has none of them
+        run: |
+          set -euo pipefail
+          if release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" 2> /dev/null); then
+            echo "RELEASE_ID=$(jq -r .id <<< "$release")" >> "$GITHUB_ENV"
+            for file in "$IPA" "$SETUP" SHA256SUMS.txt; do
+              if jq -e --arg name "$file" 'any(.assets[]; .name == $name)' <<< "$release" > /dev/null; then
+                echo "::error::The release $TAG already has $file. Nothing was replaced."; exit 1
+              fi
+            done
+            echo "The release $TAG has none of the three files."
+          elif [ "$ONLY_TRY" = true ]; then
+            echo "There is no release $TAG yet."
+          else
+            echo "::error::There is no release $TAG."; exit 1
+          fi
+      - name: Attach them
+        if: ${{ !inputs.only_try }}
+        run: |
+          set -euo pipefail
+          cd out
+          for file in "$IPA" "$SETUP" SHA256SUMS.txt; do
             curl --fail-with-body -sS -X POST \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Authorization: Bearer $GH_TOKEN" \
               -H "Accept: application/vnd.github+json" \
               -H "Content-Type: application/octet-stream" \
-              --data-binary "@${f}" \
-              "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?name=${f}" > /dev/null
-            echo "Attached ${f}"
+              --data-binary "@$file" \
+              "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=$file" > /dev/null
+            echo "Attached $file"
           done
+      - name: Say what happened
+        run: |
+          {
+            if [ "$ONLY_TRY" = true ]; then echo "**Only tried.** Nothing was attached."; else echo "Attached to $TAG."; fi
+            echo
+            echo '```text'
+            cat out/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
