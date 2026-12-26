@@ -567,10 +567,10 @@ final class SevenZipPasswordTests: XCTestCase {
         XCTAssertEqual(pane.archiveQuestion?.id, first.id)
 
         // A new question takes the place of the one before it.
+        let alert = question()
         pane.answer(first, with: "wrong")
         let second = try await bench.question("a wrong password", after: first)
-        try await Self.until("the question before it is gone") { question() == nil }
-        try await Self.until("the question is on the screen again") { question() != nil }
+        try await Self.until("the new question is on the screen") { question().map { $0 !== alert } ?? false }
         XCTAssertEqual(pane.archiveQuestion?.id, second.id)
 
         // When the question goes, nothing stays over the list.

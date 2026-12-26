@@ -89,8 +89,8 @@ final class QuestionTouchTests: XCTestCase {
     /// The copy would ask while the app isn't on the screen: it waits, the question is there when the app is opened again, and
     /// it can be answered.
     func testTheQuestionWaitsWhileTheAppIsAway() throws {
-        // The app then asks 8 seconds after Send, so it is away by then.
-        try openFixtureAndSend(asksAfter: 8)
+        // The app then asks 12 seconds after Send, so it is away by then.
+        try openFixtureAndSend(asksAfter: 12)
         step("Home")
         let question = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "already exists in")).firstMatch
         XCTAssertFalse(question.exists, "the app is away before the question comes. " + app.debugDescription)
@@ -195,7 +195,7 @@ final class QuestionTouchTests: XCTestCase {
             try openFixture()
             step("Send, time \(time)")
             send("note.txt")
-            if !app.buttons["Keep both"].waitForExistence(timeout: 1) { return }
+            if !app.buttons["Keep both"].waitForExistence(timeout: 3) { return }
         }
         XCTFail("The app asked at once three times. " + app.debugDescription)
     }

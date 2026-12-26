@@ -12,7 +12,7 @@ final class UnpackTouchTests: XCTestCase {
     /// A deletion begins this many seconds after "Delete", or up to a tenth later: time for the taps. On GitHub's Mac XCTest waits a
     /// minute after a long press and another one before the tap in the menu that it opens. On an iPhone they take 1 or 2 seconds.
     #if targetEnvironment(simulator)
-    private let timeForTheTaps = 150.0
+    private let timeForTheTaps = 200.0
     #else
     private let timeForTheTaps = 20.0
     #endif
@@ -167,6 +167,7 @@ final class UnpackTouchTests: XCTestCase {
         XCTAssertTrue(waitUntil { self.row("letter.txt").isHittable }, app.debugDescription)
         copyWhatIsMissing()
         answer("fox")
+        XCTAssertTrue(question.waitForNonExistence(timeout: 5), app.debugDescription)
         app.buttons["tab-1"].tap()
         for name in ["letter.txt", "picture.png"] { XCTAssertTrue(row(name, in: "B").waitForExistence(timeout: 15), name + ". " + app.debugDescription) }
         row("letter.txt", in: "B").tap()
@@ -217,11 +218,17 @@ final class UnpackTouchTests: XCTestCase {
         // The gear is off while the app works.
         let gear = app.buttons["settings-button"]
         XCTAssertTrue(gear.isEnabled, "this test was too slow to be in time")
-        XCTAssertTrue(waitUntil(timeout: timeForTheTaps + 30) { !gear.isEnabled }, "The deletion never began. " + app.debugDescription)
-        let began = Date()
+        // The deletion begins after this moment and takes 5 seconds, however long a look at the screen takes.
+        var before = Date()
+        XCTAssertTrue(waitUntil(timeout: timeForTheTaps + 30) {
+            let now = Date()
+            if gear.isEnabled { before = now }
+            return before != now
+        }, "The deletion never began. " + app.debugDescription)
         button.tap()
-        while Date().timeIntervalSince(began) < 3 {
-            XCTAssertFalse(row(name).exists, "\(name) came \(Date().timeIntervalSince(began)) s after the deletion began")
+        while Date().timeIntervalSince(before) < 3.5 {
+            let isThere = row(name).exists, after = Date().timeIntervalSince(before)
+            XCTAssertFalse(isThere && after < 5, "\(name) came \(after) s after the deletion began")
             pause(0.2)
         }
         XCTAssertTrue(row(name).waitForExistence(timeout: 15), name + ". " + app.debugDescription)
@@ -273,7 +280,9 @@ final class UnpackTouchTests: XCTestCase {
         pause(2)
         if (place.value as? String) != "App files" {
             place.tap()
-            app.buttons["App files"].firstMatch.tap()
+            let files = app.buttons["App files"].firstMatch
+            XCTAssertTrue(files.waitForExistence(timeout: 5), app.debugDescription)
+            files.tap()
         }
         XCTAssertTrue(waitUntil { (place.value as? String) == "App files" }, app.debugDescription)
     }
