@@ -9,26 +9,34 @@ final class UnpackTouchTests: XCTestCase {
     private let fixture = ".nx-made"
     private let app = XCUIApplication()
 
+    /// A deletion begins this many seconds after "Delete", or up to a tenth later: time for the taps. On GitHub's Mac XCTest waits a
+    /// minute after a long press and another one before the tap in the menu that it opens. On an iPhone they take 1 or 2 seconds.
+    #if targetEnvironment(simulator)
+    private let timeForTheTaps = 150.0
+    #else
+    private let timeForTheTaps = 20.0
+    #endif
+
     /// "Create ZIP" and "Extract" that are tapped while the app deletes begin when the deletion has ended.
     func testCompressAndExtractWaitForADeletion() {
-        // A deletion then takes 5 seconds, and it begins 15 seconds after "Delete": time for the taps.
-        app.launchEnvironment["NX_SLOW_WORK"] = "1"
+        // The deletion itself then takes 5 seconds.
+        app.launchEnvironment["NX_SLOW_WORK"] = String(Int(timeForTheTaps))
         openFiles(["one.txt": Data("one".utf8), "two.txt": Data("two".utf8), "three.txt": Data("three".utf8)], shows: "one.txt")
 
         step("Create ZIP")
-        var deleted = delete("one.txt")
+        delete("one.txt")
         chooseInPaneMenu("Select visible items")
         chooseInPaneMenu("Compress selected items…")
-        tapWhileTheAppDeletes(app.buttons["Create ZIP"], deleted: deleted, makes: "Archive.zip")
+        tapWhileTheAppDeletes(app.buttons["Create ZIP"], makes: "Archive.zip")
         XCTAssertFalse(row("one.txt").exists, app.debugDescription)
 
         step("Extract")
-        deleted = delete("two.txt")
+        delete("two.txt")
         row("Archive.zip").press(forDuration: 1.2)
         let extract = app.buttons["Extract with password…"]
         XCTAssertTrue(extract.waitForExistence(timeout: 5), app.debugDescription)
         extract.tap()
-        tapWhileTheAppDeletes(app.buttons["Extract"], deleted: deleted, makes: "Archive.zip - extracted")
+        tapWhileTheAppDeletes(app.buttons["Extract"], makes: "Archive.zip - extracted")
         XCTAssertFalse(row("two.txt").exists, app.debugDescription)
         XCTAssertTrue(row("three.txt").exists, app.debugDescription)
     }
@@ -166,15 +174,18 @@ final class UnpackTouchTests: XCTestCase {
 
     // MARK: Steps
 
-    /// Taps the button of a question 17 seconds after "Delete", so in the middle of the deletion. Its work would be done at
-    /// once, and the new row would come at once, if it didn't wait.
-    private func tapWhileTheAppDeletes(_ button: XCUIElement, deleted: Date, makes name: String) {
+    /// Taps the button of a question as soon as the deletion has begun. Its work would be done at once, and the new row would come
+    /// at once, if it didn't wait.
+    private func tapWhileTheAppDeletes(_ button: XCUIElement, makes name: String) {
         XCTAssertTrue(button.waitForExistence(timeout: 5), app.debugDescription)
-        XCTAssertLessThan(Date().timeIntervalSince(deleted), 15, "this test was too slow to be in time")
-        pause(deleted.addingTimeInterval(17).timeIntervalSinceNow)
+        // The gear is off while the app works.
+        let gear = app.buttons["settings-button"]
+        XCTAssertTrue(gear.isEnabled, "this test was too slow to be in time")
+        XCTAssertTrue(waitUntil(timeout: timeForTheTaps + 30) { !gear.isEnabled }, "The deletion never began. " + app.debugDescription)
+        let began = Date()
         button.tap()
-        while Date().timeIntervalSince(deleted) < 19.4 {
-            XCTAssertFalse(row(name).exists, "\(name) came \(Date().timeIntervalSince(deleted)) s after Delete")
+        while Date().timeIntervalSince(began) < 3 {
+            XCTAssertFalse(row(name).exists, "\(name) came \(Date().timeIntervalSince(began)) s after the deletion began")
             pause(0.2)
         }
         XCTAssertTrue(row(name).waitForExistence(timeout: 15), name + ". " + app.debugDescription)
@@ -228,8 +239,8 @@ final class UnpackTouchTests: XCTestCase {
 
     private func row(_ name: String) -> XCUIElement { app.buttons["item-A-" + name] }
 
-    /// Swipes the row, taps "Delete" and answers the question. Says when that was.
-    private func delete(_ name: String) -> Date {
+    /// Swipes the row, taps "Delete" and answers the question.
+    private func delete(_ name: String) {
         let delete = app.buttons.matching(NSPredicate(format: "label == %@", "Delete"))
         for attempt in 1...3 {
             row(name).swipeLeft()
@@ -240,9 +251,7 @@ final class UnpackTouchTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Delete “\(name)”?"].waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertTrue(waitUntil { delete.allElementsBoundByIndex.contains { $0.isHittable } }, app.debugDescription)
         delete.allElementsBoundByIndex.last { $0.isHittable }?.tap()
-        let now = Date()
         XCTAssertTrue(waitUntil { !self.row(name).exists }, app.debugDescription)
-        return now
     }
 
     // The menu's label sits inside the button, so its centre on the screen is tapped.

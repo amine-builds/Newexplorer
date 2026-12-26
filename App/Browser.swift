@@ -2095,7 +2095,8 @@ struct ExplorerView: View {
 // A change that can be undone for a few seconds from the bar at the bottom.
 struct UndoOffer: Identifiable {
     #if DEBUG
-    static let seconds = ProcessInfo.processInfo.environment["NX_SLOW_WORK"] == nil ? 5.0 : 15.0
+    // 15 seconds, or more when a test says so: UITests/UnpackTouchTests.swift.
+    static let seconds = ProcessInfo.processInfo.environment["NX_SLOW_WORK"].map { max(Double($0) ?? 0, 15) } ?? 5.0
     #else
     static let seconds = 5.0
     #endif
