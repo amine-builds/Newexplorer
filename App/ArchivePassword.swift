@@ -14,6 +14,9 @@ struct ArchiveQuestion: Identifiable {
     let next: @MainActor () -> Void
 }
 
+/// The files that the viewer swipes through, the one it begins with, and where they are.
+typealias ViewerFiles = (items: [Entry], start: Int, source: Location)
+
 /// What "Send" copies, and where to.
 struct SendPlan {
     let items: [Entry]
@@ -99,6 +102,18 @@ extension Pane {
         // Every row and every search result of an archive's list is in this one archive.
         guard case let .archive(ref, _) = location, ref.asksPassword(for: rows) else { return nil }
         return ref
+    }
+
+    /// A tap on a file. What the viewer shows is settled before the password, because a search can change the list while the password
+    /// is tried.
+    func view(_ row: Entry, open: @escaping @MainActor (ViewerFiles) -> Void) {
+        let files = viewerFiles(for: row)
+        withPassword(for: [row]) { open(files) }
+    }
+    /// "Copy", "Cut" and "Share". What they are about is settled before the password too: the ticks can change, and a search can end.
+    func take(_ rows: [Entry], move: Bool = false, then: @escaping @MainActor (Shelf) -> Void) {
+        let taken = Shelf(from: location, items: rows, move: move, homes: found == nil ? [:] : homes)
+        withPassword(for: rows) { then(taken) }
     }
 
     /// Every way of "Send" comes here: the button, the swipe, a drop, and Compare & Sync. Locked files ask for the password first,

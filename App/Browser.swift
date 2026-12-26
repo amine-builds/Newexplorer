@@ -243,10 +243,18 @@ final class Pane: ObservableObject {
         found = sortOrder.sorted(results.map(\.entry))
     }
     // Deep-search results swipe only through files in the exact same folder, not unrelated folders with the same label.
-    func viewerSiblings(for row: Entry) -> (items: [Entry], start: Int, source: Location)? {
+    func viewerSiblings(for row: Entry) -> ViewerFiles? {
         guard found != nil, let folder = homes[row.id] else { return nil }
         let files = listed.filter { !$0.isFolder && (homes[$0.id]?.sameContainer(as: folder) == true) }
         return (files, files.firstIndex { $0.id == row.id } ?? 0, folder)
+    }
+    // Otherwise the viewer swipes through the files of the list in the order shown. A row that isn't in the list opens alone, never
+    // another file.
+    func viewerFiles(for row: Entry) -> ViewerFiles {
+        if let siblings = viewerSiblings(for: row) { return siblings }
+        let files = shown.filter { !$0.isFolder }
+        guard let start = files.firstIndex(where: { $0.id == row.id }) else { return ([row], 0, location) }
+        return (files, start, location)
     }
     // A row's own Delete menu item targets only that row without altering marked items; Delete selected uses the visible selection.
     func deleteTargets(forContextRow row: Entry?) -> [Entry] {
@@ -1566,8 +1574,7 @@ struct ExplorerView: View {
                         },
                         pick: { pickerShowing = true; picker = FilesPickerRequest(mode: $0, pane: model) },
                         copy: { move in
-                            model.withPassword(for: model.selectedListedRows) {
-                                let selection = model.makeShelf(move: move)
+                            model.take(model.selectedListedRows, move: move) { selection in
                                 guard !move || selection.canCut else {
                                     notice = "Some selected items can only be copied. Deselect them to cut."
                                     return
@@ -3345,19 +3352,10 @@ struct PaneView: View {
         // Its archive is being read, or its password is being tried.
         guard pane.waitingRow != row.id else { return }
         pane.dropOpening()
-        guard row.isFolder else { pane.withPassword(for: [row]) { show(row) }; return }
-        show(row)
-    }
-    private func show(_ row: Entry) {
         if let folder = home(row) {
             if row.isFolder { open(folder.subdirectory(row.name)) }
             else if !folder.isArchive && ArchiveTools.isBrowsable(row.name), let url = folder.fileURL(for: row) { pane.openArchive(row, at: url, from: folder) }
-            else if let siblings = pane.viewerSiblings(for: row) {
-                // The viewer swipes through the results found in the exact same folder.
-                let outcome = ViewerOutcome()
-                viewerOutcome = outcome
-                present(ViewerRequest(items: siblings.items, start: siblings.start, source: siblings.source, outcome: outcome))
-            }
+            else { view(row) }
             return
         }
         if row.isFolder {
@@ -3369,16 +3367,19 @@ struct PaneView: View {
         } else if !photoLocation && !archiveLocation && ArchiveTools.isBrowsable(row.name), let url = pane.location.fileURL(for: row) {
             pane.openArchive(row, at: url)
         } else if photoLocation || archiveLocation || isShare || isSFTP || isWebDAV || pane.location.fileURL(for: row) != nil {
-            // The viewer swipes through the files of this list in the order shown.
             recents.note(row.name, in: pane)
-            let files = pane.shown.filter { !$0.isFolder }
-            let outcome = ViewerOutcome()
-            viewerOutcome = outcome
-            present(ViewerRequest(items: files, start: files.firstIndex { $0.id == row.id } ?? 0, source: pane.location, outcome: outcome))
+            view(row)
         } else {
             // Files that can't be previewed here are selected instead.
             pane.selecting = true
             toggle(row.id)
+        }
+    }
+    private func view(_ row: Entry) {
+        pane.view(row) { files in
+            let outcome = ViewerOutcome()
+            viewerOutcome = outcome
+            present(ViewerRequest(items: files.items, start: files.start, source: files.source, outcome: outcome))
         }
     }
 
@@ -3399,12 +3400,11 @@ struct PaneView: View {
     private func share(_ row: Entry) { share([row]) }
     private func share(_ rows: [Entry]) {
         guard !rows.isEmpty, downloading == nil else { return }
-        pane.withPassword(for: rows) { shareNow(rows) }
+        pane.take(rows) { shareNow($0) }
     }
-    private func shareNow(_ rows: [Entry]) {
+    private func shareNow(_ taken: Shelf) {
+        let rows = taken.items
         guard !rows.isEmpty, downloading == nil else { return }
-        let location = pane.location
-        let homes = pane.found == nil ? [:] : pane.homes
         downloading = rows[0].id
         Task {
             defer { downloading = nil }
@@ -3413,7 +3413,7 @@ struct PaneView: View {
             do {
                 for item in rows {
                     downloading = item.id
-                    let (url, temporary) = try await Transfer.localFile(item, from: homes[item.id] ?? location)
+                    let (url, temporary) = try await Transfer.localFile(item, from: taken.homes[item.id] ?? taken.from)
                     if let temporary {
                         Files.protectWorkspace(temporary)
                         temporaries.append(temporary)

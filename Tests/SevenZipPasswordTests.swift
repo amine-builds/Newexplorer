@@ -289,6 +289,76 @@ final class SevenZipPasswordTests: XCTestCase {
         XCTAssertEqual(bench.messages, [])
     }
 
+    /// A tap on a file, "Copy" and "Share" are about what the list showed at the tap. While the password is tried, a search and the
+    /// ticks can change it: then another file would open or be shared, and an empty list would end the app.
+    @MainActor func testTheListOfTheTapCounts() async throws {
+        let bench = try await Bench(), pane = bench.pane
+        defer { bench.close() }
+        /// Opens the archive, taps, and enters the password. Something changes before it goes on.
+        func tap(_ name: String, _ tap: () throws -> Void, meanwhile change: @escaping @MainActor () -> Void) async throws {
+            pane.deepSearch = false
+            pane.query = ""
+            if pane.location.isArchive { await pane.goBack() }
+            _ = try await bench.open("files.7z")
+            try tap()
+            let question = try await bench.question(name)
+            var changed = false
+            pane.answer(question, with: "fox") {
+                if !changed { changed = true; change() }
+            }
+            try await Self.until(name + ": it goes on") { changed && pane.waitingRow == nil }
+        }
+        func names(_ rows: [Entry]?) -> [String]? { rows?.map(\.name) }
+
+        var opened: ViewerFiles?
+        try await tap("a file", { pane.view(try bench.row("picture.png")) { opened = $0 } }, meanwhile: { pane.query = "no name has this" })
+        XCTAssertEqual(names(pane.listed), [], "the search has no result")
+        XCTAssertEqual(names(opened?.items), ["letter.txt", "picture.png"])
+        XCTAssertEqual(opened?.start, 1)
+        // A row that isn't in the list opens alone, never another file.
+        let picture = try bench.row("picture.png")
+        XCTAssertEqual(names(pane.viewerFiles(for: picture).items), ["picture.png"])
+        pane.query = "letter"
+        XCTAssertEqual(names(pane.viewerFiles(for: picture).items), ["picture.png"])
+
+        var taken: Shelf?
+        try await tap("Copy", {
+            pane.selecting = true
+            pane.marked = [try bench.row("letter.txt").id]
+            pane.take(pane.selectedListedRows) { taken = $0 }
+        }, meanwhile: { pane.marked = [picture.id] })
+        XCTAssertEqual(names(taken?.items), ["letter.txt"])
+        pane.selecting = false
+
+        // A result of a search in the subfolders, and the search ends.
+        func search() async throws -> Entry {
+            pane.deepSearch = true
+            pane.query = "not"
+            try await Self.until("the search has ended") { !pane.searching && pane.found != nil }
+            XCTAssertEqual(names(pane.listed), ["note.txt", "nothing.txt"])
+            return try XCTUnwrap(pane.listed.first)
+        }
+        for name in ["a result", "Share of a result"] {
+            pane.query = ""
+            if pane.location.isArchive { await pane.goBack() }
+            _ = try await bench.open("files.7z")
+            let note = try await search()
+            opened = nil
+            taken = nil
+            if name == "a result" { pane.view(note) { opened = $0 } } else { pane.take([note]) { taken = $0 } }
+            let question = try await bench.question(name)
+            pane.answer(question, with: "fox") { pane.query = "" }
+            try await Self.until(name + ": it goes on") { opened != nil || taken != nil }
+            XCTAssertNil(pane.found, "the search has ended")
+            let source = try XCTUnwrap(opened?.source ?? taken.map { $0.homes[note.id] ?? $0.from })
+            XCTAssertEqual(names(opened?.items ?? taken?.items), opened == nil ? ["note.txt"] : ["note.txt", "nothing.txt"], name)
+            let file = try await Transfer.localFile(note, from: source)
+            defer { if let temporary = file.temporary { try? Files.fm.removeItem(at: temporary) } }
+            XCTAssertEqual(try String(contentsOf: file.url, encoding: .utf8), Self.note, name)
+        }
+        XCTAssertEqual(bench.messages, [])
+    }
+
     /// What is copied and shared has the right bytes. With Cancel or a wrong password no copy starts, and nothing is left behind.
     @MainActor func testCopyAndShareOfLockedFiles() async throws {
         let bench = try await Bench(), pane = bench.pane
