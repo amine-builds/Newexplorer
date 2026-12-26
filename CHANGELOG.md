@@ -4,11 +4,11 @@
 
 ## Version history
 
-Builds 72–81 are development snapshots. The published prerelease is [2.0.71](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71). Use matching iPhone and Windows builds for paired features.
+The published version is [2.0.81](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.81). Builds 72–80 were development snapshots after [2.0.71](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71), and their changes are in 2.0.81. Use matching iPhone and Windows versions for paired features.
 
 ### 2.0.81 (build 81)
 
-Development build. In the Windows Companion only **Pair over Wi-Fi** in Settings has changed: it also shows the pairing token and the certificate, and it follows **Share over Wi-Fi** at once.
+Published in December 2026, with everything from builds 72–80. Since build 80 only **Pair over Wi-Fi** in Settings has changed in the Windows Companion: it also shows the pairing token and the certificate, and it follows **Share over Wi-Fi** at once.
 
 - **7z files with a password** open like every other archive. If the file names are locked, the question comes over the folder, and after Cancel you are where you were. If only the files are locked, the list opens, and the first tap, **Copy**, **Send**, **Share** or **Compare with** asks. One right password is enough for the whole archive while it is open, and a wrong one starts nothing. It also works for a 7z that another app hands over. The password stays in memory and is never saved.
 - The questions for an archive's password no longer offer your saved passwords. iOS's bubble with them could lie over **Open**.

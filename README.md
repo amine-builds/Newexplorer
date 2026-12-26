@@ -6,11 +6,11 @@
 
 ## Version history
 
-**2.0.71** is the published prerelease. Builds **72–81** are development snapshots. Use the same build on both devices when testing. The downloads below contain 2.0.71.
+**2.0.81** is the published version, and the downloads below contain it. Builds **72–80** were development snapshots after 2.0.71, and everything in them is in 2.0.81. Use the same version on both devices.
 
 | Version | What changed |
 | --- | --- |
-| [2.0.81](CHANGELOG.md#2081-build-81) | Open 7z files with a password, also when only the files in them are locked, and copy, send or share from them. A tap on another server no longer takes a password along. Open large folders much faster, and read every word on iOS 27. Development build. |
+| [2.0.81](CHANGELOG.md#2081-build-81) | Open 7z files with a password, also when only the files in them are locked, and copy, send or share from them. A tap on another server no longer takes a password along. Open large folders much faster, and read every word on iOS 27. |
 | [2.0.80](CHANGELOG.md#2080-build-80) | Open the right window from the Windows tray, keep one Companion window and sort the iPhone's files there. Send one report of both apps to a PC folder. Find the best setting faster on slow links, and show the files at once when switching to two panes on iPhone. Development build. |
 | [2.0.79](CHANGELOG.md#2079-build-79) | Pause, resume and cancel Save to PC, also from the iPhone, and return a save to the cable. Check every saved file before it gets its name. Cancel duplicate searches safely, run speed tests on Windows again and open Settings, Testing and Logs as pages. Development build. |
 | [2.0.78](CHANGELOG.md#2078-build-78) | Recover browsing over Wi-Fi and in both USB directions after sleep. Verify access before showing Connected and restore the same authorized folder or album. Local candidate. |
@@ -26,14 +26,14 @@
 
 ## Downloads
 
-**[Version 2.0.71 · Prerelease · December 2026](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71)**
+**[Version 2.0.81 · December 2026](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.81)**
 
 | Application | Version | Download | Requirements |
 | --- | --- | --- | --- |
-| NewExplorer for iPhone | 2.0.71 | [**↓ Unsigned IPA**](https://github.com/amine-builds/Newexplorer/releases/download/v2.0.71/NewExplorer-v2.0.71-unsigned.ipa) | iOS 18+ and [signing](#signing-and-the-bundle-id) |
-| NewExplorer Companion for Windows | 2.0.71 | [**↓ Windows setup EXE**](https://github.com/amine-builds/Newexplorer/releases/download/v2.0.71/NewExplorer-Companion-v2.0.71-Setup.exe) | x64-compatible Windows 10 version 1809 or later |
+| NewExplorer for iPhone | 2.0.81 | [**↓ Unsigned IPA**](https://github.com/amine-builds/Newexplorer/releases/download/v2.0.81/NewExplorer-v2.0.81-unsigned.ipa) | iOS 18+ and [signing](#signing-and-the-bundle-id) |
+| NewExplorer Companion for Windows | 2.0.81 | [**↓ Windows setup EXE**](https://github.com/amine-builds/Newexplorer/releases/download/v2.0.81/NewExplorer-Companion-v2.0.81-Setup.exe) | x64-compatible Windows 10 version 1809 or later |
 
-[SHA-256 checksums](https://github.com/amine-builds/Newexplorer/releases/download/v2.0.71/SHA256SUMS.txt) · [All releases](https://github.com/amine-builds/Newexplorer/releases)
+[SHA-256 checksums](https://github.com/amine-builds/Newexplorer/releases/download/v2.0.81/SHA256SUMS.txt) · [All releases](https://github.com/amine-builds/Newexplorer/releases)
 
 > **Before signing the IPA** — Keep the same bundle ID for updates and make sure your profile covers it. The app may open and show its own files even when some Files selections fail. [Check signing and folder access](#signing-and-the-bundle-id).
 
@@ -59,9 +59,9 @@
 
 #### iPhone
 
-| Type | Formats | What to expect in 2.0.71 |
+| Type | Formats | What to expect |
 | --- | --- | --- |
-| [Archives](#archives) | ZIP, 7Z, RAR, TAR, TGZ, TAR.GZ, ISO | Browse read-only and extract. Create ZIP. Password extraction for ZIP and 7Z. No encrypted or multipart RAR, and no RAR creation. |
+| [Archives](#archives) | ZIP, 7Z, RAR, TAR, TGZ, TAR.GZ, ISO | Browse read-only and extract. Create ZIP. A 7Z with a password opens after you enter it. A ZIP with a password can only be extracted as a whole. No encrypted or multipart RAR, and no RAR creation. |
 | [3D models](#3d-models) | STL, OBJ, 3MF, STEP/STP, IGES/IGS | 500 MB input limit for STL, OBJ and 3MF. 200 MB for STEP and IGES. Large models may need coarser meshes. Keep OBJ materials and textures alongside the file. IGES colors are ignored. |
 | OpenSCAD | SCAD | Preview, edit parameters and export STL, STEP or STP. The source limit is 10 MiB. Some OpenSCAD features are unsupported. |
 | [Drawings](#dxf-drawings) | Text and binary DXF | 2D and 3D views. No DWG, DXF 3D solids or multileaders. In 3D, only the first 2,000 fills and 1,000 text items are shown. |
@@ -86,7 +86,7 @@ NewExplorer also checks the file type reported by iOS. A recognized extension al
 
 #### Windows Companion
 
-| Type | Formats | What to expect in 2.0.71 |
+| Type | Formats | What to expect |
 | --- | --- | --- |
 | Local files | Any | Two panes or tabs, list or grid (2 to 8 tiles per row), Sort by, search with **Text in pictures**, copy, move, rename, hashes, **Compare with** and **Find duplicate files**. Normal or Compact layout. |
 | Viewer | Pictures, video, music, PDF, Markdown, text and code | Opens inside the app. Pictures zoom and pan, ← → go to the next file, Ctrl+F finds words in text. Office files and others open with **Open with Windows**. |
@@ -304,7 +304,7 @@ What you can do in each:
 - Tap ✓ at the top of a pane to show the selection circles, tick items, then tap **Copy** or **Cut**. In the other pane, tap **Paste here**. Tap ✓ again to hide the circles and clear the ticks. The ⋯ menu also has **Select visible items** and **Clear selection**.
 - **Cut** moves the items. Inside one storage area, it only renames: for example inside On My iPhone, or inside one shared folder on a PC, even when the two panes opened that share separately. Elsewhere it copies and then deletes the original. Photos, archives and selected files can only be copied.
 - A folder can't be moved into itself or one of its own folders, and can't be replaced by an item that's inside it.
-- A temporary name such as `.NX-` can appear while a copy is in progress. Keep the original until the destination is verified. From Build 74, review any `Recovered-` items after an interruption.
+- A temporary name such as `.NX-` can appear while a copy is in progress. Keep the original until the destination is verified. Review any `Recovered-` items after an interruption.
 - When a name is taken, choose **Replace**, **Keep both**, **Skip** or **Stop** where available. If a conflict changes during a transfer, refresh and check both files before retrying.
 - If a paste fails, or you cancel or stop it, the clipboard keeps only the items that weren't finished, and **Paste here** carries on from there.
 - Keep NewExplorer open for long transfers. iOS may suspend work in the background. On supported versions you can stop an active transfer from the system progress display.
@@ -322,13 +322,15 @@ What you can do in each:
 
 ### Connect an iPhone and a PC
 
-**For the published 2.0.71 pair**, open Companion on Windows and choose the folder to share. On iPhone, choose **Add a PC** and scan the QR code shown by Companion. In this version, adding a PC by QR code grants trust automatically. Scan only a computer you control. Open **PC Connection** to review the trust switch beside its name.
+1. **On the PC**, open Companion, switch **Share over Wi-Fi** on under **Home** and choose the shared folder in **Settings**. The QR code is there too, under **Pair over Wi-Fi**.
+2. **On the iPhone**, choose **Add a PC** and scan the code. Without the camera, type the address and the pairing token that stand beside it. When the iPhone asks about the certificate, compare it with the one on the PC. Add only a computer you control.
+3. **Trust it on both sides.** Adding a PC doesn't trust it yet. Open **PC Connection**, choose **Trust this PC** and compare the six digits on both screens. Choose **Approve** on the PC only if they match.
 
 - **Wi-Fi** — Companion uses HTTPS with certificate pinning. If an existing connection reports a certificate change, verify the PC before pairing it again. Connect both devices to the same trusted local network. Allow local network access on iPhone. Keep the app open.
 - **USB** — Use a data cable and the Apple device driver supplied by Apple Devices or iTunes on Windows. Unlock the phone and complete any iOS trust prompt. Open **PC Connection**. For a wired transfer check that USB is the active route.
 - **On the PC** — **This PC** works without a phone. Use **iPhone Files** or **Photos** for paired browsing. The iPhone sees the folder shared by Companion.
 
-**For paired Build 76**, choose **Trust this PC** on the iPhone, compare the six digits on both screens and approve on the PC only if they match. Use the short device ID to distinguish identical names. Confirm trust again if an older pairing requires it. **Disconnect** keeps the pairing. **Revoke trust** removes that device’s grant. Check any warning about a change that could not be saved.
+Use the short device ID to distinguish identical names. Confirm trust again if an older pairing requires it. **Disconnect** keeps the pairing. **Revoke trust** removes that device’s grant. Check any warning about a change that could not be saved.
 
 ### Windows files and updates
 
@@ -336,18 +338,18 @@ In **This PC**, choose **Two panes** or **Tabs** and use the address bar to open
 
 For a full Windows update, run the matching installer over the installed version. If **PC Connection** offers **Update PC Companion** over USB, check the version on both screens and approve the Windows administrator prompt on the PC.
 
-### Transfer testing in Build 76
+### Transfer testing
 
 1. Open **Settings → Testing** in the app starting the copy. Check the device, route, direction and single-file or batch workload. Review recent copies or share a diagnostic report after checking it for personal information. On the iPhone both are under **Settings → Logs**.
 2. Run a benchmark with temporary files. **Auto optimize** compares available piece sizes and connection counts against the current profile. If there is no clear improvement, keep the current settings.
 3. Review the proposed setting and choose **Apply** to turn on Advanced and save it for future copies. Each app controls the transfers it starts. Available settings depend on the transfer method and peer capabilities. **Save to PC** uses a fixed stream.
-4. **Advanced** lets you choose supported values manually. **Adaptive** changes piece size between files in a batch. Switching Advanced off returns to Build 75 behavior and keeps saved choices. **Restore Build 75 defaults** clears them.
+4. **Advanced** lets you choose supported values manually. **Adaptive** changes piece size between files in a batch. Switching Advanced off returns to the default settings and keeps saved choices. **Restore Build 75 defaults** clears them.
 
 These results measure file transfers, including storage and verification. A result on one route or device does not predict performance on another.
 
 ### WebDAV servers
 
-Use **WebDAV server** for third-party servers. Check the address, credentials and certificate before connecting. Standard WebDAV servers have their own capabilities. In Build 76, access to the PC share from other WebDAV apps using a shared password is disabled by default. Enabling it creates a separate access path that remains independent of individual iPhone grants.
+Use **WebDAV server** for third-party servers. Check the address, credentials and certificate before connecting. Standard WebDAV servers have their own capabilities. Access to the PC share from other WebDAV apps with a shared password is off by default (**Allow other WebDAV apps** in Companion). Enabling it creates a separate access path that remains independent of individual iPhone grants.
 
 ### Archives
 
@@ -422,6 +424,8 @@ See [file formats by platform](#supported-files-and-limits) and [why only some f
 - Check the location and selection before deleting. Some iPhone operations cannot be undone. On Windows, This PC uses the Recycle Bin for supported deletions.
 - iOS gives each app folder in On My iPhone and iCloud Drive as its own grant, so add each one once.
 - Find devices doesn't find a PC whose firewall blocks file sharing. Type its name or IP address instead.
+- When a saved PC gets a new address on the Wi-Fi, scan its QR code again. The iPhone doesn't find it there by itself.
+- When iOS ends the app while a file from an archive or a server is open, its copy stays in the app's temporary folder until you choose **Clear temporary transfer files** in Settings.
 - Check drag and drop between panes on a physical iPhone before relying on it for large moves.
 - Undo after Delete covers deletes and renames only, not moves.
 - In 3D, lines are thin and solid: dashes and line widths show only in 2D, and a DXF drawing shows only its first 2,000 fills and 1,000 texts. DXF 3D solids, multileaders and DWG files can't be shown, and IGES colors aren't used.
@@ -494,7 +498,7 @@ Notes:
   - empty panes, the Windows connection form and the Photos permission request
   - picking folders and files in Files, and relaunching
   - Photos folders, the viewer (swipe, Info, Send, swipe back from the left edge), Cut, long-press Info and archives
-- The workflow allows warnings for three timing-sensitive tests covering folder reopening, Photos and queued actions. The single-file picker has a separate expected failure. See the [workflow](.github/workflows/simulator.yml) for the precise criteria.
+- Three UI tests only warn when they fail, because they depend on Apple's Files picker or on the speed of GitHub's Mac: Photos folders with Send, the folder picker with reopening, and the single-file picker. Every other failed or skipped test stops the build. See the [workflow](.github/workflows/simulator.yml) for the precise criteria.
 
 ## License and contributions
 

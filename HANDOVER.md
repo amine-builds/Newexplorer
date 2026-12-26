@@ -1,10 +1,10 @@
 # NewExplorer engineering handover
 
-Updated 26 December 2026. Read [project rules](AGENTS.md) and [verification steps](CONTRIBUTING.md) before editing. See [version history](CHANGELOG.md) for user-visible changes.
+Updated 27 December 2026. Read [project rules](AGENTS.md) and [verification steps](CONTRIBUTING.md) before editing. See [version history](CHANGELOG.md) for user-visible changes.
 
-## Build 81 development build
+## Build 81, published as 2.0.81
 
-Branch `dev/build81-app2`, on top of Build 80 with the maintainer's authority for that branch only. It is made with Xcode 27.2 for iOS 18.0 and later. The tests run on an iPhone 17 Pro with iOS 27.2, and with `[older ios]` in the message of a push also on iOS 26.5 and iOS 18.6. In the Windows Companion only **Pair over Wi-Fi** in Settings has changed since Build 80. Read the result of the last complete run before using its files.
+Merged into `main` from `dev/build81-app2`, which began on top of Build 80. The published files come from run 370, see [current evidence](#current-evidence). It is made with Xcode 27.2 for iOS 18.0 and later. The tests run on an iPhone 17 Pro with iOS 27.2, and with `[older ios]` in the message of a push also on iOS 26.5 and iOS 18.6. In the Windows Companion only **Pair over Wi-Fi** in Settings has changed since Build 80.
 
 | Area | Where | What to know before changing it |
 | --- | --- | --- |
@@ -69,7 +69,7 @@ Known limits: a Cancel pressed while the connection is down arrives when it is b
 
 ## Build 77 local review
 
-The 2.0.77 candidate starts at the unmerged [Build 76 documentation tip](https://github.com/amine-builds/Newexplorer/commit/2e44d28eb3338482533a64c3f0409236715548bd). The automation and published downloads below still refer to earlier builds. No Build 77 binaries or CI results are implied.
+The 2.0.77 candidate starts at the unmerged [Build 76 documentation tip](https://github.com/amine-builds/Newexplorer/commit/2e44d28eb3338482533a64c3f0409236715548bd). No Build 77 binaries or CI results are implied.
 
 Review the full delta for selection and navigation races, local identity checks at publication and undo, session changes during a preview, and transfer status after interrupted responses. The Windows control reproduced connection resets. Instrumented failures included complete HTTP messages followed by resets. Recheck both denied writes and bodyless reads under parallel load. Verify grant readiness and cold launch with pane B on a signed device.
 
@@ -79,10 +79,11 @@ Use disposable data for sleep, cancellation, revocation, a changed destination a
 
 | State | Reference | Meaning |
 | --- | --- | --- |
-| Published prerelease | [v2.0.71](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71) | Public IPA, Windows installer and checksums. |
-| Development | [Build 76 source](https://github.com/amine-builds/Newexplorer/tree/build76) · [changes since 71](https://github.com/amine-builds/Newexplorer/compare/v2.0.71...build76) | Paired iPhone and Windows 2.0.76. Includes builds 72–75. Unmerged at this checkpoint. |
-| Automation | [Run 50340711996](https://github.com/amine-builds/Newexplorer/actions/runs/50340711996) at `f4899e3276557c7ae28465a0aa8730fff75ed8c5` | All three jobs passed. The single-file system picker test still has an expected failure. |
-| Physical verification | Pending for this pair | No claim of device stability or transfer speed. Retest before recommending release. |
+| Published | [v2.0.81](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.81) | IPA, Windows installer and checksums. **Release assets** checks that the tag has the same files as the run, apart from documents. Before it: [v2.0.71](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71). |
+| Files and Companion | [Run 370](https://github.com/amine-builds/Newexplorer/actions/runs/52014142841) at `58c085bf227ec5e908bd95d4596182e9058e3470` | Green. The app, the installer, 343 Companion tests and the one app test that was red in run 369. |
+| Complete app tests | [Run 369](https://github.com/amine-builds/Newexplorer/actions/runs/51994424785) at `4aa6ad34bfccd37998078f7800590ae4ab61c9d0`, with the same app code | 734 tests on iOS 27.2, 731 passed. Two of the red ones use Apple's file picker and only warn. The third had a mistake in its own drag, was repaired and passed in run 370. |
+| iOS 18.6 and 26.5 | [Run 368](https://github.com/amine-builds/Newexplorer/actions/runs/51976432318) at `5774b6b9198461fe3f2248bc8b88b6f6417fc28d`, before the last small changes to **Add a PC** and the Companion's settings | On each, 688 code tests and 6 with a finger passed. 14 were skipped: 11 need GitHub's test servers, 3 need iOS 27. |
+| On an iPhone | iPhone 17 Pro Max, iOS 27.2.1 | 690 code tests passed at `b8f7005`, and all 28 tests with a finger at `4cfba7b`. Later repairs were tried one by one. With Companion 2.0.80 on a Windows PC, 2 GB and 200 small files each way over the cable arrived identical. The published files themselves haven't been tried on devices yet. |
 
 Use the run SHA when comparing binaries. Later documentation changes do not create new binaries. The [previous detailed engineering log](https://github.com/amine-builds/Newexplorer/blob/build76/HANDOVER.md) is preserved at the original Build 76 snapshot. Its task status and proposed work are historical.
 
