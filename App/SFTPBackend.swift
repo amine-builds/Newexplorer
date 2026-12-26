@@ -34,6 +34,15 @@ struct SavedSFTPServer: Codable, Hashable, Identifiable {
 enum SFTPAuth: Sendable {
     case password(String)
     case privateKey(pem: String, passphrase: String?)
+
+    var kind: SFTPAuthKind { if case .password = self { return .password } else { return .privateKey } }
+    var secret: String {
+        switch self {
+        case let .password(password): return password
+        case let .privateKey(pem, _): return pem
+        }
+    }
+    var passphrase: String? { if case let .privateKey(_, passphrase) = self { return passphrase } else { return nil } }
 }
 
 struct SFTPHostKeyChallenge: Error, Equatable {
@@ -150,10 +159,12 @@ final class SavedSFTPServers: ObservableObject {
     nonisolated static let storeKey = "savedSFTPServers.v1"
 
     private let defaults: UserDefaults
+    private let secrets: any SecretStore
     @Published private(set) var all: [SavedSFTPServer] = []
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, secrets: any SecretStore = KeychainStore.sftp) {
         self.defaults = defaults
+        self.secrets = secrets
         if let data = defaults.data(forKey: Self.storeKey),
            let list = try? JSONDecoder().decode([SavedSFTPServer].self, from: data) {
             var seen = Set<String>()
@@ -163,11 +174,11 @@ final class SavedSFTPServers: ObservableObject {
 
     @discardableResult
     func remember(_ server: SavedSFTPServer, secret: String, passphrase: String? = nil) -> Bool {
-        let stored = KeychainStore.sftp.set(secret, account: server.id + ".secret")
+        let stored = secrets.set(secret, account: server.id + ".secret")
         if let passphrase, !passphrase.isEmpty {
-            _ = KeychainStore.sftp.set(passphrase, account: server.id + ".passphrase")
+            _ = secrets.set(passphrase, account: server.id + ".passphrase")
         } else {
-            KeychainStore.sftp.remove(account: server.id + ".passphrase")
+            secrets.remove(account: server.id + ".passphrase")
         }
         all.removeAll { $0.id == server.id }
         all.append(server)
@@ -177,19 +188,27 @@ final class SavedSFTPServers: ObservableObject {
     }
 
     func auth(for server: SavedSFTPServer) -> SFTPAuth? {
-        guard let secret = KeychainStore.sftp.get(account: server.id + ".secret") else { return nil }
+        guard let secret = secrets.get(account: server.id + ".secret") else { return nil }
         switch server.authKind {
         case .password:
             return .password(secret)
         case .privateKey:
-            return .privateKey(pem: secret, passphrase: KeychainStore.sftp.get(account: server.id + ".passphrase"))
+            return .privateKey(pem: secret, passphrase: secrets.get(account: server.id + ".passphrase"))
         }
     }
 
     func forget(_ server: SavedSFTPServer) {
-        KeychainStore.sftp.remove(account: server.id + ".secret")
-        KeychainStore.sftp.remove(account: server.id + ".passphrase")
+        secrets.remove(account: server.id + ".secret")
+        secrets.remove(account: server.id + ".passphrase")
         all.removeAll { $0.id == server.id }
+        persist()
+    }
+
+    /// The person trusts the server's new key. Its saved password or private key stays as it is.
+    func setHostKey(_ openSSHPublicKey: String, of server: SavedSFTPServer) {
+        guard let index = all.firstIndex(where: { $0.id == server.id }) else { return }
+        all[index].hostPublicKey = openSSHPublicKey
+        all[index].fingerprint = SFTPKeyTools.fingerprint(for: openSSHPublicKey)
         persist()
     }
 
@@ -598,6 +617,86 @@ final class SFTPSession: @unchecked Sendable {
     }
 }
 
+/// One try to connect to an SFTP server, with everything it needs.
+struct SFTPAttempt: Sendable {
+    let host: String
+    let port: Int
+    let user: String
+    let auth: SFTPAuth
+    var pinnedKey: String?
+    /// "Remember this server" of the form.
+    var remembering = false
+    /// The saved server that was tapped. It is on the list already.
+    var savedServer: SavedSFTPServer?
+}
+
+/// Build 81: connects for the page "SFTP server". A question about a server's key belongs to the try that was refused, so
+/// "Trust" repeats exactly this try with the new key, whatever the form holds by then.
+@MainActor
+final class SFTPConnector: ObservableObject {
+    struct Question {
+        let key: SFTPHostKeyChallenge
+        let attempt: SFTPAttempt
+    }
+    @Published private(set) var busy = false
+    @Published var error: String?
+    @Published var question: Question?
+    let saved: SavedSFTPServers
+    private var task: Task<Void, Never>?
+
+    init(saved: SavedSFTPServers = .shared) { self.saved = saved }
+
+    /// A tap on a saved server connects with its own values. False when its password or key isn't on this iPhone any more.
+    func open(_ server: SavedSFTPServer, connected: @escaping @MainActor (SFTPSession) -> Void) -> Bool {
+        guard let auth = saved.auth(for: server) else { return false }
+        connect(SFTPAttempt(host: server.host, port: server.port, user: server.user, auth: auth,
+                            pinnedKey: server.hostPublicKey, savedServer: server), connected: connected)
+        return true
+    }
+
+    /// "Trust & Connect" and "Replace & Trust Key".
+    func trust(_ question: Question, connected: @escaping @MainActor (SFTPSession) -> Void) {
+        self.question = nil
+        var attempt = question.attempt
+        attempt.pinnedKey = question.key.openSSHPublicKey
+        connect(attempt, connected: connected)
+    }
+
+    func cancel() { task?.cancel() }
+
+    func connect(_ attempt: SFTPAttempt, connected: @escaping @MainActor (SFTPSession) -> Void) {
+        busy = true
+        error = nil
+        task = Task {
+            defer { busy = false }
+            do {
+                let session = try await SFTPSession.connect(host: attempt.host, port: attempt.port, user: attempt.user,
+                                                            auth: attempt.auth, pinnedHostKey: attempt.pinnedKey)
+                guard !Task.isCancelled else {
+                    await session.disconnect()
+                    return
+                }
+                if let key = attempt.pinnedKey, !key.isEmpty {
+                    if let server = attempt.savedServer {
+                        if key != server.hostPublicKey { saved.setHostKey(key, of: server) }
+                    } else if attempt.remembering {
+                        let record = SavedSFTPServer(
+                            host: attempt.host, port: attempt.port, user: attempt.user, authKind: attempt.auth.kind,
+                            hostPublicKey: key, fingerprint: SFTPKeyTools.fingerprint(for: key)
+                        )
+                        saved.remember(record, secret: attempt.auth.secret, passphrase: attempt.auth.passphrase)
+                    }
+                }
+                connected(session)
+            } catch let key as SFTPHostKeyChallenge {
+                question = Question(key: key, attempt: attempt)
+            } catch {
+                if !Task.isCancelled { self.error = error.localizedDescription }
+            }
+        }
+    }
+}
+
 struct SFTPConnectionSheet: View {
     /// A fingerprint is there to be compared: in portrait one line cut its end off.
     private static let fingerprintLines: Int = {
@@ -605,7 +704,8 @@ struct SFTPConnectionSheet: View {
         return 1
     }()
     @Environment(\.dismiss) private var dismiss
-    @ObservedObject private var saved = SavedSFTPServers.shared
+    @ObservedObject private var saved: SavedSFTPServers
+    @StateObject private var connector: SFTPConnector
     @State private var host: String
     @State private var port: String
     @State private var user: String
@@ -615,14 +715,14 @@ struct SFTPConnectionSheet: View {
     @State private var passphrase = ""
     @State private var hostPublicKey: String
     @State private var remember = true
-    @State private var busy = false
-    @State private var error: String?
-    @State private var challenge: SFTPHostKeyChallenge?
     @State private var pickingKeyFile = false
-    @State private var attempt: Task<Void, Never>?
     let connected: (SFTPSession) -> Void
+    private var busy: Bool { connector.busy }
 
-    init(prefill: SavedSFTPServer? = nil, connected: @escaping (SFTPSession) -> Void) {
+    init(prefill: SavedSFTPServer? = nil, connector: SFTPConnector? = nil, connected: @escaping (SFTPSession) -> Void) {
+        let connector = connector ?? SFTPConnector()
+        _connector = StateObject(wrappedValue: connector)
+        _saved = ObservedObject(wrappedValue: connector.saved)
         _host = State(initialValue: prefill?.host ?? "")
         _port = State(initialValue: String(prefill?.port ?? 22))
         _user = State(initialValue: prefill?.user ?? "")
@@ -691,10 +791,10 @@ struct SFTPConnectionSheet: View {
                     Text("Leave blank to verify the server’s SHA-256 fingerprint on first connection before credentials are sent.")
                 }
 
-                if let error { Text(error).foregroundStyle(Seaglass.red).font(.callout) }
+                if let error = connector.error { Text(error).foregroundStyle(Seaglass.red).font(.callout) }
 
                 Button {
-                    startConnect(pinnedKey: hostPublicKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : hostPublicKey)
+                    startConnect()
                 } label: {
                     if busy { ProgressView() } else { Text("Connect") }
                 }
@@ -707,7 +807,7 @@ struct SFTPConnectionSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { attempt?.cancel(); dismiss() }
+                    Button("Cancel") { connector.cancel(); dismiss() }
                 }
             }
             .fileImporter(isPresented: $pickingKeyFile, allowedContentTypes: [.item]) { result in
@@ -721,26 +821,19 @@ struct SFTPConnectionSheet: View {
             }
             .accentOnEveryPage()
             .alert(
-                challenge?.isMismatch == true ? "Host Key Changed!" : "Verify Server Fingerprint",
-                isPresented: Binding(get: { challenge != nil }, set: { if !$0 { challenge = nil } }),
-                presenting: challenge
-            ) { info in
-                if info.isMismatch {
-                    Button("Cancel", role: .cancel) { challenge = nil }
-                    Button("Replace & Trust Key", role: .destructive) {
-                        hostPublicKey = info.openSSHPublicKey
-                        challenge = nil
-                        startConnect(pinnedKey: info.openSSHPublicKey)
-                    }
+                connector.question?.key.isMismatch == true ? "Host Key Changed!" : "Verify Server Fingerprint",
+                isPresented: Binding(get: { connector.question != nil }, set: { if !$0 { connector.question = nil } }),
+                presenting: connector.question
+            ) { question in
+                if question.key.isMismatch {
+                    Button("Cancel", role: .cancel) { connector.question = nil }
+                    Button("Replace & Trust Key", role: .destructive) { trust(question) }
                 } else {
-                    Button("Trust & Connect") {
-                        hostPublicKey = info.openSSHPublicKey
-                        challenge = nil
-                        startConnect(pinnedKey: info.openSSHPublicKey)
-                    }
-                    Button("Cancel", role: .cancel) { challenge = nil }
+                    Button("Trust & Connect") { trust(question) }
+                    Button("Cancel", role: .cancel) { connector.question = nil }
                 }
-            } message: { info in
+            } message: { question in
+                let info = question.key
                 if info.isMismatch {
                     Text("WARNING: The host key for \(info.host):\(String(info.port)) does not match the saved key. No credentials were sent.\n\n\(info.algorithm)\n\(info.fingerprint)")
                 } else {
@@ -748,71 +841,51 @@ struct SFTPConnectionSheet: View {
                 }
             }
             .questionWords()
-            .onDisappear { attempt?.cancel() }
+            .onDisappear { connector.cancel() }
         }
+    }
+
+    private func opened(_ session: SFTPSession) {
+        connected(session)
+        dismiss()
     }
 
     private func openSaved(_ item: SavedSFTPServer) {
-        guard let auth = saved.auth(for: item) else {
-            host = item.host
-            port = String(item.port)
-            user = item.user
-            authKind = item.authKind
-            // The password or key of the server before must not go to this one.
-            password = ""
-            privateKey = ""
-            passphrase = ""
-            hostPublicKey = item.hostPublicKey
-            error = "Enter the credentials for \(item.title)."
-            return
-        }
-        connectDirect(host: item.host, port: item.port, user: item.user, auth: auth,
-                      pinnedKey: item.hostPublicKey, remembering: false, authKind: item.authKind,
-                      secret: "", passphrase: nil)
+        guard !connector.open(item, connected: opened) else { return }
+        host = item.host
+        port = String(item.port)
+        user = item.user
+        authKind = item.authKind
+        // The password or key of the server before must not go to this one.
+        password = ""
+        privateKey = ""
+        passphrase = ""
+        hostPublicKey = item.hostPublicKey
+        connector.error = "Enter the credentials for \(item.title)."
     }
 
-    private func startConnect(pinnedKey: String?) {
+    private func trust(_ question: SFTPConnector.Question) {
+        let attempt = question.attempt
+        // The key goes into the form only if the form is where this server was typed, and still holds it.
+        if attempt.savedServer == nil, host.trimmingCharacters(in: .whitespacesAndNewlines) == attempt.host,
+           port.trimmingCharacters(in: .whitespacesAndNewlines) == String(attempt.port) {
+            hostPublicKey = question.key.openSSHPublicKey
+        }
+        connector.trust(question, connected: opened)
+    }
+
+    private func startConnect() {
         let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedUser = user.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let portNum = Int(port.trimmingCharacters(in: .whitespacesAndNewlines)), (1...65535).contains(portNum) else {
-            error = "Enter a port from 1 to 65535."
+            connector.error = "Enter a port from 1 to 65535."
             return
         }
         let auth: SFTPAuth = authKind == .password
             ? .password(password)
             : .privateKey(pem: privateKey, passphrase: passphrase.isEmpty ? nil : passphrase)
-        let secret = authKind == .password ? password : privateKey
-        connectDirect(host: trimmedHost, port: portNum, user: trimmedUser, auth: auth,
-                      pinnedKey: pinnedKey, remembering: remember, authKind: authKind,
-                      secret: secret, passphrase: passphrase.isEmpty ? nil : passphrase)
-    }
-
-    private func connectDirect(host: String, port: Int, user: String, auth: SFTPAuth, pinnedKey: String?,
-                               remembering: Bool, authKind: SFTPAuthKind, secret: String, passphrase: String?) {
-        busy = true
-        error = nil
-        attempt = Task {
-            defer { busy = false }
-            do {
-                let session = try await SFTPSession.connect(host: host, port: port, user: user, auth: auth, pinnedHostKey: pinnedKey)
-                guard !Task.isCancelled else {
-                    await session.disconnect()
-                    return
-                }
-                if remembering, let pinnedKey, !pinnedKey.isEmpty {
-                    let record = SavedSFTPServer(
-                        host: host, port: port, user: user, authKind: authKind,
-                        hostPublicKey: pinnedKey, fingerprint: SFTPKeyTools.fingerprint(for: pinnedKey)
-                    )
-                    saved.remember(record, secret: secret, passphrase: passphrase)
-                }
-                connected(session)
-                dismiss()
-            } catch let hostChallenge as SFTPHostKeyChallenge {
-                challenge = hostChallenge
-            } catch {
-                if !Task.isCancelled { self.error = error.localizedDescription }
-            }
-        }
+        let typedKey = hostPublicKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        connector.connect(SFTPAttempt(host: trimmedHost, port: portNum, user: trimmedUser, auth: auth,
+                                      pinnedKey: typedKey.isEmpty ? nil : hostPublicKey, remembering: remember), connected: opened)
     }
 }

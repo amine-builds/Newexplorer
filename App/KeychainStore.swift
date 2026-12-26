@@ -1,9 +1,16 @@
 import Foundation
 import Security
 
+/// Where a list of saved servers keeps their secrets. The app uses the Keychain, which a test in the simulator doesn't have.
+protocol SecretStore: Sendable {
+    @discardableResult func set(_ secret: String, account: String) -> Bool
+    func get(account: String) -> String?
+    func remove(account: String)
+}
+
 // One place that keeps secrets in the iPhone's Keychain, for this device only and only while it's unlocked.
 // Each kind of server has its own service name; the names are unchanged so saved passwords keep working.
-struct KeychainStore: Sendable {
+struct KeychainStore: SecretStore {
     let service: String
 
     static let windowsShares = KeychainStore(service: "Newexplorer.WindowsShare")
