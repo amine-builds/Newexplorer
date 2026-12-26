@@ -522,12 +522,14 @@ final class LocationChoiceTests: XCTestCase {
                 if identifier.hasPrefix("item-") {
                     if towardsEnd { list.swipeUp() } else { list.swipeDown() }
                 } else {
-                    // A swipe throws the short page of an empty pane to its end, past the row. This moves it by half its height.
-                    let low = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
-                    let high = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3))
-                    // The finger rests before it leaves: otherwise the list glides on by about four rows, now and then past the row.
-                    (towardsEnd ? low : high).press(forDuration: 0.05, thenDragTo: towardsEnd ? high : low,
-                                                    withVelocity: .default, thenHoldForDuration: 0.3)
+                    // A swipe throws the short page of an empty pane to its end, past the row. This drag is short and slow, because in
+                    // the simulator the list glides on after the finger has left, by up to four rows, also when the finger rested.
+                    // If the row doesn't appear after two of them, the list may have gone past it: the third goes back.
+                    let onwards = scrolls == 2 ? !towardsEnd : towardsEnd
+                    let low = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.7))
+                    let high = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
+                    (onwards ? low : high).press(forDuration: 0.05, thenDragTo: onwards ? high : low,
+                                                 withVelocity: 250, thenHoldForDuration: 0)
                 }
                 scrolls += 1
             }
