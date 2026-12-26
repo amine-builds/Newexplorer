@@ -2,7 +2,9 @@ import XCTest
 
 /// Build 81: archives, with a finger. Every test brings its own files along (NX_FILES, App/DebugScreens.swift), so it also runs
 /// on a real iPhone without any preparation.
-final class ArchiveTouchTests: XCTestCase {
+/// The name starts with U because the classes run in the order of the alphabet and this one has to come last. It leaves the app in
+/// tab mode, with a folder open and hidden files shown, and LocationChoiceTests needs the app as it was installed.
+final class UnpackTouchTests: XCTestCase {
     /// App/DebugScreens.swift puts the files there.
     private let fixture = ".nx-made"
     private let app = XCUIApplication()

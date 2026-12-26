@@ -4,7 +4,7 @@ import XCTest
 @testable import Newexplorer
 
 /// Build 81: a 7z with a password. The question comes over the list, and nothing happens before the right password.
-/// UITests/ArchiveTouchTests.swift does it with a finger. The password of every archive here is "fox".
+/// UITests/UnpackTouchTests.swift does it with a finger. The password of every archive here is "fox".
 final class SevenZipPasswordTests: XCTestCase {
     /// The names are locked too. In it: sample.txt.
     private static let lockedNames = "N3q8ryccAARTzkldoAAAAAAAAAAvAAAAAAAAAMzm9TsEqWh5jO+EpvjJvdSqLusuJVytChwyispabVfvHVznVWEWWH8beUyq3hCUKZeQYiwJTSyKBqW4BtF0L/9za9UsIRNE7mncfWDiAU0DIU6C9Ky9XzMbq1iz3oBOInvzpWxlf9b/LiYSao5kNy6PsEnG4z8DKUzE9J/taRC4F2BEAzLVj11OMwqu7/MmCkndXaiK4jyRPQUYNfg2+t37wg7UFwYgAQmAgAAHCwEAASQG8QcBElMPooBbtfv3GvAGik/oDmdS2AxyCgFvkI9XAAA="
