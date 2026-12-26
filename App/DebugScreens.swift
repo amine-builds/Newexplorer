@@ -1,4 +1,5 @@
 #if DEBUG
+import Network
 import SwiftUI
 
 // The pictures of every screen (UITests/ScreenTourTests.swift): this file and its hooks exist only in Debug builds, and
@@ -201,8 +202,32 @@ enum DebugScreens {
                                    isMismatch: kind == "changed")
     }
 
+    /// The servers that the search on this Wi-Fi finds in a test: NX_FOUND = "Name=http://address:port;…". Works without
+    /// NX_SCREEN, so the app keeps its files.
+    nonisolated static let foundInTest: [(name: String, address: String)] = (ProcessInfo.processInfo.environment["NX_FOUND"] ?? "")
+        .split(separator: ";").compactMap { part in
+            let pair = part.split(separator: "=", maxSplits: 1).map(String.init)
+            return pair.count == 2 ? (name: pair[0], address: pair[1]) : nil
+        }
+    /// Every one stands on the page for PCs and on the page for WebDAV servers.
+    static var foundServers: [DiscoveredWebDAVServer]? {
+        guard !foundInTest.isEmpty else { return nil }
+        return [("_newexplorer._tcp", true), ("_webdav._tcp", false)].flatMap { type, isPC in
+            foundInTest.map { server in
+                DiscoveredWebDAVServer(id: type + "|" + server.name, name: server.name, serviceType: type, isCompanion: isPC,
+                                       endpoint: .service(name: server.name, type: type, domain: "local.", interface: nil))
+            }
+        }
+    }
+    nonisolated static func address(of server: DiscoveredWebDAVServer) -> String? {
+        foundInTest.first { $0.name == server.name }?.address
+    }
+
     /// Devices the search on this Wi-Fi would find.
     static var devices: [FoundDevice]? {
+        if !foundInTest.isEmpty {
+            return foundInTest.map { FoundDevice(host: URL(string: $0.address)?.host ?? $0.address, name: $0.name, kind: "File sharing (port 445)") }
+        }
         guard has("devices") else { return nil }
         return [FoundDevice(host: "192.0.2.21", name: "WORKSHOP", kind: "File sharing (port 445)"),
                 FoundDevice(host: "192.0.2.34", name: "Network storage in the cellar", kind: "Mac or NAS (Bonjour)"),

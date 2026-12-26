@@ -875,6 +875,12 @@ final class WebDAVSession: @unchecked Sendable {
             && response.value(forHTTPHeaderField: "X-NewExplorer-Companion") == "1"
     }
 
+    /// The same server, however the two addresses are written.
+    static func isSameAddress(_ one: String, _ other: String) -> Bool {
+        guard let one = try? canonicalBaseURL(one).string, let other = try? canonicalBaseURL(other).string else { return false }
+        return one.caseInsensitiveCompare(other) == .orderedSame
+    }
+
     static func canonicalBaseURL(_ rawInput: String) throws -> (url: URL, string: String) {
         var trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -3077,6 +3083,9 @@ final class WebDAVDiscovery: ObservableObject {
 
     func start() {
         stop()
+        #if DEBUG
+        if let made = DebugScreens.foundServers { found = made; return }
+        #endif
         searching = true
         let services: [(String, Bool)] = [
             ("_newexplorer._tcp", true),
@@ -3139,7 +3148,10 @@ final class WebDAVDiscovery: ObservableObject {
     }
 
     static func resolveURL(for server: DiscoveredWebDAVServer) async -> String? {
-        await withCheckedContinuation { continuation in
+        #if DEBUG
+        if let made = DebugScreens.address(of: server) { return made }
+        #endif
+        return await withCheckedContinuation { continuation in
             let conn = NWConnection(to: server.endpoint, using: .tcp)
             let resolver = OnceResolver(conn: conn, continuation: continuation)
             conn.stateUpdateHandler = { state in
@@ -3294,11 +3306,7 @@ struct WebDAVConnectionSheet: View {
                         ForEach(foundHere) { item in
                             Button {
                                 Task {
-                                    if let resolved = await WebDAVDiscovery.resolveURL(for: item) {
-                                        urlString = resolved
-                                        if displayName.isEmpty { displayName = item.name }
-                                        if item.isCompanion { authKind = .token }
-                                    }
+                                    if let resolved = await WebDAVDiscovery.resolveURL(for: item) { applyFound(item, at: resolved) }
                                 }
                             } label: {
                                 Label(item.name, systemImage: item.isCompanion ? "bolt.horizontal.circle" : "globe")
@@ -3402,6 +3410,27 @@ struct WebDAVConnectionSheet: View {
             case let .token(t): token = t
             case let .basic(_, p): password = p
             }
+        }
+    }
+
+    /// A tap on a server that was found on this Wi-Fi. A password or token in the form that was typed for another address stays
+    /// away from it.
+    private func applyFound(_ item: DiscoveredWebDAVServer, at address: String) {
+        if item.isCompanion { authKind = .token }
+        let typed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty, !WebDAVSession.isSameAddress(typed, address) else {
+            if typed.isEmpty { urlString = address }
+            if displayName.isEmpty { displayName = item.name }
+            return
+        }
+        urlString = address
+        displayName = item.name
+        token = ""
+        password = ""
+        switch authKind {
+        case .none: error = nil
+        case .token: error = "Enter the pairing token of \(item.name), or scan its QR code."
+        case .basic: error = "Enter the password for \(item.name)."
         }
     }
 

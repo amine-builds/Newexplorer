@@ -2,7 +2,7 @@ import XCTest
 
 /// Build 81, after the review: a password stays with its server. On the pages for WebDAV, PCs and SFTP, a tap on a saved server
 /// whose password isn't on the iPhone any more leaves the secret fields empty. The one of the server before must not stay there,
-/// because "Connect" would send it to the wrong server.
+/// because "Connect" would send it to the wrong server. The same goes for a tap on a server that was found on the Wi-Fi.
 ///
 /// The app gets the saved servers when it is opened and only for this test. Nothing is saved, and nothing is sent.
 final class SavedServerTouchTests: XCTestCase {
@@ -76,6 +76,109 @@ final class SavedServerTouchTests: XCTestCase {
         XCTAssertTrue(isEmpty(passphrase, "Key passphrase (optional)"), "and its passphrase too. " + app.debugDescription)
     }
 
+    // MARK: A server that was found on the Wi-Fi
+
+    func testAFoundWebDAVServerGetsNoPasswordOfAnother() {
+        launchWithFoundServers("savedWebDAVServers.v1")
+        openPage("WebDAV server", inOtherConnections: true)
+        type("nx-user\n", into: hint("Username"))
+        let password = app.secureTextFields.firstMatch
+        type("nx-fixture-secret\n", into: password)
+        tapFound("Fixture one")
+        find("http://192.0.2.21:8088", further: .up)
+        find("Fixture one", further: .up)
+        checkStays(password, "Password", "it was typed before an address was there")
+        tapFound("Fixture one")
+        checkStays(password, "Password", "the same address again")
+        tapFound("Fixture two")
+        says("Enter the password for Fixture two.")
+        bring(password, further: .up)
+        XCTAssertTrue(isEmpty(password, "Password"), "the password for the server before is gone. " + app.debugDescription)
+        find("nx-user", further: .up)
+        find("Fixture two", further: .up)
+        find("http://192.0.2.22:8088", further: .up)
+    }
+
+    func testAFoundPCGetsNoTokenOfAnother() {
+        launchWithFoundServers("savedWebDAVServers.v1")
+        openPage("Add a PC", inOtherConnections: false)
+        let token = app.textFields["webdav-token-field"], words = "Companion pairing token (e.g. K7JK-8BAZ-577T)"
+        type("NXFIXTURE\n", into: token)
+        tapFound("Fixture one")
+        find("http://192.0.2.21:8088", further: .up)
+        checkStays(token, words, "it was typed before an address was there")
+        tapFound("Fixture one")
+        checkStays(token, words, "the same address again")
+        tapFound("Fixture two")
+        says("Enter the pairing token of Fixture two, or scan its QR code.")
+        bring(token, further: .up)
+        XCTAssertTrue(isEmpty(token, words), "the token for the PC before is gone. " + app.debugDescription)
+        find("Fixture two", further: .up)
+        find("http://192.0.2.22:8088", further: .up)
+    }
+
+    func testAFoundWindowsShareGetsNoPasswordOfAnother() {
+        launchWithFoundServers("savedShares.v1")
+        openPage("Network share (SMB)", inOtherConnections: true)
+        type("nx-user\n", into: hint("Windows username"))
+        let password = app.secureTextFields.firstMatch
+        type("nx-fixture-secret\n", into: password)
+        let search = app.buttons["find-devices"]
+        bring(search, further: .up)
+        search.tap()
+        tapFound("Fixture one", further: .up)
+        find("192.0.2.21", further: .up)
+        checkStays(password, "Password", "it was typed before an address was there", further: .down)
+        tapFound("Fixture one", further: .up)
+        checkStays(password, "Password", "the same address again", further: .down)
+        tapFound("Fixture two", further: .up)
+        bring(password, further: .down)
+        XCTAssertTrue(isEmpty(password, "Password"), "the password for the device before is gone. " + app.debugDescription)
+        says("Enter the password for Fixture two.")
+        find("nx-user", further: .up)
+        find("192.0.2.22", further: .up)
+    }
+
+    /// Two servers are found on the Wi-Fi, whatever is really there, and none is saved.
+    private func launchWithFoundServers(_ key: String) {
+        app.launchEnvironment["NX_FOUND"] = "Fixture one=http://192.0.2.21:8088;Fixture two=http://192.0.2.22:8088"
+        launch(key, [])
+    }
+
+    private func tapFound(_ name: String, further way: Way = .down) {
+        step("Tap \(name)")
+        let server = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", name)).firstMatch
+        bring(server, further: way)
+        server.tap()
+        pause(0.8)
+    }
+
+    private func checkStays(_ field: XCUIElement, _ hint: String, _ why: String, further way: Way = .up) {
+        bring(field, further: way)
+        XCTAssertFalse(isEmpty(field, hint), why + ". " + app.debugDescription)
+    }
+
+    /// The page's own words near its end.
+    private func says(_ words: String) { bring(app.staticTexts[words], further: .down) }
+
+    /// A field with these words in it.
+    private func find(_ words: String, further way: Way) {
+        bring(app.textFields.matching(NSPredicate(format: "value == %@", words)).firstMatch, further: way)
+    }
+
+    /// A field that is still empty.
+    private func hint(_ words: String) -> XCUIElement {
+        app.textFields.matching(NSPredicate(format: "placeholderValue == %@ OR label == %@", words, words)).firstMatch
+    }
+
+    private enum Way { case up, down }
+
+    /// Moves the page until this can be tapped.
+    private func bring(_ element: XCUIElement, further way: Way) {
+        for _ in 0..<8 where !waitUntil(timeout: 1.5, { element.exists && element.isHittable }) { move(by: way == .up ? 0.25 : -0.2) }
+        XCTAssertTrue(element.exists && element.isHittable, "\(element). " + app.debugDescription)
+    }
+
     // MARK: Steps
 
     /// Opens the app with these saved servers, for this launch only: iOS reads the value of a launch argument before the saved one.
@@ -102,7 +205,8 @@ final class SavedServerTouchTests: XCTestCase {
         place.tap()
         if inOtherConnections { choose("Other connections") }
         choose(name)
-        XCTAssertTrue(app.navigationBars[name == "SFTP / SSH" ? "SFTP server" : name].waitForExistence(timeout: 10), app.debugDescription)
+        let title = ["SFTP / SSH": "SFTP server", "Network share (SMB)": "Windows share"][name] ?? name
+        XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 10), app.debugDescription)
     }
 
     /// A menu that is taller than the screen allows scrolls, so its item may have to come into view first.

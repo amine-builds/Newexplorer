@@ -51,7 +51,7 @@ struct ConnectionView: View {
                         }
                     }.accessibilityIdentifier("find-devices")
                     ForEach(finder.devices) { device in
-                        Button { host = device.host; picked = device } label: {
+                        Button { choose(device) } label: {
                             HStack {
                                 VStack(alignment: .leading) {
                                     Text(device.name ?? device.host)
@@ -115,6 +115,15 @@ struct ConnectionView: View {
             return
         }
         connect(host: item.host, share: item.share, user: item.user, password: stored, remembering: false, name: item.name)
+    }
+    // A tap on a device that was found on this Wi-Fi. A password that was typed for another address stays away from it.
+    private func choose(_ device: FoundDevice) {
+        let typed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        host = device.host
+        picked = device
+        guard !typed.isEmpty, typed.caseInsensitiveCompare(device.host) != .orderedSame else { return }
+        password = ""
+        error = "Enter the password for \(device.name ?? device.host)."
     }
     private func connect() {
         let address = host.trimmingCharacters(in: .whitespacesAndNewlines)

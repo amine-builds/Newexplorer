@@ -33,6 +33,18 @@ final class SavedServerPageTests: XCTestCase {
         XCTAssertEqual(server, ["", "", "", ""], "address, name, user and password")
     }
 
+    /// Build 81: a tap on a server that was found on the Wi-Fi empties the password only when the form holds another address.
+    func testAnAddressIsTheSameHoweverItIsWritten() {
+        let found = "http://192.168.1.50:8088"
+        for typed in ["http://192.168.1.50:8088", "http://192.168.1.50:8088/", " HTTP://192.168.1.50:8088 ", "192.168.1.50:8088", "http://192.168.1.50:8088/?a=b"] {
+            XCTAssertTrue(WebDAVSession.isSameAddress(typed, found), typed)
+        }
+        XCTAssertTrue(WebDAVSession.isSameAddress("https://Study.local:8443", "https://study.LOCAL:8443"))
+        for typed in ["", "http://192.168.1.50", "http://192.168.1.51:8088", "http://192.168.1.50:8443", "https://192.168.1.50:8088", "http://192.168.1.50:8088/files", "not an address", "ftp://192.168.1.50:8088"] {
+            XCTAssertFalse(WebDAVSession.isSameAddress(typed, found), typed)
+        }
+    }
+
     /// What the text fields of the page show, from top to bottom.
     private func fields(prefill: SavedWebDAVServer?, pcMode: Bool) async throws -> [String] {
         let page = UIHostingController(rootView: WebDAVConnectionSheet(prefill: prefill, pcMode: pcMode) { _ in })
