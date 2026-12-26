@@ -3234,6 +3234,8 @@ struct WebDAVConnectionSheet: View {
     @State private var busy = false
     @State private var error: String?
     @State private var pendingCert: WebDAVCertificateChallenge?
+    /// The try that the question about a certificate belongs to.
+    @State private var asked: Attempt?
     @State private var connectTask: Task<Void, Never>?
     @State private var scanning = false
     @State private var scannedCode: CompanionPairingCode?
@@ -3407,7 +3409,7 @@ struct WebDAVConnectionSheet: View {
                 Button("Trust and connect", role: cert.isMismatch ? .destructive : nil) {
                     let fp = cert.fingerprint
                     pendingCert = nil
-                    startConnect(trustFingerprint: fp)
+                    if let asked { connect(asked, trustFingerprint: fp) }
                 }
                 Button("Cancel", role: .cancel) { pendingCert = nil }
             } message: { cert in
@@ -3481,19 +3483,33 @@ struct WebDAVConnectionSheet: View {
         }
     }
 
+    /// What a try began with. "Trust and connect" goes on with exactly this server and its own password or token, also when
+    /// another server was tapped meanwhile.
+    private struct Attempt {
+        let url: String
+        let auth: WebDAVAuth
+        let name: String
+        let remember: Bool
+    }
+
     private func startConnect(trustFingerprint: String?) {
+        connect(Attempt(url: urlString, auth: buildAuth(), name: displayName.trimmingCharacters(in: .whitespacesAndNewlines),
+                        remember: remember), trustFingerprint: trustFingerprint)
+    }
+
+    private func connect(_ attempt: Attempt, trustFingerprint: String?) {
         error = nil
         busy = true
-        let currentURL = urlString
-        let auth = buildAuth()
-        let customName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currentURL = attempt.url
+        let auth = attempt.auth
+        let customName = attempt.name
         let existingPin = saved.all.first {
             $0.urlString.caseInsensitiveCompare(currentURL.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame
         }?.pinnedCertSHA256
         let pin = trustFingerprint ?? existingPin
         // B76-03: a PC this iPhone is paired with opens its folder with this iPhone's own grant; the
         // password typed here is what gets saved.
-        let grant = authKind == .token ? pin.flatMap { TrustedPCGrants.shared.grant(for: $0) } : nil
+        let grant = auth.kind == .token ? pin.flatMap { TrustedPCGrants.shared.grant(for: $0) } : nil
         let connectAuth: WebDAVAuth = grant.map { .token($0) } ?? auth
 
         connectTask = Task {
@@ -3505,7 +3521,7 @@ struct WebDAVConnectionSheet: View {
                     pinnedCertSHA256: pin,
                     displayName: customName.isEmpty ? nil : customName
                 )
-                if remember {
+                if attempt.remember {
                     // Saved over plain HTTP before the Companion moved Wi-Fi to HTTPS: keep only the new address.
                     if let typed = try? WebDAVSession.canonicalBaseURL(currentURL).string,
                        typed.caseInsensitiveCompare(session.baseURLString) != .orderedSame {
@@ -3531,6 +3547,7 @@ struct WebDAVConnectionSheet: View {
                 connected(session)
                 dismiss()
             } catch let cert as WebDAVCertificateChallenge {
+                asked = attempt
                 pendingCert = cert
             } catch {
                 if !Task.isCancelled {
