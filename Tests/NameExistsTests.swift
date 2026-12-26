@@ -198,7 +198,16 @@ final class NameExistsTests: XCTestCase {
             page.modalPresentationStyle = .overFullScreen
             try await copy.check("a page after \(delay) ms", delay: delay,
                                  open: { copy.pages.last?.present(page, animated: true) },
-                                 close: { page.presentingViewController?.dismiss(animated: true) })
+                                 close: { Self.close(page) })
+        }
+    }
+    /// Closes the page as soon as it is open. On a slow Mac it can still be opening after half a second, and then UIKit closes nothing.
+    @MainActor private static func close(_ page: UIViewController) {
+        Task { @MainActor in
+            for _ in 0..<100 {
+                if let below = page.presentingViewController, !page.isBeingPresented, !page.isBeingDismissed { below.dismiss(animated: true) }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
         }
     }
 
