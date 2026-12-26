@@ -71,6 +71,12 @@ enum Seaglass {
         return UIColor { traits in traits.userInterfaceStyle == .dark ? strong.resolvedColor(with: traits) : darkRed }
     }()
     private static let darkRed = UIColor(red: 0.80, green: 0.00, blue: 0.09, alpha: 1)
+    /// The red word on a question's button ("Delete"). iOS's own red has 2.1 to 3.4 to 1 on that grey button, this one at least 4.5. See `QuestionRed`.
+    static let uiQuestionRed = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 1.00, green: 0.68, blue: 0.68, alpha: 1)
+            : UIColor(red: 0.64, green: 0.00, blue: 0.07, alpha: 1)
+    }
     static let uiOrange = words(.systemOrange), uiGreen = words(.systemGreen), uiTeal = words(.systemTeal), uiPurple = words(.systemPurple)
     /// The grey words of a filled button that is off.
     static let offWords = Color(uiColor: words(.secondaryLabel))
@@ -151,6 +157,46 @@ extension View {
     /// The app's blue for every page, also for those that open over the main screen.
     @ViewBuilder func accentOnEveryPage() -> some View {
         if #available(iOS 27, *) { tint(Seaglass.accent) } else { self }
+    }
+}
+
+/// The red word on the button of a question. SwiftUI has no way to it: `tint`, `foregroundStyle` and a coloured text leave it as pale as
+/// it is (tried on iOS 27.2.1). UIKit keeps its colour as "titleTextColor" of the button's action, so every question of the app gets the
+/// clearer red just before it comes. If UIKit hasn't got that name any more, iOS's own red stays.
+/// A question at its button doesn't darken the page behind it. In the dark look its glass is so light that no red can be read
+/// there, so then it gets the solid colour that `solidInTheDark()` gives a page at half height.
+enum QuestionRed {
+    private static let name = "titleTextColor"
+    static let ground = UIColor.secondarySystemBackground
+
+    /// Once, when the app starts.
+    @MainActor static func start() {
+        guard #available(iOS 27, *), class_getInstanceVariable(UIAlertAction.self, "_" + name) != nil else { return }
+        let questions: AnyClass = UIAlertController.self
+        let comes = #selector(UIViewController.viewWillAppear(_:)), comesInRed = #selector(UIAlertController.comesInClearRed(_:))
+        guard let theirs = class_getInstanceMethod(questions, comes), let ours = class_getInstanceMethod(questions, comesInRed) else { return }
+        // Only questions may change. Without a `viewWillAppear` of their own, an exchange would reach every page of the app.
+        if class_addMethod(questions, comes, method_getImplementation(ours), method_getTypeEncoding(ours)) {
+            class_replaceMethod(questions, comesInRed, method_getImplementation(theirs), method_getTypeEncoding(theirs))
+        } else {
+            method_exchangeImplementations(theirs, ours)
+        }
+    }
+    @MainActor fileprivate static func color(_ question: UIAlertController) {
+        let red = question.actions.filter { $0.style == .destructive }
+        guard !red.isEmpty else { return }
+        red.forEach { $0.setValue(Seaglass.uiQuestionRed, forKey: name) }
+        // The page that asks knows the look. The question itself gets it only when it is on the screen.
+        let look = (question.presentingViewController ?? question).traitCollection.userInterfaceStyle
+        if look == .dark { question.popoverPresentationController?.backgroundColor = ground }
+    }
+}
+
+private extension UIAlertController {
+    /// Since `QuestionRed.start()` iOS calls this one, and this one calls iOS's own.
+    @objc func comesInClearRed(_ animated: Bool) {
+        QuestionRed.color(self)
+        comesInClearRed(animated)
     }
 }
 

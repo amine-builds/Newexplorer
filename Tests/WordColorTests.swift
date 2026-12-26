@@ -33,6 +33,64 @@ final class WordColorTests: XCTestCase {
         }
     }
 
+    /// Red words on the buttons of iOS's questions. The greys are those buttons on an iPhone with iOS 27.2.1, 26 December 2026: of a question
+    /// at its button (in the dark look on `QuestionRed.ground`), and of one in the middle of the screen.
+    func testTheRedWordOfAQuestionCanBeRead() {
+        for (style, greys) in [(UIUserInterfaceStyle.dark, [(62, 62, 66), (80, 80, 81)]), (.light, [(214, 219, 222), (195, 195, 198)])] {
+            for (red, green, blue) in greys {
+                let button = UIColor(red: CGFloat(red) / 255, green: CGFloat(green) / 255, blue: CGFloat(blue) / 255, alpha: 1)
+                XCTAssertGreaterThanOrEqual(contrast(Seaglass.uiQuestionRed, on: button, style), 4.5, "\(style == .light ? "light" : "dark"), \(red)")
+            }
+        }
+    }
+
+    private struct Asking: View {
+        let atTheButton: Bool
+        @State private var asks = false
+        var body: some View {
+            Group {
+                if atTheButton { Text("Page").confirmationDialog("Delete “note.txt”?", isPresented: $asks, titleVisibility: .visible) { buttons } }
+                else { Text("Page").alert("Delete “note.txt”?", isPresented: $asks) { buttons } }
+            }
+            .onAppear { asks = true }
+        }
+        @ViewBuilder private var buttons: some View {
+            Button("Delete", role: .destructive) {}
+            Button("Keep both") {}
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    /// The app has only to ask, in both kinds of iOS's questions. The other words keep iOS's own colour. In the dark look a question at
+    /// its button also gets a solid ground, in the light look it keeps iOS's glass.
+    @MainActor func testEveryQuestionComesWithTheClearRed() async throws {
+        guard #available(iOS 27, *) else { throw XCTSkip("Before iOS 27 a question keeps iOS's own red") }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let before = scene.keyWindow
+        for (atTheButton, look) in [(true, UIUserInterfaceStyle.dark), (true, .light), (false, .dark), (false, .light)] {
+            let window = UIWindow(windowScene: scene), root = UIHostingController(rootView: Asking(atTheButton: atTheButton))
+            window.overrideUserInterfaceStyle = look
+            window.rootViewController = root
+            window.makeKeyAndVisible()
+            defer { window.isHidden = true; before?.makeKey() }
+            for _ in 0..<250 where root.presentedViewController?.isBeingPresented ?? true { try await Task.sleep(nanoseconds: 20_000_000) }
+            let question = try XCTUnwrap(root.presentedViewController as? UIAlertController, "the question came")
+            let delete = try XCTUnwrap(question.actions.first { $0.title == "Delete" }), keep = try XCTUnwrap(question.actions.first { $0.title == "Keep both" })
+            let color = try XCTUnwrap(delete.value(forKey: "titleTextColor") as? UIColor, "the word has a colour of its own")
+            for style in [UIUserInterfaceStyle.light, .dark] {
+                let traits = UITraitCollection(userInterfaceStyle: style)
+                XCTAssertEqual(color.resolvedColor(with: traits), Seaglass.uiQuestionRed.resolvedColor(with: traits))
+            }
+            XCTAssertNil(keep.value(forKey: "titleTextColor"))
+            if atTheButton {
+                let bubble = try XCTUnwrap(question.popoverPresentationController, "this question comes at its button")
+                XCTAssertEqual(bubble.backgroundColor == QuestionRed.ground, look == .dark, look == .dark ? "dark" : "light")
+            }
+            question.dismiss(animated: false)
+            for _ in 0..<100 where root.presentedViewController != nil { try await Task.sleep(nanoseconds: 20_000_000) }
+        }
+    }
+
     private func contrast(_ color: UIColor, on page: UIColor, _ style: UIUserInterfaceStyle) -> CGFloat {
         let traits = UITraitCollection(userInterfaceStyle: style)
         func parts(_ color: UIColor) -> [CGFloat] {

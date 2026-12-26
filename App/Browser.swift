@@ -943,6 +943,8 @@ struct NewexplorerApp: App {
         #endif
         NXDiagnostics.shared.event("launch")
         NXMetricCollector.shared.start()
+        // Build 81: "Delete" and the other red words on iOS's questions can be read.
+        QuestionRed.start()
         // Build 75 (NX075-05): transfers with a PC may move between the cable and Wi-Fi.
         CompanionTransportRouter.source = USBCompanionRouteSource()
         // Build 76 (NX076-04): test files a crash or a forced quit left behind are removed at start.
