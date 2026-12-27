@@ -416,10 +416,10 @@ enum Transfer {
             try? Files.fm.removeItem(at: staging)
             if origin.isArchive { CopyCleanup.shared.forget(staging) }
         }
-        if case let .archive(ref, _) = origin { try CopyCleanup.shared.begin(staging, source: ref.url) }
+        if case let .archive(ref, _) = origin { try? CopyCleanup.shared.begin(staging, source: ref.url) }
         let produced = try await produce(entry, from: origin, into: staging, as: finalName, meter: meter)
         try await NXDiagnostics.detached {
-            if origin.isArchive { try CopyCleanup.shared.finished(staging, only: produced) }
+            if origin.isArchive { try? CopyCleanup.shared.finished(staging, only: produced) }
             try Files.publish(produced, into: folder, as: finalName, replacing: replacing, expected: expected)
         }.value
         if move { try await removeSource(entry, origin, meter: hooks.meter) }
@@ -993,7 +993,7 @@ enum Transfer {
             let unpacked = try await NXDiagnostics.detached { try ArchiveTools.unpack(entry, from: ref, into: folder, meter: meter) }.value
             let finished = try rename(unpacked, to: output)
             if folder.lastPathComponent.hasPrefix("NX-Archive-") {
-                try CopyCleanup.shared.finished(folder, only: finished)
+                try? CopyCleanup.shared.finished(folder, only: finished)
             }
             return finished
         }

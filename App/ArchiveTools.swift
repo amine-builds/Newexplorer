@@ -43,17 +43,18 @@ enum ArchiveTools {
     // Extracts into a hidden folder next to the archive, then names it "<archive> - extracted"
     // (with a number added if that name is taken). Nothing goes through a temporary copy.
     @discardableResult
-    static func extract(_ archive: URL, password: String = "") throws -> URL {
+    static func extract(_ archive: URL, password: String = "", cleanup: CopyCleanup = .shared) throws -> URL {
         let folder = archive.deletingLastPathComponent()
         let staging = try Files.staging(in: folder)
         defer {
             try? Files.fm.removeItem(at: staging)
-            CopyCleanup.shared.forget(staging)
+            cleanup.forget(staging)
         }
-        try CopyCleanup.shared.begin(staging, source: archive)
         let base = archive.lastPathComponent + " - extracted"
         let output = staging.appendingPathComponent(try safeName(base))
         try Files.read(archive) { input in
+            // Only the coordinated URL is guaranteed to have materialized.
+            try? cleanup.begin(staging, source: input)
             let ext = archive.pathExtension.lowercased()
             if ext == "7z" {
                 try ProtectedArchives.sevenZip(input, to: output, password: password)
@@ -65,7 +66,7 @@ enum ArchiveTools {
             }
             try extractStream(input, to: output, free: availableBytes(at: folder))
         }
-        try CopyCleanup.shared.finished(staging, only: output)
+        try? cleanup.finished(staging, only: output)
         let name = Files.uniqueName(base, isFolder: true) { Files.fm.fileExists(atPath: folder.appendingPathComponent($0).path) }
         try Files.publish(output, into: folder, as: name, replacing: false)
         return folder.appendingPathComponent(name)

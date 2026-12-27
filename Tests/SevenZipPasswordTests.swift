@@ -499,6 +499,23 @@ final class SevenZipPasswordTests: XCTestCase {
 
     // MARK: Previews of locked pictures
 
+    @MainActor func testArchiveWorksWhenReceiptsCannotBeWritten() async throws {
+        let bench = try await Bench()
+        defer { bench.close() }
+        // An ordinary file cannot also be the journal directory.
+        let cleanup = CopyCleanup(directory: bench.url("open.txt"))
+        let archive = bench.url("files.7z")
+        let result = try ArchiveTools.extract(archive, password: "fox", cleanup: cleanup)
+        XCTAssertEqual(try String(contentsOf: result.appendingPathComponent("letter.txt"), encoding: .utf8), Self.letter)
+        let scratch = try cleanup.scratch(for: archive)
+        defer { try? Files.fm.removeItem(at: scratch) }
+        let ref = try await bench.open("files.7z"), row = try bench.row("letter.txt")
+        try ref.unlock(with: "fox", for: [row])
+        let file = try ArchiveTools.unpack(row, from: ref, into: scratch)
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), Self.letter)
+        XCTAssertEqual(try String(contentsOf: bench.url("open.txt"), encoding: .utf8), "open")
+    }
+
     @MainActor func testRelaunchCleansOnlyKnownCopies() async throws {
         let bench = try await Bench()
         defer { bench.close() }

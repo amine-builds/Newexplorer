@@ -52,13 +52,9 @@ final class CopyCleanup: Sendable {
     func scratch(for source: URL) throws -> URL {
         let folder = Files.fm.temporaryDirectory.appendingPathComponent("NX-Archive-" + UUID().uuidString)
         try Files.fm.createDirectory(at: folder, withIntermediateDirectories: false)
-        do {
-            try begin(folder, source: source)
-            return folder
-        } catch {
-            _ = rmdir(folder.path)
-            throw error
-        }
+        // Normal disposal works without a receipt. A later launch must leave untracked files alone.
+        try? begin(folder, source: source)
+        return folder
     }
 
     func begin(_ folder: URL, source: URL) throws {

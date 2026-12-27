@@ -343,7 +343,7 @@ final class ViewerModel: ObservableObject {
                 url = try await withTaskCancellationHandler {
                     try await Task.detached {
                         let result = try ArchiveTools.unpack(entry, from: ref, into: folder, meter: meter)
-                        try CopyCleanup.shared.finished(folder.deletingLastPathComponent())
+                        try? CopyCleanup.shared.finished(folder.deletingLastPathComponent())
                         return result
                     }.value
                 } onCancel: { meter.cancel() }
