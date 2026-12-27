@@ -377,7 +377,7 @@ final class SevenZipPasswordTests: XCTestCase {
             let source = try XCTUnwrap(opened?.source ?? taken.map { $0.homes[note.id] ?? $0.from })
             XCTAssertEqual(names(opened?.items ?? taken?.items), opened == nil ? ["note.txt"] : ["note.txt", "nothing.txt"], name)
             let file = try await Transfer.localFile(note, from: source)
-            defer { if let temporary = file.temporary { try? Files.fm.removeItem(at: temporary) } }
+            defer { if let temporary = file.temporary { CopyCleanup.shared.discard(temporary) } }
             XCTAssertEqual(try String(contentsOf: file.url, encoding: .utf8), Self.note, name)
         }
         XCTAssertEqual(bench.messages, [])
@@ -456,7 +456,7 @@ final class SevenZipPasswordTests: XCTestCase {
         XCTAssertNotNil(UIImage(contentsOfFile: bench.other.appendingPathComponent("picture.png").path))
 
         let shared = try await Transfer.localFile(try bench.row("letter.txt"), from: pane.location)
-        defer { if let temporary = shared.temporary { try? Files.fm.removeItem(at: temporary) } }
+        defer { if let temporary = shared.temporary { CopyCleanup.shared.discard(temporary) } }
         XCTAssertEqual(try String(contentsOf: shared.url, encoding: .utf8), Self.letter)
     }
 
@@ -498,6 +498,30 @@ final class SevenZipPasswordTests: XCTestCase {
     }
 
     // MARK: Previews of locked pictures
+
+    @MainActor func testSwipedArchiveFilesHaveIndependentReceipts() async throws {
+        let bench = try await Bench()
+        defer { bench.close() }
+        let ref = try await bench.open("files.7z")
+        let rows = [try bench.row("letter.txt"), try bench.row("picture.png")]
+        try ref.unlock(with: "fox", for: rows)
+        let model = ViewerModel(ViewerRequest(items: rows, start: 0, source: bench.pane.location, outcome: ViewerOutcome()))
+        defer { model.cleanup() }
+        var folders: [URL] = [], records: [URL] = []
+        for row in rows {
+            let file = try await model.file(for: row)
+            let root = file.deletingLastPathComponent().deletingLastPathComponent()
+            XCTAssertTrue(root.lastPathComponent.hasPrefix("NX-Archive-"))
+            folders.append(root)
+            let record = CopyCleanup.shared.directory.appendingPathComponent(root.lastPathComponent + ".json")
+            records.append(record)
+            XCTAssertTrue(Files.fm.fileExists(atPath: record.path))
+        }
+        XCTAssertEqual(Set(folders).count, 2)
+        model.cleanup()
+        try await Self.until("both viewer copies are gone") { folders.allSatisfy { !Files.fm.fileExists(atPath: $0.path) } }
+        try await Self.until("both receipts are gone") { records.allSatisfy { !Files.fm.fileExists(atPath: $0.path) } }
+    }
 
     @MainActor func testArchiveWorksWhenReceiptsCannotBeWritten() async throws {
         let bench = try await Bench()

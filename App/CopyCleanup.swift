@@ -84,6 +84,14 @@ final class CopyCleanup: Sendable {
 
     func forget(_ folder: URL) { try? Files.fm.removeItem(at: record(folder)) }
 
+    /// Called only by the owner of a temporary copy. Keep the receipt if disposal fails.
+    func discard(_ folder: URL) {
+        do { try Files.fm.removeItem(at: folder) }
+        catch let error as CocoaError where error.code == .fileNoSuchFile {}
+        catch { return }
+        if privateScratch(folder) || stage(folder) { forget(folder) }
+    }
+
     /// Only receipts from a previous process qualify. Leave changed, unavailable or unverifiable
     /// originals and copies alone. In particular an unfinished write outside private scratch
     /// cannot authorize recursively deleting a populated directory.

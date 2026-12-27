@@ -46,10 +46,7 @@ enum ArchiveTools {
     static func extract(_ archive: URL, password: String = "", cleanup: CopyCleanup = .shared) throws -> URL {
         let folder = archive.deletingLastPathComponent()
         let staging = try Files.staging(in: folder)
-        defer {
-            try? Files.fm.removeItem(at: staging)
-            cleanup.forget(staging)
-        }
+        defer { cleanup.discard(staging) }
         let base = archive.lastPathComponent + " - extracted"
         let output = staging.appendingPathComponent(try safeName(base))
         try Files.read(archive) { input in
@@ -193,10 +190,7 @@ final class ArchiveRef {
     /// Unpacks the file into a temporary folder that is deleted at once.
     private func unpack(_ item: ArchiveItem, with password: String) throws {
         let folder = try CopyCleanup.shared.scratch(for: url)
-        defer {
-            try? Files.fm.removeItem(at: folder)
-            CopyCleanup.shared.forget(folder)
-        }
+        defer { CopyCleanup.shared.discard(folder) }
         if let free = ArchiveTools.availableBytes(at: folder), item.size >= free {
             throw ExplorerError("There is not enough free space to open “\((item.path as NSString).lastPathComponent)”.")
         }

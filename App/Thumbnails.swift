@@ -320,7 +320,7 @@ struct FetchedThumbnailSource {
             guard !Task.isCancelled else { return .failed }
             do {
                 let (file, temporary) = try await Transfer.localFile(row, from: origin)
-                defer { if let temporary { try? FileManager.default.removeItem(at: temporary) } }
+                defer { if let temporary { CopyCleanup.shared.discard(temporary) } }
                 guard let made = ImageFileThumbnail.image(file, maxPixels: pixels), let data = made.pngData() else { return .missing }
                 return .image(data)
             } catch {

@@ -353,10 +353,7 @@ enum Files {
                 try guardNotInside(from, destination)
                 let staging = destination.appendingPathComponent(".NX-" + UUID().uuidString)
                 try fm.createDirectory(at: staging, withIntermediateDirectories: false)
-                defer {
-                    try? fm.removeItem(at: staging)
-                    if !moving { CopyCleanup.shared.forget(staging) }
-                }
+                defer { CopyCleanup.shared.discard(staging) }
                 if !moving { try? CopyCleanup.shared.begin(staging, source: from) }
                 let item = staging.appendingPathComponent(try safeName(name))
                 try copyTree(from, to: item, clone: sameVolume(from, destination), meter: meter)

@@ -313,7 +313,7 @@ enum Transfer {
         }
         let temporary = try origin.copyWorkspace()
         do { return (try await prepare(entry, from: origin, in: temporary), temporary) }
-        catch { try? Files.fm.removeItem(at: temporary); throw error }
+        catch { CopyCleanup.shared.discard(temporary); throw error }
     }
 
     // Bytes a transfer will move, when every item's size is known.
@@ -412,10 +412,7 @@ enum Transfer {
         }
         // Photos, archive and share items are written straight into a hidden folder in the destination.
         let staging = try Files.staging(in: folder)
-        defer {
-            try? Files.fm.removeItem(at: staging)
-            if origin.isArchive { CopyCleanup.shared.forget(staging) }
-        }
+        defer { CopyCleanup.shared.discard(staging) }
         if case let .archive(ref, _) = origin { try? CopyCleanup.shared.begin(staging, source: ref.url) }
         let produced = try await produce(entry, from: origin, into: staging, as: finalName, meter: meter)
         try await NXDiagnostics.detached {
@@ -488,7 +485,7 @@ enum Transfer {
         }
         // Files on disk upload directly; other items get a temporary local copy first.
         let temporary = try origin.copyWorkspace()
-        defer { try? Files.fm.removeItem(at: temporary) }
+        defer { CopyCleanup.shared.discard(temporary) }
         let local: URL
         if let source = diskSource(entry, origin) {
             if entry.inCloud { try await download(source, keep: origin) }
@@ -598,7 +595,7 @@ enum Transfer {
             return true
         }
         let temporary = try origin.copyWorkspace()
-        defer { try? Files.fm.removeItem(at: temporary) }
+        defer { CopyCleanup.shared.discard(temporary) }
         let local: URL
         if let source = diskSource(entry, origin) {
             if entry.inCloud { try await download(source, keep: origin) }
@@ -795,7 +792,7 @@ enum Transfer {
             return (true, ListedName(name: name, isFolder: entry.isFolder))
         }
         let temporary = try origin.copyWorkspace()
-        defer { try? Files.fm.removeItem(at: temporary) }
+        defer { CopyCleanup.shared.discard(temporary) }
         let local: URL
         if let source = diskSource(entry, origin) {
             if entry.inCloud { try await download(source, keep: origin) }
@@ -938,7 +935,7 @@ enum Transfer {
         guard !entry.isFolder else { throw ExplorerError("Choose a single image or video to import into Photos.") }
         // Photos imports from the app's own temporary folder; on the same volume that copy is a clone.
         let temporary = try origin.copyWorkspace()
-        defer { try? Files.fm.removeItem(at: temporary) }
+        defer { CopyCleanup.shared.discard(temporary) }
         let local = try await produce(entry, from: origin, into: temporary, as: try await finalName(entry, from: origin), meter: hooks.meter)
         try await PhotosAccess.importFile(local, into: folder)
         if move { try await removeSource(entry, origin, meter: hooks.meter) }

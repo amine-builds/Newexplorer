@@ -28,7 +28,7 @@ final class ViewerModel: ObservableObject {
     @Published var index: Int
     @Published var revision = UUID()
     @Published private(set) var downloadedIDs = Set<String>()
-    private var scratch: URL?
+    private var workspaces: [URL] = []
     private var prepared: [String: URL] = [:]
     /// Build 74: remote text files that can be edited, with the state they had when downloaded.
     private var remoteTargets: [String: RemoteTextTarget] = [:]
@@ -478,10 +478,12 @@ final class ViewerModel: ObservableObject {
     }
 
     private func workspace() throws -> URL {
-        if let scratch { return scratch }
+        guard !closed else { throw CancellationError() }
+        // Archive swipes can unpack concurrently. Each receipt describes exactly one unpack.
+        if !source.isArchive, let first = workspaces.first { return first }
         let made = try source.copyWorkspace()
         Files.protectWorkspace(made)
-        scratch = made
+        workspaces.append(made)
         return made
     }
     // Stops loading and removes the viewer's temporary files. With a transfer queue, the files are removed only
@@ -499,13 +501,16 @@ final class ViewerModel: ObservableObject {
         for task in pending { task.cancel() }
         inFlight.removeAll()
         prepared.removeAll()
-        guard let scratch else { return }
-        self.scratch = nil
+        let folders = workspaces
+        workspaces.removeAll()
+        guard !folders.isEmpty else { return }
         let remove: @MainActor () -> Void = {
             Task.detached {
                 for task in pending { _ = try? await task.value }
-                Files.releaseWorkspace(scratch)
-                try? FileManager.default.removeItem(at: scratch)
+                for folder in folders {
+                    Files.releaseWorkspace(folder)
+                    CopyCleanup.shared.discard(folder)
+                }
             }
         }
         if let transfers { transfers.whenIdle(remove) } else { remove() }

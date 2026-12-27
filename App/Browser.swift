@@ -2999,7 +2999,7 @@ struct PaneView: View {
         .sheet(item: $sharing, onDismiss: {
             for temporary in shareTemporaries {
                 Files.releaseWorkspace(temporary)
-                try? Files.fm.removeItem(at: temporary)
+                CopyCleanup.shared.discard(temporary)
             }
             shareTemporaries.removeAll()
         }) { ActivityView(items: $0.urls).presentationDetents([.medium, .large]) }
@@ -3427,14 +3427,14 @@ struct PaneView: View {
                 }
                 for previous in shareTemporaries {
                     Files.releaseWorkspace(previous)
-                    try? Files.fm.removeItem(at: previous)
+                    CopyCleanup.shared.discard(previous)
                 }
                 shareTemporaries = temporaries
                 sharing = SharedSelection(urls: urls)
             } catch {
                 for temporary in temporaries {
                     Files.releaseWorkspace(temporary)
-                    try? Files.fm.removeItem(at: temporary)
+                    CopyCleanup.shared.discard(temporary)
                 }
                 let subject = rows.count == 1 ? rows[0].name : "\(rows.count) items"
                 pane.info = "Couldn’t share \(subject). \(error.localizedDescription)"
