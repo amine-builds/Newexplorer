@@ -617,7 +617,11 @@ final class Pane: ObservableObject {
                 displayName: saved.title
             )
         } catch let challenge as WebDAVCertificateChallenge {
-            throw challenge
+            // An old address can now belong to another PC. Keep the original pin and
+            // surface the challenge unchanged unless the original PC is found.
+            guard challenge.isMismatch, saved.isCompanion,
+                  let found = await PCRefinder.reconnect(saved, auth: auth) else { throw challenge }
+            session = found
         } catch {
             if restoring && !Self.retryListing(error) { throw error }
             // Build 58: plain reason when the iPhone is off Wi-Fi; else the PC may have a new address.

@@ -514,8 +514,9 @@ enum PCRefinder {
         let trust = TrustedPCs.shared.record(for: server)
         func current() -> Bool {
             guard !Task.isCancelled, store.all.contains(server), store.auth(for: server) == auth else { return false }
-            if trust == nil { return TrustedPCs.shared.record(for: server) == nil }
-            return TrustedPCs.shared.allowsRoute(server)
+            guard let trust else { return TrustedPCs.shared.record(for: server) == nil }
+            return TrustedPCs.shared.record(for: server)?.pairingID == trust.pairingID
+                && TrustedPCs.shared.allowsRoute(server)
         }
         guard current() else { return nil }
         let discovery = WebDAVDiscovery()

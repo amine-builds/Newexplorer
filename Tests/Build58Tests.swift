@@ -236,6 +236,32 @@ final class Build58Tests: XCTestCase {
         }
     }
 
+    @MainActor func testCompanionRediscoveryKeepsSameNamedPCsSeparate() throws {
+        let suite = "rediscovery-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = SavedWebDAVServers(defaults: defaults)
+        func pc(_ host: String, _ byte: String) -> SavedWebDAVServer {
+            SavedWebDAVServer(urlString: "https://\(host).invalid:8088", authKind: .token, username: "",
+                displayName: "Office", pinnedCertSHA256: String(repeating: byte, count: 32), isCompanion: true)
+        }
+        let old = pc("old", "AB"), other = pc("other", "CD"), moved = pc("moved", "AB")
+        defer { for record in [old, other, moved] { store.forget(record) } }
+        let auth = WebDAVAuth.token("fixture")
+        store.rememberConnection(old, auth: auth)
+        store.rememberConnection(other, auth: auth)
+        store.rememberConnection(moved, auth: auth)
+        store.rememberConnection(moved, auth: auth)
+        XCTAssertTrue(store.all.contains(other))
+        XCTAssertTrue(store.all.contains(moved))
+        if store.savedAuth(for: moved) != nil {
+            XCTAssertEqual(store.all.count, 2)
+            XCTAssertFalse(store.all.contains(old))
+        } else {
+            XCTAssertTrue(store.all.contains(old), "Keep the old record when saving the new token fails")
+        }
+    }
+
     func testCompanionFolderProgressAddsFilesAndLeavesFailedMeasurementsUnknown() async throws {
         let server = try FreezingCompanion(body: Data(), freezeStart: -1)
         try server.start()

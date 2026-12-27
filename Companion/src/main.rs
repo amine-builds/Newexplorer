@@ -422,7 +422,7 @@ fn main() {
         Ok(s) => s,
         Err(e) if gui_tray_mode => {
             // In Zero-CLI mode, never fail to launch just because 8088 is in use — fall back to an ephemeral port!
-            // The iPhone saved the usual port, so Wi-Fi can't reach this engine until that port is free.
+            // DNS-SD announces the actual port chosen below.
             nxlog::log(&format!("Wi-Fi bind failed: {:?}, using spare port", e.kind()));
             CompanionServer::bind(if tls.is_none() { "127.0.0.1:0" } else { "0.0.0.0:0" }, dav_cfg).unwrap_or_else(|_| {
                 eprintln!("error: failed to bind WebDAV server: {e}");

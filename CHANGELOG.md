@@ -10,6 +10,11 @@ The published version is [2.0.81](https://github.com/amine-builds/Newexplorer/re
 
 Development build. Settings, the Companion and diagnostic reports show the build alongside the version. Over USB you can compare both build names before replacing the Companion with a different build of the same version. Lower versions are still refused.
 
+- When Share over Wi-Fi is on, the Windows app announces its HTTPS service to nearby devices. A saved PC can be found at a new address with its existing certificate.
+- PC Connection can start USB Cable Mode automatically for trusted PCs. Turn this off there to start manually. Stopping USB manually also turns off automatic start.
+- When copying folders from Companion, the transfer bar can show a byte percentage and estimated time once the PC has counted the selection.
+- In Settings, choose Default, Light (short movements without bounce) or Disabled for in-app animations. System transitions and transfer progress bars keep their own timing.
+
 ### 2.0.81 (build 81)
 
 Published in December 2026, with everything from builds 72–80. Since build 80 only **Pair over Wi-Fi** in Settings has changed in the Windows Companion: it also shows the pairing token and the certificate, and it follows **Share over Wi-Fi** at once.

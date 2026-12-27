@@ -520,7 +520,8 @@ final class SavedWebDAVServers: ObservableObject {
     /// Two PCs can share a name or successively occupy the same IP.
     func rememberConnection(_ server: SavedWebDAVServer, auth: WebDAVAuth) {
         guard remember(server, auth: auth), let pin = TrustedPCs.fingerprint(of: server) else { return }
-        for old in all where old.id != server.id && TrustedPCs.fingerprint(of: old) == pin {
+        for old in all where old.id != server.id && TrustedPCs.fingerprint(of: old) == pin
+            && URL(string: old.urlString)?.path == URL(string: server.urlString)?.path {
             if USBSettings.shared.wifiLinkServerID == old.id { USBSettings.shared.wifiLinkServerID = server.id }
             forget(old)
         }
