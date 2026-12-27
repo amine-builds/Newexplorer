@@ -401,19 +401,14 @@ private final class WebDAVSessionDelegate: NSObject, URLSessionDelegate, URLSess
               let trust = challenge.protectionSpace.serverTrust else {
             return (.performDefaultHandling, nil)
         }
-        // Standard trusted CA succeeds immediately.
-        var trustError: CFError?
-        if SecTrustEvaluateWithError(trust, &trustError) {
-            return (.useCredential, URLCredential(trust: trust))
-        }
-        // Untrusted / self-signed certificate: require explicit TOFU SHA-256 pin match.
+        let systemAccepted = SecTrustEvaluateWithError(trust, nil)
         guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
               let leaf = chain.first else {
             return (.cancelAuthenticationChallenge, nil)
         }
         let der = SecCertificateCopyData(leaf) as Data
         let fp = Self.formatFingerprint(SHA256.hash(data: der))
-        if let pinned = pinnedCertSHA256, !pinned.isEmpty, pinned == fp {
+        if WebDAVSession.accepts(systemAccepted: systemAccepted, fingerprint: fp, saved: pinnedCertSHA256) {
             return (.useCredential, URLCredential(trust: trust))
         }
         let host = challenge.protectionSpace.host
@@ -824,6 +819,11 @@ struct WebDAVBenchmarkResult: Sendable {
 // MARK: - WebDAV Session (Standard RFC 4918 + Automatic Fast Companion Extensions)
 
 final class WebDAVSession: @unchecked Sendable {
+    static func accepts(systemAccepted: Bool, fingerprint: String, saved: String?) -> Bool {
+        guard let saved, !saved.isEmpty else { return systemAccepted }
+        return saved == fingerprint
+    }
+
     let baseURL: URL
     let baseURLString: String
     let basePath: String

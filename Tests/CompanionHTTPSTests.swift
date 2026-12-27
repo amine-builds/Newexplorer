@@ -3,6 +3,17 @@ import XCTest
 
 /// Build 49: the Companion answers Wi-Fi requests only over HTTPS, pinned by its SHA-256 fingerprint.
 final class CompanionHTTPSTests: XCTestCase {
+    func testConnectionChoices() {
+        let first = Array(repeating: "AB", count: 32).joined(separator: ":")
+        let second = Array(repeating: "CD", count: 32).joined(separator: ":")
+        for accepted in [false, true] {
+            XCTAssertTrue(WebDAVSession.accepts(systemAccepted: accepted, fingerprint: first, saved: first))
+            XCTAssertFalse(WebDAVSession.accepts(systemAccepted: accepted, fingerprint: second, saved: first))
+            XCTAssertEqual(WebDAVSession.accepts(systemAccepted: accepted, fingerprint: first, saved: nil), accepted)
+            XCTAssertEqual(WebDAVSession.accepts(systemAccepted: accepted, fingerprint: first, saved: ""), accepted)
+        }
+    }
+
     private func response(_ status: Int, url: String, companion: Bool) -> HTTPURLResponse {
         HTTPURLResponse(url: URL(string: url)!, statusCode: status, httpVersion: "HTTP/1.1",
                         headerFields: companion ? ["X-NewExplorer-Companion": "1"] : [:])!
