@@ -593,21 +593,64 @@ final class SevenZipPasswordTests: XCTestCase {
         stages.append(archive)
         try first.begin(archive, source: bench.url("files.7z"))
         try Data("partial".utf8).write(to: archive.appendingPathComponent("letter.txt"))
-        let retry = try Files.staging(in: bench.other)
-        try first.begin(retry, source: bench.url("files.7z"))
-        let output = retry.appendingPathComponent("letter.txt")
-        try Data(Self.letter.utf8).write(to: output)
-        try first.finished(retry, only: output)
+        // An unavailable parent and a changed copy are different recovery decisions.
+        // Test a directory entry rename separately from FileManager's higher-level move.
+        let original = bench.url("files.7z")
+        let originalRevision = try LocalRevision.read(original, deleting: true)
+        func sealedStage(in parent: URL) throws -> URL {
+            let stage = try Files.staging(in: parent)
+            try first.begin(stage, source: original)
+            let file = stage.appendingPathComponent("letter.txt")
+            try Data(Self.letter.utf8).write(to: file)
+            try first.finished(stage, only: file)
+            return stage
+        }
+        func recorded(_ stage: URL) -> Bool {
+            Files.fm.fileExists(atPath: records.appendingPathComponent(stage.lastPathComponent + ".json").path)
+        }
+        let retry = try sealedStage(in: bench.other)
+        let beforeMove = try LocalRevision.read(retry, deleting: true)
+        let mount = bench.base.appendingPathComponent("Mounted folder")
+        try Files.fm.createDirectory(at: mount, withIntermediateDirectories: false)
+        let unchanged = try sealedStage(in: mount), changed = try sealedStage(in: mount)
+        let beforeRename = try LocalRevision.read(unchanged, deleting: true)
         let away = bench.base.appendingPathComponent("away")
+        let offline = bench.base.appendingPathComponent("offline")
         try Files.fm.moveItem(at: bench.other, to: away)
+        XCTAssertEqual(Foundation.rename(mount.path, offline.path), 0)
         let next = CopyCleanup(directory: records)
         next.sweep()
         XCTAssertFalse(Files.fm.fileExists(atPath: partial.path))
         XCTAssertFalse(Files.fm.fileExists(atPath: archive.path))
+        XCTAssertTrue(recorded(retry), "retain the receipt while the moved parent is missing")
+        XCTAssertTrue(recorded(unchanged) && recorded(changed), "retain both receipts while offline")
         try Files.fm.moveItem(at: away, to: bench.other)
+        XCTAssertEqual(Foundation.rename(offline.path, mount.path), 0)
+        let draft = changed.appendingPathComponent("letter.txt")
+        let unique = Data("edited while offline".utf8)
+        try unique.write(to: draft)
+        let afterMove = try LocalRevision.read(retry, deleting: true)
+        let afterRename = try LocalRevision.read(unchanged, deleting: true)
+        let sameSource = try LocalRevision.read(original, deleting: true) == originalRevision
+        XCTContext.runActivity(named: "Source unchanged \(sameSource), rename unchanged \(afterRename == beforeRename), move stable \(afterMove.stable == beforeMove.stable), move ctime unchanged \(afterMove.changed == beforeMove.changed)") { _ in }
+        XCTAssertTrue(sameSource, "the archive must still match")
+        XCTAssertTrue(afterRename == beforeRename, "the unchanged control must still match its recorded revision")
         XCTAssertTrue(Files.fm.fileExists(atPath: retry.path))
         next.sweep(under: bench.other)
-        XCTAssertFalse(Files.fm.fileExists(atPath: retry.path))
+        // A high-level move is not proof that the stage still matches the sealed revision.
+        if beforeMove == afterMove {
+            XCTAssertFalse(Files.fm.fileExists(atPath: retry.path), "remove the matching copy after access returns")
+            XCTAssertFalse(recorded(retry))
+        } else {
+            XCTAssertTrue(recorded(retry), "keep the changed stage and its receipt")
+            XCTAssertEqual(try Data(contentsOf: retry.appendingPathComponent("letter.txt")), Data(Self.letter.utf8))
+        }
+        XCTAssertTrue(recorded(unchanged) && Files.fm.fileExists(atPath: unchanged.path), "an unrelated grant cannot remove it")
+        next.sweep(under: mount)
+        XCTAssertFalse(Files.fm.fileExists(atPath: unchanged.path), "the matching copy must be removed on retry")
+        XCTAssertFalse(recorded(unchanged), "successful retry retires the receipt")
+        XCTAssertTrue(recorded(changed))
+        XCTAssertEqual(try Data(contentsOf: draft), unique, "preserve the edited copy")
         for keep in [edited, extra, publicStage, hidden] { XCTAssertTrue(Files.fm.fileExists(atPath: keep.path)) }
         XCTAssertEqual(try Data(contentsOf: hidden), Data("unrelated".utf8))
     }
