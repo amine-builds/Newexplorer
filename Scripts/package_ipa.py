@@ -10,8 +10,8 @@ import swift_compatibility
 
 app = Path("build/device/Build/Products/Release-iphoneos/Newexplorer.app")
 info = plistlib.loads((app / "Info.plist").read_bytes())
-assert info["CFBundleShortVersionString"] == "2.0.81"
-assert info["CFBundleVersion"] == "81"
+assert info["CFBundleShortVersionString"] == "2.0.82"
+assert info["CFBundleVersion"] == "82"
 # The bundle ID set for this build: the BUNDLE_ID secret, or the placeholder when it isn't set.
 assert info["CFBundleIdentifier"] == (os.environ.get("BUNDLE_ID") or "com.example.newexplorer"), "The app doesn't have the bundle ID set for this build"
 assert info["UIFileSharingEnabled"] and info["LSSupportsOpeningDocumentsInPlace"]
@@ -78,6 +78,10 @@ marker = f"NewExplorerCompanion/{info['CFBundleShortVersionString']}".encode()
 found = exe.find(marker)
 assert found >= 0 and exe[found + len(marker):found + len(marker) + 1] not in b"0123456789.", \
     "The Companion's version doesn't match the app"
+code = info.get("NXCommit", "")
+if code and code != "local":
+    build_marker = f"NXCompanionBuild[{info['CFBundleShortVersionString']}.{code}]".encode()
+    assert exe.count(build_marker) == 1, "Expected exactly one matching Companion build"
 sums = Path("build/companion/SHA256.txt")
 if sums.exists():
     assert sums.read_text().split()[0] == hashlib.sha256(exe).hexdigest(), "The Companion doesn't match its SHA256.txt"

@@ -6,6 +6,10 @@
 
 The published version is [2.0.81](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.81). Builds 72–80 were development snapshots after [2.0.71](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71), and their changes are in 2.0.81. Use matching iPhone and Windows versions for paired features.
 
+### 2.0.82 (build 82)
+
+Development build. Settings, the Companion and diagnostic reports show the build alongside the version. Over USB you can compare both build names before replacing the Companion with a different build of the same version. Lower versions are still refused.
+
 ### 2.0.81 (build 81)
 
 Published in December 2026, with everything from builds 72–80. Since build 80 only **Pair over Wi-Fi** in Settings has changed in the Windows Companion: it also shows the pairing token and the certificate, and it follows **Share over Wi-Fi** at once.

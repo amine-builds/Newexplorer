@@ -223,6 +223,10 @@ fn version_text(t: &str) -> bool {
     !t.is_empty() && t.len() <= 20 && t.bytes().all(|c| c.is_ascii_digit() || c == b'.')
 }
 
+fn app_text(t: &str) -> bool {
+    version_text(t) || crate::self_update::named_version(t).is_some()
+}
+
 fn fixed_word(t: &str) -> bool {
     !t.is_empty() && t.len() <= 24 && t.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
@@ -252,12 +256,13 @@ pub fn clean_phone_summary(v: &Value) -> Option<Map<String, Value>> {
             | "records_left_out" | "crash_reports" | "saved_settings" | "dropped" => value.is_u64() || value.is_i64(),
             "battery_percent" | "utc_offset_min" => value.is_i64(),
             "low_power" | "usb_cable" | "wifi_link" | "pc_browsing" | "advanced" | "network_expensive" | "network_constrained" => value.is_boolean(),
-            "app_version" | "app_build" => value.as_str().is_some_and(version_text),
+            "app_version" => value.as_str().is_some_and(app_text),
+            "app_build" => value.as_str().is_some_and(version_text),
             "system" => value.as_str().is_some_and(system_text),
             "model" => value.as_str().is_some_and(model_text),
             "battery_state" | "thermal_state" | "network_status" => value.as_str().is_some_and(fixed_word),
             "network_interfaces" | "routes" => value.as_array().is_some_and(|a| a.len() <= 8 && a.iter().all(|w| w.as_str().is_some_and(fixed_word))),
-            "companion_versions" => value.as_array().is_some_and(|a| a.len() <= 8 && a.iter().all(|w| w.as_str().is_some_and(version_text))),
+            "companion_versions" => value.as_array().is_some_and(|a| a.len() <= 8 && a.iter().all(|w| w.as_str().is_some_and(app_text))),
             _ => false,
         };
         if keep {
@@ -300,7 +305,7 @@ pub fn pc_facts(connection: &str) -> PcFacts {
     let saved = crate::tuning::store().saved();
     let dir = crate::config::AppConfig::default_config_path().parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
     PcFacts {
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: crate::self_update::build_name().to_string(),
         system: os::system(),
         battery: os::battery(),
         free_bytes: crate::bench::free_space(&dir),
@@ -1059,6 +1064,19 @@ mod tests {
     }
 
     /// Both cleaning rules agree on WORD_FIELDS: a word stays in each, a path or a sentence leaves both.
+    #[test]
+    fn full_build_in_report_keeps_only_known_forms() {
+        let mut s = summary();
+        for value in ["2.0.82.12bc945", "2.0.82.abc1234-laptop", "2.0.82.abc1234-laptop2"] {
+            s["app_version"] = json!(value);
+            assert_eq!(clean_phone_summary(&s).unwrap()["app_version"], value);
+        }
+        for value in ["2.0.82.1234567-personal", "2.0.82.1234567-laptop/path", "2.0.82.xyz1234"] {
+            s["app_version"] = json!(value);
+            assert!(!clean_phone_summary(&s).unwrap().contains_key("app_version"));
+        }
+    }
+
     #[test]
     fn both_cleaning_rules_agree_on_the_word_fields() {
         for w in crate::nxlog::WORD_FIELDS {

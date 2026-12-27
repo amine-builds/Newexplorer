@@ -39,6 +39,8 @@ jobs:
             echo "SETUP=NewExplorer-Companion-v$version-Setup.exe"
           } >> "$GITHUB_ENV"
           IFS=$'\t' read -r made name result branch < <(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq '[.head_sha, .name, .conclusion // .status, .head_branch] | @tsv') || true
+          [[ "$made" =~ ^[a-f0-9]{40}$ ]] || exit 1
+          echo "NX_BUILD_SUFFIX=${made::7}" >> "$GITHUB_ENV"
           echo "Commit of the run: ${made:-unknown} (${name:-unknown}, ${branch:-unknown}, ${result:-unknown})"
           [ "${name:-}" = "iPhone simulator" ] && [ "${result:-}" = success ] || { echo "::error::Run $RUN_ID isn't a green “iPhone simulator” run."; exit 1; }
           if commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$TAG" --jq .sha 2> /dev/null); then
@@ -77,8 +79,8 @@ jobs:
             printf '%s' "$found"
           }
           dots="${VERSION//./[.]}"
-          ipa=$(one "^NewExplorer-v$dots-.*unsigned[.]ipa\$" "app")
-          setup=$(one "^NewExplorer-Companion-Setup-v$dots\$" "Windows setup")
+          ipa=$(one "^NewExplorer-v$dots[.]$NX_BUILD_SUFFIX-unsigned[.]ipa\$" "app")
+          setup=$(one "^NewExplorer-Companion-Setup-v$dots[.]$NX_BUILD_SUFFIX\$" "Windows setup")
           mkdir app exe out
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ipa/zip" > app.download
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$setup/zip" > setup.zip

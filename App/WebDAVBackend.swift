@@ -119,6 +119,11 @@ final class WebDAVSettings: ObservableObject {
 struct WebDAVCapabilities: Sendable, Equatable {
     var isCompanion: Bool = false
     var companionVersion: String? = nil
+    var companionBuild: String? = nil
+    var companionName: String? {
+        guard let version = companionVersion else { return nil }
+        return CompanionBundle.checkedName(companionBuild, version: version) ?? version
+    }
     var serverHostname: String? = nil
     var rootName: String? = nil
     var rootStamp: String? = nil
@@ -1445,6 +1450,7 @@ final class WebDAVSession: @unchecked Sendable {
             caps.isCompanion = true
             caps.rootStamp = optResp.value(forHTTPHeaderField: "X-NX-Root")
             caps.companionVersion = optResp.value(forHTTPHeaderField: "X-NewExplorer-Version")
+            caps.companionBuild = optResp.value(forHTTPHeaderField: "X-NewExplorer-Build")
             let set = companionFeatures(optResp.value(forHTTPHeaderField: "X-NewExplorer-Capabilities"))
             caps.supportsFastList = set.contains("fast-list")
             caps.supportsRangeDownload = set.contains("range-download")
@@ -1773,12 +1779,15 @@ final class WebDAVSession: @unchecked Sendable {
     /// Sends a newer NewExplorer Companion to the PC over the USB cable. The PC checks the file (SHA-256,
     /// Windows program, version, never older) before it replaces itself and restarts.
     /// Returns true when the PC said it restarts by itself.
-    func installCompanionUpdate(_ exe: Data, version: String) async throws -> Bool {
+    func installCompanionUpdate(_ exe: Data, version: String, build: String? = nil) async throws -> Bool {
         let digest = SHA256.hash(data: exe).map { String(format: "%02x", $0) }.joined()
         // Build 57: a PC Companion in Program Files waits up to 2 minutes for Yes on its administrator prompt.
         var req = makeRequest(url: companionAPIURL("companion/update"), method: "POST", timeout: 180)
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         req.setValue(version, forHTTPHeaderField: "X-Companion-Version")
+        if let name = CompanionBundle.checkedName(build, version: version) {
+            req.setValue(name, forHTTPHeaderField: "X-Companion-Build")
+        }
         req.setValue(digest, forHTTPHeaderField: "X-Content-SHA256")
         let (data, http) = try await sendUploadChunk(req, body: exe)
         guard http.statusCode == 202 else { throw Self.httpError(for: http, data: data) }

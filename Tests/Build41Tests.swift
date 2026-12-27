@@ -446,6 +446,25 @@ final class Build41Tests: XCTestCase {
 
     // MARK: - 5. The phone updates an older PC Companion
 
+    func testNamedCompanionReplacement() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        var data = Self.fakeCompanionExe(version: "2.0.82")
+        data.append(Data("NXCompanionBuild[2.0.82.abc1234-laptop]".utf8))
+        try data.write(to: url)
+        let item = try XCTUnwrap(CompanionBundle.load(from: url))
+        XCTAssertEqual(item.version, "2.0.82")
+        XCTAssertEqual(item.buildName, "2.0.82.abc1234-laptop")
+        XCTAssertTrue(item.canReplace(version: "2.0.81", build: nil))
+        XCTAssertTrue(item.canReplace(version: "2.0.82", build: "2.0.82.1234567"))
+        XCTAssertFalse(item.canReplace(version: "2.0.82", build: item.buildName))
+        XCTAssertFalse(item.canReplace(version: "2.0.83", build: "2.0.83.1234567"))
+        for invalid in [nil, "2.0.81.abcdef0", "2.0.82.abc1234-extra", "2.0.82.abc1234\n"] as [String?] {
+            XCTAssertFalse(item.canReplace(version: "2.0.82", build: invalid))
+        }
+        XCTAssertEqual(NXConnectionFacts.version(item.buildName), item.buildName)
+    }
+
     func testBundledCompanionIsCheckedLikeThePCChecksIt() throws {
         let exe = Self.fakeCompanionExe(version: "1.0.41")
         XCTAssertTrue(CompanionBundle.isWindowsExe(exe))

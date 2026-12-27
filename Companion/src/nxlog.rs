@@ -63,7 +63,7 @@ fn entry(stage: &str, id: &str, fields: Value) -> Vec<u8> {
     let boot = BOOT.get_or_init(Instant::now);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let ms = now.as_millis() as u64;
-    let mut buf = json!({"schema":72, "component":"engine","build":env!("CARGO_PKG_VERSION"),
+    let mut buf = json!({"schema":72, "component":"engine","build":crate::self_update::build_name(),
         "utc_ms":ms,"uptime_ms":boot.elapsed().as_millis() as u64,"pid":std::process::id(),
         "seq":SEQ.fetch_add(1, Ordering::Relaxed), "dropped":LOST.load(Ordering::Relaxed),
         "operation":op(id), "stage":stage, "data":fields}).to_string().into_bytes();
@@ -165,7 +165,7 @@ fn word(t: &str) -> bool {
 }
 
 fn build_text(b: &str) -> bool {
-    b.len() <= 20 && b.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+    crate::self_update::named_version(b).is_some() || b.len() <= 20 && b.bytes().all(|c| c.is_ascii_digit() || c == b'.')
 }
 
 /// Build 80 (NX080-05): one of the iPhone's records as it may enter a report on this PC. Its fields sit at the top

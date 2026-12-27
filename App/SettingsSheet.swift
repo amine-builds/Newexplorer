@@ -35,7 +35,7 @@ struct SettingsView: View {
     /// GitHub writes them into Info.plist. An app built anywhere else says "local".
     static func versionLine(commit: String? = Bundle.main.object(forInfoDictionaryKey: "NXCommit") as? String) -> String {
         let code = commit ?? ""
-        return version + " · " + (code.isEmpty ? "local" : code)
+        return CompanionBundle.checkedName(version + "." + code, version: version) ?? version + " · local"
     }
 
     var body: some View {

@@ -1128,6 +1128,7 @@ fn dispatch_request(
                 extra.push(("X-NewExplorer-Companion", "1"));
                 extra.push(("X-NX-Root", root_stamp.as_str()));
                 extra.push(("X-NewExplorer-Version", COMPANION_VERSION));
+                extra.push(("X-NewExplorer-Build", crate::self_update::build_name()));
                 extra.push(("X-NewExplorer-Capabilities", capabilities.as_str()));
                 // Build 75 (NX075-03): stable ids beside the per-process X-NX-Root stamp.
                 if !config.peer_id.is_empty() {
@@ -2017,8 +2018,10 @@ fn handle_companion_update(
     if parse_version(&version).is_none() {
         return refuse(writer, 400, "Bad Request", "Missing or invalid X-Companion-Version.");
     }
-    if !is_newer(&version, COMPANION_VERSION) {
-        let msg = format!("This Companion is already {COMPANION_VERSION}; it only installs newer versions.");
+    let build = head.header("x-companion-build").unwrap_or("");
+    let same_version = version == COMPANION_VERSION;
+    if !is_newer(&version, COMPANION_VERSION) && !crate::self_update::different_build(&version, build) {
+        let msg = format!("This Companion is {}. Choose a higher version or a different build of this version.", crate::self_update::build_name());
         return refuse(writer, 409, "Conflict", &msg);
     }
     let expected = head
@@ -2052,6 +2055,9 @@ fn handle_companion_update(
     let actual = hasher.finalize_hex();
     if let Err(UpdateError::Rejected(code, msg)) = validate_upload(&bytes, &version, &expected, &actual) {
         return refuse(writer, code, "Rejected", &msg);
+    }
+    if same_version && crate::self_update::embedded_build(&bytes) != Some(build) {
+        return refuse(writer, 409, "Conflict", "The Companion build differs from the selected build.");
     }
     if target.relaunch && needs_elevation(&target) {
         // Build 57: installed in Program Files. Windows asks for administrator rights on the PC.
@@ -3282,6 +3288,59 @@ mod tests {
         assert_eq!(code, 404);
         drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn companion_update_selects_a_different_named_build_over_usb() {
+        let work = std::env::temp_dir().join(format!("nx-swap-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(&work).unwrap();
+        let path = work.join("newexplorer-companion.exe");
+        fs::write(&path, b"original").unwrap();
+        let target = SelfUpdateTarget { exe_path: path.clone(), relaunch: false };
+        let (dir, local, shutdown) = start_server_with_tls(
+            AuthMode::Token("UPD".to_string()), true, true, Some(target.clone()), None);
+        let token = ("Authorization", "Bearer UPD");
+        let version = COMPANION_VERSION;
+        let running = option_env!("NX_BUILD_SUFFIX").map(|s| format!("{version}.{s}"));
+        let other = if running.as_deref() == Some(&format!("{version}.ab12345-laptop")) {
+            format!("{version}.de76543")
+        } else { format!("{version}.ab12345-laptop") };
+        let make = |name: &str| {
+            let mut exe = crate::self_update::tests::fake_companion_exe(version);
+            exe.extend_from_slice(format!("NXCompanionBuild[{name}]").as_bytes());
+            exe
+        };
+        let sha = |exe: &[u8]| {
+            let mut h = Sha256::new();
+            h.update(exe);
+            h.finalize_hex()
+        };
+        let post = |name: &str, exe: &[u8]| {
+            raw_request(local, "POST", "/_nx/v1/companion/update", &[token,
+                ("X-Companion-Version", version), ("X-Companion-Build", name),
+                ("X-Content-SHA256", &sha(exe))], exe).0
+        };
+        let exe = make(&other);
+        assert_eq!(post("invalid", &exe), 409);
+        if let Some(current) = running {
+            assert_eq!(post(&current, &make(&current)), 409);
+            assert_ne!(post(&other, &make(&current)), 202);
+            assert_eq!(fs::read(&path).unwrap(), b"original");
+            assert_eq!(post(&other, &exe), 202);
+            assert_eq!(fs::read(&path).unwrap(), exe);
+            let stage = work.join("staged");
+            fs::write(&stage, make(&current)).unwrap();
+            let apply = |data: &[u8]| crate::self_update::apply_staged(&target, &stage, version, &sha(data), version);
+            assert!(apply(&make(&current)).is_err());
+            fs::write(&stage, &exe).unwrap();
+            assert!(apply(&exe).is_ok());
+            assert_eq!(fs::read(&path).unwrap(), exe);
+        } else {
+            assert_eq!(post(&other, &exe), 409);
+        }
+        drop(shutdown);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&work);
     }
 
     #[test]

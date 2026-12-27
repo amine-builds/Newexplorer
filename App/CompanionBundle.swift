@@ -8,6 +8,42 @@ struct CompanionBundle: Sendable, Equatable {
 
     let url: URL
     let version: String
+    let buildName: String
+
+    static var appName: String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development"
+        let code = Bundle.main.object(forInfoDictionaryKey: "NXCommit") as? String ?? ""
+        return checkedName(version + "." + code, version: version) ?? version
+    }
+
+    static func checkedName(_ raw: String?, version: String? = nil) -> String? {
+        guard let raw, raw.utf8.count <= 60,
+              raw.range(of: #"\A[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}\.[0-9a-f]{7}((-changed)?-laptop[0-9]{0,5})?\z"#,
+                        options: .regularExpression) != nil,
+              version.map({ raw.hasPrefix($0 + ".") && numbers($0) != nil }) ?? true else { return nil }
+        return raw
+    }
+
+    static func name(inExe data: Data, version: String) -> String? {
+        let prefix = Data("NXCompanionBuild[".utf8)
+        var start = data.startIndex, result: String?
+        while let range = data.range(of: prefix, in: start..<data.endIndex) {
+            start = range.upperBound
+            let sample = data[start...].prefix(64)
+            guard let end = sample.firstIndex(of: 93),
+                  let name = checkedName(String(data: sample[..<end], encoding: .ascii), version: version) else { continue }
+            guard result == nil else { return nil }
+            result = name
+        }
+        return result
+    }
+
+    func canReplace(version current: String, build: String?) -> Bool {
+        if Self.isNewer(version, than: current) { return true }
+        guard version == current, let peer = Self.checkedName(build, version: current),
+              Self.checkedName(buildName, version: version) != nil else { return false }
+        return peer != buildName
+    }
 
     /// The Companion in this app, checked once: a 64-bit Windows program with a version marker.
     static let bundled: CompanionBundle? = load(from: Bundle.main.url(forResource: fileName, withExtension: "exe"))
@@ -15,7 +51,7 @@ struct CompanionBundle: Sendable, Equatable {
     static func load(from url: URL?) -> CompanionBundle? {
         guard let url, let data = try? Data(contentsOf: url, options: .mappedIfSafe),
               isWindowsExe(data), let version = version(inExe: data) else { return nil }
-        return CompanionBundle(url: url, version: version)
+        return CompanionBundle(url: url, version: version, buildName: name(inExe: data, version: version) ?? version)
     }
 
     /// "MZ" header whose PE header is for x86-64, like the check the Companion makes before installing.

@@ -55,6 +55,20 @@ def main():
     expect("App/USBBridge.swift", one("App/USBBridge.swift", r'"CFBundleShortVersionString"\) as\? String \?\? "(2\.0\.\d+)"'), "version")
     # Artifact names in the simulator workflow carry the version.
     expect(".github/workflows/simulator.yml", one(".github/workflows/simulator.yml", r"v(2\.0\.\d+)"), "version")
+    workflow = read(".github/workflows/simulator.yml")
+    release = read(".github/workflows/release-assets.yml")
+    code = "${{ env.NX_BUILD_SUFFIX }}"
+    for name, count in [(f"newexplorer-companion-v{version}.{code}-windows-x86_64", 2),
+                        (f"newexplorer-companion-v{version}.$NX_BUILD_SUFFIX-windows-x86_64", 1),
+                        (f"NewExplorer-v{version}.{code}-unsigned.ipa", 1),
+                        (f"NewExplorer-v{version}.$commit-unsigned.ipa", 1),
+                        (f"NewExplorer-Companion-Setup-v{version}.{code}", 1)]:
+        if workflow.count(name) != count:
+            problems.append(f"simulator.yml: unexpected build name or count for {name}")
+    for pattern in ("NewExplorer-v$dots[.]$NX_BUILD_SUFFIX-unsigned[.]ipa",
+                    "NewExplorer-Companion-Setup-v$dots[.]$NX_BUILD_SUFFIX"):
+        if pattern not in release:
+            problems.append(f"release-assets.yml: missing {pattern}")
     # The newest CHANGELOG entry and the newest README history row.
     head = one("CHANGELOG.md", r"^### (2\.0\.\d+) \(build (\d+)\)")
     if not head:

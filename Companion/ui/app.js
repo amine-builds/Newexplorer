@@ -2328,7 +2328,7 @@ function codeShown(on) {
 function connInfo() {
   if (!ST) return;
   cRoot.textContent = ST.shared_root || "Not set";
-  cVer.textContent = `Companion ${ST.version || NATIVE.build || ""}${ST.iphone_version ? ` · iPhone app ${ST.iphone_version}` : ""} · ${ST.hostname || ""}`.replace(/ · $/, "");
+  cVer.textContent = `Companion ${ST.build_name || ST.version || NATIVE.build || ""}${ST.iphone_version ? ` · iPhone app ${ST.iphone_version}` : ""} · ${ST.hostname || ""}`.replace(/ · $/, "");
   if (!ST.lan_enabled) { codeShown(false); qrUrl = ""; cQrNote.textContent = "Turn on Share over Wi-Fi on Home to pair over Wi-Fi."; return; }
   cQrNote.textContent = ST.lan_url ? ST.lan_url : "";
   const want = "/_nx_ui/pair-qr?v=" + q((ST.lan_url || "") + (ST.lan_fingerprint || ""));
@@ -2492,7 +2492,7 @@ function testRender() {
   tEl("tAdv").checked = !!j.advanced;
   tEl("tOwner").textContent = t.ok ? `This PC tunes copies it sends to the iPhone over ${tRouteWord(t.route)}. ${j.saved_count ? j.saved_count + " applied setting" + (j.saved_count > 1 ? "s" : "") + " saved." : "No applied settings."}` : (t.why || "Connect the iPhone to test.");
   tEl("tNotHere").innerHTML = (j.not_here || []).map(n => `<div class="mrow2"><div class="nm">${n.engine === "iphone" ? "Copies the iPhone starts" : "Save to PC"}<small>${esc(n.why)}</small></div><span></span></div>`).join("");
-  tEl("tVers").textContent = `Companion ${(ST && ST.version) || NATIVE.build || ""}${ST && ST.iphone_version ? ` · iPhone app ${ST.iphone_version}` : " · iPhone app not connected"}`;
+  tEl("tVers").textContent = `Companion ${(ST && (ST.build_name || ST.version)) || NATIVE.build || ""}${ST && ST.iphone_version ? ` · iPhone app ${ST.iphone_version}` : " · iPhone app not connected"}`;
 
   // Benchmark choices: every workload, the full Build 75 ones marked.
   const works = j.workloads || [];

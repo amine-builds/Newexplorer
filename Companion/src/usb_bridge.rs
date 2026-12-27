@@ -92,7 +92,10 @@ impl PhoneCaps {
         };
         features = features.into_iter().map(|f| f.trim().to_ascii_lowercase()).filter(|f| !f.is_empty() && f.len() <= 64).collect();
         features.dedup();
-        let version = obj.get("version").and_then(|v| v.as_str()).map(str::to_string);
+        let version = obj.get("version").and_then(|v| v.as_str()).map(|v| {
+            obj.get("build_name").and_then(|b| b.as_str())
+                .filter(|s| crate::self_update::named_version(s) == Some(v)).unwrap_or(v).to_string()
+        });
         (version, PhoneCaps { phone_id: word("phone_id"), server_epoch: word("server_epoch"), features })
     }
 
@@ -408,7 +411,8 @@ impl PhaseClock {
 
 /// Build 76 (NX076-01): the build number at the end of a version such as `2.0.76`.
 pub(crate) fn build_number(version: &str) -> Option<u64> {
-    let last = version.trim().rsplit('.').next()?;
+    let number = crate::self_update::named_version(version).unwrap_or(version);
+    let last = number.trim().rsplit('.').next()?;
     if last.is_empty() || last.len() > 6 { return None; }
     last.parse().ok()
 }
@@ -1342,8 +1346,9 @@ fn handle_ui_connection(
             let rev = reverse_ready.load(Ordering::Relaxed);
             let binding = browse_snapshot(&ui, &cfg, &st);
             let body = format!(
-                "{{\"version\":{},\"iphone_version\":{},\"hostname\":{},\"usb_state\":{},\"usb_detail\":{},\"device_serial\":{},\"reverse_ready\":{},\"shared_root\":{},\"autostart\":{},\"lan_url\":{},\"lan_token\":{},\"lan_fingerprint\":{},\"lan_enabled\":{},\"allow_shared_webdav\":{},\"pin_set\":{},\"browse_id\":{},\"browse_reachable\":{},\"link\":{},\"wifi_phones\":{},\"wifi_visitors\":[{}]}}",
+                "{{\"version\":{},\"build_name\":{},\"iphone_version\":{},\"hostname\":{},\"usb_state\":{},\"usb_detail\":{},\"device_serial\":{},\"reverse_ready\":{},\"shared_root\":{},\"autostart\":{},\"lan_url\":{},\"lan_token\":{},\"lan_fingerprint\":{},\"lan_enabled\":{},\"allow_shared_webdav\":{},\"pin_set\":{},\"browse_id\":{},\"browse_reachable\":{},\"link\":{},\"wifi_phones\":{},\"wifi_visitors\":[{}]}}",
                 json_escape(COMPANION_VERSION),
+                json_escape(crate::self_update::build_name()),
                 st.iphone_version
                     .as_deref()
                     .map(json_escape)

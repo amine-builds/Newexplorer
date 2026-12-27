@@ -10,6 +10,7 @@
 
 | Version | What changed |
 | --- | --- |
+| [2.0.82](CHANGELOG.md#2082-build-82) | Development build. See which build is running on each device and choose a different Companion build of the same version over USB. |
 | [2.0.81](CHANGELOG.md#2081-build-81) | Open 7z files with a password, also when only the files in them are locked, and copy, send or share from them. A tap on another server no longer takes a password along. Open large folders much faster, and read every word on iOS 27. |
 | [2.0.80](CHANGELOG.md#2080-build-80) | Open the right window from the Windows tray, keep one Companion window and sort the iPhone's files there. Send one report of both apps to a PC folder. Find the best setting faster on slow links, and show the files at once when switching to two panes on iPhone. Development build. |
 | [2.0.79](CHANGELOG.md#2079-build-79) | Pause, resume and cancel Save to PC, also from the iPhone, and return a save to the cable. Check every saved file before it gets its name. Cancel duplicate searches safely, run speed tests on Windows again and open Settings, Testing and Logs as pages. Development build. |

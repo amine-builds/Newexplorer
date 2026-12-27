@@ -1090,7 +1090,7 @@ struct ExplorerView: View {
     private func makeReportBody() async -> Data {
         let panes: [Pane] = [first, second] + tabs.entries.map(\.pane)
         let versions: [String?] = panes.compactMap { pane in
-            if case let .webdav(session, _) = pane.location, session.capabilities.isCompanion { return session.capabilities.companionVersion }
+            if case let .webdav(session, _) = pane.location, session.capabilities.isCompanion { return session.capabilities.companionName }
             return nil
         }
         let browsing = usbBridge.isServing && (usbBridge.lastActivity.map { Date().timeIntervalSince($0) < 8 } ?? false)
@@ -1131,8 +1131,8 @@ struct ExplorerView: View {
         defer { made?.disconnect() }
         // Build 74 review: versions are read after the USB session is made, so a report shared with
         // no PC pane open still names the PC's version.
-        var versions = sessions.map(\.capabilities.companionVersion)
-        if let companion, !sessions.contains(where: { $0 === companion }) { versions.append(companion.capabilities.companionVersion) }
+        var versions = sessions.map(\.capabilities.companionName)
+        if let companion, !sessions.contains(where: { $0 === companion }) { versions.append(companion.capabilities.companionName) }
         let connections = NXConnectionFacts(routes: routes, usbCable: usbConnected, wifiLink: wifiLink,
                                             pcBrowsing: browsing, companionVersions: versions)
         let device = await NXDeviceFacts.collect()

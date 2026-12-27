@@ -2,6 +2,10 @@
 
 Updated 27 December 2026. Read [project rules](AGENTS.md) and [verification steps](CONTRIBUTING.md) before editing. See [version history](CHANGELOG.md) for user-visible changes.
 
+## Build 82, local development
+
+Base c24eda5. The RustSMB lock now participates in both workflow cache keys. Keep the numeric protocol version separate from the commit suffix. NX_BUILD_SUFFIX names the packaged Companion. Only a user action can select a different build at the same version. A hash identifies a build, without implying order. Verify the packaged pair and the exact build after USB reconnection. The release workflow selects artifacts by the run commit and restores the public filenames. CI, device checks and release approval remain separate.
+
 ## Build 81, published as 2.0.81
 
 Merged into `main` from `dev/build81-app2`, which began on top of Build 80. The published files come from run 370, see [current evidence](#current-evidence). It is made with Xcode 27.2 for iOS 18.0 and later. The tests run on an iPhone 17 Pro with iOS 27.2, and with `[older ios]` in the message of a push also on iOS 26.5 and iOS 18.6. In the Windows Companion only **Pair over Wi-Fi** in Settings has changed since Build 80.

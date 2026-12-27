@@ -133,7 +133,7 @@ struct NXDeviceFacts: Codable, Sendable, Equatable {
         return NXDeviceFacts(
             model: modelIdentifier(),
             system: "iOS " + device.systemVersion,
-            appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development",
+            appVersion: CompanionBundle.appName,
             appBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0",
             freeBytes: space?.volumeAvailableCapacityForImportantUsage ?? -1,
             totalBytes: Int64(space?.volumeTotalCapacity ?? -1),
@@ -235,9 +235,10 @@ struct NXConnectionFacts: Codable, Sendable, Equatable {
         }
     }
 
-    /// A version string kept to digits and dots, so nothing else from the PC enters the report.
+    /// Keep exact build names or the numeric fields of a legacy version.
     static func version(_ raw: String?) -> String? {
         guard let raw else { return nil }
+        if let name = CompanionBundle.checkedName(raw) { return name }
         let kept = String(raw.filter { $0.isASCII && ($0.isNumber || $0 == ".") }.prefix(20))
         return kept.isEmpty ? nil : kept
     }

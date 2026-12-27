@@ -25,7 +25,7 @@ final class NXDiagnostics: @unchecked Sendable {
     private let start = ProcessInfo.processInfo.systemUptime
     private let dir: URL
     private let limit: Int
-    private let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development"
+    private let build = CompanionBundle.appName
     init(directory: URL? = nil, limit: Int = 512 * 1024) {
         dir = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Diagnostics", isDirectory: true)
         self.limit = limit

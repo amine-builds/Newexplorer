@@ -9,7 +9,7 @@ Read [HANDOVER.md](HANDOVER.md) for current evidence and [CONTRIBUTING.md](CONTR
 3. Use one `dev/buildNN` branch per build. Start from `main` unless the maintainer selects a specific unmerged predecessor. Pin that exception and check ancestry to avoid dropping work. Never silently rebase a reviewed change onto another base.
 4. Keep one implementation owner per task. Have an independent reviewer inspect the diff, affected callers and tests. Recheck subsequent fixes and their consequences. Expand scope only where the evidence leads.
 
-   A build goes through these steps in order: plan and critical code, implementation with tests and CI, a review of the exact commit by the planner, an independent second review, device checks by the maintainer. Nobody reviews their own change. The maintainer's private records name who does each step.
+   Plan the work, implement and check it locally, then have the maintainer test the exact build on the phone. Independent review follows passing device tests. Resolve findings and record the decision before any approved release run. Nobody reviews their own change. The maintainer's private records name who does each step.
 
 5. Preserve current behavior, layout and controls outside approved changes. Prioritize file safety, reliability and throughput on iPhone and Windows. When options perform equally well on both, prefer the more portable one. Accept adapters later when the better current implementation is platform-specific. Additional platforms require a separate decision.
 

@@ -1,6 +1,14 @@
 // Puts the NewExplorer app icon into newexplorer-companion.exe on Windows (resource 1, used by the tray
 // and the desktop window too). Other targets build without it.
 fn main() {
+    println!("cargo:rerun-if-env-changed=NX_BUILD_SUFFIX");
+    let mut name = std::env::var("CARGO_PKG_VERSION").unwrap();
+    if let Ok(code) = std::env::var("NX_BUILD_SUFFIX") {
+        assert!(code.len() <= 40 && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+        name.push('.');
+        name.push_str(&code);
+    }
+    println!("cargo:rustc-env=NX_BUILD_NAME={name}");
     println!("cargo:rerun-if-changed=assets/companion.rc");
     println!("cargo:rerun-if-changed=assets/newexplorer.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {

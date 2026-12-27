@@ -94,6 +94,49 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
     }
 }
 
+/// Keep the numeric compatibility marker separate. The phone reads this second marker from the EXE.
+static BUILD: &str = concat!("NXCompanionBuild[", env!("NX_BUILD_NAME"), "]");
+
+pub fn build_name() -> &'static str {
+    let name = &BUILD["NXCompanionBuild[".len()..BUILD.len()-1];
+    if named_version(name).is_some() { name } else { crate::server::COMPANION_VERSION }
+}
+
+/// Only the fixed build formats may be displayed or written to a report.
+pub fn named_version(name: &str) -> Option<&str> {
+    let (version, suffix) = name.rsplit_once('.')?;
+    if version.trim() != version || version.len() > 20 || parse_version(version).is_none() { return None; }
+    let (code, rest) = suffix.split_at_checked(7)?;
+    if !code.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) { return None; }
+    if !rest.is_empty() {
+        let count = rest.strip_prefix("-changed").unwrap_or(rest).strip_prefix("-laptop")?;
+        if count.len() > 5 || !count.bytes().all(|c| c.is_ascii_digit()) { return None; }
+    }
+    Some(version)
+}
+
+pub fn different_build(version: &str, name: &str) -> bool {
+    let current = build_name();
+    name != current && named_version(current) == Some(version) && named_version(name) == Some(version)
+}
+
+/// Accept exactly one well-formed build marker. A prefix constant in the executable is not a marker.
+pub fn embedded_build(bytes: &[u8]) -> Option<&str> {
+    let mut result = None;
+    let prefix = b"NXCompanionBuild[";
+    let mut tail = bytes;
+    while let Some(pos) = find(tail, prefix) {
+        tail = &tail[pos + prefix.len()..];
+        let sample = &tail[..tail.len().min(64)];
+        if let Some(end) = sample.iter().position(|b| *b == b']') {
+            if let Ok(name) = std::str::from_utf8(&sample[..end]) {
+                if named_version(name).is_some() && result.replace(name).is_some() { return None; }
+            }
+        }
+    }
+    result
+}
+
 /// A 64-bit (x86-64) Windows PE executable.
 pub fn is_windows_x64_exe(bytes: &[u8]) -> bool {
     if bytes.len() < 0x40 || &bytes[..2] != b"MZ" {
@@ -390,7 +433,9 @@ pub fn apply_staged(
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(2),
         Err(_) => return Err(1),
     };
-    if bytes.len() as u64 > MAX_UPDATE_BYTES || !is_newer(version, current_version) {
+    if bytes.len() as u64 > MAX_UPDATE_BYTES { return Err(1); }
+    if !is_newer(version, current_version)
+        && !(version == current_version && embedded_build(&bytes).is_some_and(|name| different_build(version, name))) {
         return Err(1);
     }
     let mut hasher = crate::crypto::Sha256::new();

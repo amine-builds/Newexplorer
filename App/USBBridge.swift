@@ -879,6 +879,7 @@ enum USBPhoneIdentity {
                         features: [String], asList: Bool) -> [String: Any] {
         var payload: [String: Any] = ["app": "NewExplorer", "version": version, "requires_pin": true,
                                       "server_epoch": epoch]
+        if let name = CompanionBundle.checkedName(CompanionBundle.appName, version: version) { payload["build_name"] = name }
         if !phoneID.isEmpty { payload["phone_id"] = phoneID }
         payload["features"] = asList ? features as Any : features.joined(separator: ",") as Any
         return payload
@@ -1192,7 +1193,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         // a Build 74 Companion's flat reader still finds the version; `/_nx_usb/caps` gives a list.
         if req.method == "GET" && (req.path == "/_nx_usb/ping" || req.path == "/_nx_usb/caps") {
             sendJSON(fd: fd, status: 200, object: USBPhoneIdentity.payload(
-                version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.81",
+                version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.82",
                 phoneID: phoneID, epoch: serverEpoch, features: Self.features, asList: req.path == "/_nx_usb/caps"))
             return
         }
@@ -3200,6 +3201,7 @@ final class USBBridgeService: ObservableObject {
     @Published private(set) var lastActivity: Date?
     /// The NewExplorer Companion version on the PC at the other end of the cable, once known.
     @Published private(set) var peerCompanionVersion: String?
+    @Published private(set) var peerCompanionName: String?
     /// That Companion can take a newer version of itself over USB (1.0.41 and later).
     @Published private(set) var peerCanSelfUpdate = false
     @Published private(set) var companionUpdateBusy = false
@@ -3572,6 +3574,7 @@ final class USBBridgeService: ObservableObject {
         standbyStreams = 0
         lastError = nil
         peerCompanionVersion = nil
+        peerCompanionName = nil
         peerCanSelfUpdate = false
         companionUpdateMessage = nil
         stopHTTPServerIfUnused()
@@ -3628,6 +3631,7 @@ final class USBBridgeService: ObservableObject {
         guard usbOutboundReady else { return }
         guard let session = try? await makeUSBWebDAVSession() else { return }
         peerCompanionVersion = session.capabilities.companionVersion
+        peerCompanionName = session.capabilities.companionName
         peerCanSelfUpdate = session.capabilities.supportsSelfUpdate
         session.disconnect()
     }
@@ -3778,15 +3782,15 @@ final class USBBridgeService: ObservableObject {
         startTrustedLink(settings: settings)
     }
 
-    /// The Companion in this app is newer than the one on the PC.
-    var pcCompanionIsOlder: Bool {
+    /// A higher version or a different named build of the same version, offered only on request.
+    var pcCompanionUpdateAvailable: Bool {
         guard let bundled = CompanionBundle.bundled, let current = peerCompanionVersion else { return false }
-        return CompanionBundle.isNewer(bundled.version, than: current)
+        return bundled.canReplace(version: current, build: peerCompanionName)
     }
 
     /// Sends the Companion in this app to the PC over USB. The PC checks it, swaps it in and restarts.
     func updatePCCompanion() async {
-        guard !companionUpdateBusy, let bundled = CompanionBundle.bundled else { return }
+        guard pcCompanionUpdateAvailable, !companionUpdateBusy, let bundled = CompanionBundle.bundled else { return }
         companionUpdateBusy = true
         // Build 57: a Companion installed in Program Files asks for administrator rights on the PC.
         companionUpdateMessage = "Updating… If the PC shows an administrator prompt, click Yes on the PC."
@@ -3796,28 +3800,32 @@ final class USBBridgeService: ObservableObject {
             let session = try await makeUSBWebDAVSession()
             let restarting: Bool
             do {
-                restarting = try await session.installCompanionUpdate(exe, version: bundled.version)
+                guard session.capabilities.companionName == peerCompanionName,
+                      session.capabilities.companionVersion == peerCompanionVersion else {
+                    throw ExplorerError("The PC Companion changed. Check the builds and try again.")
+                }
+                restarting = try await session.installCompanionUpdate(exe, version: bundled.version, build: bundled.buildName)
                 session.disconnect()
             } catch {
                 session.disconnect()
                 throw error
             }
             guard restarting else {
-                companionUpdateMessage = "NewExplorer Companion \(bundled.version) is installed. Restart it on the PC."
+                companionUpdateMessage = "NewExplorer Companion \(bundled.buildName) is installed. Restart it on the PC."
                 return
             }
-            companionUpdateMessage = "NewExplorer Companion \(bundled.version) is installed. The PC is restarting it…"
+            companionUpdateMessage = "NewExplorer Companion \(bundled.buildName) is installed. The PC is restarting it…"
             // The new Companion reconnects over the cable by itself; wait for it to answer.
             for _ in 0..<20 {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 guard isRunning else { return }
                 await refreshPeerCompanion()
-                if peerCompanionVersion == bundled.version {
-                    companionUpdateMessage = "PC Companion updated to \(bundled.version)."
+                if peerCompanionName == bundled.buildName {
+                    companionUpdateMessage = "PC Companion updated to \(bundled.buildName)."
                     return
                 }
             }
-            companionUpdateMessage = "NewExplorer Companion \(bundled.version) is installed. If the PC doesn't reconnect, start NewExplorer Companion again on the PC."
+            companionUpdateMessage = "NewExplorer Companion \(bundled.buildName) is installed. If the PC doesn't reconnect, start NewExplorer Companion again on the PC."
         } catch {
             companionUpdateMessage = error.localizedDescription
         }
@@ -4138,20 +4146,20 @@ struct USBModeSheet: View {
                             .disabled(connectingPane != nil)
                             .accessibilityIdentifier("usb-open-pane-b")
 
-                            if bridge.pcCompanionIsOlder, let bundled = CompanionBundle.bundled {
+                            if bridge.pcCompanionUpdateAvailable, let bundled = CompanionBundle.bundled {
                                 if bridge.peerCanSelfUpdate {
                                     Button {
                                         Task { await bridge.updatePCCompanion() }
                                     } label: {
                                         HStack {
-                                            Label("Update PC Companion to \(bundled.version)", systemImage: "arrow.down.circle")
+                                            Label("Update PC Companion from \(bridge.peerCompanionName ?? "") to \(bundled.buildName)", systemImage: "arrow.down.circle")
                                             if bridge.companionUpdateBusy { Spacer(); ProgressView() }
                                         }
                                     }
                                     .disabled(bridge.companionUpdateBusy || connectingPane != nil)
                                     .accessibilityIdentifier("usb-update-companion")
                                 } else {
-                                    Text("NewExplorer Companion \(bridge.peerCompanionVersion ?? "") on this PC is older than \(bundled.version). Replace it once with \(bundled.version) from GitHub; after that, NewExplorer updates it over USB.")
+                                    Text("NewExplorer Companion \(bridge.peerCompanionVersion ?? "") on this PC is older than \(bundled.buildName). Replace it once with \(bundled.buildName) from GitHub; after that, NewExplorer updates it over USB.")
                                         .font(.footnote)
                                         .foregroundStyle(.secondary)
                                 }
