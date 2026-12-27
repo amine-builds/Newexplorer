@@ -24,7 +24,10 @@ final class ExtraTabs: ObservableObject {
         return tab
     }
     func remove(_ index: Int) {
-        if let tab = entries.first(where: { $0.index == index }) { PaneDrag.end(from: tab.pane) }
+        if let tab = entries.first(where: { $0.index == index }) {
+            tab.pane.dropOpening()
+            PaneDrag.end(from: tab.pane)
+        }
         entries.removeAll { $0.index == index }
         defaults.set(entries.map(\.index), forKey: "extraTabs")
         let prefix = "savedFolder.extra.\(index)"

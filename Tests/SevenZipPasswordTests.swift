@@ -499,6 +499,33 @@ final class SevenZipPasswordTests: XCTestCase {
 
     // MARK: Previews of locked pictures
 
+    @MainActor func testClosingAnExtraTabStopsItsConfirmedSend() async throws {
+        let bench = try await Bench(), suite = UUID().uuidString
+        defer { bench.close() }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let index = Int.random(in: 100000...999999)
+        defaults.set([index], forKey: "extraTabs")
+        let tabs = ExtraTabs(defaults: defaults)
+        let pane = try XCTUnwrap(tabs.entries.first?.pane)
+        let target = Pane(label: UUID().uuidString)
+        await target.open(.local(bench.other))
+        let ref = try await bench.open("files.7z"), row = try bench.row("letter.txt")
+        await pane.open(.archive(ref, ""))
+        var notices: [String] = [], sent = 0
+        XCTAssertTrue(pane.send([row], to: target, notice: { notices.append($0) }) { _ in sent += 1 })
+        let question = try XCTUnwrap(pane.archiveQuestion)
+        pane.answer(question, with: "fox")
+        XCTAssertEqual(pane.waitingRow, row.id)
+        tabs.remove(index)
+        XCTAssertTrue(tabs.entries.isEmpty)
+        XCTAssertNil(pane.waitingRow)
+        try await Self.until("unlock completed or stopped") { sent != 0 || !notices.isEmpty }
+        XCTAssertEqual(sent, 0)
+        XCTAssertEqual(notices.count, 1)
+        XCTAssertNil(pane.archiveQuestion)
+    }
+
     @MainActor func testSwipedArchiveFilesHaveIndependentReceipts() async throws {
         let bench = try await Bench()
         defer { bench.close() }
