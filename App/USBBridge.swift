@@ -24,11 +24,13 @@ final class USBSettings: ObservableObject {
     nonisolated static let appFilesKey = "usbShareAppFiles.v1"
     nonisolated static let onMyIPhoneKey = "usbShareOnMyIPhone.v1"
     nonisolated static let iCloudKey = "usbShareICloudDrive.v1"
+    nonisolated static let automaticUSBKey = "usbAutomaticStart.v1"
     nonisolated static let wifiLinkKey = "usbWiFiLink.v1"
     nonisolated static let wifiLinkServerKey = "usbWiFiLinkServer.v1"
 
     private let defaults: UserDefaults
 
+    @Published var automaticUSB: Bool { didSet { defaults.set(automaticUSB, forKey: Self.automaticUSBKey) } }
     @Published var sharePhotos: Bool { didSet { defaults.set(sharePhotos, forKey: Self.photosKey) } }
     @Published var shareAppFiles: Bool { didSet { defaults.set(shareAppFiles, forKey: Self.appFilesKey) } }
     @Published var shareOnMyIPhone: Bool { didSet { defaults.set(shareOnMyIPhone, forKey: Self.onMyIPhoneKey) } }
@@ -41,6 +43,7 @@ final class USBSettings: ObservableObject {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        automaticUSB = defaults.object(forKey: Self.automaticUSBKey) as? Bool ?? true
         sharePhotos = defaults.object(forKey: Self.photosKey) as? Bool ?? true
         shareAppFiles = defaults.object(forKey: Self.appFilesKey) as? Bool ?? true
         shareOnMyIPhone = defaults.object(forKey: Self.onMyIPhoneKey) as? Bool ?? true
@@ -3177,6 +3180,7 @@ final class USBBridgeService: ObservableObject {
     nonisolated static let defaultReversePort: UInt16 = 27890
 
     @Published private(set) var isRunning = false
+    private var startedAutomatically = false
     @Published private(set) var pairingPin = ""
     /// True after the iPhone replaced the PIN because too many different wrong PINs were tried.
     @Published private(set) var pinRotatedAfterWrongTries = false
@@ -3528,8 +3532,32 @@ final class USBBridgeService: ObservableObject {
         return !heldByPC || pcPaused
     }
 
+    static func shouldStartUSB(settings: USBSettings, servers: [SavedWebDAVServer], trust: TrustedPCs) -> Bool {
+        settings.automaticUSB && servers.contains {
+            PhoneWiFiLinkTarget.eligible($0) && trust.allowsRoute($0) && trust.key(for: $0) != nil
+        }
+    }
+
+    /// USB listens on loopback and still requires the usual credentials. Starting the listener
+    /// does not select a PC, approve a pairing or grant access to an additional folder.
+    func reconcileUSB(settings: USBSettings) {
+        let eligible = Self.shouldStartUSB(settings: settings, servers: wifiLinkCandidates, trust: .shared)
+        if !eligible {
+            if startedAutomatically && settings.automaticUSB { stop() }
+            return
+        }
+        guard !isRunning, !inBackground else { return }
+        do {
+            try start()
+            startedAutomatically = true
+        } catch {
+            lastError = "USB could not start. Try Start USB Cable Mode."
+        }
+    }
+
     private func startTrustedLink(settings given: USBSettings? = nil) {
         let settings = given ?? .shared
+        reconcileUSB(settings: settings)
         guard WiFiStatus.shared.isOnWiFi,
               let server = TrustedPCs.shared.preferredServer(in: wifiLinkCandidates, lastUsedID: settings.wifiLinkServerID)
         else { return }
@@ -3562,6 +3590,7 @@ final class USBBridgeService: ObservableObject {
 
     /// Stops USB Cable Mode. The Wi-Fi link keeps running if its switch is on.
     func stop() {
+        startedAutomatically = false
         generation &+= 1
         Self.liveTunnel.lock.withLock { Self.liveTunnel.tunnel = nil }
         reverseTunnel?.stop()
@@ -3850,8 +3879,16 @@ struct USBCompanionRouteSource: CompanionRouteSource {
     func session(_ link: CompanionLink, peerID: String) async -> WebDAVSession? {
         switch link {
         case .usb:
-            guard cableStandbyLive() else { return nil }
-            return try? await USBBridgeService.shared.makeUSBWebDAVSession()
+            guard cableStandbyLive(), await MainActor.run(body: {
+                Self.trustedServer(peerID: peerID) != nil
+                    && CompanionPeer.same(peerID, pinned: USBBridgeService.shared.connectedPeer?.fingerprint)
+            }) else { return nil }
+            guard let session = try? await USBBridgeService.shared.makeUSBWebDAVSession() else { return nil }
+            guard await MainActor.run(body: { Self.trustedServer(peerID: peerID) != nil }) else {
+                session.disconnect()
+                return nil
+            }
+            return session
         case .wifi:
             let found: (SavedWebDAVServer, WebDAVAuth)? = await MainActor.run {
                 guard let server = Self.trustedServer(peerID: peerID),
@@ -4046,8 +4083,14 @@ struct USBModeSheet: View {
                     }
                     .padding(.vertical, 4)
 
+                    Toggle("Start USB automatically for trusted PCs", isOn: $settings.automaticUSB)
+                        .accessibilityIdentifier("usb-automatic")
+                        .onChange(of: settings.automaticUSB) { _, on in
+                            if on { bridge.startTrustedLinkIfPossible(settings: settings) }
+                        }
                     if bridge.isRunning {
                         Button(role: .destructive) {
+                            settings.automaticUSB = false
                             bridge.stop()
                         } label: { Text("Stop USB Cable Mode").redWord() }
                         .accessibilityIdentifier("usb-stop-button")

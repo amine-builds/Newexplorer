@@ -248,6 +248,14 @@ enum Transfer {
             throw ExplorerError("App folders can only be copied, not moved.")
         }
         try hooks.meter.check()
+        // Prefer a verified cable before the first byte, even on a one-piece copy.
+        // The same router checks PC, session and root again at piece boundaries.
+        for place in [origin, destination] {
+            if case let .webdav(session, _) = place {
+                await session.preferCableRoute()
+                try hooks.meter.check()
+            }
+        }
         track(origin, source: true)
         track(destination, source: false)
         var snapshot: [String:String]?

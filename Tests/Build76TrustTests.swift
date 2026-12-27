@@ -369,6 +369,31 @@ final class Build76TrustTests: XCTestCase {
         XCTAssertFalse(trust.allowsRoute(pending), "waiting for Approve on the PC")
     }
 
+    func testAutomaticUSBRequiresAnEnabledAndApprovedPC() throws {
+        let defaults = try freshDefaults()
+        let settings = USBSettings(defaults: defaults)
+        let trust = TrustedPCs(defaults: defaults, keys: MemoryKeyStore())
+        let server = pc(randomFingerprint())
+        func eligible() -> Bool {
+            USBBridgeService.shouldStartUSB(settings: settings, servers: [server], trust: trust)
+        }
+        XCTAssertFalse(eligible())
+        let pairing = try trustedPairing(trust, server)
+        XCTAssertTrue(eligible())
+        settings.automaticUSB = false
+        XCTAssertFalse(eligible())
+        XCTAssertFalse(USBSettings(defaults: defaults).automaticUSB)
+        settings.automaticUSB = true
+        trust.setDisconnected(true, for: server)
+        XCTAssertFalse(eligible())
+        trust.setDisconnected(false, for: server)
+        XCTAssertTrue(eligible())
+        _ = trust.apply(PairingAnswer(state: .approved, paused: true), fingerprint: pairing.fingerprint, pairingID: pairing.pairingID)
+        XCTAssertFalse(eligible())
+        trust.revoke(server)
+        XCTAssertFalse(eligible())
+    }
+
     func testTheTrustedLinkStartsOnlyAfterThePairingsAreSettled() async {
         var steps: [String] = []
         await USBBridgeService.afterTrustSync(sync: {
