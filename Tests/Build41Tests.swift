@@ -510,7 +510,8 @@ final class Build41Tests: XCTestCase {
             _ = try await session.installCompanionUpdate(Self.fakeCompanionExe(version: "0.0.1"), version: "0.0.1")
             XCTFail("An older Companion must be refused")
         } catch {
-            XCTAssertTrue(error.localizedDescription.contains("only installs newer versions"), error.localizedDescription)
+            XCTAssertTrue(error is NameTakenOnServer, "Expected the Companion's conflict response")
+            XCTAssertTrue(error.localizedDescription.contains("Choose a higher version or a different build of this version."), error.localizedDescription)
         }
         // A file that isn't a Windows program is refused.
         do {

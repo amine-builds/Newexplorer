@@ -3382,8 +3382,9 @@ mod tests {
         let same = crate::self_update::tests::fake_companion_exe(COMPANION_VERSION);
         let (code, _, _) = post(COMPANION_VERSION, &sha_of(&same), &same);
         assert_eq!(code, 409);
-        let (code, _, _) = post("0.0.1", &sha_of(&same), &same);
+        let (code, _, response) = post("0.0.1", &sha_of(&same), &same);
         assert_eq!(code, 409);
+        assert!(String::from_utf8_lossy(&response).contains("Choose a higher version or a different build of this version."));
         // Digest mismatch, wrong program, wrong marker, missing token.
         let (code, _, _) = post("99.0.0", &"0".repeat(64), &newer);
         assert_eq!(code, 400);
