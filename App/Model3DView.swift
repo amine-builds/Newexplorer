@@ -505,7 +505,7 @@ final class Model3DViewController: UIViewController {
     }
 
     /// How long the camera takes to glide to a new view; instant with Reduce Motion.
-    static var cameraGlide: CFTimeInterval { UIAccessibility.isReduceMotionEnabled ? 0 : 0.55 }
+    static var cameraGlide: CFTimeInterval { Motion.glide(0.55) }
 
     private func setUpButton(_ button: UIButton, symbol: String, action: Selector) {
         var configuration = UIButton.Configuration.gray()
@@ -601,7 +601,7 @@ final class Model3DViewController: UIViewController {
             sectionBar.transform = CGAffineTransform(translationX: 0, y: 14)
             sectionBar.isHidden = false
         }
-        UIView.animate(withDuration: 0.34, delay: 0, usingSpringWithDamping: 0.84, initialSpringVelocity: 0,
+        UIView.animate(withDuration: Motion.glide(0.34), delay: 0, usingSpringWithDamping: Motion.current == .standard ? 0.84 : 1, initialSpringVelocity: 0,
                        options: [.allowUserInteraction, .beginFromCurrentState]) {
             self.sectionBar.alpha = showing ? 1 : 0
             self.sectionBar.transform = showing ? .identity : CGAffineTransform(translationX: 0, y: 14)

@@ -18,6 +18,7 @@ struct SettingsView: View {
     @ObservedObject private var wakeLock = ScreenWakeLock.shared
     @ObservedObject private var appBackground = AppBackground.shared
     @Environment(\.dismiss) private var dismiss
+    @AppStorage(Motion.key) private var motion = Motion.standard
     @State private var choosingBackground = false
     @State private var clearing = false
     @State private var reportFile: SharedFile?
@@ -61,6 +62,15 @@ struct SettingsView: View {
                             Label { Text("Remove my photo").redWord() } icon: { Image(systemName: "trash") }
                         }
                     }
+                }
+                Section("Animations") {
+                    Picker("Animations", selection: $motion) {
+                        ForEach(Motion.allCases, id: \.self) { style in
+                            Text(style.rawValue).tag(style)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityIdentifier("motion-style")
                 }
                 Section("Tools") {
                     Button("Quick SFTP transfer…", systemImage: "arrow.left.arrow.right") { quickSFTP(); dismiss() }

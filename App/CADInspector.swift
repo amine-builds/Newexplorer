@@ -110,7 +110,7 @@ private enum MeshFind: Sendable {
         button.accessibilityLabel = label
         button.accessibilityIdentifier = id
         button.configurationUpdateHandler = { button in
-            UIView.animate(withDuration: 0.18, delay: 0, usingSpringWithDamping: 0.7, initialSpringVelocity: 0, options: [.allowUserInteraction]) {
+            UIView.animate(withDuration: Motion.glide(0.18), delay: 0, usingSpringWithDamping: Motion.current == .standard ? 0.7 : 1, initialSpringVelocity: 0, options: [.allowUserInteraction]) {
                 button.transform = button.isHighlighted ? CGAffineTransform(scaleX: 0.88, y: 0.88) : .identity
             }
         }
@@ -306,7 +306,7 @@ private enum MeshFind: Sendable {
         haptic.selectionChanged()
         let panel = measurePanel
         if measuring { panel.isHidden = false }
-        UIView.animate(withDuration: 0.32, delay: 0, usingSpringWithDamping: 0.82, initialSpringVelocity: 0,
+        UIView.animate(withDuration: Motion.glide(0.32), delay: 0, usingSpringWithDamping: Motion.current == .standard ? 0.82 : 1, initialSpringVelocity: 0,
                        options: [.allowUserInteraction, .beginFromCurrentState]) {
             panel.alpha = self.measuring ? 1 : 0
             panel.transform = self.measuring ? .identity : CGAffineTransform(translationX: 0, y: 12).scaledBy(x: 0.96, y: 0.96)
@@ -820,7 +820,7 @@ private enum MeshFind: Sendable {
         dot.scale = SCNVector3(0.01, 0.01, 0.01)
         marks.addChildNode(dot)
         SCNTransaction.begin()
-        SCNTransaction.animationDuration = 0.22
+        SCNTransaction.animationDuration = Motion.glide(0.22)
         SCNTransaction.animationTimingFunction = CAMediaTimingFunction(name: .easeOut)
         dot.scale = SCNVector3(1, 1, 1)
         SCNTransaction.commit()

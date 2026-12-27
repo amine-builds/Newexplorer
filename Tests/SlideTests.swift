@@ -191,9 +191,24 @@ final class SlideTests: XCTestCase {
 
     // MARK: Reduce Motion
 
+    func testLightAnimationsDoNotBounceAndDisabledSkipsCameraAndViewMovement() {
+        XCTAssertEqual(Motion.light.bouncy(false), Animation.easeInOut(duration: 0.2))
+        XCTAssertEqual(Motion.light.quick(false), Motion.light.spring(false))
+        XCTAssertEqual(Motion.light.duration(0.55, reduceMotion: false), 0.2)
+        for reduce in [true, false] {
+            XCTAssertNil(Motion.disabled.spring(reduce))
+            XCTAssertNil(Motion.disabled.bouncy(reduce))
+            XCTAssertNil(Motion.disabled.quick(reduce))
+            XCTAssertEqual(Motion.disabled.duration(0.55, reduceMotion: reduce), 0)
+        }
+        for style in Motion.allCases {
+            XCTAssertEqual(style.duration(0.55, reduceMotion: true), 0)
+        }
+    }
+
     func testWithReduceMotionThePanesMoveWithoutABounce() async throws {
-        XCTAssertEqual(Motion.bouncy(true), Animation.easeInOut(duration: 0.2))
-        XCTAssertNotEqual(Motion.bouncy(false), Animation.easeInOut(duration: 0.2))
+        XCTAssertEqual(Motion.standard.bouncy(true), Animation.easeInOut(duration: 0.2))
+        XCTAssertNotEqual(Motion.standard.bouncy(false), Animation.easeInOut(duration: 0.2))
         try await onMainScreen { screen in
             SlideCheck.reduceMotion = true
             try await open(rowsA: 20, rowsB: 20, screen)

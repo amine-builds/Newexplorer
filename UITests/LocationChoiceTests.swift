@@ -127,6 +127,15 @@ final class LocationChoiceTests: XCTestCase {
         for id in ["heic-to-jpeg-toggle", "keep-screen-awake-toggle", "choose-background-photo"] {
             XCTAssertTrue(item(id).waitForExistence(timeout: 5), id + app.debugDescription)
         }
+        let animations = app.segmentedControls["motion-style"]
+        XCTAssertTrue(animations.waitForExistence(timeout: 5), app.debugDescription)
+        if !animations.buttons["Light"].isHittable { app.swipeUp() }
+        for style in ["Light", "Disabled", "Default"] {
+            let choice = animations.buttons[style]
+            XCTAssertTrue(waitUntilHittable(choice), app.debugDescription)
+            choice.tap()
+            XCTAssertTrue(choice.isSelected, app.debugDescription)
+        }
         for (link, title, inside) in [("testing-screen", "Testing", "testing-start-benchmark"), ("logs-screen", "Logs", "testing-share-diagnostics")] {
             if !item(link).exists || !item(link).isHittable { app.swipeUp() }
             XCTAssertTrue(waitUntilHittable(item(link)), link + app.debugDescription)

@@ -464,23 +464,49 @@ struct SampleLandscape: View {
     }
 }
 
-// One motion style for the whole app. With Reduce Motion on, things fade instead of moving or bouncing.
-enum Motion {
-    static func spring(_ reduceMotion: Bool) -> Animation {
-        reduceMotion ? .easeInOut(duration: 0.2) : .spring(response: 0.38, dampingFraction: 0.86)
+/// App-owned transitions only. System motion preferences always take priority.
+enum Motion: String, CaseIterable {
+    case standard = "Default", light = "Light", disabled = "Disabled"
+    static let key = "appMotion.v1"
+
+    static var current: Motion {
+        UserDefaults.standard.string(forKey: key).flatMap(Motion.init(rawValue:)) ?? .standard
     }
-    /// A springy move that overshoots a little and settles, for switching tabs and pane layouts.
-    static func bouncy(_ reduceMotion: Bool) -> Animation {
+
+    func animation(_ standard: Animation) -> Animation? {
+        switch self {
+        case .standard: return standard
+        case .light: return .easeInOut(duration: 0.2)
+        case .disabled: return nil
+        }
+    }
+
+    func spring(_ reduceMotion: Bool) -> Animation? {
+        animation(reduceMotion ? .easeInOut(duration: 0.2) : .spring(response: 0.38, dampingFraction: 0.86))
+    }
+
+    func bouncy(_ reduceMotion: Bool) -> Animation? {
         #if DEBUG
         let reduceMotion = reduceMotion || SlideCheck.reduceMotion
         #endif
-        return reduceMotion ? .easeInOut(duration: 0.2) : .spring(response: 0.5, dampingFraction: 0.68)
+        return animation(reduceMotion ? .easeInOut(duration: 0.2) : .spring(response: 0.5, dampingFraction: 0.68))
     }
-    static func quick(_ reduceMotion: Bool) -> Animation {
-        reduceMotion ? .easeInOut(duration: 0.15) : .snappy(duration: 0.25)
+
+    func quick(_ reduceMotion: Bool) -> Animation? {
+        animation(reduceMotion ? .easeInOut(duration: 0.15) : .snappy(duration: 0.25))
     }
-    // Bars and rows that come and go: slide in from an edge, or only fade with Reduce Motion.
-    static func bar(_ reduceMotion: Bool, edge: Edge = .bottom) -> AnyTransition {
-        reduceMotion ? .opacity : .move(edge: edge).combined(with: .opacity)
+
+    func bar(_ reduceMotion: Bool, edge: Edge = .bottom) -> AnyTransition {
+        if self == .disabled { return .identity }
+        return reduceMotion ? .opacity : .move(edge: edge).combined(with: .opacity)
+    }
+
+    func duration(_ normal: TimeInterval, reduceMotion: Bool) -> TimeInterval {
+        if reduceMotion || self == .disabled { return 0 }
+        return self == .light ? 0.2 : normal
+    }
+
+    @MainActor static func glide(_ seconds: TimeInterval) -> TimeInterval {
+        current.duration(seconds, reduceMotion: UIAccessibility.isReduceMotionEnabled)
     }
 }

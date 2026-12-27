@@ -537,6 +537,7 @@ struct ViewerView: View {
     @State private var sharing: SharedFile?
     @State private var preparingShare = false
     @State private var editing: TextEditorRequest?
+    @AppStorage(Motion.key) private var motion = Motion.standard
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     // Bars hidden by a tap on a photo; the viewer follows the finger during a back swipe or pull-down.
     @State private var chromeHidden = false
@@ -565,7 +566,7 @@ struct ViewerView: View {
         NavigationStack {
             PagerView(count: model.items.count, index: $model.index, page: model.page, close: { leave() },
                       drag: { follow($0) }, toggleChrome: {
-                          withAnimation(Motion.quick(reduceMotion)) { chromeHidden.toggle() }
+                          withAnimation(motion.quick(reduceMotion)) { chromeHidden.toggle() }
                       })
                 .id(model.revision)
                 .navigationTitle(entry.name)
@@ -602,7 +603,7 @@ struct ViewerView: View {
                 .toolbar(chromeHidden ? .hidden : .visible, for: .navigationBar)
                 .safeAreaInset(edge: .bottom) {
                     // The question "Name already exists" belongs to this bar, so the bar stays while the question waits.
-                    if !chromeHidden || transfers.asking { bottomBar.transition(Motion.bar(reduceMotion)) }
+                    if !chromeHidden || transfers.asking { bottomBar.transition(motion.bar(reduceMotion)) }
                 }
         }
         .background(Color(uiColor: .systemBackground))
@@ -619,7 +620,7 @@ struct ViewerView: View {
         .statusBarHidden(chromeHidden)
         .persistentSystemOverlays(chromeHidden ? .hidden : .automatic)
         .presentationBackground(.clear)
-        .onAppear { withAnimation(Motion.spring(reduceMotion)) { shown = true } }
+        .onAppear { withAnimation(motion.spring(reduceMotion)) { shown = true } }
         .modifier(AsksInViewer(transfers: transfers, chromeHidden: $chromeHidden))
         .onChange(of: model.index) { _, _ in problem = nil }
         .sheet(isPresented: $showingInfo) { InfoView(entry: entry, model: model) }
@@ -633,7 +634,7 @@ struct ViewerView: View {
     private func follow(_ offset: CGSize?) {
         guard !leaving else { return }
         if let offset { dragOffset = offset }
-        else { withAnimation(Motion.spring(reduceMotion)) { dragOffset = .zero } }
+        else { withAnimation(motion.spring(reduceMotion)) { dragOffset = .zero } }
     }
     // A back swipe or pull-down that went far enough: the viewer carries on off the screen, then closes. From here on its bar
     // doesn't ask "Name already exists" any more: the main screen does, once the viewer is gone.
@@ -642,7 +643,7 @@ struct ViewerView: View {
         leaving = true
         if zoom != nil {
             // The zoom carries the page back into its thumbnail.
-            withAnimation(Motion.spring(reduceMotion)) { dragOffset = .zero }
+            withAnimation(motion.spring(reduceMotion)) { dragOffset = .zero }
             dismiss()
             return
         }
@@ -650,7 +651,7 @@ struct ViewerView: View {
         if reduceMotion { exit = dragOffset }
         else if dragOffset.height > dragOffset.width { exit = CGSize(width: 0, height: max(size.height, 400)) }
         else { exit = CGSize(width: max(size.width, 400), height: 0) }
-        withAnimation(Motion.quick(reduceMotion)) {
+        withAnimation(motion.quick(reduceMotion)) {
             dragOffset = exit
             shown = false
         } completion: {

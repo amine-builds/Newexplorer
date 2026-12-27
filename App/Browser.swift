@@ -1010,6 +1010,7 @@ struct ExplorerView: View {
     // Tab mode shows one pane at a time over the whole screen, with a tab for each pane at the bottom.
     @AppStorage("tabMode") private var tabMode = false
     @AppStorage("activeTab") private var activeTab = 0
+    @AppStorage(Motion.key) private var motion = Motion.standard
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.scenePhase) private var scenePhase
@@ -1239,20 +1240,20 @@ struct ExplorerView: View {
                 .sensoryFeedback(.impact(flexibility: .solid, intensity: 0.8), trigger: tabMode)
                 // Bars slide up from the bottom when they appear and slide away when they finish.
                 VStack(alignment: .leading, spacing: 0) {
-                    if let snapshot = usbBridge.pcTransfer { USBPCTransferBar(snapshot: snapshot).transition(Motion.bar(reduceMotion)) }
-                    ForEach(usbBridge.pcSaves) { USBPCTransferBar(snapshot: $0.snapshot, save: $0).transition(Motion.bar(reduceMotion)) }
-                    if bgOps.running { BackgroundOpBar(center: bgOps).transition(Motion.bar(reduceMotion)) }
+                    if let snapshot = usbBridge.pcTransfer { USBPCTransferBar(snapshot: snapshot).transition(motion.bar(reduceMotion)) }
+                    ForEach(usbBridge.pcSaves) { USBPCTransferBar(snapshot: $0.snapshot, save: $0).transition(motion.bar(reduceMotion)) }
+                    if bgOps.running { BackgroundOpBar(center: bgOps).transition(motion.bar(reduceMotion)) }
                     if let offer = undoOffer {
-                        UndoBar(offer: offer) { undo(offer) }.transition(Motion.bar(reduceMotion))
+                        UndoBar(offer: offer) { undo(offer) }.transition(motion.bar(reduceMotion))
                     }
-                    if transfers.running { TransferBar(center: transfers).transition(Motion.bar(reduceMotion)) }
+                    if transfers.running { TransferBar(center: transfers).transition(motion.bar(reduceMotion)) }
                     else if let status = transferStatus {
                         HStack {
                             Text(status)
                             Spacer()
                             Button("OK") { transferStatus = nil }
                         }.font(.footnote).padding(.horizontal, 16).padding(.vertical, 8).seaglassSurface()
-                        .transition(Motion.bar(reduceMotion))
+                        .transition(motion.bar(reduceMotion))
                     }
                     else if let shelf {
                         HStack {
@@ -1262,16 +1263,16 @@ struct ExplorerView: View {
                             Spacer()
                             Button("Clear") { self.shelf = nil }
                         }.font(.footnote).padding(.horizontal, 16).padding(.vertical, 8).seaglassSurface()
-                        .transition(Motion.bar(reduceMotion))
+                        .transition(motion.bar(reduceMotion))
                     }
                 }
-                .animation(Motion.spring(reduceMotion), value: usbBridge.pcTransfer != nil)
-                .animation(Motion.spring(reduceMotion), value: usbBridge.pcSaves.count)
-                .animation(Motion.spring(reduceMotion), value: bgOps.running)
-                .animation(Motion.spring(reduceMotion), value: transfers.running)
-                .animation(Motion.spring(reduceMotion), value: transferStatus)
-                .animation(Motion.spring(reduceMotion), value: shelf?.items.count)
-                .animation(Motion.spring(reduceMotion), value: undoOffer?.id)
+                .animation(motion.spring(reduceMotion), value: usbBridge.pcTransfer != nil)
+                .animation(motion.spring(reduceMotion), value: usbBridge.pcSaves.count)
+                .animation(motion.spring(reduceMotion), value: bgOps.running)
+                .animation(motion.spring(reduceMotion), value: transfers.running)
+                .animation(motion.spring(reduceMotion), value: transferStatus)
+                .animation(motion.spring(reduceMotion), value: shelf?.items.count)
+                .animation(motion.spring(reduceMotion), value: undoOffer?.id)
                 if tabMode {
                     HStack {
                         PaneTabs(first: first, second: second, active: $activeTab)
@@ -1505,8 +1506,8 @@ struct ExplorerView: View {
         .background(SlideMarker(label: SlideMarker.area, place: CGRect(origin: .zero, size: size), area: size))
         #endif
         .clipped()
-        .animation(Motion.bouncy(reduceMotion), value: tabMode)
-        .animation(Motion.bouncy(reduceMotion), value: activeTab)
+        .animation(motion.bouncy(reduceMotion), value: tabMode)
+        .animation(motion.bouncy(reduceMotion), value: activeTab)
     }
 
     private func placedPane(_ model: Pane, label: String, index: Int, size: CGSize) -> some View {
@@ -2268,6 +2269,7 @@ struct PaneView: View {
     @ObservedObject var recents = RecentFiles.shared
     @ObservedObject var layouts = PaneLayouts.shared
     @ObservedObject var background = AppBackground.shared
+    @AppStorage(Motion.key) private var motion = Motion.standard
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var dropTargeted = false
@@ -2408,14 +2410,14 @@ struct PaneView: View {
         DispatchQueue.main.async {
             proxy.scrollTo(line, anchor: anchor)
             if target.highlight {
-                withAnimation(.easeIn(duration: 0.15)) {
+                withAnimation(motion.animation(.easeIn(duration: 0.15))) {
                     highlightedRowID = target.rowID
                 }
                 highlightTask?.cancel()
                 highlightTask = Task { @MainActor in
                     try? await Task.sleep(nanoseconds: 1_200_000_000)
                     guard !Task.isCancelled else { return }
-                    withAnimation(.easeOut(duration: 0.45)) {
+                    withAnimation(motion.animation(.easeOut(duration: 0.45))) {
                         if highlightedRowID == target.rowID { highlightedRowID = nil }
                     }
                 }
@@ -2900,9 +2902,9 @@ struct PaneView: View {
                     .listStyle(.plain)
                     .scrollContentBackground(.hidden)
                     .refreshable { await pane.reload() }
-                    .animation(Motion.quick(reduceMotion), value: pane.selecting)
-                    .animation(Motion.quick(reduceMotion), value: grid)
-                    .animation(Motion.quick(reduceMotion), value: gridColumns)
+                    .animation(motion.quick(reduceMotion), value: pane.selecting)
+                    .animation(motion.quick(reduceMotion), value: grid)
+                    .animation(motion.quick(reduceMotion), value: gridColumns)
                     // Build 61: pinch the grid to change how many tiles fit in a row.
                     .simultaneousGesture(MagnifyGesture().onEnded { value in
                         guard grid else { return }
@@ -2970,7 +2972,7 @@ struct PaneView: View {
             }
         }
         // A folder's rows fade in once loaded, instead of appearing all at once.
-        .animation(Motion.quick(reduceMotion), value: pane.busy)
+        .animation(motion.quick(reduceMotion), value: pane.busy)
         // Rows dragged from the other pane are sent here, like Send to.
         .dropDestination(for: String.self) { tokens, _ in
             receiveDrop(tokens)
@@ -3112,7 +3114,7 @@ struct PaneView: View {
                         .contentTransition(.symbolEffect(.replace))
                 }
                 .accessibilityLabel("Select \(row.name)").buttonStyle(.borderless)
-                .transition(Motion.bar(reduceMotion, edge: .leading))
+                .transition(motion.bar(reduceMotion, edge: .leading))
             }
             Button { tap(row) } label: {
                 HStack(spacing: 12) {
