@@ -39,10 +39,16 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: Vendor/rust-smb
-          key: rust-smb-${{ hashFiles('Scripts/build_rust_smb.sh', 'RustSMB/Cargo.toml', 'RustSMB/src/**', 'RustSMB/include/**') }}
+          key: rust-smb-${{ hashFiles('Scripts/build_rust_smb.sh', 'RustSMB/Cargo.toml', 'RustSMB/Cargo.lock', 'RustSMB/src/**', 'RustSMB/include/**') }}
       - name: Build Rust SMB client
         if: steps.rust_smb.outputs.cache-hit != 'true'
         run: bash Scripts/build_rust_smb.sh
+      - name: Save Rust SMB client
+        if: steps.rust_smb.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: Vendor/rust-smb
+          key: ${{ steps.rust_smb.outputs.cache-primary-key }}
       - name: Restore Open CASCADE
         id: occt
         uses: actions/cache/restore@v4

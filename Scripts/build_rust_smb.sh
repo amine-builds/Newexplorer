@@ -37,11 +37,11 @@ fi
 rustup target add aarch64-apple-ios "$SIM_TARGET"
 
 # Run host Rust unit tests first so FFI/path/JSON/error logic is verified before cross-compiling.
-cargo test --manifest-path "$MANIFEST"
+cargo test --locked --manifest-path "$MANIFEST"
 
 export IPHONEOS_DEPLOYMENT_TARGET=17.0
-cargo build --release --manifest-path "$MANIFEST" --target aarch64-apple-ios
-cargo build --release --manifest-path "$MANIFEST" --target "$SIM_TARGET"
+cargo build --release --locked --manifest-path "$MANIFEST" --target aarch64-apple-ios
+cargo build --release --locked --manifest-path "$MANIFEST" --target "$SIM_TARGET"
 
 rm -rf "$OUT"
 mkdir -p "$OUT/iphoneos/lib" "$OUT/iphonesimulator/lib" "$OUT/include"
