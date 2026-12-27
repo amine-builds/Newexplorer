@@ -24,6 +24,7 @@ final class ExtraTabs: ObservableObject {
         return tab
     }
     func remove(_ index: Int) {
+        if let tab = entries.first(where: { $0.index == index }) { PaneDrag.end(from: tab.pane) }
         entries.removeAll { $0.index == index }
         defaults.set(entries.map(\.index), forKey: "extraTabs")
         let prefix = "savedFolder.extra.\(index)"
@@ -175,14 +176,31 @@ enum PaneDrag {
         var isStillThere: Bool { source.places(of: items) == places }
     }
     static let prefix = "newexplorer-pane-drag:"
-    private static var current: (token: String, payload: Payload)?
+    // A cancelled system drag has no guaranteed callback. Retain neither the pane nor a
+    // Location (which may itself own an open archive) while waiting for a possible drop.
+    private struct Pending {
+        let token: String
+        weak var source: Pane?
+        let context: UUID
+        let items: [Entry]
+        let folder: URL?
+        let places: [String]
+    }
+    private static var current: Pending?
     static func begin(_ payload: Payload) -> String {
         let token = prefix + UUID().uuidString
-        current = (token, payload)
+        let source = payload.source
+        current = Pending(token: token, source: source, context: source.deleteContext,
+                          items: payload.items, folder: payload.folder, places: source.places(of: payload.items))
         return token
     }
+    static func end(from pane: Pane) {
+        if current?.source === pane { current = nil }
+    }
     static func payload(for token: String) -> Payload? {
-        guard let current, current.token == token else { return nil }
-        return current.payload
+        guard let drag = current, drag.token == token, let source = drag.source,
+              drag.context == source.deleteContext, drag.places == source.places(of: drag.items) else { return nil }
+        let home = drag.items.first.flatMap { source.found == nil ? nil : source.homes[$0.id] }
+        return Payload(items: drag.items, source: source, folder: drag.folder, origin: home ?? source.location)
     }
 }

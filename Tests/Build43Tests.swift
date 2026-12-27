@@ -177,6 +177,37 @@ final class Build43Tests: XCTestCase {
         XCTAssertTrue(RecentFiles(defaults: defaults).items.isEmpty)
     }
 
+    @MainActor func testClosedDragReleasesTheArchive() throws {
+        let suite = UUID().uuidString, defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set([2], forKey: "extraTabs")
+        let tabs = ExtraTabs(defaults: defaults)
+        let folder = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: folder) }
+        weak var archive: ArchiveRef?
+        weak var pane: Pane?
+        func dragThenClose() throws -> String {
+            let source = try XCTUnwrap(tabs.entries.first?.pane)
+            let file = folder.appendingPathComponent("incoming.7z")
+            try Data().write(to: file)
+            let ref = ArchiveRef(url: file, parent: .appFiles, password: "example", temporaryWorkspace: folder)
+            source.location = .archive(ref, "")
+            archive = ref
+            pane = source
+            let row = Entry(id: "letter", name: "letter", isFolder: false, bytes: 1, date: nil)
+            let token = PaneDrag.begin(.init(items: [row], source: source, folder: nil, origin: source.location))
+            XCTAssertTrue(PaneDrag.payload(for: token)?.source === source)
+            tabs.remove(2)
+            XCTAssertNil(PaneDrag.payload(for: token), "invalid even while the transition still owns the pane")
+            return token
+        }
+        let token = try dragThenClose()
+        XCTAssertNil(pane)
+        XCTAssertNil(archive)
+        XCTAssertFalse(Files.fm.fileExists(atPath: folder.path))
+        XCTAssertNil(PaneDrag.payload(for: token))
+    }
+
     @MainActor func testPaneDragTokenFindsOnlyTheLatestDrag() {
         let pane = Pane(label: "Build43DragTest")
         defer { UserDefaults.standard.removeObject(forKey: "savedFolder.Build43DragTest.spot") }
