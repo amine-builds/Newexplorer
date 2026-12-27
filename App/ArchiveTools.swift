@@ -157,16 +157,20 @@ final class ArchiveRef {
         _ = refreshLocked()
         return cached == nil || locked.contains(row.id)
     }
-    /// These rows are locked files of a 7z, or folders with one in them, and the password isn't there yet.
-    func asksPassword(for rows: [Entry]) -> Bool {
-        guard isSevenZip else { return false }
-        lock.lock()
-        defer { lock.unlock() }
-        _ = refreshLocked()
-        guard secret.isEmpty, !locked.isEmpty, let cached else { return false }
-        let wanted = Wanted(rows)
-        return cached.contains { locked.contains($0.rawPath) && wanted.has($0) }
+    enum Access { case ready, password, refresh }
+    static let refreshMessage = "The archive changed. Refresh the list and select the files again."
+    /// An invalidated listing cannot authorize even the first plain file of a mixed selection.
+    func access(for rows: [Entry]) -> Access {
+        guard isSevenZip, !rows.isEmpty else { return .ready }
+        return lock.withLock {
+            _ = refreshLocked()
+            guard let cached else { return .refresh }
+            guard secret.isEmpty, !locked.isEmpty else { return .ready }
+            let wanted = Wanted(rows)
+            return cached.contains { locked.contains($0.rawPath) && wanted.has($0) } ? .password : .ready
+        }
     }
+    func asksPassword(for rows: [Entry]) -> Bool { access(for: rows) != .ready }
     /// Sets the password if it is the right one for `rows`; no rows stand for the archive itself. Otherwise nothing changes.
     func unlock(with password: String, for rows: [Entry]) throws {
         guard !password.isEmpty else { throw ArchivePasswordError.wrong }

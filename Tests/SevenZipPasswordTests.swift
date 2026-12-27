@@ -556,6 +556,17 @@ final class SevenZipPasswordTests: XCTestCase {
         ref.pictures.setObject(UIImage(), forKey: "old")
         let file = bench.url("files.7z")
         try Data(contentsOf: bench.url("two.7z")).write(to: file)
+        let target = Pane(label: UUID().uuidString)
+        await target.open(.local(bench.other))
+        let rows = [row, try bench.row("letter.txt")]
+        var starts = 0
+        XCTAssertTrue(bench.pane.send(rows, to: target) { _ in starts += 1 })
+        XCTAssertTrue(ref.asksPassword(for: rows), "before any list reload")
+        XCTAssertTrue(bench.pane.info?.contains("Refresh") == true)
+        bench.pane.view(row) { _ in starts += 1 }
+        bench.pane.take(rows) { _ in starts += 1 }
+        XCTAssertEqual(starts, 0)
+        XCTAssertNil(bench.pane.archiveQuestion)
         let changed = try ref.items()
         XCTAssertTrue(changed.contains { $0.rawPath == "other.txt" })
         XCTAssertTrue(ref.password.isEmpty)

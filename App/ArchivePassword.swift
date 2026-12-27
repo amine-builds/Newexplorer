@@ -95,16 +95,19 @@ extension Pane {
 
     /// Does `next` at once. With locked files of a 7z among the rows, or a folder with one in it, the password comes first.
     func withPassword(for rows: [Entry], opensPage: Bool = false, interrupted: (@MainActor () -> Void)? = nil, then next: @escaping @MainActor () -> Void) {
-        guard let ref = lockedArchive(with: rows) else { next(); return }
+        guard case let .archive(ref, _) = location else { next(); return }
+        switch ref.access(for: rows) {
+        case .ready: next(); return
+        case .refresh:
+            dropOpening()
+            info = ArchiveRef.refreshMessage
+            return
+        case .password: break
+        }
         dropOpening()
         let what = rows.count == 1 && !rows[0].isFolder ? "“\(rows[0].name)” is password-protected." : "Some of these files are password-protected."
         archiveQuestion = ArchiveQuestion(ref: ref, rows: rows, spinner: rows.first?.id,
                                           message: "\(what) Enter the password of “\(ref.name)”.", opensPage: opensPage, interrupted: interrupted, next: next)
-    }
-    private func lockedArchive(with rows: [Entry]) -> ArchiveRef? {
-        // Every row and every search result of an archive's list is in this one archive.
-        guard case let .archive(ref, _) = location, ref.asksPassword(for: rows) else { return nil }
-        return ref
     }
 
     /// A tap on a file. What the viewer shows is settled before the password, because a search can change the list while the password
@@ -139,6 +142,11 @@ extension Pane {
         dropOpening()
         waitingRow = question.spinner
         let ticket = opening, ref = question.ref, rows = question.rows
+        guard ref.access(for: rows) != .refresh else {
+            waitingRow = nil
+            info = ArchiveRef.refreshMessage
+            return
+        }
         Task {
             var problem: Error?
             do { try await Task.detached { try ref.unlock(with: password, for: rows) }.value } catch { problem = error }
