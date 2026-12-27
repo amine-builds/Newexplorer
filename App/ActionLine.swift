@@ -13,13 +13,22 @@ final class ActionLine {
 
     var waiting: Int { queued }
 
+    // A ZIP runs in the background. Keep the file action line reserved until its reader
+    // has actually stopped, including when cancellation is requested during a read.
+    private var zipping = false
+    func startedZIP() { zipping = true }
+    func finishedZIP() {
+        zipping = false
+        wake()
+    }
+
     // Returns once nothing is running and every action that came earlier has started.
     func turn(busy: () -> Bool) async {
-        guard queued > 0 || busy() else { return }
+        guard queued > 0 || zipping || busy() else { return }
         queued += 1
         defer { queued -= 1 }
         var first = true
-        while first || busy() {
+        while first || zipping || busy() {
             // Back in front of the line when woken too early, so nobody overtakes it.
             let front = !first
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in

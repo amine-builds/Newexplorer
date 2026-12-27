@@ -18,6 +18,7 @@ final class BackgroundOpCenter: ObservableObject {
     func start(title: String,
                onCancel: @escaping () -> Void = {},
                reportsCommit: Bool = false,
+               zipLine: ActionLine? = nil,
                onLeave: (() -> Void)? = nil,
                status: (() -> BackgroundOpStatus)? = nil,
                work: @escaping () async throws -> Void,
@@ -46,8 +47,10 @@ final class BackgroundOpCenter: ObservableObject {
                 }
             }
         }
+        zipLine?.startedZIP()
         activeTask = Task { [weak self] in
             defer {
+                zipLine?.finishedZIP()
                 ticker?.cancel()
                 ScreenWakeLock.shared.release(wake)
                 if let self {

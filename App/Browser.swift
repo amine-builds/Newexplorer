@@ -2030,15 +2030,14 @@ struct ExplorerView: View {
         default: return nil
         }
     }
-    // Extract and Compress start after any file action already running, like every other work on files. A deletion that
-    // begins while a ZIP is made doesn't wait for it.
+    // Start in order. Both ways of making a ZIP hold the line until the last read finishes.
     private func archive(_ row: Entry, extract: Bool, pane: Pane, password: String = "") {
         let location = pane.location
         guard let spot = container(of: row, in: location) else { return }
         let (folder, keep) = spot
         let progress = Progress(totalUnitCount: 0)
         inLine {
-            bgOps.start(title: (extract ? "Extracting " : "Compressing ") + row.name, onCancel: { progress.cancel() }, reportsCommit: !extract, work: {
+            bgOps.start(title: (extract ? "Extracting " : "Compressing ") + row.name, onCancel: { progress.cancel() }, reportsCommit: !extract, zipLine: extract ? nil : actionLine, work: {
                 try await Task.detached {
                     try Task.checkCancellation()
                     try withExtendedLifetime(keep) {
@@ -2065,7 +2064,7 @@ struct ExplorerView: View {
         let (folder, keep) = spot
         let progress = Progress(totalUnitCount: 0)
         inLine {
-            bgOps.start(title: "Compressing \(rows.count) \(rows.count == 1 ? "item" : "items")…", onCancel: { progress.cancel() }, reportsCommit: true, work: {
+            bgOps.start(title: "Compressing \(rows.count) \(rows.count == 1 ? "item" : "items")…", onCancel: { progress.cancel() }, reportsCommit: true, zipLine: actionLine, work: {
                 try await Task.detached {
                     try Task.checkCancellation()
                     try withExtendedLifetime(keep) {

@@ -15,6 +15,40 @@ import XCTest
         for _ in 0..<500 where !done() { try? await Task.sleep(nanoseconds: 10_000_000) }
     }
 
+    func testNestedDeleteWaitsForZIP() async throws {
+        let base = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: base) }
+        let folder = base.appendingPathComponent("Folder"), nested = folder.appendingPathComponent("Inside")
+        try Files.fm.createDirectory(at: nested, withIntermediateDirectories: true)
+        let file = nested.appendingPathComponent("note.txt"), bytes = Data("inside".utf8)
+        try bytes.write(to: file)
+        let row = Entry(id: "note.txt", name: "note.txt", isFolder: false, bytes: Int64(bytes.count), date: nil)
+        let line = ActionLine(), center = BackgroundOpCenter(), board = Board()
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        center.start(title: "Compressing", reportsCommit: true, zipLine: line, work: {
+            for await _ in gate {}
+            _ = try Files.zip([folder], named: "Saved", in: base)
+        }, onSuccess: { board.order.append("zip") }, onFailure: { _ in board.order.append("failed") })
+        let deletion = Task { @MainActor in
+            await line.turn { false }
+            defer { board.order.append("delete") }
+            try await FileActions.perform(.delete([row]), at: .local(nested))
+        }
+        // The reader has not enumerated the subfolder yet. Even an unrelated wake must leave the file there.
+        await settle { line.waiting == 1 || !board.order.isEmpty }
+        line.wake()
+        await settle()
+        XCTAssertEqual(line.waiting, 1)
+        XCTAssertTrue(Files.fm.fileExists(atPath: file.path))
+        release.finish()
+        try await deletion.value
+        await settle { !center.running }
+        XCTAssertEqual(board.order, ["zip", "delete"])
+        XCTAssertFalse(Files.fm.fileExists(atPath: file.path))
+        let output = try ArchiveTools.extract(base.appendingPathComponent("Saved.zip"))
+        XCTAssertEqual(try Data(contentsOf: output.appendingPathComponent("Folder/Inside/note.txt")), bytes)
+    }
+
     func testNothingRunningStartsAtOnce() async {
         let line = ActionLine()
         await line.turn { false }
