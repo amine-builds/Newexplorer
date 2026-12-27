@@ -281,6 +281,11 @@ struct FetchedThumbnailSource {
     let place: String
     /// Build 81: a locked picture of a 7z is kept only here, with the open archive, and never on the disk.
     var inMemory: NSCache<NSString, UIImage>? = nil
+    var edition: LocalRevision? = nil
+    private var current: Bool {
+        guard case let .archive(ref, _) = origin else { return true }
+        return edition != nil && ref.currentRevision == edition
+    }
     static let maxBytes: Int64 = 20 * 1024 * 1024
 
     // Pictures on a PC share, an SFTP server or in an archive get a thumbnail made from a copy of the file.
@@ -290,18 +295,22 @@ struct FetchedThumbnailSource {
         switch origin {
         case .share, .sftp: return FetchedThumbnailSource(origin: origin, place: origin.addressText)
         case let .archive(ref, _):
-            guard ref.isLocked(row) else { return FetchedThumbnailSource(origin: origin, place: origin.addressText) }
+            guard let edition = ref.currentRevision else { return nil }
+            let place = origin.addressText + "|" + edition.token
+            guard ref.isLocked(row) else { return FetchedThumbnailSource(origin: origin, place: place, edition: edition) }
             // Without the password there is nothing to show yet.
-            return ref.password.isEmpty ? nil : FetchedThumbnailSource(origin: origin, place: origin.addressText, inMemory: ref.pictures)
+            return ref.password.isEmpty ? nil : FetchedThumbnailSource(origin: origin, place: place, inMemory: ref.pictures, edition: edition)
         default: return nil
         }
     }
 
     /// The thumbnail that was made before, or a new one. Nil when there is none.
     @MainActor func picture(of row: Entry, key: String, pixels: CGFloat) async -> UIImage? {
+        guard current else { return nil }
         if let inMemory {
             if let kept = inMemory.object(forKey: key as NSString) { return kept }
         } else if let saved = await Task.detached(priority: .utility, operation: { ThumbnailDiskCache.image(key) }).value {
+            guard current else { return nil }
             ThumbnailCache.shared.store(saved, key)
             return saved
         }
@@ -318,6 +327,7 @@ struct FetchedThumbnailSource {
                 return .failed
             }
         }
+        guard current else { return nil }
         switch result {
         case .image(let data):
             guard let made = UIImage(data: data) else { ThumbnailCache.shared.markMissing(key); return nil }

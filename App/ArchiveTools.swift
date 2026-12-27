@@ -77,6 +77,7 @@ final class ArchiveRef {
     let pictures = NSCache<NSString, UIImage>()
     private let temporaryWorkspace: URL?
     private let lock = NSLock()
+    private var revision: LocalRevision?
     private var secret: String
     private var cached: [ArchiveItem]?
     /// The files of the list that need the password, by the path in the archive.
@@ -84,6 +85,7 @@ final class ArchiveRef {
     init(url: URL, parent: Location, password: String = "", temporaryWorkspace: URL? = nil) {
         self.url = url
         self.parent = parent
+        self.revision = try? LocalRevision.read(url, deep: false)
         self.secret = password
         self.temporaryWorkspace = temporaryWorkspace
         if let temporaryWorkspace { Files.protectWorkspace(temporaryWorkspace) }
@@ -97,18 +99,32 @@ final class ArchiveRef {
     var name: String { url.lastPathComponent }
     /// Only a 7z asks for its password while it is open.
     var isSevenZip: Bool { url.pathExtension.lowercased() == "7z" }
+    // The list, password and pictures belong to one edition of this file. Never wait for a
+    // coordinated read while holding the lock. Check the edition again before keeping its result.
+    private func refreshLocked() -> LocalRevision? {
+        let current = try? LocalRevision.read(url, deep: false)
+        if current != revision || current == nil {
+            revision = current
+            secret = ""
+            cached = nil
+            locked.removeAll()
+            pictures.removeAllObjects()
+        }
+        return current
+    }
+    var currentRevision: LocalRevision? { lock.withLock { refreshLocked() } }
     var password: String {
-        lock.lock()
-        defer { lock.unlock() }
-        return secret
+        lock.withLock {
+            _ = refreshLocked()
+            return secret
+        }
     }
     func items() throws -> [ArchiveItem] {
-        lock.lock()
-        let password = secret
-        if let cached { lock.unlock(); return cached }
-        lock.unlock()
+        let (edition, kept, password) = lock.withLock { (refreshLocked(), cached, secret) }
+        guard let edition else { throw LocalRevision.refused }
+        if let kept { return kept }
         let loaded = try list(with: password)
-        keep(loaded, password: nil)
+        try keep(loaded, password: nil, edition: edition)
         return loaded
     }
     private func list(with password: String) throws -> [ArchiveItem] {
@@ -116,15 +132,16 @@ final class ArchiveRef {
             try Files.read(url) { try ArchiveTools.items(in: $0, password: password) }
         }
     }
-    private func keep(_ items: [ArchiveItem]?, password: String?) {
+    private func keep(_ items: [ArchiveItem]?, password: String?, edition: LocalRevision) throws {
         let needed = items.map { Set($0.lazy.filter { $0.encrypted && !$0.isFolder }.map(\.rawPath)) }
         lock.lock()
+        defer { lock.unlock() }
+        guard refreshLocked() == edition else { throw LocalRevision.refused }
         if let items, let needed {
             cached = items
             locked = needed
         }
         if let password { secret = password }
-        lock.unlock()
     }
 
     /// A locked file of a 7z, with or without the password.
@@ -132,13 +149,15 @@ final class ArchiveRef {
         guard isSevenZip, !row.isFolder else { return false }
         lock.lock()
         defer { lock.unlock() }
-        return locked.contains(row.id)
+        _ = refreshLocked()
+        return cached == nil || locked.contains(row.id)
     }
     /// These rows are locked files of a 7z, or folders with one in them, and the password isn't there yet.
     func asksPassword(for rows: [Entry]) -> Bool {
         guard isSevenZip else { return false }
         lock.lock()
         defer { lock.unlock() }
+        _ = refreshLocked()
         guard secret.isEmpty, !locked.isEmpty, let cached else { return false }
         let wanted = Wanted(rows)
         return cached.contains { locked.contains($0.rawPath) && wanted.has($0) }
@@ -146,18 +165,20 @@ final class ArchiveRef {
     /// Sets the password if it is the right one for `rows`; no rows stand for the archive itself. Otherwise nothing changes.
     func unlock(with password: String, for rows: [Entry]) throws {
         guard !password.isEmpty else { throw ArchivePasswordError.wrong }
+        guard let edition = currentRevision else { throw LocalRevision.refused }
         let readable: [ArchiveItem]?
         do { readable = try items() } catch is ArchivePasswordError { readable = nil }
         guard let readable else {
             // The names are locked: the archive opens with this password or it doesn't, and that counts for its files too.
-            keep(try list(with: password), password: password)
+            try keep(list(with: password), password: password, edition: edition)
             return
         }
         // The names are readable, so one locked file has to prove it. An empty one proves nothing.
         let files = readable.filter { $0.encrypted && !$0.isFolder && $0.size > 0 }
         let wanted = Wanted(rows), mine = files.filter(wanted.has)
         if let proof = (mine.isEmpty ? files : mine).min(by: { $0.size < $1.size }) { try unpack(proof, with: password) }
-        keep(nil, password: password)
+        guard readable.contains(where: { $0.encrypted }) else { throw LocalRevision.refused }
+        try keep(nil, password: password, edition: edition)
     }
     /// Unpacks the file into a temporary folder that is deleted at once.
     private func unpack(_ item: ArchiveItem, with password: String) throws {
@@ -259,6 +280,7 @@ extension ArchiveTools {
 
     // Unpacks one file, or one folder with everything inside it, in a single sequential pass.
     static func unpack(_ entry: Entry, from ref: ArchiveRef, into folder: URL, meter: TransferMeter? = nil) throws -> URL {
+        guard let edition = ref.currentRevision else { throw LocalRevision.refused }
         let items = try ref.items()
         let target = folder.appendingPathComponent(try safeName(entry.name))
         let files: [(ArchiveItem, URL)]
@@ -295,6 +317,7 @@ extension ArchiveTools {
         }
         try withExtendedLifetime(ref.parent) {
             try Files.read(ref.url) { archiveURL in
+                guard ref.currentRevision == edition else { throw LocalRevision.refused }
                 try Files.fm.createDirectory(at: folder, withIntermediateDirectories: true)
                 for directory in folders { try Files.fm.createDirectory(at: directory, withIntermediateDirectories: true) }
                 guard !files.isEmpty else { return }
@@ -332,6 +355,7 @@ extension ArchiveTools {
                 }
             }
         }
+        guard ref.currentRevision == edition else { throw LocalRevision.refused }
         return target
     }
 

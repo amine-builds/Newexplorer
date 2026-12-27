@@ -476,6 +476,30 @@ final class SevenZipPasswordTests: XCTestCase {
 
     // MARK: Previews of locked pictures
 
+    @MainActor func testReplacedArchiveReloadsWhileOpen() async throws {
+        let bench = try await Bench()
+        defer { bench.close() }
+        let ref = try await bench.open("files.7z"), row = try bench.row("picture.png")
+        try ref.unlock(with: "fox", for: [row])
+        let source = try XCTUnwrap(FetchedThumbnailSource.of(row, in: bench.pane.location))
+        ref.pictures.setObject(UIImage(), forKey: "old")
+        let file = bench.url("files.7z")
+        try Data(contentsOf: bench.url("two.7z")).write(to: file)
+        let changed = try ref.items()
+        XCTAssertTrue(changed.contains { $0.rawPath == "other.txt" })
+        XCTAssertTrue(ref.password.isEmpty)
+        XCTAssertTrue(ref.asksPassword(for: [row]))
+        XCTAssertNil(ref.pictures.object(forKey: "old"))
+        let stale = await source.picture(of: row, key: "old", pixels: 44)
+        XCTAssertNil(stale)
+        try ref.unlock(with: "fox", for: [row])
+        try Files.fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 123456789)], ofItemAtPath: file.path)
+        _ = try ref.items()
+        XCTAssertTrue(ref.password.isEmpty, "even when only the date changed")
+        try Files.fm.removeItem(at: file)
+        XCTAssertThrowsError(try ref.items())
+    }
+
     @MainActor func testPreviewsOfLockedPicturesStayWithTheOpenArchive() async throws {
         let bench = try await Bench(), pane = bench.pane
         defer { bench.close() }
