@@ -377,6 +377,8 @@ fn main() {
         Some(path) => Some(SelfUpdateTarget {
             exe_path: path,
             relaunch: false,
+            #[cfg(test)]
+            test_build: None,
         }),
         None => SelfUpdateTarget::production(),
     };

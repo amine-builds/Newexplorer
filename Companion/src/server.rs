@@ -2020,8 +2020,8 @@ fn handle_companion_update(
     }
     let build = head.header("x-companion-build").unwrap_or("");
     let same_version = version == COMPANION_VERSION;
-    if !is_newer(&version, COMPANION_VERSION) && !crate::self_update::different_build(&version, build) {
-        let msg = format!("This Companion is {}. Choose a higher version or a different build of this version.", crate::self_update::build_name());
+    if !is_newer(&version, COMPANION_VERSION) && !target.different_build(&version, build) {
+        let msg = format!("This Companion is {}. Choose a higher version or a different build of this version.", target.running_build());
         return refuse(writer, 409, "Conflict", &msg);
     }
     let expected = head
@@ -3292,17 +3292,36 @@ mod tests {
 
     #[test]
     fn companion_update_selects_a_different_named_build_over_usb() {
+        // Exercise a named target even when this test binary has only a numeric version.
+        let name = concat!(env!("CARGO_PKG_VERSION"), ".de76543");
+        check_named_swap(Some(name), true);
+    }
+
+    #[test]
+    fn companion_update_refuses_same_version_for_an_unnamed_target() {
+        check_named_swap(Some(COMPANION_VERSION), false);
+    }
+
+    #[test]
+    fn companion_update_uses_the_actual_compiled_build() {
+        let expected = option_env!("NX_BUILD_SUFFIX").map(|s| format!("{COMPANION_VERSION}.{s}"))
+            .filter(|name| crate::self_update::named_version(name).is_some());
+        assert_eq!(crate::self_update::build_name(), expected.as_deref().unwrap_or(COMPANION_VERSION));
+        check_named_swap(None, expected.is_some());
+    }
+
+    fn check_named_swap(test_build: Option<&'static str>, can_replace: bool) {
         let work = std::env::temp_dir().join(format!("nx-swap-{}", generate_hex_id().unwrap()));
         fs::create_dir_all(&work).unwrap();
         let path = work.join("newexplorer-companion.exe");
         fs::write(&path, b"original").unwrap();
-        let target = SelfUpdateTarget { exe_path: path.clone(), relaunch: false };
+        let target = SelfUpdateTarget { exe_path: path.clone(), relaunch: false, test_build };
         let (dir, local, shutdown) = start_server_with_tls(
             AuthMode::Token("UPD".to_string()), true, true, Some(target.clone()), None);
         let token = ("Authorization", "Bearer UPD");
         let version = COMPANION_VERSION;
-        let running = option_env!("NX_BUILD_SUFFIX").map(|s| format!("{version}.{s}"));
-        let other = if running.as_deref() == Some(&format!("{version}.ab12345-laptop")) {
+        let current = target.running_build();
+        let other = if current == format!("{version}.ab12345-laptop") {
             format!("{version}.de76543")
         } else { format!("{version}.ab12345-laptop") };
         let make = |name: &str| {
@@ -3322,16 +3341,16 @@ mod tests {
         };
         let exe = make(&other);
         assert_eq!(post("invalid", &exe), 409);
-        if let Some(current) = running {
-            assert_eq!(post(&current, &make(&current)), 409);
-            assert_ne!(post(&other, &make(&current)), 202);
+        if can_replace {
+            assert_eq!(post(current, &make(current)), 409);
+            assert_ne!(post(&other, &make(current)), 202);
             assert_eq!(fs::read(&path).unwrap(), b"original");
             assert_eq!(post(&other, &exe), 202);
             assert_eq!(fs::read(&path).unwrap(), exe);
             let stage = work.join("staged");
-            fs::write(&stage, make(&current)).unwrap();
+            fs::write(&stage, make(current)).unwrap();
             let apply = |data: &[u8]| crate::self_update::apply_staged(&target, &stage, version, &sha(data), version);
-            assert!(apply(&make(&current)).is_err());
+            assert!(apply(&make(current)).is_err());
             fs::write(&stage, &exe).unwrap();
             assert!(apply(&exe).is_ok());
             assert_eq!(fs::read(&path).unwrap(), exe);
@@ -3349,7 +3368,7 @@ mod tests {
         fs::create_dir_all(&work).unwrap();
         let exe_path = work.join("newexplorer-companion.exe");
         fs::write(&exe_path, b"running build").unwrap();
-        let target = SelfUpdateTarget { exe_path: exe_path.clone(), relaunch: false };
+        let target = SelfUpdateTarget { exe_path: exe_path.clone(), relaunch: false, test_build: None };
         let token = ("Authorization", "Bearer UPD");
         let (dir, local, shutdown) = start_server_with_tls(
             AuthMode::Token("UPD".to_string()),

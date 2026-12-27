@@ -3,7 +3,7 @@
 //! The iPhone app carries the Windows Companion built in the same CI run. It may only push it over
 //! the USB cable: those requests reach the Fast Companion server from loopback through the reverse
 //! USB tunnel, while Wi-Fi requests arrive from the network and are refused. Before anything is
-//! replaced the upload must be newer than this Companion, match its SHA-256, be a 64-bit Windows
+//! replaced the upload must be newer or another named build of this version, match its SHA-256, be a 64-bit Windows
 //! executable and carry the `NewExplorerCompanion/<version>` marker of the version it claims.
 //! The running `.exe` is renamed to `.exe.old` (Windows allows renaming a running program), the new
 //! file takes its name, the new Companion starts and the old one quits. The new one waits for the old
@@ -29,6 +29,8 @@ pub struct SelfUpdateTarget {
     pub exe_path: PathBuf,
     /// Start the new Companion and quit this one after a successful install.
     pub relaunch: bool,
+    #[cfg(test)]
+    pub test_build: Option<&'static str>,
 }
 
 impl SelfUpdateTarget {
@@ -39,12 +41,25 @@ impl SelfUpdateTarget {
             std::env::current_exe().ok().map(|exe_path| Self {
                 exe_path,
                 relaunch: true,
+                #[cfg(test)]
+                test_build: None,
             })
         }
         #[cfg(not(windows))]
         {
             None
         }
+    }
+
+    pub fn running_build(&self) -> &'static str {
+        #[cfg(test)]
+        if let Some(name) = self.test_build { return name; }
+        build_name()
+    }
+
+    pub fn different_build(&self, version: &str, name: &str) -> bool {
+        let current = self.running_build();
+        name != current && named_version(current) == Some(version) && named_version(name) == Some(version)
     }
 
     pub fn old_path(&self) -> PathBuf {
@@ -113,11 +128,6 @@ pub fn named_version(name: &str) -> Option<&str> {
         if count.len() > 5 || !count.bytes().all(|c| c.is_ascii_digit()) { return None; }
     }
     Some(version)
-}
-
-pub fn different_build(version: &str, name: &str) -> bool {
-    let current = build_name();
-    name != current && named_version(current) == Some(version) && named_version(name) == Some(version)
 }
 
 /// Accept exactly one well-formed build marker. A prefix constant in the executable is not a marker.
@@ -435,7 +445,7 @@ pub fn apply_staged(
     };
     if bytes.len() as u64 > MAX_UPDATE_BYTES { return Err(1); }
     if !is_newer(version, current_version)
-        && !(version == current_version && embedded_build(&bytes).is_some_and(|name| different_build(version, name))) {
+        && !(version == current_version && embedded_build(&bytes).is_some_and(|name| target.different_build(version, name))) {
         return Err(1);
     }
     let mut hasher = crate::crypto::Sha256::new();
@@ -650,6 +660,7 @@ pub(crate) mod tests {
         let target = SelfUpdateTarget {
             exe_path: dir.join("newexplorer-companion.exe"),
             relaunch: false,
+            test_build: None,
         };
         fs::write(&target.exe_path, b"old build").unwrap();
         let staged = target.staging_path().unwrap();
@@ -692,7 +703,7 @@ pub(crate) mod tests {
     fn elevated_helper_rechecks_and_swaps_in_the_staged_update() {
         let dir = std::env::temp_dir().join(format!("nx-elevate-{}", generate_hex_id().unwrap()));
         fs::create_dir_all(&dir).unwrap();
-        let target = SelfUpdateTarget { exe_path: dir.join("newexplorer-companion.exe"), relaunch: false };
+        let target = SelfUpdateTarget { exe_path: dir.join("newexplorer-companion.exe"), relaunch: false, test_build: None };
         fs::write(&target.exe_path, b"old build").unwrap();
         let exe = fake_companion_exe("1.0.57");
         let sha = {
@@ -733,7 +744,7 @@ pub(crate) mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("nx-ro-{}", generate_hex_id().unwrap()));
         fs::create_dir_all(&dir).unwrap();
-        let target = SelfUpdateTarget { exe_path: dir.join("newexplorer-companion.exe"), relaunch: false };
+        let target = SelfUpdateTarget { exe_path: dir.join("newexplorer-companion.exe"), relaunch: false, test_build: None };
         assert!(!needs_elevation(&target));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "the probe file is removed");
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
