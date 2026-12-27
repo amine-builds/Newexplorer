@@ -65,13 +65,14 @@ private final class FreezingCompanion: @unchecked Sendable {
             for line in lines.dropFirst() where line.lowercased().hasPrefix("range:") {
                 range = line.dropFirst("range:".count).trimmingCharacters(in: .whitespaces)
             }
-            self.answer(conn, method: method, range: range) { keepGoing in
+            let requestPath = lines.first?.split(separator: " ").dropFirst().first.map(String.init) ?? ""
+            self.answer(conn, method: method, path: requestPath, range: range) { keepGoing in
                 if keepGoing { self.serve(conn, buffer: rest) }
             }
         }
     }
 
-    private func answer(_ conn: NWConnection, method: String, range: String?, then: @escaping @Sendable (Bool) -> Void) {
+    private func answer(_ conn: NWConnection, method: String, path: String, range: String?, then: @escaping @Sendable (Bool) -> Void) {
         func send(_ status: String, _ headers: [String], _ payload: Data) {
             var text = "HTTP/1.1 \(status)\r\n"
             for h in headers { text += h + "\r\n" }
@@ -84,7 +85,12 @@ private final class FreezingCompanion: @unchecked Sendable {
         case "OPTIONS":
             send("200 OK", ["DAV: 1, 2", "Accept-Ranges: bytes",
                             "X-NewExplorer-Companion: 1", "X-NewExplorer-Version: 1.0.58",
-                            "X-NewExplorer-Capabilities: range-download"], Data())
+                            "X-NewExplorer-Capabilities: range-download, measure"], Data())
+        case "GET" where path.hasPrefix("/_nx/v1/measure?"):
+            let query = URLComponents(string: path)?.queryItems?.first { $0.name == "path" }?.value
+            if query == "/work/Folder A" {
+                send("200 OK", [], Data(#"{"bytes":17,"files":3,"folders":1}"#.utf8))
+            } else { send("404 Not Found", [], Data()) }
         case "GET":
             guard let range, range.hasPrefix("bytes=") else {
                 send("404 Not Found", [], Data())
@@ -228,6 +234,24 @@ final class Build58Tests: XCTestCase {
                 isCompanion: kind == "_newexplorer._tcp", endpoint: .service(name: "Office", type: kind, domain: "local.", interface: nil))
             XCTAssertEqual(server.scheme, scheme)
         }
+    }
+
+    func testCompanionFolderProgressAddsFilesAndLeavesFailedMeasurementsUnknown() async throws {
+        let server = try FreezingCompanion(body: Data(), freezeStart: -1)
+        try server.start()
+        defer { server.stop() }
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(server.port)", auth: .none)
+        defer { session.disconnect() }
+        let origin = Location.webdav(session, "/work")
+        let folder = Entry(id: "a", name: "Folder A", isFolder: true, bytes: nil, date: nil)
+        let file = Entry(id: "b", name: "one", isFolder: false, bytes: 5, date: nil)
+        let planned = await Transfer.plannedBytes([file, folder], from: origin)
+        XCTAssertEqual(planned, 22)
+        let missing = await Transfer.plannedBytes([folder], from: .webdav(session, "/missing"))
+        XCTAssertNil(missing)
+        let huge = Entry(id: "c", name: "big", isFolder: false, bytes: Int64.max, date: nil)
+        let overflow = await Transfer.plannedBytes([huge, file], from: origin)
+        XCTAssertNil(overflow)
     }
 
     // MARK: A frozen piece

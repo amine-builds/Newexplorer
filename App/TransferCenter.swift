@@ -403,9 +403,13 @@ final class TransferCenter: ObservableObject {
             let planWatcher = Task { [weak self] in
                 let planned = await planning.value
                 guard let self, !Task.isCancelled, planned.count == items.count, planned.allSatisfy({ $0 != nil }) else { return }
+                var expected = self.finishedBytes
+                for size in planned.dropFirst(self.position) {
+                    guard let size, size >= 0, size <= Int64.max - expected else { return }
+                    expected += size
+                }
                 self.plannedSizes = planned
-                let rest = planned[min(self.position, planned.count)...].compactMap { $0 }.reduce(0, +)
-                self.total = max(self.meter.bytes, self.finishedBytes + rest)
+                self.total = max(self.meter.bytes, expected)
             }
             let startedAt = self.startedAt
             let thermalStart = ProcessInfo.processInfo.thermalState.rawValue
@@ -465,7 +469,8 @@ final class TransferCenter: ObservableObject {
                     // Skipped items and metadata-only moves do not contribute transferred bytes.
                     // Remove their untransferred planned bytes from the remaining work.
                     if let planned = plannedSizes?[index], let known = total {
-                        total = max(meter.bytes, known - planned + (meter.bytes - before))
+                        let (adjusted, overflow) = (known - planned).addingReportingOverflow(meter.bytes - before)
+                        total = overflow ? nil : max(meter.bytes, adjusted)
                     }
                 } catch is TransferStopped {
                     if meter.isCancelled { report.cancelled = true }

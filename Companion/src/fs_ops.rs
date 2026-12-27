@@ -283,20 +283,13 @@ pub fn measure_directory(canonical_root: &Path, logical: &str) -> Result<DirMeas
     let mut visited = 0usize;
     while let Some(dir) = stack.pop() {
         visited += 1;
+        // A partial total would show 100% while the phone is still copying.
         if visited > 50_000 {
-            break;
+            return Err(FsError::BadRequest("Too many folders to measure.".to_string()));
         }
-        let Ok(rd) = fs::read_dir(&dir) else {
-            if visited == 1 {
-                return Err(FsError::Forbidden("Cannot read directory.".to_string()));
-            }
-            continue;
-        };
-        for item in rd.flatten() {
-            let path = item.path();
-            let Ok(sym) = fs::symlink_metadata(&path) else {
-                continue;
-            };
+        for item in fs::read_dir(&dir)? {
+            let path = item?.path();
+            let sym = fs::symlink_metadata(&path)?;
             if sym.file_type().is_symlink() {
                 continue;
             }

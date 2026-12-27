@@ -320,24 +320,39 @@ enum Transfer {
     static func plannedBytes(_ items: [Entry], from origin: Location, meter: TransferMeter? = nil) async -> Int64? {
         var total: Int64 = 0
         for item in items {
-            if meter?.isCancelled == true { return nil }
+            guard !Task.isCancelled, meter?.isCancelled != true else { return nil }
+            let bytes: Int64
             if !item.isFolder {
-                guard let bytes = item.bytes else { return nil }
-                total += bytes
-                continue
+                guard let size = item.bytes else { return nil }
+                bytes = size
+            } else {
+                switch origin {
+                case .folder, .place:
+                    guard let url = origin.fileURL(for: item),
+                          let size = try? await NXDiagnostics.detached({ try withExtendedLifetime(origin) { try Files.measure(url, meter: meter) } }).value
+                    else { return nil }
+                    bytes = size.bytes
+                case let .archive(ref, _):
+                    guard let entries = try? await NXDiagnostics.detached({ try ref.items() }).value else { return nil }
+                    var sum: Int64 = 0
+                    for entry in entries where !entry.isFolder && entry.path.hasPrefix(item.id + "/") {
+                        guard entry.size >= 0, entry.size <= Int64.max - sum else { return nil }
+                        sum += entry.size
+                    }
+                    bytes = sum
+                case let .webdav(session, parent):
+                    // Only the single server-side request. Never walk a remote tree twice.
+                    guard session.capabilities.isCompanion, session.capabilities.supportsMeasure,
+                          WebDAVSettings.currentMode() == .auto, let name = try? safeName(item.name),
+                          let size = try? await session.measure(atPath: session.child(parent, name)),
+                          !Task.isCancelled, meter?.isCancelled != true else { return nil }
+                    bytes = size.bytes
+                default:
+                    return nil
+                }
             }
-            switch origin {
-            case .folder, .place:
-                guard let url = origin.fileURL(for: item),
-                      let size = try? await NXDiagnostics.detached({ try withExtendedLifetime(origin) { try Files.measure(url, meter: meter) } }).value
-                else { return nil }
-                total += size.bytes
-            case let .archive(ref, _):
-                guard let items = try? await NXDiagnostics.detached({ try ref.items() }).value else { return nil }
-                total += items.filter { !$0.isFolder && $0.path.hasPrefix(item.id + "/") }.reduce(0) { $0 + $1.size }
-            default:
-                return nil
-            }
+            guard bytes >= 0, bytes <= Int64.max - total else { return nil }
+            total += bytes
         }
         return total
     }
