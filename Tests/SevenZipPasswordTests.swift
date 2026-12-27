@@ -612,8 +612,8 @@ final class SevenZipPasswordTests: XCTestCase {
         let beforeMove = try LocalRevision.read(retry, deleting: true)
         let mount = bench.base.appendingPathComponent("Mounted folder")
         try Files.fm.createDirectory(at: mount, withIntermediateDirectories: false)
-        let unchanged = try sealedStage(in: mount), changed = try sealedStage(in: mount)
-        let beforeRename = try LocalRevision.read(unchanged, deleting: true)
+        let renamed = try sealedStage(in: mount), changed = try sealedStage(in: mount)
+        let beforeRename = try LocalRevision.read(renamed, deleting: true)
         let away = bench.base.appendingPathComponent("away")
         let offline = bench.base.appendingPathComponent("offline")
         try Files.fm.moveItem(at: bench.other, to: away)
@@ -623,34 +623,60 @@ final class SevenZipPasswordTests: XCTestCase {
         XCTAssertFalse(Files.fm.fileExists(atPath: partial.path))
         XCTAssertFalse(Files.fm.fileExists(atPath: archive.path))
         XCTAssertTrue(recorded(retry), "retain the receipt while the moved parent is missing")
-        XCTAssertTrue(recorded(unchanged) && recorded(changed), "retain both receipts while offline")
+        XCTAssertTrue(recorded(renamed) && recorded(changed), "retain both receipts while offline")
         try Files.fm.moveItem(at: away, to: bench.other)
         XCTAssertEqual(Foundation.rename(offline.path, mount.path), 0)
         let draft = changed.appendingPathComponent("letter.txt")
         let unique = Data("edited while offline".utf8)
         try unique.write(to: draft)
         let afterMove = try LocalRevision.read(retry, deleting: true)
-        let afterRename = try LocalRevision.read(unchanged, deleting: true)
+        let afterRename = try LocalRevision.read(renamed, deleting: true)
         let sameSource = try LocalRevision.read(original, deleting: true) == originalRevision
-        XCTContext.runActivity(named: "Source unchanged \(sameSource), rename unchanged \(afterRename == beforeRename), move stable \(afterMove.stable == beforeMove.stable), move ctime unchanged \(afterMove.changed == beforeMove.changed)") { _ in }
+        XCTContext.runActivity(named: "Source unchanged \(sameSource), rename unchanged \(afterRename == beforeRename), move unchanged \(afterMove == beforeMove)") { _ in }
         XCTAssertTrue(sameSource, "the archive must still match")
-        XCTAssertTrue(afterRename == beforeRename, "the unchanged control must still match its recorded revision")
+        // On iOS either kind of parent move can leave a different revision. A stage
+        // with a different revision must survive even when the text still matches.
+        func checkReturned(_ stage: URL, matches: Bool) throws {
+            if matches {
+                XCTAssertFalse(Files.fm.fileExists(atPath: stage.path), "remove the matching copy on retry")
+                XCTAssertFalse(recorded(stage), "retire the receipt with the copy")
+            } else {
+                XCTAssertTrue(recorded(stage), "keep the changed stage and its receipt")
+                XCTAssertEqual(try Data(contentsOf: stage.appendingPathComponent("letter.txt")), Data(Self.letter.utf8))
+            }
+        }
         XCTAssertTrue(Files.fm.fileExists(atPath: retry.path))
         next.sweep(under: bench.other)
-        // A high-level move is not proof that the stage still matches the sealed revision.
-        if beforeMove == afterMove {
-            XCTAssertFalse(Files.fm.fileExists(atPath: retry.path), "remove the matching copy after access returns")
-            XCTAssertFalse(recorded(retry))
-        } else {
-            XCTAssertTrue(recorded(retry), "keep the changed stage and its receipt")
-            XCTAssertEqual(try Data(contentsOf: retry.appendingPathComponent("letter.txt")), Data(Self.letter.utf8))
-        }
-        XCTAssertTrue(recorded(unchanged) && Files.fm.fileExists(atPath: unchanged.path), "an unrelated grant cannot remove it")
+        try checkReturned(retry, matches: beforeMove == afterMove)
+        XCTAssertTrue(recorded(renamed) && Files.fm.fileExists(atPath: renamed.path), "an unrelated grant cannot remove it")
         next.sweep(under: mount)
-        XCTAssertFalse(Files.fm.fileExists(atPath: unchanged.path), "the matching copy must be removed on retry")
-        XCTAssertFalse(recorded(unchanged), "successful retry retires the receipt")
+        try checkReturned(renamed, matches: beforeRename == afterRename)
         XCTAssertTrue(recorded(changed))
         XCTAssertEqual(try Data(contentsOf: draft), unique, "preserve the edited copy")
+
+        // Exercise a matching grant unconditionally. Keep its parent stationary and
+        // change only the scope supplied to the two passes over this separate journal.
+        let stableRoot = bench.base.appendingPathComponent("Stationary folder")
+        try Files.fm.createDirectory(at: stableRoot, withIntermediateDirectories: false)
+        let journal = bench.base.appendingPathComponent("stationary journal")
+        let writer = CopyCleanup(directory: journal)
+        let ref = try await bench.open("files.7z"), row = try bench.row("letter.txt")
+        try ref.unlock(with: "fox", for: [row])
+        let unchanged = try Files.staging(in: stableRoot)
+        try writer.begin(unchanged, source: original)
+        let output = try ArchiveTools.unpack(row, from: ref, into: unchanged)
+        try writer.finished(unchanged, only: output)
+        let receipt = journal.appendingPathComponent(unchanged.lastPathComponent + ".json")
+        let beforeGrant = try LocalRevision.read(unchanged, deleting: true)
+        let reader = CopyCleanup(directory: journal)
+        reader.sweep(under: bench.other)
+        XCTAssertTrue(Files.fm.fileExists(atPath: receipt.path), "wait for the relevant grant")
+        XCTAssertEqual(try Data(contentsOf: output), Data(Self.letter.utf8), "a different grant must leave the copy alone")
+        let afterGrant = try LocalRevision.read(unchanged, deleting: true)
+        XCTAssertTrue(beforeGrant == afterGrant, "the stationary control must retain its revision")
+        reader.sweep(under: stableRoot)
+        XCTAssertFalse(Files.fm.fileExists(atPath: unchanged.path), "the matching grant must remove the unchanged copy")
+        XCTAssertFalse(Files.fm.fileExists(atPath: receipt.path), "successful retry retires the receipt")
         for keep in [edited, extra, publicStage, hidden] { XCTAssertTrue(Files.fm.fileExists(atPath: keep.path)) }
         XCTAssertEqual(try Data(contentsOf: hidden), Data("unrelated".utf8))
     }
