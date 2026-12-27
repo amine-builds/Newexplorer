@@ -476,6 +476,54 @@ final class SevenZipPasswordTests: XCTestCase {
 
     // MARK: Previews of locked pictures
 
+    @MainActor func testRelaunchCleansOnlyKnownCopies() async throws {
+        let bench = try await Bench()
+        defer { bench.close() }
+        let directory = bench.base.appendingPathComponent("receipts")
+        let first = CopyCleanup(directory: directory)
+        let source = bench.url("files.7z")
+        let ref = try await bench.open("files.7z"), row = try bench.row("letter.txt")
+        try ref.unlock(with: "fox", for: [row])
+        let preview = try first.scratch(for: source)
+        defer { try? Files.fm.removeItem(at: preview) }
+        _ = try ArchiveTools.unpack(row, from: ref, into: preview)
+        try first.finished(preview)
+        func stage(_ original: URL) throws -> URL {
+            let folder = try Files.staging(in: bench.other)
+            try first.begin(folder, source: original)
+            let copy = try ArchiveTools.unpack(row, from: ref, into: folder)
+            try first.finished(folder, only: copy)
+            return folder
+        }
+        let unpublished = try stage(source), edited = try stage(source), replaced = try stage(source)
+        let changed = edited.appendingPathComponent(row.name)
+        let unique = Data("unsaved changes".utf8)
+        try unique.write(to: changed)
+        try Files.fm.removeItem(at: replaced)
+        try Files.fm.createDirectory(at: replaced, withIntermediateDirectories: false)
+        try unique.write(to: replaced.appendingPathComponent(row.name))
+        let unknown = try Files.staging(in: bench.other)
+        let other = bench.url("other.7z")
+        try Files.fm.copyItem(at: source, to: other)
+        let only = try stage(other)
+        try Files.fm.removeItem(at: other)
+        let editor = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: editor) }
+        let draft = editor.appendingPathComponent("text.txt")
+        try unique.write(to: draft)
+        first.sweep()
+        XCTAssertTrue(Files.fm.fileExists(atPath: unpublished.path), "a live transfer")
+        let second = CopyCleanup(directory: directory)
+        second.sweep()
+        second.sweep()
+        for gone in [unpublished, preview] { XCTAssertFalse(Files.fm.fileExists(atPath: gone.path)) }
+        for kept in [unknown, replaced, edited, only] { XCTAssertTrue(Files.fm.fileExists(atPath: kept.path)) }
+        XCTAssertEqual(try Data(contentsOf: changed), unique)
+        XCTAssertEqual(try Data(contentsOf: draft), unique)
+        XCTAssertEqual(try Data(contentsOf: replaced.appendingPathComponent(row.name)), unique)
+        XCTAssertEqual(try String(contentsOf: only.appendingPathComponent(row.name), encoding: .utf8), Self.letter)
+    }
+
     @MainActor func testReplacedArchiveReloadsWhileOpen() async throws {
         let bench = try await Bench()
         defer { bench.close() }

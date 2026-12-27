@@ -311,7 +311,7 @@ enum Transfer {
             if entry.inCloud { try await download(source, keep: origin) }
             return (source, nil)
         }
-        let temporary = try Files.workspace()
+        let temporary = try origin.copyWorkspace()
         do { return (try await prepare(entry, from: origin, in: temporary), temporary) }
         catch { try? Files.fm.removeItem(at: temporary); throw error }
     }
@@ -400,7 +400,7 @@ enum Transfer {
                         try Files.move(source, into: folder, as: finalName, replacing: replacing, expected: expected)
                         meter.add(size, transferred: false)
                     } else {
-                        try Files.copy(source, into: folder, as: finalName, replacing: replacing, meter: meter, expected: expected)
+                        try Files.copy(source, into: folder, as: finalName, replacing: replacing, meter: meter, expected: expected, moving: move)
                         if move {
                             guard let snapshot else { throw ExplorerError("Unable to verify the move. The source was kept.") }
                             try Files.remove(source, ifUnchanged: snapshot, meter: meter)
@@ -412,9 +412,16 @@ enum Transfer {
         }
         // Photos, archive and share items are written straight into a hidden folder in the destination.
         let staging = try Files.staging(in: folder)
-        defer { try? Files.fm.removeItem(at: staging) }
+        defer {
+            try? Files.fm.removeItem(at: staging)
+            if origin.isArchive { CopyCleanup.shared.forget(staging) }
+        }
+        if case let .archive(ref, _) = origin { try CopyCleanup.shared.begin(staging, source: ref.url) }
         let produced = try await produce(entry, from: origin, into: staging, as: finalName, meter: meter)
-        try await NXDiagnostics.detached { try Files.publish(produced, into: folder, as: finalName, replacing: replacing, expected: expected) }.value
+        try await NXDiagnostics.detached {
+            if origin.isArchive { try CopyCleanup.shared.finished(staging, only: produced) }
+            try Files.publish(produced, into: folder, as: finalName, replacing: replacing, expected: expected)
+        }.value
         if move { try await removeSource(entry, origin, meter: hooks.meter) }
         return true
     }
@@ -480,7 +487,7 @@ enum Transfer {
             return true
         }
         // Files on disk upload directly; other items get a temporary local copy first.
-        let temporary = try Files.workspace()
+        let temporary = try origin.copyWorkspace()
         defer { try? Files.fm.removeItem(at: temporary) }
         let local: URL
         if let source = diskSource(entry, origin) {
@@ -590,7 +597,7 @@ enum Transfer {
             hooks.meter.add(entry.bytes ?? 0, transferred: false)
             return true
         }
-        let temporary = try Files.workspace()
+        let temporary = try origin.copyWorkspace()
         defer { try? Files.fm.removeItem(at: temporary) }
         let local: URL
         if let source = diskSource(entry, origin) {
@@ -787,7 +794,7 @@ enum Transfer {
             hooks.meter.add(entry.bytes ?? 0, transferred: false)
             return (true, ListedName(name: name, isFolder: entry.isFolder))
         }
-        let temporary = try Files.workspace()
+        let temporary = try origin.copyWorkspace()
         defer { try? Files.fm.removeItem(at: temporary) }
         let local: URL
         if let source = diskSource(entry, origin) {
@@ -930,7 +937,7 @@ enum Transfer {
     private static func toPhotos(_ entry: Entry, from origin: Location, folder: PhotoFolder?, move: Bool, hooks: TransferHooks) async throws {
         guard !entry.isFolder else { throw ExplorerError("Choose a single image or video to import into Photos.") }
         // Photos imports from the app's own temporary folder; on the same volume that copy is a clone.
-        let temporary = try Files.workspace()
+        let temporary = try origin.copyWorkspace()
         defer { try? Files.fm.removeItem(at: temporary) }
         let local = try await produce(entry, from: origin, into: temporary, as: try await finalName(entry, from: origin), meter: hooks.meter)
         try await PhotosAccess.importFile(local, into: folder)
@@ -984,7 +991,11 @@ enum Transfer {
             return try rename(exported, to: output)
         case let .archive(ref, _):
             let unpacked = try await NXDiagnostics.detached { try ArchiveTools.unpack(entry, from: ref, into: folder, meter: meter) }.value
-            return try rename(unpacked, to: output)
+            let finished = try rename(unpacked, to: output)
+            if folder.lastPathComponent.hasPrefix("NX-Archive-") {
+                try CopyCleanup.shared.finished(folder, only: finished)
+            }
+            return finished
         }
     }
 

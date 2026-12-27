@@ -345,7 +345,7 @@ enum Files {
         recovery.finish(record.id)
     }
     // Copies straight into a hidden folder inside the destination, then gives it its final name.
-    static func copy(_ source: URL, into folder: URL, as name: String, replacing: Bool, meter: TransferMeter?, expected: String? = nil) throws {
+    static func copy(_ source: URL, into folder: URL, as name: String, replacing: Bool, meter: TransferMeter?, expected: String? = nil, moving: Bool = false) throws {
         var coordination: NSError?
         var failure: Error?
         NSFileCoordinator().coordinate(readingItemAt: source, options: [], writingItemAt: folder, options: [], error: &coordination) { from, destination in
@@ -353,9 +353,14 @@ enum Files {
                 try guardNotInside(from, destination)
                 let staging = destination.appendingPathComponent(".NX-" + UUID().uuidString)
                 try fm.createDirectory(at: staging, withIntermediateDirectories: false)
-                defer { try? fm.removeItem(at: staging) }
+                defer {
+                    try? fm.removeItem(at: staging)
+                    if !moving { CopyCleanup.shared.forget(staging) }
+                }
+                if !moving { try? CopyCleanup.shared.begin(staging, source: from) }
                 let item = staging.appendingPathComponent(try safeName(name))
                 try copyTree(from, to: item, clone: sameVolume(from, destination), meter: meter)
+                if !moving { try? CopyCleanup.shared.finished(staging, only: item) }
                 try place(item, at: destination.appendingPathComponent(try safeName(name)), replacing: replacing, expected: expected)
             } catch { failure = error }
         }

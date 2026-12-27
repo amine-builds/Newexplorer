@@ -341,7 +341,11 @@ final class ViewerModel: ObservableObject {
             case let .archive(ref, _):
                 let folder = try workspace().appendingPathComponent(UUID().uuidString)
                 url = try await withTaskCancellationHandler {
-                    try await Task.detached { try ArchiveTools.unpack(entry, from: ref, into: folder, meter: meter) }.value
+                    try await Task.detached {
+                        let result = try ArchiveTools.unpack(entry, from: ref, into: folder, meter: meter)
+                        try CopyCleanup.shared.finished(folder.deletingLastPathComponent())
+                        return result
+                    }.value
                 } onCancel: { meter.cancel() }
             case .photos:
                 let folder = try workspace().appendingPathComponent(UUID().uuidString)
@@ -475,7 +479,7 @@ final class ViewerModel: ObservableObject {
 
     private func workspace() throws -> URL {
         if let scratch { return scratch }
-        let made = try Files.workspace()
+        let made = try source.copyWorkspace()
         Files.protectWorkspace(made)
         scratch = made
         return made

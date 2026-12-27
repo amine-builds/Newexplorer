@@ -46,7 +46,11 @@ enum ArchiveTools {
     static func extract(_ archive: URL, password: String = "") throws -> URL {
         let folder = archive.deletingLastPathComponent()
         let staging = try Files.staging(in: folder)
-        defer { try? Files.fm.removeItem(at: staging) }
+        defer {
+            try? Files.fm.removeItem(at: staging)
+            CopyCleanup.shared.forget(staging)
+        }
+        try CopyCleanup.shared.begin(staging, source: archive)
         let base = archive.lastPathComponent + " - extracted"
         let output = staging.appendingPathComponent(try safeName(base))
         try Files.read(archive) { input in
@@ -61,13 +65,14 @@ enum ArchiveTools {
             }
             try extractStream(input, to: output, free: availableBytes(at: folder))
         }
+        try CopyCleanup.shared.finished(staging, only: output)
         let name = Files.uniqueName(base, isFolder: true) { Files.fm.fileExists(atPath: folder.appendingPathComponent($0).path) }
         try Files.publish(output, into: folder, as: name, replacing: false)
         return folder.appendingPathComponent(name)
     }
 }
 
-// An archive opened like a folder. Its listing is read once and kept while the pane shows it.
+// An archive opened like a folder. Its listing is kept while the file stays the same.
 // Build 81: the password of a 7z belongs to this open archive and can come later. It stays in memory, here and nowhere else.
 final class ArchiveRef {
     let url: URL
@@ -182,8 +187,11 @@ final class ArchiveRef {
     }
     /// Unpacks the file into a temporary folder that is deleted at once.
     private func unpack(_ item: ArchiveItem, with password: String) throws {
-        let folder = try Files.workspace()
-        defer { try? Files.fm.removeItem(at: folder) }
+        let folder = try CopyCleanup.shared.scratch(for: url)
+        defer {
+            try? Files.fm.removeItem(at: folder)
+            CopyCleanup.shared.forget(folder)
+        }
         if let free = ArchiveTools.availableBytes(at: folder), item.size >= free {
             throw ExplorerError("There is not enough free space to open “\((item.path as NSString).lastPathComponent)”.")
         }
