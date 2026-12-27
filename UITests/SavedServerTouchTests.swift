@@ -7,6 +7,7 @@ import XCTest
 /// The app gets the saved servers when it is opened and only for this test. Nothing is saved, and nothing is sent.
 final class SavedServerTouchTests: XCTestCase {
     private let app = XCUIApplication()
+    private var pageBar: XCUIElement?
 
     func testAWebDAVPasswordStaysWithItsServer() throws {
         launch("savedWebDAVServers.v1", ["one", "two"].map {
@@ -249,7 +250,9 @@ final class SavedServerTouchTests: XCTestCase {
         if inOtherConnections { choose("Other connections") }
         choose(name)
         let title = ["SFTP / SSH": "SFTP server", "Network share (SMB)": "Windows share"][name] ?? name
-        XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 10), app.debugDescription)
+        let bar = app.navigationBars[title]
+        XCTAssertTrue(bar.waitForExistence(timeout: 10), app.debugDescription)
+        pageBar = bar
     }
 
     /// A menu that is taller than the screen allows scrolls, so its item may have to come into view first.
@@ -265,14 +268,38 @@ final class SavedServerTouchTests: XCTestCase {
         pause(0.5)
     }
 
-    /// The saved servers are at the top of the page.
+    /// After typing, a saved server can sit partly behind the sheet title. Querying
+    /// isHittable there can itself fail the test. Tap only a settled row inside the form.
     private func tapServer(_ name: String) {
         step("Tap \(name)")
+        guard let bar = pageBar else { return XCTFail("The server form has no title bar.") }
         let server = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", name)).firstMatch
-        for _ in 0..<8 where !waitUntil(timeout: 1.5, { server.exists && server.isHittable }) { move(by: 0.25) }
-        XCTAssertTrue(server.exists && server.isHittable, name + ". " + app.debugDescription)
-        server.tap()
-        pause(0.5)
+        let keyboard = app.keyboards.firstMatch
+        let screen = app.frame
+        var previous: CGRect?
+        for _ in 0..<12 {
+            guard bar.exists, !bar.frame.isEmpty else { pause(0.2); continue }
+            let top = bar.frame.maxY + 6
+            let bottom = keyboard.exists ? keyboard.frame.minY - 6 : screen.maxY
+            let row = server.exists ? server.frame : .zero
+            if row.isEmpty || row.minY < top {
+                // Both saved rows precede all input fields.
+                previous = nil
+                move(by: 0.25)
+            } else if row.maxY > bottom {
+                previous = nil
+                move(by: -0.12)
+            } else if row == previous, screen.contains(row), server.isEnabled {
+                let center = CGVector(dx: row.midX - screen.minX, dy: row.midY - screen.minY)
+                app.coordinate(withNormalizedOffset: .zero).withOffset(center).tap()
+                pause(0.5)
+                return
+            } else {
+                previous = row
+                pause(0.2)
+            }
+        }
+        XCTFail("The saved server did not settle between the title and the keyboard.")
     }
 
     /// The form shows the server that was tapped.
