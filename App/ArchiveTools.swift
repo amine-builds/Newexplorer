@@ -40,12 +40,12 @@ enum ArchiveTools {
             || (archive_entry_filetype(entry) & mode_t(0o170000)) == mode_t(0o120000)
     }
 
-    // Extracts into a hidden folder next to the archive, then names it "<archive> - extracted"
+    // Extracts into a hidden folder on the same volume, then names it "<archive> - extracted"
     // (with a number added if that name is taken). Nothing goes through a temporary copy.
     @discardableResult
     static func extract(_ archive: URL, password: String = "", cleanup: CopyCleanup = .shared) throws -> URL {
         let folder = archive.deletingLastPathComponent()
-        let staging = try Files.staging(in: folder)
+        let staging = try cleanup.archiveStage(in: folder)
         defer { cleanup.discard(staging) }
         let base = archive.lastPathComponent + " - extracted"
         let output = staging.appendingPathComponent(try safeName(base))

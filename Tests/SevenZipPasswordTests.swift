@@ -540,6 +540,51 @@ final class SevenZipPasswordTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: bench.url("open.txt"), encoding: .utf8), "open")
     }
 
+    @MainActor func testInterruptedCopiesRequireMatchingOriginals() async throws {
+        let bench = try await Bench()
+        defer { bench.close() }
+        let records = bench.base.appendingPathComponent("journal")
+        let first = CopyCleanup(directory: records)
+        let source = bench.folder
+        var stages: [URL] = []
+        defer { for stage in stages { try? Files.fm.removeItem(at: stage) } }
+        func stage(_ text: String, in location: URL = Files.fm.temporaryDirectory) throws -> URL {
+            let folder = try Files.staging(in: location)
+            stages.append(folder)
+            try first.begin(folder, source: source, copyName: "copy")
+            let copy = folder.appendingPathComponent("copy")
+            try Files.fm.createDirectory(at: copy, withIntermediateDirectories: false)
+            try Data(text.utf8).write(to: copy.appendingPathComponent("open.txt"))
+            return folder
+        }
+        let partial = try stage("op"), edited = try stage("no"), extra = try stage("open!")
+        let publicStage = try stage("op", in: bench.other)
+        let displaced = try stage("op")
+        let hidden = displaced.appendingPathComponent("copy/files.7z")
+        try Data("unrelated".utf8).write(to: hidden)
+        let archive = try first.archiveStage(in: bench.other)
+        stages.append(archive)
+        try first.begin(archive, source: bench.url("files.7z"))
+        try Data("partial".utf8).write(to: archive.appendingPathComponent("letter.txt"))
+        let retry = try Files.staging(in: bench.other)
+        try first.begin(retry, source: bench.url("files.7z"))
+        let output = retry.appendingPathComponent("letter.txt")
+        try Data(Self.letter.utf8).write(to: output)
+        try first.finished(retry, only: output)
+        let away = bench.base.appendingPathComponent("away")
+        try Files.fm.moveItem(at: bench.other, to: away)
+        let next = CopyCleanup(directory: records)
+        next.sweep()
+        XCTAssertFalse(Files.fm.fileExists(atPath: partial.path))
+        XCTAssertFalse(Files.fm.fileExists(atPath: archive.path))
+        try Files.fm.moveItem(at: away, to: bench.other)
+        XCTAssertTrue(Files.fm.fileExists(atPath: retry.path))
+        next.sweep(under: bench.other)
+        XCTAssertFalse(Files.fm.fileExists(atPath: retry.path))
+        for keep in [edited, extra, publicStage, hidden] { XCTAssertTrue(Files.fm.fileExists(atPath: keep.path)) }
+        XCTAssertEqual(try Data(contentsOf: hidden), Data("unrelated".utf8))
+    }
+
     @MainActor func testRelaunchCleansOnlyKnownCopies() async throws {
         let bench = try await Bench()
         defer { bench.close() }

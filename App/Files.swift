@@ -344,20 +344,25 @@ enum Files {
         }
         recovery.finish(record.id)
     }
-    // Copies straight into a hidden folder inside the destination, then gives it its final name.
+    // Stage in private tmp for our own volume, or inside the destination for moves and providers.
     static func copy(_ source: URL, into folder: URL, as name: String, replacing: Bool, meter: TransferMeter?, expected: String? = nil, moving: Bool = false) throws {
         var coordination: NSError?
         var failure: Error?
         NSFileCoordinator().coordinate(readingItemAt: source, options: [], writingItemAt: folder, options: [], error: &coordination) { from, destination in
             do {
                 try guardNotInside(from, destination)
-                let staging = destination.appendingPathComponent(".NX-" + UUID().uuidString)
+                let cleanup = CopyCleanup.shared
+                let temp = fm.temporaryDirectory
+                let useTemp = !moving && cleanup.privateStaging(for: destination)
+                    && !samePath(temp, from) && !isInside(temp, from)
+                let staging = (useTemp ? temp : destination).appendingPathComponent(".NX-" + UUID().uuidString)
                 try fm.createDirectory(at: staging, withIntermediateDirectories: false)
-                defer { CopyCleanup.shared.discard(staging) }
-                if !moving { try? CopyCleanup.shared.begin(staging, source: from) }
+                defer { cleanup.discard(staging) }
                 let item = staging.appendingPathComponent(try safeName(name))
+                if !moving { try? cleanup.begin(staging, source: from, copyName: item.lastPathComponent) }
                 try copyTree(from, to: item, clone: sameVolume(from, destination), meter: meter)
-                if !moving { try? CopyCleanup.shared.finished(staging, only: item) }
+                if !moving && !useTemp { try? cleanup.finished(staging, only: item, meter: meter) }
+                try meter?.check()
                 try place(item, at: destination.appendingPathComponent(try safeName(name)), replacing: replacing, expected: expected)
             } catch { failure = error }
         }

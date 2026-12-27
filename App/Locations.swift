@@ -48,6 +48,7 @@ final class FolderGrant {
         self.place = place
         self.isPlaceRoot = isPlaceRoot
         scoped = url.startAccessingSecurityScopedResource()
+        if scoped { CopyCleanup.shared.scheduleSweep(grant: self) }
     }
     deinit { if scoped { url.stopAccessingSecurityScopedResource() } }
 

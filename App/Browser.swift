@@ -962,7 +962,7 @@ struct NewexplorerApp: App {
         CompanionTransportRouter.source = USBCompanionRouteSource()
         // Build 76 (NX076-04): test files a crash or a forced quit left behind are removed at start.
         NXBench.sweepAtStart()
-        Task.detached(priority: .utility) { CopyCleanup.shared.sweep() }
+        CopyCleanup.shared.scheduleSweep()
         // Build 81: previews of locked 7z pictures don't stay on the disk any more.
         ThumbnailDiskCache.forgetOldPictures()
     }
