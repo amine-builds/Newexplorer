@@ -63,12 +63,6 @@ enum CompanionPairing {
             displayName: code.pcName.isEmpty ? nil : code.pcName
         )
         let saved = SavedWebDAVServers.shared
-        // An older entry for the same PC address (such as plain HTTP before HTTPS) is replaced.
-        let host = URL(string: session.baseURLString)?.host?.lowercased()
-        for old in saved.all where old.isCompanion && old.urlString != session.baseURLString
-            && URL(string: old.urlString)?.host?.lowercased() == host {
-            saved.forget(old)
-        }
         let record = SavedWebDAVServer(
             urlString: session.baseURLString,
             authKind: auth.kind,
@@ -77,7 +71,7 @@ enum CompanionPairing {
             pinnedCertSHA256: code.fingerprint,
             isCompanion: session.capabilities.isCompanion
         )
-        saved.remember(record, auth: auth)
+        saved.rememberConnection(record, auth: auth)
         // Build 76 (NX076-09): adding a PC with its QR code no longer trusts it (Build 58 did). It becomes
         // the PC for the Wi-Fi link; "Trust this PC" in PC Connection asks, and someone approves it on the PC.
         if PhoneWiFiLinkTarget.eligible(record) {

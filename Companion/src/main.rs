@@ -49,6 +49,8 @@ mod usb_bridge;
 mod usbmux;
 mod windows_tray;
 #[cfg(windows)]
+mod discovery;
+#[cfg(windows)]
 mod desktop_window;
 
 use std::env;
@@ -435,6 +437,11 @@ fn main() {
 
     let actual_dav_addr = srv.local_addr();
     let dav_shutdown = srv.shutdown_handle();
+    // Only the desktop's HTTPS listener participates. Headless tests and USB stay private.
+    #[cfg(windows)]
+    if gui_tray_mode && tls.is_some() && actual_dav_addr.ip().is_unspecified() {
+        discovery::start(hostname.clone(), actual_dav_addr.port(), lan_enabled.clone(), dav_shutdown.clone());
+    }
     let display_ip = if actual_dav_addr.ip().is_unspecified() {
         detect_local_ip().unwrap_or_else(|| "127.0.0.1".to_string())
     } else {

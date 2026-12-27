@@ -516,6 +516,16 @@ final class SavedWebDAVServers: ObservableObject {
         }
     }
 
+    /// Replace an obsolete address only after TLS verification and successful key storage.
+    /// Two PCs can share a name or successively occupy the same IP.
+    func rememberConnection(_ server: SavedWebDAVServer, auth: WebDAVAuth) {
+        guard remember(server, auth: auth), let pin = TrustedPCs.fingerprint(of: server) else { return }
+        for old in all where old.id != server.id && TrustedPCs.fingerprint(of: old) == pin {
+            if USBSettings.shared.wifiLinkServerID == old.id { USBSettings.shared.wifiLinkServerID = server.id }
+            forget(old)
+        }
+    }
+
     func forget(_ server: SavedWebDAVServer) {
         KeychainStore.webDAV.remove(account: server.id)
         all.removeAll { $0.id == server.id }
@@ -3099,6 +3109,8 @@ struct DiscoveredWebDAVServer: Identifiable, Hashable, Sendable {
     let isCompanion: Bool
     let endpoint: NWEndpoint
 
+    var scheme: String { isCompanion || serviceType == "_webdavs._tcp" ? "https" : "http" }
+
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }
@@ -3108,6 +3120,7 @@ final class WebDAVDiscovery: ObservableObject {
     @Published private(set) var found: [DiscoveredWebDAVServer] = []
     @Published private(set) var searching = false
     private var browsers: [NWBrowser] = []
+    private var scan = UUID()
 
     func start() {
         stop()
@@ -3115,6 +3128,7 @@ final class WebDAVDiscovery: ObservableObject {
         if let made = DebugScreens.foundServers { found = made; return }
         #endif
         searching = true
+        let current = scan
         let services: [(String, Bool)] = [
             ("_newexplorer._tcp", true),
             ("_webdav._tcp", false),
@@ -3124,10 +3138,11 @@ final class WebDAVDiscovery: ObservableObject {
             let browser = NWBrowser(for: .bonjour(type: type, domain: nil), using: .tcp)
             browser.browseResultsChangedHandler = { [weak self] results, _ in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.scan == current else { return }
                     self.found.removeAll { $0.serviceType == type }
+                    var seen = Set<String>()
                     for r in results {
-                        if case let .service(name, _, _, _) = r.endpoint {
+                        if case let .service(name, _, _, _) = r.endpoint, seen.insert(name.lowercased()).inserted {
                             self.found.append(DiscoveredWebDAVServer(
                                 id: "\(type)|\(name)",
                                 name: name,
@@ -3146,6 +3161,8 @@ final class WebDAVDiscovery: ObservableObject {
     }
 
     func stop() {
+        scan = UUID()
+        found.removeAll()
         for b in browsers { b.cancel() }
         browsers.removeAll()
         searching = false
@@ -3187,7 +3204,7 @@ final class WebDAVDiscovery: ObservableObject {
                 case .ready:
                     if let endpoint = conn.currentPath?.remoteEndpoint,
                        case let .hostPort(host, port) = endpoint {
-                        let scheme = server.serviceType == "_webdavs._tcp" ? "https" : "http"
+                        let scheme = server.scheme
                         let hostStr = "\(host)".split(separator: "%").first.map(String.init) ?? "\(host)"
                         let formatted = hostStr.contains(":") ? "[\(hostStr)]" : hostStr
                         resolver.finish("\(scheme)://\(formatted):\(port.rawValue)")
@@ -3547,7 +3564,7 @@ struct WebDAVConnectionSheet: View {
                         pinnedCertSHA256: pin,
                         isCompanion: session.capabilities.isCompanion
                     )
-                    saved.remember(record, auth: auth)
+                    saved.rememberConnection(record, auth: auth)
                     // Build 76 (NX076-09): a PC added here is not trusted by that alone (Build 58 trusted it);
                     // "Trust this PC" in PC Connection asks, and someone approves it on the PC.
                     if PhoneWiFiLinkTarget.eligible(record) {

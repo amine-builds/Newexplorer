@@ -218,8 +218,16 @@ final class Build58Tests: XCTestCase {
     @MainActor func testAPCWithANewAddressIsTriedAtItsSavedPortFirst() {
         let pc = SavedWebDAVServer(urlString: "https://192.168.1.20:8443", authKind: .token, username: "",
                                    displayName: "MSI", pinnedCertSHA256: "AB", isCompanion: true)
-        let urls = PCRefinder.candidateURLs(for: pc, resolved: ["http://192.168.1.37:8088", "http://192.168.1.20:8088"])
-        XCTAssertEqual(urls, ["https://192.168.1.37:8443", "http://192.168.1.37:8088"])
+        let urls = PCRefinder.candidateURLs(for: pc, resolved: [
+            "https://192.168.1.37:8088", "https://192.168.1.37:8088", "http://192.168.1.40:8088",
+            "https://192.168.1.20:8443", "https://192.168.1.20:9000", "https://127.0.0.1:8088"
+        ])
+        XCTAssertEqual(urls, ["https://192.168.1.37:8443", "https://192.168.1.37:8088", "https://192.168.1.20:9000"])
+        for (kind, scheme) in [("_newexplorer._tcp", "https"), ("_webdavs._tcp", "https"), ("_webdav._tcp", "http")] {
+            let server = DiscoveredWebDAVServer(id: kind, name: "Office", serviceType: kind,
+                isCompanion: kind == "_newexplorer._tcp", endpoint: .service(name: "Office", type: kind, domain: "local.", interface: nil))
+            XCTAssertEqual(server.scheme, scheme)
+        }
     }
 
     // MARK: A frozen piece

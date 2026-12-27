@@ -491,12 +491,16 @@ enum PCRefinder {
         var out: [String] = []
         for found in resolved {
             guard let comps = URLComponents(string: found), let host = comps.host,
-                  host.lowercased() != saved.host?.lowercased() else { continue }
-            // The saved scheme and port first (the Companion's HTTPS port), then the announced one.
-            var same = saved
-            same.host = host
-            if let url = same.string, !out.contains(url) { out.append(url) }
-            if !out.contains(found) { out.append(found) }
+                  comps.scheme == "https", comps.user == nil, comps.password == nil,
+                  !WebDAVSession.isLoopbackHost(host), let port = comps.port else { continue }
+            var candidate = saved
+            candidate.scheme = "https"
+            candidate.host = host
+            for number in [saved.port, port] {
+                candidate.port = number
+                if let url = candidate.string, !WebDAVSession.isSameAddress(url, server.urlString),
+                   !out.contains(url) { out.append(url) }
+            }
         }
         return out
     }
@@ -504,7 +508,16 @@ enum PCRefinder {
     /// Looks for the PC on Wi-Fi and reconnects at its new address. The saved PC is moved to the
     /// new address (trust is kept by certificate, so it stays). Nil when it isn't found.
     static func reconnect(_ server: SavedWebDAVServer, auth: WebDAVAuth, seconds: Double = 4) async -> WebDAVSession? {
-        guard server.isCompanion, let pin = server.pinnedCertSHA256, WiFiStatus.shared.isOnWiFi else { return nil }
+        guard let pin = server.pinnedCertSHA256, TrustedPCs.fingerprint(of: server) != nil,
+              WiFiStatus.shared.isOnWiFi else { return nil }
+        let store = SavedWebDAVServers.shared
+        let trust = TrustedPCs.shared.record(for: server)
+        func current() -> Bool {
+            guard !Task.isCancelled, store.all.contains(server), store.auth(for: server) == auth else { return false }
+            if trust == nil { return TrustedPCs.shared.record(for: server) == nil }
+            return TrustedPCs.shared.allowsRoute(server)
+        }
+        guard current() else { return nil }
         let discovery = WebDAVDiscovery()
         discovery.start()
         try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
@@ -512,10 +525,13 @@ enum PCRefinder {
         discovery.stop()
         var resolved: [String] = []
         for item in found {
+            guard current() else { return nil }
             if let url = await WebDAVDiscovery.resolveURL(for: item) { resolved.append(url) }
         }
         for url in candidateURLs(for: server, resolved: resolved) {
+            guard current() else { return nil }
             guard let session = try? await WebDAVSession.connect(url: url, auth: auth, pinnedCertSHA256: pin, displayName: server.title) else { continue }
+            guard current(), session.capabilities.isCompanion else { session.disconnect(); continue }
             let moved = SavedWebDAVServer(
                 urlString: session.baseURLString,
                 authKind: server.authKind,
@@ -524,15 +540,10 @@ enum PCRefinder {
                 pinnedCertSHA256: pin,
                 isCompanion: true
             )
-            let store = SavedWebDAVServers.shared
-            if moved.id != server.id {
-                // B76-03: the saved Wi-Fi password is kept, never the grant used to connect.
-                let saved = store.savedAuth(for: server) ?? auth
-                store.forget(server)
-                store.remember(moved, auth: saved)
-                if USBSettings.shared.wifiLinkServerID == server.id {
-                    USBSettings.shared.wifiLinkServerID = moved.id
-                }
+            // Never overwrite another saved PC or persist this phone's grant as the pairing token.
+            if let saved = store.savedAuth(for: server),
+               !store.all.contains(where: { $0.id == moved.id && !CompanionPeer.same(pin, pinned: $0.pinnedCertSHA256) }) {
+                store.rememberConnection(moved, auth: saved)
                 USBBridgeService.shared.refreshWiFiLink()
             }
             return session
