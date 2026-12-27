@@ -182,13 +182,20 @@ enum QuestionRed {
             method_exchangeImplementations(theirs, ours)
         }
     }
-    @MainActor fileprivate static func color(_ question: UIAlertController) {
+    @MainActor static func value(of action: UIAlertAction, key: String = name) -> UIColor? {
+        NXActionValue(action, key) as? UIColor
+    }
+    @discardableResult
+    @MainActor static func color(_ question: UIAlertController, key: String = name) -> Bool {
         let red = question.actions.filter { $0.style == .destructive }
-        guard !red.isEmpty else { return }
-        red.forEach { $0.setValue(Seaglass.uiQuestionRed, forKey: name) }
+        guard !red.isEmpty else { return false }
+        for action in red {
+            guard NXTryActionValue(action, key, Seaglass.uiQuestionRed) else { return false }
+        }
         // The page that asks knows the look. The question itself gets it only when it is on the screen.
         let look = (question.presentingViewController ?? question).traitCollection.userInterfaceStyle
         if look == .dark { question.popoverPresentationController?.traitOverrides.accessibilityContrast = .high }
+        return true
     }
 }
 

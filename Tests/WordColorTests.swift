@@ -61,6 +61,19 @@ final class WordColorTests: XCTestCase {
         }
     }
 
+    @MainActor func testQuestionSurvivesRefusedCustomization() throws {
+        let question = UIAlertController(title: "Confirm", message: nil, preferredStyle: .alert)
+        let delete = UIAlertAction(title: "Delete", style: .destructive)
+        let cancel = UIAlertAction(title: "Cancel", style: .cancel)
+        question.addAction(delete)
+        question.addAction(cancel)
+        let missing = "nxUnavailableActionProperty"
+        XCTAssertFalse(QuestionRed.color(question, key: missing))
+        XCTAssertNil(QuestionRed.value(of: delete, key: missing))
+        XCTAssertEqual(question.actions.map(\.title), ["Delete", "Cancel"])
+        XCTAssertTrue(delete.isEnabled && cancel.isEnabled)
+    }
+
     /// The app has only to ask, in both kinds of iOS's questions. The other words keep iOS's own colour. In the dark look a question at
     /// its button also gets iOS's darker glass, in the light look it keeps the usual one.
     @MainActor func testEveryQuestionComesWithTheClearRed() async throws {
@@ -76,12 +89,17 @@ final class WordColorTests: XCTestCase {
             for _ in 0..<250 where root.presentedViewController?.isBeingPresented ?? true { try await Task.sleep(nanoseconds: 20_000_000) }
             let question = try XCTUnwrap(root.presentedViewController as? UIAlertController, "the question came")
             let delete = try XCTUnwrap(question.actions.first { $0.title == "Delete" }), keep = try XCTUnwrap(question.actions.first { $0.title == "Keep both" })
-            let color = try XCTUnwrap(delete.value(forKey: "titleTextColor") as? UIColor, "the word has a colour of its own")
+            guard let color = QuestionRed.value(of: delete) else {
+                XCTAssertTrue(delete.isEnabled && keep.isEnabled)
+                XCTAssertFalse(QuestionRed.color(question), "a supported customization still needs the expected colour")
+                question.dismiss(animated: false)
+                continue
+            }
             for style in [UIUserInterfaceStyle.light, .dark] {
                 let traits = UITraitCollection(userInterfaceStyle: style)
                 XCTAssertEqual(color.resolvedColor(with: traits), Seaglass.uiQuestionRed.resolvedColor(with: traits))
             }
-            XCTAssertNil(keep.value(forKey: "titleTextColor"))
+            XCTAssertNil(QuestionRed.value(of: keep))
             if atTheButton {
                 let bubble = try XCTUnwrap(question.popoverPresentationController, "this question comes at its button")
                 XCTAssertEqual(bubble.traitOverrides.contains(UITraitAccessibilityContrast.self), look == .dark, look == .dark ? "dark" : "light")
