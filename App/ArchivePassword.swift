@@ -12,6 +12,7 @@ struct ArchiveQuestion: Identifiable {
     let message: String
     /// What comes next opens a page of its own: a file, or the share sheet. iOS would lose it under another page.
     var opensPage = false
+    var interrupted: (@MainActor () -> Void)? = nil
     /// What comes after the right password.
     let next: @MainActor () -> Void
 }
@@ -93,12 +94,12 @@ extension Pane {
     }
 
     /// Does `next` at once. With locked files of a 7z among the rows, or a folder with one in it, the password comes first.
-    func withPassword(for rows: [Entry], opensPage: Bool = false, then next: @escaping @MainActor () -> Void) {
+    func withPassword(for rows: [Entry], opensPage: Bool = false, interrupted: (@MainActor () -> Void)? = nil, then next: @escaping @MainActor () -> Void) {
         guard let ref = lockedArchive(with: rows) else { next(); return }
         dropOpening()
         let what = rows.count == 1 && !rows[0].isFolder ? "“\(rows[0].name)” is password-protected." : "Some of these files are password-protected."
         archiveQuestion = ArchiveQuestion(ref: ref, rows: rows, spinner: rows.first?.id,
-                                          message: "\(what) Enter the password of “\(ref.name)”.", opensPage: opensPage, next: next)
+                                          message: "\(what) Enter the password of “\(ref.name)”.", opensPage: opensPage, interrupted: interrupted, next: next)
     }
     private func lockedArchive(with rows: [Entry]) -> ArchiveRef? {
         // Every row and every search result of an archive's list is in this one archive.
@@ -120,10 +121,13 @@ extension Pane {
 
     /// Every way of "Send" comes here: the button, the swipe, a drop, and Compare & Sync. Locked files ask for the password first,
     /// and where they go is settled before that, because the other pane can show another folder by then. False: they can't go there.
-    func send(_ rows: [Entry], to target: Pane, start: @escaping @MainActor (SendPlan) -> Void) -> Bool {
+    func send(_ rows: [Entry], to target: Pane, notice: (@MainActor (String) -> Void)? = nil, start: @escaping @MainActor (SendPlan) -> Void) -> Bool {
         guard canSend(rows, to: target) else { return false }
         let plan = SendPlan(items: rows, origin: location, homes: found == nil ? [:] : homes, destination: target.location)
-        withPassword(for: rows) { start(plan) }
+        withPassword(for: rows, interrupted: { [weak self] in
+            let words = "Send stopped because another item opened. Nothing was sent. Select the files and try again."
+            if let notice { notice(words) } else { self?.info = words }
+        }) { start(plan) }
         return true
     }
 
@@ -142,12 +146,15 @@ extension Pane {
                 for _ in 0..<60 where opening == ticket && isCovered() { try? await Task.sleep(nanoseconds: 50_000_000) }
                 if question.opensPage && opening == ticket && isCovered() { dropOpening() }
             }
-            guard opening == ticket else { return }
+            guard opening == ticket else {
+                question.interrupted?()
+                return
+            }
             waitingRow = nil
             if problem is ArchivePasswordError {
                 archiveQuestion = ArchiveQuestion(ref: ref, rows: rows, spinner: question.spinner,
                                                   message: ArchivePasswordError.wrong.localizedDescription, opensPage: question.opensPage,
-                                                  next: question.next)
+                                                  interrupted: question.interrupted, next: question.next)
             } else if let problem {
                 let words = "Couldn’t open \(ref.name). \(problem.localizedDescription)"
                 if message == nil { info = words } else { message = words }

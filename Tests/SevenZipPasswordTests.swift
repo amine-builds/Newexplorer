@@ -134,6 +134,29 @@ final class SevenZipPasswordTests: XCTestCase {
         XCTAssertEqual(bench.messages, [])
     }
 
+    @MainActor func testInterruptedSendExplainsWhatHappened() async throws {
+        let bench = try await Bench(), pane = bench.pane, target = Pane(label: UUID().uuidString)
+        defer { bench.close() }
+        await target.open(.local(bench.other))
+        _ = try await bench.open("files.7z")
+        let row = try bench.row("letter.txt")
+        var sent = 0, notices: [String] = []
+        XCTAssertTrue(pane.send([row], to: target, notice: { notices.append($0) }) { _ in sent += 1 })
+        let first = try await bench.question("Send")
+        pane.answer(first, with: "wrong")
+        let retry = try await bench.question("Retry", after: first)
+        XCTAssertTrue(notices.isEmpty)
+        pane.answer(retry, with: "fox")
+        // Interrupt before the verification task can resume on the main actor.
+        pane.dropOpening()
+        await pane.open(.local(bench.other))
+        try await Self.until("the confirmed Send explains the interruption") { !notices.isEmpty }
+        XCTAssertEqual(sent, 0)
+        XCTAssertEqual(notices.count, 1)
+        XCTAssertTrue(notices.first?.contains("Nothing was sent") == true)
+        XCTAssertNil(pane.archiveQuestion)
+    }
+
     /// "Send" waits for the password, and it goes to the folder that the other pane showed at the tap.
     @MainActor func testSendGoesToTheFolderOfTheTap() async throws {
         let bench = try await Bench(), pane = bench.pane, target = Pane(label: "SevenZip-target-" + UUID().uuidString)

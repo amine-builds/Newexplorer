@@ -1745,7 +1745,7 @@ struct ExplorerView: View {
     }
     private func send(_ items: [Entry], from source: Pane, to target: Pane) {
         guard shareSpeed == nil, webdavSpeed == nil, !items.isEmpty else { return }
-        let possible = source.send(items, to: target) { plan in
+        let possible = source.send(items, to: target, notice: { notice = $0 }) { plan in
             transferStatus = nil
             transfers.start(plan.items, from: plan.origin, homes: plan.homes, to: plan.destination, move: false) { report in
                 transferStatus = summary(report, move: false, to: plan.destination)
