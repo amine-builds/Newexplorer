@@ -207,8 +207,8 @@ final class Build75LifecycleTests: XCTestCase {
 
     func testPhaseTextAndOrder() {
         XCTAssertEqual(TransferPhase.of(bytes: 0, reconnecting: false, verifying: false, link: .usb), .preparing)
-        XCTAssertEqual(TransferPhase.of(bytes: 5, reconnecting: false, verifying: false, link: .usb).text, "Transferring (USB)")
-        XCTAssertEqual(TransferPhase.of(bytes: 5, reconnecting: false, verifying: false, link: .wifi).text, "Transferring (Wi-Fi)")
+        XCTAssertEqual(TransferPhase.of(bytes: 5, reconnecting: false, verifying: false, link: .usb).text, "USB · Companion")
+        XCTAssertEqual(TransferPhase.of(bytes: 5, reconnecting: false, verifying: false, link: .wifi).text, "Wi-Fi · Companion")
         XCTAssertEqual(TransferPhase.of(bytes: 5, reconnecting: false, verifying: false, link: nil).text, "Transferring")
         XCTAssertEqual(TransferPhase.of(bytes: 5, reconnecting: true, verifying: true, link: .usb), .reconnecting)
         XCTAssertEqual(TransferPhase.of(bytes: 5, reconnecting: false, verifying: true, link: .usb).text, "Verifying…")

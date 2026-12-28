@@ -59,7 +59,14 @@ final class ScreenWakeLock: ObservableObject {
 }
 
 // Rolling, monotonic byte-rate measurement. A pause or stalled callback invalidates the ETA.
+// Build 83 (NX083-02): the bytes come piece by piece, so the time between two pieces isn't measured against the clock: the speed is
+// that of the samples, and it stays as it is until the next bytes.
 struct TransferRate {
+    /// How far back the samples go.
+    static let window: TimeInterval = 8
+    /// So long without new bytes means "Waiting for data…".
+    static let patience: TimeInterval = 5
+    /// One for each time that bytes were added, after the starting point.
     private var samples: [(time: TimeInterval, bytes: Int64)] = []
     private var lastAdvance: TimeInterval?
     private var lastBytes: Int64 = 0
@@ -81,25 +88,23 @@ struct TransferRate {
             reset(bytes: bytes, now: now)
             return
         }
-        if bytes > lastBytes {
-            if stalled {
-                reset(bytes: bytes, now: now)
-                return
+        guard bytes > lastBytes else {
+            if now - (lastAdvance ?? started ?? now) >= Self.patience {
+                stalled = true
+                bytesPerSecond = nil
             }
-            lastAdvance = now
-        }
-        lastBytes = bytes
-        if now - (lastAdvance ?? started ?? now) >= 3 {
-            stalled = true
-            bytesPerSecond = nil
-            samples = [(now, bytes)]
             return
         }
-        stalled = false
+        if stalled {
+            reset(bytes: bytes, now: now)
+            return
+        }
+        lastAdvance = now
+        lastBytes = bytes
         samples.append((now, bytes))
         // Keep a short rolling window, plus the sample immediately before its boundary.
-        while samples.count > 2 && samples[1].time <= now - 5 { samples.removeFirst() }
-        guard let first = samples.first, now - first.time >= 0.75, bytes > first.bytes else {
+        while samples.count > 2 && samples[1].time <= now - Self.window { samples.removeFirst() }
+        guard let first = samples.first, now - first.time >= 0.75 else {
             bytesPerSecond = nil
             return
         }
@@ -178,19 +183,35 @@ private final class CompanionProgressReporter {
     }
 }
 
+/// Build 83 (NX083-02): what a copy runs through. A Companion says which link its requests go over now.
+enum TransferWay: Equatable {
+    case usb, wifi, smb, sftp, webdav
+
+    init(_ link: CompanionLink) { self = link == .usb ? .usb : .wifi }
+
+    var text: String {
+        switch self {
+        case .usb: return "USB · Companion"
+        case .wifi: return "Wi-Fi · Companion"
+        case .smb: return "SMB"
+        case .sftp: return "SFTP"
+        case .webdav: return "WebDAV"
+        }
+    }
+}
+
 /// Build 75 (NX075-08): what a running transfer is doing, shown before the speed and time left.
 enum TransferPhase: Equatable {
     case preparing
-    case transferring(CompanionLink?)
+    /// Nil: only on this iPhone.
+    case transferring(TransferWay?)
     case reconnecting
     case verifying
 
     var text: String {
         switch self {
         case .preparing: return "Preparing…"
-        case .transferring(.usb?): return "Transferring (USB)"
-        case .transferring(.wifi?): return "Transferring (Wi-Fi)"
-        case .transferring(nil): return "Transferring"
+        case .transferring(let way): return way?.text ?? "Transferring"
         case .reconnecting: return "Reconnecting…"
         case .verifying: return "Verifying…"
         }
@@ -199,10 +220,11 @@ enum TransferPhase: Equatable {
     /// Bytes start flowing again after these, so the speed is measured afresh.
     var restartsRate: Bool { self == .preparing || self == .reconnecting }
 
-    static func of(bytes: Int64, reconnecting: Bool, verifying: Bool, link: CompanionLink?) -> TransferPhase {
+    /// Build 83 (NX083-02): `sent` is true once the first piece has left. "Preparing…" doesn't wait until it is confirmed.
+    static func of(bytes: Int64, sent: Bool = false, reconnecting: Bool, verifying: Bool, link: TransferWay?) -> TransferPhase {
         if reconnecting { return .reconnecting }
         if verifying { return .verifying }
-        if bytes <= 0 { return .preparing }
+        if bytes <= 0 && !sent { return .preparing }
         return .transferring(link)
     }
 }
@@ -324,6 +346,8 @@ final class TransferCenter: ObservableObject {
     /// Build 75 (NX075-08): the phase last shown, the route the bytes take and how the transfer was stopped.
     private(set) var phase: TransferPhase = .preparing
     private var routeLink: @MainActor () -> CompanionLink? = { nil }
+    /// Build 83 (NX083-02): what the bar says the copy runs through.
+    private var way: @MainActor () -> TransferWay? = { nil }
     private var startedAt: TimeInterval = 0
     private var stoppedBy: CancelOrigin?
     private var notifyProgress = (finished: 0, count: 0)
@@ -378,6 +402,7 @@ final class TransferCenter: ObservableObject {
         stoppedBy = nil
         notifyProgress = (0, items.count)
         routeLink = Self.routeLink(origin: origin, destination: destination)
+        way = Self.way(origin: origin, destination: destination)
         rate = TransferRate()
         let meter = self.meter
         companionProgress = CompanionProgressReporter(origin: origin, homes: homes, destination: destination)
@@ -714,9 +739,9 @@ final class TransferCenter: ObservableObject {
             timing = "Closing NewExplorer ends it." + behind
             rate.reset(bytes: bytes, now: now)
         } else {
-            // Build 75 (NX075-08): Preparing…, Transferring (USB / Wi-Fi), Reconnecting… or Verifying….
-            let next = TransferPhase.of(bytes: bytes, reconnecting: meter.isReconnecting,
-                                        verifying: meter.isVerifying, link: routeLink())
+            // Build 75 (NX075-08): Preparing…, what the copy runs through, Reconnecting… or Verifying….
+            let next = TransferPhase.of(bytes: bytes, sent: meter.byteTimes.first != nil, reconnecting: meter.isReconnecting,
+                                        verifying: meter.isVerifying, link: way())
             phase = Self.advance(from: phase, to: next, rate: &rate, bytes: bytes, now: now)
             if case .transferring = phase {
                 timing = phase.text + " · " + Self.speedLine(rate: &rate, bytes: bytes, total: total, now: now)
@@ -822,6 +847,22 @@ final class TransferCenter: ObservableObject {
         for place in [destination, origin] {
             if case let .webdav(session, _) = place, session.capabilities.isCompanion {
                 return { [weak session] in session?.activeLink }
+            }
+        }
+        return { nil }
+    }
+
+    /// Build 83 (NX083-02): what a copy runs through, for the bar. The destination counts first, then the source. A Companion's
+    /// link is asked each time, so the words follow a copy that moves between the cable and Wi-Fi.
+    static func way(origin: Location, destination: Location) -> @MainActor () -> TransferWay? {
+        for place in [destination, origin] {
+            switch place {
+            case let .webdav(session, _):
+                guard session.capabilities.isCompanion else { return { .webdav } }
+                return { [weak session] in session.map { TransferWay($0.activeLink) } }
+            case .share: return { .smb }
+            case .sftp: return { .sftp }
+            default: continue
             }
         }
         return { nil }

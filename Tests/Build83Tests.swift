@@ -1,8 +1,41 @@
+import Network
 import XCTest
 @testable import Newexplorer
 
-/// Build 83 (NX083-01): the size of a copy's pieces over Wi-Fi. The real copy functions are tested in Build38Tests (upload on a
-/// slow link) and Build58Tests (download with a piece that gets no answer).
+/// Answers every request on this iPhone with an empty 200, as a Companion or as another WebDAV server. Enough to connect.
+private final class QuietServer: @unchecked Sendable {
+    private let listener: NWListener
+    private let answer: Data
+
+    init(companion: Bool) throws {
+        answer = Data(("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n"
+            + (companion ? "X-NewExplorer-Companion: 1\r\n" : "") + "\r\n").utf8)
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: params)
+    }
+
+    func start() throws -> UInt16 {
+        let ready = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+        listener.newConnectionHandler = { [answer] connection in
+            connection.start(queue: .global())
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { _, _, _, _ in
+                connection.send(content: answer, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
+            }
+        }
+        listener.start(queue: .global())
+        guard ready.wait(timeout: .now() + 5) == .success, let port = listener.port?.rawValue else {
+            throw ExplorerError("listener did not start")
+        }
+        return port
+    }
+
+    func stop() { listener.cancel() }
+}
+
+/// Build 83: the size of a copy's pieces over Wi-Fi (NX083-01) and the transfer bar (NX083-02). The real copy functions are tested in
+/// Build38Tests (upload on a slow link) and Build58Tests (download with a piece that gets no answer).
 final class Build83Tests: XCTestCase {
     private let kib = 1024
     private let mib = 1024 * 1024
@@ -199,5 +232,83 @@ final class Build83Tests: XCTestCase {
         XCTAssertEqual(pieces, [USBByteRanges.Span(start: 200, end: 280), USBByteRanges.Span(start: 280, end: 300),
                                 USBByteRanges.Span(start: 350, end: 430), USBByteRanges.Span(start: 430, end: 500)])
         XCTAssertNil(queue.next(80))
+    }
+
+    // MARK: 5. The speed
+
+    func testTheSpeedStaysBetweenTwoPieces() throws {
+        var rate = TransferRate()
+        rate.reset(bytes: 0, now: 0)
+        // 524,288 bytes more every 1.2 s, looked at every 0.3 s, for a minute.
+        for look in 1...200 {
+            let bytes = Int64(look / 4) * 524_288
+            rate.observe(bytes: bytes, now: Double(look) * 0.3)
+            XCTAssertFalse(rate.stalled, "look \(look)")
+            guard look >= 4 else {
+                XCTAssertNil(rate.bytesPerSecond, "nothing has come yet")
+                continue
+            }
+            XCTAssertEqual(try XCTUnwrap(rate.bytesPerSecond), 436_907, accuracy: 1, "look \(look)")
+        }
+        let last = Int64(50) * 524_288
+        rate.observe(bytes: last, now: 60 + 4.8)
+        XCTAssertFalse(rate.stalled)
+        XCTAssertNotNil(rate.bytesPerSecond)
+        rate.observe(bytes: last, now: 60 + 5.1)
+        XCTAssertTrue(rate.stalled)
+        XCTAssertNil(rate.bytesPerSecond)
+    }
+
+    // MARK: 6. The words
+
+    @MainActor func testTheBarNamesWhatACopyRunsThrough() {
+        func words(_ way: TransferWay?) -> String {
+            TransferPhase.of(bytes: 5, reconnecting: false, verifying: false, link: way).text
+        }
+        XCTAssertEqual(words(TransferWay(CompanionLink.wifi)), "Wi-Fi · Companion")
+        XCTAssertEqual(words(TransferWay(CompanionLink.usb)), "USB · Companion")
+        XCTAssertEqual(words(.smb), "SMB")
+        XCTAssertEqual(words(.sftp), "SFTP")
+        XCTAssertEqual(words(.webdav), "WebDAV")
+        XCTAssertEqual(words(nil), "Transferring")
+
+        var rate = TransferRate()
+        rate.reset(bytes: 0, now: 0)
+        rate.observe(bytes: 450_000, now: 1)
+        let line = words(.wifi) + " · " + TransferCenter.speedLine(rate: &rate, bytes: 450_000, total: 90_450_000, now: 1)
+        XCTAssertEqual(line, "Wi-Fi · Companion · 0.45 MB/s · 3 min 20 s remaining")
+    }
+
+    @MainActor func testTheDestinationCountsFirstThenTheSource() async throws {
+        let companion = try QuietServer(companion: true), other = try QuietServer(companion: false)
+        defer { companion.stop(); other.stop() }
+        let pc = try await WebDAVSession.connect(url: "http://127.0.0.1:\(companion.start())", auth: .none)
+        let web = try await WebDAVSession.connect(url: "http://127.0.0.1:\(other.start())", auth: .none)
+        defer { pc.disconnect(); web.disconnect() }
+        let share = Location.share(try Share(host: "nas", share: "work", user: "amin", password: "pw"), "/")
+        func way(_ origin: Location, _ destination: Location) -> TransferWay? {
+            TransferCenter.way(origin: origin, destination: destination)()
+        }
+        XCTAssertEqual(way(.appFiles, .webdav(pc, "/")), .usb, "127.0.0.1 is the cable")
+        XCTAssertEqual(way(.webdav(pc, "/"), .appFiles), .usb)
+        XCTAssertEqual(way(.appFiles, .webdav(web, "/")), .webdav)
+        XCTAssertEqual(way(.webdav(pc, "/"), .webdav(web, "/")), .webdav)
+        XCTAssertEqual(way(.webdav(web, "/"), .webdav(pc, "/")), .usb)
+        XCTAssertEqual(way(.webdav(pc, "/"), share), .smb)
+        XCTAssertEqual(way(share, .appFiles), .smb)
+        XCTAssertNil(way(.appFiles, .appFiles))
+    }
+
+    func testPreparingEndsWhenTheFirstPieceLeaves() {
+        let meter = TransferMeter()
+        func phase() -> TransferPhase {
+            TransferPhase.of(bytes: meter.bytes, sent: meter.byteTimes.first != nil, reconnecting: false, verifying: false, link: .wifi)
+        }
+        XCTAssertEqual(phase(), .preparing)
+        meter.cancellationOnly().sending()
+        XCTAssertEqual(meter.bytes, 0, "nothing is confirmed yet")
+        XCTAssertEqual(phase(), .transferring(.wifi))
+        meter.add(131_072)
+        XCTAssertEqual(phase(), .transferring(.wifi))
     }
 }

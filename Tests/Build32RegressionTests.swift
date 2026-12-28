@@ -11,11 +11,13 @@ final class Build32RegressionTests: XCTestCase {
         rate.reset(bytes: 0, now: 10)
         rate.observe(bytes: 1_000_000, now: 11)
         rate.observe(bytes: 1_000_000, now: 14)
+        XCTAssertFalse(rate.stalled)
+        rate.observe(bytes: 1_000_000, now: 16)
         XCTAssertTrue(rate.stalled)
-        // A 500 KB burst breaks the stall at t=15; it must anchor the new window instead of spiking t=16.
-        rate.observe(bytes: 1_500_000, now: 15)
+        // A 500 KB burst breaks the stall at t=17; it must anchor the new window instead of spiking t=18.
+        rate.observe(bytes: 1_500_000, now: 17)
         XCTAssertNil(rate.bytesPerSecond)
-        rate.observe(bytes: 2_500_000, now: 16)
+        rate.observe(bytes: 2_500_000, now: 18)
         XCTAssertEqual(try XCTUnwrap(rate.bytesPerSecond), 1_000_000, accuracy: 1)
     }
 
