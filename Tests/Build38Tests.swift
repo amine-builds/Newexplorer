@@ -565,10 +565,18 @@ final class Build38Tests: XCTestCase {
         private var getFaultsInjected = Set<Int>()
         private var putRequestCount = 0
         private var getRequestCount = 0
+        /// Build 83 (NX083-01): a slow link instead of the upload faults. Pieces that begin here or later are answered after
+        /// their length ÷ 100,000 seconds.
+        private let slowFrom: Int?
+        private var putPieces: [(offset: Int, length: Int)] = []
 
-        init(downloadPayload: Data) {
+        init(downloadPayload: Data, slowFrom: Int? = nil) {
             self.downloadPayload = downloadPayload
+            self.slowFrom = slowFrom
         }
+
+        /// The uploaded pieces, in the order of their place in the file.
+        var pieces: [(offset: Int, length: Int)] { lock.withLock { putPieces.sorted { $0.offset < $1.offset } } }
 
         var metrics: (putFaults: Int, getFaults: Int, putCalls: Int, getCalls: Int, committed: Data) {
             lock.withLock {
@@ -764,10 +772,11 @@ final class Build38Tests: XCTestCase {
                     }()
                     let action: Int = lock.withLock {
                         putRequestCount += 1
-                        if offset == 524_288 && putFaultsInjected.insert(offset).inserted {
+                        putPieces.append((offset, body.count))
+                        if slowFrom == nil && offset == 524_288 && putFaultsInjected.insert(offset).inserted {
                             return 1 // Inject HTTP 500 (os error 10060)
                         }
-                        if offset == 1_048_576 && putFaultsInjected.insert(offset).inserted {
+                        if slowFrom == nil && offset == 1_048_576 && putFaultsInjected.insert(offset).inserted {
                             return 2 // Inject abrupt connection drop
                         }
                         if offset >= 0 && offset + body.count <= uploadBuffer.count {
@@ -783,6 +792,7 @@ final class Build38Tests: XCTestCase {
                     if action == 2 {
                         return // Drop socket without response
                     }
+                    if let slowFrom, offset >= slowFrom { Thread.sleep(forTimeInterval: Double(body.count) / 100_000) }
                     let resp = Data("{\"written\":\(body.count)}".utf8)
                     if !sendHTTP(fd, status: 200, reason: "OK", body: resp, keepAlive: keepAlive) || !keepAlive { return }
                 } else if method == "POST" && target == "/_nx/v1/upload/up-1/commit" {
@@ -903,5 +913,41 @@ final class Build38Tests: XCTestCase {
         XCTAssertGreaterThanOrEqual(stats.putCalls, 8, "6 upload chunks + 2 retries = at least 8 PUT requests")
         XCTAssertGreaterThanOrEqual(stats.getCalls, 7, "5 download ranges + 2 retries = at least 7 GET requests")
         XCTAssertEqual(sha256Hex(stats.committed), uploadExpectedSHA)
+    }
+
+    /// Build 83 (NX083-01): the first 2 MiB go quickly, then every connection gets 100 KB/s. The pieces grow up to this server's
+    /// limit and shrink again until an answer takes about a second.
+    @MainActor func testUploadPiecesGrowOnAQuickLinkAndShrinkOnASlowOne() async throws {
+        let payload = makeRandomData(bytes: 6 * 1024 * 1024, seed: 0x8300_5175_1234_ABCD)
+        let source = FileManager.default.temporaryDirectory.appendingPathComponent("NXSlowLink-\(UUID().uuidString).bin")
+        try payload.write(to: source, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: source) }
+        let server = FaultInjectingCompanionServer(downloadPayload: Data(), slowFrom: 2 * 1024 * 1024)
+        try server.start()
+        defer { server.stop() }
+
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(server.port)", auth: .none)
+        defer { session.disconnect() }
+        session.piecesFitLoopbackForTests = true
+        let meter = TransferMeter()
+        try await session.uploadFile(at: source, toPath: "/slow-up.bin", replacing: true, meter: meter, mode: .auto)
+
+        let pieces = server.pieces
+        let lengths = pieces.map(\.length)
+        XCTAssertEqual(lengths.first, 131_072)
+        XCTAssertEqual(lengths.max(), 524_288, "the plan's size on this server")
+        XCTAssertEqual(lengths.last, 131_072)
+        let top = try XCTUnwrap(lengths.lastIndex(of: 524_288))
+        XCTAssertEqual(Array(lengths[...top]), lengths[...top].sorted(), "first they only grow")
+        XCTAssertEqual(Array(lengths[top...]), lengths[top...].sorted(by: >), "then they only shrink")
+        var next = 0
+        for piece in pieces {
+            XCTAssertEqual(piece.offset, next, "no byte is missing and none arrives twice")
+            next = piece.offset + piece.length
+        }
+        XCTAssertEqual(next, payload.count)
+        XCTAssertEqual(server.metrics.putFaults, 0)
+        XCTAssertEqual(sha256Hex(server.metrics.committed), sha256Hex(payload))
+        XCTAssertEqual(meter.bytes, Int64(payload.count))
     }
 }

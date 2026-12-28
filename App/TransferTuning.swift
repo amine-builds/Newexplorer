@@ -421,6 +421,9 @@ final class NXTunePlan: @unchecked Sendable {
         self.engine = engine
     }
 
+    /// Build 83 (NX083-01): a size chosen in Advanced or by a speed test stays as it is, also over Wi-Fi.
+    var hasFixedSize: Bool { source != "default" || job?.trial != nil }
+
     /// Holds `bytes` of memory for one piece; give the result to `release` when the piece is done.
     func hold(_ bytes: Int) async throws -> Int {
         if budgeted {

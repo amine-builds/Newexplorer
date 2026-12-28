@@ -860,6 +860,9 @@ final class WebDAVSession: @unchecked Sendable {
     /// requests reach only that test's folder on the PC, never the shared folder. Nil for every other session.
     private var benchID: String?
     private let benchLock = NSLock()
+    /// Build 83 (NX083-01): 127.0.0.1 counts as the cable, where pieces keep the plan's size. Tests turn the rule for Wi-Fi
+    /// on there.
+    var piecesFitLoopbackForTests = false
 
     private init(baseURL: URL, baseURLString: String, auth: WebDAVAuth,
                  pinnedCertSHA256: String?, displayName: String,
@@ -1025,6 +1028,9 @@ final class WebDAVSession: @unchecked Sendable {
 
     /// The link requests go over now.
     var activeLink: CompanionLink { sessionLock.withLock { (detour ?? self).ownLink } }
+
+    /// Build 83 (NX083-01): the next piece goes to a Companion over Wi-Fi, so its size fits the Wi-Fi.
+    private var piecesFitWiFi: Bool { capabilities.isCompanion && (activeLink == .wifi || piecesFitLoopbackForTests) }
 
     /// The address requests go to now; the connection indicator shows its route.
     var activeHost: String? { sessionLock.withLock { (detour ?? self).baseURL.host } }
@@ -1277,11 +1283,14 @@ final class WebDAVSession: @unchecked Sendable {
 
     /// Build 76 (NX076-01): `pieceBytes` is the piece's length, counted in the timing record each time
     /// the piece has to be asked for or sent again.
+    /// Build 83 (NX083-01): `tooLarge` hears of every try without an answer in time. When it says that the piece is larger than
+    /// the pieces cut now, the piece isn't tried again as a whole: `PieceTooLarge` is thrown, and the caller cuts its range anew.
     private func runChunkWithRetry(
         allowed: ClosedRange<Int> = 200...299,
         maxAttempts: Int = 4,
         pieceBytes: Int64 = 0,
         meter: TransferMeter?,
+        tooLarge: (_ attempt: Int) -> Bool = { _ in false },
         operation: () async throws -> (Data, HTTPURLResponse)
     ) async throws -> (Data, HTTPURLResponse) {
         let backoffsNs: [UInt64] = [250_000_000, 750_000_000, 1_500_000_000]
@@ -1317,6 +1326,10 @@ final class WebDAVSession: @unchecked Sendable {
                 }
                 if (error as? URLError)?.code == .timedOut {
                     NSLog("NewExplorer: a transfer piece got no data in time (try %d), asking for it again", attempt)
+                    if !disconnected && tooLarge(attempt) {
+                        NXDiagnostics.shared.event("retry_io", item: attempt, code: (error as NSError).code)
+                        throw PieceTooLarge()
+                    }
                 }
                 if !disconnected && attempt < maxAttempts && Self.shouldRetryChunkError(error) {
                     NXDiagnostics.shared.event("retry_io", item: attempt, code: (error as NSError).code)
@@ -2195,9 +2208,11 @@ final class WebDAVSession: @unchecked Sendable {
                                  defaultWorkers: max(2, min(capabilities.maxStreams, 6)), maxStreams: capabilities.maxStreams)
         let streamCount = plan.workers
         let clampedChunk = plan.chunk
-        let chunkSize = Int64(clampedChunk)
         let url = itemURL(forPath: path)
         NXRunFacts.shared.engine(.downloadRanges, chunk: clampedChunk, workers: streamCount)
+        // Build 83 (NX083-01): over Wi-Fi the pieces fit the Wi-Fi, up to the plan's size.
+        let sizes = pieceSizes(plan, .download)
+        defer { sizes.finish() }
 
         let fd = Darwin.open(localURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
         guard fd >= 0 else {
@@ -2210,15 +2225,6 @@ final class WebDAVSession: @unchecked Sendable {
             throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
         }
 
-        // Build list of disjoint [start, endInclusive] byte ranges for dynamic work-stealing.
-        var ranges: [(Int64, Int64)] = []
-        var cursor: Int64 = 0
-        while cursor < totalSize {
-            let end = min(cursor + chunkSize - 1, totalSize - 1)
-            ranges.append((cursor, end))
-            cursor = end + 1
-        }
-        let chunkCount = ranges.count
         // Build 75 (NX075-04): the pieces already written to the `.part` file. After a broken connection only
         // the rest is asked for, once the PC shows the file is still the same version.
         let written = RangeLedger()
@@ -2226,49 +2232,68 @@ final class WebDAVSession: @unchecked Sendable {
 
         do {
             while true {
-                let rangeQueue = RangeQueue(ranges.filter { !written.contains($0.0) })
+                // Build 83 (NX083-01): the missing ranges. Each connection cuts its next piece once it is free.
+                let rangeQueue = NXPieceQueue(written.missing(size: totalSize))
                 do {
                     try await withThrowingTaskGroup(of: Void.self) { group in
-                        for _ in 0..<min(streamCount, chunkCount) {
+                        for _ in 0..<streamCount {
                             group.addTask { [self] in
-                                while let (start, end) = rangeQueue.next() {
+                                while !rangeQueue.isEmpty {
                                     try meter?.check()
                                     try Task.checkCancellation()
                                     // Build 75 (NX075-05): back to the cable at a piece boundary once it returns.
                                     await self.preferCableRoute()
-                                    let expectedLen = Int(end - start + 1)
+                                    let cut = sizes.cut(onWiFi: self.piecesFitWiFi)
+                                    guard let piece = rangeQueue.next(cut.size) else { break }
+                                    let (start, end) = (piece.start, piece.end - 1)
+                                    let expectedLen = Int(piece.end - piece.start)
                                     // Build 76 (NX076-05): one memory budget for every piece in flight.
                                     let held = try await plan.hold(expectedLen)
                                     defer { plan.release(held) }
                                     // Build 76 (NX076-01): the copy phase starts when the first range is asked for.
                                     meter?.sending()
                                     var attempt = 0
-                                    let (data, _) = try await self.runChunkWithRetry(allowed: 200...206,
-                                                                                     pieceBytes: Int64(expectedLen), meter: meter) {
-                                        attempt += 1
-                                        let timeout = self.pieceTimeout(pieceBytes: Int64(expectedLen), connections: streamCount,
-                                                                        meter: meter, attempt: attempt, startKey: startKey)
-                                        let req = autoreleasepool { () -> URLRequest in
-                                            // Build 58: a piece that gets no data for 12 s is dropped and asked for
-                                            // again (it used to wait 35 s, shown as "Waiting for data…"). Build 80: up to
-                                            // 60 s on a slow link (NX080-06 f).
-                                            var r = self.makeRequest(url: url, method: "GET", timeout: timeout)
-                                            if let version { r.setValue(version, forHTTPHeaderField: "X-NX-Revision") }
-                                            r.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
-                                            return r
-                                        }
-                                        let (chunkData, http) = try await self.sendData(req)
-                                        if (200...206).contains(http.statusCode) {
-                                            guard http.statusCode == 206,
-                                                  http.value(forHTTPHeaderField: "Content-Range") == "bytes \(start)-\(end)/\(totalSize)",
-                                                  version == nil || http.value(forHTTPHeaderField: "X-NX-Revision") == version else {
-                                                throw ExplorerError("The requested range or file changed. No file was published.")
+                                    let data: Data
+                                    do {
+                                        (data, _) = try await self.runChunkWithRetry(
+                                            allowed: 200...206, pieceBytes: Int64(expectedLen), meter: meter,
+                                            tooLarge: { self.isTooLarge(cut, bytes: expectedLen, attempt: $0, sizes) }) {
+                                            attempt += 1
+                                            let timeout = self.pieceTimeout(pieceBytes: Int64(expectedLen), connections: streamCount,
+                                                                            meter: meter, attempt: attempt, startKey: startKey)
+                                            let req = autoreleasepool { () -> URLRequest in
+                                                // Build 58: a piece that gets no data for 12 s is dropped and asked for
+                                                // again (it used to wait 35 s, shown as "Waiting for data…"). Build 80: up to
+                                                // 60 s on a slow link (NX080-06 f).
+                                                var r = self.makeRequest(url: url, method: "GET", timeout: timeout)
+                                                if let version { r.setValue(version, forHTTPHeaderField: "X-NX-Revision") }
+                                                r.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+                                                return r
                                             }
+                                            let fits = self.piecesFitWiFi
+                                            let sent = ProcessInfo.processInfo.systemUptime
+                                            let (chunkData, http) = try await self.sendData(req)
+                                            let took = ProcessInfo.processInfo.systemUptime - sent
+                                            if (200...206).contains(http.statusCode) {
+                                                guard http.statusCode == 206,
+                                                      http.value(forHTTPHeaderField: "Content-Range") == "bytes \(start)-\(end)/\(totalSize)",
+                                                      version == nil || http.value(forHTTPHeaderField: "X-NX-Revision") == version else {
+                                                    throw ExplorerError("The requested range or file changed. No file was published.")
+                                                }
+                                            }
+                                            if (200...206).contains(http.statusCode) && chunkData.count != expectedLen {
+                                                throw URLError(.networkConnectionLost)
+                                            }
+                                            if fits, (200...206).contains(http.statusCode) {
+                                                sizes.answered(cut, bytes: expectedLen, seconds: took, attempt: attempt)
+                                            }
+                                            return (chunkData, http)
                                         }
-                                        if (200...206).contains(http.statusCode) && chunkData.count != expectedLen {
-                                            throw URLError(.networkConnectionLost)
-                                        }
-                                        return (chunkData, http)
+                                    } catch is PieceTooLarge {
+                                        // Its range is asked for again in pieces that fit the Wi-Fi now.
+                                        NXRunFacts.shared.retried(bytes: Int64(expectedLen))
+                                        rangeQueue.putBack(piece)
+                                        continue
                                     }
                                     guard data.count == expectedLen else {
                                         throw ExplorerError("Incomplete byte range from server (got \(data.count), expected \(expectedLen)).")
@@ -2308,8 +2333,8 @@ final class WebDAVSession: @unchecked Sendable {
             // Build 80 (R1-08): the next copy to this PC over this route starts with this one's speed.
             NXPieceTimeout.keep(meter, startKey: startKey, endKey: self.speedKey())
             trace?(String(
-                format: "engine=webdav-companion (%d streams, %d chunks), chunk=%lld, bytes=%lld, total=%.3fs",
-                min(streamCount, chunkCount), chunkCount, chunkSize, totalSize, elapsed
+                format: "engine=webdav-companion (%d streams, %d chunks), chunk=%d, bytes=%lld, total=%.3fs",
+                min(streamCount, written.count), written.count, sizes.last, totalSize, elapsed
             ))
         } catch {
             Darwin.close(fd)
@@ -2596,6 +2621,9 @@ final class WebDAVSession: @unchecked Sendable {
         let chunkSize = plan.chunk
         let maxStreams = plan.workers
         NXRunFacts.shared.engine(.uploadChunked, chunk: chunkSize, workers: maxStreams)
+        // Build 83 (NX083-01): over Wi-Fi the pieces fit the Wi-Fi, up to the plan's size.
+        let sizes = pieceSizes(plan, .upload)
+        defer { sizes.finish() }
 
         let abortRemote: () async -> Void = {
             let delReq = self.makeRequest(url: self.companionAPIURL("upload/\(uploadID)"), method: "DELETE")
@@ -2629,7 +2657,11 @@ final class WebDAVSession: @unchecked Sendable {
                             inFlight -= 1
                         }
 
-                        let toRead = Int(min(Int64(chunkSize), fileSize - offset))
+                        // Build 75 (NX075-05): back to the cable at a piece boundary once it returns. Build 83 (NX083-01):
+                        // before the piece is cut, because its size depends on the route.
+                        await preferCableRoute()
+                        let cut = sizes.cut(onWiFi: piecesFitWiFi)
+                        let toRead = Int(min(Int64(cut.size), fileSize - offset))
                         // Build 76 (NX076-05): one memory budget for every piece in flight.
                         let held = try await plan.hold(toRead)
                         let chunk: Data
@@ -2647,30 +2679,43 @@ final class WebDAVSession: @unchecked Sendable {
                         offset += chunkBytes
                         chunkCount += 1
 
+                        let body = TaskBox<Data>()
+                        body.set(chunk)
+
                         inFlight += 1
-                        // Build 75 (NX075-05): back to the cable at a piece boundary once it returns.
-                        await preferCableRoute()
                         // Build 76 (NX076-01): the copy phase starts when the first piece leaves, not when
                         // the PC confirms it, so a file of one piece has a real copy time.
                         meter?.sending()
                         group.addTask { [self] in
-                            defer { plan.release(held) }
-                            var attempt = 0
-                            _ = try await self.runChunkWithRetry(pieceBytes: chunkBytes, meter: meter) {
-                                attempt += 1
-                                let timeout = self.pieceTimeout(pieceBytes: chunkBytes, connections: maxStreams, meter: meter, attempt: attempt,
-                                                                startKey: startKey)
-                                let req = autoreleasepool { () -> URLRequest in
-                                    let url = self.companionAPIURL("upload/\(uploadID)", queryItems: [
-                                        URLQueryItem(name: "offset", value: String(chunkOffset)),
-                                    ])
-                                    var r = self.makeRequest(url: url, method: "PUT", timeout: timeout)
-                                    r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-                                    return r
+                            do {
+                                defer { plan.release(held) }
+                                var attempt = 0
+                                _ = try await self.runChunkWithRetry(
+                                    pieceBytes: chunkBytes, meter: meter,
+                                    tooLarge: { self.isTooLarge(cut, bytes: Int(chunkBytes), attempt: $0, sizes) }) {
+                                    attempt += 1
+                                    let timeout = self.pieceTimeout(pieceBytes: chunkBytes, connections: maxStreams, meter: meter, attempt: attempt,
+                                                                    startKey: startKey)
+                                    let req = autoreleasepool { () -> URLRequest in
+                                        let url = self.companionAPIURL("upload/\(uploadID)", queryItems: [
+                                            URLQueryItem(name: "offset", value: String(chunkOffset)),
+                                        ])
+                                        var r = self.makeRequest(url: url, method: "PUT", timeout: timeout)
+                                        r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+                                        return r
+                                    }
+                                    guard let piece = body.get() else { throw CancellationError() }
+                                    return try await self.sendPiece(req, body: piece, cut: cut, attempt: attempt, sizes)
                                 }
-                                return try await self.sendUploadChunk(req, body: chunk)
+                                meter?.add(chunkBytes)
+                            } catch is PieceTooLarge {
+                                // Build 83 (NX083-01): the large piece leaves the memory. Its range is read again and sent in
+                                // pieces that fit the Wi-Fi now.
+                                body.clear()
+                                try await self.sendPieces([USBByteRanges.Span(start: chunkOffset, end: chunkOffset + chunkBytes)],
+                                                          uploadID: uploadID, fd: fd, sizes: sizes, connections: maxStreams,
+                                                          meter: meter, plan: plan)
                             }
-                            meter?.add(chunkBytes)
                         }
                     }
                     try await group.waitForAll()
@@ -2687,7 +2732,7 @@ final class WebDAVSession: @unchecked Sendable {
                                                  check: { try meter?.check() }, update: { hasher.update(data: $0) })
                 // Build 75 (NX075-05): the cable or Wi-Fi to the same PC first; a plain server goes on as before.
                 _ = try await settleRoute(meter: meter)
-                try await sendMissingPieces(uploadID: uploadID, fd: fd, fileSize: fileSize, chunkSize: chunkSize,
+                try await sendMissingPieces(uploadID: uploadID, fd: fd, fileSize: fileSize, sizes: sizes,
                                             meter: meter, broken: broken, plan: plan)
             }
 
@@ -2733,7 +2778,7 @@ final class WebDAVSession: @unchecked Sendable {
             NXPieceTimeout.keep(meter, startKey: broken == nil ? startKey : nil, endKey: self.speedKey())
             trace?(String(
                 format: "engine=webdav-companion (%d streams, %d chunks), chunk=%d, bytes=%lld, sha256=ok, total=%.3fs",
-                min(maxStreams, max(chunkCount, 1)), chunkCount, chunkSize, fileSize, elapsed
+                min(maxStreams, max(chunkCount, 1)), chunkCount, sizes.last, fileSize, elapsed
             ))
         } catch is TransferUncertain {
             throw TransferUncertain()
@@ -2766,7 +2811,7 @@ final class WebDAVSession: @unchecked Sendable {
 
     /// Sends only the pieces the Companion says it is missing, up to three rounds. The pass's own error
     /// is thrown when the Companion can't say.
-    private func sendMissingPieces(uploadID: String, fd: Int32, fileSize: Int64, chunkSize: Int,
+    private func sendMissingPieces(uploadID: String, fd: Int32, fileSize: Int64, sizes: NXPieceSizes,
                                    meter: TransferMeter?, broken: Error, plan: NXTunePlan) async throws {
         for _ in 0..<3 {
             try meter?.check()
@@ -2782,7 +2827,7 @@ final class WebDAVSession: @unchecked Sendable {
             let missing = received.missing(size: fileSize)
             if missing.isEmpty { return }
             do {
-                try await sendPieces(missing, uploadID: uploadID, fd: fd, chunkSize: chunkSize, meter: meter, plan: plan)
+                try await sendPieces(missing, uploadID: uploadID, fd: fd, sizes: sizes, connections: 1, meter: meter, plan: plan)
             } catch {
                 guard Self.mayResume(error), try await settleRoute(meter: meter) else { throw error }
             }
@@ -2791,47 +2836,87 @@ final class WebDAVSession: @unchecked Sendable {
               status.received?.isComplete(size: fileSize) == true else { throw broken }
     }
 
-    private func sendPieces(_ missing: [USBByteRanges.Span], uploadID: String, fd: Int32, chunkSize: Int,
+    /// Build 83 (NX083-01): also the range of a piece that got no answer in time. `connections` is how many pieces are under
+    /// way at the same time.
+    private func sendPieces(_ missing: [USBByteRanges.Span], uploadID: String, fd: Int32, sizes: NXPieceSizes, connections: Int,
                             meter: TransferMeter?, plan: NXTunePlan) async throws {
-        try await Self.walkPieces(missing, chunkSize: chunkSize, check: { try meter?.check() },
+        var cut = NXPieceSizes.Cut(size: 0, follows: false)
+        func nextSize() -> Int {
+            cut = sizes.cut(onWiFi: piecesFitWiFi)
+            return cut.size
+        }
+        try await Self.walkPieces(missing, chunkSize: nextSize(), check: { try meter?.check() },
                                   // Build 75 review (FIX-07): a resumed upload goes back to the cable once it returns.
                                   beforePiece: { await self.preferCableRoute() },
                                   send: { pieceOffset, count in
-            // Build 76 review (B76-15): a piece sent again is held in the same memory budget as the first try.
-            let held = try await plan.hold(count)
-            defer { plan.release(held) }
-            let piece = try Self.preadPOSIX(fd: fd, offset: pieceOffset, count: count)
-            // Build 76 (NX076-01): a piece the PC didn't get is sent a second time.
-            NXRunFacts.shared.retried(bytes: Int64(count))
-            var attempt = 0
-            _ = try await self.runChunkWithRetry(pieceBytes: Int64(count), meter: meter) {
-                attempt += 1
-                let url = self.companionAPIURL("upload/\(uploadID)", queryItems: [
-                    URLQueryItem(name: "offset", value: String(pieceOffset)),
-                ])
-                var r = self.makeRequest(url: url, method: "PUT",
-                                         timeout: self.pieceTimeout(pieceBytes: Int64(count), connections: 1, meter: meter, attempt: attempt,
-                                                                    startKey: nil))
-                r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-                return try await self.sendUploadChunk(r, body: piece)
+            let piece = cut
+            do {
+                // Build 76 review (B76-15): a piece sent again is held in the same memory budget as the first try.
+                let held = try await plan.hold(count)
+                defer { plan.release(held) }
+                let body = try Self.preadPOSIX(fd: fd, offset: pieceOffset, count: count)
+                // Build 76 (NX076-01): a piece the PC didn't get is sent a second time.
+                NXRunFacts.shared.retried(bytes: Int64(count))
+                var attempt = 0
+                _ = try await self.runChunkWithRetry(pieceBytes: Int64(count), meter: meter,
+                                                     tooLarge: { self.isTooLarge(piece, bytes: count, attempt: $0, sizes) }) {
+                    attempt += 1
+                    let url = self.companionAPIURL("upload/\(uploadID)", queryItems: [
+                        URLQueryItem(name: "offset", value: String(pieceOffset)),
+                    ])
+                    var r = self.makeRequest(url: url, method: "PUT",
+                                             timeout: self.pieceTimeout(pieceBytes: Int64(count), connections: connections, meter: meter,
+                                                                        attempt: attempt, startKey: nil))
+                    r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+                    return try await self.sendPiece(r, body: body, cut: piece, attempt: attempt, sizes)
+                }
+                meter?.add(Int64(count))
+            } catch is PieceTooLarge {
+                // The pieces have become smaller again: this range too is cut anew. It is always shorter than the one before.
+                try await self.sendPieces([USBByteRanges.Span(start: pieceOffset, end: pieceOffset + Int64(count))], uploadID: uploadID,
+                                          fd: fd, sizes: sizes, connections: connections, meter: meter, plan: plan)
             }
-            meter?.add(Int64(count))
         })
     }
 
+    /// Build 83 (NX083-01): the size of this copy's pieces, up to the plan's.
+    private func pieceSizes(_ plan: NXTunePlan, _ engine: NXTuneEngine) -> NXPieceSizes {
+        NXPieceSizes(top: plan.chunk, connections: plan.workers, fixed: plan.hasFixedSize,
+                     key: NXPieceMemory.key(peer: capabilities.peerID, direction: engine.direction))
+    }
+
+    /// Build 83 (NX083-01): sends one try of a piece. The time from its request to its answer says whether the size fits.
+    private func sendPiece(_ req: URLRequest, body: Data, cut: NXPieceSizes.Cut, attempt: Int,
+                           _ sizes: NXPieceSizes) async throws -> (Data, HTTPURLResponse) {
+        let fits = piecesFitWiFi
+        let sent = ProcessInfo.processInfo.systemUptime
+        let answer = try await sendUploadChunk(req, body: body)
+        if fits, (200...299).contains(answer.1.statusCode) {
+            sizes.answered(cut, bytes: body.count, seconds: ProcessInfo.processInfo.systemUptime - sent, attempt: attempt)
+        }
+        return answer
+    }
+
+    /// Build 83 (NX083-01): a try got no answer in time. True when the piece is larger than the pieces cut now.
+    private func isTooLarge(_ cut: NXPieceSizes.Cut, bytes: Int, attempt: Int, _ sizes: NXPieceSizes) -> Bool {
+        let fits = piecesFitWiFi
+        if fits { sizes.noAnswer(cut, attempt: attempt) }
+        return sizes.isTooLarge(bytes, onWiFi: fits)
+    }
+
     /// Build 75 review (FIX-07): the pieces of `missing`, `chunkSize` at most each, in order. `beforePiece`
-    /// runs before every piece (a resumed upload switches back to the cable there).
-    static func walkPieces(_ missing: [USBByteRanges.Span], chunkSize: Int,
+    /// runs before every piece (a resumed upload switches back to the cable there). Build 83 (NX083-01): after it the size is
+    /// asked for again, so every piece fits the route it goes over.
+    static func walkPieces(_ missing: [USBByteRanges.Span], chunkSize: @autoclosure () -> Int,
                            check: () throws -> Void,
                            beforePiece: () async -> Void,
                            send: (_ offset: Int64, _ count: Int) async throws -> Void) async throws {
-        let size = Int64(max(1, chunkSize))
         for span in missing {
             var at = span.start
             while at < span.end {
                 try check()
-                let count = Int(min(size, span.end - at))
                 await beforePiece()
+                let count = Int(min(Int64(max(1, chunkSize())), span.end - at))
                 try await send(at, count)
                 at += Int64(count)
             }
@@ -3052,37 +3137,29 @@ final class WebDAVSession: @unchecked Sendable {
     }
 }
 
-private final class RangeQueue: @unchecked Sendable {
-    private let lock = NSLock()
-    private let ranges: [(Int64, Int64)]
-    private var index = 0
-
-    init(_ ranges: [(Int64, Int64)]) { self.ranges = ranges }
-
-    func next() -> (Int64, Int64)? {
-        lock.withLock {
-            guard index < ranges.count else { return nil }
-            let item = ranges[index]
-            index += 1
-            return item
-        }
-    }
-}
+/// Build 83 (NX083-01): a piece got no answer in time and is larger than the pieces cut now. Only the copy itself sees this.
+private struct PieceTooLarge: Error {}
 
 /// Build 75 (NX075-04): the starts of the byte ranges a download has written.
 /// The pieces of a ranged download already in the `.part` file. B76-13: it also adds up their real
-/// lengths, so a short last piece is never counted as a whole one.
+/// lengths, so a short last piece is never counted as a whole one. Build 83 (NX083-01): pieces have different sizes, so it
+/// keeps the exact ranges and names the missing ones after a break.
 final class RangeLedger: @unchecked Sendable {
     private let lock = NSLock()
     private var starts = Set<Int64>()
-    private var total: Int64 = 0
+    private var ranges = USBByteRanges()
     func insert(_ start: Int64, length: Int64) {
-        lock.withLock { if starts.insert(start).inserted { total += max(length, 0) } }
+        lock.withLock {
+            starts.insert(start)
+            ranges.add(start, start + max(length, 0))
+        }
     }
+    /// The parts of a file of `size` bytes that aren't written yet.
+    func missing(size: Int64) -> [USBByteRanges.Span] { lock.withLock { ranges.missing(size: size) } }
     func contains(_ start: Int64) -> Bool { lock.withLock { starts.contains(start) } }
     var count: Int { lock.withLock { starts.count } }
     /// The bytes written so far.
-    var bytes: Int64 { lock.withLock { total } }
+    var bytes: Int64 { lock.withLock { ranges.covered } }
 }
 
 private final class TaskBox<T>: @unchecked Sendable {
@@ -3090,6 +3167,7 @@ private final class TaskBox<T>: @unchecked Sendable {
     private var value: T?
     func set(_ newValue: T) { lock.withLock { value = newValue } }
     func get() -> T? { lock.withLock { value } }
+    func clear() { lock.withLock { value = nil } }
 }
 
 private final class WebDAVTraceCollector: @unchecked Sendable {

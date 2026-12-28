@@ -10,15 +10,19 @@ private final class FreezingCompanion: @unchecked Sendable {
     let listener: NWListener
     let body: Data
     let freezeStart: Int
+    /// Build 83 (NX083-01): the first piece of this length freezes, wherever it begins.
+    let freezeLength: Int?
     private let lock = NSLock()
     private var froze = false
+    private var frozeAt: Int?
     private var held: [NWConnection] = []
     private(set) var rangeRequests: [String] = []
     private(set) var port: UInt16 = 0
 
-    init(body: Data, freezeStart: Int) throws {
+    init(body: Data, freezeStart: Int, freezeLength: Int? = nil) throws {
         self.body = body
         self.freezeStart = freezeStart
+        self.freezeLength = freezeLength
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         listener = try NWListener(using: params)
@@ -46,6 +50,7 @@ private final class FreezingCompanion: @unchecked Sendable {
     }
 
     var frozeOnce: Bool { lock.withLock { froze } }
+    var frozenStart: Int? { lock.withLock { frozeAt } }
     var requestedRanges: [String] { lock.withLock { rangeRequests } }
 
     private func serve(_ conn: NWConnection, buffer: Data) {
@@ -104,7 +109,12 @@ private final class FreezingCompanion: @unchecked Sendable {
             let start = parts[0], last = parts[1]
             let shouldFreeze: Bool = lock.withLock {
                 rangeRequests.append(range)
-                if start == freezeStart && !froze { froze = true; held.append(conn); return true }
+                if (start == freezeStart || last - start + 1 == freezeLength) && !froze {
+                    froze = true
+                    frozeAt = start
+                    held.append(conn)
+                    return true
+                }
                 return false
             }
             if shouldFreeze {
@@ -307,6 +317,36 @@ final class Build58Tests: XCTestCase {
                        "the frozen piece is asked for a second time")
         XCTAssertEqual(try Data(contentsOf: out), body)
         XCTAssertLessThan(took, 30, "the frozen piece is retried in seconds, not after a long wait")
+    }
+
+    /// Build 83 (NX083-01): over Wi-Fi a large piece that gets no answer isn't asked for again as a whole. Its range comes in
+    /// small pieces, beginning at the same place.
+    func testOverWiFiAFrozenPieceComesAgainInSmallPieces() async throws {
+        let size = 8 * 1024 * 1024
+        let body = Data((0..<size).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ 7) })
+        let server = try FreezingCompanion(body: body, freezeStart: -1, freezeLength: 1_048_576)
+        try server.start()
+        defer { server.stop() }
+
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(server.port)", auth: .none)
+        defer { session.disconnect() }
+        session.piecesFitLoopbackForTests = true
+
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent("frozen-\(UUID().uuidString).bin")
+        defer { try? FileManager.default.removeItem(at: out) }
+        let meter = TransferMeter()
+        let started = Date()
+        try await session.downloadFile(atPath: "/frozen.bin", to: out, knownSize: Int64(size), meter: meter, mode: .auto)
+        let took = Date().timeIntervalSince(started)
+
+        XCTAssertTrue(server.requestedRanges.contains("bytes=0-131071"), "the first pieces are small")
+        let start = try XCTUnwrap(server.frozenStart, "the pieces grew to 1 MiB")
+        XCTAssertEqual(server.requestedRanges.filter { $0.hasPrefix("bytes=\(start)-") },
+                       ["bytes=\(start)-\(start + 1_048_575)", "bytes=\(start)-\(start + 131_071)"])
+        XCTAssertEqual(try Data(contentsOf: out), body)
+        XCTAssertEqual(meter.bytes, Int64(size))
+        XCTAssertGreaterThan(took, 11, "the frozen piece had its 12 seconds")
+        XCTAssertLessThan(took, 30)
     }
 }
 

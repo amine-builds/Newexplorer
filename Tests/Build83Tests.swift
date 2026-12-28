@@ -1,0 +1,203 @@
+import XCTest
+@testable import Newexplorer
+
+/// Build 83 (NX083-01): the size of a copy's pieces over Wi-Fi. The real copy functions are tested in Build38Tests (upload on a
+/// slow link) and Build58Tests (download with a piece that gets no answer).
+final class Build83Tests: XCTestCase {
+    private let kib = 1024
+    private let mib = 1024 * 1024
+
+    private func sizes(top: Int = 4 << 20, connections: Int = 4, fixed: Bool = false, key: String? = nil,
+                       memory: NXPieceMemory = NXPieceMemory(), now: TimeInterval = 0) -> NXPieceSizes {
+        NXPieceSizes(top: top, connections: connections, fixed: fixed, key: key, memory: memory, now: now)
+    }
+
+    /// One full piece of the current size, answered after `seconds`. Returns the size of the next piece.
+    @discardableResult
+    private func answer(_ sizes: NXPieceSizes, _ seconds: TimeInterval) -> Int {
+        let cut = sizes.cut(onWiFi: true)
+        sizes.answered(cut, bytes: cut.size, seconds: seconds, attempt: 1)
+        return sizes.cut(onWiFi: true).size
+    }
+
+    // MARK: 1. The rule
+
+    func testFourQuickAnswersInARowGiveTheNextSizeUpToThePlans() {
+        let sizes = sizes()
+        XCTAssertEqual(sizes.cut(onWiFi: true).size, 128 * kib)
+        for next in [256 * kib, 512 * kib, mib, 2 * mib, 4 * mib, 4 * mib] {
+            let before = sizes.cut(onWiFi: true).size
+            for _ in 0..<3 { XCTAssertEqual(answer(sizes, 0.5), before, "three aren't enough") }
+            XCTAssertEqual(answer(sizes, 0.5), next)
+        }
+    }
+
+    func testAnAnswerThatIsntQuickStartsTheCountAgain() {
+        let sizes = sizes()
+        for seconds in [0.5, 0.5, 0.5, 1.0] { XCTAssertEqual(answer(sizes, seconds), 128 * kib) }
+        for _ in 0..<3 { XCTAssertEqual(answer(sizes, 0.5), 128 * kib, "the 1.0 s broke the row") }
+        XCTAssertEqual(answer(sizes, 0.5), 256 * kib)
+        XCTAssertEqual(answer(sizes, 0.75), 256 * kib, "0.75 s isn't quick any more")
+        XCTAssertEqual(answer(sizes, 2.5), 256 * kib, "2.5 s isn't slow yet")
+    }
+
+    func testASlowAnswerGivesTheNextSmallerSizeAndNeverLessThan128KiB() {
+        let sizes = sizes()
+        for _ in 0..<8 { answer(sizes, 0.5) }
+        XCTAssertEqual(sizes.cut(onWiFi: true).size, 512 * kib)
+        for next in [256 * kib, 128 * kib, 128 * kib] { XCTAssertEqual(answer(sizes, 2.6), next) }
+    }
+
+    func testNoAnswerGoesBackTo128KiB() {
+        let sizes = sizes()
+        for _ in 0..<20 { answer(sizes, 0.5) }
+        let cut = sizes.cut(onWiFi: true)
+        XCTAssertEqual(cut.size, 4 * mib)
+        sizes.noAnswer(cut, attempt: 1)
+        XCTAssertEqual(sizes.cut(onWiFi: true).size, 128 * kib)
+        XCTAssertTrue(sizes.isTooLarge(cut.size, onWiFi: true), "the large piece isn't sent again as a whole")
+        XCTAssertFalse(sizes.isTooLarge(128 * kib, onWiFi: true))
+        XCTAssertFalse(sizes.isTooLarge(cut.size, onWiFi: false), "over the cable it is")
+    }
+
+    func testOnlyTheFirstTryOfPiecesWithTheCurrentSizeCounts() {
+        let sizes = sizes()
+        let old = sizes.cut(onWiFi: true)
+        for _ in 0..<4 { answer(sizes, 0.5) }
+        let now = sizes.cut(onWiFi: true)
+        XCTAssertEqual(now.size, 256 * kib)
+        for _ in 0..<3 { answer(sizes, 0.5) }
+        // Another size.
+        sizes.answered(old, bytes: old.size, seconds: 0.1, attempt: 1)
+        sizes.answered(old, bytes: old.size, seconds: 9, attempt: 1)
+        sizes.noAnswer(old, attempt: 1)
+        // A second try.
+        sizes.answered(now, bytes: now.size, seconds: 0.1, attempt: 2)
+        sizes.answered(now, bytes: now.size, seconds: 9, attempt: 2)
+        sizes.noAnswer(now, attempt: 2)
+        XCTAssertEqual(sizes.cut(onWiFi: true).size, 256 * kib)
+        XCTAssertEqual(answer(sizes, 0.5), 512 * kib, "and the three before still count")
+    }
+
+    func testAShortLastPieceNeverGivesALargerSize() {
+        let sizes = sizes()
+        let cut = sizes.cut(onWiFi: true)
+        for _ in 0..<8 { sizes.answered(cut, bytes: cut.size - 1, seconds: 0.1, attempt: 1) }
+        XCTAssertEqual(sizes.cut(onWiFi: true).size, 128 * kib)
+        for _ in 0..<4 { answer(sizes, 0.5) }
+        sizes.answered(sizes.cut(onWiFi: true), bytes: 10, seconds: 2.6, attempt: 1)
+        XCTAssertEqual(sizes.cut(onWiFi: true).size, 128 * kib, "but a slow one gives a smaller size")
+    }
+
+    // MARK: 2. The start
+
+    func testAFileThatFollowsWithinAMinuteStartsWithTheLastSizeUpTo1MiB() {
+        let memory = NXPieceMemory()
+        let key = NXPieceMemory.key(peer: "pc-a", direction: "to_pc")
+        let first = sizes(key: key, memory: memory, now: 100)
+        XCTAssertEqual(first.cut(onWiFi: true).size, 128 * kib)
+        for _ in 0..<8 { answer(first, 0.5) }
+        first.finish(now: 200)
+        XCTAssertEqual(sizes(key: key, memory: memory, now: 259).cut(onWiFi: true).size, 512 * kib)
+        XCTAssertEqual(sizes(key: key, memory: memory, now: 261).cut(onWiFi: true).size, 128 * kib, "more than a minute later")
+
+        let second = sizes(key: key, memory: memory, now: 210)
+        for _ in 0..<12 { answer(second, 0.5) }
+        XCTAssertEqual(second.cut(onWiFi: true).size, 4 * mib)
+        second.finish(now: 300)
+        XCTAssertEqual(sizes(key: key, memory: memory, now: 301).cut(onWiFi: true).size, mib, "1 MiB at most")
+        XCTAssertEqual(sizes(top: 512 * kib, key: key, memory: memory, now: 301).cut(onWiFi: true).size, 512 * kib,
+                       "and never more than the plan's size")
+    }
+
+    func testAnotherPCAndTheOtherDirectionHaveTheirOwnSize() {
+        let memory = NXPieceMemory()
+        let first = sizes(key: NXPieceMemory.key(peer: "pc-a", direction: "to_pc"), memory: memory)
+        for _ in 0..<4 { answer(first, 0.5) }
+        first.finish(now: 10)
+        func start(_ peer: String?, _ direction: String) -> Int {
+            sizes(key: NXPieceMemory.key(peer: peer, direction: direction), memory: memory, now: 11).cut(onWiFi: true).size
+        }
+        XCTAssertEqual(start("pc-a", "to_pc"), 256 * kib)
+        XCTAssertEqual(start("pc-a", "to_iphone"), 128 * kib)
+        XCTAssertEqual(start("pc-b", "to_pc"), 128 * kib)
+        XCTAssertEqual(start(nil, "to_pc"), 128 * kib)
+    }
+
+    // MARK: 3. Fixed sizes
+
+    func testOverTheCableEveryPieceKeepsThePlansSize() {
+        let memory = NXPieceMemory()
+        let key = NXPieceMemory.key(peer: "pc-a", direction: "to_pc")
+        let cable = sizes(key: key, memory: memory)
+        for _ in 0..<3 {
+            let cut = cable.cut(onWiFi: false)
+            XCTAssertEqual(cut, NXPieceSizes.Cut(size: 4 * mib, follows: false))
+            cable.answered(cut, bytes: cut.size, seconds: 9, attempt: 1)
+            cable.noAnswer(cut, attempt: 1)
+        }
+        cable.finish(now: 1)
+        XCTAssertNil(memory.size(for: key, now: 2), "the cable says nothing about the Wi-Fi")
+        // The cable comes out, and later it is back.
+        XCTAssertEqual(cable.cut(onWiFi: true).size, 128 * kib)
+        XCTAssertEqual(answer(cable, 0.5), 128 * kib)
+        XCTAssertEqual(cable.cut(onWiFi: false).size, 4 * mib)
+    }
+
+    func testASizeFromAdvancedAndASpeedTestStayFixed() {
+        func plan(_ source: String, trial: NXTuneProfile?) -> NXTunePlan {
+            let job = NXTuneJob(peer: nil, route: .wifi, workload: .one, peerBuild: nil, trial: trial)
+            return NXTunePlan(chunk: 2 * mib, workers: 4, budgeted: false, source: source, job: job, engine: .upload)
+        }
+        XCTAssertFalse(plan("default", trial: nil).hasFixedSize)
+        XCTAssertTrue(plan("manual", trial: nil).hasFixedSize)
+        XCTAssertTrue(plan("optimized", trial: nil).hasFixedSize)
+        XCTAssertTrue(plan("default", trial: .standard).hasFixedSize, "a speed test, also with the usual size")
+        let fixed = sizes(top: 2 * mib, fixed: true)
+        for seconds in [0.1, 0.1, 0.1, 0.1, 9] { XCTAssertEqual(answer(fixed, seconds), 2 * mib) }
+        fixed.noAnswer(fixed.cut(onWiFi: true), attempt: 1)
+        XCTAssertEqual(fixed.cut(onWiFi: true).size, 2 * mib)
+        XCTAssertFalse(fixed.isTooLarge(2 * mib, onWiFi: true))
+    }
+
+    // MARK: 4. The download queue
+
+    func testThePiecesCoverTheFileOnceWithChangingSizesAndAPieceThatGoesBack() {
+        let size = Int64(3 * mib + 5)
+        let queue = NXPieceQueue(RangeLedger().missing(size: size))
+        let written = RangeLedger()
+        var total: Int64 = 0
+        var steps = [128 * kib, mib, 256 * kib, 512 * kib].makeIterator()
+        var wentBack = false
+        while let piece = queue.next(steps.next() ?? 128 * kib) {
+            if piece.end - piece.start == Int64(mib), !wentBack {
+                wentBack = true
+                queue.putBack(piece)
+                let again = queue.next(128 * kib)
+                XCTAssertEqual(again, USBByteRanges.Span(start: piece.start, end: piece.start + Int64(128 * kib)), "its place comes next")
+                if let again { queue.putBack(again) }
+                continue
+            }
+            total += piece.end - piece.start
+            written.insert(piece.start, length: piece.end - piece.start)
+        }
+        XCTAssertTrue(wentBack)
+        XCTAssertTrue(queue.isEmpty)
+        XCTAssertEqual(total, size, "no byte twice")
+        XCTAssertEqual(written.bytes, size)
+        XCTAssertEqual(written.missing(size: size), [])
+    }
+
+    func testAfterABreakOnlyTheMissingRangesCome() {
+        let written = RangeLedger()
+        written.insert(0, length: 100)
+        written.insert(300, length: 50)
+        written.insert(100, length: 100)
+        let queue = NXPieceQueue(written.missing(size: 500))
+        var pieces: [USBByteRanges.Span] = []
+        while let piece = queue.next(80) { pieces.append(piece) }
+        XCTAssertEqual(pieces, [USBByteRanges.Span(start: 200, end: 280), USBByteRanges.Span(start: 280, end: 300),
+                                USBByteRanges.Span(start: 350, end: 430), USBByteRanges.Span(start: 430, end: 500)])
+        XCTAssertNil(queue.next(80))
+    }
+}
