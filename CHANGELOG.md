@@ -6,6 +6,14 @@
 
 The published version is [2.0.81](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.81). Builds 72–80 were development snapshots after [2.0.71](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71), and their changes are in 2.0.81. Use matching iPhone and Windows versions for paired features.
 
+### 2.0.83 (build 83)
+
+Development build. Paired device testing is pending. In the Windows Companion only the version number has changed.
+
+- Copies between the iPhone and a PC over slow Wi-Fi move steadily. The app sends small pieces first and larger ones only when the Wi-Fi is fast enough. A piece that gets no answer is sent again in small pieces. Copies over the cable, SMB and SFTP work as before.
+- The transfer bar shows the speed of the last 8 seconds, also between two pieces. **Waiting for data…** comes only after 5 seconds without new data, and **Preparing…** ends when the first piece leaves.
+- The transfer bar names what a copy runs through: **Wi-Fi · Companion**, **USB · Companion**, **SMB**, **SFTP** or **WebDAV**.
+
 ### 2.0.82 (build 82)
 
 Development build. Settings, the Companion and diagnostic reports show the build alongside the version. Over USB you can compare both build names before replacing the Companion with a different build of the same version. Lower versions are still refused.
