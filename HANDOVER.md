@@ -1,6 +1,40 @@
 # NewExplorer engineering handover
 
-Updated 27 December 2026. Read [project rules](AGENTS.md) and [verification steps](CONTRIBUTING.md) before editing. See [version history](CHANGELOG.md) for user-visible changes.
+Updated 28 December 2026. Read [project rules](AGENTS.md) and [verification steps](CONTRIBUTING.md) before editing. See [version history](CHANGELOG.md) for user-visible changes.
+
+## Build 83, local development
+
+Branch `dev/build83`, on top of Build 82, part B (`fc7a6a3`). Part 1 is about copies in pieces between the iPhone and a Companion over slow Wi-Fi. The Companion's code is unchanged.
+
+**Problem.** Over Wi-Fi of about 0.5 MB/s the bar stood still for up to half a minute, jumped by 8 MB and said "Waiting for data…" in between. Some pieces were given up after 12 seconds and sent again.
+
+**Cause.** Four pieces of 4 MiB were on their way at once, and the bar counts a piece only when the PC has confirmed it. The first pieces of a copy have 12 seconds, too little for this size on such a link. The speed was measured against the clock, so it fell between two pieces.
+
+| Fix | Where | What to know before changing it |
+| --- | --- | --- |
+| Pieces that fit the Wi-Fi | `App/PieceSizes.swift` (`NXPieceSizes`, `NXPieceMemory`) | From 128 KiB, always double, up to the plan's size. As many full pieces in a row as there are connections, each answered in under 0.75 s: one size up. One over 2.5 s: one size down. No answer in time: 128 KiB. Only the first try of pieces with the current size counts. The next file in the same direction to the same PC starts with the last size for a minute, at most 1 MiB. The size stays fixed over the cable, with a size from Advanced and in a speed test. |
+| Upload | `App/WebDAVBackend.swift` (`uploadChunkedParallel`, `sendPieces`, `walkPieces`) | It looks for the cable before it cuts a piece, because the size depends on the route. A piece without an answer that is larger than the current size leaves the memory (`PieceTooLarge`), and `sendPieces` reads its range from the file again. The hash is still made in order. |
+| Download | `App/WebDAVBackend.swift` (`downloadParallel`, `RangeLedger`), `NXPieceQueue` | The queue holds the missing ranges, and each connection cuts its next piece when it is free. A piece that is too large goes back to the front. After a break `RangeLedger.missing` names the exact gaps. |
+| Speed in the bar | `App/TransferCenter.swift` (`TransferRate`) | A sample only when bytes were added, over 8 s. Between two pieces the speed stays. "Waiting for data…" after 5 s without new bytes. Don't count sent bytes: iOS takes several MB at once for sending, so the bar would run ahead and then stand still. |
+| Words in the bar | `App/TransferCenter.swift` (`TransferWay`, `TransferPhase`) | What the copy runs through, the destination first, then the source. "Preparing…" ends when the first piece leaves. |
+| Log | `App/Diagnostics.swift`, `App/WebDAVBackend.swift` (`cutPiece`, `endPieces`) | `piece_size` has the size in `bytes` and the connections in `item`: for the first piece of a file, then after a change, at most every 5 s. `retry_io` has the piece's `bytes`. In `transfer_timing`, `chunk_eff` is the size used last, and `chunk_req` stays the plan's. |
+
+Tested on Linux with Swift 6.1, where stand-ins replace Apple's frameworks: the unit tests in `Tests/Build83Tests.swift`, except `testTheDestinationCountsFirstThenTheSource`, and the three older tests with new values. The upload and download functions also ran against a small server with a limited speed:
+
+| Speed of the server | Size it stayed at | Longest pause between two pieces |
+| --- | --- | --- |
+| 0.2 MB/s | 128 KiB | 2.4 s |
+| 0.45 MB/s | 128 KiB | 1.1 s |
+| 0.9 MB/s | 256 KiB | 0.6 s |
+| 5 MB/s | 1 MiB | 0.5 s |
+| 12 MB/s | 4 MiB | 0.8 s |
+| 40 MB/s | 4 MiB | 0.3 s |
+
+At these steady speeds no piece was given up. The size of before, 4 MiB, reached 0.12 MB/s for an upload at 0.45 MB/s, because every piece was sent three times. When the server fell from 40 to 0.45 MB/s in the middle, there were several pauses of up to 12 s, not one, because pieces answered late first make the size smaller step by step. Files arrived whole after a held back answer, a dropped connection and a resumed copy.
+
+Not tested: anything on an iPhone, on the simulator or over real Wi-Fi, the speed over the cable, moving between the cable and Wi-Fi during a copy, the longer words in a narrow bar and in the Live Activity. The app and its tests were compiled for iOS, but the tests were not run there, also not the two that go through the real copy functions (`testUploadPiecesGrowOnAQuickLinkAndShrinkOnASlowOne`, `testOverWiFiAFrozenPieceComesAgainInSmallPieces`).
+
+Check first on devices: a video of about 100 MB over slow Wi-Fi in both directions and once over the cable. The bar should move within 3 s and then at least every 3 s, no piece should be given up on a steady link, and the cable should be as fast as with Build 82.
 
 ## Build 82, local development
 

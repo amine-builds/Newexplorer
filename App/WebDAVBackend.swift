@@ -1327,12 +1327,12 @@ final class WebDAVSession: @unchecked Sendable {
                 if (error as? URLError)?.code == .timedOut {
                     NSLog("NewExplorer: a transfer piece got no data in time (try %d), asking for it again", attempt)
                     if !disconnected && tooLarge(attempt) {
-                        NXDiagnostics.shared.event("retry_io", item: attempt, code: (error as NSError).code)
+                        NXDiagnostics.shared.event("retry_io", bytes: pieceBytes, item: attempt, code: (error as NSError).code)
                         throw PieceTooLarge()
                     }
                 }
                 if !disconnected && attempt < maxAttempts && Self.shouldRetryChunkError(error) {
-                    NXDiagnostics.shared.event("retry_io", item: attempt, code: (error as NSError).code)
+                    NXDiagnostics.shared.event("retry_io", bytes: pieceBytes, item: attempt, code: (error as NSError).code)
                     NXRunFacts.shared.retried(bytes: pieceBytes)
                     let delay = backoffsNs[min(attempt - 1, backoffsNs.count - 1)]
                     try await Task.sleep(nanoseconds: delay)
@@ -2212,7 +2212,7 @@ final class WebDAVSession: @unchecked Sendable {
         NXRunFacts.shared.engine(.downloadRanges, chunk: clampedChunk, workers: streamCount)
         // Build 83 (NX083-01): over Wi-Fi the pieces fit the Wi-Fi, up to the plan's size.
         let sizes = pieceSizes(plan, .download)
-        defer { sizes.finish() }
+        defer { endPieces(sizes) }
 
         let fd = Darwin.open(localURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
         guard fd >= 0 else {
@@ -2243,7 +2243,7 @@ final class WebDAVSession: @unchecked Sendable {
                                     try Task.checkCancellation()
                                     // Build 75 (NX075-05): back to the cable at a piece boundary once it returns.
                                     await self.preferCableRoute()
-                                    let cut = sizes.cut(onWiFi: self.piecesFitWiFi)
+                                    let cut = self.cutPiece(sizes)
                                     guard let piece = rangeQueue.next(cut.size) else { break }
                                     let (start, end) = (piece.start, piece.end - 1)
                                     let expectedLen = Int(piece.end - piece.start)
@@ -2623,7 +2623,7 @@ final class WebDAVSession: @unchecked Sendable {
         NXRunFacts.shared.engine(.uploadChunked, chunk: chunkSize, workers: maxStreams)
         // Build 83 (NX083-01): over Wi-Fi the pieces fit the Wi-Fi, up to the plan's size.
         let sizes = pieceSizes(plan, .upload)
-        defer { sizes.finish() }
+        defer { endPieces(sizes) }
 
         let abortRemote: () async -> Void = {
             let delReq = self.makeRequest(url: self.companionAPIURL("upload/\(uploadID)"), method: "DELETE")
@@ -2660,7 +2660,7 @@ final class WebDAVSession: @unchecked Sendable {
                         // Build 75 (NX075-05): back to the cable at a piece boundary once it returns. Build 83 (NX083-01):
                         // before the piece is cut, because its size depends on the route.
                         await preferCableRoute()
-                        let cut = sizes.cut(onWiFi: piecesFitWiFi)
+                        let cut = cutPiece(sizes)
                         let toRead = Int(min(Int64(cut.size), fileSize - offset))
                         // Build 76 (NX076-05): one memory budget for every piece in flight.
                         let held = try await plan.hold(toRead)
@@ -2842,7 +2842,7 @@ final class WebDAVSession: @unchecked Sendable {
                             meter: TransferMeter?, plan: NXTunePlan) async throws {
         var cut = NXPieceSizes.Cut(size: 0, follows: false)
         func nextSize() -> Int {
-            cut = sizes.cut(onWiFi: piecesFitWiFi)
+            cut = cutPiece(sizes)
             return cut.size
         }
         try await Self.walkPieces(missing, chunkSize: nextSize(), check: { try meter?.check() },
@@ -2883,6 +2883,19 @@ final class WebDAVSession: @unchecked Sendable {
     private func pieceSizes(_ plan: NXTunePlan, _ engine: NXTuneEngine) -> NXPieceSizes {
         NXPieceSizes(top: plan.chunk, connections: plan.workers, fixed: plan.hasFixedSize,
                      key: NXPieceMemory.key(peer: capabilities.peerID, direction: engine.direction))
+    }
+
+    /// Build 83 (NX083-01): the size of the next piece. NX083-03: the log gets it for the first piece and after a change.
+    private func cutPiece(_ sizes: NXPieceSizes) -> NXPieceSizes.Cut {
+        let cut = sizes.cut(onWiFi: piecesFitWiFi)
+        if sizes.isNews(cut.size) { NXDiagnostics.shared.event("piece_size", bytes: Int64(cut.size), item: sizes.connections) }
+        return cut
+    }
+
+    /// Build 83: the file has ended. The next one can start with its size, and the timing record names the size used last.
+    private func endPieces(_ sizes: NXPieceSizes) {
+        sizes.finish()
+        NXRunFacts.shared.lastChunk(sizes.last)
     }
 
     /// Build 83 (NX083-01): sends one try of a piece. The time from its request to its answer says whether the size fits.

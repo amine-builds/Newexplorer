@@ -13,6 +13,8 @@ final class NXPieceSizes: @unchecked Sendable {
     /// An answer in under this time is quick, one that takes longer than `slow` is slow.
     static let quick: TimeInterval = 0.75
     static let slow: TimeInterval = 2.5
+    /// The log gets a new size after a change, but no more than one record in this time.
+    static let recordPause: TimeInterval = 5
 
     /// The size a piece was cut with.
     struct Cut: Equatable, Sendable {
@@ -22,7 +24,7 @@ final class NXPieceSizes: @unchecked Sendable {
     }
 
     private let steps: [Int]
-    private let connections: Int
+    let connections: Int
     private let fixed: Bool
     private let key: String?
     private let memory: NXPieceMemory
@@ -32,6 +34,7 @@ final class NXPieceSizes: @unchecked Sendable {
     private var inRow = 0
     private var followed = false
     private var lastCut: Int
+    private var recorded: (size: Int, at: TimeInterval)?
 
     /// `top` is the plan's size and `connections` its number of connections. `key` names the PC and the direction.
     init(top: Int, connections: Int, fixed: Bool, key: String? = nil, memory: NXPieceMemory = .shared,
@@ -65,6 +68,15 @@ final class NXPieceSizes: @unchecked Sendable {
 
     /// The size used last, for the records.
     var last: Int { lock.withLock { lastCut } }
+
+    /// Whether the log gets a record of this size (NX083-03): for the first piece of a file, and then after a change.
+    func isNews(_ size: Int, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        lock.withLock {
+            if let recorded, recorded.size == size || now - recorded.at < Self.recordPause { return false }
+            recorded = (size, now)
+            return true
+        }
+    }
 
     /// A piece of `bytes` was answered `seconds` after its request was sent. Only pieces cut with the current size count, and
     /// only their first try. A short piece, the last one of a file or of a gap, can make pieces smaller but never larger.

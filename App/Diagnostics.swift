@@ -55,8 +55,8 @@ final class NXDiagnostics: @unchecked Sendable {
             "engine": t.facts.engine, "initiator": "iphone", "route_seq": t.facts.routeSeq,
             "retries": t.facts.retries, "retry_bytes": t.facts.retryBytes, "files": t.facts.files,
             "verified": t.outcome == .done && t.facts.verified, "profile": t.facts.profile, "adaptive": t.facts.adaptive,
-            // B76-13: asked for (0 = Build 75 value, shown as the value used) and used, apart.
-            "chunk_req": t.facts.chunkReq == 0 ? t.facts.chunk : t.facts.chunkReq, "chunk_eff": t.facts.chunk,
+            // B76-13: asked for (0 = Build 75 value, shown as the value used) and used, apart. Build 83: used last.
+            "chunk_req": t.facts.chunkReq == 0 ? t.facts.chunk : t.facts.chunkReq, "chunk_eff": t.facts.lastChunk ?? t.facts.chunk,
             "workers_req": t.facts.workersReq == 0 ? t.facts.workers : t.facts.workersReq, "workers_eff": t.facts.workers,
             // B76-05: the workload the parser groups by.
             "workload": t.facts.workload,
@@ -234,6 +234,8 @@ final class NXRunFacts: @unchecked Sendable {
         var checked = 0
         var unchecked = 0
         var chunk = 0
+        /// Build 83 (NX083-03): the size used last by a copy in pieces. Nil: `chunk` counts.
+        var lastChunk: Int?
         var workers = 0
         var peerBuild: Int?
         var profile = "default"
@@ -295,8 +297,14 @@ final class NXRunFacts: @unchecked Sendable {
             f.engines.append(engine.rawValue)
             if f.engines.count > 64 { f.engines.removeFirst() }
             f.chunk = chunk
+            f.lastChunk = nil
             f.workers = workers
         }
+    }
+
+    /// Build 83 (NX083-03): the size used last. `engine` isn't called again for it, because it also adds an engine to the list.
+    func lastChunk(_ bytes: Int, id: String = NXDiagnostics.operation) {
+        change(id) { f in f.lastChunk = bytes }
     }
 
     /// Build 76 (NX076-05): the transfer used a saved or tested setting ("manual", "optimized" or "trial")
