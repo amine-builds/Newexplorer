@@ -1546,6 +1546,7 @@ final class WebDAVSession: @unchecked Sendable {
         receivedBytes: (() -> Int64?)? = nil,
         diagnostics: NXDiagnostics = .shared,
         meter: TransferMeter?,
+        copyStamp: String? = nil,
         tooLarge: (_ attempt: Int) -> Bool = { _ in false },
         operation: () async throws -> (Data, HTTPURLResponse)
     ) async throws -> (Data, HTTPURLResponse) {
@@ -1568,7 +1569,12 @@ final class WebDAVSession: @unchecked Sendable {
                                         received: nil,
                                         durationMs: durMs, attempt: attempt,
                                         reason: nil, code: http.statusCode)
-                let err = Self.httpError(for: http, data: data)
+                let err: Error
+                if Self.refusal(of: http) == "root-changed" {
+                    err = await rootChangedError(after: copyStamp ?? activeRootStamp, status: http.statusCode)
+                } else {
+                    err = Self.httpError(for: http, data: data)
+                }
                 if attempt < maxAttempts && Self.shouldRetryChunkStatus(http.statusCode) {
                     diagnostics.event("retry_http", item: attempt, code: http.statusCode)
                     NXRunFacts.shared.retried(bytes: pieceBytes)
@@ -1642,12 +1648,36 @@ final class WebDAVSession: @unchecked Sendable {
     static let sharePairMessage = "This PC opens its shared folder only for iPhones it approved. Open PC Connection, tap Trust this PC and approve it in NewExplorer Companion on the PC."
     static let shareCheckMessage = "This PC no longer accepts this iPhone. Open PC Connection to see whether the PC revoked or disconnected it."
 
+    static let sharedFolderChangedMessage = "Shared folder changed. Reconnect to the PC."
+    static let restartStoppedCopyMessage = "NewExplorer Companion was closed or restarted on the PC, so the copy stopped. Start it again."
+    static let restartStoppedDeleteMessage = "NewExplorer Companion was closed or restarted on the PC, so deleting stopped. Look at the folder before you delete the rest."
+
+    /// Build 83 (review repair 4): when the PC refuses the mark (`root-changed`) in the middle of a copy or
+    /// delete, asks once who it is (`refreshRootStamp(after:)`). Same PC + same shared folder means Companion
+    /// was closed or restarted; everything else keeps the shared-folder wording. The operation still stops.
+    func rootChangedError(after staleStamp: String?, forDelete: Bool = false, status: Int = 409) async -> Error {
+        if let staleStamp, !staleStamp.isEmpty, await refreshRootStamp(after: staleStamp) != nil {
+            return ExplorerError(forDelete ? Self.restartStoppedDeleteMessage : Self.restartStoppedCopyMessage, status: status)
+        }
+        return ExplorerError(Self.sharedFolderChangedMessage, status: status)
+    }
+
+    private func checkHTTPForCopy(_ response: HTTPURLResponse, data: Data? = nil,
+                                  allowed: ClosedRange<Int> = 200...299,
+                                  copyStamp: String?, forDelete: Bool = false) async throws {
+        guard !allowed.contains(response.statusCode) else { return }
+        if Self.refusal(of: response) == "root-changed" {
+            throw await rootChangedError(after: copyStamp, forDelete: forDelete, status: response.statusCode)
+        }
+        throw Self.httpError(for: response, data: data)
+    }
+
     static func httpError(for response: HTTPURLResponse, data: Data? = nil) -> Error {
         let body = data.flatMap { String(data: $0, encoding: .utf8) }?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         switch refusal(of: response) {
         case "destination-changed": return ReplaceRefused(name: nil)
-        case "root-changed": return ExplorerError("Shared folder changed. Reconnect to the PC.", status: response.statusCode)
+        case "root-changed": return ExplorerError(sharedFolderChangedMessage, status: response.statusCode)
         case "source-changed": return ExplorerError(body.isEmpty ? "The source changed during the copy." : body, status: response.statusCode)
         default: break
         }
@@ -2314,13 +2344,13 @@ final class WebDAVSession: @unchecked Sendable {
             NXRunFacts.shared.fileDone(checked: true)
         }
 
-        func failureError(status: Int, refusal: String?, message: String?) -> Error {
+        func failureError(status: Int, refusal: String?, message: String?) async -> Error {
             let ref = refusal?.trimmingCharacters(in: .whitespaces).lowercased()
             switch ref {
             case "destination-changed":
                 return Self.named(ReplaceRefused(name: nil), destinationPath)
             case "root-changed":
-                return ExplorerError("Shared folder changed. Reconnect to the PC.", status: status)
+                return await rootChangedError(after: copyStamp, status: status)
             case "source-changed":
                 return ExplorerError(message ?? "The source changed during the copy.", status: status)
             case "name-taken":
@@ -2396,7 +2426,10 @@ final class WebDAVSession: @unchecked Sendable {
                     }
                     throw ServerCopyUnavailable()
                 }
-                guard (200...299).contains(http.statusCode) else {
+                if !(200...299).contains(http.statusCode) {
+                    if Self.refusal(of: http) == "root-changed" {
+                        throw await rootChangedError(after: copyStamp, status: http.statusCode)
+                    }
                     throw Self.named(Self.httpError(for: http, data: data), destinationPath)
                 }
                 currentSnap = try JSONDecoder().decode(CompanionCopyStatusJSON.self, from: data)
@@ -2446,7 +2479,7 @@ final class WebDAVSession: @unchecked Sendable {
                 }
                 throw ExplorerError(currentSnap.error ?? "The copy on the PC stopped before finishing.", status: currentSnap.status ?? 503)
             case "failed":
-                throw failureError(status: currentSnap.status ?? 500, refusal: currentSnap.refusal, message: currentSnap.error)
+                throw await failureError(status: currentSnap.status ?? 500, refusal: currentSnap.refusal, message: currentSnap.error)
             default:
                 break
             }
@@ -2480,7 +2513,10 @@ final class WebDAVSession: @unchecked Sendable {
                 if http.statusCode == 404 {
                     throw TransferUncertain()
                 }
-                guard (200...299).contains(http.statusCode) else {
+                if !(200...299).contains(http.statusCode) {
+                    if Self.refusal(of: http) == "root-changed" {
+                        throw await rootChangedError(after: copyStamp, status: http.statusCode)
+                    }
                     throw Self.named(Self.httpError(for: http, data: data), destinationPath)
                 }
                 currentSnap = try JSONDecoder().decode(CompanionCopyStatusJSON.self, from: data)
@@ -2520,7 +2556,11 @@ final class WebDAVSession: @unchecked Sendable {
         req.setValue(dstURL.absoluteString, forHTTPHeaderField: "Destination")
         req.setValue(overwrite ? "T" : "F", forHTTPHeaderField: "Overwrite")
         let (data, http) = try await sendData(req, refreshRoot: refreshRoot)
-        try Self.checkHTTP(http, data: data)
+        if refreshRoot {
+            try Self.checkHTTP(http, data: data)
+        } else {
+            try await checkHTTPForCopy(http, data: data, copyStamp: rootStamp ?? activeRootStamp)
+        }
     }
 
     func revision(at path: String, refreshRoot: Bool = true, rootStamp: String? = nil) async throws -> String? {
@@ -2528,7 +2568,11 @@ final class WebDAVSession: @unchecked Sendable {
         guard (rootStamp ?? activeRootStamp) != nil else { return nil }
         let (data, http) = try await sendData(makeRequest(url: itemURL(forPath: path), method: "HEAD", rootStamp: rootStamp),
                                               refreshRoot: refreshRoot)
-        try Self.checkHTTP(http, data: data)
+        if refreshRoot {
+            try Self.checkHTTP(http, data: data)
+        } else {
+            try await checkHTTPForCopy(http, data: data, copyStamp: rootStamp ?? activeRootStamp)
+        }
         guard let result = http.value(forHTTPHeaderField: "X-NX-Revision"), !result.isEmpty else {
             throw ExplorerError("Could not verify the file on the PC.")
         }
@@ -2749,7 +2793,7 @@ final class WebDAVSession: @unchecked Sendable {
                 throw SourceChangedDuringDownload()
             }
             if http.statusCode == 409, Self.refusal(of: http) == "root-changed" {
-                throw ExplorerError("Shared folder changed. Reconnect to the PC.", status: 409)
+                throw await rootChangedError(after: copyStamp, status: 409)
             }
             if http.statusCode == 200 {
                 let decoded = try JSONDecoder().decode(CompanionStatJSON.self, from: data)
@@ -3011,6 +3055,7 @@ final class WebDAVSession: @unchecked Sendable {
                                         (data, _) = try await self.runChunkWithRetry(
                                             allowed: 200...206, offset: start, pieceBytes: Int64(expectedLen),
                                             isDownload: true, receivedBytes: { lastGot.get() }, meter: meter,
+                                            copyStamp: copyStamp,
                                             tooLarge: { self.isTooLarge(cut, bytes: expectedLen, attempt: $0, sizes) }) {
                                             attempt += 1
                                             lastGot.clear()
@@ -3330,7 +3375,7 @@ final class WebDAVSession: @unchecked Sendable {
                 copyStamp = fresh
                 (data, http) = try await runPut(retry)
             }
-            try Self.checkHTTP(http, data: data)
+            try await checkHTTPForCopy(http, data: data, copyStamp: copyStamp)
             try meter?.check()
             if useStaged && expectedRevision == nil && !reportsUnknownMove {
                 // Third-party servers and editor saves keep the original final MOVE.
@@ -3347,7 +3392,7 @@ final class WebDAVSession: @unchecked Sendable {
                     NXDiagnostics.shared.event("move_unknown", total: fileSize, code: (error as NSError).code)
                     throw TransferUncertain()
                 }
-                try Self.checkHTTP(moved.1, data: moved.0)
+                try await checkHTTPForCopy(moved.1, data: moved.0, copyStamp: copyStamp)
             }
             let elapsed = max(ProcessInfo.processInfo.systemUptime - started, 0.0001)
             trace?(String(format: "engine=webdav-standard (1 stream), bytes=%lld, total=%.3fs", fileSize, elapsed))
@@ -3448,7 +3493,11 @@ final class WebDAVSession: @unchecked Sendable {
         let (initData, initHTTP) = try await againOnNewRoute(meter: meter) {
             try await self.sendData(initRequest, refreshRoot: expectedRevision == nil)
         }
-        do { try Self.checkHTTP(initHTTP, data: initData) } catch { throw Self.named(error, remotePath) }
+        do {
+            try await checkHTTPForCopy(initHTTP, data: initData, copyStamp: activeRootStamp)
+        } catch {
+            throw Self.named(error, remotePath)
+        }
         let initInfo = try JSONDecoder().decode(CompanionUploadInitJSON.self, from: initData)
         let copyStamp = activeRootStamp
 
@@ -3534,6 +3583,7 @@ final class WebDAVSession: @unchecked Sendable {
                                 var attempt = 0
                                 _ = try await self.runChunkWithRetry(
                                     offset: chunkOffset, pieceBytes: chunkBytes, meter: meter,
+                                    copyStamp: copyStamp,
                                     tooLarge: { self.isTooLarge(cut, bytes: Int(chunkBytes), attempt: $0, sizes) }) {
                                     attempt += 1
                                     let timeout = self.pieceTimeout(pieceBytes: chunkBytes, connections: maxStreams, meter: meter, attempt: attempt,
@@ -3611,7 +3661,7 @@ final class WebDAVSession: @unchecked Sendable {
                 NXDiagnostics.shared.event("committed", bytes: fileSize)
                 return
             }
-            try Self.checkHTTP(commitHTTP, data: commitData)
+            try await checkHTTPForCopy(commitHTTP, data: commitData, copyStamp: copyStamp)
             guard let commitInfo = try? JSONDecoder().decode(CompanionUploadCommitJSON.self, from: commitData),
                   commitInfo.ok, commitInfo.size == fileSize else { throw TransferUncertain() }
             NXDiagnostics.shared.event("committed", bytes: fileSize)
@@ -3654,7 +3704,7 @@ final class WebDAVSession: @unchecked Sendable {
     private func uploadStatus(uploadID: String, rootStamp: String? = nil) async throws -> CompanionUploadStatusJSON {
         let req = makeRequest(url: companionAPIURL("upload/\(uploadID)/status"), method: "GET", rootStamp: rootStamp)
         let (data, http) = try await sendData(req, refreshRoot: false)
-        try Self.checkHTTP(http, data: data)
+        try await checkHTTPForCopy(http, data: data, copyStamp: rootStamp ?? activeRootStamp)
         return try JSONDecoder().decode(CompanionUploadStatusJSON.self, from: data)
     }
 
@@ -3711,6 +3761,7 @@ final class WebDAVSession: @unchecked Sendable {
                 if resent > 0 { NXRunFacts.shared.retried(bytes: resent) }
                 var attempt = 0
                 _ = try await self.runChunkWithRetry(offset: pieceOffset, pieceBytes: Int64(count), meter: meter,
+                                                     copyStamp: rootStamp,
                                                      tooLarge: { self.isTooLarge(piece, bytes: count, attempt: $0, sizes) }) {
                     attempt += 1
                     let timeout = self.pieceTimeout(pieceBytes: Int64(count), connections: connections, meter: meter,
@@ -3836,7 +3887,7 @@ final class WebDAVSession: @unchecked Sendable {
                 NXDiagnostics.shared.event("commit_requested", total: size)
                 do {
                     let (data, http) = try await self.sendData(commit, refreshRoot: false)
-                    try Self.checkHTTP(http, data: data)
+                    try await self.checkHTTPForCopy(http, data: data, copyStamp: rootStamp ?? self.activeRootStamp)
                     guard let info = try? JSONDecoder().decode(CompanionUploadCommitJSON.self, from: data),
                           info.ok, info.size == size else { throw TransferUncertain() }
                     return true

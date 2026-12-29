@@ -725,7 +725,7 @@ final class Build83Tests: XCTestCase {
             try await dlSession.downloadFile(atPath: "/big.bin", to: dlOut, knownSize: Int64(5 * 1024 * 1024), mode: .auto)
             XCTFail("download must stop when PC restarts mid-copy")
         } catch {
-            XCTAssertEqual(error.localizedDescription, "Shared folder changed. Reconnect to the PC.")
+            XCTAssertEqual(error.localizedDescription, "NewExplorer Companion was closed or restarted on the PC, so the copy stopped. Start it again.")
         }
         XCTAssertGreaterThanOrEqual(dlServer.rangeCount, 1, "download must have reached the first range before the restart")
         XCTAssertFalse(FileManager.default.fileExists(atPath: dlOut.path), "no half file may stay under the destination name")
@@ -748,7 +748,7 @@ final class Build83Tests: XCTestCase {
             try await ulSession.uploadFile(at: ulSrc, toPath: "/existing.bin", replacing: true)
             XCTFail("upload must stop when PC restarts mid-copy")
         } catch {
-            XCTAssertEqual(error.localizedDescription, "Shared folder changed. Reconnect to the PC.")
+            XCTAssertEqual(error.localizedDescription, "NewExplorer Companion was closed or restarted on the PC, so the copy stopped. Start it again.")
         }
         XCTAssertEqual(ulServer.publishedData(at: "/existing.bin"), Data("original".utf8), "existing file must not be replaced")
         XCTAssertEqual(ulServer.publishedPaths, ["/existing.bin"], "no half file may appear under the real name")
@@ -756,6 +756,17 @@ final class Build83Tests: XCTestCase {
         let ulSessionNames = try await ulSession.entries("/").map(\.name)
         XCTAssertEqual(ulSessionNames, ["existing.bin"])
         XCTAssertEqual(ulSession.activeRootStamp, "STAMP-MID-UL")
+
+        // 3. Different shared folder mid-copy still keeps "Shared folder changed. Reconnect to the PC.".
+        let diffServer = try RestartingCompanion()
+        let diffPort = try diffServer.start()
+        defer { diffServer.stop() }
+        let diffSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(diffPort)", auth: .none)
+        defer { diffSession.disconnect() }
+        let oldStamp = diffSession.activeRootStamp
+        diffServer.restart(newStamp: "STAMP-DIFF", rootID: .some(String(repeating: "EE", count: 32)))
+        let diffErr = await diffSession.rootChangedError(after: oldStamp)
+        XCTAssertEqual(diffErr.localizedDescription, "Shared folder changed. Reconnect to the PC.")
     }
 
     // MARK: Build 83, part 2 (3.6): sent-again bytes and download completeness safety net
