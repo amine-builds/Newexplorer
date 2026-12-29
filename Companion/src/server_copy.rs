@@ -864,25 +864,18 @@ impl CopyManager {
         if let Some(ref cb) = hooks.before_publish {
             cb();
         }
-        let final_status: CopyStatus = {
+        {
             let mut inner = job.state.lock().unwrap_or_else(|p| p.into_inner());
-            if let Err(st) = check_live() {
+            let final_status = if let Err(st) = check_live() {
                 drop(guard);
-                inner.status = st.clone();
-                inner.ended_at = Some(Instant::now());
-                job.done_cv.notify_all();
                 st
             } else if !source_still_same(&src_path, &input, &src_meta, src_id) {
                 drop(guard);
-                let st = CopyStatus::Failed {
+                CopyStatus::Failed {
                     status: 409,
                     refusal: Some("source-changed"),
                     error: "The source changed during the copy.".into(),
-                };
-                inner.status = st.clone();
-                inner.ended_at = Some(Instant::now());
-                job.done_cv.notify_all();
-                st
+                }
             } else {
                 let res = if let Some(ref expected_rev) = job.params.revision {
                     check_dest_revision(&dst_path, expected_rev)
@@ -907,38 +900,31 @@ impl CopyManager {
                     Ok(()) => {
                         guard.keep_file = true;
                         drop(guard);
-                        let st = CopyStatus::Done { sha256: src_sha.clone() };
-                        inner.status = st.clone();
-                        inner.ended_at = Some(Instant::now());
-                        job.done_cv.notify_all();
-                        st
+                        #[cfg(windows)]
+                        if src_meta.permissions().readonly() {
+                            if let Ok(m) = fs::metadata(&dst_path) {
+                                let mut p = m.permissions();
+                                p.set_readonly(true);
+                                let _ = fs::set_permissions(&dst_path, p);
+                            }
+                        }
+                        CopyStatus::Done { sha256: src_sha.clone() }
                     }
                     Err(e) => {
                         drop(guard);
                         let err = CopyHttpError::from_fs(e);
-                        let st = CopyStatus::Failed { status: err.status, refusal: err.refusal, error: err.message };
-                        inner.status = st.clone();
-                        inner.ended_at = Some(Instant::now());
-                        job.done_cv.notify_all();
-                        st
+                        CopyStatus::Failed { status: err.status, refusal: err.refusal, error: err.message }
                     }
                 }
-            }
-        };
+            };
+            // Write the end diagnostic record BEFORE publishing terminal status / waking callers.
+            log_end(&final_status);
+            inner.status = final_status;
+            inner.ended_at = Some(Instant::now());
+            job.done_cv.notify_all();
+        }
 
         drop(input);
-
-        if matches!(final_status, CopyStatus::Done { .. }) {
-            #[cfg(windows)]
-            if src_meta.permissions().readonly() {
-                if let Ok(m) = fs::metadata(&dst_path) {
-                    let mut p = m.permissions();
-                    p.set_readonly(true);
-                    let _ = fs::set_permissions(&dst_path, p);
-                }
-            }
-        }
-        log_end(&final_status);
     }
 }
 
