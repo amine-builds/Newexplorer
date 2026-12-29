@@ -325,39 +325,6 @@ final class Build79AppTests: XCTestCase {
         XCTAssertTrue(again.location.isAppFiles)
     }
 
-    // MARK: 08: a refused test says so and ends
-
-    func testARefusalEndsTheSeriesAfterOneRunWithItsReason() {
-        let fast = NXTuneProfile(chunk: 2 << 20, workers: 4)
-        var optimizer = NXOptimize.Optimizer(current: .standard, candidates: [.standard, fast])
-        var runs = 0
-        while let step = optimizer.next() {
-            runs += 1
-            optimizer.record(step, .refused("The PC refused the test copy (HTTP 403)."))
-        }
-        XCTAssertEqual(runs, 1)
-        guard case let .failed(why)? = optimizer.ending else { return XCTFail("nothing is recommended") }
-        XCTAssertTrue(why.hasPrefix("The PC refused the test copy (HTTP 403).") && why.contains("Nothing is recommended"), why)
-    }
-
-    func testOnlyARefusalByThePCIsTakenForOne() {
-        let refused = NXPhoneTesting.unfinished(ExplorerError("Not allowed", status: 403), routeChanges: 0)
-        XCTAssertEqual(refused, .refused("The PC refused the test copy (HTTP 403)."))
-        XCTAssertNil(refused.score)
-        XCTAssertEqual(NXPhoneTesting.unfinished(NameTakenOnServer(), routeChanges: 0), .refused("The PC refused the test copy (HTTP 409)."))
-        XCTAssertEqual(NXPhoneTesting.unfinished(ExplorerError("full", status: 507), routeChanges: 0), .refused("The PC refused the test copy (HTTP 507)."))
-        XCTAssertEqual(NXPhoneTesting.unfinished(ExplorerError("busy", status: 503), routeChanges: 0), .excluded("The copy didn't finish (the PC answered 503)."))
-        XCTAssertEqual(NXPhoneTesting.unfinished(URLError(.timedOut), routeChanges: 0), .excluded("The copy didn't finish."))
-        // A route that changed on the way explains it better than the status that came of it.
-        XCTAssertEqual(NXPhoneTesting.unfinished(ExplorerError("x", status: 404), routeChanges: 1), .excluded("The connection changed during the run."))
-        // Stop still means stopped; heat doesn't hide a refusal.
-        XCTAssertEqual(NXPhoneTesting.finalOutcome(refused, cancelled: true, pressured: false), .excluded("Stopped."))
-        XCTAssertEqual(NXPhoneTesting.finalOutcome(refused, cancelled: false, pressured: true), refused)
-        XCTAssertTrue(NXPhoneTesting.describe(refused, setting: .standard).contains("Nothing was measured"))
-        let response = HTTPURLResponse(url: URL(string: "http://pc/x")!, statusCode: 403, httpVersion: nil, headerFields: nil)!
-        XCTAssertEqual(NXPhoneTesting.status(of: WebDAVSession.httpError(for: response, data: Data("Not in this test.".utf8))), 403)
-    }
-
     // MARK: 09: two kinds of clearing
 
     func testClearingResultsLeavesTheRecordsAndDeletingWaitsForWork() async throws {
@@ -367,22 +334,18 @@ final class Build79AppTests: XCTestCase {
             defaults.removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: folder)
         }
-        let row = NXBenchRecord(engine: .upload, workload: "screen_one", route: .usb, setting: "Default", rate: 40, note: "checked")
-        defaults.set(try JSONEncoder().encode([row]), forKey: "nx.benchHistory.v1")
         let records = NXDiagnostics(directory: folder)
         records.event("done", bytes: 5)
         let before = try await records.records()
 
-        let model = NXPhoneTesting(defaults: defaults)
-        XCTAssertEqual(model.history.count, 1)
-        await model.clearResults()
-        XCTAssertTrue(model.history.isEmpty && model.recent.isEmpty)
-        XCTAssertNil(defaults.data(forKey: "nx.benchHistory.v1"))
+        let model = NXLogsModel(defaults: defaults)
+        await model.clearResults(records)
+        XCTAssertTrue(model.recent.isEmpty)
         let kept = try await records.records()
         XCTAssertEqual(kept, before, "the report still has everything")
 
         var blocker: String? = "A copy is paused. Resume or cancel it first."
-        model.connect(findTarget: { nil }, blocker: { blocker })
+        model.connect(blocker: { blocker })
         await model.deleteRecords(records)
         XCTAssertEqual(model.notice, blocker)
         let untouched = try await records.records()

@@ -1,12 +1,102 @@
 import SwiftUI
 
-// Build 79 (NX079-09): the gear opens Settings as a page of its own instead of a long menu, with Testing and Logs as
-// two pages below it. It is one sheet with its own navigation, so the panes behind it, their folders and their
-// selection stay as they are. The app owns a running test: it goes on while the pages change, its Stop is in sight on
-// every page, and Settings closes once it has ended.
+// Build 79 (NX079-09), Build 83 (section 6): the gear opens Settings as a page of its own with Logs below it.
+// Testing and speed tests were removed in Build 83 part 3; Logs keeps recent transfers, Send report to PC,
+// Share diagnostics report…, Clear results, and Delete diagnostic records.
+
+/// A row of the recent transfers list, read from the timing records.
+struct NXRecentRun: Identifiable {
+    let id = UUID()
+    let line: String
+    let detail: String
+    let reason: String?
+
+    init?(_ row: [String: Any]) {
+        guard let kind = row["kind"] as? String, let outcome = row["outcome"] as? String else { return nil }
+        let bytes = (row["bytes"] as? NSNumber)?.int64Value ?? 0
+        let ms = (row["total_ms"] as? NSNumber)?.doubleValue ?? 0
+        let direction: String
+        switch kind {
+        case "to_pc": direction = "To PC"
+        case "to_iphone": direction = "To iPhone"
+        case "on_pc": direction = "On PC"
+        default: direction = "On iPhone"
+        }
+        let rate = ms > 0 ? String(format: " · %.1f MB/s", Double(bytes) / 1_000_000 / (ms / 1000)) : ""
+        line = "\(direction) · \(outcome)\(rate)"
+        let route = row["route_seq"] as? String ?? (row["transport"] as? String ?? "")
+        let engine = row["engine"] as? String ?? ""
+        let profile = row["profile"] as? String ?? "default"
+        let build = row["build"].map { "\($0)" } ?? ""
+        let peer = (row["peer_build"] as? NSNumber).map { " · PC \($0)" } ?? ""
+        let phases = String(format: "prep %.1fs, copy %.1fs, final %.1fs",
+                            ((row["prep_ms"] as? NSNumber)?.doubleValue ?? 0) / 1000,
+                            ((row["xfer_ms"] as? NSNumber)?.doubleValue ?? 0) / 1000,
+                            ((row["final_ms"] as? NSNumber)?.doubleValue ?? 0) / 1000)
+        let failure = outcome == "done" ? "" : " · \(outcome)"
+        let bytesText = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        detail = "\(bytesText) · \(engine) · \(route) · \(profile) · \(phases) · iPhone \(build)\(peer)\(failure)"
+        reason = (row["error_code"] as? NSNumber).map { Self.words(forError: $0.intValue) }
+    }
+
+    /// A recorded error code in words. The code is all that is recorded, never the text of an error.
+    static func words(forError code: Int) -> String {
+        switch code {
+        case -1001: return "It timed out."
+        case -1003, -1004: return "The other device couldn’t be reached."
+        case -1005: return "The connection was lost."
+        case -1009: return "There was no network."
+        case 28, 640: return "There wasn’t enough space."
+        case 1, 13, 257, 513: return "It was stopped by a check or a missing permission."
+        case 2, 4, 260: return "The file wasn’t there any more."
+        case 17, 516: return "The name was already taken."
+        default: return "Error \(code)."
+        }
+    }
+}
+
+/// Owns the Logs page state and notices for Settings and Logs.
+@MainActor
+final class NXLogsModel: ObservableObject {
+    @Published var recent: [NXRecentRun] = []
+    @Published var notice: String?
+
+    private let defaults: UserDefaults
+    private let clearedKey = "nx.logsClearedUtcMs.v1"
+    private var blocker: @MainActor () -> String? = { nil }
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    func connect(blocker: @escaping @MainActor () -> String?) {
+        self.blocker = blocker
+    }
+
+    func refresh(_ records: NXDiagnostics = .shared) async {
+        let cleared = (defaults.object(forKey: clearedKey) as? NSNumber)?.int64Value ?? 0
+        recent = await records.recentTimings(since: cleared).compactMap(NXRecentRun.init)
+    }
+
+    /// Empties the recent transfers list on the Logs page while leaving diagnostic records intact for reports.
+    func clearResults(_ records: NXDiagnostics = .shared) async {
+        defaults.set(NSNumber(value: Int64(Date().timeIntervalSince1970 * 1000)), forKey: clearedKey)
+        recent = []
+        await refresh(records)
+    }
+
+    /// Deletes diagnostic records (and saved incidents) when no transfer or operation is running.
+    func deleteRecords(_ records: NXDiagnostics = .shared) async {
+        if let why = deleteRefusal() { notice = why; return }
+        await records.clearHistory()
+        await refresh(records)
+    }
+
+    func deleteRefusal() -> String? { blocker() }
+}
 
 struct SettingsView: View {
-    @ObservedObject var testing: NXPhoneTesting
+    @ObservedObject var logs: NXLogsModel
     /// Makes the diagnostics report and gives back its file.
     let makeReport: @MainActor () async throws -> URL
     let quickSFTP: @MainActor () -> Void
@@ -27,7 +117,7 @@ struct SettingsView: View {
     private func shareReport() {
         Task {
             do { reportFile = SharedFile(url: try await makeReport()) }
-            catch { testing.notice = "Could not make the diagnostics report. Check storage and try again." }
+            catch { logs.notice = "Could not make the diagnostics report. Check storage and try again." }
         }
     }
 
@@ -74,65 +164,58 @@ struct SettingsView: View {
                 }
                 Section("Tools") {
                     Button("Quick SFTP transfer…", systemImage: "arrow.left.arrow.right") { quickSFTP(); dismiss() }
-                        .disabled(testing.running)
                     Button("Clear temporary transfer files", systemImage: "trash") {
                         clearing = true
                         Task {
                             defer { clearing = false }
-                            do { try await clearTemporaryFiles(); testing.notice = "Temporary transfer files cleared." }
-                            catch { testing.notice = error.localizedDescription }
+                            do { try await clearTemporaryFiles(); logs.notice = "Temporary transfer files cleared." }
+                            catch { logs.notice = error.localizedDescription }
                         }
                     }
-                    .disabled(busy || clearing || testing.running)
+                    .disabled(busy || clearing)
                 }
                 Section {
-                    NavigationLink { NXTestingView(model: testing, makeReport: makeReport) } label: {
-                        Label("Testing", systemImage: "gauge.with.dots.needle.33percent")
-                    }
-                    .accessibilityIdentifier("testing-screen")
-                    NavigationLink { NXLogsView(model: testing, makeReport: makeReport) } label: {
+                    NavigationLink { NXLogsView(model: logs, makeReport: makeReport) } label: {
                         Label("Logs", systemImage: "list.bullet.rectangle")
                     }
                     .accessibilityIdentifier("logs-screen")
                     // Build 80 (NX080-05): above the share button.
                     SendReportButton(sender: NXReportSender.shared, place: .settings) { shareReport() }
                         .accessibilityIdentifier("send-report")
-                    DiagnosticsReportButton(makeReport: makeReport, model: testing)
+                    DiagnosticsReportButton(makeReport: makeReport, model: logs)
                         .accessibilityIdentifier("export-diagnostics")
                 } footer: {
-                    Text("Speed tests with your PC, recent results, and the report that helps to find a problem.")
+                    Text("Recent transfers and the report that helps to find a problem.")
                 }
                 Section {
                     LabeledContent("Version", value: Self.versionLine())
                 }
             }
             .greyWhileOff()
-            .modifier(TestingBar(model: testing))
             .modifier(SendReportNotice(sender: NXReportSender.shared) { $0 == .settings })
             .sheet(item: $reportFile) { ActivityView(items: [$0.url]) }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }.disabled(testing.running).accessibilityIdentifier("settings-done")
+                    Button("Done") { dismiss() }.accessibilityIdentifier("settings-done")
                 }
             }
             .accessibilityIdentifier("settings-screen")
         }
         .modifier(BackgroundPhotoPicker(isPresented: $choosingBackground))
         .accentOnEveryPage()
-        .alert("Settings", isPresented: Binding(get: { testing.notice != nil }, set: { if !$0 { testing.notice = nil } })) {
+        .alert("Settings", isPresented: Binding(get: { logs.notice != nil }, set: { if !$0 { logs.notice = nil } })) {
             Button("OK", role: .cancel) {}
-        } message: { Text(testing.notice ?? "") }
+        } message: { Text(logs.notice ?? "") }
         .questionWords()
-        .interactiveDismissDisabled(testing.running)
     }
 }
 
 /// Makes the report and opens the share sheet over the page it was asked from.
 struct DiagnosticsReportButton: View {
     let makeReport: @MainActor () async throws -> URL
-    @ObservedObject var model: NXPhoneTesting
+    @ObservedObject var model: NXLogsModel
     @State private var making = false
     @State private var file: SharedFile?
 
@@ -158,35 +241,9 @@ struct DiagnosticsReportButton: View {
     }
 }
 
-/// While a test runs: what it does and its Stop, on the pages where it wasn't started.
-private struct TestingBar: ViewModifier {
-    @ObservedObject var model: NXPhoneTesting
-
-    func body(content: Content) -> some View {
-        content.safeAreaInset(edge: .bottom) {
-            if model.running {
-                HStack(spacing: 12) {
-                    ProgressView()
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(model.runTitle).font(.footnote.weight(.semibold)).lineLimit(1)
-                        Text(model.runDetail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                    }
-                    Spacer(minLength: 8)
-                    Button("Stop", role: .destructive) { model.stop() }
-                        .buttonStyle(.bordered)
-                        .accessibilityIdentifier("testing-bar-stop")
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(.bar)
-            }
-        }
-    }
-}
-
-/// Settings > Logs: what transfers and tests did, the report to share, and two kinds of clearing kept apart.
+/// Settings > Logs: recent transfers, the report to share, and two kinds of clearing kept apart.
 struct NXLogsView: View {
-    @ObservedObject var model: NXPhoneTesting
+    @ObservedObject var model: NXLogsModel
     let makeReport: @MainActor () async throws -> URL
 
     @State private var confirmResults = false
@@ -222,18 +279,6 @@ struct NXLogsView: View {
                     }
                 }
             }
-            Section("Tests") {
-                if model.history.isEmpty {
-                    Text("No tests yet.").foregroundStyle(.secondary)
-                }
-                ForEach(model.history) { r in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(r.rate.map { String(format: "%.1f MB/s", $0) } ?? (r.isOptimize ? "Auto optimize" : "Not counted"))
-                        Text("\(r.at.formatted(date: .abbreviated, time: .shortened)) · \(r.engine.title) · \(r.workloadTitle) · \(r.route.title) · \(r.setting) · \(r.note)")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-            }
             Section("Scrolling") {
                 Toggle("Sample scrolling for 30 seconds after closing Settings", isOn: $scrollCapture)
                     .onChange(of: scrollCapture) { _, enabled in
@@ -246,31 +291,28 @@ struct NXLogsView: View {
             }
             Section {
                 Button("Clear results…", systemImage: "xmark.bin") { confirmResults = true }
-                    .disabled(model.running)
                     .accessibilityIdentifier("logs-clear-results")
                     .confirmationDialog("Clear the results shown here?", isPresented: $confirmResults, titleVisibility: .visible) {
                         Button("Clear results", role: .destructive) { Task { await model.clearResults() } }
                     } message: {
-                        Text("Empties the lists of recent transfers and tests on this page. The diagnostic records stay, so a report that you share later still has them.")
+                        Text("Empties the list of recent transfers on this page. The diagnostic records stay, so a report that you share later still has them.")
                     }
                 Button(role: .destructive) {
                     if let why = model.deleteRefusal() { model.notice = why } else { confirmRecords = true }
                 } label: {
                     Label { Text("Delete diagnostic records…").redWord() } icon: { Image(systemName: "trash") }
                 }
-                .disabled(model.running)
                 .accessibilityIdentifier("logs-delete-records")
                 .confirmationDialog("Delete this iPhone’s diagnostic records?", isPresented: $confirmRecords, titleVisibility: .visible) {
                     Button("Delete records", role: .destructive) { Task { await model.deleteRecords() } }
                 } message: {
-                    Text("Deletes what NewExplorer noted about its own work on this iPhone: transfers, searches, connections, sleep and errors. A report that you share later can’t show it, and this can’t be undone. The test results above, crash reports from iOS and the records on the PC stay.")
+                    Text("Deletes what NewExplorer noted about its own work on this iPhone: transfers, searches, connections, sleep and errors. A report that you share later can’t show it, and this can’t be undone. Crash reports from iOS and the records on the PC stay.")
                 }
             } footer: {
-                Text("Clearing results only empties the lists above. Deleting the records also removes what a report could show about a problem.")
+                Text("Clearing results only empties the list above. Deleting the records also removes what a report could show about a problem.")
             }
         }
         .greyWhileOff()
-        .modifier(TestingBar(model: model))
         .modifier(SendReportNotice(sender: NXReportSender.shared) { $0 == .logs })
         .sheet(item: $reportFile) { ActivityView(items: [$0.url]) }
         .navigationTitle("Logs")

@@ -514,12 +514,6 @@ final class Build38Tests: XCTestCase {
             try await Transfer.run(entry, from: subLoc, to: dlLoc, move: false, hooks: TransferHooks())
             let dlHash = try sha256Hex(of: dlDir.appendingPathComponent("usb-5m.bin"))
             XCTAssertEqual(dlHash, expectedHash)
-
-            // Run a real bidirectional benchmark right over the Reverse USB Tunnel!
-            let bench = try await session.benchmark(path: "/\(folderName)", bytes: 4 * 1024 * 1024, meter: TransferMeter(), mode: .auto) { _ in }
-            XCTAssertTrue(bench.usedCompanionFast)
-            XCTAssertGreaterThan(bench.uploadRate, 0)
-            XCTAssertGreaterThan(bench.downloadRate, 0)
         } catch {
             testError = error
         }

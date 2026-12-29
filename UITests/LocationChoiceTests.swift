@@ -136,7 +136,7 @@ final class LocationChoiceTests: XCTestCase {
             choice.tap()
             XCTAssertTrue(choice.isSelected, app.debugDescription)
         }
-        for (link, title, inside) in [("testing-screen", "Testing", "testing-start-benchmark"), ("logs-screen", "Logs", "testing-share-diagnostics")] {
+        for (link, title, inside) in [("logs-screen", "Logs", "testing-share-diagnostics")] {
             if !item(link).exists || !item(link).isHittable { app.swipeUp() }
             XCTAssertTrue(waitUntilHittable(item(link)), link + app.debugDescription)
             item(link).tap()

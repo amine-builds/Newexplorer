@@ -93,7 +93,7 @@ enum NXSendReport {
         var text: String {
             switch self {
             case .sent: return "Report sent. It is in the report folder on your PC, and Google Drive uploads it from there."
-            case .noFolder: return "Choose a report folder on the PC first: NewExplorer Companion, Settings > Testing > Report folder."
+            case .noFolder: return "Choose a report folder on the PC first: NewExplorer Companion, Settings > About > Report folder."
             case .folderMissing: return "The report folder isn't there. Is Google Drive running on the PC?"
             case .nameTaken: return "There is already a file named LATEST-REPORT.md in that folder that NewExplorer didn't make. Rename it or choose another folder."
             case .tooSoon: return "A report was sent a moment ago. Try again in a few seconds."

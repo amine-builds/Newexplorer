@@ -285,7 +285,6 @@ extension WebDAVSession {
     /// server, an older Companion or no route source). Throws when the transfer must stop.
     func settleRoute(meter: TransferMeter?, expectedStamp: String? = nil) async throws -> Bool {
         // Build 76 (NX076-04): a test stays on its route; a break leaves the trial out instead.
-        guard !servesBench else { return false }
         guard let router, let source = CompanionTransportRouter.source else { return false }
         try await router.settle(await routeTarget(source: source, expectedStamp: expectedStamp), meter: meter)
         return true
@@ -293,7 +292,6 @@ extension WebDAVSession {
 
     /// Build 75 (NX075-05): at a piece boundary on Wi-Fi, goes back to the cable once it is the same PC.
     func preferCableRoute() async {
-        guard !servesBench else { return }
         guard let router, activeLink == .wifi, let source = CompanionTransportRouter.source,
               await router.mayLookForCable() else { return }
         await router.preferCable(await routeTarget(source: source))

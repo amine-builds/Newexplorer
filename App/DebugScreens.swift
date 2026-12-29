@@ -147,16 +147,6 @@ enum DebugScreens {
 
     /// The lists on the Logs page: tests in the settings, transfers in the diagnostic records.
     private static func saveResults() {
-        let day = 86_400.0
-        let tests = [
-            NXBenchRecord(at: Date(timeIntervalSinceNow: -900), engine: .upload, workload: "optimize_batch", route: .usb,
-                          setting: "4 MB pieces, 4 connections", rate: nil, note: "18% faster in 5 of 6 pairs, not applied"),
-            NXBenchRecord(at: Date(timeIntervalSinceNow: -5_400), engine: .download, workload: "full_small", route: .wifi,
-                          setting: "Build 75 default", rate: 61.4, note: "every file checked"),
-            NXBenchRecord(at: Date(timeIntervalSinceNow: -day), engine: .upload, workload: "screen_one", route: .usb,
-                          setting: "2 MB pieces, 2 connections", rate: nil, note: "Not counted: the iPhone was warm"),
-        ]
-        UserDefaults.standard.set(try? JSONEncoder().encode(tests), forKey: "nx.benchHistory.v1")
         let runs: [(NXTransferTiming.Kind, NXTransferTiming.Outcome, NXTransferTiming.Transport, Int64, Int64, [String])] = [
             (.toPC, .done, .usb, 4_280_000_000, 96_000, ["usb"]),
             (.toIPhone, .done, .wifi, 812_000_000, 14_200, ["usb", "wifi", "usb", "wifi"]),
@@ -251,48 +241,12 @@ enum DebugScreens {
                 FoundDevice(host: "192.0.2.58", name: nil, kind: "File sharing (port 445)")]
     }
 
-    /// A speed test of a share or a server: it stands still, or it is done at once.
-    nonisolated static func smbSpeed(_ server: Share, bytes: Int64, compare: Bool,
-                                     phase: @escaping @MainActor (String) -> Void) async throws -> Transfer.BenchmarkResult? {
-        switch value("speed") {
-        case "running":
-            await phase("Uploading to Windows (\(server.backend.activeEngine.shortTitle))…")
-            try await hold()
-            return nil
-        case "done":
-            let passes = Transfer.BenchmarkReadSize.passes(compare: compare, smallFirst: true)
-            let reads = passes.enumerated().map { Transfer.BenchmarkRead(size: $0.element, seconds: 0.36 + Double($0.offset) * 0.04) }
-            return Transfer.BenchmarkResult(bytes: bytes, uploadSeconds: 0.71, reads: reads,
-                                            diagnostics: "Write: 32 requests of 1 MiB, 21.4 ms on average, 48.9 ms at most\nRead: 32 requests of 1 MiB, 11.2 ms on average, 30.5 ms at most",
-                                            engine: server.backend.activeEngine)
-        default:
-            return nil
-        }
-    }
-
-    // MARK: Made-up values
-
     static let longName = "Drawing of the bracket for the workshop shelf, third version with rounded corners and longer slots (final).step"
 
     static func pcSnapshot(direction: String, state: String) -> USBPCTransferSnapshot? {
         USBPCTransferSnapshot(query: ["id": "screen-" + state, "started": "1", "name": longName, "index": "3", "count": "12",
                                       "bytes": "1480000000", "total": "3960000000", "speed": "41800000", "state": state,
                                       "direction": direction, "control": "1", "report": "1", "attempt": "1"])
-    }
-
-    /// A PC to test against. Its connection never opens, so a test that is started stands still.
-    static func testTarget() -> NXTestTarget {
-        var can = WebDAVCapabilities()
-        can.isCompanion = true
-        can.companionVersion = SettingsView.version
-        can.maxStreams = 6
-        can.supportsBench = true
-        can.supportsRanges = true
-        can.supportsRangeDownload = true
-        can.supportsChunkedUpload = true
-        can.peerID = fingerprint
-        return NXTestTarget(name: pcName, peer: fingerprint, route: .usb, peerBuild: 80, version: SettingsView.version,
-                            capabilities: can, connect: { try await hold(); throw CancellationError() })
     }
 }
 #endif

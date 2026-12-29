@@ -214,3 +214,16 @@ extension Location {
         return try Files.workspace()
     }
 }
+
+
+extension CopyCleanup {
+    /// Build 83 (section 6, rules 1-2): remove any old saved manual tuning values and old Library/Caches/NXBench folder once at start.
+    static func sweepOldBenchAndTuning(defaults: UserDefaults = .standard,
+                                       cachesDirectory: URL? = nil) {
+        defaults.removeObject(forKey: "nx.transferTuning.v1")
+        defaults.removeObject(forKey: "nx.benchHistory.v1")
+        let base = (cachesDirectory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0])
+            .appendingPathComponent("NXBench", isDirectory: true)
+        try? FileManager.default.removeItem(at: base)
+    }
+}

@@ -292,15 +292,5 @@ final class Build36Tests: XCTestCase {
         XCTAssertEqual(rust.observedReadCaps.filter { $0 == nil }.count, 2)
         XCTAssertEqual(amsmb2.connectedShares, [], "AMSMB2 should not connect while Rust engine is active")
 
-        let report = ShareSpeedSheet.formattedReport(
-            computer: "MSI",
-            folder: "shared/",
-            sizeMiB: 64,
-            result: result,
-            lanResult: "",
-            version: "0.19.36"
-        )
-        XCTAssertTrue(report.contains("NewExplorer v0.19.36 SMB Speed Report"))
-        XCTAssertTrue(report.contains("Engine: Rust (smb2)"))
     }
 }

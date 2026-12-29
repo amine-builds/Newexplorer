@@ -70,19 +70,6 @@ final class Build32RegressionTests: XCTestCase {
         }
     }
 
-    func testLANBenchmarkFailsFastOnClosedLoopbackPort() async {
-        let start = ProcessInfo.processInfo.systemUptime
-        do {
-            _ = try await LANBenchmark.measure(host: "127.0.0.1", mib: 16, port: 1, connectTimeout: 1.5)
-            XCTFail("Expected closed loopback port to fail")
-        } catch {
-            let elapsed = ProcessInfo.processInfo.systemUptime - start
-            XCTAssertLessThan(elapsed, 4.0, "LANBenchmark should fail fast instead of waiting 300s (took \(elapsed)s)")
-        }
-    }
-
-    // MARK: - Files, Protected Workspaces, Symlinks, DeepSearch, Favorites & Shares
-
     func testProtectedWorkspaceSurvivesClearTemporaryFiles() async throws {
         let protectedDir = try Files.workspace()
         let disposableDir = try Files.workspace()

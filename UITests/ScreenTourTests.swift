@@ -575,46 +575,6 @@ final class ScreenTourTests: XCTestCase {
             try settings()
             scroll(times: 3)
         }
-        shoot("09-settings-test-running", "target", until: { [unowned self] in named("Stop").exists && app.navigationBars["Settings"].exists }) { [unowned self] in
-            try settings("testing-screen")
-            try scroll(to: app.buttons["testing-start-benchmark"], "Start test")
-            try tap(app.buttons["testing-start-benchmark"], "Start test")
-            try tap(app.navigationBars["Testing"].buttons.firstMatch, "back to Settings")
-            pause(0.8)
-        }
-    }
-
-    func test10Testing() {
-        shoot("10-testing-no-pc", "left=Long names", until: { [unowned self] in text("to run tests").exists }) { [unowned self] in try settings("testing-screen") }
-        shoot("10-testing-pc", "target", until: { [unowned self] in text("Workshop PC").exists }) { [unowned self] in try settings("testing-screen") }
-        let more: () throws -> Void = { [unowned self] in
-            let advanced = app.switches["testing-advanced-toggle"]
-            try scroll(to: advanced, "Advanced")
-            if (advanced.value as? String) != "1" { point(advanced, dx: 0.9).tap() }
-            pause(0.8)
-            let one = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "iPhone to PC · One file")).firstMatch
-            try scroll(to: one, "iPhone to PC · One file")
-            try tap(one, "iPhone to PC · One file")
-            scroll(times: 1)
-        }
-        shoot("10-testing-advanced", "target", until: { [unowned self] in text("Memory for pieces").exists }, going: Go(more)) { [unowned self] in
-            try settings("testing-screen")
-            try more()
-        }
-        shoot("10-testing-running", "target", until: { [unowned self] in app.buttons["testing-stop"].exists }) { [unowned self] in
-            try settings("testing-screen")
-            try scroll(to: app.buttons["testing-start-optimize"], "Find the best setting")
-            try tap(app.buttons["testing-start-optimize"], "Find the best setting")
-            try scroll(to: app.buttons["testing-stop"], "Stop")
-        }
-        shoot("10-testing-result", "target;recommendation", until: { [unowned self] in app.buttons["testing-apply-recommendation"].exists }) { [unowned self] in
-            try settings("testing-screen")
-            try scroll(to: app.buttons["testing-apply-recommendation"], "Apply")
-        }
-        shoot("10-testing-result-list", "target;recommendation", until: { [unowned self] in item("testing-result").exists }) { [unowned self] in
-            try settings("testing-screen")
-            try scroll(to: item("testing-result"), "the result")
-        }
     }
 
     func test11Logs() {
@@ -911,46 +871,6 @@ final class ScreenTourTests: XCTestCase {
             try choose("Rename")
         }
         shoot("20-name-shortcut", "sheet=alias", until: { [unowned self] in item("alias-editor-name").exists && keyboard() })
-    }
-
-    func test21SpeedTests() {
-        let start: () throws -> Void = { [unowned self] in
-            try scroll(to: button("Start speed test"), "Start speed test")
-            try choose("Start speed test")
-        }
-        shoot("21-smb-speed-before", "sheet=smb-speed", until: bar("SMB speed test"))
-        shoot("21-smb-speed-running", "sheet=smb-speed;speed=running", until: { [unowned self] in button("Cancel test").exists }, steps: start)
-        shoot("21-smb-speed-results", "sheet=smb-speed;speed=done", until: { [unowned self] in text("Request timings").exists || text("SHA-256 verified").exists }) { [unowned self] in
-            let compare = app.switches["Compare SMB read sizes"]
-            try scroll(to: compare, "Compare SMB read sizes")
-            point(compare, dx: 0.9).tap()
-            pause(0.5)
-            try start()
-            try scroll(to: text("SHA-256 verified"), "the end of the results")
-        }
-        let open: () throws -> Void = { [unowned self] in
-            // Pane B opens the Companion that runs on this Mac.
-            guard wait(20, { app.buttons["Pane B location"].exists && (app.buttons["Pane B location"].value as? String).map { $0 != "App files" && $0 != "Questions" } == true }) else {
-                throw NotThere(what: "the Companion of this Mac")
-            }
-            pause(1.5)
-            try options("B")
-            try choose("WebDAV speed test…")
-        }
-        shoot("21-webdav-speed-before", "left=Questions;companion", until: bar("WebDAV speed test"), steps: open)
-        let run: () throws -> Void = { [unowned self] in
-            try start()
-            guard wait(60, { !button("Cancel test").exists }) else { throw NotThere(what: "the end of the speed test") }
-            try scroll(to: text("Measured throughput"), "the results")
-        }
-        shoot("21-webdav-speed-results", "left=Questions;companion", until: { [unowned self] in !button("Cancel test").exists && text("Measured throughput").exists }, going: Go(run)) {
-            try open()
-            try run()
-        }
-        shoot("21-webdav-speed-running", "left=Questions;companion;speed=running", until: { [unowned self] in button("Cancel test").exists }) {
-            try open()
-            try start()
-        }
     }
 
     func test22OpenOrSave() {
@@ -1385,26 +1305,6 @@ final class ScreenTourTests: XCTestCase {
         shoot("35-delete-records", "results", until: { [unowned self] in button("Delete records").exists }, going: next(records)) { [unowned self] in
             try settings("logs-screen")
             try records()
-        }
-        let startFull: () throws -> Void = { [unowned self] in
-            try scroll(to: app.buttons["testing-start-benchmark"], "Start test")
-            try tap(app.buttons["testing-start-benchmark"], "Start test")
-        }
-        // Turned to landscape, the row can end up below the screen and its question with it. A tap beside closes it, and it is asked again.
-        let fullAgain: () throws -> Void = { [unowned self] in
-            if button("Start the full test").exists { app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.1)).tap(); pause(0.8) }
-            try startFull()
-        }
-        shoot("35-full-test", "target", until: { [unowned self] in
-            let start = button("Start the full test")
-            return start.exists && app.frame.contains(start.frame)
-        }, again: Go(fullAgain)) { [unowned self] in
-            try settings("testing-screen")
-            let picker = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Test files")).firstMatch
-            try scroll(to: picker, "Test files")
-            try tap(picker, "Test files")
-            try tap(button(starting: "Full · one 4 GB file"), "Full · one 4 GB file")
-            try startFull()
         }
         shoot("35-revoke-trust", "left=Long names;servers", until: { [unowned self] in text("can no longer reach this iPhone").exists }) { [unowned self] in
             try pcConnection()

@@ -965,7 +965,7 @@ struct NewexplorerApp: App {
         // Build 75 (NX075-05): transfers with a PC may move between the cable and Wi-Fi.
         CompanionTransportRouter.source = USBCompanionRouteSource()
         // Build 76 (NX076-04): test files a crash or a forced quit left behind are removed at start.
-        NXBench.sweepAtStart()
+        CopyCleanup.sweepOldBenchAndTuning()
         CopyCleanup.shared.scheduleSweep()
         // Build 81: previews of locked 7z pictures don't stay on the disk any more.
         ThumbnailDiskCache.forgetOldPictures()
@@ -985,7 +985,7 @@ struct ExplorerView: View {
     /// one at a time and it outlives every page.
     @State private var showingSettings = false
     @State private var sftpAfterSettings = false
-    @StateObject private var testing = NXPhoneTesting()
+    @StateObject private var logs = NXLogsModel()
     @State private var showingUSB = false
     @State private var diagnosticsFile: SharedFile?
     @StateObject private var transfers = TransferCenter()
@@ -1003,8 +1003,6 @@ struct ExplorerView: View {
     @State private var incomingPreviewDiscard: [URL]?
     @State private var editingFile: TextEditorRequest?
     @State private var remoteEditWorkspace: URL?
-    @State private var shareSpeed: ShareSpeedRequest?
-    @State private var webdavSpeed: WebDAVSpeedRequest?
     @State private var compareRequest: PaneCompareRequest?
     @State private var batchRenameRequest: BatchRenameRequest?
     @State private var batchRenamePane: Pane?
@@ -1024,19 +1022,6 @@ struct ExplorerView: View {
     @ObservedObject private var background = AppBackground.shared
     @State private var panesStarted = false
 
-    /// Build 76 (NX076-03): the PC the Testing screen tests against: the cable, the Wi-Fi link, then a pane.
-    private func testingTarget() async -> NXTestTarget? {
-        let panes: [Pane] = [first, second] + tabs.entries.map(\.pane)
-        var sessions: [WebDAVSession] = []
-        for pane in panes {
-            if case let .webdav(session, _) = pane.location, session.capabilities.isCompanion { sessions.append(session) }
-        }
-        let bridge = usbBridge
-        let usb: (() async throws -> WebDAVSession)? = bridge.usbOutboundReady ? { try await bridge.makeUSBWebDAVSession() } : nil
-        let wifi: (() async throws -> WebDAVSession)? = bridge.wifiOutboundReady ? { try await bridge.makeWiFiLinkWebDAVSession() } : nil
-        return await NXPhoneTesting.findTarget(usb: usb, wifiLink: wifi, panes: sessions)
-    }
-
     /// Build 79 (NX079-08, 09): what stands in the way of a speed test, or of deleting the records it writes: anything that
     /// copies, waits in the middle of a copy or reads many files would change the numbers, and its records would be cut.
     private func testBlocker() -> String? {
@@ -1044,17 +1029,17 @@ struct ExplorerView: View {
         if transfers.running { return "Finish or stop the transfer first." }
         if !usbBridge.pcSaves.isEmpty || usbBridge.pcTransfer != nil { return "The PC is copying to or from this iPhone. Wait until it has finished, or cancel it first." }
         if bgOps.running { return "Finish or cancel “\(bgOps.title)” first." }
-        if working || shareSpeed != nil || webdavSpeed != nil { return "NewExplorer is still busy. Try again in a moment." }
+        if working { return "NewExplorer is still busy. Try again in a moment." }
         return nil
     }
 
     /// Something runs that may be using the temporary files.
     private var usesTemporaryFiles: Bool {
-        working || transfers.running || shareSpeed != nil || webdavSpeed != nil || bgOps.running
+        working || transfers.running || bgOps.running
     }
 
     private func clearTemporaryFiles() async throws {
-        guard !usesTemporaryFiles, !testing.running else { throw ExplorerError("Something is using the temporary files. Try again when it has finished.") }
+        guard !usesTemporaryFiles else { throw ExplorerError("Something is using the temporary files. Try again when it has finished.") }
         working = true
         defer { working = false }
         try await FileActions.clearTemporaryFiles()
@@ -1103,11 +1088,10 @@ struct ExplorerView: View {
         let connections = NXConnectionFacts(routes: connectionRoutes(), usbCable: usbBridge.usbOutboundReady,
                                             wifiLink: usbBridge.wifiOutboundReady, pcBrowsing: browsing, companionVersions: versions)
         let device = await NXDeviceFacts.collect()
-        let tuning = NXTuneStore.shared.saved()
         let crashes = NXMetricCollector.shared.saved().count
         let records = (try? await NXDiagnostics.shared.records()) ?? Data()
-        let summary = NXDiagnosticsReport.reportSummary(device: device, connections: connections, advanced: tuning.advanced,
-                                                        savedSettings: tuning.profiles.count, crashReports: crashes)
+        let summary = NXDiagnosticsReport.reportSummary(device: device, connections: connections, advanced: false,
+                                                        savedSettings: 0, crashReports: crashes)
         return NXDiagnosticsReport.body(summary: summary, records: records)
     }
 
@@ -1313,7 +1297,6 @@ struct ExplorerView: View {
                 // Build 79 (NX079-01): a search holds files, which iOS doesn't allow for long outside the app.
                 bgOps.leftApp()
                 // Build 80 (NX080-06 e): a speed test can't count once iOS pauses the app, so it stops.
-                testing.appLeft()
                 // Build 79 (NX079-10): keeping the screen awake by hand ends here; the next time is a new choice.
                 wakeLock.leftScreen()
                 // Build 75 (NX075-08, F-14): with nothing copying, the idle Wi-Fi link pauses in the background.
@@ -1368,7 +1351,7 @@ struct ExplorerView: View {
             // One sheet at a time: the SFTP page opens once Settings has closed.
             if sftpAfterSettings { sftpAfterSettings = false; showingSFTP = true }
         }) {
-            SettingsView(testing: testing, makeReport: { try await makeDiagnosticsReport() },
+            SettingsView(logs: logs, makeReport: { try await makeDiagnosticsReport() },
                          quickSFTP: { sftpAfterSettings = true },
                          clearTemporaryFiles: { try await clearTemporaryFiles() }, busy: usesTemporaryFiles)
                 .tint(Seaglass.accent)
@@ -1428,8 +1411,6 @@ struct ExplorerView: View {
                 remoteEditWorkspace = nil
             }
         }) { TextEditorSheet(request: $0) }
-        .sheet(item: $shareSpeed) { ShareSpeedSheet(request: $0) }
-        .sheet(item: $webdavSpeed) { WebDAVSpeedSheet(request: $0) }
         .sheet(item: $compareRequest) { req in
             PaneCompareSheet(request: req, transfers: transfers) { items, fromPane, toPane in
                 send(items, from: fromPane, to: toPane)
@@ -1449,7 +1430,7 @@ struct ExplorerView: View {
             }
         }
         .onAppear {
-            testing.connect(findTarget: { await testingTarget() }, blocker: { testBlocker() })
+            logs.connect(blocker: { testBlocker() })
             usbBridge.registerPaneProvider { [first, second] in
                 var out: [USBPaneFolderSnapshot] = []
                 for (id, label, pane) in [("pane_a", "Pane A", first), ("pane_b", "Pane B", second)] {
@@ -1568,15 +1549,6 @@ struct ExplorerView: View {
             ? allTabTargets.filter { $0.pane !== model }
             : [SendTarget(id: otherLabel, label: "Pane " + otherLabel, pane: other)]
         return PaneView(pane: model, other: other, targets: targets, transfers: transfers, label: label, off: working, canPaste: shelf != nil,
-                        canTestSpeed: !transfers.running && !working && shareSpeed == nil && webdavSpeed == nil,
-                        testSpeed: { server, path in
-                            guard !transfers.running, !working, shareSpeed == nil, webdavSpeed == nil else { return }
-                            shareSpeed = ShareSpeedRequest(server: server, path: path)
-                        },
-                        testWebDAVSpeed: { session, path in
-                            guard !transfers.running, !working, shareSpeed == nil, webdavSpeed == nil else { return }
-                            webdavSpeed = WebDAVSpeedRequest(session: session, path: path)
-                        },
                         openUSB: { showingUSB = true },
                         shareDiagnostics: { shareDiagnosticsReport() },
                         renameAlias: { request in
@@ -1689,7 +1661,6 @@ struct ExplorerView: View {
         }
     }
     private func saveIncoming(_ urls: [URL], to destination: Location) {
-        guard shareSpeed == nil, webdavSpeed == nil else { return }
         receiving = nil
         let grants = urls.map(FolderGrant.init)
         transferStatus = nil
@@ -1732,7 +1703,7 @@ struct ExplorerView: View {
         return parts.joined(separator: " · ")
     }
     private func transfer(into pane: Pane) {
-        guard shareSpeed == nil, webdavSpeed == nil, let selection = shelf else { return }
+        guard let selection = shelf else { return }
         guard !selection.move || selection.canCut else { notice = "Some selected items can only be copied."; return }
         shelf = nil
         let destination = pane.location
@@ -1749,7 +1720,7 @@ struct ExplorerView: View {
         }
     }
     private func send(_ items: [Entry], from source: Pane, to target: Pane) {
-        guard shareSpeed == nil, webdavSpeed == nil, !items.isEmpty else { return }
+        guard !items.isEmpty else { return }
         let possible = source.send(items, to: target, notice: { notice = $0 }) { plan in
             transferStatus = nil
             transfers.start(plan.items, from: plan.origin, homes: plan.homes, to: plan.destination, move: false) { report in
@@ -2246,9 +2217,6 @@ struct PaneView: View {
     /// The app works on something: the pane takes no taps. The pages that lie over it still do.
     let off: Bool
     let canPaste: Bool
-    let canTestSpeed: Bool
-    let testSpeed: (Share, String) -> Void
-    let testWebDAVSpeed: (WebDAVSession, String) -> Void
     let openUSB: () -> Void
     /// Build 75 (NX075-11): the same diagnostics report as the gear menu, from this pane's 3-dot menu.
     let shareDiagnostics: () -> Void
@@ -2675,14 +2643,6 @@ struct PaneView: View {
                         Button("Forward", systemImage: "chevron.right") { Task { await pane.goForward() } }
                     }
                     Button("Refresh", systemImage: "arrow.clockwise") { Task { await pane.refreshInPlace() } }
-                    if case let .share(server, path) = pane.location {
-                        Button("SMB speed test…", systemImage: "speedometer") { testSpeed(server, path) }
-                            .disabled(!canTestSpeed || pane.busy)
-                    }
-                    if case let .webdav(session, path) = pane.location {
-                        Button("WebDAV speed test…", systemImage: "speedometer") { testWebDAVSpeed(session, path) }
-                            .disabled(!canTestSpeed || pane.busy)
-                    }
                     Button("Compare with \(other.location.title)…", systemImage: "arrow.left.arrow.right.square") {
                         comparePanes()
                     }
@@ -3565,12 +3525,8 @@ extension ExplorerView {
         if DebugScreens.has("notice") {
             notice = "Copied, but could not verify every source item. The original was kept. Verify both locations.\n“\(DebugScreens.longName)” already exists. Choose a different folder."
         }
-        if DebugScreens.has("target") {
-            testing.connect(findTarget: { DebugScreens.testTarget() }, blocker: { nil })
-        }
-        if DebugScreens.has("recommendation") { testing.showResultForScreens(DebugScreens.testTarget()) }
         if DebugScreens.has("testing-notice") {
-            testing.notice = "The PC is copying to or from this iPhone. Wait until it has finished, or cancel it first."
+            logs.notice = "The PC is copying to or from this iPhone. Wait until it has finished, or cancel it first."
         }
         if DebugScreens.has("report") { NXReportSender.shared.notice = NXSendReport.Outcome.nameTaken.text }
         if let request = DebugScreens.value("sheet") {
@@ -3605,10 +3561,6 @@ extension ExplorerView {
             let folder = files.appendingPathComponent("Long names")
             let names = ((try? Files.fm.contentsOfDirectory(atPath: folder.path)) ?? []).sorted().prefix(6)
             receiving = Receiving(urls: names.map { folder.appendingPathComponent($0) })
-        case "smb-speed":
-            guard let server = try? Share(host: "workshop.example.com", share: "Drawings", user: "reader", password: "") else { return }
-            server.displayName = "WORKSHOP"
-            shareSpeed = ShareSpeedRequest(server: server, path: "/Models of the workshop shelf/Third version")
         case "edit-fails", "edit-changed":
             // The file on this iPhone is a copy; saving it to its server is what fails.
             let name = "Notes about the workshop shelf and its brackets.txt"

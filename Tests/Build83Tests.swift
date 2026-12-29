@@ -480,15 +480,7 @@ final class Build83Tests: XCTestCase {
         XCTAssertEqual(cable.cut(onWiFi: false).size, 4 * mib)
     }
 
-    func testASizeFromAdvancedAndASpeedTestStayFixed() {
-        func plan(_ source: String, trial: NXTuneProfile?) -> NXTunePlan {
-            let job = NXTuneJob(peer: nil, route: .wifi, workload: .one, peerBuild: nil, trial: trial)
-            return NXTunePlan(chunk: 2 * mib, workers: 4, budgeted: false, source: source, job: job, engine: .upload)
-        }
-        XCTAssertFalse(plan("default", trial: nil).hasFixedSize)
-        XCTAssertTrue(plan("manual", trial: nil).hasFixedSize)
-        XCTAssertTrue(plan("optimized", trial: nil).hasFixedSize)
-        XCTAssertTrue(plan("default", trial: .standard).hasFixedSize, "a speed test, also with the usual size")
+    func testFixedPieceSizeStaysFixed() {
         let fixed = sizes(top: 2 * mib, fixed: true)
         for seconds in [0.1, 0.1, 0.1, 0.1, 9] { XCTAssertEqual(answer(fixed, seconds), 2 * mib) }
         fixed.noAnswer(fixed.cut(onWiFi: true), attempt: 1)

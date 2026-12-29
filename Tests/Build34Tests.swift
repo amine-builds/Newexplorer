@@ -387,34 +387,4 @@ final class Build34Tests: XCTestCase {
         XCTAssertFalse(lock.isKeepingAwake)
         XCTAssertEqual(applied.last, false)
     }
-
-    func testShareSpeedReportFormatting() {
-        let result = Transfer.BenchmarkResult(
-            bytes: 32 * 1024 * 1024,
-            uploadSeconds: 0.80,
-            reads: [
-                Transfer.BenchmarkRead(size: .negotiated, seconds: 0.64),
-                Transfer.BenchmarkRead(size: .small, seconds: 0.72)
-            ],
-            diagnostics: "negotiated readSize=1048576, avg=1.4 ms",
-            engine: .pipelined
-        )
-        let text = ShareSpeedSheet.formattedReport(
-            computer: "MSI",
-            folder: "shared/",
-            sizeMiB: 32,
-            result: result,
-            lanResult: "LAN upload 95.2 MB/s · download 102.4 MB/s",
-            version: "0.18.34"
-        )
-        XCTAssertTrue(text.contains("NewExplorer v0.18.34 SMB Speed Report"))
-        XCTAssertTrue(text.contains("Share: MSI/shared/ (32 MiB)"))
-        XCTAssertTrue(text.contains("Engine: " + SMBEngine.pipelined.title))
-        XCTAssertTrue(text.contains("iPhone → Windows:"))
-        XCTAssertTrue(text.contains("Download 1 (Server maximum):"))
-        XCTAssertTrue(text.contains("Download 2 (512 KiB cap):"))
-        XCTAssertTrue(text.contains("SHA-256 verified"))
-        XCTAssertTrue(text.contains("negotiated readSize=1048576"))
-        XCTAssertTrue(text.contains("LAN upload 95.2 MB/s"))
-    }
 }

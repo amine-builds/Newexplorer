@@ -462,16 +462,7 @@ final class TransferCenter: ObservableObject {
             NXRunFacts.shared.begin(operation, route: startRoute.transport.rawValue,
                                     peerBuild: Self.peerBuild(origin: origin, destination: destination))
             // B76-05: the workload the benchmark parser groups by (one file, or several files or a folder).
-            NXRunFacts.shared.workload(NXTuneWorkload.of(items).rawValue, id: operation)
-            // Build 76 (NX076-05): this job's tuning snapshot. Without Advanced, or with no setting saved for
-            // this PC, route, direction and workload, every file runs with the Build 75 values.
-            for place in [destination, origin] {
-                if case let .webdav(session, _) = place,
-                   let job = NXTuning.job(session: session, link: routeLink(), items: items) {
-                    NXTuning.begin(operation, job: job)
-                    break
-                }
-            }
+            NXRunFacts.shared.workload(items.count == 1 && !items[0].isFolder ? "one" : "batch", id: operation)
             rate.reset(bytes: meter.bytes, now: startedAt)
             let ticker = Task { [weak self] in
                 while !Task.isCancelled {
@@ -588,7 +579,6 @@ final class TransferCenter: ObservableObject {
                 thermalEnd: ProcessInfo.processInfo.thermalState.rawValue,
                 maxWaitMs: endSnap.maxWaitMs,
                 facts: runFacts), id: operation)
-            NXTuning.end(operation)
             companionProgress = nil
             running = false
             batchPause = .none

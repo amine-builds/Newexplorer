@@ -139,39 +139,6 @@ final class Build37Tests: XCTestCase {
         let reloaded = WebDAVSettings(defaults: defaults)
         XCTAssertEqual(reloaded.mode, .auto)
 
-        let caps = WebDAVCapabilities(
-            isCompanion: true,
-            companionVersion: "0.20.37",
-            maxStreams: 4,
-            chunkSize: 4 * 1024 * 1024,
-            supportsFastList: true,
-            supportsRangeDownload: true,
-            supportsChunkedUpload: true,
-            supportsSearch: true,
-            supportsMeasure: true,
-            supportsSHA256: true
-        )
-        let bench = WebDAVBenchmarkResult(
-            bytes: 32 * 1024 * 1024,
-            uploadSeconds: 0.4,
-            downloadSeconds: 0.25,
-            mode: .auto,
-            usedCompanionFast: true,
-            diagnostics: "Upload: engine=webdav-companion (4 streams, 8 chunks)\nDownload: engine=webdav-companion (4 streams, 8 chunks)"
-        )
-        let report = WebDAVSpeedSheet.formattedReport(
-            serverName: "WinPC",
-            folder: "/Shared",
-            sizeMiB: 32,
-            capabilities: caps,
-            result: bench,
-            lanResult: "Send 95 MB/s · Receive 110 MB/s",
-            version: "0.20.37"
-        )
-        XCTAssertTrue(report.contains("NewExplorer v0.20.37 WebDAV Speed Report"))
-        XCTAssertTrue(report.contains("Fast Companion (parallel)"))
-        XCTAssertTrue(report.contains("SHA-256 verified"))
-        XCTAssertTrue(report.contains("Send 95 MB/s"))
     }
 
     // MARK: - 4. Saved WebDAV Server Store Persistence & Matching
@@ -375,22 +342,6 @@ final class Build37Tests: XCTestCase {
             XCTAssertEqual(stdMeasure.folders, fastMeasure.folders)
             XCTAssertEqual(stdMeasure.bytes, fastMeasure.bytes)
 
-            // 11. Bidirectional Benchmark in BOTH Fast Companion and Standard WebDAV modes (5 MiB exercises parallel paths).
-            let fastBench = try await session.benchmark(path: "/\(runFolderName)", bytes: 5 * 1024 * 1024, meter: TransferMeter(), mode: .auto) { _ in }
-            XCTAssertTrue(fastBench.usedCompanionFast)
-            XCTAssertGreaterThan(fastBench.uploadRate, 0)
-            XCTAssertGreaterThan(fastBench.downloadRate, 0)
-            XCTAssertTrue(fastBench.diagnostics.contains("webdav-companion"))
-
-            let stdBench = try await session.benchmark(path: "/\(runFolderName)", bytes: 1 * 1024 * 1024, meter: TransferMeter(), mode: .standard) { _ in }
-            XCTAssertFalse(stdBench.usedCompanionFast)
-            XCTAssertGreaterThan(stdBench.uploadRate, 0)
-            XCTAssertGreaterThan(stdBench.downloadRate, 0)
-            XCTAssertTrue(stdBench.diagnostics.contains("webdav-standard"))
-
-            // Confirm zero leftover .NX-bench- files after both benchmarks.
-            let finalEntries = try await session.entries("/\(runFolderName)", mode: .auto)
-            XCTAssertFalse(finalEntries.contains { $0.name.hasPrefix(".NX-") })
         } catch {
             testError = error
         }

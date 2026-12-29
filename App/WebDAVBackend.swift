@@ -161,8 +161,6 @@ struct WebDAVCapabilities: Sendable, Equatable {
     var supportsUploadV2: Bool = false
     /// Build 75: screen-size picture previews (`/_nx/v1/preview`).
     var supportsPreview: Bool = false
-    /// Build 76 (NX076-04): test sessions in a folder the PC owns (`/_nx/v1/bench/*`), for the Testing screen.
-    var supportsBench: Bool = false
     /// Build 83 (section 2): PC-side file copy between folders in the same share (`/_nx/v1/copy`).
     var supportsServerCopy: Bool = false
     /// Build 83 (section 3): inline X-NX-SHA256 on < 4 MiB GETs and revision-checked stat?sha256=1.
@@ -878,20 +876,6 @@ struct CompanionCopyStatusJSON: Decodable {
     let error: String?
 }
 
-// MARK: - WebDAV Benchmark Result
-
-struct WebDAVBenchmarkResult: Sendable {
-    let bytes: Int64
-    let uploadSeconds: TimeInterval
-    let downloadSeconds: TimeInterval
-    let mode: WebDAVTransportMode
-    let usedCompanionFast: Bool
-    let diagnostics: String
-
-    var uploadRate: Double { Double(bytes) / max(uploadSeconds, 0.001) }
-    var downloadRate: Double { Double(bytes) / max(downloadSeconds, 0.001) }
-}
-
 // MARK: - WebDAV Session (Standard RFC 4918 + Automatic Fast Companion Extensions)
 
 final class WebDAVSession: @unchecked Sendable {
@@ -926,10 +910,6 @@ final class WebDAVSession: @unchecked Sendable {
     /// Build 75 (NX075-05): moves this session's transfers between the cable and Wi-Fi. Nil for a plain
     /// WebDAV server or a Companion that can't carry a transfer over to the other route.
     let router: CompanionTransportRouter?
-    /// Build 76 (NX076-04): the PC test a session made for the Testing screen serves (`X-NX-Bench`). Its
-    /// requests reach only that test's folder on the PC, never the shared folder. Nil for every other session.
-    private var benchID: String?
-    private let benchLock = NSLock()
     /// Build 83 (NX083-01): 127.0.0.1 counts as the cable, where pieces keep the plan's size. Tests turn the rule for Wi-Fi
     /// on there.
     var piecesFitLoopbackForTests = false
@@ -1171,43 +1151,10 @@ final class WebDAVSession: @unchecked Sendable {
         _ = try? await sendData(req, refreshRoot: false)
     }
 
-    /// Build 76 (NX076-04): from now on this session's requests go to the PC test `id`. Only for a session
-    /// the Testing screen made for itself; it never moves to another route.
-    func serveBench(_ id: String) {
-        benchLock.withLock { benchID = id }
-    }
-
-    var servesBench: Bool { benchLock.withLock { benchID != nil } }
-
-    /// One bounded, authenticated Testing round trip. The response must match every byte.
-    func memoryProbe(_ id: String, block: Data) async throws {
-        guard NXBench.validID(id), block.count == 262144 else { throw ExplorerError("Invalid test request.") }
-        var req = makeRequest(url: companionAPIURL("bench/\(id)/memory", queryItems: []), method: "POST")
-        req.setValue(nil, forHTTPHeaderField: "X-NX-Bench")
-        req.httpBody = block
-        let (data, reply) = try await sendData(req)
-        guard reply.statusCode == 200, data == block else { throw ExplorerError("Transport test failed. Check both versions.") }
-    }
-
-    /// Build 76 (NX076-04): a request to the PC's test endpoints (`/_nx/v1/bench/...`), which never carries
-    /// `X-NX-Bench`. Returns the status and the body.
-    func benchControl(_ method: String, _ sub: String, query: [URLQueryItem] = [],
-                      json: [String: Any]? = nil) async throws -> (Int, Data) {
-        var req = makeRequest(url: companionAPIURL(sub, queryItems: query), method: method)
-        req.setValue(nil, forHTTPHeaderField: "X-NX-Bench")
-        if let json {
-            req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try JSONSerialization.data(withJSONObject: json)
-        }
-        let (data, http) = try await sendData(req)
-        return (http.statusCode, data)
-    }
-
     private func makeRequest(url: URL, method: String, timeout: TimeInterval = 30, rootStamp: String? = nil) -> URLRequest {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.httpMethod = method
         if let root = rootStamp ?? activeRootStamp { req.setValue(root, forHTTPHeaderField: "X-NX-Root") }
-        if let bench = benchLock.withLock({ benchID }) { req.setValue(bench, forHTTPHeaderField: "X-NX-Bench") }
         if capabilities.isCompanion, !NXDiagnostics.operation.isEmpty {
             req.setValue(NXDiagnostics.operation, forHTTPHeaderField: "X-NX-Operation")
         }
@@ -1711,7 +1658,6 @@ final class WebDAVSession: @unchecked Sendable {
             caps.supportsResumableSwitch = set.contains("resumable-switch")
             caps.supportsUploadV2 = set.contains("upload-v2")
             caps.supportsPreview = set.contains("preview")
-            caps.supportsBench = set.contains("bench-v1")
             caps.supportsReport = set.contains("report-v1")
             caps.supportsServerCopy = set.contains("copy-v1")
             caps.supportsInlineSHA256 = set.contains("download-sha256")
@@ -1742,7 +1688,6 @@ final class WebDAVSession: @unchecked Sendable {
                         caps.supportsResumableSwitch = caps.supportsResumableSwitch || features.contains("resumable-switch")
                         caps.supportsUploadV2 = caps.supportsUploadV2 || features.contains("upload-v2")
                         caps.supportsPreview = caps.supportsPreview || features.contains("preview")
-                        caps.supportsBench = caps.supportsBench || features.contains("bench-v1")
                         caps.supportsReport = caps.supportsReport || features.contains("report-v1")
                         caps.supportsServerCopy = caps.supportsServerCopy || features.contains("copy-v1")
                         caps.supportsInlineSHA256 = caps.supportsInlineSHA256 || features.contains("download-sha256")
@@ -2866,15 +2811,14 @@ final class WebDAVSession: @unchecked Sendable {
         NXDiagnostics.shared.event("range_begin", total: totalSize)
         let minChunk = 1_048_576
         let maxChunk = 4_194_304
-        // Build 76 (NX076-05): the Build 75 values below, unless Advanced or a test chose others for this job.
-        let plan = NXTuning.plan(.download, defaultChunk: max(minChunk, min(capabilities.chunkSize, maxChunk)),
-                                 defaultWorkers: max(2, min(capabilities.maxStreams, 6)), maxStreams: capabilities.maxStreams)
+        let plan = NXTransferPlan(chunk: max(minChunk, min(capabilities.chunkSize, maxChunk)),
+                                  workers: max(2, min(capabilities.maxStreams, 6)))
         let streamCount = plan.workers
         let clampedChunk = plan.chunk
         let url = itemURL(forPath: path)
         NXRunFacts.shared.engine(.downloadRanges, chunk: clampedChunk, workers: streamCount)
         // Build 83 (NX083-01): over Wi-Fi the pieces fit the Wi-Fi, up to the plan's size.
-        let sizes = pieceSizes(plan, .download)
+        let sizes = pieceSizes(plan, direction: "to_iphone")
         defer { endPieces(sizes) }
 
         let fd = Darwin.open(localURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
@@ -3042,7 +2986,6 @@ final class WebDAVSession: @unchecked Sendable {
                 }
             }
 
-            plan.finished(bytes: totalSize, seconds: elapsed, trouble: resumes > 0)
             // Build 80 (R1-08): the next copy to this PC over this route starts with this one's speed.
             let endKey = self.speedKey()
             NXPieceTimeout.keep(meter, startKey: startKey, endKey: endKey)
@@ -3091,7 +3034,7 @@ final class WebDAVSession: @unchecked Sendable {
     /// Build 76 review (B76-15): reads the file on from `offset` to `size` for its hash after a broken upload,
     /// one piece at a time, each piece held in `plan`'s memory budget while it is read and hashed. Returns the
     /// new offset (`size`).
-    static func hashRest(fd: Int32, from offset: Int64, size: Int64, chunk: Int, plan: NXTunePlan,
+    static func hashRest(fd: Int32, from offset: Int64, size: Int64, chunk: Int, plan: NXTransferPlan,
                          check: () throws -> Void, update: (Data) -> Void) async throws -> Int64 {
         var offset = offset
         while offset < size {
@@ -3359,13 +3302,13 @@ final class WebDAVSession: @unchecked Sendable {
         // Build 76 (NX076-05): the Build 75 values below, unless Advanced or a test chose others for this job.
         // The PC takes a piece of any length at any offset inside the file, so 1, 2 and 4 MiB all fit.
         let serverStreams = initInfo.max_streams ?? capabilities.maxStreams
-        let plan = NXTuning.plan(.upload, defaultChunk: max(minUploadChunk, min(initInfo.chunk_size, maxUploadChunk)),
-                                 defaultWorkers: max(1, min(serverStreams, 6)), maxStreams: serverStreams)
+        let plan = NXTransferPlan(chunk: max(minUploadChunk, min(initInfo.chunk_size, maxUploadChunk)),
+                                  workers: max(1, min(serverStreams, 6)))
         let chunkSize = plan.chunk
         let maxStreams = plan.workers
         NXRunFacts.shared.engine(.uploadChunked, chunk: chunkSize, workers: maxStreams)
         // Build 83 (NX083-01): over Wi-Fi the pieces fit the Wi-Fi, up to the plan's size.
-        let sizes = pieceSizes(plan, .upload)
+        let sizes = pieceSizes(plan, direction: "to_pc")
         defer { endPieces(sizes) }
 
         let abortRemote: () async -> Void = {
@@ -3511,7 +3454,6 @@ final class WebDAVSession: @unchecked Sendable {
                                               commit: commitReq, meter: meter, rootStamp: copyStamp) else { throw TransferUncertain() }
                 NXDiagnostics.shared.event("committed", bytes: fileSize)
                 // Build 76 review (B76-15): the file arrived, but only after a lost answer: Adaptive hears of it.
-                plan.finished(bytes: fileSize, seconds: max(ProcessInfo.processInfo.systemUptime - started, 0.0001), trouble: true)
                 return
             }
             try Self.checkHTTP(commitHTTP, data: commitData)
@@ -3520,7 +3462,6 @@ final class WebDAVSession: @unchecked Sendable {
             NXDiagnostics.shared.event("committed", bytes: fileSize)
 
             let elapsed = max(ProcessInfo.processInfo.systemUptime - started, 0.0001)
-            plan.finished(bytes: fileSize, seconds: elapsed, trouble: broken != nil)
             // Build 80 (R1-08): the next copy to this PC over this route starts with this one's speed.
             let endKey = self.speedKey()
             NXPieceTimeout.keep(meter, startKey: broken == nil ? startKey : nil, endKey: endKey)
@@ -3565,7 +3506,7 @@ final class WebDAVSession: @unchecked Sendable {
     /// Sends only the pieces the Companion says it is missing, up to three rounds. The pass's own error
     /// is thrown when the Companion can't say.
     private func sendMissingPieces(uploadID: String, fd: Int32, fileSize: Int64, sizes: NXPieceSizes,
-                                   sent: SentRanges, meter: TransferMeter?, broken: Error, plan: NXTunePlan,
+                                   sent: SentRanges, meter: TransferMeter?, broken: Error, plan: NXTransferPlan,
                                    rootStamp: String? = nil) async throws {
         for _ in 0..<3 {
             try meter?.check()
@@ -3594,7 +3535,7 @@ final class WebDAVSession: @unchecked Sendable {
     /// Build 83 (NX083-01): also the range of a piece that got no answer in time. `connections` is how many pieces are under
     /// way at the same time. Build 83, part 2 (3.6): `sent` tracks bytes that already left, so only resent bytes are counted.
     private func sendPieces(_ missing: [USBByteRanges.Span], uploadID: String, fd: Int32, sizes: NXPieceSizes, connections: Int,
-                            sent: SentRanges, meter: TransferMeter?, plan: NXTunePlan, rootStamp: String? = nil) async throws {
+                            sent: SentRanges, meter: TransferMeter?, plan: NXTransferPlan, rootStamp: String? = nil) async throws {
         var cut = NXPieceSizes.Cut(size: 0, follows: false)
         func nextSize() -> Int {
             cut = cutPiece(sizes)
@@ -3640,9 +3581,9 @@ final class WebDAVSession: @unchecked Sendable {
     }
 
     /// Build 83 (NX083-01): the size of this copy's pieces, up to the plan's.
-    private func pieceSizes(_ plan: NXTunePlan, _ engine: NXTuneEngine) -> NXPieceSizes {
-        NXPieceSizes(top: plan.chunk, connections: plan.workers, fixed: plan.hasFixedSize,
-                     key: NXPieceMemory.key(peer: capabilities.peerID, direction: engine.direction))
+    private func pieceSizes(_ plan: NXTransferPlan, direction: String) -> NXPieceSizes {
+        NXPieceSizes(top: plan.chunk, connections: plan.workers, fixed: false,
+                     key: NXPieceMemory.key(peer: capabilities.peerID, direction: direction))
     }
 
     /// Build 83 (NX083-01): the size of the next piece. NX083-03: the log gets it for the first piece and after a change.
@@ -3846,68 +3787,6 @@ final class WebDAVSession: @unchecked Sendable {
 
     // MARK: Bidirectional WebDAV / Companion Speed Benchmark
 
-    func benchmark(path: String, bytes: Int64, meter: TransferMeter,
-                   mode: WebDAVTransportMode,
-                   phase: @escaping @MainActor (String) -> Void) async throws -> WebDAVBenchmarkResult {
-        #if DEBUG
-        if DebugScreens.value("speed") == "running" {
-            await phase("Uploading (Companion Fast)…")
-            try await DebugScreens.hold()
-        }
-        #endif
-        let workspace = try Files.workspace()
-        defer { try? Files.fm.removeItem(at: workspace) }
-        let source = workspace.appendingPathComponent("upload.bin")
-        let target = workspace.appendingPathComponent("download.bin")
-
-        await phase("Preparing random test data…")
-        let expected = try await Task.detached { try Transfer.benchmarkPayload(at: source, bytes: bytes, meter: meter) }.value
-        try meter.check()
-
-        let stageName = ".NX-bench-\(UUID().uuidString).bin"
-        let remotePath = child(path, stageName)
-        let useFast = mode == .auto && capabilities.isCompanion
-        let collector = WebDAVTraceCollector()
-
-        do {
-            await phase("Uploading (\(useFast ? "Companion Fast" : "Standard WebDAV"))…")
-            let upStart = ProcessInfo.processInfo.systemUptime
-            try await uploadFile(at: source, toPath: remotePath, replacing: true, meter: meter, mode: mode) {
-                collector.append("Upload", $0)
-            }
-            let upSeconds = ProcessInfo.processInfo.systemUptime - upStart
-            try meter.check()
-
-            await phase("Downloading (\(useFast ? "Companion Fast" : "Standard WebDAV"))…")
-            let dnStart = ProcessInfo.processInfo.systemUptime
-            try await downloadFile(atPath: remotePath, to: target, knownSize: bytes, meter: meter, mode: mode) {
-                collector.append("Download", $0)
-            }
-            let dnSeconds = ProcessInfo.processInfo.systemUptime - dnStart
-            try meter.check()
-
-            await phase("Verifying downloaded SHA-256…")
-            let actual = try await Task.detached { try Transfer.benchmarkDigest(at: target, meter: meter) }.value
-            guard actual == expected else {
-                throw ExplorerError("SHA-256 verification failed on WebDAV benchmark download.")
-            }
-
-            await phase("Cleaning up…")
-            try? await remove(atPath: remotePath)
-
-            return WebDAVBenchmarkResult(
-                bytes: bytes,
-                uploadSeconds: upSeconds,
-                downloadSeconds: dnSeconds,
-                mode: mode,
-                usedCompanionFast: useFast,
-                diagnostics: collector.text
-            )
-        } catch {
-            try? await remove(atPath: remotePath)
-            throw error
-        }
-    }
 }
 
 /// Build 83 (NX083-01): a piece got no answer in time and is larger than the pieces cut now. Only the copy itself sees this.
@@ -4443,215 +4322,6 @@ struct WebDAVConnectionSheet: View {
                 if !Task.isCancelled {
                     self.error = WiFiStatus.explain(error).localizedDescription
                 }
-            }
-        }
-    }
-}
-
-// MARK: - WebDAV / Companion Speed Test Sheet
-
-struct WebDAVSpeedRequest: Identifiable {
-    let id = UUID()
-    let session: WebDAVSession
-    let path: String
-}
-
-struct WebDAVSpeedSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    let request: WebDAVSpeedRequest
-    @State private var size = 32
-    @State private var mode: WebDAVTransportMode = WebDAVSettings.currentMode()
-    @State private var running = false
-    @State private var cancelling = false
-    @State private var phase = ""
-    @State private var meter = TransferMeter()
-    @State private var result: WebDAVBenchmarkResult?
-    @State private var error: String?
-    @State private var lanTask: Task<Void, Never>?
-    @State private var lanResult = ""
-    @State private var copiedReport = false
-
-    nonisolated static func formattedReport(serverName: String, folder: String, sizeMiB: Int,
-                                            capabilities: WebDAVCapabilities,
-                                            result: WebDAVBenchmarkResult?, lanResult: String,
-                                            version: String? = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) -> String {
-        var lines: [String] = []
-        let ver = (version?.isEmpty == false) ? " v\(version!)" : ""
-        lines.append("NewExplorer\(ver) WebDAV Speed Report")
-        lines.append("Server: \(serverName)\(folder) (\(sizeMiB) MiB)")
-        lines.append("Capabilities: \(capabilities.summaryText)")
-        if let result {
-            lines.append("Mode: \(result.usedCompanionFast ? "Fast Companion (parallel)" : "Standard WebDAV (1-stream)")")
-            lines.append(String(format: "iPhone → Server: %@ (%.2f s)", TransferRate.speedText(result.uploadRate), result.uploadSeconds))
-            lines.append(String(format: "Server → iPhone: %@ (%.2f s)", TransferRate.speedText(result.downloadRate), result.downloadSeconds))
-            lines.append("Integrity: SHA-256 verified, temporary file removed")
-            if !result.diagnostics.isEmpty {
-                lines.append("")
-                lines.append("Transfer details:")
-                lines.append(result.diagnostics)
-            }
-        }
-        let trimmedLan = lanResult.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedLan.isEmpty {
-            lines.append("")
-            lines.append("Raw LAN comparison:")
-            lines.append(trimmedLan)
-        }
-        return lines.joined(separator: "\n")
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("Connected server") {
-                    LabeledContent("Server", value: request.session.displayName)
-                    LabeledContent("Folder", value: request.path)
-                    LabeledContent("Protocol", value: request.session.capabilities.summaryText)
-                }
-
-                Section {
-                    Picker("Transfer mode", selection: $mode) {
-                        ForEach(WebDAVTransportMode.allCases) { m in
-                            Text(m.title).tag(m)
-                        }
-                    }.disabled(running || lanTask != nil)
-                    Picker("Test size", selection: $size) {
-                        ForEach([16, 32, 64, 128], id: \.self) { Text("\($0) MiB").tag($0) }
-                    }.disabled(running || lanTask != nil)
-                    Text("Uploads and downloads random data, verifies the SHA-256 round-trip, and removes its temporary file.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-
-                if let host = request.session.baseURL.host {
-                    Section("Raw LAN comparison") {
-                        Text("Run py -3 Scripts/lan_peer.py on the computer to compare against raw TCP throughput.").font(.footnote)
-                        if lanTask != nil {
-                            Button("Cancel LAN test") { lanTask?.cancel() }
-                        } else {
-                            Button("Test LAN connection") {
-                                lanResult = ""
-                                let testSize = size
-                                let wake = ScreenWakeLock.shared.acquire()
-                                lanTask = Task {
-                                    defer {
-                                        ScreenWakeLock.shared.release(wake)
-                                        lanTask = nil
-                                    }
-                                    do { lanResult = try await LANBenchmark.measure(host: host, mib: testSize) }
-                                    catch { lanResult = Task.isCancelled ? "Cancelled" : error.localizedDescription }
-                                }
-                            }.disabled(running || lanTask != nil)
-                        }
-                        if !lanResult.isEmpty { Text(lanResult).textSelection(.enabled) }
-                    }
-                }
-
-                if running {
-                    Section {
-                        Text(cancelling ? "Cancelling and cleaning up…" : phase)
-                        TimelineView(.periodic(from: .now, by: 0.3)) { _ in
-                            ProgressView(value: min(1, Double(meter.bytes) / Double(Int64(size) * 2 * 1024 * 1024)))
-                        }
-                        Button(role: .destructive) {
-                            cancelling = true
-                            meter.cancel()
-                        } label: { Text("Cancel test").redWord() }.disabled(cancelling)
-                    }
-                }
-
-                if let result {
-                    Section("Measured throughput · \(result.usedCompanionFast ? "Fast Companion" : "Standard WebDAV")") {
-                        metric("iPhone → Server", rate: result.uploadRate, seconds: result.uploadSeconds)
-                        metric("Server → iPhone", rate: result.downloadRate, seconds: result.downloadSeconds)
-                        Label("SHA-256 verified · temporary file removed", systemImage: "checkmark.shield")
-                            .foregroundStyle(Seaglass.green).font(.footnote)
-                    }
-                    if !result.diagnostics.isEmpty {
-                        Section("Transfer details") {
-                            Text(result.diagnostics).font(.footnote).textSelection(.enabled)
-                        }
-                    }
-                }
-
-                if result != nil || !lanResult.isEmpty {
-                    Section {
-                        Button {
-                            UIPasteboard.general.string = Self.formattedReport(
-                                serverName: request.session.displayName,
-                                folder: request.path,
-                                sizeMiB: size,
-                                capabilities: request.session.capabilities,
-                                result: result,
-                                lanResult: lanResult
-                            )
-                            copiedReport = true
-                            Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                                copiedReport = false
-                            }
-                        } label: {
-                            Label(copiedReport ? "Report copied" : "Copy report",
-                                  systemImage: copiedReport ? "checkmark" : "doc.on.doc")
-                        }
-                    }
-                }
-
-                if let error { Section { Text(error).foregroundStyle(Seaglass.red).font(.callout) } }
-
-                if !running && lanTask == nil {
-                    Section {
-                        Button("Start speed test", systemImage: "speedometer") { start() }
-                    }
-                }
-            }
-            .navigationTitle("WebDAV speed test")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }.disabled(running || lanTask != nil)
-                }
-            }
-            .interactiveDismissDisabled(running || lanTask != nil)
-        }
-    }
-
-    private func metric(_ title: String, rate: Double, seconds: Double) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.footnote).foregroundStyle(.secondary)
-            HStack {
-                Text(TransferRate.speedText(rate)).font(.headline)
-                Spacer()
-                Text(String(format: "%.2f s", seconds)).font(.footnote).foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private func start() {
-        error = nil
-        result = nil
-        cancelling = false
-        running = true
-        meter = TransferMeter()
-        let bytes = Int64(size) * 1024 * 1024
-        let chosenMode = mode
-        let wake = ScreenWakeLock.shared.acquire()
-        Task {
-            defer {
-                ScreenWakeLock.shared.release(wake)
-                running = false
-                cancelling = false
-            }
-            do {
-                result = try await request.session.benchmark(
-                    path: request.path,
-                    bytes: bytes,
-                    meter: meter,
-                    mode: chosenMode
-                ) { phase = $0 }
-            } catch is CancellationError {
-                error = "Speed test cancelled."
-            } catch {
-                self.error = error.localizedDescription
             }
         }
     }

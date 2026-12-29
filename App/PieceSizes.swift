@@ -165,3 +165,84 @@ final class NXPieceQueue: @unchecked Sendable {
         lock.withLock { missing.insert(piece, at: 0) }
     }
 }
+
+
+// MARK: - Build 83 (section 6): shared in-flight byte budget and default engine plan (moved from removed TransferTuning.swift)
+
+final class NXByteBudget: @unchecked Sendable {
+    static let defaultCap = 96 << 20
+    static let shared = NXByteBudget(cap: defaultCap)
+
+    private let lock = NSLock()
+    let cap: Int
+    private var used = 0
+    private var high = 0
+    private var waits = 0
+
+    init(cap: Int) { self.cap = cap }
+
+    func charge(_ bytes: Int) {
+        lock.withLock {
+            used += bytes
+            high = max(high, used)
+        }
+    }
+
+    /// Waits until `bytes` fits (or nothing else is held). True when it had to wait.
+    func acquire(_ bytes: Int) async throws -> Bool {
+        var waited = false
+        while true {
+            let ok: Bool = lock.withLock {
+                guard used == 0 || used + bytes <= cap else { return false }
+                used += bytes
+                high = max(high, used)
+                return true
+            }
+            if ok { return waited }
+            if !waited { lock.withLock { waits += 1 } }
+            waited = true
+            try Task.checkCancellation()
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
+    func release(_ bytes: Int) {
+        lock.withLock { used = max(0, used - bytes) }
+    }
+
+    var stats: (used: Int, high: Int, waits: Int) { lock.withLock { (used, high, waits) } }
+}
+
+/// Default per-file piece plan backed by `NXByteBudget.shared`.
+final class NXTransferPlan: @unchecked Sendable {
+    let chunk: Int
+    let workers: Int
+    private let budget: NXByteBudget
+    private let lock = NSLock()
+    private var heldNow = 0
+    private(set) var memoryPeak = 0
+
+    init(chunk: Int, workers: Int, budget: NXByteBudget = .shared) {
+        self.chunk = chunk
+        self.workers = workers
+        self.budget = budget
+    }
+
+    func hold(_ bytes: Int) async throws -> Int {
+        guard bytes > 0 else { return 0 }
+        budget.charge(bytes)
+        let peak: Int = lock.withLock {
+            heldNow += bytes
+            if heldNow > memoryPeak { memoryPeak = heldNow }
+            return memoryPeak
+        }
+        NXRunFacts.shared.memory(peak: peak)
+        return bytes
+    }
+
+    func release(_ bytes: Int) {
+        guard bytes > 0 else { return }
+        budget.release(bytes)
+        lock.withLock { heldNow = max(0, heldNow - bytes) }
+    }
+}
