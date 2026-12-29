@@ -499,7 +499,7 @@ impl CopyManager {
         let worker_job = Arc::clone(&job);
         let op = operation.to_string();
         let spawn = thread::Builder::new().name("nx-copy".into()).spawn(move || {
-            manager.run_job(worker_job, src_path, dst_path, original_dest, op, access_live);
+            manager.run_job(worker_job, src_path, src_sym, dst_path, original_dest, op, access_live);
         });
         if let Err(e) = spawn {
             job.set_terminal(CopyStatus::Failed {
@@ -554,6 +554,7 @@ impl CopyManager {
         &self,
         job: Arc<CopyJob>,
         src_path: PathBuf,
+        src_first: fs::Metadata,
         dst_path: PathBuf,
         original_dest: Option<fs::Metadata>,
         operation: String,
@@ -661,7 +662,8 @@ impl CopyManager {
             }
         };
         let src_meta = match input.metadata() {
-            Ok(m) if crate::pc_files::unchanged(&src_sym, &m) => m,
+            // `src_first` is what the start looked at: its size went to the iPhone and into the space check.
+            Ok(m) if crate::pc_files::unchanged(&src_first, &src_sym) && crate::pc_files::unchanged(&src_sym, &m) => m,
             _ => {
                 finish(CopyStatus::Failed {
                     status: 409,
@@ -1559,6 +1561,27 @@ mod tests {
             .unwrap();
         assert_eq!(snap.state, "done");
         assert_eq!(fs::read(root.join("dst.bin")).unwrap(), data);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Build 83 (review, 4): the file that was looked at is the file that is copied.
+    #[test]
+    fn b83_review_a_source_replaced_before_the_copy_begins_is_refused() {
+        let root = temp_root("early-src");
+        let src = root.join("src.bin");
+        fs::write(&src, vec![5u8; 512 * 1024]).unwrap();
+        let mgr = Arc::new(CopyManager::new(Arc::new(RwLock::new(root.clone())), Arc::new(AtomicBool::new(false))));
+        let other = src.clone();
+        mgr.set_hooks(TestHooks {
+            free_space_override: Some(Arc::new(move |_| {
+                fs::write(&other, b"x").unwrap();
+                None
+            })),
+            ..Default::default()
+        });
+        let snap = mgr.start_copy(&hex_id(35), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| true)).unwrap();
+        assert_eq!((snap.state, snap.refusal), ("failed", Some("source-changed")));
+        assert!(!root.join("dst.bin").exists());
         let _ = fs::remove_dir_all(&root);
     }
 }
