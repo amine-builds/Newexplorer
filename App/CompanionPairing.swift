@@ -62,7 +62,6 @@ enum CompanionPairing {
             pinnedCertSHA256: code.fingerprint,
             displayName: code.pcName.isEmpty ? nil : code.pcName
         )
-        let saved = SavedWebDAVServers.shared
         let record = SavedWebDAVServer(
             urlString: session.baseURLString,
             authKind: auth.kind,
@@ -71,13 +70,31 @@ enum CompanionPairing {
             pinnedCertSHA256: code.fingerprint,
             isCompanion: session.capabilities.isCompanion
         )
-        saved.rememberConnection(record, auth: auth)
+        savePaired(record, auth: auth)
+        return session
+    }
+
+    /// Build 83, part 2 (3.4): saves a QR-paired Companion and removes older Companion entries for the same
+    /// host that had no pinned certificate, while keeping entries pinned to a different certificate.
+    @MainActor
+    static func savePaired(_ record: SavedWebDAVServer, auth: WebDAVAuth,
+                           in store: SavedWebDAVServers = .shared,
+                           settings: USBSettings = .shared) {
+        guard store.rememberConnection(record, auth: auth) else { return }
+        if let host = URL(string: record.urlString)?.host?.lowercased() {
+            for old in store.all where old.id != record.id
+                && old.isCompanion
+                && (old.pinnedCertSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                && URL(string: old.urlString)?.host?.lowercased() == host {
+                if settings.wifiLinkServerID == old.id { settings.wifiLinkServerID = record.id }
+                store.forget(old)
+            }
+        }
         // Build 76 (NX076-09): adding a PC with its QR code no longer trusts it (Build 58 did). It becomes
         // the PC for the Wi-Fi link; "Trust this PC" in PC Connection asks, and someone approves it on the PC.
         if PhoneWiFiLinkTarget.eligible(record) {
-            USBSettings.shared.wifiLinkServerID = record.id
+            settings.wifiLinkServerID = record.id
         }
-        return session
     }
 }
 

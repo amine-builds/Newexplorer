@@ -334,6 +334,49 @@ final class Build58Tests: XCTestCase {
         XCTAssertNil(store.entry(forID: old.id))
     }
 
+    /// Build 83, part 2 (3.4): QR pairing replaces older Companion entries without a certificate on the same host,
+    /// while leaving entries with another certificate, non-Companion servers, and other hosts untouched.
+    @MainActor func testQRCodePairingReplacesUnencryptedCompanionEntryAtSameHost() throws {
+        let suite = "qr-replace-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let keys = MemoryKeyStore()
+        let store = SavedWebDAVServers(defaults: defaults, keys: keys)
+        let settings = USBSettings(defaults: defaults)
+
+        let fpA = String(repeating: "AA", count: 32)
+        let fpB = String(repeating: "BB", count: 32)
+        let plainSameHost = SavedWebDAVServer(urlString: "http://192.168.1.20:8088", authKind: .token, username: "",
+                                              displayName: "Old PC", pinnedCertSHA256: nil, isCompanion: true)
+        let otherCertSameHost = SavedWebDAVServer(urlString: "https://192.168.1.20:8443", authKind: .token, username: "",
+                                                  displayName: "Other PC", pinnedCertSHA256: fpB, isCompanion: true)
+        let webdavSameHost = SavedWebDAVServer(urlString: "http://192.168.1.20:8080", authKind: .basic, username: "u",
+                                               displayName: "NAS", pinnedCertSHA256: nil, isCompanion: false)
+        let plainOtherHost = SavedWebDAVServer(urlString: "http://192.168.1.99:8088", authKind: .token, username: "",
+                                               displayName: "Other Plain", pinnedCertSHA256: nil, isCompanion: true)
+        let scanned = SavedWebDAVServer(urlString: "https://192.168.1.20:8444", authKind: .token, username: "",
+                                        displayName: "My PC", pinnedCertSHA256: fpA, isCompanion: true)
+
+        XCTAssertTrue(store.remember(plainSameHost, auth: .token("old")))
+        XCTAssertTrue(store.remember(otherCertSameHost, auth: .token("other")))
+        XCTAssertTrue(store.remember(webdavSameHost, auth: .basic(username: "u", password: "p")))
+        XCTAssertTrue(store.remember(plainOtherHost, auth: .token("other-plain")))
+
+        // Key storage failure must not remove the old entry.
+        keys.failSets = true
+        CompanionPairing.savePaired(scanned, auth: .token("new"), in: store, settings: settings)
+        XCTAssertTrue(store.all.contains(plainSameHost))
+        keys.failSets = false
+
+        CompanionPairing.savePaired(scanned, auth: .token("new"), in: store, settings: settings)
+        XCTAssertFalse(store.all.contains(plainSameHost), "unencrypted Companion entry at same host must go away")
+        XCTAssertTrue(store.all.contains(scanned))
+        XCTAssertTrue(store.all.contains(otherCertSameHost), "entry with another certificate must stay")
+        XCTAssertTrue(store.all.contains(webdavSameHost), "non-Companion WebDAV server must stay")
+        XCTAssertTrue(store.all.contains(plainOtherHost), "other host must stay")
+        XCTAssertEqual(settings.wifiLinkServerID, scanned.id)
+    }
+
     func testCompanionFolderProgressAddsFilesAndLeavesFailedMeasurementsUnknown() async throws {
         let server = try FreezingCompanion(body: Data(), freezeStart: -1)
         try server.start()
