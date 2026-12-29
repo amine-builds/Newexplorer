@@ -757,4 +757,34 @@ final class Build83Tests: XCTestCase {
         XCTAssertEqual(ulSessionNames, ["existing.bin"])
         XCTAssertEqual(ulSession.activeRootStamp, "STAMP-MID-UL")
     }
+
+    // MARK: Build 83, part 2 (3.6): sent-again bytes and download completeness safety net
+
+    func testSentAgainCountsOnlyBytesThatHadLeftBefore() {
+        // Upload broke at 1.5 MiB of a 3 MiB file: [0, 1.5 MiB) had left before, [1.5 MiB, 3 MiB) had not.
+        var sent = USBByteRanges()
+        sent.add(0, Int64(1_536 * kib))
+
+        // A lost piece inside [0, 1.5 MiB) counts fully as sent again.
+        XCTAssertEqual(sent.recordSend(offset: Int64(1_024 * kib), count: 256 * kib), Int64(256 * kib))
+        // A piece straddling the 1.5 MiB boundary counts only the portion that had left before.
+        XCTAssertEqual(sent.recordSend(offset: Int64(1_408 * kib), count: 256 * kib), Int64(128 * kib))
+        // Remaining bytes leaving for the first time after the break count as 0 resent bytes.
+        XCTAssertEqual(sent.recordSend(offset: Int64(1_664 * kib), count: 512 * kib), 0)
+        XCTAssertEqual(sent.recordSend(offset: Int64(2_176 * kib), count: 896 * kib), 0)
+        // If a second break loses a piece that left in the first resume pass, now it counts as sent again.
+        XCTAssertEqual(sent.recordSend(offset: Int64(1_664 * kib), count: 512 * kib), Int64(512 * kib))
+    }
+
+    func testDownloadCompletenessSafetyNetRefusesGapsAndAcceptsFullCoverage() throws {
+        let size = Int64(4 * mib)
+        let ledger = RangeLedger()
+        ledger.insert(0, length: Int64(2 * mib))
+        ledger.insert(Int64(3 * mib), length: Int64(mib))
+        XCTAssertThrowsError(try WebDAVSession.verifyDownloadComplete(written: ledger, size: size)) { error in
+            XCTAssertEqual(error.localizedDescription, "Incomplete download. The source has been kept.")
+        }
+        ledger.insert(Int64(2 * mib), length: Int64(mib))
+        XCTAssertNoThrow(try WebDAVSession.verifyDownloadComplete(written: ledger, size: size))
+    }
 }

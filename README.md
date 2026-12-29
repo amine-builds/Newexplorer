@@ -426,7 +426,7 @@ See [file formats by platform](#supported-files-and-limits) and [why only some f
 - Check the location and selection before deleting. Some iPhone operations cannot be undone. On Windows, This PC uses the Recycle Bin for supported deletions.
 - iOS gives each app folder in On My iPhone and iCloud Drive as its own grant, so add each one once.
 - Find devices doesn't find a PC whose firewall blocks file sharing. Type its name or IP address instead.
-- When a saved PC gets a new address on the Wi-Fi, scan its QR code again. The iPhone doesn't find it there by itself.
+- When a saved PC gets a new address on the Wi-Fi, the iPhone looks for it there by itself while Share over Wi-Fi is on, using its saved certificate. If the network blocks discovery, scan its QR code again.
 - When iOS ends the app while a file from an archive or a server is open, its copy stays in the app's temporary folder until you choose **Clear temporary transfer files** in Settings.
 - Check drag and drop between panes on a physical iPhone before relying on it for large moves.
 - Undo after Delete covers deletes and renames only, not moves.

@@ -29,6 +29,28 @@ struct USBByteRanges: Equatable {
     /// Every byte of a file of `size` bytes is here.
     func isComplete(size: Int64) -> Bool { size == 0 || spans == [Span(start: 0, end: size)] }
 
+    /// Build 83, part 2: how many bytes of `[start, end)` were already recorded.
+    func overlap(_ start: Int64, _ end: Int64) -> Int64 {
+        guard end > start else { return 0 }
+        var total: Int64 = 0
+        for span in spans {
+            if span.end <= start { continue }
+            if span.start >= end { break }
+            total += min(span.end, end) - max(span.start, start)
+        }
+        return total
+    }
+
+    /// Build 83, part 2: records a piece that is about to leave and returns how many of its bytes
+    /// had already left before, so "Sent again" ignores bytes leaving for the first time after a break.
+    mutating func recordSend(offset: Int64, count: Int) -> Int64 {
+        guard count > 0 else { return 0 }
+        let end = offset + Int64(count)
+        let resent = overlap(offset, end)
+        add(offset, end)
+        return resent
+    }
+
     var json: [[Int64]] { spans.map { [$0.start, $0.end] } }
 
     /// The ranges of a file of `size` bytes still to send.

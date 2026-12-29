@@ -2493,6 +2493,7 @@ final class WebDAVSession: @unchecked Sendable {
                     throw ExplorerError("The source changed during download.")
                 }
             }
+            try Self.verifyDownloadComplete(written: written, size: totalSize)
             guard Darwin.fsync(fd) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             Darwin.close(fd)
             let elapsed = max(ProcessInfo.processInfo.systemUptime - started, 0.0001)
@@ -2508,6 +2509,13 @@ final class WebDAVSession: @unchecked Sendable {
             try? Files.fm.removeItem(at: localURL)
             if meter?.isCancelled == true { throw CancellationError() }
             throw error
+        }
+    }
+
+    /// Build 83, part 2 (3.6): safety net before fsync — a download ends only when no range is missing.
+    static func verifyDownloadComplete(written: RangeLedger, size: Int64) throws {
+        guard written.missing(size: size).isEmpty else {
+            throw ExplorerError("Incomplete download. The source has been kept.")
         }
     }
 
@@ -2895,9 +2903,10 @@ final class WebDAVSession: @unchecked Sendable {
                                 // Build 83 (NX083-01): the large piece leaves the memory. Its range is read again and sent in
                                 // pieces that fit the Wi-Fi now.
                                 body.clear()
+                                let sent = SentRanges(start: chunkOffset, end: chunkOffset + chunkBytes)
                                 try await self.sendPieces([USBByteRanges.Span(start: chunkOffset, end: chunkOffset + chunkBytes)],
                                                           uploadID: uploadID, fd: fd, sizes: sizes, connections: maxStreams,
-                                                          meter: meter, plan: plan, rootStamp: copyStamp)
+                                                          sent: sent, meter: meter, plan: plan, rootStamp: copyStamp)
                             }
                         }
                     }
@@ -2910,13 +2919,14 @@ final class WebDAVSession: @unchecked Sendable {
                 NXDiagnostics.shared.event("upload_resume", bytes: offset, total: fileSize)
             }
             if let broken {
+                let sent = SentRanges(start: 0, end: offset)
                 // Build 76 review (B76-15): the rest of the file is read for its hash inside the same budget.
                 offset = try await Self.hashRest(fd: fd, from: offset, size: fileSize, chunk: chunkSize, plan: plan,
                                                  check: { try meter?.check() }, update: { hasher.update(data: $0) })
                 // Build 75 (NX075-05): the cable or Wi-Fi to the same PC first; a plain server goes on as before.
                 _ = try await settleRoute(meter: meter, expectedStamp: copyStamp)
                 try await sendMissingPieces(uploadID: uploadID, fd: fd, fileSize: fileSize, sizes: sizes,
-                                            meter: meter, broken: broken, plan: plan, rootStamp: copyStamp)
+                                            sent: sent, meter: meter, broken: broken, plan: plan, rootStamp: copyStamp)
             }
 
             try meter?.check()
@@ -2995,7 +3005,7 @@ final class WebDAVSession: @unchecked Sendable {
     /// Sends only the pieces the Companion says it is missing, up to three rounds. The pass's own error
     /// is thrown when the Companion can't say.
     private func sendMissingPieces(uploadID: String, fd: Int32, fileSize: Int64, sizes: NXPieceSizes,
-                                   meter: TransferMeter?, broken: Error, plan: NXTunePlan,
+                                   sent: SentRanges, meter: TransferMeter?, broken: Error, plan: NXTunePlan,
                                    rootStamp: String? = nil) async throws {
         for _ in 0..<3 {
             try meter?.check()
@@ -3011,7 +3021,8 @@ final class WebDAVSession: @unchecked Sendable {
             let missing = received.missing(size: fileSize)
             if missing.isEmpty { return }
             do {
-                try await sendPieces(missing, uploadID: uploadID, fd: fd, sizes: sizes, connections: 1, meter: meter, plan: plan, rootStamp: rootStamp)
+                try await sendPieces(missing, uploadID: uploadID, fd: fd, sizes: sizes, connections: 1,
+                                     sent: sent, meter: meter, plan: plan, rootStamp: rootStamp)
             } catch {
                 guard Self.mayResume(error), try await settleRoute(meter: meter, expectedStamp: rootStamp) else { throw error }
             }
@@ -3021,9 +3032,9 @@ final class WebDAVSession: @unchecked Sendable {
     }
 
     /// Build 83 (NX083-01): also the range of a piece that got no answer in time. `connections` is how many pieces are under
-    /// way at the same time.
+    /// way at the same time. Build 83, part 2 (3.6): `sent` tracks bytes that already left, so only resent bytes are counted.
     private func sendPieces(_ missing: [USBByteRanges.Span], uploadID: String, fd: Int32, sizes: NXPieceSizes, connections: Int,
-                            meter: TransferMeter?, plan: NXTunePlan, rootStamp: String? = nil) async throws {
+                            sent: SentRanges, meter: TransferMeter?, plan: NXTunePlan, rootStamp: String? = nil) async throws {
         var cut = NXPieceSizes.Cut(size: 0, follows: false)
         func nextSize() -> Int {
             cut = cutPiece(sizes)
@@ -3039,8 +3050,9 @@ final class WebDAVSession: @unchecked Sendable {
                 let held = try await plan.hold(count)
                 defer { plan.release(held) }
                 let body = try Self.preadPOSIX(fd: fd, offset: pieceOffset, count: count)
-                // Build 76 (NX076-01): a piece the PC didn't get is sent a second time.
-                NXRunFacts.shared.retried(bytes: Int64(count))
+                // Build 76 (NX076-01), Build 83 part 2 (3.6): count only bytes that had left before.
+                let resent = sent.record(offset: pieceOffset, count: count)
+                if resent > 0 { NXRunFacts.shared.retried(bytes: resent) }
                 var attempt = 0
                 _ = try await self.runChunkWithRetry(pieceBytes: Int64(count), meter: meter,
                                                      tooLarge: { self.isTooLarge(piece, bytes: count, attempt: $0, sizes) }) {
@@ -3059,7 +3071,8 @@ final class WebDAVSession: @unchecked Sendable {
             } catch is PieceTooLarge {
                 // The pieces have become smaller again: this range too is cut anew. It is always shorter than the one before.
                 try await self.sendPieces([USBByteRanges.Span(start: pieceOffset, end: pieceOffset + Int64(count))], uploadID: uploadID,
-                                          fd: fd, sizes: sizes, connections: connections, meter: meter, plan: plan, rootStamp: rootStamp)
+                                          fd: fd, sizes: sizes, connections: connections, sent: sent,
+                                          meter: meter, plan: plan, rootStamp: rootStamp)
             }
         })
     }
@@ -3358,6 +3371,17 @@ final class RangeLedger: @unchecked Sendable {
     var count: Int { lock.withLock { starts.count } }
     /// The bytes written so far.
     var bytes: Int64 { lock.withLock { ranges.covered } }
+}
+
+/// Build 83, part 2 (3.6): tracks byte ranges already launched during an upload so resumed first-time
+/// pieces are not counted as "Sent again".
+private final class SentRanges: @unchecked Sendable {
+    private let lock = NSLock()
+    private var ranges = USBByteRanges()
+    init(start: Int64, end: Int64) { ranges.add(start, end) }
+    func record(offset: Int64, count: Int) -> Int64 {
+        lock.withLock { ranges.recordSend(offset: offset, count: count) }
+    }
 }
 
 private final class TaskBox<T>: @unchecked Sendable {
