@@ -1050,7 +1050,11 @@ final class WebDAVSession: @unchecked Sendable {
     private func companionAPIURL(_ endpoint: String, queryItems: [URLQueryItem] = []) -> URL {
         var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)!
         comps.path = "/_nx/v1/" + endpoint
-        if !queryItems.isEmpty { comps.queryItems = queryItems }
+        if !queryItems.isEmpty {
+            comps.queryItems = queryItems
+            // The PC reads a plus sign in a query as a space, and URLComponents leaves it as it is.
+            comps.percentEncodedQuery = comps.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        }
         return comps.url!
     }
 
@@ -1169,11 +1173,7 @@ final class WebDAVSession: @unchecked Sendable {
 
     func publishTransferStatus(_ query: [URLQueryItem]) async {
         guard supportsTransferStatus else { return }
-        let url = companionAPIURL("transfer/status", queryItems: query)
-        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
-        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
-        guard let encodedURL = components.url else { return }
-        let req = makeRequest(url: encodedURL, method: "POST", timeout: 2)
+        let req = makeRequest(url: companionAPIURL("transfer/status", queryItems: query), method: "POST", timeout: 2)
         _ = try? await sendData(req, refreshRoot: false)
     }
 

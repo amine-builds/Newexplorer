@@ -1460,6 +1460,9 @@ private final class FakeVerifyCompanion: @unchecked Sendable {
     var failStatWithNoAnswer = false
     var changeRevisionOnSecondHead = false
     var delayStatSeconds: TimeInterval = 0
+    /// When true, decodes '+' as ' ' in query parameters (matching Companion/src/protocol.rs:344)
+    /// and returns 404 when listing a folder that does not exist.
+    var plusAsSpaceInQuery = false
 
     private var folders: Set<String> = ["/"]
     private var files: [String: Data] = [:]
@@ -1589,8 +1592,35 @@ private final class FakeVerifyCompanion: @unchecked Sendable {
             return
         }
 
+        func queryParam(_ name: String) -> String? {
+            if !plusAsSpaceInQuery {
+                return comps?.queryItems?.first(where: { $0.name == name })?.value
+            }
+            guard let qIdx = target.firstIndex(of: "?") else { return nil }
+            let rawQuery = target[target.index(after: qIdx)...]
+            for pair in rawQuery.split(separator: "&") {
+                let kv = pair.split(separator: "=", maxSplits: 1)
+                guard let k = kv.first else { continue }
+                let rawKey = String(k).replacingOccurrences(of: "+", with: " ")
+                let key = rawKey.removingPercentEncoding ?? rawKey
+                if key == name {
+                    let v = kv.count > 1 ? String(kv[1]) : ""
+                    let rawVal = v.replacingOccurrences(of: "+", with: " ")
+                    return rawVal.removingPercentEncoding ?? rawVal
+                }
+            }
+            return nil
+        }
+
         if method == "GET" && path == "/_nx/v1/list" {
-            let qPath = WebDAVSession.normalizePath(comps?.queryItems?.first(where: { $0.name == "path" })?.value ?? "/")
+            let qPath = WebDAVSession.normalizePath(queryParam("path") ?? "/")
+            if plusAsSpaceInQuery {
+                let exists = lock.withLock { folders.contains(qPath) }
+                if !exists {
+                    send(conn, status: "404 Not Found", body: Data("Folder not found.".utf8))
+                    return
+                }
+            }
             let rows: [[String: Any]] = lock.withLock {
                 var out: [[String: Any]] = []
                 let prefix = qPath == "/" ? "/" : qPath + "/"
@@ -1614,7 +1644,7 @@ private final class FakeVerifyCompanion: @unchecked Sendable {
         }
 
         if method == "GET" && path == "/_nx/v1/stat" {
-            let qPath = WebDAVSession.normalizePath(comps?.queryItems?.first(where: { $0.name == "path" })?.value ?? "/")
+            let qPath = WebDAVSession.normalizePath(queryParam("path") ?? "/")
             let cfg: (data: Data?, changed: Bool, noAnswer: Bool, delay: TimeInterval) = lock.withLock {
                 statCount += 1
                 lastStatRoot = headers["x-nx-root"]
@@ -1806,6 +1836,53 @@ final class Build83DownloadVerifyTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: dst.appendingPathComponent("old.txt")), payload)
         XCTAssertEqual(server.statRequests, 0)
         XCTAssertEqual(server.deleteRequests, 1, "PC without sha256 keeps previous move behavior")
+    }
+
+    /// Build 83 (review repair 5): a plus sign in a folder or file name is encoded as `%2B` in Companion API queries,
+    /// so `C++` opens, copying `A+B.bin` (> 4 MiB) beside `A B.bin` verifies and stays, and moving deletes only `A+B.bin`.
+    func testPlusSignInFolderAndFileNameListsCopiesVerifiedAndMovesOnlyMatchingFile() async throws {
+        let server = try FakeVerifyCompanion(offerSHA256: true, offerInlineSHA256: true)
+        server.plusAsSpaceInQuery = true
+        let plusBytes = Data(repeating: 0x2B, count: 5 * 1024 * 1024)
+        let spaceBytes = Data(repeating: 0x20, count: 5 * 1024 * 1024)
+        server.addFile("/C++/A+B.bin", data: plusBytes)
+        server.addFile("/C++/A B.bin", data: spaceBytes)
+        defer { server.stop() }
+
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        defer { session.disconnect() }
+
+        // 1. Open folder `C++` over `/_nx/v1/list?path=/C%2B%2B`.
+        let names = try await session.entries("/C++").map(\.name).sorted()
+        XCTAssertEqual(names, ["A B.bin", "A+B.bin"])
+
+        let dstDir = FileManager.default.temporaryDirectory.appendingPathComponent("nx-b83-r5-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dstDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dstDir) }
+        let entry = Entry(id: "A+B.bin", name: "A+B.bin", isFolder: false, bytes: Int64(plusBytes.count), date: nil)
+
+        // 2. Copy `A+B.bin` (> 4 MiB) next to `A B.bin`: SHA-256 verified against `A+B.bin`, file stays.
+        let op = NXDiagnostics.newID()
+        NXRunFacts.shared.begin(op, route: "usb", peerBuild: 83)
+        let copied = try await NXDiagnostics.$operation.withValue(op) {
+            try await Transfer.run(entry, from: .webdav(session, "/C++"), to: .local(dstDir), move: false, hooks: TransferHooks())
+        }
+        let facts = NXRunFacts.shared.finish(op)
+        XCTAssertTrue(copied)
+        XCTAssertTrue(facts.verified, "A+B.bin must verify against its own SHA-256, not A B.bin's")
+        XCTAssertEqual(try Data(contentsOf: dstDir.appendingPathComponent("A+B.bin")), plusBytes)
+        XCTAssertTrue(server.hasFile("/C++/A+B.bin"))
+        XCTAssertTrue(server.hasFile("/C++/A B.bin"))
+
+        // 3. Move `A+B.bin` into a fresh local folder: only `A+B.bin` is removed on the PC; `A B.bin` stays.
+        let moveDir = FileManager.default.temporaryDirectory.appendingPathComponent("nx-b83-r5-mv-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: moveDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: moveDir) }
+        let moved = try await Transfer.run(entry, from: .webdav(session, "/C++"), to: .local(moveDir), move: true, hooks: TransferHooks())
+        XCTAssertTrue(moved)
+        XCTAssertEqual(try Data(contentsOf: moveDir.appendingPathComponent("A+B.bin")), plusBytes)
+        XCTAssertFalse(server.hasFile("/C++/A+B.bin"), "A+B.bin must be removed after a verified move")
+        XCTAssertTrue(server.hasFile("/C++/A B.bin"), "A B.bin must remain untouched on the PC")
     }
 
     func testDownloadNoAnswerKeepsCopyWithVerifiedFalseAndMoveKeepsOriginal() async throws {
