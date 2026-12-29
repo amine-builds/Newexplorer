@@ -1079,10 +1079,21 @@ final class WebDAVSession: @unchecked Sendable {
     }
 
     /// Build 83 (second review): asks NewExplorer Companion for its mark just before "Delete …?" opens. If the PC was
-    /// restarted earlier, the yes counts; if it restarts while it is asked, it doesn't. Without an answer the old mark stays.
-    func renewMark() async {
+    /// restarted earlier, the yes counts; if it restarts while it is asked, it doesn't. Without an answer the old mark stays,
+    /// also when a slow PC needs longer than `limit`: the question doesn't wait for it (third review).
+    func renewMark(within limit: TimeInterval = 3) async {
         guard capabilities.isCompanion else { return }
-        _ = try? await sendData(makeRequest(url: companionAPIURL("caps"), method: "GET", timeout: 2))
+        await withCheckedContinuation { (goOn: CheckedContinuation<Void, Never>) in
+            let once = NXOnce()
+            Task { [self] in
+                _ = try? await sendData(makeRequest(url: companionAPIURL("caps"), method: "GET", timeout: 2))
+                if once.claim() { goOn.resume() }
+            }
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(limit * 1_000_000_000))
+                if once.claim() { goOn.resume() }
+            }
+        }
     }
 
     /// This iPhone itself. A name such as "127.local" can be another computer, so of all others only the addresses 127.x.x.x count,
@@ -2297,6 +2308,10 @@ final class WebDAVSession: @unchecked Sendable {
         return 2_000_000_000
     }
 
+    /// The PC remembers a finished copy for 10 minutes. A copy it doesn't know can have ended and been forgotten when it answered
+    /// for it before, or when its start is long ago: the answer was lost and the app slept (build 83, third review).
+    static func pcCanHaveForgotten(answered: Bool, after: Duration) -> Bool { answered || after >= .seconds(300) }
+
     /// Build 83 (section 2): copies a file between two folders in the same Companion share directly on the PC.
     /// Does not update piece sizes, piece timeouts, or cable speed history.
     func serverCopyFile(from sourcePath: String, to destinationPath: String,
@@ -2322,6 +2337,7 @@ final class WebDAVSession: @unchecked Sendable {
         var copyStamp = activeRootStamp
         var reportedBytes: Int64 = 0
         var answered = false
+        let began = ContinuousClock.now
         defer {
             meter?.setVerifying(false)
             meter?.setReconnecting(false)
@@ -2335,8 +2351,9 @@ final class WebDAVSession: @unchecked Sendable {
         }
 
         func cancelRemote() async -> CompanionCopyStatusJSON? {
-            // `known`: the PC has answered for this copy. If it has forgotten it by now, it must not call it cancelled.
-            let known = answered ? [URLQueryItem(name: "known", value: "1")] : []
+            // `known`: the PC can have had this copy. If it has forgotten it by now, it must not call it cancelled.
+            let known = Self.pcCanHaveForgotten(answered: answered, after: began.duration(to: .now))
+                ? [URLQueryItem(name: "known", value: "1")] : []
             let delReq = makeRequest(url: companionAPIURL("copy/\(jobID)", queryItems: known), method: "DELETE", timeout: 3, rootStamp: copyStamp)
             // On a detached task so a cancelled transfer task still waits up to 3 s for the PC's final answer.
             return await Task.detached { [self] () -> CompanionCopyStatusJSON? in
@@ -2572,14 +2589,16 @@ final class WebDAVSession: @unchecked Sendable {
     }
 
     /// Build 83 (second review): moves a file onto another one on the same PC. The PC compares the file there with the
-    /// one the person was asked about and replaces it in the same step, so a newer one is never lost.
-    func moveReplacing(from source: String, to destination: String, expectedRevision: String) async throws {
+    /// one the person was asked about and replaces it in the same step, so a newer one is never lost. `sourceRevision` does the
+    /// same for the file that is moved (third review).
+    func moveReplacing(from source: String, to destination: String, expectedRevision: String, sourceRevision: String?) async throws {
         try await leaveDeadCable()
         let mark = activeRootStamp
         var req = makeRequest(url: itemURL(forPath: source), method: "MOVE", rootStamp: mark)
         req.setValue(itemURL(forPath: destination).absoluteString, forHTTPHeaderField: "Destination")
         req.setValue("T", forHTTPHeaderField: "Overwrite")
         req.setValue(expectedRevision, forHTTPHeaderField: "X-NX-Dest-Revision")
+        if let sourceRevision { req.setValue(sourceRevision, forHTTPHeaderField: "X-NX-Revision") }
         let reply: (Data, HTTPURLResponse)
         // Without an answer nobody knows whether the PC has moved it.
         do { reply = try await sendData(req, refreshRoot: false) } catch { throw TransferUncertain() }
@@ -2735,12 +2754,15 @@ final class WebDAVSession: @unchecked Sendable {
 
     // MARK: Streaming & Parallel Fast Downloads
 
+    /// `version`: the version of the file a move removes afterwards (build 83, third review). Another file that lies there
+    /// meanwhile is never saved in its place.
     @discardableResult
     func downloadFile(atPath path: String, to localURL: URL,
                       knownSize: Int64? = nil,
                       meter: TransferMeter? = nil,
                       mode: WebDAVTransportMode? = nil,
                       verify: Bool = false,
+                      version: String? = nil,
                       trace: (@Sendable (String) -> Void)? = nil) async throws -> Bool {
         beginActiveUse()
         defer { endActiveUse() }
@@ -2761,11 +2783,11 @@ final class WebDAVSession: @unchecked Sendable {
            let size = totalSize,
            size >= parallelThreshold {
             verified = try await downloadParallel(atPath: path, to: localURL, totalSize: size,
-                                                  meter: meter, verify: verify, trace: trace)
+                                                  meter: meter, verify: verify, only: version, trace: trace)
         } else {
             NXRunFacts.shared.engine(.downloadSingle, chunk: 0, workers: 1)
             verified = try await downloadStreaming(atPath: path, to: localURL,
-                                                   meter: meter, verify: verify, trace: trace)
+                                                   meter: meter, verify: verify, only: version, trace: trace)
         }
         // Build 83 (section 3): copies from a Companion record whether SHA-256 verification succeeded.
         NXRunFacts.shared.fileDone(checked: verified)
@@ -2874,20 +2896,28 @@ final class WebDAVSession: @unchecked Sendable {
         return nil
     }
 
+    /// `wanted` is another version than the one the PC has there now (or than the one it sent).
+    private static func isAnotherVersion(_ there: String?, than wanted: String?) -> Bool {
+        guard let wanted else { return false }
+        return there?.trimmingCharacters(in: .whitespaces).caseInsensitiveCompare(wanted) != .orderedSame
+    }
+
     private func downloadStreaming(atPath path: String, to localURL: URL,
                                    meter: TransferMeter?,
                                    verify: Bool,
+                                   only wanted: String?,
                                    trace: (@Sendable (String) -> Void)?) async throws -> Bool {
         // Build 75 review (FIX-07): a file under 4 MiB whose cable came out mid-way is asked for again on
         // Wi-Fi to the same PC, from the start, instead of failing. A GET is safe to send again.
         try await againOnNewRoute(meter: meter) {
-            try await self.downloadStreamingOnce(atPath: path, to: localURL, meter: meter, verify: verify, trace: trace)
+            try await self.downloadStreamingOnce(atPath: path, to: localURL, meter: meter, verify: verify, only: wanted, trace: trace)
         }
     }
 
     private func downloadStreamingOnce(atPath path: String, to localURL: URL,
                                        meter: TransferMeter?,
                                        verify: Bool,
+                                       only wanted: String?,
                                        trace: (@Sendable (String) -> Void)?) async throws -> Bool {
         let started = ProcessInfo.processInfo.systemUptime
         let url = itemURL(forPath: path)
@@ -2896,6 +2926,7 @@ final class WebDAVSession: @unchecked Sendable {
         if shouldVerify && capabilities.supportsInlineSHA256 {
             req.setValue("1", forHTTPHeaderField: "X-NX-Want-SHA256")
         }
+        if let wanted { req.setValue(wanted, forHTTPHeaderField: "X-NX-Revision") }
         var copyStamp = req.value(forHTTPHeaderField: "X-NX-Root")
         let taskHolder = TaskBox<URLSessionDataTask>()
         let stateHolder = TaskBox<StreamingDownloadState>()
@@ -2937,6 +2968,11 @@ final class WebDAVSession: @unchecked Sendable {
         if response.expectedContentLength >= 0 && bytesWritten != response.expectedContentLength {
             try? Files.fm.removeItem(at: localURL)
             throw ExplorerError("Incomplete download. The source has been kept.")
+        }
+        // The PC refuses another version itself. This is for one that doesn't compare it.
+        if Self.isAnotherVersion(response.value(forHTTPHeaderField: "X-NX-Revision"), than: wanted) {
+            try? Files.fm.removeItem(at: localURL)
+            throw ExplorerError("The source changed during download.", status: 412)
         }
 
         var verified = false
@@ -3032,11 +3068,13 @@ final class WebDAVSession: @unchecked Sendable {
     private func downloadParallel(atPath path: String, to localURL: URL, totalSize: Int64,
                                   meter: TransferMeter?,
                                   verify: Bool,
+                                  only wanted: String?,
                                   trace: (@Sendable (String) -> Void)?) async throws -> Bool {
         let started = ProcessInfo.processInfo.systemUptime
         let startKey = speedKey()
         // Build 75 review (FIX-07): the first HEAD also waits for Wi-Fi when the cable came out between files.
         let version = try await againOnNewRoute(meter: meter) { try await self.revision(at: path) }
+        if Self.isAnotherVersion(version, than: wanted) { throw ExplorerError("The source changed during download.", status: 412) }
         let copyStamp = activeRootStamp
         NXDiagnostics.shared.event("range_begin", total: totalSize)
         let plan = Self.defaultDownloadPlan(chunkSize: capabilities.chunkSize, maxStreams: capabilities.maxStreams)

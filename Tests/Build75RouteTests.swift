@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 @testable import Newexplorer
 
@@ -98,6 +99,9 @@ final class Build75RouteTests: XCTestCase {
             var restartOnFirstChunk = false
             private var chunksSeen = 0
             private var stepsInNewRun = 0
+            private var received: [[Int]] = []
+            /// What this PC says about a whole upload: the checksum of the file the test sends.
+            var uploadSHA256 = ""
 
             func start() throws -> UInt16 {
                 let s = Darwin.socket(AF_INET, SOCK_STREAM, 0)
@@ -149,6 +153,7 @@ final class Build75RouteTests: XCTestCase {
             /// Upload steps this PC took after it restarted in the middle of the upload. A Cancel of it doesn't count.
             func uploadStepsInNewRun() -> Int { lock.withLock { stepsInNewRun } }
             func file(_ path: String) -> Data? { lock.withLock { files[path] } }
+            func put(_ path: String, _ data: Data) { lock.withLock { files[path] = data } }
 
             private func send(_ c: Int32, _ status: String, _ headers: [String] = [], _ body: Data = Data()) {
                 var lines = ["HTTP/1.1 \(status)"] + headers
@@ -243,27 +248,31 @@ final class Build75RouteTests: XCTestCase {
                 }
                 // A PC that would take the rest of the upload: it says what it has, and a commit replaces the file.
                 if method == "GET" && path.hasSuffix("/status") {
-                    let body = Data(#"{"state":"open","expected_size":3145728,"received_ranges":[]}"#.utf8)
+                    let body = Data(#"{"state":"open","expected_size":3145728,"received_ranges":\#(lock.withLock { received })}"#.utf8)
                     send(c, "200 OK", ["Content-Type: application/json"], body)
                     return
                 }
                 if method == "POST" && path.hasSuffix("/commit") {
                     lock.withLock { files["/existing.bin"] = Data("replaced".utf8) }
-                    send(c, "200 OK", ["Content-Type: application/json"], Data(#"{"ok":true,"size":3145728}"#.utf8))
+                    send(c, "200 OK", ["Content-Type: application/json"], Data(#"{"ok":true,"size":3145728,"sha256":"\#(uploadSHA256)"}"#.utf8))
                     return
                 }
                 if method == "POST" && path == "/_nx/v1/upload/init" {
+                    lock.withLock { received = [] }
                     let body = Data(#"{"id":"0123456789abcdef0123456789abcdef","chunk_size":1048576,"max_streams":2}"#.utf8)
                     send(c, "200 OK", ["Content-Type: application/json"], body)
                     return
                 }
                 if method == "PUT" && path.hasPrefix("/_nx/v1/upload/") {
+                    let offset = URLComponents(string: "http://127.0.0.1" + target)?.queryItems?.first { $0.name == "offset" }?.value
                     let trig: Bool = lock.withLock {
                         chunksSeen += 1
-                        if restartOnFirstChunk && chunksSeen == 1 {
+                        if restartOnFirstChunk {
+                            restartOnFirstChunk = false
                             stamp = "STAMP-MID-UL"
                             return true
                         }
+                        if let at = offset.flatMap({ Int($0) }), gotBody == contentLen { received.append([at, at + contentLen]) }
                         return false
                     }
                     if trig {
@@ -326,11 +335,18 @@ final class Build75RouteTests: XCTestCase {
         XCTAssertFalse(session.activeThroughCable)
         XCTAssertEqual(cablePC.requestsWhileHung(), 0, "no request may enter a dead cable")
 
-        // 2. Same restart in the middle of an upload stops and leaves the PC's file intact.
-        livePC.restartOnFirstChunk = true
+        // 2. Same restart in the middle of an upload stops and leaves the PC's file intact. Before that: this PC takes a whole
+        //    upload, so an upload that went on after the restart would end well.
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("b83-r1-ul-\(UUID().uuidString).bin")
-        try Data(repeating: 0x42, count: 3 * 1024 * 1024).write(to: tmp)
+        let payload = Data(repeating: 0x42, count: 3 * 1024 * 1024)
+        try payload.write(to: tmp)
         defer { try? FileManager.default.removeItem(at: tmp) }
+        livePC.uploadSHA256 = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        try await session.uploadFile(at: tmp, toPath: "/existing.bin", replacing: true)
+        XCTAssertEqual(livePC.file("/existing.bin"), Data("replaced".utf8))
+        livePC.put("/existing.bin", Data("original".utf8))
+        let chunksBefore = livePC.chunksUploaded()
+        livePC.restartOnFirstChunk = true
         do {
             try await session.uploadFile(at: tmp, toPath: "/existing.bin", replacing: true)
             XCTFail("upload must stop when PC restarts mid-upload")
@@ -338,7 +354,7 @@ final class Build75RouteTests: XCTestCase {
             // The text depends on which piece notices the restart first. An upload that went on would have ended well here.
             XCTAssertFalse(error is TransferUncertain, "nothing was replaced, and the app knows it")
         }
-        XCTAssertGreaterThanOrEqual(livePC.chunksUploaded(), 1)
+        XCTAssertGreaterThan(livePC.chunksUploaded(), chunksBefore)
         XCTAssertEqual(livePC.uploadStepsInNewRun(), 0, "the started PC must get nothing of the old upload")
         XCTAssertEqual(livePC.file("/existing.bin"), Data("original".utf8), "existing file on PC must remain untouched")
     }

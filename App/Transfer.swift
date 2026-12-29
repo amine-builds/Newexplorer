@@ -928,7 +928,8 @@ enum Transfer {
             try hooks.meter.check()
             if let approvedRevision {
                 mark.mark()
-                try await session.moveReplacing(from: sameServerItem, to: finalPath, expectedRevision: approvedRevision)
+                try await session.moveReplacing(from: sameServerItem, to: finalPath, expectedRevision: approvedRevision,
+                                                sourceRevision: revision)
             } else if replacing {
                 // Build 74 review: recorded before the original moves aside, so a termination between the two
                 // MOVEs is settled later, and a backup that can't be proven the original is kept visible.
@@ -1454,8 +1455,9 @@ enum Transfer {
             }
         } else {
             guard !Files.fm.fileExists(atPath: output.path) else { throw ExplorerError("Two filenames would collide locally.") }
+            // `revision`: the version a move of this one file removes at its end.
             let verified = try await session.downloadFile(atPath: remotePath, to: output, knownSize: entry.bytes,
-                                                          meter: meter, verify: verify)
+                                                          meter: meter, verify: verify, version: revision)
             if verify && session.capabilities.isCompanion {
                 downloadChecks?.record(verified: verified)
             }

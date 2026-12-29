@@ -407,6 +407,11 @@ private final class ReplaceCompanion: @unchecked Sendable {
             drop = lock.withLock { defer { _dropFinal = nil }; return _dropFinal }
         }
         if drop == .beforeApplying { return self.drop(conn, then: then) }
+        if mode == .current, let own = r.headers["x-nx-revision"],
+           lock.withLock({ revisionLocked(r.path) })?.caseInsensitiveCompare(own) != .orderedSame {
+            return send(conn, 412, ["X-NX-Refusal: source-changed"],
+                        Data("The file changed on the PC before it was moved. Nothing was moved.".utf8), then: then)
+        }
         let outcome: (Int, [String]) = lock.withLock {
             // Older PCs don't know X-NX-Dest-Revision and never check it.
             if mode == .current, let pinned {
@@ -1180,6 +1185,16 @@ final class Build73Tests: XCTestCase {
                 }
                 XCTAssertEqual(rig.server.read("/a.txt"), Data("newer, never seen".utf8))
                 XCTAssertEqual(rig.server.read("/src/a.txt"), Data("moved".utf8))
+                // Third review: another file lies in the place of the one to move when the answer comes.
+                do {
+                    _ = try await move { rig.server.write("/src/a.txt", Data("other".utf8)) }
+                    XCTFail("the other file was moved")
+                } catch {
+                    XCTAssertEqual(error.localizedDescription, "The file changed on the PC before it was moved. Nothing was moved.")
+                }
+                XCTAssertEqual(rig.server.read("/a.txt"), Data("newer, never seen".utf8))
+                XCTAssertEqual(rig.server.read("/src/a.txt"), Data("other".utf8))
+                rig.server.write("/src/a.txt", Data("moved".utf8))
             }
             let before = rig.server.renamesAndDeletes.count
             let done = try await move {}

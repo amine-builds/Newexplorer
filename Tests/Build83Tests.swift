@@ -864,6 +864,35 @@ final class Build83Tests: XCTestCase {
         XCTAssertNil(server.publishedData(at: "/existing.bin"))
     }
 
+    /// Build 83 (third review): the PC was restarted and needs five seconds to say who it is. The question doesn't wait for it. A yes
+    /// that belongs to the old run deletes nothing.
+    @MainActor func testDeleteAsksInTimeWhenARestartedPCIsSlow() async throws {
+        let server = try RestartingCompanion()
+        let port = try server.start()
+        defer { server.stop() }
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port)", auth: .none)
+        defer { session.disconnect() }
+        let suite = "nx.b83.slow." + UUID().uuidString
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let pane = Pane(label: "B83Slow-" + UUID().uuidString, sortStore: SortStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite))))
+        pane.location = .webdav(session, "/")
+        pane.rows = try await session.entries("/")
+
+        server.restart(newStamp: "STAMP-2")
+        server.delayOptionsSeconds = 5
+        let began = ContinuousClock.now
+        let asked = try await DeleteSelection(pane.rows, in: pane).prepare(in: pane)
+        XCTAssertLessThan(began.duration(to: .now), .seconds(4.5))
+        XCTAssertEqual(asked.mark, "STAMP-1")
+        do {
+            _ = try await FileActions.perform(.delete(asked.selection.items), at: pane.location, mark: asked.mark)
+            XCTFail("a yes for the old run must not delete")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, WebDAVSession.restartStoppedDeleteMessage)
+        }
+        XCTAssertNotNil(server.publishedData(at: "/existing.bin"))
+    }
+
     /// Build 83 (second review): the cable now goes to another PC. An open folder of the first PC sends nothing into it.
     func testAFolderSendsNothingIntoACableThatGoesToAnotherPC() async throws {
         final class Cable: CompanionRouteSource, @unchecked Sendable {
@@ -1736,6 +1765,15 @@ final class Build83ServerCopyTests: XCTestCase {
         XCTAssertEqual(earlyServer.cancelDeleteRequests, 0)
     }
 
+    /// Build 83 (third review): the answer to the start was lost and the app slept for ten minutes. Then a copy the PC doesn't know can
+    /// be one that ended and was forgotten, so Cancel asks as for a known one.
+    func testACopyThePCCanHaveForgottenIsNotCalledCancelled() {
+        XCTAssertFalse(WebDAVSession.pcCanHaveForgotten(answered: false, after: .zero))
+        XCTAssertFalse(WebDAVSession.pcCanHaveForgotten(answered: false, after: .seconds(120)), "a start that never came through")
+        XCTAssertTrue(WebDAVSession.pcCanHaveForgotten(answered: true, after: .zero))
+        XCTAssertTrue(WebDAVSession.pcCanHaveForgotten(answered: false, after: .seconds(601)))
+    }
+
     /// Build 83 (review repair 10): when the PC answers everything except POST /_nx/v1/copy (closing it immediately),
     /// reconnectOrRetry must still stop after 4 retries (5 attempts total) with TransferUncertain instead of looping forever.
     func testServerCopyStartWithoutAnswerStopsAfterFourFailuresEvenWhenConnectionAnswers() async throws {
@@ -1793,6 +1831,12 @@ private final class FakeVerifyCompanion: @unchecked Sendable {
     var failStatWithNoAnswer = false
     var changeRevisionOnSecondHead = false
     var delayStatSeconds: TimeInterval = 0
+    /// Another file lies at the path while something is downloaded: for GET, for stat and for HEAD from the second one on. The list
+    /// and DELETE see the first one, so a move that doesn't look would remove the only copy of it.
+    var otherWhileDownloading: Data?
+    /// An older Companion doesn't compare the version a GET asks for.
+    var comparesVersionOfGet = true
+    private let otherRev = String(repeating: "77", count: 32)
     /// When true, decodes '+' as ' ' in query parameters (matching Companion/src/protocol.rs:344)
     /// and returns 404 when listing a folder that does not exist.
     var plusAsSpaceInQuery = false
@@ -1982,8 +2026,9 @@ private final class FakeVerifyCompanion: @unchecked Sendable {
                 statCount += 1
                 lastStatRoot = headers["x-nx-root"]
                 lastStatRev = headers["x-nx-revision"]
-                return (files[qPath], changeSourceOnStat, failStatWithNoAnswer, delayStatSeconds)
+                return (otherWhileDownloading ?? files[qPath], changeSourceOnStat, failStatWithNoAnswer, delayStatSeconds)
             }
+            let rev = lock.withLock { otherWhileDownloading == nil ? self.rev : otherRev }
             if cfg.noAnswer {
                 conn.forceCancel()
                 return
@@ -1999,10 +2044,10 @@ private final class FakeVerifyCompanion: @unchecked Sendable {
                 }
                 let sha = Self.sha256Hex(data)
                 let name = (qPath as NSString).lastPathComponent
-                let json = "{\"name\":\"\(name)\",\"path\":\"\(qPath)\",\"is_dir\":false,\"size\":\(data.count),\"mtime\":1700000000,\"sha256\":\"\(sha)\",\"revision\":\"\(self.rev)\"}"
+                let json = "{\"name\":\"\(name)\",\"path\":\"\(qPath)\",\"is_dir\":false,\"size\":\(data.count),\"mtime\":1700000000,\"sha256\":\"\(sha)\",\"revision\":\"\(rev)\"}"
                 self.send(conn, status: "200 OK", headers: [
                     "Content-Type: application/json",
-                    "X-NX-Revision: \(self.rev)",
+                    "X-NX-Revision: \(rev)",
                 ], body: Data(json.utf8))
             }
             if cfg.delay > 0 {
@@ -2016,6 +2061,7 @@ private final class FakeVerifyCompanion: @unchecked Sendable {
         if method == "HEAD" {
             let (data, revOut): (Data?, String) = lock.withLock {
                 headCount += 1
+                if let other = otherWhileDownloading, headCount >= 2 { return (other, otherRev) }
                 let r = (changeRevisionOnSecondHead && headCount >= 2) ? String(repeating: "66", count: 32) : rev
                 return (files[path], r)
             }
@@ -2032,12 +2078,16 @@ private final class FakeVerifyCompanion: @unchecked Sendable {
 
         if method == "GET" {
             let wantInline = headers["x-nx-want-sha256"] == "1"
-            let (rawData, corruptAt): (Data?, Int?) = lock.withLock {
+            let (rawData, corruptAt, rev): (Data?, Int?, String) = lock.withLock {
                 if wantInline { inlineWantCount += 1 }
-                return (files[path], corruptByteAtOffset)
+                return (otherWhileDownloading ?? files[path], corruptByteAtOffset, otherWhileDownloading == nil ? self.rev : otherRev)
             }
             guard let rawData else {
                 send(conn, status: "404 Not Found")
+                return
+            }
+            if comparesVersionOfGet, let wanted = headers["x-nx-revision"], wanted != rev {
+                send(conn, status: "412 Precondition Failed", body: Data("Source changed. No content served.".utf8))
                 return
             }
             var transmitted = rawData
@@ -2151,6 +2201,41 @@ final class Build83DownloadVerifyTests: XCTestCase {
         XCTAssertEqual(server.capturedStatRoot, "STAMP-VER-1", "stat?sha256=1 must carry copyStamp")
         XCTAssertEqual(server.capturedStatRevision, String(repeating: "55", count: 32))
         XCTAssertFalse(FileManager.default.fileExists(atPath: dst.appendingPathComponent("changing.bin").path))
+    }
+
+    /// Build 83 (third review): while a move downloads, another file lies in the place of the original, and the original is back before
+    /// the move removes it. The move must not save the other one and remove the original.
+    func testAMoveNeverRemovesAFileThatIsNotTheOneItSaved() async throws {
+        for (size, compares) in [(64_000, true), (64_000, false), (4 * 1024 * 1024 + 32_768, true)] {
+            let original = Data(repeating: 0xA1, count: size)
+            let server = try FakeVerifyCompanion(offerSHA256: true, offerInlineSHA256: true)
+            server.addFile("/a.bin", data: original)
+            server.otherWhileDownloading = Data(repeating: 0xB2, count: size)
+            server.comparesVersionOfGet = compares
+            defer { server.stop() }
+            let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+            defer { session.disconnect() }
+            let dst = try makeTempDir("other-\(size)-\(compares)")
+            defer { try? FileManager.default.removeItem(at: dst) }
+            let saved = dst.appendingPathComponent("a.bin")
+            let entry = Entry(id: "a.bin", name: "a.bin", isFolder: false, bytes: Int64(size), date: Date(timeIntervalSince1970: 1_700_000_000))
+            do {
+                _ = try await Transfer.run(entry, from: .webdav(session, "/"), to: .local(dst), move: true, hooks: TransferHooks())
+                XCTFail("\(size), \(compares): the move ended well with another file")
+            } catch {
+                XCTAssertEqual(error.localizedDescription, "The source changed during download.", "\(size), \(compares)")
+            }
+            XCTAssertEqual(server.deleteRequests, 0, "\(size), \(compares): the original was removed")
+            XCTAssertTrue(server.hasFile("/a.bin"))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: saved.path), "\(size), \(compares): the other file was saved")
+
+            // The same move without the other file.
+            server.otherWhileDownloading = nil
+            let moved = try await Transfer.run(entry, from: .webdav(session, "/"), to: .local(dst), move: true, hooks: TransferHooks())
+            XCTAssertTrue(moved)
+            XCTAssertEqual(try Data(contentsOf: saved), original)
+            XCTAssertFalse(server.hasFile("/a.bin"))
+        }
     }
 
     func testDownloadWithoutSHA256OfferedWorksAsBefore() async throws {

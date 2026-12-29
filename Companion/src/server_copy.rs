@@ -698,18 +698,23 @@ impl CopyManager {
         }
         impl Drop for StageGuard<'_> {
             fn drop(&mut self) {
-                if !self.keep_file {
-                    // Only the file this copy made: another one put in its place is not ours to delete, as in save_run.rs.
-                    let now = File::open(&self.path).ok().and_then(|f| file_identity(&f));
-                    let ours = match (&self.made, &now) {
-                        (Some(a), Some(b)) => (a.volume, a.index) == (b.volume, b.index),
-                        _ => true,
-                    };
-                    if ours {
-                        let _ = fs::remove_file(&self.path);
-                    }
-                }
-                if let Some(id) = self.note.take() {
+                // Only the file this copy made: another one put in its place is not ours to delete, as in save_run.rs. When it
+                // can't be told apart now or can't be removed, it stays, and so does its note: the next start asks about it.
+                let over = self.keep_file || match (&self.made, File::open(&self.path)) {
+                    (_, Err(e)) if e.kind() == io::ErrorKind::NotFound => true,
+                    // This drive doesn't number its files. The name was made up for this copy alone.
+                    (None, _) => fs::remove_file(&self.path).is_ok(),
+                    (Some(made), Ok(f)) => match file_identity(&f) {
+                        Some(now) if (made.volume, made.index) == (now.volume, now.index) => {
+                            drop(f);
+                            fs::remove_file(&self.path).is_ok()
+                        }
+                        Some(_) => true,
+                        None => false,
+                    },
+                    (Some(_), Err(_)) => false,
+                };
+                if let Some(id) = self.note.take().filter(|_| over) {
                     self.stages.over(&id);
                 }
             }
@@ -1566,6 +1571,52 @@ mod tests {
         assert_eq!(left.len(), 1, "{left:?}");
         assert_eq!(fs::read(&left[0]).unwrap(), b"abc");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Build 83 (third review): the file in the part's place may be deleted but not read. Nobody can tell whose it is, so it
+    /// stays, and the note stays with it.
+    #[test]
+    fn b83_review_a_part_nobody_can_read_is_left_alone_with_its_note() {
+        let (root, meta) = (temp_root("unread"), temp_root("unread-meta"));
+        fs::write(root.join("src.bin"), vec![11u8; 512 * 1024]).unwrap();
+        let other = root.join("other.bin");
+        fs::write(&other, b"abc").unwrap();
+        let mgr = Arc::new(CopyManager::with_stages(Arc::new(RwLock::new(root.clone())), Arc::new(AtomicBool::new(false)),
+                                                    Arc::new(Stages::open(Some(&meta)))));
+        let held: Arc<Mutex<Option<File>>> = Arc::new(Mutex::new(None));
+        let hold = held.clone();
+        mgr.set_hooks(TestHooks {
+            before_verify: Some(Arc::new(move |staged: &Path| {
+                fs::remove_file(staged).unwrap();
+                fs::rename(&other, staged).unwrap();
+                #[cfg(unix)]
+                fs::set_permissions(staged, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+                #[cfg(windows)]
+                {
+                    // Open here in a way that lets others delete it but not read it.
+                    use std::os::windows::fs::OpenOptionsExt;
+                    *hold.lock().unwrap() = Some(OpenOptions::new().read(true).share_mode(4).open(staged).unwrap());
+                }
+                #[cfg(not(windows))]
+                let _ = &hold;
+            })),
+            ..Default::default()
+        });
+        let snap = mgr.start_copy(&hex_id(40), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| true)).unwrap();
+        assert_eq!(snap.state, "failed");
+        assert!(!root.join("dst.bin").exists());
+        held.lock().unwrap().take();
+        let left: Vec<_> = fs::read_dir(&root).unwrap().flatten().map(|e| e.path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(COPY_PREFIX)).collect();
+        assert_eq!(left.len(), 1, "it was deleted");
+        assert!(fs::read_to_string(meta.join(crate::stages::FILE_NAME)).unwrap().contains(COPY_PREFIX), "the note is gone");
+        #[cfg(unix)]
+        fs::set_permissions(&left[0], std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read(&left[0]).unwrap(), b"abc");
+        // The next start sees that it isn't the noted file and doesn't offer it.
+        assert!(Stages::open(Some(&meta)).left().is_empty());
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&meta);
     }
 
     /// Replaces a file, while another program changes a byte of the part that was already read back. `keeps` holds its

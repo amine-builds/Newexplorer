@@ -1174,6 +1174,23 @@ fn dispatch_request(
                 )?;
                 return Ok((keep_alive, 0));
             }
+            // Build 83 (third review): a move can name the version of the file it was asked for, as DELETE does.
+            if let Some(expected) = head.header("x-nx-revision").filter(|_| head.method == "MOVE") {
+                let current = resolve_jailed_path(&config.current_root(), &head.path).ok()
+                    .and_then(|(_, p)| fs::symlink_metadata(&p).ok().map(|m| resource_stamp(&p, Some(&m))));
+                if !current.is_some_and(|now| now.eq_ignore_ascii_case(expected.trim())) {
+                    write_simple_response(
+                        writer,
+                        412,
+                        "Precondition Failed",
+                        "text/plain; charset=utf-8",
+                        b"The file changed on the PC before it was moved. Nothing was moved.",
+                        keep_alive,
+                        &[(REFUSAL_HEADER, "source-changed")],
+                    )?;
+                    return Ok((keep_alive, 0));
+                }
+            }
             let res = if head.method == "MOVE" {
                 move_item_expecting(&config.current_root(), &head.path, &dest_path, overwrite, dest_revision)
             } else {
@@ -4259,18 +4276,29 @@ mod tests {
             header_value(&hdrs, "X-NX-Revision").unwrap()
         };
         let to = format!("http://{addr}/a.txt");
-        let send = |seen: &str| {
-            let headers = [auth, ("Destination", to.as_str()), ("Overwrite", "T"), ("X-NX-Dest-Revision", seen)];
+        let send = |seen: &str, own: Option<&str>| {
+            let mut headers = vec![auth, ("Destination", to.as_str()), ("Overwrite", "T"), ("X-NX-Dest-Revision", seen)];
+            headers.extend(own.map(|v| ("X-NX-Revision", v)));
             raw_request(addr, "MOVE", "/from/a.txt", &headers, b"")
         };
         let seen = revision();
         fs::write(dir.join("a.txt"), b"newer, never seen").unwrap();
-        let (code, hdrs, _) = send(&seen);
+        let (code, hdrs, _) = send(&seen, None);
         assert_eq!(code, 412);
         assert_eq!(header_value(&hdrs, "X-NX-Refusal").as_deref(), Some("destination-changed"));
         assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"newer, never seen");
         assert_eq!(fs::read(dir.join("from/a.txt")).unwrap(), b"moved");
-        assert_eq!(send(&revision()).0, 204);
+        // Third review: while the iPhone asked, another program put another file in the place of the one to move.
+        let own = head_revision(addr, auth, "/from/a.txt");
+        fs::rename(dir.join("from/a.txt"), dir.join("from/first.txt")).unwrap();
+        fs::write(dir.join("from/a.txt"), b"another file").unwrap();
+        let (code, hdrs, _) = send(&revision(), Some(&own));
+        assert_eq!(code, 412);
+        assert_eq!(header_value(&hdrs, "X-NX-Refusal").as_deref(), Some("source-changed"));
+        assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"newer, never seen");
+        assert_eq!(fs::read(dir.join("from/a.txt")).unwrap(), b"another file");
+        fs::rename(dir.join("from/first.txt"), dir.join("from/a.txt")).unwrap();
+        assert_eq!(send(&revision(), Some(&head_revision(addr, auth, "/from/a.txt"))).0, 204);
         assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"moved");
         assert!(!dir.join("from/a.txt").exists());
         drop(shutdown);

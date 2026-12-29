@@ -817,19 +817,33 @@ pub(crate) const COPY_TOUCHED: &str = "The copy was changed by another program b
 
 /// Build 79 (NX079-06): the half-made copy at `stage` is exactly the first `len` bytes of `src`. Read only when
 /// its time isn't as it was left: a virus scanner may touch that, and Windows may set it late.
+/// Build 83 (third review): the yes is for the file that lies at `stage` afterwards, so it must be the one that was
+/// read and untouched since its first byte. If something touched it meanwhile, it's compared again, three times at most.
 pub(crate) fn begins_like(src: &Path, stage: &Path, len: u64) -> bool {
-    let (Ok(a), Ok(b)) = (File::open(src), File::open(stage)) else { return false };
-    if !b.metadata().is_ok_and(|m| m.len() == len) { return false; }
-    let (mut a, mut b) = (a.take(len), b.take(len));
     let (mut x, mut y) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
-    let mut left = len;
-    while left > 0 {
-        let n = left.min(x.len() as u64) as usize;
-        if a.read_exact(&mut x[..n]).is_err() || b.read_exact(&mut y[..n]).is_err() || x[..n] != y[..n] { return false; }
-        left -= n as u64;
+    for _ in 0..3 {
+        let (Ok(a), Ok(b)) = (File::open(src), File::open(stage)) else { return false };
+        let Ok(seen) = crate::file_id::Finished::read(stage, &b) else { return false };
+        if !b.metadata().is_ok_and(|m| m.len() == len) { return false; }
+        let (mut a, mut b) = (a.take(len), b.take(len));
+        let mut left = len;
+        while left > 0 {
+            let n = left.min(x.len() as u64) as usize;
+            if a.read_exact(&mut x[..n]).is_err() || b.read_exact(&mut y[..n]).is_err() || x[..n] != y[..n] { return false; }
+            left -= n as u64;
+            #[cfg(test)]
+            WHILE_COMPARING.with(|hook| if let Some(hook) = hook.borrow_mut().as_mut() { hook(stage, len - left) });
+        }
+        if seen.intact() { return true; }
     }
-    true
+    false
 }
+
+/// Called by a test on its own thread after each piece `begins_like` has compared.
+#[cfg(test)]
+type WhileComparing = Box<dyn FnMut(&Path, u64)>;
+#[cfg(test)]
+thread_local! { static WHILE_COMPARING: std::cell::RefCell<Option<WhileComparing>> = const { std::cell::RefCell::new(None) }; }
 
 impl<'a> Copier<'a> {
     fn err(e: io::Error, what: &Path) -> String {
@@ -2077,6 +2091,41 @@ mod tests {
         fs::write(&stage, b"").unwrap();
         assert!(begins_like(&src, &stage, 0));
         assert!(!begins_like(&src, &d.join("gone"), 0));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Build 83 (third review): while the finished part is compared, another program puts a file in its place, changes a byte
+    /// that was already read, or only touches its time.
+    #[test]
+    fn b83_review_a_part_swapped_or_edited_while_it_is_compared_is_refused() {
+        let d = tmpdir("comparing");
+        let bytes: Vec<u8> = (0..2_500_000u32).map(|i| (i % 249) as u8).collect();
+        let (src, stage, other) = (d.join("whole.bin"), d.join("part.bin"), d.join("other.bin"));
+        fs::write(&src, &bytes).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        let compare = |hook: WhileComparing| {
+            fs::write(&stage, &bytes).unwrap();
+            File::options().write(true).open(&stage).unwrap().set_modified(old).unwrap();
+            fs::write(&other, b"abc").unwrap();
+            WHILE_COMPARING.with(|h| *h.borrow_mut() = Some(hook));
+            let same = begins_like(&src, &stage, bytes.len() as u64);
+            WHILE_COMPARING.with(|h| *h.borrow_mut() = None);
+            same
+        };
+        let from = other.clone();
+        assert!(!compare(Box::new(move |stage, done| if done == 1 << 20 { fs::rename(&from, stage).unwrap() })), "swapped");
+        assert_eq!(fs::read(&stage).unwrap(), b"abc", "the other file isn't touched");
+        assert!(!compare(Box::new(|stage, done| if done == 1 << 20 {
+            let mut f = File::options().write(true).open(stage).unwrap();
+            f.seek(SeekFrom::Start(5)).unwrap();
+            f.write_all(&[250]).unwrap();
+        })), "a byte that was already read");
+        let touch = |stage: &Path, ago: u64| File::options().write(true).open(stage).unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(ago)).unwrap();
+        let mut times = 0;
+        assert!(compare(Box::new(move |stage, done| if done == 1 << 20 { times += 1; if times == 1 { touch(stage, 60) } })), "touched once");
+        let mut times = 0;
+        assert!(!compare(Box::new(move |stage, done| if done == 1 << 20 { times += 1; touch(stage, 60 * times) })), "touched every time");
         fs::remove_dir_all(&d).unwrap();
     }
 
