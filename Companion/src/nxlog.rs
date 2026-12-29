@@ -254,26 +254,6 @@ fn read_rows(file: &std::path::Path) -> Vec<String> {
     rows
 }
 
-/// Build 83 (section 5, rule 6): clears all PC diagnostic logs and incident files together.
-#[allow(dead_code)]
-pub fn clear_all() -> std::io::Result<()> {
-    clear_all_at(&path())
-}
-
-fn clear_all_at(file: &std::path::Path) -> std::io::Result<()> {
-    let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    if let Ok(mut ring) = INCIDENT_RING.lock() {
-        ring.clear();
-    }
-    for name in ["companion.old.log", "companion.log", "window.old.log", "window.log", "incidents.jsonl"] {
-        let p = file.with_file_name(name);
-        if p.exists() {
-            let _ = fs::remove_file(p);
-        }
-    }
-    Ok(())
-}
-
 /// Build 74: the same records as one JSONL text, for the iPhone's diagnostics report
 /// (`GET /_nx/v1/diagnostics`). Empty when nothing is saved yet.
 pub fn export_text() -> std::io::Result<String> {
@@ -780,7 +760,7 @@ mod tests {
     }
 
     #[test]
-    fn b83_incidents_keep_last_20_capped_at_16kb_and_clear_with_records() {
+    fn b83_incidents_keep_last_20_capped_at_16kb() {
         let dir = std::env::temp_dir().join(format!("nx-inc-test-{}", crate::crypto::generate_hex_id().unwrap()));
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("companion.log");
@@ -802,8 +782,6 @@ mod tests {
         }
         let rows = super::read_rows(&log);
         assert_eq!(rows.len(), 20);
-        super::clear_all_at(&log).unwrap();
-        assert!(!inc.exists(), "deleting diagnostic records must delete incidents too");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

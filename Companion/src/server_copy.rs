@@ -21,7 +21,9 @@ use serde_json::{json, Value};
 
 use crate::crypto::{generate_hex_id, Sha256};
 use crate::file_id::{file_identity, FileIdentity};
-use crate::fs_ops::{check_dest_revision, is_revision, publish_file, resolve_jailed_path, FsError, WITHDRAWN};
+use crate::fs_ops::{
+    check_dest_revision, free_space, is_revision, publish_file, resolve_jailed_path, valid_id, FsError, WITHDRAWN,
+};
 use crate::stages::{Stages, COPY_PREFIX};
 
 /// Feature advertised in OPTIONS and `/_nx/v1/caps`.
@@ -31,34 +33,6 @@ const COPY_RECEIPT_TTL: Duration = Duration::from_secs(600);
 const SYNC_WAIT: Duration = Duration::from_secs(1);
 const CANCEL_WAIT: Duration = Duration::from_secs(1);
 const BUF_SIZE: usize = 256 * 1024;
-
-/// A 32-character lowercase hexadecimal job id chosen by the iPhone.
-pub fn valid_id(s: &str) -> bool {
-    s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-/// Free bytes available to the caller on the drive containing `dir`, if the OS reports it.
-pub fn free_space(dir: &Path) -> Option<u64> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetDiskFreeSpaceExW(root: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
-        }
-        let w: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
-        if unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) } != 0 {
-            return Some(avail);
-        }
-        None
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = dir;
-        None
-    }
-}
 
 fn is_disk_full(err: &io::Error) -> bool {
     if err.kind() == io::ErrorKind::StorageFull {
@@ -268,6 +242,7 @@ pub struct TestHooks {
     pub free_space_override: Option<Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>>,
     pub fail_disk_full_after: Option<u64>,
     pub before_verify: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
+    pub before_publish: Option<Arc<dyn Fn() + Send + Sync>>,
     pub after_first_chunk: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
     pub simulate_crash_after_first_chunk: bool,
 }
@@ -341,14 +316,14 @@ impl CopyManager {
     }
 
     /// Stops all active jobs when the Companion shuts down so nothing is published after quit.
+    /// Sets `shutdown` rather than `job.cancel` so active copies end as failed (503) instead of
+    /// silently cancelled (only the user's own DELETE ends as "cancelled").
     pub fn cancel_all(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
         let active: Vec<Arc<CopyJob>> = {
             let map = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
             map.values().cloned().collect()
         };
-        for job in &active {
-            job.cancel.store(true, Ordering::SeqCst);
-        }
         for job in &active {
             let _ = job.wait_terminal(CANCEL_WAIT);
         }
@@ -558,15 +533,15 @@ impl CopyManager {
         let hooks = self.hooks.lock().unwrap_or_else(|p| p.into_inner()).clone();
 
         let check_live = || -> Result<(), CopyStatus> {
-            if job.cancel.load(Ordering::SeqCst) {
-                return Err(CopyStatus::Cancelled);
-            }
-            if self.shutdown.load(Ordering::Relaxed) {
+            if self.shutdown.load(Ordering::SeqCst) {
                 return Err(CopyStatus::Failed {
                     status: 503,
                     refusal: None,
                     error: "Server is shutting down.".into(),
                 });
+            }
+            if job.cancel.load(Ordering::SeqCst) {
+                return Err(CopyStatus::Cancelled);
             }
             if !access_live() {
                 return Err(CopyStatus::Failed {
@@ -585,8 +560,8 @@ impl CopyManager {
             Ok(())
         };
 
-        let finish = |status: CopyStatus| {
-            let (stage, reason) = match &status {
+        let log_end = |status: &CopyStatus| {
+            let (stage, reason) = match status {
                 CopyStatus::Done { .. } => ("pc_copy_done", "done"),
                 CopyStatus::Cancelled => ("pc_copy_cancelled", "cancelled"),
                 CopyStatus::Failed { refusal: Some("destination-changed"), .. } => ("pc_copy_failed", "destination_changed"),
@@ -595,18 +570,27 @@ impl CopyManager {
                 CopyStatus::Failed { refusal: Some("disk-full"), .. } => ("pc_copy_failed", "disk_full"),
                 CopyStatus::Failed { refusal: Some("root-changed"), .. } => ("pc_copy_failed", "root_changed"),
                 CopyStatus::Failed { status: 403, .. } => ("pc_copy_failed", "access_withdrawn"),
+                CopyStatus::Failed { status: 503, .. } => ("pc_copy_failed", "shutting_down"),
                 _ => ("pc_copy_failed", "error"),
+            };
+            let bytes = match status {
+                CopyStatus::Done { .. } => job.total,
+                _ => job.copied.load(Ordering::Relaxed),
             };
             crate::nxlog::event(
                 stage,
                 &operation,
                 json!({
-                    "bytes": job.copied.load(Ordering::Relaxed),
+                    "bytes": bytes,
                     "total": job.total,
                     "ms": started.elapsed().as_millis() as u64,
                     "reason": reason
                 }),
             );
+        };
+
+        let finish = |status: CopyStatus| {
+            log_end(&status);
             job.set_terminal(status);
         };
 
@@ -876,17 +860,19 @@ impl CopyManager {
         }
 
         // Step 4: serialize publish with cancel so DELETE never lies about a file that already got its name.
-        let publish_result: Result<(), CopyStatus> = {
+        #[cfg(test)]
+        if let Some(ref cb) = hooks.before_publish {
+            cb();
+        }
+        let final_status: CopyStatus = {
             let mut inner = job.state.lock().unwrap_or_else(|p| p.into_inner());
             if let Err(st) = check_live() {
                 drop(guard);
-                inner.status = st;
+                inner.status = st.clone();
                 inner.ended_at = Some(Instant::now());
                 job.done_cv.notify_all();
-                return;
-            }
-            // Final source check immediately before publish.
-            if !source_still_same(&src_path, &input, &src_meta, src_id) {
+                st
+            } else if !source_still_same(&src_path, &input, &src_meta, src_id) {
                 drop(guard);
                 let st = CopyStatus::Failed {
                     status: 409,
@@ -896,82 +882,63 @@ impl CopyManager {
                 inner.status = st.clone();
                 inner.ended_at = Some(Instant::now());
                 job.done_cv.notify_all();
-                drop(inner);
-                finish(st);
-                return;
-            }
-
-            let res = if let Some(ref expected_rev) = job.params.revision {
-                check_dest_revision(&dst_path, expected_rev)
-                    .and_then(|_| publish_file(&staged_path, &dst_path, true))
-            } else if let Some(ref old) = original_dest {
-                if fs::symlink_metadata(&dst_path).is_ok_and(|m| crate::pc_files::unchanged(old, &m)) {
-                    publish_file(&staged_path, &dst_path, true)
-                } else {
-                    Err(FsError::DestinationChanged("The destination changed during copy.".into()))
-                }
+                st
             } else {
-                crate::pc_files::publish_new(&staged_path, &dst_path).map_err(|e| {
-                    if e.kind() == io::ErrorKind::AlreadyExists {
-                        FsError::Conflict("Destination already exists.".into())
+                let res = if let Some(ref expected_rev) = job.params.revision {
+                    check_dest_revision(&dst_path, expected_rev)
+                        .and_then(|_| publish_file(&staged_path, &dst_path, true))
+                } else if let Some(ref old) = original_dest {
+                    if fs::symlink_metadata(&dst_path).is_ok_and(|m| crate::pc_files::unchanged(old, &m)) {
+                        publish_file(&staged_path, &dst_path, true)
                     } else {
-                        FsError::from(e)
+                        Err(FsError::DestinationChanged("The destination changed during copy.".into()))
                     }
-                })
-            };
+                } else {
+                    crate::pc_files::publish_new(&staged_path, &dst_path).map_err(|e| {
+                        if e.kind() == io::ErrorKind::AlreadyExists {
+                            FsError::Conflict("Destination already exists.".into())
+                        } else {
+                            FsError::from(e)
+                        }
+                    })
+                };
 
-            match res {
-                Ok(()) => {
-                    guard.keep_file = true;
-                    inner.status = CopyStatus::Done { sha256: src_sha.clone() };
-                    inner.ended_at = Some(Instant::now());
-                    job.done_cv.notify_all();
-                    Ok(())
-                }
-                Err(e) => {
-                    let _ = fs::remove_file(&staged_path);
-                    let err = CopyHttpError::from_fs(e);
-                    let st = CopyStatus::Failed { status: err.status, refusal: err.refusal, error: err.message };
-                    inner.status = st.clone();
-                    inner.ended_at = Some(Instant::now());
-                    job.done_cv.notify_all();
-                    Err(st)
+                match res {
+                    Ok(()) => {
+                        guard.keep_file = true;
+                        drop(guard);
+                        let st = CopyStatus::Done { sha256: src_sha.clone() };
+                        inner.status = st.clone();
+                        inner.ended_at = Some(Instant::now());
+                        job.done_cv.notify_all();
+                        st
+                    }
+                    Err(e) => {
+                        drop(guard);
+                        let err = CopyHttpError::from_fs(e);
+                        let st = CopyStatus::Failed { status: err.status, refusal: err.refusal, error: err.message };
+                        inner.status = st.clone();
+                        inner.ended_at = Some(Instant::now());
+                        job.done_cv.notify_all();
+                        st
+                    }
                 }
             }
         };
 
         drop(input);
-        drop(guard);
 
-        match publish_result {
-            Ok(()) => {
-                #[cfg(windows)]
-                if src_meta.permissions().readonly() {
-                    if let Ok(m) = fs::metadata(&dst_path) {
-                        let mut p = m.permissions();
-                        p.set_readonly(true);
-                        let _ = fs::set_permissions(&dst_path, p);
-                    }
+        if matches!(final_status, CopyStatus::Done { .. }) {
+            #[cfg(windows)]
+            if src_meta.permissions().readonly() {
+                if let Ok(m) = fs::metadata(&dst_path) {
+                    let mut p = m.permissions();
+                    p.set_readonly(true);
+                    let _ = fs::set_permissions(&dst_path, p);
                 }
-                crate::nxlog::event(
-                    "pc_copy_done",
-                    &operation,
-                    json!({ "bytes": job.total, "total": job.total, "ms": started.elapsed().as_millis() as u64, "reason": "done" }),
-                );
-            }
-            Err(st) => {
-                let reason = match &st {
-                    CopyStatus::Failed { refusal: Some("destination-changed"), .. } => "destination_changed",
-                    CopyStatus::Failed { refusal: Some("name-taken"), .. } => "conflict",
-                    _ => "error",
-                };
-                crate::nxlog::event(
-                    "pc_copy_failed",
-                    &operation,
-                    json!({ "bytes": job.copied.load(Ordering::Relaxed), "total": job.total, "ms": started.elapsed().as_millis() as u64, "reason": reason }),
-                );
             }
         }
+        log_end(&final_status);
     }
 }
 
@@ -1403,6 +1370,75 @@ mod tests {
         assert_eq!(snap.refusal, Some("checksum-mismatch"));
         assert!(!root.join("dst.bin").exists());
         assert!(no_stages_left(&root));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn b83_s32_cancel_all_fails_with_503_not_cancelled() {
+        let root = temp_root("cancel-all");
+        fs::write(root.join("src.bin"), vec![13u8; 400_000]).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mgr = Arc::new(CopyManager::new(Arc::new(RwLock::new(root.clone())), shutdown.clone()));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let mgr_shutdown = mgr.clone();
+        let killer = thread::spawn(move || {
+            let _ = rx.recv();
+            mgr_shutdown.cancel_all();
+        });
+        let shutdown_wait = shutdown.clone();
+        mgr.set_hooks(TestHooks {
+            after_first_chunk: Some(Arc::new(move |_| {
+                let _ = tx.send(());
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !shutdown_wait.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            })),
+            ..Default::default()
+        });
+        let snap = mgr
+            .start_copy(&hex_id(17), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "32323232323232323232323232323232", Arc::new(|| true))
+            .unwrap();
+        let _ = killer.join();
+        assert_eq!(snap.state, "failed", "Companion shutdown must not end as cancelled");
+        assert_eq!(snap.status, Some(503));
+        assert_eq!(snap.error.as_deref(), Some("Server is shutting down."));
+        assert!(!root.join("dst.bin").exists());
+        assert!(no_stages_left(&root));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn b83_s33_final_check_failure_under_lock_writes_end_log_record() {
+        let root = temp_root("final-lock-log");
+        fs::write(root.join("src.bin"), vec![19u8; 64_000]).unwrap();
+        let live = Arc::new(AtomicBool::new(true));
+        let mgr = Arc::new(CopyManager::new(Arc::new(RwLock::new(root.clone())), Arc::new(AtomicBool::new(false))));
+        let live_drop = live.clone();
+        mgr.set_hooks(TestHooks {
+            before_publish: Some(Arc::new(move || {
+                live_drop.store(false, Ordering::SeqCst);
+            })),
+            ..Default::default()
+        });
+        let op = "33333333333333333333333333333333";
+        let live_check = live.clone();
+        let snap = mgr
+            .start_copy(&hex_id(18), "pairing a", &root, "/src.bin", "/dst.bin", false, None, op, Arc::new(move || live_check.load(Ordering::SeqCst)))
+            .unwrap();
+        assert_eq!(snap.state, "failed");
+        assert_eq!(snap.status, Some(403));
+        assert!(!root.join("dst.bin").exists());
+        assert!(no_stages_left(&root));
+        let rows = crate::nxlog::rows().unwrap();
+        let matched = rows.iter().any(|line| {
+            serde_json::from_str::<Value>(line).ok().is_some_and(|v| {
+                v["operation"].as_str() == Some(op)
+                    && v["stage"].as_str() == Some("pc_copy_failed")
+                    && v["data"]["reason"].as_str() == Some("access_withdrawn")
+            })
+        });
+        assert!(matched, "final check failure under lock must write pc_copy_failed record");
         let _ = fs::remove_dir_all(&root);
     }
 }

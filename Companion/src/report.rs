@@ -947,16 +947,17 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
         not_causes.push("the PC's disk (the ended transfers followed Cancel)".into());
     }
 
-    if causes.is_empty() {
-        if outcome == "failed" {
-            not_known.push("the cause of the failure (not enough evidence in the records)".into());
-        } else if transport == Some("wifi") {
-            not_known.push("which half of the Wi-Fi was slow".into());
-        }
+    if causes.is_empty() && outcome == "failed" {
+        not_known.push("the cause of the failure (not enough evidence in the records)".into());
     }
-    if disk_write_ms.is_none() && (kind == Some("to_pc") || kind == Some("to_iphone")) {
+    if disk_write_ms.is_none() && kind == Some("to_pc") {
         not_known.push("the PC's disk write time (not recorded)".into());
     }
+
+    let has_problem = outcome != "done"
+        || retries_n > 0
+        || num(copy, "max_wait_ms").is_some_and(|w| w >= 10_000.0)
+        || !piece_reasons.is_empty();
 
     if !causes.is_empty() {
         out.push_str(&format!("- **Cause:** {}.\n", causes.join("; ")));
@@ -966,7 +967,7 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
     }
     if !not_known.is_empty() {
         out.push_str(&format!("- **Not known:** {}.\n", not_known.join("; ")));
-    } else if causes.is_empty() {
+    } else if causes.is_empty() && has_problem {
         out.push_str("- **Not known:** cause not known.\n");
     }
 
@@ -2040,4 +2041,52 @@ mod tests {
         assert!(!md3.contains("connection dropped"), "HTTP 507 must not say connection dropped:\n{md3}");
     }
 
+
+    /// Build 83 (part 3, small fix 3.6): a healthy copy omits "Not known: cause not known";
+    /// "which half of the Wi-Fi was slow" appears only next to slow Wi-Fi as a cause;
+    /// "the PC's disk write time (not recorded)" appears only for copies to the PC.
+    #[test]
+    fn b83_s36_good_copy_omits_not_known_wifi_half_and_to_iphone_disk() {
+        let make_phone = |lines: Vec<String>| parse_phone_body(lines.join("\n").as_bytes()).unwrap();
+        let p_row = |op: &str, stage: &str, ms: u64, seq: u64, mut extra: Value| {
+            extra["schema"] = json!(72);
+            extra["component"] = json!("iphone");
+            extra["build"] = json!("2.0.83");
+            extra["utc_ms"] = json!(ms);
+            extra["uptime_ms"] = json!(ms);
+            extra["pid"] = json!(1);
+            extra["seq"] = json!(seq);
+            extra["dropped"] = json!(0);
+            extra["operation"] = json!(op);
+            extra["stage"] = json!(stage);
+            extra.to_string()
+        };
+        let c_row = |op: &str, stage: &str, ms: u64, seq: u64, data: Value| {
+            json!({ "schema": 72, "component": "engine", "build": "2.0.83", "utc_ms": ms, "uptime_ms": ms, "pid": 2, "seq": seq, "dropped": 0, "operation": op, "stage": stage, "data": data })
+        };
+
+        // 1. Healthy fast Wi-Fi copy to PC with recorded disk write -> no "Not known" line at all.
+        let op1 = "36363636363636363636363636363631";
+        let phone1 = make_phone(vec![
+            summary().to_string(),
+            p_row(op1, "transfer_timing", 50_000, 1, json!({"kind":"to_pc","outcome":"done","transport":"wifi","bytes":100_000_000,"prep_ms":100,"xfer_ms":4_800,"final_ms":100,"total_ms":5_000,"max_wait_ms":300,"retries":0,"route_changes":0,"verified":true})),
+        ]);
+        let pc1 = vec![
+            c_row(op1, "pc_receive_end", 49_900, 1, json!({"bytes":100_000_000,"write_ms":250,"lock_wait_ms":10,"max_read_gap_ms":120})),
+        ];
+        let (md1, _) = compose(&Input { now_ms: 60_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &pc1, phone: Some(&phone1), phone_missing: None, records_file: Some("r.txt") });
+        assert!(!md1.contains("**Not known:**"), "healthy to_pc Wi-Fi copy must omit Not known:\n{md1}");
+        assert!(!md1.contains("which half of the Wi-Fi was slow"), "{md1}");
+
+        // 2. Healthy Wi-Fi copy to iPhone (PC sends, writes nothing) -> no disk write time and no Wi-Fi half.
+        let op2 = "36363636363636363636363636363632";
+        let phone2 = make_phone(vec![
+            summary().to_string(),
+            p_row(op2, "transfer_timing", 50_000, 1, json!({"kind":"to_iphone","outcome":"done","transport":"wifi","bytes":100_000_000,"prep_ms":100,"xfer_ms":4_800,"final_ms":100,"total_ms":5_000,"max_wait_ms":300,"retries":0,"route_changes":0,"verified":true})),
+        ]);
+        let (md2, _) = compose(&Input { now_ms: 60_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &[], phone: Some(&phone2), phone_missing: None, records_file: Some("r.txt") });
+        assert!(!md2.contains("**Not known:**"), "healthy to_iphone copy must omit Not known:\n{md2}");
+        assert!(!md2.contains("disk write time"), "to_iphone must never ask for PC disk write time:\n{md2}");
+        assert!(!md2.contains("which half of the Wi-Fi was slow"), "{md2}");
+    }
 }
