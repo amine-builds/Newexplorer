@@ -232,6 +232,10 @@ pub fn clear_saved_tuning(dir: &Path) {
 /// 32-hex id check and link/junction-safe removal as `bench::init` did.
 pub fn sweep_old_bench_dirs(dir: &Path) {
     let base = dir.join(OLD_BENCH_DIR_NAME);
+    // A link or a junction in its place leads to somebody's files.
+    if !fs::symlink_metadata(&base).is_ok_and(|m| m.is_dir() && !is_link(&m)) {
+        return;
+    }
     if let Ok(list) = fs::read_dir(&base) {
         for e in list.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -406,4 +410,23 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Build 83 (review, 5): an old test folder that is itself a link or a junction leads to somebody's files.
+    #[test]
+    fn b83_review_an_old_test_folder_that_is_a_link_is_left_alone() {
+        let root = std::env::temp_dir().join(format!("nx-b83-r5-{}", crate::crypto::generate_hex_id().unwrap()));
+        let mine = root.join("user-files").join("0123456789abcdef0123456789abcdef");
+        fs::create_dir_all(&mine).unwrap();
+        fs::write(mine.join("keep.txt"), b"mine").unwrap();
+        let bench = root.join("bench");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("user-files"), &bench).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&bench).arg(root.join("user-files"))
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().unwrap().success());
+        sweep_old_bench_dirs(&root);
+        assert_eq!(fs::read(mine.join("keep.txt")).unwrap(), b"mine");
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&bench);
+        let _ = fs::remove_dir_all(&root);
+    }
 }
