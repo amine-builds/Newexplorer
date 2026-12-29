@@ -531,8 +531,8 @@ impl CopyManager {
     }
 
     /// Rule 8: cancels the copy and waits up to 1 second for cleanup. If it was already published, returns `done`.
-    /// `known`: the iPhone already had an answer for this copy. If it isn't remembered any more, nobody can say how
-    /// it ended, so it's never called cancelled.
+    /// `known`: the PC can have had this copy: it answered for it before, or its start is long ago. If it isn't remembered
+    /// here, nobody can say how it ended, so it's never called cancelled. A start that still comes writes nothing all the same.
     pub fn cancel_copy(&self, id: &str, owner: &str, known: bool) -> Option<CopySnapshot> {
         if !valid_id(id) {
             return None;
@@ -540,14 +540,15 @@ impl CopyManager {
         let job = {
             let mut map = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
             Self::prune_locked(&mut map);
-            if (known || map.len() >= MAX_REMEMBERED) && !map.contains_key(id) {
+            if map.len() >= MAX_REMEMBERED && !map.contains_key(id) {
                 return None;
             }
             // A Cancel can arrive before its start is through, for example while a sleeping disk wakes up.
             // It is remembered so the start finds it and writes nothing.
             map.entry(id.to_string()).or_insert_with(|| Arc::new(CopyJob::cancelled_before_start(id, owner))).clone()
         };
-        if job.owner != owner {
+        // Only a Cancel is remembered: that says nothing about a copy that ended before it.
+        if job.owner != owner || known && job.cancelled_early() {
             return None;
         }
         job.cancel.store(true, Ordering::SeqCst);
@@ -1508,33 +1509,39 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// Build 83 (review, 7): a Cancel that reaches the PC before the start is through isn't lost.
+    /// Build 83 (review, 7): a Cancel that reaches the PC before the start is through isn't lost. Fourth review: also when the
+    /// iPhone says that the PC can have had this copy (`known`). Then the answer stays open, but the Cancel counts.
     #[test]
     fn b83_review_a_cancel_before_the_start_still_cancels() {
         let root = temp_root("early");
         fs::write(root.join("src.bin"), b"new").unwrap();
         fs::write(root.join("dst.bin"), b"old").unwrap();
-        let mgr = Arc::new(CopyManager::new(Arc::new(RwLock::new(root.clone())), Arc::new(AtomicBool::new(false))));
-        // 1. The Cancel is there first.
-        let id = hex_id(32);
-        assert_eq!(mgr.cancel_copy(&id, "pairing a", false).map(|s| s.state), Some("cancelled"));
-        let snap = mgr.start_copy(&id, "pairing a", &root, "/src.bin", "/dst.bin", true, None, "", Arc::new(|| true)).unwrap();
-        assert_eq!(snap.state, "cancelled");
-        assert!(mgr.cancel_copy(&id, "pairing b", false).is_none(), "another iPhone neither sees nor ends it");
-        // 2. The Cancel comes while the start still waits for a sleeping disk.
-        let id2 = hex_id(33);
-        let (other, name) = (mgr.clone(), id2.clone());
-        mgr.set_hooks(TestHooks {
-            free_space_override: Some(Arc::new(move |_| {
-                assert_eq!(other.cancel_copy(&name, "pairing a", false).map(|s| s.state), Some("cancelled"));
-                None
-            })),
-            ..Default::default()
-        });
-        let snap = mgr.start_copy(&id2, "pairing a", &root, "/src.bin", "/dst.bin", true, None, "", Arc::new(|| true)).unwrap();
-        assert_eq!(snap.state, "cancelled");
-        assert_eq!(fs::read(root.join("dst.bin")).unwrap(), b"old");
-        assert!(no_stages_left(&root));
+        for (n, known) in [(32, false), (42, true)] {
+            let mgr = Arc::new(CopyManager::new(Arc::new(RwLock::new(root.clone())), Arc::new(AtomicBool::new(false))));
+            let answer = (!known).then_some("cancelled");
+            // 1. The Cancel is there first. The network may bring it twice.
+            let id = hex_id(n);
+            for _ in 0..2 {
+                assert_eq!(mgr.cancel_copy(&id, "pairing a", known).map(|s| s.state), answer);
+            }
+            let snap = mgr.start_copy(&id, "pairing a", &root, "/src.bin", "/dst.bin", true, None, "", Arc::new(|| true)).unwrap();
+            assert_eq!(snap.state, "cancelled", "known: {known}");
+            assert!(mgr.cancel_copy(&id, "pairing b", known).is_none(), "another iPhone neither sees nor ends it");
+            // 2. The Cancel comes while the start still waits for a sleeping disk.
+            let id2 = hex_id(n + 1);
+            let (other, name) = (mgr.clone(), id2.clone());
+            mgr.set_hooks(TestHooks {
+                free_space_override: Some(Arc::new(move |_| {
+                    assert_eq!(other.cancel_copy(&name, "pairing a", known).map(|s| s.state), answer);
+                    None
+                })),
+                ..Default::default()
+            });
+            let snap = mgr.start_copy(&id2, "pairing a", &root, "/src.bin", "/dst.bin", true, None, "", Arc::new(|| true)).unwrap();
+            assert_eq!(snap.state, "cancelled", "known: {known}");
+            assert_eq!(fs::read(root.join("dst.bin")).unwrap(), b"old");
+            assert!(no_stages_left(&root));
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1676,7 +1683,10 @@ mod tests {
         assert_eq!(snap.state, "done");
         assert_eq!(mgr.cancel_copy(&hex_id(38), "pairing a", true).unwrap().state, "done", "still remembered");
         mgr.jobs.lock().unwrap().clear();
-        assert!(mgr.cancel_copy(&hex_id(38), "pairing a", true).is_none());
+        // The same Cancel again: the note that the first one left says nothing about that copy.
+        for _ in 0..2 {
+            assert!(mgr.cancel_copy(&hex_id(38), "pairing a", true).is_none());
+        }
         assert_eq!(fs::read(root.join("dst.bin")).unwrap(), b"new");
         assert_eq!(mgr.cancel_copy(&hex_id(39), "pairing a", false).unwrap().state, "cancelled");
         let _ = fs::remove_dir_all(&root);

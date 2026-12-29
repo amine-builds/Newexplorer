@@ -1684,7 +1684,7 @@ fn handle_fast_api(
                 None => write_simple_response(writer, 404, "Not Found", "text/plain; charset=utf-8",
                                               b"No such copy here.", keep_alive, &[])?,
             },
-            // `known=1`: the iPhone already had an answer for this copy.
+            // `known=1`: this PC can have had the copy before.
             "DELETE" => match copies.cancel_copy(id, &owner, head.query.contains_key("known")) {
                 Some(snap) => {
                     let json = snap.to_json().to_string();
