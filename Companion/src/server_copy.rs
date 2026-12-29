@@ -1183,19 +1183,28 @@ mod tests {
         let mgr = Arc::new(CopyManager::new(Arc::new(RwLock::new(root.clone())), Arc::new(AtomicBool::new(false))));
 
         let (hit_tx, hit_rx) = mpsc::channel();
-        let (go_tx, go_rx) = mpsc::channel();
-        let go_rx = Arc::new(Mutex::new(go_rx));
+        let id = hex_id(9);
+        let (seen, seen_id) = (Arc::downgrade(&mgr), id.clone());
         mgr.set_hooks(TestHooks {
             after_first_chunk: Some(Arc::new(move |_| {
                 let _ = hit_tx.send(());
-                let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                // Wait until Cancel has arrived rather than resuming before cancel_copy runs.
+                let until = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < until {
+                    let arrived = seen.upgrade().is_some_and(|m| {
+                        m.jobs.lock().unwrap().get(&seen_id).is_some_and(|j| j.cancel.load(Ordering::SeqCst))
+                    });
+                    if arrived {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
             })),
             ..Default::default()
         });
 
         let mgr_start = mgr.clone();
         let root_start = root.clone();
-        let id = hex_id(9);
         let id_start = id.clone();
         let starter = thread::spawn(move || {
             mgr_start.start_copy(&id_start, "pairing a", &root_start, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| true))
@@ -1203,7 +1212,6 @@ mod tests {
 
         hit_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         let t0 = Instant::now();
-        let _ = go_tx.send(());
         let cancelled = mgr.cancel_copy(&id, "pairing a").unwrap();
         assert!(t0.elapsed() < Duration::from_secs(1), "cancel must finish within 1 s");
         assert_eq!(cancelled.state, "cancelled");
