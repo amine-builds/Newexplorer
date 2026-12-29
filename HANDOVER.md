@@ -1,10 +1,10 @@
 # NewExplorer engineering handover
 
-Updated 28 December 2026. Read [project rules](AGENTS.md) and [verification steps](CONTRIBUTING.md) before editing. See [version history](CHANGELOG.md) for user-visible changes.
+Updated 29 December 2026. Read [project rules](AGENTS.md) and [verification steps](CONTRIBUTING.md) before editing. See [version history](CHANGELOG.md) for user-visible changes.
 
 ## Build 83, local development
 
-Branch `dev/build83`, on top of Build 82, part B (`fc7a6a3`). Part 1 is about copies in pieces between the iPhone and a Companion over slow Wi-Fi. The Companion's code is unchanged.
+Branch `dev/build83`, on top of Build 82, part B (`fc7a6a3`). Part 1 is about copies in pieces between the iPhone and a Companion over slow Wi-Fi (Companion code unchanged). Part 2 updates both apps with eight follow-up repairs on top of `c06aa9a`.
 
 **Problem.** Over Wi-Fi of about 0.5 MB/s the bar stood still for up to half a minute, jumped by 8 MB and said "Waiting for data…" in between. Some pieces were given up after 12 seconds and sent again.
 
@@ -35,6 +35,32 @@ At these steady speeds no piece was given up. The size of before, 4 MiB, reached
 Not tested: anything on an iPhone, on the simulator or over real Wi-Fi, the speed over the cable, moving between the cable and Wi-Fi during a copy, the longer words in a narrow bar and in the Live Activity. The app and its tests were compiled for iOS, but the tests were not run there, also not the two that go through the real copy functions (`testUploadPiecesGrowOnAQuickLinkAndShrinkOnASlowOne`, `testOverWiFiAFrozenPieceComesAgainInSmallPieces`).
 
 Check first on devices: a video of about 100 MB over slow Wi-Fi in both directions and once over the cable. The bar should move within 3 s and then at least every 3 s, no piece should be given up on a steady link, and the cable should be as fast as with Build 82.
+
+### Part 2
+
+**Problem.** Eight regressions and rough edges found after Build 82B and Build 83, part 1: (1) automatic USB Cable Mode could stop itself and sever an active USB copy when the iPhone locked during trust sync or when a PC paused/ended trust; (2) one unreadable nested folder, a file disappearing mid-walk, or >50,000 folders broke **Info** on a Companion folder; (3) restarting the PC left an open iPhone session answering "Shared folder changed. Reconnect to the PC." to every action even when the shared folder was unchanged; (4) two panes restoring the same moved PC concurrently could fail in the second pane once the first pane replaced the saved entry; (5) Windows Wi-Fi discovery silently rejected PC names with non-ASCII letters/digits without logging; (6) scanning a PC's QR code left older unencrypted HTTP Companion entries for the same host behind; (7) slow Wi-Fi piece answers stepped down one size at a time instead of dropping straight to 128 KiB; (8) "Sent again" counted bytes leaving for the first time after a break, parallel downloads did not recheck `written.missing(size:)` before `fsync`, and `README.md` still said the iPhone does not find a PC at a new address by itself.
+
+**Cause.** (1) `reconcileUSB` stopped automatically whenever `shouldStartUSB` returned false, without checking `connectedPeer`, `pcCopying`, `inBackground`, or separating locked-Keychain absence from disallowed trust; (2) `measure_directory` aborted on nested errors and >50,000 folders without reporting completeness separately; (3) `WebDAVSession` kept an immutable `X-NX-Root` process stamp even though `X-NX-Root-Id` stays stable across restarts; (4) `PCRefinder.reconnect` and `Pane.restore` looked up only the original `SavedWebDAVServer` instance/ID; (5) `discovery::names` allowed only ASCII alphanumerics and `discovery::start` returned silently on `None`; (6) `CompanionPairing.pair` relied solely on certificate-matching cleanup in `rememberConnection`; (7) `NXPieceSizes.answered` called `move(to: at - 1)` on slow answers; (8) `sendPieces` called `NXRunFacts.shared.retried` unconditionally on every missing piece after a break.
+
+| Fix | Where | What to know before changing it |
+| --- | --- | --- |
+| Automatic USB safety | `App/USBBridge.swift` (`shouldStopAutomaticUSB`, `reconcileUSB`, `reconcileAutomaticStop`) | Stops automatically only when started automatically with `automaticUSB` on, `connectedPeer == nil`, `!pcCopying`, `!inBackground`, and no saved PC has `allowsRoute`. Locked Keychain (`key == nil`) prevents auto-start only, never auto-stop. Deferred stop rechecks when `connectedPeer` clears, `pcCopying` ends, or the app returns to foreground. Manual Stop and the switch work as before. |
+| Partial folder measurement | `Companion/src/fs_ops.rs` (`DirMeasure`, `measure_directory`), `Companion/src/server.rs`, `App/Files.swift`, `App/WebDAVBackend.swift`, `App/Transfer.swift` | `/_nx/v1/measure` returns `"complete": true/false` while counting readable items up to 50,000 folders (unreadable target root stays an error). Info displays counts as in 2.0.81; `Transfer.plannedBytes` requires `size.complete` (omitted `complete` from older Companions defaults to `true`). |
+| PC restart recovery | `App/WebDAVBackend.swift` (`activeRootStamp`, `refreshedRootStamp`, `refreshRootStamp`, `sameServer`), `App/CompanionRouter.swift` | On `root-changed`, probes the same address with the same certificate and credentials once (coalescing concurrent requests). Accepts the new `X-NX-Root` only for the same Companion PC and same `rootID`; different folder, different PC, or missing `rootID` keeps the refusal message. Running copies pin their starting stamp and pass `refreshRoot: false` on chunks/ranges/commit/MOVE/verification so mid-copy restarts stop safely with no replacement and no partial file under the real name. `sameServer` compares `rootID` + `peerID` when present; `CompanionRouteFacts` reads `activeRootStamp` (or the copy's pinned stamp). |
+| Two panes on moved PC | `App/CompanionTrust.swift` (`PCRefinder.currentEntry`, `reconnect`), `App/WebDAVBackend.swift` (`SavedWebDAVServers.entry(forID:)`), `App/Browser.swift` | Follows a moved Companion entry with the same certificate and base path when another pane already updated the address, while preserving forget/revoke checks. |
+| Unicode PC names in discovery | `Companion/src/discovery.rs` (`names`, `resolve_names_or_log`, `start`) | Allows any Unicode letter/digit (`is_alphanumeric`), `-`, and `_` up to 63 UTF-8 bytes; refuses dots, slashes, spaces, and control characters; logs one privacy-safe line without the PC name when skipped. |
+| QR pairing cleanup | `App/CompanionPairing.swift` (`savePaired`) | After saving succeeds, forgets older Companion entries on the same host that have no pinned certificate; entries pinned to another certificate stay untouched. |
+| Fast drop on slow Wi-Fi | `App/PieceSizes.swift` (`answered`), `Tests/Build83Tests.swift` | Slow answers (> 2.5 s) call `move(to: 0)` straight to 128 KiB. |
+| Retry bytes, download net, README | `App/USBResumableUploads.swift` (`overlap`, `recordSend`), `App/WebDAVBackend.swift` (`SentRanges`, `verifyDownloadComplete`), `README.md` | `sendPieces` counts only bytes overlapping ranges that already left before; `downloadParallel` checks `written.missing(size:).isEmpty` before `fsync`; `README.md` notes automatic Wi-Fi rediscovery. |
+
+**Open points (not changed in part 2).**
+
+- Windows DNS-SD registration (`Companion/src/discovery.rs`) registers once when Share over Wi-Fi is enabled without re-registering on Windows network/IP changes, and frees Windows' returned `DNS_SERVICE_INSTANCE` copy on completion instead of keeping a collision-renamed instance for deregistration.
+- `WebDAVDiscovery.start()` (`App/WebDAVBackend.swift`) deduplicates unordered `NWBrowser.Result` items by `name.lowercased()`, so two services advertising `_newexplorer._tcp` with the same name on a LAN (or one PC on two interfaces) can hide one endpoint from **PCs on this Wi-Fi** and `PCRefinder`. Credentials and saved entries stay protected by TLS certificate pinning.
+
+**Tested (laptop, before device tests).** `check.sh` passed after every commit (iOS Release + Debug Swift compile across 169 files, C++ syntax check, RustSMB tests, Companion web tests, Companion Linux Rust tests, and Companion Windows Rust tests including the new `fs_ops` and `discovery` tests). Pure-Swift unit logic for repairs 2.1, 2.2, 3.1, 3.2, 3.4, 3.5, and 3.6 was also executed red-then-green on Linux Swift.
+
+**Not tested yet.** Live iPhone execution of the new `XCTest` cases (`NX Tests`), real iOS locked-screen Keychain behavior, real PC restart recovery and mid-copy restarts over Wi-Fi/USB, two-pane restore after an IP change on a real network, live Windows DNS-SD with non-ASCII hostnames, narrow/Dynamic Island/Live Activity layouts, and GitHub CI / older iOS simulator runs.
 
 ## Build 82, local development
 

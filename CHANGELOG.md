@@ -8,11 +8,15 @@ The published version is [2.0.81](https://github.com/amine-builds/Newexplorer/re
 
 ### 2.0.83 (build 83)
 
-Development build. Paired device testing is pending. In the Windows Companion only the version number has changed.
+Development build. Paired device testing is pending. Both the iPhone app and the Windows Companion have changes.
 
-- Copies between the iPhone and a PC over slow Wi-Fi move steadily. The app sends small pieces first and larger ones only when the Wi-Fi is fast enough. A piece that gets no answer is sent again in small pieces. Copies over the cable, SMB and SFTP work as before.
+- Copies between the iPhone and a PC over slow Wi-Fi move steadily. The app sends small pieces first and larger ones only when the Wi-Fi is fast enough. A slow answer or a piece without an answer drops straight back to 128 KiB pieces, and **Sent again** counts only bytes that had already left before. Copies over the cable, SMB and SFTP work as before.
 - The transfer bar shows the speed of the last 8 seconds, also between two pieces. **Waiting for data…** comes only after 5 seconds without new data, and **Preparing…** ends when the first piece leaves.
 - The transfer bar names what a copy runs through: **Wi-Fi · Companion**, **USB · Companion**, **SMB**, **SFTP** or **WebDAV**.
+- Automatic USB Cable Mode never stops while a copy is running, a PC is connected over the cable, the app is in the background, or the iPhone is locked; it stops by itself only once idle in the foreground with no allowed PC left.
+- **Info** on a Companion folder still shows size and item counts when a nested folder can't be read or exceeds the folder limit, while the folder-copy progress bar hides its percentage for incomplete counts.
+- An open PC session recovers automatically after the PC restarts with the same shared folder instead of asking you to reconnect. A different shared folder or PC is still refused, and a copy already under way stops safely without replacing files.
+- Both panes find a saved PC at its new Wi-Fi address when reopening together, scanning a PC's QR code replaces older unencrypted entries for that host while keeping entries with another certificate, and Windows Wi-Fi discovery accepts non-ASCII letters and digits in PC names.
 
 ### 2.0.82 (build 82)
 
