@@ -5,6 +5,29 @@ import XCTest
 final class Build76TuningTests: XCTestCase {
     private let mib = 1 << 20
 
+    /// Build 83 (review repair 11c): default piece sizes and connection counts stay clamped to the Build 75 bounds.
+    func testDefaultsAreTheBuild75Formulas() {
+        let dl1 = WebDAVSession.defaultDownloadPlan(chunkSize: 8 * mib, maxStreams: 4)
+        XCTAssertEqual(dl1.chunk, 4 * mib)
+        XCTAssertEqual(dl1.workers, 4)
+
+        let dl2 = WebDAVSession.defaultDownloadPlan(chunkSize: 512 * 1024, maxStreams: 1)
+        XCTAssertEqual(dl2.chunk, mib)
+        XCTAssertEqual(dl2.workers, 2)
+
+        let dl3 = WebDAVSession.defaultDownloadPlan(chunkSize: 4 * mib, maxStreams: 16)
+        XCTAssertEqual(dl3.chunk, 4 * mib)
+        XCTAssertEqual(dl3.workers, 6)
+
+        let ul1 = WebDAVSession.defaultUploadPlan(chunkSize: 256 * 1024, maxStreams: 1)
+        XCTAssertEqual(ul1.chunk, 512 * 1024)
+        XCTAssertEqual(ul1.workers, 1)
+
+        let ul2 = WebDAVSession.defaultUploadPlan(chunkSize: 16 * mib, maxStreams: 4)
+        XCTAssertEqual(ul2.chunk, 8 * mib)
+        XCTAssertEqual(ul2.workers, 4)
+    }
+
     func testReadingTheRestForTheHashAfterABreakIsHeldInTheBudget() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("nx-b7615-\(UUID().uuidString).bin")
         try Data(repeating: 7, count: 3 * mib + 5).write(to: url)

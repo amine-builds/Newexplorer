@@ -2985,6 +2985,20 @@ final class WebDAVSession: @unchecked Sendable {
         }
     }
 
+    /// Build 83 (review repair 11c): default piece size and connection count for PC -> iPhone downloads
+    /// (1 MiB to 4 MiB pieces, 2 to 6 connections).
+    static func defaultDownloadPlan(chunkSize: Int, maxStreams: Int) -> NXTransferPlan {
+        NXTransferPlan(chunk: max(1_048_576, min(chunkSize, 4_194_304)),
+                       workers: max(2, min(maxStreams, 6)))
+    }
+
+    /// Build 83 (review repair 11c): default piece size and connection count for iPhone -> PC uploads
+    /// (512 KiB to 8 MiB pieces, 1 to 6 connections).
+    static func defaultUploadPlan(chunkSize: Int, maxStreams: Int) -> NXTransferPlan {
+        NXTransferPlan(chunk: max(524_288, min(chunkSize, 8_388_608)),
+                       workers: max(1, min(maxStreams, 6)))
+    }
+
     private func downloadParallel(atPath path: String, to localURL: URL, totalSize: Int64,
                                   meter: TransferMeter?,
                                   verify: Bool,
@@ -2995,10 +3009,7 @@ final class WebDAVSession: @unchecked Sendable {
         let version = try await againOnNewRoute(meter: meter) { try await self.revision(at: path) }
         let copyStamp = activeRootStamp
         NXDiagnostics.shared.event("range_begin", total: totalSize)
-        let minChunk = 1_048_576
-        let maxChunk = 4_194_304
-        let plan = NXTransferPlan(chunk: max(minChunk, min(capabilities.chunkSize, maxChunk)),
-                                  workers: max(2, min(capabilities.maxStreams, 6)))
+        let plan = Self.defaultDownloadPlan(chunkSize: capabilities.chunkSize, maxStreams: capabilities.maxStreams)
         let streamCount = plan.workers
         let clampedChunk = plan.chunk
         let url = itemURL(forPath: path)
@@ -3507,12 +3518,9 @@ final class WebDAVSession: @unchecked Sendable {
 
         NXDiagnostics.shared.event("upload_begin", total: fileSize)
         let uploadID = initInfo.id
-        let minUploadChunk = 524_288
-        let maxUploadChunk = 8_388_608
         // The PC takes a piece of any length at any offset inside the file, so 1, 2 and 4 MiB all fit.
         let serverStreams = initInfo.max_streams ?? capabilities.maxStreams
-        let plan = NXTransferPlan(chunk: max(minUploadChunk, min(initInfo.chunk_size, maxUploadChunk)),
-                                  workers: max(1, min(serverStreams, 6)))
+        let plan = Self.defaultUploadPlan(chunkSize: initInfo.chunk_size, maxStreams: serverStreams)
         let chunkSize = plan.chunk
         let maxStreams = plan.workers
         NXRunFacts.shared.engine(.uploadChunked, chunk: chunkSize, workers: maxStreams)
