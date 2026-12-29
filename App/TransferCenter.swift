@@ -360,6 +360,9 @@ final class TransferCenter: ObservableObject {
     private var routeLink: @MainActor () -> CompanionLink? = { nil }
     /// Build 83 (NX083-02): what the bar says the copy runs through.
     private var way: @MainActor () -> TransferWay? = { nil }
+    /// Build 83 (section 4, rule 3): every connection route used by the currently running transfer.
+    private var activeRoutesProvider: @MainActor () -> [ConnectionRoute] = { [] }
+    var activeConnectionRoutes: [ConnectionRoute] { running ? activeRoutesProvider() : [] }
     private var startedAt: TimeInterval = 0
     private var stoppedBy: CancelOrigin?
     private var notifyProgress = (finished: 0, count: 0)
@@ -418,6 +421,7 @@ final class TransferCenter: ObservableObject {
         }
         routeLink = Self.routeLink(origin: origin, destination: destination)
         way = Self.way(origin: origin, destination: destination, move: move, meter: meter)
+        activeRoutesProvider = Self.activeRoutes(origin: origin, destination: destination)
         rate = TransferRate()
         cableEstimate = NXCableEstimate()
         stallIncidentSent = false
@@ -953,6 +957,35 @@ final class TransferCenter: ObservableObject {
 
     /// Build 83 (NX083-02): what a copy runs through, for the bar. The destination counts first, then the source. A Companion's
     /// link is asked each time, so the words follow a copy that moves between the cable and Wi-Fi.
+    /// Build 83 (section 4, rule 3): live connection routes for both origin and destination of a running copy.
+    /// Reads only what is already open (`activeHost` / `activeLink`), so a copy from SMB to PC over cable marks both.
+    static func activeRoutes(origin: Location, destination: Location) -> @MainActor () -> [ConnectionRoute] {
+        var staticRoutes: [ConnectionRoute] = []
+        var sessions: [WebDAVSession] = []
+        for place in [origin, destination] {
+            switch place {
+            case .share:
+                if !staticRoutes.contains(.smb) { staticRoutes.append(.smb) }
+            case .sftp:
+                if !staticRoutes.contains(.sftp) { staticRoutes.append(.sftp) }
+            case let .webdav(session, _):
+                if session.capabilities.isCompanion, !sessions.contains(where: { $0 === session }) {
+                    sessions.append(session)
+                }
+            default:
+                break
+            }
+        }
+        return { [sessions] in
+            var out = staticRoutes
+            for s in sessions {
+                let r = ConnectionIndicator.route(companionHost: s.activeHost)
+                if !out.contains(r) { out.append(r) }
+            }
+            return out.sorted()
+        }
+    }
+
     static func way(origin: Location, destination: Location, move: Bool = false, meter: TransferMeter? = nil) -> @MainActor () -> TransferWay? {
         let serverCopy = isServerCopy(origin: origin, destination: destination, move: move)
         for place in [destination, origin] {

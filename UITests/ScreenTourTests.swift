@@ -604,6 +604,13 @@ final class ScreenTourTests: XCTestCase {
             pause(2)
             try full()
         }
+        shoot("12-connection-multi-bar", "left=Long names;connected=all", until: { [unowned self] in app.buttons["connection-status"].exists }) { [unowned self] in
+            pause(2)
+        }
+        shoot("12-connection-multi-sheet", "left=Long names;connected=all", until: { [unowned self] in text("In use now").exists }) { [unowned self] in
+            pause(2)
+            try full()
+        }
     }
 
     /// A half sheet becomes a full one when its title bar is pulled to the top.

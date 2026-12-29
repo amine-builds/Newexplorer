@@ -1147,42 +1147,95 @@ struct ExplorerView: View {
         if device.isBatteryMonitoringEnabled != on { device.isBatteryMonitoringEnabled = on }
     }
 
+    /// Build 83 (section 4): panes currently visible on screen (both panes in split mode; front tab only in tab mode).
+    private func visiblePanes() -> [Pane] {
+        if tabMode {
+            if activeTab == 0 { return [first] }
+            if activeTab == 1 { return [second] }
+            if let tab = tabs.entries.first(where: { $0.index == activeTab }) { return [tab.pane] }
+            return [first]
+        }
+        return [first, second]
+    }
+
     private func connectionRoutes() -> [ConnectionRoute] {
         let panes: [Pane] = [first, second] + tabs.entries.map(\.pane)
+        var paneRoutes = panes.map { ConnectionIndicator.route(for: $0.location) }
+        #if DEBUG
+        if DebugScreens.value("connected") == "all" {
+            paneRoutes.append(contentsOf: [.smb, .sftp])
+        }
+        #endif
         return ConnectionIndicator.routes(usbConnected: usbBridge.usbLinkReady,
                                           wifiLinkReady: usbBridge.wifiLinkReady,
-                                          paneRoutes: panes.map { ConnectionIndicator.route(for: $0.location) })
+                                          paneRoutes: paneRoutes)
+    }
+
+    /// Build 83 (section 4, rules 3-4): routes currently in use across visible panes and active transfers.
+    private func activeConnectionRoutes(routes: [ConnectionRoute], pcBrowsing: Bool) -> Set<ConnectionRoute> {
+        var visible = visiblePanes().map { ConnectionIndicator.route(for: $0.location) }
+        var activeTransfers = transfers.activeConnectionRoutes
+        if usbBridge.pcTransfer != nil || !usbBridge.pcSaves.isEmpty {
+            if usbBridge.usbLinkReady { activeTransfers.append(.usb) }
+            else if usbBridge.wifiLinkReady { activeTransfers.append(.companionWiFi) }
+        }
+        #if DEBUG
+        if DebugScreens.value("connected") == "all" {
+            visible.append(.smb)
+            activeTransfers.append(.usb)
+        }
+        #endif
+        return ConnectionIndicator.activeRoutes(routes: routes, visiblePaneRoutes: visible,
+                                                transferRoutes: activeTransfers, pcBrowsing: pcBrowsing)
     }
 
     /// Build 76 (NX076-08): the device each open pane reaches, for the connection details. Only reads.
     private func connectionPanePeers() -> [(ConnectionRoute, String)] {
         let panes: [Pane] = [first, second] + tabs.entries.map(\.pane)
-        return panes.compactMap { pane in
+        var peers: [(ConnectionRoute, String)] = panes.compactMap { pane in
             guard let route = ConnectionIndicator.route(for: pane.location),
                   let name = ConnectionIndicator.peer(for: pane.location) else { return nil }
             return (route, name)
         }
+        #if DEBUG
+        if DebugScreens.value("connected") == "all" {
+            peers.append((.smb, "WORKSHOP"))
+            peers.append((.sftp, "printer.example.com"))
+        }
+        #endif
+        return peers
     }
 
     var body: some View {
         GeometryReader { geo in
             // Build 59: everything is edge to edge with no gaps; glass over the chosen background.
             VStack(alignment: .leading, spacing: 0) {
+                let liveRoutes = connectionRoutes()
+                let titleWidth = ("NewExplorer" as NSString).size(withAttributes: [.font: UIFont.preferredFont(forTextStyle: .headline)]).width
+                let showAppTitle = ConnectionIndicator.showsTitle(barWidth: geo.size.width, routeCount: liveRoutes.count,
+                                                                  working: working, titleWidth: titleWidth)
                 HStack {
                     Image(systemName: "rectangle.split.2x1.fill").foregroundStyle(Seaglass.accent)
-                    Text("NewExplorer").font(.headline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
-                    Spacer()
+                    if showAppTitle {
+                        Text("NewExplorer")
+                            .font(.headline.weight(.semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.72)
+                            .layoutPriority(0)
+                    }
+                    Spacer(minLength: 4)
                     if working { ProgressView() }
-                    // Build 58: only shows how the PC is connected. PC Connection opens from the location menu.
-                    // Build 74: five states: not connected, USB, Wi-Fi through Companion, SMB, SFTP over SSH.
-                    // Build 76 (NX076-08): a button; a tap shows the details, with PC Connection for Companion.
+                    // Build 58/74/76/83: shows every connected route side by side and highlights those in use.
                     TimelineView(.periodic(from: .now, by: 3)) { context in
                         let browsing = usbBridge.isServing && (usbBridge.lastActivity.map { context.date.timeIntervalSince($0) < 8 } ?? false)
-                        ConnectionIndicatorButton(routes: connectionRoutes(), pcBrowsing: browsing,
+                        let routes = connectionRoutes()
+                        let active = activeConnectionRoutes(routes: routes, pcBrowsing: browsing)
+                        ConnectionIndicatorButton(routes: routes, activeRoutes: active, pcBrowsing: browsing,
                                                   usbPeer: usbBridge.usbLinkReady ? usbBridge.connectedPeer?.pcName : nil, wifiPC: usbBridge.wifiLinkPCName,
                                                   cableOnly: cableInWithoutCompanion(), panePeers: connectionPanePeers(),
                                                   openPCConnection: { showingUSB = true })
                     }
+                    .layoutPriority(2)
                     .onAppear { syncBatteryMonitoring(usbBridge.isRunning && !usbBridge.startedAutomatically) }
                     .onChange(of: usbBridge.isRunning) { _, running in syncBatteryMonitoring(running && !usbBridge.startedAutomatically) }
                     .onChange(of: usbBridge.startedAutomatically) { _, auto in syncBatteryMonitoring(usbBridge.isRunning && !auto) }
@@ -1198,6 +1251,8 @@ struct ExplorerView: View {
                     .accessibilityValue(wakeLock.manual ? "On" : "Off")
                     .accessibilityHint("Stays on until you leave NewExplorer")
                     .accessibilityIdentifier("keep-awake-now")
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(2)
                     Button { tabMode.toggle() } label: {
                         Image(systemName: tabMode ? "rectangle.split.1x2" : "rectangle.on.rectangle")
                             .frame(minWidth: 44, minHeight: 44)
@@ -1205,12 +1260,16 @@ struct ExplorerView: View {
                     }
                     .accessibilityLabel(tabMode ? "Show both panes" : "Show one pane with tabs")
                     .accessibilityIdentifier("view-mode")
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(2)
                     Button { showingSettings = true } label: {
                         Image(systemName: "gearshape").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                     }
                     .disabled(working)
                     .accessibilityLabel("Settings")
                     .accessibilityIdentifier("settings-button")
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(2)
                 }
                 .padding(.leading, 14)
                 .padding(.trailing, 4)

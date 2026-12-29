@@ -3922,7 +3922,7 @@ enum USBBridgeStatusText {
     static func icon(usbConnected: Bool, wifiReady: Bool) -> String {
         if usbConnected { return "cable.connector.horizontal" }
         if wifiReady { return "wifi" }
-        return ConnectionIndicator.Glyph.off.asset
+        return ConnectionIndicator.Glyph.off.asset ?? "conn-off"
     }
 }
 

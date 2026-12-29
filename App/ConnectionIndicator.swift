@@ -6,19 +6,11 @@ import UIKit
 /// not connected, USB (Companion over the cable), Wi-Fi through Companion, Wi-Fi through SMB, or SFTP over SSH.
 /// It only reflects what is already open. It starts no connection and sends nothing.
 ///
-/// Build 75 (NX075-11), Amine's decision: option B, with a broken chain for not connected.
-/// - Nothing connected: a grey broken chain, no badge.
-/// - Connected: the base icon with a small corner badge for the route (USB, Wi-Fi through Companion, PC browsing
-///   this iPhone, SMB, SFTP), or the number of links when two or more are up. Green, or amber when USB
-///   Cable Mode is on and a cable is in but the PC Companion isn't linked.
-/// No word is shown beside the icon.
-///
-/// Build 76 (NX076-08): no plug and no corner badge. One glyph per state, drawn from the 24-unit line icons in
-/// App/Assets.xcassets (conn-*), on a soft tint inside a 44 x 44 pt button:
-/// grey broken chain (no route), amber hourglass (USB Cable Mode waits for Companion with a cable in),
-/// green USB trident, Wi-Fi arcs, monitor and phone (the PC is browsing this iPhone over Wi-Fi), shared folder
-/// on a network line (SMB), shield with keyhole (SFTP), or stacked panels with the live number of routes.
-/// A tap opens the details: the actual device, route and access for each route, with PC Connection for Companion.
+/// Build 76 (NX076-08): one vector template glyph per single state in App/Assets.xcassets (conn-*).
+/// Build 83 (section 7 + multi-connection icon):
+/// - Automatic USB Cable Mode on a charger alone shows nothing; manual USB Cable Mode keeps the amber hourglass.
+/// - With two, three, or four connections, all their icons stand side by side in one pale-green field (no number),
+///   highlighting every route currently in use with a filled Seaglass.green inner pill and Seaglass.onAccent glyph.
 enum ConnectionRoute: Int, CaseIterable, Comparable {
     case usb, companionWiFi, smb, sftp
 
@@ -31,6 +23,16 @@ enum ConnectionRoute: Int, CaseIterable, Comparable {
         case .companionWiFi: return "Wi-Fi"
         case .smb: return "SMB"
         case .sftp: return "SFTP"
+        }
+    }
+
+    /// The vector template asset name for this route.
+    var asset: String {
+        switch self {
+        case .usb: return "conn-usb"
+        case .companionWiFi: return "conn-wifi"
+        case .smb: return "conn-smb"
+        case .sftp: return "conn-sftp"
         }
     }
 
@@ -50,13 +52,14 @@ enum ConnectionIndicator {
 
     enum Tint: Equatable { case grey, amber, green }
 
-    /// Build 76 (NX076-08): what the toolbar shows. Each case is one vector template image in the asset catalog.
+    /// What the toolbar shows. Zero or one route keeps its single vector glyph; two to four distinct routes
+    /// show every connected route's glyph side by side with active routes highlighted (never a number).
     enum Glyph: Equatable {
         case off, waiting, usb, wifi, browsing, smb, sftp
-        /// Two or more distinct routes; the number is drawn by the app, never baked into the image.
-        case several(Int)
+        case multi(routes: [ConnectionRoute], active: Set<ConnectionRoute>)
 
-        var asset: String {
+        /// Asset name for single-icon states; nil for `.multi` (which draws each route's `route.asset`).
+        var asset: String? {
             switch self {
             case .off: return "conn-off"
             case .waiting: return "conn-wait"
@@ -65,7 +68,7 @@ enum ConnectionIndicator {
             case .browsing: return "conn-browse"
             case .smb: return "conn-smb"
             case .sftp: return "conn-sftp"
-            case .several: return "conn-multi"
+            case .multi: return nil
             }
         }
 
@@ -75,12 +78,6 @@ enum ConnectionIndicator {
             case .waiting: return .amber
             default: return .green
             }
-        }
-
-        /// The number shown on the stacked panels, or nil.
-        var count: String? {
-            guard case let .several(n) = self else { return nil }
-            return n > 9 ? "9+" : String(n)
         }
     }
 
@@ -93,18 +90,21 @@ enum ConnectionIndicator {
         }
     }
 
-    /// Nothing connected is the broken chain; a cable in with USB Cable Mode on but no Companion and no route is
-    /// the amber hourglass; one route is its own glyph; two or more distinct routes are the stacked panels with
-    /// the count. The monitor and phone shows only while the PC browses this iPhone over Wi-Fi, the one route up.
-    static func glyph(_ routes: [ConnectionRoute], pcBrowsing: Bool = false, cableOnly: Bool = false) -> Glyph {
-        guard let first = routes.first else { return cableOnly ? .waiting : .off }
-        if routes.count > 1 { return .several(routes.count) }
+    /// Nothing connected is the broken chain; manual USB Cable Mode with a cable in and no Companion is the
+    /// amber hourglass; one route is its own glyph (or monitor-and-phone while PC browses over Wi-Fi); two to
+    /// four distinct routes show every icon side by side with active ones highlighted.
+    static func glyph(_ routes: [ConnectionRoute], active: Set<ConnectionRoute> = [],
+                      pcBrowsing: Bool = false, cableOnly: Bool = false) -> Glyph {
+        let unique = Array(Set(routes)).sorted()
+        guard let first = unique.first else { return cableOnly ? .waiting : .off }
+        if unique.count > 1 {
+            let validActive = active.intersection(Set(unique))
+            return .multi(routes: unique, active: validActive)
+        }
         if first == .companionWiFi && pcBrowsing { return .browsing }
         return glyph(for: first)
     }
 
-    /// USB Cable Mode is on and a power cable is in, but no PC Companion is linked over it. iOS can't tell
-    /// a PC from a charger, so this only means "a cable is in" while USB Cable Mode waits for the PC.
     /// Build 83 (section 7): when USB Cable Mode started automatically, a power cable alone (e.g. a charger)
     /// shows nothing. When started manually by the user, the amber hourglass stays as before.
     static func cableOnly(usbModeOn: Bool, startedAutomatically: Bool = false, companionLinked: Bool, powerConnected: Bool) -> Bool {
@@ -119,7 +119,8 @@ enum ConnectionIndicator {
         case .sftp: return .sftp
         case let .webdav(session, _):
             guard session.capabilities.isCompanion else { return nil }
-            // Build 75 (NX075-05): the route requests go over now, which can be Wi-Fi after the cable came out.
+            // Build 75 (NX075-05) & Build 83 (section 4, rule 4): follows `activeHost`, so an open PC folder
+            // stays on Wi-Fi after the cable goes in until a copy or stream switches it.
             return route(companionHost: session.activeHost)
         default: return nil
         }
@@ -139,7 +140,7 @@ enum ConnectionIndicator {
         }
     }
 
-    /// Every active route once, in order: USB, Wi-Fi through Companion, SMB, SFTP.
+    /// Every connected route once, in fixed order: USB, Wi-Fi through Companion, SMB, SFTP.
     static func routes(usbConnected: Bool, wifiLinkReady: Bool, paneRoutes: [ConnectionRoute?]) -> [ConnectionRoute] {
         var found = Set(paneRoutes.compactMap { $0 })
         if usbConnected { found.insert(.usb) }
@@ -147,34 +148,100 @@ enum ConnectionIndicator {
         return found.sorted()
     }
 
-    /// The short word for the routes, with a count when more than one route is open, such as "USB +1".
-    static func tag(_ routes: [ConnectionRoute]) -> String {
-        guard let first = routes.first else { return offTag }
-        return routes.count > 1 ? "\(first.tag) +\(routes.count - 1)" : first.tag
+    /// Build 83 (section 4, rules 3-4): which connected routes are currently in use.
+    /// Every route used by a visible pane (both panes in split mode; front tab only in tab mode), a running
+    /// transfer (origin, destination, or PC-initiated transfer), or live PC browsing counts as in use.
+    /// When nothing uses the PC and nothing else is in use, marks the route the next PC copy will take:
+    /// cable first, else Wi-Fi.
+    static func activeRoutes(routes: [ConnectionRoute], visiblePaneRoutes: [ConnectionRoute?],
+                             transferRoutes: [ConnectionRoute] = [], pcBrowsing: Bool = false) -> Set<ConnectionRoute> {
+        let connected = Set(routes)
+        var active = Set<ConnectionRoute>()
+        for r in visiblePaneRoutes.compactMap({ $0 }) where connected.contains(r) {
+            active.insert(r)
+        }
+        for r in transferRoutes where connected.contains(r) {
+            active.insert(r)
+        }
+        if pcBrowsing && connected.contains(.companionWiFi) {
+            active.insert(.companionWiFi)
+        }
+        if active.isEmpty {
+            if connected.contains(.usb) {
+                active.insert(.usb)
+            } else if connected.contains(.companionWiFi) {
+                active.insert(.companionWiFi)
+            }
+        }
+        return active
     }
 
-    static func label(_ routes: [ConnectionRoute], usbPeer: String? = nil, wifiPC: String? = nil, pcBrowsing: Bool = false,
+    /// Build 83 (section 4, rule 2): exact pill geometry from ICON-connections.png.
+    static func multiSlotGeometry(count: Int, side: CGFloat = 36) -> (slotWidth: CGFloat, slotHeight: CGFloat, iconSize: CGFloat, edge: CGFloat, spacing: CGFloat) {
+        let scale = side / 36
+        let slotW: CGFloat = (count <= 2 ? 30 : 27) * scale
+        let slotH: CGFloat = 30 * scale
+        let icon: CGFloat = (count <= 2 ? 20 : 19) * scale
+        let edge: CGFloat = 3 * scale
+        let spacing: CGFloat = 2 * scale
+        return (slotW, slotH, icon, edge, spacing)
+    }
+
+    /// Total visual width of the connection indicator pill at `side = 36`.
+    static func pillWidth(routeCount: Int, side: CGFloat = 36) -> CGFloat {
+        guard routeCount > 1 else { return max(side, 44) }
+        let g = multiSlotGeometry(count: routeCount, side: side)
+        return g.edge * 2 + CGFloat(routeCount) * g.slotWidth + CGFloat(max(routeCount - 1, 0)) * g.spacing
+    }
+
+    /// Build 83 (section 4, rule 6): determines whether "NewExplorer" fits beside the toolbar buttons
+    /// without truncating or squeezing any button. It shrinks down to `minScale` first, then disappears.
+    static func showsTitle(barWidth: CGFloat, routeCount: Int, working: Bool,
+                           titleWidth: CGFloat, minScale: CGFloat = 0.72) -> Bool {
+        // Left icon + leading/trailing padding + 3 fixed 44pt buttons + HStack gaps (+ ProgressView when busy).
+        let fixedWidth: CGFloat = 18 + 24 + 132 + 32 + (working ? 28 : 0) + pillWidth(routeCount: routeCount)
+        let remaining = barWidth - fixedWidth
+        return remaining >= titleWidth * minScale
+    }
+
+    /// The short words for the connected routes, without any number.
+    static func tag(_ routes: [ConnectionRoute]) -> String {
+        let unique = Array(Set(routes)).sorted()
+        guard !unique.isEmpty else { return offTag }
+        return unique.map(\.tag).joined(separator: ", ")
+    }
+
+    /// VoiceOver label: for zero or one route keeps the exact single-route wording; for two or more routes
+    /// names every connected route and states which ones are in use (rule 7).
+    static func label(_ routes: [ConnectionRoute], active: Set<ConnectionRoute> = [],
+                      usbPeer: String? = nil, wifiPC: String? = nil, pcBrowsing: Bool = false,
                       cableOnly: Bool = false) -> String {
-        guard !routes.isEmpty else { return cableOnly ? "Cable in, PC Companion not linked" : "Not connected" }
-        let parts = routes.map { route -> String in
+        let unique = Array(Set(routes)).sorted()
+        guard !unique.isEmpty else { return cableOnly ? "Cable in, PC Companion not linked" : "Not connected" }
+        let markActive = unique.count > 1
+        let parts = unique.map { route -> String in
+            let base: String
             switch route {
-            case .usb: return usbPeer.map { "USB to \($0)" } ?? "USB"
+            case .usb: base = usbPeer.map { "USB to \($0)" } ?? "USB"
             case .companionWiFi:
                 let name = wifiPC ?? "your PC"
-                return pcBrowsing ? "Wi-Fi through Companion, \(name) is browsing this iPhone" : "Wi-Fi through Companion to \(name)"
-            default: return route.spoken
+                base = pcBrowsing ? "Wi-Fi through Companion, \(name) is browsing this iPhone" : "Wi-Fi through Companion to \(name)"
+            default: base = route.spoken
             }
+            return (markActive && active.contains(route)) ? "\(base) (in use)" : base
         }
         return "Connected: " + parts.joined(separator: ", ")
     }
 
-    /// Build 76 (NX076-08): one row of the details for each route that is up.
+    /// Build 76 (NX076-08) & Build 83 (section 4, rule 7): one row of the details for each connected route.
     struct Detail: Equatable, Identifiable {
         let route: ConnectionRoute
         /// The devices this route reaches, each once.
         let peers: [String]
         /// What this route lets the other side do.
         let access: String
+        /// True when this route is currently in use (shows "In use now" in the details sheet).
+        let inUse: Bool
         var id: Int { route.rawValue }
         var title: String { route.spoken }
         /// Companion routes offer PC Connection. SMB and SFTP have no PC trust action.
@@ -182,9 +249,11 @@ enum ConnectionIndicator {
     }
 
     /// The details for the routes that are up. `panePeers` holds the device each open pane reaches.
-    static func details(_ routes: [ConnectionRoute], usbPeer: String? = nil, wifiPC: String? = nil, pcBrowsing: Bool = false,
+    static func details(_ routes: [ConnectionRoute], active: Set<ConnectionRoute> = [],
+                        usbPeer: String? = nil, wifiPC: String? = nil, pcBrowsing: Bool = false,
                         panePeers: [(ConnectionRoute, String)] = []) -> [Detail] {
-        routes.map { route in
+        let unique = Array(Set(routes)).sorted()
+        return unique.map { route in
             var names: [String] = []
             func add(_ name: String?) {
                 guard let name, !name.isEmpty, !names.contains(name) else { return }
@@ -208,15 +277,17 @@ enum ConnectionIndicator {
             case .sftp:
                 access = "An SSH server you opened. It can't open this iPhone's files."
             }
-            return Detail(route: route, peers: names, access: access)
+            return Detail(route: route, peers: names, access: access, inUse: active.contains(route))
         }
     }
 }
 
-/// Build 76 (NX076-08): the toolbar glyph on its soft tint. No animation, no badge, no word beside it.
+/// Build 76 (NX076-08) & Build 83 (section 4): single glyph or multi-connection pill on a soft tint.
+/// No animation, no badge, no number.
 struct ConnectionGlyphView: View {
     let glyph: ConnectionIndicator.Glyph
     var side: CGFloat = 36
+    var highlighted: Bool = false
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
@@ -232,34 +303,68 @@ struct ConnectionGlyphView: View {
     var body: some View {
         let color = Self.color(glyph.tint)
         let strong = reduceTransparency || contrast == .increased
-        ZStack {
-            RoundedRectangle(cornerRadius: side * 0.3, style: .continuous)
-                .fill(color.opacity(strong ? 0.24 : 0.14))
-            if contrast == .increased {
-                RoundedRectangle(cornerRadius: side * 0.3, style: .continuous).strokeBorder(color, lineWidth: 1)
+        let corner = side * 0.3
+
+        switch glyph {
+        case let .multi(routes, active):
+            let g = ConnectionIndicator.multiSlotGeometry(count: routes.count, side: side)
+            let innerCorner = max(corner - g.edge, 4)
+            HStack(spacing: g.spacing) {
+                ForEach(routes, id: \.self) { route in
+                    let isOn = active.contains(route)
+                    ZStack {
+                        if isOn {
+                            RoundedRectangle(cornerRadius: innerCorner, style: .continuous)
+                                .fill(Seaglass.green)
+                        }
+                        Image(route.asset)
+                            .renderingMode(.template)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: g.iconSize, height: g.iconSize)
+                            .foregroundStyle(isOn ? Seaglass.onAccent : Seaglass.green)
+                    }
+                    .frame(width: g.slotWidth, height: g.slotHeight)
+                }
             }
-            Image(glyph.asset)
-                .renderingMode(.template)
-                .resizable()
-                .frame(width: side * 0.64, height: side * 0.64)
-            if let count = glyph.count {
-                // Centred in the front panel of the stacked-panels art (x 6.8-21.5, y 2.6-17.3 of 24).
-                Text(verbatim: count)
-                    .font(.system(size: side * 0.27, weight: .bold, design: .rounded))
-                    .monospacedDigit()
-                    .minimumScaleFactor(0.6)
-                    .offset(x: side * 0.64 * 2.15 / 24, y: -side * 0.64 * 2.05 / 24)
+            .padding(g.edge)
+            .frame(height: side)
+            .background(
+                RoundedRectangle(cornerRadius: corner, style: .continuous)
+                    .fill(Seaglass.green.opacity(strong ? 0.24 : 0.14))
+            )
+            .overlay {
+                if contrast == .increased {
+                    RoundedRectangle(cornerRadius: corner, style: .continuous)
+                        .strokeBorder(Seaglass.green, lineWidth: 1)
+                }
             }
+        default:
+            ZStack {
+                RoundedRectangle(cornerRadius: corner, style: .continuous)
+                    .fill(highlighted ? color : color.opacity(strong ? 0.24 : 0.14))
+                if contrast == .increased && !highlighted {
+                    RoundedRectangle(cornerRadius: corner, style: .continuous).strokeBorder(color, lineWidth: 1)
+                }
+                if let asset = glyph.asset {
+                    Image(asset)
+                        .renderingMode(.template)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: side * 0.64, height: side * 0.64)
+                }
+            }
+            .foregroundStyle(highlighted ? Seaglass.onAccent : color)
+            .frame(width: side, height: side)
         }
-        .foregroundStyle(color)
-        .frame(width: side, height: side)
     }
 }
 
-/// Build 76 (NX076-08): the indicator at the top of the screen. A button with a 44 x 44 pt tap target that opens
-/// the details. It keeps the identifier "connection-status" and the spoken label.
+/// Build 76 (NX076-08) & Build 83 (section 4): the indicator at the top of the screen.
+/// Keeps a >= 44 pt tap height and identifier "connection-status".
 struct ConnectionIndicatorButton: View {
     let routes: [ConnectionRoute]
+    var activeRoutes: Set<ConnectionRoute> = []
     let pcBrowsing: Bool
     let usbPeer: String?
     let wifiPC: String?
@@ -271,20 +376,22 @@ struct ConnectionIndicatorButton: View {
     @State private var openPCAfterDismiss = false
 
     private var glyph: ConnectionIndicator.Glyph {
-        ConnectionIndicator.glyph(routes, pcBrowsing: pcBrowsing, cableOnly: cableOnly)
+        ConnectionIndicator.glyph(routes, active: activeRoutes, pcBrowsing: pcBrowsing, cableOnly: cableOnly)
     }
 
     private var label: String {
-        ConnectionIndicator.label(routes, usbPeer: usbPeer, wifiPC: wifiPC, pcBrowsing: pcBrowsing, cableOnly: cableOnly)
+        ConnectionIndicator.label(routes, active: activeRoutes, usbPeer: usbPeer, wifiPC: wifiPC,
+                                  pcBrowsing: pcBrowsing, cableOnly: cableOnly)
     }
 
     var body: some View {
         Button { showingDetails = true } label: {
             ConnectionGlyphView(glyph: glyph)
-                .frame(width: 44, height: 44)
+                .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
         .accessibilityLabel(label)
         .accessibilityHint("Shows the connection details")
         .accessibilityIdentifier("connection-status")
@@ -293,7 +400,8 @@ struct ConnectionIndicatorButton: View {
             if openPCAfterDismiss { openPCAfterDismiss = false; openPCConnection() }
         }) {
             ConnectionDetailsSheet(glyph: glyph, label: label, cableOnly: cableOnly,
-                                   details: ConnectionIndicator.details(routes, usbPeer: usbPeer, wifiPC: wifiPC,
+                                   details: ConnectionIndicator.details(routes, active: activeRoutes,
+                                                                        usbPeer: usbPeer, wifiPC: wifiPC,
                                                                         pcBrowsing: pcBrowsing, panePeers: panePeers)) {
                 openPCAfterDismiss = true
                 showingDetails = false
@@ -302,8 +410,8 @@ struct ConnectionIndicatorButton: View {
     }
 }
 
-/// Build 76 (NX076-08): the actual device, route and access for each route that is up. It only shows what is
-/// already known; it starts no connection.
+/// Build 76 (NX076-08) & Build 83 (section 4, rule 7): the actual device, route, access, and "In use now"
+/// for each connected route. Only shows what is already known; starts no connection.
 struct ConnectionDetailsSheet: View {
     let glyph: ConnectionIndicator.Glyph
     let label: String
@@ -318,7 +426,7 @@ struct ConnectionDetailsSheet: View {
             List {
                 Section {
                     HStack(spacing: 14) {
-                        ConnectionGlyphView(glyph: glyph, side: 44).accessibilityHidden(true)
+                        ConnectionGlyphView(glyph: glyph, side: details.count > 1 ? 36 : 44).accessibilityHidden(true)
                         Text(label).font(.body.weight(.semibold))
                     }
                     .accessibilityElement(children: .combine)
@@ -336,10 +444,16 @@ struct ConnectionDetailsSheet: View {
                 ForEach(details) { detail in
                     Section {
                         HStack(spacing: 12) {
-                            ConnectionGlyphView(glyph: ConnectionIndicator.glyph(for: detail.route), side: 30)
+                            ConnectionGlyphView(glyph: ConnectionIndicator.glyph(for: detail.route), side: 30,
+                                                highlighted: detail.inUse && details.count > 1)
                                 .accessibilityHidden(true)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(detail.title).font(.body.weight(.semibold))
+                                if detail.inUse {
+                                    Text("In use now")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Seaglass.green)
+                                }
                                 if !detail.peers.isEmpty {
                                     Text(detail.peers.joined(separator: ", ")).foregroundStyle(.secondary)
                                 }
