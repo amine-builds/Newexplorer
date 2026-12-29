@@ -3212,11 +3212,17 @@ final class USBBridgeService: ObservableObject {
     @Published private(set) var companionUpdateMessage: String?
     @Published private(set) var pcTransfer: USBPCTransferSnapshot? {
         // Build 75 (NX075-08): the screen stays awake only while the PC is copying to or from this iPhone.
-        didSet { transferWake.update(active: pcCopying) }
+        didSet {
+            transferWake.update(active: pcCopying)
+            if !pcCopying { reconcileAutomaticStop() }
+        }
     }
     /// Build 79 (NX079-04): the saves of a PC that takes a Cancel from here, each with a bar of its own.
     @Published private(set) var pcSaves: [USBPCSaves.Row] = [] {
-        didSet { transferWake.update(active: pcCopying) }
+        didSet {
+            transferWake.update(active: pcCopying)
+            if !pcCopying { reconcileAutomaticStop() }
+        }
     }
     private let saves = USBPCSaves()
     private var savesClock: Task<Void, Never>?
@@ -3398,10 +3404,14 @@ final class USBBridgeService: ObservableObject {
                 let changed = self.connectedPeer != peer
                 self.connectedPeer = peer
                 self.standbyStreams = count
-                if changed, peer != nil {
-                    Task {
-                        await self.refreshPeerCompanion()
-                        await self.syncTrust()
+                if changed {
+                    if peer != nil {
+                        Task {
+                            await self.refreshPeerCompanion()
+                            await self.syncTrust()
+                        }
+                    } else {
+                        self.reconcileAutomaticStop()
                     }
                 }
             }
@@ -3494,6 +3504,7 @@ final class USBBridgeService: ObservableObject {
         httpServer?.checkListener()
         reverseTunnel?.checkListeners()
         wifiLink?.resume(refreshIdle: woke)
+        reconcileAutomaticStop()
     }
 
     /// Exercise the real probe and its published transitions without opening a LAN connection.
@@ -3538,21 +3549,54 @@ final class USBBridgeService: ObservableObject {
         }
     }
 
+    /// Build 83, part 2: automatic USB stops by itself only when it started automatically, no PC is
+    /// connected over the cable, nothing is being copied, the app is in front, and no saved PC is
+    /// allowed any more. A key that can't be read because the iPhone is locked is no reason to stop.
+    static func shouldStopAutomaticUSB(
+        startedAutomatically: Bool,
+        settings: USBSettings,
+        connectedPeer: Bool,
+        pcCopying: Bool,
+        inBackground: Bool,
+        servers: [SavedWebDAVServer],
+        trust: TrustedPCs
+    ) -> Bool {
+        guard startedAutomatically, settings.automaticUSB,
+              !connectedPeer, !pcCopying, !inBackground else { return false }
+        return !servers.contains {
+            PhoneWiFiLinkTarget.eligible($0) && trust.allowsRoute($0)
+        }
+    }
+
+    private func reconcileAutomaticStop(settings: USBSettings = .shared) {
+        guard startedAutomatically else { return }
+        if Self.shouldStopAutomaticUSB(
+            startedAutomatically: startedAutomatically,
+            settings: settings,
+            connectedPeer: connectedPeer != nil,
+            pcCopying: pcCopying,
+            inBackground: inBackground,
+            servers: wifiLinkCandidates,
+            trust: .shared
+        ) {
+            stop()
+        }
+    }
+
     /// USB listens on loopback and still requires the usual credentials. Starting the listener
     /// does not select a PC, approve a pairing or grant access to an additional folder.
     func reconcileUSB(settings: USBSettings) {
-        let eligible = Self.shouldStartUSB(settings: settings, servers: wifiLinkCandidates, trust: .shared)
-        if !eligible {
-            if startedAutomatically && settings.automaticUSB { stop() }
+        if Self.shouldStartUSB(settings: settings, servers: wifiLinkCandidates, trust: .shared) {
+            guard !isRunning, !inBackground else { return }
+            do {
+                try start()
+                startedAutomatically = true
+            } catch {
+                lastError = "USB could not start. Try Start USB Cable Mode."
+            }
             return
         }
-        guard !isRunning, !inBackground else { return }
-        do {
-            try start()
-            startedAutomatically = true
-        } catch {
-            lastError = "USB could not start. Try Start USB Cable Mode."
-        }
+        reconcileAutomaticStop(settings: settings)
     }
 
     private func startTrustedLink(settings given: USBSettings? = nil) {

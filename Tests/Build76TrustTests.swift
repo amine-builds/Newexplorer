@@ -394,6 +394,54 @@ final class Build76TrustTests: XCTestCase {
         XCTAssertFalse(eligible())
     }
 
+    func testAutomaticUSBStopsOnlyWhenIdleInFrontAndNoPCAllowed() throws {
+        let defaults = try freshDefaults()
+        let settings = USBSettings(defaults: defaults)
+        let keys = MemoryKeyStore()
+        let trust = TrustedPCs(defaults: defaults, keys: keys)
+        let server = pc(randomFingerprint())
+        let pairing = try trustedPairing(trust, server)
+
+        func stops(startedAuto: Bool = true, peer: Bool = false, copying: Bool = false, background: Bool = false) -> Bool {
+            USBBridgeService.shouldStopAutomaticUSB(
+                startedAutomatically: startedAuto,
+                settings: settings,
+                connectedPeer: peer,
+                pcCopying: copying,
+                inBackground: background,
+                servers: [server],
+                trust: trust
+            )
+        }
+
+        // 1. Locked iPhone: key cannot be read, so USB doesn't start, but a running automatic USB doesn't stop.
+        keys.locked = true
+        XCTAssertFalse(USBBridgeService.shouldStartUSB(settings: settings, servers: [server], trust: trust))
+        XCTAssertFalse(stops(), "locked Keychain must not stop automatic USB")
+        keys.locked = false
+
+        // 2. Disconnect on the PC during a copy: trust pauses, copy stays protected.
+        _ = trust.apply(PairingAnswer(state: .approved, paused: true), fingerprint: pairing.fingerprint, pairingID: pairing.pairingID)
+        XCTAssertFalse(USBBridgeService.shouldStartUSB(settings: settings, servers: [server], trust: trust))
+        XCTAssertFalse(stops(copying: true), "PC disconnect during a copy must not stop USB")
+
+        // 3. Trust ended while another PC is connected over the cable: stays running.
+        trust.revoke(server)
+        XCTAssertFalse(stops(peer: true), "connected cable peer must not be cut off")
+
+        // 4. App in the background: waits until foreground.
+        XCTAssertFalse(stops(background: true), "do not stop in the background")
+
+        // Manual start or automatic switch off: never stops automatically.
+        XCTAssertFalse(stops(startedAuto: false))
+        settings.automaticUSB = false
+        XCTAssertFalse(stops())
+        settings.automaticUSB = true
+
+        // 5. Nothing running, app in front, no allowed PC: stops.
+        XCTAssertTrue(stops())
+    }
+
     func testTheTrustedLinkStartsOnlyAfterThePairingsAreSettled() async {
         var steps: [String] = []
         await USBBridgeService.afterTrustSync(sync: {

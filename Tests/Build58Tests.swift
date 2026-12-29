@@ -356,8 +356,9 @@ final class MemoryKeyStore: TrustKeyStoring, @unchecked Sendable {
     private let lock = NSLock()
     private var items: [String: String] = [:]
     var failSets = false
+    var locked = false
     var accounts: [String] { lock.withLock { Array(items.keys) } }
-    func get(account: String) -> String? { lock.withLock { items[account] } }
+    func get(account: String) -> String? { lock.withLock { locked ? nil : items[account] } }
     @discardableResult func set(_ secret: String, account: String) -> Bool {
         lock.withLock {
             if failSets { return false }
