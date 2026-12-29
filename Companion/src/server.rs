@@ -1912,6 +1912,10 @@ fn handle_fast_api(
         crate::nxlog::event("upload_init",head.header("x-nx-operation").unwrap_or(""),serde_json::json!({"expected":size,"overwrite":overwrite,"pinned":revision.is_some()}));
         match uploads.init_upload_expecting(&config.current_root(), path, size, overwrite, revision) {
             Ok(id) => {
+                let op = head.header("x-nx-operation").unwrap_or("");
+                uploads.set_operation(&id, op);
+                let (net_kind, link_mbps) = crate::nxlog::pc_network_info(writer.with_socket(|s| s.local_addr().ok()));
+                crate::nxlog::event("pc_network", op, serde_json::json!({"kind": net_kind, "link_mbps": link_mbps}));
                 if let Some(session) = head.header("x-nx-bench") { crate::bench::sessions().note_upload(session, &id); }
                 let json = format!(
                     "{{\"id\":{},\"chunk_size\":{},\"max_streams\":{}}}",
@@ -2505,6 +2509,13 @@ fn handle_get_or_head(
         write_simple_response(writer,412,"Precondition Failed","text/plain",b"File changed during transfer.",false,&[])?;
         return Ok((false,0));
     }
+    if range.is_some() && start == 0 && head.method == "GET" {
+        let op = head.header("x-nx-operation").unwrap_or("");
+        if !op.is_empty() {
+            let (net_kind, link_mbps) = crate::nxlog::pc_network_info(writer.with_socket(|s| s.local_addr().ok()));
+            crate::nxlog::event("pc_network", op, serde_json::json!({"kind": net_kind, "link_mbps": link_mbps}));
+        }
+    }
     if start > 0 {
         file.seek(SeekFrom::Start(start))?;
     }
@@ -2795,13 +2806,16 @@ fn write_fs_error(writer: &mut Conn, err: FsError, keep_alive: bool) -> io::Resu
         FsError::BadRequest(_) => (400, "Bad Request"),
         FsError::PreconditionFailed(_) => (412, "Precondition Failed"),
         FsError::DestinationChanged(_) => (409, "Conflict"),
-        FsError::Io(_) => (500, "Internal Server Error"),
+        FsError::BodyEnded(_) | FsError::TimedOut(_) | FsError::DiskIo(_) | FsError::Io(_) => (500, "Internal Server Error"),
     };
     let refusal: &[(&str, &str)] = match &err {
         FsError::PreconditionFailed(_) | FsError::DestinationChanged(_) => &[(REFUSAL_HEADER, "destination-changed")],
         _ => &[],
     };
-    let os = if let FsError::Io(e)=&err {e.raw_os_error()} else {None};
+    let os = match &err {
+        FsError::DiskIo(e) | FsError::Io(e) | FsError::BodyEnded(e) | FsError::TimedOut(e) => e.raw_os_error(),
+        _ => None,
+    };
     // Build 79 (NX079-03): with the copy it belongs to and why, in fixed words.
     let op = OPERATION.with(|o| o.borrow().clone());
     crate::nxlog::event("filesystem_error",&op,serde_json::json!({"status":code,"os":os,"reason":err.reason()}));

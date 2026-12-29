@@ -64,6 +64,12 @@ pub enum FsError {
     PreconditionFailed(String),
     /// The destination of a chunked upload changed before commit (HTTP 409, kept for older apps).
     DestinationChanged(String),
+    /// Build 83 (section 5, rule 5): request body ended early while reading from the network (HTTP 500 unchanged, logged as `body_ended`).
+    BodyEnded(io::Error),
+    /// Build 83 (section 5, rule 5): reading request body timed out (HTTP 500 unchanged, logged as `timed_out`).
+    TimedOut(io::Error),
+    /// Build 83 (section 5, rule 5): disk seek/write error on the PC (HTTP 500 unchanged, logged as `disk`).
+    DiskIo(io::Error),
     Io(io::Error),
 }
 
@@ -97,6 +103,9 @@ impl FsError {
             FsError::BadRequest(_) => "bad_request",
             FsError::PreconditionFailed(_) => "revision_changed",
             FsError::DestinationChanged(_) => "destination_changed",
+            FsError::BodyEnded(_) => "body_ended",
+            FsError::TimedOut(_) => "timed_out",
+            FsError::DiskIo(_) => "disk",
             FsError::Io(_) => "io",
         }
     }
@@ -111,7 +120,7 @@ impl std::fmt::Display for FsError {
             | FsError::BadRequest(m)
             | FsError::PreconditionFailed(m)
             | FsError::DestinationChanged(m) => f.write_str(m),
-            FsError::Io(e) => write!(f, "{e}"),
+            FsError::BodyEnded(e) | FsError::TimedOut(e) | FsError::DiskIo(e) | FsError::Io(e) => write!(f, "{e}"),
         }
     }
 }
@@ -831,6 +840,34 @@ pub struct UploadSession {
     pub io_gate: RwLock<bool>,
     /// Build 75 (NX075-04): the bytes written so far, counted only once a write succeeded.
     received: Mutex<ByteRanges>,
+    /// Build 83 (section 5, rule 4): cumulative PC receive/write/lock metrics for 5 s progress and end summary.
+    metrics: Mutex<ReceiveMetrics>,
+}
+
+struct ReceiveMetrics {
+    operation: String,
+    bytes: u64,
+    write_ms: u64,
+    lock_wait_ms: u64,
+    max_read_gap_ms: u64,
+    open_chunks: u32,
+    last_read: Option<Instant>,
+    last_emit: Instant,
+}
+
+impl ReceiveMetrics {
+    fn new() -> Self {
+        Self {
+            operation: String::new(),
+            bytes: 0,
+            write_ms: 0,
+            lock_wait_ms: 0,
+            max_read_gap_ms: 0,
+            open_chunks: 0,
+            last_read: None,
+            last_emit: Instant::now(),
+        }
+    }
 }
 
 impl UploadSession {
@@ -933,6 +970,7 @@ impl UploadManager {
             file: Mutex::new(Some(file)),
             io_gate: RwLock::new(true),
             received: Mutex::new(ByteRanges::default()),
+            metrics: Mutex::new(ReceiveMetrics::new()),
         });
 
         let mut map = self.sessions.lock().unwrap();
@@ -977,27 +1015,96 @@ impl UploadManager {
             *ts = Instant::now();
         }
 
+        let chunk_started = Instant::now();
+        let mut last_slice_at = chunk_started;
+        let mut bytes_in_chunk: u64 = 0;
+        let mut disk_err: Option<io::Error> = None;
+        {
+            let mut m = session.metrics.lock().unwrap_or_else(|p| p.into_inner());
+            m.open_chunks = m.open_chunks.saturating_add(1);
+        }
+        struct ChunkActiveGuard<'a>(&'a Mutex<ReceiveMetrics>);
+        impl Drop for ChunkActiveGuard<'_> {
+            fn drop(&mut self) {
+                let mut m = self.0.lock().unwrap_or_else(|p| p.into_inner());
+                m.open_chunks = m.open_chunks.saturating_sub(1);
+            }
+        }
+        let _active_guard = ChunkActiveGuard(&session.metrics);
+
         let mut cursor = offset;
         let mut write_slice = |bytes: &[u8]| -> io::Result<()> {
             if bytes.is_empty() {
                 return Ok(());
             }
+            let now = Instant::now();
+            let read_gap = now.saturating_duration_since(last_slice_at).as_millis() as u64;
+            last_slice_at = now;
+
+            let t_lock = Instant::now();
             let mut guard = session.file.lock().unwrap();
+            let lock_wait = t_lock.elapsed().as_millis() as u64;
             let Some(file) = guard.as_mut() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "Upload file handle is closed.",
-                ));
+                let e = io::Error::new(io::ErrorKind::BrokenPipe, "Upload file handle is closed.");
+                return Err(e);
             };
-            file.seek(SeekFrom::Start(cursor))?;
-            file.write_all(bytes)?;
+            let t_write = Instant::now();
+            if let Err(e) = file.seek(SeekFrom::Start(cursor)).and_then(|_| file.write_all(bytes)) {
+                let raw = e.raw_os_error();
+                let kind = e.kind();
+                disk_err = Some(raw.map(io::Error::from_raw_os_error).unwrap_or_else(|| io::Error::new(kind, e.to_string())));
+                return Err(e);
+            }
+            let write_ms = t_write.elapsed().as_millis() as u64;
+            drop(guard);
+
             cursor = cursor
                 .checked_add(bytes.len() as u64)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Chunk offset overflow"))?;
+            bytes_in_chunk = bytes_in_chunk.saturating_add(bytes.len() as u64);
+
+            // Build 83 (section 5, rule 4): update receive metrics and emit every 5 s (plus 1 s ring tick).
+            let mut m = session.metrics.lock().unwrap_or_else(|p| p.into_inner());
+            m.bytes = m.bytes.saturating_add(bytes.len() as u64);
+            m.write_ms = m.write_ms.saturating_add(write_ms);
+            m.lock_wait_ms = m.lock_wait_ms.saturating_add(lock_wait);
+            if read_gap > m.max_read_gap_ms { m.max_read_gap_ms = read_gap; }
+            m.last_read = Some(now);
+            let op_copy = m.operation.clone();
+            let snap = (m.bytes, m.write_ms, m.lock_wait_ms, m.max_read_gap_ms, m.open_chunks);
+            let should_emit = now.saturating_duration_since(m.last_emit) >= Duration::from_secs(5);
+            if should_emit { m.last_emit = now; }
+            drop(m);
+
+            crate::nxlog::record_tick(&op_copy, snap.0, snap.1, snap.2, snap.3, snap.4);
+            if should_emit {
+                crate::nxlog::event("pc_receive", &op_copy, serde_json::json!({
+                    "bytes": snap.0, "max_read_gap_ms": snap.3, "write_ms": snap.1, "lock_wait_ms": snap.2
+                }));
+            }
             Ok(())
         };
 
-        let written = reader_fn(&mut write_slice)?;
+        let written = match reader_fn(&mut write_slice) {
+            Ok(n) => n,
+            Err(e) => {
+                let dur_ms = chunk_started.elapsed().as_millis() as u64;
+                let op_copy = session.metrics.lock().unwrap_or_else(|p| p.into_inner()).operation.clone();
+                let (fs_err, reason) = if let Some(de) = disk_err {
+                    (FsError::DiskIo(de), "disk")
+                } else if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) {
+                    (FsError::TimedOut(e), "timed_out")
+                } else {
+                    (FsError::BodyEnded(e), "body_ended")
+                };
+                crate::nxlog::event("piece_failed", &op_copy, serde_json::json!({
+                    "offset": offset, "length": chunk_len, "received": bytes_in_chunk,
+                    "duration_ms": dur_ms, "attempt": 1, "reason": reason
+                }));
+                crate::nxlog::record_incident(&op_copy, reason, None, None);
+                return Err(fs_err);
+            }
+        };
         if let Ok(mut ts) = session.last_activity.lock() {
             *ts = Instant::now();
         }
@@ -1108,6 +1215,26 @@ impl UploadManager {
         })
     }
 
+    /// Build 83 (section 5): associates the copy's operation id with this upload session for PC receive logs.
+    pub fn set_operation(&self, id: &str, op: &str) {
+        if let Some(session) = self.sessions.lock().unwrap_or_else(|p| p.into_inner()).get(id) {
+            let mut m = session.metrics.lock().unwrap_or_else(|p| p.into_inner());
+            if m.operation.is_empty() {
+                m.operation = crate::nxlog::op(op).to_string();
+            }
+        }
+    }
+
+    fn emit_receive_end(session: &UploadSession) {
+        let m = session.metrics.lock().unwrap_or_else(|p| p.into_inner());
+        if m.bytes > 0 || m.write_ms > 0 || m.lock_wait_ms > 0 {
+            crate::nxlog::event("pc_receive_end", &m.operation, serde_json::json!({
+                "bytes": m.bytes, "max_read_gap_ms": m.max_read_gap_ms,
+                "write_ms": m.write_ms, "lock_wait_ms": m.lock_wait_ms
+            }));
+        }
+    }
+
     fn commit_upload_once(
         &self,
         id: &str,
@@ -1132,6 +1259,7 @@ impl UploadManager {
             fn drop(&mut self) { self.0.lock().unwrap_or_else(|p| p.into_inner()).remove(self.1); }
         }
         let _committing = Committing(&self.committing, id);
+        Self::emit_receive_end(&session);
         let result = self.publish_upload(&session, &cancel, expected_sha256, allowed);
         // The receipt is written before the upload leaves `committing` (the guard drops after this).
         match &result {
@@ -1233,6 +1361,9 @@ impl UploadManager {
             map.remove(id)
         };
         if let Some(session) = session {
+            Self::emit_receive_end(&session);
+            let op_copy = session.metrics.lock().unwrap_or_else(|p| p.into_inner()).operation.clone();
+            crate::nxlog::record_incident(&op_copy, "cancelled", None, None);
             let mut active = session.io_gate.write().unwrap();
             *active = false;
             session.close_file();
@@ -1877,6 +2008,47 @@ mod tests {
         }).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
         assert_eq!(calls.get(), 2, "must stop right after the first 1 MiB read");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b83_write_chunk_separates_body_ended_from_disk_error() {
+        let dir = std::env::temp_dir().join(format!("nx-wc-err-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let canonical = fs::canonicalize(&dir).unwrap();
+        let mgr = UploadManager::new();
+        let id = mgr.init_upload(&canonical, "/test.bin", 1024, false).unwrap();
+
+        // 1. Network EOF while reading request body -> FsError::BodyEnded ("body_ended").
+        let e1 = mgr.write_chunk(&id, 0, 512, |sink| {
+            sink(b"hello")?;
+            Err(io::Error::new(io::ErrorKind::UnexpectedEof, "client closed early"))
+        }).unwrap_err();
+        assert_eq!(e1.reason(), "body_ended");
+
+        // 2. Network read timeout -> FsError::TimedOut ("timed_out").
+        let e2 = mgr.write_chunk(&id, 0, 512, |_| {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "socket timed out"))
+        }).unwrap_err();
+        assert_eq!(e2.reason(), "timed_out");
+
+        // 3. Simulated disk write failure (closed handle / read-only file) -> reason is NOT body_ended.
+        let id2 = mgr.init_upload(&canonical, "/disk.bin", 1024, false).unwrap();
+        {
+            let map = mgr.sessions.lock().unwrap();
+            let s = map.get(&id2).unwrap();
+            // Replace handle with read-only file so write_all triggers a real OS disk write error.
+            let ro = File::open(&s.staged_path).unwrap();
+            *s.file.lock().unwrap() = Some(ro);
+        }
+        let e3 = mgr.write_chunk(&id2, 0, 512, |sink| {
+            sink(b"write-fails-on-disk")?;
+            Ok(19)
+        }).unwrap_err();
+        assert_eq!(e3.reason(), "disk");
+
+        mgr.abort_upload(&id);
+        mgr.abort_upload(&id2);
         let _ = fs::remove_dir_all(&dir);
     }
 }

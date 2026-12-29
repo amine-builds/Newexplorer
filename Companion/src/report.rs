@@ -582,6 +582,439 @@ fn first_last(rows: &[Value], offset_min: i32) -> (String, String, usize) {
     (f(first), f(last), rows.len())
 }
 
+
+/// Build 83 (section 5, rules 1-3): formats durations concisely for the first page ("1 min 2 s", "30.3 s").
+fn brief_duration(secs: f64) -> String {
+    if !secs.is_finite() || secs < 0.0 {
+        return "not recorded".into();
+    }
+    if secs >= 60.0 {
+        let total = secs.round() as u64;
+        let m = total / 60;
+        let s = total % 60;
+        if s == 0 { format!("{m} min") } else { format!("{m} min {s} s") }
+    } else {
+        format!("{secs:.1} s")
+    }
+}
+
+fn op_id_of(r: &Value) -> Option<&str> {
+    r.get("operation").and_then(Value::as_str).filter(|o| !o.is_empty())
+}
+
+fn bool_field(r: &Value, k: &str) -> Option<bool> {
+    field(r, k).and_then(Value::as_bool)
+}
+
+fn is_copy_troubled(copy: &Value, all: &[&Value]) -> bool {
+    if matches!(text(copy, "outcome"), Some("failed" | "cancelled")) {
+        return true;
+    }
+    if num(copy, "waits").is_some_and(|w| w > 0.0) || num(copy, "max_wait_ms").is_some_and(|w| w >= 10_000.0) {
+        return true;
+    }
+    if let Some(op) = op_id_of(copy) {
+        for r in all {
+            if op_id_of(r) == Some(op)
+                && stage(r) == "incident"
+                && matches!(text(r, "reason"), Some("stall_10s" | "error" | "cancelled"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn route_label(word: Option<&str>) -> &'static str {
+    match word {
+        Some("wifi") => "Wi-Fi",
+        Some("usb") => "cable",
+        Some("cable") => "cable",
+        Some("smb") => "SMB",
+        Some("sftp") => "SFTP",
+        Some("local") => "on this device",
+        _ => "not recorded",
+    }
+}
+
+fn direction_label(kind: Option<&str>) -> &'static str {
+    match kind {
+        Some("to_pc") => "iPhone → PC",
+        Some("to_iphone") => "PC → iPhone",
+        Some("on_pc") => "PC → PC (on the PC)",
+        Some("local") => "On the iPhone",
+        _ => "Copy",
+    }
+}
+
+/// Build 83 (section 5, rules 1 & 2): composes the first-page summary about ONE copy (the newest that
+/// failed, was cancelled, or stood still in the last 30 minutes; else the newest copy).
+/// Only names a cause when a number or explicit record proves it; otherwise "not known".
+/// Missing numbers are "not recorded", never 0.
+fn compose_first_page(input: &Input, all: &[&Value]) -> String {
+    let cutoff = input.now_ms.saturating_sub(30 * 60 * 1000);
+    let copies: Vec<&Value> = all
+        .iter()
+        .copied()
+        .filter(|r| stage(r) == "transfer_timing" && !is_trial(r))
+        .collect();
+
+    let focus = copies
+        .iter()
+        .rev()
+        .find(|c| utc(c) >= cutoff && is_copy_troubled(c, all))
+        .or_else(|| copies.last())
+        .copied();
+
+    let has_phone_any = input.phone.is_some();
+    let has_pc_any = !input.pc_rows.is_empty();
+
+    let mut out = String::new();
+    let Some(copy) = focus else {
+        out.push_str("\nNo copy is recorded yet.\n");
+        let missing_note = match (input.phone, input.phone_missing) {
+            (None, Some(why)) => format!(" (iPhone: {why})"),
+            (None, None) => " (iPhone: not connected)".into(),
+            (Some(_), _) => String::new(),
+        };
+        out.push_str(&format!(
+            "- **Evidence:** iPhone {}, PC {}{}.\n",
+            if has_phone_any { "yes" } else { "no" },
+            if has_pc_any { "yes" } else { "no" },
+            missing_note
+        ));
+        return out;
+    };
+
+    let op = op_id_of(copy);
+    let op_rows: Vec<&Value> = match op {
+        Some(id) => all.iter().copied().filter(|r| op_id_of(r) == Some(id)).collect(),
+        None => vec![copy],
+    };
+    let ev_phone = has_phone_any && (is_phone(copy) || op_rows.iter().any(|r| is_phone(r)));
+    let ev_pc = has_pc_any && (!is_phone(copy) || op_rows.iter().any(|r| !is_phone(r)));
+
+    let kind = text(copy, "kind");
+    let outcome = text(copy, "outcome").unwrap_or("not recorded");
+    let transport = text(copy, "transport").or_else(|| text(copy, "route_seq").and_then(|s| s.split('_').last()));
+    let bytes = num(copy, "bytes");
+    let total_ms = num(copy, "total_ms");
+    let total_s = total_ms.map(|ms| ms / 1000.0);
+    let speed_mbs = match (bytes, total_s) {
+        (Some(b), Some(s)) if s > 0.0 => Some(b / 1_000_000.0 / s),
+        _ => None,
+    };
+
+    let size_part = bytes.map(megabytes).unwrap_or_else(|| "size not recorded".into());
+    let way_part = if kind == Some("on_pc") {
+        "on the PC".to_string()
+    } else {
+        match transport {
+            Some("wifi") => "over Wi-Fi".into(),
+            Some("usb") => "over the cable".into(),
+            Some("smb") => "over SMB".into(),
+            Some("sftp") => "over SFTP".into(),
+            Some("local") => "locally".into(),
+            _ => "over an unrecorded way".into(),
+        }
+    };
+
+    // Inspect operation records for factual causes.
+    let mut disk_write_ms: Option<f64> = None;
+    let mut lock_wait_ms: Option<f64> = None;
+    let mut pc_net_kind: Option<&str> = None;
+    let mut pc_link_mbps: Option<f64> = None;
+    let mut piece_reasons: Vec<&str> = Vec::new();
+    let mut has_disk_err = false;
+    let mut has_body_ended = false;
+    let mut has_trust_ended = false;
+    let mut has_disk_full = false;
+    let mut has_checksum_mismatch = false;
+    let mut has_bg_expired = false;
+
+    for r in &op_rows {
+        let st = stage(r);
+        let reason = text(r, "reason");
+        let status = num(r, "status").map(|v| v as i64);
+        let os_code = num(r, "os").map(|v| v as i64);
+        if st == "pc_receive" || st == "pc_receive_end" {
+            if let Some(w) = num(r, "write_ms") {
+                disk_write_ms = Some(disk_write_ms.map_or(w, |cur| cur.max(w)));
+            }
+            if let Some(l) = num(r, "lock_wait_ms") {
+                lock_wait_ms = Some(lock_wait_ms.map_or(l, |cur| cur.max(l)));
+            }
+        }
+        if st == "pc_network" || (st == "incident" && !is_phone(r)) {
+            if let Some(k) = text(r, "kind") {
+                pc_net_kind = Some(k);
+            }
+            if let Some(mbps) = num(r, "link_mbps").filter(|v| *v > 0.0) {
+                pc_link_mbps = Some(mbps);
+            }
+        }
+        if st == "piece_failed" || st == "piece_retry" {
+            if let Some(rsn) = reason {
+                if !piece_reasons.contains(&rsn) {
+                    piece_reasons.push(rsn);
+                }
+            }
+        }
+        if reason == Some("disk") { has_disk_err = true; }
+        if reason == Some("body_ended") { has_body_ended = true; }
+        if st == "access_withdrawn" || reason == Some("access_withdrawn") || matches!(status, Some(401 | 403)) {
+            has_trust_ended = true;
+        }
+        if reason == Some("disk_full") || status == Some(507) || matches!(os_code, Some(28 | 112 | 39)) {
+            has_disk_full = true;
+        }
+        if st == "checksum_mismatch" || reason == Some("checksum_mismatch") {
+            has_checksum_mismatch = true;
+        }
+        if st == "background_expired" || reason == Some("background_stopped") {
+            has_bg_expired = true;
+        }
+    }
+
+    let verified = bool_field(copy, "verified");
+    let outcome_phrase = match outcome {
+        "done" => {
+            let dur = total_s.map(brief_duration).unwrap_or_else(|| "time not recorded".into());
+            let ver = match verified {
+                Some(true) => " The file is the same as the original.",
+                Some(false) => " The file was not verified by checksum.",
+                None => " Checksum verification: not recorded.",
+            };
+            format!("done in {dur}.{ver}")
+        }
+        "cancelled" => {
+            let dur = total_s.map(brief_duration).unwrap_or_else(|| "time not recorded".into());
+            if has_bg_expired {
+                format!("stopped in the background after {dur}.")
+            } else {
+                format!("cancelled after {dur}.")
+            }
+        }
+        "failed" => {
+            let dur = total_s.map(brief_duration).unwrap_or_else(|| "time not recorded".into());
+            format!("failed after {dur}.")
+        }
+        other => format!("{other}."),
+    };
+
+    out.push_str(&format!(
+        "\n**{}, {} {}, {}**\n\n",
+        direction_label(kind),
+        size_part,
+        way_part,
+        outcome_phrase
+    ));
+
+    // Speed line + historical Wi-Fi / cable comparison from other copies.
+    let mut wifi_rates: Vec<f64> = Vec::new();
+    let mut cable_rates: Vec<f64> = Vec::new();
+    for c in &copies {
+        if let (Some(b), Some(ms)) = (num(c, "bytes"), num(c, "total_ms")) {
+            if b >= 1_000_000.0 && ms > 0.0 {
+                let r = b / 1_000_000.0 / (ms / 1000.0);
+                match text(c, "transport") {
+                    Some("wifi") => wifi_rates.push(r),
+                    Some("usb") => cable_rates.push(r),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let speed_str = speed_mbs.map(|r| format!("{r:.2} MB/s")).unwrap_or_else(|| "not recorded".into());
+    let mut history_parts: Vec<String> = Vec::new();
+    if !wifi_rates.is_empty() {
+        let lo = wifi_rates.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = wifi_rates.iter().copied().fold(0.0_f64, f64::max);
+        history_parts.push(format!("over Wi-Fi {lo:.1} to {hi:.1}"));
+    }
+    if !cable_rates.is_empty() {
+        let lo = cable_rates.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = cable_rates.iter().copied().fold(0.0_f64, f64::max);
+        history_parts.push(format!("over the cable {lo:.0} to {hi:.0}"));
+    }
+    if history_parts.is_empty() {
+        out.push_str(&format!("- **Speed:** {speed_str}.\n"));
+    } else {
+        out.push_str(&format!("- **Speed:** {speed_str}. The last copies to this PC: {}.\n", history_parts.join(", ")));
+    }
+
+    // Where the time went (missing numbers -> "not recorded", never 0).
+    let fmt_opt_s = |k: &str| num(copy, k).map(|v| format!("{:.1} s", v / 1000.0)).unwrap_or_else(|| "not recorded".into());
+    let wait_s = num(copy, "max_wait_ms").map(|v| format!("{:.1} s", v / 1000.0)).unwrap_or_else(|| "not recorded".into());
+    out.push_str(&format!(
+        "- **Where the time went:** preparing {}, copying {}, checking {}. The longest wait for news was {}.\n",
+        fmt_opt_s("prep_ms"),
+        fmt_opt_s("xfer_ms"),
+        fmt_opt_s("final_ms"),
+        wait_s
+    ));
+
+    // Sent again & Change of way.
+    let sent_again = match num(copy, "retries") {
+        None => "not recorded".to_string(),
+        Some(r) if r <= 0.0 => "nothing".to_string(),
+        Some(r) => {
+            let n = r as u64;
+            let rb = num(copy, "retry_bytes").filter(|v| *v > 0.0).map(|v| format!(" ({})", megabytes(v))).unwrap_or_default();
+            let rsns = if piece_reasons.is_empty() { String::new() } else { format!(", reason: {}", piece_reasons.join(", ")) };
+            format!("{n} {}{rb}{rsns}", if n == 1 { "piece" } else { "pieces" })
+        }
+    };
+    let way_changes = match num(copy, "route_changes").or_else(|| num(copy, "switches")) {
+        None => "not recorded".to_string(),
+        Some(c) if c <= 0.0 => "none".to_string(),
+        Some(c) => {
+            let seq = text(copy, "route_seq").map(|s| format!(" ({s})")).unwrap_or_default();
+            format!("{}{seq}", c as u64)
+        }
+    };
+    out.push_str(&format!("- **Sent again:** {sent_again}. **Change of way:** {way_changes}.\n"));
+
+    // The PC's network (never writes IP or Wi-Fi band).
+    let pc_net_text = match (pc_net_kind, pc_link_mbps) {
+        (Some(k), Some(mbps)) => format!("{}, {:.0} Mbit/s", route_label(Some(k)), mbps),
+        (Some(k), None) => format!("{}, link speed not recorded", route_label(Some(k))),
+        (None, _) => "not recorded".into(),
+    };
+    out.push_str(&format!("- **The PC's network:** {pc_net_text}.\n"));
+
+    // Cause / Not a cause / Not known — strictly evidence-backed!
+    let xfer_ms = num(copy, "xfer_ms").or(total_ms);
+    let slow_disk = match (disk_write_ms, xfer_ms) {
+        (Some(w), Some(x)) if x > 0.0 && w >= 1000.0 && (w / x) >= 0.30 => true,
+        _ => false,
+    } || match (lock_wait_ms, xfer_ms) {
+        (Some(l), Some(x)) if x > 0.0 && l >= 1000.0 && (l / x) >= 0.30 => true,
+        _ => false,
+    };
+    let fast_disk = match (disk_write_ms, xfer_ms) {
+        (Some(w), Some(x)) if x > 0.0 && !slow_disk && !has_disk_err && !has_disk_full => (w / x) <= 0.15,
+        _ => false,
+    };
+    let retries_n = num(copy, "retries").unwrap_or(0.0) as u64;
+
+    let mut causes: Vec<String> = Vec::new();
+    let mut not_causes: Vec<String> = Vec::new();
+    let mut not_known: Vec<String> = Vec::new();
+
+    if has_bg_expired {
+        causes.push("the app was in the background and iOS ended its background time".into());
+    }
+    if has_trust_ended {
+        causes.push("this iPhone's access to the PC ended".into());
+    }
+    if has_disk_full {
+        causes.push("not enough space on the PC's disk".into());
+    }
+    if has_checksum_mismatch {
+        causes.push("the copy didn't match the original (checksum mismatch)".into());
+    }
+    if has_disk_err {
+        causes.push("disk write error on the PC".into());
+    }
+    if slow_disk {
+        let w = disk_write_ms.unwrap_or(0.0) / 1000.0;
+        causes.push(format!("slow disk on the PC ({w:.1} s of writing)"));
+    }
+    if outcome == "cancelled" && !has_bg_expired {
+        causes.push("cancelled by the user".into());
+    }
+    if outcome == "done" && retries_n > 0 && (has_body_ended || piece_reasons.contains(&"route_lost") || piece_reasons.contains(&"timed_out")) {
+        causes.push("connection dropped partway and resumed cleanly".into());
+    }
+
+    // Slow Wi-Fi path is only named when disk wasn't slow and measured Wi-Fi speed is low (< 5 MB/s) with fast disk or faster cable history.
+    let cable_fast = cable_rates.iter().copied().fold(0.0_f64, f64::max) >= 10.0;
+    if causes.is_empty() && transport == Some("wifi") && !slow_disk {
+        if let Some(r) = speed_mbs {
+            if r < 5.0 && (fast_disk || cable_fast) {
+                causes.push(format!("slow Wi-Fi path ({r:.2} MB/s)"));
+                not_known.push("which half of the Wi-Fi was slow".into());
+            }
+        }
+    }
+
+    if fast_disk {
+        if let Some(w) = disk_write_ms {
+            not_causes.push(format!("the PC's disk, {:.1} s of writing", w / 1000.0));
+        }
+    } else if outcome == "cancelled" && has_body_ended && !has_disk_err && !has_disk_full {
+        not_causes.push("the PC's disk (the ended transfers followed Cancel)".into());
+    }
+
+    if causes.is_empty() {
+        if outcome == "failed" {
+            not_known.push("the cause of the failure (not enough evidence in the records)".into());
+        } else if transport == Some("wifi") {
+            not_known.push("which half of the Wi-Fi was slow".into());
+        }
+    }
+    if disk_write_ms.is_none() && (kind == Some("to_pc") || kind == Some("to_iphone")) {
+        not_known.push("the PC's disk write time (not recorded)".into());
+    }
+
+    if !causes.is_empty() {
+        out.push_str(&format!("- **Cause:** {}.\n", causes.join("; ")));
+    }
+    if !not_causes.is_empty() {
+        out.push_str(&format!("- **Not a cause:** {}.\n", not_causes.join("; ")));
+    }
+    if !not_known.is_empty() {
+        out.push_str(&format!("- **Not known:** {}.\n", not_known.join("; ")));
+    } else if causes.is_empty() {
+        out.push_str("- **Not known:** cause not known.\n");
+    }
+
+    let missing_note = match (input.phone, input.phone_missing) {
+        (None, Some(why)) => format!(" (iPhone: {why})"),
+        (None, None) => " (iPhone: not connected)".into(),
+        (Some(_), _) => String::new(),
+    };
+    out.push_str(&format!(
+        "- **Evidence:** iPhone {}, PC {}{}.\n",
+        if ev_phone { "yes" } else { "no" },
+        if ev_pc { "yes" } else { "no" },
+        missing_note
+    ));
+    out
+}
+
+/// Build 83 (section 5, rule 3): collapses identical problems into one row with count, first time, and last time.
+struct ProblemGroup {
+    count: usize,
+    first_utc: u64,
+    last_utc: u64,
+    side: String,
+    what: String,
+    code: String,
+}
+
+fn grouped_problems(rows: &[&Value]) -> Vec<ProblemGroup> {
+    let raw = problems(rows);
+    let mut map: std::collections::HashMap<(String, String, String), ProblemGroup> = std::collections::HashMap::new();
+    for (r, what, code) in raw {
+        let t = utc(&r);
+        let s = side(&r).to_string();
+        let key = (s.clone(), what.clone(), code.clone());
+        map.entry(key)
+            .and_modify(|g| {
+                g.count += 1;
+                if t < g.first_utc { g.first_utc = t; }
+                if t > g.last_utc { g.last_utc = t; }
+            })
+            .or_insert(ProblemGroup { count: 1, first_utc: t, last_utc: t, side: s, what, code });
+    }
+    let mut groups: Vec<ProblemGroup> = map.into_values().collect();
+    groups.sort_by(|a, b| b.last_utc.cmp(&a.last_utc).then_with(|| b.count.cmp(&a.count)));
+    groups
+}
+
 /// The report's text and the file with every record, from both sides, by time.
 pub fn compose(input: &Input) -> (String, String) {
     let off = input.offset_min;
@@ -602,10 +1035,8 @@ pub fn compose(input: &Input) -> (String, String) {
         offset_text(off),
         match input.asker { Asker::Pc => "in NewExplorer Companion on the PC", Asker::Iphone => "in NewExplorer on the iPhone" }
     ));
-    match (input.phone, input.phone_missing) {
-        (None, why) => head.push_str(&format!("Missing: iPhone: {}. This report has the PC's part only.\n", why.unwrap_or("not connected"))),
-        (Some(_), _) => head.push_str("Missing: nothing.\n"),
-    }
+    // 1b. Build 83 (section 5): first section is about one copy + Evidence line.
+    head.push_str(&compose_first_page(input, &all));
 
     // 2. The table.
     let s = input.phone.map(|p| &p.summary);
@@ -648,18 +1079,7 @@ pub fn compose(input: &Input) -> (String, String) {
         head.push_str(&format!("| {name} | {} | {} |\n", cell(&phone), cell(&pc)));
     }
 
-    // 3. Problems.
-    let mut problems = problems(&all);
-    problems.reverse();
-    head.push_str(&format!("\n## Problems, newest first\n\n{} found{}.\n", problems.len(), if problems.len() > PROBLEMS { format!(", the newest {PROBLEMS} shown") } else { String::new() }));
-    if !problems.is_empty() {
-        head.push_str("\n| Time | Side | What | Code or reason | Operation |\n| --- | --- | --- | --- | --- |\n");
-        for (r, what, code) in problems.iter().take(PROBLEMS) {
-            head.push_str(&format!("| {} | {} | {} | {} | {} |\n", clock(utc(r), off), side(r), cell(what), cell(code), op_short(r)));
-        }
-    }
-
-    // 4. Copies.
+    // 3. Copies.
     // Build 80 (R1-04): a test's copies are in Tests, not here.
     let copies: Vec<&&Value> = all.iter().rev().filter(|r| stage(r) == "transfer_timing" && !is_trial(r)).collect();
     head.push_str(&format!("\n## Copies, newest first\n\n{} found{}. MB is 1,000,000 bytes.\n", copies.len(), if copies.len() > COPIES { format!(", the newest {COPIES} shown") } else { String::new() }));
@@ -732,6 +1152,31 @@ pub fn compose(input: &Input) -> (String, String) {
                 chosen.map(|c| format!(": {c}")).unwrap_or_default()))
         }
         None => head.push_str("\nNo search for the best setting ended in these records.\n"),
+    }
+
+    // 5b. Build 83 (section 5, rule 3): older problems at the end, equal ones in one row with count, first and last time.
+    let groups = grouped_problems(&all);
+    let total_problems: usize = groups.iter().map(|g| g.count).sum();
+    head.push_str(&format!(
+        "\n## Older problems, newest first\n\n{} found in {} group{}{}.\n",
+        total_problems,
+        groups.len(),
+        if groups.len() == 1 { "" } else { "s" },
+        if groups.len() > PROBLEMS { format!(", the newest {PROBLEMS} shown") } else { String::new() }
+    ));
+    if !groups.is_empty() {
+        head.push_str("\n| Count | First | Last | Side | What | Code or reason |\n| --- | --- | --- | --- | --- | --- |\n");
+        for g in groups.iter().take(PROBLEMS) {
+            head.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} |\n",
+                g.count,
+                clock(g.first_utc, off),
+                clock(g.last_utc, off),
+                g.side,
+                cell(&g.what),
+                cell(&g.code)
+            ));
+        }
     }
 
     // 7. For the model reading this.
@@ -1117,7 +1562,7 @@ mod tests {
         assert_eq!(names.len(), 4, "{names:?}");
         assert!(!names.iter().any(|n| n.contains(".tmp")), "{names:?}");
         let text = fs::read_to_string(gone.join(SUBFOLDER).join(LATEST)).unwrap();
-        assert!(text.contains("Missing: iPhone: not connected."), "{text}");
+        assert!(text.contains("**Evidence:** iPhone no, PC no (iPhone: not connected)."), "{text}");
         // Gone again (Google Drive not running): 409 folder_missing, and nothing is made.
         fs::remove_dir_all(&gone).unwrap();
         let (code, v) = make_at(Asker::Iphone, &pc(), &[], Err("x"), &store, 1_766_400_100_000, 60);
@@ -1226,14 +1671,16 @@ mod tests {
         let times: Vec<u64> = records.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["utc_ms"].as_u64().unwrap()).collect();
         assert_eq!(times.len(), 6000);
         assert!(times.windows(2).all(|w| w[0] <= w[1]));
-        // The order of the sections.
+        // The order of the sections (Build 83, section 5 rule 3): first page -> versions -> Copies -> Tests -> Older problems -> Last records -> For the model.
         let at = |t: &str| md.find(t).unwrap_or_else(|| panic!("{t}"));
-        assert!(at("# NewExplorer report") < at("| App version |") && at("| App version |") < at("## Problems") && at("## Problems") < at("## Copies")
-            && at("## Copies") < at("## Tests") && at("## Tests") < at("## Last records") && at("## Last records") < at("## For the model"));
-        // 60 problems at most, newest first.
-        let problems: Vec<&str> = md.split("## Problems").nth(1).unwrap().split("## Copies").next().unwrap().lines().filter(|l| l.starts_with("| ") && l.contains("transfer_error")).collect();
-        assert_eq!(problems.len(), 60);
-        assert!(problems[0].starts_with(&format!("| {newest}")));
+        assert!(at("# NewExplorer report") < at("**Evidence:**") && at("**Evidence:**") < at("| App version |")
+            && at("| App version |") < at("## Copies") && at("## Copies") < at("## Tests")
+            && at("## Tests") < at("## Older problems") && at("## Older problems") < at("## Last records")
+            && at("## Last records") < at("## For the model"));
+        // Equal problems collapse into one row with their count, first and last time.
+        let problems: Vec<&str> = md.split("## Older problems").nth(1).unwrap().split("## Last records").next().unwrap().lines().filter(|l| l.starts_with("| ") && l.contains("transfer_error")).collect();
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].starts_with("| 3000 |"), "{}", problems[0]);
     }
 
     #[test]
@@ -1244,7 +1691,7 @@ mod tests {
         lost["dropped"] = json!(3);
         rows.push(lost);
         let (md, _) = compose(&Input { now_ms: 5000, offset_min: 0, asker: Asker::Pc, pc: &pc(), pc_rows: &rows, phone: None, phone_missing: Some("not connected"), records_file: Some("x-records.txt") });
-        assert!(md.contains("Missing: iPhone: not connected."));
+        assert!(md.contains("**Evidence:** iPhone no, PC yes (iPhone: not connected)."), "{md}");
         assert!(md.contains("| 00:00:01.000 | pc | to_iphone | done | 64.0 MB | 8.0 | 8.00 | usb_wifi | 2 | 1 | 0 | default · 4 MiB × 4 | - |"), "{md}");
         assert!(md.contains("| PC | transfer_timing failed |"));
         assert!(md.contains("| PC | panic | line 42 |"));
@@ -1361,5 +1808,178 @@ mod tests {
         let latest = fs::read_to_string(dir.join(LATEST)).unwrap();
         assert!(latest.contains("This report has no records file, because 30 were already written today."), "{latest}");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Build 83 (section 5): all 10 injected cases prove the first page names the factual cause or "not known",
+    /// never turns missing fields into 0, and prefers a recent troubled copy within 30 minutes.
+    #[test]
+    fn b83_first_page_injected_cases_name_real_cause_or_not_known() {
+        let op = "11111111111111111111111111111111";
+        let make_phone = |lines: Vec<String>| parse_phone_body(lines.join("\n").as_bytes()).unwrap();
+        let p_row = |stage: &str, ms: u64, seq: u64, mut extra: Value| {
+            extra["schema"] = json!(72);
+            extra["component"] = json!("iphone");
+            extra["build"] = json!("2.0.83");
+            extra["utc_ms"] = json!(ms);
+            extra["uptime_ms"] = json!(ms);
+            extra["pid"] = json!(1);
+            extra["seq"] = json!(seq);
+            extra["dropped"] = json!(0);
+            extra["operation"] = json!(op);
+            extra["stage"] = json!(stage);
+            extra.to_string()
+        };
+        let c_row = |stage: &str, ms: u64, seq: u64, data: Value| {
+            json!({ "schema": 72, "component": "engine", "build": "2.0.83", "utc_ms": ms, "uptime_ms": ms, "pid": 2, "seq": seq, "dropped": 0, "operation": op, "stage": stage, "data": data })
+        };
+
+        // 1. Steady 0.9 MB/s on Wi-Fi with fast PC disk and cable history -> slow Wi-Fi path, not PC disk, not known which half.
+        {
+            let phone = make_phone(vec![
+                summary().to_string(),
+                p_row("transfer_timing", 200_000, 1, json!({"kind":"to_pc","outcome":"done","transport":"wifi","bytes":180_000_000,"prep_ms":100,"xfer_ms":199_700,"final_ms":200,"total_ms":200_000,"max_wait_ms":1400,"retries":0,"retry_bytes":0,"route_changes":0,"verified":true})),
+                p_row("transfer_timing", 10_000, 0, json!({"kind":"to_pc","outcome":"done","transport":"usb","bytes":340_000_000,"total_ms":10_000})),
+            ]);
+            let pc_rows = vec![
+                c_row("pc_network", 100_000, 1, json!({"kind":"wifi","link_mbps":144})),
+                c_row("pc_receive_end", 199_900, 2, json!({"bytes":180_000_000,"write_ms":300,"lock_wait_ms":10,"max_read_gap_ms":1200})),
+            ];
+            let (md, _) = compose(&Input { now_ms: 210_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &pc_rows, phone: Some(&phone), phone_missing: None, records_file: Some("r.txt") });
+            assert!(md.contains("slow Wi-Fi path (0.90 MB/s)"), "{md}");
+            assert!(md.contains("**The PC's network:** Wi-Fi, 144 Mbit/s."), "{md}");
+            assert!(md.contains("**Not a cause:** the PC's disk, 0.3 s of writing."), "{md}");
+            assert!(md.contains("which half of the Wi-Fi was slow"), "{md}");
+            assert!(md.contains("**Evidence:** iPhone yes, PC yes."), "{md}");
+        }
+
+        // 2. Slow disk on the PC -> names slow disk, does NOT claim disk isn't a cause, does NOT blame Wi-Fi.
+        {
+            let phone = make_phone(vec![
+                summary().to_string(),
+                p_row("transfer_timing", 100_000, 1, json!({"kind":"to_pc","outcome":"done","transport":"wifi","bytes":90_000_000,"prep_ms":100,"xfer_ms":99_700,"final_ms":200,"total_ms":100_000,"max_wait_ms":4000,"retries":0,"route_changes":0,"verified":true})),
+            ]);
+            let pc_rows = vec![
+                c_row("pc_network", 1000, 1, json!({"kind":"wifi","link_mbps":300})),
+                c_row("pc_receive_end", 99_900, 2, json!({"bytes":90_000_000,"write_ms":65_000,"lock_wait_ms":2000,"max_read_gap_ms":100})),
+            ];
+            let (md, _) = compose(&Input { now_ms: 110_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &pc_rows, phone: Some(&phone), phone_missing: None, records_file: Some("r.txt") });
+            assert!(md.contains("slow disk on the PC (65.0 s of writing)"), "{md}");
+            assert!(!md.contains("**Not a cause:** the PC's disk"), "{md}");
+            assert!(!md.contains("slow Wi-Fi path"), "{md}");
+        }
+
+        // 3. Connection ends once and goes on.
+        {
+            let phone = make_phone(vec![
+                summary().to_string(),
+                p_row("transfer_timing", 50_000, 2, json!({"kind":"to_pc","outcome":"done","transport":"wifi","bytes":50_000_000,"prep_ms":100,"xfer_ms":49_700,"final_ms":200,"total_ms":50_000,"max_wait_ms":6000,"retries":1,"retry_bytes":4_000_000,"route_changes":0,"verified":true})),
+            ]);
+            let pc_rows = vec![
+                c_row("piece_failed", 25_000, 1, json!({"offset":0,"length":4_000_000,"received":1_000_000,"duration_ms":3000,"attempt":1,"reason":"body_ended"})),
+                c_row("pc_receive_end", 49_900, 2, json!({"bytes":50_000_000,"write_ms":200,"lock_wait_ms":5,"max_read_gap_ms":500})),
+            ];
+            let (md, _) = compose(&Input { now_ms: 60_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &pc_rows, phone: Some(&phone), phone_missing: None, records_file: Some("r.txt") });
+            assert!(md.contains("1 piece (4.0 MB), reason: body_ended"), "{md}");
+            assert!(md.contains("connection dropped partway and resumed cleanly"), "{md}");
+        }
+
+        // 4. Cancel (with PC body_ended around cancel -> not a disk error).
+        {
+            let phone = make_phone(vec![
+                summary().to_string(),
+                p_row("transfer_timing", 35_000, 1, json!({"kind":"to_pc","outcome":"cancelled","transport":"wifi","bytes":16_000_000,"prep_ms":100,"xfer_ms":30_000,"final_ms":100,"total_ms":30_200,"retries":0,"route_changes":0})),
+            ]);
+            let pc_rows = vec![
+                c_row("filesystem_error", 35_100, 1, json!({"status":500,"reason":"body_ended"})),
+            ];
+            let (md, _) = compose(&Input { now_ms: 40_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &pc_rows, phone: Some(&phone), phone_missing: None, records_file: Some("r.txt") });
+            assert!(md.contains("cancelled after 30.2 s"), "{md}");
+            assert!(md.contains("cancelled by the user"), "{md}");
+            assert!(md.contains("the PC's disk (the ended transfers followed Cancel)"), "{md}");
+        }
+
+        // 5. Trust ended.
+        {
+            let phone = make_phone(vec![
+                summary().to_string(),
+                p_row("transfer_timing", 20_000, 1, json!({"kind":"to_pc","outcome":"failed","transport":"wifi","bytes":8_000_000,"total_ms":5000})),
+            ]);
+            let pc_rows = vec![c_row("access_withdrawn", 19_900, 1, json!({"reason":"access_withdrawn"}))];
+            let (md, _) = compose(&Input { now_ms: 25_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &pc_rows, phone: Some(&phone), phone_missing: None, records_file: Some("r.txt") });
+            assert!(md.contains("this iPhone's access to the PC ended"), "{md}");
+        }
+
+        // 6. Disk full.
+        {
+            let phone = make_phone(vec![
+                summary().to_string(),
+                p_row("transfer_timing", 20_000, 1, json!({"kind":"to_pc","outcome":"failed","transport":"usb","bytes":8_000_000,"total_ms":5000})),
+            ]);
+            let pc_rows = vec![c_row("filesystem_error", 19_900, 1, json!({"status":507,"reason":"disk_full"}))];
+            let (md, _) = compose(&Input { now_ms: 25_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &pc_rows, phone: Some(&phone), phone_missing: None, records_file: Some("r.txt") });
+            assert!(md.contains("not enough space on the PC's disk"), "{md}");
+        }
+
+        // 7. Different checksum.
+        {
+            let phone = make_phone(vec![
+                summary().to_string(),
+                p_row("checksum_mismatch", 19_900, 1, json!({"reason":"checksum_mismatch"})),
+                p_row("transfer_timing", 20_000, 2, json!({"kind":"to_iphone","outcome":"failed","transport":"wifi","bytes":10_000_000,"total_ms":4000})),
+            ]);
+            let (md, _) = compose(&Input { now_ms: 25_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &[], phone: Some(&phone), phone_missing: None, records_file: Some("r.txt") });
+            assert!(md.contains("checksum mismatch"), "{md}");
+        }
+
+        // 8. App in the background.
+        {
+            let phone = make_phone(vec![
+                summary().to_string(),
+                p_row("background_expired", 19_900, 1, json!({"reason":"background_stopped"})),
+                p_row("transfer_timing", 20_000, 2, json!({"kind":"to_pc","outcome":"cancelled","transport":"wifi","bytes":10_000_000,"total_ms":20_000})),
+            ]);
+            let (md, _) = compose(&Input { now_ms: 25_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &[], phone: Some(&phone), phone_missing: None, records_file: Some("r.txt") });
+            assert!(md.contains("the app was in the background and iOS ended its background time"), "{md}");
+        }
+
+        // 9. Older app with new Companion: missing phone fields say "not recorded" (never 0), PC fields shown.
+        {
+            let phone = make_phone(vec![
+                summary().to_string(),
+                p_row("transfer_timing", 30_000, 1, json!({"kind":"to_pc","outcome":"failed","transport":"wifi","bytes":12_000_000,"total_ms":10_000})),
+            ]);
+            let pc_rows = vec![c_row("pc_network", 25_000, 1, json!({"kind":"cable","link_mbps":1000}))];
+            let (md, _) = compose(&Input { now_ms: 35_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &pc_rows, phone: Some(&phone), phone_missing: None, records_file: Some("r.txt") });
+            assert!(md.contains("preparing not recorded, copying not recorded, checking not recorded. The longest wait for news was not recorded."), "{md}");
+            assert!(md.contains("**The PC's network:** cable, 1000 Mbit/s."), "{md}");
+            assert!(md.contains("**Not known:**"), "{md}");
+            assert!(md.contains("**Evidence:** iPhone yes, PC yes."), "{md}");
+        }
+
+        // 10. New app with older Companion: PC network and disk say "not recorded" (never 0).
+        {
+            let phone = make_phone(vec![
+                summary().to_string(),
+                p_row("transfer_timing", 30_000, 1, json!({"kind":"to_pc","outcome":"done","transport":"wifi","bytes":50_000_000,"prep_ms":100,"xfer_ms":10_000,"final_ms":200,"total_ms":10_300,"max_wait_ms":900,"retries":0,"route_changes":0,"verified":true})),
+            ]);
+            let pc_rows = vec![c_row("committed", 30_000, 1, json!({"bytes":50_000_000}))];
+            let (md, _) = compose(&Input { now_ms: 35_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &pc_rows, phone: Some(&phone), phone_missing: None, records_file: Some("r.txt") });
+            assert!(md.contains("**The PC's network:** not recorded."), "{md}");
+            assert!(md.contains("the PC's disk write time (not recorded)"), "{md}");
+            assert!(!md.contains("0.0 s of writing"), "{md}");
+            assert!(md.contains("**Evidence:** iPhone yes, PC yes."), "{md}");
+        }
+
+        // 11. Focus selection (rule 1): a failed copy within 30 min wins over a newer clean copy.
+        {
+            let op_fail = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            let op_ok = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            let rows = vec![
+                json!({"schema":72,"component":"engine","build":"2.0.83","utc_ms":1_000_000,"seq":1,"operation":op_fail,"stage":"transfer_timing","data":{"kind":"to_pc","outcome":"failed","transport":"wifi","bytes":5_000_000,"total_ms":5000}}),
+                json!({"schema":72,"component":"engine","build":"2.0.83","utc_ms":1_050_000,"seq":2,"operation":op_ok,"stage":"transfer_timing","data":{"kind":"to_pc","outcome":"done","transport":"usb","bytes":100_000_000,"total_ms":3000,"verified":true}}),
+            ];
+            let (md, _) = compose(&Input { now_ms: 1_100_000, offset_min: 0, asker: Asker::Pc, pc: &pc(), pc_rows: &rows, phone: None, phone_missing: None, records_file: Some("r.txt") });
+            assert!(md.contains("5.0 MB over Wi-Fi, failed"), "failed copy in last 30 min must be chosen first: {md}");
+        }
     }
 }

@@ -13,9 +13,31 @@ const MAX_BYTES: u64 = 1024 * 1024;
 
 static LOCK: Mutex<()> = Mutex::new(());
 
-/// Where the log goes: beside config.json.
+/// Where the log goes: beside config.json, or a private temp folder during tests (Build 83, section 5 rule 10).
 pub fn path() -> PathBuf {
-    crate::config::AppConfig::default_config_path().with_file_name("companion.log")
+    #[cfg(test)]
+    {
+        static TEST_DIR: OnceLock<PathBuf> = OnceLock::new();
+        let dir = TEST_DIR.get_or_init(|| {
+            let d = std::env::temp_dir().join(format!(
+                "nx-test-nxlog-{}-{}",
+                std::process::id(),
+                crate::crypto::generate_hex_id().unwrap_or_else(|_| "0".into())
+            ));
+            let _ = fs::create_dir_all(&d);
+            d
+        });
+        return dir.join("companion.log");
+    }
+    #[cfg(not(test))]
+    {
+        crate::config::AppConfig::default_config_path().with_file_name("companion.log")
+    }
+}
+
+/// Build 83 (section 5, rule 6): separate file for the PC's last 20 incidents (<= 16 KB each).
+pub fn incidents_path() -> PathBuf {
+    path().with_file_name("incidents.jsonl")
 }
 
 use std::sync::{OnceLock, atomic::{AtomicU64, Ordering}, mpsc};
@@ -173,7 +195,7 @@ fn build_text(b: &str) -> bool {
 /// name is a token of at most 32 characters and its value a number, a boolean or null; text only for
 /// `WORD_FIELDS` and `peer_build`, by the same rule as there. Everything else is dropped, `detail` too.
 pub fn clean_phone_line(line: &str) -> Option<String> {
-    if line.len() > 2048 { return None; }
+    if line.len() > MAX_INCIDENT_BYTES { return None; }
     let v = serde_json::from_str::<Value>(line).ok()?;
     let o = v.as_object()?;
     if o.get("schema")? != 72 || !o.get("utc_ms")?.is_u64() || !o.get("seq")?.is_u64()
@@ -192,11 +214,13 @@ pub fn clean_phone_line(line: &str) -> Option<String> {
             k => token(k, 32) && match value {
                 Value::Null | Value::Bool(_) | Value::Number(_) => true,
                 Value::String(t) => (WORD_FIELDS.contains(&k) || k == "peer_build") && word(t),
+                Value::Array(a) if key == "samples" => a.len() <= 64 && a.iter().all(|row| row.as_array().is_some_and(|cols| cols.len() <= 10 && cols.iter().all(Value::is_number))),
                 _ => false,
             },
         };
         if keep { out.insert(key.clone(), value.clone()); }
     }
+    if out.get("stage").and_then(Value::as_str) != Some("incident") && line.len() > 2048 { return None; }
     Some(Value::Object(out).to_string())
 }
 
@@ -220,8 +244,34 @@ fn read_rows(file: &std::path::Path) -> Vec<String> {
             }
         }
     }
+    let inc = file.with_file_name("incidents.jsonl");
+    if fs::metadata(&inc).is_ok_and(|m| m.len() <= (MAX_INCIDENTS as u64) * (MAX_INCIDENT_BYTES as u64) + 4096) {
+        if let Ok(text) = fs::read_to_string(inc) {
+            rows.extend(text.lines().filter_map(clean_incident_line));
+        }
+    }
     rows.sort_by_cached_key(|r| serde_json::from_str::<Value>(r).ok().and_then(|v|v["utc_ms"].as_u64()).unwrap_or(0));
     rows
+}
+
+/// Build 83 (section 5, rule 6): clears all PC diagnostic logs and incident files together.
+#[allow(dead_code)]
+pub fn clear_all() -> std::io::Result<()> {
+    clear_all_at(&path())
+}
+
+fn clear_all_at(file: &std::path::Path) -> std::io::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if let Ok(mut ring) = INCIDENT_RING.lock() {
+        ring.clear();
+    }
+    for name in ["companion.old.log", "companion.log", "window.old.log", "window.log", "incidents.jsonl"] {
+        let p = file.with_file_name(name);
+        if p.exists() {
+            let _ = fs::remove_file(p);
+        }
+    }
+    Ok(())
 }
 
 /// Build 74: the same records as one JSONL text, for the iPhone's diagnostics report
@@ -258,6 +308,249 @@ fn write_export(log: &std::path::Path, rows: &[String]) -> std::io::Result<PathB
     if written.is_err() { let _ = fs::remove_file(&stage); }
     written?;
     Ok(result)
+}
+
+
+// MARK: - Build 83 (section 5, rules 6 & 7): Incidents (60 s ring buffer, 20 x 16 KB) and PC network info
+
+pub const MAX_INCIDENTS: usize = 20;
+pub const MAX_INCIDENT_BYTES: usize = 16 * 1024;
+const RING_SECONDS: usize = 60;
+
+#[derive(Clone, Debug)]
+struct RingSample {
+    utc_ms: u64,
+    op: String,
+    bytes: u64,
+    write_ms: u64,
+    lock_wait_ms: u64,
+    max_read_gap_ms: u64,
+    open_chunks: u32,
+}
+
+static INCIDENT_RING: Mutex<std::collections::VecDeque<RingSample>> = Mutex::new(std::collections::VecDeque::new());
+
+/// Records at most one 1-second snapshot into the in-memory ring buffer (last 60 seconds).
+pub fn record_tick(operation: &str, bytes: u64, write_ms: u64, lock_wait_ms: u64, max_read_gap_ms: u64, open_chunks: u32) {
+    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    let Ok(mut ring) = INCIDENT_RING.lock() else { return };
+    if ring.back().is_some_and(|last| now_ms.saturating_sub(last.utc_ms) < 950 && last.op == op(operation)) {
+        return;
+    }
+    ring.push_back(RingSample {
+        utc_ms: now_ms,
+        op: op(operation).to_string(),
+        bytes,
+        write_ms,
+        lock_wait_ms,
+        max_read_gap_ms,
+        open_chunks,
+    });
+    while ring.len() > RING_SECONDS {
+        ring.pop_front();
+    }
+}
+
+/// Saves an incident with up to the last 60 1-second snapshots to `incidents.jsonl` (max 20 incidents, <= 16 KB each).
+pub fn record_incident(operation: &str, reason: &'static str, net_kind: Option<&'static str>, link_mbps: Option<u64>) {
+    record_incident_at(&incidents_path(), operation, reason, net_kind, link_mbps);
+}
+
+fn record_incident_at(inc_file: &std::path::Path, operation: &str, reason: &'static str, net_kind: Option<&'static str>, link_mbps: Option<u64>) {
+    let op_id = op(operation).to_string();
+    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    let cutoff = now_ms.saturating_sub(60_000);
+    let mut samples: Vec<Value> = {
+        let Ok(ring) = INCIDENT_RING.lock() else { return };
+        ring.iter()
+            .filter(|s| s.utc_ms >= cutoff && (op_id.is_empty() || s.op.is_empty() || s.op == op_id))
+            .map(|s| json!([s.utc_ms, s.bytes, s.write_ms, s.lock_wait_ms, s.max_read_gap_ms, s.open_chunks]))
+            .collect()
+    };
+    let boot = BOOT.get_or_init(Instant::now);
+    let build_line = |samps: &[Value]| -> String {
+        let mut data = serde_json::Map::new();
+        data.insert("reason".into(), json!(reason));
+        data.insert("samples_count".into(), json!(samps.len()));
+        if let Some(k) = net_kind {
+            data.insert("kind".into(), json!(k));
+        }
+        if let Some(mbps) = link_mbps {
+            data.insert("link_mbps".into(), json!(mbps));
+        }
+        data.insert("samples".into(), Value::Array(samps.to_vec()));
+        json!({
+            "schema": 72,
+            "component": "engine",
+            "build": crate::self_update::build_name(),
+            "utc_ms": now_ms,
+            "uptime_ms": boot.elapsed().as_millis() as u64,
+            "pid": std::process::id(),
+            "seq": SEQ.fetch_add(1, Ordering::Relaxed),
+            "dropped": LOST.load(Ordering::Relaxed),
+            "operation": op_id,
+            "stage": "incident",
+            "data": Value::Object(data)
+        }).to_string()
+    };
+    let mut line = build_line(&samples);
+    while line.len() >= MAX_INCIDENT_BYTES && !samples.is_empty() {
+        samples.remove(0);
+        line = build_line(&samples);
+    }
+    if line.len() >= MAX_INCIDENT_BYTES {
+        return;
+    }
+    let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let mut existing: Vec<String> = fs::read_to_string(inc_file)
+        .map(|t| t.lines().filter_map(clean_incident_line).collect())
+        .unwrap_or_default();
+    existing.push(line);
+    if existing.len() > MAX_INCIDENTS {
+        let drop_n = existing.len() - MAX_INCIDENTS;
+        existing.drain(0..drop_n);
+    }
+    if let Some(dir) = inc_file.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let tmp = inc_file.with_extension("jsonl.tmp");
+    let mut body = existing.join("\n");
+    if !body.is_empty() {
+        body.push('\n');
+    }
+    if fs::write(&tmp, body).is_ok() {
+        let _ = fs::rename(&tmp, inc_file);
+    }
+}
+
+/// Sanitizes an incident line (schema 72, <= 16 KB, numeric-only sample arrays, allowlisted word fields).
+pub fn clean_incident_line(line: &str) -> Option<String> {
+    if line.len() > MAX_INCIDENT_BYTES { return None; }
+    let v = serde_json::from_str::<Value>(line).ok()?;
+    let o = v.as_object()?;
+    if o.get("schema")? != 72 || !o.get("utc_ms")?.is_u64() || !o.get("seq")?.is_u64() { return None; }
+    if o.get("stage").and_then(Value::as_str) != Some("incident") { return clean_line(line); }
+    let mut out = serde_json::Map::new();
+    for (key, value) in o {
+        let keep = match key.as_str() {
+            "schema" | "utc_ms" | "uptime_ms" | "pid" | "seq" | "dropped" => value.is_u64(),
+            "component" => matches!(value.as_str(), Some("engine" | "window" | "iphone")),
+            "build" => value.as_str().is_some_and(build_text),
+            "operation" => value.as_str().is_some_and(|id| op(id) == id),
+            "stage" => value.as_str() == Some("incident"),
+            "data" => {
+                let mut data = serde_json::Map::new();
+                for (k, x) in value.as_object()? {
+                    let fits = token(k, 32) && match x {
+                        Value::Null | Value::Bool(_) | Value::Number(_) => true,
+                        Value::String(t) => WORD_FIELDS.contains(&k.as_str()) && word(t),
+                        Value::Array(arr) if k == "samples" && arr.len() <= 64 => {
+                            arr.iter().all(|row| row.as_array().is_some_and(|cols| cols.len() <= 10 && cols.iter().all(Value::is_number)))
+                        }
+                        _ => false,
+                    };
+                    if fits { data.insert(k.clone(), x.clone()); }
+                }
+                out.insert(key.clone(), Value::Object(data));
+                continue;
+            }
+            _ => false,
+        };
+        if keep { out.insert(key.clone(), value.clone()); }
+    }
+    Some(Value::Object(out).to_string())
+}
+
+/// Build 83 (section 5, rule 7): PC network kind ("wifi", "cable", "usb", "other") and link speed in Mbit/s,
+/// queried on Windows via GetBestInterfaceEx + GetIfEntry2 (NEVER Wlan*, NEVER WinRT Wi-Fi, NEVER writes IP).
+pub fn pc_network_info(local_addr: Option<std::net::SocketAddr>) -> (&'static str, Option<u64>) {
+    let Some(addr) = local_addr else { return ("other", None) };
+    if addr.ip().is_loopback() {
+        return ("usb", None);
+    }
+    #[cfg(windows)]
+    {
+        if let Some((if_type, tx_bps, rx_bps)) = query_windows_interface(addr.ip()) {
+            let kind = match if_type {
+                71 => "wifi",   // IF_TYPE_IEEE80211
+                6 => "cable",   // IF_TYPE_ETHERNET_CSMACD
+                24 => "usb",    // IF_TYPE_SOFTWARE_LOOPBACK
+                _ => "other",
+            };
+            let bps = if tx_bps > 0 && tx_bps < u64::MAX {
+                Some(tx_bps)
+            } else if rx_bps > 0 && rx_bps < u64::MAX {
+                Some(rx_bps)
+            } else {
+                None
+            };
+            let mbps = bps.map(|b| b / 1_000_000).filter(|&m| m > 0);
+            return (kind, mbps);
+        }
+    }
+    ("other", None)
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct MibIfRow2 {
+    interface_luid: u64,
+    interface_index: u32,
+    interface_guid: [u8; 16],
+    alias: [u16; 257],
+    description: [u16; 257],
+    physical_address_length: u32,
+    physical_address: [u8; 32],
+    permanent_physical_address: [u8; 32],
+    mtu: u32,
+    if_type: u32,
+    tunnel_type: u32,
+    media_type: u32,
+    physical_medium_type: u32,
+    access_type: u32,
+    direction_type: u32,
+    interface_and_oper_status_flags: u8,
+    oper_status: u32,
+    admin_status: u32,
+    media_connect_state: u32,
+    network_guid: [u8; 16],
+    connection_type: u32,
+    transmit_link_speed: u64,
+    receive_link_speed: u64,
+    stats: [u64; 18],
+}
+
+#[cfg(windows)]
+fn query_windows_interface(ip: std::net::IpAddr) -> Option<(u32, u64, u64)> {
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetBestInterfaceEx(dest_addr: *const u8, best_if_index: *mut u32) -> u32;
+        fn GetIfEntry2(row: *mut MibIfRow2) -> u32;
+    }
+    let mut if_index: u32 = 0;
+    let rc = match ip {
+        std::net::IpAddr::V4(v4) => {
+            let mut sa = [0u8; 16];
+            sa[0..2].copy_from_slice(&2u16.to_ne_bytes()); // AF_INET
+            sa[4..8].copy_from_slice(&v4.octets());
+            unsafe { GetBestInterfaceEx(sa.as_ptr(), &mut if_index) }
+        }
+        std::net::IpAddr::V6(v6) => {
+            let mut sa = [0u8; 28];
+            sa[0..2].copy_from_slice(&23u16.to_ne_bytes()); // AF_INET6
+            sa[8..24].copy_from_slice(&v6.octets());
+            unsafe { GetBestInterfaceEx(sa.as_ptr(), &mut if_index) }
+        }
+    };
+    if rc != 0 || if_index == 0 {
+        return None;
+    }
+    let mut row: MibIfRow2 = unsafe { std::mem::zeroed() };
+    row.interface_index = if_index;
+    if unsafe { GetIfEntry2(&mut row) } != 0 {
+        return None;
+    }
+    Some((row.if_type, row.transmit_link_speed, row.receive_link_speed))
 }
 
 #[cfg(test)]
@@ -444,5 +737,64 @@ mod tests {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(20_800), (2026, 12, 13));
         assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+    }
+
+    #[test]
+    fn b83_tests_write_into_isolated_temp_folder_automatically() {
+        let p = super::path();
+        assert!(p.starts_with(std::env::temp_dir()), "test log must be in temp_dir, got {p:?}");
+        assert!(p.to_string_lossy().contains("nx-test-nxlog-"));
+    }
+
+    #[test]
+    fn b83_incidents_keep_last_20_capped_at_16kb_and_clear_with_records() {
+        let dir = std::env::temp_dir().join(format!("nx-inc-test-{}", crate::crypto::generate_hex_id().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("companion.log");
+        let inc = dir.join("incidents.jsonl");
+        let op = "a".repeat(32);
+        for i in 0..5u64 {
+            super::record_tick(&op, i * 1000, i * 10, i, i * 5, 2);
+        }
+        for _ in 0..25 {
+            super::record_incident_at(&inc, &op, "stall_10s", Some("wifi"), Some(144));
+        }
+        let text = std::fs::read_to_string(&inc).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), super::MAX_INCIDENTS, "must cap at 20 incidents");
+        for l in &lines {
+            assert!(l.len() <= super::MAX_INCIDENT_BYTES);
+            assert!(super::clean_incident_line(l).is_some());
+        }
+        let rows = super::read_rows(&log);
+        assert_eq!(rows.len(), 20);
+        super::clear_all_at(&log).unwrap();
+        assert!(!inc.exists(), "deleting diagnostic records must delete incidents too");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b83_pc_network_info_and_no_wlan_or_winrt_wifi_calls() {
+        let loop_addr: std::net::SocketAddr = "127.0.0.1:8088".parse().unwrap();
+        assert_eq!(super::pc_network_info(Some(loop_addr)), ("usb", None));
+        #[cfg(windows)]
+        {
+            assert_eq!(std::mem::size_of::<super::MibIfRow2>(), 1352);
+            let got = super::query_windows_interface(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+            assert!(got.is_some(), "GetBestInterfaceEx + GetIfEntry2 must work on Windows loopback");
+            assert_eq!(got.unwrap().0, 24, "loopback interface type is IF_TYPE_SOFTWARE_LOOPBACK (24)");
+        }
+        // Static guard (rule 7): no Wlan* API or WinRT Wi-Fi class anywhere in Companion/src.
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for entry in std::fs::read_dir(&src_dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("rs")
+                && p.file_name().and_then(|n| n.to_str()) != Some("nxlog.rs")
+            {
+                let content = std::fs::read_to_string(&p).unwrap_or_default();
+                assert!(!content.contains("WlanOpenHandle") && !content.contains("WlanQueryInterface") && !content.contains("WiFiAdapter"),
+                        "forbidden Wlan/WinRT Wi-Fi call in {p:?}");
+            }
+        }
     }
 }

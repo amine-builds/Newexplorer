@@ -152,10 +152,12 @@ impl CopyHttpError {
             FsError::BadRequest(m) => Self::new(400, None, m),
             FsError::PreconditionFailed(m) => Self::new(412, Some("destination-changed"), m),
             FsError::DestinationChanged(m) => Self::new(409, Some("destination-changed"), m),
-            FsError::Io(e) if is_disk_full(&e) => {
+            FsError::Io(e) | FsError::DiskIo(e) if is_disk_full(&e) => {
                 Self::new(507, Some("disk-full"), "Not enough space on the destination drive.")
             }
-            FsError::Io(e) => Self::new(500, None, e.to_string()),
+            FsError::Io(e) | FsError::DiskIo(e) | FsError::BodyEnded(e) | FsError::TimedOut(e) => {
+                Self::new(500, None, e.to_string())
+            }
         }
     }
 }

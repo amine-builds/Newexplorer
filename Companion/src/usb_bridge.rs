@@ -8289,6 +8289,6 @@ mod tests {
         // Such a report has the PC's part only and says why.
         let pc = crate::report::PcFacts { version: "2.0.80".into(), system: "Windows build 26200".into(), battery: "no battery".into(), free_bytes: None, connection: "usb".into(), advanced: false, saved_settings: 0 };
         let (md, _) = crate::report::compose(&crate::report::Input { now_ms: 1, offset_min: 0, asker: crate::report::Asker::Pc, pc: &pc, pc_rows: &[], phone: None, phone_missing: short, records_file: None });
-        assert!(md.contains("Missing: iPhone: its answer was cut off. This report has the PC's part only."), "{md}");
+        assert!(md.contains("**Evidence:** iPhone no, PC no (iPhone: its answer was cut off)."), "{md}");
     }
 }
