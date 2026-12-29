@@ -2598,13 +2598,20 @@ final class WebDAVSession: @unchecked Sendable {
         return .file(result)
     }
 
-    func remove(atPath path: String, revision: String? = nil) async throws {
-        if revision == nil { try await leaveDeadCable() }
+    /// `mark`: the run of the Companion the person's list came from. With it the DELETE is never sent again for
+    /// another run; without it only this app's own hidden parts are removed.
+    func remove(atPath path: String, revision: String? = nil, mark: String? = nil) async throws {
+        let allowRefresh = revision == nil && mark == nil
+        if allowRefresh { try await leaveDeadCable() }
         let url = itemURL(forPath: path)
-        var req = makeRequest(url: url, method: "DELETE")
+        var req = makeRequest(url: url, method: "DELETE", rootStamp: mark)
         if let revision { req.setValue(revision, forHTTPHeaderField: "X-NX-Revision") }
-        let (data, http) = try await sendData(req, refreshRoot: revision == nil)
-        try Self.checkHTTP(http, data: data)
+        let (data, http) = try await sendData(req, refreshRoot: allowRefresh)
+        if allowRefresh {
+            try Self.checkHTTP(http, data: data)
+        } else {
+            try await checkHTTPForCopy(http, data: data, copyStamp: mark ?? activeRootStamp, forDelete: mark != nil)
+        }
     }
 
     // MARK: Build 75 NX075-06: byte ranges for the media player

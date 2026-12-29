@@ -55,6 +55,8 @@ private final class RestartingCompanion: @unchecked Sendable {
     private var rangeHits = 0
     var restartAfterFirstRange = false
     var restartOnFirstUploadChunk = false
+    var restartAfterFirstDelete = false
+    private var deleteHits = 0
     var delayOptionsSeconds: TimeInterval = 0
 
     init(stamp: String = "STAMP-1", rootID: String? = String(repeating: "AA", count: 32),
@@ -92,6 +94,7 @@ private final class RestartingCompanion: @unchecked Sendable {
     var rangeCount: Int { lock.withLock { rangeHits } }
     func publishedData(at path: String) -> Data? { lock.withLock { published[path] } }
     var publishedPaths: Set<String> { lock.withLock { Set(published.keys) } }
+    func setPublished(_ map: [String: Data]) { lock.withLock { published = map } }
 
     func restart(newStamp: String, rootID: String?? = nil, peerID: String?? = nil) {
         lock.withLock {
@@ -193,9 +196,14 @@ private final class RestartingCompanion: @unchecked Sendable {
         }
 
         if method == "GET" && path.hasPrefix("/_nx/v1/list") {
-            let size = lock.withLock { published["/existing.bin"]?.count ?? 0 }
-            let json = #"{"entries":[{"name":"existing.bin","is_dir":false,"size":\#(size)}]}"#
-            send("200 OK", ["Content-Type: application/json"], Data(json.utf8))
+            let rows: [[String: Any]] = lock.withLock {
+                published.keys.sorted().map { key in
+                    let name = key.hasPrefix("/") ? String(key.dropFirst()) : key
+                    return ["name": name, "is_dir": false, "size": published[key]?.count ?? 0]
+                }
+            }
+            let payload = (try? JSONSerialization.data(withJSONObject: ["entries": rows])) ?? Data(#"{"entries":[]}"#.utf8)
+            send("200 OK", ["Content-Type: application/json"], payload)
             return
         }
 
@@ -327,7 +335,15 @@ private final class RestartingCompanion: @unchecked Sendable {
         }
 
         if method == "DELETE" {
-            lock.withLock { _ = staged.removeValue(forKey: path) }
+            lock.withLock {
+                _ = staged.removeValue(forKey: path)
+                _ = published.removeValue(forKey: path)
+                deleteHits += 1
+                if restartAfterFirstDelete && deleteHits == 1 {
+                    stamp = "STAMP-AFTER-DEL"
+                    revision = String(repeating: "55", count: 32)
+                }
+            }
             send("204 No Content", [], Data())
             return
         }
@@ -767,6 +783,44 @@ final class Build83Tests: XCTestCase {
         diffServer.restart(newStamp: "STAMP-DIFF", rootID: .some(String(repeating: "EE", count: 32)))
         let diffErr = await diffSession.rootChangedError(after: oldStamp)
         XCTAssertEqual(diffErr.localizedDescription, "Shared folder changed. Reconnect to the PC.")
+    }
+
+    /// Build 83 (review repair 8): deleting several files keeps the list's run mark, refuses the second DELETE
+    /// after a Companion restart with the Point 4 delete wording, and leaves the remaining two files on the PC.
+    func testDeletingSeveralFilesStopsAfterRestartWithPoint4Wording() async throws {
+        let server = try RestartingCompanion()
+        server.setPublished([
+            "/one.bin": Data("1".utf8),
+            "/two.bin": Data("2".utf8),
+            "/three.bin": Data("3".utf8),
+        ])
+        server.restartAfterFirstDelete = true
+        let port = try server.start()
+        defer { server.stop() }
+
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port)", auth: .none)
+        defer { session.disconnect() }
+
+        let entries = [
+            Entry(id: "one.bin", name: "one.bin", isFolder: false, bytes: 1, date: nil),
+            Entry(id: "two.bin", name: "two.bin", isFolder: false, bytes: 1, date: nil),
+            Entry(id: "three.bin", name: "three.bin", isFolder: false, bytes: 1, date: nil),
+        ]
+        do {
+            _ = try await FileActions.perform(.delete(entries), at: .webdav(session, "/"))
+            XCTFail("multi-file delete must stop after Companion restarts")
+        } catch {
+            XCTAssertEqual(
+                error.localizedDescription,
+                "NewExplorer Companion was closed or restarted on the PC, so deleting stopped. Look at the folder before you delete the rest."
+            )
+        }
+        XCTAssertEqual(server.publishedPaths, ["/two.bin", "/three.bin"], "two remaining files must stay on the PC")
+
+        // Removing this app's own hidden part without `mark` still refreshes the root stamp and succeeds as today.
+        server.restart(newStamp: "STAMP-HIDDEN-CLEAN")
+        try await session.remove(atPath: "/.NX-hidden-part")
+        XCTAssertEqual(session.activeRootStamp, "STAMP-HIDDEN-CLEAN")
     }
 
     // MARK: Build 83, part 2 (3.6): sent-again bytes and download completeness safety net

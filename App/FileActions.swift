@@ -270,8 +270,9 @@ enum FileActions {
                 try await session.rename(at: session.child(path, cleanOld), to: session.child(path, cleanNew), overwrite: false)
             case let .delete(entries):
                 try checkRemoteDelete(entries, against: await session.entries(path))
+                let mark = session.activeRootStamp
                 for entry in entries {
-                    try await session.remove(atPath: session.child(path, try safeName(entry.name)))
+                    try await session.remove(atPath: session.child(path, try safeName(entry.name)), mark: mark)
                 }
             }
             return nil
