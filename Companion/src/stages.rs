@@ -164,6 +164,86 @@ pub fn stages() -> &'static Stages {
     STAGES.get_or_init(|| Stages::open(None))
 }
 
+
+// MARK: - Build 83 (section 6, rules 1-2): one-time cleanup of old saved tuning & test folders
+
+const OLD_TUNING_FILE: &str = "transfer-tuning.json";
+const OLD_BENCH_HISTORY_FILE: &str = "bench-history.json";
+const OLD_BENCH_DIR_NAME: &str = "bench";
+
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+#[cfg(windows)]
+fn link_to_folder(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0
+}
+
+#[cfg(not(windows))]
+fn link_to_folder(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+/// Removes a link or junction itself, never what it points to (B76-12).
+fn remove_link(path: &Path, meta: &fs::Metadata) -> std::io::Result<()> {
+    if cfg!(windows) && link_to_folder(meta) {
+        fs::remove_dir(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+/// Removes one old bench session entry directly inside `base` whose name is a 32-hex session id.
+pub fn remove_old_bench_entry(base: &Path, id: &str) -> std::io::Result<()> {
+    if !crate::fs_ops::valid_id(id) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a session"));
+    }
+    let dir = base.join(id);
+    match fs::symlink_metadata(&dir) {
+        Ok(m) if is_link(&m) => remove_link(&dir, &m),
+        Ok(m) if m.is_dir() => fs::remove_dir_all(&dir),
+        Ok(_) => fs::remove_file(&dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Build 83 (section 6, rule 1): removes saved manual transfer-tuning settings once on startup.
+pub fn clear_saved_tuning(dir: &Path) {
+    for name in [OLD_TUNING_FILE, OLD_BENCH_HISTORY_FILE] {
+        let p = dir.join(name);
+        if fs::symlink_metadata(&p).is_ok() {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
+/// Build 83 (section 6, rule 2): removes old test folders under `dir/bench` using the exact same
+/// 32-hex id check and link/junction-safe removal as `bench::init` did.
+pub fn sweep_old_bench_dirs(dir: &Path) {
+    let base = dir.join(OLD_BENCH_DIR_NAME);
+    if let Ok(list) = fs::read_dir(&base) {
+        for e in list.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if crate::fs_ops::valid_id(&name) {
+                let _ = remove_old_bench_entry(&base, &name);
+            }
+        }
+        // Remove the empty `bench` directory itself if nothing else remains.
+        let _ = fs::remove_dir(&base);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,4 +329,81 @@ mod tests {
         assert!(swapped.exists() && dir.join("kept.bin").exists() && stranger.exists());
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// B76-12 (kept from removed bench.rs): removing a link-named session deletes only the link, never its target.
+    #[test]
+    fn b76_12_a_session_folder_that_is_a_link_is_removed_as_a_link() {
+        let root = std::env::temp_dir().join(format!("nx-b83-s6-link-{}", crate::crypto::generate_hex_id().unwrap()));
+        let base = root.join("bench");
+        let outside = root.join("user-files");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"mine").unwrap();
+        let id = "0123456789abcdef0123456789abcdef";
+        let link = base.join(id);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&outside, &link).is_ok();
+        #[cfg(unix)]
+        let linked = true;
+        if linked {
+            sweep_old_bench_dirs(&root);
+            assert!(fs::symlink_metadata(&link).is_err(), "link should be removed");
+            assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"mine", "target must stay untouched");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn b76_12_a_junction_is_removed_as_a_link_on_windows() {
+        let root = std::env::temp_dir().join(format!("nx-b83-s6-junc-{}", crate::crypto::generate_hex_id().unwrap()));
+        let base = root.join("bench");
+        let outside = root.join("user-files");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"mine").unwrap();
+        let id = "fedcba9876543210fedcba9876543210";
+        let link = base.join(id);
+        let ok = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        assert!(ok, "mklink /J failed");
+        sweep_old_bench_dirs(&root);
+        assert!(fs::symlink_metadata(&link).is_err(), "junction should be removed");
+        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"mine", "junction target must stay untouched");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn b83_clear_saved_tuning_and_sweep_old_bench_dirs() {
+        let root = std::env::temp_dir().join(format!("nx-b83-s6-clean-{}", crate::crypto::generate_hex_id().unwrap()));
+        let bench_dir = root.join("bench");
+        let old_id = "0123456789abcdef0123456789abcdef";
+        fs::create_dir_all(bench_dir.join(old_id)).unwrap();
+        fs::write(bench_dir.join(old_id).join("payload.bin"), b"test").unwrap();
+        fs::write(bench_dir.join("not-a-session-id.txt"), b"keep").unwrap();
+        fs::write(root.join("transfer-tuning.json"), br#"{"advanced":true}"#).unwrap();
+        fs::write(root.join("bench-history.json"), b"[]").unwrap();
+
+        clear_saved_tuning(&root);
+        sweep_old_bench_dirs(&root);
+
+        assert!(!root.join("transfer-tuning.json").exists(), "saved tuning file must be removed once");
+        assert!(!root.join("bench-history.json").exists(), "old bench history must be removed once");
+        assert!(!bench_dir.join(old_id).exists(), "old 32-hex bench session dir must be removed");
+        assert!(bench_dir.join("not-a-session-id.txt").exists(), "non-session file must never be removed");
+
+        // Report facts report no saved tuning.
+        let facts = crate::report::pc_facts("none");
+        assert!(!facts.advanced);
+        assert_eq!(facts.saved_settings, 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
 }

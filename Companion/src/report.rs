@@ -302,16 +302,15 @@ pub struct PcFacts {
 }
 
 pub fn pc_facts(connection: &str) -> PcFacts {
-    let saved = crate::tuning::store().saved();
     let dir = crate::config::AppConfig::default_config_path().parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
     PcFacts {
         version: crate::self_update::build_name().to_string(),
         system: os::system(),
         battery: os::battery(),
-        free_bytes: crate::bench::free_space(&dir),
+        free_bytes: crate::fs_ops::free_space(&dir),
         connection: match connection { "usb" | "wifi" => connection.to_string(), _ => "none".to_string() },
-        advanced: saved.advanced,
-        saved_settings: saved.profiles.len(),
+        advanced: false,
+        saved_settings: 0,
     }
 }
 

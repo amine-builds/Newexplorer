@@ -199,8 +199,8 @@
 <button class="ib" id="fiMore" aria-label="More"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.7"></circle><circle cx="12" cy="12" r="1.7"></circle><circle cx="19" cy="12" r="1.7"></circle></svg></button></div>
 <div class="rhead" aria-hidden="true"><span>Name</span><span class="rc rdate">Date modified</span><span class="rc rtype">Type</span><span class="rc rsize">Size</span></div><div class="list scroll-y" id="fiList" style="flex:1;min-height:0"></div></div></section></main></div><div class="pg" data-pg="settings"><main class="scroll-y" style="flex-grow: 1; min-width: 0; box-sizing: border-box; padding: 36px 48px; display: flex; flex-direction: column; gap: 22px">
 <div class="rise" data-tauri-drag-region style="display: flex; align-items: flex-end; justify-content: space-between; gap: 20px">
-  <div><h1 style="margin: 0; font-size: 32px; font-weight: 700; letter-spacing: -0.02em">Settings</h1><p style="margin: 6px 0 0; font-size: 15px; color: #6E6E73">The connection, how the window looks, sounds, about the app, and transfer testing.</p></div>
-  <div class="seg seg2"><input type="radio" name="sview" id="segConn" checked><label for="segConn">Connections</label><input type="radio" name="sview" id="segAppear"><label for="segAppear">Appearance</label><input type="radio" name="sview" id="segSounds"><label for="segSounds">Sounds</label><input type="radio" name="sview" id="segAbout"><label for="segAbout">About</label><input type="radio" name="sview" id="segTest"><label for="segTest">Testing</label><span class="pill"></span></div>
+  <div><h1 style="margin: 0; font-size: 32px; font-weight: 700; letter-spacing: -0.02em">Settings</h1><p style="margin: 6px 0 0; font-size: 15px; color: #6E6E73">The connection, how the window looks, sounds, and about the app.</p></div>
+  <div class="seg seg2"><input type="radio" name="sview" id="segConn" checked><label for="segConn">Connections</label><input type="radio" name="sview" id="segAppear"><label for="segAppear">Appearance</label><input type="radio" name="sview" id="segSounds"><label for="segSounds">Sounds</label><input type="radio" name="sview" id="segAbout"><label for="segAbout">About</label><span class="pill"></span></div>
 </div>
 <div class="spane" id="paneSounds">
   <section class="card mcard">
@@ -239,42 +239,13 @@
     <div id="trustList"></div>
   </section>
 </div>
-<div class="spane" id="paneTest">
-  <section class="card mcard">
-    <div class="mrow"><div class="nm">Advanced transfer settings<small>Off: every copy uses the Build 75 settings. On: copies this PC sends to the iPhone use the settings you applied below. A change applies to the next copy; a copy in progress keeps its settings.</small><div class="path" id="tOwner"></div></div><label class="sw"><input type="checkbox" id="tAdv"><span></span></label></div>
-    <div class="mrow"><div class="nm">Restore Build 75 defaults<small>Turns Advanced off and removes every applied setting on this PC. Works without the iPhone.</small></div><button class="btn gray" id="tRestore" style="height: 38px">Restore Build 75 defaults</button></div>
-    <div id="tNotHere"></div>
-  </section>
-  <section class="card mcard">
-    <div class="mrow"><div class="nm">Logs and diagnostics<small>Recent copies with their phases and route, and the tests run from this tab. Export saves cleaned records only: no paths, names or keys.</small><div class="path" id="tVers"></div></div><div class="logacts"><button class="btn gray" id="tExport">Export diagnostics</button><button class="btn gray" id="tClear">Clear test history</button></div></div>
-    <div class="mrow"><div class="nm">Report folder<small>Choose a folder that Google Drive syncs. Any AI model that can read your Drive can then read the report. It names no files, folders, addresses or passwords.</small><div class="path sel-text" id="tRepPath">Not chosen yet</div><div class="path" id="tRepLast"></div></div><div class="logacts"><button class="btn gray" id="tRepPick">Choose…</button><button class="btn gray" id="tRepSend">Send report</button></div></div>
-    <div class="tlist" id="tRecent"></div>
-    <div class="tlist" id="tHist"></div>
-  </section>
-  <section class="card mcard">
-    <div class="mrow"><div class="nm">Benchmark<small>Copies random test files from this PC to a hidden test folder in NewExplorer on the iPhone, checks every file, then removes them. Your files and folders are never used.</small><div class="path" id="tBenchEst"></div></div><span></span></div>
-    <div class="mrow2"><div class="nm">Route and workload<small>A test runs only on the route in use now and stops if the route changes.</small></div><div class="tctl"><select class="field" id="tRoute" aria-label="Route"><option value="usb">USB cable</option><option value="wifi">Wi-Fi</option></select><select class="field" id="tWork" aria-label="Workload"></select></div></div>
-    <div class="mrow2"><div class="nm" id="tRunNm">Ready<small id="tRunSub">Send to iPhone, started on this PC.</small></div><div class="tctl"><button class="btn green" id="tStart" style="height: 38px">Start</button><button class="btn gray" id="tStop" style="height: 38px" disabled>Stop</button></div></div>
-    <div class="tlist" id="tLast"></div>
-  </section>
-  <section class="card mcard">
-    <div class="mrow"><div class="nm">Auto optimize<small>Tries each supported piece size and connection count, then compares the best ones with the current setting in alternating runs. Nothing changes until you press Apply.</small><div class="path" id="tOptEst"></div></div><span></span></div>
-    <div class="mrow2"><div class="nm">Workload<small>Starts with a quick run of each setting; the finalists are confirmed with a longer workload.</small></div><div class="tctl"><select class="field" id="tOptWork" aria-label="Workload to optimize"></select><button class="btn green" id="tOpt" style="height: 38px">Start</button></div></div>
-    <div class="tlist" id="tOptRes"></div>
-    <div class="mrow2" id="tRec" hidden><div class="nm" id="tRecNm"></div><div class="tctl"><button class="btn green" id="tRecApply" style="height: 38px">Apply</button><button class="btn gray" id="tRecDrop" style="height: 38px">Discard</button></div></div>
-  </section>
-  <section class="card mcard" id="tManCard">
-    <div class="mrow"><div class="nm">Advanced and manual<small id="tManSub">Choose a setting for each workload, try it, then apply it.</small><div class="path" id="tLimits"></div></div><span></span></div>
-    <div id="tMan"></div>
-    <div id="tNotOff"></div>
-  </section>
-</div>
 <div class="spane" id="paneAbout">
   <section class="card mcard about">
     <div class="mrow"><div class="nm">NewExplorer Companion<small>A file explorer for your PC, with or without the iPhone: browse This PC, open pictures, videos, PDFs, archives and 3D models, and open your iPhone's photos and files. Over a USB cable or Wi-Fi it also lets NewExplorer on your iPhone browse this PC.</small></div><span></span></div>
     <div class="mrow"><div class="nm">Project page<small class="sel-text" id="abRepo">github.com/amine-builds/Newexplorer</small></div><button class="btn gray" id="abOpen" style="height: 38px">Open</button></div>
     <div class="mrow"><div class="nm">Version<small id="cVer"></small></div><span></span></div>
     <div class="mrow"><div class="nm">Log file<small>Export recent events from the engine and window. Review before sharing.</small><div class="path sel-text" id="abLog"></div></div><div class="logacts"><button class="btn gray" id="abExport">Export diagnostics</button><button class="btn gray" id="abLogs">Open log folder</button></div></div>
+    <div class="mrow"><div class="nm">Report folder<small>Choose a folder that Google Drive syncs. Any AI model that can read your Drive can then read the report. It names no files, folders, addresses or passwords.</small><div class="path sel-text" id="tRepPath">Not chosen yet</div><div class="path" id="tRepLast"></div></div><div class="logacts"><button class="btn gray" id="tRepPick">Choose…</button><button class="btn gray" id="tRepSend">Send report</button></div></div>
   </section>
 </div>
 </main></div></div>

@@ -1414,6 +1414,45 @@ impl Drop for UploadManager {
     }
 }
 
+
+/// Build 83 (section 6, rule 3): moved out of removed `bench.rs` for callers that still need it.
+pub const KEEP_FREE_BYTES: u64 = 2 * (1 << 30);
+pub const MAX_PREVIEW_ROOM_BYTES: u64 = 4 * (1 << 30) + 256 * (1 << 20);
+
+/// An opaque id: 32 lowercase hexadecimal characters.
+pub fn valid_id(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Free bytes on the drive that holds `dir`, when the system says.
+pub fn free_space(dir: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(root: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+        }
+        let w: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+        if unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) } != 0 {
+            return Some(avail);
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// Whether `bytes` more fit on the drive of `dir`, keeping [`KEEP_FREE_BYTES`] free.
+/// Unknown free space returns true within the preview limit.
+pub fn room_for(dir: &Path, bytes: u64) -> bool {
+    bytes <= MAX_PREVIEW_ROOM_BYTES && free_space(dir).map_or(true, |free| free >= bytes.saturating_add(KEEP_FREE_BYTES))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

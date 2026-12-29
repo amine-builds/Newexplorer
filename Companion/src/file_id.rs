@@ -98,6 +98,7 @@ fn is_link(m: &fs::Metadata) -> bool {
 
 /// Build 79 (NX079-08): which folder is at `path` (its drive and its number there). None for a link, a
 /// junction, a file or nothing, so a folder replaced by any of them is never taken for the first one.
+#[cfg(test)]
 pub(crate) fn folder_identity(path: &Path) -> Option<(u64, u64)> {
     let m = fs::symlink_metadata(path).ok()?;
     if is_link(&m) || !m.is_dir() {

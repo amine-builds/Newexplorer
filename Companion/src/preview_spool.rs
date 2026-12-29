@@ -80,7 +80,7 @@ fn sweep_at(base: &Path, share: &Path) {
 }
 
 fn spool(dir: &Path, identity: &[&str], source: &mut impl Read, len: u64) -> io::Result<File> {
-    if len > LIMIT || !crate::bench::room_for(dir, len) { return Err(io::Error::other("Preview too large")); }
+    if len > LIMIT || !crate::fs_ops::room_for(dir, len) { return Err(io::Error::other("Preview too large")); }
     let mut hash = Sha256::new();
     for part in identity {
         hash.update(&(part.len() as u64).to_le_bytes());
