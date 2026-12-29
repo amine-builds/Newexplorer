@@ -1481,9 +1481,24 @@ final class WebDAVSession: @unchecked Sendable {
     /// the piece has to be asked for or sent again.
     /// Build 83 (NX083-01): `tooLarge` hears of every try without an answer in time. When it says that the piece is larger than
     /// the pieces cut now, the piece isn't tried again as a whole: `PieceTooLarge` is thrown, and the caller cuts its range anew.
+    /// Build 83 (section 5, rule 4): maps a piece failure to one of the five fixed reason words.
+    static func pieceFailureReason(_ error: Error, cancelled: Bool) -> String {
+        if cancelled || error is CancellationError { return "cancelled" }
+        if let urlErr = error as? URLError {
+            switch urlErr.code {
+            case .timedOut: return "timed_out"
+            case .cannotConnectToHost, .cannotFindHost, .notConnectedToInternet: return "route_lost"
+            default: return "body_ended"
+            }
+        }
+        if error is POSIXError { return "disk" }
+        return "body_ended"
+    }
+
     private func runChunkWithRetry(
         allowed: ClosedRange<Int> = 200...299,
         maxAttempts: Int = 4,
+        offset: Int64 = 0,
         pieceBytes: Int64 = 0,
         meter: TransferMeter?,
         tooLarge: (_ attempt: Int) -> Bool = { _ in false },
@@ -1495,6 +1510,7 @@ final class WebDAVSession: @unchecked Sendable {
             try meter?.check()
             try Task.checkCancellation()
             attempt += 1
+            let attemptStart = ProcessInfo.processInfo.systemUptime
             do {
                 let (data, http) = try await operation()
                 if allowed.contains(http.statusCode) {
@@ -1503,6 +1519,7 @@ final class WebDAVSession: @unchecked Sendable {
                 let err = Self.httpError(for: http, data: data)
                 if attempt < maxAttempts && Self.shouldRetryChunkStatus(http.statusCode) {
                     NXDiagnostics.shared.event("retry_http", item: attempt, code: http.statusCode)
+                    NXDiagnostics.shared.recordIncident("retry_http")
                     NXRunFacts.shared.retried(bytes: pieceBytes)
                     let delay = backoffsNs[min(attempt - 1, backoffsNs.count - 1)]
                     try await Task.sleep(nanoseconds: delay)
@@ -1510,7 +1527,12 @@ final class WebDAVSession: @unchecked Sendable {
                 }
                 throw err
             } catch {
-                if meter?.isCancelled == true || Task.isCancelled {
+                let durMs = Int64((max(ProcessInfo.processInfo.systemUptime - attemptStart, 0) * 1000).rounded())
+                let isCanc = meter?.isCancelled == true || Task.isCancelled
+                let reason = Self.pieceFailureReason(error, cancelled: isCanc)
+                NXDiagnostics.shared.pieceFailed(offset: offset, length: pieceBytes, received: 0,
+                                                 durationMs: durMs, attempt: attempt, reason: reason)
+                if isCanc {
                     throw CancellationError()
                 }
                 let disconnected = sessionLock.withLock { isDisconnected }
@@ -2904,7 +2926,7 @@ final class WebDAVSession: @unchecked Sendable {
                                     let data: Data
                                     do {
                                         (data, _) = try await self.runChunkWithRetry(
-                                            allowed: 200...206, pieceBytes: Int64(expectedLen), meter: meter,
+                                            allowed: 200...206, offset: start, pieceBytes: Int64(expectedLen), meter: meter,
                                             tooLarge: { self.isTooLarge(cut, bytes: expectedLen, attempt: $0, sizes) }) {
                                             attempt += 1
                                             let timeout = self.pieceTimeout(pieceBytes: Int64(expectedLen), connections: streamCount,
@@ -2920,6 +2942,8 @@ final class WebDAVSession: @unchecked Sendable {
                                             }
                                             let fits = self.piecesFitWiFi
                                             let sent = ProcessInfo.processInfo.systemUptime
+                                            let pTok = meter?.beginPiece(size: expectedLen, timeout: timeout, connections: streamCount)
+                                            defer { if let pTok { meter?.endPiece(pTok) } }
                                             let (chunkData, http) = try await self.sendData(req, refreshRoot: false, meter: meter)
                                             let took = ProcessInfo.processInfo.systemUptime - sent
                                             if http.statusCode == 412 {
@@ -3410,7 +3434,7 @@ final class WebDAVSession: @unchecked Sendable {
                                 defer { plan.release(held) }
                                 var attempt = 0
                                 _ = try await self.runChunkWithRetry(
-                                    pieceBytes: chunkBytes, meter: meter,
+                                    offset: chunkOffset, pieceBytes: chunkBytes, meter: meter,
                                     tooLarge: { self.isTooLarge(cut, bytes: Int(chunkBytes), attempt: $0, sizes) }) {
                                     attempt += 1
                                     let timeout = self.pieceTimeout(pieceBytes: chunkBytes, connections: maxStreams, meter: meter, attempt: attempt,
@@ -3424,6 +3448,9 @@ final class WebDAVSession: @unchecked Sendable {
                                         return r
                                     }
                                     guard let piece = body.get() else { throw CancellationError() }
+                                    meter?.addHanded(chunkBytes)
+                                    let pTok = meter?.beginPiece(size: Int(chunkBytes), timeout: timeout, connections: maxStreams)
+                                    defer { if let pTok { meter?.endPiece(pTok) } }
                                     return try await self.sendPiece(req, body: piece, cut: cut, attempt: attempt, sizes)
                                 }
                                 meter?.add(chunkBytes)
@@ -3587,17 +3614,19 @@ final class WebDAVSession: @unchecked Sendable {
                 let resent = sent.record(offset: pieceOffset, count: count)
                 if resent > 0 { NXRunFacts.shared.retried(bytes: resent) }
                 var attempt = 0
-                _ = try await self.runChunkWithRetry(pieceBytes: Int64(count), meter: meter,
+                _ = try await self.runChunkWithRetry(offset: pieceOffset, pieceBytes: Int64(count), meter: meter,
                                                      tooLarge: { self.isTooLarge(piece, bytes: count, attempt: $0, sizes) }) {
                     attempt += 1
+                    let timeout = self.pieceTimeout(pieceBytes: Int64(count), connections: connections, meter: meter,
+                                                    attempt: attempt, startKey: nil)
                     let url = self.companionAPIURL("upload/\(uploadID)", queryItems: [
                         URLQueryItem(name: "offset", value: String(pieceOffset)),
                     ])
-                    var r = self.makeRequest(url: url, method: "PUT",
-                                             timeout: self.pieceTimeout(pieceBytes: Int64(count), connections: connections, meter: meter,
-                                                                        attempt: attempt, startKey: nil),
-                                             rootStamp: rootStamp)
+                    var r = self.makeRequest(url: url, method: "PUT", timeout: timeout, rootStamp: rootStamp)
                     r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+                    meter?.addHanded(Int64(count))
+                    let pTok = meter?.beginPiece(size: count, timeout: timeout, connections: connections)
+                    defer { if let pTok { meter?.endPiece(pTok) } }
                     return try await self.sendPiece(r, body: body, cut: piece, attempt: attempt, sizes)
                 }
                 meter?.add(Int64(count))

@@ -349,6 +349,7 @@ final class TransferCenter: ObservableObject {
     private var finishedBytes: Int64 = 0
     private var rate = TransferRate()
     private var cableEstimate = NXCableEstimate()
+    private var stallIncidentSent = false
     private var cableTarget: (peerID: String, direction: NXRouteSpeeds.Direction)?
     private var verb = ""
     private var diagnosticID = ""
@@ -419,6 +420,7 @@ final class TransferCenter: ObservableObject {
         way = Self.way(origin: origin, destination: destination, move: move, meter: meter)
         rate = TransferRate()
         cableEstimate = NXCableEstimate()
+        stallIncidentSent = false
         cableHint = ""
         cableTarget = Self.companionTarget(origin: origin, destination: destination, move: move)
         let meter = self.meter
@@ -521,6 +523,12 @@ final class TransferCenter: ObservableObject {
                 } catch {
                     NXDiagnostics.shared.event("transfer_error", id: operation, bytes: meter.bytes, total: total ?? -1,
                                                item: index + 1, code: (error as NSError).code)
+                    if error is DownloadChecksumMismatch {
+                        NXDiagnostics.shared.event("checksum_mismatch", id: operation, bytes: meter.bytes, total: total ?? -1)
+                        NXDiagnostics.shared.recordIncident("checksum_mismatch", id: operation)
+                    } else if !meter.isCancelled && !(error is CancellationError) {
+                        NXDiagnostics.shared.recordIncident("error", id: operation)
+                    }
                     if error is TransferUncertain { report.failure = error.localizedDescription; report.uncertain = true }
                     else if error is ReplaceRefused { report.failure = error.localizedDescription }
                     else if meter.isCancelled || error is CancellationError { report.cancelled = true }
@@ -566,11 +574,19 @@ final class TransferCenter: ObservableObject {
             }
             // Build 76 (NX076-01): `switches` counted the reconnect waits before; now the waits and the
             // route changes are recorded apart, with the whole route history.
+            if stoppedBy == .system {
+                NXDiagnostics.shared.event("background_expired", id: operation, bytes: report.bytes, total: total ?? -1)
+                NXDiagnostics.shared.recordIncident("background_stopped", id: operation)
+            } else if report.cancelled || report.stopped {
+                NXDiagnostics.shared.recordIncident("cancelled", id: operation)
+            }
+            let endSnap = meter.diagnosticSnapshot()
             NXDiagnostics.shared.timing(NXTransferTiming(
                 kind: route.kind, outcome: terminal == "done" ? .done : (terminal == "cancelled" ? .cancelled : .failed),
                 transport: route.transport, prepMs: parts.prep, xferMs: parts.xfer, finalMs: parts.final,
                 totalMs: parts.total, bytes: report.bytes, waits: marks.waits, thermalStart: thermalStart,
                 thermalEnd: ProcessInfo.processInfo.thermalState.rawValue,
+                maxWaitMs: endSnap.maxWaitMs,
                 facts: runFacts), id: operation)
             NXTuning.end(operation)
             companionProgress = nil
@@ -759,9 +775,26 @@ final class TransferCenter: ObservableObject {
         let bytes = meter.bytes
         let now = ProcessInfo.processInfo.systemUptime
         // Nothing changes while the batch is paused, and an hour of it would push older records out.
-        if batchPause != .paused, now - lastSample >= 5 {
-            lastSample = now
-            NXDiagnostics.shared.event(prompt != nil ? "conflict" : "progress", id: diagnosticID, bytes: bytes, total: total ?? -1, item: position+1)
+        if batchPause != .paused {
+            let snap = meter.diagnosticSnapshot(now: now)
+            NXDiagnostics.shared.recordTick(id: diagnosticID, bytes: bytes, handedBytes: snap.handedBytes,
+                                            inFlight: snap.inFlight, oldestMs: snap.oldestMs,
+                                            pieceBytes: snap.pieceBytes, connections: snap.connections)
+            if prompt == nil, !stallIncidentSent, snap.currentWaitMs >= 10_000, meter.byteTimes.first != nil {
+                stallIncidentSent = true
+                NXDiagnostics.shared.recordIncident("stall_10s", id: diagnosticID)
+            }
+            if now - lastSample >= 5 {
+                lastSample = now
+                if prompt != nil {
+                    NXDiagnostics.shared.event("conflict", id: diagnosticID, bytes: bytes, total: total ?? -1, item: position + 1)
+                } else {
+                    NXDiagnostics.shared.progress(id: diagnosticID, bytes: bytes, total: total ?? -1, item: position + 1,
+                                                  handedBytes: snap.handedBytes, inFlight: snap.inFlight,
+                                                  oldestMs: snap.oldestMs, timeoutMs: snap.timeoutMs,
+                                                  pieceBytes: snap.pieceBytes, connections: snap.connections)
+                }
+            }
         }
         if prompt != nil {
             rate.reset(bytes: bytes, now: now)

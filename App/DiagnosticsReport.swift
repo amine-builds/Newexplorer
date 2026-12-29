@@ -288,9 +288,10 @@ enum NXDiagnosticsReport {
     /// for its type, so a line that passes the schema check can't bring anything else into the report.
     static func cleanPCRecords(_ data: Data) -> Data {
         var out = Data()
-        for line in data.split(separator: 10) where line.count <= 2048 {
+        for line in data.split(separator: 10) where line.count <= NXDiagnostics.maxIncidentBytes {
             guard let object = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
                   let clean = cleanPCRecord(object),
+                  ((clean["stage"] as? String) == "incident" || line.count <= 2048),
                   let encoded = try? JSONSerialization.data(withJSONObject: clean, options: [.sortedKeys]) else { continue }
             out.append(encoded)
             out.append(10)
@@ -353,6 +354,12 @@ enum NXDiagnosticsReport {
                     // Build 79 (NX079-03): the piece sizes of an adaptive copy, a short list of numbers.
                     if name == "chunk_sizes", let sizes = field as? [Any], sizes.count <= 16, sizes.allSatisfy({ wholeNumber($0) }) {
                         kept[name] = sizes
+                        continue
+                    }
+                    // Build 83 (section 5, rule 6): incident ring-buffer snapshots (up to 64 numeric rows).
+                    if name == "samples", let rows = field as? [Any], rows.count <= 64,
+                       rows.allSatisfy({ ($0 as? [Any]).map { $0.count <= 10 && $0.allSatisfy { $0 is NSNumber } } ?? false }) {
+                        kept[name] = rows
                         continue
                     }
                     guard let text = field as? String else { continue }

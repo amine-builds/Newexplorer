@@ -51,7 +51,15 @@ final class TransferMeter: @unchecked Sendable {
     /// many times the transfer waited for its route to come back, for the `transfer_timing` record.
     private var firstAt: TimeInterval?
     private var lastAt: TimeInterval?
+    private var maxWait: TimeInterval = 0
     private var waits = 0
+    private var handed: Int64 = 0
+    private static let tokenLock = NSLock()
+    private static var globalPieceToken: UInt64 = 0
+    private var activePieces: [UInt64: TimeInterval] = [:]
+    private var curTimeoutMs: Int64 = 0
+    private var curPieceBytes: Int = 0
+    private var curConnections: Int = 0
     init(parent: TransferMeter? = nil) { self.parent = parent }
     func add(_ bytes: Int64, transferred: Bool = true, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         lock.lock()
@@ -60,6 +68,10 @@ final class TransferMeter: @unchecked Sendable {
             movedBytes += bytes
             if bytes > 0 {
                 if firstAt == nil { firstAt = now }
+                if let prev = lastAt {
+                    let gap = now - prev
+                    if gap > maxWait { maxWait = gap }
+                }
                 lastAt = now
             }
         }
@@ -118,6 +130,52 @@ final class TransferMeter: @unchecked Sendable {
     }
     var isOnPC: Bool { lock.lock(); defer { lock.unlock() }; return onPCActive }
     var ranOnPCOnly: Bool { lock.lock(); defer { lock.unlock() }; return didOnPC && !didRelay }
+    /// Build 83 (section 5, rule 4): O(1) counters for 5 s progress and 1 s incident ring snapshots.
+    func addHanded(_ bytes: Int64) {
+        guard bytes > 0 else { return }
+        lock.lock(); handed += bytes; lock.unlock()
+        parent?.addHanded(bytes)
+    }
+    func beginPiece(size: Int, timeout: TimeInterval, connections: Int,
+                    now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> UInt64 {
+        let token: UInt64 = Self.tokenLock.withLock {
+            Self.globalPieceToken &+= 1
+            return Self.globalPieceToken
+        }
+        recordBeginPiece(token: token, size: size, timeout: timeout, connections: connections, now: now)
+        return token
+    }
+    private func recordBeginPiece(token: UInt64, size: Int, timeout: TimeInterval, connections: Int, now: TimeInterval) {
+        lock.lock()
+        activePieces[token] = now
+        curPieceBytes = size
+        curTimeoutMs = Int64((max(timeout, 0) * 1000).rounded())
+        curConnections = connections
+        lock.unlock()
+        parent?.recordBeginPiece(token: token, size: size, timeout: timeout, connections: connections, now: now)
+    }
+    func endPiece(_ token: UInt64) {
+        lock.lock(); activePieces.removeValue(forKey: token); lock.unlock()
+        parent?.endPiece(token)
+    }
+    func diagnosticSnapshot(now: TimeInterval = ProcessInfo.processInfo.systemUptime)
+        -> (handedBytes: Int64, inFlight: Int, oldestMs: Int64, timeoutMs: Int64, pieceBytes: Int, connections: Int, currentWaitMs: Int64, maxWaitMs: Int64) {
+        lock.lock(); defer { lock.unlock() }
+        let oldest = activePieces.values.min().map { Int64((max(now - $0, 0) * 1000).rounded()) } ?? 0
+        let refTime = lastAt ?? firstAt
+        let curWaitSec = refTime.map { max(now - $0, 0) } ?? 0
+        let bestWaitSec = max(maxWait, curWaitSec)
+        return (
+            handedBytes: handed,
+            inFlight: activePieces.count,
+            oldestMs: oldest,
+            timeoutMs: curTimeoutMs,
+            pieceBytes: curPieceBytes,
+            connections: curConnections,
+            currentWaitMs: Int64((curWaitSec * 1000).rounded()),
+            maxWaitMs: refTime == nil ? 0 : Int64((bestWaitSec * 1000).rounded())
+        )
+    }
     // Forwards Cancel without double-counting staging bytes when the upload step reports its own progress.
     func cancellationOnly() -> TransferMeter { TransferMeter(parent: self) }
 }

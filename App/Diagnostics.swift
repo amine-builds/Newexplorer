@@ -32,11 +32,121 @@ final class NXDiagnostics: @unchecked Sendable {
     }
     private var active: URL { dir.appendingPathComponent("recent.jsonl") }
     private var previous: URL { dir.appendingPathComponent("previous.jsonl") }
+    /// Build 83 (section 5, rule 6): separate incident file (last 20, <= 16 KB each) so normal logs cannot push incidents out.
+    private var incidentsURL: URL { dir.appendingPathComponent("incidents.jsonl") }
+    static let maxIncidents = 20
+    static let maxIncidentBytes = 16 * 1024
+    private static let ringCapacity = 60
+
+    private struct RingTick {
+        let utcMs: Int64
+        let op: String
+        let bytes: Int64
+        let handedBytes: Int64
+        let inFlight: Int
+        let oldestMs: Int64
+        let pieceBytes: Int
+        let connections: Int
+    }
+    private var ring: [RingTick] = []
 
     func event(_ stage: StaticString, id: String = NXDiagnostics.operation, bytes: Int64 = -1,
                total: Int64 = -1, item: Int = 0, code: Int = 0, elapsed: Double = 0) {
         write(stage, id: id, fields: ["bytes": bytes, "total": total, "item": item, "code": code,
                                       "elapsed_ms": Int64(elapsed * 1000)])
+    }
+
+    /// Build 83 (section 5, rule 4): richer 5-second progress event with transport and in-flight piece metrics.
+    func progress(id: String = NXDiagnostics.operation, bytes: Int64, total: Int64, item: Int,
+                  handedBytes: Int64, inFlight: Int, oldestMs: Int64, timeoutMs: Int64,
+                  pieceBytes: Int, connections: Int) {
+        write("progress", id: id, fields: [
+            "bytes": bytes, "total": total, "item": item, "code": 0, "elapsed_ms": Int64(0),
+            "handed_bytes": handedBytes, "in_flight": inFlight, "oldest_ms": oldestMs,
+            "timeout_ms": timeoutMs, "piece_bytes": pieceBytes, "connections": connections,
+        ])
+    }
+
+    /// Build 83 (section 5, rule 4): records a failed or repeated piece with exact fixed reason word and saves an incident.
+    func pieceFailed(offset: Int64, length: Int64, received: Int64, durationMs: Int64,
+                     attempt: Int, reason: String, id: String = NXDiagnostics.operation) {
+        let allowed = ["timed_out", "body_ended", "disk", "route_lost", "cancelled"]
+        let safeReason = allowed.contains(reason) ? reason : "body_ended"
+        write("piece_failed", id: id, fields: [
+            "offset": offset, "length": length, "received": received,
+            "duration_ms": durationMs, "attempt": attempt, "reason": safeReason,
+        ])
+        recordIncident(safeReason, id: id)
+    }
+
+    /// Build 83 (section 5, rule 6): records at most one 1-second snapshot into the 60-second in-memory ring buffer.
+    func recordTick(id: String = NXDiagnostics.operation, bytes: Int64, handedBytes: Int64,
+                    inFlight: Int, oldestMs: Int64, pieceBytes: Int, connections: Int,
+                    nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
+        let cleanOp = Self.validID(id) ? id : ""
+        lock.withLock {
+            if let last = ring.last, last.op == cleanOp, nowMs - last.utcMs < 950 { return }
+            ring.append(RingTick(utcMs: nowMs, op: cleanOp, bytes: bytes, handedBytes: handedBytes,
+                                 inFlight: inFlight, oldestMs: oldestMs, pieceBytes: pieceBytes,
+                                 connections: connections))
+            if ring.count > Self.ringCapacity {
+                ring.removeFirst(ring.count - Self.ringCapacity)
+            }
+        }
+    }
+
+    /// Build 83 (section 5, rule 6): flushes the last 60 s of 1/s snapshots into `incidents.jsonl` (max 20, <= 16 KB each).
+    func recordIncident(_ reason: String, id: String = NXDiagnostics.operation) {
+        let cleanOp = Self.validID(id) ? id : ""
+        let safeReason = reason.utf8.allSatisfy { ($0 >= 97 && $0 <= 122) || ($0 >= 48 && $0 <= 57) || $0 == 95 } && reason.utf8.count <= 32 ? reason : "error"
+        let timestamp = Int64(Date().timeIntervalSince1970 * 1000)
+        let uptime = Int64((ProcessInfo.processInfo.systemUptime - start) * 1000)
+        let cutoff = timestamp - 60_000
+        let captured: [[Int64]] = lock.withLock {
+            ring.filter { $0.utcMs >= cutoff && (cleanOp.isEmpty || $0.op.isEmpty || $0.op == cleanOp) }
+                .map { [$0.utcMs, $0.bytes, $0.handedBytes, Int64($0.inFlight), $0.oldestMs, Int64($0.pieceBytes), Int64($0.connections)] }
+        }
+        queue.async { [self] in
+            seq += 1
+            var samples = captured
+            func serialize(_ list: [[Int64]]) -> Data? {
+                let row: [String: Any] = [
+                    "schema": 72, "component": "iphone", "build": build, "utc_ms": timestamp, "uptime_ms": uptime,
+                    "pid": ProcessInfo.processInfo.processIdentifier, "seq": seq, "dropped": lock.withLock { lost },
+                    "operation": cleanOp, "stage": "incident", "reason": safeReason,
+                    "samples_count": list.count, "samples": list,
+                ]
+                return try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys])
+            }
+            var payload = serialize(samples)
+            while let d = payload, d.count >= Self.maxIncidentBytes, !samples.isEmpty {
+                samples.removeFirst()
+                payload = serialize(samples)
+            }
+            guard let line = payload, line.count < Self.maxIncidentBytes else { return }
+            do {
+                let fm = FileManager.default
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                var lines: [Data] = []
+                if fm.fileExists(atPath: incidentsURL.path), let existing = try? Data(contentsOf: incidentsURL) {
+                    for part in existing.split(separator: 10) where !part.isEmpty && part.count <= Self.maxIncidentBytes {
+                        lines.append(Data(part))
+                    }
+                }
+                lines.append(line)
+                if lines.count > Self.maxIncidents {
+                    lines.removeFirst(lines.count - Self.maxIncidents)
+                }
+                var out = Data()
+                for item in lines {
+                    out.append(item)
+                    out.append(10)
+                }
+                try out.write(to: incidentsURL, options: .atomic)
+            } catch {
+                lock.withLock { lost += 1 }
+            }
+        }
     }
 
     /// Build 75 (NX075-09): one record per transfer for the benchmark: the time to the first payload byte,
@@ -66,6 +176,7 @@ final class NXDiagnostics: @unchecked Sendable {
         if let trial = t.facts.trial { fields["trial"] = trial }
         if Self.validID(id) { fields["run"] = id.lowercased() }
         if let peer = t.facts.peerBuild { fields["peer_build"] = peer }
+        if let maxWait = t.maxWaitMs { fields["max_wait_ms"] = maxWait }
         write("transfer_timing", id: id, fields: fields)
     }
 
@@ -112,7 +223,7 @@ final class NXDiagnostics: @unchecked Sendable {
             queue.async { [self] in
                 do {
                     var output = Data()
-                    for url in [previous, active] where FileManager.default.fileExists(atPath: url.path) {
+                    for url in [previous, active, incidentsURL] where FileManager.default.fileExists(atPath: url.path) {
                         let data = try Data(contentsOf: url)
                         for line in data.split(separator: 10) {
                             guard (try? JSONSerialization.jsonObject(with: Data(line))) != nil else { continue }
@@ -160,7 +271,8 @@ final class NXDiagnostics: @unchecked Sendable {
     func clearHistory() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             queue.async { [self] in
-                for url in [previous, active, exported] { try? FileManager.default.removeItem(at: url) }
+                lock.withLock { ring.removeAll() }
+                for url in [previous, active, exported, incidentsURL] { try? FileManager.default.removeItem(at: url) }
                 continuation.resume()
             }
         }
@@ -197,6 +309,8 @@ struct NXTransferTiming: Equatable {
     var waits: Int
     var thermalStart: Int
     var thermalEnd: Int
+    /// Build 83 (section 5, rule 4): longest wait without new confirmed bytes in milliseconds.
+    var maxWaitMs: Int64? = nil
     /// Build 76 (NX076-01): what the transfer did, collected while it ran.
     var facts: NXRunFacts.Facts = .init()
 
@@ -348,8 +462,17 @@ final class NXRunFacts: @unchecked Sendable {
     }
 
     /// The transfer moved to another route ("usb" or "wifi").
-    func route(_ to: String, id: String = NXDiagnostics.operation) {
-        change(id) { f in if f.route.last != to { f.route.append(to) } }
+    func route(_ to: String, id: String = NXDiagnostics.operation, diagnostics: NXDiagnostics = .shared) {
+        var changed = false
+        change(id) { f in
+            if f.route.last != to {
+                f.route.append(to)
+                changed = f.route.count > 1
+            }
+        }
+        if changed {
+            diagnostics.recordIncident("route_changed", id: id)
+        }
     }
 
     /// A piece of `bytes` was asked for or sent again.

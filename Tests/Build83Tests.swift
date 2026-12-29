@@ -2027,3 +2027,125 @@ final class Build83CableEstimateTests: XCTestCase {
         XCTAssertEqual(NXPieceTimeout.seconds(pieceBytes: 4 * 1024 * 1024, connections: 4, speed: nil, attempt: 1), 12)
     }
 }
+
+
+/// Build 83, part 3 (section 5): iPhone diagnostic metrics, ring-buffer incidents, and privacy checks.
+final class Build83DiagnosticsTests: XCTestCase {
+    func testIncidentsSaveSeparatelyCapAt20And16KBAndDeleteWithHistory() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("nx-b83-s5-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        // Tiny normal log limit so normal records rotate, proving incidents in their own file are not pushed out.
+        let diag = NXDiagnostics(directory: dir, limit: 2048)
+        let op = NXDiagnostics.newID()
+
+        for i in 0..<65 {
+            diag.recordTick(id: op, bytes: Int64(i * 100_000), handedBytes: Int64(i * 120_000),
+                            inFlight: 2, oldestMs: 500, pieceBytes: 524_288, connections: 2,
+                            nowMs: Int64(1_760_000_000_000 + i * 1000))
+        }
+        for i in 0..<25 {
+            diag.recordIncident(i % 2 == 0 ? "stall_10s" : "retry", id: op)
+        }
+        // Flood normal events past 2x rotation limit.
+        for i in 0..<60 {
+            diag.progress(id: op, bytes: Int64(i * 10_000), total: 10_000_000, item: 1,
+                          handedBytes: Int64(i * 12_000), inFlight: 2, oldestMs: 300,
+                          timeoutMs: 12_000, pieceBytes: 524_288, connections: 2)
+        }
+        diag.pieceFailed(offset: 4_194_304, length: 524_288, received: 100_000, durationMs: 12_000,
+                         attempt: 1, reason: "timed_out", id: op)
+        diag.timing(NXTransferTiming(kind: .toPC, outcome: .done, transport: .wifi, prepMs: 100, xferMs: 5000,
+                                     finalMs: 200, totalMs: 5300, bytes: 5_000_000, waits: 0,
+                                     thermalStart: 0, thermalEnd: 0, maxWaitMs: 1400), id: op)
+
+        let raw = try await diag.records()
+        let lines = raw.split(separator: 10).compactMap { try? JSONSerialization.jsonObject(with: Data($0)) as? [String: Any] }
+        let incidents = lines.filter { ($0["stage"] as? String) == "incident" }
+        XCTAssertEqual(incidents.count, NXDiagnostics.maxIncidents, "must cap at 20 saved incidents")
+        for inc in incidents {
+            XCTAssertEqual(inc["schema"] as? Int, 72)
+            let bytes = try JSONSerialization.data(withJSONObject: inc)
+            XCTAssertLessThanOrEqual(bytes.count, NXDiagnostics.maxIncidentBytes)
+        }
+        XCTAssertTrue(lines.contains { ($0["stage"] as? String) == "progress" && ($0["handed_bytes"] as? NSNumber) != nil && ($0["in_flight"] as? NSNumber) != nil })
+        XCTAssertTrue(lines.contains { ($0["stage"] as? String) == "piece_failed" && ($0["reason"] as? String) == "timed_out" })
+        XCTAssertTrue(lines.contains { ($0["stage"] as? String) == "transfer_timing" && ($0["max_wait_ms"] as? NSNumber)?.int64Value == 1400 })
+
+        // Deleting diagnostic records deletes incidents too.
+        let incFile = dir.appendingPathComponent("incidents.jsonl")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: incFile.path))
+        await diag.clearHistory()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: incFile.path), "clearHistory must remove incidents.jsonl")
+    }
+
+    func testTransferMeterTracksInFlightPiecesAndMaxWaitAndForwardsToParent() {
+        let parent = TransferMeter()
+        let meter = parent.cancellationOnly()
+        parent.add(100, now: 10)
+        meter.addHanded(500_000)
+        let tok = meter.beginPiece(size: 524_288, timeout: 12, connections: 2, now: 11)
+        let snap1 = parent.diagnosticSnapshot(now: 14)
+        XCTAssertEqual(snap1.handedBytes, 500_000)
+        XCTAssertEqual(snap1.inFlight, 1)
+        XCTAssertEqual(snap1.oldestMs, 3000)
+        XCTAssertEqual(snap1.timeoutMs, 12_000)
+        XCTAssertEqual(snap1.pieceBytes, 524_288)
+        XCTAssertEqual(snap1.connections, 2)
+        XCTAssertEqual(snap1.currentWaitMs, 4000)
+        meter.endPiece(tok)
+        parent.add(200, now: 16)
+        let snap2 = parent.diagnosticSnapshot(now: 17)
+        XCTAssertEqual(snap2.inFlight, 0)
+        XCTAssertEqual(snap2.maxWaitMs, 6000)
+        XCTAssertEqual(meter.diagnosticSnapshot(now: 17).inFlight, 0, "child activePieces must also release on endPiece")
+    }
+
+    func testCleanPCRecordsAllowsIncidentUpTo16KBAndDropsLargeNonIncident() throws {
+        let samples = (0..<60).map { [1_760_000_000_000 + $0 * 1000, $0 * 100_000, 100, 200, 2, 1000, 524_288] }
+        let inc: [String: Any] = [
+            "schema": 72, "component": "engine", "utc_ms": 1_760_000_060_000, "seq": 1,
+            "stage": "incident", "operation": String(repeating: "a", count: 32),
+            "data": ["reason": "stall_10s", "samples_count": 60, "samples": samples],
+        ]
+        let incData = try JSONSerialization.data(withJSONObject: inc)
+        XCTAssertGreaterThan(incData.count, 2048, "incident fixture should exceed 2048 bytes to verify 16 KB cap")
+        XCTAssertLessThan(incData.count, NXDiagnostics.maxIncidentBytes)
+
+        var bigOther = inc
+        bigOther["stage"] = "progress"
+        let bigOtherData = try JSONSerialization.data(withJSONObject: bigOther)
+        XCTAssertGreaterThan(bigOtherData.count, 2048)
+
+        var input = Data()
+        input.append(incData); input.append(10)
+        input.append(bigOtherData); input.append(10)
+        let cleaned = NXDiagnosticsReport.cleanPCRecords(input)
+        let lines = cleaned.split(separator: 10)
+        XCTAssertEqual(lines.count, 1, "must keep incident > 2 KB and drop non-incident > 2 KB")
+        let kept = try JSONSerialization.jsonObject(with: Data(lines[0])) as? [String: Any]
+        XCTAssertEqual(kept?["stage"] as? String, "incident")
+        let dataObj = kept?["data"] as? [String: Any]
+        XCTAssertEqual((dataObj?["samples"] as? [Any])?.count, 60)
+    }
+
+    func testRouteChangeTriggersIncident() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("nx-b83-s5-route-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let diag = NXDiagnostics(directory: dir)
+        let op = NXDiagnostics.newID()
+        NXRunFacts.shared.begin(op, route: "usb", peerBuild: 83)
+        NXRunFacts.shared.route("wifi", id: op, diagnostics: diag)
+        _ = NXRunFacts.shared.finish(op)
+        let raw = try await diag.records()
+        let lines = raw.split(separator: 10).compactMap { try? JSONSerialization.jsonObject(with: Data($0)) as? [String: Any] }
+        XCTAssertTrue(lines.contains { ($0["stage"] as? String) == "incident" && ($0["reason"] as? String) == "route_changed" })
+    }
+
+    func testPieceFailureReasonMapsToFiveFixedWords() {
+        XCTAssertEqual(WebDAVSession.pieceFailureReason(URLError(.timedOut), cancelled: false), "timed_out")
+        XCTAssertEqual(WebDAVSession.pieceFailureReason(URLError(.networkConnectionLost), cancelled: false), "body_ended")
+        XCTAssertEqual(WebDAVSession.pieceFailureReason(URLError(.notConnectedToInternet), cancelled: false), "route_lost")
+        XCTAssertEqual(WebDAVSession.pieceFailureReason(POSIXError(.ENOSPC), cancelled: false), "disk")
+        XCTAssertEqual(WebDAVSession.pieceFailureReason(CancellationError(), cancelled: true), "cancelled")
+    }
+}
