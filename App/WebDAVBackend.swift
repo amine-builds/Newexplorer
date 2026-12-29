@@ -1259,20 +1259,22 @@ final class WebDAVSession: @unchecked Sendable {
         }
     }
 
-    private func sendData(_ req: URLRequest, refreshRoot: Bool = true, meter: TransferMeter? = nil) async throws -> (Data, HTTPURLResponse) {
-        let result = try await sendDataOnce(req, meter: meter)
+    private func sendData(_ req: URLRequest, refreshRoot: Bool = true, meter: TransferMeter? = nil,
+                          onBytesReceived: ((Int64) -> Void)? = nil) async throws -> (Data, HTTPURLResponse) {
+        let result = try await sendDataOnce(req, meter: meter, onBytesReceived: onBytesReceived)
         if refreshRoot,
            Self.refusal(of: result.1) == "root-changed",
            let stale = req.value(forHTTPHeaderField: "X-NX-Root"),
            let fresh = await refreshRootStamp(after: stale) {
             var retry = req
             retry.setValue(fresh, forHTTPHeaderField: "X-NX-Root")
-            return try await sendDataOnce(retry, meter: meter)
+            return try await sendDataOnce(retry, meter: meter, onBytesReceived: onBytesReceived)
         }
         return result
     }
 
-    private func sendDataOnce(_ req: URLRequest, meter: TransferMeter? = nil) async throws -> (Data, HTTPURLResponse) {
+    private func sendDataOnce(_ req: URLRequest, meter: TransferMeter? = nil,
+                              onBytesReceived: ((Int64) -> Void)? = nil) async throws -> (Data, HTTPURLResponse) {
         let taskHolder = TaskBox<URLSessionDataTask>()
         let cancelWatcher = TaskBox<Task<Void, Never>>()
         return try await withTaskCancellationHandler {
@@ -1285,6 +1287,10 @@ final class WebDAVSession: @unchecked Sendable {
                             cancelWatcher.get()?.cancel()
                             autoreleasepool {
                                 if let error {
+                                    // Build 83 (repair 2.5): capture real bytes received from URLSessionTask before throwing.
+                                    let taskGot = taskHolder.get()?.countOfBytesReceived ?? 0
+                                    let got = taskGot > 0 ? taskGot : Int64(data?.count ?? 0)
+                                    onBytesReceived?(got)
                                     if let challenge = wireDelegate.consumeCertificateChallenge() {
                                         continuation.resume(throwing: challenge)
                                     } else {
@@ -1428,9 +1434,42 @@ final class WebDAVSession: @unchecked Sendable {
     /// the piece has to be asked for or sent again.
     /// Build 83 (NX083-01): `tooLarge` hears of every try without an answer in time. When it says that the piece is larger than
     /// the pieces cut now, the piece isn't tried again as a whole: `PieceTooLarge` is thrown, and the caller cuts its range anew.
-    /// Build 83 (section 5, rule 4): maps a piece failure to one of the five fixed reason words.
-    static func pieceFailureReason(_ error: Error, cancelled: Bool) -> String {
+
+    /// Test helper for Build 83 repairs 2.5 & 2.6: runs `runChunkWithRetry` against an isolated `NXDiagnostics`.
+    func runChunkWithRetryForTests(
+        allowed: ClosedRange<Int> = 200...299,
+        maxAttempts: Int = 4,
+        offset: Int64 = 0,
+        pieceBytes: Int64 = 0,
+        isDownload: Bool = false,
+        diagnostics: NXDiagnostics,
+        request: URLRequest,
+        uploadBody: Data? = nil
+    ) async throws -> (Data, HTTPURLResponse) {
+        let lastGot = TaskBox<Int64>()
+        return try await runChunkWithRetry(
+            allowed: allowed,
+            maxAttempts: maxAttempts,
+            offset: offset,
+            pieceBytes: pieceBytes,
+            isDownload: isDownload,
+            receivedBytes: { lastGot.get() },
+            diagnostics: diagnostics,
+            meter: nil
+        ) {
+            lastGot.clear()
+            if let body = uploadBody {
+                return try await self.sendUploadChunk(request, body: body)
+            }
+            return try await self.sendData(request, refreshRoot: false, onBytesReceived: { lastGot.set($0) })
+        }
+    }
+
+    /// Build 83 (section 5 + repair 2.6): maps a transport/local piece failure to one of the five fixed reason words.
+    /// Returns nil for HTTP answers (which carry their HTTP status in `code` instead of a connection `reason`).
+    static func pieceFailureReason(_ error: Error, cancelled: Bool) -> String? {
         if cancelled || error is CancellationError { return "cancelled" }
+        if let exp = error as? ExplorerError, exp.status != nil { return nil }
         if let urlErr = error as? URLError {
             switch urlErr.code {
             case .timedOut: return "timed_out"
@@ -1442,11 +1481,18 @@ final class WebDAVSession: @unchecked Sendable {
         return "body_ended"
     }
 
+    private struct ChunkHTTPError: Error {
+        let wrapped: Error
+    }
+
     private func runChunkWithRetry(
         allowed: ClosedRange<Int> = 200...299,
         maxAttempts: Int = 4,
         offset: Int64 = 0,
         pieceBytes: Int64 = 0,
+        isDownload: Bool = false,
+        receivedBytes: (() -> Int64?)? = nil,
+        diagnostics: NXDiagnostics = .shared,
         meter: TransferMeter?,
         tooLarge: (_ attempt: Int) -> Bool = { _ in false },
         operation: () async throws -> (Data, HTTPURLResponse)
@@ -1463,22 +1509,33 @@ final class WebDAVSession: @unchecked Sendable {
                 if allowed.contains(http.statusCode) {
                     return (data, http)
                 }
+                let durMs = Int64((max(ProcessInfo.processInfo.systemUptime - attemptStart, 0) * 1000).rounded())
+                // Build 83 (repairs 2.5 & 2.6): HTTP answer writes `code` without `reason` (never called body_ended);
+                // uploads omit `received`; every repeated or refused HTTP piece writes one `piece_failed`.
+                diagnostics.pieceFailed(offset: offset, length: pieceBytes,
+                                        received: isDownload ? Int64(data.count) : nil,
+                                        durationMs: durMs, attempt: attempt,
+                                        reason: nil, code: http.statusCode)
                 let err = Self.httpError(for: http, data: data)
                 if attempt < maxAttempts && Self.shouldRetryChunkStatus(http.statusCode) {
-                    NXDiagnostics.shared.event("retry_http", item: attempt, code: http.statusCode)
-                    NXDiagnostics.shared.recordIncident("retry_http")
+                    diagnostics.event("retry_http", item: attempt, code: http.statusCode)
                     NXRunFacts.shared.retried(bytes: pieceBytes)
                     let delay = backoffsNs[min(attempt - 1, backoffsNs.count - 1)]
                     try await Task.sleep(nanoseconds: delay)
                     continue
                 }
-                throw err
+                throw ChunkHTTPError(wrapped: err)
+            } catch let httpErr as ChunkHTTPError {
+                throw httpErr.wrapped
             } catch {
                 let durMs = Int64((max(ProcessInfo.processInfo.systemUptime - attemptStart, 0) * 1000).rounded())
                 let isCanc = meter?.isCancelled == true || Task.isCancelled
                 let reason = Self.pieceFailureReason(error, cancelled: isCanc)
-                NXDiagnostics.shared.pieceFailed(offset: offset, length: pieceBytes, received: 0,
-                                                 durationMs: durMs, attempt: attempt, reason: reason)
+                let httpCode = (error as? ExplorerError)?.status
+                diagnostics.pieceFailed(offset: offset, length: pieceBytes,
+                                        received: isDownload ? receivedBytes?() : nil,
+                                        durationMs: durMs, attempt: attempt,
+                                        reason: reason, code: httpCode)
                 if isCanc {
                     throw CancellationError()
                 }
@@ -2867,12 +2924,15 @@ final class WebDAVSession: @unchecked Sendable {
                                     // Build 76 (NX076-01): the copy phase starts when the first range is asked for.
                                     meter?.sending()
                                     var attempt = 0
+                                    let lastGot = TaskBox<Int64>()
                                     let data: Data
                                     do {
                                         (data, _) = try await self.runChunkWithRetry(
-                                            allowed: 200...206, offset: start, pieceBytes: Int64(expectedLen), meter: meter,
+                                            allowed: 200...206, offset: start, pieceBytes: Int64(expectedLen),
+                                            isDownload: true, receivedBytes: { lastGot.get() }, meter: meter,
                                             tooLarge: { self.isTooLarge(cut, bytes: expectedLen, attempt: $0, sizes) }) {
                                             attempt += 1
+                                            lastGot.clear()
                                             let timeout = self.pieceTimeout(pieceBytes: Int64(expectedLen), connections: streamCount,
                                                                             meter: meter, attempt: attempt, startKey: startKey)
                                             let req = autoreleasepool { () -> URLRequest in
@@ -2888,7 +2948,7 @@ final class WebDAVSession: @unchecked Sendable {
                                             let sent = ProcessInfo.processInfo.systemUptime
                                             let pTok = meter?.beginPiece(size: expectedLen, timeout: timeout, connections: streamCount)
                                             defer { if let pTok { meter?.endPiece(pTok) } }
-                                            let (chunkData, http) = try await self.sendData(req, refreshRoot: false, meter: meter)
+                                            let (chunkData, http) = try await self.sendData(req, refreshRoot: false, meter: meter, onBytesReceived: { lastGot.set($0) })
                                             let took = ProcessInfo.processInfo.systemUptime - sent
                                             if http.statusCode == 412 {
                                                 throw ExplorerError("The source changed during download.", status: 412)

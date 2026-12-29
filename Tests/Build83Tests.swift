@@ -2036,7 +2036,8 @@ final class Build83DiagnosticsTests: XCTestCase {
                             nowMs: Int64(1_760_000_000_000 + i * 1000))
         }
         for i in 0..<25 {
-            diag.recordIncident(i % 2 == 0 ? "stall_10s" : "retry", id: op)
+            let distinctOp = NXDiagnostics.newID()
+            diag.recordIncident(i % 2 == 0 ? "stall_10s" : "retry", id: distinctOp)
         }
         // Flood normal events past 2x rotation limit.
         for i in 0..<60 {
@@ -2140,4 +2141,264 @@ final class Build83DiagnosticsTests: XCTestCase {
         XCTAssertEqual(WebDAVSession.pieceFailureReason(POSIXError(.ENOSPC), cancelled: false), "disk")
         XCTAssertEqual(WebDAVSession.pieceFailureReason(CancellationError(), cancelled: true), "cancelled")
     }
+
+
+    /// Build 83 (repair 2.3): four failures of one copy within 60 s produce one incident (the first);
+    /// another copy at the same time gets its own; the same copy 61 s later gets a second.
+    func testRepair23OneIncidentPerCopyWithin60sThenSecondAfter61s() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("nx-b83-r23-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let diag = NXDiagnostics(directory: dir)
+        let opA = NXDiagnostics.newID()
+        let opB = NXDiagnostics.newID()
+        let t0: Int64 = 1_760_000_000_000
+
+        // Four pieces fail at once on opA -> only the first writes an incident.
+        XCTAssertTrue(diag.recordIncident("body_ended", id: opA, nowMs: t0))
+        XCTAssertFalse(diag.recordIncident("timed_out", id: opA, nowMs: t0 + 10))
+        XCTAssertFalse(diag.recordIncident("body_ended", id: opA, nowMs: t0 + 20))
+        XCTAssertFalse(diag.recordIncident("cancelled", id: opA, nowMs: t0 + 500))
+
+        // Concurrent copy opB gets its own incident immediately.
+        XCTAssertTrue(diag.recordIncident("timed_out", id: opB, nowMs: t0 + 100))
+
+        // Same copy opA 61 seconds later gets a second incident.
+        XCTAssertTrue(diag.recordIncident("stall_10s", id: opA, nowMs: t0 + 61_000))
+
+        let raw = try await diag.records()
+        let incidents = raw.split(separator: 10)
+            .compactMap { try? JSONSerialization.jsonObject(with: Data($0)) as? [String: Any] }
+            .filter { ($0["stage"] as? String) == "incident" }
+        XCTAssertEqual(incidents.count, 3)
+        XCTAssertEqual(incidents[0]["operation"] as? String, opA)
+        XCTAssertEqual(incidents[0]["reason"] as? String, "body_ended")
+        XCTAssertEqual(incidents[1]["operation"] as? String, opB)
+        XCTAssertEqual(incidents[1]["reason"] as? String, "timed_out")
+        XCTAssertEqual(incidents[2]["operation"] as? String, opA)
+        XCTAssertEqual(incidents[2]["reason"] as? String, "stall_10s")
+    }
+
+    /// Build 83 (repair 2.4): 40 s at a question, 15 s comparing, 12 s between items add ZERO to maxWaitMs
+    /// and trigger no stall; asking for a first piece with nothing for 11 s triggers a stall (>= 10_000 ms).
+    func testRepair24WaitClockIgnoresPromptComparingAndBetweenItemsButCatchesFirstPieceStall() {
+        let meter = TransferMeter()
+        // Active transfer: 1 s between bytes.
+        meter.sending(now: 10)
+        meter.add(500_000, now: 11)
+        XCTAssertEqual(meter.diagnosticSnapshot(now: 11).maxWaitMs, 1000)
+
+        // 40 seconds at a conflict question -> pauseWaitClock stops the clock.
+        meter.pauseWaitClock()
+        let snapPrompt = meter.diagnosticSnapshot(now: 51)
+        XCTAssertEqual(snapPrompt.currentWaitMs, 0)
+        XCTAssertEqual(snapPrompt.maxWaitMs, 1000, "40 s at a question must not enter maxWaitMs")
+
+        // 15 seconds of SHA-256 comparison -> setVerifying(true) stops the clock.
+        meter.setVerifying(true)
+        let snapVerify = meter.diagnosticSnapshot(now: 66)
+        XCTAssertEqual(snapVerify.currentWaitMs, 0)
+        XCTAssertEqual(snapVerify.maxWaitMs, 1000, "15 s of comparing must not enter maxWaitMs")
+        meter.setVerifying(false)
+
+        // 12 seconds between two items -> still paused until next piece or bytes start.
+        let snapBetween = meter.diagnosticSnapshot(now: 78)
+        XCTAssertEqual(snapBetween.currentWaitMs, 0)
+        XCTAssertEqual(snapBetween.maxWaitMs, 1000, "12 s between items must not enter maxWaitMs")
+
+        // Fresh download meter: asks for its first piece (byteTimes.first is still nil) and gets nothing for 11 s.
+        let dlMeter = TransferMeter()
+        _ = dlMeter.beginPiece(size: 524_288, timeout: 12, connections: 2, now: 100)
+        XCTAssertNil(dlMeter.byteTimes.first, "no byte received yet")
+        let snapStall = dlMeter.diagnosticSnapshot(now: 111)
+        XCTAssertEqual(snapStall.currentWaitMs, 11_000, "11 s stall after requesting first piece must be caught")
+        XCTAssertEqual(snapStall.maxWaitMs, 11_000)
+    }
+
+    /// Build 83 (repairs 2.5 & 2.6): upload failure omits `received`; download breaking after ~100 KB reports
+    /// ~100 KB in `received`; HTTP 503 then 200 writes one `piece_failed` with `code: 503` and no `reason`;
+    /// HTTP 507 writes `piece_failed` with `code: 507` and no `reason`.
+    func testRepair25And26UploadOmitsReceivedDownloadReportsBytesAndHTTPCodesHaveNoReason() async throws {
+        // ExplorerError with HTTP status returns nil from pieceFailureReason (not body_ended).
+        XCTAssertNil(WebDAVSession.pieceFailureReason(ExplorerError("Full", status: 507), cancelled: false))
+        XCTAssertNil(WebDAVSession.pieceFailureReason(ExplorerError("Busy", status: 503), cancelled: false))
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("nx-b83-r2526-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let diag = NXDiagnostics(directory: dir)
+
+        // Spin up a tiny local TCP server to test real URLSession upload drop, download drop after 100 KB, 503->200, and 507.
+        final class MiniServer: @unchecked Sendable {
+            private let lock = NSLock()
+            private var fd: Int32 = -1
+            private(set) var port: UInt16 = 0
+            private var retry503Count = 0
+
+            func start() throws -> UInt16 {
+                let s = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+                guard s >= 0 else { throw POSIXError(.EIO) }
+                var one: Int32 = 1
+                setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+                var addr = sockaddr_in()
+                addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                addr.sin_family = sa_family_t(AF_INET)
+                addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+                addr.sin_port = 0
+                let bindRes = withUnsafePointer(to: &addr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.bind(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+                guard bindRes == 0, Darwin.listen(s, 16) == 0 else { Darwin.close(s); throw POSIXError(.EIO) }
+                var bound = sockaddr_in()
+                var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+                _ = withUnsafeMutablePointer(to: &bound) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.getsockname(s, $0, &len) }
+                }
+                fd = s
+                port = UInt16(bigEndian: bound.sin_port)
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in self?.loop() }
+                return port
+            }
+
+            func stop() {
+                let s = lock.withLock { let old = fd; fd = -1; return old }
+                if s >= 0 { Darwin.close(s) }
+            }
+
+            private func writeAll(_ c: Int32, _ data: Data) {
+                data.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    var sent = 0
+                    while sent < data.count {
+                        let n = Darwin.send(c, base.advanced(by: sent), data.count - sent, 0)
+                        if n <= 0 { break }
+                        sent += n
+                    }
+                }
+            }
+
+            private func loop() {
+                while true {
+                    let s = lock.withLock { fd }
+                    guard s >= 0 else { return }
+                    let c = Darwin.accept(s, nil, nil)
+                    if c < 0 { return }
+                    DispatchQueue.global(qos: .userInitiated).async { [weak self] in self?.handle(c) }
+                }
+            }
+
+            private func handle(_ c: Int32) {
+                defer { Darwin.close(c) }
+                var buf = [UInt8](repeating: 0, count: 8192)
+                let n = Darwin.recv(c, &buf, buf.count, 0)
+                guard n > 0 else { return }
+                let head = String(decoding: buf[0..<n], as: UTF8.self)
+                let firstLine = head.split(separator: "\r\n", maxSplits: 1).first.map(String.init) ?? ""
+                let parts = firstLine.split(separator: " ")
+                let method = parts.count > 0 ? String(parts[0]) : ""
+                let path = parts.count > 1 ? String(parts[1]) : ""
+
+                if method == "OPTIONS" {
+                    writeAll(c, Data("HTTP/1.1 200 OK\r\nDAV: 1, 2\r\nX-NewExplorer-Companion: 2.0.83\r\nX-NewExplorer-Capabilities: fast-list,range-download,chunked-upload\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+                } else if path == "/_nx/v1/caps" {
+                    let body = Data(#"{"protocol":1,"version":"2.0.83","hostname":"Test","root_name":"Root","peer_id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","max_streams":2,"chunk_size":524288,"features":["fast-list","range-download","chunked-upload"]}"#.utf8)
+                    writeAll(c, Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8) + body)
+                } else if path == "/drop-upload" {
+                    // Close immediately to simulate a dropped upload connection.
+                    return
+                } else if path == "/drop-download" {
+                    // Promise 500 KB, send 102,400 bytes, then drop connection.
+                    let hdr = "HTTP/1.1 206 Partial Content\r\nContent-Length: 500000\r\nConnection: close\r\n\r\n"
+                    writeAll(c, Data(hdr.utf8))
+                    writeAll(c, Data(repeating: 0x41, count: 102_400))
+                    return
+                } else if path == "/retry-503" {
+                    let attempt: Int = lock.withLock { retry503Count += 1; return retry503Count }
+                    if attempt == 1 {
+                        writeAll(c, Data("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy".utf8))
+                    } else {
+                        writeAll(c, Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".utf8))
+                    }
+                } else if path == "/full-507" {
+                    writeAll(c, Data("HTTP/1.1 507 Insufficient Storage\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfull".utf8))
+                }
+            }
+        }
+
+        let srv = MiniServer()
+        let port = try srv.start()
+        defer { srv.stop() }
+        let base = URL(string: "http://127.0.0.1:\(port)")!
+        let session = try await WebDAVSession.connect(url: base.absoluteString, auth: .none)
+        defer { session.disconnect() }
+
+        // 1. Upload failure omits `received`.
+        let opUp = NXDiagnostics.newID()
+        try await NXDiagnostics.$operation.withValue(opUp) {
+            var req = URLRequest(url: base.appendingPathComponent("drop-upload"))
+            req.httpMethod = "PUT"
+            _ = try? await session.runChunkWithRetryForTests(
+                maxAttempts: 1, offset: 0, pieceBytes: 16_384, isDownload: false,
+                diagnostics: diag, request: req, uploadBody: Data(repeating: 7, count: 16_384)
+            )
+        }
+
+        // 2. Download breaking after 102,400 bytes records ~100 KB in `received`.
+        let opDn = NXDiagnostics.newID()
+        try await NXDiagnostics.$operation.withValue(opDn) {
+            var req = URLRequest(url: base.appendingPathComponent("drop-download"))
+            req.httpMethod = "GET"
+            _ = try? await session.runChunkWithRetryForTests(
+                allowed: 200...206, maxAttempts: 1, offset: 0, pieceBytes: 500_000, isDownload: true,
+                diagnostics: diag, request: req
+            )
+        }
+
+        // 3. HTTP 503 then 200 records ONE piece_failed with code 503 and NO reason.
+        let op503 = NXDiagnostics.newID()
+        try await NXDiagnostics.$operation.withValue(op503) {
+            var req = URLRequest(url: base.appendingPathComponent("retry-503"))
+            req.httpMethod = "PUT"
+            let (_, http) = try await session.runChunkWithRetryForTests(
+                maxAttempts: 2, offset: 0, pieceBytes: 1024, isDownload: false,
+                diagnostics: diag, request: req, uploadBody: Data(repeating: 1, count: 1024)
+            )
+            XCTAssertEqual(http.statusCode, 200)
+        }
+
+        // 4. HTTP 507 records ONE piece_failed with code 507 and NO reason.
+        let op507 = NXDiagnostics.newID()
+        try await NXDiagnostics.$operation.withValue(op507) {
+            var req = URLRequest(url: base.appendingPathComponent("full-507"))
+            req.httpMethod = "PUT"
+            _ = try? await session.runChunkWithRetryForTests(
+                maxAttempts: 1, offset: 0, pieceBytes: 1024, isDownload: false,
+                diagnostics: diag, request: req, uploadBody: Data(repeating: 1, count: 1024)
+            )
+        }
+
+        let raw = try await diag.records()
+        let rows = raw.split(separator: 10).compactMap { try? JSONSerialization.jsonObject(with: Data($0)) as? [String: Any] }
+        let pf = rows.filter { ($0["stage"] as? String) == "piece_failed" }
+
+        let upRow = try XCTUnwrap(pf.first { ($0["operation"] as? String) == opUp })
+        XCTAssertNil(upRow["received"], "upload piece_failed must omit unknown received")
+        XCTAssertEqual(upRow["reason"] as? String, "body_ended")
+
+        let dnRow = try XCTUnwrap(pf.first { ($0["operation"] as? String) == opDn })
+        let dnRecv = (dnRow["received"] as? NSNumber)?.int64Value ?? -1
+        XCTAssertGreaterThanOrEqual(dnRecv, 90_000, "download piece_failed must report real received bytes (~100 KB), got \(dnRecv)")
+        XCTAssertLessThanOrEqual(dnRecv, 115_000)
+
+        let r503 = pf.filter { ($0["operation"] as? String) == op503 }
+        XCTAssertEqual(r503.count, 1, "503 then 200 must write exactly one piece_failed")
+        XCTAssertEqual((r503[0]["code"] as? NSNumber)?.intValue, 503)
+        XCTAssertNil(r503[0]["reason"], "HTTP 503 must have no connection reason")
+
+        let r507 = pf.filter { ($0["operation"] as? String) == op507 }
+        XCTAssertEqual(r507.count, 1)
+        XCTAssertEqual((r507[0]["code"] as? NSNumber)?.intValue, 507)
+        XCTAssertNil(r507[0]["reason"], "HTTP 507 must have no connection reason")
+    }
+
 }

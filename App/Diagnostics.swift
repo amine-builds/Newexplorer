@@ -36,7 +36,10 @@ final class NXDiagnostics: @unchecked Sendable {
     private var incidentsURL: URL { dir.appendingPathComponent("incidents.jsonl") }
     static let maxIncidents = 20
     static let maxIncidentBytes = 16 * 1024
+    /// Build 83 (repair 2.3): at most one incident per copy within 60 seconds (the first one).
+    static let incidentCooldownMs: Int64 = 60_000
     private static let ringCapacity = 60
+    private var lastIncidentAt: [String: Int64] = [:]
 
     private struct RingTick {
         let utcMs: Int64
@@ -67,16 +70,28 @@ final class NXDiagnostics: @unchecked Sendable {
         ])
     }
 
-    /// Build 83 (section 5, rule 4): records a failed or repeated piece with exact fixed reason word and saves an incident.
-    func pieceFailed(offset: Int64, length: Int64, received: Int64, durationMs: Int64,
-                     attempt: Int, reason: String, id: String = NXDiagnostics.operation) {
+    /// Build 83 (section 5 + repairs 2.5 & 2.6): records a failed or repeated piece.
+    /// Unknown `received` (e.g. uploads) is omitted; HTTP answers record `code` without `reason`.
+    func pieceFailed(offset: Int64, length: Int64, received: Int64? = nil, durationMs: Int64,
+                     attempt: Int, reason: String? = nil, code: Int? = nil,
+                     id: String = NXDiagnostics.operation) {
+        var fields: [String: Any] = [
+            "offset": offset, "length": length, "duration_ms": durationMs, "attempt": attempt,
+        ]
+        if let received {
+            fields["received"] = max(received, 0)
+        }
         let allowed = ["timed_out", "body_ended", "disk", "route_lost", "cancelled"]
-        let safeReason = allowed.contains(reason) ? reason : "body_ended"
-        write("piece_failed", id: id, fields: [
-            "offset": offset, "length": length, "received": received,
-            "duration_ms": durationMs, "attempt": attempt, "reason": safeReason,
-        ])
-        recordIncident(safeReason, id: id)
+        var incidentReason = "http_error"
+        if let reason, allowed.contains(reason) {
+            fields["reason"] = reason
+            incidentReason = reason
+        }
+        if let code {
+            fields["code"] = code
+        }
+        write("piece_failed", id: id, fields: fields)
+        recordIncident(incidentReason, id: id)
     }
 
     /// Build 83 (section 5, rule 6): records at most one 1-second snapshot into the 60-second in-memory ring buffer.
@@ -95,17 +110,28 @@ final class NXDiagnostics: @unchecked Sendable {
         }
     }
 
-    /// Build 83 (section 5, rule 6): flushes the last 60 s of 1/s snapshots into `incidents.jsonl` (max 20, <= 16 KB each).
-    func recordIncident(_ reason: String, id: String = NXDiagnostics.operation) {
+    /// Build 83 (section 5 + repair 2.3): flushes the last 60 s of 1/s snapshots into `incidents.jsonl`
+    /// (max 20, <= 16 KB each). Deduplicates to at most one incident per copy within 60 seconds (the first one).
+    @discardableResult
+    func recordIncident(_ reason: String, id: String = NXDiagnostics.operation,
+                        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> Bool {
         let cleanOp = Self.validID(id) ? id : ""
         let safeReason = reason.utf8.allSatisfy { ($0 >= 97 && $0 <= 122) || ($0 >= 48 && $0 <= 57) || $0 == 95 } && reason.utf8.count <= 32 ? reason : "error"
-        let timestamp = Int64(Date().timeIntervalSince1970 * 1000)
+        let timestamp = nowMs
         let uptime = Int64((ProcessInfo.processInfo.systemUptime - start) * 1000)
         let cutoff = timestamp - 60_000
-        let captured: [[Int64]] = lock.withLock {
-            ring.filter { $0.utcMs >= cutoff && (cleanOp.isEmpty || $0.op.isEmpty || $0.op == cleanOp) }
+        let capturedOpt: [[Int64]]? = lock.withLock {
+            if let prev = lastIncidentAt[cleanOp], timestamp >= prev, timestamp - prev < Self.incidentCooldownMs {
+                return nil
+            }
+            if lastIncidentAt.count > 128 {
+                lastIncidentAt = lastIncidentAt.filter { timestamp - $0.value < Self.incidentCooldownMs * 5 }
+            }
+            lastIncidentAt[cleanOp] = timestamp
+            return ring.filter { $0.utcMs >= cutoff && (cleanOp.isEmpty || $0.op.isEmpty || $0.op == cleanOp) }
                 .map { [$0.utcMs, $0.bytes, $0.handedBytes, Int64($0.inFlight), $0.oldestMs, Int64($0.pieceBytes), Int64($0.connections)] }
         }
+        guard let captured = capturedOpt else { return false }
         queue.async { [self] in
             seq += 1
             var samples = captured
@@ -147,6 +173,7 @@ final class NXDiagnostics: @unchecked Sendable {
                 lock.withLock { lost += 1 }
             }
         }
+        return true
     }
 
     /// Build 75 (NX075-09): one record per transfer for the benchmark: the time to the first payload byte,
@@ -271,7 +298,7 @@ final class NXDiagnostics: @unchecked Sendable {
     func clearHistory() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             queue.async { [self] in
-                lock.withLock { ring.removeAll() }
+                lock.withLock { ring.removeAll(); lastIncidentAt.removeAll() }
                 for url in [previous, active, exported, incidentsURL] { try? FileManager.default.removeItem(at: url) }
                 continuation.resume()
             }

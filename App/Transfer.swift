@@ -51,7 +51,11 @@ final class TransferMeter: @unchecked Sendable {
     /// many times the transfer waited for its route to come back, for the `transfer_timing` record.
     private var firstAt: TimeInterval?
     private var lastAt: TimeInterval?
+    /// Build 83 (repair 2.4): wait clock runs ONLY while bytes are expected (in-flight piece, transferring, or reconnecting).
+    /// Non-transfer time (conflict prompts, batch pause, preparing, verifying, between items) clears `waitAnchor` to nil.
+    private var waitAnchor: TimeInterval?
     private var maxWait: TimeInterval = 0
+    private var hadWaitClock = false
     private var waits = 0
     private var handed: Int64 = 0
     private static let tokenLock = NSLock()
@@ -68,22 +72,37 @@ final class TransferMeter: @unchecked Sendable {
             movedBytes += bytes
             if bytes > 0 {
                 if firstAt == nil { firstAt = now }
-                if let prev = lastAt {
-                    let gap = now - prev
-                    if gap > maxWait { maxWait = gap }
+                if !checking {
+                    if let anchor = waitAnchor {
+                        let gap = max(now - anchor, 0)
+                        if gap > maxWait { maxWait = gap }
+                    }
+                    waitAnchor = now
+                    hadWaitClock = true
                 }
                 lastAt = now
             }
         }
         lock.unlock()
     }
-    /// Build 76 (NX076-01): the first payload byte is leaving now (a piece is sent before its answer
-    /// adds its bytes). Only the first call counts; it reaches the meter the transfer reports to.
+    /// Build 76 (NX076-01) & Build 83 (repair 2.4): starts the transfer phase and wait clock when bytes begin leaving.
     func sending(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         lock.lock()
         if firstAt == nil { firstAt = now }
+        if !checking, waitAnchor == nil {
+            waitAnchor = now
+            hadWaitClock = true
+        }
         lock.unlock()
         parent?.sending(now: now)
+    }
+    /// Build 83 (repair 2.4): stops the wait clock when entering non-transfer time (prompt, pause, preparing,
+    /// comparing, or between items) so non-transfer time never inflates `maxWaitMs` or triggers `stall_10s`.
+    func pauseWaitClock() {
+        lock.lock()
+        waitAnchor = nil
+        lock.unlock()
+        parent?.pauseWaitClock()
     }
     var byteTimes: (first: TimeInterval?, last: TimeInterval?, waits: Int) {
         lock.lock(); defer { lock.unlock() }
@@ -102,18 +121,25 @@ final class TransferMeter: @unchecked Sendable {
     /// Build 75 (NX075-05): the transfer lost its route to the PC and waits for the cable or Wi-Fi to come
     /// back (at most 60 seconds). Cancel still stops it. Set on this meter and every meter it reports to.
     private var waitingForRoute = false
-    func setReconnecting(_ on: Bool) {
+    func setReconnecting(_ on: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         lock.lock()
         if on && !waitingForRoute { waits += 1 }
         waitingForRoute = on
+        if on && !checking && waitAnchor == nil {
+            waitAnchor = now
+            hadWaitClock = true
+        }
         lock.unlock()
-        parent?.setReconnecting(on)
+        parent?.setReconnecting(on, now: now)
     }
     var isReconnecting: Bool { lock.lock(); defer { lock.unlock() }; return waitingForRoute }
-    /// Build 75 (NX075-08): the PC is checking the file it received (SHA-256) before keeping it.
+    /// Build 75 (NX075-08) & Build 83 (repair 2.4): verifying stops the wait clock so comparing never counts as a stall.
     private var checking = false
     func setVerifying(_ on: Bool) {
-        lock.lock(); checking = on; lock.unlock()
+        lock.lock()
+        checking = on
+        waitAnchor = nil
+        lock.unlock()
         parent?.setVerifying(on)
     }
     var isVerifying: Bool { lock.lock(); defer { lock.unlock() }; return checking }
@@ -151,6 +177,11 @@ final class TransferMeter: @unchecked Sendable {
         curPieceBytes = size
         curTimeoutMs = Int64((max(timeout, 0) * 1000).rounded())
         curConnections = connections
+        // Build 83 (repair 2.4): asking for the first piece starts the wait clock too (including downloads before first byte).
+        if !checking && waitAnchor == nil {
+            waitAnchor = now
+            hadWaitClock = true
+        }
         lock.unlock()
         parent?.recordBeginPiece(token: token, size: size, timeout: timeout, connections: connections, now: now)
     }
@@ -162,9 +193,8 @@ final class TransferMeter: @unchecked Sendable {
         -> (handedBytes: Int64, inFlight: Int, oldestMs: Int64, timeoutMs: Int64, pieceBytes: Int, connections: Int, currentWaitMs: Int64, maxWaitMs: Int64) {
         lock.lock(); defer { lock.unlock() }
         let oldest = activePieces.values.min().map { Int64((max(now - $0, 0) * 1000).rounded()) } ?? 0
-        let refTime = lastAt ?? firstAt
-        let curWaitSec = refTime.map { max(now - $0, 0) } ?? 0
-        let bestWaitSec = max(maxWait, curWaitSec)
+        let activeWaitSec: TimeInterval = (!checking ? waitAnchor.map { max(now - $0, 0) } : nil) ?? 0
+        let bestWaitSec = max(maxWait, activeWaitSec)
         return (
             handedBytes: handed,
             inFlight: activePieces.count,
@@ -172,8 +202,8 @@ final class TransferMeter: @unchecked Sendable {
             timeoutMs: curTimeoutMs,
             pieceBytes: curPieceBytes,
             connections: curConnections,
-            currentWaitMs: Int64((curWaitSec * 1000).rounded()),
-            maxWaitMs: refTime == nil ? 0 : Int64((bestWaitSec * 1000).rounded())
+            currentWaitMs: Int64((activeWaitSec * 1000).rounded()),
+            maxWaitMs: hadWaitClock ? Int64((bestWaitSec * 1000).rounded()) : 0
         )
     }
     // Forwards Cancel without double-counting staging bytes when the upload step reports its own progress.

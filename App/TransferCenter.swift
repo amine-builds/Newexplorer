@@ -349,7 +349,6 @@ final class TransferCenter: ObservableObject {
     private var finishedBytes: Int64 = 0
     private var rate = TransferRate()
     private var cableEstimate = NXCableEstimate()
-    private var stallIncidentSent = false
     private var cableTarget: (peerID: String, direction: NXRouteSpeeds.Direction)?
     private var verb = ""
     private var diagnosticID = ""
@@ -424,7 +423,6 @@ final class TransferCenter: ObservableObject {
         activeRoutesProvider = Self.activeRoutes(origin: origin, destination: destination)
         rate = TransferRate()
         cableEstimate = NXCableEstimate()
-        stallIncidentSent = false
         cableHint = ""
         cableTarget = Self.companionTarget(origin: origin, destination: destination, move: move)
         let meter = self.meter
@@ -499,6 +497,8 @@ final class TransferCenter: ObservableObject {
                     let moved = try await NXDiagnostics.$operation.withValue(operation) {
                         try await Transfer.run(item, from: homes[item.id] ?? origin, to: destination, move: move, hooks: hooks)
                     }
+                    // Build 83 (repair 2.4): item finished; stop wait clock during between-item preparation.
+                    meter.pauseWaitClock()
                     // What this item wrote is no longer what the earlier checks saw for its name.
                     baselineMemo.written(item.id)
                     if moved { report.done += 1 }
@@ -642,6 +642,7 @@ final class TransferCenter: ObservableObject {
     /// batch that isn't doing anything. The time spent here counts for no speed.
     private func hold(_ wake: TransferWakeHolder, finished: Int) async {
         let since = ProcessInfo.processInfo.systemUptime
+        meter.pauseWaitClock()
         batchPause = .paused
         NXDiagnostics.shared.event("batch_paused", id: diagnosticID, bytes: meter.bytes, total: total ?? -1, item: finished)
         wake.update(active: false)
@@ -689,6 +690,7 @@ final class TransferCenter: ObservableObject {
         }
         pendingBaseline = nil
         endPromptPause()
+        meter.pauseWaitClock()
         prompt = nil
         rate.reset(bytes: meter.bytes, now: ProcessInfo.processInfo.systemUptime)
         let waiting = answer
@@ -722,6 +724,7 @@ final class TransferCenter: ObservableObject {
         pendingBaseline = nil
         return await withCheckedContinuation { continuation in
             answer = continuation
+            meter.pauseWaitClock()
             promptStartedAt = ProcessInfo.processInfo.systemUptime
             prompt = Prompt(name: name, place: place, more: more, canReplaceAll: !companion)
         }
@@ -751,6 +754,7 @@ final class TransferCenter: ObservableObject {
         if meter.isCancelled { return .stop }
         return await withCheckedContinuation { continuation in
             answer = continuation
+            meter.pauseWaitClock()
             promptStartedAt = ProcessInfo.processInfo.systemUptime
             prompt = Prompt(name: question.name, place: place, more: more,
                             canReplace: question.replaceUnavailable == nil, note: question.replaceUnavailable)
@@ -774,8 +778,7 @@ final class TransferCenter: ObservableObject {
             NXDiagnostics.shared.recordTick(id: diagnosticID, bytes: bytes, handedBytes: snap.handedBytes,
                                             inFlight: snap.inFlight, oldestMs: snap.oldestMs,
                                             pieceBytes: snap.pieceBytes, connections: snap.connections)
-            if prompt == nil, !stallIncidentSent, snap.currentWaitMs >= 10_000, meter.byteTimes.first != nil {
-                stallIncidentSent = true
+            if prompt == nil, !meter.isVerifying, snap.currentWaitMs >= 10_000 {
                 NXDiagnostics.shared.recordIncident("stall_10s", id: diagnosticID)
             }
             if now - lastSample >= 5 {
