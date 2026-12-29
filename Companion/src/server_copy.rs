@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::crypto::{generate_hex_id, Sha256};
-use crate::file_id::{file_identity, FileIdentity};
+use crate::file_id::{file_identity, FileIdentity, Finished};
 use crate::fs_ops::{
     check_dest_revision, free_space, is_revision, publish_file, resolve_jailed_path, valid_id, FsError, WITHDRAWN,
 };
@@ -869,7 +869,7 @@ impl CopyManager {
                     }
                 }
             }
-            (len, hasher.finalize_hex())
+            (len, hasher.finalize_hex(), Finished::read(&staged_path, &f).ok())
         };
 
         if staged_verify.0 != src_meta.len() || staged_verify.1 != src_sha {
@@ -897,6 +897,15 @@ impl CopyManager {
         #[cfg(test)]
         if let Some(ref cb) = hooks.before_publish {
             cb();
+        }
+        // The part lies in a folder other programs can write to. Only the very file whose bytes were compared gets
+        // the name, as in every other copy on this PC (Build 79, NX079-06).
+        if !staged_verify.2.is_some_and(|done| done.intact())
+            && !crate::pc_files::begins_like(&src_path, &staged_path, src_meta.len())
+        {
+            drop(guard);
+            finish(CopyStatus::Failed { status: 500, refusal: None, error: crate::pc_files::COPY_TOUCHED.into() });
+            return;
         }
         {
             let mut inner = job.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1497,6 +1506,59 @@ mod tests {
         assert_eq!(snap.state, "cancelled");
         assert_eq!(fs::read(root.join("dst.bin")).unwrap(), b"old");
         assert!(no_stages_left(&root));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Build 83 (review, 1): only the very file whose bytes were compared gets the name.
+    #[test]
+    fn b83_review_a_swapped_part_is_never_published() {
+        let root = temp_root("swap");
+        fs::write(root.join("src.bin"), vec![11u8; 512 * 1024]).unwrap();
+        fs::write(root.join("dst.bin"), b"the old file").unwrap();
+        let mgr = Arc::new(CopyManager::new(Arc::new(RwLock::new(root.clone())), Arc::new(AtomicBool::new(false))));
+        let seen: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+        let (note, swap) = (seen.clone(), seen);
+        mgr.set_hooks(TestHooks {
+            before_verify: Some(Arc::new(move |staged: &Path| *note.lock().unwrap() = Some(staged.to_path_buf()))),
+            before_publish: Some(Arc::new(move || {
+                let staged = swap.lock().unwrap().clone().unwrap();
+                fs::remove_file(&staged).unwrap();
+                fs::write(&staged, b"abc").unwrap();
+            })),
+            ..Default::default()
+        });
+        let snap = mgr
+            .start_copy(&hex_id(31), "pairing a", &root, "/src.bin", "/dst.bin", true, None, "", Arc::new(|| true))
+            .unwrap();
+        assert_eq!(fs::read(root.join("dst.bin")).unwrap(), b"the old file");
+        assert_eq!(snap.state, "failed");
+        assert_eq!(snap.error.as_deref(), Some("The copy was changed by another program before it was finished. The original was kept."));
+        assert!(no_stages_left(&root));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Build 83 (review, 1): a virus scanner may touch the part's time. The same bytes are still the right copy.
+    #[test]
+    fn b83_review_a_part_with_only_another_time_is_published() {
+        let root = temp_root("touch");
+        let data = vec![12u8; 300_000];
+        fs::write(root.join("src.bin"), &data).unwrap();
+        let mgr = Arc::new(CopyManager::new(Arc::new(RwLock::new(root.clone())), Arc::new(AtomicBool::new(false))));
+        let seen: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+        let (note, touch) = (seen.clone(), seen);
+        mgr.set_hooks(TestHooks {
+            before_verify: Some(Arc::new(move |staged: &Path| *note.lock().unwrap() = Some(staged.to_path_buf()))),
+            before_publish: Some(Arc::new(move || {
+                let staged = touch.lock().unwrap().clone().unwrap();
+                OpenOptions::new().write(true).open(&staged).unwrap().set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_000)).unwrap();
+            })),
+            ..Default::default()
+        });
+        let snap = mgr
+            .start_copy(&hex_id(34), "pairing a", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| true))
+            .unwrap();
+        assert_eq!(snap.state, "done");
+        assert_eq!(fs::read(root.join("dst.bin")).unwrap(), data);
         let _ = fs::remove_dir_all(&root);
     }
 }

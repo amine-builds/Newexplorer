@@ -813,11 +813,11 @@ pub(crate) fn unchanged(old: &fs::Metadata, new: &fs::Metadata) -> bool {
 }
 
 /// Build 79 (NX079-06): what a copy or move says when another program changed the copy before it was finished.
-const COPY_TOUCHED: &str = "The copy was changed by another program before it was finished. The original was kept.";
+pub(crate) const COPY_TOUCHED: &str = "The copy was changed by another program before it was finished. The original was kept.";
 
 /// Build 79 (NX079-06): the half-made copy at `stage` is exactly the first `len` bytes of `src`. Read only when
 /// its time isn't as it was left: a virus scanner may touch that, and Windows may set it late.
-fn begins_like(src: &Path, stage: &Path, len: u64) -> bool {
+pub(crate) fn begins_like(src: &Path, stage: &Path, len: u64) -> bool {
     let (Ok(a), Ok(b)) = (File::open(src), File::open(stage)) else { return false };
     if !b.metadata().is_ok_and(|m| m.len() == len) { return false; }
     let (mut a, mut b) = (a.take(len), b.take(len));

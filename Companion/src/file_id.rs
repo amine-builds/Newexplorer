@@ -163,6 +163,11 @@ impl Finished {
         Finished::of(path, &f, file_identity(&f))
     }
 
+    /// The file whose bytes were just read through `f` and found right.
+    pub fn read(path: &Path, f: &File) -> io::Result<Finished> {
+        Finished::of(path, f, file_identity(f))
+    }
+
     fn of(path: &Path, f: &File, id: Option<FileIdentity>) -> io::Result<Finished> {
         let m = f.metadata()?;
         Ok(Finished { path: path.to_path_buf(), id, len: m.len(), modified: m.modified().ok() })
