@@ -148,11 +148,6 @@ enum ConnectionIndicator {
         return found.sorted()
     }
 
-    /// Build 83 (section 4, rules 3-4): which connected routes are currently in use.
-    /// Every route used by a visible pane (both panes in split mode; front tab only in tab mode), a running
-    /// transfer (origin, destination, or PC-initiated transfer), or live PC browsing counts as in use.
-    /// When nothing uses the PC and nothing else is in use, marks the route the next PC copy will take:
-    /// cable first, else Wi-Fi.
     /// When the PC browses this iPhone, the cable is used if connected, otherwise Wi-Fi.
     private static func browsingRoute(connected: Set<ConnectionRoute>) -> ConnectionRoute? {
         if connected.contains(.usb) { return .usb }
@@ -160,6 +155,11 @@ enum ConnectionIndicator {
         return nil
     }
 
+    /// Build 83 (section 4, rules 3-4): which connected routes are currently in use.
+    /// Every route used by a visible pane (both panes in split mode; front tab only in tab mode), a running
+    /// transfer (origin, destination, or PC-initiated transfer), or live PC browsing counts as in use.
+    /// When nothing uses the PC and nothing else is in use, marks the route the next PC copy will take:
+    /// cable first, else Wi-Fi.
     static func activeRoutes(routes: [ConnectionRoute], visiblePaneRoutes: [ConnectionRoute?],
                              transferRoutes: [ConnectionRoute] = [], pcBrowsing: Bool = false) -> Set<ConnectionRoute> {
         let connected = Set(routes)

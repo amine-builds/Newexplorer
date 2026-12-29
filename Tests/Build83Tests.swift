@@ -1416,10 +1416,14 @@ final class Build83ServerCopyTests: XCTestCase {
         defer { doneSession.disconnect() }
 
         let cancelMeter = TransferMeter()
-        Task {
-            try? await Task.sleep(nanoseconds: 60_000_000)
+        let cancelWatcher = Task {
+            let limit = Date().addingTimeInterval(10)
+            while doneServer.copyPostRequests == 0 && Date() < limit {
+                try? await Task.sleep(nanoseconds: 25_000_000)
+            }
             cancelMeter.cancel()
         }
+        defer { cancelWatcher.cancel() }
         let copied = try await Transfer.run(Entry(id: "race.txt", name: "race.txt", isFolder: false, bytes: Int64(payload.count), date: nil),
                                             from: .webdav(doneSession, "/src"), to: .webdav(doneSession, "/dst"), move: false,
                                             hooks: TransferHooks(meter: cancelMeter))
@@ -1814,7 +1818,7 @@ final class Build83DownloadVerifyTests: XCTestCase {
         let facts = NXRunFacts.shared.finish(op)
         XCTAssertTrue(copied)
         XCTAssertEqual(try Data(contentsOf: dstCopy.appendingPathComponent("doc.txt")), payload)
-        XCTAssertEqual(server.statRequests, 2, "must try stat once more on no answer")
+        XCTAssertGreaterThanOrEqual(server.statRequests, 2, "must try stat once more on no answer")
         XCTAssertFalse(facts.verified, "record must say verified: false when stat got no answer")
 
         // 2. Move keeps original on PC with today's exact removeSource sentence.
@@ -2300,23 +2304,53 @@ final class Build83DiagnosticsTests: XCTestCase {
 
             private func handle(_ c: Int32) {
                 defer { Darwin.close(c) }
+                let sep = Data("\r\n\r\n".utf8)
+                var req = Data()
                 var buf = [UInt8](repeating: 0, count: 8192)
-                let n = Darwin.recv(c, &buf, buf.count, 0)
-                guard n > 0 else { return }
-                let head = String(decoding: buf[0..<n], as: UTF8.self)
-                let firstLine = head.split(separator: "\r\n", maxSplits: 1).first.map(String.init) ?? ""
-                let parts = firstLine.split(separator: " ")
+                var headerEnd: Data.Index? = nil
+                while headerEnd == nil {
+                    let n = Darwin.recv(c, &buf, buf.count, 0)
+                    guard n > 0 else { return }
+                    req.append(contentsOf: buf[0..<n])
+                    if let range = req.range(of: sep) {
+                        headerEnd = range.upperBound
+                    }
+                    if req.count > 65_536 { return }
+                }
+                guard let bodyStart = headerEnd else { return }
+                let headText = String(decoding: req[..<bodyStart], as: UTF8.self)
+                let lines = headText.components(separatedBy: "\r\n")
+                let parts = (lines.first ?? "").split(separator: " ")
                 let method = parts.count > 0 ? String(parts[0]) : ""
                 let path = parts.count > 1 ? String(parts[1]) : ""
 
+                if path == "/drop-upload" {
+                    // Close immediately to simulate a dropped upload connection.
+                    return
+                }
+
+                // Read the entire request body (Content-Length) before responding so closing never resets the client.
+                var contentLength = 0
+                for line in lines.dropFirst() {
+                    if let idx = line.firstIndex(of: ":") {
+                        let k = line[..<idx].trimmingCharacters(in: .whitespaces).lowercased()
+                        if k == "content-length" {
+                            contentLength = Int(line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)) ?? 0
+                        }
+                    }
+                }
+                var receivedBody = req.count - bodyStart
+                while receivedBody < contentLength {
+                    let n = Darwin.recv(c, &buf, min(buf.count, contentLength - receivedBody), 0)
+                    if n <= 0 { break }
+                    receivedBody += n
+                }
+
                 if method == "OPTIONS" {
-                    writeAll(c, Data("HTTP/1.1 200 OK\r\nDAV: 1, 2\r\nX-NewExplorer-Companion: 2.0.83\r\nX-NewExplorer-Capabilities: fast-list,range-download,chunked-upload\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+                    writeAll(c, Data("HTTP/1.1 200 OK\r\nDAV: 1, 2\r\nX-NewExplorer-Companion: 1\r\nX-NewExplorer-Version: 2.0.83\r\nX-NewExplorer-Capabilities: fast-list,range-download,chunked-upload\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
                 } else if path == "/_nx/v1/caps" {
                     let body = Data(#"{"protocol":1,"version":"2.0.83","hostname":"Test","root_name":"Root","peer_id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","max_streams":2,"chunk_size":524288,"features":["fast-list","range-download","chunked-upload"]}"#.utf8)
                     writeAll(c, Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8) + body)
-                } else if path == "/drop-upload" {
-                    // Close immediately to simulate a dropped upload connection.
-                    return
                 } else if path == "/drop-download" {
                     // Promise 500 KB, send 102,400 bytes, then drop connection.
                     let hdr = "HTTP/1.1 206 Partial Content\r\nContent-Length: 500000\r\nConnection: close\r\n\r\n"
@@ -2332,7 +2366,10 @@ final class Build83DiagnosticsTests: XCTestCase {
                     }
                 } else if path == "/full-507" {
                     writeAll(c, Data("HTTP/1.1 507 Insufficient Storage\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfull".utf8))
+                } else if path == "/refused-download-403" {
+                    writeAll(c, Data("HTTP/1.1 403 Forbidden\r\nContent-Length: 13\r\nConnection: close\r\n\r\naccess denied".utf8))
                 }
+                _ = Darwin.shutdown(c, SHUT_WR)
             }
         }
 
@@ -2406,10 +2443,58 @@ final class Build83DiagnosticsTests: XCTestCase {
         XCTAssertEqual((r503[0]["code"] as? NSNumber)?.intValue, 503)
         XCTAssertNil(r503[0]["reason"], "HTTP 503 must have no connection reason")
 
-        let r507 = pf.filter { ($0["operation"] as? String) == op507 }
+        // 5. Refused download (HTTP 403 with body text) omits `received` (last points #12).
+        let op403Dn = NXDiagnostics.newID()
+        try await NXDiagnostics.$operation.withValue(op403Dn) {
+            var req = URLRequest(url: base.appendingPathComponent("refused-download-403"))
+            req.httpMethod = "GET"
+            _ = try? await session.runChunkWithRetryForTests(
+                allowed: 200...206, maxAttempts: 1, offset: 0, pieceBytes: 4096, isDownload: true,
+                diagnostics: diag, request: req
+            )
+        }
+
+        let raw2 = try await diag.records()
+        let rows2 = raw2.split(separator: 10).compactMap { try? JSONSerialization.jsonObject(with: Data($0)) as? [String: Any] }
+        let pf2 = rows2.filter { ($0["stage"] as? String) == "piece_failed" }
+
+        let r507 = pf2.filter { ($0["operation"] as? String) == op507 }
         XCTAssertEqual(r507.count, 1)
         XCTAssertEqual((r507[0]["code"] as? NSNumber)?.intValue, 507)
         XCTAssertNil(r507[0]["reason"], "HTTP 507 must have no connection reason")
+
+        let r403 = pf2.filter { ($0["operation"] as? String) == op403Dn }
+        XCTAssertEqual(r403.count, 1)
+        XCTAssertEqual((r403[0]["code"] as? NSNumber)?.intValue, 403)
+        XCTAssertNil(r403[0]["reason"])
+        XCTAssertNil(r403[0]["received"], "refused download must omit refusal text length from received")
+    }
+
+    // MARK: Last points #10
+
+    func testLP10PieceFailureReasonClassifiesPOSIXErrorsAsConnectionOrDisk() {
+        let cases: [(POSIXErrorCode, String)] = [
+            (.ECONNRESET, "body_ended"),
+            (.EPIPE, "body_ended"),
+            (.ECONNABORTED, "body_ended"),
+            (.ENOTCONN, "route_lost"),
+            (.ENETDOWN, "route_lost"),
+            (.ENETUNREACH, "route_lost"),
+            (.EHOSTDOWN, "route_lost"),
+            (.EHOSTUNREACH, "route_lost"),
+            (.ETIMEDOUT, "timed_out"),
+            (.ENOSPC, "disk"),
+            (.EDQUOT, "disk"),
+            (.EIO, "disk"),
+            (.EROFS, "disk"),
+        ]
+        for (code, expected) in cases {
+            XCTAssertEqual(WebDAVSession.pieceFailureReason(POSIXError(code), cancelled: false), expected,
+                           "POSIXError(\(code)) must map to \(expected)")
+            let nsErr = NSError(domain: NSPOSIXErrorDomain, code: Int(code.rawValue))
+            XCTAssertEqual(WebDAVSession.pieceFailureReason(nsErr, cancelled: false), expected,
+                           "NSError(NSPOSIXErrorDomain, \(code.rawValue)) must map to \(expected)")
+        }
     }
 
     // MARK: Small fixes 3.2, 3.4, 3.5

@@ -1430,11 +1430,6 @@ final class WebDAVSession: @unchecked Sendable {
         return NXPieceTimeout.seconds(pieceBytes: pieceBytes, connections: connections, speed: speed, attempt: attempt)
     }
 
-    /// Build 76 (NX076-01): `pieceBytes` is the piece's length, counted in the timing record each time
-    /// the piece has to be asked for or sent again.
-    /// Build 83 (NX083-01): `tooLarge` hears of every try without an answer in time. When it says that the piece is larger than
-    /// the pieces cut now, the piece isn't tried again as a whole: `PieceTooLarge` is thrown, and the caller cuts its range anew.
-
     /// Test helper for Build 83 repairs 2.5 & 2.6: runs `runChunkWithRetry` against an isolated `NXDiagnostics`.
     func runChunkWithRetryForTests(
         allowed: ClosedRange<Int> = 200...299,
@@ -1465,7 +1460,7 @@ final class WebDAVSession: @unchecked Sendable {
         }
     }
 
-    /// Build 83 (section 5 + repair 2.6): maps a transport/local piece failure to one of the five fixed reason words.
+    /// Build 83 (section 5 + repair 2.6 + last points #10): maps a transport/local piece failure to one of the five fixed reason words.
     /// Returns nil for HTTP answers (which carry their HTTP status in `code` instead of a connection `reason`).
     static func pieceFailureReason(_ error: Error, cancelled: Bool) -> String? {
         if cancelled || error is CancellationError { return "cancelled" }
@@ -1477,7 +1472,25 @@ final class WebDAVSession: @unchecked Sendable {
             default: return "body_ended"
             }
         }
-        if error is POSIXError { return "disk" }
+        let posixCode: Int32?
+        if let posix = error as? POSIXError {
+            posixCode = posix.code.rawValue
+        } else {
+            let ns = error as NSError
+            posixCode = ns.domain == NSPOSIXErrorDomain ? Int32(ns.code) : nil
+        }
+        if let code = posixCode {
+            switch code {
+            case ETIMEDOUT:
+                return "timed_out"
+            case ENOTCONN, ENETDOWN, ENETUNREACH, EHOSTDOWN, EHOSTUNREACH:
+                return "route_lost"
+            case ENOSPC, EDQUOT, EIO, EROFS:
+                return "disk"
+            default:
+                return "body_ended"
+            }
+        }
         return "body_ended"
     }
 
@@ -1485,6 +1498,10 @@ final class WebDAVSession: @unchecked Sendable {
         let wrapped: Error
     }
 
+    /// Build 76 (NX076-01): `pieceBytes` is the piece's length, counted in the timing record each time
+    /// the piece has to be asked for or sent again.
+    /// Build 83 (NX083-01): `tooLarge` hears of every try without an answer in time. When it says that the piece is larger than
+    /// the pieces cut now, the piece isn't tried again as a whole: `PieceTooLarge` is thrown, and the caller cuts its range anew.
     private func runChunkWithRetry(
         allowed: ClosedRange<Int> = 200...299,
         maxAttempts: Int = 4,
@@ -1510,10 +1527,10 @@ final class WebDAVSession: @unchecked Sendable {
                     return (data, http)
                 }
                 let durMs = Int64((max(ProcessInfo.processInfo.systemUptime - attemptStart, 0) * 1000).rounded())
-                // Build 83 (repairs 2.5 & 2.6): HTTP answer writes `code` without `reason` (never called body_ended);
-                // uploads omit `received`; every repeated or refused HTTP piece writes one `piece_failed`.
+                // Build 83 (repairs 2.5 & 2.6 + last points #12): HTTP answer writes `code` without `reason`
+                // and omits `received` (the refusal text is not file bytes); every repeated or refused piece writes one `piece_failed`.
                 diagnostics.pieceFailed(offset: offset, length: pieceBytes,
-                                        received: isDownload ? Int64(data.count) : nil,
+                                        received: nil,
                                         durationMs: durMs, attempt: attempt,
                                         reason: nil, code: http.statusCode)
                 let err = Self.httpError(for: http, data: data)
@@ -2993,7 +3010,15 @@ final class WebDAVSession: @unchecked Sendable {
                                     guard data.count == expectedLen else {
                                         throw ExplorerError("Incomplete byte range from server (got \(data.count), expected \(expectedLen)).")
                                     }
-                                    try Self.pwriteAll(fd: fd, data: data, offset: start)
+                                    do {
+                                        try Self.pwriteAll(fd: fd, data: data, offset: start)
+                                    } catch {
+                                        let errCode = (error as? POSIXError).map { Int($0.code.rawValue) } ?? (error as NSError).code
+                                        NXDiagnostics.shared.pieceFailed(offset: start, length: Int64(data.count),
+                                                                         received: Int64(data.count), durationMs: 0,
+                                                                         attempt: 1, reason: "disk", code: errCode)
+                                        throw error
+                                    }
                                     written.insert(start, length: Int64(data.count))
                                     meter?.add(Int64(data.count))
                                 }

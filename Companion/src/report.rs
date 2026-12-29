@@ -725,19 +725,25 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
     let mut pc_net_kind: Option<&str> = None;
     let mut pc_link_mbps: Option<f64> = None;
     let mut piece_reasons: Vec<&str> = Vec::new();
-    let mut has_disk_err = false;
+    let mut has_pc_disk_err = false;
+    let mut has_phone_disk_err = false;
     let mut has_body_ended = false;
     let mut has_trust_ended = false;
-    let mut has_disk_full = false;
+    let mut has_pc_refused_system = false;
+    let mut has_pc_refused_name = false;
+    let mut has_pc_refused_403 = false;
+    let mut has_pc_disk_full = false;
+    let mut has_phone_disk_full = false;
     let mut has_checksum_mismatch = false;
     let mut has_bg_expired = false;
 
     for r in &op_rows {
+        let from_phone = is_phone(r);
         let st = stage(r);
         let reason = text(r, "reason");
         let code_val = num(r, "code").map(|v| v as i64);
         let status = num(r, "status").map(|v| v as i64).or_else(|| code_val.filter(|c| (400..=599).contains(c)));
-        let os_code = num(r, "os").map(|v| v as i64).or_else(|| code_val.filter(|c| matches!(c, 28 | 112 | 39 | 640)));
+        let os_code = num(r, "os").map(|v| v as i64).or_else(|| code_val.filter(|c| matches!(c, 28 | 69 | 112 | 39 | 640)));
         if st == "pc_receive" || st == "pc_receive_end" {
             if let Some(w) = num(r, "write_ms") {
                 disk_write_ms = Some(disk_write_ms.map_or(w, |cur| cur.max(w)));
@@ -746,7 +752,7 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
                 lock_wait_ms = Some(lock_wait_ms.map_or(l, |cur| cur.max(l)));
             }
         }
-        if st == "pc_network" || (st == "incident" && !is_phone(r)) {
+        if st == "pc_network" || (st == "incident" && !from_phone) {
             if let Some(k) = text(r, "kind") {
                 pc_net_kind = Some(k);
             }
@@ -761,13 +767,39 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
                 }
             }
         }
-        if reason == Some("disk") { has_disk_err = true; }
-        if reason == Some("body_ended") { has_body_ended = true; }
-        if st == "access_withdrawn" || reason == Some("access_withdrawn") || matches!(status, Some(401 | 403)) {
-            has_trust_ended = true;
+        if reason == Some("disk") {
+            if from_phone {
+                has_phone_disk_err = true;
+            } else {
+                has_pc_disk_err = true;
+            }
         }
-        if reason == Some("disk_full") || status == Some(507) || matches!(os_code, Some(28 | 112 | 39)) {
-            has_disk_full = true;
+        if reason == Some("body_ended") { has_body_ended = true; }
+        // Build 83 (last points, #11): only 401 and `access_withdrawn` mean access ended;
+        // other 403 responses follow the PC's reason word or fall back to "the PC refused it (403)".
+        if st == "access_withdrawn" || reason == Some("access_withdrawn") || status == Some(401) {
+            has_trust_ended = true;
+        } else if status == Some(403) {
+            if !from_phone {
+                match reason {
+                    Some("refused_by_system") => has_pc_refused_system = true,
+                    Some("name") => has_pc_refused_name = true,
+                    _ => has_pc_refused_403 = true,
+                }
+            } else {
+                has_pc_refused_403 = true;
+            }
+        }
+        // Build 83 (last points, #9): space errors belong to the side that wrote the row,
+        // except HTTP 507 on the iPhone which is an answer from the PC.
+        if from_phone {
+            if status == Some(507) {
+                has_pc_disk_full = true;
+            } else if matches!(os_code, Some(28 | 69 | 640)) {
+                has_phone_disk_full = true;
+            }
+        } else if reason == Some("disk_full") || status == Some(507) || matches!(os_code, Some(28 | 112 | 39)) {
+            has_pc_disk_full = true;
         }
         if st == "checksum_mismatch" || reason == Some("checksum_mismatch") {
             has_checksum_mismatch = true;
@@ -893,7 +925,7 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
         _ => false,
     };
     let fast_disk = match (disk_write_ms, xfer_ms) {
-        (Some(w), Some(x)) if x > 0.0 && !slow_disk && !has_disk_err && !has_disk_full => (w / x) <= 0.15,
+        (Some(w), Some(x)) if x > 0.0 && !slow_disk && !has_pc_disk_err && !has_pc_disk_full => (w / x) <= 0.15,
         _ => false,
     };
     let retries_n = num(copy, "retries").unwrap_or(0.0) as u64;
@@ -908,14 +940,33 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
     if has_trust_ended {
         causes.push("this iPhone's access to the PC ended".into());
     }
-    if has_disk_full {
+    if has_pc_refused_system {
+        causes.push("Windows didn't allow it in that folder".into());
+    }
+    if has_pc_refused_name {
+        causes.push("the name has a character that Windows doesn't allow".into());
+    }
+    if has_pc_refused_403 && !has_trust_ended && !has_pc_refused_system && !has_pc_refused_name {
+        causes.push("the PC refused it (403)".into());
+    }
+    if has_pc_disk_full {
         causes.push("not enough space on the PC's disk".into());
+    }
+    if has_phone_disk_full {
+        causes.push(if kind == Some("to_iphone") {
+            "not enough space on the iPhone".into()
+        } else {
+            "not enough space at the destination".into()
+        });
     }
     if has_checksum_mismatch {
         causes.push("the copy didn't match the original (checksum mismatch)".into());
     }
-    if has_disk_err {
+    if has_pc_disk_err {
         causes.push("disk write error on the PC".into());
+    }
+    if has_phone_disk_err && !has_phone_disk_full {
+        causes.push("the iPhone couldn't save the file".into());
     }
     if slow_disk {
         let w = disk_write_ms.unwrap_or(0.0) / 1000.0;
@@ -943,7 +994,7 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
         if let Some(w) = disk_write_ms {
             not_causes.push(format!("the PC's disk, {:.1} s of writing", w / 1000.0));
         }
-    } else if outcome == "cancelled" && has_body_ended && !has_disk_err && !has_disk_full {
+    } else if outcome == "cancelled" && has_body_ended && !has_pc_disk_err && !has_pc_disk_full {
         not_causes.push("the PC's disk (the ended transfers followed Cancel)".into());
     }
 
@@ -2111,5 +2162,127 @@ mod tests {
         let phone_on = parse_phone_body(old_sum.to_string().as_bytes()).unwrap();
         let (md_on, _) = compose(&Input { now_ms: 10_000, offset_min: 0, asker: Asker::Pc, pc: &pc(), pc_rows: &[], phone: Some(&phone_on), phone_missing: None, records_file: Some("r.txt") });
         assert!(md_on.contains("| Advanced | on · 2 saved settings | off |"), "older app with Advanced on must still show the row:\n{md_on}");
+    }
+
+    /// Build 83 (last points, #9, #10, #11): space/disk errors follow the side that wrote the row,
+    /// and 403 distinguishes access_withdrawn, refused_by_system, name, and phone-only 403.
+    #[test]
+    fn b83_lp9_10_11_side_scoped_space_disk_and_403_causes() {
+        let make_phone = |lines: Vec<String>| parse_phone_body(lines.join("\n").as_bytes()).unwrap();
+        let p_row = |op: &str, stage: &str, ms: u64, seq: u64, mut extra: Value| {
+            extra["schema"] = json!(72);
+            extra["component"] = json!("iphone");
+            extra["build"] = json!("2.0.83");
+            extra["utc_ms"] = json!(ms);
+            extra["uptime_ms"] = json!(ms);
+            extra["pid"] = json!(1);
+            extra["seq"] = json!(seq);
+            extra["dropped"] = json!(0);
+            extra["operation"] = json!(op);
+            extra["stage"] = json!(stage);
+            extra.to_string()
+        };
+        let c_row = |op: &str, stage: &str, ms: u64, seq: u64, data: Value| {
+            json!({ "schema": 72, "component": "engine", "build": "2.0.83", "utc_ms": ms, "uptime_ms": ms, "pid": 2, "seq": seq, "dropped": 0, "operation": op, "stage": stage, "data": data })
+        };
+
+        // #9a: transfer_error code 28 on copy to iPhone -> "not enough space on the iPhone", NOT PC.
+        let op9a = "90909090909090909090909090909001";
+        let phone9a = make_phone(vec![
+            summary().to_string(),
+            p_row(op9a, "transfer_error", 19_000, 1, json!({"code": 28})),
+            p_row(op9a, "transfer_timing", 20_000, 2, json!({"kind":"to_iphone","outcome":"failed","transport":"usb","bytes":5_000_000,"total_ms":3_000})),
+        ]);
+        let (md9a, _) = compose(&Input { now_ms: 25_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &[], phone: Some(&phone9a), phone_missing: None, records_file: Some("r.txt") });
+        assert!(md9a.contains("not enough space on the iPhone"), "{md9a}");
+        assert!(!md9a.contains("not enough space on the PC's disk"), "{md9a}");
+
+        // #9b: transfer_error code 640 on copy to iPhone -> "not enough space on the iPhone".
+        let op9b = "90909090909090909090909090909002";
+        let phone9b = make_phone(vec![
+            summary().to_string(),
+            p_row(op9b, "transfer_error", 19_000, 1, json!({"code": 640})),
+            p_row(op9b, "transfer_timing", 20_000, 2, json!({"kind":"to_iphone","outcome":"failed","transport":"wifi","bytes":5_000_000,"total_ms":3_000})),
+        ]);
+        let (md9b, _) = compose(&Input { now_ms: 25_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &[], phone: Some(&phone9b), phone_missing: None, records_file: Some("r.txt") });
+        assert!(md9b.contains("not enough space on the iPhone"), "{md9b}");
+        assert!(!md9b.contains("not enough space on the PC's disk"), "{md9b}");
+
+        // #9c: code 28 on non-to_iphone copy (e.g. local/other destination) -> "not enough space at the destination".
+        let op9c = "90909090909090909090909090909003";
+        let phone9c = make_phone(vec![
+            summary().to_string(),
+            p_row(op9c, "transfer_error", 19_000, 1, json!({"code": 69})),
+            p_row(op9c, "transfer_timing", 20_000, 2, json!({"kind":"to_pc","outcome":"failed","transport":"wifi","bytes":5_000_000,"total_ms":3_000})),
+        ]);
+        let (md9c, _) = compose(&Input { now_ms: 25_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &[], phone: Some(&phone9c), phone_missing: None, records_file: Some("r.txt") });
+        assert!(md9c.contains("not enough space at the destination"), "{md9c}");
+        assert!(!md9c.contains("not enough space on the PC's disk"), "{md9c}");
+
+        // #9d: HTTP 507 in iPhone row on copy to PC -> PC disk full.
+        let op9d = "90909090909090909090909090909004";
+        let phone9d = make_phone(vec![
+            summary().to_string(),
+            p_row(op9d, "transfer_error", 19_000, 1, json!({"code": 507})),
+            p_row(op9d, "transfer_timing", 20_000, 2, json!({"kind":"to_pc","outcome":"failed","transport":"usb","bytes":5_000_000,"total_ms":3_000})),
+        ]);
+        let (md9d, _) = compose(&Input { now_ms: 25_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &[], phone: Some(&phone9d), phone_missing: None, records_file: Some("r.txt") });
+        assert!(md9d.contains("not enough space on the PC's disk"), "{md9d}");
+
+        // #10 (report side): `disk` from iPhone row says "the iPhone couldn't save the file", never names the PC.
+        let op10 = "90909090909090909090909090909010";
+        let phone10 = make_phone(vec![
+            summary().to_string(),
+            p_row(op10, "piece_failed", 19_000, 1, json!({"offset":0,"length":1_048_576,"duration_ms":20,"attempt":1,"reason":"disk","code":5})),
+            p_row(op10, "transfer_timing", 20_000, 2, json!({"kind":"to_iphone","outcome":"failed","transport":"usb","bytes":1_048_576,"total_ms":1_000})),
+        ]);
+        let (md10, _) = compose(&Input { now_ms: 25_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &[], phone: Some(&phone10), phone_missing: None, records_file: Some("r.txt") });
+        assert!(md10.contains("the iPhone couldn't save the file"), "{md10}");
+        assert!(!md10.contains("disk write error on the PC"), "iPhone disk error must never blame PC:\n{md10}");
+
+        // #11a: PC filesystem_error 403 refused_by_system -> "Windows didn't allow it in that folder".
+        let op11a = "90909090909090909090909090909011";
+        let phone11a = make_phone(vec![
+            summary().to_string(),
+            p_row(op11a, "piece_failed", 19_000, 1, json!({"offset":0,"length":1024,"duration_ms":10,"attempt":1,"code":403})),
+            p_row(op11a, "transfer_timing", 20_000, 2, json!({"kind":"to_pc","outcome":"failed","transport":"usb","bytes":1024,"total_ms":500})),
+        ]);
+        let pc11a = vec![c_row(op11a, "filesystem_error", 19_000, 1, json!({"status":403,"reason":"refused_by_system"}))];
+        let (md11a, _) = compose(&Input { now_ms: 25_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &pc11a, phone: Some(&phone11a), phone_missing: None, records_file: Some("r.txt") });
+        assert!(md11a.contains("Windows didn't allow it in that folder"), "{md11a}");
+        assert!(!md11a.contains("access to the PC ended"), "{md11a}");
+        assert!(!md11a.contains("the PC refused it (403)"), "{md11a}");
+
+        // #11b: PC filesystem_error 403 name -> "the name has a character that Windows doesn't allow".
+        let op11b = "90909090909090909090909090909012";
+        let phone11b = make_phone(vec![
+            summary().to_string(),
+            p_row(op11b, "transfer_timing", 20_000, 2, json!({"kind":"to_pc","outcome":"failed","transport":"usb","bytes":1024,"total_ms":500})),
+        ]);
+        let pc11b = vec![c_row(op11b, "filesystem_error", 19_000, 1, json!({"status":403,"reason":"name"}))];
+        let (md11b, _) = compose(&Input { now_ms: 25_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &pc11b, phone: Some(&phone11b), phone_missing: None, records_file: Some("r.txt") });
+        assert!(md11b.contains("the name has a character that Windows doesn't allow"), "{md11b}");
+        assert!(!md11b.contains("access to the PC ended"), "{md11b}");
+
+        // #11c: PC filesystem_error 403 access_withdrawn -> "this iPhone's access to the PC ended".
+        let op11c = "90909090909090909090909090909013";
+        let phone11c = make_phone(vec![
+            summary().to_string(),
+            p_row(op11c, "transfer_timing", 20_000, 2, json!({"kind":"to_pc","outcome":"failed","transport":"usb","bytes":1024,"total_ms":500})),
+        ]);
+        let pc11c = vec![c_row(op11c, "filesystem_error", 19_000, 1, json!({"status":403,"reason":"access_withdrawn"}))];
+        let (md11c, _) = compose(&Input { now_ms: 25_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &pc11c, phone: Some(&phone11c), phone_missing: None, records_file: Some("r.txt") });
+        assert!(md11c.contains("this iPhone's access to the PC ended"), "{md11c}");
+
+        // #11d: 403 that only the iPhone wrote -> "the PC refused it (403)", NOT access ended.
+        let op11d = "90909090909090909090909090909014";
+        let phone11d = make_phone(vec![
+            summary().to_string(),
+            p_row(op11d, "piece_failed", 19_000, 1, json!({"offset":0,"length":1024,"duration_ms":10,"attempt":1,"code":403})),
+            p_row(op11d, "transfer_timing", 20_000, 2, json!({"kind":"to_pc","outcome":"failed","transport":"usb","bytes":1024,"total_ms":500})),
+        ]);
+        let (md11d, _) = compose(&Input { now_ms: 25_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &[], phone: Some(&phone11d), phone_missing: None, records_file: Some("r.txt") });
+        assert!(md11d.contains("the PC refused it (403)"), "{md11d}");
+        assert!(!md11d.contains("access to the PC ended"), "{md11d}");
     }
 }
