@@ -272,8 +272,11 @@ actor DestinationListings {
 final class WriteMark: @unchecked Sendable {
     private let lock = NSLock()
     private var value = false
+    private var serverCopy = false
     var written: Bool { lock.lock(); defer { lock.unlock() }; return value }
+    var usedServerCopy: Bool { lock.lock(); defer { lock.unlock() }; return serverCopy }
     func mark() { lock.lock(); value = true; lock.unlock() }
+    func setServerCopy(_ on: Bool) { lock.lock(); serverCopy = on; lock.unlock() }
 }
 
 // A name clash in a folder on the PC.
@@ -765,6 +768,12 @@ enum Transfer {
             if let listings, let key { await listings.store(key, rows) }
             return rows
         }
+        let cached: Bool
+        if let listings, let key {
+            cached = await listings.rows(key) != nil
+        } else {
+            cached = false
+        }
         let mark = WriteMark()
         do {
             let result = try await toWebDAVOnce(entry, from: origin, session: session, path: path, move: move, hooks: hooks,
@@ -772,9 +781,10 @@ enum Transfer {
             if let listings, let key, let written = result.written { await listings.add(key, written) }
             return result.done
         } catch {
-            // A listing from earlier in the batch or before a PC-side copy may be out of date: when the PC
-            // refused the name and nothing was written, list the folder again once and ask the person.
-            guard !mark.written, !hooks.meter.isCancelled, error is NameTakenOnServer else {
+            // A listing from earlier in the batch (`cached`) or before a PC-side copy (`mark.usedServerCopy`)
+            // may be out of date: when the PC refused the name and nothing was written, list once more and ask.
+            // A direct upload after a fresh listing must not re-ask when a file arrives mid-upload (Build 73 R1).
+            guard (cached || mark.usedServerCopy), !mark.written, !hooks.meter.isCancelled, error is NameTakenOnServer else {
                 if let listings, let key { await listings.forget(key) }
                 throw error
             }
@@ -937,6 +947,7 @@ enum Transfer {
             if !entry.isFolder {
                 if !replacing || approvedRevision != nil {
                     hooks.meter.setOnPC(true)
+                    mark.setServerCopy(true)
                     do {
                         try await session.serverCopyFile(from: sameServerItem, to: finalPath, replacing: replacing,
                                                          expectedRevision: approvedRevision, knownSize: entry.bytes,
@@ -944,6 +955,7 @@ enum Transfer {
                         mark.mark()
                         return (true, ListedName(name: name, isFolder: false))
                     } catch is ServerCopyUnavailable {
+                        mark.setServerCopy(false)
                         hooks.meter.setOnPC(false)
                     }
                 } else {
