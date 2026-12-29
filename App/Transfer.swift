@@ -353,6 +353,7 @@ enum Transfer {
                     guard session.capabilities.isCompanion, session.capabilities.supportsMeasure,
                           WebDAVSettings.currentMode() == .auto, let name = try? safeName(item.name),
                           let size = try? await session.measure(atPath: session.child(parent, name)),
+                          size.complete,
                           !Task.isCancelled, meter?.isCancelled != true else { return nil }
                     bytes = size.bytes
                 default:

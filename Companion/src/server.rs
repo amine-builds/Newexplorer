@@ -1525,8 +1525,8 @@ fn handle_fast_api(
         match measure_directory(&config.current_root(), target) {
             Ok(m) => {
                 let json = format!(
-                    "{{\"bytes\":{},\"files\":{},\"folders\":{}}}",
-                    m.bytes, m.files, m.folders
+                    "{{\"bytes\":{},\"files\":{},\"folders\":{},\"complete\":{}}}",
+                    m.bytes, m.files, m.folders, m.complete
                 );
                 write_simple_response(
                     writer,
@@ -3979,7 +3979,9 @@ mod tests {
 
         let (code, _, body) = raw_request(addr, "GET", "/_nx/v1/measure?path=/", &[auth], b"");
         assert_eq!(code, 200);
-        assert!(String::from_utf8_lossy(&body).contains("\"files\":2"));
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("\"files\":2"));
+        assert!(text.contains("\"complete\":true"));
 
         drop(shutdown);
         let _ = fs::remove_dir_all(&dir);

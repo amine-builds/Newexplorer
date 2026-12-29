@@ -95,6 +95,10 @@ private final class FreezingCompanion: @unchecked Sendable {
             let query = URLComponents(string: path)?.queryItems?.first { $0.name == "path" }?.value
             if query == "/work/Folder A" {
                 send("200 OK", [], Data(#"{"bytes":17,"files":3,"folders":1}"#.utf8))
+            } else if query == "/work/Complete" {
+                send("200 OK", [], Data(#"{"bytes":17,"files":3,"folders":1,"complete":true}"#.utf8))
+            } else if query == "/work/Partial" {
+                send("200 OK", [], Data(#"{"bytes":17,"files":3,"folders":1,"complete":false}"#.utf8))
             } else { send("404 Not Found", [], Data()) }
         case "GET":
             guard let range, range.hasPrefix("bytes=") else {
@@ -288,6 +292,30 @@ final class Build58Tests: XCTestCase {
         let huge = Entry(id: "c", name: "big", isFolder: false, bytes: Int64.max, date: nil)
         let overflow = await Transfer.plannedBytes([huge, file], from: origin)
         XCTAssertNil(overflow)
+    }
+
+    @MainActor func testIncompleteCompanionMeasureShowsInfoNumbersWithoutBarTotal() async throws {
+        let server = try FreezingCompanion(body: Data(), freezeStart: -1)
+        try server.start()
+        defer { server.stop() }
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(server.port)", auth: .none)
+        defer { session.disconnect() }
+        let origin = Location.webdav(session, "/work")
+        let partial = Entry(id: "p", name: "Partial", isFolder: true, bytes: nil, date: nil)
+        let complete = Entry(id: "c", name: "Complete", isFolder: true, bytes: nil, date: nil)
+        let file = Entry(id: "f", name: "one", isFolder: false, bytes: 5, date: nil)
+
+        // Info still shows numbers when the PC returned a partial count.
+        let sections = try await MediaInfo.folderSections(partial, in: origin)
+        let rows = sections.flatMap(\.rows)
+        XCTAssertEqual(rows.first { $0.label == "Contains" }?.value, "3 files, 1 folder")
+        XCTAssertNotNil(rows.first { $0.label == "Size" }?.value)
+
+        // The transfer bar drops the total for an incomplete folder, and uses it when complete.
+        let plannedPartial = await Transfer.plannedBytes([file, partial], from: origin)
+        XCTAssertNil(plannedPartial)
+        let plannedComplete = await Transfer.plannedBytes([file, complete], from: origin)
+        XCTAssertEqual(plannedComplete, 22)
     }
 
     // MARK: A frozen piece

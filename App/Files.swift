@@ -425,6 +425,7 @@ enum Files {
         var files = 0
         var folders = 0
         var bytes: Int64 = 0
+        var complete = true
     }
     // Adds up a folder's files, subfolders and size without downloading iCloud items.
     static func measure(_ folder: URL, meter: TransferMeter? = nil) throws -> Measure {

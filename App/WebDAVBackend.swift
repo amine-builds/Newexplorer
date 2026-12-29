@@ -760,6 +760,7 @@ private struct CompanionMeasureJSON: Decodable {
     let bytes: Int64
     let files: Int
     let folders: Int
+    let complete: Bool?
 }
 
 private struct CompanionSearchJSON: Decodable {
@@ -1850,7 +1851,8 @@ final class WebDAVSession: @unchecked Sendable {
             let (data, http) = try await sendData(req)
             try Self.checkHTTP(http, data: data)
             let decoded = try JSONDecoder().decode(CompanionMeasureJSON.self, from: data)
-            return Files.Measure(files: decoded.files, folders: decoded.folders, bytes: decoded.bytes)
+            return Files.Measure(files: decoded.files, folders: decoded.folders, bytes: decoded.bytes,
+                                 complete: decoded.complete ?? true)
         }
         var result = Files.Measure()
         var pending = [norm]
@@ -1863,6 +1865,7 @@ final class WebDAVSession: @unchecked Sendable {
                 children = try await entries(next)
             } catch {
                 if visited == 1 { throw error }
+                result.complete = false
                 continue
             }
             for item in children {

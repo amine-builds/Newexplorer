@@ -35,11 +35,23 @@ pub struct SearchHit {
     pub modified: Option<SystemTime>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct DirMeasure {
     pub bytes: u64,
     pub files: u64,
     pub folders: u64,
+    pub complete: bool,
+}
+
+impl Default for DirMeasure {
+    fn default() -> Self {
+        Self {
+            bytes: 0,
+            files: 0,
+            folders: 0,
+            complete: true,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -272,9 +284,31 @@ pub fn sha256_file_cancellable(path: &Path, cancelled: Option<&AtomicBool>) -> i
     Ok((hasher.finalize_hex(), total))
 }
 
+pub const MAX_MEASURE_FOLDERS: usize = 50_000;
+
 pub fn measure_directory(canonical_root: &Path, logical: &str) -> Result<DirMeasure, FsError> {
+    measure_directory_with(
+        canonical_root,
+        logical,
+        MAX_MEASURE_FOLDERS,
+        |p| fs::read_dir(p),
+        |p| fs::symlink_metadata(p),
+    )
+}
+
+fn measure_directory_with<R, M>(
+    canonical_root: &Path,
+    logical: &str,
+    max_folders: usize,
+    mut read_dir: R,
+    mut stat: M,
+) -> Result<DirMeasure, FsError>
+where
+    R: FnMut(&Path) -> io::Result<fs::ReadDir>,
+    M: FnMut(&Path) -> io::Result<fs::Metadata>,
+{
     let (_norm, root_dir) = resolve_jailed_path(canonical_root, logical)?;
-    let meta = fs::symlink_metadata(&root_dir)?;
+    let meta = stat(&root_dir)?;
     if !meta.is_dir() {
         return Err(FsError::BadRequest("Path is not a directory.".to_string()));
     }
@@ -283,13 +317,32 @@ pub fn measure_directory(canonical_root: &Path, logical: &str) -> Result<DirMeas
     let mut visited = 0usize;
     while let Some(dir) = stack.pop() {
         visited += 1;
-        // A partial total would show 100% while the phone is still copying.
-        if visited > 50_000 {
-            return Err(FsError::BadRequest("Too many folders to measure.".to_string()));
+        // Stop at the folder limit and mark the count incomplete so Info still works
+        // while folder progress avoids showing a misleading percentage.
+        if visited > max_folders {
+            measure.complete = false;
+            break;
         }
-        for item in fs::read_dir(&dir)? {
-            let path = item?.path();
-            let sym = fs::symlink_metadata(&path)?;
+        let rd = match read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) => {
+                if visited == 1 {
+                    return Err(FsError::from(e));
+                }
+                measure.complete = false;
+                continue;
+            }
+        };
+        for item in rd {
+            let Ok(entry) = item else {
+                measure.complete = false;
+                continue;
+            };
+            let path = entry.path();
+            let Ok(sym) = stat(&path) else {
+                measure.complete = false;
+                continue;
+            };
             if sym.file_type().is_symlink() {
                 continue;
             }
@@ -1703,5 +1756,103 @@ mod tests {
         assert!(mgr.commit_upload_if(&id, None, &|| true).is_ok());
         assert_eq!(fs::read(root.join("kept.bin")).unwrap(), data);
         fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn b83_measure_directory_partial_cases() {
+        let tmp = std::env::temp_dir().join(format!("nx-b83-measure-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(tmp.join("blocked")).unwrap();
+        fs::write(tmp.join("ok.bin"), vec![1u8; 1024]).unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+        let blocked = root.join("blocked");
+
+        // 1. Readable tree: complete is true.
+        let full = measure_directory(&root, "/").unwrap();
+        assert_eq!((full.bytes, full.files, full.folders, full.complete), (1024, 1, 1, true));
+
+        // 2. Unreadable nested subfolder: counts what it can read and marks complete = false.
+        let partial = measure_directory_with(
+            &root,
+            "/",
+            MAX_MEASURE_FOLDERS,
+            |p| {
+                if p == blocked {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+                } else {
+                    fs::read_dir(p)
+                }
+            },
+            |p| fs::symlink_metadata(p),
+        )
+        .unwrap();
+        assert_eq!((partial.bytes, partial.files, partial.folders, partial.complete), (1024, 1, 1, false));
+
+        // 3. Unreadable target folder itself: stays an error.
+        let err = measure_directory_with(
+            &root,
+            "/",
+            MAX_MEASURE_FOLDERS,
+            |p| {
+                if p == root {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+                } else {
+                    fs::read_dir(p)
+                }
+            },
+            |p| fs::symlink_metadata(p),
+        )
+        .unwrap_err();
+        assert!(matches!(err, FsError::Forbidden(_)), "{err:?}");
+
+        // 4. Item disappears while counting: skipped, complete = false.
+        let vanish = root.join("vanish.bin");
+        fs::write(&vanish, b"gone").unwrap();
+        let vanished = measure_directory_with(
+            &root,
+            "/",
+            MAX_MEASURE_FOLDERS,
+            |p| fs::read_dir(p),
+            |p| {
+                if p == vanish {
+                    let _ = fs::remove_file(p);
+                }
+                fs::symlink_metadata(p)
+            },
+        )
+        .unwrap();
+        assert_eq!((vanished.bytes, vanished.files, vanished.folders, vanished.complete), (1024, 1, 1, false));
+
+        // 5. More folders than the limit: stops and marks complete = false.
+        fs::create_dir_all(root.join("sub1")).unwrap();
+        fs::create_dir_all(root.join("sub2")).unwrap();
+        fs::create_dir_all(root.join("sub3")).unwrap();
+        // root + blocked + sub1 + sub2 + sub3 = 5 directories total.
+        let at_limit = measure_directory_with(&root, "/", 5, |p| fs::read_dir(p), |p| fs::symlink_metadata(p)).unwrap();
+        assert!(at_limit.complete);
+        let over_limit = measure_directory_with(&root, "/", 3, |p| fs::read_dir(p), |p| fs::symlink_metadata(p)).unwrap();
+        assert!(!over_limit.complete);
+        assert_eq!(over_limit.files, 1);
+        assert_eq!(over_limit.bytes, 1024);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn b83_measure_directory_unix_unreadable_subfolder_and_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!("nx-b83-chmod-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(tmp.join("blocked")).unwrap();
+        fs::write(tmp.join("ok.bin"), vec![1u8; 1024]).unwrap();
+        fs::set_permissions(tmp.join("blocked"), fs::Permissions::from_mode(0o000)).unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+        let nested = measure_directory(&root, "/");
+        let direct = measure_directory(&root, "/blocked");
+        let _ = fs::set_permissions(tmp.join("blocked"), fs::Permissions::from_mode(0o700));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let m = nested.expect("unreadable subfolder must return partial measure");
+        assert_eq!((m.bytes, m.files, m.folders, m.complete), (1024, 1, 1, false));
+        assert!(matches!(direct, Err(FsError::Forbidden(_))), "{direct:?}");
     }
 }
