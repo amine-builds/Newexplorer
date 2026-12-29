@@ -847,12 +847,17 @@ pub struct UploadSession {
 struct ReceiveMetrics {
     operation: String,
     bytes: u64,
-    write_ms: u64,
-    lock_wait_ms: u64,
+    /// Build 83 (repair 2.1): exact cumulative write & lock durations (converted to ms only when emitting).
+    write_dur: Duration,
+    lock_wait_dur: Duration,
     max_read_gap_ms: u64,
     open_chunks: u32,
     last_read: Option<Instant>,
     last_emit: Instant,
+    /// Build 83 (repair 2.7): network kind & link speed for incidents on this upload session.
+    last_local_addr: Option<std::net::SocketAddr>,
+    net_kind: Option<&'static str>,
+    link_mbps: Option<u64>,
 }
 
 impl ReceiveMetrics {
@@ -860,13 +865,37 @@ impl ReceiveMetrics {
         Self {
             operation: String::new(),
             bytes: 0,
-            write_ms: 0,
-            lock_wait_ms: 0,
+            write_dur: Duration::ZERO,
+            lock_wait_dur: Duration::ZERO,
             max_read_gap_ms: 0,
             open_chunks: 0,
             last_read: None,
             last_emit: Instant::now(),
+            last_local_addr: None,
+            net_kind: None,
+            link_mbps: None,
         }
+    }
+
+    fn write_ms(&self) -> u64 {
+        self.write_dur.as_millis() as u64
+    }
+
+    fn lock_wait_ms(&self) -> u64 {
+        self.lock_wait_dur.as_millis() as u64
+    }
+
+    /// Build 83 (repairs 2.1 & 2.7): accumulates exact durations and reports whether read_gap >= 10 s.
+    fn record_slice(&mut self, slice_bytes: u64, write_dur: Duration, lock_wait_dur: Duration, read_gap: Duration, now: Instant) -> bool {
+        self.bytes = self.bytes.saturating_add(slice_bytes);
+        self.write_dur = self.write_dur.saturating_add(write_dur);
+        self.lock_wait_dur = self.lock_wait_dur.saturating_add(lock_wait_dur);
+        let gap_ms = read_gap.as_millis() as u64;
+        if gap_ms > self.max_read_gap_ms {
+            self.max_read_gap_ms = gap_ms;
+        }
+        self.last_read = Some(now);
+        read_gap >= Duration::from_secs(10)
     }
 }
 
@@ -1016,7 +1045,8 @@ impl UploadManager {
         }
 
         let chunk_started = Instant::now();
-        let mut last_slice_at = chunk_started;
+        // Build 83 (repair 2.2): pause while reading starts from the end of the previous write, never including lock/disk time.
+        let mut read_ready_at = chunk_started;
         let mut bytes_in_chunk: u64 = 0;
         let mut disk_err: Option<io::Error> = None;
         {
@@ -1037,13 +1067,12 @@ impl UploadManager {
             if bytes.is_empty() {
                 return Ok(());
             }
-            let now = Instant::now();
-            let read_gap = now.saturating_duration_since(last_slice_at).as_millis() as u64;
-            last_slice_at = now;
+            let arrival = Instant::now();
+            let read_gap = arrival.saturating_duration_since(read_ready_at);
 
             let t_lock = Instant::now();
             let mut guard = session.file.lock().unwrap();
-            let lock_wait = t_lock.elapsed().as_millis() as u64;
+            let lock_wait_dur = t_lock.elapsed();
             let Some(file) = guard.as_mut() else {
                 let e = io::Error::new(io::ErrorKind::BrokenPipe, "Upload file handle is closed.");
                 return Err(e);
@@ -1055,28 +1084,30 @@ impl UploadManager {
                 disk_err = Some(raw.map(io::Error::from_raw_os_error).unwrap_or_else(|| io::Error::new(kind, e.to_string())));
                 return Err(e);
             }
-            let write_ms = t_write.elapsed().as_millis() as u64;
+            let write_dur = t_write.elapsed();
             drop(guard);
+            let done_write_at = Instant::now();
+            read_ready_at = done_write_at;
 
             cursor = cursor
                 .checked_add(bytes.len() as u64)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Chunk offset overflow"))?;
             bytes_in_chunk = bytes_in_chunk.saturating_add(bytes.len() as u64);
 
-            // Build 83 (section 5, rule 4): update receive metrics and emit every 5 s (plus 1 s ring tick).
+            // Build 83 (section 5 + repairs 2.1, 2.2, 2.7): accumulate exact durations and emit every 5 s (plus 1 s ring tick).
             let mut m = session.metrics.lock().unwrap_or_else(|p| p.into_inner());
-            m.bytes = m.bytes.saturating_add(bytes.len() as u64);
-            m.write_ms = m.write_ms.saturating_add(write_ms);
-            m.lock_wait_ms = m.lock_wait_ms.saturating_add(lock_wait);
-            if read_gap > m.max_read_gap_ms { m.max_read_gap_ms = read_gap; }
-            m.last_read = Some(now);
+            let stalled = m.record_slice(bytes.len() as u64, write_dur, lock_wait_dur, read_gap, done_write_at);
             let op_copy = m.operation.clone();
-            let snap = (m.bytes, m.write_ms, m.lock_wait_ms, m.max_read_gap_ms, m.open_chunks);
-            let should_emit = now.saturating_duration_since(m.last_emit) >= Duration::from_secs(5);
-            if should_emit { m.last_emit = now; }
+            let (net_kind, link_mbps) = (m.net_kind, m.link_mbps);
+            let snap = (m.bytes, m.write_ms(), m.lock_wait_ms(), m.max_read_gap_ms, m.open_chunks);
+            let should_emit = done_write_at.saturating_duration_since(m.last_emit) >= Duration::from_secs(5);
+            if should_emit { m.last_emit = done_write_at; }
             drop(m);
 
             crate::nxlog::record_tick(&op_copy, snap.0, snap.1, snap.2, snap.3, snap.4);
+            if stalled {
+                crate::nxlog::record_incident(&op_copy, "stall_10s", net_kind, link_mbps);
+            }
             if should_emit {
                 crate::nxlog::event("pc_receive", &op_copy, serde_json::json!({
                     "bytes": snap.0, "max_read_gap_ms": snap.3, "write_ms": snap.1, "lock_wait_ms": snap.2
@@ -1089,7 +1120,10 @@ impl UploadManager {
             Ok(n) => n,
             Err(e) => {
                 let dur_ms = chunk_started.elapsed().as_millis() as u64;
-                let op_copy = session.metrics.lock().unwrap_or_else(|p| p.into_inner()).operation.clone();
+                let (op_copy, net_kind, link_mbps) = {
+                    let m = session.metrics.lock().unwrap_or_else(|p| p.into_inner());
+                    (m.operation.clone(), m.net_kind, m.link_mbps)
+                };
                 let (fs_err, reason) = if let Some(de) = disk_err {
                     (FsError::DiskIo(de), "disk")
                 } else if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) {
@@ -1097,11 +1131,12 @@ impl UploadManager {
                 } else {
                     (FsError::BodyEnded(e), "body_ended")
                 };
+                // Build 83 (repair 2.5): omit `attempt` because the PC does not know which attempt the iPhone is on.
                 crate::nxlog::event("piece_failed", &op_copy, serde_json::json!({
                     "offset": offset, "length": chunk_len, "received": bytes_in_chunk,
-                    "duration_ms": dur_ms, "attempt": 1, "reason": reason
+                    "duration_ms": dur_ms, "reason": reason
                 }));
-                crate::nxlog::record_incident(&op_copy, reason, None, None);
+                crate::nxlog::record_incident(&op_copy, reason, net_kind, link_mbps);
                 return Err(fs_err);
             }
         };
@@ -1225,12 +1260,41 @@ impl UploadManager {
         }
     }
 
+    /// Build 83 (repair 2.7): records the local connection's network kind & speed for incidents on this session
+    /// without re-querying Windows when the local socket address hasn't changed.
+    pub fn note_connection(&self, id: &str, local_addr: Option<std::net::SocketAddr>) {
+        if let Some(session) = self.sessions.lock().unwrap_or_else(|p| p.into_inner()).get(id) {
+            let needs_lookup = {
+                let m = session.metrics.lock().unwrap_or_else(|p| p.into_inner());
+                m.net_kind.is_none() || (local_addr.is_some() && m.last_local_addr != local_addr)
+            };
+            if needs_lookup {
+                let (kind, mbps) = crate::nxlog::pc_network_info(local_addr);
+                let mut m = session.metrics.lock().unwrap_or_else(|p| p.into_inner());
+                m.last_local_addr = local_addr;
+                m.net_kind = Some(kind);
+                m.link_mbps = mbps;
+            }
+        }
+    }
+
+    pub fn set_network(&self, id: &str, kind: &'static str, link_mbps: Option<u64>, local_addr: Option<std::net::SocketAddr>) {
+        if let Some(session) = self.sessions.lock().unwrap_or_else(|p| p.into_inner()).get(id) {
+            let mut m = session.metrics.lock().unwrap_or_else(|p| p.into_inner());
+            m.last_local_addr = local_addr;
+            m.net_kind = Some(kind);
+            m.link_mbps = link_mbps;
+        }
+    }
+
     fn emit_receive_end(session: &UploadSession) {
         let m = session.metrics.lock().unwrap_or_else(|p| p.into_inner());
-        if m.bytes > 0 || m.write_ms > 0 || m.lock_wait_ms > 0 {
+        let w = m.write_ms();
+        let l = m.lock_wait_ms();
+        if m.bytes > 0 || w > 0 || l > 0 {
             crate::nxlog::event("pc_receive_end", &m.operation, serde_json::json!({
                 "bytes": m.bytes, "max_read_gap_ms": m.max_read_gap_ms,
-                "write_ms": m.write_ms, "lock_wait_ms": m.lock_wait_ms
+                "write_ms": w, "lock_wait_ms": l
             }));
         }
     }
@@ -1362,8 +1426,11 @@ impl UploadManager {
         };
         if let Some(session) = session {
             Self::emit_receive_end(&session);
-            let op_copy = session.metrics.lock().unwrap_or_else(|p| p.into_inner()).operation.clone();
-            crate::nxlog::record_incident(&op_copy, "cancelled", None, None);
+            let (op_copy, net_kind, link_mbps) = {
+                let m = session.metrics.lock().unwrap_or_else(|p| p.into_inner());
+                (m.operation.clone(), m.net_kind, m.link_mbps)
+            };
+            crate::nxlog::record_incident(&op_copy, "cancelled", net_kind, link_mbps);
             let mut active = session.io_gate.write().unwrap();
             *active = false;
             session.close_file();
@@ -2090,4 +2157,95 @@ mod tests {
         mgr.abort_upload(&id2);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// Build 83 (repair 2.1): 10,000 slices of 0.2 ms add up to exactly 2,000 ms (not 0 ms).
+    #[test]
+    fn b83_r21_submillisecond_slices_accumulate_exactly() {
+        let mut m = ReceiveMetrics::new();
+        let now = Instant::now();
+        for _ in 0..10_000 {
+            let stalled = m.record_slice(16_384, Duration::from_micros(200), Duration::from_micros(50), Duration::from_micros(100), now);
+            assert!(!stalled);
+        }
+        assert_eq!(m.write_ms(), 2_000, "10,000 x 0.2 ms must equal 2,000 ms");
+        assert_eq!(m.lock_wait_ms(), 500, "10,000 x 0.05 ms must equal 500 ms");
+    }
+
+    /// Build 83 (repair 2.2): holding the file lock while bytes are already buffered must NOT inflate max_read_gap_ms.
+    #[test]
+    fn b83_r22_slow_lock_does_not_inflate_read_gap() {
+        let dir = std::env::temp_dir().join(format!("nx-b83-r22-{}", crate::crypto::generate_hex_id().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = UploadManager::new();
+        let id = mgr.init_upload(&dir, "/lockgap.bin", 32_768, true).unwrap();
+        let session = mgr.sessions.lock().unwrap().get(&id).unwrap().clone();
+
+        // Hold the file lock for 220 ms while the writer already has slices ready in memory.
+        let holder = session.clone();
+        let t = std::thread::spawn(move || {
+            let _g = holder.file.lock().unwrap();
+            std::thread::sleep(Duration::from_millis(220));
+        });
+        std::thread::sleep(Duration::from_millis(25));
+
+        let payload = vec![0x5Au8; 16_384];
+        mgr.write_chunk(&id, 0, 32_768, |sink| {
+            sink(&payload)?;
+            sink(&payload)?;
+            Ok(32_768)
+        }).unwrap();
+        t.join().unwrap();
+
+        let m = session.metrics.lock().unwrap();
+        assert!(m.lock_wait_ms() >= 120, "lock wait should reflect the held file lock, got {} ms", m.lock_wait_ms());
+        assert!(m.max_read_gap_ms < 100, "read gap must NOT include lock/disk wait, got {} ms", m.max_read_gap_ms);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Build 83 (repairs 2.5 & 2.7): PC piece_failed omits unknown attempt, incident includes network kind & speed,
+    /// and a 10 s read gap triggers stall_10s.
+    #[test]
+    fn b83_r25_r27_piece_failed_omits_attempt_and_incidents_carry_network_and_stall() {
+        // 1. 10-second read gap triggers stall detection on ReceiveMetrics.
+        let mut m = ReceiveMetrics::new();
+        let now = Instant::now();
+        assert!(!m.record_slice(16_384, Duration::from_millis(1), Duration::ZERO, Duration::from_millis(9_999), now));
+        assert!(m.record_slice(16_384, Duration::from_millis(1), Duration::ZERO, Duration::from_secs(10), now));
+        assert_eq!(m.max_read_gap_ms, 10_000);
+
+        // 2. UploadSession failure logs piece_failed without `attempt` and incident with network kind & link_mbps.
+        let dir = std::env::temp_dir().join(format!("nx-b83-r27-{}", crate::crypto::generate_hex_id().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = UploadManager::new();
+        let id = mgr.init_upload(&dir, "/netinc.bin", 65_536, true).unwrap();
+        let op = crate::crypto::generate_hex_id().unwrap();
+        mgr.set_operation(&id, &op);
+        mgr.set_network(&id, "wifi", Some(866), None);
+
+        let err = mgr.write_chunk(&id, 0, 65_536, |sink| {
+            sink(&[1u8; 4096])?;
+            Err(io::Error::new(io::ErrorKind::UnexpectedEof, "dropped"))
+        }).unwrap_err();
+        assert!(matches!(err, FsError::BodyEnded(_)));
+
+        let rows: Vec<serde_json::Value> = crate::nxlog::rows()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .filter(|v: &serde_json::Value| v["operation"].as_str() == Some(op.as_str()))
+            .collect();
+        let pf = rows.iter().find(|r| r["stage"] == "piece_failed").expect("piece_failed recorded");
+        assert!(pf["data"].get("attempt").is_none(), "PC piece_failed must omit unknown attempt: {pf}");
+        assert_eq!(pf["data"]["received"], 4096);
+        assert_eq!(pf["data"]["reason"], "body_ended");
+
+        let inc = rows.iter().find(|r| r["stage"] == "incident").expect("incident recorded");
+        assert_eq!(inc["data"]["kind"], "wifi");
+        assert_eq!(inc["data"]["link_mbps"], 866);
+        assert_eq!(inc["data"]["reason"], "body_ended");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }

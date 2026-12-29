@@ -329,6 +329,9 @@ struct RingSample {
 }
 
 static INCIDENT_RING: Mutex<std::collections::VecDeque<RingSample>> = Mutex::new(std::collections::VecDeque::new());
+/// Build 83 (repair 2.3): last incident timestamp per operation id (1 incident per copy per 60 s).
+static LAST_INCIDENT_AT: OnceLock<Mutex<std::collections::HashMap<String, u64>>> = OnceLock::new();
+const INCIDENT_COOLDOWN_MS: u64 = 60_000;
 
 /// Records at most one 1-second snapshot into the in-memory ring buffer (last 60 seconds).
 pub fn record_tick(operation: &str, bytes: u64, write_ms: u64, lock_wait_ms: u64, max_read_gap_ms: u64, open_chunks: u32) {
@@ -352,16 +355,45 @@ pub fn record_tick(operation: &str, bytes: u64, write_ms: u64, lock_wait_ms: u64
 }
 
 /// Saves an incident with up to the last 60 1-second snapshots to `incidents.jsonl` (max 20 incidents, <= 16 KB each).
+/// Build 83 (repair 2.3): at most one incident per copy within 60 seconds (the first one).
 pub fn record_incident(operation: &str, reason: &'static str, net_kind: Option<&'static str>, link_mbps: Option<u64>) {
-    record_incident_at(&incidents_path(), operation, reason, net_kind, link_mbps);
+    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    let _ = record_incident_at_ms(&incidents_path(), operation, reason, net_kind, link_mbps, now_ms);
 }
 
+#[cfg(test)]
 fn record_incident_at(inc_file: &std::path::Path, operation: &str, reason: &'static str, net_kind: Option<&'static str>, link_mbps: Option<u64>) {
-    let op_id = op(operation).to_string();
     let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    let _ = record_incident_at_ms(inc_file, operation, reason, net_kind, link_mbps, now_ms);
+}
+
+fn record_incident_at_ms(
+    inc_file: &std::path::Path,
+    operation: &str,
+    reason: &'static str,
+    net_kind: Option<&'static str>,
+    link_mbps: Option<u64>,
+    now_ms: u64,
+) -> bool {
+    let op_id = op(operation).to_string();
+    // Build 83 (repair 2.3): deduplicate to one incident per copy within 60 s (scoped by file + op so tests stay isolated).
+    let dedup_key = format!("{}|{}", inc_file.display(), op_id);
+    {
+        if let Ok(mut last) = LAST_INCIDENT_AT.get_or_init(|| Mutex::new(std::collections::HashMap::new())).lock() {
+            if let Some(&prev) = last.get(&dedup_key) {
+                if now_ms >= prev && now_ms.saturating_sub(prev) < INCIDENT_COOLDOWN_MS {
+                    return false;
+                }
+            }
+            if last.len() > 256 {
+                last.retain(|_, &mut ts| now_ms.saturating_sub(ts) < INCIDENT_COOLDOWN_MS * 5);
+            }
+            last.insert(dedup_key, now_ms);
+        }
+    }
     let cutoff = now_ms.saturating_sub(60_000);
     let mut samples: Vec<Value> = {
-        let Ok(ring) = INCIDENT_RING.lock() else { return };
+        let Ok(ring) = INCIDENT_RING.lock() else { return false };
         ring.iter()
             .filter(|s| s.utc_ms >= cutoff && (op_id.is_empty() || s.op.is_empty() || s.op == op_id))
             .map(|s| json!([s.utc_ms, s.bytes, s.write_ms, s.lock_wait_ms, s.max_read_gap_ms, s.open_chunks]))
@@ -399,7 +431,7 @@ fn record_incident_at(inc_file: &std::path::Path, operation: &str, reason: &'sta
         line = build_line(&samples);
     }
     if line.len() >= MAX_INCIDENT_BYTES {
-        return;
+        return false;
     }
     let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let mut existing: Vec<String> = fs::read_to_string(inc_file)
@@ -421,6 +453,7 @@ fn record_incident_at(inc_file: &std::path::Path, operation: &str, reason: &'sta
     if fs::write(&tmp, body).is_ok() {
         let _ = fs::rename(&tmp, inc_file);
     }
+    true
 }
 
 /// Sanitizes an incident line (schema 72, <= 16 KB, numeric-only sample arrays, allowlisted word fields).
@@ -756,8 +789,9 @@ mod tests {
         for i in 0..5u64 {
             super::record_tick(&op, i * 1000, i * 10, i, i * 5, 2);
         }
-        for _ in 0..25 {
-            super::record_incident_at(&inc, &op, "stall_10s", Some("wifi"), Some(144));
+        for i in 0..25u32 {
+            let distinct_op = format!("{:032x}", i + 1);
+            super::record_incident_at(&inc, &distinct_op, "stall_10s", Some("wifi"), Some(144));
         }
         let text = std::fs::read_to_string(&inc).unwrap();
         let lines: Vec<&str> = text.lines().collect();
@@ -797,4 +831,46 @@ mod tests {
             }
         }
     }
+
+    /// Build 83 (repair 2.3): four failures of the same copy within 60 s produce one incident (the first);
+    /// another copy at the same time gets its own; the same copy 61 s later gets a second.
+    #[test]
+    fn b83_r23_one_incident_per_copy_within_60s_then_second_after_61s() {
+        let dir = std::env::temp_dir().join(format!("nx-b83-r23-{}", crate::crypto::generate_hex_id().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inc_file = dir.join("incidents.jsonl");
+        let op_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let op_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let t0 = 1_760_000_000_000u64;
+
+        // Four pieces of copy A fail at once -> only the first writes an incident.
+        assert!(super::record_incident_at_ms(&inc_file, op_a, "body_ended", Some("wifi"), Some(300), t0));
+        assert!(!super::record_incident_at_ms(&inc_file, op_a, "timed_out", Some("wifi"), Some(300), t0 + 10));
+        assert!(!super::record_incident_at_ms(&inc_file, op_a, "body_ended", Some("wifi"), Some(300), t0 + 20));
+        assert!(!super::record_incident_at_ms(&inc_file, op_a, "cancelled", Some("wifi"), Some(300), t0 + 500));
+
+        // Copy B at the same time gets its own incident.
+        assert!(super::record_incident_at_ms(&inc_file, op_b, "timed_out", Some("cable"), Some(1000), t0 + 100));
+
+        // Copy A 61 seconds later gets a second incident.
+        assert!(super::record_incident_at_ms(&inc_file, op_a, "stall_10s", Some("wifi"), Some(300), t0 + 61_000));
+
+        let rows: Vec<serde_json::Value> = std::fs::read_to_string(&inc_file)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 3, "expected 3 total incidents: 1st A, 1st B, 2nd A after 61 s");
+        assert_eq!(rows[0]["operation"], op_a);
+        assert_eq!(rows[0]["data"]["reason"], "body_ended");
+        assert_eq!(rows[0]["data"]["kind"], "wifi");
+        assert_eq!(rows[0]["data"]["link_mbps"], 300);
+        assert_eq!(rows[1]["operation"], op_b);
+        assert_eq!(rows[1]["data"]["reason"], "timed_out");
+        assert_eq!(rows[2]["operation"], op_a);
+        assert_eq!(rows[2]["data"]["reason"], "stall_10s");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

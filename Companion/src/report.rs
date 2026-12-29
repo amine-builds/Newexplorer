@@ -735,8 +735,9 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
     for r in &op_rows {
         let st = stage(r);
         let reason = text(r, "reason");
-        let status = num(r, "status").map(|v| v as i64);
-        let os_code = num(r, "os").map(|v| v as i64);
+        let code_val = num(r, "code").map(|v| v as i64);
+        let status = num(r, "status").map(|v| v as i64).or_else(|| code_val.filter(|c| (400..=599).contains(c)));
+        let os_code = num(r, "os").map(|v| v as i64).or_else(|| code_val.filter(|c| matches!(c, 28 | 112 | 39 | 640)));
         if st == "pc_receive" || st == "pc_receive_end" {
             if let Some(w) = num(r, "write_ms") {
                 disk_write_ms = Some(disk_write_ms.map_or(w, |cur| cur.max(w)));
@@ -885,11 +886,10 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
 
     // Cause / Not a cause / Not known — strictly evidence-backed!
     let xfer_ms = num(copy, "xfer_ms").or(total_ms);
+    // Build 83 (repair 2.1): judge the PC's disk ONLY by write time (lock wait sums across parallel streams).
+    let _ = lock_wait_ms;
     let slow_disk = match (disk_write_ms, xfer_ms) {
         (Some(w), Some(x)) if x > 0.0 && w >= 1000.0 && (w / x) >= 0.30 => true,
-        _ => false,
-    } || match (lock_wait_ms, xfer_ms) {
-        (Some(l), Some(x)) if x > 0.0 && l >= 1000.0 && (l / x) >= 0.30 => true,
         _ => false,
     };
     let fast_disk = match (disk_write_ms, xfer_ms) {
@@ -1981,4 +1981,63 @@ mod tests {
             assert!(md.contains("5.0 MB over Wi-Fi, failed"), "failed copy in last 30 min must be chosen first: {md}");
         }
     }
+
+    /// Build 83 (repairs 2.1 & 2.6): lock wait 40% + write 10% is NOT a slow disk;
+    /// piece_failed with HTTP code 503 (no reason) is NOT called a dropped connection;
+    /// piece_failed with HTTP code 507 names "not enough space".
+    #[test]
+    fn b83_r21_r26_lock_wait_not_slow_disk_and_http_codes_not_dropped_connection() {
+        let make_phone = |lines: Vec<String>| parse_phone_body(lines.join("\n").as_bytes()).unwrap();
+        let p_row = |op: &str, stage: &str, ms: u64, seq: u64, mut extra: Value| {
+            extra["schema"] = json!(72);
+            extra["component"] = json!("iphone");
+            extra["build"] = json!("2.0.83");
+            extra["utc_ms"] = json!(ms);
+            extra["uptime_ms"] = json!(ms);
+            extra["pid"] = json!(1);
+            extra["seq"] = json!(seq);
+            extra["dropped"] = json!(0);
+            extra["operation"] = json!(op);
+            extra["stage"] = json!(stage);
+            extra.to_string()
+        };
+        let c_row = |op: &str, stage: &str, ms: u64, seq: u64, data: Value| {
+            json!({ "schema": 72, "component": "engine", "build": "2.0.83", "utc_ms": ms, "uptime_ms": ms, "pid": 2, "seq": seq, "dropped": 0, "operation": op, "stage": stage, "data": data })
+        };
+
+        // Repair 2.1: 40% lock wait (4000 ms), 10% write time (1000 ms) on a 10 s transfer -> NOT a slow disk.
+        let op1 = "10101010101010101010101010101010";
+        let phone1 = make_phone(vec![
+            summary().to_string(),
+            p_row(op1, "transfer_timing", 20_000, 1, json!({"kind":"to_pc","outcome":"done","transport":"usb","bytes":50_000_000,"total_ms":10_200,"prep_ms":100,"xfer_ms":10_000,"final_ms":100,"verified":true})),
+        ]);
+        let pc1 = vec![
+            c_row(op1, "pc_receive_end", 20_000, 1, json!({"bytes":50_000_000,"write_ms":1000,"lock_wait_ms":4000,"max_read_gap_ms":10})),
+        ];
+        let (md1, _) = compose(&Input { now_ms: 30_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &pc1, phone: Some(&phone1), phone_missing: None, records_file: Some("r.txt") });
+        assert!(!md1.contains("slow disk"), "lock wait 40% + write 10% must not call disk slow:\n{md1}");
+        assert!(md1.contains("**Not a cause:** the PC's disk, 1.0 s of writing"), "{md1}");
+
+        // Repair 2.6a: 503 retry (code 503, no reason) followed by success -> must NOT say "connection dropped".
+        let op2 = "20202020202020202020202020202020";
+        let phone2 = make_phone(vec![
+            summary().to_string(),
+            p_row(op2, "piece_failed", 15_000, 1, json!({"offset":0,"length":524_288,"duration_ms":40,"attempt":1,"code":503})),
+            p_row(op2, "transfer_timing", 20_000, 2, json!({"kind":"to_pc","outcome":"done","transport":"wifi","bytes":10_000_000,"total_ms":5_000,"prep_ms":100,"xfer_ms":4_800,"final_ms":100,"retries":1,"retry_bytes":524_288,"verified":true})),
+        ]);
+        let (md2, _) = compose(&Input { now_ms: 30_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &[], phone: Some(&phone2), phone_missing: None, records_file: Some("r.txt") });
+        assert!(!md2.contains("connection dropped"), "HTTP 503 without reason must not be called a dropped connection:\n{md2}");
+
+        // Repair 2.6b: HTTP 507 on piece_failed -> report says "not enough space".
+        let op3 = "30303030303030303030303030303030";
+        let phone3 = make_phone(vec![
+            summary().to_string(),
+            p_row(op3, "piece_failed", 15_000, 1, json!({"offset":0,"length":524_288,"duration_ms":40,"attempt":1,"code":507})),
+            p_row(op3, "transfer_timing", 20_000, 2, json!({"kind":"to_pc","outcome":"failed","transport":"wifi","bytes":0,"total_ms":500,"prep_ms":100,"xfer_ms":400,"final_ms":0})),
+        ]);
+        let (md3, _) = compose(&Input { now_ms: 30_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &[], phone: Some(&phone3), phone_missing: None, records_file: Some("r.txt") });
+        assert!(md3.contains("not enough space"), "HTTP 507 must report not enough space:\n{md3}");
+        assert!(!md3.contains("connection dropped"), "HTTP 507 must not say connection dropped:\n{md3}");
+    }
+
 }

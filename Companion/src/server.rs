@@ -1747,7 +1747,9 @@ fn handle_fast_api(
             Ok(id) => {
                 let op = head.header("x-nx-operation").unwrap_or("");
                 uploads.set_operation(&id, op);
-                let (net_kind, link_mbps) = crate::nxlog::pc_network_info(writer.with_socket(|s| s.local_addr().ok()));
+                let local_addr = writer.with_socket(|s| s.local_addr().ok());
+                let (net_kind, link_mbps) = crate::nxlog::pc_network_info(local_addr);
+                uploads.set_network(&id, net_kind, link_mbps, local_addr);
                 crate::nxlog::event("pc_network", op, serde_json::json!({"kind": net_kind, "link_mbps": link_mbps}));
                 let json = format!(
                     "{{\"id\":{},\"chunk_size\":{},\"max_streams\":{}}}",
@@ -1853,6 +1855,7 @@ fn handle_fast_api(
                 writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
                 writer.flush()?;
             }
+            uploads.note_connection(id, writer.with_socket(|s| s.local_addr().ok()));
             let write_res = uploads.write_chunk(id, offset, chunk_len, |write_slice| {
                 stream_request_body(reader, head, Some(chunk_len), |bytes| write_slice(bytes))
             });
