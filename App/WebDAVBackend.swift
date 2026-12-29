@@ -1318,7 +1318,7 @@ final class WebDAVSession: @unchecked Sendable {
                     task.cancel()
                 } else if let meter {
                     cancelWatcher.set(Task.detached {
-                        while !Task.isCancelled {
+                        while !Task.isCancelled && task.state != .completed && task.state != .canceling {
                             if meter.isCancelled {
                                 task.cancel()
                                 break
@@ -2191,6 +2191,14 @@ final class WebDAVSession: @unchecked Sendable {
         try Self.checkHTTP(http, data: data)
     }
 
+    /// Build 83 (part 3, small fix 3.4): poll cadence for PC-side copy jobs.
+    /// 150 ms for the first 5 s, 1 s from 5 s to 60 s, then 2 s from 60 s onward.
+    static func serverCopyPollIntervalNs(elapsed: TimeInterval) -> UInt64 {
+        if elapsed < 5 { return 150_000_000 }
+        if elapsed < 60 { return 1_000_000_000 }
+        return 2_000_000_000
+    }
+
     /// Build 83 (section 2): copies a file between two folders in the same Companion share directly on the PC.
     /// Does not update piece sizes, piece timeouts, or cable speed history.
     func serverCopyFile(from sourcePath: String, to destinationPath: String,
@@ -2362,6 +2370,7 @@ final class WebDAVSession: @unchecked Sendable {
         }
 
         // 2. Poll progress until done, failed, or cancelled.
+        let pollStarted = ProcessInfo.processInfo.systemUptime
         var pollErrors = 0
         while true {
             let delta = max(0, currentSnap.bytes - reportedBytes)
@@ -2375,15 +2384,20 @@ final class WebDAVSession: @unchecked Sendable {
                 finishDone(currentSnap)
                 return
             case "cancelled":
-                throw CancellationError()
+                if meter?.isCancelled == true || Task.isCancelled {
+                    throw CancellationError()
+                }
+                throw ExplorerError(currentSnap.error ?? "The copy on the PC stopped before finishing.", status: currentSnap.status ?? 503)
             case "failed":
                 throw failureError(status: currentSnap.status ?? 500, refusal: currentSnap.refusal, message: currentSnap.error)
             default:
                 break
             }
 
-            // Sleep 150 ms in 50 ms steps so Cancel reacts quickly.
-            for _ in 0..<3 {
+            // Poll slower on long copies (150 ms -> 1 s after 5 s -> 2 s after 60 s), sleeping in 50 ms steps so Cancel stays instant.
+            let waitNs = Self.serverCopyPollIntervalNs(elapsed: ProcessInfo.processInfo.systemUptime - pollStarted)
+            var sleptNs: UInt64 = 0
+            while sleptNs < waitNs {
                 if meter?.isCancelled == true || Task.isCancelled {
                     if let reply = await cancelRemote(), reply.state == "done" {
                         finishDone(reply)
@@ -2391,7 +2405,9 @@ final class WebDAVSession: @unchecked Sendable {
                     }
                     throw CancellationError()
                 }
-                try? await Task.sleep(nanoseconds: 50_000_000)
+                let step = min(UInt64(50_000_000), waitNs - sleptNs)
+                try? await Task.sleep(nanoseconds: step)
+                sleptNs += step
             }
             if meter?.isCancelled == true || Task.isCancelled {
                 if let reply = await cancelRemote(), reply.state == "done" {
@@ -3028,6 +3044,10 @@ final class WebDAVSession: @unchecked Sendable {
                             throw DownloadChecksumMismatch(name: (path as NSString).lastPathComponent)
                         }
                         verified = true
+                    } else if let version {
+                        guard try await revision(at: path, refreshRoot: false, rootStamp: copyStamp) == version else {
+                            throw ExplorerError("The source changed during download.")
+                        }
                     }
                 } catch {
                     try? Files.fm.removeItem(at: localURL)

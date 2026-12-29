@@ -808,6 +808,7 @@ private final class FakeCopyCompanion: @unchecked Sendable {
     var dropPollOnAttempt: Int? = nil
     var forgetJobOnFirstPoll = false
     var cancelReturnsDone = false
+    var returnCancelledOnCopy = false
     var failFirstCopyWithNameTakenAndInsert: (folder: String, name: String, data: Data)? = nil
 
     private var folders: Set<String> = ["/"]
@@ -1032,6 +1033,10 @@ private final class FakeCopyCompanion: @unchecked Sendable {
 
             let action: (dropConn: Bool, status: String, hdrs: [String], body: Data) = lock.withLock {
                 // Idempotent replay of existing job id.
+                if returnCancelledOnCopy {
+                    let json = "{\"id\":\"\(id)\",\"state\":\"cancelled\",\"bytes\":0,\"total\":100}"
+                    return (false, "200 OK", ["Content-Type: application/json"], Data(json.utf8))
+                }
                 if let existing = jobs[id] {
                     let json = "{\"id\":\"\(id)\",\"state\":\"\(existing.state)\",\"bytes\":\(existing.total),\"total\":\(existing.total)}"
                     let st = existing.state == "done" ? "200 OK" : "202 Accepted"
@@ -1438,10 +1443,12 @@ private final class FakeVerifyCompanion: @unchecked Sendable {
     var corruptByteAtOffset: Int? = nil
     var changeSourceOnStat = false
     var failStatWithNoAnswer = false
+    var changeRevisionOnSecondHead = false
     var delayStatSeconds: TimeInterval = 0
 
     private var folders: Set<String> = ["/"]
     private var files: [String: Data] = [:]
+    private var headCount = 0
     private var statCount = 0
     private var inlineWantCount = 0
     private var deleteCount = 0
@@ -1629,11 +1636,15 @@ private final class FakeVerifyCompanion: @unchecked Sendable {
         }
 
         if method == "HEAD" {
-            let data: Data? = lock.withLock { files[path] }
+            let (data, revOut): (Data?, String) = lock.withLock {
+                headCount += 1
+                let r = (changeRevisionOnSecondHead && headCount >= 2) ? String(repeating: "66", count: 32) : rev
+                return (files[path], r)
+            }
             if let data {
                 send(conn, status: "200 OK", headers: [
                     "Content-Length: \(data.count)",
-                    "X-NX-Revision: \(rev)",
+                    "X-NX-Revision: \(revOut)",
                 ])
             } else {
                 send(conn, status: "404 Not Found")
@@ -2399,6 +2410,62 @@ final class Build83DiagnosticsTests: XCTestCase {
         XCTAssertEqual(r507.count, 1)
         XCTAssertEqual((r507[0]["code"] as? NSNumber)?.intValue, 507)
         XCTAssertNil(r507[0]["reason"], "HTTP 507 must have no connection reason")
+    }
+
+    // MARK: Small fixes 3.2, 3.4, 3.5
+
+    func testS32UnexpectedServerCancelledShowsVisibleErrorInsteadOfSilentCancel() async throws {
+        let server = try FakeCopyCompanion(offerCopyV1: true)
+        server.returnCancelledOnCopy = true
+        server.addFolder("/src")
+        server.addFolder("/dst")
+        server.addFile("/src/a.bin", data: Data(repeating: 9, count: 100))
+        defer { server.stop() }
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        defer { session.disconnect() }
+
+        let meter = TransferMeter()
+        do {
+            try await session.serverCopyFile(from: "/src/a.bin", to: "/dst/a.bin", replacing: false, expectedRevision: nil, knownSize: 100, meter: meter)
+            XCTFail("Expected visible error when server reports cancelled without user Cancel")
+        } catch is CancellationError {
+            XCTFail("Unexpected server cancellation must not end silently as CancellationError")
+        } catch {
+            XCTAssertFalse(error.localizedDescription.isEmpty)
+        }
+    }
+
+    func testS34ServerCopyPollIntervalStepsDownAfter5sAnd60s() {
+        XCTAssertEqual(WebDAVSession.serverCopyPollIntervalNs(elapsed: 0), 150_000_000)
+        XCTAssertEqual(WebDAVSession.serverCopyPollIntervalNs(elapsed: 4.9), 150_000_000)
+        XCTAssertEqual(WebDAVSession.serverCopyPollIntervalNs(elapsed: 5.0), 1_000_000_000)
+        XCTAssertEqual(WebDAVSession.serverCopyPollIntervalNs(elapsed: 59.9), 1_000_000_000)
+        XCTAssertEqual(WebDAVSession.serverCopyPollIntervalNs(elapsed: 60.0), 2_000_000_000)
+        XCTAssertEqual(WebDAVSession.serverCopyPollIntervalNs(elapsed: 300.0), 2_000_000_000)
+    }
+
+    func testS35DownloadParallelChecksRevisionWhenStatGetsNoAnswer() async throws {
+        // Large file (>= 4 MiB) uses downloadParallel. When stat?sha256=1 gets no answer and HEAD shows a changed revision,
+        // it must fail with "The source changed during download." and publish nothing.
+        let large = Data(repeating: 0x3C, count: 4_200_000)
+        let server = try FakeVerifyCompanion(offerSHA256: true, offerInlineSHA256: true)
+        server.addFile("/big.bin", data: large)
+        server.failStatWithNoAnswer = true
+        server.changeRevisionOnSecondHead = true
+        defer { server.stop() }
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        defer { session.disconnect() }
+
+        let dst = try FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: FileManager.default.temporaryDirectory, create: true)
+        defer { try? FileManager.default.removeItem(at: dst) }
+        let entry = Entry(id: "big.bin", name: "big.bin", isFolder: false, bytes: Int64(large.count), date: Date(timeIntervalSince1970: 1_700_000_000))
+        do {
+            _ = try await Transfer.run(entry, from: .webdav(session, "/"), to: .local(dst), move: false, hooks: TransferHooks())
+            XCTFail("Expected source-changed error when HEAD shows changed revision after stat no-answer")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "The source changed during download.")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dst.appendingPathComponent("big.bin").path))
     }
 
 }
