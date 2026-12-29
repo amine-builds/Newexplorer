@@ -1022,8 +1022,8 @@ struct ExplorerView: View {
     @ObservedObject private var background = AppBackground.shared
     @State private var panesStarted = false
 
-    /// Build 79 (NX079-08, 09): what stands in the way of a speed test, or of deleting the records it writes: anything that
-    /// copies, waits in the middle of a copy or reads many files would change the numbers, and its records would be cut.
+    /// Build 79 (NX079-09): what stands in the way of deleting diagnostic records: anything currently
+    /// copying, paused in a batch, or running a background operation would have its records cut in half.
     private func testBlocker() -> String? {
         if transfers.batchPause == .paused { return "A copy is paused. Resume or cancel it first." }
         if transfers.running { return "Finish or stop the transfer first." }
@@ -1356,7 +1356,6 @@ struct ExplorerView: View {
                 expireUndo()
                 // Build 79 (NX079-01): a search holds files, which iOS doesn't allow for long outside the app.
                 bgOps.leftApp()
-                // Build 80 (NX080-06 e): a speed test can't count once iOS pauses the app, so it stops.
                 // Build 79 (NX079-10): keeping the screen awake by hand ends here; the next time is a new choice.
                 wakeLock.leftScreen()
                 // Build 75 (NX075-08, F-14): with nothing copying, the idle Wi-Fi link pauses in the background.

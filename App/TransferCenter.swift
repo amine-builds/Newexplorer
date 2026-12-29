@@ -958,8 +958,6 @@ final class TransferCenter: ObservableObject {
         return { nil }
     }
 
-    /// Build 83 (NX083-02): what a copy runs through, for the bar. The destination counts first, then the source. A Companion's
-    /// link is asked each time, so the words follow a copy that moves between the cable and Wi-Fi.
     /// Build 83 (section 4, rule 3): live connection routes for both origin and destination of a running copy.
     /// Reads only what is already open (`activeHost` / `activeLink`), so a copy from SMB to PC over cable marks both.
     static func activeRoutes(origin: Location, destination: Location) -> @MainActor () -> [ConnectionRoute] {
@@ -989,6 +987,8 @@ final class TransferCenter: ObservableObject {
         }
     }
 
+    /// Build 83 (NX083-02): what a copy runs through, for the bar. The destination counts first, then the source. A Companion's
+    /// link is asked each time, so the words follow a copy that moves between the cable and Wi-Fi.
     static func way(origin: Location, destination: Location, move: Bool = false, meter: TransferMeter? = nil) -> @MainActor () -> TransferWay? {
         let serverCopy = isServerCopy(origin: origin, destination: destination, move: move)
         for place in [destination, origin] {

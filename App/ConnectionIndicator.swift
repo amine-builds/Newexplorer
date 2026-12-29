@@ -153,6 +153,13 @@ enum ConnectionIndicator {
     /// transfer (origin, destination, or PC-initiated transfer), or live PC browsing counts as in use.
     /// When nothing uses the PC and nothing else is in use, marks the route the next PC copy will take:
     /// cable first, else Wi-Fi.
+    /// When the PC browses this iPhone, the cable is used if connected, otherwise Wi-Fi.
+    private static func browsingRoute(connected: Set<ConnectionRoute>) -> ConnectionRoute? {
+        if connected.contains(.usb) { return .usb }
+        if connected.contains(.companionWiFi) { return .companionWiFi }
+        return nil
+    }
+
     static func activeRoutes(routes: [ConnectionRoute], visiblePaneRoutes: [ConnectionRoute?],
                              transferRoutes: [ConnectionRoute] = [], pcBrowsing: Bool = false) -> Set<ConnectionRoute> {
         let connected = Set(routes)
@@ -163,8 +170,8 @@ enum ConnectionIndicator {
         for r in transferRoutes where connected.contains(r) {
             active.insert(r)
         }
-        if pcBrowsing && connected.contains(.companionWiFi) {
-            active.insert(.companionWiFi)
+        if pcBrowsing, let route = browsingRoute(connected: connected) {
+            active.insert(route)
         }
         if active.isEmpty {
             if connected.contains(.usb) {
@@ -219,13 +226,20 @@ enum ConnectionIndicator {
         let unique = Array(Set(routes)).sorted()
         guard !unique.isEmpty else { return cableOnly ? "Cable in, PC Companion not linked" : "Not connected" }
         let markActive = unique.count > 1
+        let browsingOn = pcBrowsing ? browsingRoute(connected: Set(unique)) : nil
         let parts = unique.map { route -> String in
             let base: String
             switch route {
-            case .usb: base = usbPeer.map { "USB to \($0)" } ?? "USB"
+            case .usb:
+                if browsingOn == .usb {
+                    let name = usbPeer ?? wifiPC ?? "your PC"
+                    base = "USB, \(name) is browsing this iPhone"
+                } else {
+                    base = usbPeer.map { "USB to \($0)" } ?? "USB"
+                }
             case .companionWiFi:
                 let name = wifiPC ?? "your PC"
-                base = pcBrowsing ? "Wi-Fi through Companion, \(name) is browsing this iPhone" : "Wi-Fi through Companion to \(name)"
+                base = browsingOn == .companionWiFi ? "Wi-Fi through Companion, \(name) is browsing this iPhone" : "Wi-Fi through Companion to \(name)"
             default: base = route.spoken
             }
             return (markActive && active.contains(route)) ? "\(base) (in use)" : base
@@ -253,6 +267,7 @@ enum ConnectionIndicator {
                         usbPeer: String? = nil, wifiPC: String? = nil, pcBrowsing: Bool = false,
                         panePeers: [(ConnectionRoute, String)] = []) -> [Detail] {
         let unique = Array(Set(routes)).sorted()
+        let browsingOn = pcBrowsing ? browsingRoute(connected: Set(unique)) : nil
         return unique.map { route in
             var names: [String] = []
             func add(_ name: String?) {
@@ -268,10 +283,11 @@ enum ConnectionIndicator {
             let access: String
             switch route {
             case .usb:
-                access = "The PC Companion is linked over the cable."
+                access = browsingOn == .usb ? "The PC Companion is linked over the cable and is browsing this iPhone now."
+                                            : "The PC Companion is linked over the cable."
             case .companionWiFi:
-                access = pcBrowsing ? "The PC Companion is linked over Wi-Fi and is browsing this iPhone now."
-                                    : "The PC Companion is linked over Wi-Fi."
+                access = browsingOn == .companionWiFi ? "The PC Companion is linked over Wi-Fi and is browsing this iPhone now."
+                                                      : "The PC Companion is linked over Wi-Fi."
             case .smb:
                 access = "A shared folder you opened. It can't open this iPhone's files."
             case .sftp:
@@ -449,7 +465,7 @@ struct ConnectionDetailsSheet: View {
                                 .accessibilityHidden(true)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(detail.title).font(.body.weight(.semibold))
-                                if detail.inUse {
+                                if detail.inUse && details.count > 1 {
                                     Text("In use now")
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(Seaglass.green)

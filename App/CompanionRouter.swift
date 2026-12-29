@@ -284,7 +284,6 @@ extension WebDAVSession {
     /// Wi-Fi). True when the transfer can resume; false when this session can't move (a plain WebDAV
     /// server, an older Companion or no route source). Throws when the transfer must stop.
     func settleRoute(meter: TransferMeter?, expectedStamp: String? = nil) async throws -> Bool {
-        // Build 76 (NX076-04): a test stays on its route; a break leaves the trial out instead.
         guard let router, let source = CompanionTransportRouter.source else { return false }
         try await router.settle(await routeTarget(source: source, expectedStamp: expectedStamp), meter: meter)
         return true

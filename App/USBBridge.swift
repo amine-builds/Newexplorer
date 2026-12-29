@@ -890,8 +890,7 @@ enum USBPhoneIdentity {
 }
 
 /// Build 76 (NX076-08): which authenticated requests count as the PC browsing this iPhone. The PIN check
-/// (`/_nx_usb/roots`), capability probes, transfer status and the PC's speed tests (`/_nx_usb/bench/*`,
-/// B76-18) are not browsing.
+/// (`/_nx_usb/roots`), capability probes, and transfer status are not browsing.
 enum USBBrowsingActivity {
     static let quiet: Set<String> = ["/_nx_usb/ping", "/_nx_usb/caps", "/_nx_usb/roots", "/_nx_usb/transfer-status",
                                      "/_nx_usb/upload-status", "/_nx_usb/upload-cancel", "/_nx_usb/diagnostics"]
@@ -1115,8 +1114,6 @@ private final class USBHTTPServer: @unchecked Sendable {
     /// Build 75: "resumable-switch" (NX075-05): an upload to this iPhone carries on over the cable or the Wi-Fi
     /// link from where it stopped, while the app keeps running (same server epoch).
     /// Build 75: "photo-preview" (NX075-07): `/_nx_usb/photos/preview` sends a screen-size picture of a library photo.
-    /// Build 76: "bench-v1" (NX076-04): the PC's Testing tab copies into a hidden test folder this app owns
-    /// (`/_nx_usb/bench/*`), never into a shared folder.
     /// Build 79: "save-control-v1" (NX079-04): a Save to PC can be cancelled here, and its Build 79 states are known.
     /// Build 80: "report-v1" (NX080-05): `GET /_nx_usb/diagnostics` gives the PC this iPhone's part of a report, the same
     /// bytes "Send report to PC" sends.
@@ -1236,8 +1233,6 @@ private final class USBHTTPServer: @unchecked Sendable {
             handleResumableUpload(fd: fd, req: req)
             return
         }
-
-        // Build 76 (NX076-04): the PC's Testing tab, in this app's own hidden test folders.
 
         // 4. Structured USB REST API (`/_nx_usb/...`).
         switch (req.method, req.path) {

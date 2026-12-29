@@ -182,7 +182,8 @@ final class ConnectionIndicatorTests: XCTestCase {
         XCTAssertEqual(details.map(\.peers), [["MSI"], ["MSI"], ["NAS", "MSI"], ["pi"]])
         XCTAssertEqual(details.map(\.offersPCConnection), [true, true, false, false])
         XCTAssertEqual(details.map(\.inUse), [true, false, false, false])
-        XCTAssertEqual(details[1].access, "The PC Companion is linked over Wi-Fi and is browsing this iPhone now.")
+        XCTAssertEqual(details[0].access, "The PC Companion is linked over the cable and is browsing this iPhone now.")
+        XCTAssertEqual(details[1].access, "The PC Companion is linked over Wi-Fi.")
         XCTAssertTrue(details[2].access.contains("can't open this iPhone's files"))
         XCTAssertTrue(details[3].access.contains("can't open this iPhone's files"))
         XCTAssertEqual(ConnectionIndicator.details([]), [])
@@ -234,10 +235,34 @@ final class ConnectionIndicatorTests: XCTestCase {
     func testThePCBrowsingGlyphStaysOnlyForWiFiThroughCompanion() {
         XCTAssertEqual(ConnectionIndicator.glyph([.companionWiFi], pcBrowsing: true), .browsing)
         XCTAssertEqual(ConnectionIndicator.glyph([.usb], pcBrowsing: true), .usb)
-        XCTAssertEqual(ConnectionIndicator.glyph([.usb, .companionWiFi], active: [.companionWiFi], pcBrowsing: true),
-                       .multi(routes: [.usb, .companionWiFi], active: [.companionWiFi]))
+        XCTAssertEqual(ConnectionIndicator.glyph([.usb, .companionWiFi], active: [.usb], pcBrowsing: true),
+                       .multi(routes: [.usb, .companionWiFi], active: [.usb]))
         XCTAssertEqual(ConnectionIndicator.label([.companionWiFi], wifiPC: "MSI", pcBrowsing: true),
                        "Connected: Wi-Fi through Companion, MSI is browsing this iPhone")
+    }
+
+    /// Build 83 (last points, #1): when both cable and Wi-Fi are connected and the PC browses,
+    /// only the cable is marked in use and the browsing words stand at the cable; with Wi-Fi only,
+    /// behavior matches today.
+    func testPCBrowsingMarksCableWhenBothConnectedAndWiFiWhenOnlyWiFiConnected() {
+        let both: [ConnectionRoute] = [.usb, .companionWiFi]
+        let activeBoth = ConnectionIndicator.activeRoutes(routes: both, visiblePaneRoutes: [nil], pcBrowsing: true)
+        XCTAssertEqual(activeBoth, [.usb], "cable wins over Wi-Fi when the PC browses this iPhone")
+        let labelBoth = ConnectionIndicator.label(both, active: activeBoth, usbPeer: "MSI", wifiPC: "MSI", pcBrowsing: true)
+        XCTAssertEqual(labelBoth, "Connected: USB, MSI is browsing this iPhone (in use), Wi-Fi through Companion to MSI")
+        let detailsBoth = ConnectionIndicator.details(both, active: activeBoth, usbPeer: "MSI", wifiPC: "MSI", pcBrowsing: true)
+        XCTAssertEqual(detailsBoth.map(\.inUse), [true, false])
+        XCTAssertEqual(detailsBoth[0].access, "The PC Companion is linked over the cable and is browsing this iPhone now.")
+        XCTAssertEqual(detailsBoth[1].access, "The PC Companion is linked over Wi-Fi.")
+
+        let wifiOnly: [ConnectionRoute] = [.companionWiFi]
+        let activeWiFi = ConnectionIndicator.activeRoutes(routes: wifiOnly, visiblePaneRoutes: [nil], pcBrowsing: true)
+        XCTAssertEqual(activeWiFi, [.companionWiFi])
+        XCTAssertEqual(ConnectionIndicator.glyph(wifiOnly, active: activeWiFi, pcBrowsing: true), .browsing)
+        XCTAssertEqual(ConnectionIndicator.label(wifiOnly, active: activeWiFi, wifiPC: "MSI", pcBrowsing: true),
+                       "Connected: Wi-Fi through Companion, MSI is browsing this iPhone")
+        let detailsWiFi = ConnectionIndicator.details(wifiOnly, active: activeWiFi, wifiPC: "MSI", pcBrowsing: true)
+        XCTAssertEqual(detailsWiFi[0].access, "The PC Companion is linked over Wi-Fi and is browsing this iPhone now.")
     }
 
     /// The sheet's own status line keeps the Build 53 and 58 wording; not connected is the broken chain, never the plug.

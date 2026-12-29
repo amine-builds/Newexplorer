@@ -1051,7 +1051,7 @@ pub fn compose(input: &Input) -> (String, String) {
     let phone_present = input.phone.is_some();
     let or = |present: bool, v: Option<String>| if present { v.unwrap_or_else(|| "not known".into()) } else { dash() };
     let list = |k: &str| ps(k).and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" + "))).filter(|t| !t.is_empty());
-    let table = [
+    let mut table = vec![
         ("App version", or(phone_present, pt("app_version").map(|v| match pt("app_build") { Some(b) => format!("{v} ({b})"), None => v })), input.pc.version.clone()),
         ("System", or(phone_present, pt("system").map(|v| match pt("model") { Some(m) => format!("{v} · {m}"), None => v })), input.pc.system.clone()),
         ("Battery", or(phone_present, pn("battery_percent").map(|n| {
@@ -1067,13 +1067,21 @@ pub fn compose(input: &Input) -> (String, String) {
             if pb("wifi_link") == Some(true) { c.push_str(" · Wi-Fi link ready"); }
             c
         })), input.pc.connection.clone()),
-        ("Advanced", or(phone_present, pb("advanced").map(|a| if a { format!("on · {} saved settings", pn("saved_settings").unwrap_or(0)) } else { "off".into() })),
-            if input.pc.advanced { format!("on · {} saved settings", input.pc.saved_settings) } else { "off".into() }),
+    ];
+    // Build 83 (last points, #6): Advanced switch is gone; keep the row only when an older app still reports it "on".
+    if pb("advanced") == Some(true) || input.pc.advanced {
+        table.push((
+            "Advanced",
+            or(phone_present, pb("advanced").map(|a| if a { format!("on · {} saved settings", pn("saved_settings").unwrap_or(0)) } else { "off".into() })),
+            if input.pc.advanced { format!("on · {} saved settings", input.pc.saved_settings) } else { "off".into() },
+        ));
+    }
+    table.extend([
         ("First record", if phone_present { ff } else { dash() }, pf),
         ("Last record", if phone_present { fl } else { dash() }, pl),
         ("Records", if phone_present { format!("{phone_count}{}", pn("records_left_out").filter(|n| *n > 0).map(|n| format!(" ({n} older left out)")).unwrap_or_default()) } else { dash() }, pc_count.to_string()),
         ("Crash reports", if phone_present { pn("crash_reports").map(|n| n.to_string()).unwrap_or_else(|| "not known".into()) } else { dash() }, "-".into()),
-    ];
+    ]);
     head.push_str("\n| | iPhone | PC |\n| --- | --- | --- |\n");
     for (name, phone, pc) in table {
         head.push_str(&format!("| {name} | {} | {} |\n", cell(&phone), cell(&pc)));
@@ -2088,5 +2096,20 @@ mod tests {
         assert!(!md2.contains("**Not known:**"), "healthy to_iphone copy must omit Not known:\n{md2}");
         assert!(!md2.contains("disk write time"), "to_iphone must never ask for PC disk write time:\n{md2}");
         assert!(!md2.contains("which half of the Wi-Fi was slow"), "{md2}");
+    }
+
+    /// Build 83 (last points, #6): the Advanced row is omitted when off and shown only when an older app says "on".
+    #[test]
+    fn b83_lp6_advanced_row_shown_only_when_older_app_says_on() {
+        let phone_off = parse_phone_body(summary().to_string().as_bytes()).unwrap();
+        let (md_off, _) = compose(&Input { now_ms: 10_000, offset_min: 0, asker: Asker::Pc, pc: &pc(), pc_rows: &[], phone: Some(&phone_off), phone_missing: None, records_file: Some("r.txt") });
+        assert!(!md_off.contains("| Advanced |"), "Advanced row must be omitted when off:\n{md_off}");
+
+        let mut old_sum = summary();
+        old_sum["advanced"] = json!(true);
+        old_sum["saved_settings"] = json!(2);
+        let phone_on = parse_phone_body(old_sum.to_string().as_bytes()).unwrap();
+        let (md_on, _) = compose(&Input { now_ms: 10_000, offset_min: 0, asker: Asker::Pc, pc: &pc(), pc_rows: &[], phone: Some(&phone_on), phone_missing: None, records_file: Some("r.txt") });
+        assert!(md_on.contains("| Advanced | on · 2 saved settings | off |"), "older app with Advanced on must still show the row:\n{md_on}");
     }
 }

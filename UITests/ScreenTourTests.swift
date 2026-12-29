@@ -578,7 +578,7 @@ final class ScreenTourTests: XCTestCase {
     }
 
     func test11Logs() {
-        shoot("11-logs-empty", "left=Long names", until: { [unowned self] in text("No tests yet").exists }) { [unowned self] in try settings("logs-screen") }
+        shoot("11-logs-empty", "left=Long names", until: { [unowned self] in text("No transfers recorded yet.").exists }) { [unowned self] in try settings("logs-screen") }
         shoot("11-logs-entries", "results", until: { [unowned self] in text("To PC").exists }) { [unowned self] in try settings("logs-screen") }
         let down: () throws -> Void = { [unowned self] in try scroll(to: app.buttons["logs-delete-records"], "Delete diagnostic records") }
         shoot("11-logs-bottom", "results", until: { [unowned self] in app.buttons["logs-delete-records"].exists }, going: Go(down)) { [unowned self] in

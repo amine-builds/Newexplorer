@@ -19,7 +19,7 @@ final class NXPieceSizes: @unchecked Sendable {
     /// The size a piece was cut with.
     struct Cut: Equatable, Sendable {
         let size: Int
-        /// False when the size is fixed: over the cable, with a size from Advanced or in a speed test. Its answer changes nothing.
+        /// False when the size is fixed (for example over the cable). Its answer changes nothing.
         let follows: Bool
     }
 
@@ -170,7 +170,7 @@ final class NXPieceQueue: @unchecked Sendable {
 // MARK: - Build 83 (section 6): shared in-flight byte budget and default engine plan (moved from removed TransferTuning.swift)
 
 final class NXByteBudget: @unchecked Sendable {
-    static let defaultCap = 96 << 20
+    static let defaultCap = 64 << 20
     static let shared = NXByteBudget(cap: defaultCap)
 
     private let lock = NSLock()

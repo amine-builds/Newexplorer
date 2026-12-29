@@ -62,7 +62,7 @@ final class NXLogsModel: ObservableObject {
     @Published var notice: String?
 
     private let defaults: UserDefaults
-    private let clearedKey = "nx.logsClearedUtcMs.v1"
+    private let clearedKey = "nx.resultsCleared.v1"
     private var blocker: @MainActor () -> String? = { nil }
 
     init(defaults: UserDefaults = .standard) {

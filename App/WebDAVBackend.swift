@@ -3379,7 +3379,6 @@ final class WebDAVSession: @unchecked Sendable {
         let uploadID = initInfo.id
         let minUploadChunk = 524_288
         let maxUploadChunk = 8_388_608
-        // Build 76 (NX076-05): the Build 75 values below, unless Advanced or a test chose others for this job.
         // The PC takes a piece of any length at any offset inside the file, so 1, 2 and 4 MiB all fit.
         let serverStreams = initInfo.max_streams ?? capabilities.maxStreams
         let plan = NXTransferPlan(chunk: max(minUploadChunk, min(initInfo.chunk_size, maxUploadChunk)),
@@ -3533,7 +3532,6 @@ final class WebDAVSession: @unchecked Sendable {
                 guard try await confirmCommit(uploadID: uploadID, digest: digestHex, size: fileSize,
                                               commit: commitReq, meter: meter, rootStamp: copyStamp) else { throw TransferUncertain() }
                 NXDiagnostics.shared.event("committed", bytes: fileSize)
-                // Build 76 review (B76-15): the file arrived, but only after a lost answer: Adaptive hears of it.
                 return
             }
             try Self.checkHTTP(commitHTTP, data: commitData)
@@ -3864,9 +3862,6 @@ final class WebDAVSession: @unchecked Sendable {
         guard got == count else { throw ExplorerError("The file on this iPhone got shorter during the upload.") }
         return data
     }
-
-    // MARK: Bidirectional WebDAV / Companion Speed Benchmark
-
 }
 
 /// Build 83 (NX083-01): a piece got no answer in time and is larger than the pieces cut now. Only the copy itself sees this.
@@ -3911,15 +3906,6 @@ private final class TaskBox<T>: @unchecked Sendable {
     func set(_ newValue: T) { lock.withLock { value = newValue } }
     func get() -> T? { lock.withLock { value } }
     func clear() { lock.withLock { value = nil } }
-}
-
-private final class WebDAVTraceCollector: @unchecked Sendable {
-    private let lock = NSLock()
-    private var lines: [String] = []
-    func append(_ label: String, _ line: String) {
-        lock.withLock { lines.append("\(label): \(line)") }
-    }
-    var text: String { lock.withLock { lines.joined(separator: "\n") } }
 }
 
 // MARK: - LAN Bonjour WebDAV / Companion Discovery

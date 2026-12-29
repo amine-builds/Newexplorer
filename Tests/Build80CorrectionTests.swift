@@ -45,11 +45,6 @@ final class Build80CorrectionTests: XCTestCase {
         XCTAssertEqual(Foundation.rename(other.path, url(name).path), 0)
     }
 
-    // MARK: R1-09
-
-    @MainActor
-
-
     // MARK: R1-08
 
     func testR108ACopysSpeedIsKeptWhenItEnds() {

@@ -377,4 +377,27 @@ final class Build79AppTests: XCTestCase {
         let later = await records.recentTimings(since: Int64(Date().timeIntervalSince1970 * 1000) + 60_000)
         XCTAssertTrue(later.isEmpty, "cleared results stay away")
     }
+
+    /// Build 83 (last points, #3): a timestamp already saved under `nx.resultsCleared.v1` keeps older transfers hidden after update.
+    func testTimeSavedUnderLegacyResultsClearedKeyHidesOlderTransfers() async throws {
+        let suite = "B83-cleared-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let records = NXDiagnostics(directory: folder)
+        records.timing(NXTransferTiming(kind: .toPC, outcome: .done, transport: .usb, prepMs: 1, xferMs: 10, finalMs: 1, totalMs: 12,
+                                        bytes: 1_000_000, waits: 0, thermalStart: 0, thermalEnd: 0), id: NXDiagnostics.newID())
+        let model = NXLogsModel(defaults: defaults)
+        await model.refresh(records)
+        XCTAssertEqual(model.recent.count, 1)
+
+        // Save a future clear mark under the pre-Build-83 key name.
+        defaults.set(NSNumber(value: Int64(Date().timeIntervalSince1970 * 1000) + 60_000), forKey: "nx.resultsCleared.v1")
+        let reopened = NXLogsModel(defaults: defaults)
+        await reopened.refresh(records)
+        XCTAssertTrue(reopened.recent.isEmpty, "transfers older than nx.resultsCleared.v1 must stay hidden")
+    }
 }
