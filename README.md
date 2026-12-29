@@ -332,7 +332,7 @@ Use the short device ID to distinguish identical names. Confirm trust again if a
 
 In **This PC**, choose **Two panes** or **Tabs** and use the address bar to open a drive or folder. Right-click a file for actions including **Info**, **Create ZIP** and **Send to iPhone**. Check the destination in **iPhone Files** before sending. Ctrl+C, Ctrl+X, Ctrl+V, F2 and F5 work in the file list.
 
-For a full Windows update, run the matching installer over the installed version. If **PC Connection** offers **Update PC Companion** over USB, check the version on both screens and approve the Windows administrator prompt on the PC.
+For a full Windows update, run the matching installer over the installed version. If **PC Connection** offers **Update PC Companion** over USB, check the version on both screens and approve the Windows administrator prompt on the PC. Choosing **Quit** in the Windows tray menu closes the Companion window as well; a self-update leaves the window open while the new Companion starts.
 
 ### Diagnostic reports and logs
 
