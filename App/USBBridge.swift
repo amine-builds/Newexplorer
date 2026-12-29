@@ -498,6 +498,14 @@ private final class USBReverseTunnel: @unchecked Sendable {
         }
     }
 
+    /// True when the PC has no live connection on the cable, neither waiting nor in use.
+    func isOut() -> Bool {
+        guard liveStandby() == 0 else { return false }
+        condition.lock()
+        defer { condition.unlock() }
+        return idlePool.isEmpty && activeFDs.isEmpty
+    }
+
     /// Build 75 review (FIX-01): how many waiting connections from the PC are still alive. Dead ones
     /// (the cable came out) are closed; with none left and none in use, the PC counts as gone.
     func liveStandby() -> Int {
@@ -3105,6 +3113,13 @@ final class USBBridgeService: ObservableObject {
         guard let tunnel = liveTunnel.lock.withLock({ liveTunnel.tunnel }) else { return false }
         return tunnel.liveStandby() > 0
     }
+
+    /// True when the PC has no live connection on the cable, neither waiting nor in use. While the cable is in, all
+    /// of them can be in use for a moment.
+    nonisolated static func cableIsOut() -> Bool {
+        guard let tunnel = liveTunnel.lock.withLock({ liveTunnel.tunnel }) else { return true }
+        return tunnel.isOut()
+    }
     @Published private(set) var lastError: String?
     @Published private(set) var lastActivity: Date?
     /// The NewExplorer Companion version on the PC at the other end of the cable, once known.
@@ -3584,11 +3599,13 @@ final class USBBridgeService: ObservableObject {
         guard reverseReady, let peer = connectedPeer else {
             throw ExplorerError("Waiting for NewExplorer Companion on your Windows PC over USB.")
         }
-        return try await WebDAVSession.connect(
+        let session = try await WebDAVSession.connect(
             url: "http://127.0.0.1:\(localProxyPort)",
             auth: .token(pairing ? peer.token : peer.shareToken),
             displayName: "\(peer.pcName) (USB)"
         )
+        session.throughCable = true
+        return session
     }
 
     /// Build 75 (B74-7): a session to the PC the Wi-Fi link goes to, so a diagnostics report shared with
@@ -3849,6 +3866,8 @@ struct USBCompanionRouteSource: CompanionRouteSource {
                                                     pinnedCertSHA256: found.0.pinnedCertSHA256, displayName: found.0.title)
         }
     }
+
+    func cableIsOut() -> Bool { USBBridgeService.cableIsOut() }
 
     func trustedOverWiFi(_ session: WebDAVSession) async -> Bool {
         guard let peer = session.capabilities.peerID,

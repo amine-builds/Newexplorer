@@ -370,7 +370,7 @@ enum Transfer {
         // The same router checks PC, session and root again at piece boundaries.
         for place in [origin, destination] {
             if case let .webdav(session, _) = place {
-                await session.preferCableRoute()
+                await session.preferCableRoute(newRun: true)
                 try hooks.meter.check()
             }
         }

@@ -53,6 +53,276 @@ final class Build75RouteTests: XCTestCase {
         XCTAssertEqual(CompanionTransportRouter.check(missing, facts(.wifi)), .other)
     }
 
+    /// Build 83 (review repair 1): `sameRun: false` accepts another mark from the same PC and shared folder,
+    /// and refuses every other difference from `testOnlyTheSamePCRunAndFolderMayCarryOn`.
+    func testCheckWithSameRunFalseAcceptsOnlyAnotherMarkAndRefusesEverythingElse() {
+        let usb = facts(.usb)
+        XCTAssertEqual(CompanionTransportRouter.check(usb, facts(.wifi, stamp: "RUN-2"), sameRun: false), .same)
+        XCTAssertEqual(CompanionTransportRouter.check(facts(.wifi), facts(.usb, stamp: "RUN-2"), sameRun: false), .same)
+
+        let stillRefused: [CompanionRouteFacts] = [
+            facts(.wifi, peer: String(repeating: "EF", count: 32), stamp: "RUN-2", pin: String(repeating: "EF", count: 32)),
+            facts(.wifi, root: String(repeating: "01", count: 32), stamp: "RUN-2"),
+            facts(.wifi, stamp: "RUN-2", base: "/Other"),
+            facts(.wifi, stamp: "RUN-2", switching: false),
+            facts(.wifi, stamp: "RUN-2", pin: String(repeating: "99", count: 32)),
+            facts(.wifi, stamp: "RUN-2", trusted: false),
+            facts(.wifi, stamp: ""),
+        ]
+        for other in stillRefused {
+            XCTAssertEqual(CompanionTransportRouter.check(usb, other, sameRun: false), .other, "\(other)")
+        }
+        var missing = facts(.usb)
+        missing.peerID = nil
+        XCTAssertEqual(CompanionTransportRouter.check(missing, facts(.wifi, stamp: "RUN-2"), sameRun: false), .other)
+        missing = facts(.usb)
+        missing.rootStamp = nil
+        XCTAssertEqual(CompanionTransportRouter.check(missing, facts(.wifi, stamp: "RUN-2"), sameRun: false), .other)
+    }
+
+    /// Build 83 (review repair 1): a session whose cable detour is dead and whose PC restarted returns to its
+    /// own address in under 5 s with the new mark; the same restart in the middle of an upload still stops.
+    func testDeadCableDetourRecoversAfterRestartWithinFiveSecondsWhileRunningUploadStops() async throws {
+        // Minimal loopback Companion supporting restart (new X-NX-Root stamp), blackhole mode (dead cable),
+        // and chunked upload.
+        final class RestartLoopbackPC: @unchecked Sendable {
+            private let lock = NSLock()
+            private var fd: Int32 = -1
+            private var held: [Int32] = []
+            let peerID = String(repeating: "A1", count: 32)
+            let rootID = String(repeating: "B2", count: 32)
+            var stamp = "STAMP-1"
+            var files: [String: Data] = ["/existing.bin": Data("original".utf8)]
+            var hangAll = false
+            private var hungRequests = 0
+            var restartOnFirstChunk = false
+            private var chunksSeen = 0
+
+            func start() throws -> UInt16 {
+                let s = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+                var one: Int32 = 1
+                setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+                var addr = sockaddr_in()
+                addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                addr.sin_family = sa_family_t(AF_INET)
+                addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+                addr.sin_port = 0
+                let rc = withUnsafePointer(to: &addr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.bind(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+                guard rc == 0, Darwin.listen(s, 32) == 0 else { Darwin.close(s); throw ExplorerError("bind failed") }
+                var bound = sockaddr_in()
+                var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+                _ = withUnsafeMutablePointer(to: &bound) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.getsockname(s, $0, &len) }
+                }
+                lock.withLock { fd = s }
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    while let self {
+                        let ls = self.lock.withLock { self.fd }
+                        guard ls >= 0 else { return }
+                        let c = Darwin.accept(ls, nil, nil)
+                        if c < 0 { return }
+                        DispatchQueue.global(qos: .userInitiated).async { self.handle(c) }
+                    }
+                }
+                return UInt16(bigEndian: bound.sin_port)
+            }
+
+            func stop() {
+                let (ls, conns) = lock.withLock { () -> (Int32, [Int32]) in
+                    let f = fd; fd = -1
+                    let h = held; held = []
+                    return (f, h)
+                }
+                for c in conns { Darwin.close(c) }
+                if ls >= 0 { Darwin.close(ls) }
+            }
+
+            func restart(_ newStamp: String) { lock.withLock { stamp = newStamp } }
+            func setHangAll(_ on: Bool) { lock.withLock { hangAll = on } }
+            func requestsWhileHung() -> Int { lock.withLock { hungRequests } }
+            func chunksUploaded() -> Int { lock.withLock { chunksSeen } }
+            func file(_ path: String) -> Data? { lock.withLock { files[path] } }
+
+            private func send(_ c: Int32, _ status: String, _ headers: [String] = [], _ body: Data = Data()) {
+                var lines = ["HTTP/1.1 \(status)"] + headers
+                lines.append("Content-Length: \(body.count)")
+                lines.append("Connection: close")
+                let raw = Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8) + body
+                raw.withUnsafeBytes { buf in
+                    guard let base = buf.baseAddress else { return }
+                    var off = 0
+                    while off < raw.count {
+                        let n = Darwin.send(c, base.advanced(by: off), raw.count - off, 0)
+                        if n <= 0 { break }
+                        off += n
+                    }
+                }
+                _ = Darwin.shutdown(c, SHUT_WR)
+            }
+
+            private func handle(_ c: Int32) {
+                let shouldHang: Bool = lock.withLock {
+                    if hangAll {
+                        hungRequests += 1
+                        held.append(c)
+                        return true
+                    }
+                    return false
+                }
+                if shouldHang { return }
+                defer { Darwin.close(c) }
+                let sep = Data("\r\n\r\n".utf8)
+                var req = Data()
+                var buf = [UInt8](repeating: 0, count: 8192)
+                var bodyStart: Data.Index? = nil
+                while bodyStart == nil {
+                    let n = Darwin.recv(c, &buf, buf.count, 0)
+                    guard n > 0 else { return }
+                    req.append(contentsOf: buf[0..<n])
+                    if let r = req.range(of: sep) { bodyStart = r.upperBound }
+                    if req.count > 65_536 { return }
+                }
+                guard let startIdx = bodyStart else { return }
+                let head = String(decoding: req[..<startIdx], as: UTF8.self)
+                let lines = head.components(separatedBy: "\r\n")
+                let parts = (lines.first ?? "").split(separator: " ")
+                let method = parts.count > 0 ? String(parts[0]) : ""
+                let target = parts.count > 1 ? String(parts[1]) : ""
+                let path = URLComponents(string: "http://127.0.0.1" + target)?.path ?? target
+                var headers: [String: String] = [:]
+                for line in lines.dropFirst() {
+                    if let idx = line.firstIndex(of: ":") {
+                        headers[line[..<idx].trimmingCharacters(in: .whitespaces).lowercased()] =
+                            line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
+                    }
+                }
+                let contentLen = Int(headers["content-length"] ?? "") ?? 0
+                var gotBody = req.count - startIdx
+                while gotBody < contentLen {
+                    let n = Darwin.recv(c, &buf, min(buf.count, contentLen - gotBody), 0)
+                    if n <= 0 { break }
+                    gotBody += n
+                }
+
+                let curStamp = lock.withLock { stamp }
+                if method == "OPTIONS" {
+                    send(c, "200 OK", [
+                        "DAV: 1, 2",
+                        "X-NewExplorer-Companion: 1",
+                        "X-NewExplorer-Version: 2.0.83",
+                        "X-NewExplorer-Capabilities: fast-list,range-download,chunked-upload,upload-v2,resumable-switch,dest-revision",
+                        "X-NX-Root: \(curStamp)",
+                        "X-NX-Peer-Id: \(peerID)",
+                        "X-NX-Root-Id: \(rootID)",
+                    ])
+                    return
+                }
+                if path == "/_nx/v1/caps" {
+                    let body = Data(#"{"protocol":1,"version":"2.0.83","hostname":"TestPC","root_name":"Shared","peer_id":"\#(peerID)","root_id":"\#(rootID)","max_streams":2,"chunk_size":1048576,"features":["fast-list","range-download","chunked-upload","upload-v2","resumable-switch","dest-revision"]}"#.utf8)
+                    send(c, "200 OK", ["Content-Type: application/json", "X-NX-Root: \(curStamp)"], body)
+                    return
+                }
+                if let pinned = headers["x-nx-root"], !pinned.isEmpty, pinned != curStamp {
+                    send(c, "409 Conflict", ["X-NX-Refusal: root-changed"], Data("Shared folder changed.".utf8))
+                    return
+                }
+                if method == "GET" && path == "/_nx/v1/list" {
+                    let body = Data(#"{"entries":[{"name":"existing.bin","is_dir":false,"size":8}]}"#.utf8)
+                    send(c, "200 OK", ["Content-Type: application/json"], body)
+                    return
+                }
+                if method == "POST" && path == "/_nx/v1/upload/init" {
+                    let body = Data(#"{"id":"0123456789abcdef0123456789abcdef","chunk_size":1048576,"max_streams":2}"#.utf8)
+                    send(c, "200 OK", ["Content-Type: application/json"], body)
+                    return
+                }
+                if method == "PUT" && path.hasPrefix("/_nx/v1/upload/") {
+                    let trig: Bool = lock.withLock {
+                        chunksSeen += 1
+                        if restartOnFirstChunk && chunksSeen == 1 {
+                            stamp = "STAMP-MID-UL"
+                            return true
+                        }
+                        return false
+                    }
+                    if trig {
+                        // Drop the connection right after restarting so upload enters settleRoute(sameRun: true).
+                        return
+                    }
+                    send(c, "200 OK")
+                    return
+                }
+                send(c, "200 OK")
+            }
+        }
+
+        final class StubRouteSource: CompanionRouteSource, @unchecked Sendable {
+            let liveURL: String
+            let cableOut: Bool
+            init(liveURL: String, cableOut: Bool) { self.liveURL = liveURL; self.cableOut = cableOut }
+            func cableIsOut() -> Bool { cableOut }
+            func session(_ link: CompanionLink, peerID: String) async -> WebDAVSession? {
+                guard link == .wifi else { return nil }
+                return try? await WebDAVSession.connect(url: liveURL, auth: .none)
+            }
+            func trustedOverWiFi(_ session: WebDAVSession) async -> Bool { true }
+        }
+
+        let livePC = RestartLoopbackPC()
+        let livePort = try livePC.start()
+        defer { livePC.stop() }
+        let liveURL = "http://127.0.0.1:\(livePort)"
+
+        let cablePC = RestartLoopbackPC()
+        let cablePort = try cablePC.start()
+        defer { cablePC.stop() }
+        let cableURL = "http://127.0.0.1:\(cablePort)"
+
+        // Connect own session to livePC, then detour it onto a distinct cable session on cablePC.
+        let session = try await WebDAVSession.connect(url: liveURL, auth: .none)
+        defer { session.disconnect() }
+        let cableDetour = try await WebDAVSession.connect(url: cableURL, auth: .none)
+        cableDetour.throughCable = true
+        session.adoptRoute(cableDetour)
+        XCTAssertTrue(session.activeThroughCable, "detour must point at the cable session")
+        XCTAssertEqual(session.activeRootStamp, "STAMP-1")
+
+        // Pull the cable (cablePC hangs all traffic) and restart the PC on livePC with STAMP-2.
+        cablePC.setHangAll(true)
+        livePC.restart("STAMP-2")
+        let previousSource = CompanionTransportRouter.source
+        CompanionTransportRouter.source = StubRouteSource(liveURL: liveURL, cableOut: true)
+        defer { CompanionTransportRouter.source = previousSource }
+
+        // 1. Folder listing leaves dead cable without sending a single request to it, returns over own address
+        //    in under 5 s, and adopts STAMP-2.
+        let t0 = ProcessInfo.processInfo.systemUptime
+        let names = try await session.entries("/").map(\.name)
+        let elapsed = ProcessInfo.processInfo.systemUptime - t0
+        XCTAssertEqual(names, ["existing.bin"])
+        XCTAssertLessThan(elapsed, 5.0, "dead cable recovery must finish in under 5 s")
+        XCTAssertEqual(session.activeRootStamp, "STAMP-2")
+        XCTAssertFalse(session.activeThroughCable)
+        XCTAssertEqual(cablePC.requestsWhileHung(), 0, "no request may enter a dead cable")
+
+        // 2. Same restart in the middle of an upload stops and leaves the PC's file intact.
+        livePC.restartOnFirstChunk = true
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("b83-r1-ul-\(UUID().uuidString).bin")
+        try Data(repeating: 0x42, count: 3 * 1024 * 1024).write(to: tmp)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        do {
+            try await session.uploadFile(at: tmp, toPath: "/existing.bin", replacing: true)
+            XCTFail("upload must stop when PC restarts mid-upload")
+        } catch {
+            // Expected refusal/stop.
+        }
+        XCTAssertGreaterThanOrEqual(livePC.chunksUploaded(), 1)
+        XCTAssertEqual(livePC.file("/existing.bin"), Data("original".utf8), "existing file on PC must remain untouched")
+    }
     func testARequestMovesToTheOtherRouteWithItsKey() throws {
         var req = URLRequest(url: URL(string: "http://127.0.0.1:52001/Docs/a%20b.txt?x=1")!)
         req.httpMethod = "MOVE"

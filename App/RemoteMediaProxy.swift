@@ -59,7 +59,7 @@ final class WebDAVByteSource: RemoteByteSource, @unchecked Sendable {
     }
     func read(offset: Int64, length: Int, revision: String) async throws -> RemoteChunk {
         // Back to the cable at a block boundary once it returns to the same PC.
-        await session.preferCableRoute()
+        await session.preferCableRoute(newRun: true)
         return try await session.readRange(atPath: path, offset: offset, length: length, revision: revision)
     }
 }

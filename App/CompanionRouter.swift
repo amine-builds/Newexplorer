@@ -57,12 +57,21 @@ protocol CompanionRouteSource: Sendable {
     func session(_ link: CompanionLink, peerID: String) async -> WebDAVSession?
     /// The Wi-Fi session is to a saved PC that is trusted, with a pinned certificate and a Companion key.
     func trustedOverWiFi(_ session: WebDAVSession) async -> Bool
+    /// The PC has no live connection on the cable, neither waiting nor in use.
+    func cableIsOut() -> Bool
+}
+
+extension CompanionRouteSource {
+    func cableIsOut() -> Bool { false }
 }
 
 /// The session the router works on, as plain steps, so the decisions can be tested without a PC.
 struct CompanionRouteTarget: Sendable {
     /// The session's own identity: the PC, the run and the folder it was opened to.
     var facts: CompanionRouteFacts
+    /// False while nothing depends on the Companion's run: a folder list, a film, a version check, or a copy before its first byte.
+    /// The new route then only has to be the same PC and the same shared folder, and brings its own mark along.
+    var sameRun = true
     var activeLink: @Sendable () -> CompanionLink
     var answers: @Sendable () async -> Bool
     /// A new route over `link`: its facts, the step that sends requests over it and the step that drops it.
@@ -123,11 +132,11 @@ actor CompanionTransportRouter {
     /// A transfer moves only when both routes can carry it on, the cable's peer id is the certificate
     /// pinned for Wi-Fi, the Wi-Fi entry is trusted with a pinned certificate and a key, and the shared
     /// folder, the run of NewExplorer Companion and the base path are the same.
-    static func check(_ a: CompanionRouteFacts, _ b: CompanionRouteFacts) -> Check {
+    static func check(_ a: CompanionRouteFacts, _ b: CompanionRouteFacts, sameRun: Bool = true) -> Check {
         guard a.supportsResumableSwitch, b.supportsResumableSwitch,
               let peer = CompanionPeer.normalized(a.peerID), peer == CompanionPeer.normalized(b.peerID),
               let root = CompanionPeer.normalized(a.rootID), root == CompanionPeer.normalized(b.rootID),
-              let stamp = a.rootStamp, !stamp.isEmpty, stamp == b.rootStamp,
+              let stamp = a.rootStamp, !stamp.isEmpty, let other = b.rootStamp, !other.isEmpty, !sameRun || stamp == other,
               WebDAVSession.samePath(a.basePath, b.basePath) else { return .other }
         for side in [a, b] where side.link == .wifi {
             guard side.trustedWithToken, CompanionPeer.same(peer, pinned: side.pinnedCertSHA256) else { return .other }
@@ -209,7 +218,7 @@ actor CompanionTransportRouter {
     func preferCable(_ target: CompanionRouteTarget) async {
         guard settling == nil, target.activeLink() == .wifi else { return }
         guard let cable = await target.candidate(.usb) else { return }
-        if Self.check(target.facts, cable.facts) == .same {
+        if Self.check(target.facts, cable.facts, sameRun: target.sameRun) == .same {
             cable.adopt()
             NXDiagnostics.shared.event("route_switched", item: CompanionLink.usb.recordNumber, code: CompanionLink.wifi.recordNumber)
             NXRunFacts.shared.route(CompanionLink.usb.rawValue)
@@ -232,7 +241,7 @@ actor CompanionTransportRouter {
             if from == .wifi || waited >= grace { links.append(.wifi) }
             for link in links {
                 guard let next = await target.candidate(link) else { continue }
-                guard Self.check(target.facts, next.facts) == .same else {
+                guard Self.check(target.facts, next.facts, sameRun: target.sameRun) == .same else {
                     next.drop()
                     NXDiagnostics.shared.event("route_refused", item: link.recordNumber, code: from.recordNumber)
                     throw ExplorerError(Self.refusedMessage)
@@ -258,14 +267,17 @@ actor CompanionTransportRouter {
 
 extension WebDAVSession {
     /// The steps the router uses on this session, with the routes from `source`.
-    func routeTarget(source: CompanionRouteSource, expectedStamp: String? = nil) async -> CompanionRouteTarget {
+    func routeTarget(source: CompanionRouteSource, expectedStamp: String? = nil, sameRun: Bool = true) async -> CompanionRouteTarget {
         let trusted = ownLink == .wifi ? await source.trustedOverWiFi(self) : false
         let facts = CompanionRouteFacts(self, trustedWithToken: trusted, rootStamp: expectedStamp)
         return CompanionRouteTarget(
             facts: facts,
+            sameRun: sameRun,
             activeLink: { [weak self] in self?.activeLink ?? facts.link },
             answers: { [weak self] in
                 guard let self else { return false }
+                // Nothing comes back over a cable that is out; asking would only wait.
+                if self.activeThroughCable, source.cableIsOut() { return false }
                 return await self.activeRouteAnswers()
             },
             candidate: { [weak self] link in
@@ -283,17 +295,25 @@ extension WebDAVSession {
     /// Build 75 (NX075-05): after a broken connection, waits for a route to the same PC (the cable, then
     /// Wi-Fi). True when the transfer can resume; false when this session can't move (a plain WebDAV
     /// server, an older Companion or no route source). Throws when the transfer must stop.
-    func settleRoute(meter: TransferMeter?, expectedStamp: String? = nil) async throws -> Bool {
+    /// `newRun`: nothing depends on the Companion's run yet, so one that was started again is fine.
+    func settleRoute(meter: TransferMeter?, expectedStamp: String? = nil, newRun: Bool = false) async throws -> Bool {
         guard let router, let source = CompanionTransportRouter.source else { return false }
-        try await router.settle(await routeTarget(source: source, expectedStamp: expectedStamp), meter: meter)
+        try await router.settle(await routeTarget(source: source, expectedStamp: expectedStamp, sameRun: !newRun), meter: meter)
         return true
     }
 
     /// Build 75 (NX075-05): at a piece boundary on Wi-Fi, goes back to the cable once it is the same PC.
-    func preferCableRoute() async {
+    func preferCableRoute(newRun: Bool = false) async {
         guard let router, activeLink == .wifi, let source = CompanionTransportRouter.source,
               await router.mayLookForCable() else { return }
-        await router.preferCable(await routeTarget(source: source))
+        await router.preferCable(await routeTarget(source: source, sameRun: !newRun))
         await router.cableLookDone()
+    }
+
+    /// A request over a cable that is out waits 8 seconds, and iOS sends it three times. The folder goes over to
+    /// Wi-Fi first instead.
+    func leaveDeadCable(meter: TransferMeter? = nil) async throws {
+        guard router != nil, activeThroughCable, CompanionTransportRouter.source?.cableIsOut() == true else { return }
+        _ = try await settleRoute(meter: meter, newRun: true)
     }
 }

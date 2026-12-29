@@ -1081,6 +1081,13 @@ final class WebDAVSession: @unchecked Sendable {
     /// The link this session itself was opened on: the cable (a loopback address) or Wi-Fi.
     var ownLink: CompanionLink { CompanionLink.of(baseURL) }
 
+    /// Set by USB Cable Mode for sessions that go through its own entrance. Other loopback addresses (a PC made up
+    /// by a test) are not a cable.
+    var throughCable = false
+
+    /// Requests go through the cable's entrance now.
+    var activeThroughCable: Bool { sessionLock.withLock { (detour ?? self).throughCable } }
+
     /// The link requests go over now.
     var activeLink: CompanionLink { sessionLock.withLock { (detour ?? self).ownLink } }
 
@@ -1094,8 +1101,11 @@ final class WebDAVSession: @unchecked Sendable {
     /// same run of NewExplorer Companion and the same shared folder. A session on this session's own
     /// address and key ends the detour.
     func adoptRoute(_ other: WebDAVSession) {
+        // Take over the mark of the run that answers on the adopted route (same mark for a running copy).
+        let mark = other.activeRootStamp
         let unused: WebDAVSession? = sessionLock.withLock {
             guard !isDisconnected else { return other }
+            if let mark, !mark.isEmpty { currentRootStamp = mark }
             if let current = detour { retired.append(current) }
             if other.baseURLString == baseURLString && other.auth == auth {
                 detour = nil
@@ -1273,8 +1283,16 @@ final class WebDAVSession: @unchecked Sendable {
         return result
     }
 
+    /// No request goes into a cable that has no live connection (Rule 3 of Build 83 review repair 1).
+    private func ensureActiveCableIsAlive() throws {
+        if activeThroughCable, CompanionTransportRouter.source?.cableIsOut() == true {
+            throw URLError(.networkConnectionLost)
+        }
+    }
+
     private func sendDataOnce(_ req: URLRequest, meter: TransferMeter? = nil,
                               onBytesReceived: ((Int64) -> Void)? = nil) async throws -> (Data, HTTPURLResponse) {
+        try ensureActiveCableIsAlive()
         let taskHolder = TaskBox<URLSessionDataTask>()
         let cancelWatcher = TaskBox<Task<Void, Never>>()
         return try await withTaskCancellationHandler {
@@ -1335,6 +1353,7 @@ final class WebDAVSession: @unchecked Sendable {
     }
 
     private func sendUploadChunk(_ req: URLRequest, body: Data) async throws -> (Data, HTTPURLResponse) {
+        try ensureActiveCableIsAlive()
         let taskHolder = TaskBox<URLSessionUploadTask>()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -1843,11 +1862,12 @@ final class WebDAVSession: @unchecked Sendable {
     // Startup owns its one retry so it can validate the grant before repeating the read.
     @TaskLocal static var restoringPane = false
     func entries(_ path: String, mode: WebDAVTransportMode? = nil) async throws -> [Entry] {
+        if !Self.restoringPane { try await leaveDeadCable() }
         do {
             return try await entriesOnce(path, mode: mode)
         } catch let error where Self.mayResume(error) {
             // Build 75 (NX075-05): a listing is safe to ask for again, once, on the route that answers now.
-            guard !Self.restoringPane, try await settleRoute(meter: nil) else { throw error }
+            guard !Self.restoringPane, try await settleRoute(meter: nil, newRun: true) else { throw error }
             return try await entriesOnce(path, mode: mode)
         }
     }
@@ -2202,6 +2222,7 @@ final class WebDAVSession: @unchecked Sendable {
     // MARK: Directory / File Mutations
 
     func createDirectory(atPath path: String) async throws {
+        try await leaveDeadCable()
         let url = itemURL(forPath: path, trailingSlash: true)
         let req = makeRequest(url: url, method: "MKCOL")
         let (data, http) = try await sendData(req)
@@ -2235,6 +2256,7 @@ final class WebDAVSession: @unchecked Sendable {
         ]
         if let expectedRevision { payload["revision"] = expectedRevision }
         let bodyData = try JSONSerialization.data(withJSONObject: payload)
+        try await leaveDeadCable(meter: meter)
         var copyStamp = activeRootStamp
         var reportedBytes: Int64 = 0
         defer {
@@ -2473,6 +2495,7 @@ final class WebDAVSession: @unchecked Sendable {
 
     func rename(at source: String, to destination: String, overwrite: Bool = false,
                 refreshRoot: Bool = true, rootStamp: String? = nil) async throws {
+        if refreshRoot && rootStamp == nil { try await leaveDeadCable() }
         let srcURL = itemURL(forPath: source)
         let dstURL = itemURL(forPath: destination)
         var req = makeRequest(url: srcURL, method: "MOVE", rootStamp: rootStamp)
@@ -2483,6 +2506,7 @@ final class WebDAVSession: @unchecked Sendable {
     }
 
     func revision(at path: String, refreshRoot: Bool = true, rootStamp: String? = nil) async throws -> String? {
+        if refreshRoot && rootStamp == nil { try await leaveDeadCable() }
         guard (rootStamp ?? activeRootStamp) != nil else { return nil }
         let (data, http) = try await sendData(makeRequest(url: itemURL(forPath: path), method: "HEAD", rootStamp: rootStamp),
                                               refreshRoot: refreshRoot)
@@ -2505,6 +2529,7 @@ final class WebDAVSession: @unchecked Sendable {
         guard capabilities.isCompanion, capabilities.supportsDestRevision else {
             throw ExplorerError("Could not verify the file on the PC.")
         }
+        try await leaveDeadCable()
         let (data, http) = try await sendData(makeRequest(url: itemURL(forPath: path), method: "HEAD"))
         if http.statusCode == 404 { return .missing }
         try Self.checkHTTP(http, data: data)
@@ -2516,6 +2541,7 @@ final class WebDAVSession: @unchecked Sendable {
     }
 
     func remove(atPath path: String, revision: String? = nil) async throws {
+        if revision == nil { try await leaveDeadCable() }
         let url = itemURL(forPath: path)
         var req = makeRequest(url: url, method: "DELETE")
         if let revision { req.setValue(revision, forHTTPHeaderField: "X-NX-Revision") }
@@ -2578,11 +2604,12 @@ final class WebDAVSession: @unchecked Sendable {
     /// A media request over the route in use. On a Companion with both routes, a broken link waits for the
     /// cable or Wi-Fi to the same PC (NX075-05) and asks once more; anything else fails as it is.
     private func sendMediaRequest(_ build: () -> URLRequest) async throws -> (Data, HTTPURLResponse) {
+        try await leaveDeadCable()
         do {
             return try await sendData(build())
         } catch {
             guard router != nil, !Task.isCancelled, Self.mayResume(error) else { throw error }
-            guard try await settleRoute(meter: nil) else { throw error }
+            guard try await settleRoute(meter: nil, newRun: true) else { throw error }
             return try await sendData(build())
         }
     }
@@ -2861,7 +2888,8 @@ final class WebDAVSession: @unchecked Sendable {
                                 hashBytes: Bool = false,
                                 task taskHolder: TaskBox<URLSessionDataTask>,
                                 state stateHolder: TaskBox<StreamingDownloadState>) async throws -> (HTTPURLResponse, Int64) {
-        try await withTaskCancellationHandler {
+        try ensureActiveCableIsAlive()
+        return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(HTTPURLResponse, Int64), Error>) in
                 let created: URLSessionDataTask? = sessionLock.withLock {
                     guard !isDisconnected else { return nil }
@@ -3190,6 +3218,7 @@ final class WebDAVSession: @unchecked Sendable {
                     expectedRevision: String? = nil,
                     reportsUnknownMove: Bool = false) async throws {
         try meter?.check()
+        try await leaveDeadCable(meter: meter)
         if let expectedRevision {
             guard replacing, capabilities.isCompanion, capabilities.supportsDestRevision,
                   Self.isRevision(expectedRevision) else {
@@ -3315,6 +3344,7 @@ final class WebDAVSession: @unchecked Sendable {
     private func uploadFileStream(_ request: URLRequest, fromFile fileURL: URL,
                                   meter: TransferMeter?,
                                   onSent: @escaping @Sendable (Int64) -> Void) async throws -> (Data, HTTPURLResponse) {
+        try ensureActiveCableIsAlive()
         let taskHolder = TaskBox<URLSessionUploadTask>()
         let cancelWatcher = TaskBox<Task<Void, Never>>()
         return try await withTaskCancellationHandler {
@@ -3762,8 +3792,9 @@ final class WebDAVSession: @unchecked Sendable {
     }
 
     private func againOnNewRoute<T>(meter: TransferMeter?, _ step: () async throws -> T) async throws -> T {
-        try await Self.againOnNewRoute(hasRouter: router != nil, meter: meter,
-                                       settle: { try await self.settleRoute(meter: meter) }, step)
+        try await leaveDeadCable(meter: meter)
+        return try await Self.againOnNewRoute(hasRouter: router != nil, meter: meter,
+                                              settle: { try await self.settleRoute(meter: meter, newRun: true) }, step)
     }
 
     /// After a lost commit answer: true when the Companion kept the upload with this digest. Throws
