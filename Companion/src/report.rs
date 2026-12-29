@@ -858,12 +858,16 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
     // Speed line + historical Wi-Fi / cable comparison from other copies.
     let mut wifi_rates: Vec<f64> = Vec::new();
     let mut cable_rates: Vec<f64> = Vec::new();
+    let mut cable_fast = false;
     for c in &copies {
         if let (Some(b), Some(ms)) = (num(c, "bytes"), num(c, "total_ms")) {
             if b >= 1_000_000.0 && ms > 0.0 {
                 let r = b / 1_000_000.0 / (ms / 1000.0);
                 // A copy that changed its way says nothing about one of them.
                 if text(c, "route_seq").is_some_and(|s| s.contains("wifi") && s.contains("usb")) { continue; }
+                cable_fast |= text(c, "transport") == Some("usb") && r >= 10.0;
+                // Never both directions in one range: to the iPhone the cable is a third slower than to the PC.
+                if text(c, "kind") != kind { continue; }
                 match text(c, "transport") {
                     Some("wifi") => wifi_rates.push(r),
                     Some("usb") => cable_rates.push(r),
@@ -887,7 +891,7 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
     if history_parts.is_empty() {
         out.push_str(&format!("- **Speed:** {speed_str}.\n"));
     } else {
-        out.push_str(&format!("- **Speed:** {speed_str}. The last copies to this PC: {}.\n", history_parts.join(", ")));
+        out.push_str(&format!("- **Speed:** {speed_str}. The last copies {}: {}.\n", direction_label(kind), history_parts.join(", ")));
     }
 
     // Where the time went (missing numbers -> "not recorded", never 0).
@@ -1014,7 +1018,6 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
     }
 
     // Slow Wi-Fi path is only named when disk wasn't slow and measured Wi-Fi speed is low (< 5 MB/s) with fast disk or faster cable history.
-    let cable_fast = cable_rates.iter().copied().fold(0.0_f64, f64::max) >= 10.0;
     if causes.is_empty() && outcome == "done" && transport == Some("wifi") && !slow_disk {
         if let Some(r) = speed_mbs {
             if r < 5.0 && (fast_disk || cable_fast) {
@@ -2376,5 +2379,30 @@ mod tests {
         // The same marks at the start of a copy that went well are no cause.
         let md = page(&[start, refused], "done", "wifi");
         assert!(!md.contains("NewExplorer Companion was closed"), "{md}");
+    }
+
+    /// Build 83 (29 December): 22 MB/s to the iPhone looked slow beside "over the cable 17 to 34", but the 34 were to the PC.
+    #[test]
+    fn b83_the_last_copies_count_only_the_same_direction() {
+        let row = |n: u64, kind: &str, transport: &str, mb: u64| {
+            json!({"schema":72,"component":"iphone","utc_ms":n * 100_000,"seq":n,"stage":"transfer_timing","operation":format!("{n:032x}"),"kind":kind,"outcome":"done","transport":transport,"route_seq":transport,"bytes":mb * 1_000_000,"total_ms":10_000}).to_string()
+        };
+        let page = |last: String| {
+            let lines = vec![summary().to_string(), row(1, "to_pc", "usb", 340), row(2, "to_pc", "wifi", 50), row(3, "to_iphone", "usb", 220), row(4, "to_iphone", "wifi", 40), last];
+            let phone = parse_phone_body(lines.join("\n").as_bytes()).unwrap();
+            compose(&Input { now_ms: 510_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &[], phone: Some(&phone), phone_missing: None, records_file: None }).0
+        };
+        let md = page(row(5, "to_iphone", "usb", 250));
+        assert!(md.contains("The last copies PC → iPhone: over Wi-Fi 4.0 to 4.0, over the cable 22 to 25."), "{md}");
+        let md = page(row(5, "to_pc", "usb", 360));
+        assert!(md.contains("The last copies iPhone → PC: over Wi-Fi 5.0 to 5.0, over the cable 34 to 36."), "{md}");
+        // A copy between two PC folders uses neither way.
+        let md = page(row(5, "on_pc", "local", 5_000));
+        assert!(md.contains("- **Speed:** 500.00 MB/s.\n"), "{md}");
+        // That the cable is fast counts from both directions.
+        let slow = vec![summary().to_string(), row(3, "to_iphone", "usb", 220), row(5, "to_pc", "wifi", 9)];
+        let phone = parse_phone_body(slow.join("\n").as_bytes()).unwrap();
+        let (md, _) = compose(&Input { now_ms: 510_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &[], phone: Some(&phone), phone_missing: None, records_file: None });
+        assert!(md.contains("slow Wi-Fi path (0.90 MB/s)"), "{md}");
     }
 }
