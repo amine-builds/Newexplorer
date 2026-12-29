@@ -264,6 +264,8 @@ private final class StreamingDownloadState: @unchecked Sendable {
 
     /// Bytes this attempt wrote and counted (build 75 review, FIX-07: taken off the bar when it is sent again).
     var written: Int64 { lock.withLock { bytesWritten } }
+    /// Build 83, part 2: true when the server refused the GET before sending any body because X-NX-Root is stale.
+    var refusedRootChanged: Bool { lock.withLock { response.map { WebDAVSession.refusal(of: $0) == "root-changed" } ?? false } }
 
     func receiveData(_ data: Data) -> Bool {
         lock.withLock {
@@ -848,6 +850,11 @@ final class WebDAVSession: @unchecked Sendable {
     private let delegate: WebDAVSessionDelegate
     private let sessionLock = NSLock()
     private var isDisconnected = false
+    /// Build 83, part 2: the live X-NX-Root stamp, updated once after a Companion restart with the same rootID.
+    private var currentRootStamp: String?
+    private var rootRefresh: (id: UInt64, from: String, task: Task<String?, Never>)?
+    private var nextRootRefreshID: UInt64 = 0
+    var activeRootStamp: String? { sessionLock.withLock { currentRootStamp } }
     /// Build 75 (NX075-05): another session to the same PC and the same shared folder that requests go over
     /// now, on the cable or on Wi-Fi. Nil: this session's own route. This session's address and key still
     /// name the PC and the folder; only the way there changes.
@@ -876,6 +883,7 @@ final class WebDAVSession: @unchecked Sendable {
         self.pinnedCertSHA256 = pinnedCertSHA256
         self.displayName = displayName
         self.capabilities = capabilities
+        self.currentRootStamp = capabilities.rootStamp
         self.urlSession = urlSession
         self.delegate = delegate
         self.router = capabilities.supportsResumableSwitch && capabilities.peerID != nil && capabilities.rootID != nil
@@ -966,7 +974,11 @@ final class WebDAVSession: @unchecked Sendable {
 
     func sameServer(as other: WebDAVSession) -> Bool {
         if self === other { return true }
-        guard capabilities.rootStamp == other.capabilities.rootStamp else { return false }
+        if let id = capabilities.rootID, !id.isEmpty, let otherID = other.capabilities.rootID, !otherID.isEmpty {
+            guard id == otherID, capabilities.peerID == other.capabilities.peerID else { return false }
+        } else {
+            guard activeRootStamp == other.activeRootStamp else { return false }
+        }
         return baseURLString.caseInsensitiveCompare(other.baseURLString) == .orderedSame
             && auth.kind == other.auth.kind
             && auth.username.caseInsensitiveCompare(other.auth.username) == .orderedSame
@@ -1010,7 +1022,7 @@ final class WebDAVSession: @unchecked Sendable {
     func companionPing() async {
         guard capabilities.isCompanion, !Self.isLoopbackHost(baseURL.host) else { return }
         let req = makeRequest(url: companionAPIURL("caps"), method: "GET", timeout: 5)
-        _ = try? await sendData(req)
+        _ = try? await sendData(req, refreshRoot: false)
     }
 
     /// This iPhone itself. A name such as "127.local" can be another computer, so of all others only the addresses 127.x.x.x count,
@@ -1083,7 +1095,7 @@ final class WebDAVSession: @unchecked Sendable {
     /// A short check that the route requests go over now still answers.
     func activeRouteAnswers() async -> Bool {
         let req = makeRequest(url: companionAPIURL("caps"), method: "GET", timeout: 3)
-        guard let (_, http) = try? await sendData(req) else { return false }
+        guard let (_, http) = try? await sendData(req, refreshRoot: false) else { return false }
         return (200...299).contains(http.statusCode)
     }
 
@@ -1094,7 +1106,7 @@ final class WebDAVSession: @unchecked Sendable {
         components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         guard let encodedURL = components.url else { return }
         let req = makeRequest(url: encodedURL, method: "POST", timeout: 2)
-        _ = try? await sendData(req)
+        _ = try? await sendData(req, refreshRoot: false)
     }
 
     /// Build 76 (NX076-04): from now on this session's requests go to the PC test `id`. Only for a session
@@ -1129,10 +1141,10 @@ final class WebDAVSession: @unchecked Sendable {
         return (http.statusCode, data)
     }
 
-    private func makeRequest(url: URL, method: String, timeout: TimeInterval = 30) -> URLRequest {
+    private func makeRequest(url: URL, method: String, timeout: TimeInterval = 30, rootStamp: String? = nil) -> URLRequest {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.httpMethod = method
-        if let root = capabilities.rootStamp { req.setValue(root, forHTTPHeaderField: "X-NX-Root") }
+        if let root = rootStamp ?? activeRootStamp { req.setValue(root, forHTTPHeaderField: "X-NX-Root") }
         if let bench = benchLock.withLock({ benchID }) { req.setValue(bench, forHTTPHeaderField: "X-NX-Bench") }
         if capabilities.isCompanion, !NXDiagnostics.operation.isEmpty {
             req.setValue(NXDiagnostics.operation, forHTTPHeaderField: "X-NX-Operation")
@@ -1143,7 +1155,115 @@ final class WebDAVSession: @unchecked Sendable {
         return req
     }
 
-    private func sendData(_ req: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    /// Build 83, part 2: validates an identity probe after `root-changed`. Returns the new `X-NX-Root`
+    /// stamp only when the same PC serves the same `rootID` under a fresh stamp.
+    static func refreshedRootStamp(current: WebDAVCapabilities, probed: WebDAVCapabilities,
+                                   pinnedCertSHA256: String?, staleStamp: String) -> String? {
+        guard current.isCompanion, probed.isCompanion,
+              let currentRoot = current.rootID, !currentRoot.isEmpty,
+              probed.rootID == currentRoot,
+              let newStamp = probed.rootStamp, !newStamp.isEmpty,
+              newStamp != staleStamp else { return nil }
+        if let currentPeer = current.peerID {
+            guard probed.peerID == currentPeer else { return nil }
+        } else {
+            guard probed.peerID == nil, let pin = pinnedCertSHA256, !pin.isEmpty else { return nil }
+        }
+        return newStamp
+    }
+
+    /// Build 83, part 2: asks the PC once who it is after `root-changed` at the same address, certificate
+    /// and key. Concurrent requests with the same stale stamp share the single probe.
+    private func refreshRootStamp(after staleStamp: String) async -> String? {
+        guard capabilities.isCompanion, let rootID = capabilities.rootID, !rootID.isEmpty else { return nil }
+        enum Action {
+            case already(String)
+            case wait(Task<String?, Never>)
+            case run(UInt64, Task<String?, Never>)
+            case none
+        }
+        let action: Action = sessionLock.withLock {
+            guard !isDisconnected else { return .none }
+            if let live = currentRootStamp, live != staleStamp {
+                return .already(live)
+            }
+            if let running = rootRefresh, running.from == staleStamp {
+                return .wait(running.task)
+            }
+            let via = detour
+            let targetURL = via?.baseURLString ?? baseURLString
+            let targetAuth = via?.auth ?? auth
+            let targetPin = via?.pinnedCertSHA256 ?? pinnedCertSHA256
+            let targetTitle = displayName
+            let expectedCaps = capabilities
+            nextRootRefreshID &+= 1
+            let refreshID = nextRootRefreshID
+            let task = Task<String?, Never> { [weak self] in
+                guard let probe = try? await WebDAVSession.connect(
+                    url: targetURL,
+                    auth: targetAuth,
+                    pinnedCertSHA256: targetPin,
+                    displayName: targetTitle
+                ) else { return nil }
+                defer { probe.disconnect() }
+                guard probe.baseURLString.caseInsensitiveCompare(targetURL) == .orderedSame,
+                      let fresh = WebDAVSession.refreshedRootStamp(
+                          current: expectedCaps,
+                          probed: probe.capabilities,
+                          pinnedCertSHA256: targetPin,
+                          staleStamp: staleStamp
+                      ) else { return nil }
+                if let self {
+                    let updateDetour: WebDAVSession? = self.sessionLock.withLock {
+                        guard !self.isDisconnected else { return nil }
+                        if self.currentRootStamp == staleStamp {
+                            self.currentRootStamp = fresh
+                        }
+                        return self.detour === via ? via : nil
+                    }
+                    if let updateDetour {
+                        updateDetour.sessionLock.withLock {
+                            if updateDetour.currentRootStamp == staleStamp {
+                                updateDetour.currentRootStamp = fresh
+                            }
+                        }
+                    }
+                }
+                return fresh
+            }
+            rootRefresh = (refreshID, staleStamp, task)
+            return .run(refreshID, task)
+        }
+        switch action {
+        case let .already(live):
+            return live
+        case let .wait(task):
+            return await task.value
+        case let .run(refreshID, task):
+            let result = await task.value
+            sessionLock.withLock {
+                if rootRefresh?.id == refreshID { rootRefresh = nil }
+            }
+            return result
+        case .none:
+            return nil
+        }
+    }
+
+    private func sendData(_ req: URLRequest, refreshRoot: Bool = true) async throws -> (Data, HTTPURLResponse) {
+        let result = try await sendDataOnce(req)
+        if refreshRoot,
+           Self.refusal(of: result.1) == "root-changed",
+           let stale = req.value(forHTTPHeaderField: "X-NX-Root"),
+           let fresh = await refreshRootStamp(after: stale) {
+            var retry = req
+            retry.setValue(fresh, forHTTPHeaderField: "X-NX-Root")
+            return try await sendDataOnce(retry)
+        }
+        return result
+    }
+
+    private func sendDataOnce(_ req: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let taskHolder = TaskBox<URLSessionDataTask>()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -1584,6 +1704,8 @@ final class WebDAVSession: @unchecked Sendable {
             guard !isDisconnected else { return [] }
             isDisconnected = true
             urlSession.invalidateAndCancel()
+            rootRefresh?.task.cancel()
+            rootRefresh = nil
             let all = retired + (detour.map { [$0] } ?? [])
             detour = nil
             retired = []
@@ -1963,19 +2085,21 @@ final class WebDAVSession: @unchecked Sendable {
         try Self.checkHTTP(http, data: data)
     }
 
-    func rename(at source: String, to destination: String, overwrite: Bool = false) async throws {
+    func rename(at source: String, to destination: String, overwrite: Bool = false,
+                refreshRoot: Bool = true, rootStamp: String? = nil) async throws {
         let srcURL = itemURL(forPath: source)
         let dstURL = itemURL(forPath: destination)
-        var req = makeRequest(url: srcURL, method: "MOVE")
+        var req = makeRequest(url: srcURL, method: "MOVE", rootStamp: rootStamp)
         req.setValue(dstURL.absoluteString, forHTTPHeaderField: "Destination")
         req.setValue(overwrite ? "T" : "F", forHTTPHeaderField: "Overwrite")
-        let (data, http) = try await sendData(req)
+        let (data, http) = try await sendData(req, refreshRoot: refreshRoot)
         try Self.checkHTTP(http, data: data)
     }
 
-    func revision(at path: String) async throws -> String? {
-        guard capabilities.rootStamp != nil else { return nil }
-        let (data, http) = try await sendData(makeRequest(url: itemURL(forPath: path), method: "HEAD"))
+    func revision(at path: String, refreshRoot: Bool = true, rootStamp: String? = nil) async throws -> String? {
+        guard (rootStamp ?? activeRootStamp) != nil else { return nil }
+        let (data, http) = try await sendData(makeRequest(url: itemURL(forPath: path), method: "HEAD", rootStamp: rootStamp),
+                                              refreshRoot: refreshRoot)
         try Self.checkHTTP(http, data: data)
         guard let result = http.value(forHTTPHeaderField: "X-NX-Revision"), !result.isEmpty else {
             throw ExplorerError("Could not verify the file on the PC.")
@@ -2009,7 +2133,7 @@ final class WebDAVSession: @unchecked Sendable {
         let url = itemURL(forPath: path)
         var req = makeRequest(url: url, method: "DELETE")
         if let revision { req.setValue(revision, forHTTPHeaderField: "X-NX-Revision") }
-        let (data, http) = try await sendData(req)
+        let (data, http) = try await sendData(req, refreshRoot: revision == nil)
         try Self.checkHTTP(http, data: data)
     }
 
@@ -2154,8 +2278,27 @@ final class WebDAVSession: @unchecked Sendable {
             outcome = try await streamDownload(req, to: localURL, meter: meter, task: taskHolder, state: stateHolder)
         } catch {
             // What this attempt counted comes off the bar, so a second attempt doesn't count it twice.
-            if let written = stateHolder.get()?.written, written > 0 { meter?.add(-written, transferred: false) }
-            throw error
+            let written = stateHolder.get()?.written ?? 0
+            if written > 0 { meter?.add(-written, transferred: false) }
+            if written == 0,
+               stateHolder.get()?.refusedRootChanged == true,
+               let stale = req.value(forHTTPHeaderField: "X-NX-Root"),
+               let fresh = await refreshRootStamp(after: stale) {
+                var retry = req
+                retry.setValue(fresh, forHTTPHeaderField: "X-NX-Root")
+                let retryTask = TaskBox<URLSessionDataTask>()
+                let retryState = TaskBox<StreamingDownloadState>()
+                do {
+                    outcome = try await streamDownload(retry, to: localURL, meter: meter, task: retryTask, state: retryState)
+                } catch {
+                    if let retryWritten = retryState.get()?.written, retryWritten > 0 {
+                        meter?.add(-retryWritten, transferred: false)
+                    }
+                    throw error
+                }
+            } else {
+                throw error
+            }
         }
         let (response, bytesWritten) = outcome
         let elapsed = max(ProcessInfo.processInfo.systemUptime - started, 0.0001)
@@ -2203,6 +2346,7 @@ final class WebDAVSession: @unchecked Sendable {
         let startKey = speedKey()
         // Build 75 review (FIX-07): the first HEAD also waits for Wi-Fi when the cable came out between files.
         let version = try await againOnNewRoute(meter: meter) { try await self.revision(at: path) }
+        let copyStamp = activeRootStamp
         NXDiagnostics.shared.event("range_begin", total: totalSize)
         let minChunk = 1_048_576
         let maxChunk = 4_194_304
@@ -2268,14 +2412,14 @@ final class WebDAVSession: @unchecked Sendable {
                                                 // Build 58: a piece that gets no data for 12 s is dropped and asked for
                                                 // again (it used to wait 35 s, shown as "Waiting for data…"). Build 80: up to
                                                 // 60 s on a slow link (NX080-06 f).
-                                                var r = self.makeRequest(url: url, method: "GET", timeout: timeout)
+                                                var r = self.makeRequest(url: url, method: "GET", timeout: timeout, rootStamp: copyStamp)
                                                 if let version { r.setValue(version, forHTTPHeaderField: "X-NX-Revision") }
                                                 r.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
                                                 return r
                                             }
                                             let fits = self.piecesFitWiFi
                                             let sent = ProcessInfo.processInfo.systemUptime
-                                            let (chunkData, http) = try await self.sendData(req)
+                                            let (chunkData, http) = try await self.sendData(req, refreshRoot: false)
                                             let took = ProcessInfo.processInfo.systemUptime - sent
                                             if (200...206).contains(http.statusCode) {
                                                 guard http.statusCode == 206,
@@ -2319,15 +2463,17 @@ final class WebDAVSession: @unchecked Sendable {
                     NXRunFacts.shared.retried(bytes: 0)
                     NXDiagnostics.shared.event("range_resume", bytes: written.bytes, total: totalSize, item: resumes)
                     // Build 75 (NX075-05): waits for the cable or Wi-Fi to the same PC; a plain server waits 1 s.
-                    let rerouted = try await settleRoute(meter: meter)
+                    let rerouted = try await settleRoute(meter: meter, expectedStamp: copyStamp)
                     if !rerouted { try await Task.sleep(nanoseconds: 1_000_000_000) }
-                    guard (try? await revision(at: path)) == version else {
+                    guard (try? await revision(at: path, refreshRoot: false, rootStamp: copyStamp)) == version else {
                         throw ExplorerError("The source changed during download.")
                     }
                 }
             }
             if let version {
-                guard try await revision(at: path) == version else { throw ExplorerError("The source changed during download.") }
+                guard try await revision(at: path, refreshRoot: false, rootStamp: copyStamp) == version else {
+                    throw ExplorerError("The source changed during download.")
+                }
             }
             guard Darwin.fsync(fd) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             Darwin.close(fd)
@@ -2485,28 +2631,41 @@ final class WebDAVSession: @unchecked Sendable {
         let counter = ByteCounter()
         let putReq = req
         do {
-            let put = {
-                try await self.uploadFileStream(putReq, fromFile: localURL, meter: meter) { sent in
-                    meter?.add(counter.delta(to: sent))
+            let runPut: (URLRequest) async throws -> (Data, HTTPURLResponse) = { request in
+                let step = {
+                    try await self.uploadFileStream(request, fromFile: localURL, meter: meter) { sent in
+                        meter?.add(counter.delta(to: sent))
+                    }
                 }
+                return try await (useStaged ? self.againOnNewRoute(meter: meter, step) : step())
             }
             // Build 75 review (FIX-07): the PUT to the hidden staging name is safe to send again on Wi-Fi when
             // the cable came out (the counter keeps the bar from counting it twice). A PUT straight to the
             // final name is not, and the MOVE below never is: a lost MOVE answer stays "not sure".
-            let (data, http) = try await (useStaged ? againOnNewRoute(meter: meter, put) : put())
+            var (data, http) = try await runPut(putReq)
+            var copyStamp = putReq.value(forHTTPHeaderField: "X-NX-Root")
+            if expectedRevision == nil,
+               Self.refusal(of: http) == "root-changed",
+               let stale = copyStamp,
+               let fresh = await refreshRootStamp(after: stale) {
+                var retry = putReq
+                retry.setValue(fresh, forHTTPHeaderField: "X-NX-Root")
+                copyStamp = fresh
+                (data, http) = try await runPut(retry)
+            }
             try Self.checkHTTP(http, data: data)
             try meter?.check()
             if useStaged && expectedRevision == nil && !reportsUnknownMove {
                 // Third-party servers and editor saves keep the original final MOVE.
-                try await rename(at: stagePath, to: norm, overwrite: replacing)
+                try await rename(at: stagePath, to: norm, overwrite: replacing, refreshRoot: false, rootStamp: copyStamp)
             } else if useStaged {
-                var move = makeRequest(url: itemURL(forPath: stagePath), method: "MOVE")
+                var move = makeRequest(url: itemURL(forPath: stagePath), method: "MOVE", rootStamp: copyStamp)
                 move.setValue(itemURL(forPath: norm).absoluteString, forHTTPHeaderField: "Destination")
                 move.setValue(replacing ? "T" : "F", forHTTPHeaderField: "Overwrite")
                 if let expectedRevision { move.setValue(expectedRevision, forHTTPHeaderField: "X-NX-Dest-Revision") }
                 // From here a missing reply can't tell whether the PC published the file.
                 let moved: (Data, HTTPURLResponse)
-                do { moved = try await sendData(move) }
+                do { moved = try await sendData(move, refreshRoot: false) }
                 catch {
                     NXDiagnostics.shared.event("move_unknown", total: fileSize, code: (error as NSError).code)
                     throw TransferUncertain()
@@ -2608,9 +2767,12 @@ final class WebDAVSession: @unchecked Sendable {
         // Build 75 review (FIX-07): upload/init only opens a session, so it is asked again on Wi-Fi when the
         // cable came out between files; a session left behind by a lost answer expires on the PC.
         let initRequest = initReq
-        let (initData, initHTTP) = try await againOnNewRoute(meter: meter) { try await self.sendData(initRequest) }
+        let (initData, initHTTP) = try await againOnNewRoute(meter: meter) {
+            try await self.sendData(initRequest, refreshRoot: expectedRevision == nil)
+        }
         do { try Self.checkHTTP(initHTTP, data: initData) } catch { throw Self.named(error, remotePath) }
         let initInfo = try JSONDecoder().decode(CompanionUploadInitJSON.self, from: initData)
+        let copyStamp = activeRootStamp
 
         NXDiagnostics.shared.event("upload_begin", total: fileSize)
         let uploadID = initInfo.id
@@ -2629,8 +2791,8 @@ final class WebDAVSession: @unchecked Sendable {
         defer { endPieces(sizes) }
 
         let abortRemote: () async -> Void = {
-            let delReq = self.makeRequest(url: self.companionAPIURL("upload/\(uploadID)"), method: "DELETE")
-            await Self.cleanUp { [self] in _ = try? await self.sendData(delReq) }
+            let delReq = self.makeRequest(url: self.companionAPIURL("upload/\(uploadID)"), method: "DELETE", rootStamp: copyStamp)
+            await Self.cleanUp { [self] in _ = try? await self.sendData(delReq, refreshRoot: false) }
         }
 
         do {
@@ -2703,7 +2865,7 @@ final class WebDAVSession: @unchecked Sendable {
                                         let url = self.companionAPIURL("upload/\(uploadID)", queryItems: [
                                             URLQueryItem(name: "offset", value: String(chunkOffset)),
                                         ])
-                                        var r = self.makeRequest(url: url, method: "PUT", timeout: timeout)
+                                        var r = self.makeRequest(url: url, method: "PUT", timeout: timeout, rootStamp: copyStamp)
                                         r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
                                         return r
                                     }
@@ -2717,7 +2879,7 @@ final class WebDAVSession: @unchecked Sendable {
                                 body.clear()
                                 try await self.sendPieces([USBByteRanges.Span(start: chunkOffset, end: chunkOffset + chunkBytes)],
                                                           uploadID: uploadID, fd: fd, sizes: sizes, connections: maxStreams,
-                                                          meter: meter, plan: plan)
+                                                          meter: meter, plan: plan, rootStamp: copyStamp)
                             }
                         }
                     }
@@ -2734,16 +2896,16 @@ final class WebDAVSession: @unchecked Sendable {
                 offset = try await Self.hashRest(fd: fd, from: offset, size: fileSize, chunk: chunkSize, plan: plan,
                                                  check: { try meter?.check() }, update: { hasher.update(data: $0) })
                 // Build 75 (NX075-05): the cable or Wi-Fi to the same PC first; a plain server goes on as before.
-                _ = try await settleRoute(meter: meter)
+                _ = try await settleRoute(meter: meter, expectedStamp: copyStamp)
                 try await sendMissingPieces(uploadID: uploadID, fd: fd, fileSize: fileSize, sizes: sizes,
-                                            meter: meter, broken: broken, plan: plan)
+                                            meter: meter, broken: broken, plan: plan, rootStamp: copyStamp)
             }
 
             try meter?.check()
             let digestHex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
 
             // 3. Commit with SHA-256 verification and atomic rename on Companion (generous 10 min timeout for multi-GB SHA-256).
-            var commitReq = makeRequest(url: companionAPIURL("upload/\(uploadID)/commit"), method: "POST", timeout: 600)
+            var commitReq = makeRequest(url: companionAPIURL("upload/\(uploadID)/commit"), method: "POST", timeout: 600, rootStamp: copyStamp)
             commitReq.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
             commitReq.httpBody = try JSONSerialization.data(withJSONObject: ["sha256": digestHex])
             NXDiagnostics.shared.event("commit_requested", total: fileSize)
@@ -2752,7 +2914,7 @@ final class WebDAVSession: @unchecked Sendable {
             defer { meter?.setVerifying(false) }
             let commitData: Data
             let commitHTTP: HTTPURLResponse
-            do { (commitData, commitHTTP) = try await sendData(commitReq) }
+            do { (commitData, commitHTTP) = try await sendData(commitReq, refreshRoot: false) }
             catch {
                 NXDiagnostics.shared.event("commit_unknown", total: fileSize, code: (error as NSError).code)
                 // Build 75 (NX075-04): the Companion remembers how the upload ended, so a lost answer is
@@ -2760,10 +2922,10 @@ final class WebDAVSession: @unchecked Sendable {
                 guard capabilities.supportsUploadV2 else { throw TransferUncertain() }
                 // Build 75 (NX075-05): asks on the route that answers now; the PC can't be asked otherwise.
                 if Self.mayResume(error) {
-                    do { _ = try await settleRoute(meter: meter) } catch { throw TransferUncertain() }
+                    do { _ = try await settleRoute(meter: meter, expectedStamp: copyStamp) } catch { throw TransferUncertain() }
                 }
                 guard try await confirmCommit(uploadID: uploadID, digest: digestHex, size: fileSize,
-                                              commit: commitReq, meter: meter) else { throw TransferUncertain() }
+                                              commit: commitReq, meter: meter, rootStamp: copyStamp) else { throw TransferUncertain() }
                 NXDiagnostics.shared.event("committed", bytes: fileSize)
                 // Build 76 review (B76-15): the file arrived, but only after a lost answer: Adaptive hears of it.
                 plan.finished(bytes: fileSize, seconds: max(ProcessInfo.processInfo.systemUptime - started, 0.0001), trouble: true)
@@ -2805,9 +2967,9 @@ final class WebDAVSession: @unchecked Sendable {
         return (error as NSError).domain == NSPOSIXErrorDomain
     }
 
-    private func uploadStatus(uploadID: String) async throws -> CompanionUploadStatusJSON {
-        let req = makeRequest(url: companionAPIURL("upload/\(uploadID)/status"), method: "GET")
-        let (data, http) = try await sendData(req)
+    private func uploadStatus(uploadID: String, rootStamp: String? = nil) async throws -> CompanionUploadStatusJSON {
+        let req = makeRequest(url: companionAPIURL("upload/\(uploadID)/status"), method: "GET", rootStamp: rootStamp)
+        let (data, http) = try await sendData(req, refreshRoot: false)
         try Self.checkHTTP(http, data: data)
         return try JSONDecoder().decode(CompanionUploadStatusJSON.self, from: data)
     }
@@ -2815,34 +2977,35 @@ final class WebDAVSession: @unchecked Sendable {
     /// Sends only the pieces the Companion says it is missing, up to three rounds. The pass's own error
     /// is thrown when the Companion can't say.
     private func sendMissingPieces(uploadID: String, fd: Int32, fileSize: Int64, sizes: NXPieceSizes,
-                                   meter: TransferMeter?, broken: Error, plan: NXTunePlan) async throws {
+                                   meter: TransferMeter?, broken: Error, plan: NXTunePlan,
+                                   rootStamp: String? = nil) async throws {
         for _ in 0..<3 {
             try meter?.check()
             let status: CompanionUploadStatusJSON
             do {
-                status = try await uploadStatus(uploadID: uploadID)
+                status = try await uploadStatus(uploadID: uploadID, rootStamp: rootStamp)
             } catch {
                 // Build 75 (NX075-05): the route went away again; ask once the cable or Wi-Fi answers.
-                guard Self.mayResume(error), try await settleRoute(meter: meter) else { throw broken }
+                guard Self.mayResume(error), try await settleRoute(meter: meter, expectedStamp: rootStamp) else { throw broken }
                 continue
             }
             guard status.state == "open", status.expected_size == fileSize, let received = status.received else { throw broken }
             let missing = received.missing(size: fileSize)
             if missing.isEmpty { return }
             do {
-                try await sendPieces(missing, uploadID: uploadID, fd: fd, sizes: sizes, connections: 1, meter: meter, plan: plan)
+                try await sendPieces(missing, uploadID: uploadID, fd: fd, sizes: sizes, connections: 1, meter: meter, plan: plan, rootStamp: rootStamp)
             } catch {
-                guard Self.mayResume(error), try await settleRoute(meter: meter) else { throw error }
+                guard Self.mayResume(error), try await settleRoute(meter: meter, expectedStamp: rootStamp) else { throw error }
             }
         }
-        guard let status = try? await uploadStatus(uploadID: uploadID), status.state == "open",
+        guard let status = try? await uploadStatus(uploadID: uploadID, rootStamp: rootStamp), status.state == "open",
               status.received?.isComplete(size: fileSize) == true else { throw broken }
     }
 
     /// Build 83 (NX083-01): also the range of a piece that got no answer in time. `connections` is how many pieces are under
     /// way at the same time.
     private func sendPieces(_ missing: [USBByteRanges.Span], uploadID: String, fd: Int32, sizes: NXPieceSizes, connections: Int,
-                            meter: TransferMeter?, plan: NXTunePlan) async throws {
+                            meter: TransferMeter?, plan: NXTunePlan, rootStamp: String? = nil) async throws {
         var cut = NXPieceSizes.Cut(size: 0, follows: false)
         func nextSize() -> Int {
             cut = cutPiece(sizes)
@@ -2869,7 +3032,8 @@ final class WebDAVSession: @unchecked Sendable {
                     ])
                     var r = self.makeRequest(url: url, method: "PUT",
                                              timeout: self.pieceTimeout(pieceBytes: Int64(count), connections: connections, meter: meter,
-                                                                        attempt: attempt, startKey: nil))
+                                                                        attempt: attempt, startKey: nil),
+                                             rootStamp: rootStamp)
                     r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
                     return try await self.sendPiece(r, body: body, cut: piece, attempt: attempt, sizes)
                 }
@@ -2877,7 +3041,7 @@ final class WebDAVSession: @unchecked Sendable {
             } catch is PieceTooLarge {
                 // The pieces have become smaller again: this range too is cut anew. It is always shorter than the one before.
                 try await self.sendPieces([USBByteRanges.Span(start: pieceOffset, end: pieceOffset + Int64(count))], uploadID: uploadID,
-                                          fd: fd, sizes: sizes, connections: connections, meter: meter, plan: plan)
+                                          fd: fd, sizes: sizes, connections: connections, meter: meter, plan: plan, rootStamp: rootStamp)
             }
         })
     }
@@ -2968,27 +3132,27 @@ final class WebDAVSession: @unchecked Sendable {
     /// After a lost commit answer: true when the Companion kept the upload with this digest. Throws
     /// `TransferUncertain` when it can't say, and the Companion's refusal when it refused.
     private func confirmCommit(uploadID: String, digest: String, size: Int64, commit: URLRequest,
-                               meter: TransferMeter?) async throws -> Bool {
+                               meter: TransferMeter?, rootStamp: String? = nil) async throws -> Bool {
         let kept = try await Self.settleLostCommit(
             digest: digest, size: size,
             check: { try meter?.check() },
             status: {
-                do { return try await self.uploadStatus(uploadID: uploadID) } catch {
-                    if Self.mayResume(error) { _ = try? await self.settleRoute(meter: meter) }
+                do { return try await self.uploadStatus(uploadID: uploadID, rootStamp: rootStamp) } catch {
+                    if Self.mayResume(error) { _ = try? await self.settleRoute(meter: meter, expectedStamp: rootStamp) }
                     return nil
                 }
             },
             recommit: {
                 NXDiagnostics.shared.event("commit_requested", total: size)
                 do {
-                    let (data, http) = try await self.sendData(commit)
+                    let (data, http) = try await self.sendData(commit, refreshRoot: false)
                     try Self.checkHTTP(http, data: data)
                     guard let info = try? JSONDecoder().decode(CompanionUploadCommitJSON.self, from: data),
                           info.ok, info.size == size else { throw TransferUncertain() }
                     return true
                 } catch {
                     guard Self.mayResume(error) else { throw error }
-                    _ = try? await self.settleRoute(meter: meter)
+                    _ = try? await self.settleRoute(meter: meter, expectedStamp: rootStamp)
                     return nil
                 }
             })

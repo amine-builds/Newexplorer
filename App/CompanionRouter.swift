@@ -42,10 +42,10 @@ struct CompanionRouteFacts: Sendable, Equatable {
         self.trustedWithToken = trustedWithToken
     }
 
-    init(_ session: WebDAVSession, trustedWithToken: Bool) {
+    init(_ session: WebDAVSession, trustedWithToken: Bool, rootStamp: String? = nil) {
         self.init(link: session.ownLink, supportsResumableSwitch: session.capabilities.supportsResumableSwitch,
                   peerID: session.capabilities.peerID, rootID: session.capabilities.rootID,
-                  rootStamp: session.capabilities.rootStamp, basePath: session.basePath,
+                  rootStamp: rootStamp ?? session.activeRootStamp, basePath: session.basePath,
                   pinnedCertSHA256: session.pinnedCertSHA256,
                   trustedWithToken: trustedWithToken && session.auth.kind == .token)
     }
@@ -258,9 +258,9 @@ actor CompanionTransportRouter {
 
 extension WebDAVSession {
     /// The steps the router uses on this session, with the routes from `source`.
-    func routeTarget(source: CompanionRouteSource) async -> CompanionRouteTarget {
+    func routeTarget(source: CompanionRouteSource, expectedStamp: String? = nil) async -> CompanionRouteTarget {
         let trusted = ownLink == .wifi ? await source.trustedOverWiFi(self) : false
-        let facts = CompanionRouteFacts(self, trustedWithToken: trusted)
+        let facts = CompanionRouteFacts(self, trustedWithToken: trusted, rootStamp: expectedStamp)
         return CompanionRouteTarget(
             facts: facts,
             activeLink: { [weak self] in self?.activeLink ?? facts.link },
@@ -283,11 +283,11 @@ extension WebDAVSession {
     /// Build 75 (NX075-05): after a broken connection, waits for a route to the same PC (the cable, then
     /// Wi-Fi). True when the transfer can resume; false when this session can't move (a plain WebDAV
     /// server, an older Companion or no route source). Throws when the transfer must stop.
-    func settleRoute(meter: TransferMeter?) async throws -> Bool {
+    func settleRoute(meter: TransferMeter?, expectedStamp: String? = nil) async throws -> Bool {
         // Build 76 (NX076-04): a test stays on its route; a break leaves the trial out instead.
         guard !servesBench else { return false }
         guard let router, let source = CompanionTransportRouter.source else { return false }
-        try await router.settle(await routeTarget(source: source), meter: meter)
+        try await router.settle(await routeTarget(source: source, expectedStamp: expectedStamp), meter: meter)
         return true
     }
 

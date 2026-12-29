@@ -34,6 +34,301 @@ private final class QuietServer: @unchecked Sendable {
     func stop() { listener.cancel() }
 }
 
+
+/// Made-up Companion on 127.0.0.1 that enforces `X-NX-Root` before doing work (like server.rs) and can
+/// restart with the same folder, another folder, another PC, or mid-copy.
+private final class RestartingCompanion: @unchecked Sendable {
+    private let listener: NWListener
+    private let lock = NSLock()
+    private var stamp: String
+    private var rootID: String?
+    private var peerID: String?
+    private var revision: String
+    private var optionsHits = 0
+    private var fileBody: Data
+    private var smallBody: Data
+    private var published: [String: Data] = ["/existing.bin": Data("original".utf8)]
+    private var staged: [String: Data] = [:]
+    private var uploads: [String: (path: String, size: Int, data: Data)] = [:]
+    private var nextUpload = 0
+    private var rangeHits = 0
+    var restartAfterFirstRange = false
+    var restartOnFirstUploadChunk = false
+    var delayOptionsSeconds: TimeInterval = 0
+
+    init(stamp: String = "STAMP-1", rootID: String? = String(repeating: "AA", count: 32),
+         peerID: String? = String(repeating: "BB", count: 32),
+         fileBody: Data = Data(repeating: 0x5A, count: 5 * 1024 * 1024),
+         smallBody: Data = Data("hello-small".utf8)) throws {
+        self.stamp = stamp
+        self.rootID = rootID
+        self.peerID = peerID
+        self.revision = String(repeating: "11", count: 32)
+        self.fileBody = fileBody
+        self.smallBody = smallBody
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: params)
+    }
+
+    func start() throws -> UInt16 {
+        let ready = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+        listener.newConnectionHandler = { [weak self] conn in
+            conn.start(queue: .global())
+            self?.readRequest(conn, buffer: Data())
+        }
+        listener.start(queue: .global())
+        guard ready.wait(timeout: .now() + 5) == .success, let port = listener.port?.rawValue else {
+            throw ExplorerError("listener did not start")
+        }
+        return port
+    }
+
+    func stop() { listener.cancel() }
+
+    var optionsCount: Int { lock.withLock { optionsHits } }
+    func publishedData(at path: String) -> Data? { lock.withLock { published[path] } }
+    var publishedPaths: Set<String> { lock.withLock { Set(published.keys) } }
+
+    func restart(newStamp: String, rootID: String?? = nil, peerID: String?? = nil) {
+        lock.withLock {
+            stamp = newStamp
+            if let rootID { self.rootID = rootID }
+            if let peerID { self.peerID = peerID }
+            revision = String(repeating: "22", count: 32)
+            uploads.removeAll()
+        }
+    }
+
+    private func readRequest(_ conn: NWConnection, buffer: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, complete, error in
+            guard let self else { return }
+            var all = buffer
+            if let data { all.append(data) }
+            guard let end = all.range(of: Data("\r\n\r\n".utf8)) else {
+                if complete || error != nil { conn.cancel() } else { self.readRequest(conn, buffer: all) }
+                return
+            }
+            let head = String(decoding: all[..<end.lowerBound], as: UTF8.self)
+            let lines = head.components(separatedBy: "\r\n")
+            let parts = lines.first?.split(separator: " ").map(String.init) ?? []
+            let method = parts.first ?? ""
+            let path = parts.count > 1 ? parts[1] : "/"
+            var headers: [String: String] = [:]
+            for line in lines.dropFirst() {
+                if let sep = line.firstIndex(of: ":") {
+                    let k = line[..<sep].trimmingCharacters(in: .whitespaces).lowercased()
+                    let v = line[line.index(after: sep)...].trimmingCharacters(in: .whitespaces)
+                    headers[k] = v
+                }
+            }
+            let bodyStart = end.upperBound
+            let contentLength = Int(headers["content-length"] ?? "0") ?? 0
+            let have = all.count - bodyStart
+            if have < contentLength && !complete && error == nil {
+                self.readRequest(conn, buffer: all)
+                return
+            }
+            let body = contentLength > 0 && all.count >= bodyStart + contentLength
+                ? Data(all[bodyStart..<(bodyStart + contentLength)])
+                : Data(all[bodyStart...])
+            self.handle(conn, method: method, path: path, headers: headers, body: body)
+        }
+    }
+
+    private func handle(_ conn: NWConnection, method: String, path: String, headers: [String: String], body: Data) {
+        func send(_ status: String, _ extra: [String], _ payload: Data) {
+            var text = "HTTP/1.1 \(status)\r\nConnection: close\r\n"
+            for h in extra { text += h + "\r\n" }
+            text += "Content-Length: \(payload.count)\r\n\r\n"
+            var out = Data(text.utf8)
+            out.append(payload)
+            conn.send(content: out, isComplete: true, completion: .contentProcessed { _ in conn.cancel() })
+        }
+
+        if method == "OPTIONS" {
+            let (s, r, p, delay) = lock.withLock { () -> (String, String?, String?, TimeInterval) in
+                optionsHits += 1
+                return (stamp, rootID, peerID, delayOptionsSeconds)
+            }
+            if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+            var hdrs = [
+                "DAV: 1, 2",
+                "Accept-Ranges: bytes",
+                "X-NewExplorer-Companion: 1",
+                "X-NewExplorer-Version: 2.0.83",
+                "X-NewExplorer-Capabilities: fast-list,range-download,chunked-upload,upload-v2,resumable-switch,dest-revision",
+                "X-NX-Root: \(s)"
+            ]
+            if let r { hdrs.append("X-NX-Root-Id: \(r)") }
+            if let p { hdrs.append("X-NX-Peer-Id: \(p)") }
+            send("200 OK", hdrs, Data())
+            return
+        }
+
+        // Enforce X-NX-Root before doing anything (matches Companion/src/server.rs:1085).
+        if let pinned = headers["x-nx-root"] {
+            let current = lock.withLock { stamp }
+            if pinned != current {
+                send("409 Conflict", ["X-NX-Refusal: root-changed"], Data("Shared folder changed. Reconnect to the PC.".utf8))
+                return
+            }
+        }
+
+        if method == "GET" && path == "/_nx/v1/caps" {
+            let (r, p) = lock.withLock { (rootID, peerID) }
+            let pJSON = p.map { "\"\($0)\"" } ?? "null"
+            let rJSON = r.map { "\"\($0)\"" } ?? "null"
+            let json = #"{"protocol":1,"version":"2.0.83","max_streams":2,"chunk_size":1048576,"peer_id":\#(pJSON),"root_id":\#(rJSON),"features":["fast-list","range-download","chunked-upload","upload-v2","resumable-switch","dest-revision"]}"#
+            send("200 OK", ["Content-Type: application/json"], Data(json.utf8))
+            return
+        }
+
+        if method == "GET" && path.hasPrefix("/_nx/v1/list") {
+            let size = lock.withLock { published["/existing.bin"]?.count ?? 0 }
+            let json = #"{"entries":[{"name":"existing.bin","is_dir":false,"size":\#(size)}]}"#
+            send("200 OK", ["Content-Type: application/json"], Data(json.utf8))
+            return
+        }
+
+        if method == "HEAD" {
+            let (len, rev) = lock.withLock { () -> (Int, String) in
+                let size = path == "/small.txt" ? smallBody.count : fileBody.count
+                return (size, revision)
+            }
+            send("200 OK", ["Content-Length: \(len)", "Accept-Ranges: bytes", "X-NX-Revision: \(rev)"], Data())
+            return
+        }
+
+        if method == "GET" && path == "/small.txt" {
+            let data = lock.withLock { smallBody }
+            send("200 OK", ["Content-Type: application/octet-stream"], data)
+            return
+        }
+
+        if method == "GET" && path == "/big.bin" {
+            let (all, rev, shouldRestart) = lock.withLock { () -> (Data, String, Bool) in
+                rangeHits += 1
+                let trig = restartAfterFirstRange && rangeHits == 1
+                if trig {
+                    restartAfterFirstRange = false
+                    stamp = "STAMP-MID-DL"
+                    revision = String(repeating: "33", count: 32)
+                }
+                return (fileBody, revision, trig)
+            }
+            let replyRev = shouldRestart ? String(repeating: "11", count: 32) : rev
+            if let range = headers["range"], range.hasPrefix("bytes=") {
+                let nums = range.dropFirst(6).split(separator: "-").compactMap { Int($0) }
+                if nums.count == 2, nums[0] <= nums[1], nums[1] < all.count {
+                    let slice = all.subdata(in: nums[0]..<(nums[1] + 1))
+                    send("206 Partial Content",
+                         ["Content-Range: bytes \(nums[0])-\(nums[1])/\(all.count)", "X-NX-Revision: \(replyRev)"],
+                         slice)
+                    return
+                }
+            }
+            send("200 OK", ["X-NX-Revision: \(replyRev)"], all)
+            return
+        }
+
+        if method == "POST" && path == "/_nx/v1/upload/init" {
+            let parsed = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+            let target = parsed["path"] as? String ?? "/upload.bin"
+            let size = parsed["size"] as? Int ?? 0
+            let id: String = lock.withLock {
+                nextUpload += 1
+                let uid = "u\(nextUpload)"
+                uploads[uid] = (target, size, Data(count: size))
+                return uid
+            }
+            let json = #"{"id":"\#(id)","chunk_size":1048576,"max_streams":2}"#
+            send("200 OK", ["Content-Type: application/json"], Data(json.utf8))
+            return
+        }
+
+        if method == "PUT" && path.hasPrefix("/_nx/v1/upload/") {
+            let rest = String(path.dropFirst("/_nx/v1/upload/".count))
+            let uid = rest.split(separator: "?").first.map(String.init) ?? ""
+            let triggerRestart: Bool = lock.withLock {
+                if restartOnFirstUploadChunk {
+                    restartOnFirstUploadChunk = false
+                    stamp = "STAMP-MID-UL"
+                    revision = String(repeating: "44", count: 32)
+                    uploads.removeAll()
+                    return true
+                }
+                return false
+            }
+            if triggerRestart {
+                send("409 Conflict", ["X-NX-Refusal: root-changed"], Data("Shared folder changed. Reconnect to the PC.".utf8))
+                return
+            }
+            let ok: Bool = lock.withLock {
+                guard var entry = uploads[uid] else { return false }
+                let offset = URLComponents(string: path)?.queryItems?.first(where: { $0.name == "offset" })?.value.flatMap(Int.init) ?? 0
+                if offset + body.count <= entry.data.count {
+                    entry.data.replaceSubrange(offset..<(offset + body.count), with: body)
+                    uploads[uid] = entry
+                    return true
+                }
+                return false
+            }
+            send(ok ? "200 OK" : "404 Not Found", [], Data())
+            return
+        }
+
+        if method == "POST" && path.hasPrefix("/_nx/v1/upload/") && path.hasSuffix("/commit") {
+            let trimmed = path.dropFirst("/_nx/v1/upload/".count).dropLast("/commit".count)
+            let uid = String(trimmed)
+            let size: Int? = lock.withLock {
+                guard let entry = uploads.removeValue(forKey: uid) else { return nil }
+                published[entry.path] = entry.data
+                return entry.size
+            }
+            if let size {
+                send("200 OK", ["Content-Type: application/json"], Data(#"{"ok":true,"size":\#(size)}"#.utf8))
+            } else {
+                send("404 Not Found", [], Data())
+            }
+            return
+        }
+
+        if method == "DELETE" && path.hasPrefix("/_nx/v1/upload/") {
+            let uid = String(path.dropFirst("/_nx/v1/upload/".count))
+            lock.withLock { _ = uploads.removeValue(forKey: uid) }
+            send("200 OK", [], Data())
+            return
+        }
+
+        if method == "PUT" {
+            lock.withLock { staged[path] = body }
+            send("201 Created", [], Data())
+            return
+        }
+
+        if method == "MOVE" {
+            let dest = headers["destination"].flatMap(URL.init(string:))?.path ?? ""
+            let ok: Bool = lock.withLock {
+                guard let data = staged.removeValue(forKey: path), !dest.isEmpty else { return false }
+                published[dest] = data
+                return true
+            }
+            send(ok ? "201 Created" : "404 Not Found", [], Data())
+            return
+        }
+
+        if method == "DELETE" {
+            lock.withLock { _ = staged.removeValue(forKey: path) }
+            send("204 No Content", [], Data())
+            return
+        }
+
+        send("405 Method Not Allowed", [], Data())
+    }
+}
+
 /// Build 83: the size of a copy's pieces over Wi-Fi (NX083-01) and the transfer bar (NX083-02). The real copy functions are tested in
 /// Build38Tests (upload on a slow link) and Build58Tests (download with a piece that gets no answer).
 final class Build83Tests: XCTestCase {
@@ -310,5 +605,155 @@ final class Build83Tests: XCTestCase {
         XCTAssertEqual(phase(), .transferring(.wifi))
         meter.add(131_072)
         XCTAssertEqual(phase(), .transferring(.wifi))
+    }
+
+    // MARK: Build 83, part 2 (3.1): PC restart recovery
+
+    func testSessionRecoversAfterPCRestartWithSameFolderAndSharesOneProbe() async throws {
+        let server = try RestartingCompanion()
+        let port = try server.start()
+        defer { server.stop() }
+        let url = "http://127.0.0.1:\(port)"
+        let session = try await WebDAVSession.connect(url: url, auth: .none)
+        defer { session.disconnect() }
+        XCTAssertEqual(session.activeRootStamp, "STAMP-1")
+        let sessionNames = try await session.entries("/").map(\.name)
+        XCTAssertEqual(sessionNames, ["existing.bin"])
+
+        // PC restarts with the same shared folder (same rootID and peerID, new X-NX-Root stamp).
+        server.delayOptionsSeconds = 0.15
+        let optionsBefore = server.optionsCount
+        server.restart(newStamp: "STAMP-2")
+
+        // Four requests at the same moment share a single identity probe and all succeed.
+        try await withThrowingTaskGroup(of: [Entry].self) { group in
+            for _ in 0..<4 {
+                group.addTask { try await session.entries("/") }
+            }
+            for try await list in group {
+                XCTAssertEqual(list.map(\.name), ["existing.bin"])
+            }
+        }
+        XCTAssertEqual(server.optionsCount - optionsBefore, 1, "concurrent requests must share one probe")
+        XCTAssertEqual(session.activeRootStamp, "STAMP-2")
+        XCTAssertEqual(CompanionRouteFacts(session, trustedWithToken: false).rootStamp, "STAMP-2")
+
+        // A freshly connected session to the same restarted folder counts as sameServer.
+        server.delayOptionsSeconds = 0
+        let fresh = try await WebDAVSession.connect(url: url, auth: .none)
+        defer { fresh.disconnect() }
+        XCTAssertTrue(session.sameServer(as: fresh))
+
+        // After another restart while idle, both small download and small upload go on by themselves.
+        server.restart(newStamp: "STAMP-3")
+        let tmp = FileManager.default.temporaryDirectory
+        let dlOut = tmp.appendingPathComponent("b83-restart-dl-\(UUID().uuidString).txt")
+        let ulSrc = tmp.appendingPathComponent("b83-restart-ul-\(UUID().uuidString).txt")
+        defer { try? FileManager.default.removeItem(at: dlOut); try? FileManager.default.removeItem(at: ulSrc) }
+        try await session.downloadFile(atPath: "/small.txt", to: dlOut, knownSize: 11, mode: .auto)
+        XCTAssertEqual(try Data(contentsOf: dlOut), Data("hello-small".utf8))
+        XCTAssertEqual(session.activeRootStamp, "STAMP-3")
+
+        server.restart(newStamp: "STAMP-4")
+        try Data("after-restart".utf8).write(to: ulSrc)
+        try await session.uploadFile(at: ulSrc, toPath: "/fresh.txt", replacing: true)
+        XCTAssertEqual(server.publishedData(at: "/fresh.txt"), Data("after-restart".utf8))
+        XCTAssertEqual(session.activeRootStamp, "STAMP-4")
+    }
+
+    func testSessionRefusesAfterPCRestartWithAnotherFolderOrPCOrNoRootID() async throws {
+        // 1. Different shared folder (new rootID): today's message.
+        let otherFolder = try RestartingCompanion()
+        let port1 = try otherFolder.start()
+        defer { otherFolder.stop() }
+        let s1 = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port1)", auth: .none)
+        defer { s1.disconnect() }
+        otherFolder.restart(newStamp: "STAMP-2", rootID: .some(String(repeating: "CC", count: 32)))
+        do {
+            _ = try await s1.entries("/")
+            XCTFail("another shared folder must be refused")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "Shared folder changed. Reconnect to the PC.")
+        }
+        XCTAssertEqual(s1.activeRootStamp, "STAMP-1")
+        let s1Other = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port1)", auth: .none)
+        defer { s1Other.disconnect() }
+        XCTAssertFalse(s1.sameServer(as: s1Other))
+
+        // 2. Different PC (new peerID): today's message.
+        let otherPC = try RestartingCompanion()
+        let port2 = try otherPC.start()
+        defer { otherPC.stop() }
+        let s2 = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port2)", auth: .none)
+        defer { s2.disconnect() }
+        otherPC.restart(newStamp: "STAMP-2", peerID: .some(String(repeating: "DD", count: 32)))
+        do {
+            _ = try await s2.entries("/")
+            XCTFail("another PC must be refused")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "Shared folder changed. Reconnect to the PC.")
+        }
+
+        // 3. No rootID (older Companion): today's message.
+        let noRoot = try RestartingCompanion(rootID: nil)
+        let port3 = try noRoot.start()
+        defer { noRoot.stop() }
+        let s3 = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port3)", auth: .none)
+        defer { s3.disconnect() }
+        noRoot.restart(newStamp: "STAMP-2")
+        do {
+            _ = try await s3.entries("/")
+            XCTFail("missing rootID must be refused")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "Shared folder changed. Reconnect to the PC.")
+        }
+    }
+
+    func testRestartDuringCopyStopsSafelyInBothDirections() async throws {
+        let tmp = FileManager.default.temporaryDirectory
+
+        // 1. Download (PC -> iPhone): PC restarts mid-download. Copy stops and no half file remains.
+        let dlServer = try RestartingCompanion()
+        dlServer.restartAfterFirstRange = true
+        let dlPort = try dlServer.start()
+        defer { dlServer.stop() }
+        let dlSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(dlPort)", auth: .none)
+        defer { dlSession.disconnect() }
+        let dlOut = tmp.appendingPathComponent("b83-mid-dl-\(UUID().uuidString).bin")
+        defer { try? FileManager.default.removeItem(at: dlOut) }
+        do {
+            try await dlSession.downloadFile(atPath: "/big.bin", to: dlOut, knownSize: Int64(5 * 1024 * 1024), mode: .auto)
+            XCTFail("download must stop when PC restarts mid-copy")
+        } catch {
+            // Expected: running download stops rather than mixing two Companion runs.
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dlOut.path), "no half file may stay under the destination name")
+        // Next action recovers cleanly.
+        let dlSessionNames = try await dlSession.entries("/").map(\.name)
+        XCTAssertEqual(dlSessionNames, ["existing.bin"])
+        XCTAssertEqual(dlSession.activeRootStamp, "STAMP-MID-DL")
+
+        // 2. Upload (iPhone -> PC): PC restarts mid-upload while replacing /existing.bin.
+        let ulServer = try RestartingCompanion()
+        ulServer.restartOnFirstUploadChunk = true
+        let ulPort = try ulServer.start()
+        defer { ulServer.stop() }
+        let ulSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(ulPort)", auth: .none)
+        defer { ulSession.disconnect() }
+        let ulSrc = tmp.appendingPathComponent("b83-mid-ul-\(UUID().uuidString).bin")
+        defer { try? FileManager.default.removeItem(at: ulSrc) }
+        try Data(repeating: 0x33, count: 3 * 1024 * 1024).write(to: ulSrc)
+        do {
+            try await ulSession.uploadFile(at: ulSrc, toPath: "/existing.bin", replacing: true)
+            XCTFail("upload must stop when PC restarts mid-copy")
+        } catch {
+            // Expected: running upload stops cleanly.
+        }
+        XCTAssertEqual(ulServer.publishedData(at: "/existing.bin"), Data("original".utf8), "existing file must not be replaced")
+        XCTAssertEqual(ulServer.publishedPaths, ["/existing.bin"], "no half file may appear under the real name")
+        // Next action recovers cleanly.
+        let ulSessionNames = try await ulSession.entries("/").map(\.name)
+        XCTAssertEqual(ulSessionNames, ["existing.bin"])
+        XCTAssertEqual(ulSession.activeRootStamp, "STAMP-MID-UL")
     }
 }
