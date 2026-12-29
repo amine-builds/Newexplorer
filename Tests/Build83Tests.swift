@@ -178,12 +178,13 @@ private final class RestartingCompanion: @unchecked Sendable {
         }
 
         // Enforce X-NX-Root before doing anything (matches Companion/src/server.rs:1085).
-        if let pinned = headers["x-nx-root"] {
-            let current = lock.withLock { stamp }
-            if pinned != current {
-                send("409 Conflict", ["X-NX-Refusal: root-changed"], Data("Shared folder changed. Reconnect to the PC.".utf8))
-                return
-            }
+        let pinned = headers["x-nx-root"]
+        func refuseOldMark() {
+            send("409 Conflict", ["X-NX-Refusal: root-changed"], Data("Shared folder changed. Reconnect to the PC.".utf8))
+        }
+        if let pinned, pinned != lock.withLock({ stamp }) {
+            refuseOldMark()
+            return
         }
 
         if method == "GET" && path == "/_nx/v1/caps" {
@@ -223,17 +224,24 @@ private final class RestartingCompanion: @unchecked Sendable {
         }
 
         if method == "GET" && path == "/big.bin" {
-            let (all, rev, shouldRestart) = lock.withLock { () -> (Data, String, Bool) in
+            // Mark and file version in one step, like the real PC (`dispatch_request` takes both from one snapshot).
+            // Two pieces are on their way at once: the second one can have passed the check above just before the
+            // restart, and got the new run's file version for the old mark (red on the iPhone on 29 December).
+            let answer: (Data, String)? = lock.withLock {
+                if let pinned, pinned != stamp { return nil }
                 rangeHits += 1
-                let trig = restartAfterFirstRange && rangeHits == 1
-                if trig {
+                let rev = revision
+                if restartAfterFirstRange && rangeHits == 1 {
                     restartAfterFirstRange = false
                     stamp = "STAMP-MID-DL"
                     revision = String(repeating: "33", count: 32)
                 }
-                return (fileBody, revision, trig)
+                return (fileBody, rev)
             }
-            let replyRev = shouldRestart ? String(repeating: "11", count: 32) : rev
+            guard let (all, replyRev) = answer else {
+                refuseOldMark()
+                return
+            }
             if let range = headers["range"], range.hasPrefix("bytes=") {
                 let nums = range.dropFirst(6).split(separator: "-").compactMap { Int($0) }
                 if nums.count == 2, nums[0] <= nums[1], nums[1] < all.count {
@@ -266,18 +274,18 @@ private final class RestartingCompanion: @unchecked Sendable {
         if method == "PUT" && path.hasPrefix("/_nx/v1/upload/") {
             let rest = String(path.dropFirst("/_nx/v1/upload/".count))
             let uid = rest.split(separator: "?").first.map(String.init) ?? ""
-            let triggerRestart: Bool = lock.withLock {
+            let restarted: Bool = lock.withLock {
                 if restartOnFirstUploadChunk {
                     restartOnFirstUploadChunk = false
                     stamp = "STAMP-MID-UL"
                     revision = String(repeating: "44", count: 32)
                     uploads.removeAll()
-                    return true
                 }
-                return false
+                // Also for the second piece on its way (see the download above): never 404 for an upload of the old run.
+                return pinned.map { $0 != stamp } ?? false
             }
-            if triggerRestart {
-                send("409 Conflict", ["X-NX-Refusal: root-changed"], Data("Shared folder changed. Reconnect to the PC.".utf8))
+            if restarted {
+                refuseOldMark()
                 return
             }
             let ok: Bool = lock.withLock {
