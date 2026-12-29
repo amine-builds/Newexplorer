@@ -2003,6 +2003,50 @@ final class Build83DownloadVerifyTests: XCTestCase {
         XCTAssertTrue(server.hasFile("/C++/A B.bin"), "A B.bin must remain untouched on the PC")
     }
 
+    /// Build 83 (review repair 7): if fsync or close fails while saving a small (< 4 MiB) download,
+    /// the download fails, no file is left at the destination, and a move keeps the original on the PC.
+    func testSmallDownloadFsyncFailureFailsCopyAndKeepsOriginalOnMove() async throws {
+        let server = try FakeVerifyCompanion(offerSHA256: true, offerInlineSHA256: true)
+        let smallBytes = Data(repeating: 0x77, count: 64 * 1024)
+        server.addFile("/small.bin", data: smallBytes)
+        defer { server.stop() }
+
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        defer { session.disconnect() }
+
+        let dstDir = FileManager.default.temporaryDirectory.appendingPathComponent("nx-b83-r7-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dstDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dstDir) }
+        let entry = Entry(id: "small.bin", name: "small.bin", isFolder: false, bytes: Int64(smallBytes.count), date: nil)
+
+        try await StreamingDownloadState.$flushForTests.withValue({ _ in
+            errno = ENOSPC
+            return -1
+        }) {
+            // 1. Copy fails and leaves no file at the destination.
+            do {
+                _ = try await Transfer.run(entry, from: .webdav(session, "/"), to: .local(dstDir), move: false, hooks: TransferHooks())
+                XCTFail("small download copy must fail when fsync fails")
+            } catch {
+                // Expected disk failure.
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: dstDir.appendingPathComponent("small.bin").path),
+                           "destination file must not remain after a failed fsync")
+
+            // 2. Move fails, leaves no file at the destination, and keeps the original untouched on the PC.
+            do {
+                _ = try await Transfer.run(entry, from: .webdav(session, "/"), to: .local(dstDir), move: true, hooks: TransferHooks())
+                XCTFail("small download move must fail when fsync fails")
+            } catch {
+                // Expected disk failure.
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: dstDir.appendingPathComponent("small.bin").path),
+                           "destination file must not remain after a failed move fsync")
+            XCTAssertEqual(server.deleteRequests, 0, "original must never be deleted when saving the download failed")
+            XCTAssertTrue(server.hasFile("/small.bin"), "original on PC must stay intact")
+        }
+    }
+
     func testDownloadNoAnswerKeepsCopyWithVerifiedFalseAndMoveKeepsOriginal() async throws {
         let payload = Data("complete-but-no-stat-answer".utf8)
         let server = try FakeVerifyCompanion(offerSHA256: true, offerInlineSHA256: false)

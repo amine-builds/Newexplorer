@@ -226,7 +226,7 @@ struct WebDAVCertificateChallenge: Error, LocalizedError, Sendable {
     }
 }
 
-private final class StreamingDownloadState: @unchecked Sendable {
+final class StreamingDownloadState: @unchecked Sendable {
     private let lock = NSLock()
     let localURL: URL
     let meter: TransferMeter?
@@ -238,12 +238,16 @@ private final class StreamingDownloadState: @unchecked Sendable {
     private var digestHex: String?
     private var failed: Error?
     private var finished = false
+    /// Replaced by a test on its own task, to make a save fail.
+    @TaskLocal static var flushForTests: (@Sendable (Int32) -> Int32)?
+    private let flush: @Sendable (Int32) -> Int32
 
     init(localURL: URL, meter: TransferMeter?, hashBytes: Bool = false,
          completion: @escaping (Result<(HTTPURLResponse, Int64), Error>) -> Void) {
         self.localURL = localURL
         self.meter = meter
         self.hasher = hashBytes ? SHA256() : nil
+        self.flush = Self.flushForTests ?? { Darwin.fsync($0) }
         self.completion = completion
     }
 
@@ -316,8 +320,11 @@ private final class StreamingDownloadState: @unchecked Sendable {
             guard !finished else { return nil }
             finished = true
             if fileDescriptor >= 0 {
-                Darwin.fsync(fileDescriptor)
-                Darwin.close(fileDescriptor)
+                // What couldn't be saved is never "checked": a move would remove the original.
+                if flush(fileDescriptor) != 0, failed == nil { failed = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                if Darwin.close(fileDescriptor) != 0, errno != EINTR, failed == nil {
+                    failed = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
                 fileDescriptor = -1
             }
             if let h = hasher {
