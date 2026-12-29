@@ -165,6 +165,8 @@ struct WebDAVCapabilities: Sendable, Equatable {
     var supportsBench: Bool = false
     /// Build 83 (section 2): PC-side file copy between folders in the same share (`/_nx/v1/copy`).
     var supportsServerCopy: Bool = false
+    /// Build 83 (section 3): inline X-NX-SHA256 on < 4 MiB GETs and revision-checked stat?sha256=1.
+    var supportsInlineSHA256: Bool = false
 
     var summaryText: String {
         if isCompanion {
@@ -234,20 +236,30 @@ private final class StreamingDownloadState: @unchecked Sendable {
     private var response: HTTPURLResponse?
     private var fileDescriptor: Int32 = -1
     private var bytesWritten: Int64 = 0
+    private var hasher: SHA256?
+    private var digestHex: String?
     private var failed: Error?
     private var finished = false
 
-    init(localURL: URL, meter: TransferMeter?, completion: @escaping (Result<(HTTPURLResponse, Int64), Error>) -> Void) {
+    init(localURL: URL, meter: TransferMeter?, hashBytes: Bool = false,
+         completion: @escaping (Result<(HTTPURLResponse, Int64), Error>) -> Void) {
         self.localURL = localURL
         self.meter = meter
+        self.hasher = hashBytes ? SHA256() : nil
         self.completion = completion
     }
+
+    var computedSHA256: String? { lock.withLock { digestHex } }
 
     func receiveResponse(_ http: HTTPURLResponse) -> Bool {
         lock.withLock {
             response = http
             guard (200...299).contains(http.statusCode) else {
-                failed = WebDAVSession.httpError(for: http, data: nil)
+                if http.statusCode == 412 {
+                    failed = ExplorerError("The source changed during download.", status: 412)
+                } else {
+                    failed = WebDAVSession.httpError(for: http, data: nil)
+                }
                 return false
             }
             if meter?.isCancelled == true {
@@ -289,6 +301,7 @@ private final class StreamingDownloadState: @unchecked Sendable {
                         written += n
                     }
                 }
+                hasher?.update(data: data)
                 let count = Int64(data.count)
                 bytesWritten += count
                 meter?.add(count)
@@ -308,6 +321,10 @@ private final class StreamingDownloadState: @unchecked Sendable {
                 Darwin.fsync(fileDescriptor)
                 Darwin.close(fileDescriptor)
                 fileDescriptor = -1
+            }
+            if let h = hasher {
+                hasher = nil
+                digestHex = h.finalize().map { String(format: "%02x", $0) }.joined()
             }
 
             if let certChallenge {
@@ -776,6 +793,7 @@ private struct CompanionStatJSON: Decodable {
     let size: Int64
     let mtime: Double?
     let sha256: String?
+    let revision: String?
 }
 
 private struct CompanionMeasureJSON: Decodable {
@@ -838,6 +856,14 @@ struct CompanionUploadStatusJSON: Decodable {
 
 /// Build 83 (section 2): PC does not handle `/_nx/v1/copy` (404 or 405), so fall back to download+upload.
 struct ServerCopyUnavailable: Error {}
+
+/// Build 83 (section 3, rule 4): downloaded copy failed SHA-256 comparison against the original on the PC.
+struct DownloadChecksumMismatch: LocalizedError, Equatable {
+    let name: String
+    var errorDescription: String? {
+        "The copy of “\(name)” isn’t the same as the original. Nothing was changed."
+    }
+}
 
 /// Build 83 (section 2): `POST/GET/DELETE /_nx/v1/copy`.
 struct CompanionCopyStatusJSON: Decodable {
@@ -1665,6 +1691,7 @@ final class WebDAVSession: @unchecked Sendable {
             caps.supportsBench = set.contains("bench-v1")
             caps.supportsReport = set.contains("report-v1")
             caps.supportsServerCopy = set.contains("copy-v1")
+            caps.supportsInlineSHA256 = set.contains("download-sha256")
             caps.peerID = CompanionPeer.normalized(optResp.value(forHTTPHeaderField: "X-NX-Peer-Id"))
             caps.rootID = CompanionPeer.normalized(optResp.value(forHTTPHeaderField: "X-NX-Root-Id"))
             caps.maxStreams = 4
@@ -1695,6 +1722,7 @@ final class WebDAVSession: @unchecked Sendable {
                         caps.supportsBench = caps.supportsBench || features.contains("bench-v1")
                         caps.supportsReport = caps.supportsReport || features.contains("report-v1")
                         caps.supportsServerCopy = caps.supportsServerCopy || features.contains("copy-v1")
+                        caps.supportsInlineSHA256 = caps.supportsInlineSHA256 || features.contains("download-sha256")
                     }
                     // OPTIONS and /caps must agree; when they don't, neither is trusted.
                     if let id = parsed.peer_id.flatMap(CompanionPeer.normalized) {
@@ -2526,11 +2554,13 @@ final class WebDAVSession: @unchecked Sendable {
 
     // MARK: Streaming & Parallel Fast Downloads
 
+    @discardableResult
     func downloadFile(atPath path: String, to localURL: URL,
                       knownSize: Int64? = nil,
                       meter: TransferMeter? = nil,
                       mode: WebDAVTransportMode? = nil,
-                      trace: (@Sendable (String) -> Void)? = nil) async throws {
+                      verify: Bool = false,
+                      trace: (@Sendable (String) -> Void)? = nil) async throws -> Bool {
         try meter?.check()
         let effective = mode ?? WebDAVSettings.currentMode()
         let totalSize: Int64?
@@ -2541,41 +2571,157 @@ final class WebDAVSession: @unchecked Sendable {
         }
 
         let parallelThreshold: Int64 = 4 * 1024 * 1024
+        let verified: Bool
         if effective == .auto,
            capabilities.supportsRangeDownload,
            capabilities.maxStreams > 1,
            let size = totalSize,
            size >= parallelThreshold {
-            try await downloadParallel(atPath: path, to: localURL, totalSize: size, meter: meter, trace: trace)
+            verified = try await downloadParallel(atPath: path, to: localURL, totalSize: size,
+                                                  meter: meter, verify: verify, trace: trace)
         } else {
             NXRunFacts.shared.engine(.downloadSingle, chunk: 0, workers: 1)
-            try await downloadStreaming(atPath: path, to: localURL, meter: meter, trace: trace)
+            verified = try await downloadStreaming(atPath: path, to: localURL,
+                                                   meter: meter, verify: verify, trace: trace)
         }
-        // Build 76 (NX076-01): a download is checked for its length and version, not by hash.
-        NXRunFacts.shared.fileDone(checked: false)
+        // Build 83 (section 3): copies from a Companion record whether SHA-256 verification succeeded.
+        NXRunFacts.shared.fileDone(checked: verified)
+        return verified
+    }
+
+    private struct SourceChangedDuringDownload: Error {}
+
+    /// Build 83 (section 3): computes the local file's SHA-256 in 1 MiB steps, checking Cancel on every step.
+    static func localSHA256(of localURL: URL, meter: TransferMeter? = nil) async throws -> String {
+        try await NXDiagnostics.detached {
+            let fd = Darwin.open(localURL.path, O_RDONLY)
+            guard fd >= 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            defer { Darwin.close(fd) }
+            var hasher = SHA256()
+            var buf = [UInt8](repeating: 0, count: 1024 * 1024)
+            while true {
+                if meter?.isCancelled == true || Task.isCancelled {
+                    throw CancellationError()
+                }
+                let n = buf.withUnsafeMutableBytes { raw -> Int in
+                    guard let base = raw.baseAddress else { return 0 }
+                    return Darwin.read(fd, base, raw.count)
+                }
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                if n == 0 { break }
+                buf.withUnsafeBytes { raw in
+                    hasher.update(bufferPointer: UnsafeRawBufferPointer(start: raw.baseAddress, count: n))
+                }
+            }
+            return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        }.value
+    }
+
+    /// Build 83 (section 3, rules 2, 3, 6, 7): asks the Companion for the source file's SHA-256 with `copyStamp`
+    /// (`refreshRoot: false`) and `X-NX-Revision`. Retries once over the working route on no-answer; returns nil
+    /// if no answer arrives so a complete copy is kept with `verified: false`.
+    private func remoteSHA256ForVerify(atPath path: String, copyStamp: String?,
+                                       expectedRevision: String?,
+                                       meter: TransferMeter?) async throws -> (sha256: String, revisionChecked: Bool)? {
+        guard capabilities.isCompanion, capabilities.supportsSHA256 else { return nil }
+        let url = companionAPIURL("stat", queryItems: [
+            URLQueryItem(name: "path", value: companionPath(path)),
+            URLQueryItem(name: "sha256", value: "1"),
+        ])
+
+        func askOnce() async throws -> (sha256: String, revisionChecked: Bool)? {
+            try meter?.check()
+            try Task.checkCancellation()
+            var req = makeRequest(url: url, method: "GET", timeout: 600, rootStamp: copyStamp)
+            if let expectedRevision { req.setValue(expectedRevision, forHTTPHeaderField: "X-NX-Revision") }
+            let (data, http) = try await sendData(req, refreshRoot: false, meter: meter)
+            if http.statusCode == 412 {
+                throw SourceChangedDuringDownload()
+            }
+            if http.statusCode == 409, Self.refusal(of: http) == "root-changed" {
+                throw ExplorerError("Shared folder changed. Reconnect to the PC.", status: 409)
+            }
+            if http.statusCode == 200 {
+                let decoded = try JSONDecoder().decode(CompanionStatJSON.self, from: data)
+                let gotRev = http.value(forHTTPHeaderField: "X-NX-Revision")?.trimmingCharacters(in: .whitespaces)
+                    ?? decoded.revision?.trimmingCharacters(in: .whitespaces)
+                if let expectedRevision, let gotRev, !gotRev.isEmpty,
+                   gotRev.caseInsensitiveCompare(expectedRevision) != .orderedSame {
+                    throw SourceChangedDuringDownload()
+                }
+                guard let sha = decoded.sha256?.trimmingCharacters(in: .whitespaces), Self.isRevision(sha) else {
+                    return nil
+                }
+                return (sha256: sha, revisionChecked: gotRev != nil && !gotRev!.isEmpty)
+            }
+            // Retryable server error vs non-retryable missing endpoint/file.
+            if (500...599).contains(http.statusCode) {
+                throw ExplorerError("Companion returned HTTP \(http.statusCode).", status: http.statusCode)
+            }
+            return nil
+        }
+
+        for attempt in 1...2 {
+            do {
+                return try await askOnce()
+            } catch is SourceChangedDuringDownload {
+                throw ExplorerError("The source changed during download.")
+            } catch {
+                if meter?.isCancelled == true || Task.isCancelled || error is CancellationError {
+                    throw CancellationError()
+                }
+                if let exp = error as? ExplorerError, exp.status == 409 {
+                    throw exp
+                }
+                if attempt == 1 {
+                    if Self.mayResume(error) {
+                        _ = try? await settleRoute(meter: meter, expectedStamp: copyStamp)
+                    }
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    continue
+                }
+                return nil
+            }
+        }
+        return nil
     }
 
     private func downloadStreaming(atPath path: String, to localURL: URL,
                                    meter: TransferMeter?,
-                                   trace: (@Sendable (String) -> Void)?) async throws {
+                                   verify: Bool,
+                                   trace: (@Sendable (String) -> Void)?) async throws -> Bool {
         // Build 75 review (FIX-07): a file under 4 MiB whose cable came out mid-way is asked for again on
         // Wi-Fi to the same PC, from the start, instead of failing. A GET is safe to send again.
         try await againOnNewRoute(meter: meter) {
-            try await self.downloadStreamingOnce(atPath: path, to: localURL, meter: meter, trace: trace)
+            try await self.downloadStreamingOnce(atPath: path, to: localURL, meter: meter, verify: verify, trace: trace)
         }
     }
 
     private func downloadStreamingOnce(atPath path: String, to localURL: URL,
                                        meter: TransferMeter?,
-                                       trace: (@Sendable (String) -> Void)?) async throws {
+                                       verify: Bool,
+                                       trace: (@Sendable (String) -> Void)?) async throws -> Bool {
         let started = ProcessInfo.processInfo.systemUptime
         let url = itemURL(forPath: path)
-        let req = makeRequest(url: url, method: "GET", timeout: 120)
+        let shouldVerify = verify && capabilities.isCompanion && capabilities.supportsSHA256
+        var req = makeRequest(url: url, method: "GET", timeout: 120)
+        if shouldVerify && capabilities.supportsInlineSHA256 {
+            req.setValue("1", forHTTPHeaderField: "X-NX-Want-SHA256")
+        }
+        var copyStamp = req.value(forHTTPHeaderField: "X-NX-Root")
         let taskHolder = TaskBox<URLSessionDataTask>()
         let stateHolder = TaskBox<StreamingDownloadState>()
+        var finalState: StreamingDownloadState?
         let outcome: (HTTPURLResponse, Int64)
         do {
-            outcome = try await streamDownload(req, to: localURL, meter: meter, task: taskHolder, state: stateHolder)
+            outcome = try await streamDownload(req, to: localURL, meter: meter, hashBytes: shouldVerify,
+                                               task: taskHolder, state: stateHolder)
+            finalState = stateHolder.get()
         } catch {
             // What this attempt counted comes off the bar, so a second attempt doesn't count it twice.
             let written = stateHolder.get()?.written ?? 0
@@ -2586,10 +2732,13 @@ final class WebDAVSession: @unchecked Sendable {
                let fresh = await refreshRootStamp(after: stale) {
                 var retry = req
                 retry.setValue(fresh, forHTTPHeaderField: "X-NX-Root")
+                copyStamp = fresh
                 let retryTask = TaskBox<URLSessionDataTask>()
                 let retryState = TaskBox<StreamingDownloadState>()
                 do {
-                    outcome = try await streamDownload(retry, to: localURL, meter: meter, task: retryTask, state: retryState)
+                    outcome = try await streamDownload(retry, to: localURL, meter: meter, hashBytes: shouldVerify,
+                                                       task: retryTask, state: retryState)
+                    finalState = retryState.get()
                 } catch {
                     if let retryWritten = retryState.get()?.written, retryWritten > 0 {
                         meter?.add(-retryWritten, transferred: false)
@@ -2603,12 +2752,55 @@ final class WebDAVSession: @unchecked Sendable {
         let (response, bytesWritten) = outcome
         let elapsed = max(ProcessInfo.processInfo.systemUptime - started, 0.0001)
         if response.expectedContentLength >= 0 && bytesWritten != response.expectedContentLength {
+            try? Files.fm.removeItem(at: localURL)
             throw ExplorerError("Incomplete download. The source has been kept.")
         }
+
+        var verified = false
+        if shouldVerify {
+            let localHex: String
+            if let computed = finalState?.computedSHA256 {
+                localHex = computed
+            } else {
+                localHex = try await Self.localSHA256(of: localURL, meter: meter)
+            }
+            if let inlineHex = response.value(forHTTPHeaderField: "X-NX-SHA256")?.trimmingCharacters(in: .whitespaces),
+               Self.isRevision(inlineHex) {
+                guard localHex.caseInsensitiveCompare(inlineHex) == .orderedSame else {
+                    try? Files.fm.removeItem(at: localURL)
+                    throw DownloadChecksumMismatch(name: (path as NSString).lastPathComponent)
+                }
+                verified = true
+            } else {
+                // Older Companion with `sha256` but without inline `download-sha256`, or unknown-size file >= 4 MiB.
+                meter?.setVerifying(true)
+                defer { meter?.setVerifying(false) }
+                let rev = response.value(forHTTPHeaderField: "X-NX-Revision")?.trimmingCharacters(in: .whitespaces)
+                do {
+                    if let remote = try await remoteSHA256ForVerify(atPath: path, copyStamp: copyStamp,
+                                                                    expectedRevision: rev, meter: meter) {
+                        if !remote.revisionChecked, let rev {
+                            guard try await revision(at: path, refreshRoot: false, rootStamp: copyStamp) == rev else {
+                                throw ExplorerError("The source changed during download.")
+                            }
+                        }
+                        guard localHex.caseInsensitiveCompare(remote.sha256) == .orderedSame else {
+                            throw DownloadChecksumMismatch(name: (path as NSString).lastPathComponent)
+                        }
+                        verified = true
+                    }
+                } catch {
+                    try? Files.fm.removeItem(at: localURL)
+                    throw error
+                }
+            }
+        }
         trace?(String(format: "engine=webdav-standard (1 stream), bytes=%lld, total=%.3fs", bytesWritten, elapsed))
+        return verified
     }
 
     private func streamDownload(_ req: URLRequest, to localURL: URL, meter: TransferMeter?,
+                                hashBytes: Bool = false,
                                 task taskHolder: TaskBox<URLSessionDataTask>,
                                 state stateHolder: TaskBox<StreamingDownloadState>) async throws -> (HTTPURLResponse, Int64) {
         try await withTaskCancellationHandler {
@@ -2618,7 +2810,7 @@ final class WebDAVSession: @unchecked Sendable {
                     let (wire, wireDelegate, routed) = routedLocked(req)
                     let task = wire.dataTask(with: routed)
                     taskHolder.set(task)
-                    let state = StreamingDownloadState(localURL: localURL, meter: meter) { result in
+                    let state = StreamingDownloadState(localURL: localURL, meter: meter, hashBytes: hashBytes) { result in
                         continuation.resume(with: result)
                     }
                     stateHolder.set(state)
@@ -2641,7 +2833,8 @@ final class WebDAVSession: @unchecked Sendable {
 
     private func downloadParallel(atPath path: String, to localURL: URL, totalSize: Int64,
                                   meter: TransferMeter?,
-                                  trace: (@Sendable (String) -> Void)?) async throws {
+                                  verify: Bool,
+                                  trace: (@Sendable (String) -> Void)?) async throws -> Bool {
         let started = ProcessInfo.processInfo.systemUptime
         let startKey = speedKey()
         // Build 75 review (FIX-07): the first HEAD also waits for Wi-Fi when the cable came out between files.
@@ -2676,6 +2869,13 @@ final class WebDAVSession: @unchecked Sendable {
         // the rest is asked for, once the PC shows the file is still the same version.
         let written = RangeLedger()
         var resumes = 0
+        var fdOpen = true
+        func closeFDOnce() {
+            if fdOpen {
+                Darwin.close(fd)
+                fdOpen = false
+            }
+        }
 
         do {
             while true {
@@ -2719,8 +2919,11 @@ final class WebDAVSession: @unchecked Sendable {
                                             }
                                             let fits = self.piecesFitWiFi
                                             let sent = ProcessInfo.processInfo.systemUptime
-                                            let (chunkData, http) = try await self.sendData(req, refreshRoot: false)
+                                            let (chunkData, http) = try await self.sendData(req, refreshRoot: false, meter: meter)
                                             let took = ProcessInfo.processInfo.systemUptime - sent
+                                            if http.statusCode == 412 {
+                                                throw ExplorerError("The source changed during download.", status: 412)
+                                            }
                                             if (200...206).contains(http.statusCode) {
                                                 guard http.statusCode == 206,
                                                       http.value(forHTTPHeaderField: "Content-Range") == "bytes \(start)-\(end)/\(totalSize)",
@@ -2770,15 +2973,50 @@ final class WebDAVSession: @unchecked Sendable {
                     }
                 }
             }
-            if let version {
-                guard try await revision(at: path, refreshRoot: false, rootStamp: copyStamp) == version else {
-                    throw ExplorerError("The source changed during download.")
-                }
-            }
             try Self.verifyDownloadComplete(written: written, size: totalSize)
             guard Darwin.fsync(fd) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-            Darwin.close(fd)
+            closeFDOnce()
             let elapsed = max(ProcessInfo.processInfo.systemUptime - started, 0.0001)
+
+            var verified = false
+            if verify && capabilities.isCompanion && capabilities.supportsSHA256 {
+                // Build 83 (section 3, rule 2): PC and iPhone calculate SHA-256 at the same time.
+                meter?.setVerifying(true)
+                defer { meter?.setVerifying(false) }
+                do {
+                    async let localHash = Self.localSHA256(of: localURL, meter: meter)
+                    async let remoteHash = self.remoteSHA256ForVerify(atPath: path, copyStamp: copyStamp,
+                                                                      expectedRevision: version, meter: meter)
+                    let localHex = try await localHash
+                    let remote = try await remoteHash
+                    if let remote {
+                        if !remote.revisionChecked, let version {
+                            guard try await revision(at: path, refreshRoot: false, rootStamp: copyStamp) == version else {
+                                throw ExplorerError("The source changed during download.")
+                            }
+                        }
+                        guard localHex.caseInsensitiveCompare(remote.sha256) == .orderedSame else {
+                            throw DownloadChecksumMismatch(name: (path as NSString).lastPathComponent)
+                        }
+                        verified = true
+                    }
+                } catch {
+                    try? Files.fm.removeItem(at: localURL)
+                    if meter?.isCancelled == true { throw CancellationError() }
+                    throw error
+                }
+            } else if let version {
+                do {
+                    guard try await revision(at: path, refreshRoot: false, rootStamp: copyStamp) == version else {
+                        throw ExplorerError("The source changed during download.")
+                    }
+                } catch {
+                    try? Files.fm.removeItem(at: localURL)
+                    if meter?.isCancelled == true { throw CancellationError() }
+                    throw error
+                }
+            }
+
             plan.finished(bytes: totalSize, seconds: elapsed, trouble: resumes > 0)
             // Build 80 (R1-08): the next copy to this PC over this route starts with this one's speed.
             NXPieceTimeout.keep(meter, startKey: startKey, endKey: self.speedKey())
@@ -2786,8 +3024,9 @@ final class WebDAVSession: @unchecked Sendable {
                 format: "engine=webdav-companion (%d streams, %d chunks), chunk=%d, bytes=%lld, total=%.3fs",
                 min(streamCount, written.count), written.count, sizes.last, totalSize, elapsed
             ))
+            return verified
         } catch {
-            Darwin.close(fd)
+            closeFDOnce()
             try? Files.fm.removeItem(at: localURL)
             if meter?.isCancelled == true { throw CancellationError() }
             throw error

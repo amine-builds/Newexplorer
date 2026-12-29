@@ -233,6 +233,20 @@ struct TransferUncertain: LocalizedError {
 enum Transfer {
     @TaskLocal private static var original: [String:String]?
     @TaskLocal private static var revision: String?
+    /// Build 83 (section 3, rule 5): tracks whether every Companion file fetched during this Transfer.run
+    /// passed SHA-256 verification before `removeSource` may delete the original on a move.
+    private final class DownloadVerificationState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var verifiedCount = 0
+        private var unverifiedCount = 0
+        func record(verified: Bool) {
+            lock.withLock {
+                if verified { verifiedCount += 1 } else { unverifiedCount += 1 }
+            }
+        }
+        var allVerified: Bool { lock.withLock { verifiedCount > 0 && unverifiedCount == 0 } }
+    }
+    @TaskLocal private static var downloadChecks: DownloadVerificationState?
 
     private static func track(_ location: Location, source: Bool) {
         let log = NXDiagnostics.shared
@@ -288,7 +302,9 @@ enum Transfer {
         }
         return try await $original.withValue(snapshot) {
             try await $revision.withValue(version) {
-                try await perform(entry, from: origin, to: destination, move: move, hooks: hooks)
+                try await $downloadChecks.withValue(DownloadVerificationState()) {
+                    try await perform(entry, from: origin, to: destination, move: move, hooks: hooks)
+                }
             }
         }
     }
@@ -451,7 +467,7 @@ enum Transfer {
         let staging = try origin.isArchive ? CopyCleanup.shared.archiveStage(in: folder) : Files.staging(in: folder)
         defer { CopyCleanup.shared.discard(staging) }
         if case let .archive(ref, _) = origin { try? CopyCleanup.shared.begin(staging, source: ref.url) }
-        let produced = try await produce(entry, from: origin, into: staging, as: finalName, meter: meter)
+        let produced = try await produce(entry, from: origin, into: staging, as: finalName, meter: meter, verify: true)
         try await NXDiagnostics.detached {
             if origin.isArchive { try meter.check() }
             try Files.publish(produced, into: folder, as: finalName, replacing: replacing, expected: expected)
@@ -528,7 +544,7 @@ enum Transfer {
             if entry.inCloud { try await download(source, keep: origin) }
             local = source
         } else if shouldConvertHEIC {
-            let exported = try await produce(entry, from: origin, into: temporary, as: rawName, meter: hooks.meter.cancellationOnly())
+            let exported = try await produce(entry, from: origin, into: temporary, as: rawName, meter: hooks.meter.cancellationOnly(), verify: true)
             let jpegURL = temporary.appendingPathComponent(name)
             try await NXDiagnostics.detached(priority: .userInitiated) {
                 try PhotosAccess.convertHEICToJPEG(exported, to: jpegURL)
@@ -536,7 +552,7 @@ enum Transfer {
             try? Files.fm.removeItem(at: exported)
             local = jpegURL
         } else {
-            local = try await produce(entry, from: origin, into: temporary, as: name, meter: hooks.meter.cancellationOnly())
+            local = try await produce(entry, from: origin, into: temporary, as: name, meter: hooks.meter.cancellationOnly(), verify: true)
         }
         // Open a dedicated SMB transfer connection when available so browsing the share stays responsive during bulk uploads.
         let (txBackend, ownedSession) = (try? await server.backend.openTransferSession()) ?? (server.backend, false)
@@ -638,7 +654,7 @@ enum Transfer {
             if entry.inCloud { try await download(source, keep: origin) }
             local = source
         } else {
-            local = try await produce(entry, from: origin, into: temporary, as: name, meter: hooks.meter.cancellationOnly())
+            local = try await produce(entry, from: origin, into: temporary, as: name, meter: hooks.meter.cancellationOnly(), verify: true)
         }
         try await withExtendedLifetimeAsync(origin) {
             try await uploadSFTP(local, session: session, path: finalPath, replacing: replacing, meter: hooks.meter)
@@ -862,7 +878,7 @@ enum Transfer {
             if entry.inCloud { try await download(source, keep: origin) }
             local = source
         } else {
-            local = try await produce(entry, from: origin, into: temporary, as: name, meter: hooks.meter.cancellationOnly())
+            local = try await produce(entry, from: origin, into: temporary, as: name, meter: hooks.meter.cancellationOnly(), verify: true)
         }
         // A folder upload writes as it goes, so it is never repeated. A file upload to the Companion is staged
         // and published only whole, so a file the PC refused because its name was taken can be tried again.
@@ -1000,7 +1016,7 @@ enum Transfer {
         // Photos imports from the app's own temporary folder; on the same volume that copy is a clone.
         let temporary = try origin.copyWorkspace()
         defer { CopyCleanup.shared.discard(temporary) }
-        let local = try await produce(entry, from: origin, into: temporary, as: try await finalName(entry, from: origin), meter: hooks.meter)
+        let local = try await produce(entry, from: origin, into: temporary, as: try await finalName(entry, from: origin), meter: hooks.meter, verify: true)
         try await PhotosAccess.importFile(local, into: folder)
         if move { try await removeSource(entry, origin, meter: hooks.meter) }
     }
@@ -1020,7 +1036,7 @@ enum Transfer {
     }
 
     // Writes the item into a local folder under the given name.
-    private static func produce(_ entry: Entry, from origin: Location, into folder: URL, as name: String, meter: TransferMeter) async throws -> URL {
+    private static func produce(_ entry: Entry, from origin: Location, into folder: URL, as name: String, meter: TransferMeter, verify: Bool = false) async throws -> URL {
         let output = folder.appendingPathComponent(try safeName(name))
         switch origin {
         case .folder, .selectedFiles, .place:
@@ -1043,7 +1059,7 @@ enum Transfer {
             try await downloadSFTP(entry, session: session, from: path, to: output, meter: meter)
             return output
         case let .webdav(session, path):
-            try await downloadWebDAV(entry, session: session, from: path, to: output, meter: meter)
+            try await downloadWebDAV(entry, session: session, from: path, to: output, meter: meter, verify: verify)
             return output
         case .photos:
             guard !entry.isFolder else { throw ExplorerError("Open the Photos folder and select the items to copy.") }
@@ -1086,6 +1102,10 @@ enum Transfer {
             try verify(try await session.entries(path))
             try await session.removeRecursive(atPath: session.child(path, try safeName(entry.name)), isFolder: entry.isFolder)
         case let .webdav(session, path):
+            if session.capabilities.isCompanion && session.capabilities.supportsSHA256 && !(downloadChecks?.allVerified ?? false) {
+                NXDiagnostics.shared.event("source_kept")
+                throw ExplorerError("Copied, but could not verify every source item. The original was kept. Verify both locations.")
+            }
             try verify(try await session.entries(path))
             try await session.remove(atPath: session.child(path, try safeName(entry.name)), revision: revision)
         default:
@@ -1280,23 +1300,29 @@ enum Transfer {
             defer { CopyCleanup.shared.discard(temporary) }
             let leaf = (file.relative as NSString).lastPathComponent
             let local = temporary.appendingPathComponent(leaf)
-            try await session.downloadFile(atPath: file.source, to: local, knownSize: file.bytes, meter: meter.cancellationOnly())
+            try await session.downloadFile(atPath: file.source, to: local, knownSize: file.bytes, meter: meter.cancellationOnly(), verify: true)
             try await session.uploadFile(at: local, toPath: dstFile, replacing: false, meter: meter)
         }
     }
 
-    static func downloadWebDAV(_ entry: Entry, session: WebDAVSession, from parent: String, to output: URL, meter: TransferMeter) async throws {
+    static func downloadWebDAV(_ entry: Entry, session: WebDAVSession, from parent: String, to output: URL,
+                               meter: TransferMeter, verify: Bool = false) async throws {
         try meter.check()
         let remotePath = session.child(parent, try safeName(entry.name))
         if entry.isFolder {
             try Files.fm.createDirectory(at: output, withIntermediateDirectories: false)
             for child in try await session.entries(remotePath) {
                 try await downloadWebDAV(child, session: session, from: remotePath,
-                                         to: output.appendingPathComponent(try safeName(child.name)), meter: meter)
+                                         to: output.appendingPathComponent(try safeName(child.name)),
+                                         meter: meter, verify: verify)
             }
         } else {
             guard !Files.fm.fileExists(atPath: output.path) else { throw ExplorerError("Two filenames would collide locally.") }
-            try await session.downloadFile(atPath: remotePath, to: output, knownSize: entry.bytes, meter: meter)
+            let verified = try await session.downloadFile(atPath: remotePath, to: output, knownSize: entry.bytes,
+                                                          meter: meter, verify: verify)
+            if verify && session.capabilities.isCompanion {
+                downloadChecks?.record(verified: verified)
+            }
         }
     }
 

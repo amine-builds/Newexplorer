@@ -1,3 +1,4 @@
+import CryptoKit
 import Network
 import XCTest
 @testable import Newexplorer
@@ -1427,5 +1428,491 @@ final class Build83ServerCopyTests: XCTestCase {
                                             hooks: TransferHooks(meter: cancelMeter))
         XCTAssertTrue(copied, "if the file already got its name on the PC, the app must report it as copied")
         XCTAssertEqual(doneServer.fileData(at: "/dst/race.txt"), payload)
+    }
+}
+
+
+/// Build 83 (section 3): made-up Companion on 127.0.0.1 for testing SHA-256 download verification.
+private final class FakeVerifyCompanion: @unchecked Sendable {
+    private let listener: NWListener
+    private let lock = NSLock()
+    private let stamp = "STAMP-VER-1"
+    private let peerID = String(repeating: "F3", count: 32)
+    private let rootID = String(repeating: "F4", count: 32)
+    private let rev = String(repeating: "55", count: 32)
+    private let offerSHA256: Bool
+    private let offerInlineSHA256: Bool
+
+    var corruptByteAtOffset: Int? = nil
+    var changeSourceOnStat = false
+    var failStatWithNoAnswer = false
+    var delayStatSeconds: TimeInterval = 0
+
+    private var folders: Set<String> = ["/"]
+    private var files: [String: Data] = [:]
+    private var statCount = 0
+    private var inlineWantCount = 0
+    private var deleteCount = 0
+    private var lastStatRoot: String?
+    private var lastStatRev: String?
+
+    init(offerSHA256: Bool = true, offerInlineSHA256: Bool = true) throws {
+        self.offerSHA256 = offerSHA256
+        self.offerInlineSHA256 = offerInlineSHA256
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: params)
+    }
+
+    func addFile(_ path: String, data: Data) {
+        let norm = WebDAVSession.normalizePath(path)
+        lock.withLock {
+            files[norm] = data
+            var cur = (norm as NSString).deletingLastPathComponent
+            while !cur.isEmpty && cur != "/" {
+                folders.insert(cur)
+                cur = (cur as NSString).deletingLastPathComponent
+            }
+            folders.insert("/")
+        }
+    }
+
+    var statRequests: Int { lock.withLock { statCount } }
+    var inlineHeaderSeen: Int { lock.withLock { inlineWantCount } }
+    var deleteRequests: Int { lock.withLock { deleteCount } }
+    var capturedStatRoot: String? { lock.withLock { lastStatRoot } }
+    var capturedStatRevision: String? { lock.withLock { lastStatRev } }
+    func hasFile(_ path: String) -> Bool { lock.withLock { files[WebDAVSession.normalizePath(path)] != nil } }
+
+    func start() throws -> UInt16 {
+        let ready = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+        listener.newConnectionHandler = { [weak self] conn in
+            conn.start(queue: .global())
+            self?.readRequest(conn, buffer: Data())
+        }
+        listener.start(queue: .global())
+        guard ready.wait(timeout: .now() + 5) == .success, let port = listener.port?.rawValue else {
+            throw ExplorerError("FakeVerifyCompanion listener did not start")
+        }
+        return port
+    }
+
+    func stop() { listener.cancel() }
+
+    private static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func readRequest(_ conn: NWConnection, buffer: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, complete, error in
+            guard let self else { return }
+            var all = buffer
+            if let data { all.append(data) }
+            guard let end = all.range(of: Data("\r\n\r\n".utf8)) else {
+                if complete || error != nil { conn.cancel() } else { self.readRequest(conn, buffer: all) }
+                return
+            }
+            let head = String(decoding: all[..<end.lowerBound], as: UTF8.self)
+            let lines = head.components(separatedBy: "\r\n")
+            let parts = lines.first?.split(separator: " ").map(String.init) ?? []
+            let method = parts.first ?? ""
+            let target = parts.count > 1 ? parts[1] : "/"
+            var headers: [String: String] = [:]
+            for line in lines.dropFirst() {
+                if let sep = line.firstIndex(of: ":") {
+                    let k = line[..<sep].trimmingCharacters(in: .whitespaces).lowercased()
+                    let v = line[line.index(after: sep)...].trimmingCharacters(in: .whitespaces)
+                    headers[k] = v
+                }
+            }
+            self.handle(conn, method: method, target: target, headers: headers)
+        }
+    }
+
+    private func send(_ conn: NWConnection, status: String, headers: [String] = [], body: Data = Data()) {
+        let hasLen = headers.contains { $0.lowercased().hasPrefix("content-length:") }
+        var lines = ["HTTP/1.1 \(status)"] + headers
+        if !hasLen { lines.append("Content-Length: \(body.count)") }
+        lines.append("Connection: close")
+        var raw = Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
+        raw.append(body)
+        conn.send(content: raw, isComplete: true, completion: .contentProcessed { _ in
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, _, _ in conn.cancel() }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 1) { conn.cancel() }
+        })
+    }
+
+    private func featuresList() -> [String] {
+        var f = ["fast-list", "range-download", "chunked-upload", "upload-v2", "resumable-switch"]
+        if offerSHA256 { f.append("sha256") }
+        if offerInlineSHA256 { f.append("download-sha256") }
+        return f
+    }
+
+    private func handle(_ conn: NWConnection, method: String, target: String, headers: [String: String]) {
+        let comps = URLComponents(string: "http://127.0.0.1" + target)
+        let path = WebDAVSession.normalizePath(comps?.path ?? target)
+
+        if method == "OPTIONS" {
+            let feats = featuresList().joined(separator: ",")
+            send(conn, status: "200 OK", headers: [
+                "DAV: 1, 2",
+                "X-NewExplorer-Companion: 1",
+                "X-NewExplorer-Version: 2.0.83",
+                "X-NewExplorer-Capabilities: \(feats)",
+                "X-NX-Root: \(stamp)",
+                "X-NX-Peer-Id: \(peerID)",
+                "X-NX-Root-Id: \(rootID)",
+            ])
+            return
+        }
+
+        if method == "GET" && path == "/_nx/v1/caps" {
+            let feats = featuresList().map { "\"\($0)\"" }.joined(separator: ",")
+            let json = "{\"protocol\":1,\"version\":\"2.0.83\",\"hostname\":\"FakePC\",\"root_name\":\"Shared\",\"peer_id\":\"\(peerID)\",\"root_id\":\"\(rootID)\",\"max_streams\":4,\"chunk_size\":1048576,\"features\":[\(feats)]}"
+            send(conn, status: "200 OK", headers: ["Content-Type: application/json"], body: Data(json.utf8))
+            return
+        }
+
+        if method == "GET" && path == "/_nx/v1/list" {
+            let qPath = WebDAVSession.normalizePath(comps?.queryItems?.first(where: { $0.name == "path" })?.value ?? "/")
+            let rows: [[String: Any]] = lock.withLock {
+                var out: [[String: Any]] = []
+                let prefix = qPath == "/" ? "/" : qPath + "/"
+                for folder in folders.sorted() where folder != qPath && folder.hasPrefix(prefix) {
+                    let rest = String(folder.dropFirst(prefix.count))
+                    if !rest.isEmpty && !rest.contains("/") {
+                        out.append(["name": rest, "is_dir": true, "size": 0, "mtime": 1_700_000_000])
+                    }
+                }
+                for file in files.keys.sorted() where file.hasPrefix(prefix) {
+                    let rest = String(file.dropFirst(prefix.count))
+                    if !rest.isEmpty && !rest.contains("/") {
+                        out.append(["name": rest, "is_dir": false, "size": files[file]?.count ?? 0, "mtime": 1_700_000_000])
+                    }
+                }
+                return out
+            }
+            let payload = (try? JSONSerialization.data(withJSONObject: ["entries": rows])) ?? Data("{\"entries\":[]}".utf8)
+            send(conn, status: "200 OK", headers: ["Content-Type: application/json"], body: payload)
+            return
+        }
+
+        if method == "GET" && path == "/_nx/v1/stat" {
+            let qPath = WebDAVSession.normalizePath(comps?.queryItems?.first(where: { $0.name == "path" })?.value ?? "/")
+            let cfg: (data: Data?, changed: Bool, noAnswer: Bool, delay: TimeInterval) = lock.withLock {
+                statCount += 1
+                lastStatRoot = headers["x-nx-root"]
+                lastStatRev = headers["x-nx-revision"]
+                return (files[qPath], changeSourceOnStat, failStatWithNoAnswer, delayStatSeconds)
+            }
+            if cfg.noAnswer {
+                conn.forceCancel()
+                return
+            }
+            let respond = { [self] in
+                if cfg.changed {
+                    self.send(conn, status: "412 Precondition Failed", body: Data("The source changed during download.".utf8))
+                    return
+                }
+                guard let data = cfg.data else {
+                    self.send(conn, status: "404 Not Found")
+                    return
+                }
+                let sha = Self.sha256Hex(data)
+                let name = (qPath as NSString).lastPathComponent
+                let json = "{\"name\":\"\(name)\",\"path\":\"\(qPath)\",\"is_dir\":false,\"size\":\(data.count),\"mtime\":1700000000,\"sha256\":\"\(sha)\",\"revision\":\"\(self.rev)\"}"
+                self.send(conn, status: "200 OK", headers: [
+                    "Content-Type: application/json",
+                    "X-NX-Revision: \(self.rev)",
+                ], body: Data(json.utf8))
+            }
+            if cfg.delay > 0 {
+                DispatchQueue.global().asyncAfter(deadline: .now() + cfg.delay) { respond() }
+            } else {
+                respond()
+            }
+            return
+        }
+
+        if method == "HEAD" {
+            let data: Data? = lock.withLock { files[path] }
+            if let data {
+                send(conn, status: "200 OK", headers: [
+                    "Content-Length: \(data.count)",
+                    "X-NX-Revision: \(rev)",
+                ])
+            } else {
+                send(conn, status: "404 Not Found")
+            }
+            return
+        }
+
+        if method == "GET" {
+            let wantInline = headers["x-nx-want-sha256"] == "1"
+            let (rawData, corruptAt): (Data?, Int?) = lock.withLock {
+                if wantInline { inlineWantCount += 1 }
+                return (files[path], corruptByteAtOffset)
+            }
+            guard let rawData else {
+                send(conn, status: "404 Not Found")
+                return
+            }
+            var transmitted = rawData
+            if let off = corruptAt, off >= 0 && off < transmitted.count {
+                transmitted[off] ^= 0xFF
+            }
+            if let rangeHdr = headers["range"], rangeHdr.hasPrefix("bytes=") {
+                let parts = rangeHdr.dropFirst("bytes=".count).split(separator: "-")
+                let start = Int(parts.first ?? "0") ?? 0
+                let end = min((parts.count > 1 ? Int(parts[1]) : nil) ?? (transmitted.count - 1), transmitted.count - 1)
+                let slice = Data(transmitted[start...end])
+                send(conn, status: "206 Partial Content", headers: [
+                    "Content-Range: bytes \(start)-\(end)/\(transmitted.count)",
+                    "X-NX-Revision: \(rev)",
+                ], body: slice)
+                return
+            }
+            var outHdrs = ["X-NX-Revision: \(rev)"]
+            if wantInline && offerInlineSHA256 && rawData.count < 4 * 1024 * 1024 {
+                // Report the SHA-256 of the uncorrupted original so a corrupted wire byte fails verification.
+                outHdrs.append("X-NX-SHA256: \(Self.sha256Hex(rawData))")
+            }
+            send(conn, status: "200 OK", headers: outHdrs, body: transmitted)
+            return
+        }
+
+        if method == "DELETE" {
+            lock.withLock {
+                deleteCount += 1
+                _ = files.removeValue(forKey: path)
+            }
+            send(conn, status: "204 No Content")
+            return
+        }
+
+        send(conn, status: "405 Method Not Allowed")
+    }
+}
+
+/// Build 83, part 3 (section 3): SHA-256 verification for copies/moves from Companion to iPhone.
+final class Build83DownloadVerifyTests: XCTestCase {
+    private func makeTempDir(_ tag: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("nx-b83-s3-\(tag)-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    func testDownloadVerifyCatchesChangedByteInMiddleForSmallAndLargeFiles() async throws {
+        // 1. Small file (< 4 MiB) with inline X-NX-SHA256 and 1 corrupted byte in the middle.
+        let smallData = Data((0..<128_000).map { UInt8($0 & 0xFF) })
+        let smallServer = try FakeVerifyCompanion(offerSHA256: true, offerInlineSHA256: true)
+        smallServer.addFile("/small.bin", data: smallData)
+        smallServer.corruptByteAtOffset = 64_000
+        defer { smallServer.stop() }
+        let smallSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try smallServer.start())", auth: .none)
+        defer { smallSession.disconnect() }
+
+        let dst1 = try makeTempDir("small-bad")
+        defer { try? FileManager.default.removeItem(at: dst1) }
+        let entry1 = Entry(id: "small.bin", name: "small.bin", isFolder: false, bytes: Int64(smallData.count), date: Date(timeIntervalSince1970: 1_700_000_000))
+        do {
+            _ = try await Transfer.run(entry1, from: .webdav(smallSession, "/"), to: .local(dst1), move: false, hooks: TransferHooks())
+            XCTFail("Expected DownloadChecksumMismatch for corrupted small file")
+        } catch let err as DownloadChecksumMismatch {
+            XCTAssertEqual(err.localizedDescription, "The copy of “small.bin” isn’t the same as the original. Nothing was changed.")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dst1.appendingPathComponent("small.bin").path), "bad copy must never get its name")
+        XCTAssertTrue(smallServer.hasFile("/small.bin"))
+
+        // 2. Large file (>= 4 MiB) with parallel download + concurrent stat?sha256=1 and 1 corrupted byte in middle.
+        let largeData = Data(repeating: 0x3C, count: 4 * 1024 * 1024 + 65_536)
+        let largeServer = try FakeVerifyCompanion(offerSHA256: true, offerInlineSHA256: true)
+        largeServer.addFile("/large.bin", data: largeData)
+        largeServer.corruptByteAtOffset = 2 * 1024 * 1024
+        defer { largeServer.stop() }
+        let largeSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try largeServer.start())", auth: .none)
+        defer { largeSession.disconnect() }
+
+        let dst2 = try makeTempDir("large-bad")
+        defer { try? FileManager.default.removeItem(at: dst2) }
+        let entry2 = Entry(id: "large.bin", name: "large.bin", isFolder: false, bytes: Int64(largeData.count), date: Date(timeIntervalSince1970: 1_700_000_000))
+        do {
+            _ = try await Transfer.run(entry2, from: .webdav(largeSession, "/"), to: .local(dst2), move: false, hooks: TransferHooks())
+            XCTFail("Expected DownloadChecksumMismatch for corrupted large file")
+        } catch let err as DownloadChecksumMismatch {
+            XCTAssertEqual(err.localizedDescription, "The copy of “large.bin” isn’t the same as the original. Nothing was changed.")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dst2.appendingPathComponent("large.bin").path))
+        XCTAssertEqual(largeServer.statRequests, 1)
+    }
+
+    func testDownloadVerifyReportsSourceChangedInsteadOfDamaged() async throws {
+        let largeData = Data(repeating: 0x44, count: 4 * 1024 * 1024 + 32_768)
+        let server = try FakeVerifyCompanion(offerSHA256: true, offerInlineSHA256: true)
+        server.addFile("/changing.bin", data: largeData)
+        server.changeSourceOnStat = true
+        defer { server.stop() }
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        defer { session.disconnect() }
+
+        let dst = try makeTempDir("src-chg")
+        defer { try? FileManager.default.removeItem(at: dst) }
+        let entry = Entry(id: "changing.bin", name: "changing.bin", isFolder: false, bytes: Int64(largeData.count), date: Date(timeIntervalSince1970: 1_700_000_000))
+        do {
+            _ = try await Transfer.run(entry, from: .webdav(session, "/"), to: .local(dst), move: false, hooks: TransferHooks())
+            XCTFail("Expected source-changed error")
+        } catch {
+            XCTAssertFalse(error is DownloadChecksumMismatch, "changed original must not report damaged")
+            XCTAssertEqual(error.localizedDescription, "The source changed during download.")
+        }
+        XCTAssertEqual(server.capturedStatRoot, "STAMP-VER-1", "stat?sha256=1 must carry copyStamp")
+        XCTAssertEqual(server.capturedStatRevision, String(repeating: "55", count: 32))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dst.appendingPathComponent("changing.bin").path))
+    }
+
+    func testDownloadWithoutSHA256OfferedWorksAsBefore() async throws {
+        let payload = Data("legacy-no-sha".utf8)
+        let server = try FakeVerifyCompanion(offerSHA256: false, offerInlineSHA256: false)
+        server.addFile("/old.txt", data: payload)
+        defer { server.stop() }
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        defer { session.disconnect() }
+
+        let dst = try makeTempDir("no-sha")
+        defer { try? FileManager.default.removeItem(at: dst) }
+        let entry = Entry(id: "old.txt", name: "old.txt", isFolder: false, bytes: Int64(payload.count), date: Date(timeIntervalSince1970: 1_700_000_000))
+        let moved = try await Transfer.run(entry, from: .webdav(session, "/"), to: .local(dst), move: true, hooks: TransferHooks())
+        XCTAssertTrue(moved)
+        XCTAssertEqual(try Data(contentsOf: dst.appendingPathComponent("old.txt")), payload)
+        XCTAssertEqual(server.statRequests, 0)
+        XCTAssertEqual(server.deleteRequests, 1, "PC without sha256 keeps previous move behavior")
+    }
+
+    func testDownloadNoAnswerKeepsCopyWithVerifiedFalseAndMoveKeepsOriginal() async throws {
+        let payload = Data("complete-but-no-stat-answer".utf8)
+        let server = try FakeVerifyCompanion(offerSHA256: true, offerInlineSHA256: false)
+        server.addFile("/doc.txt", data: payload)
+        server.failStatWithNoAnswer = true
+        defer { server.stop() }
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        defer { session.disconnect() }
+
+        // 1. Copy succeeds with complete file, retried stat once, and records verified: false.
+        let dstCopy = try makeTempDir("no-ans-copy")
+        defer { try? FileManager.default.removeItem(at: dstCopy) }
+        let op = NXDiagnostics.newID()
+        NXRunFacts.shared.begin(op, route: "usb", peerBuild: 83)
+        let entry = Entry(id: "doc.txt", name: "doc.txt", isFolder: false, bytes: Int64(payload.count), date: Date(timeIntervalSince1970: 1_700_000_000))
+        let copied = try await NXDiagnostics.$operation.withValue(op) {
+            try await Transfer.run(entry, from: .webdav(session, "/"), to: .local(dstCopy), move: false, hooks: TransferHooks())
+        }
+        let facts = NXRunFacts.shared.finish(op)
+        XCTAssertTrue(copied)
+        XCTAssertEqual(try Data(contentsOf: dstCopy.appendingPathComponent("doc.txt")), payload)
+        XCTAssertEqual(server.statRequests, 2, "must try stat once more on no answer")
+        XCTAssertFalse(facts.verified, "record must say verified: false when stat got no answer")
+
+        // 2. Move keeps original on PC with today's exact removeSource sentence.
+        let dstMove = try makeTempDir("no-ans-move")
+        defer { try? FileManager.default.removeItem(at: dstMove) }
+        do {
+            _ = try await Transfer.run(entry, from: .webdav(session, "/"), to: .local(dstMove), move: true, hooks: TransferHooks())
+            XCTFail("Move without checksum verification must keep original")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "Copied, but could not verify every source item. The original was kept. Verify both locations.")
+        }
+        XCTAssertEqual(server.deleteRequests, 0, "original must not be deleted without equal checksum")
+        XCTAssertTrue(server.hasFile("/doc.txt"))
+    }
+
+    func testMoveWithDifferentChecksumKeepsOriginalAndPublishesNothing() async throws {
+        let payload = Data((0..<40_000).map { UInt8($0 & 0xFF) })
+        let server = try FakeVerifyCompanion(offerSHA256: true, offerInlineSHA256: true)
+        server.addFile("/move.bin", data: payload)
+        server.corruptByteAtOffset = 12_345
+        defer { server.stop() }
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        defer { session.disconnect() }
+
+        let dst = try makeTempDir("move-bad")
+        defer { try? FileManager.default.removeItem(at: dst) }
+        let entry = Entry(id: "move.bin", name: "move.bin", isFolder: false, bytes: Int64(payload.count), date: Date(timeIntervalSince1970: 1_700_000_000))
+        do {
+            _ = try await Transfer.run(entry, from: .webdav(session, "/"), to: .local(dst), move: true, hooks: TransferHooks())
+            XCTFail("Expected DownloadChecksumMismatch on move")
+        } catch let err as DownloadChecksumMismatch {
+            XCTAssertEqual(err.localizedDescription, "The copy of “move.bin” isn’t the same as the original. Nothing was changed.")
+        }
+        XCTAssertEqual(server.deleteRequests, 0)
+        XCTAssertTrue(server.hasFile("/move.bin"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dst.appendingPathComponent("move.bin").path))
+    }
+
+    func testCancelDuringChecksumCalculationStopsPromptly() async throws {
+        let largeData = Data(repeating: 0x7A, count: 4 * 1024 * 1024 + 16_384)
+        let server = try FakeVerifyCompanion(offerSHA256: true, offerInlineSHA256: true)
+        server.addFile("/slowhash.bin", data: largeData)
+        server.delayStatSeconds = 5
+        defer { server.stop() }
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        defer { session.disconnect() }
+
+        let dst = try makeTempDir("cancel-hash")
+        defer { try? FileManager.default.removeItem(at: dst) }
+        let meter = TransferMeter()
+        let watcher = Task {
+            let limit = Date().addingTimeInterval(10)
+            while server.statRequests == 0 && Date() < limit {
+                try? await Task.sleep(nanoseconds: 25_000_000)
+            }
+            meter.cancel()
+        }
+        defer { watcher.cancel() }
+
+        let entry = Entry(id: "slowhash.bin", name: "slowhash.bin", isFolder: false, bytes: Int64(largeData.count), date: Date(timeIntervalSince1970: 1_700_000_000))
+        let start = Date()
+        do {
+            _ = try await Transfer.run(entry, from: .webdav(session, "/"), to: .local(dst), move: false, hooks: TransferHooks(meter: meter))
+            XCTFail("Expected CancellationError while hashing")
+        } catch is CancellationError {
+            // Expected exact error.
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 3.0, "cancel during checksum must stop immediately, not wait 5 s")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dst.appendingPathComponent("slowhash.bin").path))
+    }
+
+    func testFolderOfSmallFilesVerifiesInlineWithoutStatAndPreviewSkipsVerify() async throws {
+        let server = try FakeVerifyCompanion(offerSHA256: true, offerInlineSHA256: true)
+        for i in 0..<5 {
+            server.addFile("/Notes/f\(i).txt", data: Data("note-body-\(i)".utf8))
+        }
+        defer { server.stop() }
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        defer { session.disconnect() }
+
+        let dst = try makeTempDir("small-folder")
+        defer { try? FileManager.default.removeItem(at: dst) }
+        let op = NXDiagnostics.newID()
+        NXRunFacts.shared.begin(op, route: "usb", peerBuild: 83)
+        let folder = Entry(id: "Notes", name: "Notes", isFolder: true, bytes: nil, date: nil)
+        let copied = try await NXDiagnostics.$operation.withValue(op) {
+            try await Transfer.run(folder, from: .webdav(session, "/"), to: .local(dst), move: false, hooks: TransferHooks())
+        }
+        let facts = NXRunFacts.shared.finish(op)
+        XCTAssertTrue(copied)
+        XCTAssertTrue(facts.verified, "every small file in folder must be verified")
+        XCTAssertEqual(server.inlineHeaderSeen, 5, "each small file gets its SHA-256 inline on GET")
+        XCTAssertEqual(server.statRequests, 0, "small files must not double round trips with /stat")
+        for i in 0..<5 {
+            XCTAssertEqual(try Data(contentsOf: dst.appendingPathComponent("Notes/f\(i).txt")), Data("note-body-\(i)".utf8))
+        }
+
+        // Opening/previewing/editing calls downloadFile with default verify: false -> no inline header, no stat.
+        let preview = dst.appendingPathComponent("preview.txt")
+        try await session.downloadFile(atPath: "/Notes/f0.txt", to: preview, knownSize: 11)
+        XCTAssertEqual(server.inlineHeaderSeen, 5, "non-copy download must not ask for SHA-256")
+        XCTAssertEqual(server.statRequests, 0)
     }
 }
