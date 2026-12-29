@@ -10,14 +10,32 @@ final class Build75BenchmarkTests: XCTestCase {
         XCTAssertEqual(parts.final, 350)
         XCTAssertEqual(parts.total, 1600)
 
-        let paused = NXTransferTiming.split(start: 0, first: 1, last: 11, end: 12, paused: 4)
+        let paused = NXTransferTiming.split(start: 0, first: 1, last: 11, end: 12, pauses: [3...7])
         XCTAssertEqual(paused.total, 8_000)
+        XCTAssertEqual(paused.xfer, 6_000)
         XCTAssertEqual(paused.prep + paused.xfer + paused.final, paused.total)
 
         let none = NXTransferTiming.split(start: 5, first: nil, last: nil, end: 5.9)
         XCTAssertEqual(none.prep, 900)
         XCTAssertEqual(none.xfer, 0)
         XCTAssertEqual(none.final, 0)
+    }
+
+    /// Build 83: "Replace?" is asked before the first byte. The answer took 3.8 seconds, and the report said "preparing
+    /// 3.9 s" and a copying time that was 3.8 seconds too short. With a small file the remembered speed was far too high.
+    func testTheTimeForAnAnswerIsNoCopyingTime() {
+        let asked = NXTransferTiming.split(start: 0, first: 4.1, last: 164.1, end: 167, pauses: [0.1...3.9])
+        XCTAssertEqual(asked.prep, 300)
+        XCTAssertEqual(asked.xfer, 160_000)
+        XCTAssertEqual(asked.final, 2_900)
+        XCTAssertEqual(asked.total, 163_200)
+
+        // A second question between two files, and one after the last byte.
+        let batch = NXTransferTiming.split(start: 0, first: 2, last: 12, end: 20, pauses: [0.5...1.5, 5...8, 13...19])
+        XCTAssertEqual(batch.prep, 1_000)
+        XCTAssertEqual(batch.xfer, 7_000)
+        XCTAssertEqual(batch.final, 2_000)
+        XCTAssertEqual(batch.total, 10_000)
     }
 
     func testTheMeterNotesTheFirstAndLastByteAndRouteWaits() {

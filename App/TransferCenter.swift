@@ -302,7 +302,9 @@ final class TransferCenter: ObservableObject {
     private var baselineMemo = ReplaceBaselineMemo()
     private var meter = TransferMeter()
     private var promptStartedAt: TimeInterval?
-    private var pausedDuration: TimeInterval = 0
+    /// Questions and a paused batch, from when to when. They count for no speed.
+    private var pauses: [ClosedRange<TimeInterval>] = []
+    private var pausedDuration: TimeInterval { pauses.reduce(0) { $0 + $1.upperBound - $1.lowerBound } }
 
     /// Build 79 (NX079-06): a batch can stand still between two items, never in the middle of one: the item before is
     /// finished and nothing of the next one has begun. A folder is one item.
@@ -398,7 +400,7 @@ final class TransferCenter: ObservableObject {
         pendingBaseline = nil
         baselineMemo = ReplaceBaselineMemo()
         promptStartedAt = nil
-        pausedDuration = 0
+        pauses = []
         batchPause = .none
         meter = TransferMeter()
         self.items = items
@@ -552,7 +554,7 @@ final class TransferCenter: ObservableObject {
             // Build 75 (NX075-09): the benchmark's record of this transfer.
             let marks = meter.byteTimes
             let parts = NXTransferTiming.split(start: startedAt, first: marks.first, last: marks.last,
-                                               end: ProcessInfo.processInfo.systemUptime, paused: pausedDuration)
+                                               end: ProcessInfo.processInfo.systemUptime, pauses: pauses)
             let route = Self.timingRoute(origin: origin, destination: destination, link: routeLink(), move: move, meter: meter)
             let runFacts = Self.facts(NXRunFacts.shared.finish(operation), transport: route.transport)
             // Build 83 (section 4 & review repair 3, rule 6): record completed single-route Wi-Fi/USB transfers >= 32 MB and >= 2 s.
@@ -650,8 +652,9 @@ final class TransferCenter: ObservableObject {
         showProgress()
         BackgroundTransfer.shared.pause(title: title, subtitle: "Open NewExplorer to resume")
         await withCheckedContinuation { held = $0 }
-        let time = max(ProcessInfo.processInfo.systemUptime - since, 0)
-        pausedDuration += time
+        let until = max(ProcessInfo.processInfo.systemUptime, since)
+        let time = until - since
+        pauses.append(since...until)
         batchPause = .none
         NXDiagnostics.shared.event("batch_resumed", id: diagnosticID, bytes: meter.bytes, total: total ?? -1, item: finished, elapsed: time)
         guard !meter.isCancelled else { return }
@@ -701,7 +704,7 @@ final class TransferCenter: ObservableObject {
 
     private func endPromptPause() {
         if let pausedAt = promptStartedAt {
-            pausedDuration += max(ProcessInfo.processInfo.systemUptime - pausedAt, 0)
+            pauses.append(pausedAt...max(ProcessInfo.processInfo.systemUptime, pausedAt))
             promptStartedAt = nil
         }
     }

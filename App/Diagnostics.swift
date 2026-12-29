@@ -343,13 +343,18 @@ struct NXTransferTiming: Equatable {
 
     /// Start to first byte, first to last byte, last byte to the end. With no byte it is all preparation.
     /// Pauses for a conflict question are left out of the total and taken from the copy time.
+    /// `pauses`: a question or a paused batch, from when to when. Build 83: each one comes off the part it lies in.
+    /// The answer to "Replace?" comes before the first byte, so it never makes the copying look faster.
     static func split(start: TimeInterval, first: TimeInterval?, last: TimeInterval?, end: TimeInterval,
-                      paused: TimeInterval = 0) -> (prep: Int64, xfer: Int64, final: Int64, total: Int64) {
-        let ms = { (seconds: TimeInterval) in Int64((max(seconds, 0) * 1000).rounded()) }
-        let total = ms(end - start - paused)
+                      pauses: [ClosedRange<TimeInterval>] = []) -> (prep: Int64, xfer: Int64, final: Int64, total: Int64) {
+        func ms(_ from: TimeInterval, _ to: TimeInterval) -> Int64 {
+            let paused = pauses.reduce(0) { $0 + max(min($1.upperBound, to) - max($1.lowerBound, from), 0) }
+            return Int64((max(to - from - paused, 0) * 1000).rounded())
+        }
+        let total = ms(start, end)
         guard let first, let last else { return (total, 0, 0, total) }
-        let prep = min(ms(first - start), total)
-        let xfer = min(ms(last - first - paused), total - prep)
+        let prep = min(ms(start, first), total)
+        let xfer = min(ms(first, last), total - prep)
         return (prep, xfer, total - prep - xfer, total)
     }
 }
