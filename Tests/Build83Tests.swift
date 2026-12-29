@@ -2069,13 +2069,14 @@ final class Build83DownloadVerifyTests: XCTestCase {
         defer { session.disconnect() }
 
         // 1. Open folder `C++` over `/_nx/v1/list?path=/C%2B%2B`.
-        let names = try await session.entries("/C++").map(\.name).sorted()
-        XCTAssertEqual(names, ["A B.bin", "A+B.bin"])
+        let rows = try await session.entries("/C++")
+        XCTAssertEqual(rows.map(\.name).sorted(), ["A B.bin", "A+B.bin"])
 
         let dstDir = FileManager.default.temporaryDirectory.appendingPathComponent("nx-b83-r5-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dstDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dstDir) }
-        let entry = Entry(id: "A+B.bin", name: "A+B.bin", isFolder: false, bytes: Int64(plusBytes.count), date: nil)
+        // The row as the pane has it: a move compares its date with the PC's before it deletes the original.
+        let entry = try XCTUnwrap(rows.first { $0.name == "A+B.bin" })
 
         // 2. Copy `A+B.bin` (> 4 MiB) next to `A B.bin`: SHA-256 verified against `A+B.bin`, file stays.
         let op = NXDiagnostics.newID()
