@@ -1136,8 +1136,8 @@ struct ExplorerView: View {
         let device = UIDevice.current
         guard usbBridge.isRunning, device.isBatteryMonitoringEnabled else { return false }
         let powered = device.batteryState == .charging || device.batteryState == .full
-        return ConnectionIndicator.cableOnly(usbModeOn: true, companionLinked: usbBridge.connectedPeer != nil,
-                                             powerConnected: powered)
+        return ConnectionIndicator.cableOnly(usbModeOn: true, startedAutomatically: usbBridge.startedAutomatically,
+                                             companionLinked: usbBridge.connectedPeer != nil, powerConnected: powered)
     }
 
     /// Build 75 review (MED-10): battery monitoring follows USB Cable Mode. Set from onAppear, onChange and
@@ -1183,8 +1183,9 @@ struct ExplorerView: View {
                                                   cableOnly: cableInWithoutCompanion(), panePeers: connectionPanePeers(),
                                                   openPCConnection: { showingUSB = true })
                     }
-                    .onAppear { syncBatteryMonitoring(usbBridge.isRunning) }
-                    .onChange(of: usbBridge.isRunning) { _, running in syncBatteryMonitoring(running) }
+                    .onAppear { syncBatteryMonitoring(usbBridge.isRunning && !usbBridge.startedAutomatically) }
+                    .onChange(of: usbBridge.isRunning) { _, running in syncBatteryMonitoring(running && !usbBridge.startedAutomatically) }
+                    .onChange(of: usbBridge.startedAutomatically) { _, auto in syncBatteryMonitoring(usbBridge.isRunning && !auto) }
                     .onDisappear { syncBatteryMonitoring(false) }
                     // Build 79 (NX079-10): the screen stays on while this is lit, with or without a transfer.
                     Button { wakeLock.manual.toggle() } label: {

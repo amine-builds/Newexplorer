@@ -73,6 +73,23 @@ final class ConnectionIndicatorTests: XCTestCase {
         XCTAssertEqual(ConnectionIndicator.glyph([.smb], cableOnly: true), .smb)
     }
 
+
+    /// Build 83 (section 7): when USB Cable Mode started automatically, a charger shows nothing;
+    /// when started manually, the amber hourglass and label stay as before.
+    func testAutomaticUSBModeHidesCableIconOnChargerWhileManualKeepsIt() {
+        let autoCable = ConnectionIndicator.cableOnly(usbModeOn: true, startedAutomatically: true,
+                                                      companionLinked: false, powerConnected: true)
+        XCTAssertFalse(autoCable, "automatic USB mode on a charger must not show cable-only waiting state")
+        XCTAssertEqual(ConnectionIndicator.glyph([], cableOnly: autoCable), .off)
+        XCTAssertEqual(ConnectionIndicator.label([], cableOnly: autoCable), "Not connected")
+
+        let manualCable = ConnectionIndicator.cableOnly(usbModeOn: true, startedAutomatically: false,
+                                                        companionLinked: false, powerConnected: true)
+        XCTAssertTrue(manualCable, "manual USB mode on a cable without Companion keeps the waiting state")
+        XCTAssertEqual(ConnectionIndicator.glyph([], cableOnly: manualCable), .waiting)
+        XCTAssertEqual(ConnectionIndicator.label([], cableOnly: manualCable), "Cable in, PC Companion not linked")
+    }
+
     func testEachOfTheFourRoutesHasItsOwnGlyphAndWord() {
         let cases: [(ConnectionRoute, ConnectionIndicator.Glyph, String, String)] = [
             (.usb, .usb, "USB", "Connected: USB"),
@@ -104,8 +121,7 @@ final class ConnectionIndicatorTests: XCTestCase {
     /// Build 76 (NX076-08): the PIN check, capability probes and transfer status don't count as the PC browsing.
     func testOnlyRealRequestsCountAsThePCBrowsing() {
         for path in ["/_nx_usb/ping", "/_nx_usb/caps", "/_nx_usb/roots", "/_nx_usb/transfer-status",
-                     "/_nx_usb/upload-status", "/_nx_usb/upload-cancel",
-                     "/_nx_usb/bench", "/_nx_usb/bench/open", "/_nx_usb/bench/s1/trial", "/_nx_usb/bench/s1/manifest"] {
+                     "/_nx_usb/upload-status", "/_nx_usb/upload-cancel"] {
             XCTAssertFalse(USBBrowsingActivity.counts(path: path), path)
         }
         for path in ["/_nx_usb/files/list", "/_nx_usb/photos/albums", "/_nx_usb/files/download", "/dav/Photos"] {

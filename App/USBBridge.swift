@@ -3089,7 +3089,7 @@ final class USBBridgeService: ObservableObject {
     nonisolated static let defaultReversePort: UInt16 = 27890
 
     @Published private(set) var isRunning = false
-    private var startedAutomatically = false
+    @Published private(set) var startedAutomatically = false
     @Published private(set) var pairingPin = ""
     /// True after the iPhone replaced the PIN because too many different wrong PINs were tried.
     @Published private(set) var pinRotatedAfterWrongTries = false
@@ -3296,6 +3296,7 @@ final class USBBridgeService: ObservableObject {
     func start(iphonePort reqIPhone: UInt16 = USBBridgeService.defaultIPhonePort,
                reversePort reqReverse: UInt16 = USBBridgeService.defaultReversePort) throws {
         guard !isRunning else { return }
+        startedAutomatically = false
         lastError = nil
         generation &+= 1
         let gen = generation

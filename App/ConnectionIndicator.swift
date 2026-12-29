@@ -105,8 +105,10 @@ enum ConnectionIndicator {
 
     /// USB Cable Mode is on and a power cable is in, but no PC Companion is linked over it. iOS can't tell
     /// a PC from a charger, so this only means "a cable is in" while USB Cable Mode waits for the PC.
-    static func cableOnly(usbModeOn: Bool, companionLinked: Bool, powerConnected: Bool) -> Bool {
-        usbModeOn && !companionLinked && powerConnected
+    /// Build 83 (section 7): when USB Cable Mode started automatically, a power cable alone (e.g. a charger)
+    /// shows nothing. When started manually by the user, the amber hourglass stays as before.
+    static func cableOnly(usbModeOn: Bool, startedAutomatically: Bool = false, companionLinked: Bool, powerConnected: Bool) -> Bool {
+        usbModeOn && !startedAutomatically && !companionLinked && powerConnected
     }
 
     /// The route a pane's location uses, or nil for local places, Photos and plain WebDAV servers.
