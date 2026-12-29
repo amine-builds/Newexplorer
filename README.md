@@ -10,7 +10,7 @@
 
 | Version | What changed |
 | --- | --- |
-| [2.0.83](CHANGELOG.md#2083-build-83) | Development build. Copy steadily over slow Wi-Fi in pieces that fit it, and see in the transfer bar what a copy runs through and how fast it is. |
+| [2.0.83](CHANGELOG.md#2083-build-83) | Development build. Steady slow-Wi-Fi transfers, PC-side folder copies, SHA-256 verified Companion downloads, cable time estimates, clearer first-page reports, side-by-side connection icons, and automatic transfer sizing without the old Testing screen. |
 | [2.0.82](CHANGELOG.md#2082-build-82) | Development build. See which build is running on each device and choose a different Companion build of the same version over USB. Discover PCs on Wi-Fi, start USB automatically for trusted PCs, see progress for Companion folders and choose an animation style. |
 | [2.0.81](CHANGELOG.md#2081-build-81) | Open 7z files with a password, also when only the files in them are locked, and copy, send or share from them. A tap on another server no longer takes a password along. Open large folders much faster, and read every word on iOS 27. |
 | [2.0.80](CHANGELOG.md#2080-build-80) | Open the right window from the Windows tray, keep one Companion window and sort the iPhone's files there. Send one report of both apps to a PC folder. Find the best setting faster on slow links, and show the files at once when switching to two panes on iPhone. Development build. |
@@ -313,12 +313,6 @@ What you can do in each:
 - The bar under the panes shows MB, percent, rolling effective transfer speed and estimated time remaining when the byte total is known. It has **Cancel** and suppresses the ETA during a conflict, stall or unknown-size operation. You can keep browsing while it runs. Only panes that show a changed folder reload, and they keep their scroll position.
 - Long-press an item for **Send to** *(the other pane's address)*, **Share**, **Info**, **Rename**, **Delete…**, **Extract here** and **Create ZIP**. Send isn't offered when the other pane shows Photos, iCloud Drive, Selected files, an archive or the item's own folder.
 
-### SMB speed test
-
-- Connect to a writable Windows share in either pane, open the pane's ⋯ menu and select **SMB speed test…**. Choose 16, 32, 64 or 128 MiB and start.
-- The benchmark uploads and downloads random data through the existing SMB connection, verifies the round-trip SHA-256 and deletes its own temporary file. Cancel is available; if cleanup is interrupted, reopen the same shared folder with the same account to reconcile the journal.
-- Results report each direction in MB/s and Mbps. This measures effective SMB throughput, including storage/cache and protocol overhead, not raw Wi-Fi or internet speed. Compare with a separate LAN benchmark under the same conditions.
-
 <a id="webdav--fast-companion" name="webdav--fast-companion"></a>
 <a id="wired-usb-c-mode-both-directions-zero-cli-on-windows" name="wired-usb-c-mode-both-directions-zero-cli-on-windows"></a>
 
@@ -340,14 +334,11 @@ In **This PC**, choose **Two panes** or **Tabs** and use the address bar to open
 
 For a full Windows update, run the matching installer over the installed version. If **PC Connection** offers **Update PC Companion** over USB, check the version on both screens and approve the Windows administrator prompt on the PC.
 
-### Transfer testing
+### Diagnostic reports and logs
 
-1. Open **Settings → Testing** in the app starting the copy. Check the device, route, direction and single-file or batch workload. Review recent copies or share a diagnostic report after checking it for personal information. On the iPhone both are under **Settings → Logs**.
-2. Run a benchmark with temporary files. **Auto optimize** compares available piece sizes and connection counts against the current profile. If there is no clear improvement, keep the current settings.
-3. Review the proposed setting and choose **Apply** to turn on Advanced and save it for future copies. Each app controls the transfers it starts. Available settings depend on the transfer method and peer capabilities. **Save to PC** uses a fixed stream.
-4. **Advanced** lets you choose supported values manually. **Adaptive** changes piece size between files in a batch. Switching Advanced off returns to the default settings and keeps saved choices. **Restore Build 75 defaults** clears them.
-
-These results measure file transfers, including storage and verification. A result on one route or device does not predict performance on another.
+- On the iPhone, open **Settings → Logs** to inspect recent transfers, send a combined report to the PC (**Send report to PC**), share a local diagnostics report, clear the displayed list, or delete saved diagnostic records.
+- On the PC, choose **Report folder** and **Send report** under **Settings → About** in Companion. The first page of the report summarizes the latest troubled or newest transfer using sanitized numbers and never includes file names, folder paths, IP addresses, or credentials.
+- Copies between two folders on the same PC stay directly on the PC (**On the PC**), and copies or moves from Companion to the iPhone verify the file's SHA-256 checksum against the original before publishing.
 
 ### WebDAV servers
 
@@ -390,7 +381,7 @@ Use **WebDAV server** for third-party servers. Check the address, credentials an
   - **Find duplicates and empty folders**
 - Folders stay on top, and each pane keeps its own order. Photos keeps its own order: newest first by default, and no Size.
 - Long-press an item to edit text, rename or delete it.
-- ⚙︎ opens **Settings** with transfer options, the background, **Quick SFTP transfer**, **Clear temporary transfer files**, **Testing**, **Logs** and the version.
+- ⚙︎ opens **Settings** with transfer options, the background, **Quick SFTP transfer**, **Clear temporary transfer files**, **Logs** and the version.
 - The sun button beside it keeps the screen awake until you leave NewExplorer.
 
 ### Storage review
@@ -489,7 +480,7 @@ Notes:
   - sorting, the Send rule, Photos folders and export names, and Info formatting
   - saved shares, NetBIOS names and the Wi-Fi scan
   - share paths, case-only renames, SMB engine settings, mock SMB transfer/benchmark/recovery flows and two connections to the same share
-  - WebDAV URL normalization, RFC 4918 multistatus XML parsing, saved WebDAV servers, settings/reports, and live loopback Fast Companion + Standard WebDAV parallel/streaming transfers, conflict/cancel preservation, case-only rename, search, measure, server-side SHA-256 and bidirectional benchmarks
+  - WebDAV URL normalization, RFC 4918 multistatus XML parsing, saved WebDAV servers, settings/reports, and live loopback Fast Companion + Standard WebDAV parallel/streaming transfers, PC-side copies, SHA-256 download verification, conflict/cancel preservation, case-only rename, search, and measure
   - Wired USB-C bridge: PIN authentication, streaming uploads/Range downloads, overwrite conflict preservation, path jailing, WebDAV-over-USB, Apple `usbmuxd` framing & plist parsing, direct Save-to-PC, streaming Store-ZIP, and live 4-stream parallel Reverse USB Tunnel transfers
   - DXF drawings: text and binary files, blocks, layers, line types, curves, hatches, text codes, pictures, layouts and the size
   - 3D models: binary and text STL, 3MF parts, moves and colors, OBJ files, and DXF drawings in 3D

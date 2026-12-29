@@ -17,6 +17,12 @@ Development build. Paired device testing is pending. Both the iPhone app and the
 - **Info** on a Companion folder still shows size and item counts when a nested folder can't be read or exceeds the folder limit, while the folder-copy progress bar hides its percentage for incomplete counts.
 - An open PC session recovers automatically after the PC restarts with the same shared folder instead of asking you to reconnect. A different shared folder or PC is still refused, and a copy already under way stops safely without replacing files.
 - Both panes find a saved PC at its new Wi-Fi address when reopening together, scanning a PC's QR code replaces older unencrypted entries for that host while keeping entries with another certificate, and Windows Wi-Fi discovery accepts non-ASCII letters and digits in PC names.
+- Copying files or folders between two folders on the same PC stays directly on the PC (**On the PC** in the transfer bar) with SHA-256 verification and crash-safe staging, without transferring the file through the iPhone.
+- Copies and moves from the PC Companion to the iPhone verify the SHA-256 checksum against the original before publishing (inline for small files under 4 MiB, in parallel with the PC for larger files). A move keeps the original on the PC if verification cannot be confirmed.
+- Long Wi-Fi copies with a PC whose cable speed is known and at least three times faster show a quiet **With the cable: about …** estimate in the transfer bar.
+- The first page of **Send report** summarizes the latest troubled or newest copy with evidence-backed causes, PC network speed, separate disk-vs-connection metrics, and preserved incident snapshots.
+- Removed the **Testing** screen and Companion tab, SMB/WebDAV speed tests, **Auto optimize**, and manual **Advanced** transfer settings; saved test settings and old test folders are cleaned up automatically, and **Report folder** in Companion moved to **Settings → About**.
+- Automatic USB Cable Mode no longer shows the waiting cable icon on a charger, and multiple open connections now show their icons side by side (with active connections highlighted) instead of a number.
 
 ### 2.0.82 (build 82)
 
