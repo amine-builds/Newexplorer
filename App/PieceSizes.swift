@@ -83,7 +83,7 @@ final class NXPieceSizes: @unchecked Sendable {
     func answered(_ cut: Cut, bytes: Int, seconds: TimeInterval, attempt: Int) {
         lock.withLock {
             guard cut.follows, attempt == 1, cut.size == steps[at] else { return }
-            if seconds > Self.slow { return move(to: at - 1) }
+            if seconds > Self.slow { return move(to: 0) }
             guard bytes >= cut.size else { return }
             guard seconds < Self.quick else { inRow = 0; return }
             inRow += 1

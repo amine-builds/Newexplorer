@@ -369,11 +369,12 @@ final class Build83Tests: XCTestCase {
         XCTAssertEqual(answer(sizes, 2.5), 256 * kib, "2.5 s isn't slow yet")
     }
 
-    func testASlowAnswerGivesTheNextSmallerSizeAndNeverLessThan128KiB() {
+    func testASlowAnswerGoesStraightTo128KiB() {
         let sizes = sizes()
-        for _ in 0..<8 { answer(sizes, 0.5) }
-        XCTAssertEqual(sizes.cut(onWiFi: true).size, 512 * kib)
-        for next in [256 * kib, 128 * kib, 128 * kib] { XCTAssertEqual(answer(sizes, 2.6), next) }
+        for _ in 0..<12 { answer(sizes, 0.5) }
+        XCTAssertEqual(sizes.cut(onWiFi: true).size, mib)
+        XCTAssertEqual(answer(sizes, 2.6), 128 * kib)
+        XCTAssertEqual(answer(sizes, 2.6), 128 * kib, "never less than 128 KiB")
     }
 
     func testNoAnswerGoesBackTo128KiB() {
