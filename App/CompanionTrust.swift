@@ -505,49 +505,104 @@ enum PCRefinder {
         return out
     }
 
+    /// Build 83, part 2: the live saved entry for `server` — either `server` itself, or the moved
+    /// Companion entry with the same certificate and base path after another pane updated its address.
+    static func currentEntry(for server: SavedWebDAVServer, in store: SavedWebDAVServers) -> SavedWebDAVServer? {
+        if store.all.contains(server) { return server }
+        guard let pin = TrustedPCs.fingerprint(of: server),
+              let path = URL(string: server.urlString)?.path else { return nil }
+        return store.all.first {
+            $0.isCompanion
+                && TrustedPCs.fingerprint(of: $0) == pin
+                && URL(string: $0.urlString)?.path == path
+        }
+    }
+
     /// Looks for the PC on Wi-Fi and reconnects at its new address. The saved PC is moved to the
     /// new address (trust is kept by certificate, so it stays). Nil when it isn't found.
     static func reconnect(_ server: SavedWebDAVServer, auth: WebDAVAuth, seconds: Double = 4) async -> WebDAVSession? {
-        guard let pin = server.pinnedCertSHA256, TrustedPCs.fingerprint(of: server) != nil,
-              WiFiStatus.shared.isOnWiFi else { return nil }
-        let store = SavedWebDAVServers.shared
-        let trust = TrustedPCs.shared.record(for: server)
-        func current() -> Bool {
-            guard !Task.isCancelled, store.all.contains(server), store.auth(for: server) == auth else { return false }
-            guard let trust else { return TrustedPCs.shared.record(for: server) == nil }
-            return TrustedPCs.shared.record(for: server)?.pairingID == trust.pairingID
-                && TrustedPCs.shared.allowsRoute(server)
+        guard WiFiStatus.shared.isOnWiFi else { return nil }
+        return await reconnect(
+            server,
+            auth: auth,
+            store: .shared,
+            trust: .shared,
+            refreshLink: { USBBridgeService.shared.refreshWiFiLink() },
+            discover: {
+                let discovery = WebDAVDiscovery()
+                discovery.start()
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                let found = discovery.found.filter(\.isCompanion)
+                discovery.stop()
+                var resolved: [String] = []
+                for item in found {
+                    guard !Task.isCancelled else { return [] }
+                    if let url = await WebDAVDiscovery.resolveURL(for: item) { resolved.append(url) }
+                }
+                return resolved
+            },
+            connect: { url, auth, pin, title in
+                guard let session = try? await WebDAVSession.connect(url: url, auth: auth, pinnedCertSHA256: pin, displayName: title) else {
+                    return nil
+                }
+                return (session, session.baseURLString)
+            }
+        )
+    }
+
+    static func reconnect(
+        _ server: SavedWebDAVServer,
+        auth: WebDAVAuth,
+        store: SavedWebDAVServers,
+        trust: TrustedPCs,
+        refreshLink: () -> Void = {},
+        discover: () async -> [String],
+        connect: (_ url: String, _ auth: WebDAVAuth, _ pin: String, _ title: String) async -> (session: WebDAVSession, baseURL: String)?
+    ) async -> WebDAVSession? {
+        guard let pin = server.pinnedCertSHA256, TrustedPCs.fingerprint(of: server) != nil else { return nil }
+        let initialTrust = trust.record(for: server)
+        func current() -> SavedWebDAVServer? {
+            guard !Task.isCancelled,
+                  let entry = currentEntry(for: server, in: store),
+                  store.auth(for: entry) == auth else { return nil }
+            guard let initialTrust else { return trust.record(for: entry) == nil ? entry : nil }
+            guard trust.record(for: entry)?.pairingID == initialTrust.pairingID,
+                  trust.allowsRoute(entry) else { return nil }
+            return entry
         }
-        guard current() else { return nil }
-        let discovery = WebDAVDiscovery()
-        discovery.start()
-        try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-        let found = discovery.found.filter(\.isCompanion)
-        discovery.stop()
-        var resolved: [String] = []
-        for item in found {
-            guard current() else { return nil }
-            if let url = await WebDAVDiscovery.resolveURL(for: item) { resolved.append(url) }
+        guard let firstEntry = current() else { return nil }
+        // If another pane already moved this PC to its new address, try that entry right away.
+        if firstEntry.id != server.id,
+           let hit = await connect(firstEntry.urlString, auth, pin, firstEntry.title) {
+            if current() != nil, hit.session.capabilities.isCompanion { return hit.session }
+            hit.session.disconnect()
         }
-        for url in candidateURLs(for: server, resolved: resolved) {
-            guard current() else { return nil }
-            guard let session = try? await WebDAVSession.connect(url: url, auth: auth, pinnedCertSHA256: pin, displayName: server.title) else { continue }
-            guard current(), session.capabilities.isCompanion else { session.disconnect(); continue }
+        let resolved = await discover()
+        guard let active = current() else { return nil }
+        var candidates = candidateURLs(for: active, resolved: resolved)
+        if active.id != server.id, !candidates.contains(where: { WebDAVSession.isSameAddress($0, active.urlString) }) {
+            candidates.insert(active.urlString, at: 0)
+        }
+        for url in candidates {
+            guard let entry = current() else { return nil }
+            guard let hit = await connect(url, auth, pin, entry.title) else { continue }
+            guard let entryAfter = current(), hit.session.capabilities.isCompanion else { hit.session.disconnect(); continue }
             let moved = SavedWebDAVServer(
-                urlString: session.baseURLString,
-                authKind: server.authKind,
-                username: server.username,
-                displayName: server.displayName,
+                urlString: hit.baseURL,
+                authKind: entryAfter.authKind,
+                username: entryAfter.username,
+                displayName: entryAfter.displayName,
                 pinnedCertSHA256: pin,
                 isCompanion: true
             )
             // Never overwrite another saved PC or persist this phone's grant as the pairing token.
-            if let saved = store.savedAuth(for: server),
+            if entryAfter.id != moved.id,
+               let saved = store.savedAuth(for: entryAfter),
                !store.all.contains(where: { $0.id == moved.id && !CompanionPeer.same(pin, pinned: $0.pinnedCertSHA256) }) {
                 store.rememberConnection(moved, auth: saved)
-                USBBridgeService.shared.refreshWiFiLink()
+                refreshLink()
             }
-            return session
+            return hit.session
         }
         return nil
     }

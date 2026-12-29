@@ -276,6 +276,64 @@ final class Build58Tests: XCTestCase {
         }
     }
 
+    /// Build 83, part 2 (3.2): when two panes restore the same moved PC at once, the first pane moves
+    /// the saved entry and the second pane uses the moved same-certificate entry instead of failing.
+    @MainActor func testBothPanesReconnectWhenFirstPaneMovesThePCEntry() async throws {
+        let suite = "two-panes-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let keys = MemoryKeyStore()
+        let store = SavedWebDAVServers(defaults: defaults, keys: keys)
+        let trust = TrustedPCs(defaults: defaults, keys: MemoryKeyStore())
+
+        let fp = String(repeating: "AB", count: 32)
+        let old = SavedWebDAVServer(urlString: "https://192.168.1.20:8443", authKind: .token, username: "",
+                                    displayName: "Office", pinnedCertSHA256: fp, isCompanion: true)
+        let auth = WebDAVAuth.token("secret-token")
+        XCTAssertTrue(store.remember(old, auth: auth))
+
+        let server = try FreezingCompanion(body: Data(), freezeStart: -1)
+        try server.start()
+        defer { server.stop() }
+        let port = server.port
+        let newURL = "https://192.168.1.37:8443"
+
+        func connectMoved(_ url: String, _ auth: WebDAVAuth, _ pin: String, _ title: String) async -> (session: WebDAVSession, baseURL: String)? {
+            guard url == newURL, pin == fp else { return nil }
+            guard let session = try? await WebDAVSession.connect(url: "http://127.0.0.1:\(port)", auth: .none, displayName: title) else { return nil }
+            return (session, newURL)
+        }
+
+        // Pane 1 finishes discovery quickly and moves `old` -> `moved`; Pane 2 finishes discovery after the move.
+        async let pane1 = PCRefinder.reconnect(old, auth: auth, store: store, trust: trust,
+                                               discover: { [newURL] }, connect: connectMoved)
+        async let pane2 = PCRefinder.reconnect(old, auth: auth, store: store, trust: trust,
+                                               discover: {
+                                                   try? await Task.sleep(nanoseconds: 120_000_000)
+                                                   return [newURL]
+                                               }, connect: connectMoved)
+        let (s1, s2) = await (pane1, pane2)
+        defer { s1?.disconnect(); s2?.disconnect() }
+        XCTAssertNotNil(s1)
+        XCTAssertNotNil(s2, "second pane must follow the moved same-certificate entry")
+        XCTAssertEqual(store.all.count, 1)
+        XCTAssertEqual(store.all.first?.urlString, newURL)
+
+        // A pane restoring after the move also resolves the old ID and skips discovery.
+        XCTAssertEqual(store.entry(forID: old.id)?.urlString, newURL)
+        var discoveredAgain = false
+        let s3 = await PCRefinder.reconnect(old, auth: auth, store: store, trust: trust,
+                                            discover: { discoveredAgain = true; return [] }, connect: connectMoved)
+        defer { s3?.disconnect() }
+        XCTAssertNotNil(s3)
+        XCTAssertFalse(discoveredAgain, "already-moved entry should be tried directly without re-discovering")
+
+        // Forgetting the moved entry clears both lookup paths.
+        if let moved = store.all.first { store.forget(moved) }
+        XCTAssertNil(PCRefinder.currentEntry(for: old, in: store))
+        XCTAssertNil(store.entry(forID: old.id))
+    }
+
     func testCompanionFolderProgressAddsFilesAndLeavesFailedMeasurementsUnknown() async throws {
         let server = try FreezingCompanion(body: Data(), freezeStart: -1)
         try server.start()

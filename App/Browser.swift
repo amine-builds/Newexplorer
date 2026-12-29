@@ -534,7 +534,7 @@ final class Pane: ObservableObject {
             note = "Couldn’t reconnect to \(saved.title). Choose it again from the location menu."
             return false
         case .webdav:
-            guard let id = spot.id, let saved = SavedWebDAVServers.shared.all.first(where: { $0.id == id }) else { return false }
+            guard let id = spot.id, let saved = SavedWebDAVServers.shared.entry(forID: id) else { return false }
             let ticket = generation
             if saved.isCompanion, let pairing = TrustedPCs.shared.record(for: saved) {
                 guard pairing.state == .trusted, !pairing.disconnected, !pairing.pcPaused else {

@@ -462,10 +462,15 @@ final class SavedWebDAVServers: ObservableObject {
     nonisolated static let storeKey = "savedWebDAVServers.v1"
 
     private let defaults: UserDefaults
+    private let keys: any TrustKeyStoring
     @Published private(set) var all: [SavedWebDAVServer] = []
+    /// Build 83, part 2: old entry IDs replaced by a moved entry (same certificate and path) in this run,
+    /// so a second pane restoring the old ID follows the move instead of failing.
+    private var replacedIDs: [String: String] = [:]
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, keys: any TrustKeyStoring = KeychainStore.webDAV) {
         self.defaults = defaults
+        self.keys = keys
         if let data = defaults.data(forKey: Self.storeKey),
            let list = try? JSONDecoder().decode([SavedWebDAVServer].self, from: data) {
             var seen = Set<String>()
@@ -478,12 +483,12 @@ final class SavedWebDAVServers: ObservableObject {
         let stored: Bool
         switch auth {
         case .none:
-            KeychainStore.webDAV.remove(account: server.id)
+            keys.remove(account: server.id)
             stored = true
         case let .token(t):
-            stored = KeychainStore.webDAV.set(t, account: server.id)
+            stored = keys.set(t, account: server.id)
         case let .basic(_, p):
-            stored = KeychainStore.webDAV.set(p, account: server.id)
+            stored = keys.set(p, account: server.id)
         }
         all.removeAll { $0.id == server.id }
         all.append(server)
@@ -510,28 +515,41 @@ final class SavedWebDAVServers: ObservableObject {
         case .none:
             return WebDAVAuth.none
         case .token:
-            guard let tok = KeychainStore.webDAV.get(account: server.id), !tok.isEmpty else { return nil }
+            guard let tok = keys.get(account: server.id), !tok.isEmpty else { return nil }
             return .token(tok)
         case .basic:
-            guard let pw = KeychainStore.webDAV.get(account: server.id) else { return nil }
+            guard let pw = keys.get(account: server.id) else { return nil }
             return .basic(username: server.username, password: pw)
         }
     }
 
     /// Replace an obsolete address only after TLS verification and successful key storage.
     /// Two PCs can share a name or successively occupy the same IP.
-    func rememberConnection(_ server: SavedWebDAVServer, auth: WebDAVAuth) {
-        guard remember(server, auth: auth), let pin = TrustedPCs.fingerprint(of: server) else { return }
+    @discardableResult
+    func rememberConnection(_ server: SavedWebDAVServer, auth: WebDAVAuth) -> Bool {
+        guard remember(server, auth: auth) else { return false }
+        guard let pin = TrustedPCs.fingerprint(of: server) else { return true }
         for old in all where old.id != server.id && TrustedPCs.fingerprint(of: old) == pin
             && URL(string: old.urlString)?.path == URL(string: server.urlString)?.path {
             if USBSettings.shared.wifiLinkServerID == old.id { USBSettings.shared.wifiLinkServerID = server.id }
             forget(old)
+            for (k, v) in replacedIDs where v == old.id { replacedIDs[k] = server.id }
+            replacedIDs[old.id] = server.id
         }
+        return true
+    }
+
+    /// Looks up a saved server by ID, following a same-certificate move performed by another pane.
+    func entry(forID id: String) -> SavedWebDAVServer? {
+        if let direct = all.first(where: { $0.id == id }) { return direct }
+        guard let movedID = replacedIDs[id] else { return nil }
+        return all.first(where: { $0.id == movedID })
     }
 
     func forget(_ server: SavedWebDAVServer) {
-        KeychainStore.webDAV.remove(account: server.id)
+        keys.remove(account: server.id)
         all.removeAll { $0.id == server.id }
+        replacedIDs = replacedIDs.filter { $0.value != server.id }
         persist()
     }
 
