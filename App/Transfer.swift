@@ -64,14 +64,27 @@ final class TransferMeter: @unchecked Sendable {
     private var curTimeoutMs: Int64 = 0
     private var curPieceBytes: Int = 0
     private var curConnections: Int = 0
+    private var operationID: String?
     init(parent: TransferMeter? = nil) { self.parent = parent }
+    /// Associates this meter with the active transfer operation so URLSession callbacks can mark the first byte.
+    func setOperation(_ id: String?) {
+        lock.lock()
+        operationID = id
+        lock.unlock()
+    }
     func add(_ bytes: Int64, transferred: Bool = true, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        var markOp: String?
+        var becameFirst = false
         lock.lock()
         done += bytes
         if transferred {
             movedBytes += bytes
             if bytes > 0 {
-                if firstAt == nil { firstAt = now }
+                if firstAt == nil {
+                    firstAt = now
+                    becameFirst = true
+                    markOp = operationID
+                }
                 if !checking {
                     if let anchor = waitAnchor {
                         let gap = max(now - anchor, 0)
@@ -84,16 +97,28 @@ final class TransferMeter: @unchecked Sendable {
             }
         }
         lock.unlock()
+        if becameFirst {
+            NXRunFacts.shared.firstByte(id: markOp ?? NXDiagnostics.operation)
+        }
     }
     /// Build 76 (NX076-01) & Build 83 (repair 2.4): starts the transfer phase and wait clock when bytes begin leaving.
     func sending(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        var markOp: String?
+        var becameFirst = false
         lock.lock()
-        if firstAt == nil { firstAt = now }
+        if firstAt == nil {
+            firstAt = now
+            becameFirst = true
+            markOp = operationID
+        }
         if !checking, waitAnchor == nil {
             waitAnchor = now
             hadWaitClock = true
         }
         lock.unlock()
+        if becameFirst {
+            NXRunFacts.shared.firstByte(id: markOp ?? NXDiagnostics.operation)
+        }
         parent?.sending(now: now)
     }
     /// Build 83 (repair 2.4): stops the wait clock when entering non-transfer time (prompt, pause, preparing,

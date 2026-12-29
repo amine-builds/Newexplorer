@@ -720,7 +720,9 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
     };
 
     // Inspect operation records for factual causes.
-    let mut disk_write_ms: Option<f64> = None;
+    // Of the files that are through (added up, because they come one after the other) and of one that isn't.
+    let (mut ended_write_ms, mut open_write_ms): (Option<f64>, Option<f64>) = (None, None);
+    let (mut ended_bytes, mut open_bytes) = (0.0_f64, 0.0_f64);
     let mut lock_wait_ms: Option<f64> = None;
     let mut pc_net_kind: Option<&str> = None;
     let mut pc_link_mbps: Option<f64> = None;
@@ -736,6 +738,8 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
     let mut has_phone_disk_full = false;
     let mut has_checksum_mismatch = false;
     let mut has_bg_expired = false;
+    // The PC no longer took this copy's mark: another run of the Companion or another shared folder.
+    let mut has_mark_refused = false;
 
     for r in &op_rows {
         let from_phone = is_phone(r);
@@ -745,8 +749,13 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
         let status = num(r, "status").map(|v| v as i64).or_else(|| code_val.filter(|c| (400..=599).contains(c)));
         let os_code = num(r, "os").map(|v| v as i64).or_else(|| code_val.filter(|c| matches!(c, 28 | 69 | 112 | 39 | 640)));
         if st == "pc_receive" || st == "pc_receive_end" {
-            if let Some(w) = num(r, "write_ms") {
-                disk_write_ms = Some(disk_write_ms.map_or(w, |cur| cur.max(w)));
+            let (w, b) = (num(r, "write_ms"), num(r, "bytes").unwrap_or(0.0));
+            if st == "pc_receive_end" {
+                ended_bytes += b;
+                if let Some(w) = w { ended_write_ms = Some(ended_write_ms.unwrap_or(0.0) + w); }
+            } else {
+                open_bytes = open_bytes.max(b);
+                if let Some(w) = w { open_write_ms = Some(open_write_ms.map_or(w, |cur| cur.max(w))); }
             }
             if let Some(l) = num(r, "lock_wait_ms") {
                 lock_wait_ms = Some(lock_wait_ms.map_or(l, |cur| cur.max(l)));
@@ -804,6 +813,9 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
         if st == "checksum_mismatch" || reason == Some("checksum_mismatch") {
             has_checksum_mismatch = true;
         }
+        if (!from_phone && st == "root_changed") || (from_phone && st == "piece_failed" && status == Some(409)) {
+            has_mark_refused = true;
+        }
         if st == "background_expired" || reason == Some("background_stopped") {
             has_bg_expired = true;
         }
@@ -850,6 +862,8 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
         if let (Some(b), Some(ms)) = (num(c, "bytes"), num(c, "total_ms")) {
             if b >= 1_000_000.0 && ms > 0.0 {
                 let r = b / 1_000_000.0 / (ms / 1000.0);
+                // A copy that changed its way says nothing about one of them.
+                if text(c, "route_seq").is_some_and(|s| s.contains("wifi") && s.contains("usb")) { continue; }
                 match text(c, "transport") {
                     Some("wifi") => wifi_rates.push(r),
                     Some("usb") => cable_rates.push(r),
@@ -880,9 +894,11 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
     let fmt_opt_s = |k: &str| num(copy, k).map(|v| format!("{:.1} s", v / 1000.0)).unwrap_or_else(|| "not recorded".into());
     let wait_s = num(copy, "max_wait_ms").map(|v| format!("{:.1} s", v / 1000.0)).unwrap_or_else(|| "not recorded".into());
     out.push_str(&format!(
-        "- **Where the time went:** preparing {}, copying {}, checking {}. The longest wait for news was {}.\n",
+        "- **Where the time went:** preparing {}, copying {}, {} {}. The longest wait for news was {}.\n",
         fmt_opt_s("prep_ms"),
         fmt_opt_s("xfer_ms"),
+        // A copy that failed or was cancelled may never have come to the comparison.
+        if outcome == "done" || num(copy, "final_ms").is_none() { "checking" } else { "after the last piece" },
         fmt_opt_s("final_ms"),
         wait_s
     ));
@@ -920,12 +936,18 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
     let xfer_ms = num(copy, "xfer_ms").or(total_ms);
     // Build 83 (repair 2.1): judge the PC's disk ONLY by write time (lock wait sums across parallel streams).
     let _ = lock_wait_ms;
+    let disk_write_ms = match (ended_write_ms, open_write_ms) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    // Small files arrive in one piece, and nobody measures their writing. Without nearly all bytes, the disk isn't cleared.
+    let disk_measured = bytes.is_some_and(|b| ended_bytes.max(open_bytes) >= 0.9 * b);
     let slow_disk = match (disk_write_ms, xfer_ms) {
         (Some(w), Some(x)) if x > 0.0 && w >= 1000.0 && (w / x) >= 0.30 => true,
         _ => false,
     };
     let fast_disk = match (disk_write_ms, xfer_ms) {
-        (Some(w), Some(x)) if x > 0.0 && !slow_disk && !has_pc_disk_err && !has_pc_disk_full => (w / x) <= 0.15,
+        (Some(w), Some(x)) if x > 0.0 && disk_measured && !slow_disk && !has_pc_disk_err && !has_pc_disk_full => (w / x) <= 0.15,
         _ => false,
     };
     let retries_n = num(copy, "retries").unwrap_or(0.0) as u64;
@@ -936,6 +958,18 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
 
     if has_bg_expired {
         causes.push("the app was in the background and iOS ended its background time".into());
+    }
+    if has_mark_refused && outcome == "failed" {
+        let end = utc(copy);
+        let begin = end.saturating_sub(total_ms.unwrap_or(0.0) as u64);
+        let restarted = all.iter().any(|r| {
+            !is_phone(r) && stage(r) == "lifecycle" && (begin..=end).contains(&utc(r)) && text(r, "detail").is_some_and(|d| d.starts_with("start v"))
+        });
+        causes.push(if restarted {
+            "NewExplorer Companion was closed or started again on the PC during the copy".into()
+        } else {
+            "the shared folder or NewExplorer Companion on the PC changed during the copy".into()
+        });
     }
     if has_trust_ended {
         causes.push("this iPhone's access to the PC ended".into());
@@ -981,7 +1015,7 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
 
     // Slow Wi-Fi path is only named when disk wasn't slow and measured Wi-Fi speed is low (< 5 MB/s) with fast disk or faster cable history.
     let cable_fast = cable_rates.iter().copied().fold(0.0_f64, f64::max) >= 10.0;
-    if causes.is_empty() && transport == Some("wifi") && !slow_disk {
+    if causes.is_empty() && outcome == "done" && transport == Some("wifi") && !slow_disk {
         if let Some(r) = speed_mbs {
             if r < 5.0 && (fast_disk || cable_fast) {
                 causes.push(format!("slow Wi-Fi path ({r:.2} MB/s)"));
@@ -1927,6 +1961,25 @@ mod tests {
             assert!(!md.contains("slow Wi-Fi path"), "{md}");
         }
 
+        // Build 83 (review, 9): ten files, one after the other, each with one second of writing.
+        {
+            let phone = make_phone(vec![
+                summary().to_string(),
+                p_row("transfer_timing", 100_000, 1, json!({"kind":"to_pc","outcome":"done","transport":"wifi","bytes":40_000_000,"prep_ms":100,"xfer_ms":12_000,"final_ms":100,"total_ms":12_200})),
+            ]);
+            let rows: Vec<Value> = (1..=10u64)
+                .map(|i| c_row("pc_receive_end", 88_000 + i * 1200, i, json!({"bytes":4_000_000,"write_ms":1000,"lock_wait_ms":0,"max_read_gap_ms":100})))
+                .collect();
+            let (md, _) = compose(&Input { now_ms: 110_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &rows, phone: Some(&phone), phone_missing: None, records_file: None });
+            assert!(md.contains("slow disk on the PC (10.0 s of writing)"), "{md}");
+            assert!(!md.contains("slow Wi-Fi path"), "{md}");
+            assert!(!md.contains("**Not a cause:** the PC's disk"), "{md}");
+            // Most of this copy were small files, and nobody measured their writing.
+            let (md, _) = compose(&Input { now_ms: 110_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &rows[..1], phone: Some(&phone), phone_missing: None, records_file: None });
+            assert!(!md.contains("**Not a cause:** the PC's disk"), "{md}");
+            assert!(!md.contains("slow Wi-Fi path"), "{md}");
+        }
+
         // 3. Connection ends once and goes on.
         {
             let phone = make_phone(vec![
@@ -2284,5 +2337,44 @@ mod tests {
         let (md11d, _) = compose(&Input { now_ms: 25_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &[], phone: Some(&phone11d), phone_missing: None, records_file: Some("r.txt") });
         assert!(md11d.contains("the PC refused it (403)"), "{md11d}");
         assert!(!md11d.contains("access to the PC ended"), "{md11d}");
+    }
+
+    /// Build 83 (29 December): a copy that failed because the Companion was closed and started again, as it happened.
+    #[test]
+    fn b83_a_restart_of_the_companion_is_named_and_not_the_wifi() {
+        let make_phone = |lines: Vec<String>| parse_phone_body(lines.join("\n").as_bytes()).unwrap();
+        let phone_rows = |outcome: &str, seq: &str| vec![
+            summary().to_string(),
+            // An older copy over both ways and one over the cable: neither says anything about the Wi-Fi alone.
+            json!({"schema":72,"component":"iphone","utc_ms":10_000,"seq":1,"stage":"transfer_timing","operation":"b".repeat(32),"kind":"to_pc","outcome":"done","transport":"wifi","route_seq":"wifi_usb_wifi","bytes":3_112_000_000u64,"prep_ms":10,"xfer_ms":166_000,"final_ms":10,"total_ms":166_800}).to_string(),
+            json!({"schema":72,"component":"iphone","utc_ms":20_000,"seq":2,"stage":"transfer_timing","operation":"c".repeat(32),"kind":"to_iphone","outcome":"done","transport":"usb","route_seq":"usb","bytes":406_000_000u64,"prep_ms":10,"xfer_ms":16_000,"final_ms":10,"total_ms":16_600}).to_string(),
+            json!({"schema":72,"component":"iphone","utc_ms":98_600,"seq":3,"stage":"piece_failed","operation":"a".repeat(32),"code":409,"attempt":1}).to_string(),
+            json!({"schema":72,"component":"iphone","utc_ms":100_000,"seq":4,"stage":"transfer_timing","operation":"a".repeat(32),"kind":"to_iphone","outcome":outcome,"transport":"wifi","route_seq":seq,"bytes":84_934_656u64,"prep_ms":5700,"xfer_ms":34_900,"final_ms":11_600,"total_ms":52_200,"retries":2,"retry_bytes":1_048_576,"max_wait_ms":11_600}).to_string(),
+        ];
+        let engine = |stage: &str, at: u64, op: &str, data: Value| json!({"schema":72,"component":"engine","utc_ms":at,"seq":at,"stage":stage,"operation":op,"data":data});
+        let start = engine("lifecycle", 97_600, "", json!({"detail":"start v2.0.83 (dashboard port 8089, background true)"}));
+        let refused = engine("root_changed", 98_700, &"a".repeat(32), json!({}));
+        let page = |rows: &[Value], outcome: &str, seq: &str| {
+            let phone = make_phone(phone_rows(outcome, seq));
+            let (md, _) = compose(&Input { now_ms: 110_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: rows, phone: Some(&phone), phone_missing: None, records_file: None });
+            md
+        };
+        let md = page(&[start.clone(), refused.clone()], "failed", "wifi");
+        assert!(md.contains("**Cause:** NewExplorer Companion was closed or started again on the PC during the copy."), "{md}");
+        assert!(!md.contains("slow Wi-Fi path"), "{md}");
+        // It never came to the comparison.
+        assert!(md.contains("after the last piece 11.6 s"), "{md}");
+        assert!(!md.contains("checking 11.6 s"), "{md}");
+        // 18.7 MB/s came from the cable.
+        assert!(md.contains("over Wi-Fi 1.6 to 1.6"), "{md}");
+        // Without a start in that time nobody knows more than that the PC's mark changed.
+        let md = page(&[refused.clone()], "failed", "wifi");
+        assert!(md.contains("**Cause:** the shared folder or NewExplorer Companion on the PC changed during the copy."), "{md}");
+        // A slow Wi-Fi alone never makes a copy fail.
+        let md = page(&[], "failed", "wifi");
+        assert!(!md.contains("slow Wi-Fi path"), "{md}");
+        // The same marks at the start of a copy that went well are no cause.
+        let md = page(&[start, refused], "done", "wifi");
+        assert!(!md.contains("NewExplorer Companion was closed"), "{md}");
     }
 }

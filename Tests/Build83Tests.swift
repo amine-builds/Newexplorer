@@ -2149,6 +2149,92 @@ final class Build83DiagnosticsTests: XCTestCase {
         XCTAssertTrue(lines.contains { ($0["stage"] as? String) == "incident" && ($0["reason"] as? String) == "route_changed" })
     }
 
+    /// Build 83 (review repair 3, rule 6): taking the cable before the first byte is the starting route
+    /// (no incident, 0 route changes, cable speed remembered). Switching in the middle still records the
+    /// incident and does not remember the speed.
+    func testRouteChosenBeforeFirstByteIsNoRouteChangeAndRemembersCableSpeed() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("nx-b83-r3-route-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let diag = NXDiagnostics(directory: dir)
+        let peer = String(repeating: "A5", count: 32)
+        let root = String(repeating: "B6", count: 32)
+
+        // 1. Folder starts on Wi-Fi, takes the cable before the first byte (both via router and with isolated diagnostics).
+        let suite1 = "nx.b83.r3.speed1.\(UUID().uuidString)"
+        let defaults1 = try XCTUnwrap(UserDefaults(suiteName: suite1))
+        defer { defaults1.removePersistentDomain(forName: suite1) }
+        let speeds1 = NXRouteSpeeds(defaults: defaults1)
+
+        let op1 = NXDiagnostics.newID()
+        NXRunFacts.shared.begin(op1, route: "wifi", peerBuild: 83)
+        let meter1 = TransferMeter()
+        meter1.setOperation(op1)
+        // Exercise the real CompanionTransportRouter.preferCable with sameRun: false before first byte.
+        let router = CompanionTransportRouter(grace: 0.05, wait: 0.2, pause: 10_000_000)
+        let wifiFacts = CompanionRouteFacts(link: .wifi, supportsResumableSwitch: true, peerID: peer, rootID: root,
+                                            rootStamp: "RUN-1", basePath: "/", pinnedCertSHA256: peer, trustedWithToken: true)
+        let usbFacts = CompanionRouteFacts(link: .usb, supportsResumableSwitch: true, peerID: peer, rootID: root,
+                                           rootStamp: "RUN-1", basePath: "/", pinnedCertSHA256: nil, trustedWithToken: false)
+        let target = CompanionRouteTarget(
+            facts: wifiFacts, sameRun: false, activeLink: { .wifi }, answers: { true },
+            candidate: { link in
+                guard link == .usb else { return nil }
+                return CompanionRouteCandidate(facts: usbFacts, adopt: {}, drop: {})
+            }
+        )
+        await NXDiagnostics.$operation.withValue(op1) {
+            await router.preferCable(target)
+        }
+        // Also verify isolated diagnostics writes no route_changed incident before the first byte.
+        NXRunFacts.shared.route("usb", beforeFirstByte: true, id: op1, diagnostics: diag)
+        meter1.sending()
+        let facts1 = NXRunFacts.shared.finish(op1)
+        XCTAssertEqual(facts1.routeSeq, "usb")
+        XCTAssertEqual(facts1.routeChanges, 0)
+
+        let raw1 = try await diag.records()
+        let rows1 = raw1.split(separator: 10).compactMap { try? JSONSerialization.jsonObject(with: Data($0)) as? [String: Any] }
+        XCTAssertFalse(rows1.contains { ($0["stage"] as? String) == "incident" && ($0["reason"] as? String) == "route_changed" },
+                       "choosing the cable before the first byte must not record a route_changed incident")
+
+        TransferCenter.recordRouteSpeedIfEligible(
+            terminal: "done", kind: .toPC, transport: .usb, runFacts: facts1,
+            peerID: peer, direction: .toPC, bytes: 100_000_000, transferMs: 4_000, store: speeds1
+        )
+        let recorded = speeds1.cableSpeed(peerID: peer, direction: .toPC)
+        XCTAssertNotNil(recorded, "cable speed must be remembered after a transfer that started on Wi-Fi and moved before byte 1")
+        XCTAssertEqual(recorded ?? 0, 25_000_000, accuracy: 1_000)
+
+        // 2. Same switch in the middle of a copy (after the first byte): counts as a route change,
+        //    records route_changed, and is NOT remembered for cable speed.
+        let suite2 = "nx.b83.r3.speed2.\(UUID().uuidString)"
+        let defaults2 = try XCTUnwrap(UserDefaults(suiteName: suite2))
+        defer { defaults2.removePersistentDomain(forName: suite2) }
+        let speeds2 = NXRouteSpeeds(defaults: defaults2)
+
+        let op2 = NXDiagnostics.newID()
+        NXRunFacts.shared.begin(op2, route: "wifi", peerBuild: 83)
+        let meter2 = TransferMeter()
+        meter2.setOperation(op2)
+        meter2.sending()
+        // Even with beforeFirstByte: true (e.g. item 2 of a batch), hasBytes is now true so it IS a change of way.
+        NXRunFacts.shared.route("usb", beforeFirstByte: true, id: op2, diagnostics: diag)
+        let facts2 = NXRunFacts.shared.finish(op2)
+        XCTAssertEqual(facts2.routeSeq, "wifi_usb")
+        XCTAssertEqual(facts2.routeChanges, 1)
+
+        let raw2 = try await diag.records()
+        let rows2 = raw2.split(separator: 10).compactMap { try? JSONSerialization.jsonObject(with: Data($0)) as? [String: Any] }
+        XCTAssertTrue(rows2.contains { ($0["stage"] as? String) == "incident" && ($0["reason"] as? String) == "route_changed" })
+
+        TransferCenter.recordRouteSpeedIfEligible(
+            terminal: "done", kind: .toPC, transport: .usb, runFacts: facts2,
+            peerID: peer, direction: .toPC, bytes: 100_000_000, transferMs: 4_000, store: speeds2
+        )
+        XCTAssertNil(speeds2.cableSpeed(peerID: peer, direction: .toPC),
+                     "a transfer that changed route mid-copy must not be remembered")
+    }
+
     func testPieceFailureReasonMapsToFiveFixedWords() {
         XCTAssertEqual(WebDAVSession.pieceFailureReason(URLError(.timedOut), cancelled: false), "timed_out")
         XCTAssertEqual(WebDAVSession.pieceFailureReason(URLError(.networkConnectionLost), cancelled: false), "body_ended")

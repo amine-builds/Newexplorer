@@ -463,6 +463,8 @@ final class TransferCenter: ObservableObject {
             let startRoute = Self.timingRoute(origin: origin, destination: destination, link: routeLink(), move: move, meter: meter)
             NXRunFacts.shared.begin(operation, route: startRoute.transport.rawValue,
                                     peerBuild: Self.peerBuild(origin: origin, destination: destination))
+            meter.setOperation(operation)
+            defer { meter.setOperation(nil) }
             // B76-05: the workload the benchmark parser groups by (one file, or several files or a folder).
             NXRunFacts.shared.workload(items.count == 1 && !items[0].isFolder ? "one" : "batch", id: operation)
             rate.reset(bytes: meter.bytes, now: startedAt)
@@ -553,18 +555,17 @@ final class TransferCenter: ObservableObject {
                                                end: ProcessInfo.processInfo.systemUptime, paused: pausedDuration)
             let route = Self.timingRoute(origin: origin, destination: destination, link: routeLink(), move: move, meter: meter)
             let runFacts = Self.facts(NXRunFacts.shared.finish(operation), transport: route.transport)
-            // Build 83 (section 4): record completed single-route Wi-Fi/USB transfers >= 32 MB and >= 2 s (never on_pc).
-            if terminal == "done",
-               route.kind == .toPC || route.kind == .toIPhone,
-               runFacts.routeChanges == 0,
-               (route.transport == .usb || route.transport == .wifi),
-               let target = Self.companionTarget(origin: origin, destination: destination, move: move) {
-                NXRouteSpeeds.shared.record(
+            // Build 83 (section 4 & review repair 3, rule 6): record completed single-route Wi-Fi/USB transfers >= 32 MB and >= 2 s.
+            if let target = Self.companionTarget(origin: origin, destination: destination, move: move) {
+                Self.recordRouteSpeedIfEligible(
+                    terminal: terminal,
+                    kind: route.kind,
+                    transport: route.transport,
+                    runFacts: runFacts,
                     peerID: target.peerID,
-                    route: route.transport == .usb ? .usb : .wifi,
                     direction: target.direction,
                     bytes: report.bytes,
-                    seconds: Double(parts.xfer) / 1000.0
+                    transferMs: parts.xfer
                 )
             }
             // Build 76 (NX076-01): `switches` counted the reconnect waits before; now the waits and the
@@ -946,6 +947,30 @@ final class TransferCenter: ObservableObject {
             }
         }
         return nil
+    }
+
+    /// Build 83 (section 4 & review repair 3, rule 6): records a completed single-route Wi-Fi/USB transfer's
+    /// speed for the cable estimate, ignoring transfers that changed route after the first byte.
+    nonisolated static func recordRouteSpeedIfEligible(terminal: String,
+                                           kind: NXTransferTiming.Kind,
+                                           transport: NXTransferTiming.Transport,
+                                           runFacts: NXRunFacts.Facts,
+                                           peerID: String,
+                                           direction: NXRouteSpeeds.Direction,
+                                           bytes: Int64,
+                                           transferMs: Int64,
+                                           store: NXRouteSpeeds = .shared) {
+        guard terminal == "done",
+              kind == .toPC || kind == .toIPhone,
+              runFacts.routeChanges == 0,
+              transport == .usb || transport == .wifi else { return }
+        store.record(
+            peerID: peerID,
+            route: transport == .usb ? .usb : .wifi,
+            direction: direction,
+            bytes: bytes,
+            seconds: Double(transferMs) / 1000.0
+        )
     }
 
     /// The route of a transfer with a Companion PC at one end: the cable or Wi-Fi, as it is now.

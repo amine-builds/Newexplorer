@@ -393,6 +393,8 @@ final class NXRunFacts: @unchecked Sendable {
         var memPeak = 0
         /// A speed test checked every file against its manifest (length and SHA-256).
         var manifestVerified = false
+        /// Build 83 (review repair 3, rule 6): true once the first byte or piece of this transfer has left.
+        var hasBytes = false
 
         /// One engine name, or `mixed` when files of one job went different ways.
         var engine: String {
@@ -488,11 +490,20 @@ final class NXRunFacts: @unchecked Sendable {
         change(id) { f in f.memPeak = max(f.memPeak, peak) }
     }
 
+    /// Build 83 (review repair 3, rule 6): marks that the first byte or piece of this transfer has begun moving.
+    func firstByte(id: String = NXDiagnostics.operation) {
+        change(id) { f in f.hasBytes = true }
+    }
+
     /// The transfer moved to another route ("usb" or "wifi").
-    func route(_ to: String, id: String = NXDiagnostics.operation, diagnostics: NXDiagnostics = .shared) {
+    /// Build 83 (review repair 3, rule 6): a route chosen before the first byte (`beforeFirstByte: true` while
+    /// `!hasBytes`) becomes the starting route instead of counting as a route change or recording an incident.
+    func route(_ to: String, beforeFirstByte: Bool = false, id: String = NXDiagnostics.operation, diagnostics: NXDiagnostics = .shared) {
         var changed = false
         change(id) { f in
-            if f.route.last != to {
+            if beforeFirstByte && !f.hasBytes {
+                f.route = [to]
+            } else if f.route.last != to {
                 f.route.append(to)
                 changed = f.route.count > 1
             }
