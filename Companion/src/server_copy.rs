@@ -772,7 +772,16 @@ impl CopyManager {
             if let Ok(m) = src_meta.modified() {
                 let _ = out.set_modified(m);
             }
-            if let Err(e) = out.flush() {
+            // Build 83 (last points, #20): enter Verifying before syncing to disk so a slow disk
+            // shows "Verifying..." and never counts as 10 s without news, then sync_all() so
+            // file data reaches the disk before publishing.
+            {
+                let mut inner = job.state.lock().unwrap_or_else(|p| p.into_inner());
+                if !inner.status.is_terminal() {
+                    inner.status = CopyStatus::Verifying;
+                }
+            }
+            if let Err(e) = out.sync_all() {
                 drop(out);
                 drop(guard);
                 let st = if is_disk_full(&e) {
@@ -796,12 +805,6 @@ impl CopyManager {
         }
 
         // Step 2: verify stage checksum by reading back the closed stage file.
-        {
-            let mut inner = job.state.lock().unwrap_or_else(|p| p.into_inner());
-            if !inner.status.is_terminal() {
-                inner.status = CopyStatus::Verifying;
-            }
-        }
         let staged_verify = {
             let mut f = match File::open(&staged_path) {
                 Ok(f) => f,
