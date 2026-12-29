@@ -372,6 +372,7 @@ final class TrustedPCs: ObservableObject {
         records[fp] = nil
         save()
         publishKeys()
+        NXRouteSpeeds.shared.forget(peerID: fp)
         Self.clearPreviews()
     }
 

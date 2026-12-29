@@ -1916,3 +1916,114 @@ final class Build83DownloadVerifyTests: XCTestCase {
         XCTAssertEqual(server.statRequests, 0)
     }
 }
+
+
+/// Build 83, part 3 (section 4): cable time estimate line on Wi-Fi and persisted route speeds.
+final class Build83CableEstimateTests: XCTestCase {
+    func testCableEstimateMatchesExactExampleAndRoundingRules() {
+        var est = NXCableEstimate()
+        // Exact work-order case: 3112 MB left at 2.35 MB/s with cable speed 33.7 MB/s -> "about 1 min 30 s".
+        let line = est.update(way: .wifi, missingBytes: 3_112_000_000, currentSpeed: 2_350_000,
+                              measuredSeconds: 10, cableSpeed: 33_700_000)
+        XCTAssertEqual(line, "With the cable: about 1 min 30 s")
+
+        // Rounding rules: nearest 10 s under 10 min, whole minutes from 10 min on.
+        XCTAssertEqual(NXCableEstimate.durationText(4), "10 s")
+        XCTAssertEqual(NXCableEstimate.durationText(44), "40 s")
+        XCTAssertEqual(NXCableEstimate.durationText(92.34), "1 min 30 s")
+        XCTAssertEqual(NXCableEstimate.durationText(120), "2 min")
+        XCTAssertEqual(NXCableEstimate.durationText(596), "10 min")
+        XCTAssertEqual(NXCableEstimate.durationText(625), "10 min")
+        XCTAssertEqual(NXCableEstimate.durationText(640), "11 min")
+        XCTAssertEqual(NXCableEstimate.durationText(3660), "1 h 1 min")
+        XCTAssertEqual(NXCableEstimate.durationText(7200), "2 h")
+    }
+
+    func testCableEstimateHiddenWhenConditionsNotMetAndNoFlickerHysteresis() {
+        // 1 min 50 s (110 s) left -> no line.
+        var a = NXCableEstimate()
+        XCTAssertNil(a.update(way: .wifi, missingBytes: 110_000_000, currentSpeed: 1_000_000,
+                              measuredSeconds: 15, cableSpeed: 30_000_000))
+
+        // Measured for less than 10 s -> no line.
+        var b = NXCableEstimate()
+        XCTAssertNil(b.update(way: .wifi, missingBytes: 500_000_000, currentSpeed: 1_000_000,
+                              measuredSeconds: 9.9, cableSpeed: 30_000_000))
+
+        // Cable speed unknown -> no line (never a guess).
+        var c = NXCableEstimate()
+        XCTAssertNil(c.update(way: .wifi, missingBytes: 500_000_000, currentSpeed: 1_000_000,
+                              measuredSeconds: 15, cableSpeed: nil))
+
+        // Cable only 2.5x faster -> no line.
+        var d = NXCableEstimate()
+        XCTAssertNil(d.update(way: .wifi, missingBytes: 500_000_000, currentSpeed: 2_000_000,
+                              measuredSeconds: 15, cableSpeed: 5_000_000))
+
+        // Already on the cable (or onPC / SMB / SFTP / WebDAV) -> no line.
+        for way in [TransferWay.usb, .onPC, .smb, .sftp, .webdav] {
+            var e = NXCableEstimate()
+            XCTAssertNil(e.update(way: way, missingBytes: 3_112_000_000, currentSpeed: 2_350_000,
+                                  measuredSeconds: 20, cableSpeed: 33_700_000))
+        }
+
+        // Hysteresis: once shown, stays while remaining is between 1 min and 2 min (even if ratio dips),
+        // hides under 1 min or when way changes to cable.
+        var h = NXCableEstimate()
+        XCTAssertNotNil(h.update(way: .wifi, missingBytes: 300_000_000, currentSpeed: 2_000_000,
+                                 measuredSeconds: 10, cableSpeed: 10_000_000))
+        // 1 min 50 s left and 2.5x ratio -> stays visible, no flicker.
+        XCTAssertEqual(h.update(way: .wifi, missingBytes: 220_000_000, currentSpeed: 2_000_000,
+                                measuredSeconds: 20, cableSpeed: 5_000_000),
+                       "With the cable: about 40 s")
+        // 55 s left (< 1 min) -> hides.
+        XCTAssertNil(h.update(way: .wifi, missingBytes: 110_000_000, currentSpeed: 2_000_000,
+                              measuredSeconds: 30, cableSpeed: 10_000_000))
+        // Show again, then plug in cable -> hides immediately.
+        XCTAssertNotNil(h.update(way: .wifi, missingBytes: 300_000_000, currentSpeed: 2_000_000,
+                                 measuredSeconds: 35, cableSpeed: 10_000_000))
+        XCTAssertNil(h.update(way: .usb, missingBytes: 300_000_000, currentSpeed: 10_000_000,
+                              measuredSeconds: 40, cableSpeed: 10_000_000))
+    }
+
+    func testRouteSpeedsPersistAcrossRestartFallBackDirectionAndClearOnForget() {
+        let suiteName = "nx.b83.routespeeds.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let peer = String(repeating: "A4", count: 32)
+        let otherPeer = String(repeating: "B5", count: 32)
+        let store1 = NXRouteSpeeds(defaults: defaults)
+
+        // Below 32 MB or below 2 s is ignored.
+        store1.record(peerID: peer, route: .usb, direction: .toPC, bytes: 31_999_999, seconds: 5)
+        store1.record(peerID: peer, route: .usb, direction: .toPC, bytes: 64_000_000, seconds: 1.9)
+        XCTAssertNil(store1.cableSpeed(peerID: peer, direction: .toPC))
+
+        // >= 32 MB and >= 2 s is saved with date and peer id only.
+        let when = Date(timeIntervalSince1970: 1_760_000_000)
+        store1.record(peerID: peer, route: .usb, direction: .toPC, bytes: 67_400_000, seconds: 2.0, now: when)
+        store1.record(peerID: otherPeer, route: .usb, direction: .toIPhone, bytes: 80_000_000, seconds: 2.0, now: when)
+
+        // Simulated app restart: new instance reading same UserDefaults.
+        let store2 = NXRouteSpeeds(defaults: defaults)
+        XCTAssertEqual(store2.speed(peerID: peer, route: .usb, direction: .toPC)?.date, when)
+        XCTAssertEqual(store2.cableSpeed(peerID: peer, direction: .toPC) ?? 0, 33_700_000, accuracy: 1)
+        // Opposite direction fallback when only toPC is known.
+        XCTAssertEqual(store2.cableSpeed(peerID: peer, direction: .toIPhone) ?? 0, 33_700_000, accuracy: 1)
+        // Once toIPhone is also known, same direction wins.
+        store2.record(peerID: peer, route: .usb, direction: .toIPhone, bytes: 100_000_000, seconds: 2.0, now: when)
+        XCTAssertEqual(store2.cableSpeed(peerID: peer, direction: .toIPhone) ?? 0, 50_000_000, accuracy: 1)
+        XCTAssertEqual(store2.cableSpeed(peerID: peer, direction: .toPC) ?? 0, 33_700_000, accuracy: 1)
+
+        // Forgetting the PC removes its speeds (including after restart) without touching other PCs.
+        store2.forget(peerID: peer)
+        let store3 = NXRouteSpeeds(defaults: defaults)
+        XCTAssertNil(store3.cableSpeed(peerID: peer, direction: .toPC))
+        XCTAssertNil(store3.cableSpeed(peerID: peer, direction: .toIPhone))
+        XCTAssertEqual(store3.cableSpeed(peerID: otherPeer, direction: .toIPhone) ?? 0, 40_000_000, accuracy: 1)
+
+        // Rule 6: piece timeouts are unchanged.
+        XCTAssertEqual(NXPieceTimeout.seconds(pieceBytes: 4 * 1024 * 1024, connections: 4, speed: nil, attempt: 1), 12)
+    }
+}

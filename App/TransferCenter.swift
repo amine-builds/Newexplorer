@@ -116,6 +116,12 @@ struct TransferRate {
         return Double(total - bytes) / rate
     }
 
+    /// Build 83 (section 4): how long speed has been continuously measured without stall or reset.
+    func measuredDuration(now: TimeInterval) -> TimeInterval {
+        guard !stalled, bytesPerSecond != nil, let started else { return 0 }
+        return max(0, now - started)
+    }
+
     static func speedText(_ rate: Double) -> String {
         String(format: "%.2f MB/s", rate / 1_000_000)
     }
@@ -269,6 +275,8 @@ final class TransferCenter: ObservableObject {
     @Published private(set) var detail = ""
     @Published private(set) var fraction: Double?
     @Published private(set) var timing = ""
+    /// Build 83 (section 4): "With the cable: about …" shown only in TransferBar while over Wi-Fi.
+    @Published private(set) var cableHint = ""
     @Published private(set) var prompt: Prompt? { didSet { asking = prompt != nil } }
     // Drives the question. Closing it without a choice stops; a tapped choice clears the prompt first,
     // so the check below finds nothing left to answer.
@@ -340,6 +348,8 @@ final class TransferCenter: ObservableObject {
     private var plannedSizes: [Int64?]?
     private var finishedBytes: Int64 = 0
     private var rate = TransferRate()
+    private var cableEstimate = NXCableEstimate()
+    private var cableTarget: (peerID: String, direction: NXRouteSpeeds.Direction)?
     private var verb = ""
     private var diagnosticID = ""
     private var lastSample: TimeInterval = 0
@@ -408,6 +418,9 @@ final class TransferCenter: ObservableObject {
         routeLink = Self.routeLink(origin: origin, destination: destination)
         way = Self.way(origin: origin, destination: destination, move: move, meter: meter)
         rate = TransferRate()
+        cableEstimate = NXCableEstimate()
+        cableHint = ""
+        cableTarget = Self.companionTarget(origin: origin, destination: destination, move: move)
         let meter = self.meter
         companionProgress = CompanionProgressReporter(origin: origin, homes: homes, destination: destination)
         companionProgress?.submit(name: items[0].name, index: 1, count: items.count, bytes: 0, total: nil, speed: nil, state: "preparing", force: true)
@@ -536,6 +549,21 @@ final class TransferCenter: ObservableObject {
             let parts = NXTransferTiming.split(start: startedAt, first: marks.first, last: marks.last,
                                                end: ProcessInfo.processInfo.systemUptime, paused: pausedDuration)
             let route = Self.timingRoute(origin: origin, destination: destination, link: routeLink(), move: move, meter: meter)
+            let runFacts = Self.facts(NXRunFacts.shared.finish(operation), transport: route.transport)
+            // Build 83 (section 4): record completed single-route Wi-Fi/USB transfers >= 32 MB and >= 2 s (never on_pc).
+            if terminal == "done",
+               route.kind == .toPC || route.kind == .toIPhone,
+               runFacts.routeChanges == 0,
+               (route.transport == .usb || route.transport == .wifi),
+               let target = Self.companionTarget(origin: origin, destination: destination, move: move) {
+                NXRouteSpeeds.shared.record(
+                    peerID: target.peerID,
+                    route: route.transport == .usb ? .usb : .wifi,
+                    direction: target.direction,
+                    bytes: report.bytes,
+                    seconds: Double(parts.xfer) / 1000.0
+                )
+            }
             // Build 76 (NX076-01): `switches` counted the reconnect waits before; now the waits and the
             // route changes are recorded apart, with the whole route history.
             NXDiagnostics.shared.timing(NXTransferTiming(
@@ -543,12 +571,15 @@ final class TransferCenter: ObservableObject {
                 transport: route.transport, prepMs: parts.prep, xferMs: parts.xfer, finalMs: parts.final,
                 totalMs: parts.total, bytes: report.bytes, waits: marks.waits, thermalStart: thermalStart,
                 thermalEnd: ProcessInfo.processInfo.thermalState.rawValue,
-                facts: Self.facts(NXRunFacts.shared.finish(operation), transport: route.transport)), id: operation)
+                facts: runFacts), id: operation)
             NXTuning.end(operation)
             companionProgress = nil
             running = false
             batchPause = .none
             timing = ""
+            cableHint = ""
+            cableEstimate.reset()
+            cableTarget = nil
             notifications.transferEnded(Self.notificationOutcome(report, stoppedBy: stoppedBy), move: move,
                                         finished: report.finished, count: items.count, bytes: report.bytes)
             finished(report)
@@ -735,24 +766,38 @@ final class TransferCenter: ObservableObject {
         if prompt != nil {
             rate.reset(bytes: bytes, now: now)
             timing = "Waiting for your choice"
+            cableEstimate.reset()
+            cableHint = ""
         } else if meter.isCancelled {
             timing = "Cancelling…"
+            cableEstimate.reset()
+            cableHint = ""
         } else if batchPause == .paused {
             title = "Paused · \(position + 1) of \(items.count) finished"
             let behind = waiting.isEmpty ? "" : " \(waiting.count) more \(waiting.count == 1 ? "transfer waits" : "transfers wait") behind it."
             timing = "Closing NewExplorer ends it." + behind
             rate.reset(bytes: bytes, now: now)
+            cableEstimate.reset()
+            cableHint = ""
         } else {
             // Build 75 (NX075-08): Preparing…, what the copy runs through, Reconnecting… or Verifying….
             let next = TransferPhase.of(bytes: bytes, sent: meter.byteTimes.first != nil, reconnecting: meter.isReconnecting,
                                         verifying: meter.isVerifying, link: way())
             phase = Self.advance(from: phase, to: next, rate: &rate, bytes: bytes, now: now)
-            if case .transferring = phase {
+            if case let .transferring(activeWay) = phase {
                 timing = phase.text + " · " + Self.speedLine(rate: &rate, bytes: bytes, total: total, now: now)
+                let missing = total.map { max(0, $0 - bytes) }
+                let cableSpeed = cableTarget.flatMap { NXRouteSpeeds.shared.cableSpeed(peerID: $0.peerID, direction: $0.direction) }
+                cableHint = cableEstimate.update(way: activeWay, missingBytes: missing,
+                                                 currentSpeed: rate.bytesPerSecond,
+                                                 measuredSeconds: rate.measuredDuration(now: now),
+                                                 cableSpeed: cableSpeed) ?? ""
             } else {
                 // Build 75 (NX075-05): the cable or Wi-Fi went away; Cancel still works while it waits.
                 if phase == .reconnecting { rate.reset(bytes: bytes, now: now) }
                 timing = phase.text
+                cableEstimate.reset()
+                cableHint = ""
             }
             if batchPause == .asked {
                 timing = (items[min(position, items.count - 1)].isFolder ? "Pausing after this folder" : "Pausing after this item") + " · " + timing
@@ -801,6 +846,21 @@ final class TransferCenter: ObservableObject {
 
     /// Build 75 (NX075-09): the direction and route for the `transfer_timing` record. A remote destination
     /// counts as `to_pc`, a remote source as `to_iphone`; a Companion route is the cable or Wi-Fi at the end.
+    /// Build 83 (section 4): Companion peer id and direction for a transfer between iPhone and PC (nil for on_pc).
+    nonisolated static func companionTarget(origin: Location, destination: Location, move: Bool)
+        -> (peerID: String, direction: NXRouteSpeeds.Direction)? {
+        if isServerCopy(origin: origin, destination: destination, move: move) { return nil }
+        if case let .webdav(session, _) = destination, session.capabilities.isCompanion,
+           let peerID = session.capabilities.peerID {
+            return (peerID, .toPC)
+        }
+        if case let .webdav(session, _) = origin, session.capabilities.isCompanion,
+           let peerID = session.capabilities.peerID {
+            return (peerID, .toIPhone)
+        }
+        return nil
+    }
+
     /// Build 83 (section 2): true when a non-move copy goes between two folders on the same Companion supporting `copy-v1`.
     nonisolated static func isServerCopy(origin: Location, destination: Location, move: Bool) -> Bool {
         guard !move,
@@ -935,6 +995,14 @@ struct TransferBar: View {
                 } else if center.batchPause == .paused {
                     Button("Resume") { center.resumeBatch() }.fontWeight(.semibold).accessibilityIdentifier("transfer-resume")
                 }
+            }
+            if !center.cableHint.isEmpty {
+                Text(center.cableHint)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("transfer-cable-hint")
             }
         }
         .font(.footnote)

@@ -569,6 +569,7 @@ final class SavedWebDAVServers: ObservableObject {
         keys.remove(account: server.id)
         all.removeAll { $0.id == server.id }
         replacedIDs = replacedIDs.filter { $0.value != server.id }
+        NXRouteSpeeds.shared.forget(peerID: server.pinnedCertSHA256)
         persist()
     }
 
@@ -3019,7 +3020,13 @@ final class WebDAVSession: @unchecked Sendable {
 
             plan.finished(bytes: totalSize, seconds: elapsed, trouble: resumes > 0)
             // Build 80 (R1-08): the next copy to this PC over this route starts with this one's speed.
-            NXPieceTimeout.keep(meter, startKey: startKey, endKey: self.speedKey())
+            let endKey = self.speedKey()
+            NXPieceTimeout.keep(meter, startKey: startKey, endKey: endKey)
+            // Build 83 (section 4): persist speed per PC, route, and direction for copies >= 32 MB and >= 2 s.
+            if resumes == 0, let startKey, startKey == endKey {
+                NXRouteSpeeds.shared.record(peerID: capabilities.peerID, route: activeLink,
+                                            direction: .toIPhone, bytes: totalSize, seconds: elapsed)
+            }
             trace?(String(
                 format: "engine=webdav-companion (%d streams, %d chunks), chunk=%d, bytes=%lld, total=%.3fs",
                 min(streamCount, written.count), written.count, sizes.last, totalSize, elapsed
@@ -3487,9 +3494,14 @@ final class WebDAVSession: @unchecked Sendable {
 
             let elapsed = max(ProcessInfo.processInfo.systemUptime - started, 0.0001)
             plan.finished(bytes: fileSize, seconds: elapsed, trouble: broken != nil)
-            // Build 80 (R1-08): the next copy to this PC over this route starts with this one's speed. A copy that sent
-            // pieces again after a route change keeps none.
-            NXPieceTimeout.keep(meter, startKey: broken == nil ? startKey : nil, endKey: self.speedKey())
+            // Build 80 (R1-08): the next copy to this PC over this route starts with this one's speed.
+            let endKey = self.speedKey()
+            NXPieceTimeout.keep(meter, startKey: broken == nil ? startKey : nil, endKey: endKey)
+            // Build 83 (section 4): persist speed per PC, route, and direction for copies >= 32 MB and >= 2 s.
+            if broken == nil, let startKey, startKey == endKey {
+                NXRouteSpeeds.shared.record(peerID: capabilities.peerID, route: activeLink,
+                                            direction: .toPC, bytes: fileSize, seconds: elapsed)
+            }
             trace?(String(
                 format: "engine=webdav-companion (%d streams, %d chunks), chunk=%d, bytes=%lld, sha256=ok, total=%.3fs",
                 min(maxStreams, max(chunkCount, 1)), chunkCount, sizes.last, fileSize, elapsed
