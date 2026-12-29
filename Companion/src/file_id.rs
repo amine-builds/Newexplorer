@@ -163,7 +163,7 @@ impl Finished {
         Finished::of(path, &f, file_identity(&f))
     }
 
-    /// The file whose bytes were just read through `f` and found right.
+    /// The file open as `f`, noted before its bytes are read and compared. `intact` then sees every later change.
     pub fn read(path: &Path, f: &File) -> io::Result<Finished> {
         Finished::of(path, f, file_identity(f))
     }

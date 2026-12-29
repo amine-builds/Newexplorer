@@ -1667,7 +1667,8 @@ fn handle_fast_api(
                 None => write_simple_response(writer, 404, "Not Found", "text/plain; charset=utf-8",
                                               b"No such copy here.", keep_alive, &[])?,
             },
-            "DELETE" => match copies.cancel_copy(id, &owner) {
+            // `known=1`: the iPhone already had an answer for this copy.
+            "DELETE" => match copies.cancel_copy(id, &owner, head.query.contains_key("known")) {
                 Some(snap) => {
                     let json = snap.to_json().to_string();
                     write_simple_response(writer, 200, "OK", "application/json; charset=utf-8",
@@ -4244,6 +4245,38 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Build 83 (second review): the iPhone moves a file onto another one within the PC in this one step.
+    #[test]
+    fn b83_review_a_move_within_the_pc_replaces_only_the_file_that_was_seen() {
+        let (dir, addr, shutdown) = start_test_server(AuthMode::Token("MOVE".to_string()), true);
+        let auth = ("Authorization", "Bearer MOVE");
+        fs::create_dir(dir.join("from")).unwrap();
+        fs::write(dir.join("from/a.txt"), b"moved").unwrap();
+        fs::write(dir.join("a.txt"), b"seen").unwrap();
+        let revision = || {
+            let (code, hdrs, _) = raw_request(addr, "HEAD", "/a.txt", &[auth], b"");
+            assert_eq!(code, 200);
+            header_value(&hdrs, "X-NX-Revision").unwrap()
+        };
+        let to = format!("http://{addr}/a.txt");
+        let send = |seen: &str| {
+            let headers = [auth, ("Destination", to.as_str()), ("Overwrite", "T"), ("X-NX-Dest-Revision", seen)];
+            raw_request(addr, "MOVE", "/from/a.txt", &headers, b"")
+        };
+        let seen = revision();
+        fs::write(dir.join("a.txt"), b"newer, never seen").unwrap();
+        let (code, hdrs, _) = send(&seen);
+        assert_eq!(code, 412);
+        assert_eq!(header_value(&hdrs, "X-NX-Refusal").as_deref(), Some("destination-changed"));
+        assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"newer, never seen");
+        assert_eq!(fs::read(dir.join("from/a.txt")).unwrap(), b"moved");
+        assert_eq!(send(&revision()).0, 204);
+        assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"moved");
+        assert!(!dir.join("from/a.txt").exists());
+        drop(shutdown);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn diagnostics_endpoint_is_advertised_and_needs_the_key() {
         let (dir, addr, shutdown) = start_test_server(AuthMode::Token("DIAG".to_string()), true);
@@ -4769,6 +4802,13 @@ mod tests {
         let (cd_del, _, bd_del) = raw_request(addr, "DELETE", &format!("/_nx/v1/copy/{job_id}"), &[("Authorization", auth_a.as_str())], b"");
         assert_eq!(cd_del, 200);
         assert!(String::from_utf8_lossy(&bd_del).contains("\"state\":\"done\""));
+
+        // Build 83 (second review): a copy the PC doesn't remember. The iPhone that knew it gets no answer, a Cancel
+        // that overtook its own start still ends it.
+        for (query, code) in [("?known=1", 404), ("", 200)] {
+            let path = format!("/_nx/v1/copy/{}{query}", "00000000000000000000000000000abc");
+            assert_eq!(raw_request(addr, "DELETE", &path, &[("Authorization", auth_a.as_str())], b"").0, code, "{query}");
+        }
 
         // New job id without overwrite when destination exists -> 409 + X-NX-Refusal: name-taken.
         let clash = serde_json::json!({

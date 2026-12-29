@@ -466,6 +466,8 @@ private final class USBReverseTunnel: @unchecked Sendable {
     private var idlePool: [Int32] = []
     private var activeFDs: Set<Int32> = []
     private var peerInfo: USBPeerInfo?
+    /// The PC that was on the cable last. It stays when the cable comes out.
+    private var lastPC: String?
     private let onPeerChange: @Sendable (USBPeerInfo?, Int) -> Void
 
     private(set) var reversePort: UInt16 = 0
@@ -497,6 +499,9 @@ private final class USBReverseTunnel: @unchecked Sendable {
             throw error
         }
     }
+
+    /// The certificate of the PC on the cable now; nil when there is none, or it has none.
+    var peerFingerprint: String? { condition.withLock { peerInfo?.fingerprint } }
 
     /// True when the PC has no live connection on the cable, neither waiting nor in use.
     func isOut() -> Bool {
@@ -585,6 +590,7 @@ private final class USBReverseTunnel: @unchecked Sendable {
             }
             idlePool.append(fd)
             peerInfo = info
+            lastPC = info.fingerprint ?? info.pcName
             count = idlePool.count
             condition.signal()
         }
@@ -653,13 +659,16 @@ private final class USBReverseTunnel: @unchecked Sendable {
 
     private func handleLocalProxy(_ localClient: Int32) {
         LoopbackSocket.configureAccepted(localClient, timeoutSeconds: 300)
+        // Build 83 (second review): a request can wait here while the cable goes from one PC to another. It is meant for
+        // the first one, so it ends here.
+        let pc = condition.withLock { lastPC }
         guard let usbFD = self.popReverseConnection(waitSeconds: 8.0) else {
             Darwin.close(localClient)
             return
         }
         LoopbackSocket.configureAccepted(usbFD, timeoutSeconds: 300)
         self.condition.lock()
-        if !self.running {
+        if !self.running || (pc != nil && pc != self.lastPC) {
             self.condition.unlock()
             Darwin.close(localClient)
             Darwin.close(usbFD)
@@ -3120,6 +3129,14 @@ final class USBBridgeService: ObservableObject {
         guard let tunnel = liveTunnel.lock.withLock({ liveTunnel.tunnel }) else { return true }
         return tunnel.isOut()
     }
+
+    /// True when the PC on the cable shows another certificate than the PC with this peer id. False when either is unknown.
+    nonisolated static func cableGoesToAnotherPC(than peerID: String?) -> Bool {
+        guard let tunnel = liveTunnel.lock.withLock({ liveTunnel.tunnel }),
+              let there = CompanionPeer.normalized(tunnel.peerFingerprint),
+              let wanted = CompanionPeer.normalized(peerID) else { return false }
+        return there != wanted
+    }
     @Published private(set) var lastError: String?
     @Published private(set) var lastActivity: Date?
     /// The NewExplorer Companion version on the PC at the other end of the cable, once known.
@@ -3903,6 +3920,7 @@ struct USBCompanionRouteSource: CompanionRouteSource {
     }
 
     func cableIsOut() -> Bool { USBBridgeService.cableIsOut() }
+    func cableGoesToAnotherPC(than peerID: String?) -> Bool { USBBridgeService.cableGoesToAnotherPC(than: peerID) }
 
     func trustedOverWiFi(_ session: WebDAVSession) async -> Bool {
         guard let peer = session.capabilities.peerID,

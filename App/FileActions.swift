@@ -87,8 +87,13 @@ struct DeleteSelection {
     func prepare(in pane: Pane) async throws -> DeleteConfirmation {
         try validate(pane)
         let revision = try await snapshot()
+        var mark: String?
+        if case let .webdav(session, _) = location {
+            await session.renewMark()
+            mark = session.activeRootStamp
+        }
         try validate(pane)
-        return DeleteConfirmation(selection: self, pending: revision)
+        return DeleteConfirmation(selection: self, pending: revision, mark: mark)
     }
 
     fileprivate func snapshot() async throws -> PendingLocalAction? {
@@ -108,6 +113,8 @@ struct DeleteSelection {
 struct DeleteConfirmation {
     let selection: DeleteSelection
     let pending: PendingLocalAction?
+    /// Build 83 (second review): the run of NewExplorer Companion the question is asked in. The yes counts only for it.
+    let mark: String?
 
     var title: String {
         let items = selection.items
@@ -145,9 +152,9 @@ enum FileActions {
         }.value
     }
 
-    // Returns a note when part of the action was skipped.
+    // Returns a note when part of the action was skipped. `mark`: see `DeleteConfirmation.mark`.
     @discardableResult
-    static func perform(_ action: FileAction, at location: Location, pending: PendingLocalAction? = nil) async throws -> String? {
+    static func perform(_ action: FileAction, at location: Location, pending: PendingLocalAction? = nil, mark: String? = nil) async throws -> String? {
         switch location {
         case .selectedFiles: throw ExplorerError("Open the containing folder in this pane to change its contents.")
         case let .place(place):
@@ -269,8 +276,9 @@ enum FileActions {
                 }
                 try await session.rename(at: session.child(path, cleanOld), to: session.child(path, cleanNew), overwrite: false)
             case let .delete(entries):
+                // Taken before the list: when the PC restarts in between, it refuses this mark and nothing is deleted.
+                let mark = mark ?? session.activeRootStamp
                 try checkRemoteDelete(entries, against: await session.entries(path))
-                let mark = session.activeRootStamp
                 for entry in entries {
                     try await session.remove(atPath: session.child(path, try safeName(entry.name)), mark: mark)
                 }

@@ -7,8 +7,9 @@ use std::sync::Arc;
 #[cfg(windows)]
 mod win {
     use super::*;
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
+    use std::ffi::{OsStr, OsString};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Path, PathBuf};
     use std::ptr;
     use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::OnceLock;
@@ -24,6 +25,7 @@ mod win {
     type Lresult = isize;
 
     const WM_DESTROY: u32 = 0x0002;
+    const WM_CLOSE: u32 = 0x0010;
     const WM_COMMAND: u32 = 0x0111;
     const WM_APP: u32 = 0x8000;
     const WM_TRAYICON: u32 = WM_APP + 1;
@@ -62,6 +64,12 @@ mod win {
     const CMD_OPEN: usize = 1001;
     const CMD_AUTOSTART: usize = 1002;
     const CMD_QUIT: usize = 1003;
+    /// Build 83: a self-update leaves this way. The window stays, because the new Companion comes in a moment.
+    const CMD_UPDATED: usize = 1004;
+
+    /// The title of the window in Windows/Desktop. The tray's own hidden window has it too.
+    const WINDOW_TITLE: &str = "NewExplorer Companion";
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
     #[repr(C)]
     struct Point {
@@ -160,6 +168,16 @@ mod win {
         fn GetCursorPos(pt: *mut Point) -> i32;
         fn SetForegroundWindow(hwnd: Hwnd) -> i32;
         fn PostMessageW(hwnd: Hwnd, msg: u32, wp: Wparam, lp: Lparam) -> i32;
+        fn EnumWindows(look: unsafe extern "system" fn(Hwnd, Lparam) -> i32, lp: Lparam) -> i32;
+        fn GetWindowTextW(hwnd: Hwnd, text: *mut u16, max: i32) -> i32;
+        fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        fn QueryFullProcessImageNameW(process: isize, flags: u32, path: *mut u16, len: *mut u32) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
     }
 
     #[link(name = "shell32")]
@@ -180,7 +198,7 @@ mod win {
         let hwnd = TRAY_HWND.load(Ordering::SeqCst);
         if hwnd != 0 {
             unsafe {
-                PostMessageW(hwnd, WM_COMMAND, CMD_QUIT, 0);
+                PostMessageW(hwnd, WM_COMMAND, CMD_UPDATED, 0);
             }
         }
     }
@@ -212,7 +230,67 @@ mod win {
         crate::desktop_window::show(url);
     }
 
+    /// Build 83: Quit in the menu ends the whole Companion, so its window goes too. It's a program of its own and used
+    /// to stay with "Not connected". This is the same as the window's X. An update never comes here (`CMD_UPDATED`).
+    fn close_native_window() {
+        if let Some(app) = native_app_path() {
+            for hwnd in windows_of(&app, WINDOW_TITLE) {
+                unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0); }
+            }
+        }
+    }
+
+    /// The windows with this title that belong to this program file, never one of another program.
+    fn windows_of(app: &Path, title: &str) -> Vec<Hwnd> {
+        struct Search {
+            app: PathBuf,
+            title: Vec<u16>,
+            found: Vec<Hwnd>,
+        }
+        unsafe extern "system" fn look(hwnd: Hwnd, lp: Lparam) -> i32 {
+            let search = &mut *(lp as *mut Search);
+            let mut text = [0u16; 128];
+            let n = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32).max(0) as usize;
+            if text[..n] == search.title[..] && program_of(hwnd).is_some_and(|app| app == search.app) {
+                search.found.push(hwnd);
+            }
+            1
+        }
+        let Ok(app) = std::fs::canonicalize(app) else { return Vec::new() };
+        let mut search = Search { app, title: OsStr::new(title).encode_wide().collect(), found: Vec::new() };
+        unsafe { EnumWindows(look, &mut search as *mut Search as Lparam) };
+        search.found
+    }
+
+    /// The program file a window belongs to.
+    unsafe fn program_of(hwnd: Hwnd) -> Option<PathBuf> {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process == 0 {
+            return None;
+        }
+        let mut path = [0u16; 1024];
+        let mut len = path.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
+        CloseHandle(process);
+        if ok == 0 {
+            return None;
+        }
+        std::fs::canonicalize(OsString::from_wide(&path[..len as usize])).ok()
+    }
+
+    // A test puts its own program here, so it never touches a real window.
+    #[cfg(test)]
+    thread_local! {
+        static APP_FOR_TESTS: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
     fn native_app_path() -> Option<std::path::PathBuf> {
+        #[cfg(test)]
+        if let Some(app) = APP_FOR_TESTS.with(|a| a.borrow().clone()) {
+            return Some(app);
+        }
         let exe = std::env::current_exe().ok()?;
         let app = exe.parent()?.join("NewExplorerCompanion.exe");
         app.is_file().then_some(app)
@@ -286,7 +364,10 @@ mod win {
                             let next = !is_autostart_enabled();
                             let _ = set_autostart_enabled(next);
                         }
-                        CMD_QUIT => {
+                        CMD_QUIT | CMD_UPDATED => {
+                            if cmd == CMD_QUIT {
+                                close_native_window();
+                            }
                             ctx.shutdown.store(true, Ordering::SeqCst);
                             DestroyWindow(hwnd);
                         }
@@ -386,6 +467,73 @@ mod win {
             }
             Shell_NotifyIconW(NIM_DELETE, &nid);
             TRAY_HWND.store(0, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[link(name = "user32")]
+        extern "system" {
+            fn PeekMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32, remove: u32) -> i32;
+            fn IsWindow(hwnd: Hwnd) -> i32;
+        }
+
+        /// A window of this test that is never shown.
+        fn hidden(title: &str) -> Hwnd {
+            let (class, title) = (to_wide("STATIC"), to_wide(title));
+            let hwnd = unsafe {
+                CreateWindowExW(0, class.as_ptr(), title.as_ptr(), 0, 0, 0, 0, 0, 0, 0, GetModuleHandleW(ptr::null()), ptr::null())
+            };
+            assert_ne!(hwnd, 0);
+            hwnd
+        }
+
+        /// The next message for a window of this thread.
+        fn next(hwnd: Hwnd, min: u32, max: u32) -> Option<Msg> {
+            let mut msg = Msg { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, pt: Point { x: 0, y: 0 }, lprivate: 0 };
+            (unsafe { PeekMessageW(&mut msg, hwnd, min, max, 1) } != 0).then_some(msg)
+        }
+
+        fn still_open(hwnd: Hwnd) -> bool {
+            while let Some(msg) = next(hwnd, 0, 0) {
+                unsafe { DispatchMessageW(&msg) };
+            }
+            unsafe { IsWindow(hwnd) != 0 }
+        }
+
+        /// Build 83 (Amine, 29 December): after Quit in the tray the window stayed open with "Not connected".
+        #[test]
+        fn b83_quit_closes_the_window_and_an_update_leaves_it_open() {
+            let me = std::env::current_exe().unwrap();
+            APP_FOR_TESTS.with(|a| *a.borrow_mut() = Some(me.clone()));
+            let _ = TRAY_CTX.set(TrayContext { ui_url: String::new(), shutdown: Arc::new(AtomicBool::new(false)) });
+            let (window, other) = (hidden(WINDOW_TITLE), hidden("Another window"));
+
+            let found = windows_of(&me, WINDOW_TITLE);
+            assert!(found.contains(&window) && !found.contains(&other), "{found:?}");
+            let explorer = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("explorer.exe");
+            assert!(!windows_of(&explorer, WINDOW_TITLE).contains(&window), "the same title in another program doesn't count");
+
+            // A self-update leaves with its own command, and the window waits for the new Companion.
+            let tray = hidden("tray");
+            TRAY_HWND.store(tray, Ordering::SeqCst);
+            request_exit();
+            TRAY_HWND.store(0, Ordering::SeqCst);
+            let msg = next(tray, WM_COMMAND, WM_COMMAND).expect("a command for the tray");
+            unsafe { wnd_proc(tray, WM_COMMAND, msg.wparam, msg.lparam) };
+            assert!(!still_open(tray));
+            assert!(still_open(window), "the window must stay open during an update");
+
+            // Quit in the menu closes it, and only it.
+            let tray = hidden("tray");
+            unsafe { wnd_proc(tray, WM_COMMAND, CMD_QUIT, 0) };
+            assert!(!still_open(tray));
+            assert!(!still_open(window), "Quit must close the window");
+            assert!(still_open(other));
+            unsafe { DestroyWindow(other) };
+            APP_FOR_TESTS.with(|a| *a.borrow_mut() = None);
         }
     }
 }

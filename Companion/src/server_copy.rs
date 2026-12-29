@@ -262,6 +262,8 @@ pub struct TestHooks {
     pub free_space_override: Option<Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>>,
     pub fail_disk_full_after: Option<u64>,
     pub before_verify: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
+    /// Called once while the finished part is read back, after its first piece.
+    pub while_verifying: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
     pub before_publish: Option<Arc<dyn Fn() + Send + Sync>>,
     pub after_first_chunk: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
     pub simulate_crash_after_first_chunk: bool,
@@ -529,14 +531,16 @@ impl CopyManager {
     }
 
     /// Rule 8: cancels the copy and waits up to 1 second for cleanup. If it was already published, returns `done`.
-    pub fn cancel_copy(&self, id: &str, owner: &str) -> Option<CopySnapshot> {
+    /// `known`: the iPhone already had an answer for this copy. If it isn't remembered any more, nobody can say how
+    /// it ended, so it's never called cancelled.
+    pub fn cancel_copy(&self, id: &str, owner: &str, known: bool) -> Option<CopySnapshot> {
         if !valid_id(id) {
             return None;
         }
         let job = {
             let mut map = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
             Self::prune_locked(&mut map);
-            if map.len() >= MAX_REMEMBERED && !map.contains_key(id) {
+            if (known || map.len() >= MAX_REMEMBERED) && !map.contains_key(id) {
                 return None;
             }
             // A Cancel can arrive before its start is through, for example while a sleeping disk wakes up.
@@ -689,12 +693,21 @@ impl CopyManager {
             path: PathBuf,
             stages: &'a Stages,
             note: Option<String>,
+            made: Option<FileIdentity>,
             keep_file: bool,
         }
         impl Drop for StageGuard<'_> {
             fn drop(&mut self) {
                 if !self.keep_file {
-                    let _ = fs::remove_file(&self.path);
+                    // Only the file this copy made: another one put in its place is not ours to delete, as in save_run.rs.
+                    let now = File::open(&self.path).ok().and_then(|f| file_identity(&f));
+                    let ours = match (&self.made, &now) {
+                        (Some(a), Some(b)) => (a.volume, a.index) == (b.volume, b.index),
+                        _ => true,
+                    };
+                    if ours {
+                        let _ = fs::remove_file(&self.path);
+                    }
                 }
                 if let Some(id) = self.note.take() {
                     self.stages.over(&id);
@@ -706,7 +719,8 @@ impl CopyManager {
             path: staged_path.clone(),
             stages,
             note: None,
-            keep_file: false,
+            made: None,
+            keep_file: true, // Nothing is made yet.
         };
 
         // Step 1: read source once with SHA-256, write to hidden stage file, preserve mtime, then close handle.
@@ -719,6 +733,8 @@ impl CopyManager {
                     return;
                 }
             };
+            guard.keep_file = false;
+            guard.made = file_identity(&out);
             guard.note = stages.began(&staged_path, &out);
 
             let mut buf = vec![0u8; BUF_SIZE];
@@ -847,6 +863,8 @@ impl CopyManager {
                     return;
                 }
             };
+            // Noted before the first byte is read, so a change to a part that was already read is seen below too.
+            let seen = Finished::read(&staged_path, &f).ok();
             let mut buf = vec![0u8; BUF_SIZE];
             let mut hasher = Sha256::new();
             let mut len: u64 = 0;
@@ -862,6 +880,10 @@ impl CopyManager {
                     Ok(n) => {
                         hasher.update(&buf[..n]);
                         len = len.saturating_add(n as u64);
+                        #[cfg(test)]
+                        if let Some(cb) = hooks.while_verifying.as_ref().filter(|_| len == n as u64) {
+                            cb(&staged_path);
+                        }
                     }
                     Err(e) => {
                         drop(f);
@@ -871,7 +893,7 @@ impl CopyManager {
                     }
                 }
             }
-            (len, hasher.finalize_hex(), Finished::read(&staged_path, &f).ok())
+            (len, hasher.finalize_hex(), seen)
         };
 
         if staged_verify.0 != src_meta.len() || staged_verify.1 != src_sha {
@@ -1257,7 +1279,7 @@ mod tests {
 
         hit_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         let t0 = Instant::now();
-        let cancelled = mgr.cancel_copy(&id, "pairing a").unwrap();
+        let cancelled = mgr.cancel_copy(&id, "pairing a", false).unwrap();
         assert!(t0.elapsed() < Duration::from_secs(1), "cancel must finish within 1 s");
         assert_eq!(cancelled.state, "cancelled");
         assert!(!root.join("dst.bin").exists());
@@ -1271,7 +1293,7 @@ mod tests {
             .start_copy(&id2, "pairing a", &root, "/src.bin", "/dst2.bin", false, None, "", Arc::new(|| true))
             .unwrap();
         assert_eq!(done.state, "done");
-        let after = mgr.cancel_copy(&id2, "pairing a").unwrap();
+        let after = mgr.cancel_copy(&id2, "pairing a", false).unwrap();
         assert_eq!(after.state, "done");
         assert!(root.join("dst2.bin").exists());
 
@@ -1299,7 +1321,7 @@ mod tests {
 
         // Another iPhone cannot see or cancel the job.
         assert!(mgr.get_status(&id, "pairing b").is_none());
-        assert!(mgr.cancel_copy(&id, "pairing b").is_none());
+        assert!(mgr.cancel_copy(&id, "pairing b", false).is_none());
         let steal = mgr
             .start_copy(&id, "pairing b", &root, "/src.bin", "/dst.bin", false, None, "", Arc::new(|| true))
             .unwrap_err();
@@ -1490,16 +1512,16 @@ mod tests {
         let mgr = Arc::new(CopyManager::new(Arc::new(RwLock::new(root.clone())), Arc::new(AtomicBool::new(false))));
         // 1. The Cancel is there first.
         let id = hex_id(32);
-        assert_eq!(mgr.cancel_copy(&id, "pairing a").map(|s| s.state), Some("cancelled"));
+        assert_eq!(mgr.cancel_copy(&id, "pairing a", false).map(|s| s.state), Some("cancelled"));
         let snap = mgr.start_copy(&id, "pairing a", &root, "/src.bin", "/dst.bin", true, None, "", Arc::new(|| true)).unwrap();
         assert_eq!(snap.state, "cancelled");
-        assert!(mgr.cancel_copy(&id, "pairing b").is_none(), "another iPhone neither sees nor ends it");
+        assert!(mgr.cancel_copy(&id, "pairing b", false).is_none(), "another iPhone neither sees nor ends it");
         // 2. The Cancel comes while the start still waits for a sleeping disk.
         let id2 = hex_id(33);
         let (other, name) = (mgr.clone(), id2.clone());
         mgr.set_hooks(TestHooks {
             free_space_override: Some(Arc::new(move |_| {
-                assert_eq!(other.cancel_copy(&name, "pairing a").map(|s| s.state), Some("cancelled"));
+                assert_eq!(other.cancel_copy(&name, "pairing a", false).map(|s| s.state), Some("cancelled"));
                 None
             })),
             ..Default::default()
@@ -1518,6 +1540,9 @@ mod tests {
         fs::write(root.join("src.bin"), vec![11u8; 512 * 1024]).unwrap();
         fs::write(root.join("dst.bin"), b"the old file").unwrap();
         let mgr = Arc::new(CopyManager::new(Arc::new(RwLock::new(root.clone())), Arc::new(AtomicBool::new(false))));
+        // It's there before the part: Linux gives a new file the number of one that was just deleted, Windows doesn't.
+        let other = root.join("other.bin");
+        fs::write(&other, b"abc").unwrap();
         let seen: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
         let (note, swap) = (seen.clone(), seen);
         mgr.set_hooks(TestHooks {
@@ -1525,7 +1550,7 @@ mod tests {
             before_publish: Some(Arc::new(move || {
                 let staged = swap.lock().unwrap().clone().unwrap();
                 fs::remove_file(&staged).unwrap();
-                fs::write(&staged, b"abc").unwrap();
+                fs::rename(&other, &staged).unwrap();
             })),
             ..Default::default()
         });
@@ -1535,7 +1560,74 @@ mod tests {
         assert_eq!(fs::read(root.join("dst.bin")).unwrap(), b"the old file");
         assert_eq!(snap.state, "failed");
         assert_eq!(snap.error.as_deref(), Some("The copy was changed by another program before it was finished. The original was kept."));
-        assert!(no_stages_left(&root));
+        // The file in the part's place belongs to another program, so it stays.
+        let left: Vec<_> = fs::read_dir(&root).unwrap().flatten().map(|e| e.path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(COPY_PREFIX)).collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(fs::read(&left[0]).unwrap(), b"abc");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Replaces a file, while another program changes a byte of the part that was already read back. `keeps` holds its
+    /// file open afterwards, as a program does that isn't finished with it.
+    fn changed_while_verifying(tag: &str, id: u8, keeps: bool) -> (CopySnapshot, Vec<u8>, bool) {
+        use std::io::{Seek, SeekFrom};
+        let root = temp_root(tag);
+        fs::write(root.join("src.bin"), vec![11u8; 3 * BUF_SIZE]).unwrap();
+        // An older file, as usual: the part gets its date, so a change to the part shows even within one tick of the clock.
+        let src = OpenOptions::new().write(true).open(root.join("src.bin")).unwrap();
+        src.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        drop(src);
+        fs::write(root.join("dst.bin"), b"the old file").unwrap();
+        let mgr = Arc::new(CopyManager::new(Arc::new(RwLock::new(root.clone())), Arc::new(AtomicBool::new(false))));
+        let held: Arc<Mutex<Option<File>>> = Arc::new(Mutex::new(None));
+        let hold = held.clone();
+        mgr.set_hooks(TestHooks {
+            while_verifying: Some(Arc::new(move |staged: &Path| {
+                let mut other = OpenOptions::new().write(true).open(staged).unwrap();
+                other.seek(SeekFrom::Start(5)).unwrap();
+                other.write_all(&[99]).unwrap();
+                if keeps {
+                    *hold.lock().unwrap() = Some(other);
+                }
+            })),
+            ..Default::default()
+        });
+        let snap = mgr.start_copy(&hex_id(id), "pairing a", &root, "/src.bin", "/dst.bin", true, None, "", Arc::new(|| true)).unwrap();
+        held.lock().unwrap().take();
+        let kept = fs::read(root.join("dst.bin")).unwrap();
+        let clean = no_stages_left(&root);
+        let _ = fs::remove_dir_all(&root);
+        (snap, kept, clean)
+    }
+
+    /// Build 83 (second review): a byte changed after the check had read it isn't published either.
+    #[test]
+    fn b83_review_a_part_changed_while_it_is_checked_is_never_published() {
+        for (tag, id, keeps) in [("while-a", 36, false), ("while-b", 37, true)] {
+            let (snap, kept, clean) = changed_while_verifying(tag, id, keeps);
+            assert!(kept == b"the old file", "{tag}: the old file was replaced by {} bytes, state {}", kept.len(), snap.state);
+            assert_eq!(snap.state, "failed", "{tag}");
+            assert_eq!(snap.error.as_deref(), Some("The copy was changed by another program before it was finished. The original was kept."), "{tag}");
+            assert!(clean, "{tag}: the part is gone");
+        }
+    }
+
+    /// Build 83 (second review): ten minutes after its end the PC forgets a copy. A Cancel that comes then isn't told
+    /// "cancelled" when the iPhone already knew the copy; one that overtook its own start still is.
+    #[test]
+    fn b83_review_a_cancel_for_a_forgotten_copy_gets_no_answer() {
+        let root = temp_root("forgotten");
+        fs::write(root.join("src.bin"), b"new").unwrap();
+        fs::write(root.join("dst.bin"), b"old").unwrap();
+        let mgr = Arc::new(CopyManager::new(Arc::new(RwLock::new(root.clone())), Arc::new(AtomicBool::new(false))));
+        let snap = mgr.start_copy(&hex_id(38), "pairing a", &root, "/src.bin", "/dst.bin", true, None, "", Arc::new(|| true)).unwrap();
+        assert_eq!(snap.state, "done");
+        assert_eq!(mgr.cancel_copy(&hex_id(38), "pairing a", true).unwrap().state, "done", "still remembered");
+        mgr.jobs.lock().unwrap().clear();
+        assert!(mgr.cancel_copy(&hex_id(38), "pairing a", true).is_none());
+        assert_eq!(fs::read(root.join("dst.bin")).unwrap(), b"new");
+        assert_eq!(mgr.cancel_copy(&hex_id(39), "pairing a", false).unwrap().state, "cancelled");
         let _ = fs::remove_dir_all(&root);
     }
 

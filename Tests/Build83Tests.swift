@@ -831,6 +831,72 @@ final class Build83Tests: XCTestCase {
         XCTAssertEqual(session.activeRootStamp, "STAMP-HIDDEN-CLEAN")
     }
 
+    /// Build 83 (second review): a yes to Delete counts for the run of NewExplorer Companion the question was asked in.
+    /// When the PC restarts while the question is open, nothing is deleted. A restart before the question changes nothing.
+    @MainActor func testDeleteConfirmedBeforeARestartDeletesNothing() async throws {
+        let server = try RestartingCompanion()
+        let port = try server.start()
+        defer { server.stop() }
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port)", auth: .none)
+        defer { session.disconnect() }
+        let suite = "nx.b83.delete." + UUID().uuidString
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let pane = Pane(label: "B83Delete-" + UUID().uuidString, sortStore: SortStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite))))
+        pane.location = .webdav(session, "/")
+        pane.rows = try await session.entries("/")
+        XCTAssertEqual(pane.rows.map(\.name), ["existing.bin"])
+
+        let asked = try await DeleteSelection(pane.rows, in: pane).prepare(in: pane)
+        XCTAssertEqual(asked.mark, "STAMP-1")
+        server.restart(newStamp: "STAMP-WHILE-ASKED")
+        do {
+            _ = try await FileActions.perform(.delete(asked.selection.items), at: pane.location, mark: asked.mark)
+            XCTFail("a yes from before the restart must not delete")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, WebDAVSession.restartStoppedDeleteMessage)
+        }
+        XCTAssertNotNil(server.publishedData(at: "/existing.bin"))
+
+        server.restart(newStamp: "STAMP-BEFORE-ASKED")
+        let again = try await DeleteSelection(pane.rows, in: pane).prepare(in: pane)
+        XCTAssertEqual(again.mark, "STAMP-BEFORE-ASKED")
+        _ = try await FileActions.perform(.delete(again.selection.items), at: pane.location, mark: again.mark)
+        XCTAssertNil(server.publishedData(at: "/existing.bin"))
+    }
+
+    /// Build 83 (second review): the cable now goes to another PC. An open folder of the first PC sends nothing into it.
+    func testAFolderSendsNothingIntoACableThatGoesToAnotherPC() async throws {
+        final class Cable: CompanionRouteSource, @unchecked Sendable {
+            private let lock = NSLock()
+            private var there = String(repeating: "BB", count: 32)
+            func plugInto(_ pc: String) { lock.withLock { there = pc } }
+            func session(_ link: CompanionLink, peerID: String) async -> WebDAVSession? { nil }
+            func trustedOverWiFi(_ session: WebDAVSession) async -> Bool { false }
+            func cableGoesToAnotherPC(than peerID: String?) -> Bool { lock.withLock { there } != peerID }
+        }
+        let server = try RestartingCompanion()
+        let port = try server.start()
+        defer { server.stop() }
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port)", auth: .none)
+        defer { session.disconnect() }
+        session.throughCable = true
+        let cable = Cable()
+        let previous = CompanionTransportRouter.source
+        CompanionTransportRouter.source = cable
+        defer { CompanionTransportRouter.source = previous }
+        let names = try await session.entries("/").map(\.name)
+        XCTAssertEqual(names, ["existing.bin"], "the folder's own PC is on the cable")
+
+        cable.plugInto(String(repeating: "CC", count: 32))
+        do {
+            try await session.remove(atPath: "/existing.bin", mark: session.activeRootStamp)
+            XCTFail("no request may go to another PC")
+        } catch {
+            XCTAssertEqual((error as? URLError)?.code, .networkConnectionLost)
+        }
+        XCTAssertNotNil(server.publishedData(at: "/existing.bin"), "the other PC got the request")
+    }
+
     // MARK: Build 83, part 2 (3.6): sent-again bytes and download completeness safety net
 
     func testSentAgainCountsOnlyBytesThatHadLeftBefore() {
@@ -881,6 +947,8 @@ private final class FakeCopyCompanion: @unchecked Sendable {
     var dropPollOnAttempt: Int? = nil
     var forgetJobOnFirstPoll = false
     var cancelReturnsDone = false
+    /// The copy ended long ago and the PC has forgotten it when the Cancel comes.
+    var forgetsFinishedCopyBeforeCancel = false
     var cancelDelaySeconds: TimeInterval = 0
     var hangCancel = false
     var dropAllCopyPosts = false
@@ -1220,8 +1288,16 @@ private final class FakeCopyCompanion: @unchecked Sendable {
                         return (true, 0, ("", [], Data()))
                     }
                     let d = cancelDelaySeconds
+                    if forgetsFinishedCopyBeforeCancel, let job = jobs.removeValue(forKey: id) {
+                        files[job.to] = files[job.from]
+                    }
                     guard var job = jobs[id] else {
-                        return (false, d, ("404 Not Found", [], Data("No such copy here.".utf8)))
+                        // Like server_copy.rs: only a copy the iPhone had no answer for yet is noted as cancelled.
+                        if comps?.queryItems?.contains(where: { $0.name == "known" }) == true {
+                            return (false, d, ("404 Not Found", [], Data("No such copy here.".utf8)))
+                        }
+                        let json = "{\"id\":\"\(id)\",\"state\":\"cancelled\",\"bytes\":0,\"total\":0}"
+                        return (false, d, ("200 OK", ["Content-Type: application/json"], Data(json.utf8)))
                     }
                     if cancelReturnsDone || job.state == "done" {
                         job.state = "done"
@@ -1603,6 +1679,39 @@ final class Build83ServerCopyTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(waited, 2.5, "must wait up to 3 s for the PC's answer")
             XCTAssertLessThan(waited, 6.0, "must not hang beyond the 3 s cancel timeout")
         }
+
+        //    c2) The copy ended long ago and the PC has forgotten it -> TransferUncertain, never "cancelled".
+        let lateServer = try FakeCopyCompanion(offerCopyV1: true)
+        lateServer.pollRunningThenDoneCount = 10
+        lateServer.forgetsFinishedCopyBeforeCancel = true
+        lateServer.addFolder("/src")
+        lateServer.addFolder("/dst")
+        lateServer.addFile("/src/late.txt", data: payload)
+        defer { lateServer.stop() }
+        let lateSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try lateServer.start())", auth: .none)
+        defer { lateSession.disconnect() }
+
+        let lateMeter = TransferMeter()
+        let lateEntry = Entry(id: "late.txt", name: "late.txt", isFolder: false, bytes: Int64(payload.count), date: nil)
+        let lateTask = Task {
+            try await Transfer.run(lateEntry,
+                                   from: .webdav(lateSession, "/src"), to: .webdav(lateSession, "/dst"), move: false,
+                                   hooks: TransferHooks(meter: lateMeter))
+        }
+        // The bar has bytes once the PC has answered the start.
+        let limit4 = Date().addingTimeInterval(10)
+        while lateMeter.bytes == 0 && Date() < limit4 {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        lateMeter.cancel()
+        lateTask.cancel()
+        do {
+            _ = try await lateTask.value
+            XCTFail("a copy the PC has forgotten must throw TransferUncertain")
+        } catch {
+            XCTAssertTrue(error is TransferUncertain, "\(error)")
+        }
+        XCTAssertEqual(lateServer.fileData(at: "/dst/late.txt"), payload)
 
         //    d) Cancel before start was sent -> throws CancellationError at once (0 POSTs, 0 DELETEs).
         let earlyServer = try FakeCopyCompanion(offerCopyV1: true)

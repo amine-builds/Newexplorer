@@ -1078,6 +1078,13 @@ final class WebDAVSession: @unchecked Sendable {
         _ = try? await sendData(req, refreshRoot: false)
     }
 
+    /// Build 83 (second review): asks NewExplorer Companion for its mark just before "Delete …?" opens. If the PC was
+    /// restarted earlier, the yes counts; if it restarts while it is asked, it doesn't. Without an answer the old mark stays.
+    func renewMark() async {
+        guard capabilities.isCompanion else { return }
+        _ = try? await sendData(makeRequest(url: companionAPIURL("caps"), method: "GET", timeout: 2))
+    }
+
     /// This iPhone itself. A name such as "127.local" can be another computer, so of all others only the addresses 127.x.x.x count,
     /// without a zero in front of a number ("127.0.0.09" isn't an address).
     static func isLoopbackHost(_ host: String?) -> Bool {
@@ -1308,7 +1315,7 @@ final class WebDAVSession: @unchecked Sendable {
 
     /// No request goes into a cable that has no live connection (Rule 3 of Build 83 review repair 1).
     private func ensureActiveCableIsAlive() throws {
-        if activeThroughCable, CompanionTransportRouter.source?.cableIsOut() == true {
+        if activeThroughCable, CompanionTransportRouter.source?.cableIsOut(for: capabilities.peerID) == true {
             throw URLError(.networkConnectionLost)
         }
     }
@@ -2314,6 +2321,7 @@ final class WebDAVSession: @unchecked Sendable {
         try await leaveDeadCable(meter: meter)
         var copyStamp = activeRootStamp
         var reportedBytes: Int64 = 0
+        var answered = false
         defer {
             meter?.setVerifying(false)
             meter?.setReconnecting(false)
@@ -2327,7 +2335,9 @@ final class WebDAVSession: @unchecked Sendable {
         }
 
         func cancelRemote() async -> CompanionCopyStatusJSON? {
-            let delReq = makeRequest(url: companionAPIURL("copy/\(jobID)"), method: "DELETE", timeout: 3, rootStamp: copyStamp)
+            // `known`: the PC has answered for this copy. If it has forgotten it by now, it must not call it cancelled.
+            let known = answered ? [URLQueryItem(name: "known", value: "1")] : []
+            let delReq = makeRequest(url: companionAPIURL("copy/\(jobID)", queryItems: known), method: "DELETE", timeout: 3, rootStamp: copyStamp)
             // On a detached task so a cancelled transfer task still waits up to 3 s for the PC's final answer.
             return await Task.detached { [self] () -> CompanionCopyStatusJSON? in
                 await withTaskGroup(of: CompanionCopyStatusJSON?.self) { group in
@@ -2454,6 +2464,7 @@ final class WebDAVSession: @unchecked Sendable {
                     throw Self.named(Self.httpError(for: http, data: data), destinationPath)
                 }
                 currentSnap = try JSONDecoder().decode(CompanionCopyStatusJSON.self, from: data)
+                answered = true
                 break
             } catch {
                 if error is ServerCopyUnavailable || error is ReplaceRefused || error is NameTakenOnServer || error is TransferUncertain {
@@ -2557,6 +2568,25 @@ final class WebDAVSession: @unchecked Sendable {
             try Self.checkHTTP(http, data: data)
         } else {
             try await checkHTTPForCopy(http, data: data, copyStamp: rootStamp ?? activeRootStamp)
+        }
+    }
+
+    /// Build 83 (second review): moves a file onto another one on the same PC. The PC compares the file there with the
+    /// one the person was asked about and replaces it in the same step, so a newer one is never lost.
+    func moveReplacing(from source: String, to destination: String, expectedRevision: String) async throws {
+        try await leaveDeadCable()
+        let mark = activeRootStamp
+        var req = makeRequest(url: itemURL(forPath: source), method: "MOVE", rootStamp: mark)
+        req.setValue(itemURL(forPath: destination).absoluteString, forHTTPHeaderField: "Destination")
+        req.setValue("T", forHTTPHeaderField: "Overwrite")
+        req.setValue(expectedRevision, forHTTPHeaderField: "X-NX-Dest-Revision")
+        let reply: (Data, HTTPURLResponse)
+        // Without an answer nobody knows whether the PC has moved it.
+        do { reply = try await sendData(req, refreshRoot: false) } catch { throw TransferUncertain() }
+        do {
+            try await checkHTTPForCopy(reply.1, data: reply.0, copyStamp: mark)
+        } catch {
+            throw Self.named(error, destination)
         }
     }
 

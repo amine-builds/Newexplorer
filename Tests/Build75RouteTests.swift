@@ -97,6 +97,7 @@ final class Build75RouteTests: XCTestCase {
             private var hungRequests = 0
             var restartOnFirstChunk = false
             private var chunksSeen = 0
+            private var stepsInNewRun = 0
 
             func start() throws -> UInt16 {
                 let s = Darwin.socket(AF_INET, SOCK_STREAM, 0)
@@ -145,6 +146,8 @@ final class Build75RouteTests: XCTestCase {
             func setHangAll(_ on: Bool) { lock.withLock { hangAll = on } }
             func requestsWhileHung() -> Int { lock.withLock { hungRequests } }
             func chunksUploaded() -> Int { lock.withLock { chunksSeen } }
+            /// Upload steps this PC took after it restarted in the middle of the upload. A Cancel of it doesn't count.
+            func uploadStepsInNewRun() -> Int { lock.withLock { stepsInNewRun } }
             func file(_ path: String) -> Data? { lock.withLock { files[path] } }
 
             private func send(_ c: Int32, _ status: String, _ headers: [String] = [], _ body: Data = Data()) {
@@ -235,6 +238,20 @@ final class Build75RouteTests: XCTestCase {
                     send(c, "200 OK", ["Content-Type: application/json"], body)
                     return
                 }
+                if path.hasPrefix("/_nx/v1/upload/"), method != "DELETE", curStamp == "STAMP-MID-UL" {
+                    lock.withLock { stepsInNewRun += 1 }
+                }
+                // A PC that would take the rest of the upload: it says what it has, and a commit replaces the file.
+                if method == "GET" && path.hasSuffix("/status") {
+                    let body = Data(#"{"state":"open","expected_size":3145728,"received_ranges":[]}"#.utf8)
+                    send(c, "200 OK", ["Content-Type: application/json"], body)
+                    return
+                }
+                if method == "POST" && path.hasSuffix("/commit") {
+                    lock.withLock { files["/existing.bin"] = Data("replaced".utf8) }
+                    send(c, "200 OK", ["Content-Type: application/json"], Data(#"{"ok":true,"size":3145728}"#.utf8))
+                    return
+                }
                 if method == "POST" && path == "/_nx/v1/upload/init" {
                     let body = Data(#"{"id":"0123456789abcdef0123456789abcdef","chunk_size":1048576,"max_streams":2}"#.utf8)
                     send(c, "200 OK", ["Content-Type: application/json"], body)
@@ -318,10 +335,80 @@ final class Build75RouteTests: XCTestCase {
             try await session.uploadFile(at: tmp, toPath: "/existing.bin", replacing: true)
             XCTFail("upload must stop when PC restarts mid-upload")
         } catch {
-            // Expected refusal/stop.
+            // The text depends on which piece notices the restart first. An upload that went on would have ended well here.
+            XCTAssertFalse(error is TransferUncertain, "nothing was replaced, and the app knows it")
         }
         XCTAssertGreaterThanOrEqual(livePC.chunksUploaded(), 1)
+        XCTAssertEqual(livePC.uploadStepsInNewRun(), 0, "the started PC must get nothing of the old upload")
         XCTAssertEqual(livePC.file("/existing.bin"), Data("original".utf8), "existing file on PC must remain untouched")
+    }
+
+    /// Build 83 (second review): a request for one PC waits at the proxy while the cable goes to another PC. The second
+    /// PC gets nothing of it.
+    @MainActor func testARequestForOnePCNeverGoesIntoTheCableOfAnotherPC() async throws {
+        let bridge = USBBridgeService.shared
+        bridge.stop()
+        try bridge.start(iphonePort: 0, reversePort: 0)
+        defer { bridge.stop() }
+        let pcA = String(repeating: "A1", count: 32), pcB = String(repeating: "B2", count: 32)
+
+        func dial(_ port: UInt16) throws -> Int32 {
+            let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+            addr.sin_port = port.bigEndian
+            let rc = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard fd >= 0, rc == 0 else { Darwin.close(fd); throw ExplorerError("connect failed") }
+            var on: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+            var limit = timeval(tv_sec: 5, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size))
+            return fd
+        }
+        func say(_ text: String, _ fd: Int32) { _ = text.withCString { Darwin.send(fd, $0, strlen($0), 0) } }
+        /// The cable goes into a PC: one waiting connection with its greeting.
+        func plugIn(_ pc: String) throws -> Int32 {
+            let fd = try dial(bridge.reversePort)
+            say("NX-REV 2 \(Data("PC".utf8).base64EncodedString()) TEST \(pc) -\r\n", fd)
+            return fd
+        }
+        func wait(for done: () -> Bool) async throws {
+            for _ in 0..<150 where !done() { try await Task.sleep(nanoseconds: 20_000_000) }
+            XCTAssertTrue(done())
+        }
+
+        // The cable of the first PC comes out, and a request for it waits.
+        let first = try plugIn(pcA)
+        try await wait { bridge.connectedPeer?.fingerprint == pcA }
+        Darwin.close(first)
+        let request = try dial(bridge.localProxyPort)
+        defer { Darwin.close(request) }
+        say("GET / HTTP/1.1\r\n\r\n", request)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        // Now it goes into the second PC. This is everything that PC gets until its connection ends.
+        let second = try plugIn(pcB)
+        defer { Darwin.close(second) }
+        let got: Data = await Task.detached {
+            var all = Data(), buf = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = Darwin.recv(second, &buf, buf.count, 0)
+                guard n > 0 else { return all }
+                all.append(contentsOf: buf[0..<n])
+            }
+        }.value
+        XCTAssertLessThanOrEqual(got.count, 1, "only the start byte may come, no request for the first PC")
+
+        let third = try plugIn(pcB)
+        defer { Darwin.close(third) }
+        try await wait { USBBridgeService.cableGoesToAnotherPC(than: pcA) }
+        XCTAssertFalse(USBBridgeService.cableGoesToAnotherPC(than: pcB))
+        XCTAssertFalse(USBBridgeService.cableGoesToAnotherPC(than: nil), "a PC without a certificate is asked as before")
     }
 
     /// Build 83 (review repair 2): when the cable goes in, every idle open folder of this PC moves to the cable

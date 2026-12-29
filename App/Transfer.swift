@@ -843,7 +843,7 @@ enum Transfer {
         var replacing = false
         var approved: String?
         // A file going to a PC running NewExplorer: Replace is bound to the file the person saw.
-        // Same-server moves and folders keep their own backup renames.
+        // A file moved within the PC is bound to it too, below. Folders keep their own backup renames.
         let guarded = !entry.isFolder && !(move && sameServerItem != nil) && session.capabilities.isCompanion
         if guarded {
             let pinned = await hooks.approvedRevision?(wanted)
@@ -896,11 +896,19 @@ enum Transfer {
                 throw ExplorerError("Could not verify the file on the PC.")
             }
         } else if taken(wanted) {
+            // Build 83 (second review): a file moved within the PC replaces only the file that was there when it was asked.
+            let bound = move && sameServerItem != nil && !entry.isFolder && session.capabilities.isCompanion
+                && session.capabilities.supportsDestRevision
+            if bound, case let .file(revision)? = try? await session.destinationRevision(at: session.child(path, wanted)) {
+                approved = revision
+            }
+            try hooks.meter.check()
             switch try await ask(hooks, wanted) {
             case .replace:
                 if existingRows.contains(where: { $0.name.caseInsensitiveCompare(wanted) == .orderedSame && $0.isFolder != entry.isFolder }) {
                     throw ExplorerError("A file and folder cannot replace one another.")
                 }
+                if bound && approved == nil { throw ExplorerError("Could not verify the file on the PC.") }
                 replacing = true
             case .keepBoth: name = Files.uniqueName(wanted, isFolder: entry.isFolder, taken: taken)
             case .skip: return (false, nil)
@@ -918,7 +926,10 @@ enum Transfer {
         }
         if move, let sameServerItem {
             try hooks.meter.check()
-            if replacing {
+            if let approvedRevision {
+                mark.mark()
+                try await session.moveReplacing(from: sameServerItem, to: finalPath, expectedRevision: approvedRevision)
+            } else if replacing {
                 // Build 74 review: recorded before the original moves aside, so a termination between the two
                 // MOVEs is settled later, and a backup that can't be proven the original is kept visible.
                 let recovery = OperationRecovery.shared

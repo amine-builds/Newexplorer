@@ -1159,6 +1159,39 @@ final class Build73Tests: XCTestCase {
         XCTAssertEqual(asked.names, ["a.txt", "b.txt"])
     }
 
+    /// Build 83 (second review): a move within the PC replaces only the file that was there when it was asked, in one step
+    /// on the PC. A PC that can't compare it keeps its backup renames.
+    @MainActor func testN1cAMoveWithinThePCNeverReplacesAFileThatChangedMeanwhile() async throws {
+        for mode in [ReplaceCompanion.Mode.current, .build72] {
+            let rig = try await makeRig(mode)
+            defer { rig.close() }
+            rig.server.makeFolder("/src")
+            rig.server.write("/src/a.txt", Data("moved".utf8))
+            rig.server.write("/a.txt", Data("seen".utf8))
+            func move(_ asked: @escaping @MainActor () -> Void) async throws -> Bool {
+                var hooks = TransferHooks()
+                hooks.resolve = { _ in asked(); return .replace }
+                return try await Transfer.run(Self.entry("a.txt", 5), from: .webdav(rig.session, "/src"),
+                                              to: .webdav(rig.session, "/"), move: true, hooks: hooks)
+            }
+            if mode == .current {
+                await expectRefused("a.txt", "Move within the PC") {
+                    try await move { rig.server.write("/a.txt", Data("newer, never seen".utf8)) }
+                }
+                XCTAssertEqual(rig.server.read("/a.txt"), Data("newer, never seen".utf8))
+                XCTAssertEqual(rig.server.read("/src/a.txt"), Data("moved".utf8))
+            }
+            let before = rig.server.renamesAndDeletes.count
+            let done = try await move {}
+            XCTAssertTrue(done)
+            XCTAssertEqual(rig.server.read("/a.txt"), Data("moved".utf8))
+            XCTAssertNil(rig.server.read("/src/a.txt"))
+            XCTAssertTrue(rig.server.leftovers.isEmpty, "\(rig.server.leftovers)")
+            let steps = rig.server.renamesAndDeletes.count - before
+            XCTAssertEqual(steps == 1, mode == .current, "\(steps) steps")
+        }
+    }
+
     @MainActor func testN1bMixedBatchAsksEachFolderEvenAfterReplaceAll() async throws {
         let rig = try await makeRig()
         defer { rig.close() }

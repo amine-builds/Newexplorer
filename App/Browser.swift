@@ -1882,7 +1882,7 @@ struct ExplorerView: View {
         }
     }
     // Runs a file action at a fixed location, after any action already running, then reloads the panes showing it.
-    private func run(_ action: FileAction, at location: Location, pending: PendingLocalAction? = nil, requireIdle: Bool = false, then finished: (@MainActor (Bool) async -> Void)? = nil) {
+    private func run(_ action: FileAction, at location: Location, pending: PendingLocalAction? = nil, mark: String? = nil, requireIdle: Bool = false, then finished: (@MainActor (Bool) async -> Void)? = nil) {
         let shelfID = shelf?.id
         if requireIdle {
             do { try DeleteConfirmation.requireIdle(busy: working, waiting: actionLine.waiting) }
@@ -1909,7 +1909,7 @@ struct ExplorerView: View {
             #endif
             var done = false
             do {
-                if let note = try await FileActions.perform(action, at: location, pending: pending) { notice = note }
+                if let note = try await FileActions.perform(action, at: location, pending: pending, mark: mark) { notice = note }
                 if case let .delete(deleted) = action, shelf?.id == shelfID {
                     shelf = shelf?.removing(deleted, at: location)
                 }
@@ -1924,7 +1924,7 @@ struct ExplorerView: View {
             do {
                 try request.selection.validate(pane)
                 guard scenePhase == .active else { throw DeleteSelection.refused }
-                run(.delete(request.selection.items), at: request.selection.location, requireIdle: true)
+                run(.delete(request.selection.items), at: request.selection.location, mark: request.mark, requireIdle: true)
             } catch {
                 notice = error.localizedDescription
                 Task { await reloadPanes(showing: [request.selection.location]) }
