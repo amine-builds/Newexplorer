@@ -334,6 +334,10 @@ impl CopyManager {
         });
     }
 
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutdown.load(Ordering::Relaxed)
+    }
+
     /// Stops all active jobs when the Companion shuts down so nothing is published after quit.
     pub fn cancel_all(&self) {
         let active: Vec<Arc<CopyJob>> = {

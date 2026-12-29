@@ -15,7 +15,7 @@ use crate::fs_ops::{
     copy_item, create_dir, is_revision, list_directory, measure_directory, move_item_expecting,
     mtime_epoch, normalize_logical_path, remove_item, publish_file, resolve_jailed_path,
     resource_stamp, search_files, stable_root_id,
-    sha256_file, stat_entry, FsError, UploadManager, DEFAULT_UPLOAD_CHUNK_SIZE,
+    sha256_reader_until, stat_entry, FsError, UploadManager, DEFAULT_UPLOAD_CHUNK_SIZE,
 };
 use crate::protocol::{
     format_http_date, json_escape, parse_byte_range, parse_flat_json_object, percent_decode,
@@ -283,6 +283,8 @@ impl ServerConfig {
             crate::report::FEATURE,
             // Build 83 (section 2): PC-side file copy between two folders in the same share (`/_nx/v1/copy`).
             crate::server_copy::FEATURE,
+            // Build 83 (section 3): inline X-NX-SHA256 for < 4 MiB GETs and revision-checked stat?sha256=1.
+            "download-sha256",
         ];
         if self.thumbnails {
             features.push("thumbnail");
@@ -1500,13 +1502,102 @@ fn handle_fast_api(
             .get("sha256")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        match stat_entry(&config.current_root(), target) {
+        let root_dir = config.current_root();
+        match stat_entry(&root_dir, target) {
             Ok(entry) => {
+                let mut rev_out: Option<String> = None;
                 let sha_field = if want_sha && !entry.is_dir {
-                    let (_, full_path) = resolve_jailed_path(&config.current_root(), target).unwrap();
-                    match sha256_file(&full_path) {
-                        Ok((hex, _)) => json_escape(&hex),
-                        Err(_) => "null".to_string(),
+                    let (_, full_path) = match resolve_jailed_path(&root_dir, target) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            write_fs_error(writer, e, keep_alive)?;
+                            return Ok((keep_alive, 0));
+                        }
+                    };
+                    let sym_before = match fs::symlink_metadata(&full_path) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            write_fs_error(writer, FsError::from(e), keep_alive)?;
+                            return Ok((keep_alive, 0));
+                        }
+                    };
+                    if sym_before.file_type().is_symlink() {
+                        write_fs_error(writer, FsError::Forbidden("Symbolic links are unsupported.".into()), keep_alive)?;
+                        return Ok((keep_alive, 0));
+                    }
+                    let mut f = match File::open(&full_path) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            write_fs_error(writer, FsError::from(e), keep_alive)?;
+                            return Ok((keep_alive, 0));
+                        }
+                    };
+                    let meta_before = match f.metadata() {
+                        Ok(m) => m,
+                        Err(e) => {
+                            write_fs_error(writer, FsError::from(e), keep_alive)?;
+                            return Ok((keep_alive, 0));
+                        }
+                    };
+                    let rev_before = resource_stamp(&full_path, Some(&meta_before));
+                    let rev_sym = resource_stamp(&full_path, Some(&sym_before));
+                    if rev_before != rev_sym
+                        || head.header("x-nx-revision").is_some_and(|want| !want.trim().eq_ignore_ascii_case(&rev_before))
+                    {
+                        write_simple_response(
+                            writer,
+                            412,
+                            "Precondition Failed",
+                            "text/plain; charset=utf-8",
+                            b"The source changed during download.",
+                            false,
+                            &[],
+                        )?;
+                        return Ok((false, 0));
+                    }
+                    match sha256_reader_until(&mut f, || {
+                        copies.is_shutting_down() || !config.access_live() || peer_disconnected(writer)
+                    }) {
+                        Ok((hex, hashed_len)) => {
+                            let fd_after = match f.metadata() {
+                                Ok(m) => m,
+                                Err(e) => {
+                                    write_fs_error(writer, FsError::from(e), keep_alive)?;
+                                    return Ok((keep_alive, 0));
+                                }
+                            };
+                            let sym_after = match fs::symlink_metadata(&full_path) {
+                                Ok(m) => m,
+                                Err(e) => {
+                                    write_fs_error(writer, FsError::from(e), keep_alive)?;
+                                    return Ok((keep_alive, 0));
+                                }
+                            };
+                            if hashed_len != fd_after.len()
+                                || resource_stamp(&full_path, Some(&fd_after)) != rev_before
+                                || resource_stamp(&full_path, Some(&sym_after)) != rev_before
+                            {
+                                write_simple_response(
+                                    writer,
+                                    412,
+                                    "Precondition Failed",
+                                    "text/plain; charset=utf-8",
+                                    b"The source changed during download.",
+                                    false,
+                                    &[],
+                                )?;
+                                return Ok((false, 0));
+                            }
+                            rev_out = Some(rev_before);
+                            json_escape(&hex)
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                            return Ok((false, 0));
+                        }
+                        Err(e) => {
+                            write_fs_error(writer, FsError::from(e), keep_alive)?;
+                            return Ok((keep_alive, 0));
+                        }
                     }
                 } else {
                     "null".to_string()
@@ -1514,15 +1605,21 @@ fn handle_fast_api(
                 let mtime = mtime_epoch(entry.modified)
                     .map(|t| format!("{t:.3}"))
                     .unwrap_or_else(|| "null".to_string());
+                let rev_field = rev_out.as_deref().map(json_escape).unwrap_or_else(|| "null".to_string());
                 let json = format!(
-                    "{{\"name\":{},\"path\":{},\"is_dir\":{},\"size\":{},\"mtime\":{},\"sha256\":{}}}",
+                    "{{\"name\":{},\"path\":{},\"is_dir\":{},\"size\":{},\"mtime\":{},\"sha256\":{},\"revision\":{}}}",
                     json_escape(&entry.name),
                     json_escape(&entry.rel_path),
                     if entry.is_dir { "true" } else { "false" },
                     entry.size,
                     mtime,
-                    sha_field
+                    sha_field,
+                    rev_field
                 );
+                let mut extra: Vec<(&str, &str)> = Vec::new();
+                if let Some(ref rev) = rev_out {
+                    extra.push(("X-NX-Revision", rev.as_str()));
+                }
                 write_simple_response(
                     writer,
                     200,
@@ -1530,7 +1627,7 @@ fn handle_fast_api(
                     "application/json; charset=utf-8",
                     json.as_bytes(),
                     keep_alive,
-                    &[],
+                    &extra,
                 )?;
             }
             Err(e) => write_fs_error(writer, e, keep_alive)?,
@@ -2412,6 +2509,29 @@ fn handle_get_or_head(
         file.seek(SeekFrom::Start(start))?;
     }
 
+    // Build 83 (section 3, rule 2): for copies of files under 4 MiB, send the SHA-256 of the exact bytes
+    // in the same GET response so small files do not double round trips.
+    let inline_small = head.method == "GET"
+        && range.is_none()
+        && length < 4 * 1024 * 1024
+        && head.header("x-nx-want-sha256").is_some_and(|v| v.trim() == "1");
+    let inline_payload: Option<(Vec<u8>, String)> = if inline_small {
+        let mut body = Vec::with_capacity(length as usize);
+        (&mut file).take(length.saturating_add(1)).read_to_end(&mut body)?;
+        let changed = body.len() as u64 != length
+            || resource_stamp(&path, Some(&file.metadata()?)) != revision
+            || !fs::symlink_metadata(&path).is_ok_and(|m| resource_stamp(&path, Some(&m)) == revision);
+        if changed {
+            write_simple_response(writer, 412, "Precondition Failed", "text/plain; charset=utf-8", b"The source changed during download.", false, &[])?;
+            return Ok((false, 0));
+        }
+        let mut hasher = crate::crypto::Sha256::new();
+        hasher.update(&body);
+        Some((body, hasher.finalize_hex()))
+    } else {
+        None
+    };
+
     let eff_keep_alive = keep_alive && (head.method == "HEAD" || length < MAX_KEEPALIVE_BYTES);
     let conn_hdr = if eff_keep_alive { "keep-alive" } else { "close" };
     let mut header_buf = format!(
@@ -2419,11 +2539,22 @@ fn handle_get_or_head(
         format_http_date(SystemTime::now())
     );
     header_buf.push_str(&format!("X-NX-Revision: {revision}\r\n"));
+    if let Some((_, ref digest)) = inline_payload {
+        header_buf.push_str(&format!("X-NX-SHA256: {digest}\r\n"));
+    }
     if let Some(cr) = content_range_hdr {
         header_buf.push_str(&format!("Content-Range: {cr}\r\n"));
     }
     header_buf.push_str("\r\n");
     writer.write_all(header_buf.as_bytes())?;
+
+    if let Some((body, _)) = inline_payload {
+        if !body.is_empty() {
+            writer.write_all(&body)?;
+        }
+        writer.flush()?;
+        return Ok((eff_keep_alive, length));
+    }
 
     if head.method == "HEAD" || length == 0 {
         writer.flush()?;
@@ -2622,6 +2753,22 @@ fn extract_destination_path(dest: &str) -> String {
     let without_query = raw_path.split('?').next().unwrap_or(raw_path);
     let decoded = percent_decode(without_query).unwrap_or_else(|| without_query.to_string());
     normalize_logical_path(&decoded).unwrap_or(decoded)
+}
+
+/// Build 83 (section 3, rule 7): detects if the client closed the connection while the PC is computing SHA-256.
+fn peer_disconnected(conn: &Conn) -> bool {
+    conn.with_socket(|sock| {
+        let _ = sock.set_nonblocking(true);
+        let mut b = [0u8; 1];
+        let gone = match sock.peek(&mut b) {
+            Ok(0) => true,
+            Ok(_) => matches!(conn, Conn::Tls(_)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
+            Err(_) => true,
+        };
+        let _ = sock.set_nonblocking(false);
+        gone
+    })
 }
 
 fn http_reason(code: u16) -> &'static str {
@@ -4921,5 +5068,76 @@ mod tests {
         drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&tls_dir);
+    }
+
+    /// Build 83 (section 3): inline SHA-256 for small GETs, revision-checked stat?sha256=1, and 404 when vanished.
+    #[test]
+    fn b83_download_sha256_inline_header_and_stat_revision_and_404_on_vanish() {
+        let (dir, addr, shutdown) = start_test_server(AuthMode::Anonymous, true);
+        let (_, opt_hdrs, _) = raw_request(addr, "OPTIONS", "/", &[], b"");
+        let caps = header_value(&opt_hdrs, "X-NewExplorer-Capabilities").unwrap();
+        assert!(caps.split(',').any(|c| c.trim() == "download-sha256"), "OPTIONS must advertise download-sha256: {caps}");
+
+        let payload = b"hello small verified download";
+        fs::write(dir.join("small.txt"), payload).unwrap();
+        let mut h = crate::crypto::Sha256::new();
+        h.update(payload);
+        let want_hex = h.finalize_hex();
+
+        // Without X-NX-Want-SHA256: no X-NX-SHA256 header.
+        let (c_plain, h_plain, b_plain) = raw_request(addr, "GET", "/small.txt", &[], b"");
+        assert_eq!(c_plain, 200);
+        assert_eq!(b_plain, payload);
+        assert!(header_value(&h_plain, "X-NX-SHA256").is_none());
+
+        // With X-NX-Want-SHA256: 1 on < 4 MiB: X-NX-SHA256 matches the exact bytes sent.
+        let (c_inline, h_inline, b_inline) = raw_request(addr, "GET", "/small.txt", &[("X-NX-Want-SHA256", "1")], b"");
+        assert_eq!(c_inline, 200);
+        assert_eq!(b_inline, payload);
+        assert_eq!(header_value(&h_inline, "X-NX-SHA256").as_deref(), Some(want_hex.as_str()));
+        let rev = header_value(&h_inline, "X-NX-Revision").expect("X-NX-Revision on GET");
+
+        // 0-byte file also gets inline X-NX-SHA256.
+        fs::write(dir.join("empty.txt"), b"").unwrap();
+        let (c_empty, h_empty, b_empty) = raw_request(addr, "GET", "/empty.txt", &[("X-NX-Want-SHA256", "1")], b"");
+        assert_eq!(c_empty, 200);
+        assert!(b_empty.is_empty());
+        assert_eq!(header_value(&h_empty, "X-NX-SHA256").as_deref(), Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+
+        // stat?sha256=1 returns sha256 + revision matching GET, and rejects stale X-NX-Revision with 412.
+        let (c_stat, h_stat, b_stat) = raw_request(addr, "GET", "/_nx/v1/stat?path=/small.txt&sha256=1", &[("X-NX-Revision", rev.as_str())], b"");
+        assert_eq!(c_stat, 200);
+        assert_eq!(header_value(&h_stat, "X-NX-Revision").as_deref(), Some(rev.as_str()));
+        let v: serde_json::Value = serde_json::from_slice(&b_stat).unwrap();
+        assert_eq!(v["sha256"].as_str(), Some(want_hex.as_str()));
+        assert_eq!(v["revision"].as_str(), Some(rev.as_str()));
+
+        let stale_rev = "0".repeat(64);
+        let (c_stale, _, b_stale) = raw_request(addr, "GET", "/_nx/v1/stat?path=/small.txt&sha256=1", &[("X-NX-Revision", stale_rev.as_str())], b"");
+        assert_eq!(c_stale, 412);
+        assert_eq!(String::from_utf8_lossy(&b_stale), "The source changed during download.");
+
+        // Missing file returns 404 without panicking.
+        let (c_miss, _, _) = raw_request(addr, "GET", "/_nx/v1/stat?path=/gone.txt&sha256=1", &[], b"");
+        assert_eq!(c_miss, 404);
+
+        drop(shutdown);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b83_peer_disconnected_detects_closed_client_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server_sock, _) = listener.accept().unwrap();
+        let conn = Conn::Plain(server_sock);
+        assert!(!peer_disconnected(&conn), "open idle socket is still connected");
+        drop(client);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !peer_disconnected(&conn) && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(peer_disconnected(&conn), "closed client socket must be detected promptly");
     }
 }

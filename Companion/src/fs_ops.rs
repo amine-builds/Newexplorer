@@ -265,14 +265,15 @@ pub fn sha256_file(path: &Path) -> io::Result<(String, u64)> {
 
 /// Build 75 (NX075-02): 1 MiB reads, and a cancel flag checked between reads so an aborted commit
 /// stops hashing at once instead of reading a multi-GiB file to the end.
-pub fn sha256_file_cancellable(path: &Path, cancelled: Option<&AtomicBool>) -> io::Result<(String, u64)> {
-    let mut f = File::open(path)?;
+/// Build 83 (section 3): hashes an already-open file in 1 MiB steps, calling `stop()` before every read
+/// so client disconnect, cancel, or access withdrawal stops hashing immediately.
+pub fn sha256_reader_until<F: Fn() -> bool>(f: &mut File, stop: F) -> io::Result<(String, u64)> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
     let mut total = 0u64;
     loop {
-        if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "Upload cancelled."));
+        if stop() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled."));
         }
         let n = f.read(&mut buf)?;
         if n == 0 {
@@ -282,6 +283,11 @@ pub fn sha256_file_cancellable(path: &Path, cancelled: Option<&AtomicBool>) -> i
         total += n as u64;
     }
     Ok((hasher.finalize_hex(), total))
+}
+
+pub fn sha256_file_cancellable(path: &Path, cancelled: Option<&AtomicBool>) -> io::Result<(String, u64)> {
+    let mut f = File::open(path)?;
+    sha256_reader_until(&mut f, || cancelled.is_some_and(|c| c.load(Ordering::Relaxed)))
 }
 
 pub const MAX_MEASURE_FOLDERS: usize = 50_000;
@@ -1854,5 +1860,23 @@ mod tests {
         let m = nested.expect("unreadable subfolder must return partial measure");
         assert_eq!((m.bytes, m.files, m.folders, m.complete), (1024, 1, 1, false));
         assert!(matches!(direct, Err(FsError::Forbidden(_))), "{direct:?}");
+    }
+
+    #[test]
+    fn b83_sha256_reader_until_stops_immediately_on_cancel() {
+        let dir = std::env::temp_dir().join(format!("nx-sha-cancel-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.bin");
+        fs::write(&path, vec![0xABu8; 3 * 1024 * 1024]).unwrap();
+        let mut f = File::open(&path).unwrap();
+        let calls = std::cell::Cell::new(0usize);
+        let err = sha256_reader_until(&mut f, || {
+            let n = calls.get();
+            calls.set(n + 1);
+            n >= 1
+        }).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(calls.get(), 2, "must stop right after the first 1 MiB read");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
