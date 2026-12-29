@@ -323,7 +323,7 @@ What you can do in each:
 3. **Trust it on both sides.** Adding a PC doesn't trust it yet. Open **PC Connection**, choose **Trust this PC** and compare the six digits on both screens. Choose **Approve** on the PC only if they match.
 
 - **Wi-Fi** — Companion uses HTTPS with certificate pinning. If an existing connection reports a certificate change, verify the PC before pairing it again. Connect both devices to the same trusted local network. Allow local network access on iPhone. Keep the app open.
-- **USB** — Use a data cable and the Apple device driver supplied by Apple Devices or iTunes on Windows. Unlock the phone and complete any iOS trust prompt. Open **PC Connection**. For a wired transfer check that USB is the active route.
+- **USB** — Use a data cable and the Apple device driver supplied by Apple Devices or iTunes on Windows. Unlock the phone and complete any iOS trust prompt. Open **PC Connection**. Once the cable is ready, idle open folders of that PC switch to USB automatically (without reloading lists) and return to Wi-Fi when the cable is unplugged; running copies and video streams switch at piece boundaries.
 - **On the PC** — **This PC** works without a phone. Use **iPhone Files** or **Photos** for paired browsing. The iPhone sees the folder shared by Companion.
 
 Use the short device ID to distinguish identical names. Confirm trust again if an older pairing requires it. **Disconnect** keeps the pairing. **Revoke trust** removes that device’s grant. Check any warning about a change that could not be saved.
