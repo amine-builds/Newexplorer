@@ -875,6 +875,7 @@ private final class FakeCopyCompanion: @unchecked Sendable {
     var cancelReturnsDone = false
     var cancelDelaySeconds: TimeInterval = 0
     var hangCancel = false
+    var dropAllCopyPosts = false
     var returnCancelledOnCopy = false
     var failFirstCopyWithNameTakenAndInsert: (folder: String, name: String, data: Data)? = nil
 
@@ -1086,9 +1087,13 @@ private final class FakeCopyCompanion: @unchecked Sendable {
         }
 
         if method == "POST" && path == "/_nx/v1/copy" {
-            let overrideStatus = lock.withLock { () -> Int? in
+            let (overrideStatus, dropAll) = lock.withLock { () -> (Int?, Bool) in
                 copyPostCount += 1
-                return copyStatusOverride
+                return (copyStatusOverride, dropAllCopyPosts)
+            }
+            if dropAll {
+                conn.forceCancel()
+                return
             }
             if let code = overrideStatus {
                 send(conn, status: "\(code) Error", body: Data("not implemented".utf8))
@@ -1612,6 +1617,45 @@ final class Build83ServerCopyTests: XCTestCase {
         }
         XCTAssertEqual(earlyServer.copyPostRequests, 0)
         XCTAssertEqual(earlyServer.cancelDeleteRequests, 0)
+    }
+
+    /// Build 83 (review repair 10): when the PC answers everything except POST /_nx/v1/copy (closing it immediately),
+    /// reconnectOrRetry must still stop after 4 retries (5 attempts total) with TransferUncertain instead of looping forever.
+    func testServerCopyStartWithoutAnswerStopsAfterFourFailuresEvenWhenConnectionAnswers() async throws {
+        final class LiveRouteSource: CompanionRouteSource, @unchecked Sendable {
+            func session(_ link: CompanionLink, peerID: String) async -> WebDAVSession? { nil }
+            func trustedOverWiFi(_ session: WebDAVSession) async -> Bool { true }
+        }
+
+        let server = try FakeCopyCompanion(offerCopyV1: true)
+        server.dropAllCopyPosts = true
+        server.addFolder("/src")
+        server.addFolder("/dst")
+        server.addFile("/src/stuck.bin", data: Data("payload".utf8))
+        defer { server.stop() }
+
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        defer { session.disconnect() }
+
+        // Install a route source so settleRoute actually runs and sees /_nx/v1/caps answering 200 OK.
+        let previousSource = CompanionTransportRouter.source
+        CompanionTransportRouter.source = LiveRouteSource()
+        defer { CompanionTransportRouter.source = previousSource }
+
+        // Confirm the connection itself answers everything except POST /_nx/v1/copy.
+        let names = try await session.entries("/src").map(\.name)
+        XCTAssertEqual(names, ["stuck.bin"])
+
+        let t0 = ProcessInfo.processInfo.systemUptime
+        do {
+            try await session.serverCopyFile(from: "/src/stuck.bin", to: "/dst/stuck.bin",
+                                             replacing: false, expectedRevision: nil, knownSize: 7)
+            XCTFail("5 consecutive unanswered POST /_nx/v1/copy attempts must stop with TransferUncertain")
+        } catch is TransferUncertain {
+            // Expected.
+        }
+        XCTAssertEqual(server.copyPostRequests, 5, "1 initial try + 4 retries = 5 POST attempts before stopping")
+        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - t0, 10.0)
     }
 }
 

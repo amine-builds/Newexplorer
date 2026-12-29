@@ -2395,6 +2395,8 @@ final class WebDAVSession: @unchecked Sendable {
 
         func reconnectOrRetry(attempt: Int) async throws {
             let backoffsNs: [UInt64] = [250_000_000, 750_000_000, 1_500_000_000, 3_000_000_000]
+            // Also when the connection itself answers: the PC may be stuck or dropping the copy start.
+            guard attempt <= backoffsNs.count else { throw TransferUncertain() }
             do {
                 if try await settleRoute(meter: meter, expectedStamp: copyStamp) {
                     return
@@ -2404,7 +2406,6 @@ final class WebDAVSession: @unchecked Sendable {
             } catch {
                 throw TransferUncertain()
             }
-            guard attempt <= backoffsNs.count else { throw TransferUncertain() }
             meter?.setReconnecting(true)
             defer { meter?.setReconnecting(false) }
             let delay = backoffsNs[attempt - 1]
