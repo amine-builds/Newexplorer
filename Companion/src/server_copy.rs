@@ -29,7 +29,8 @@ use crate::stages::{Stages, COPY_PREFIX};
 /// Feature advertised in OPTIONS and `/_nx/v1/caps`.
 pub const FEATURE: &str = "copy-v1";
 const MAX_ACTIVE_JOBS: usize = 64;
-const MAX_REMEMBERED: usize = 4096;
+/// Most Cancels remembered for copies this PC hasn't begun. Finished copies don't count.
+const MAX_EARLY_CANCELS: usize = 4096;
 const COPY_RECEIPT_TTL: Duration = Duration::from_secs(600);
 const SYNC_WAIT: Duration = Duration::from_secs(1);
 const CANCEL_WAIT: Duration = Duration::from_secs(1);
@@ -228,6 +229,10 @@ impl CopyJob {
     /// No copy has an empty source.
     fn cancelled_early(&self) -> bool {
         self.params.from_norm.is_empty()
+    }
+
+    fn ended_at(&self) -> Option<Instant> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).ended_at
     }
 
     fn wait_terminal(&self, timeout: Duration) -> CopySnapshot {
@@ -540,11 +545,12 @@ impl CopyManager {
         let job = {
             let mut map = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
             Self::prune_locked(&mut map);
-            if map.len() >= MAX_REMEMBERED && !map.contains_key(id) {
-                return None;
-            }
             // A Cancel can arrive before its start is through, for example while a sleeping disk wakes up.
-            // It is remembered so the start finds it and writes nothing.
+            // It is always remembered, so the start finds it and writes nothing. With too many of them the oldest one goes.
+            if !map.contains_key(id) && map.values().filter(|j| j.cancelled_early()).count() >= MAX_EARLY_CANCELS {
+                let oldest = map.values().filter(|j| j.cancelled_early()).min_by_key(|j| j.ended_at()).map(|j| j.id.clone());
+                oldest.and_then(|key| map.remove(&key));
+            }
             map.entry(id.to_string()).or_insert_with(|| Arc::new(CopyJob::cancelled_before_start(id, owner))).clone()
         };
         // Only a Cancel is remembered: that says nothing about a copy that ended before it.
@@ -1689,6 +1695,54 @@ mod tests {
         }
         assert_eq!(fs::read(root.join("dst.bin")).unwrap(), b"new");
         assert_eq!(mgr.cancel_copy(&hex_id(39), "pairing a", false).unwrap().state, "cancelled");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Build 83 (fifth review): a big folder leaves thousands of finished copies behind for ten minutes. They never take the
+    /// place of a Cancel. With too many Cancels the oldest one goes, not the new one.
+    #[test]
+    fn b83_review_a_cancel_is_remembered_after_any_number_of_copies() {
+        let root = temp_root("many");
+        fs::write(root.join("src.bin"), b"new").unwrap();
+        fs::write(root.join("dst.bin"), b"old").unwrap();
+        let mgr = Arc::new(CopyManager::new(Arc::new(RwLock::new(root.clone())), Arc::new(AtomicBool::new(false))));
+        let start = |id: &str| {
+            mgr.start_copy(id, "pairing a", &root, "/src.bin", "/dst.bin", true, None, "", Arc::new(|| true)).unwrap().state
+        };
+        let note = |n: usize| CopyJob::cancelled_before_start(&format!("{n:032x}"), "pairing a");
+        let keep = |job: CopyJob| mgr.jobs.lock().unwrap().insert(job.id.clone(), Arc::new(job));
+        for n in 0..2 * MAX_EARLY_CANCELS {
+            let mut done = note(0x10000 + n);
+            done.params.from_norm = "/small.txt".into();
+            done.state = Mutex::new(JobInner { status: CopyStatus::Done { sha256: String::new() }, ended_at: Some(Instant::now()) });
+            keep(done);
+        }
+        for (n, known) in [(50, false), (52, true)] {
+            let answer = (!known).then_some("cancelled");
+            // 1. The Cancel is there first.
+            assert_eq!(mgr.cancel_copy(&hex_id(n), "pairing a", known).map(|s| s.state), answer);
+            assert_eq!(start(&hex_id(n)), "cancelled", "known: {known}");
+            // 2. It comes while the start still waits for a sleeping disk.
+            let (other, name) = (mgr.clone(), hex_id(n + 1));
+            mgr.set_hooks(TestHooks {
+                free_space_override: Some(Arc::new(move |_| {
+                    assert_eq!(other.cancel_copy(&name, "pairing a", known).map(|s| s.state), answer);
+                    None
+                })),
+                ..Default::default()
+            });
+            assert_eq!(start(&hex_id(n + 1)), "cancelled", "known: {known}");
+            mgr.set_hooks(TestHooks::default());
+        }
+        // 3. Too many Cancels.
+        for n in 0..MAX_EARLY_CANCELS {
+            keep(note(0x20000 + n));
+        }
+        assert_eq!(mgr.cancel_copy(&hex_id(54), "pairing a", false).map(|s| s.state), Some("cancelled"));
+        assert_eq!(start(&hex_id(54)), "cancelled");
+        assert!(mgr.get_status(&hex_id(50), "pairing a").is_none(), "the oldest one is gone");
+        assert_eq!(fs::read(root.join("dst.bin")).unwrap(), b"old");
+        assert!(no_stages_left(&root));
         let _ = fs::remove_dir_all(&root);
     }
 
