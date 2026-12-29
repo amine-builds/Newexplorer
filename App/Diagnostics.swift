@@ -181,7 +181,7 @@ final class NXDiagnostics: @unchecked Sendable {
 
 /// Build 75 (NX075-09): what the `transfer_timing` record holds. Fixed words only, never a name or address.
 struct NXTransferTiming: Equatable {
-    enum Kind: String { case toPC = "to_pc", toIPhone = "to_iphone", local }
+    enum Kind: String { case toPC = "to_pc", toIPhone = "to_iphone", local, onPC = "on_pc" }
     enum Outcome: String { case done, cancelled, failed }
     enum Transport: String { case usb, wifi, smb, sftp, local }
 
@@ -222,6 +222,7 @@ final class NXRunFacts: @unchecked Sendable {
     enum Engine: String {
         case uploadChunked = "phone_upload_chunked", uploadSingle = "phone_upload_single"
         case downloadRanges = "phone_download_ranges", downloadSingle = "phone_download_single"
+        case serverCopy = "pc_copy"
         case smb, sftp, local
     }
 

@@ -795,3 +795,637 @@ final class Build83Tests: XCTestCase {
         XCTAssertNoThrow(try WebDAVSession.verifyDownloadComplete(written: ledger, size: size))
     }
 }
+
+
+/// Build 83 (section 2): made-up Companion on 127.0.0.1 for testing PC-side folder-to-folder copy.
+/// Tracks every raw HTTP byte sent to the iPhone and simulates missing capability, 404 fallback,
+/// lost start reply, dropped poll connections, folder-into-itself, cancel-after-done and name-taken-meanwhile.
+private final class FakeCopyCompanion: @unchecked Sendable {
+    private let listener: NWListener
+    private let lock = NSLock()
+    private let stamp = "STAMP-COPY-1"
+    private let peerID = String(repeating: "E2", count: 32)
+    private let rootID = String(repeating: "DD", count: 32)
+    private let offerCopyV1: Bool
+    private let offerDestRevision: Bool
+
+    var copyStatusOverride: Int? = nil
+    var dropFirstStartReplyAfterExecuting = false
+    var pollRunningThenDoneCount = 0
+    var dropPollOnAttempt: Int? = nil
+    var forgetJobOnFirstPoll = false
+    var cancelReturnsDone = false
+    var failFirstCopyWithNameTakenAndInsert: (folder: String, name: String, data: Data)? = nil
+
+    private var folders: Set<String> = ["/"]
+    private var files: [String: Data] = [:]
+    private var virtualSizes: [String: Int] = [:]
+    private var staged: [String: Data] = [:]
+    private var jobs: [String: (from: String, to: String, total: Int, pollsLeft: Int, state: String)] = [:]
+    private var pollAttempts = 0
+    private var droppedStartOnce = false
+    private var nameTakenOnce = false
+
+    private var rawBytesSent: Int64 = 0
+    private var copyExecutions = 0
+    private var copyPostCount = 0
+    private var getFileCount = 0
+    private var putFileCount = 0
+
+    init(offerCopyV1: Bool = true, offerDestRevision: Bool = true) throws {
+        self.offerCopyV1 = offerCopyV1
+        self.offerDestRevision = offerDestRevision
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: params)
+    }
+
+    func addFolder(_ path: String) {
+        lock.withLock { _ = folders.insert(WebDAVSession.normalizePath(path)) }
+    }
+
+    func addFile(_ path: String, data: Data) {
+        let norm = WebDAVSession.normalizePath(path)
+        lock.withLock {
+            files[norm] = data
+            ensureParentsLocked(norm)
+        }
+    }
+
+    func addVirtualFile(_ path: String, size: Int) {
+        let norm = WebDAVSession.normalizePath(path)
+        lock.withLock {
+            virtualSizes[norm] = size
+            ensureParentsLocked(norm)
+        }
+    }
+
+    private func ensureParentsLocked(_ path: String) {
+        var cur = (path as NSString).deletingLastPathComponent
+        while !cur.isEmpty && cur != "/" {
+            folders.insert(cur)
+            cur = (cur as NSString).deletingLastPathComponent
+        }
+        folders.insert("/")
+    }
+
+    func fileData(at path: String) -> Data? { lock.withLock { files[WebDAVSession.normalizePath(path)] } }
+    func virtualSize(at path: String) -> Int? { lock.withLock { virtualSizes[WebDAVSession.normalizePath(path)] } }
+    func hasFolder(_ path: String) -> Bool { lock.withLock { folders.contains(WebDAVSession.normalizePath(path)) } }
+    var bytesSentToPhone: Int64 { lock.withLock { rawBytesSent } }
+    var copyExecutionCount: Int { lock.withLock { copyExecutions } }
+    var copyPostRequests: Int { lock.withLock { copyPostCount } }
+    var getRequests: Int { lock.withLock { getFileCount } }
+    var putRequests: Int { lock.withLock { putFileCount } }
+
+    func start() throws -> UInt16 {
+        let ready = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+        listener.newConnectionHandler = { [weak self] conn in
+            conn.start(queue: .global())
+            self?.readRequest(conn, buffer: Data())
+        }
+        listener.start(queue: .global())
+        guard ready.wait(timeout: .now() + 5) == .success, let port = listener.port?.rawValue else {
+            throw ExplorerError("FakeCopyCompanion listener did not start")
+        }
+        return port
+    }
+
+    func stop() { listener.cancel() }
+
+    private func readRequest(_ conn: NWConnection, buffer: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, complete, error in
+            guard let self else { return }
+            var all = buffer
+            if let data { all.append(data) }
+            guard let end = all.range(of: Data("\r\n\r\n".utf8)) else {
+                if complete || error != nil { conn.cancel() } else { self.readRequest(conn, buffer: all) }
+                return
+            }
+            let head = String(decoding: all[..<end.lowerBound], as: UTF8.self)
+            let lines = head.components(separatedBy: "\r\n")
+            let parts = lines.first?.split(separator: " ").map(String.init) ?? []
+            let method = parts.first ?? ""
+            let target = parts.count > 1 ? parts[1] : "/"
+            var headers: [String: String] = [:]
+            for line in lines.dropFirst() {
+                if let sep = line.firstIndex(of: ":") {
+                    let k = line[..<sep].trimmingCharacters(in: .whitespaces).lowercased()
+                    let v = line[line.index(after: sep)...].trimmingCharacters(in: .whitespaces)
+                    headers[k] = v
+                }
+            }
+            let bodyStart = end.upperBound
+            let contentLength = Int(headers["content-length"] ?? "0") ?? 0
+            let have = all.count - bodyStart
+            if have < contentLength && !complete && error == nil {
+                self.readRequest(conn, buffer: all)
+                return
+            }
+            let body = contentLength > 0 && all.count >= bodyStart + contentLength
+                ? Data(all[bodyStart..<(bodyStart + contentLength)])
+                : Data(all[bodyStart...])
+            self.handle(conn, method: method, target: target, headers: headers, body: body)
+        }
+    }
+
+    private func send(_ conn: NWConnection, status: String, headers: [String] = [], body: Data = Data()) {
+        let hasLen = headers.contains { $0.lowercased().hasPrefix("content-length:") }
+        var lines = ["HTTP/1.1 \(status)"] + headers
+        if !hasLen { lines.append("Content-Length: \(body.count)") }
+        lines.append("Connection: close")
+        var raw = Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
+        raw.append(body)
+        lock.withLock { rawBytesSent += Int64(raw.count) }
+        conn.send(content: raw, isComplete: true, completion: .contentProcessed { _ in
+            // Wait briefly for client EOF before closing so iOS URLSession never sees ECONNRESET.
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, _, _ in conn.cancel() }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 1) { conn.cancel() }
+        })
+    }
+
+    private func featuresList() -> [String] {
+        var f = ["fast-list", "sha256", "range-download", "chunked-upload", "upload-v2", "resumable-switch"]
+        if offerDestRevision { f.append("dest-revision") }
+        if offerCopyV1 { f.append("copy-v1") }
+        return f
+    }
+
+    private func handle(_ conn: NWConnection, method: String, target: String, headers: [String: String], body: Data) {
+        let comps = URLComponents(string: "http://127.0.0.1" + target)
+        let rawPath = comps?.path ?? target
+        let path = WebDAVSession.normalizePath(rawPath)
+
+        if method == "OPTIONS" {
+            let feats = featuresList().joined(separator: ",")
+            send(conn, status: "200 OK", headers: [
+                "DAV: 1, 2",
+                "X-NewExplorer-Companion: 1",
+                "X-NewExplorer-Version: 2.0.83",
+                "X-NewExplorer-Capabilities: \(feats)",
+                "X-NX-Root: \(stamp)",
+                "X-NX-Peer-Id: \(peerID)",
+                "X-NX-Root-Id: \(rootID)",
+            ])
+            return
+        }
+
+        if method == "GET" && path == "/_nx/v1/caps" {
+            let feats = featuresList().map { "\"\($0)\"" }.joined(separator: ",")
+            let json = "{\"protocol\":1,\"version\":\"2.0.83\",\"hostname\":\"FakePC\",\"root_name\":\"Shared\",\"peer_id\":\"\(peerID)\",\"root_id\":\"\(rootID)\",\"max_streams\":4,\"chunk_size\":4194304,\"features\":[\(feats)]}"
+            send(conn, status: "200 OK", headers: ["Content-Type: application/json"], body: Data(json.utf8))
+            return
+        }
+
+        if method == "GET" && path == "/_nx/v1/list" {
+            let qPath = WebDAVSession.normalizePath(comps?.queryItems?.first(where: { $0.name == "path" })?.value ?? "/")
+            let rows: [[String: Any]] = lock.withLock {
+                var out: [[String: Any]] = []
+                let prefix = qPath == "/" ? "/" : qPath + "/"
+                for folder in folders.sorted() where folder != qPath && folder.hasPrefix(prefix) {
+                    let rest = String(folder.dropFirst(prefix.count))
+                    if !rest.isEmpty && !rest.contains("/") {
+                        out.append(["name": rest, "is_dir": true, "size": 0])
+                    }
+                }
+                let allFilePaths = Set(files.keys).union(virtualSizes.keys).sorted()
+                for file in allFilePaths where file.hasPrefix(prefix) {
+                    let rest = String(file.dropFirst(prefix.count))
+                    if !rest.isEmpty && !rest.contains("/") {
+                        let sz = files[file]?.count ?? virtualSizes[file] ?? 0
+                        out.append(["name": rest, "is_dir": false, "size": sz])
+                    }
+                }
+                return out
+            }
+            let payload = (try? JSONSerialization.data(withJSONObject: ["entries": rows])) ?? Data("{\"entries\":[]}".utf8)
+            send(conn, status: "200 OK", headers: ["Content-Type: application/json"], body: payload)
+            return
+        }
+
+        if method == "HEAD" {
+            let size: Int? = lock.withLock { files[path]?.count ?? virtualSizes[path] }
+            if let size {
+                send(conn, status: "200 OK", headers: [
+                    "Content-Length: \(size)",
+                    "X-NX-Revision: \(String(repeating: "33", count: 32))",
+                ])
+            } else {
+                send(conn, status: "404 Not Found")
+            }
+            return
+        }
+
+        if method == "POST" && path == "/_nx/v1/copy" {
+            let overrideStatus = lock.withLock { () -> Int? in
+                copyPostCount += 1
+                return copyStatusOverride
+            }
+            if let code = overrideStatus {
+                send(conn, status: "\(code) Error", body: Data("not implemented".utf8))
+                return
+            }
+            guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let id = obj["id"] as? String,
+                  let from = obj["from"] as? String,
+                  let to = obj["to"] as? String else {
+                send(conn, status: "400 Bad Request", body: Data("bad json".utf8))
+                return
+            }
+            let fromNorm = WebDAVSession.normalizePath(from)
+            let toNorm = WebDAVSession.normalizePath(to)
+            let overwrite = (obj["overwrite"] as? Bool) ?? false
+
+            let action: (dropConn: Bool, status: String, hdrs: [String], body: Data) = lock.withLock {
+                // Idempotent replay of existing job id.
+                if let existing = jobs[id] {
+                    let json = "{\"id\":\"\(id)\",\"state\":\"\(existing.state)\",\"bytes\":\(existing.total),\"total\":\(existing.total)}"
+                    let st = existing.state == "done" ? "200 OK" : "202 Accepted"
+                    return (false, st, ["Content-Type: application/json"], Data(json.utf8))
+                }
+                // Simulate name taken meanwhile once.
+                if let clash = failFirstCopyWithNameTakenAndInsert, !nameTakenOnce {
+                    nameTakenOnce = true
+                    let clashPath = WebDAVSession.normalizePath(clash.folder == "/" ? "/" + clash.name : clash.folder + "/" + clash.name)
+                    files[clashPath] = clash.data
+                    ensureParentsLocked(clashPath)
+                    return (false, "409 Conflict", ["X-NX-Refusal: name-taken"], Data("Destination already exists.".utf8))
+                }
+                if !overwrite && (files[toNorm] != nil || virtualSizes[toNorm] != nil) {
+                    return (false, "409 Conflict", ["X-NX-Refusal: name-taken"], Data("Destination already exists.".utf8))
+                }
+                let total: Int
+                if let data = files[fromNorm] {
+                    total = data.count
+                } else if let vs = virtualSizes[fromNorm] {
+                    total = vs
+                } else {
+                    return (false, "404 Not Found", ["X-NX-Refusal: source-not-found"], Data("not found".utf8))
+                }
+                copyExecutions += 1
+                if pollRunningThenDoneCount > 0 {
+                    jobs[id] = (from: fromNorm, to: toNorm, total: total, pollsLeft: pollRunningThenDoneCount, state: "running")
+                    let half = total / 2
+                    let json = "{\"id\":\"\(id)\",\"state\":\"running\",\"bytes\":\(half),\"total\":\(total)}"
+                    return (false, "202 Accepted", ["Content-Type: application/json"], Data(json.utf8))
+                }
+                // Publish immediately.
+                if let data = files[fromNorm] { files[toNorm] = data }
+                if let vs = virtualSizes[fromNorm] { virtualSizes[toNorm] = vs }
+                ensureParentsLocked(toNorm)
+                jobs[id] = (from: fromNorm, to: toNorm, total: total, pollsLeft: 0, state: "done")
+                if dropFirstStartReplyAfterExecuting && !droppedStartOnce {
+                    droppedStartOnce = true
+                    return (true, "", [], Data())
+                }
+                let json = "{\"id\":\"\(id)\",\"state\":\"done\",\"bytes\":\(total),\"total\":\(total)}"
+                return (false, "200 OK", ["Content-Type: application/json"], Data(json.utf8))
+            }
+            if action.dropConn {
+                conn.forceCancel()
+                return
+            }
+            send(conn, status: action.status, headers: action.hdrs, body: action.body)
+            return
+        }
+
+        if path.hasPrefix("/_nx/v1/copy/") {
+            let id = String(path.dropFirst("/_nx/v1/copy/".count))
+            if method == "GET" {
+                let res: (dropConn: Bool, status: String, hdrs: [String], body: Data) = lock.withLock {
+                    pollAttempts += 1
+                    if let dropAt = dropPollOnAttempt, pollAttempts == dropAt {
+                        return (true, "", [], Data())
+                    }
+                    if forgetJobOnFirstPoll {
+                        jobs.removeValue(forKey: id)
+                        return (false, "404 Not Found", [], Data("No such copy here.".utf8))
+                    }
+                    guard var job = jobs[id] else {
+                        return (false, "404 Not Found", [], Data("No such copy here.".utf8))
+                    }
+                    if job.pollsLeft > 1 {
+                        job.pollsLeft -= 1
+                        jobs[id] = job
+                        let json = "{\"id\":\"\(id)\",\"state\":\"running\",\"bytes\":\(job.total / 2),\"total\":\(job.total)}"
+                        return (false, "200 OK", ["Content-Type: application/json"], Data(json.utf8))
+                    }
+                    job.pollsLeft = 0
+                    job.state = "done"
+                    if let data = files[job.from] { files[job.to] = data }
+                    if let vs = virtualSizes[job.from] { virtualSizes[job.to] = vs }
+                    ensureParentsLocked(job.to)
+                    jobs[id] = job
+                    let json = "{\"id\":\"\(id)\",\"state\":\"done\",\"bytes\":\(job.total),\"total\":\(job.total)}"
+                    return (false, "200 OK", ["Content-Type: application/json"], Data(json.utf8))
+                }
+                if res.dropConn {
+                    conn.forceCancel()
+                    return
+                }
+                send(conn, status: res.status, headers: res.hdrs, body: res.body)
+                return
+            }
+            if method == "DELETE" {
+                let res: (String, [String], Data) = lock.withLock {
+                    guard var job = jobs[id] else {
+                        return ("404 Not Found", [], Data("No such copy here.".utf8))
+                    }
+                    if cancelReturnsDone || job.state == "done" {
+                        job.state = "done"
+                        if let data = files[job.from] { files[job.to] = data }
+                        if let vs = virtualSizes[job.from] { virtualSizes[job.to] = vs }
+                        ensureParentsLocked(job.to)
+                        jobs[id] = job
+                        let json = "{\"id\":\"\(id)\",\"state\":\"done\",\"bytes\":\(job.total),\"total\":\(job.total)}"
+                        return ("200 OK", ["Content-Type: application/json"], Data(json.utf8))
+                    }
+                    job.state = "cancelled"
+                    jobs[id] = job
+                    let json = "{\"id\":\"\(id)\",\"state\":\"cancelled\",\"bytes\":0,\"total\":\(job.total)}"
+                    return ("200 OK", ["Content-Type: application/json"], Data(json.utf8))
+                }
+                send(conn, status: res.0, headers: res.1, body: res.2)
+                return
+            }
+        }
+
+        if method == "MKCOL" {
+            lock.withLock {
+                folders.insert(path)
+                ensureParentsLocked(path)
+            }
+            send(conn, status: "201 Created")
+            return
+        }
+
+        if method == "GET" {
+            let data: Data? = lock.withLock {
+                getFileCount += 1
+                if let d = files[path] { return d }
+                if let vs = virtualSizes[path] { return Data(repeating: 0x42, count: vs) }
+                return nil
+            }
+            if let data {
+                send(conn, status: "200 OK", headers: [
+                    "X-NX-Revision: \(String(repeating: "33", count: 32))",
+                ], body: data)
+            } else {
+                send(conn, status: "404 Not Found")
+            }
+            return
+        }
+
+        if method == "PUT" {
+            lock.withLock {
+                putFileCount += 1
+                if (path as NSString).lastPathComponent.hasPrefix(".NX-") {
+                    staged[path] = body
+                } else {
+                    files[path] = body
+                    ensureParentsLocked(path)
+                }
+            }
+            send(conn, status: "201 Created")
+            return
+        }
+
+        if method == "MOVE" {
+            let destRaw = headers["destination"].flatMap(URL.init(string:))?.path ?? ""
+            let dest = WebDAVSession.normalizePath(destRaw)
+            let ok: Bool = lock.withLock {
+                guard let data = staged.removeValue(forKey: path), !dest.isEmpty else { return false }
+                files[dest] = data
+                ensureParentsLocked(dest)
+                return true
+            }
+            send(conn, status: ok ? "201 Created" : "404 Not Found")
+            return
+        }
+
+        if method == "DELETE" {
+            lock.withLock {
+                _ = staged.removeValue(forKey: path)
+                _ = files.removeValue(forKey: path)
+            }
+            send(conn, status: "204 No Content")
+            return
+        }
+
+        send(conn, status: "405 Method Not Allowed")
+    }
+}
+
+/// Build 83, part 3 (section 2): PC-side folder-to-folder copy tests.
+final class Build83ServerCopyTests: XCTestCase {
+    @MainActor func testServerCopyUsesOnPCWayAndTimingKind() async throws {
+        XCTAssertEqual(TransferPhase.of(bytes: 5, reconnecting: false, verifying: false, link: .onPC).text, "On the PC")
+
+        let withCopy = try FakeCopyCompanion(offerCopyV1: true)
+        let withoutCopy = try FakeCopyCompanion(offerCopyV1: false)
+        defer { withCopy.stop(); withoutCopy.stop() }
+        let pcNew = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try withCopy.start())", auth: .none)
+        let pcOld = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try withoutCopy.start())", auth: .none)
+        defer { pcNew.disconnect(); pcOld.disconnect() }
+
+        XCTAssertTrue(pcNew.capabilities.supportsServerCopy)
+        XCTAssertFalse(pcOld.capabilities.supportsServerCopy)
+        XCTAssertEqual(TransferCenter.way(origin: .webdav(pcNew, "/a"), destination: .webdav(pcNew, "/b"), move: false)(), .onPC)
+        XCTAssertEqual(TransferCenter.way(origin: .webdav(pcNew, "/a"), destination: .webdav(pcNew, "/b"), move: true)(), .usb)
+        XCTAssertEqual(TransferCenter.way(origin: .webdav(pcOld, "/a"), destination: .webdav(pcOld, "/b"), move: false)(), .usb)
+
+        let routeNew = TransferCenter.timingRoute(origin: .webdav(pcNew, "/a"), destination: .webdav(pcNew, "/b"), link: .wifi, move: false)
+        XCTAssertEqual(routeNew.kind, .onPC)
+        XCTAssertEqual(routeNew.transport, .local)
+        let routeOld = TransferCenter.timingRoute(origin: .webdav(pcOld, "/a"), destination: .webdav(pcOld, "/b"), link: .wifi, move: false)
+        XCTAssertEqual(routeOld.kind, .toPC)
+        XCTAssertEqual(routeOld.transport, .wifi)
+    }
+
+    func testServerCopyFallsBackWhenPCDoesNotOfferCopyV1() async throws {
+        let server = try FakeCopyCompanion(offerCopyV1: false)
+        server.addFolder("/src")
+        server.addFolder("/dst")
+        let payload = Data("legacy-fallback-body".utf8)
+        server.addFile("/src/note.txt", data: payload)
+        defer { server.stop() }
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        defer { session.disconnect() }
+
+        let entry = Entry(id: "note.txt", name: "note.txt", isFolder: false, bytes: Int64(payload.count), date: nil)
+        let done = try await Transfer.run(entry, from: .webdav(session, "/src"), to: .webdav(session, "/dst"), move: false, hooks: TransferHooks())
+        XCTAssertTrue(done)
+        XCTAssertEqual(server.copyPostRequests, 0, "must not call /_nx/v1/copy without copy-v1")
+        XCTAssertEqual(server.fileData(at: "/dst/note.txt"), payload)
+    }
+
+    func testServerCopyFallsBackWhenCopyEndpointReturns404() async throws {
+        let server = try FakeCopyCompanion(offerCopyV1: true)
+        server.copyStatusOverride = 404
+        server.addFolder("/src")
+        server.addFolder("/dst")
+        let payload = Data("fallback-on-404".utf8)
+        server.addFile("/src/doc.txt", data: payload)
+        defer { server.stop() }
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        defer { session.disconnect() }
+
+        let meter = TransferMeter()
+        let entry = Entry(id: "doc.txt", name: "doc.txt", isFolder: false, bytes: Int64(payload.count), date: nil)
+        let done = try await Transfer.run(entry, from: .webdav(session, "/src"), to: .webdav(session, "/dst"), move: false, hooks: TransferHooks(meter: meter))
+        XCTAssertTrue(done)
+        XCTAssertEqual(server.copyPostRequests, 1)
+        XCTAssertFalse(meter.isOnPC, "fallback must switch off On the PC")
+        XCTAssertEqual(server.fileData(at: "/dst/doc.txt"), payload)
+    }
+
+    func testServerCopyLostStartReplyResendsSameIDWithoutCopyingTwice() async throws {
+        let server = try FakeCopyCompanion(offerCopyV1: true)
+        server.dropFirstStartReplyAfterExecuting = true
+        server.addFolder("/src")
+        server.addFolder("/dst")
+        let payload = Data("idempotent-start".utf8)
+        server.addFile("/src/a.bin", data: payload)
+        defer { server.stop() }
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        defer { session.disconnect() }
+
+        let entry = Entry(id: "a.bin", name: "a.bin", isFolder: false, bytes: Int64(payload.count), date: nil)
+        let done = try await Transfer.run(entry, from: .webdav(session, "/src"), to: .webdav(session, "/dst"), move: false, hooks: TransferHooks())
+        XCTAssertTrue(done)
+        XCTAssertEqual(server.copyPostRequests, 2, "must resend POST after dropped start reply")
+        XCTAssertEqual(server.copyExecutionCount, 1, "same job id must never copy twice")
+        XCTAssertEqual(server.fileData(at: "/dst/a.bin"), payload)
+    }
+
+    func testServerCopyConnectionBreakDuringPollReconnectsAndThrowsUncertainWhenLost() async throws {
+        // 1. Poll connection breaks once and comes back -> finishes cleanly.
+        let server = try FakeCopyCompanion(offerCopyV1: true)
+        server.pollRunningThenDoneCount = 2
+        server.dropPollOnAttempt = 1
+        server.addFolder("/src")
+        server.addFolder("/dst")
+        let payload = Data("reconnect-poll".utf8)
+        server.addFile("/src/big.bin", data: payload)
+        defer { server.stop() }
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        defer { session.disconnect() }
+
+        let entry = Entry(id: "big.bin", name: "big.bin", isFolder: false, bytes: Int64(payload.count), date: nil)
+        let done = try await Transfer.run(entry, from: .webdav(session, "/src"), to: .webdav(session, "/dst"), move: false, hooks: TransferHooks())
+        XCTAssertTrue(done)
+        XCTAssertEqual(server.fileData(at: "/dst/big.bin"), payload)
+
+        // 2. Job disappears on the PC while polling -> TransferUncertain.
+        let lostServer = try FakeCopyCompanion(offerCopyV1: true)
+        lostServer.pollRunningThenDoneCount = 2
+        lostServer.forgetJobOnFirstPoll = true
+        lostServer.addFolder("/src")
+        lostServer.addFolder("/dst")
+        lostServer.addFile("/src/gone.bin", data: payload)
+        defer { lostServer.stop() }
+        let lostSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try lostServer.start())", auth: .none)
+        defer { lostSession.disconnect() }
+
+        do {
+            _ = try await Transfer.run(Entry(id: "gone.bin", name: "gone.bin", isFolder: false, bytes: Int64(payload.count), date: nil),
+                                       from: .webdav(lostSession, "/src"), to: .webdav(lostSession, "/dst"), move: false, hooks: TransferHooks())
+            XCTFail("Expected TransferUncertain when job outcome cannot be confirmed")
+        } catch is TransferUncertain {
+            // Expected exact error type.
+        }
+    }
+
+    func testServerCopyFolderIntoItselfCopiesOnceWithoutInfiniteGrowth() async throws {
+        let server = try FakeCopyCompanion(offerCopyV1: true)
+        server.addFolder("/Album")
+        server.addFolder("/Album/Sub")
+        server.addFile("/Album/one.txt", data: Data("111".utf8))
+        server.addFile("/Album/Sub/two.txt", data: Data("222".utf8))
+        defer { server.stop() }
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        defer { session.disconnect() }
+
+        let folderEntry = Entry(id: "Album", name: "Album", isFolder: true, bytes: nil, date: nil)
+        let done = try await Transfer.run(folderEntry, from: .webdav(session, "/"), to: .webdav(session, "/Album"), move: false, hooks: TransferHooks())
+        XCTAssertTrue(done)
+        XCTAssertTrue(server.hasFolder("/Album/Album"))
+        XCTAssertTrue(server.hasFolder("/Album/Album/Sub"))
+        XCTAssertFalse(server.hasFolder("/Album/Album/Album"), "must never recurse infinitely")
+        XCTAssertEqual(server.fileData(at: "/Album/Album/one.txt"), Data("111".utf8))
+        XCTAssertEqual(server.fileData(at: "/Album/Album/Sub/two.txt"), Data("222".utf8))
+        XCTAssertEqual(server.copyExecutionCount, 2)
+    }
+
+    func testServerCopySendsLessThanOneMegabyteToIPhoneRegardlessOfFileSize() async throws {
+        let size = 10 * 1024 * 1024 // 10 MiB virtual file
+        let server = try FakeCopyCompanion(offerCopyV1: true)
+        server.pollRunningThenDoneCount = 2
+        server.addFolder("/src")
+        server.addFolder("/dst")
+        server.addVirtualFile("/src/movie.mp4", size: size)
+        defer { server.stop() }
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        defer { session.disconnect() }
+
+        let meter = TransferMeter()
+        let entry = Entry(id: "movie.mp4", name: "movie.mp4", isFolder: false, bytes: Int64(size), date: nil)
+        let done = try await Transfer.run(entry, from: .webdav(session, "/src"), to: .webdav(session, "/dst"), move: false, hooks: TransferHooks(meter: meter))
+        XCTAssertTrue(done)
+        XCTAssertEqual(server.virtualSize(at: "/dst/movie.mp4"), size)
+        XCTAssertEqual(server.getRequests, 0, "file bytes must never be downloaded to the iPhone")
+        XCTAssertEqual(server.putRequests, 0, "file bytes must never be re-uploaded from the iPhone")
+        XCTAssertLessThan(server.bytesSentToPhone, 1_000_000, "control traffic to iPhone must stay under 1 MB")
+        XCTAssertEqual(meter.bytes, Int64(size))
+        XCTAssertTrue(meter.ranOnPCOnly)
+        XCTAssertNil(NXPieceTimeout.last(for: session.speedKey()), "on-PC speed must not affect piece timeout memory")
+    }
+
+    @MainActor func testServerCopyNameTakenMeanwhileAsksAndCancelAfterDoneReportsCopied() async throws {
+        // 1. Name taken meanwhile prompts user and honors Keep both.
+        let server = try FakeCopyCompanion(offerCopyV1: true)
+        server.addFolder("/src")
+        server.addFolder("/dst")
+        let payload = Data("mine".utf8)
+        server.addFile("/src/doc.txt", data: payload)
+        server.failFirstCopyWithNameTakenAndInsert = (folder: "/dst", name: "doc.txt", data: Data("other".utf8))
+        defer { server.stop() }
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        defer { session.disconnect() }
+
+        var asked: [String] = []
+        let hooks = TransferHooks(resolveClash: { q in
+            asked.append(q.name)
+            return .keepBoth
+        })
+        let done = try await Transfer.run(Entry(id: "doc.txt", name: "doc.txt", isFolder: false, bytes: Int64(payload.count), date: nil),
+                                          from: .webdav(session, "/src"), to: .webdav(session, "/dst"), move: false, hooks: hooks)
+        XCTAssertTrue(done)
+        XCTAssertEqual(asked, ["doc.txt"])
+        XCTAssertEqual(server.fileData(at: "/dst/doc.txt"), Data("other".utf8))
+        XCTAssertEqual(server.fileData(at: "/dst/doc 2.txt"), payload)
+
+        // 2. Cancel racing with an already-published file reports copied (true) instead of throwing CancellationError.
+        let doneServer = try FakeCopyCompanion(offerCopyV1: true)
+        doneServer.pollRunningThenDoneCount = 10
+        doneServer.cancelReturnsDone = true
+        doneServer.addFolder("/src")
+        doneServer.addFolder("/dst")
+        doneServer.addFile("/src/race.txt", data: payload)
+        defer { doneServer.stop() }
+        let doneSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try doneServer.start())", auth: .none)
+        defer { doneSession.disconnect() }
+
+        let cancelMeter = TransferMeter()
+        Task {
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            cancelMeter.cancel()
+        }
+        let copied = try await Transfer.run(Entry(id: "race.txt", name: "race.txt", isFolder: false, bytes: Int64(payload.count), date: nil),
+                                            from: .webdav(doneSession, "/src"), to: .webdav(doneSession, "/dst"), move: false,
+                                            hooks: TransferHooks(meter: cancelMeter))
+        XCTAssertTrue(copied, "if the file already got its name on the PC, the app must report it as copied")
+        XCTAssertEqual(doneServer.fileData(at: "/dst/race.txt"), payload)
+    }
+}

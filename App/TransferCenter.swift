@@ -185,12 +185,13 @@ private final class CompanionProgressReporter {
 
 /// Build 83 (NX083-02): what a copy runs through. A Companion says which link its requests go over now.
 enum TransferWay: Equatable {
-    case usb, wifi, smb, sftp, webdav
+    case onPC, usb, wifi, smb, sftp, webdav
 
     init(_ link: CompanionLink) { self = link == .usb ? .usb : .wifi }
 
     var text: String {
         switch self {
+        case .onPC: return "On the PC"
         case .usb: return "USB · Companion"
         case .wifi: return "Wi-Fi · Companion"
         case .smb: return "SMB"
@@ -401,8 +402,11 @@ final class TransferCenter: ObservableObject {
         startedAt = ProcessInfo.processInfo.systemUptime
         stoppedBy = nil
         notifyProgress = (0, items.count)
+        if Self.isServerCopy(origin: origin, destination: destination, move: move) {
+            meter.setOnPC(true)
+        }
         routeLink = Self.routeLink(origin: origin, destination: destination)
-        way = Self.way(origin: origin, destination: destination)
+        way = Self.way(origin: origin, destination: destination, move: move, meter: meter)
         rate = TransferRate()
         let meter = self.meter
         companionProgress = CompanionProgressReporter(origin: origin, homes: homes, destination: destination)
@@ -439,7 +443,7 @@ final class TransferCenter: ObservableObject {
             let startedAt = self.startedAt
             let thermalStart = ProcessInfo.processInfo.thermalState.rawValue
             // Build 76 (NX076-01): collects the engine, routes, retries and checks of this transfer.
-            let startRoute = Self.timingRoute(origin: origin, destination: destination, link: routeLink())
+            let startRoute = Self.timingRoute(origin: origin, destination: destination, link: routeLink(), move: move, meter: meter)
             NXRunFacts.shared.begin(operation, route: startRoute.transport.rawValue,
                                     peerBuild: Self.peerBuild(origin: origin, destination: destination))
             // B76-05: the workload the benchmark parser groups by (one file, or several files or a folder).
@@ -531,7 +535,7 @@ final class TransferCenter: ObservableObject {
             let marks = meter.byteTimes
             let parts = NXTransferTiming.split(start: startedAt, first: marks.first, last: marks.last,
                                                end: ProcessInfo.processInfo.systemUptime, paused: pausedDuration)
-            let route = Self.timingRoute(origin: origin, destination: destination, link: routeLink())
+            let route = Self.timingRoute(origin: origin, destination: destination, link: routeLink(), move: move, meter: meter)
             // Build 76 (NX076-01): `switches` counted the reconnect waits before; now the waits and the
             // route changes are recorded apart, with the whole route history.
             NXDiagnostics.shared.timing(NXTransferTiming(
@@ -797,8 +801,20 @@ final class TransferCenter: ObservableObject {
 
     /// Build 75 (NX075-09): the direction and route for the `transfer_timing` record. A remote destination
     /// counts as `to_pc`, a remote source as `to_iphone`; a Companion route is the cable or Wi-Fi at the end.
-    nonisolated static func timingRoute(origin: Location, destination: Location, link: CompanionLink?)
+    /// Build 83 (section 2): true when a non-move copy goes between two folders on the same Companion supporting `copy-v1`.
+    nonisolated static func isServerCopy(origin: Location, destination: Location, move: Bool) -> Bool {
+        guard !move,
+              case let .webdav(src, _) = origin,
+              case let .webdav(dst, _) = destination else { return false }
+        return src.sameServer(as: dst) && dst.capabilities.isCompanion && dst.capabilities.supportsServerCopy
+    }
+
+    nonisolated static func timingRoute(origin: Location, destination: Location, link: CompanionLink?,
+                                        move: Bool = false, meter: TransferMeter? = nil)
         -> (kind: NXTransferTiming.Kind, transport: NXTransferTiming.Transport) {
+        if isServerCopy(origin: origin, destination: destination, move: move), (meter?.ranOnPCOnly ?? true) {
+            return (.onPC, .local)
+        }
         func transport(_ place: Location) -> NXTransferTiming.Transport? {
             if case let .webdav(session, _) = place, session.capabilities.isCompanion {
                 switch link {
@@ -854,12 +870,20 @@ final class TransferCenter: ObservableObject {
 
     /// Build 83 (NX083-02): what a copy runs through, for the bar. The destination counts first, then the source. A Companion's
     /// link is asked each time, so the words follow a copy that moves between the cable and Wi-Fi.
-    static func way(origin: Location, destination: Location) -> @MainActor () -> TransferWay? {
+    static func way(origin: Location, destination: Location, move: Bool = false, meter: TransferMeter? = nil) -> @MainActor () -> TransferWay? {
+        let serverCopy = isServerCopy(origin: origin, destination: destination, move: move)
         for place in [destination, origin] {
             switch place {
             case let .webdav(session, _):
                 guard session.capabilities.isCompanion else { return { .webdav } }
-                return { [weak session] in session.map { TransferWay($0.activeLink) } }
+                return { [weak session, weak meter] in
+                    if let meter {
+                        if meter.isOnPC { return .onPC }
+                    } else if serverCopy {
+                        return .onPC
+                    }
+                    return session.map { TransferWay($0.activeLink) }
+                }
             case .share: return { .smb }
             case .sftp: return { .sftp }
             default: continue

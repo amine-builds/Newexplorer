@@ -105,6 +105,19 @@ final class TransferMeter: @unchecked Sendable {
         parent?.setVerifying(on)
     }
     var isVerifying: Bool { lock.lock(); defer { lock.unlock() }; return checking }
+    /// Build 83 (section 2): true while copying directly on the PC (shows "On the PC" and records kind `on_pc`).
+    private var onPCActive = false
+    private var didOnPC = false
+    private var didRelay = false
+    func setOnPC(_ on: Bool) {
+        lock.lock()
+        onPCActive = on
+        if on { didOnPC = true } else { didRelay = true }
+        lock.unlock()
+        parent?.setOnPC(on)
+    }
+    var isOnPC: Bool { lock.lock(); defer { lock.unlock() }; return onPCActive }
+    var ranOnPCOnly: Bool { lock.lock(); defer { lock.unlock() }; return didOnPC && !didRelay }
     // Forwards Cancel without double-counting staging bytes when the upload step reports its own progress.
     func cancellationOnly() -> TransferMeter { TransferMeter(parent: self) }
 }
@@ -635,37 +648,37 @@ enum Transfer {
     }
 
     private static func toWebDAV(_ entry: Entry, from origin: Location, session: WebDAVSession, path: String, move: Bool, hooks: TransferHooks) async throws -> Bool {
-        guard let listings = hooks.listings, session.capabilities.isCompanion else {
+        guard session.capabilities.isCompanion else {
             let rows = try await session.entries(path).map { ListedName(name: $0.name, isFolder: $0.isFolder) }
             return try await toWebDAVOnce(entry, from: origin, session: session, path: path, move: move, hooks: hooks,
                                           existingRows: rows, mark: WriteMark()).done
         }
-        let key = DestinationListings.key(session, path)
+        let listings = hooks.listings
+        let key = listings.map { _ in DestinationListings.key(session, path) }
         func listed(fresh: Bool) async throws -> [ListedName] {
-            if !fresh, let rows = await listings.rows(key) { return rows }
+            if !fresh, let listings, let key, let rows = await listings.rows(key) { return rows }
             let rows = try await session.entries(path).map { ListedName(name: $0.name, isFolder: $0.isFolder) }
-            await listings.store(key, rows)
+            if let listings, let key { await listings.store(key, rows) }
             return rows
         }
-        let cached = await listings.rows(key) != nil
         let mark = WriteMark()
         do {
             let result = try await toWebDAVOnce(entry, from: origin, session: session, path: path, move: move, hooks: hooks,
                                                 existingRows: try await listed(fresh: false), mark: mark)
-            if let written = result.written { await listings.add(key, written) }
+            if let listings, let key, let written = result.written { await listings.add(key, written) }
             return result.done
         } catch {
-            // A listing kept from earlier in the batch may be out of date: when the PC refused the name and
-            // nothing was written, list the folder again and try once more, so the new name gets its question.
-            guard cached, !mark.written, !hooks.meter.isCancelled, error is NameTakenOnServer else {
-                await listings.forget(key)
+            // A listing from earlier in the batch or before a PC-side copy may be out of date: when the PC
+            // refused the name and nothing was written, list the folder again once and ask the person.
+            guard !mark.written, !hooks.meter.isCancelled, error is NameTakenOnServer else {
+                if let listings, let key { await listings.forget(key) }
                 throw error
             }
-            await listings.forget(key)
+            if let listings, let key { await listings.forget(key) }
             NXDiagnostics.shared.event("listing_refreshed")
             let result = try await toWebDAVOnce(entry, from: origin, session: session, path: path, move: move, hooks: hooks,
                                                 existingRows: try await listed(fresh: true), mark: mark)
-            if let written = result.written { await listings.add(key, written) }
+            if let listings, let key, let written = result.written { await listings.add(key, written) }
             return result.done
         }
     }
@@ -814,6 +827,33 @@ enum Transfer {
             }
             hooks.meter.add(entry.bytes ?? 0, transferred: false)
             return (true, ListedName(name: name, isFolder: entry.isFolder))
+        }
+        // Build 83 (section 2): a copy between two folders on the same Companion stays on the PC.
+        if !move, let sameServerItem, session.capabilities.isCompanion, session.capabilities.supportsServerCopy {
+            if !entry.isFolder {
+                if !replacing || approvedRevision != nil {
+                    hooks.meter.setOnPC(true)
+                    do {
+                        try await session.serverCopyFile(from: sameServerItem, to: finalPath, replacing: replacing,
+                                                         expectedRevision: approvedRevision, knownSize: entry.bytes,
+                                                         meter: hooks.meter)
+                        mark.mark()
+                        return (true, ListedName(name: name, isFolder: false))
+                    } catch is ServerCopyUnavailable {
+                        hooks.meter.setOnPC(false)
+                    }
+                } else {
+                    hooks.meter.setOnPC(false)
+                }
+            } else if !replacing {
+                hooks.meter.setOnPC(true)
+                try await serverCopyFolder(from: sameServerItem, to: finalPath, session: session,
+                                           meter: hooks.meter, mark: mark)
+                return (true, ListedName(name: name, isFolder: true))
+            } else {
+                // Rule 5: Replace of a folder stays on today's backup-rename upload path.
+                hooks.meter.setOnPC(false)
+            }
         }
         let temporary = try origin.copyWorkspace()
         defer { CopyCleanup.shared.discard(temporary) }
@@ -1189,6 +1229,61 @@ enum Transfer {
     }
 
     // MARK: WebDAV & Companion transfers
+
+    /// Build 83 (section 2, rule 6): reads the complete source listing tree BEFORE creating the first destination
+    /// folder (so a folder copied into itself never grows forever), then creates folders and copies files on the PC.
+    private static func serverCopyFolder(from sourceFolder: String, to destinationFolder: String,
+                                         session: WebDAVSession, meter: TransferMeter, mark: WriteMark) async throws {
+        var subfolders: [String] = []
+        var files: [(source: String, relative: String, bytes: Int64?)] = []
+        var queue: [(source: String, relative: String)] = [(sourceFolder, "")]
+        while !queue.isEmpty {
+            try meter.check()
+            let current = queue.removeFirst()
+            for child in try await session.entries(current.source) {
+                try meter.check()
+                let childName = try safeName(child.name)
+                let childSource = session.child(current.source, childName)
+                let childRel = current.relative.isEmpty ? childName : current.relative + "/" + childName
+                if child.isFolder {
+                    subfolders.append(childRel)
+                    queue.append((childSource, childRel))
+                } else {
+                    files.append((childSource, childRel, child.bytes))
+                }
+            }
+        }
+
+        mark.mark()
+        try await session.createDirectory(atPath: destinationFolder)
+        for rel in subfolders {
+            try meter.check()
+            try await session.createDirectory(atPath: session.child(destinationFolder, rel))
+        }
+
+        var serverCopyActive = true
+        for file in files {
+            try meter.check()
+            let dstFile = session.child(destinationFolder, file.relative)
+            if serverCopyActive {
+                do {
+                    try await session.serverCopyFile(from: file.source, to: dstFile, replacing: false,
+                                                     expectedRevision: nil, knownSize: file.bytes, meter: meter)
+                    continue
+                } catch is ServerCopyUnavailable {
+                    serverCopyActive = false
+                    meter.setOnPC(false)
+                }
+            }
+            // Fallback for a server that answered 404/405 to /_nx/v1/copy.
+            let temporary = try Location.appFiles.copyWorkspace()
+            defer { CopyCleanup.shared.discard(temporary) }
+            let leaf = (file.relative as NSString).lastPathComponent
+            let local = temporary.appendingPathComponent(leaf)
+            try await session.downloadFile(atPath: file.source, to: local, knownSize: file.bytes, meter: meter.cancellationOnly())
+            try await session.uploadFile(at: local, toPath: dstFile, replacing: false, meter: meter)
+        }
+    }
 
     static func downloadWebDAV(_ entry: Entry, session: WebDAVSession, from parent: String, to output: URL, meter: TransferMeter) async throws {
         try meter.check()

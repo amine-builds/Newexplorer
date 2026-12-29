@@ -163,6 +163,8 @@ struct WebDAVCapabilities: Sendable, Equatable {
     var supportsPreview: Bool = false
     /// Build 76 (NX076-04): test sessions in a folder the PC owns (`/_nx/v1/bench/*`), for the Testing screen.
     var supportsBench: Bool = false
+    /// Build 83 (section 2): PC-side file copy between folders in the same share (`/_nx/v1/copy`).
+    var supportsServerCopy: Bool = false
 
     var summaryText: String {
         if isCompanion {
@@ -834,6 +836,21 @@ struct CompanionUploadStatusJSON: Decodable {
     var received: USBByteRanges? { USBByteRanges(json: received_ranges) }
 }
 
+/// Build 83 (section 2): PC does not handle `/_nx/v1/copy` (404 or 405), so fall back to download+upload.
+struct ServerCopyUnavailable: Error {}
+
+/// Build 83 (section 2): `POST/GET/DELETE /_nx/v1/copy`.
+struct CompanionCopyStatusJSON: Decodable {
+    let id: String
+    let state: String
+    let bytes: Int64
+    let total: Int64
+    let sha256: String?
+    let status: Int?
+    let refusal: String?
+    let error: String?
+}
+
 // MARK: - WebDAV Benchmark Result
 
 struct WebDAVBenchmarkResult: Sendable {
@@ -1268,21 +1285,22 @@ final class WebDAVSession: @unchecked Sendable {
         }
     }
 
-    private func sendData(_ req: URLRequest, refreshRoot: Bool = true) async throws -> (Data, HTTPURLResponse) {
-        let result = try await sendDataOnce(req)
+    private func sendData(_ req: URLRequest, refreshRoot: Bool = true, meter: TransferMeter? = nil) async throws -> (Data, HTTPURLResponse) {
+        let result = try await sendDataOnce(req, meter: meter)
         if refreshRoot,
            Self.refusal(of: result.1) == "root-changed",
            let stale = req.value(forHTTPHeaderField: "X-NX-Root"),
            let fresh = await refreshRootStamp(after: stale) {
             var retry = req
             retry.setValue(fresh, forHTTPHeaderField: "X-NX-Root")
-            return try await sendDataOnce(retry)
+            return try await sendDataOnce(retry, meter: meter)
         }
         return result
     }
 
-    private func sendDataOnce(_ req: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    private func sendDataOnce(_ req: URLRequest, meter: TransferMeter? = nil) async throws -> (Data, HTTPURLResponse) {
         let taskHolder = TaskBox<URLSessionDataTask>()
+        let cancelWatcher = TaskBox<Task<Void, Never>>()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let created: URLSessionDataTask? = autoreleasepool {
@@ -1290,6 +1308,7 @@ final class WebDAVSession: @unchecked Sendable {
                         guard !isDisconnected else { return nil }
                         let (wire, wireDelegate, routed) = routedLocked(req)
                         let task = wire.dataTask(with: routed) { [wireDelegate] data, response, error in
+                            cancelWatcher.get()?.cancel()
                             autoreleasepool {
                                 if let error {
                                     if let challenge = wireDelegate.consumeCertificateChallenge() {
@@ -1315,11 +1334,22 @@ final class WebDAVSession: @unchecked Sendable {
                     continuation.resume(throwing: ExplorerError("WebDAV session disconnected."))
                     return
                 }
-                if Task.isCancelled {
+                if Task.isCancelled || meter?.isCancelled == true {
                     task.cancel()
+                } else if let meter {
+                    cancelWatcher.set(Task.detached {
+                        while !Task.isCancelled {
+                            if meter.isCancelled {
+                                task.cancel()
+                                break
+                            }
+                            try? await Task.sleep(nanoseconds: 50_000_000)
+                        }
+                    })
                 }
             }
         } onCancel: {
+            cancelWatcher.get()?.cancel()
             taskHolder.get()?.cancel()
         }
     }
@@ -1513,6 +1543,7 @@ final class WebDAVSession: @unchecked Sendable {
         switch refusal(of: response) {
         case "destination-changed": return ReplaceRefused(name: nil)
         case "root-changed": return ExplorerError("Shared folder changed. Reconnect to the PC.", status: response.statusCode)
+        case "source-changed": return ExplorerError(body.isEmpty ? "The source changed during the copy." : body, status: response.statusCode)
         default: break
         }
         let status = response.statusCode
@@ -1538,6 +1569,8 @@ final class WebDAVSession: @unchecked Sendable {
             return NameTakenOnServer(message: body.isEmpty ? "Conflict on server (409). That name may already exist." : body)
         case 412:
             return NameTakenOnServer()
+        case 507:
+            return ExplorerError(body.isEmpty ? "Not enough space on the destination drive." : body, status: status)
         default:
             return ExplorerError(body.isEmpty ? "WebDAV server returned HTTP \(status)." : "HTTP \(status): \(body)", status: status)
         }
@@ -1631,6 +1664,7 @@ final class WebDAVSession: @unchecked Sendable {
             caps.supportsPreview = set.contains("preview")
             caps.supportsBench = set.contains("bench-v1")
             caps.supportsReport = set.contains("report-v1")
+            caps.supportsServerCopy = set.contains("copy-v1")
             caps.peerID = CompanionPeer.normalized(optResp.value(forHTTPHeaderField: "X-NX-Peer-Id"))
             caps.rootID = CompanionPeer.normalized(optResp.value(forHTTPHeaderField: "X-NX-Root-Id"))
             caps.maxStreams = 4
@@ -1660,6 +1694,7 @@ final class WebDAVSession: @unchecked Sendable {
                         caps.supportsPreview = caps.supportsPreview || features.contains("preview")
                         caps.supportsBench = caps.supportsBench || features.contains("bench-v1")
                         caps.supportsReport = caps.supportsReport || features.contains("report-v1")
+                        caps.supportsServerCopy = caps.supportsServerCopy || features.contains("copy-v1")
                     }
                     // OPTIONS and /caps must agree; when they don't, neither is trusted.
                     if let id = parsed.peer_id.flatMap(CompanionPeer.normalized) {
@@ -2101,6 +2136,253 @@ final class WebDAVSession: @unchecked Sendable {
         let req = makeRequest(url: url, method: "MKCOL")
         let (data, http) = try await sendData(req)
         try Self.checkHTTP(http, data: data)
+    }
+
+    /// Build 83 (section 2): copies a file between two folders in the same Companion share directly on the PC.
+    /// Does not update piece sizes, piece timeouts, or cable speed history.
+    func serverCopyFile(from sourcePath: String, to destinationPath: String,
+                        replacing: Bool, expectedRevision: String?,
+                        knownSize: Int64? = nil, meter: TransferMeter? = nil) async throws {
+        guard capabilities.isCompanion, capabilities.supportsServerCopy else {
+            throw ServerCopyUnavailable()
+        }
+        let jobID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let apiFrom = companionPath(sourcePath)
+        let apiTo = companionPath(destinationPath)
+        var payload: [String: Any] = [
+            "id": jobID,
+            "from": apiFrom,
+            "to": apiTo,
+            "overwrite": replacing,
+        ]
+        if let expectedRevision { payload["revision"] = expectedRevision }
+        let bodyData = try JSONSerialization.data(withJSONObject: payload)
+        var copyStamp = activeRootStamp
+        var reportedBytes: Int64 = 0
+        defer {
+            meter?.setVerifying(false)
+            meter?.setReconnecting(false)
+        }
+
+        func buildStartRequest() -> URLRequest {
+            var req = makeRequest(url: companionAPIURL("copy"), method: "POST", timeout: 30, rootStamp: copyStamp)
+            req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+            req.httpBody = bodyData
+            return req
+        }
+
+        func cancelRemote() async -> CompanionCopyStatusJSON? {
+            let delReq = makeRequest(url: companionAPIURL("copy/\(jobID)"), method: "DELETE", timeout: 5, rootStamp: copyStamp)
+            var decoded: CompanionCopyStatusJSON?
+            await Self.cleanUp { [self] in
+                if let (data, http) = try? await self.sendData(delReq, refreshRoot: false),
+                   (200...299).contains(http.statusCode),
+                   let snap = try? JSONDecoder().decode(CompanionCopyStatusJSON.self, from: data) {
+                    decoded = snap
+                }
+            }
+            return decoded
+        }
+
+        func finishDone(_ snap: CompanionCopyStatusJSON) {
+            let finalTotal = max(snap.total, max(snap.bytes, knownSize ?? 0))
+            let delta = max(0, finalTotal - reportedBytes)
+            if delta > 0 {
+                meter?.add(delta)
+                reportedBytes += delta
+            }
+            meter?.setVerifying(false)
+            NXRunFacts.shared.engine(.serverCopy, chunk: 0, workers: 1)
+            NXRunFacts.shared.fileDone(checked: true)
+        }
+
+        func failureError(status: Int, refusal: String?, message: String?) -> Error {
+            let ref = refusal?.trimmingCharacters(in: .whitespaces).lowercased()
+            switch ref {
+            case "destination-changed":
+                return Self.named(ReplaceRefused(name: nil), destinationPath)
+            case "root-changed":
+                return ExplorerError("Shared folder changed. Reconnect to the PC.", status: status)
+            case "source-changed":
+                return ExplorerError(message ?? "The source changed during the copy.", status: status)
+            case "name-taken":
+                return NameTakenOnServer(message: message ?? "That name already exists on the server.")
+            default:
+                break
+            }
+            switch status {
+            case 409 where ref == nil, 412 where ref == nil:
+                return NameTakenOnServer(message: message ?? "That name already exists on the server.")
+            case 507:
+                return ExplorerError(message ?? "Not enough space on the destination drive.", status: 507)
+            case 403:
+                return ExplorerError(message ?? "Access denied by server (403).", status: 403)
+            default:
+                return ExplorerError(message ?? "Copy failed on PC (HTTP \(status)).", status: status)
+            }
+        }
+
+        func reconnectOrRetry(attempt: Int) async throws {
+            let backoffsNs: [UInt64] = [250_000_000, 750_000_000, 1_500_000_000, 3_000_000_000]
+            do {
+                if try await settleRoute(meter: meter, expectedStamp: copyStamp) {
+                    return
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw TransferUncertain()
+            }
+            guard attempt <= backoffsNs.count else { throw TransferUncertain() }
+            meter?.setReconnecting(true)
+            defer { meter?.setReconnecting(false) }
+            let delay = backoffsNs[attempt - 1]
+            var slept: UInt64 = 0
+            while slept < delay {
+                if meter?.isCancelled == true || Task.isCancelled { throw CancellationError() }
+                let step = min(UInt64(50_000_000), delay - slept)
+                try await Task.sleep(nanoseconds: step)
+                slept += step
+            }
+        }
+
+        // 1. Start the copy (or re-send the same id after a lost reply).
+        var currentSnap: CompanionCopyStatusJSON
+        var startAttempts = 0
+        var sentStart = false
+        while true {
+            if meter?.isCancelled == true || Task.isCancelled {
+                if sentStart, let reply = await cancelRemote(), reply.state == "done" {
+                    finishDone(reply)
+                    return
+                }
+                throw CancellationError()
+            }
+            sentStart = true
+            meter?.sending()
+            do {
+                let (data, http) = try await sendData(buildStartRequest(), refreshRoot: false, meter: meter)
+                if expectedRevision == nil,
+                   startAttempts == 0,
+                   Self.refusal(of: http) == "root-changed",
+                   let stale = copyStamp,
+                   let fresh = await refreshRootStamp(after: stale) {
+                    copyStamp = fresh
+                    startAttempts += 1
+                    continue
+                }
+                if http.statusCode == 404 || http.statusCode == 405 {
+                    let ref = http.value(forHTTPHeaderField: "X-NX-Refusal")?.trimmingCharacters(in: .whitespaces).lowercased()
+                    if http.statusCode == 404 && ref == "source-not-found" {
+                        throw ExplorerError("Item not found on server (404).", status: 404)
+                    }
+                    throw ServerCopyUnavailable()
+                }
+                guard (200...299).contains(http.statusCode) else {
+                    throw Self.named(Self.httpError(for: http, data: data), destinationPath)
+                }
+                currentSnap = try JSONDecoder().decode(CompanionCopyStatusJSON.self, from: data)
+                break
+            } catch {
+                if error is ServerCopyUnavailable || error is ReplaceRefused || error is NameTakenOnServer || error is TransferUncertain {
+                    throw error
+                }
+                if meter?.isCancelled == true || Task.isCancelled {
+                    if let reply = await cancelRemote(), reply.state == "done" {
+                        finishDone(reply)
+                        return
+                    }
+                    throw CancellationError()
+                }
+                guard Self.mayResume(error) else { throw error }
+                startAttempts += 1
+                do {
+                    try await reconnectOrRetry(attempt: startAttempts)
+                } catch is CancellationError {
+                    if let reply = await cancelRemote(), reply.state == "done" {
+                        finishDone(reply)
+                        return
+                    }
+                    throw CancellationError()
+                }
+            }
+        }
+
+        // 2. Poll progress until done, failed, or cancelled.
+        var pollErrors = 0
+        while true {
+            let delta = max(0, currentSnap.bytes - reportedBytes)
+            if delta > 0 {
+                meter?.add(delta)
+                reportedBytes = currentSnap.bytes
+            }
+            meter?.setVerifying(currentSnap.state == "verifying")
+            switch currentSnap.state {
+            case "done":
+                finishDone(currentSnap)
+                return
+            case "cancelled":
+                throw CancellationError()
+            case "failed":
+                throw failureError(status: currentSnap.status ?? 500, refusal: currentSnap.refusal, message: currentSnap.error)
+            default:
+                break
+            }
+
+            // Sleep 150 ms in 50 ms steps so Cancel reacts quickly.
+            for _ in 0..<3 {
+                if meter?.isCancelled == true || Task.isCancelled {
+                    if let reply = await cancelRemote(), reply.state == "done" {
+                        finishDone(reply)
+                        return
+                    }
+                    throw CancellationError()
+                }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            if meter?.isCancelled == true || Task.isCancelled {
+                if let reply = await cancelRemote(), reply.state == "done" {
+                    finishDone(reply)
+                    return
+                }
+                throw CancellationError()
+            }
+
+            let pollReq = makeRequest(url: companionAPIURL("copy/\(jobID)"), method: "GET", timeout: 15, rootStamp: copyStamp)
+            do {
+                let (data, http) = try await sendData(pollReq, refreshRoot: false, meter: meter)
+                if http.statusCode == 404 {
+                    throw TransferUncertain()
+                }
+                guard (200...299).contains(http.statusCode) else {
+                    throw Self.named(Self.httpError(for: http, data: data), destinationPath)
+                }
+                currentSnap = try JSONDecoder().decode(CompanionCopyStatusJSON.self, from: data)
+                pollErrors = 0
+            } catch {
+                if error is ReplaceRefused || error is NameTakenOnServer || error is TransferUncertain {
+                    throw error
+                }
+                if meter?.isCancelled == true || Task.isCancelled {
+                    if let reply = await cancelRemote(), reply.state == "done" {
+                        finishDone(reply)
+                        return
+                    }
+                    throw CancellationError()
+                }
+                guard Self.mayResume(error) else { throw error }
+                pollErrors += 1
+                do {
+                    try await reconnectOrRetry(attempt: pollErrors)
+                } catch is CancellationError {
+                    if let reply = await cancelRemote(), reply.state == "done" {
+                        finishDone(reply)
+                        return
+                    }
+                    throw CancellationError()
+                }
+            }
+        }
     }
 
     func rename(at source: String, to destination: String, overwrite: Bool = false,
