@@ -29,6 +29,7 @@ use crate::stages::{Stages, COPY_PREFIX};
 /// Feature advertised in OPTIONS and `/_nx/v1/caps`.
 pub const FEATURE: &str = "copy-v1";
 const MAX_ACTIVE_JOBS: usize = 64;
+const MAX_REMEMBERED: usize = 4096;
 const COPY_RECEIPT_TTL: Duration = Duration::from_secs(600);
 const SYNC_WAIT: Duration = Duration::from_secs(1);
 const CANCEL_WAIT: Duration = Duration::from_secs(1);
@@ -210,6 +211,25 @@ impl CopyJob {
         }
     }
 
+    /// Build 83 (review repair 6): the note of a Cancel for a copy this PC hasn't begun yet.
+    fn cancelled_before_start(id: &str, owner: &str) -> CopyJob {
+        CopyJob {
+            id: id.to_string(),
+            owner: owner.to_string(),
+            params: CopyParams { from_norm: String::new(), to_norm: String::new(), overwrite: false, revision: None, root_path: PathBuf::new() },
+            copied: AtomicU64::new(0),
+            total: 0,
+            cancel: AtomicBool::new(true),
+            state: Mutex::new(JobInner { status: CopyStatus::Cancelled, ended_at: Some(Instant::now()) }),
+            done_cv: Condvar::new(),
+        }
+    }
+
+    /// No copy has an empty source.
+    fn cancelled_early(&self) -> bool {
+        self.params.from_norm.is_empty()
+    }
+
     fn wait_terminal(&self, timeout: Duration) -> CopySnapshot {
         let deadline = Instant::now() + timeout;
         let mut inner = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -375,6 +395,9 @@ impl CopyManager {
                 if existing.owner != owner {
                     return Err(CopyHttpError::new(409, None, "Copy job id already in use."));
                 }
+                if existing.cancelled_early() {
+                    return Ok(existing.snapshot());
+                }
                 if existing.params != params {
                     return Err(CopyHttpError::new(409, None, "Copy job id already in use."));
                 }
@@ -462,6 +485,9 @@ impl CopyManager {
                     drop(map);
                     return Ok(existing.wait_terminal(SYNC_WAIT));
                 }
+                if existing.owner == owner && existing.cancelled_early() {
+                    return Ok(existing.snapshot());
+                }
                 return Err(CopyHttpError::new(409, None, "Copy job id already in use."));
             }
             map.insert(id.to_string(), job.clone());
@@ -510,8 +536,13 @@ impl CopyManager {
         let job = {
             let mut map = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
             Self::prune_locked(&mut map);
-            map.get(id).cloned()
-        }?;
+            if map.len() >= MAX_REMEMBERED && !map.contains_key(id) {
+                return None;
+            }
+            // A Cancel can arrive before its start is through, for example while a sleeping disk wakes up.
+            // It is remembered so the start finds it and writes nothing.
+            map.entry(id.to_string()).or_insert_with(|| Arc::new(CopyJob::cancelled_before_start(id, owner))).clone()
+        };
         if job.owner != owner {
             return None;
         }
@@ -1436,6 +1467,36 @@ mod tests {
             })
         });
         assert!(matched, "final check failure under lock must write pc_copy_failed record");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Build 83 (review, 7): a Cancel that reaches the PC before the start is through isn't lost.
+    #[test]
+    fn b83_review_a_cancel_before_the_start_still_cancels() {
+        let root = temp_root("early");
+        fs::write(root.join("src.bin"), b"new").unwrap();
+        fs::write(root.join("dst.bin"), b"old").unwrap();
+        let mgr = Arc::new(CopyManager::new(Arc::new(RwLock::new(root.clone())), Arc::new(AtomicBool::new(false))));
+        // 1. The Cancel is there first.
+        let id = hex_id(32);
+        assert_eq!(mgr.cancel_copy(&id, "pairing a").map(|s| s.state), Some("cancelled"));
+        let snap = mgr.start_copy(&id, "pairing a", &root, "/src.bin", "/dst.bin", true, None, "", Arc::new(|| true)).unwrap();
+        assert_eq!(snap.state, "cancelled");
+        assert!(mgr.cancel_copy(&id, "pairing b").is_none(), "another iPhone neither sees nor ends it");
+        // 2. The Cancel comes while the start still waits for a sleeping disk.
+        let id2 = hex_id(33);
+        let (other, name) = (mgr.clone(), id2.clone());
+        mgr.set_hooks(TestHooks {
+            free_space_override: Some(Arc::new(move |_| {
+                assert_eq!(other.cancel_copy(&name, "pairing a").map(|s| s.state), Some("cancelled"));
+                None
+            })),
+            ..Default::default()
+        });
+        let snap = mgr.start_copy(&id2, "pairing a", &root, "/src.bin", "/dst.bin", true, None, "", Arc::new(|| true)).unwrap();
+        assert_eq!(snap.state, "cancelled");
+        assert_eq!(fs::read(root.join("dst.bin")).unwrap(), b"old");
+        assert!(no_stages_left(&root));
         let _ = fs::remove_dir_all(&root);
     }
 }

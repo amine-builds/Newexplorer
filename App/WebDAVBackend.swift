@@ -2320,16 +2320,32 @@ final class WebDAVSession: @unchecked Sendable {
         }
 
         func cancelRemote() async -> CompanionCopyStatusJSON? {
-            let delReq = makeRequest(url: companionAPIURL("copy/\(jobID)"), method: "DELETE", timeout: 5, rootStamp: copyStamp)
-            var decoded: CompanionCopyStatusJSON?
-            await Self.cleanUp { [self] in
-                if let (data, http) = try? await self.sendData(delReq, refreshRoot: false),
-                   (200...299).contains(http.statusCode),
-                   let snap = try? JSONDecoder().decode(CompanionCopyStatusJSON.self, from: data) {
-                    decoded = snap
+            let delReq = makeRequest(url: companionAPIURL("copy/\(jobID)"), method: "DELETE", timeout: 3, rootStamp: copyStamp)
+            // On a detached task so a cancelled transfer task still waits up to 3 s for the PC's final answer.
+            return await Task.detached { [self] () -> CompanionCopyStatusJSON? in
+                await withTaskGroup(of: CompanionCopyStatusJSON?.self) { group in
+                    group.addTask {
+                        guard let (data, http) = try? await self.sendData(delReq, refreshRoot: false),
+                              (200...299).contains(http.statusCode) else { return nil }
+                        return try? JSONDecoder().decode(CompanionCopyStatusJSON.self, from: data)
+                    }
+                    group.addTask {
+                        try? await Task.sleep(nanoseconds: 3_000_000_000)
+                        return nil
+                    }
+                    let first = await group.next() ?? nil
+                    group.cancelAll()
+                    return first
                 }
-            }
-            return decoded
+            }.value
+        }
+
+        /// After Cancel. Returns when the PC had finished the copy, so it counts as copied. No answer within
+        /// 3 seconds: nobody knows whether the PC replaced the file.
+        func endCancelled() async throws {
+            guard let reply = await cancelRemote() else { throw TransferUncertain() }
+            guard reply.state == "done" else { throw CancellationError() }
+            finishDone(reply)
         }
 
         func finishDone(_ snap: CompanionCopyStatusJSON) {
@@ -2400,11 +2416,8 @@ final class WebDAVSession: @unchecked Sendable {
         var sentStart = false
         while true {
             if meter?.isCancelled == true || Task.isCancelled {
-                if sentStart, let reply = await cancelRemote(), reply.state == "done" {
-                    finishDone(reply)
-                    return
-                }
-                throw CancellationError()
+                guard sentStart else { throw CancellationError() }
+                return try await endCancelled()
             }
             sentStart = true
             meter?.sending()
@@ -2439,22 +2452,14 @@ final class WebDAVSession: @unchecked Sendable {
                     throw error
                 }
                 if meter?.isCancelled == true || Task.isCancelled {
-                    if let reply = await cancelRemote(), reply.state == "done" {
-                        finishDone(reply)
-                        return
-                    }
-                    throw CancellationError()
+                    return try await endCancelled()
                 }
                 guard Self.mayResume(error) else { throw error }
                 startAttempts += 1
                 do {
                     try await reconnectOrRetry(attempt: startAttempts)
                 } catch is CancellationError {
-                    if let reply = await cancelRemote(), reply.state == "done" {
-                        finishDone(reply)
-                        return
-                    }
-                    throw CancellationError()
+                    return try await endCancelled()
                 }
             }
         }
@@ -2489,22 +2494,14 @@ final class WebDAVSession: @unchecked Sendable {
             var sleptNs: UInt64 = 0
             while sleptNs < waitNs {
                 if meter?.isCancelled == true || Task.isCancelled {
-                    if let reply = await cancelRemote(), reply.state == "done" {
-                        finishDone(reply)
-                        return
-                    }
-                    throw CancellationError()
+                    return try await endCancelled()
                 }
                 let step = min(UInt64(50_000_000), waitNs - sleptNs)
                 try? await Task.sleep(nanoseconds: step)
                 sleptNs += step
             }
             if meter?.isCancelled == true || Task.isCancelled {
-                if let reply = await cancelRemote(), reply.state == "done" {
-                    finishDone(reply)
-                    return
-                }
-                throw CancellationError()
+                return try await endCancelled()
             }
 
             let pollReq = makeRequest(url: companionAPIURL("copy/\(jobID)"), method: "GET", timeout: 15, rootStamp: copyStamp)
@@ -2526,22 +2523,14 @@ final class WebDAVSession: @unchecked Sendable {
                     throw error
                 }
                 if meter?.isCancelled == true || Task.isCancelled {
-                    if let reply = await cancelRemote(), reply.state == "done" {
-                        finishDone(reply)
-                        return
-                    }
-                    throw CancellationError()
+                    return try await endCancelled()
                 }
                 guard Self.mayResume(error) else { throw error }
                 pollErrors += 1
                 do {
                     try await reconnectOrRetry(attempt: pollErrors)
                 } catch is CancellationError {
-                    if let reply = await cancelRemote(), reply.state == "done" {
-                        finishDone(reply)
-                        return
-                    }
-                    throw CancellationError()
+                    return try await endCancelled()
                 }
             }
         }

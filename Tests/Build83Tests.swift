@@ -819,6 +819,8 @@ private final class FakeCopyCompanion: @unchecked Sendable {
     var dropPollOnAttempt: Int? = nil
     var forgetJobOnFirstPoll = false
     var cancelReturnsDone = false
+    var cancelDelaySeconds: TimeInterval = 0
+    var hangCancel = false
     var returnCancelledOnCopy = false
     var failFirstCopyWithNameTakenAndInsert: (folder: String, name: String, data: Data)? = nil
 
@@ -834,8 +836,10 @@ private final class FakeCopyCompanion: @unchecked Sendable {
     private var rawBytesSent: Int64 = 0
     private var copyExecutions = 0
     private var copyPostCount = 0
+    private var cancelDeleteCount = 0
     private var getFileCount = 0
     private var putFileCount = 0
+    private var heldConnections: [NWConnection] = []
 
     init(offerCopyV1: Bool = true, offerDestRevision: Bool = true) throws {
         self.offerCopyV1 = offerCopyV1
@@ -880,6 +884,7 @@ private final class FakeCopyCompanion: @unchecked Sendable {
     var bytesSentToPhone: Int64 { lock.withLock { rawBytesSent } }
     var copyExecutionCount: Int { lock.withLock { copyExecutions } }
     var copyPostRequests: Int { lock.withLock { copyPostCount } }
+    var cancelDeleteRequests: Int { lock.withLock { cancelDeleteCount } }
     var getRequests: Int { lock.withLock { getFileCount } }
     var putRequests: Int { lock.withLock { putFileCount } }
 
@@ -897,7 +902,11 @@ private final class FakeCopyCompanion: @unchecked Sendable {
         return port
     }
 
-    func stop() { listener.cancel() }
+    func stop() {
+        let held = lock.withLock { let h = heldConnections; heldConnections = []; return h }
+        for c in held { c.cancel() }
+        listener.cancel()
+    }
 
     private func readRequest(_ conn: NWConnection, buffer: Data) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, complete, error in
@@ -1137,9 +1146,15 @@ private final class FakeCopyCompanion: @unchecked Sendable {
                 return
             }
             if method == "DELETE" {
-                let res: (String, [String], Data) = lock.withLock {
+                let cfg: (hang: Bool, delay: TimeInterval, res: (String, [String], Data)) = lock.withLock {
+                    cancelDeleteCount += 1
+                    if hangCancel {
+                        heldConnections.append(conn)
+                        return (true, 0, ("", [], Data()))
+                    }
+                    let d = cancelDelaySeconds
                     guard var job = jobs[id] else {
-                        return ("404 Not Found", [], Data("No such copy here.".utf8))
+                        return (false, d, ("404 Not Found", [], Data("No such copy here.".utf8)))
                     }
                     if cancelReturnsDone || job.state == "done" {
                         job.state = "done"
@@ -1148,14 +1163,21 @@ private final class FakeCopyCompanion: @unchecked Sendable {
                         ensureParentsLocked(job.to)
                         jobs[id] = job
                         let json = "{\"id\":\"\(id)\",\"state\":\"done\",\"bytes\":\(job.total),\"total\":\(job.total)}"
-                        return ("200 OK", ["Content-Type: application/json"], Data(json.utf8))
+                        return (false, d, ("200 OK", ["Content-Type: application/json"], Data(json.utf8)))
                     }
                     job.state = "cancelled"
                     jobs[id] = job
                     let json = "{\"id\":\"\(id)\",\"state\":\"cancelled\",\"bytes\":0,\"total\":\(job.total)}"
-                    return ("200 OK", ["Content-Type: application/json"], Data(json.utf8))
+                    return (false, d, ("200 OK", ["Content-Type: application/json"], Data(json.utf8)))
                 }
-                send(conn, status: res.0, headers: res.1, body: res.2)
+                if cfg.hang { return }
+                if cfg.delay > 0 {
+                    DispatchQueue.global().asyncAfter(deadline: .now() + cfg.delay) {
+                        self.send(conn, status: cfg.res.0, headers: cfg.res.1, body: cfg.res.2)
+                    }
+                } else {
+                    send(conn, status: cfg.res.0, headers: cfg.res.1, body: cfg.res.2)
+                }
                 return
             }
         }
@@ -1415,10 +1437,12 @@ final class Build83ServerCopyTests: XCTestCase {
         XCTAssertEqual(server.fileData(at: "/dst/doc.txt"), Data("other".utf8))
         XCTAssertEqual(server.fileData(at: "/dst/doc 2.txt"), payload)
 
-        // 2. Cancel racing with an already-published file reports copied (true) instead of throwing CancellationError.
+        // 2. Cancel the way the Cancel button does (cancels BOTH meter AND task):
+        //    a) PC answers "done" after 40 ms -> counts as copied.
         let doneServer = try FakeCopyCompanion(offerCopyV1: true)
         doneServer.pollRunningThenDoneCount = 10
         doneServer.cancelReturnsDone = true
+        doneServer.cancelDelaySeconds = 0.04
         doneServer.addFolder("/src")
         doneServer.addFolder("/dst")
         doneServer.addFile("/src/race.txt", data: payload)
@@ -1427,19 +1451,113 @@ final class Build83ServerCopyTests: XCTestCase {
         defer { doneSession.disconnect() }
 
         let cancelMeter = TransferMeter()
-        let cancelWatcher = Task {
-            let limit = Date().addingTimeInterval(10)
-            while doneServer.copyPostRequests == 0 && Date() < limit {
-                try? await Task.sleep(nanoseconds: 25_000_000)
-            }
-            cancelMeter.cancel()
+        let raceEntry = Entry(id: "race.txt", name: "race.txt", isFolder: false, bytes: Int64(payload.count), date: nil)
+        let copyTask = Task {
+            try await Transfer.run(raceEntry,
+                                   from: .webdav(doneSession, "/src"), to: .webdav(doneSession, "/dst"), move: false,
+                                   hooks: TransferHooks(meter: cancelMeter))
         }
-        defer { cancelWatcher.cancel() }
-        let copied = try await Transfer.run(Entry(id: "race.txt", name: "race.txt", isFolder: false, bytes: Int64(payload.count), date: nil),
-                                            from: .webdav(doneSession, "/src"), to: .webdav(doneSession, "/dst"), move: false,
-                                            hooks: TransferHooks(meter: cancelMeter))
-        XCTAssertTrue(copied, "if the file already got its name on the PC, the app must report it as copied")
+        let limit = Date().addingTimeInterval(10)
+        while doneServer.copyPostRequests == 0 && Date() < limit {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        cancelMeter.cancel()
+        copyTask.cancel()
+        let copied = try await copyTask.value
+        XCTAssertTrue(copied, "if the PC answers done within 3 s, a button-style cancel must report it as copied")
         XCTAssertEqual(doneServer.fileData(at: "/dst/race.txt"), payload)
+
+        //    b) PC answers "cancelled" after 40 ms -> throws CancellationError.
+        let cancServer = try FakeCopyCompanion(offerCopyV1: true)
+        cancServer.pollRunningThenDoneCount = 10
+        cancServer.cancelReturnsDone = false
+        cancServer.cancelDelaySeconds = 0.04
+        cancServer.addFolder("/src")
+        cancServer.addFolder("/dst")
+        cancServer.addFile("/src/canc.txt", data: payload)
+        defer { cancServer.stop() }
+        let cancSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try cancServer.start())", auth: .none)
+        defer { cancSession.disconnect() }
+
+        let cancMeter = TransferMeter()
+        let cancEntry = Entry(id: "canc.txt", name: "canc.txt", isFolder: false, bytes: Int64(payload.count), date: nil)
+        let cancTask = Task {
+            try await Transfer.run(cancEntry,
+                                   from: .webdav(cancSession, "/src"), to: .webdav(cancSession, "/dst"), move: false,
+                                   hooks: TransferHooks(meter: cancMeter))
+        }
+        let limit2 = Date().addingTimeInterval(10)
+        while cancServer.copyPostRequests == 0 && Date() < limit2 {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        cancMeter.cancel()
+        cancTask.cancel()
+        do {
+            _ = try await cancTask.value
+            XCTFail("PC answered cancelled so copy must throw CancellationError")
+        } catch is CancellationError {
+            // Expected.
+        }
+        XCTAssertNil(cancServer.fileData(at: "/dst/canc.txt"))
+
+        //    c) PC does not answer DELETE -> throws TransferUncertain after ~3 s.
+        let hangServer = try FakeCopyCompanion(offerCopyV1: true)
+        hangServer.pollRunningThenDoneCount = 10
+        hangServer.hangCancel = true
+        hangServer.addFolder("/src")
+        hangServer.addFolder("/dst")
+        hangServer.addFile("/src/hang.txt", data: payload)
+        defer { hangServer.stop() }
+        let hangSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try hangServer.start())", auth: .none)
+        defer { hangSession.disconnect() }
+
+        let hangMeter = TransferMeter()
+        let hangEntry = Entry(id: "hang.txt", name: "hang.txt", isFolder: false, bytes: Int64(payload.count), date: nil)
+        let hangTask = Task {
+            try await Transfer.run(hangEntry,
+                                   from: .webdav(hangSession, "/src"), to: .webdav(hangSession, "/dst"), move: false,
+                                   hooks: TransferHooks(meter: hangMeter))
+        }
+        let limit3 = Date().addingTimeInterval(10)
+        while hangServer.copyPostRequests == 0 && Date() < limit3 {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        let hangCancelAt = ProcessInfo.processInfo.systemUptime
+        hangMeter.cancel()
+        hangTask.cancel()
+        do {
+            _ = try await hangTask.value
+            XCTFail("silent DELETE must throw TransferUncertain")
+        } catch is TransferUncertain {
+            let waited = ProcessInfo.processInfo.systemUptime - hangCancelAt
+            XCTAssertGreaterThanOrEqual(waited, 2.5, "must wait up to 3 s for the PC's answer")
+            XCTAssertLessThan(waited, 6.0, "must not hang beyond the 3 s cancel timeout")
+        }
+
+        //    d) Cancel before start was sent -> throws CancellationError at once (0 POSTs, 0 DELETEs).
+        let earlyServer = try FakeCopyCompanion(offerCopyV1: true)
+        earlyServer.addFolder("/src")
+        earlyServer.addFolder("/dst")
+        earlyServer.addFile("/src/early.txt", data: payload)
+        defer { earlyServer.stop() }
+        let earlySession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try earlyServer.start())", auth: .none)
+        defer { earlySession.disconnect() }
+
+        let earlyMeter = TransferMeter()
+        earlyMeter.cancel()
+        let tEarly = ProcessInfo.processInfo.systemUptime
+        do {
+            try await earlySession.serverCopyFile(from: "/src/early.txt", to: "/dst/early.txt", replacing: false,
+                                                  expectedRevision: nil, knownSize: Int64(payload.count), meter: earlyMeter)
+            XCTFail("cancelled before start must throw CancellationError")
+        } catch is CancellationError {
+            XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - tEarly, 1.0)
+        }
+        XCTAssertEqual(earlyServer.copyPostRequests, 0)
+        XCTAssertEqual(earlyServer.cancelDeleteRequests, 0)
     }
 }
 
