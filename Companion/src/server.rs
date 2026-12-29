@@ -135,14 +135,19 @@ pub enum Gate {
 }
 
 impl Gate {
-    /// Build 79 (NX079-08): whose test session a request may use: one iPhone's pairing, its cable session,
-    /// or anyone with the password.
-    fn bench_owner(&self) -> String {
+    /// Build 83: who started a server-side job: one iPhone's pairing, its cable session, or anyone with the password.
+    pub(crate) fn client_owner(&self) -> String {
         match self {
             Gate::Grant { pairing_id, .. } => format!("pairing {pairing_id}"),
             Gate::UsbSession(_) => "cable".into(),
             Gate::Open | Gate::Shared | Gate::PairingOnly => String::new(),
         }
+    }
+
+    /// Build 79 (NX079-08): whose test session a request may use: one iPhone's pairing, its cable session,
+    /// or anyone with the password.
+    fn bench_owner(&self) -> String {
+        self.client_owner()
     }
 }
 
@@ -276,6 +281,8 @@ impl ServerConfig {
             "bench-v1",
             // Build 80 (NX080-05): `POST /_nx/v1/diagnostics/report` writes a report into the folder chosen here.
             crate::report::FEATURE,
+            // Build 83 (section 2): PC-side file copy between two folders in the same share (`/_nx/v1/copy`).
+            crate::server_copy::FEATURE,
         ];
         if self.thumbnails {
             features.push("thumbnail");
@@ -311,6 +318,7 @@ impl ServerConfig {
 pub struct CompanionServer {
     config: Arc<ServerConfig>,
     uploads: Arc<UploadManager>,
+    copies: Arc<crate::server_copy::CopyManager>,
     listener: TcpListener,
     addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
@@ -334,12 +342,15 @@ impl CompanionServer {
         *config.root.write().unwrap() = canonical_root;
         let listener = TcpListener::bind(bind_addr)?;
         let addr = listener.local_addr()?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let copies = Arc::new(crate::server_copy::CopyManager::new(config.root.clone(), shutdown.clone()));
         Ok(Self {
             config: Arc::new(config),
             uploads: Arc::new(UploadManager::new()),
+            copies,
             listener,
             addr,
-            shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown,
             slots: ConnectionSlots::new(MAX_CONNECTIONS),
             #[cfg(test)]
             test_peer: None,
@@ -387,11 +398,12 @@ impl CompanionServer {
                     };
                     let config = self.config.clone();
                     let uploads = self.uploads.clone();
+                    let copies = self.copies.clone();
                     #[cfg(test)]
                     let test_peer = self.test_peer;
                     thread::spawn(move || {
                         let _slot = slot;
-                        let _ = handle_connection(stream, config, uploads, #[cfg(test)] test_peer);
+                        let _ = handle_connection(stream, config, uploads, copies, #[cfg(test)] test_peer);
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -404,6 +416,7 @@ impl CompanionServer {
                 }
             }
         }
+        self.copies.cancel_all();
         Ok(())
     }
 }
@@ -579,6 +592,7 @@ fn handle_connection(
     stream: TcpStream,
     config: Arc<ServerConfig>,
     uploads: Arc<UploadManager>,
+    copies: Arc<crate::server_copy::CopyManager>,
     #[cfg(test)] test_peer: Option<SocketAddr>,
 ) -> io::Result<()> {
     let _ = stream.set_nodelay(true);
@@ -827,6 +841,7 @@ fn handle_connection(
             &mut writer,
             &request_config,
             &uploads,
+            &copies,
             keep_alive,
             from_loopback,
         ) {
@@ -1036,12 +1051,14 @@ fn bench_rename_allowed(head: &HttpRequestHead) -> bool {
 }
 
 /// Returns `Ok((can_keep_alive, payload_bytes))` for keep-alive rotation accounting.
+#[allow(clippy::too_many_arguments)]
 fn dispatch_request(
     head: &HttpRequestHead,
     reader: &mut BufReader<HttpInput>,
     writer: &mut Conn,
     config: &ServerConfig,
     uploads: &UploadManager,
+    copies: &Arc<crate::server_copy::CopyManager>,
     keep_alive: bool,
     from_loopback: bool,
 ) -> io::Result<(bool, u64)> {
@@ -1106,7 +1123,7 @@ fn dispatch_request(
             )?;
             return Ok((false, 0));
         }
-        return handle_fast_api(head, reader, writer, config, uploads, keep_alive, from_loopback);
+        return handle_fast_api(head, reader, writer, config, uploads, copies, keep_alive, from_loopback);
     }
 
     match head.method.as_str() {
@@ -1331,12 +1348,14 @@ fn handle_bench(method: &str, sub: &str, query: &HashMap<String, String>, body: 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_fast_api(
     head: &HttpRequestHead,
     reader: &mut BufReader<HttpInput>,
     writer: &mut Conn,
     config: &ServerConfig,
     uploads: &UploadManager,
+    copies: &Arc<crate::server_copy::CopyManager>,
     keep_alive: bool,
     from_loopback: bool,
 ) -> io::Result<(bool, u64)> {
@@ -1606,6 +1625,124 @@ fn handle_fast_api(
 
     if head.method == "POST" && sub == "companion/update" {
         return handle_companion_update(head, reader, writer, config, from_loopback);
+    }
+
+    // Build 83 (section 2): PC-side file copy between two folders in the same share.
+    if sub == "copy" {
+        if head.method != "POST" {
+            let _ = read_small_body(reader, head);
+            write_simple_response(writer, 405, "Method Not Allowed", "text/plain; charset=utf-8",
+                                  b"Use POST to start a copy.", keep_alive, &[])?;
+            return Ok((keep_alive, 0));
+        }
+        let body = read_small_body(reader, head)?;
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            write_simple_response(writer, 400, "Bad Request", "text/plain; charset=utf-8",
+                                  b"Invalid JSON body.", keep_alive, &[])?;
+            return Ok((keep_alive, 0));
+        };
+        let (Some(id), Some(from), Some(to)) = (v["id"].as_str(), v["from"].as_str(), v["to"].as_str()) else {
+            write_simple_response(writer, 400, "Bad Request", "text/plain; charset=utf-8",
+                                  b"Missing id, from, or to.", keep_alive, &[])?;
+            return Ok((keep_alive, 0));
+        };
+        let overwrite = match v.get("overwrite") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(_) => {
+                write_simple_response(writer, 400, "Bad Request", "text/plain; charset=utf-8",
+                                      b"Invalid overwrite flag.", keep_alive, &[])?;
+                return Ok((keep_alive, 0));
+            }
+        };
+        let revision = match v.get("revision") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) => Some(s.as_str()),
+            Some(_) => {
+                write_simple_response(writer, 400, "Bad Request", "text/plain; charset=utf-8",
+                                      b"Invalid revision.", keep_alive, &[])?;
+                return Ok((keep_alive, 0));
+            }
+        };
+        let owner = config.gate.client_owner();
+        let live_cfg = config.clone();
+        let op = head.header("x-nx-operation").unwrap_or("");
+        match copies.start_copy(
+            id,
+            &owner,
+            &config.current_root(),
+            from,
+            to,
+            overwrite,
+            revision,
+            op,
+            Arc::new(move || live_cfg.access_live()),
+        ) {
+            Ok(snap) => {
+                if snap.state == "failed" {
+                    let code = snap.status.unwrap_or(500);
+                    let reason = http_reason(code);
+                    let mut extra: Vec<(&str, &str)> = Vec::new();
+                    if let Some(r) = snap.refusal {
+                        extra.push((REFUSAL_HEADER, r));
+                    }
+                    let msg = snap.error.as_deref().unwrap_or("Copy failed.");
+                    write_simple_response(writer, code, reason, "text/plain; charset=utf-8",
+                                          msg.as_bytes(), keep_alive, &extra)?;
+                } else {
+                    let (code, reason) = if snap.state == "done" || snap.state == "cancelled" {
+                        (200, "OK")
+                    } else {
+                        (202, "Accepted")
+                    };
+                    let json = snap.to_json().to_string();
+                    write_simple_response(writer, code, reason, "application/json; charset=utf-8",
+                                          json.as_bytes(), keep_alive, &[])?;
+                }
+            }
+            Err(err) => {
+                let mut extra: Vec<(&str, &str)> = Vec::new();
+                if let Some(r) = err.refusal {
+                    extra.push((REFUSAL_HEADER, r));
+                }
+                write_simple_response(writer, err.status, http_reason(err.status), "text/plain; charset=utf-8",
+                                      err.message.as_bytes(), keep_alive, &extra)?;
+            }
+        }
+        return Ok((keep_alive, 0));
+    }
+
+    if let Some(id) = sub.strip_prefix("copy/") {
+        let _ = read_small_body(reader, head);
+        if id.contains('/') {
+            write_simple_response(writer, 404, "Not Found", "text/plain; charset=utf-8",
+                                  b"No such copy here.", keep_alive, &[])?;
+            return Ok((keep_alive, 0));
+        }
+        let owner = config.gate.client_owner();
+        match head.method.as_str() {
+            "GET" => match copies.get_status(id, &owner) {
+                Some(snap) => {
+                    let json = snap.to_json().to_string();
+                    write_simple_response(writer, 200, "OK", "application/json; charset=utf-8",
+                                          json.as_bytes(), keep_alive, &[])?;
+                }
+                None => write_simple_response(writer, 404, "Not Found", "text/plain; charset=utf-8",
+                                              b"No such copy here.", keep_alive, &[])?,
+            },
+            "DELETE" => match copies.cancel_copy(id, &owner) {
+                Some(snap) => {
+                    let json = snap.to_json().to_string();
+                    write_simple_response(writer, 200, "OK", "application/json; charset=utf-8",
+                                          json.as_bytes(), keep_alive, &[])?;
+                }
+                None => write_simple_response(writer, 404, "Not Found", "text/plain; charset=utf-8",
+                                              b"No such copy here.", keep_alive, &[])?,
+            },
+            _ => write_simple_response(writer, 405, "Method Not Allowed", "text/plain; charset=utf-8",
+                                       b"Use GET or DELETE.", keep_alive, &[])?,
+        }
+        return Ok((keep_alive, 0));
     }
 
     if head.method == "POST" && sub == "upload/init" {
@@ -2485,6 +2622,22 @@ fn extract_destination_path(dest: &str) -> String {
     let without_query = raw_path.split('?').next().unwrap_or(raw_path);
     let decoded = percent_decode(without_query).unwrap_or_else(|| without_query.to_string());
     normalize_logical_path(&decoded).unwrap_or(decoded)
+}
+
+fn http_reason(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        412 => "Precondition Failed",
+        503 => "Service Unavailable",
+        507 => "Insufficient Storage",
+        _ => "Internal Server Error",
+    }
 }
 
 fn write_fs_error(writer: &mut Conn, err: FsError, keep_alive: bool) -> io::Result<()> {
@@ -4667,6 +4820,104 @@ mod tests {
         // Revoked here: no cable session for it either.
         tunnels.change_trust("revoke", "pair-c-000000000000000000000001").unwrap();
         assert_eq!(tunnels.sync_usb_session(Some("PHONE-C")), None);
+        drop(shutdown);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&tls_dir);
+    }
+
+    /// Build 83 (section 2): end-to-end HTTP test for PC-side copy: advertised feature word, accents,
+    /// idempotent replay, per-iPhone owner isolation, honest cancel after done, revision replace and clash refusal.
+    #[test]
+    fn b83_http_server_copy_advertises_feature_copies_idempotently_and_isolates_owners() {
+        let (dir, addr, shutdown, tunnels, _switch, _fp, tls_dir) = start_gated_server(false);
+        let grant_a = pair_and_approve(addr, &tunnels, "PHONE-A", &"a".repeat(43), "pair-a-000000000000000000000001");
+        let grant_b = pair_and_approve(addr, &tunnels, "PHONE-B", &"b".repeat(43), "pair-b-000000000000000000000002");
+        let auth_a = format!("Bearer {grant_a}");
+        let auth_b = format!("Bearer {grant_b}");
+
+        // 1. Advertised in OPTIONS and /_nx/v1/caps.
+        let (opt_code, opt_hdrs, _) = raw_request(addr, "OPTIONS", "/", &[("Authorization", auth_a.as_str())], b"");
+        assert_eq!(opt_code, 200);
+        let caps_hdr = header_value(&opt_hdrs, "X-NewExplorer-Capabilities").unwrap();
+        assert!(caps_hdr.split(',').any(|c| c.trim() == "copy-v1"), "{caps_hdr}");
+        let (caps_code, _, caps_body) = raw_request(addr, "GET", "/_nx/v1/caps", &[("Authorization", auth_a.as_str())], b"");
+        assert_eq!(caps_code, 200);
+        assert!(String::from_utf8_lossy(&caps_body).contains("\"copy-v1\""));
+
+        // 2. Copy accented file in one POST, verify idempotent replay and other-iPhone isolation.
+        let src_dir = dir.join("Dossier été");
+        let dst_dir = dir.join("Cible été");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        fs::write(src_dir.join("café.txt"), b"hello-accented-copy").unwrap();
+
+        let job_id = "0123456789abcdef0123456789abcdef";
+        let payload = serde_json::json!({
+            "id": job_id,
+            "from": "/Dossier été/café.txt",
+            "to": "/Cible été/café.txt",
+            "overwrite": false
+        }).to_string();
+
+        let (c1, _, b1) = raw_request(addr, "POST", "/_nx/v1/copy", &[("Authorization", auth_a.as_str()), ("Content-Type", "application/json")], payload.as_bytes());
+        assert_eq!(c1, 200, "{}", String::from_utf8_lossy(&b1));
+        assert!(String::from_utf8_lossy(&b1).contains("\"state\":\"done\""));
+        assert_eq!(fs::read(dst_dir.join("café.txt")).unwrap(), b"hello-accented-copy");
+
+        // Same start sent twice -> 200 done, never 409.
+        let (c2, _, b2) = raw_request(addr, "POST", "/_nx/v1/copy", &[("Authorization", auth_a.as_str()), ("Content-Type", "application/json")], payload.as_bytes());
+        assert_eq!(c2, 200, "{}", String::from_utf8_lossy(&b2));
+        assert!(String::from_utf8_lossy(&b2).contains("\"state\":\"done\""));
+
+        // Another iPhone cannot see or cancel the job.
+        let (cb_get, _, _) = raw_request(addr, "GET", &format!("/_nx/v1/copy/{job_id}"), &[("Authorization", auth_b.as_str())], b"");
+        assert_eq!(cb_get, 404);
+        let (cb_del, _, _) = raw_request(addr, "DELETE", &format!("/_nx/v1/copy/{job_id}"), &[("Authorization", auth_b.as_str())], b"");
+        assert_eq!(cb_del, 404);
+
+        // Owner DELETE on already-done job truthfully returns done.
+        let (cd_del, _, bd_del) = raw_request(addr, "DELETE", &format!("/_nx/v1/copy/{job_id}"), &[("Authorization", auth_a.as_str())], b"");
+        assert_eq!(cd_del, 200);
+        assert!(String::from_utf8_lossy(&bd_del).contains("\"state\":\"done\""));
+
+        // New job id without overwrite when destination exists -> 409 + X-NX-Refusal: name-taken.
+        let clash = serde_json::json!({
+            "id": "fedcba9876543210fedcba9876543210",
+            "from": "/Dossier été/café.txt",
+            "to": "/Cible été/café.txt",
+            "overwrite": false
+        }).to_string();
+        let (cc, ch, _) = raw_request(addr, "POST", "/_nx/v1/copy", &[("Authorization", auth_a.as_str()), ("Content-Type", "application/json")], clash.as_bytes());
+        assert_eq!(cc, 409);
+        assert_eq!(header_value(&ch, REFUSAL_HEADER).as_deref(), Some("name-taken"));
+
+        // Replace with matching revision succeeds; stale revision returns 412 destination-changed.
+        let (head_code, head_hdrs, _) = raw_request(addr, "HEAD", "/Cible%20%C3%A9t%C3%A9/caf%C3%A9.txt", &[("Authorization", auth_a.as_str())], b"");
+        assert_eq!(head_code, 200);
+        let rev = header_value(&head_hdrs, "X-NX-Revision").expect("HEAD must return X-NX-Revision");
+        fs::write(src_dir.join("café.txt"), b"updated-accented-copy").unwrap();
+        let rep = serde_json::json!({
+            "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "from": "/Dossier été/café.txt",
+            "to": "/Cible été/café.txt",
+            "overwrite": true,
+            "revision": rev
+        }).to_string();
+        let (cr, _, br) = raw_request(addr, "POST", "/_nx/v1/copy", &[("Authorization", auth_a.as_str()), ("Content-Type", "application/json")], rep.as_bytes());
+        assert_eq!(cr, 200, "{}", String::from_utf8_lossy(&br));
+        assert_eq!(fs::read(dst_dir.join("café.txt")).unwrap(), b"updated-accented-copy");
+
+        let stale = serde_json::json!({
+            "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "from": "/Dossier été/café.txt",
+            "to": "/Cible été/café.txt",
+            "overwrite": true,
+            "revision": rev
+        }).to_string();
+        let (cs, sh, _) = raw_request(addr, "POST", "/_nx/v1/copy", &[("Authorization", auth_a.as_str()), ("Content-Type", "application/json")], stale.as_bytes());
+        assert_eq!(cs, 412);
+        assert_eq!(header_value(&sh, REFUSAL_HEADER).as_deref(), Some("destination-changed"));
+
         drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&tls_dir);

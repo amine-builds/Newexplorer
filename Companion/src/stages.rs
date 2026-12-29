@@ -19,6 +19,8 @@ use crate::file_id::file_identity;
 pub const FILE_NAME: &str = "unfinished-saves.json";
 /// How a staged copy of Save to PC is called.
 pub const PREFIX: &str = ".NX-usb-save-";
+/// Build 83: how a staged PC-side copy is called.
+pub const COPY_PREFIX: &str = ".NX-copy-";
 /// Most notes kept.
 const MOST: usize = 64;
 
@@ -48,7 +50,7 @@ impl Note {
     fn there(&self) -> Option<u64> {
         let name = self.path.file_name()?.to_string_lossy().into_owned();
         let m = fs::symlink_metadata(&self.path).ok()?;
-        if !name.starts_with(PREFIX) || !m.is_file() || m.file_type().is_symlink() {
+        if !(name.starts_with(PREFIX) || name.starts_with(COPY_PREFIX)) || !m.is_file() || m.file_type().is_symlink() {
             return None;
         }
         let now = file_identity(&File::open(&self.path).ok()?)?;
@@ -213,6 +215,38 @@ mod tests {
         fs::remove_file(&now).unwrap();
         assert!(Stages::open(Some(&dir)).left().is_empty());
         assert!(!dir.join(FILE_NAME).exists(), "nothing noted, no file");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Build 83 (section 2, rule 11): a PC-side copy part left by a crash is found by its note, never by name alone.
+    #[test]
+    fn b83_copy_stage_leftover_is_found_by_note_only() {
+        let dir = std::env::temp_dir().join(format!("nx-copy-stages-{}", crate::crypto::generate_hex_id().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let make = |name: &str| {
+            let path = dir.join(format!(".NX-copy-{name}"));
+            let mut f = File::create_new(&path).unwrap();
+            f.write_all(b"copy-part").unwrap();
+            (path, f)
+        };
+        let first = Stages::open(Some(&dir));
+        let (left, f1) = make("left");
+        first.began(&left, &f1).unwrap();
+        let (swapped, f2) = make("swapped");
+        first.began(&swapped, &f2).unwrap();
+        let (stranger, _) = make("stranger");
+        drop((f1, f2));
+
+        fs::rename(&swapped, dir.join("kept.bin")).unwrap();
+        fs::write(&swapped, b"different-file").unwrap();
+
+        let next = Stages::open(Some(&dir));
+        let found = next.left();
+        assert_eq!(found.len(), 1, "only the noted copy part with matching file identity");
+        assert_eq!(found[0].size, 9);
+        assert_eq!(next.remove(&[found[0].id.clone()]), 1);
+        assert!(!left.exists() && next.left().is_empty());
+        assert!(swapped.exists() && dir.join("kept.bin").exists() && stranger.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -37,6 +37,7 @@ mod report;
 mod save_job;
 mod self_update;
 mod server;
+mod server_copy;
 mod stages;
 mod thumbs;
 mod filethumbs;
