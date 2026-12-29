@@ -323,6 +323,135 @@ final class Build75RouteTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(livePC.chunksUploaded(), 1)
         XCTAssertEqual(livePC.file("/existing.bin"), Data("original".utf8), "existing file on PC must remain untouched")
     }
+
+    /// Build 83 (review repair 2): when the cable goes in, every idle open folder of this PC moves to the cable
+    /// (without touching another PC or a busy transfer); when the cable goes out, they return to Wi-Fi and only
+    /// the Wi-Fi icon stays lit.
+    func testCableConnectMovesBothFoldersOfThisPCNotAnotherPCAndCableOutReturnsToWiFi() async {
+        final class FakeFolder: @unchecked Sendable {
+            private let lock = NSLock()
+            let router = CompanionTransportRouter(grace: 0.05, wait: 0.2, pause: 10_000_000)
+            let peer: String
+            let root: String
+            var link: CompanionLink
+            var stamp: String
+            var busy: Bool
+            var usbProbes = 0
+
+            init(peer: String, root: String, link: CompanionLink = .wifi, stamp: String = "RUN-1", busy: Bool = false) {
+                self.peer = peer
+                self.root = root
+                self.link = link
+                self.stamp = stamp
+                self.busy = busy
+            }
+
+            func currentLink() -> CompanionLink { lock.withLock { link } }
+            func currentStamp() -> String { lock.withLock { stamp } }
+            func isBusy() -> Bool { lock.withLock { busy } }
+            func probes() -> Int { lock.withLock { usbProbes } }
+
+            func item(cableStamp: @escaping @Sendable () -> String,
+                      wifiStamp: @escaping @Sendable () -> String) -> CompanionTransportRouter.RouteSyncItem {
+                CompanionTransportRouter.RouteSyncItem(
+                    router: router,
+                    peerID: peer,
+                    isBusy: { self.isBusy() },
+                    activeLink: { self.currentLink() },
+                    activeThroughCable: { self.currentLink() == .usb },
+                    makeTarget: {
+                        let (curLink, curStamp) = self.lock.withLock { (self.link, self.stamp) }
+                        let f = CompanionRouteFacts(link: curLink, supportsResumableSwitch: true,
+                                                    peerID: self.peer, rootID: self.root, rootStamp: curStamp,
+                                                    basePath: "/", pinnedCertSHA256: self.peer, trustedWithToken: true)
+                        return CompanionRouteTarget(
+                            facts: f,
+                            sameRun: false,
+                            activeLink: { self.currentLink() },
+                            answers: { false },
+                            candidate: { link in
+                                if link == .usb { self.lock.withLock { self.usbProbes += 1 } }
+                                let nextStamp = link == .usb ? cableStamp() : wifiStamp()
+                                let nextFacts = CompanionRouteFacts(link: link, supportsResumableSwitch: true,
+                                                                    peerID: self.peer, rootID: self.root, rootStamp: nextStamp,
+                                                                    basePath: "/", pinnedCertSHA256: self.peer, trustedWithToken: true)
+                                return CompanionRouteCandidate(
+                                    facts: nextFacts,
+                                    adopt: { self.lock.withLock { self.link = link; self.stamp = nextStamp } },
+                                    drop: {}
+                                )
+                            }
+                        )
+                    }
+                )
+            }
+        }
+
+        let peerA = String(repeating: "AB", count: 32)
+        let peerB = String(repeating: "CD", count: 32)
+        let rootA = String(repeating: "12", count: 32)
+        let rootB = String(repeating: "34", count: 32)
+
+        let pcAFolder1 = FakeFolder(peer: peerA, root: rootA)
+        let pcAFolder2 = FakeFolder(peer: peerA, root: rootA)
+        let pcABusy = FakeFolder(peer: peerA, root: rootA, busy: true)
+        let pcBFolder = FakeFolder(peer: peerB, root: rootB)
+
+        let items = [
+            pcAFolder1.item(cableStamp: { "RUN-2" }, wifiStamp: { "RUN-3" }),
+            pcAFolder2.item(cableStamp: { "RUN-2" }, wifiStamp: { "RUN-3" }),
+            pcABusy.item(cableStamp: { "RUN-2" }, wifiStamp: { "RUN-3" }),
+            pcBFolder.item(cableStamp: { "RUN-2" }, wifiStamp: { "RUN-3" }),
+        ]
+
+        // 1. Cable plugs in to PC A: both idle folders of PC A move to USB; PC B and busy folder stay on Wi-Fi.
+        await CompanionTransportRouter.syncTargets(items, cableReady: true, cablePeerID: peerA)
+        XCTAssertEqual(pcAFolder1.currentLink(), .usb)
+        XCTAssertEqual(pcAFolder2.currentLink(), .usb)
+        XCTAssertEqual(pcAFolder1.currentStamp(), "RUN-2")
+        XCTAssertEqual(pcAFolder2.currentStamp(), "RUN-2")
+        XCTAssertEqual(pcBFolder.currentLink(), .wifi, "a folder of another PC must not move")
+        XCTAssertEqual(pcBFolder.probes(), 0, "another PC must not even be probed over the cable")
+        XCTAssertEqual(pcABusy.currentLink(), .wifi, "a running copy or film changes only at a piece boundary")
+
+        // With PC A's two folders both on USB, only USB is green (not both USB and Wi-Fi).
+        let routesOnCable = ConnectionIndicator.routes(
+            usbConnected: true, wifiLinkReady: true,
+            paneRoutes: [pcAFolder1.currentLink() == .usb ? .usb : .companionWiFi,
+                         pcAFolder2.currentLink() == .usb ? .usb : .companionWiFi]
+        )
+        let activeOnCable = ConnectionIndicator.activeRoutes(
+            routes: routesOnCable,
+            visiblePaneRoutes: [pcAFolder1.currentLink() == .usb ? .usb : .companionWiFi,
+                                pcAFolder2.currentLink() == .usb ? .usb : .companionWiFi]
+        )
+        XCTAssertEqual(routesOnCable, [.usb, .companionWiFi])
+        XCTAssertEqual(activeOnCable, [.usb])
+
+        // 2. Cable goes out: both folders of PC A return to Wi-Fi in the background with the new mark;
+        //    only the Wi-Fi icon is left, and it is green.
+        await CompanionTransportRouter.syncTargets(items, cableReady: false, cablePeerID: nil)
+        XCTAssertEqual(pcAFolder1.currentLink(), .wifi)
+        XCTAssertEqual(pcAFolder2.currentLink(), .wifi)
+        XCTAssertEqual(pcAFolder1.currentStamp(), "RUN-3")
+        XCTAssertEqual(pcAFolder2.currentStamp(), "RUN-3")
+        XCTAssertEqual(pcBFolder.currentLink(), .wifi)
+
+        let routesAfterPull = ConnectionIndicator.routes(
+            usbConnected: false, wifiLinkReady: true,
+            paneRoutes: [pcAFolder1.currentLink() == .usb ? .usb : .companionWiFi,
+                         pcAFolder2.currentLink() == .usb ? .usb : .companionWiFi]
+        )
+        let activeAfterPull = ConnectionIndicator.activeRoutes(
+            routes: routesAfterPull,
+            visiblePaneRoutes: [pcAFolder1.currentLink() == .usb ? .usb : .companionWiFi,
+                                pcAFolder2.currentLink() == .usb ? .usb : .companionWiFi]
+        )
+        XCTAssertEqual(routesAfterPull, [.companionWiFi])
+        XCTAssertEqual(activeAfterPull, [.companionWiFi])
+        XCTAssertEqual(ConnectionIndicator.glyph(routesAfterPull, active: activeAfterPull), .wifi)
+        XCTAssertEqual(ConnectionIndicator.glyph(routesAfterPull, active: activeAfterPull).tint, .green)
+    }
     func testARequestMovesToTheOtherRouteWithItsKey() throws {
         var req = URLRequest(url: URL(string: "http://127.0.0.1:52001/Docs/a%20b.txt?x=1")!)
         req.httpMethod = "MOVE"

@@ -112,16 +112,19 @@ enum ConnectionIndicator {
     }
 
     /// The route a pane's location uses, or nil for local places, Photos and plain WebDAV servers.
-    /// A Companion session on a loopback address runs through the USB cable; any other Companion session is Wi-Fi.
-    static func route(for location: Location) -> ConnectionRoute? {
+    /// Build 83 (review repair 2, rule 3): a folder counts as over the cable only while `usbConnected`
+    /// (`usbOutboundReady`) is true; a stale cable session never keeps the USB icon lit after unplug.
+    static func route(for location: Location, usbConnected: Bool = true) -> ConnectionRoute? {
         switch location {
         case .share: return .smb
         case .sftp: return .sftp
         case let .webdav(session, _):
             guard session.capabilities.isCompanion else { return nil }
-            // Build 75 (NX075-05) & Build 83 (section 4, rule 4): follows `activeHost`, so an open PC folder
-            // stays on Wi-Fi after the cable goes in until a copy or stream switches it.
-            return route(companionHost: session.activeHost)
+            let current = route(companionHost: session.activeHost)
+            if current == .usb && !usbConnected {
+                return session.ownLink == .wifi ? .companionWiFi : nil
+            }
+            return current
         default: return nil
         }
     }

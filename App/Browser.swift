@@ -1021,6 +1021,8 @@ struct ExplorerView: View {
     @ObservedObject private var shortcuts = ShortcutRequests.shared
     @ObservedObject private var background = AppBackground.shared
     @State private var panesStarted = false
+    @State private var routeRevision = 0
+    @State private var routeSyncTask: Task<Void, Never>?
 
     /// Build 79 (NX079-09): what stands in the way of deleting diagnostic records: anything currently
     /// copying, paused in a batch, or running a background operation would have its records cut in half.
@@ -1158,25 +1160,53 @@ struct ExplorerView: View {
         return [first, second]
     }
 
-    private func connectionRoutes() -> [ConnectionRoute] {
+    /// All open Companion sessions across both panes and every extra tab.
+    private func openCompanionSessions() -> [WebDAVSession] {
         let panes: [Pane] = [first, second] + tabs.entries.map(\.pane)
-        var paneRoutes = panes.map { ConnectionIndicator.route(for: $0.location) }
+        return panes.compactMap { pane in
+            if case let .webdav(session, _) = pane.location, session.capabilities.isCompanion { return session }
+            return nil
+        }
+    }
+
+    /// Build 83 (review repair 2, rule 1): moves every idle open folder of the cable PC onto the cable as soon
+    /// as `usbOutboundReady` is true, and back to Wi-Fi when the cable goes out, without reloading any list.
+    private func syncOpenPCFolders() {
+        let sessions = openCompanionSessions()
+        guard !sessions.isEmpty else { return }
+        let ready = usbBridge.usbOutboundReady
+        let peerID = usbBridge.connectedPeer?.fingerprint
+        routeSyncTask?.cancel()
+        routeSyncTask = Task {
+            await WebDAVSession.syncOpenRoutes(sessions, cableReady: ready, cablePeerID: peerID)
+            guard !Task.isCancelled else { return }
+            routeRevision &+= 1
+        }
+    }
+
+    private func connectionRoutes() -> [ConnectionRoute] {
+        _ = routeRevision
+        let usbReady = usbBridge.usbOutboundReady
+        let panes: [Pane] = [first, second] + tabs.entries.map(\.pane)
+        var paneRoutes = panes.map { ConnectionIndicator.route(for: $0.location, usbConnected: usbReady) }
         #if DEBUG
         if DebugScreens.value("connected") == "all" {
             paneRoutes.append(contentsOf: [.smb, .sftp])
         }
         #endif
-        return ConnectionIndicator.routes(usbConnected: usbBridge.usbLinkReady,
+        return ConnectionIndicator.routes(usbConnected: usbReady,
                                           wifiLinkReady: usbBridge.wifiLinkReady,
                                           paneRoutes: paneRoutes)
     }
 
-    /// Build 83 (section 4, rules 3-4): routes currently in use across visible panes and active transfers.
+    /// Build 83 (section 4, rules 3-4; review repair 2, rule 3): routes currently in use across visible panes and active transfers.
     private func activeConnectionRoutes(routes: [ConnectionRoute], pcBrowsing: Bool) -> Set<ConnectionRoute> {
-        var visible = visiblePanes().map { ConnectionIndicator.route(for: $0.location) }
+        _ = routeRevision
+        let usbReady = usbBridge.usbOutboundReady
+        var visible = visiblePanes().map { ConnectionIndicator.route(for: $0.location, usbConnected: usbReady) }
         var activeTransfers = transfers.activeConnectionRoutes
         if usbBridge.pcTransfer != nil || !usbBridge.pcSaves.isEmpty {
-            if usbBridge.usbLinkReady { activeTransfers.append(.usb) }
+            if usbReady { activeTransfers.append(.usb) }
             else if usbBridge.wifiLinkReady { activeTransfers.append(.companionWiFi) }
         }
         #if DEBUG
@@ -1191,9 +1221,11 @@ struct ExplorerView: View {
 
     /// Build 76 (NX076-08): the device each open pane reaches, for the connection details. Only reads.
     private func connectionPanePeers() -> [(ConnectionRoute, String)] {
+        _ = routeRevision
+        let usbReady = usbBridge.usbOutboundReady
         let panes: [Pane] = [first, second] + tabs.entries.map(\.pane)
         var peers: [(ConnectionRoute, String)] = panes.compactMap { pane in
-            guard let route = ConnectionIndicator.route(for: pane.location),
+            guard let route = ConnectionIndicator.route(for: pane.location, usbConnected: usbReady),
                   let name = ConnectionIndicator.peer(for: pane.location) else { return nil }
             return (route, name)
         }
@@ -1231,7 +1263,7 @@ struct ExplorerView: View {
                         let routes = connectionRoutes()
                         let active = activeConnectionRoutes(routes: routes, pcBrowsing: browsing)
                         ConnectionIndicatorButton(routes: routes, activeRoutes: active, pcBrowsing: browsing,
-                                                  usbPeer: usbBridge.usbLinkReady ? usbBridge.connectedPeer?.pcName : nil, wifiPC: usbBridge.wifiLinkPCName,
+                                                  usbPeer: usbBridge.usbOutboundReady ? usbBridge.connectedPeer?.pcName : nil, wifiPC: usbBridge.wifiLinkPCName,
                                                   cableOnly: cableInWithoutCompanion(), panePeers: connectionPanePeers(),
                                                   openPCConnection: { showingUSB = true })
                     }
@@ -1397,6 +1429,10 @@ struct ExplorerView: View {
         // Build 80 (NX080-05): Send report's hooks, in one modifier so that the compiler can still check this body.
         .modifier(SendReportHooks(bridge: usbBridge, scenePhase: scenePhase, makeBody: { await makeReportBody() },
                                   findPC: { await findReportCompanion(fresh: $0) }))
+        // Build 83 (review repair 2): move open PC folders onto the cable as soon as it is ready, and back when out.
+        .modifier(RouteSyncHooks(bridge: usbBridge, transfersMoving: transfers.moving, panesStarted: panesStarted,
+                                 sessionIDs: openCompanionSessions().map(ObjectIdentifier.init),
+                                 sync: { syncOpenPCFolders() }))
         // A Shortcut or Siri asked to open a favorite location: it opens in the pane in front once the panes are ready.
         .onChange(of: panesStarted) { _, _ in openShortcutRequest() }
         .onChange(of: shortcuts.favorite) { _, _ in openShortcutRequest() }
@@ -2219,6 +2255,24 @@ private struct SharedSelection: Identifiable {
 /// Build 80 (NX080-05): how Send report finds the PC and makes its body (also for the PC's GET /_nx_usb/diagnostics),
 /// and its answers on the main screen. A waiting "Send when the PC connects" goes once the cable or Wi-Fi link is ready
 /// with the app in front.
+/// Build 83 (review repair 2): keeps open Companion folders on a single route per PC without reloading lists.
+private struct RouteSyncHooks: ViewModifier {
+    @ObservedObject var bridge: USBBridgeService
+    let transfersMoving: Bool
+    let panesStarted: Bool
+    let sessionIDs: [ObjectIdentifier]
+    let sync: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: bridge.usbOutboundReady) { _, _ in sync() }
+            .onChange(of: bridge.connectedPeer?.fingerprint) { _, _ in sync() }
+            .onChange(of: panesStarted) { _, ready in if ready { sync() } }
+            .onChange(of: transfersMoving) { _, moving in if !moving { sync() } }
+            .onChange(of: sessionIDs) { _, _ in if bridge.usbOutboundReady { sync() } }
+    }
+}
+
 private struct SendReportHooks: ViewModifier {
     @ObservedObject var bridge: USBBridgeService
     let scenePhase: ScenePhase

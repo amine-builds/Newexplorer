@@ -53,6 +53,10 @@ final class WebDAVByteSource: RemoteByteSource, @unchecked Sendable {
     init(session: WebDAVSession, path: String) {
         self.session = session
         self.path = path
+        session.beginActiveUse()
+    }
+    deinit {
+        session.endActiveUse()
     }
     func describe() async throws -> (size: Int64, revision: String) {
         try await session.mediaInfo(atPath: path)

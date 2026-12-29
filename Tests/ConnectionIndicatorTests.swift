@@ -265,6 +265,94 @@ final class ConnectionIndicatorTests: XCTestCase {
         XCTAssertEqual(detailsWiFi[0].access, "The PC Companion is linked over Wi-Fi and is browsing this iPhone now.")
     }
 
+    /// Build 83 (review repair 2, rules 2-3): a folder counts as over the cable only while `usbOutboundReady`,
+    /// so pulling the cable leaves only the green Wi-Fi icon even if a pane still holds a loopback session;
+    /// and the foreground 2-second cable watcher runs only while in front with a peer and tunnel.
+    func testStaleCableFolderDoesNotKeepUSBIconWhenCableIsOut() async throws {
+        // Minimal loopback Companion so we have a real Companion WebDAVSession on 127.0.0.1.
+        let s = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        var one: Int32 = 1
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = 0
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(rc, 0)
+        XCTAssertEqual(Darwin.listen(s, 8), 0)
+        var bound = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &bound) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.getsockname(s, $0, &len) }
+        }
+        let port = UInt16(bigEndian: bound.sin_port)
+        let stopFlag = NSLock()
+        var listenFD = s
+        defer {
+            let f = stopFlag.withLock { let old = listenFD; listenFD = -1; return old }
+            if f >= 0 { Darwin.close(f) }
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            while true {
+                let ls = stopFlag.withLock { listenFD }
+                guard ls >= 0 else { return }
+                let c = Darwin.accept(ls, nil, nil)
+                if c < 0 { return }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { Darwin.close(c) }
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    let n = Darwin.recv(c, &buf, buf.count, 0)
+                    guard n > 0 else { return }
+                    let head = String(decoding: buf[0..<n], as: UTF8.self)
+                    let isOptions = head.hasPrefix("OPTIONS ")
+                    let body = isOptions ? Data() : Data(#"{"protocol":1,"version":"2.0.83","hostname":"TestPC","root_name":"Shared","features":["fast-list"]}"#.utf8)
+                    var lines = ["HTTP/1.1 200 OK"]
+                    if isOptions {
+                        lines += ["DAV: 1, 2", "X-NewExplorer-Companion: 1", "X-NewExplorer-Version: 2.0.83", "X-NewExplorer-Capabilities: fast-list"]
+                    } else {
+                        lines.append("Content-Type: application/json")
+                    }
+                    lines += ["Content-Length: \(body.count)", "Connection: close"]
+                    let raw = Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8) + body
+                    raw.withUnsafeBytes { ptr in
+                        if let base = ptr.baseAddress { _ = Darwin.send(c, base, raw.count, 0) }
+                    }
+                }
+            }
+        }
+
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port)", auth: .none)
+        defer { session.disconnect() }
+        let loc = Location.webdav(session, "/")
+
+        XCTAssertEqual(ConnectionIndicator.route(for: loc, usbConnected: true), .usb)
+        XCTAssertNil(ConnectionIndicator.route(for: loc, usbConnected: false),
+                     "a stale loopback Companion folder must not report .usb after the cable is out")
+
+        let routesAfterUnplug = ConnectionIndicator.routes(
+            usbConnected: false, wifiLinkReady: true,
+            paneRoutes: [ConnectionIndicator.route(for: loc, usbConnected: false)]
+        )
+        let activeAfterUnplug = ConnectionIndicator.activeRoutes(
+            routes: routesAfterUnplug,
+            visiblePaneRoutes: [ConnectionIndicator.route(for: loc, usbConnected: false)]
+        )
+        XCTAssertEqual(routesAfterUnplug, [.companionWiFi])
+        XCTAssertEqual(activeAfterUnplug, [.companionWiFi])
+        XCTAssertEqual(ConnectionIndicator.glyph(routesAfterUnplug, active: activeAfterUnplug), .wifi)
+        XCTAssertEqual(ConnectionIndicator.glyph(routesAfterUnplug, active: activeAfterUnplug).tint, .green)
+
+        XCTAssertTrue(USBBridgeService.shouldWatchCable(inBackground: false, hasPeer: true, hasTunnel: true))
+        XCTAssertFalse(USBBridgeService.shouldWatchCable(inBackground: true, hasPeer: true, hasTunnel: true))
+        XCTAssertFalse(USBBridgeService.shouldWatchCable(inBackground: false, hasPeer: false, hasTunnel: true))
+        XCTAssertFalse(USBBridgeService.shouldWatchCable(inBackground: false, hasPeer: true, hasTunnel: false))
+    }
+
     /// The sheet's own status line keeps the Build 53 and 58 wording; not connected is the broken chain, never the plug.
     func testTheConnectionSheetIconIsTheBrokenChain() {
         XCTAssertEqual(USBBridgeStatusText.icon(usbConnected: false, wifiReady: false), "conn-off")

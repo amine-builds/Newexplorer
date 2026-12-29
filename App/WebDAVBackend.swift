@@ -1085,6 +1085,22 @@ final class WebDAVSession: @unchecked Sendable {
     /// by a test) are not a cable.
     var throughCable = false
 
+    /// Active transfers and media streams holding this session; while > 0, route switches happen only at piece boundaries.
+    private var activeUseCount = 0
+
+    func beginActiveUse() {
+        sessionLock.withLock { activeUseCount += 1 }
+    }
+
+    func endActiveUse() {
+        sessionLock.withLock { activeUseCount = max(0, activeUseCount - 1) }
+    }
+
+    /// True when no copy or film is actively using this session, so an idle route sync may move it.
+    var isIdleForRouteSwitch: Bool {
+        sessionLock.withLock { activeUseCount == 0 && !isDisconnected }
+    }
+
     /// Requests go through the cable's entrance now.
     var activeThroughCable: Bool { sessionLock.withLock { (detour ?? self).throughCable } }
 
@@ -2242,6 +2258,8 @@ final class WebDAVSession: @unchecked Sendable {
     func serverCopyFile(from sourcePath: String, to destinationPath: String,
                         replacing: Bool, expectedRevision: String?,
                         knownSize: Int64? = nil, meter: TransferMeter? = nil) async throws {
+        beginActiveUse()
+        defer { endActiveUse() }
         guard capabilities.isCompanion, capabilities.supportsServerCopy else {
             throw ServerCopyUnavailable()
         }
@@ -2646,6 +2664,8 @@ final class WebDAVSession: @unchecked Sendable {
                       mode: WebDAVTransportMode? = nil,
                       verify: Bool = false,
                       trace: (@Sendable (String) -> Void)? = nil) async throws -> Bool {
+        beginActiveUse()
+        defer { endActiveUse() }
         try meter?.check()
         let effective = mode ?? WebDAVSettings.currentMode()
         let totalSize: Int64?
@@ -3217,6 +3237,8 @@ final class WebDAVSession: @unchecked Sendable {
                     trace: (@Sendable (String) -> Void)? = nil,
                     expectedRevision: String? = nil,
                     reportsUnknownMove: Bool = false) async throws {
+        beginActiveUse()
+        defer { endActiveUse() }
         try meter?.check()
         try await leaveDeadCable(meter: meter)
         if let expectedRevision {

@@ -3156,6 +3156,7 @@ final class USBBridgeService: ObservableObject {
 
     private var httpServer: USBHTTPServer?
     private var reverseTunnel: USBReverseTunnel?
+    private var cableWatchTask: Task<Void, Never>?
     private let transferWake: TransferWakeHolder
     /// Build 75 (NX075-08): the app is in the background, so an idle Wi-Fi link stays paused.
     private(set) var inBackground = false
@@ -3325,6 +3326,7 @@ final class USBBridgeService: ObservableObject {
                 self.connectedPeer = peer
                 self.standbyStreams = count
                 if changed {
+                    self.updateCableWatch()
                     if peer != nil {
                         Task {
                             await self.refreshPeerCompanion()
@@ -3412,8 +3414,37 @@ final class USBBridgeService: ObservableObject {
 
     /// Build 75 (NX075-08, F-14): in the background with nothing copying, the Wi-Fi link stops keeping
     /// connections open to the PC, so iOS isn't asked to reconnect again and again.
+    /// Build 83 (review repair 2, rule 2): whether the 2-second foreground cable watcher should run.
+    nonisolated static func shouldWatchCable(inBackground: Bool, hasPeer: Bool, hasTunnel: Bool) -> Bool {
+        !inBackground && hasPeer && hasTunnel
+    }
+
+    /// Build 83 (review repair 2, rule 2): while in front with a PC connected over the cable, checks open
+    /// standby sockets every 2 seconds (`liveStandby`, which sends nothing) so a pulled cable is noticed at once.
+    private func updateCableWatch() {
+        if Self.shouldWatchCable(inBackground: inBackground, hasPeer: connectedPeer != nil, hasTunnel: reverseTunnel != nil) {
+            guard cableWatchTask == nil else { return }
+            cableWatchTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard !Task.isCancelled, let self,
+                          Self.shouldWatchCable(inBackground: self.inBackground,
+                                                hasPeer: self.connectedPeer != nil,
+                                                hasTunnel: self.reverseTunnel != nil),
+                          let tunnel = self.reverseTunnel else { break }
+                    _ = tunnel.liveStandby()
+                }
+                self?.cableWatchTask = nil
+            }
+        } else {
+            cableWatchTask?.cancel()
+            cableWatchTask = nil
+        }
+    }
+
     func enterBackground(busy: Bool) {
         inBackground = true
+        updateCableWatch()
         guard !busy, !pcCopying else { return }
         wifiLink?.pause()
     }
@@ -3423,6 +3454,8 @@ final class USBBridgeService: ObservableObject {
         inBackground = false
         httpServer?.checkListener()
         reverseTunnel?.checkListeners()
+        _ = reverseTunnel?.liveStandby()
+        updateCableWatch()
         wifiLink?.resume(refreshIdle: woke)
         reconcileAutomaticStop()
     }
@@ -3556,6 +3589,8 @@ final class USBBridgeService: ObservableObject {
     func stop() {
         startedAutomatically = false
         generation &+= 1
+        cableWatchTask?.cancel()
+        cableWatchTask = nil
         Self.liveTunnel.lock.withLock { Self.liveTunnel.tunnel = nil }
         reverseTunnel?.stop()
         reverseTunnel = nil

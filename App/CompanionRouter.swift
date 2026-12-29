@@ -214,7 +214,8 @@ actor CompanionTransportRouter {
         lastCableLook = max(lastCableLook, now)
     }
 
-    /// At a piece boundary, on Wi-Fi: goes back to the cable when it is the same PC again.
+    /// At a piece boundary, on Wi-Fi, or when the cable plugs in for an idle folder:
+    /// goes over to the cable when it is the same PC.
     func preferCable(_ target: CompanionRouteTarget) async {
         guard settling == nil, target.activeLink() == .wifi else { return }
         guard let cable = await target.candidate(.usb) else { return }
@@ -224,6 +225,59 @@ actor CompanionTransportRouter {
             NXRunFacts.shared.route(CompanionLink.usb.rawValue)
         } else {
             cable.drop()
+        }
+    }
+
+    /// Build 83 (review repair 2): moves an idle folder from the cable back to Wi-Fi once the cable is out,
+    /// using the Point 1 rules (`sameRun: target.sameRun`, same PC, same trust, same shared folder).
+    /// Returns true if the session adopted Wi-Fi.
+    @discardableResult
+    func preferWiFi(_ target: CompanionRouteTarget) async -> Bool {
+        guard settling == nil, target.activeLink() == .usb else { return false }
+        guard let wifi = await target.candidate(.wifi) else { return false }
+        if Self.check(target.facts, wifi.facts, sameRun: target.sameRun) == .same {
+            wifi.adopt()
+            NXDiagnostics.shared.event("route_switched", item: CompanionLink.wifi.recordNumber, code: CompanionLink.usb.recordNumber)
+            return true
+        } else {
+            wifi.drop()
+            return false
+        }
+    }
+
+    /// One open Companion folder considered during a cable plug/unplug sync.
+    struct RouteSyncItem: Sendable {
+        let router: CompanionTransportRouter
+        let peerID: String?
+        let isBusy: @Sendable () -> Bool
+        let activeLink: @Sendable () -> CompanionLink
+        let activeThroughCable: @Sendable () -> Bool
+        let makeTarget: @Sendable () async -> CompanionRouteTarget
+    }
+
+    /// Build 83 (review repair 2, rule 1): with one PC, only one way is in use.
+    /// When the cable is ready, every idle open folder of that PC moves to the cable (without reloading any list).
+    /// Folders of another PC and folders with a running copy or film are untouched.
+    /// When the cable is out, idle cable folders move back to Wi-Fi in the background by Point 1's rules.
+    static func syncTargets(_ items: [RouteSyncItem], cableReady: Bool, cablePeerID: String?) async {
+        await withTaskGroup(of: Void.self) { group in
+            for item in items {
+                guard !item.isBusy() else { continue }
+                if cableReady {
+                    guard item.activeLink() == .wifi else { continue }
+                    if let cablePeerID, !CompanionPeer.same(item.peerID, pinned: cablePeerID) { continue }
+                    group.addTask {
+                        guard !item.isBusy() else { return }
+                        await item.router.preferCable(await item.makeTarget())
+                    }
+                } else {
+                    guard item.activeThroughCable() || item.activeLink() == .usb else { continue }
+                    group.addTask {
+                        guard !item.isBusy() else { return }
+                        _ = await item.router.preferWiFi(await item.makeTarget())
+                    }
+                }
+            }
         }
     }
 
@@ -303,11 +357,44 @@ extension WebDAVSession {
     }
 
     /// Build 75 (NX075-05): at a piece boundary on Wi-Fi, goes back to the cable once it is the same PC.
-    func preferCableRoute(newRun: Bool = false) async {
-        guard let router, activeLink == .wifi, let source = CompanionTransportRouter.source,
-              await router.mayLookForCable() else { return }
+    /// `force`: bypass the 5-second look throttle (used when the cable just became ready).
+    func preferCableRoute(newRun: Bool = false, force: Bool = false) async {
+        guard let router, activeLink == .wifi, let source = CompanionTransportRouter.source else { return }
+        if !force, !(await router.mayLookForCable()) { return }
         await router.preferCable(await routeTarget(source: source, sameRun: !newRun))
         await router.cableLookDone()
+    }
+
+    /// Build 83 (review repair 2): moves an idle cable folder back to Wi-Fi once the cable is out,
+    /// without reloading its folder list or waiting on a dead cable.
+    @discardableResult
+    func preferWiFiRoute(newRun: Bool = false) async -> Bool {
+        guard let router, activeThroughCable || activeLink == .usb,
+              let source = CompanionTransportRouter.source else { return false }
+        return await router.preferWiFi(await routeTarget(source: source, sameRun: !newRun))
+    }
+
+    /// Build 83 (review repair 2, rule 1): moves every idle open Companion folder across panes and tabs
+    /// onto the cable when `cableReady` is true for that PC, or back to Wi-Fi when the cable is out.
+    /// Never reloads a folder list and never interrupts a running copy or film.
+    static func syncOpenRoutes(_ sessions: [WebDAVSession], cableReady: Bool, cablePeerID: String?) async {
+        guard let source = CompanionTransportRouter.source else { return }
+        var seen = Set<ObjectIdentifier>()
+        var items: [CompanionTransportRouter.RouteSyncItem] = []
+        for s in sessions {
+            let oid = ObjectIdentifier(s)
+            guard seen.insert(oid).inserted, s.capabilities.isCompanion, let router = s.router else { continue }
+            items.append(CompanionTransportRouter.RouteSyncItem(
+                router: router,
+                peerID: s.capabilities.peerID,
+                isBusy: { !s.isIdleForRouteSwitch },
+                activeLink: { s.activeLink },
+                activeThroughCable: { s.activeThroughCable },
+                makeTarget: { await s.routeTarget(source: source, sameRun: false) }
+            ))
+        }
+        guard !items.isEmpty else { return }
+        await CompanionTransportRouter.syncTargets(items, cableReady: cableReady, cablePeerID: cablePeerID)
     }
 
     /// A request over a cable that is out waits 8 seconds, and iOS sends it three times. The folder goes over to
