@@ -88,6 +88,7 @@ private final class RestartingCompanion: @unchecked Sendable {
     func stop() { listener.cancel() }
 
     var optionsCount: Int { lock.withLock { optionsHits } }
+    var rangeCount: Int { lock.withLock { rangeHits } }
     func publishedData(at path: String) -> Data? { lock.withLock { published[path] } }
     var publishedPaths: Set<String> { lock.withLock { Set(published.keys) } }
 
@@ -141,10 +142,15 @@ private final class RestartingCompanion: @unchecked Sendable {
         func send(_ status: String, _ extra: [String], _ payload: Data) {
             var text = "HTTP/1.1 \(status)\r\nConnection: close\r\n"
             for h in extra { text += h + "\r\n" }
-            text += "Content-Length: \(payload.count)\r\n\r\n"
+            if !extra.contains(where: { $0.lowercased().hasPrefix("content-length:") }) {
+                text += "Content-Length: \(payload.count)\r\n"
+            }
+            text += "\r\n"
             var out = Data(text.utf8)
             out.append(payload)
-            conn.send(content: out, isComplete: true, completion: .contentProcessed { _ in conn.cancel() })
+            conn.send(content: out, isComplete: true, completion: .contentProcessed { _ in
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, _, _ in conn.cancel() }
+            })
         }
 
         if method == "OPTIONS" {
@@ -726,8 +732,9 @@ final class Build83Tests: XCTestCase {
             try await dlSession.downloadFile(atPath: "/big.bin", to: dlOut, knownSize: Int64(5 * 1024 * 1024), mode: .auto)
             XCTFail("download must stop when PC restarts mid-copy")
         } catch {
-            // Expected: running download stops rather than mixing two Companion runs.
+            XCTAssertEqual(error.localizedDescription, "Shared folder changed. Reconnect to the PC.")
         }
+        XCTAssertGreaterThanOrEqual(dlServer.rangeCount, 1, "download must have reached the first range before the restart")
         XCTAssertFalse(FileManager.default.fileExists(atPath: dlOut.path), "no half file may stay under the destination name")
         // Next action recovers cleanly.
         let dlSessionNames = try await dlSession.entries("/").map(\.name)
@@ -748,7 +755,7 @@ final class Build83Tests: XCTestCase {
             try await ulSession.uploadFile(at: ulSrc, toPath: "/existing.bin", replacing: true)
             XCTFail("upload must stop when PC restarts mid-copy")
         } catch {
-            // Expected: running upload stops cleanly.
+            XCTAssertEqual(error.localizedDescription, "Shared folder changed. Reconnect to the PC.")
         }
         XCTAssertEqual(ulServer.publishedData(at: "/existing.bin"), Data("original".utf8), "existing file must not be replaced")
         XCTAssertEqual(ulServer.publishedPaths, ["/existing.bin"], "no half file may appear under the real name")
