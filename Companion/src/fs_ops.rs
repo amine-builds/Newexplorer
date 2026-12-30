@@ -88,8 +88,8 @@ impl From<io::Error> for FsError {
 }
 
 impl FsError {
-    /// Build 84: Windows' errors 32 and 33 after a single rename. Nothing has changed then.
-    fn of_a_rename(self) -> Self {
+    /// Build 84: Windows' errors 32 and 33 after one step, a single rename or the deletion of a single file. Nothing has changed then.
+    fn of_one_step(self) -> Self {
         match self {
             FsError::Io(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)) => FsError::InUse(e),
             other => other,
@@ -106,6 +106,8 @@ impl FsError {
                 "Invalid path characters." | "Control characters in path." | "Invalid Windows filename character."
                 | "Invalid path segment." => "name",
                 WITHDRAWN => "access_withdrawn",
+                OLD_OPEN => "old_open",
+                OLD_WRITE_PROTECTED => "old_write_protected",
                 "Cannot delete shared root." | "Cannot move the shared root." | "Cannot copy the shared root." => "root_itself",
                 _ => "refused_by_system",
             },
@@ -488,8 +490,9 @@ pub fn remove_item(canonical_root: &Path, logical: &str) -> Result<(), FsError> 
     if norm == "/" {
         return Err(FsError::Forbidden("Cannot delete shared root.".to_string()));
     }
-    remove_path_safe(&target, 0)?;
-    Ok(())
+    // Of a folder a part may be gone already, so only a single file gets the clear no.
+    let single = fs::symlink_metadata(&target).is_ok_and(|m| !m.is_dir());
+    remove_path_safe(&target, 0).map_err(|e| if single { FsError::from(e).of_one_step() } else { e.into() })
 }
 
 fn remove_path_safe(path: &Path, depth: usize) -> io::Result<()> {
@@ -663,7 +666,7 @@ pub fn move_item_expecting(
         }
         let id = generate_hex_id().map_err(FsError::Io)?;
         let temp = dst_parent.join(format!(".NX-case-{id}"));
-        crate::pc_files::publish_new(&src_path, &temp).map_err(|e| FsError::from(e).of_a_rename())?;
+        crate::pc_files::publish_new(&src_path, &temp).map_err(|e| FsError::from(e).of_one_step())?;
         if let Err(e) = crate::pc_files::publish_new(&temp, &target_with_casing) {
             let _ = crate::pc_files::publish_new(&temp, &src_path);
             return Err(FsError::from(e));
@@ -673,14 +676,14 @@ pub fn move_item_expecting(
 
     if let Some(rev) = expected_dest {
         check_dest_revision(&dst_path, rev)?;
-        publish_file(&src_path, &target_with_casing, true).map_err(FsError::of_a_rename)?;
+        publish_file(&src_path, &target_with_casing, true).map_err(FsError::of_one_step)?;
         return Ok(true);
     }
     let existed = dst_path.exists();
     if existed && !overwrite {
         return Err(FsError::Conflict("Destination already exists.".to_string()));
     }
-    publish_file(&src_path, &target_with_casing, existed && overwrite).map_err(FsError::of_a_rename)?;
+    publish_file(&src_path, &target_with_casing, existed && overwrite).map_err(FsError::of_one_step)?;
     Ok(existed)
 }
 
@@ -728,9 +731,28 @@ pub fn publish_file(staged: &Path, dst: &Path, replacing: bool) -> Result<(), Fs
     if !fs::symlink_metadata(staged)?.is_file() || !fs::symlink_metadata(dst)?.is_file() {
         return Err(FsError::Conflict("Cannot replace a folder. Choose a new name.".into()));
     }
-    fs::rename(staged,dst)?;
-    Ok(())
+    fs::rename(staged,dst).map_err(|e| why_not_replaced(e, dst))
 }
+
+/// Build 84: why the old file kept its place (HTTP 403, shown on the iPhone as they are).
+pub const OLD_OPEN: &str = "A program on the PC has the old file open.";
+pub const OLD_WRITE_PROTECTED: &str = "The old file is write-protected on the PC.";
+
+/// Windows says error 5 for both, and for everything else that it doesn't allow. The look comes after the refusal and changes nothing.
+#[cfg(windows)]
+fn why_not_replaced(refused: io::Error, old: &Path) -> FsError {
+    use std::os::windows::fs::OpenOptionsExt;
+    if refused.raw_os_error() != Some(5) { return refused.into(); }
+    if fs::symlink_metadata(old).is_ok_and(|m| m.permissions().readonly()) { return FsError::Forbidden(OLD_WRITE_PROTECTED.into()); }
+    // Asks only for the right to delete it, and lets others do everything. A program that has it open without allowing that: error 32.
+    match OpenOptions::new().access_mode(0x0001_0000).share_mode(7).open(old) {
+        Err(e) if e.raw_os_error() == Some(32) => FsError::Forbidden(OLD_OPEN.into()),
+        _ => refused.into(),
+    }
+}
+
+#[cfg(not(windows))]
+fn why_not_replaced(refused: io::Error, _old: &Path) -> FsError { refused.into() }
 
 pub fn mtime_epoch(time: Option<SystemTime>) -> Option<f64> {
     time.and_then(|t| t.duration_since(UNIX_EPOCH).ok())

@@ -1119,6 +1119,9 @@ final class Build73Tests: MadeUpCableTestCase {
         let open = WebDAVSession.httpError(for: response(409, ["X-NX-Refusal": "in-use"]), data: Data("A program on the PC has it open.".utf8))
         XCTAssertFalse(open is NameTakenOnServer)
         XCTAssertEqual(open.localizedDescription, "A program on the PC has it open.")
+        // What the PC says about an old file that keeps its place is shown as it is.
+        let kept = WebDAVSession.httpError(for: response(403), data: Data("A program on the PC has the old file open.".utf8))
+        XCTAssertEqual(kept.localizedDescription, "A program on the PC has the old file open.")
         let taken = WebDAVSession.httpError(for: response(412))
         XCTAssertNil(taken as? ReplaceRefused)
         XCTAssertEqual(taken.localizedDescription, "That name already exists on the server.")

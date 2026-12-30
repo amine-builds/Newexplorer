@@ -612,7 +612,7 @@ impl CopyManager {
                 CopyStatus::Failed { refusal: Some("name-taken"), .. } => ("pc_copy_failed", "conflict"),
                 CopyStatus::Failed { refusal: Some("disk-full"), .. } => ("pc_copy_failed", "disk_full"),
                 CopyStatus::Failed { refusal: Some("root-changed"), .. } => ("pc_copy_failed", "root_changed"),
-                CopyStatus::Failed { status: 403, .. } => ("pc_copy_failed", "access_withdrawn"),
+                CopyStatus::Failed { status: 403, error, .. } => ("pc_copy_failed", FsError::Forbidden(error.clone()).reason()),
                 CopyStatus::Failed { status: 503, .. } => ("pc_copy_failed", "shutting_down"),
                 _ => ("pc_copy_failed", "error"),
             };

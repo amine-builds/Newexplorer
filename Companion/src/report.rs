@@ -736,6 +736,8 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
     let mut has_pc_refused_system = false;
     let mut has_pc_refused_name = false;
     let mut has_pc_refused_403 = false;
+    // Build 84: what kept the old file in its place.
+    let mut old_file_stayed: Option<&str> = None;
     let mut has_pc_disk_full = false;
     let mut has_phone_disk_full = false;
     let mut has_checksum_mismatch = false;
@@ -790,6 +792,10 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
         // other 403 responses follow the PC's reason word or fall back to "the PC refused it (403)".
         if st == "access_withdrawn" || reason == Some("access_withdrawn") || status == Some(401) {
             has_trust_ended = true;
+        } else if reason == Some("old_open") {
+            old_file_stayed = Some("a program on the PC had the old file open");
+        } else if reason == Some("old_write_protected") {
+            old_file_stayed = Some("the old file is write-protected on the PC");
         } else if status == Some(403) {
             if !from_phone {
                 match reason {
@@ -986,7 +992,8 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
     if has_pc_refused_name {
         causes.push("the name has a character that Windows doesn't allow".into());
     }
-    if has_pc_refused_403 && !has_trust_ended && !has_pc_refused_system && !has_pc_refused_name {
+    causes.extend(old_file_stayed.map(String::from));
+    if has_pc_refused_403 && !has_trust_ended && !has_pc_refused_system && !has_pc_refused_name && old_file_stayed.is_none() {
         causes.push("the PC refused it (403)".into());
     }
     if has_pc_disk_full {
@@ -2361,6 +2368,17 @@ mod tests {
         let pc11c = vec![c_row(op11c, "filesystem_error", 19_000, 1, json!({"status":403,"reason":"access_withdrawn"}))];
         let (md11c, _) = compose(&Input { now_ms: 25_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &pc11c, phone: Some(&phone11c), phone_missing: None, records_file: Some("r.txt") });
         assert!(md11c.contains("this iPhone's access to the PC ended"), "{md11c}");
+
+        // Build 84: what kept the old file in its place, after an answer (with its status) and after a copy inside the PC (without).
+        for (stage, reason, words) in [("filesystem_error", "old_open", "a program on the PC had the old file open"),
+                                       ("pc_copy_failed", "old_open", "a program on the PC had the old file open"),
+                                       ("filesystem_error", "old_write_protected", "the old file is write-protected on the PC")] {
+            let mut data = json!({"reason":reason});
+            if stage == "filesystem_error" { data["status"] = json!(403); }
+            let (md, _) = compose(&Input { now_ms: 25_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &[c_row(op11a, stage, 19_000, 1, data)], phone: Some(&phone11a), phone_missing: None, records_file: Some("r.txt") });
+            assert!(md.contains(words), "{md}");
+            for other in ["Windows didn't allow it", "access to the PC ended", "the PC refused it (403)"] { assert!(!md.contains(other), "{md}"); }
+        }
 
         // #11d: 403 that only the iPhone wrote -> "the PC refused it (403)", NOT access ended.
         let op11d = "90909090909090909090909090909014";

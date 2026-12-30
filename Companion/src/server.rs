@@ -5227,6 +5227,105 @@ mod tests {
         let _ = fs::remove_dir_all(&tls_dir);
     }
 
+    /// Build 84: Windows refuses to put a file in the place of an old one that is open or write-protected. Every way says why, the old
+    /// file stays as it was, and the log has one fixed word. The deletion of a single open file is a clear no too.
+    #[cfg(windows)]
+    #[test]
+    fn b84_what_keeps_an_old_file_in_its_place_is_said() {
+        use crate::fs_ops::{OLD_OPEN, OLD_WRITE_PROTECTED};
+        use std::os::windows::fs::OpenOptionsExt;
+        let (dir, addr, shutdown, tunnels, _switch, _fp, tls_dir) = start_gated_server(false);
+        let bearer = format!("Bearer {}", pair_and_approve(addr, &tunnels, "PHONE-A", &"a".repeat(43), "pair-a-000000000000000000000001"));
+        let auth = ("Authorization", bearer.as_str());
+        let old = dir.join("old.txt");
+        let hold = |share: u32| fs::OpenOptions::new().read(true).share_mode(share).open(&old).unwrap();
+        let write_protect = |on: bool| {
+            let mut p = fs::metadata(&old).unwrap().permissions();
+            p.set_readonly(on);
+            fs::set_permissions(&old, p).unwrap();
+        };
+        let names = || {
+            let mut all: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            all.sort();
+            all
+        };
+        const WAYS: [&str; 6] = ["move", "move onto this version", "copy", "copy inside the PC", "upload", "big upload"];
+        let replace = |way: &str, op: &str| -> (u16, String) {
+            fs::write(dir.join("new.txt"), b"new").unwrap();
+            let op = ("X-NX-Operation", op);
+            let to = format!("http://{addr}/old.txt");
+            let onto = [auth, op, ("Destination", to.as_str()), ("Overwrite", "T")];
+            let (code, _, body) = match way {
+                "move" => raw_request(addr, "MOVE", "/new.txt", &onto, b""),
+                "move onto this version" => {
+                    let seen = head_revision(addr, auth, "/old.txt");
+                    raw_request(addr, "MOVE", "/new.txt", &[onto[0], onto[1], onto[2], onto[3], ("X-NX-Dest-Revision", &seen)], b"")
+                }
+                "copy" => raw_request(addr, "COPY", "/new.txt", &onto, b""),
+                "copy inside the PC" => {
+                    let ask = serde_json::json!({"id": generate_hex_id().unwrap(), "from": "/new.txt", "to": "/old.txt", "overwrite": true});
+                    raw_request(addr, "POST", "/_nx/v1/copy", &[auth, op], ask.to_string().as_bytes())
+                }
+                "upload" => raw_request(addr, "PUT", "/old.txt", &[auth, op], b"new"),
+                _ => {
+                    let (code, _, id) = chunked_init(addr, auth, r#"{"path":"/old.txt","size":3,"overwrite":true}"#);
+                    assert_eq!(code, 201);
+                    assert_eq!(raw_request(addr, "PUT", &format!("/_nx/v1/upload/{id}?offset=0"), &[auth], b"new").0, 200);
+                    raw_request(addr, "POST", &format!("/_nx/v1/upload/{id}/commit"), &[auth, op], b"{}")
+                }
+            };
+            (code, String::from_utf8(body).unwrap())
+        };
+
+        // Others may only read it, or read and write it, but not take its place. Or nobody has it open and it is write-protected.
+        fs::write(&old, b"old").unwrap();
+        for (share, words, word) in [(Some(1), OLD_OPEN, "old_open"), (Some(3), OLD_OPEN, "old_open"),
+                                     (None, OLD_WRITE_PROTECTED, "old_write_protected")] {
+            let open = share.map(hold);
+            if open.is_none() { write_protect(true); }
+            for way in WAYS {
+                let op = generate_hex_id().unwrap();
+                assert_eq!(replace(way, &op), (403, words.to_string()), "{way}, {share:?}");
+                assert_eq!(fs::read(&old).unwrap(), b"old", "{way}, {share:?}");
+                assert_eq!(names(), ["new.txt", "old.txt"], "{way}, {share:?}");
+                let rows: Vec<serde_json::Value> = crate::nxlog::rows().unwrap().iter().filter_map(|line| serde_json::from_str(line).ok())
+                    .filter(|row: &serde_json::Value| row["operation"] == op.as_str()).collect();
+                assert!(rows.iter().any(|row| row["data"]["reason"] == word), "{way}, {share:?}: {rows:?}");
+            }
+            if open.is_some() {
+                let (code, hdrs, body) = raw_request(addr, "DELETE", "/old.txt", &[auth], b"");
+                assert_eq!((code, body.as_slice()), (409, &b"A program on the PC has it open."[..]), "{share:?}");
+                assert_eq!(header_value(&hdrs, REFUSAL_HEADER).as_deref(), Some("in-use"));
+                assert_eq!(fs::read(&old).unwrap(), b"old");
+            }
+        }
+        // What is write-protected can be renamed and deleted, as before.
+        let to = format!("http://{addr}/other.txt");
+        assert_eq!(raw_request(addr, "MOVE", "/old.txt", &[auth, ("Destination", &to), ("Overwrite", "F")], b"").0, 201);
+        assert_eq!(raw_request(addr, "DELETE", "/other.txt", &[auth], b"").0, 204);
+        assert_eq!(names(), ["new.txt"]);
+
+        // A program that allows everything is in nobody's way.
+        for way in WAYS {
+            fs::write(&old, b"old").unwrap();
+            let open = hold(7);
+            assert!((200..300).contains(&replace(way, "").0), "{way}");
+            drop(open);
+            assert_eq!(fs::read(&old).unwrap(), b"new", "{way}");
+        }
+        // Of a folder a part may be gone already, so its answer is no clear no.
+        fs::create_dir(dir.join("Photos")).unwrap();
+        fs::write(dir.join("Photos/a.txt"), b"old").unwrap();
+        let open = fs::OpenOptions::new().read(true).share_mode(3).open(dir.join("Photos/a.txt")).unwrap();
+        assert_eq!(raw_request(addr, "DELETE", "/Photos", &[auth], b"").0, 500);
+        drop(open);
+        assert_eq!(fs::read(dir.join("Photos/a.txt")).unwrap(), b"old");
+
+        drop(shutdown);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&tls_dir);
+    }
+
     /// Build 83 (section 3): inline SHA-256 for small GETs, revision-checked stat?sha256=1, and 404 when vanished.
     #[test]
     fn b83_download_sha256_inline_header_and_stat_revision_and_404_on_vanish() {
