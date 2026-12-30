@@ -318,19 +318,30 @@ pub fn pc_facts(connection: &str) -> PcFacts {
     }
 }
 
+/// Build 85: the number of this Windows, for `device.rs`.
+#[cfg(windows)]
+pub fn windows_build() -> u32 {
+    os::build()
+}
+
 pub fn pc_rows() -> Vec<Value> {
     crate::nxlog::rows().unwrap_or_default().iter().filter_map(|r| serde_json::from_str::<Value>(r).ok()).collect()
 }
 
 mod os {
+    /// 0: Windows doesn't say.
     #[cfg(windows)]
-    pub fn system() -> String {
+    pub fn build() -> u32 {
         #[repr(C)]
         struct OsVersionInfo { size: u32, major: u32, minor: u32, build: u32, platform: u32, csd: [u16; 128] }
         #[link(name = "ntdll")]
         extern "system" { fn RtlGetVersion(info: *mut OsVersionInfo) -> i32; }
         let mut info = OsVersionInfo { size: std::mem::size_of::<OsVersionInfo>() as u32, major: 0, minor: 0, build: 0, platform: 0, csd: [0; 128] };
-        if unsafe { RtlGetVersion(&mut info) } == 0 && info.build > 0 { format!("Windows build {}", info.build) } else { "Windows".into() }
+        if unsafe { RtlGetVersion(&mut info) } == 0 { info.build } else { 0 }
+    }
+    #[cfg(windows)]
+    pub fn system() -> String {
+        match build() { 0 => "Windows".into(), n => format!("Windows build {n}") }
     }
     #[cfg(not(windows))]
     pub fn system() -> String {

@@ -329,6 +329,19 @@ fn places() -> Vec<Value> {
     out
 }
 
+/// Build 85: the root, the free space and the size of each drive, for `device.rs`. A drive that a network holds isn't
+/// part of this PC.
+#[cfg(windows)]
+pub fn drive_space() -> Vec<(String, u64, u64)> {
+    win::drives().into_iter().filter(|d| matches!(d.kind, "fixed" | "removable")).map(|d| (d.root, d.free, d.total)).collect()
+}
+
+/// For a test on a real PC: the letter and the name of each drive.
+#[cfg(all(test, windows))]
+pub fn drive_labels() -> Vec<(char, String)> {
+    win::drives().into_iter().filter_map(|d| Some((d.root.chars().next()?, d.label))).collect()
+}
+
 fn roots_json() -> Value {
     #[cfg(windows)]
     let drives: Vec<Value> = win::drives()

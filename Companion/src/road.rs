@@ -155,6 +155,10 @@ enum Who {
     NoSharedPassword,
     /// As `Share`, and only over the cable.
     CableOnly,
+    /// Build 85: a paired iPhone's own grant, nobody else.
+    Paired,
+    /// Build 85: as `Paired`, and only with this word.
+    With(Word),
 }
 
 struct Row {
@@ -197,6 +201,8 @@ const TABLE: &[Row] = &[
     row(&["GET", "DELETE"], At::OneUnder("copy/"), Who::Share),
     row(&["POST"], At::Is("diagnostics/report"), Who::NoSharedPassword),
     row(&["POST"], At::Is("companion/update"), Who::CableOnly),
+    row(&["GET"], At::Is("device"), Who::Paired),
+    row(&["POST"], At::Is("clipboard"), Who::With(Word::Clipboard)),
 ];
 
 impl Row {
@@ -225,6 +231,8 @@ pub fn may(road: Road, access: Access, words: &[Word], method: &str, path: &str)
         Who::Share => access != Access::PairingOnly,
         Who::NoSharedPassword => !matches!(access, Access::PairingOnly | Access::Shared),
         Who::CableOnly => access != Access::PairingOnly && road == Road::Cable,
+        Who::Paired => access == Access::Grant,
+        Who::With(word) => access == Access::Grant && words.contains(&word),
     }
 }
 
@@ -340,6 +348,8 @@ mod tests {
         ];
         const REPORT: (&str, &str) = ("POST", "/_nx/v1/diagnostics/report");
         const UPDATE: (&str, &str) = ("POST", "/_nx/v1/companion/update");
+        const DEVICE: (&str, &str) = ("GET", "/_nx/v1/device");
+        const CLIPBOARD: (&str, &str) = ("POST", "/_nx/v1/clipboard");
         for road in ROADS {
             for access in SENDERS {
                 for words in WORDS {
@@ -354,6 +364,10 @@ mod tests {
                     }
                     assert_eq!(asks(REPORT), share && access != Access::Shared, "{road:?} {access:?}");
                     assert_eq!(asks(UPDATE), share && road == Road::Cable, "{road:?} {access:?}");
+                    // Build 85: the PC's details for a paired iPhone, the clipboard for one that has the word too.
+                    let paired = home && access == Access::Grant;
+                    assert_eq!(asks(DEVICE), paired, "{road:?} {access:?} {words:?}");
+                    assert_eq!(asks(CLIPBOARD), paired && words.contains(&Word::Clipboard), "{road:?} {access:?} {words:?}");
                 }
             }
         }
@@ -362,7 +376,7 @@ mod tests {
     #[test]
     fn b84_a_request_without_a_row_is_refused_on_every_way() {
         for (method, path) in [
-            ("GET", "/_nx/v1/"), ("GET", "/_nx/v1/unknown"), ("POST", "/_nx/v1/clipboard"), ("GET", "/_nx/v1/Caps"), ("GET", "/_nx/v1/caps/"),
+            ("GET", "/_nx/v1/"), ("GET", "/_nx/v1/unknown"), ("GET", "/_nx/v1/clipboard"), ("DELETE", "/_nx/v1/clipboard"), ("POST", "/_nx/v1/device"), ("GET", "/_nx/v1/device/more"), ("GET", "/_nx/v1/Caps"), ("GET", "/_nx/v1/caps/"),
             ("HEAD", "/_nx/v1/caps"), ("OPTIONS", "/_nx/v1/caps"), ("PUT", "/_nx/v1/caps"), ("POST", "/_nx/v1/list"),
             ("GET", "/_nx/v1/phone-key"), ("GET", "/_nx/v1/phone-tunnel"), ("GET", "/_nx/v1/pairing/revoke"), ("DELETE", "/_nx/v1/pairing"),
             ("GET", "/_nx/v1/diagnostics/report"), ("GET", "/_nx/v1/companion/update"), ("GET", "/_nx/v1/transfer/status"),

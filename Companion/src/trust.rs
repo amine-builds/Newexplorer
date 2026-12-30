@@ -117,12 +117,15 @@ pub struct Device {
     /// Build 84: the words given to this iPhone, as they are saved. A word that this version doesn't know is kept
     /// and has no effect.
     allow: Vec<Value>,
+    /// Build 85: what kind of device it is, and what runs on it. "phone" and "ios" for every one saved before.
+    kind: String,
+    system: String,
     /// Build 84: fields of this iPhone that this version doesn't know. Saved again as they are.
     other: Map<String, Value>,
 }
 
 /// Build 84: the fields of a device in `trusted-devices.json` that this version knows.
-const DEVICE_FIELDS: [&str; 8] = ["pairing_id", "phone_id", "name", "state", "revoked_by", "peer_confirmed", "paused", "allow"];
+const DEVICE_FIELDS: [&str; 10] = ["pairing_id", "phone_id", "name", "state", "revoked_by", "peer_confirmed", "paused", "allow", "kind", "system"];
 /// Build 84: the fields of the whole file that this version knows.
 const FILE_FIELDS: [&str; 5] = ["version", "devices", "tombstones", "secrets", "secrets_held"];
 
@@ -164,6 +167,9 @@ pub struct DeviceView {
     pub code: Option<String>,
     /// Build 84: what this iPhone may do beside files.
     pub allow: Vec<Word>,
+    /// Build 85: "phone", and what runs on it.
+    pub kind: String,
+    pub system: String,
 }
 
 /// What the iPhone is told about its own pairing.
@@ -436,6 +442,8 @@ impl TrustStore {
                 grant,
                 unread: false,
                 allow: d["allow"].as_array().cloned().unwrap_or_default(),
+                kind: d["kind"].as_str().unwrap_or("phone").to_string(),
+                system: d["system"].as_str().unwrap_or("ios").to_string(),
                 other: unknown_fields(&d, &DEVICE_FIELDS),
             };
             match device.state {
@@ -486,6 +494,8 @@ impl TrustStore {
                 grant: None,
                 unread: false,
                 allow: Vec::new(),
+                kind: "phone".into(),
+                system: "ios".into(),
                 other: Map::new(),
             });
         }
@@ -531,6 +541,11 @@ impl TrustStore {
                 saved["revoked_by"] = json!(match d.revoked_by { Some(RevokedBy::ThisPc) => "pc", Some(RevokedBy::Phone) => "phone", None => "" });
                 saved["peer_confirmed"] = json!(d.peer_confirmed);
                 saved["paused"] = json!(d.paused);
+                // Build 85: only what isn't an iPhone, so a list of iPhones stays as Build 84 wrote it.
+                if (d.kind.as_str(), d.system.as_str()) != ("phone", "ios") {
+                    saved["kind"] = json!(d.kind);
+                    saved["system"] = json!(d.system);
+                }
                 if !d.allow.is_empty() {
                     saved["allow"] = json!(d.allow);
                 }
@@ -605,8 +620,14 @@ impl TrustStore {
         Ok(out)
     }
 
-    /// The iPhone asks to pair. Kept as pending; nothing is trusted by this.
+    /// For tests: a request of an iPhone.
+    #[cfg(test)]
     pub fn offer(&mut self, pairing_id: &str, phone_id: &str, name: &str, key: &str) -> Result<PeerView, TrustError> {
+        self.offer_from("ios", pairing_id, phone_id, name, key)
+    }
+
+    /// The iPhone asks to pair. Kept as pending; nothing is trusted by this.
+    pub fn offer_from(&mut self, system: &str, pairing_id: &str, phone_id: &str, name: &str, key: &str) -> Result<PeerView, TrustError> {
         if self.buried("pairing", pairing_id) || self.buried("key", key) {
             return Err(TrustError::Refused);
         }
@@ -653,6 +674,8 @@ impl TrustStore {
             grant: None,
             unread: false,
             allow: Vec::new(),
+            kind: "phone".into(),
+            system: if system.is_empty() { "ios".into() } else { system.to_string() },
             other: Map::new(),
         };
         let code = self.code_of(&device).unwrap_or_default();
@@ -958,6 +981,8 @@ impl TrustStore {
                 paused: d.paused,
                 code: if d.state == PairState::Pending { self.code_of(d) } else { None },
                 allow: d.words(),
+                kind: d.kind.clone(),
+                system: d.system.clone(),
             })
             .collect()
     }
@@ -1640,6 +1665,31 @@ mod tests {
         let s = store(&dir, &fail);
         s.save().unwrap();
         assert!(row(&saved(&dir), PID_A).get("allow").is_none() && row(&saved(&dir), PID_A).get("away").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Build 85: what runs on a device is kept, a new system is no reason to refuse it, and one that was saved before is
+    /// an iPhone.
+    #[test]
+    fn b85_the_trust_keeps_the_kind_and_the_system() {
+        let dir = temp_dir("b85-system");
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut s = store(&dir, &fail);
+        s.offer_from("android", PID_A, "A", "Phone", &key('a')).unwrap();
+        s.offer_from("something9", PID_B, "B", "Phone", &key('b')).unwrap();
+        s.approve(PID_A).unwrap();
+        s.approve(PID_B).unwrap();
+        let mut v = saved(&dir);
+        assert_eq!((row(&v, PID_A)["kind"].as_str(), row(&v, PID_A)["system"].as_str()), (Some("phone"), Some("android")));
+        assert_eq!(store(&dir, &fail).list()[1].system, "something9");
+        // As Build 84 saved it: without both.
+        for d in v["devices"].as_array_mut().unwrap() {
+            d.as_object_mut().unwrap().remove("kind");
+            d.as_object_mut().unwrap().remove("system");
+        }
+        write(&dir, &v);
+        let old = store(&dir, &fail).list();
+        assert!(old.iter().all(|d| d.kind == "phone" && d.system == "ios" && d.state == PairState::Approved));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

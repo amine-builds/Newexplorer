@@ -55,6 +55,8 @@ pub struct PhoneInfo {
     /// The iPhone's key for this PC ("Trust this PC", build 58), from `X-NX-Phone-Key`. The PC
     /// sends it to the iPhone in place of the pairing PIN.
     pub key: Option<String>,
+    /// Build 85: what runs on it: "ios", later "android". An app before Build 85 doesn't say, and is an iPhone.
+    pub system: String,
 }
 
 /// A key as the iPhone sends it: 32 to 128 letters, digits, `-` or `_`.
@@ -119,6 +121,8 @@ pub struct PhoneTunnels {
     usb_session: Mutex<Option<UsbSession>>,
     /// Build 76 review (B76-03): the iPhone whose PIN the Companion window was unlocked with over the cable.
     usb_unlocked: Mutex<Option<String>>,
+    /// Build 85: text from an iPhone that waits for Copy in the window. In memory only.
+    clipboard: Mutex<crate::clipboard::Clipboard>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -169,7 +173,7 @@ impl PhoneTunnels {
     /// The iPhone asks to pair (`POST /_nx/v1/phone-key`). Kept as pending; nothing is trusted by it.
     pub fn offer_pairing(&self, pairing_id: &str, phone: &PhoneInfo) -> Result<PeerView, TrustError> {
         let key = phone.key.as_deref().ok_or(TrustError::Invalid)?;
-        let out = self.trust().offer(pairing_id, &phone.id, &phone.name, key);
+        let out = self.trust().offer_from(&phone.system, pairing_id, &phone.id, &phone.name, key);
         if matches!(out, Ok(PeerView::Pending { .. })) {
             crate::nxlog::log("An iPhone asked to pair; waiting for approval in the Companion window");
         }
@@ -229,6 +233,10 @@ impl PhoneTunnels {
                 _ => Err(TrustError::Invalid),
             }
         };
+        // Build 85: without the word nothing of this iPhone's text stays, also when the change couldn't be saved.
+        if action == "deny" && word == Word::Clipboard.word() {
+            if let Some(phone) = self.phone_of_pairing(pairing_id) { self.clipboard().forget(&phone); }
+        }
         crate::nxlog::log(&format!("Trusted devices: a permission {}", if out.is_ok() { "changed" } else { "couldn't be changed" }));
         out
     }
@@ -238,10 +246,34 @@ impl PhoneTunnels {
         self.trust().words_of(pairing_id, grant)
     }
 
-    /// Build 84: true while this grant and this word still count, for long work. Nothing asks for a word yet.
+    /// Build 84: true while this grant and this word still count, for long work. There is none yet that needs a word.
     #[allow(dead_code)]
     pub fn word_live(&self, pairing_id: &str, grant: &str, word: Word) -> bool {
         self.trust().word_live(pairing_id, grant, word)
+    }
+
+    fn clipboard(&self) -> std::sync::MutexGuard<'_, crate::clipboard::Clipboard> {
+        self.clipboard.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Build 85: text from this pairing's iPhone. The caller has checked the word.
+    pub fn text_from_phone(&self, pairing_id: &str, id: &str, text: &str) {
+        if let Some(phone) = self.phone_of_pairing(pairing_id) {
+            self.clipboard().put(&phone, id, text, Instant::now());
+        }
+    }
+
+    /// Build 85: what the window shows of a text that waits for Copy.
+    pub fn text_waiting(&self, phone_id: &str) -> Option<crate::clipboard::Waiting> {
+        self.clipboard().waiting(phone_id, Instant::now())
+    }
+
+    pub fn text_to_copy(&self, phone_id: &str, id: &str) -> Option<String> {
+        self.clipboard().text(phone_id, id, Instant::now())
+    }
+
+    pub fn text_taken(&self, phone_id: &str, id: &str) {
+        self.clipboard().taken(phone_id, id);
     }
 
     /// Build 76 review (B76-03): the share grant given with "approved" (`/_nx/v1/pairing`).
@@ -374,6 +406,7 @@ impl PhoneTunnels {
     /// Build 76 review (B76-11): the ones passing bytes end too, and the iPhone no longer shows as
     /// connected (no 12 s grace, no wait for its next connection).
     fn cut_phone(&self, phone_id: &str) {
+        self.clipboard().forget(phone_id);
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let mut cut = Vec::new();
         inner.waiting.retain(|w| {
@@ -453,6 +486,12 @@ impl PhoneTunnels {
             .filter(|(_, p)| p.idle > 0 || p.busy > 0 || p.last_seen.elapsed() < PRESENT_GRACE)
             .max_by_key(|(_, p)| p.last_seen)
             .map(|(id, p)| PresentPhone { id: id.clone(), name: p.name.clone(), version: p.version.clone() })
+    }
+
+    /// Build 85: the version of the app of this iPhone, while it is here over Wi-Fi.
+    pub fn version_of(&self, phone_id: &str) -> Option<String> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.phones.get(phone_id).filter(|p| p.idle > 0 || p.busy > 0 || p.last_seen.elapsed() < PRESENT_GRACE).map(|p| p.version.clone())
     }
 
     /// How many iPhones are connected over Wi-Fi.
@@ -669,6 +708,14 @@ impl PhoneTunnels {
     }
 }
 
+/// Build 85: the system as the phone says it. One that this Companion doesn't know is kept as it is and is never a
+/// reason to refuse anything.
+pub fn clean_system(raw: Option<&str>) -> String {
+    let word = raw.unwrap_or("").trim().to_ascii_lowercase();
+    let ok = !word.is_empty() && word.len() <= 16 && word.bytes().all(|b| b.is_ascii_alphanumeric());
+    if ok { word } else { "ios".to_string() }
+}
+
 /// Reads the phone's details from the tunnel request's headers. The name is percent-encoded,
 /// since an iPhone's name can hold any character.
 pub fn phone_info(id: Option<&str>, name: Option<&str>, version: Option<&str>) -> Option<PhoneInfo> {
@@ -682,7 +729,7 @@ pub fn phone_info(id: Option<&str>, name: Option<&str>, version: Option<&str>) -
     }
     let name = name.map(|n| clean(n, 80)).filter(|n| !n.is_empty()).unwrap_or_else(|| "iPhone".to_string());
     let version = version.map(|v| clean(v, 24)).unwrap_or_default();
-    Some(PhoneInfo { id, name, version, key: None })
+    Some(PhoneInfo { id, name, version, key: None, system: "ios".to_string() })
 }
 
 /// Keeps an accepted tunnel connection waiting until it's needed, then passes bytes through.
@@ -986,7 +1033,7 @@ mod tests {
     use super::*;
 
     fn phone(id: &str, name: &str) -> PhoneInfo {
-        PhoneInfo { id: id.into(), name: name.into(), version: "1.0.50".into(), key: None }
+        PhoneInfo { id: id.into(), name: name.into(), version: "1.0.50".into(), ..PhoneInfo::default() }
     }
 
     /// An iPhone stand-in: answers `G` by connecting to `server` and passing bytes through.

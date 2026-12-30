@@ -303,6 +303,9 @@ impl ServerConfig {
             "download-sha256",
             // Build 84: `caps` says what this iPhone may do beside files (`allowed`) and which way it came (`road`).
             "permissions",
+            // Build 85: `GET /_nx/v1/device` for a paired iPhone, `POST /_nx/v1/clipboard` for one that may (`allowed`).
+            crate::device::FEATURE,
+            crate::clipboard::FEATURE,
         ];
         if self.thumbnails {
             features.push("thumbnail");
@@ -752,6 +755,7 @@ fn handle_connection(
             )
             .map(|mut i| {
                 i.key = phone_tunnel::clean_key(head.header("x-nx-phone-key"));
+                i.system = phone_tunnel::clean_system(head.header("x-nx-phone-system"));
                 i
             })
             .filter(|i| i.key.is_some());
@@ -1099,6 +1103,16 @@ fn refuse_request(
             write_simple_response(writer, code, reason, text, words.as_bytes(), false, &[])?;
             Ok((false, 0))
         }
+        // Build 85: the word is missing, or the iPhone isn't paired. Before the body, so nothing of the text is read.
+        ("POST", "clipboard") => {
+            write_simple_response(writer, 403, "Forbidden", "application/json", b"{\"error\":\"not_allowed\"}", false, &[])?;
+            Ok((false, 0))
+        }
+        ("GET", "device") => {
+            let _ = read_small_body(reader, head);
+            write_simple_response(writer, 403, "Forbidden", "application/json", b"{\"error\":\"not_trusted\"}", keep_alive, &[])?;
+            Ok((keep_alive, 0))
+        }
         ("GET", "pairing/revoke") => {
             let _ = read_small_body(reader, head);
             write_simple_response(writer, 400, "Bad Request", "application/json", b"{\"state\":\"invalid\"}", keep_alive, &[])?;
@@ -1393,6 +1407,38 @@ fn handle_fast_api(
             keep_alive,
             &[],
         )?;
+        return Ok((keep_alive, 0));
+    }
+
+    // Build 85: what this PC is, for the page of this PC on a paired iPhone. Nothing of it is written anywhere.
+    if head.method == "GET" && sub == "device" {
+        let _ = read_small_body(reader, head);
+        let local = writer.with_socket(|s| s.local_addr().ok());
+        let body = crate::device::answer(&crate::device::this_pc(&config.current_root()), &config.hostname,
+            crate::device::link(config.road, local), crate::self_update::build_name());
+        write_simple_response(writer, 200, "OK", "application/json; charset=utf-8", body.to_string().as_bytes(), keep_alive, &[("Cache-Control", "no-store")])?;
+        return Ok((keep_alive, 0));
+    }
+
+    // Build 85: text from this iPhone. The word was checked before a byte of it was read.
+    if head.method == "POST" && sub == "clipboard" {
+        let body = read_small_body(reader, head);
+        let refused = |writer: &mut Conn, code, reason, word: &str, keep| {
+            write_simple_response(writer, code, reason, "application/json", serde_json::json!({ "error": word }).to_string().as_bytes(), keep, &[])
+        };
+        let Ok(body) = body else {
+            refused(writer, 413, "Payload Too Large", crate::clipboard::Refused::TooLong.word(), false)?;
+            return Ok((false, 0));
+        };
+        let Gate::Grant { pairing_id, .. } = &config.gate else { return refuse_request(head, reader, writer, config, keep_alive) };
+        match (crate::clipboard::clean_id(head.header("x-nx-item")), crate::clipboard::check(&body)) {
+            (Some(id), Ok(text)) => {
+                config.phone_tunnels.text_from_phone(pairing_id, &id, text);
+                write_simple_response(writer, 200, "OK", "application/json", b"{\"ok\":true}", keep_alive, &[])?;
+            }
+            (None, _) => refused(writer, 400, "Bad Request", "no_number", keep_alive)?,
+            (_, Err(e)) => refused(writer, if e == crate::clipboard::Refused::TooLong { 413 } else { 400 }, "Bad Request", e.word(), keep_alive)?,
+        }
         return Ok((keep_alive, 0));
     }
 
@@ -5034,7 +5080,7 @@ mod tests {
             assert_eq!(ask(line, lan, "OPTIONS", "/_nx/v1/unknown"), nothing_here);
             assert_eq!(ask(line, lan, "GET", "/_nx/v1/pairing/revoke"), (400, None, r#"{"state":"invalid"}"#.to_string()));
             // A paired iPhone.
-            for (method, path) in [("GET", "/_nx/v1/unknown"), ("POST", "/_nx/v1/clipboard"), ("POST", "/_nx/v1/caps"), ("PUT", "/_nx/v1/upload/1/2")] {
+            for (method, path) in [("GET", "/_nx/v1/unknown"), ("GET", "/_nx/v1/clipboard"), ("POST", "/_nx/v1/caps"), ("PUT", "/_nx/v1/upload/1/2")] {
                 assert_eq!(ask(line, paired, method, path), nothing_here, "{method} {path}");
             }
             for method in ["POST", "PATCH", "LOCK"] {
@@ -5101,6 +5147,51 @@ mod tests {
         assert!(tunnels.grant_live(pairing, &grant), "files still go");
         assert_eq!(caps(None, &grant).0, json!([]));
         drop(server);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&tls_dir);
+    }
+
+    /// Build 85: the details of this PC are for a paired iPhone, the clipboard for one with the word. The text waits in
+    /// memory and is nowhere else.
+    #[test]
+    fn b85_device_and_clipboard_over_http() {
+        let (dir, addr, shutdown, tunnels, _switch, _fp, tls_dir) = start_gated_server(true);
+        let pairing = "pair-a-000000000000000000000001";
+        let grant = pair_and_approve(addr, &tunnels, "PHONE-A", &"a".repeat(43), pairing);
+        let own = format!("Bearer {grant}");
+        let ask = |method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]| {
+            let (code, _, body) = raw_request(addr, method, path, headers, body);
+            (code, serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default())
+        };
+        let (code, pc) = ask("GET", "/_nx/v1/device", &[("Authorization", &own)], b"");
+        assert_eq!((code, pc["system"].as_str(), pc["companion"].as_str()), (200, Some("windows"), Some(crate::self_update::build_name())));
+        assert!(!pc.to_string().contains(&dir.file_name().unwrap().to_string_lossy().to_string()), "the shared folder's name isn't in it");
+        // The shared password opens files, not this.
+        let shared = ("Authorization", "Bearer LANPASS");
+        assert_eq!(ask("GET", "/_nx/v1/caps", &[shared], b"").0, 200);
+        assert_eq!(ask("GET", "/_nx/v1/device", &[shared], b"").0, 403);
+
+        let (item, again) = (("X-NX-Item", "0123456789abcdef"), ("X-NX-Item", "0123456789abcdee"));
+        let send = |headers: &[(&str, &str)], body: &[u8]| ask("POST", "/_nx/v1/clipboard", headers, body);
+        let text = "Straße, 100 €\nhttps://example.com";
+        assert_eq!(send(&[("Authorization", &own), item], text.as_bytes()), (403, serde_json::json!({ "error": "not_allowed" })));
+        assert!(tunnels.text_waiting("PHONE-A").is_none());
+        tunnels.change_word("allow", pairing, "clipboard").unwrap();
+        assert_eq!(send(&[shared, item], text.as_bytes()).0, 403);
+        assert_eq!(send(&[("Authorization", &own), item], text.as_bytes()).0, 200);
+        assert_eq!(tunnels.text_to_copy("PHONE-A", "0123456789abcdef").as_deref(), Some(text));
+        assert_eq!(send(&[("Authorization", &own)], text.as_bytes()), (400, serde_json::json!({ "error": "no_number" })));
+        assert_eq!(send(&[("Authorization", &own), again], b"\xff\xfe"), (400, serde_json::json!({ "error": "empty" })));
+        assert_eq!(send(&[("Authorization", &own), again], &vec![b'x'; crate::clipboard::MAX_CHARS + 1]), (413, serde_json::json!({ "error": "too_long" })));
+        assert_eq!(tunnels.text_to_copy("PHONE-A", "0123456789abcdef").as_deref(), Some(text), "a refused one takes no place");
+        // Not in the shared folder, not beside the settings, not in the log.
+        for folder in [&dir, &tls_dir] {
+            for file in fs::read_dir(folder).unwrap().flatten().filter(|f| f.path().is_file()) {
+                assert!(!String::from_utf8_lossy(&fs::read(file.path()).unwrap()).contains("Straße"), "{:?}", file.path());
+            }
+        }
+        assert!(!crate::nxlog::rows().unwrap_or_default().join("\n").contains("Straße"));
+        drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&tls_dir);
     }

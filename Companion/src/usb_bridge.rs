@@ -158,6 +158,8 @@ struct UiSession {
     wifi_refresh: AtomicBool,
     save: Mutex<Option<Arc<SaveJob>>>,
     jobs: crate::jobs::SharedJobs,
+    /// Build 85: when each trusted iPhone was here last, and what it said of itself.
+    book: Mutex<crate::my_devices::Book>,
 }
 
 // A wake can reveal another phone before the old one comes back. Keep
@@ -562,6 +564,7 @@ impl UsbBridge {
             pin: RwLock::new(None),
             save: Mutex::new(None),
             jobs: crate::pc_files::new_jobs(),
+            book: Mutex::new(crate::my_devices::Book::load(crate::my_devices::Book::beside(cfg.config_path.as_ref()))),
         });
         let status = Arc::new(RwLock::new(UsbStatusSnapshot::default()));
         let reverse_ready = Arc::new(AtomicUsize::new(0));
@@ -886,9 +889,31 @@ fn usb_watcher_loop(
             }
             *old = next;
         }
+        note_devices(&ui, &cfg, &status);
         thread::sleep(Duration::from_millis(poll_ms));
     }
     ui.previews.clear();
+}
+
+/// Build 85: which trusted iPhones are here now, for "Last seen" in My devices.
+fn note_devices(ui: &UiSession, cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbStatusSnapshot>>) {
+    let st = status.read().unwrap_or_else(|p| p.into_inner()).clone();
+    let on_cable = phone_on_cable(&st);
+    let approved: Vec<(String, String)> = cfg.phone_tunnels.trusted_devices().0.into_iter()
+        .filter(|d| d.state == crate::trust::PairState::Approved).map(|d| (d.pairing_id, d.phone_id)).collect();
+    let here: Vec<crate::my_devices::Here> = approved.iter().filter_map(|(pairing, phone)| {
+        if on_cable.as_deref() == Some(phone) {
+            return Some(crate::my_devices::Here { pairing, way: "usb", app: st.iphone_version.clone() });
+        }
+        cfg.phone_tunnels.is_present(phone).then(|| crate::my_devices::Here { pairing, way: "wifi", app: cfg.phone_tunnels.version_of(phone) })
+    }).collect();
+    let trusted: Vec<String> = approved.iter().map(|(p, _)| p.clone()).collect();
+    ui.book.lock().unwrap_or_else(|p| p.into_inner()).tick(&trusted, &here, crate::my_devices::now());
+}
+
+/// The iPhone whose app answers over the cable, by its id.
+fn phone_on_cable(st: &UsbStatusSnapshot) -> Option<String> {
+    (st.state == "connected" && st.link == "usb").then(|| st.phone.phone_id.clone()).flatten()
 }
 
 fn reverse_worker_loop(
@@ -1604,7 +1629,7 @@ fn handle_ui_connection(
         ("GET", "/_nx_ui/trust") => {
             // Build 76 (NX076-09): the trusted devices for Settings → Connections. Never a key.
             let _ = read_small_body(&mut reader, &head);
-            let body = trust_list_json(&cfg, &status);
+            let body = trust_list_json(&ui, &cfg, &status);
             write_resp(&mut writer, 200, "OK", "application/json; charset=utf-8", body.as_bytes(), &[("Cache-Control", "no-store")])
         }
         ("POST", "/_nx_ui/trust") => {
@@ -1627,7 +1652,7 @@ fn handle_ui_connection(
             if action == "forget" { ui.previews.clear(); }
             match outcome {
                 Ok(()) => {
-                    let body = trust_list_json(&cfg, &status);
+                    let body = trust_list_json(&ui, &cfg, &status);
                     write_resp(&mut writer, 200, "OK", "application/json; charset=utf-8", body.as_bytes(), &[])
                 }
                 Err(e) => {
@@ -1635,6 +1660,21 @@ fn handle_ui_connection(
                     write_resp(&mut writer, 409, "Conflict", "application/json; charset=utf-8", body.as_bytes(), &[])
                 }
             }
+        }
+        // Build 85: the page of an iPhone in My devices asks for its details, when it opens and while it can be seen.
+        ("POST", "/_nx_ui/trust/details") => {
+            let body = read_small_body(&mut reader, &head)?;
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let why = refresh_details(&ui, &cfg, &status, v["pairing_id"].as_str().unwrap_or(""));
+            let mut list: serde_json::Value = serde_json::from_str(&trust_list_json(&ui, &cfg, &status)).unwrap_or_default();
+            list["details"] = serde_json::json!(why);
+            write_resp(&mut writer, 200, "OK", "application/json; charset=utf-8", list.to_string().as_bytes(), &[("Cache-Control", "no-store")])
+        }
+        ("POST", "/_nx_ui/clipboard/copy" | "/_nx_ui/clipboard/taken" | "/_nx_ui/clipboard/send") => {
+            let body = read_small_body(&mut reader, &head)?;
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let (code, answer) = clipboard_route(head.path.rsplit('/').next().unwrap_or(""), &v, &cfg, &status);
+            write_resp(&mut writer, code, if code == 200 { "OK" } else { "Refused" }, "application/json; charset=utf-8", answer.to_string().as_bytes(), &[("Cache-Control", "no-store")])
         }
         ("GET", "/_nx_ui/phone-transfers") => {
             let _ = read_small_body(&mut reader, &head);
@@ -1965,19 +2005,29 @@ fn pin_is_for(revoked: Option<&str>, connected: Option<&str>, unlocked: Option<&
 }
 
 /// Build 76 (NX076-09): the trusted devices as the window shows them, with which one is connected now.
-fn trust_list_json(cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbStatusSnapshot>>) -> String {
+/// Build 85: with the ways that are there, when it was here last, what it said of itself, and a text that waits for Copy.
+fn trust_list_json(ui: &UiSession, cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbStatusSnapshot>>) -> String {
     let (devices, notice) = cfg.phone_tunnels.trusted_devices();
-    let usb_id = {
-        let st = status.read().unwrap_or_else(|p| p.into_inner());
-        if st.state == "connected" { st.phone.phone_id.clone() } else { None }
-    };
+    let st = status.read().unwrap_or_else(|p| p.into_inner()).clone();
+    let usb_id = if st.state == "connected" { st.phone.phone_id.clone() } else { None };
+    let on_cable = phone_on_cable(&st);
+    let book = ui.book.lock().unwrap_or_else(|p| p.into_inner());
     let rows: Vec<serde_json::Value> = devices
         .iter()
         .map(|d| {
             let connected = usb_id.as_deref() == Some(d.phone_id.as_str()) || cfg.phone_tunnels.is_present(&d.phone_id);
-            serde_json::json!({
+            let (cable, wifi) = (on_cable.as_deref() == Some(d.phone_id.as_str()), cfg.phone_tunnels.is_present(&d.phone_id));
+            let mut row = book.row(&d.pairing_id, &d.system);
+            let trust = serde_json::json!({
                 "pairing_id": d.pairing_id,
                 "name": d.name,
+                "kind": d.kind,
+                // This window shows the files of this one, and over which way.
+                "active": usb_id.as_deref() == Some(d.phone_id.as_str()),
+                "way": if cable { "usb" } else if wifi { "wifi" } else { "" },
+                "cable": cable,
+                "wifi": wifi,
+                "text": cfg.phone_tunnels.text_waiting(&d.phone_id).map(|t| serde_json::json!({ "id": t.id, "begins": t.begins, "chars": t.chars })),
                 // Build 76 review (B76-17): told apart from another device with the same name.
                 "short_id": crate::trust::short_id(&d.phone_id),
                 "state": d.state.word(),
@@ -1987,10 +2037,81 @@ fn trust_list_json(cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbStatusSnapshot>
                 "code": d.code,
                 "allow": d.allow.iter().map(|w| w.word()).collect::<Vec<_>>(),
                 "connected": connected,
-            })
+            });
+            if let (Some(row), Some(trust)) = (row.as_object_mut(), trust.as_object()) { row.extend(trust.clone()); }
+            row
         })
         .collect();
     serde_json::json!({ "devices": rows, "notice": notice }).to_string()
+}
+
+/// Build 85: one short request to a trusted iPhone that is here, over the cable or else over Wi-Fi, with its own key.
+/// None: it isn't here, or didn't answer.
+fn ask_trusted_phone(cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbStatusSnapshot>>, pairing: &str, method: &str, target: &str, item: Option<&str>, body: &[u8]) -> Option<(u16, Vec<u8>)> {
+    let phone = cfg.phone_tunnels.phone_of_pairing(pairing)?;
+    let key = cfg.phone_tunnels.key_for(&phone)?;
+    let st = status.read().unwrap_or_else(|p| p.into_inner()).clone();
+    let mut stream = match (phone_on_cable(&st), st.device_id) {
+        (Some(id), Some(device)) if id == phone => connect_iphone(cfg, IphoneLink::Usb(device)).ok()?,
+        _ if cfg.phone_tunnels.is_present(&phone) => UsbStream::Tcp(cfg.phone_tunnels.open_from(&phone)?),
+        _ => return None,
+    };
+    let _ = stream.set_read_timeout(Some(PHONE_ASK_WAIT));
+    let _ = stream.set_write_timeout(Some(PHONE_ASK_WAIT));
+    let item = item.map(|i| format!("X-NX-Item: {i}\r\n")).unwrap_or_default();
+    write!(stream, "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-NX-Pin: {key}\r\n{item}Content-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).ok()?;
+    stream.write_all(body).and_then(|()| stream.flush()).ok()?;
+    let (code, answer) = read_iphone_answer(BufReader::new(stream.take(crate::my_devices::MAX_ANSWER))).ok()?;
+    if code == 401 { forget_turned_down_key(cfg, &key); }
+    Some((code, answer))
+}
+
+const PHONE_ASK_WAIT: Duration = Duration::from_secs(8);
+
+/// Build 85: asks an iPhone for its details and keeps them. "ok", "not_here", or "older" for an app that has none.
+fn refresh_details(ui: &UiSession, cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbStatusSnapshot>>, pairing: &str) -> &'static str {
+    match ask_trusted_phone(cfg, status, pairing, "GET", "/_nx_usb/device", None, b"") {
+        Some((200, body)) => {
+            let answer = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
+            let kept = ui.book.lock().unwrap_or_else(|p| p.into_inner()).details(pairing, &answer, crate::my_devices::now());
+            if kept { "ok" } else { "older" }
+        }
+        Some((404, _)) => "older",
+        _ => "not_here",
+    }
+}
+
+/// Build 85: Copy and Send text in the window. The text itself is only in the answer of `copy`, never in the log.
+fn clipboard_route(what: &str, v: &serde_json::Value, cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbStatusSnapshot>>) -> (u16, serde_json::Value) {
+    let pairing = v["pairing_id"].as_str().unwrap_or("");
+    let id = crate::clipboard::clean_id(v["id"].as_str());
+    let device = cfg.phone_tunnels.trusted_devices().0.into_iter().find(|d| d.pairing_id == pairing);
+    let (Some(device), Some(id)) = (device, id) else { return (400, serde_json::json!({ "error": "This text is gone." })) };
+    match what {
+        "copy" => match cfg.phone_tunnels.text_to_copy(&device.phone_id, &id) {
+            Some(text) => (200, serde_json::json!({ "text": text })),
+            None => (410, serde_json::json!({ "error": "This text is gone. It waits for ten minutes." })),
+        },
+        "taken" => {
+            cfg.phone_tunnels.text_taken(&device.phone_id, &id);
+            (200, serde_json::json!({ "ok": true }))
+        }
+        _ => {
+            if !device.allow.contains(&crate::trust::Word::Clipboard) {
+                return (403, serde_json::json!({ "error": "Turn on text for this device first." }));
+            }
+            let text = v["text"].as_str().unwrap_or("");
+            if let Err(e) = crate::clipboard::check(text.as_bytes()) {
+                let words = if e == crate::clipboard::Refused::TooLong { "This text is too long. 100,000 characters is the most." } else { "There is no text to send." };
+                return (400, serde_json::json!({ "error": words }));
+            }
+            match ask_trusted_phone(cfg, status, pairing, "POST", "/_nx_usb/clipboard", Some(&id), text.as_bytes()) {
+                Some((200, _)) => (200, serde_json::json!({ "ok": true })),
+                Some((404, _)) => (409, serde_json::json!({ "error": "Update NewExplorer on this device to send it text." })),
+                _ => (503, serde_json::json!({ "error": "This device didn't answer. Open NewExplorer on it and try again." })),
+            }
+        }
+    }
 }
 
 /// When the iPhone turns down a key, it no longer trusts this PC: the pairing ends here too.
@@ -5196,7 +5317,7 @@ mod answer_watch_tests {
         let tunnels = crate::phone_tunnel::PhoneTunnels::new();
         tunnels.use_trust_in_memory("AB:CD");
         let key = "k".repeat(43);
-        let pa = crate::phone_tunnel::PhoneInfo { id: "A".into(), name: "iPhone".into(), version: "2.0.76".into(), key: Some(key.clone()) };
+        let pa = crate::phone_tunnel::PhoneInfo { id: "A".into(), name: "iPhone".into(), version: "2.0.76".into(), key: Some(key.clone()), ..Default::default() };
         let pid = "pair-a-000000000000000000000021";
         tunnels.offer_pairing(pid, &pa).unwrap();
         tunnels.change_trust("approve", pid).unwrap();
@@ -6765,7 +6886,7 @@ mod tests {
             trust_revision: AtomicUsize::new(0),
             wifi_refresh: AtomicBool::new(false),
             pin: RwLock::new(Some(WindowPin {value: "fixture".into(), phone: Some("A".into()), serial: None})),
-            save: Mutex::new(None), jobs: crate::pc_files::new_jobs(),
+            save: Mutex::new(None), jobs: crate::pc_files::new_jobs(), book: Default::default(),
         });
         let st = Arc::new(RwLock::new(UsbStatusSnapshot {
             state: "connected".into(), device_id: Some(1), link: "usb", device_serial: Some("serial".into()),
@@ -6822,7 +6943,7 @@ mod tests {
             for (owner, current, keep) in [("A", "B", false), ("B", "A", true), ("B", "B", true), ("A", "A", false)] {
                 let (cfg, st, ui, local, _phone) = ir_fixture();
                 let pair = "pair-a-000000000000000000000021";
-                let a = crate::phone_tunnel::PhoneInfo {id: "A".into(), name: "Phone".into(), version: "2.0.78".into(), key: Some("k".repeat(43))};
+                let a = crate::phone_tunnel::PhoneInfo {id: "A".into(), name: "Phone".into(), version: "2.0.78".into(), key: Some("k".repeat(43)), ..Default::default() };
                 cfg.phone_tunnels.offer_pairing(pair, &a).unwrap();
                 cfg.phone_tunnels.change_trust("approve", pair).unwrap();
                 ui.pin.write().unwrap().as_mut().unwrap().phone = Some(owner.into());
@@ -6845,7 +6966,7 @@ mod tests {
     fn b84_the_window_allows_and_denies_one_word() {
         let (cfg, st, ui, local, _phone) = ir_fixture();
         let pair = "pair-a-000000000000000000000021";
-        let a = crate::phone_tunnel::PhoneInfo {id: "A".into(), name: "Phone".into(), version: "2.0.84".into(), key: Some("k".repeat(43))};
+        let a = crate::phone_tunnel::PhoneInfo {id: "A".into(), name: "Phone".into(), version: "2.0.84".into(), key: Some("k".repeat(43)), ..Default::default() };
         cfg.phone_tunnels.offer_pairing(pair, &a).unwrap();
         cfg.phone_tunnels.change_trust("approve", pair).unwrap();
         let addr = local.local_addr().unwrap();
@@ -6881,6 +7002,90 @@ mod tests {
         assert_eq!((code, &list["devices"][0]["allow"]), (200, &serde_json::json!([])));
     }
 
+    /// Build 85: the page of an iPhone asks for its details, and text goes both ways only with the word. What the iPhone
+    /// says beyond the known fields, and the text itself, are nowhere but where they belong.
+    #[test]
+    fn b85_details_and_text_for_a_trusted_iphone() {
+        let (cfg, st, ui, local, phone) = ir_fixture();
+        let pair = "pair-a-000000000000000000000021";
+        let key = "k".repeat(43);
+        let a = crate::phone_tunnel::PhoneInfo { id: "A".into(), name: "Phone".into(), version: "2.0.85".into(), key: Some(key.clone()), system: "ios".into() };
+        cfg.phone_tunnels.offer_pairing(pair, &a).unwrap();
+        cfg.phone_tunnels.change_trust("approve", pair).unwrap();
+        let addr = local.local_addr().unwrap();
+        let ask = |method: &str, path: &str, body: serde_json::Value| {
+            let (c, s, u) = (cfg.clone(), st.clone(), ui.clone());
+            thread::scope(|scope| {
+                let task = scope.spawn(|| handle_ui_connection(local.accept().unwrap().0, c, s, Default::default(), u).unwrap());
+                let body = if method == "GET" { String::new() } else { body.to_string() };
+                let answer = http_call(addr, method, path, &[("Cookie", "nx_ui=test")], body.as_bytes());
+                task.join().unwrap();
+                (answer.0, serde_json::from_slice::<serde_json::Value>(&answer.1).unwrap_or_default())
+            })
+        };
+        // What the iPhone was asked, one connection each: its whole request, and the answer it gives.
+        let (tx, asked) = std::sync::mpsc::channel::<String>();
+        let answers = [
+            (200, serde_json::json!({ "system": "ios", "model": "iPhone17,1", "os": "27.2", "app": "2.0.85", "free": 40_000_000_000u64, "total": 255_900_000_000u64,
+                                      "battery": 76, "charging": true, "shares": ["photos"], "name": "Someone's iPhone" }).to_string()),
+            (200, "{}".to_string()), (404, "Not Found".to_string()),
+        ];
+        let fake = thread::spawn(move || for (code, body) in answers {
+            let (s, _) = phone.accept().unwrap();
+            let mut reader = BufReader::new(s.try_clone().unwrap());
+            let head = read_request_head(&mut reader).unwrap().unwrap();
+            let sent = read_small_body(&mut reader, &head).unwrap();
+            tx.send(format!("{} {} {:?} {:?} {}", head.method, head.path, head.header("x-nx-pin"), head.header("x-nx-item"), String::from_utf8(sent).unwrap())).unwrap();
+            let mut s = s;
+            write!(s, "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+
+        note_devices(&ui, &cfg, &st);
+        let none = serde_json::Value::Null;
+        let d = ask("GET", "/_nx_ui/trust", none.clone()).1["devices"][0].clone();
+        assert_eq!((d["title"].as_str(), d["way"].as_str(), d["cable"].as_bool(), d["wifi"].as_bool(), d["active"].as_bool()),
+                   (Some("iPhone"), Some("usb"), Some(true), Some(false), Some(true)));
+        assert!(d["seen"].as_u64().unwrap() > 1_700_000_000 && d["text"].is_null());
+
+        let (code, list) = ask("POST", "/_nx_ui/trust/details", serde_json::json!({ "pairing_id": pair }));
+        let d = &list["devices"][0];
+        assert_eq!((code, list["details"].as_str(), d["title"].as_str(), d["shape"].as_str(), d["box_gb"].as_u64()), (200, Some("ok"), Some("iPhone 16 Pro"), Some("island"), Some(256)));
+        assert_eq!((d["last"]["battery"].as_u64(), d["name"].as_str()), (Some(76), Some("Phone")), "the name is the one of the pairing");
+        assert!(!list.to_string().contains("Someone"));
+        assert_eq!(asked.recv().unwrap(), format!("GET /_nx_usb/device Some({key:?}) None "));
+
+        // Text to the iPhone: not without the word, and then once with its number.
+        let text = "https://example.com/private-words";
+        let send = serde_json::json!({ "pairing_id": pair, "id": "0123456789abcdef", "text": text });
+        assert_eq!(ask("POST", "/_nx_ui/clipboard/send", send.clone()).0, 403);
+        ask("POST", "/_nx_ui/trust", serde_json::json!({ "action": "allow", "pairing_id": pair, "word": "clipboard" }));
+        assert_eq!(ask("POST", "/_nx_ui/clipboard/send", send.clone()).0, 200);
+        assert_eq!(asked.recv().unwrap(), format!("POST /_nx_usb/clipboard Some({key:?}) Some(\"0123456789abcdef\") {text}"));
+        let old = ask("POST", "/_nx_ui/clipboard/send", send.clone());
+        assert!(old.0 == 409 && old.1["error"].as_str().unwrap().starts_with("Update NewExplorer"), "{old:?}");
+        assert_eq!(ask("POST", "/_nx_ui/clipboard/send", serde_json::json!({ "pairing_id": pair, "id": "0123456789abcdef", "text": " " })).0, 400);
+        fake.join().unwrap();
+
+        // Text from the iPhone: the window shows its beginning, Copy gets it whole, and then it is gone.
+        cfg.phone_tunnels.text_from_phone(pair, "fedcba9876543210", text);
+        assert_eq!(ask("GET", "/_nx_ui/trust", none.clone()).1["devices"][0]["text"]["begins"].as_str(), Some(text));
+        let item = serde_json::json!({ "pairing_id": pair, "id": "fedcba9876543210" });
+        assert_eq!(ask("POST", "/_nx_ui/clipboard/copy", item.clone()).1["text"].as_str(), Some(text));
+        assert_eq!(ask("POST", "/_nx_ui/clipboard/taken", item.clone()).0, 200);
+        assert_eq!(ask("POST", "/_nx_ui/clipboard/copy", item).0, 410);
+        // Without the word nothing that waited stays.
+        cfg.phone_tunnels.text_from_phone(pair, "aaaaaaaaaaaaaaaa", text);
+        ask("POST", "/_nx_ui/trust", serde_json::json!({ "action": "deny", "pairing_id": pair, "word": "clipboard" }));
+        assert!(cfg.phone_tunnels.text_waiting("A").is_none());
+        // Nor does it after a Disconnect.
+        cfg.phone_tunnels.text_from_phone(pair, "bbbbbbbbbbbbbbbb", text);
+        cfg.phone_tunnels.change_trust("disconnect", pair).unwrap();
+        assert!(cfg.phone_tunnels.text_waiting("A").is_none());
+        // Its page stays, and its details can't be asked for any more.
+        assert_eq!(ask("POST", "/_nx_ui/trust/details", serde_json::json!({ "pairing_id": pair })).1["details"].as_str(), Some("not_here"));
+        assert!(!crate::nxlog::rows().unwrap_or_default().join("\n").contains("private-words"), "never in the log");
+    }
+
     #[test]
     fn ir78_coalesces_wifi_refresh_without_losing_the_last_request() {
         let pending = AtomicBool::new(false);
@@ -6901,7 +7106,7 @@ mod tests {
         *ui.pin.write().unwrap() = None;
         let pair = "pair-a-000000000000000000000021";
         let a = crate::phone_tunnel::PhoneInfo {
-            id: "A".into(), name: "Phone".into(), version: "2.0.78".into(), key: Some("k".repeat(43)),
+            id: "A".into(), name: "Phone".into(), version: "2.0.78".into(), key: Some("k".repeat(43)), ..Default::default()
         };
         cfg.phone_tunnels.offer_pairing(pair, &a).unwrap();
         cfg.phone_tunnels.change_trust("approve", pair).unwrap();
@@ -6920,7 +7125,7 @@ mod tests {
             let (cfg, st, ui, _local, _phone) = ir_fixture();
             let pair = "pair-a-000000000000000000000021";
             let a = crate::phone_tunnel::PhoneInfo {
-                id: "A".into(), name: "Phone".into(), version: "2.0.78".into(), key: Some("k".repeat(43)),
+                id: "A".into(), name: "Phone".into(), version: "2.0.78".into(), key: Some("k".repeat(43)), ..Default::default()
             };
             cfg.phone_tunnels.offer_pairing(pair, &a).unwrap();
             cfg.phone_tunnels.change_trust("approve", pair).unwrap();
@@ -6954,7 +7159,7 @@ mod tests {
         let (cfg, st, ui, local, phone) = ir_fixture();
         let pair = "pair-a-000000000000000000000021";
         let a = crate::phone_tunnel::PhoneInfo {
-            id: "A".into(), name: "Phone".into(), version: "2.0.78".into(), key: Some("k".repeat(43))
+            id: "A".into(), name: "Phone".into(), version: "2.0.78".into(), key: Some("k".repeat(43)), ..Default::default()
         };
         cfg.phone_tunnels.offer_pairing(pair, &a).unwrap();
         cfg.phone_tunnels.change_trust("approve", pair).unwrap();

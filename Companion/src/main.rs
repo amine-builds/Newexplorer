@@ -12,12 +12,15 @@
 //! Advanced CLI flags (`--root`, `--port`, `--token`, `--ready-file`, `--usb-loopback-host`)
 //! remain supported for headless servers and automated testing.
 
+mod clipboard;
 mod config;
 mod crypto;
+mod device;
 mod file_id;
 mod fs_ops;
 mod jobs;
 mod launch;
+mod my_devices;
 mod nxlog;
 mod ocr;
 mod archive;
@@ -29,6 +32,7 @@ mod threemf;
 mod dxf;
 mod tools;
 mod pc_files;
+mod phone_model;
 mod phone_tunnel;
 mod protocol;
 mod report;
