@@ -48,8 +48,7 @@ int32_t nx_smb_list_shares(NxSmbClient *client,
                            size_t err_len);
 
 /// Lists a directory inside the connected share. On success, *out_json holds a JSON array of
-/// objects {"name":..., "is_dir":bool, "size":int64, "mtime":double|null, "number":uint64|null}.
-/// Build 84: "number" is the server's own number of the file.
+/// objects {"name":..., "is_dir":bool, "size":int64, "mtime":double|null}.
 int32_t nx_smb_list_dir(NxSmbClient *client,
                         const char *path,
                         char **out_json,
@@ -99,7 +98,8 @@ int32_t nx_smb_remove_item(NxSmbClient *client,
 
 /// Build 84: a look at one name itself, not at what a link leads to. On success *out_json holds "null" when nothing
 /// has the name, else {"kind":"file"|"folder"|"link", "size":int64, "mtime":double|null, "number":uint64|null}, with
-/// the date in the same digits as in the list. Free it with nx_smb_free_string().
+/// the date in the same digits as in the list. Free it with nx_smb_free_string(). The number is only for
+/// nx_smb_delete_file_like, from a look right before it: on disks with FAT and exFAT it isn't for ever.
 int32_t nx_smb_look(NxSmbClient *client,
                     const char *path,
                     char **out_json,

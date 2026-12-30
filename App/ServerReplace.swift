@@ -37,13 +37,14 @@ struct ServerLook: Codable, Equatable, Sendable {
         self.version = version
     }
 
-    /// Is this still the thing that `then` describes? For a file everything that the server tells has to be the same. A folder is
-    /// never deleted, so for it the kind is enough, and the number where there is one. `renamed`: some WebDAV servers name a new
-    /// version after a rename, and that alone is no difference here.
+    /// Is this still the thing that `then` describes? For a file kind, size, date and version have to be the same. A folder is
+    /// never deleted, so for it the kind is enough. The number doesn't count: on disks with FAT and exFAT a file gets another one
+    /// with a rename, or when the server has forgotten it for a while. It is only for the deletion, from the look right before it.
+    /// `renamed`: some WebDAV servers name a new version after a rename, and that alone is no difference here.
     func isSame(as then: ServerLook, renamed: Bool = false) -> Bool {
         guard kind == then.kind, kind != .link else { return false }
-        if kind == .folder { return then.number == nil || number == then.number }
-        return size == then.size && date == then.date && number == then.number && (renamed || version == then.version)
+        if kind == .folder { return true }
+        return size == then.size && date == then.date && (renamed || version == then.version)
     }
 
     /// Without a real size and a real date nobody can say that a file is unchanged.

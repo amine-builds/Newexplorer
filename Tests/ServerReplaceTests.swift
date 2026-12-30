@@ -61,7 +61,8 @@ private final class Thing {
     var size: Int64
     var date: Double
     var words: Words
-    let number: UInt64
+    /// On some disks (FAT, exFAT) this isn't for ever: `hasNewNumbers`.
+    var number: UInt64
     var version: Int
     /// What the question was about.
     var asked: Words = 0
@@ -130,6 +131,7 @@ private struct Game {
     var twins = false
     var mistake: Mistake?
     var isSource = false
+    var newNumbers = false
     var name: String { "\(server) \(isFolder ? "folder" : "file") \(isSource ? "source" : "\(op)")" }
 }
 
@@ -172,6 +174,8 @@ private final class World: @unchecked Sendable {
     var split: [(Thing, Thing)] = []
     var theirs = 0, isTooLate = false
     let hasNewVersions: Bool
+    /// SMB, a disk with FAT or exFAT: a new number with each rename, and when the server has forgotten the files for a while.
+    let hasNewNumbers: Bool
     /// For a play with a fixed course: how this request goes. It can change the world itself.
     var script: ((Request) -> Way?)?
     private var count = 0
@@ -182,6 +186,7 @@ private final class World: @unchecked Sendable {
         old = game.isFolder ? 3 : 1
         must = old
         hasNewVersions = !game.isSource && server == .webdav && choices.pick(2) == 1
+        hasNewNumbers = server == .smb && (game.newNumbers || choices.pick(2) == 1)
         fs = [(wanted, make(game.isFolder ? .folder : .file, game.twins ? 2 : 1, game.twins ? 50 : 1, old))]
     }
 
@@ -249,7 +254,7 @@ private final class World: @unchecked Sendable {
             let thing = there!
             if held == nil { uploads[name] = thing }
             if thing.words & word == 0 { thing.words |= word; thing.size += 1; thing.version = newVersion() }
-            if thing.words & mine == mine { arrived |= mine }                  // complete, and nobody has to say so
+            if thing.words & mine == mine { arrived |= mine; forgets() }       // complete, and nobody has to say so
             return true
         case let .rename(from, to, turn):
             guard let there = find(from), !there.isLocked, find(to) == nil || game.mistake == .renameOverwrites else { return false }
@@ -284,14 +289,18 @@ private final class World: @unchecked Sendable {
 
     private func renamed(_ thing: Thing) -> Thing {
         if hasNewVersions { thing.version = newVersion() }
+        if hasNewNumbers { thing.number = UInt64(newVersion()) }
         return thing
     }
+
+    /// The server has forgotten the files during a long copy.
+    func forgets() { if hasNewNumbers { for (_, thing) in fs { thing.number = UInt64(newVersion()) } } }
 
     /// The new one has the name. Is what made room for it the one from the question?
     private func judge(_ turn: Int) {
         guard let (old, words, look) = seen[turn], let (thing, before, asked) = approved[turn] else { found.insert("REPLACED WITHOUT A LOOK"); return }
         if old === thing, old.kind == .folder || words == before { return }
-        if look.kind != asked.kind || look.size != asked.size || look.date != asked.date || look.number != asked.number {
+        if look.kind != asked.kind || look.size != asked.size || look.date != asked.date {
             found.insert("REPLACED WITHOUT A QUESTION")
         } else if look.version != asked.version {
             found.insert(Issue.version)
@@ -378,7 +387,7 @@ private final class World: @unchecked Sendable {
                 let w = theirWord(), gone = take(n)!
                 mayGo |= gone.words                                            // they have deleted it themselves
                 put(n, make(gone.kind, gone.size, gone.date, w))
-                if server.deletesByName { why[w] = Issue.twin }
+                if server != .webdav { why[w] = Issue.twin }                  // a version tells them apart
             case let .otherKind(n):
                 let w = theirWord(), gone = take(n)!
                 mayGo |= gone.words
@@ -603,11 +612,14 @@ private final class Place: ServerPlace, @unchecked Sendable {
             let file: Thing
             switch try await ask(.open(name)) {
             case .nothing: return .gone
-            case let .thing(thing): file = thing
+            case let .thing(thing):
+                file = thing
+                // Size and date can't tell them apart.
+                if isOld, let turn, let approved = world.approved[turn] { file.isMistaken = file !== approved.thing }
             case .noAnswer: return .noAnswer
             default: return .refused
             }
-            guard file.look(.smb).isSame(as: seen) || mistake == .noLastLook else { file.isOpen = false; return .changed }
+            guard file.look(.smb) == seen || mistake == .noLastLook else { file.isOpen = false; return .changed }
             switch try await ask(.deleteOpen(file)) {
             case .done: return .deleted
             case .noAnswer: return .noAnswer
@@ -827,7 +839,7 @@ private final class SourcePlace: ServerPlace, @unchecked Sendable {
                 let i = world.fs.firstIndex { $0.name == world.wanted }!
                 world.fs[i].name = "their place/\(world.theirs)"
                 world.put(world.wanted, world.make(act == "a folder" ? .folder : .file, isTwin ? there.size : 1, isTwin ? there.date : Double(100 + world.theirs), w))
-                if isTwin, shown == .sftp { world.why[w] = Issue.twin }
+                if isTwin, shown == .sftp || shown == .smb { world.why[w] = Issue.twin }
             } else {
                 there.words |= w
                 if act != "saves without any trace" { there.version = world.newVersion() }
@@ -886,6 +898,7 @@ private final class SourcePlace: ServerPlace, @unchecked Sendable {
         guard world.find(world.wanted)?.look(shown) == before else { return }  // it isn't the file from the list: nothing is copied
         place.others("before the reading")
         place.copied = world.find(world.wanted)!.words
+        world.forgets()
         place.others("before the last look")
         var like = before
         if world.game.mistake == .sourceNewVersion { like.version = world.find(world.wanted)?.look(shown).version }
@@ -1105,8 +1118,8 @@ final class ServerReplaceTests: XCTestCase {
         let world: World, place: Place
         var record: ReplaceRecord
         var now: Date
-        init(_ server: Server, isFolder: Bool = false, at now: Date, asked change: (inout ServerLook) -> Void = { _ in }) {
-            world = World(Game(server: server, isFolder: isFolder), Choices())
+        init(_ server: Server, isFolder: Bool = false, newNumbers: Bool = false, at now: Date, asked change: (inout ServerLook) -> Void = { _ in }) {
+            world = World(Game(server: server, isFolder: isFolder, newNumbers: newNumbers), Choices())
             place = Place(world, device: 1, turns: nil)
             var asked = world.fs[0].thing.look(server)
             change(&asked)
@@ -1180,6 +1193,30 @@ final class ServerReplaceTests: XCTestCase {
             XCTAssertEqual(end, ReplaceEnd(how: .done, old: "Letter (replaced 2026-12-29 23.41).pdf", oldStays: .refused))
             XCTAssertEqual(c.world.found, [])
         }
+    }
+
+    /// SMB on a disk with FAT or exFAT (a USB stick in a router, an external disk of a PC): a rename and time give a file another number.
+    func testADiskThatNumbersItsFilesAnew() async throws {
+        for afterAWhile in [false, true] {
+            var c = Course(.smb, newNumbers: true, at: day)
+            if afterAWhile { c.world.forgets() }
+            var end = try await c.run()
+            XCTAssertEqual(end, ReplaceEnd(how: .done))
+            XCTAssertEqual(c.names, ["Letter.pdf"])
+            c = Course(.smb, isFolder: true, newNumbers: true, at: day)
+            if afterAWhile { c.world.forgets() }
+            end = try await c.run()
+            XCTAssertEqual(end, ReplaceEnd(how: .done, old: "Photos (replaced 2026-12-29 23.41)", oldStays: .folder))
+            XCTAssertEqual(c.world.found, [])
+        }
+        let world = World(Game(server: .smb, isSource: true, newNumbers: true), Choices()), place = SourcePlace(world, shown: .smb)
+        let before = world.find(world.wanted)!.look(.smb)
+        place.before = before
+        place.copied = world.find(world.wanted)!.words
+        world.forgets()
+        let gone = try await ServerReplace.removeSource(world.wanted, like: before, at: place)
+        XCTAssertEqual(gone, .gone)
+        XCTAssertEqual(world.found, [])
     }
 
     /// A folder that a WebDAV server moves only in part: everything is still there, and the notice names both places.

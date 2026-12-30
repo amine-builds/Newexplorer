@@ -11,7 +11,7 @@ mod one_name;
 mod one_name_tests;
 
 use one_name::{Answer, Kind, Look};
-use smb2::{ClientConfig, Error, ErrorKind, ListOptions, NegotiatedParams, ReadAhead, SmbClient, Tree};
+use smb2::{ClientConfig, Error, ErrorKind, NegotiatedParams, ReadAhead, SmbClient, Tree};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Mutex;
 
@@ -348,8 +348,6 @@ impl NxSmbClient {
 
     async fn list_dir(&self, path: &str) -> Result<String, (i32, String)> {
         let rel = normalize_smb_path(path);
-        // Build 84: the server's number of each file comes along in the same answer.
-        let options = ListOptions::new().index_numbers(true);
         let mut state = self.state.lock().await;
         self.ensure_connected_share(&mut state).await?;
         let first = {
@@ -357,7 +355,7 @@ impl NxSmbClient {
             client
                 .as_mut()
                 .unwrap()
-                .list_directory_with(tree.as_mut().unwrap(), &rel, options)
+                .list_directory(tree.as_mut().unwrap(), &rel)
                 .await
         };
         let entries = match first {
@@ -368,7 +366,7 @@ impl NxSmbClient {
                 client
                     .as_mut()
                     .unwrap()
-                    .list_directory_with(tree.as_mut().unwrap(), &rel, options)
+                    .list_directory(tree.as_mut().unwrap(), &rel)
                     .await
                     .map_err(|e| (error_to_errno(&e), e.to_string()))?
             }
@@ -386,19 +384,15 @@ impl NxSmbClient {
             }
             first_item = false;
             let mtime = one_name::seconds(entry.modified).unwrap_or_else(|| "null".to_string());
-            let number = one_name::real_number(entry.index_number)
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "null".to_string());
             let size = entry.size.min(i64::MAX as u64) as i64;
             use std::fmt::Write as _;
             let _ = write!(
                 json,
-                "{{\"name\":{},\"is_dir\":{},\"size\":{},\"mtime\":{},\"number\":{}}}",
+                "{{\"name\":{},\"is_dir\":{},\"size\":{},\"mtime\":{}}}",
                 json_escape(&entry.name),
                 if entry.is_directory { "true" } else { "false" },
                 size,
-                mtime,
-                number
+                mtime
             );
         }
         json.push(']');
