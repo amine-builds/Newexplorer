@@ -92,16 +92,19 @@ Each repair has a test that was red before it. Tested on Linux, as above, and th
 
 **Check first on devices.** Replace a folder and a file on each kind of server, and once with the connection cut in the middle. Delete something too large for the bin in the Companion's window. A copy between two panes of one PC, one over the cable and one over Wi-Fi. The Companion closed and opened during a copy. The cable from one PC to another and back.
 
-### Step 84.7d: two folder repairs
+### Step 84.7d: three folder repairs
 
-On top of `e63be43`, one commit.
+On top of `e63be43`, one commit for the first two and one for the third.
 
 | # | Problem | Cause | Repair |
 | --- | --- | --- | --- |
 | 1 | A folder copy broke off after a file had arrived, and the second try replaced the folder before anybody had opened it. The file of the first try stayed hidden in the old folder, without a word. | The old folder got its dated name, but the open records of the files in it still named the old place. | `App/ServerReplace.swift` (`filesGoAlong`, `filesAreAside`), `App/ServerPlaces.swift` (`moveRecords`): the records go along with the old folder, also from further down, before those of the new folder get the wanted name, and back again when the old folder gets its own name back. `filesAreAside` is saved in between, so an end of the app or a lost answer at any point doesn't mix them up. The old folder also waits for the last answer about a file in it, as the new one does since step 84.7. |
 | 2 | A WebDAV folder that somebody had changed during the upload was replaced, although the server named another strong version for it. | The last look before the first rename compared only the kind of a folder. | `App/ServerReplace.swift` (`run`, step 2, `hasAnotherVersion`): when the question and the last look both name a version and it isn't the same, the old folder stays in its place, and the new one gets a free name, as with a changed file. Without a version it works as before. After a rename the version isn't compared, because some servers name a new one then. |
+| 3 | A folder copy broke off after a file had arrived, and then the person renamed or moved the folder on the server with the app before opening the inner folder. The file stayed hidden, without a word. | The open records of the files in it still named the old place. | `App/ServerPlaces.swift` (`takeAlong`, `followSource`): the records go along, also from further down. This holds for a single rename, for several at once with its clean-up after an end of the app, and for a move on SMB, SFTP, WebDAV and the PC. When there is a record in the folder, the rename itself gets a record of a move first. So after a lost answer or an end of the app the next look at the folder around it finds out where the folder is now. `App/OperationRecovery.swift` (`reserve`): the folder isn't renamed or moved as long as a copy or a look is at work in it. After two seconds the app says "NewExplorer is still at work in …", which is new. While the folder is on its way, nothing begins in it. |
 
-Each repair has tests that were red before it. The big trial of Replace (`Tests/ServerReplaceTests.swift`) now also gives folders a version, plays where the records of the files in a folder are, and ends the app in the middle of moving them. Tested on Linux, as above. Not tested on an iPhone or with a real server.
+Each repair has tests that were red before it. The big trial of Replace (`Tests/ServerReplaceTests.swift`) now also gives folders a version, plays where the records of the files in a folder are, and ends the app in the middle of moving them. The third repair is tested with made-up servers of each kind and with the small SFTP server. Tested on Linux, as above. Not tested on an iPhone or with a real server.
+
+Left as it was: when somebody renames or moves the folder without the app, the records don't go along. The same holds for records of Build 83 and older on a network drive.
 
 **For Build 85.** Three small points about a Replace. No file is lost or hidden in any of them:
 

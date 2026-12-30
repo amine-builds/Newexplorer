@@ -262,7 +262,10 @@ enum FileActions {
                 if cleanOld == cleanNew { return nil }
                 let siblings = try await session.entries(path).map(\.name)
                 guard !siblings.contains(cleanNew) else { throw ExplorerError("That name already exists.") }
-                try await session.rename(at: session.child(path, cleanOld), to: session.child(path, cleanNew))
+                try await OperationRecovery.shared.takeAlong(.here(cleanOld), to: cleanNew,
+                                                             in: SFTPOperationDirectory(session: session, path: path)) {
+                    try await session.rename(at: session.child(path, cleanOld), to: session.child(path, cleanNew))
+                }
             case let .delete(entries):
                 try checkRemoteDelete(entries, against: await session.entries(path))
                 for entry in entries {
@@ -294,7 +297,10 @@ enum FileActions {
                 if !caseOnly && siblings.contains(where: { $0 == cleanNew }) {
                     throw ExplorerError("That name already exists.")
                 }
-                try await rename(cleanOld, to: cleanNew, in: WebDAVOperationDirectory(session: session, path: path))
+                let folder = WebDAVOperationDirectory(session: session, path: path)
+                try await OperationRecovery.shared.takeAlong(.here(cleanOld), to: cleanNew, in: folder) {
+                    try await rename(cleanOld, to: cleanNew, in: folder)
+                }
             case let .delete(entries):
                 // Taken before the list: when the PC restarts in between, it refuses this mark and nothing is deleted.
                 let mark = mark ?? session.activeRootStamp

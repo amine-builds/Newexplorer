@@ -179,10 +179,14 @@ struct OperationScope: Codable, Hashable {
         return OperationScope(kind: "webdav", host: baseURLString.lowercased(), port: 0,
                               user: caps.isCompanion ? (caps.rootStamp ?? "") : "", path: folder)
     }
+    /// This very folder, or one below it.
+    func isInside(_ folder: OperationScope) -> Bool {
+        kind == folder.kind && host == folder.host && port == folder.port && user == folder.user
+            && (path == folder.path || path.hasPrefix(folder.path + "/"))
+    }
     /// The same place after the folder `from` has got the name of `to`. Nil when it isn't in there.
     func moved(_ from: OperationScope, to: OperationScope) -> OperationScope? {
-        guard kind == from.kind, host == from.host, port == from.port, user == from.user,
-              path == from.path || path.hasPrefix(from.path + "/") else { return nil }
+        guard isInside(from) else { return nil }
         return OperationScope(kind: kind, host: host, port: port, user: user, path: to.path + path.dropFirst(from.path.count))
     }
     /// The folder's own name, for a notice. Nil at the top of a server, and while the folder still arrives under a hidden name.
@@ -419,6 +423,8 @@ final class OperationRecovery: @unchecked Sendable {
     private var active = Set<UUID>()
     /// Build 84: the names that copies to servers are working on now.
     private var held: [UUID: (scope: OperationScope, name: String)] = [:]
+    /// Build 84: the folders that get another name or place now. Nobody begins anything in them.
+    private var onTheMove: [UUID: [OperationScope]] = [:]
     private var keptNames: [String] = []
     /// Build 84: what the app's own notice still has to say about records of older versions, and what the person has seen.
     private var keptOlder: [Unseen] = []
@@ -484,13 +490,29 @@ final class OperationRecovery: @unchecked Sendable {
         try lock.withLock {
             guard !held.values.contains(where: {
                 $0.scope == scope && (ignoresCase ? $0.name.caseInsensitiveCompare(name) == .orderedSame : $0.name == name)
-            }) else { throw ExplorerError("Another transfer is updating “\(name)”.") }
+            }), !isOnTheMove(scope) else { throw ExplorerError("Another transfer is updating “\(name)”.") }
             held[id] = (scope, name)
         }
     }
-    func letGo(_ id: UUID) { lock.withLock { held[id] = nil } }
-    /// Is a copy still at work in this folder, or in one below it?
-    func isAtWork(in folder: OperationScope) -> Bool { lock.withLock { held.values.contains { $0.scope.moved(folder, to: folder) != nil } } }
+    func letGo(_ id: UUID) {
+        lock.withLock {
+            held[id] = nil
+            onTheMove[id] = nil
+        }
+    }
+
+    /// Before folders get another name or place: false as long as a copy or a look is at work in one of them, or below. After a yes
+    /// nobody begins there until `letGo`.
+    func reserve(_ folders: [OperationScope], by id: UUID) -> Bool {
+        let inside = records().filter { record in folders.contains { record.scope.isInside($0) } }.map(\.id)
+        return lock.withLock {
+            guard !inside.contains(where: active.contains), !held.values.contains(where: { one in folders.contains { one.scope.isInside($0) } }) else { return false }
+            onTheMove[id] = folders
+            return true
+        }
+    }
+    /// Under the lock.
+    private func isOnTheMove(_ scope: OperationScope) -> Bool { onTheMove.values.joined().contains { scope.isInside($0) } }
 
     /// Every Replace on servers in this folder that isn't forgotten yet.
     func openReplaces(in scope: OperationScope, except id: UUID? = nil) -> [ReplaceRecord] {
@@ -502,7 +524,9 @@ final class OperationRecovery: @unchecked Sendable {
         let candidates = records().filter { $0.scope == scope || $0.version == nil && $0.scope == older }
         let aMinuteAgo = ProcessInfo.processInfo.systemUptime - 60
         let claimed = lock.withLock {
-            candidates.filter { !(duringACopy && looks[$0.id] ?? -.infinity > aMinuteAgo) && active.insert($0.id).inserted }
+            candidates.filter {
+                !isOnTheMove($0.scope) && !(duringACopy && looks[$0.id] ?? -.infinity > aMinuteAgo) && active.insert($0.id).inserted
+            }
         }
         // A record that finished while the folder was read is no longer acted on.
         let pending = claimed.filter { isPending($0.id) }
@@ -656,7 +680,7 @@ final class OperationRecovery: @unchecked Sendable {
                 continue
             }
             let plan = Self.plan(record, items: items, caseSensitive: remote.caseSensitive, deletes: scope.kind == "local")
-            for action in plan.actions { try await Self.perform(action, in: remote) }
+            for action in plan.actions { try await perform(action, in: remote) }
             try? FileManager.default.removeItem(at: file(record.id))
             outcomes += plan.outcomes
         }
@@ -665,11 +689,13 @@ final class OperationRecovery: @unchecked Sendable {
     }
 
     /// Build 84: on a server a rename is sent once. Without a clear yes the record stays, and the next look goes on.
-    private static func perform(_ action: RecoveryAction, in remote: any OperationDirectory) async throws {
+    private func perform(_ action: RecoveryAction, in remote: any OperationDirectory) async throws {
         switch action {
         case let .rename(from, to):
             guard let folder = remote as? any ServerFolder else { return try await remote.rename(from, to: to) }
-            guard try await folder.rename(.here(from), to: to) == .done else { throw ExplorerError(ReplaceWords.renameNotSure(from)) }
+            try await takeAlong(.here(from), to: to, in: folder) {
+                guard try await folder.rename(.here(from), to: to) == .done else { throw ExplorerError(ReplaceWords.renameNotSure(from)) }
+            }
         case let .remove(name, isFolder): try await remote.remove(name, isFolder: isFolder)
         }
     }
@@ -686,7 +712,7 @@ final class OperationRecovery: @unchecked Sendable {
         let hadNotice = replace.notice != nil, ignoresCase = folder.ignoresCase
         let work = ServerReplace(replace, at: folder, taken: { [self] name in
             ReplaceRecord.isTaken(name, in: openReplaces(in: record.scope, except: record.id), ignoresCase: ignoresCase)
-        }, follow: { [self] in moveRecords(folder.scope(of: $0), to: folder.scope(of: $1)) }, save: { [self] now in
+        }, follow: { [self] in moveRecords(folder.scope(of: .here($0)), to: folder.scope(of: .here($1))) }, save: { [self] now in
             try update(OperationRecord(id: record.id, scope: record.scope, launch: record.launch, created: record.created, replace: now))
         })
         let now = try await Task.detached { () -> ReplaceRecord in
@@ -697,7 +723,9 @@ final class OperationRecovery: @unchecked Sendable {
         // Without an answer the next file of a copy asks again.
         if now.lostAt == replace.lostAt { looked(at: record.id) }
         follow(now, in: folder)
-        if now.isOver(at: Date()) { try? FileManager.default.removeItem(at: file(record.id)) }
+        // Without an answer about the source of a move the record stays for the next look.
+        let isKnown = await followSource(now, in: folder)
+        if isKnown, now.isOver(at: Date()) { try? FileManager.default.removeItem(at: file(record.id)) }
         if now.notice != nil, !hadNotice || now.notice != replace.notice {
             NXDiagnostics.shared.event("recovery_kept", item: 1)
             NotificationCenter.default.post(name: Self.itemsKept, object: self, userInfo: ["count": 1])
@@ -725,7 +753,7 @@ final class OperationRecovery: @unchecked Sendable {
         do {
             let plan = Self.plan(record, items: try await remote.items(naming: record.namedItems), caseSensitive: remote.caseSensitive,
                                  deletes: record.scope.kind == "local")
-            for action in plan.actions { try await Self.perform(action, in: remote) }
+            for action in plan.actions { try await perform(action, in: remote) }
             report(plan.outcomes)
             finish(record.id)
             return true

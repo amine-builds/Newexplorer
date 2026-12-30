@@ -10,8 +10,9 @@ protocol ServerFolder: OperationDirectory, ServerPlace {
     var olderScope: OperationScope? { get }
     /// The server's own words about its last clear no.
     var lastNo: String? { get }
-    /// A folder in this one.
-    func scope(of folder: String) -> OperationScope
+    func path(of name: ServerName) -> String
+    /// A folder in this one, or somewhere else on the same server.
+    func scope(of folder: ServerName) -> OperationScope
 }
 
 extension ServerFolder {
@@ -50,10 +51,10 @@ extension SMBOperationDirectory: ServerFolder, @unchecked Sendable {
     var kind: ServerKind { .smb }
     var ignoresCase: Bool { true }
     var scope: OperationScope { .share(server, path) }
-    func scope(of folder: String) -> OperationScope { .share(server, server.child(path, folder)) }
+    func scope(of folder: ServerName) -> OperationScope { .share(server, path(of: folder)) }
     var lastNo: String? { words.last }
 
-    private func path(of name: ServerName) -> String {
+    func path(of name: ServerName) -> String {
         switch name {
         case let .here(name): return server.child(path, name)
         case let .path(whole): return whole
@@ -73,10 +74,10 @@ extension SFTPOperationDirectory: ServerFolder {
     var kind: ServerKind { .sftp }
     var ignoresCase: Bool { false }
     var scope: OperationScope { .sftp(session, path) }
-    func scope(of folder: String) -> OperationScope { .sftp(session, session.child(path, folder)) }
+    func scope(of folder: ServerName) -> OperationScope { .sftp(session, path(of: folder)) }
     var lastNo: String? { words.last }
 
-    private func path(of name: ServerName) -> String {
+    func path(of name: ServerName) -> String {
         switch name {
         case let .here(name): return session.child(path, name)
         case let .path(whole): return whole
@@ -96,11 +97,11 @@ extension WebDAVOperationDirectory: ServerFolder {
     /// A PC takes `Photos` and `photos` for the same name.
     var ignoresCase: Bool { session.capabilities.isCompanion }
     var scope: OperationScope { .webDAV(session, path) }
-    func scope(of folder: String) -> OperationScope { .webDAV(session, session.child(path, folder)) }
+    func scope(of folder: ServerName) -> OperationScope { .webDAV(session, path(of: folder)) }
     var olderScope: OperationScope? { .olderWebDAV(session, path) }
     var lastNo: String? { words.last }
 
-    private func path(of name: ServerName) -> String {
+    func path(of name: ServerName) -> String {
         switch name {
         case let .here(name): return session.child(path, name)
         case let .path(whole): return whole
@@ -230,7 +231,7 @@ extension OperationRecovery {
         }
         return Work(id: id, replace: ServerReplace(made, at: folder, taken: { [self] name in
             ReplaceRecord.isTaken(name, in: openReplaces(in: scope, except: id), ignoresCase: ignoresCase)
-        }, inNewFolder: inNewFolder, follow: { [self] in moveRecords(folder.scope(of: $0), to: folder.scope(of: $1)) }, save: save), folder: folder, save: save)
+        }, inNewFolder: inNewFolder, follow: { [self] in moveRecords(folder.scope(of: .here($0)), to: folder.scope(of: .here($1))) }, save: save), folder: folder, save: save)
     }
 
     private enum Finish { case end(ReplaceEnd), stopped, goesOn }
@@ -247,9 +248,8 @@ extension OperationRecovery {
             // After Stop a file in this folder, or in the old one, may still wait for its last answer. A folder gets another name only
             // when that is over.
             let record = work.replace.record, old = !isUpload && record.asked?.kind == .folder ? record.oldName : nil
-            for name in [record.hidden, old].compactMap({ $0 }) {
-                while isAtWork(in: work.folder.scope(of: name)) { try? await Task.sleep(nanoseconds: 50_000_000) }
-            }
+            let names = [record.hidden.map(ServerName.here), old.map(ServerName.here), record.source.map(ServerName.path)].compactMap { $0 }
+            while !reserve(names.map(work.folder.scope), by: work.id) { try? await Task.sleep(nanoseconds: 50_000_000) }
             do {
                 let end = try await steps(&replace)
                 // The words of an error have the names in them. Beside a yes, and beside the words of a failed upload, somebody has
@@ -301,6 +301,7 @@ extension OperationRecovery {
             try? work.save(record)
         }
         follow(record, in: work.folder)
+        if let source = record.source, end.how == .done { moveRecords(work.folder.scope(of: .path(source)), to: work.folder.scope(of: .here(record.name))) }
         if record.isOver(at: Date()) { finish(work.id) } else { release(work.id) }
         if record.notice != nil { NotificationCenter.default.post(name: Self.itemsKept, object: self, userInfo: ["count": 1]) }
     }
@@ -309,7 +310,44 @@ extension OperationRecovery {
     /// the folder has a visible name, those that are still there go along with it.
     func follow(_ record: ReplaceRecord, in folder: any ServerFolder) {
         guard let hidden = record.hidden, let name = record.visibleNew else { return }
-        moveRecords(folder.scope(of: hidden), to: folder.scope(of: name))
+        moveRecords(folder.scope(of: .here(hidden)), to: folder.scope(of: .here(name)))
+    }
+
+    /// The same for a move inside the server when the answer got lost, or the app has ended: is the folder from `source` here now? As long
+    /// as an old folder may have the wanted name, nobody can say that. Without a record in it nobody is asked. False: no answer.
+    func followSource(_ record: ReplaceRecord, in folder: any ServerFolder) async -> Bool {
+        guard let source = record.source, record.asked?.kind != .folder || record.filesAreAside == true else { return true }
+        let old = folder.scope(of: .path(source)), new = folder.scope(of: .here(record.name))
+        guard records().contains(where: { $0.scope.isInside(old) }) else { return true }
+        guard let before = try? await folder.look(at: .path(source)), let now = try? await folder.look(at: .here(record.name)),
+              before != .noAnswer, now != .noAnswer else { return false }
+        if before == .nothing, case let .thing(look) = now, look.kind == .folder { moveRecords(old, to: new) }
+        return true
+    }
+
+    /// The person gives something in this folder another name, or moves it here from another place on the same server. When it is a folder,
+    /// the open records of the files in it go along, so that what is still hidden in there is found. As long as somebody is at work in
+    /// there, it stays as it is.
+    func takeAlong(_ from: ServerName, to name: String, in folder: any ServerFolder, _ change: () async throws -> Void) async throws {
+        let id = UUID(), old = folder.scope(of: from), start = ProcessInfo.processInfo.systemUptime
+        while !reserve([old], by: id) {
+            guard ProcessInfo.processInfo.systemUptime - start < Double(ReplaceGate.patience) / 1e9 else {
+                throw ExplorerError(ReplaceWords.isAtWork(from.last))
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        defer { letGo(id) }
+        // After an error, and after an end of the app, the next look at this folder says where it is now (`followSource`).
+        if records().contains(where: { $0.scope.isInside(old) }) {
+            try? begin(OperationRecord(id: id, scope: folder.scope, launch: launch, created: Date(),
+                                       replace: .moving(name, replacing: nil, from: folder.path(of: from))))
+        }
+        do { try await change() } catch {
+            release(id)
+            throw error
+        }
+        moveRecords(old, to: folder.scope(of: .here(name)))
+        finish(id)
     }
 
     /// Every open record of something in the folder `from`, also further down, belongs to the folder `to` now.

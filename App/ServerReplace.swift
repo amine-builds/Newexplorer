@@ -73,7 +73,15 @@ enum ServerAnswer: Equatable, Sendable {
 enum ServerDeletion: Equatable, Sendable { case deleted, changed, refused, gone, noAnswer }
 
 /// A name in the folder where something is replaced, or a whole path for the source of a move inside the server.
-enum ServerName: Hashable, Sendable { case here(String), path(String) }
+enum ServerName: Hashable, Sendable {
+    case here(String), path(String)
+    var last: String {
+        switch self {
+        case let .here(name): return name
+        case let .path(path): return path.split(separator: "/").last.map(String.init) ?? path
+        }
+    }
+}
 
 /// One folder on a server. Each request goes out once and is never sent again by itself.
 /// A function throws only when the app ends in the middle (in tests): then nothing more happens.

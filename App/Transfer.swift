@@ -829,7 +829,9 @@ enum Transfer {
             if replacing {
                 try await OperationRecovery.shared.move(sameServerItem, to: name, replacing: asked, in: folder, tell: tell)
             } else {
-                try await session.rename(at: sameServerItem, to: finalPath)
+                try await OperationRecovery.shared.takeAlong(.path(sameServerItem), to: name, in: folder) {
+                    try await session.rename(at: sameServerItem, to: finalPath)
+                }
             }
             hooks.meter.add(entry.bytes ?? 0, transferred: false)
             return true
@@ -1011,7 +1013,9 @@ enum Transfer {
             if let approvedRevision {
                 try await session.moveOnPC(from: sameServerItem, to: finalPath, expectedRevision: approvedRevision, sourceRevision: revision)
             } else if !replacing, session.capabilities.isCompanion {
-                try await session.moveOnPC(from: sameServerItem, to: finalPath, expectedRevision: nil)
+                try await OperationRecovery.shared.takeAlong(.path(sameServerItem), to: name, in: folder) {
+                    try await session.moveOnPC(from: sameServerItem, to: finalPath, expectedRevision: nil)
+                }
             } else {
                 // Also into a free name: another server has to give a clear yes, or the app looks what has become of it.
                 try await OperationRecovery.shared.move(sameServerItem, to: name, replacing: asked, in: folder, tell: tell)

@@ -150,6 +150,10 @@ enum ReplaceWords {
     static func renameShowsNeither(_ old: String, _ new: String) -> String {
         "The server didn’t confirm the new name of “\(old)”. At the moment it shows neither “\(old)” nor “\(new)”. Open the folder again in a moment."
     }
+    /// The person renames or moves a folder on a server while a copy into it goes on.
+    static func isAtWork(_ name: String) -> String {
+        "NewExplorer is still at work in “\(name)”. Rename or move it when that has ended."
+    }
     /// The PC has refused a rename that was meant for its last run.
     static let renameRestarted = "NewExplorer Companion was closed or restarted on the PC, so nothing was renamed. Try again."
 

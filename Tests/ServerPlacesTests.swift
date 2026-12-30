@@ -11,8 +11,11 @@ private final class MadeUpFolder: ServerFolder, @unchecked Sendable {
     let kind: ServerKind
     let scope: OperationScope
     var olderScope: OperationScope?
-    func scope(of folder: String) -> OperationScope {
-        OperationScope(kind: scope.kind, host: scope.host, port: scope.port, user: scope.user, path: scope.path + "/" + folder)
+    func path(of name: ServerName) -> String {
+        switch name { case let .here(name): return scope.path + "/" + name; case let .path(path): return path }
+    }
+    func scope(of folder: ServerName) -> OperationScope {
+        OperationScope(kind: scope.kind, host: scope.host, port: scope.port, user: scope.user, path: path(of: folder))
     }
     var lastNo: String? { "Access denied." }
     var ignoresCase: Bool { kind == .smb }
@@ -39,7 +42,8 @@ private final class MadeUpFolder: ServerFolder, @unchecked Sendable {
     func thing(_ name: String) -> Thing? { lock.withLock { things[name] } }
 
     private func name(_ name: ServerName) -> String {
-        switch name { case let .here(name): return name; case let .path(path): return path }
+        let path = path(of: name), own = scope.path + "/"
+        return path.hasPrefix(own) ? String(path.dropFirst(own.count)) : path
     }
     private func way(_ request: String) async throws -> Way? {
         lock.withLock { said.append(request) }
@@ -715,6 +719,219 @@ final class ServerPlacesTests: XCTestCase {
         XCTAssertEqual(recovery.unseen().map(\.words), ["“Child.txt” was already on its way when the transfer was stopped. It has arrived in “\(old)”."])
     }
 
+    // MARK: The person gives a folder another name or another place
+
+    private func paths() -> [String] { recovery.records().map(\.scope.path).sorted() }
+
+    /// The records of the files in it go along, and wherever it ends, also with the app, the next look at the folder around it finds them.
+    func testB84ARenamedFolderTakesItsFilesAlong() async throws {
+        enum End: CaseIterable { case ok, refused, lost, lostButDone, endsBefore, endsAfter }
+        for end in End.allCases {
+            for from in ["Photos", "/Other/Photos"] {
+                let folder = MadeUpFolder(.sftp, [from: MadeUpFolder.folder("old")], at: "/Backup"), name = from.hasPrefix("/") ? ServerName.path(from) : .here(from)
+                let old = folder.path(of: name), new = "/Backup/Photos 2026", context = "\(end) \(from)"
+                for path in ["", "/Trip", " of others"] {
+                    let place = MadeUpFolder(.sftp, at: old + path)
+                    place.onRequest = { _ in .lost(done: false) }
+                    try? await recovery.arrive("Child.txt", replacing: nil, in: place, inNewFolder: true, tell: { _ in }) { name, _ in place.put(name, self.new) }
+                }
+                folder.onRequest = { [weak folder] _ in
+                    switch end {
+                    case .ok: return nil
+                    case .refused: return .refused
+                    case .lost: return .lost(done: false)
+                    case .lostButDone: return .lost(done: true)
+                    case .endsBefore: return .ends
+                    case .endsAfter:
+                        folder?.put("Photos 2026", folder?.thing(from))
+                        folder?.put(from, nil)
+                        return .ends
+                    }
+                }
+                do {
+                    try await recovery.takeAlong(name, to: "Photos 2026", in: folder) {
+                        guard try await folder.rename(name, to: "Photos 2026") == .done else { throw Broken() }
+                    }
+                    XCTAssertEqual(end, .ok)
+                } catch { XCTAssertNotEqual(end, .ok, "\(error)") }
+                XCTAssertEqual(folder.requests.count, 1, "\(folder.requests)")
+                if end == .endsBefore || end == .endsAfter { recovery = OperationRecovery(directory: journal) }
+                // The first look gets no answer.
+                folder.onRequest = { _ in .lost(done: false) }
+                try await recovery.recover(in: folder.scope, directory: folder)
+                folder.onRequest = nil
+                for _ in 1...2 { try await recovery.recover(in: folder.scope, directory: folder) }
+                let now = [.ok, .lostButDone, .endsAfter].contains(end) ? new : old
+                XCTAssertEqual(paths().filter { $0 != "/Backup" }, [now, now + "/Trip", old + " of others"].sorted(), context)
+                XCTAssertEqual(recovery.unseen().map(\.words), [], context)
+                recovery.records().forEach { recovery.finish($0.id) }
+
+                // Without a record in it nothing is written down and nobody asks where it is.
+                let empty = MadeUpFolder(.sftp, ["Photos": MadeUpFolder.folder("old")], at: "/Backup")
+                empty.onRequest = { _ in .refused }
+                try? await recovery.takeAlong(.here("Photos"), to: "Photos 2026", in: empty) {
+                    XCTAssertEqual(self.recovery.records(), [])
+                    guard try await empty.rename(.here("Photos"), to: "Photos 2026") == .done else { throw Broken() }
+                }
+                try await recovery.recover(in: empty.scope, directory: empty)
+                XCTAssertEqual(empty.requests.count, 1, "\(empty.requests)")
+            }
+        }
+    }
+
+    /// A move inside the server, to a free name and in the place of another folder. Wherever it ends, also with the app, each file is
+    /// looked for in its own folder.
+    func testB84AMovedFolderTakesItsFilesAlong() async throws {
+        enum End: CaseIterable { case ok, refused, nameIsLost, nothingAnswers, endsBefore, endsAfter, takenAway }
+        for end in End.allCases {
+            for replaces in [false, true] {
+                let context = "\(end) \(replaces)", folder = MadeUpFolder(.webdav, ["/Other/Photos": MadeUpFolder.folder("new")], at: "/Backup"), once = Told()
+                if replaces {
+                    folder.put("Photos", MadeUpFolder.folder("old"))
+                    _ = await breaksOff(in: "Photos/Old")
+                }
+                let place = MadeUpFolder(.webdav, at: "/Other/Photos/Trip")
+                place.onRequest = { _ in .lost(done: false) }
+                try? await recovery.arrive("Child.txt", replacing: nil, in: place, inNewFolder: true, tell: { _ in }) { name, _ in place.put(name, self.new) }
+                folder.onRequest = { [weak folder] request in
+                    let isName = request == "rename /Other/Photos > Photos"
+                    if isName { once.add(ReplaceEnd(how: .notSure)) }
+                    switch end {
+                    case .ok: return nil
+                    case .refused: return isName ? .refused : nil
+                    case .nameIsLost: return isName ? .lost(done: true) : nil
+                    case .nothingAnswers: return once.all.isEmpty ? nil : .lost(done: true)
+                    case .endsBefore: return isName ? .ends : nil
+                    case .takenAway: return request.hasPrefix("rename") ? .ends : nil
+                    case .endsAfter:
+                        guard isName else { return nil }
+                        folder?.put("Photos", folder?.thing("/Other/Photos"))          // it is done, and the app has ended
+                        folder?.put("/Other/Photos", nil)
+                        return .ends
+                    }
+                }
+                try? await recovery.move("/Other/Photos", to: "Photos", replacing: folder.thing("Photos")?.look, in: folder, tell: { _ in })
+                if end == .nothingAnswers { try? await recovery.recover(in: folder.scope, directory: folder) }
+                folder.onRequest = nil
+                if [.endsBefore, .endsAfter, .takenAway].contains(end) { recovery = OperationRecovery(directory: journal) }
+                if end == .takenAway { folder.put("/Other/Photos", nil) }                // by somebody else
+                for _ in 1...2 { try await recovery.recover(in: folder.scope, directory: folder) }
+                let new = folder.texts.first { $0.value == "new" }?.key ?? "/Other/Photos"
+                XCTAssertEqual(new, [.refused, .endsBefore, .takenAway].contains(end) ? "/Other/Photos" : "Photos", context)
+                var wanted = [(new.hasPrefix("/") ? new : "/Backup/" + new) + "/Trip"]
+                if replaces { wanted.append("/Backup/" + (try XCTUnwrap(folder.texts.first { $0.value == "old" }?.key)) + "/Old") }
+                XCTAssertEqual(paths().filter { $0 != "/Backup" }, wanted.sorted(), context)
+                recovery.records().forEach { recovery.finish($0.id) }
+            }
+        }
+    }
+
+    /// The app has ended right after the last clear yes, and the first look gets no answer. The move is kept in mind until one does.
+    func testB84AMovedFolderIsKeptInMindWithoutAnAnswer() async throws {
+        let folder = MadeUpFolder(.webdav, ["Other": MadeUpFolder.folder("new")], at: "/Backup")
+        _ = await breaksOff(in: "Photos")
+        var move = ReplaceRecord.moving("Other", replacing: nil, from: "/Backup/Photos")
+        move.state = .done
+        move.isRunning = false
+        let record = OperationRecord(id: UUID(), scope: folder.scope, launch: UUID(), created: Date(), replace: move)
+        try recovery.begin(record)
+        recovery.release(record.id)
+        folder.onRequest = { _ in .lost(done: false) }
+        try await recovery.recover(in: folder.scope, directory: folder)
+        XCTAssertEqual(paths(), ["/Backup", "/Backup/Photos"])
+        folder.onRequest = nil
+        try await recovery.recover(in: folder.scope, directory: folder)
+        XCTAssertEqual(paths(), ["/Backup/Other"])
+    }
+
+    /// Stop, and at once a move of the folder, while the last answer about a file in it is still missing.
+    func testB84AMovedFolderWaitsForItsLastFile() async throws {
+        let folder = MadeUpFolder(.webdav, ["/Backup/Photos": MadeUpFolder.folder("new")], at: "/Other"), answers = DispatchSemaphore(value: 0)
+        let child = MadeUpFolder(.webdav, at: "/Backup/Photos"), isWaiting = expectation(description: "the server doesn't answer")
+        hold("rename .NX-", in: child, isWaiting, answers)
+        let first = Task {
+            try await self.recovery.arrive("Child.txt", replacing: nil, in: child, inNewFolder: true, tell: { _ in }) { name, _ in child.put(name, self.new) }
+        }
+        await fulfillment(of: [isWaiting], timeout: 5)
+        first.cancel()
+        do { try await first.value; XCTFail("Stop was pressed") } catch { XCTAssertTrue(error is TransferUncertain, "\(error)") }
+        let second = Task { try await self.recovery.move("/Backup/Photos", to: "Photos", replacing: nil, in: folder) }
+        try await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertEqual(folder.requests, [], "a file in it is still on its way")
+        answers.signal()
+        try await second.value
+        XCTAssertEqual(folder.texts, ["Photos": "new"])
+        XCTAssertEqual(child.texts, ["Child.txt": "new!!"])
+        XCTAssertEqual(recovery.unseen().map(\.words), ["“Child.txt” was already on its way when the transfer was stopped. It has arrived in “Photos”."])
+    }
+
+    /// The new name has to wait as long as a copy is at work in the folder, for two seconds at most. On its way nobody begins in there.
+    func testB84ARenameWaitsForTheFilesInAFolder() async throws {
+        for answersSoon in [true, false] {
+            let folder = MadeUpFolder(.webdav, ["Photos": MadeUpFolder.folder("old")], at: "/Backup"), answers = DispatchSemaphore(value: 0)
+            let child = MadeUpFolder(.webdav, at: "/Backup/Photos"), isWaiting = expectation(description: "the server doesn't answer")
+            hold("rename .NX-", in: child, isWaiting, answers)
+            let first = Task {
+                try await self.recovery.arrive("Child.txt", replacing: nil, in: child, inNewFolder: true, tell: { _ in }) { name, _ in child.put(name, self.new) }
+            }
+            await fulfillment(of: [isWaiting], timeout: 5)
+            if answersSoon { DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { answers.signal() } }
+            do {
+                try await recovery.takeAlong(.here("Photos"), to: "Photos 2026", in: folder) {
+                    do {
+                        try await self.recovery.arrive("b.txt", replacing: nil, in: child, inNewFolder: true, tell: { _ in }) { _, _ in }
+                        XCTFail("the folder is on its way")
+                    } catch { XCTAssertEqual(error.localizedDescription, "Another transfer is updating “b.txt”.") }
+                    _ = try await folder.rename(.here("Photos"), to: "Photos 2026")
+                }
+                XCTAssertTrue(answersSoon)
+            } catch {
+                XCTAssertFalse(answersSoon, "\(error)")
+                XCTAssertEqual(error.localizedDescription, "NewExplorer is still at work in “Photos”. Rename or move it when that has ended.")
+                answers.signal()
+            }
+            try await first.value
+            XCTAssertEqual(folder.texts, [answersSoon ? "Photos 2026" : "Photos": "old"])
+            XCTAssertEqual(child.texts, ["Child.txt": "new!!"])
+            XCTAssertEqual(recovery.records(), [])
+            // Afterwards everything goes on.
+            try await recovery.arrive("b.txt", replacing: nil, in: child, inNewFolder: true, tell: { _ in }) { name, _ in child.put(name, self.new) }
+            XCTAssertEqual(child.texts, ["Child.txt": "new!!", "b.txt": "new!!"])
+        }
+    }
+
+    /// A look at a file in there counts too: at its end it saves the place that it has begun with.
+    func testB84ARenameWaitsForALook() async throws {
+        let folder = MadeUpFolder(.webdav, ["Photos": MadeUpFolder.folder("old")], at: "/Backup"), answers = DispatchSemaphore(value: 0)
+        let scope = await breaksOff(in: "Photos"), child = MadeUpFolder(.webdav, at: scope.path)
+        let isWaiting = expectation(description: "the server doesn't answer")
+        hold("look ", in: child, isWaiting, answers)
+        let look = Task { _ = try await self.recovery.recover(in: scope, directory: child) }
+        await fulfillment(of: [isWaiting], timeout: 5)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { answers.signal() }
+        try await recovery.takeAlong(.here("Photos"), to: "Photos 2026", in: folder) {
+            let before = child.requests.count
+            try await self.recovery.recover(in: scope, directory: child)
+            XCTAssertEqual(child.requests.count, before, "nobody looks while the folder is on its way")
+            _ = try await folder.rename(.here("Photos"), to: "Photos 2026")
+        }
+        try await look.value
+        XCTAssertEqual(paths(), ["/Backup/Photos 2026"])
+    }
+
+    /// The app has ended while several folders were getting new names, and one of them has a hidden name. It gets its own one back, and
+    /// the records of the files in it come along.
+    func testB84AnInterruptedRenameOfFoldersTakesTheirFilesAlong() async throws {
+        let folder = MadeUpFolder(.sftp, [".NX-rename-1": MadeUpFolder.folder("old")], at: "/Backup")
+        _ = await breaksOff(in: ".NX-rename-1/Trip")
+        let step = OperationRecord.RenameStep(original: "Photos", hidden: ".NX-rename-1", target: "Photos 2026", identity: nil)
+        try recovery.begin(.rename(in: folder.scope, steps: [step], launch: recovery.launch))
+        let next = OperationRecovery(directory: journal)
+        try await next.recover(in: folder.scope, directory: folder)
+        XCTAssertEqual(folder.texts, ["Photos": "old"])
+        XCTAssertEqual(next.records().map(\.scope.path), ["/Backup/Photos/Trip"])
+    }
+
     /// The server names a strong version for the folder, and it is another one than in the question. Then the folder stays. After its
     /// rename a version says nothing.
     func testB84AFolderWithAnotherVersionStays() async throws {
@@ -846,6 +1063,33 @@ final class ServerPlacesTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: local.appendingPathComponent("b.txt")), Data("bee".utf8))
         XCTAssertEqual(disk.deletions.count, 2)
         for number in disk.deletions { XCTAssertGreaterThan(try XCTUnwrap(number), UInt64(Int64.max)) }
+    }
+
+    /// The person renames and moves a folder with something hidden in it. Also when only the capital letters change, on the way over a
+    /// hidden name. Then it is found where the folder is now.
+    func testB84AHiddenFileIsFoundAfterARenameOnANetworkDrive() async throws {
+        let disk = FATDisk([:], folders: ["/Photos", "/Photos/Trip", "/Other"]), recovery = OperationRecovery.shared
+        let share = try Share(host: "fat-\(UUID().uuidString)", share: "Stick", user: "tester", password: "", backend: disk)
+        func folder(_ name: String) -> Entry { Entry(id: name, name: name, isFolder: true, bytes: nil, date: nil) }
+        var path = "/Photos"
+        for (number, next) in ["/Photos 2026", "/PHOTOS 2026", "/Other/PHOTOS 2026"].enumerated() {
+            let record = OperationRecord(id: UUID(), scope: .share(share, path + "/Trip"), launch: UUID(), created: Date(),
+                                         replace: .arriving("\(number).txt", replacing: nil, hidden: ".NX-put-\(number)"))
+            try recovery.begin(record)
+            recovery.release(record.id)
+            disk.write(path + "/Trip/.NX-put-\(number)", "new!!")
+            if next.hasPrefix("/Other") {
+                _ = try await Transfer.run(folder("PHOTOS 2026"), from: .share(share, "/"), to: .share(share, "/Other"), move: true, hooks: TransferHooks())
+            } else {
+                try await FileActions.perform(.rename(folder(String(path.dropFirst())), String(next.dropFirst())), at: .share(share, "/"))
+            }
+            path = next
+            _ = try await share.entries(path + "/Trip")
+            XCTAssertEqual(disk.contents.count, number + 1)
+            for (name, _) in disk.contents { XCTAssertTrue(name.hasPrefix(path + "/Trip/\(number)") || !name.contains(".NX-"), "\(disk.contents.keys)") }
+        }
+        XCTAssertEqual(disk.contents.count, 3)
+        recovery.saw(recovery.unseen())
     }
 
     func testTheNumberComesWholeOutOfTheEnginesAnswer() throws {
@@ -1260,6 +1504,39 @@ final class ServerPlacesWebDAVTests: XCTestCase {
         }
     }
 
+    /// The connection breaks after a file has arrived, and then the person renames the folder, moves it, or gives it one of several new
+    /// names, before anybody has opened it. The file is found where the folder is now, also when the answer to that got lost.
+    func testB84AHiddenFileIsFoundAfterARenameAndAMove() async throws {
+        for isLost in [false, true] {
+            for (way, now) in [("rename", "/Photos 2026"), ("several", "/Photos 2026"), ("move", "/Other/Photos")] {
+                try await with { server, session, local in
+                    let left = ReplacedNames()
+                    server.write("/Other", nil)
+                    server.way = { $0.method == "MOVE" ? .status(503, applies: false) : nil }
+                    do {
+                        try await copyFolder("first", local, to: session, left)
+                        XCTFail("the server doesn't answer")
+                    } catch { XCTAssertTrue(error is TransferUncertain, "\(error)") }
+                    server.way = { isLost && $0.method == "MOVE" ? .hangsUp(applies: true) : nil }
+                    let photos = Entry(id: "Photos", name: "Photos", isFolder: true, bytes: nil, date: nil)
+                    do {
+                        switch way {
+                        case "rename": try await FileActions.perform(.rename(photos, "Photos 2026"), at: .webdav(session, "/"))
+                        case "several": _ = try await BatchRenameExecutor.execute([(photos, "Photos 2026")], at: .webdav(session, "/"))
+                        default: _ = try await Transfer.run(photos, from: .webdav(session, "/"), to: .webdav(session, "/Other"), move: true, hooks: TransferHooks())
+                        }
+                    } catch { XCTAssertTrue(isLost && way == "move", "\(way): \(error)") }
+                    server.way = nil
+                    for folder in ["/", "/Other", now, now + "/Trip"] { _ = try await Directory.list(.webdav(session, folder)) }
+                    XCTAssertEqual(server.files, ["/Other": "folder", now: "folder", now + "/Trip": "folder", now + "/Trip/Child.txt": "first"], "\(way) \(isLost)")
+                    let said = OperationRecovery.shared.unseen().filter { $0.words.contains("Child.txt") }
+                    XCTAssertEqual(said.map(\.words), ["A copy into “Trip” was interrupted. The new one is “Child.txt”."], way)
+                    OperationRecovery.shared.saw(OperationRecovery.shared.unseen())
+                }
+            }
+        }
+    }
+
     /// Somebody else changes something in the folder while the new one is on its way. The date stays the same.
     func testB84SomebodyChangesAFolderDuringTheUpload() async throws {
         for versions in [PlainWebDAVServer.Versions.strong, .weak, .none] {
@@ -1574,6 +1851,34 @@ final class ServerPlacesSFTPTests: XCTestCase {
             try await FileActions.perform(.createFolder(".nx-Photos"), at: .sftp(session, folder))
             XCTFail("the name belongs to the app")
         } catch { XCTAssertEqual(error.localizedDescription, ReplaceWords.hiddenName) }
+    }
+
+    /// The person renames a folder with something hidden in it, and then moves it. It is found where the folder is now.
+    func testB84AHiddenFileIsFoundAfterARenameAndAMove() async throws {
+        let recovery = OperationRecovery.shared, folder = self.folder, session = self.session!
+        for name in ["/Photos", "/Photos/Trip", "/Other"] { try await session.createDirectory(atPath: folder + name) }
+        func entry(_ name: String) -> Entry { Entry(id: name, name: name, isFolder: true, bytes: nil, date: nil) }
+        var now = "/Photos"
+        for next in ["/Photos 2026", "/Other/Photos 2026"] {
+            let name = next.hasPrefix("/Other") ? "b.txt" : "a.txt", hidden = ".NX-put-" + name
+            let record = OperationRecord(id: UUID(), scope: .sftp(session, folder + now + "/Trip"), launch: UUID(), created: Date(),
+                                         replace: .arriving(name, replacing: nil, hidden: hidden))
+            try recovery.begin(record)
+            recovery.release(record.id)
+            try await session.uploadFile(at: try write(name, "local"), toPath: folder + now + "/Trip/x.txt", replacing: false)
+            try await session.rename(at: folder + now + "/Trip/x.txt", to: folder + now + "/Trip/" + hidden)
+            if name == "a.txt" {
+                try await FileActions.perform(.rename(entry("Photos"), "Photos 2026"), at: .sftp(session, folder))
+            } else {
+                _ = try await Transfer.run(entry("Photos 2026"), from: .sftp(session, folder), to: .sftp(session, folder + "/Other"), move: true, hooks: TransferHooks())
+            }
+            now = next
+            _ = try await Directory.list(.sftp(session, folder + now + "/Trip"))
+            let left = try await session.entries(folder + now + "/Trip").map(\.name)
+            XCTAssertFalse(left.contains(hidden), "\(left)")
+            XCTAssertEqual(left.count, name == "a.txt" ? 1 : 2, "\(left)")
+        }
+        recovery.saw(recovery.unseen())
     }
 
     func testARenameDoesntOverwriteAndADeletionLeavesAFolder() async throws {

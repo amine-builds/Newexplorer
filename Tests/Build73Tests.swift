@@ -1459,6 +1459,34 @@ extension Build73Tests {
         XCTAssertEqual(rig.server.read("/s3.txt"), Data("arrived".utf8), "the new arrival is never overwritten")
     }
 
+    /// A folder on the PC with something hidden in it from a broken copy gets another name, and then it moves to another folder of the
+    /// same PC. The file is found where the folder is now.
+    func testB84AHiddenFileIsFoundAfterARenameAndAMoveOnThePC() async throws {
+        let rig = try await makeRig(), recovery = OperationRecovery.shared
+        defer { rig.close() }
+        for path in ["/Photos", "/Photos/Trip", "/Other"] { rig.server.makeFolder(path) }
+        func folder(_ name: String) -> Entry { Entry(id: name, name: name, isFolder: true, bytes: nil, date: nil) }
+        var path = "/Photos"
+        for (name, next) in [("a.txt", "/Photos 2026"), ("b.txt", "/Other/Photos 2026")] {
+            let record = OperationRecord(id: UUID(), scope: .webDAV(rig.session, path + "/Trip"), launch: UUID(), created: Date(),
+                                         replace: .arriving(name, replacing: nil, hidden: ".NX-put-" + name))
+            try recovery.begin(record)
+            recovery.release(record.id)
+            rig.server.write(path + "/Trip/.NX-put-" + name, Data(name.utf8))
+            if name == "a.txt" {
+                try await FileActions.perform(.rename(folder("Photos"), "Photos 2026"), at: .webdav(rig.session, "/"))
+            } else {
+                _ = try await Transfer.run(folder("Photos 2026"), from: .webdav(rig.session, "/"), to: .webdav(rig.session, "/Other"), move: true,
+                                           hooks: TransferHooks())
+            }
+            path = next
+            _ = try await Directory.list(.webdav(rig.session, path + "/Trip"))
+            XCTAssertEqual(rig.server.leftovers, [])
+            XCTAssertEqual(rig.server.allPaths.filter { $0.hasPrefix(path + "/Trip/") }.count, name == "a.txt" ? 1 : 2, "\(rig.server.allPaths)")
+        }
+        recovery.saw(recovery.unseen())
+    }
+
     /// Build 84: that is not a name that is taken. The copy says so, and neither asks again nor sends the file again.
     @MainActor func testB84AFileThatIsOpenOnThePCIsAskedAboutOnce() async throws {
         let rig = try await makeRig()

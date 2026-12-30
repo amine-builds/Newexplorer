@@ -31,11 +31,14 @@ struct SMBDirectory: RecoveryDirectory {
     }
     /// Build 84: sent once, also when the connection breaks.
     func rename(_ from: String, to: String) async throws {
-        let reply = await server.backend.renameOnce(atPath: server.child(path, from), toPath: server.child(path, to))
-        switch reply.answer {
-        case .done: return
-        case .refused: throw ExplorerError(reply.words.flatMap { $0.isEmpty ? nil : $0 } ?? ReplaceWords.renameRefused(from))
-        case .noAnswer: throw ExplorerError(ReplaceWords.renameNotSure(from))
+        let folder = SMBOperationDirectory(server: server, path: path)
+        try await OperationRecovery.shared.takeAlong(.here(from), to: to, in: folder) {
+            let reply = await server.backend.renameOnce(atPath: server.child(path, from), toPath: server.child(path, to))
+            switch reply.answer {
+            case .done: return
+            case .refused: throw ExplorerError(reply.words.flatMap { $0.isEmpty ? nil : $0 } ?? ReplaceWords.renameRefused(from))
+            case .noAnswer: throw ExplorerError(ReplaceWords.renameNotSure(from))
+            }
         }
     }
     func remove(_ name: String) async throws {
