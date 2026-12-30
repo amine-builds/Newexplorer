@@ -78,6 +78,25 @@ extension CompanionRouteSource {
     func cableIsOut(for peerID: String?, entrance: Int?) -> Bool { cableIsOut(for: peerID) }
 }
 
+/// Build 85: the way that was chosen by hand. After a tap on Wi-Fi with the cable in, everything with that PC stays on Wi-Fi until
+/// somebody taps the cable, pulls it out, or Wi-Fi breaks. Without a choice the cable comes first, as before. Only in memory.
+final class ChosenWay: @unchecked Sendable {
+    static let shared = ChosenWay()
+    private let lock = NSLock()
+    private var onWiFi = Set<String>()
+
+    func wantsWiFi(_ peerID: String?) -> Bool {
+        guard let peer = CompanionPeer.normalized(peerID) else { return false }
+        return lock.withLock { onWiFi.contains(peer) }
+    }
+    func choose(_ link: CompanionLink, for peerID: String?) {
+        guard let peer = CompanionPeer.normalized(peerID) else { return }
+        lock.withLock { if link == .wifi { _ = onWiFi.insert(peer) } else { onWiFi.remove(peer) } }
+    }
+    /// The cable is out: the next one that comes in counts first again.
+    func cableIsOut() { lock.withLock { onWiFi.removeAll() } }
+}
+
 /// Build 84: the mark that the PC has refused in its last answer.
 final class RefusedMark: @unchecked Sendable {
     private let lock = NSLock()
@@ -93,6 +112,10 @@ struct CompanionRouteTarget: Sendable {
     /// False while nothing depends on the Companion's run: a folder list, a film, a version check, or a copy before its first byte.
     /// The new route then only has to be the same PC and the same shared folder, and brings its own mark along.
     var sameRun = true
+    /// Build 85: Wi-Fi was chosen by hand (`ChosenWay`).
+    var wantsWiFi: @Sendable () -> Bool = { false }
+    /// Build 85: Wi-Fi has broken, so the choice ends and the cable carries on.
+    var wiFiBroke: @Sendable () -> Void = {}
     var activeLink: @Sendable () -> CompanionLink
     var answers: @Sendable () async -> Bool
     /// Build 84: the last answer came from the same PC with the same shared folder, but from another run of NewExplorer Companion.
@@ -240,7 +263,7 @@ actor CompanionTransportRouter {
     /// At a piece boundary, on Wi-Fi, or when the cable plugs in for an idle folder:
     /// goes over to the cable when it is the same PC.
     func preferCable(_ target: CompanionRouteTarget) async {
-        guard settling == nil, target.activeLink() == .wifi else { return }
+        guard settling == nil, target.activeLink() == .wifi, !target.wantsWiFi() else { return }
         guard let cable = await target.candidate(.usb) else { return }
         if Self.check(target.facts, cable.facts, sameRun: target.sameRun) == .same {
             cable.adopt()
@@ -314,8 +337,10 @@ actor CompanionTransportRouter {
             if await target.answers() { return }
             if target.sameRun, await target.wasRestarted() { throw ExplorerError(WebDAVSession.restartStoppedCopyMessage, why: .otherFolder) }
             // The cable first, then Wi-Fi once the cable has had its grace.
+            // Build 85: chosen by hand, Wi-Fi is tried first and the cable at once after it, so a copy never waits because of the choice.
             var links: [CompanionLink] = [.usb]
-            if from == .wifi || waited >= grace { links.append(.wifi) }
+            if target.wantsWiFi() { links = [.wifi, .usb] }
+            else if from == .wifi || waited >= grace { links.append(.wifi) }
             for link in links {
                 guard let next = await target.candidate(link) else { continue }
                 guard Self.check(target.facts, next.facts, sameRun: target.sameRun) == .same else {
@@ -326,6 +351,7 @@ actor CompanionTransportRouter {
                     throw ExplorerError(isRestart ? WebDAVSession.restartStoppedCopyMessage : Self.refusedMessage, why: .otherFolder)
                 }
                 next.adopt()
+                if link == .usb { target.wiFiBroke() }
                 NXDiagnostics.shared.event("route_switched", item: link.recordNumber, code: from.recordNumber,
                                            elapsed: waited)
                 // Build 76 (NX076-01): the route history of the transfer, for its timing record.
@@ -353,6 +379,8 @@ extension WebDAVSession {
         return CompanionRouteTarget(
             facts: facts,
             sameRun: sameRun,
+            wantsWiFi: { ChosenWay.shared.wantsWiFi(facts.peerID) },
+            wiFiBroke: { ChosenWay.shared.choose(.usb, for: facts.peerID) },
             activeLink: { [weak self] in self?.activeLink ?? facts.link },
             answers: { [weak self] in
                 guard let self else { return false }
@@ -400,7 +428,16 @@ extension WebDAVSession {
     /// Build 75 (NX075-05): at a piece boundary on Wi-Fi, goes back to the cable once it is the same PC.
     /// `force`: bypass the 5-second look throttle (used when the cable just became ready).
     func preferCableRoute(newRun: Bool = false, force: Bool = false) async {
-        guard let router, activeLink == .wifi, let source = CompanionTransportRouter.source else { return }
+        guard let router, let source = CompanionTransportRouter.source else { return }
+        // Build 85: with Wi-Fi chosen by hand, a copy on the cable goes over at the same place. It was tried when it was chosen; if it
+        // doesn't answer any more, the choice ends, so that the copy isn't held up again.
+        if activeLink == .usb, ChosenWay.shared.wantsWiFi(capabilities.peerID) {
+            guard await router.mayLookForCable() else { return }
+            if !(await router.preferWiFi(await routeTarget(source: source, sameRun: !newRun))) { ChosenWay.shared.choose(.usb, for: capabilities.peerID) }
+            await router.cableLookDone()
+            return
+        }
+        guard activeLink == .wifi else { return }
         if !force, !(await router.mayLookForCable()) { return }
         await router.preferCable(await routeTarget(source: source, sameRun: !newRun))
         await router.cableLookDone()

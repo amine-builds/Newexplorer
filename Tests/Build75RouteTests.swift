@@ -601,6 +601,79 @@ final class Build75RouteTests: XCTestCase {
         XCTAssertEqual(fake.adopted, [.wifi, .usb])
     }
 
+    /// Build 85: Wi-Fi was chosen by hand while the cable is in. Nothing goes back to the cable, until the choice ends.
+    func testB85AChosenWiFiStaysUntilTheCableIsChosen() async throws {
+        let fake = FakeRoute(facts(.wifi)), chosen = ChosenWay()
+        fake.offer(.usb, facts(.usb))
+        var target = fake.target
+        target.wantsWiFi = { chosen.wantsWiFi(self.peer) }
+        let router = quickRouter()
+        chosen.choose(.wifi, for: peer)
+        await router.preferCable(target)
+        XCTAssertEqual(fake.link, .wifi)
+        chosen.choose(.usb, for: peer)
+        await router.preferCable(target)
+        XCTAssertEqual(fake.link, .usb)
+        chosen.choose(.wifi, for: peer)
+        XCTAssertFalse(chosen.wantsWiFi(String(repeating: "C3", count: 32)), "only this PC")
+        XCTAssertFalse(chosen.wantsWiFi(nil))
+        chosen.cableIsOut()
+        XCTAssertFalse(chosen.wantsWiFi(peer), "the next cable counts first again")
+    }
+
+    /// Build 85: a copy on the cable goes over at once when Wi-Fi was chosen, and it goes on over the cable when that Wi-Fi breaks.
+    func testB85ACopyNeverWaitsBecauseOfTheChoice() async throws {
+        let out = FakeRoute(facts(.usb))
+        out.offer(.wifi, facts(.wifi))
+        out.offer(.usb, facts(.usb))
+        var target = out.target
+        target.wantsWiFi = { true }
+        let slow = CompanionTransportRouter(grace: 5, wait: 5, pause: 10_000_000), began = Date()
+        try await slow.settle(target, meter: nil)
+        XCTAssertEqual(out.adopted, [.wifi], "Wi-Fi first, and without the cable's grace")
+
+        let broken = FakeRoute(facts(.wifi)), ended = Flag()
+        broken.offer(.usb, facts(.usb))
+        target = broken.target
+        target.wantsWiFi = { true }
+        target.wiFiBroke = { ended.set() }
+        try await slow.settle(target, meter: nil)
+        XCTAssertEqual(broken.adopted, [.usb])
+        XCTAssertTrue(ended.isSet, "the choice ends with the Wi-Fi")
+        XCTAssertLessThan(Date().timeIntervalSince(began), 3)
+    }
+
+    /// Build 85: a tap on the other way. It counts only once that way has answered; a no leaves everything as it is.
+    @MainActor func testB85ASwitchThatFailsChangesNothing() async {
+        let chosen = ChosenWay()
+        var works = false, seen: [WaySwitch.Try?] = []
+        var ways: WaySwitch!
+        ways = WaySwitch(chosen: chosen, showsNo: 0.05, reach: { _ in
+            seen.append(ways.trying)
+            // A second tap while it is still trying does nothing.
+            let second = await ways.choose(.init(pc: self.peer, link: .usb))
+            XCTAssertFalse(second)
+            return works
+        })
+        let toWiFi = WaySwitch.Try(pc: peer, link: .wifi, otherStays: true)
+        let first = await ways.choose(toWiFi)
+        XCTAssertFalse(first)
+        XCTAssertEqual(seen, [toWiFi])
+        XCTAssertNil(ways.trying)
+        XCTAssertEqual(ways.no?.words, "Wi-Fi didn’t answer. The cable stays in use. Copies go on.")
+        XCTAssertEqual([ways.failures, ways.switched], [1, 0])
+        XCTAssertFalse(chosen.wantsWiFi(peer))
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertNil(ways.no, "the red one goes by itself")
+        works = true
+        let second = await ways.choose(toWiFi)
+        XCTAssertTrue(second)
+        XCTAssertTrue(chosen.wantsWiFi(peer))
+        XCTAssertEqual([ways.failures, ways.switched], [1, 1])
+        XCTAssertEqual(WaySwitch.tryingWords(toWiFi), "Connecting over Wi-Fi… The cable stays in use until it works.")
+        XCTAssertEqual(WaySwitch.tryingWords(.init(pc: peer, link: .usb)), "Connecting over the cable…")
+    }
+
     func testLookingForTheCableIsLimited() async {
         let router = quickRouter()
         let first = await router.mayLookForCable(now: 100)
@@ -770,6 +843,13 @@ final class Build75RouteTests: XCTestCase {
 }
 
 /// A session's routes without a PC: the cable and Wi-Fi are offered and taken by the test.
+private final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var on = false
+    func set() { lock.withLock { on = true } }
+    var isSet: Bool { lock.withLock { on } }
+}
+
 final class FakeRoute: @unchecked Sendable {
     private let lock = NSLock()
     private let own: CompanionRouteFacts

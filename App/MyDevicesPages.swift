@@ -1,0 +1,967 @@
+import SwiftUI
+import UIKit
+
+// Build 85: the panel at the left, the page of a PC, Send text, and what PCs may see. They take the place of the sheet "PC Connection"
+// and have everything that stood on it.
+
+/// The round-cornered symbol of a device: blue when it is here, grey when it isn't.
+private struct DeviceSign: View {
+    let symbol: String
+    let here: Bool
+    var side: CGFloat = 40
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: side * 0.48))
+            .foregroundStyle(here ? Seaglass.accent : Color.secondary)
+            .frame(width: side, height: side)
+            .background((here ? Seaglass.accent : Color.secondary).opacity(0.14), in: RoundedRectangle(cornerRadius: side * 0.24, style: .continuous))
+            .accessibilityHidden(true)
+    }
+}
+
+private struct Dot: View {
+    let on: Bool
+    var body: some View {
+        Circle().fill(on ? Seaglass.green : Color.secondary).frame(width: 8, height: 8).accessibilityHidden(true)
+    }
+}
+
+/// The name on a line of its own, then the dot with the state, then what is free.
+private struct DeviceLines: View {
+    let title: String
+    let line: String
+    let on: Bool
+    var more: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.body.weight(.semibold)).foregroundStyle(.primary).lineLimit(2)
+            HStack(spacing: 6) {
+                Dot(on: on)
+                Text(line).font(.subheadline).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if let more { Text(more).font(.subheadline).foregroundStyle(.secondary) }
+        }
+    }
+}
+
+// MARK: - The panel
+
+/// Slides in from the left, over the panes. A tap beside it closes it.
+struct MyDevicesHost: ViewModifier {
+    @ObservedObject private var devices = MyDevices.shared
+    @ObservedObject private var bridge = USBBridgeService.shared
+    @ObservedObject private var ways = WaySwitch.shared
+    @AppStorage(Motion.key) private var motion = Motion.standard
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let scenePhase: ScenePhase
+    /// The PCs that a pane has open over Wi-Fi.
+    let panes: () -> Set<String>
+    /// Brings the pane to the front that is going to open something.
+    let show: (String) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .accessibilityHidden(devices.panel)
+            .overlay { if devices.panel { panel.transition(.opacity) } }
+            .animation(motion.spring(reduceMotion), value: devices.panel)
+            .fullScreenCover(item: $devices.page) { page in
+                DevicePage(id: page.id, sendsText: page.sendsText).accentOnEveryPage()
+            }
+            .onAppear { devices.panes = panes }
+            .onChange(of: devices.opening) { _, opening in if let opening { show(opening.pane) } }
+            .onChange(of: bridge.usbOutboundReady, initial: true) { _, _ in devices.note() }
+            .onChange(of: bridge.wifiOutboundReady) { _, _ in devices.note() }
+            .onChange(of: ways.switched) { _, _ in devices.note() }
+            .sensoryFeedback(.error, trigger: ways.failures)
+            .sensoryFeedback(.success, trigger: ways.switched)
+            .task(id: scenePhase == .active) {
+                while scenePhase == .active, !Task.isCancelled {
+                    devices.note()
+                    try? await Task.sleep(nanoseconds: 15_000_000_000)
+                }
+            }
+    }
+
+    private var panel: some View {
+        GeometryReader { area in
+            ZStack(alignment: .leading) {
+                Color.black.opacity(0.32)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture { devices.panel = false }
+                    .accessibilityHidden(true)
+                MyDevicesPanel()
+                    .frame(width: min(max(area.size.width * 0.84, 280), 400))
+                    .frame(maxHeight: .infinity)
+                    .background(Seaglass.canvas.ignoresSafeArea())
+                    .transition(reduceMotion || motion == .disabled ? .opacity : .move(edge: .leading))
+            }
+        }
+    }
+}
+
+struct MyDevicesPanel: View {
+    @ObservedObject private var devices = MyDevices.shared
+    @ObservedObject private var bridge = USBBridgeService.shared
+    @ObservedObject private var settings = USBSettings.shared
+    @ObservedObject private var trusted = TrustedPCs.shared
+    @ObservedObject private var pages = PCPages.shared
+    @ObservedObject private var servers = SavedWebDAVServers.shared
+    @ObservedObject private var shares = SavedShares.shared
+    @ObservedObject private var sftp = SavedSFTPServers.shared
+    @ObservedObject private var ways = WaySwitch.shared
+    @State private var scanning = false
+    @State private var scanned: CompanionPairingCode?
+    @State private var adding = false
+    @State private var problem: String?
+    @State private var showsShared = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("My devices").font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button { devices.panel = false } label: {
+                    Image(systemName: "xmark").font(.body.weight(.semibold)).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel("Close")
+                .accessibilityIdentifier("devices-close")
+            }
+            .padding(.leading, 20)
+            .padding(.trailing, 8)
+            .padding(.top, 6)
+            list
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("my-devices")
+        .accessibilityAddTraits(.isModal)
+        .accessibilityAction(.escape) { devices.panel = false }
+        .sheet(isPresented: $scanning, onDismiss: add) { CompanionQRScanSheet { code in scanned = code } }
+        .sheet(isPresented: $showsShared) {
+            NavigationStack {
+                SharedPlacesPage().toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showsShared = false } } }
+            }
+            .accentOnEveryPage()
+        }
+        // Each pairing is settled with its PC, as the page "PC Connection" did when it was opened. Then the free space of those that are here.
+        .task {
+            await bridge.syncTrust()
+            for row in devices.rows() where row.here && row.open {
+                guard !Task.isCancelled, let pc = row.fingerprint, let session = await bridge.detailsSession(row) else { continue }
+                if let details = try? await session.deviceDetails() { pages.took(details, of: pc) }
+                session.disconnect()
+            }
+        }
+    }
+
+    private var list: some View {
+        let rows = devices.rows(bridge: bridge)
+        let here = rows.filter(\.here), away = rows.filter { !$0.here }
+        return List {
+            if !here.isEmpty { Section("Connected") { ForEach(here) { deviceRow($0) } } }
+            if !away.isEmpty { Section("Offline") { ForEach(away) { deviceRow($0) } } }
+            Section {
+                Button { scanning = true } label: {
+                    HStack {
+                        Label("Add a PC", systemImage: "qrcode.viewfinder")
+                        if adding { Spacer(); ProgressView() }
+                    }
+                }
+                .disabled(adding)
+                .accessibilityIdentifier("usb-wifi-link-scan")
+                Button { showsShared = true } label: { Label("Cable, PIN and shared places", systemImage: "cable.connector") }
+                    .accessibilityIdentifier("devices-shared")
+            } footer: {
+                VStack(alignment: .leading, spacing: 6) {
+                    if let problem { Text(problem).foregroundStyle(Seaglass.red) }
+                    if rows.isEmpty {
+                        Text("Open NewExplorer Companion on the PC and scan the QR code in its Settings, under Pair over Wi-Fi.")
+                    } else {
+                        Text("This iPhone's ID: \(NXShortID.of(PhoneWiFiLinkIdentity.current().id))")
+                    }
+                }
+            }
+            otherServers
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .environment(\.defaultMinListHeaderHeight, 0)
+    }
+
+    private func deviceRow(_ row: PCRow) -> some View {
+        Button { devices.page = .init(id: row.id) } label: {
+            HStack(spacing: 12) {
+                DeviceSign(symbol: row.symbol, here: row.here)
+                DeviceLines(title: row.titleWithTag, line: row.line(), on: row.here && (row.open || row.server == nil), more: row.free)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Seaglass.faint)
+            }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityIdentifier("device-row")
+        // The short menu.
+        .contextMenu {
+            OpenInPane { devices.open(row.server.map { .pc($0) } ?? .cable, in: $0) }
+            if row.open {
+                if row.here {
+                    Button("Send text", systemImage: "doc.on.clipboard") { devices.page = .init(id: row.id, sendsText: true) }
+                    if let server = row.server {
+                        Button("Disconnect", systemImage: "power") { bridge.setTrustDisconnected(true, for: server) }
+                    }
+                } else {
+                    Button("Connect", systemImage: "power") { Task { await bridge.connect(row) } }
+                }
+            } else if row.record?.disconnected == true {
+                Button("Connect", systemImage: "power") { Task { await bridge.connect(row) } }
+            }
+        }
+    }
+
+    // SMB, SFTP and other WebDAV servers. Nothing that is saved changes here.
+    @ViewBuilder private var otherServers: some View {
+        let webdav = servers.all.filter { !$0.isCompanion }
+        if !shares.all.isEmpty || !sftp.all.isEmpty || !webdav.isEmpty {
+            Section("Other servers") {
+                ForEach(shares.all) { item in server(item.title, "SMB", "externaldrive.connected.to.line.below", .share(item)) }
+                ForEach(sftp.all) { item in server(item.title, "SFTP", "server.rack", .sftp(item)) }
+                ForEach(webdav) { item in server(item.title, "WebDAV", "globe", .webdav(item)) }
+            }
+        }
+    }
+
+    private func server(_ title: String, _ kind: String, _ symbol: String, _ what: MyDevices.Opening.What) -> some View {
+        Menu {
+            OpenInPane { devices.open(what, in: $0) }
+        } label: {
+            HStack(spacing: 12) {
+                DeviceSign(symbol: symbol, here: false)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.body.weight(.semibold)).foregroundStyle(.primary).lineLimit(2).multilineTextAlignment(.leading)
+                    Text(kind).font(.subheadline).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Seaglass.faint)
+            }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .menuOrder(.fixed)
+        .accessibilityIdentifier("other-server-row")
+    }
+
+    /// Saves the PC from its QR code. That alone doesn't trust it, so its page opens, where Trust this PC stands.
+    private func add() {
+        guard let code = scanned else { return }
+        scanned = nil
+        problem = nil
+        adding = true
+        NXDiagnostics.asOne { Task {
+            defer { adding = false }
+            do {
+                let saved = try await CompanionPairing.pair(code)
+                bridge.refreshWiFiLink()
+                bridge.startTrustedLinkIfPossible()
+                devices.page = .init(id: PCRow.fingerprint(of: saved) ?? saved.id)
+            } catch {
+                problem = NXProblem.text(error, doing: .pair, at: .pc(nil))
+            }
+        } }
+    }
+}
+
+/// "Open in pane A" and "Open in pane B".
+private struct OpenInPane: View {
+    let open: (String) -> Void
+    var body: some View {
+        Button("Open in pane A", systemImage: "folder") { open("A") }.accessibilityIdentifier("usb-open-pane-a")
+        Button("Open in pane B", systemImage: "folder") { open("B") }.accessibilityIdentifier("usb-open-pane-b")
+    }
+}
+
+// MARK: - The page of a PC
+
+/// The same page for a PC that is here and for one that isn't: then it is grey, with the last values and their time.
+struct DevicePage: View {
+    let id: String
+    let sendsText: Bool
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var devices = MyDevices.shared
+    @ObservedObject private var bridge = USBBridgeService.shared
+    @ObservedObject private var settings = USBSettings.shared
+    @ObservedObject private var trust = TrustedPCs.shared
+    @ObservedObject private var pages = PCPages.shared
+    @ObservedObject private var servers = SavedWebDAVServers.shared
+    @ObservedObject private var ways = WaySwitch.shared
+    @ObservedObject private var texts = TextsFromPCs.shared
+
+    private enum Answer { case none, came, older }
+    @State private var answer = Answer.none
+    @State private var problem: String?
+    @State private var asking = false
+    @State private var connecting = false
+    @State private var asksToRevoke = false
+    @State private var asksToRemove = false
+    @State private var writes = false
+
+    private var row: PCRow? { devices.rows(bridge: bridge).first { $0.id == id } }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let row { page(row) } else { Color.clear.onAppear { dismiss() } }
+            }
+            .navigationTitle("")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button { dismiss() } label: { Label("My devices", systemImage: "chevron.left").labelStyle(.titleAndIcon) }
+                        .accessibilityIdentifier("device-back")
+                }
+            }
+        }
+        .accessibilityIdentifier("device-page")
+        .onAppear { if sendsText { writes = true } }
+        .task { await bridge.syncTrust() }
+    }
+
+    private func page(_ row: PCRow) -> some View {
+        List {
+            Section { header(row) }.listRowBackground(Color.clear).listRowInsets(EdgeInsets(top: 0, leading: 4, bottom: 4, trailing: 4))
+            if let pc = row.fingerprint, let item = texts.items[pc] {
+                Section("Text from your PC") { TextFromPC(item: item) }
+            }
+            if !row.open { Section { trustState(row) } }
+            Section { buttons(row) }.listRowBackground(Color.clear).listRowInsets(EdgeInsets()).listRowSeparator(.hidden)
+            if bridge.pcTransfer != nil || !bridge.pcSaves.isEmpty, row.here {
+                Section("PC transfer") {
+                    if let snapshot = bridge.pcTransfer { USBPCTransferBar(snapshot: snapshot) }
+                    ForEach(bridge.pcSaves) { USBPCTransferBar(snapshot: $0.snapshot, save: $0) }
+                }
+            }
+            if row.server != nil { connection(row) }
+            details(row)
+            if row.cable { update }
+            if row.server != nil {
+                Section("What this PC may see") {
+                    NavigationLink { SharedPlacesPage() } label: { Label(SharedPlacesPage.words(settings), systemImage: "eye") }
+                        .accessibilityIdentifier("device-shared")
+                }
+                Section { ending(row) }
+            }
+            if let problem { Section { Text(problem).foregroundStyle(Seaglass.red).font(.callout) } }
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(Seaglass.canvas.ignoresSafeArea())
+        .sheet(isPresented: $writes) { SendTextSheet(row: row).accentOnEveryPage() }
+        .task(id: "\(row.here) \(row.open) \(row.inUse?.rawValue ?? "") \(scenePhase == .active)") { await keepAsking(row) }
+    }
+
+    private func header(_ row: PCRow) -> some View {
+        HStack(spacing: 14) {
+            DeviceSign(symbol: row.symbol, here: row.here, side: 64)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(row.titleWithTag).font(.title2.weight(.bold)).fixedSize(horizontal: false, vertical: true)
+                if let model = row.last.details?.modelWords { Text(model).font(.subheadline).foregroundStyle(.secondary) }
+                HStack(spacing: 6) {
+                    Dot(on: row.here && row.open)
+                    Text(stateWords(row)).font(.subheadline.weight(.semibold)).foregroundStyle(row.here && row.open ? Seaglass.green : .secondary)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("device-header")
+    }
+
+    private func stateWords(_ row: PCRow) -> String {
+        guard row.open, let way = row.inUse else { return row.line() }
+        return way == .usb ? "Connected over the cable" : "Connected over Wi-Fi"
+    }
+
+    // MARK: Open files, Send text, Disconnect, or Connect
+
+    @ViewBuilder private func buttons(_ row: PCRow) -> some View {
+        if row.here || row.server == nil {
+            HStack(spacing: 10) {
+                Menu {
+                    OpenInPane { devices.open(row.server.map { .pc($0) } ?? .cable, in: $0) }
+                } label: { BigButton(title: "Open files", symbol: "folder", filled: true) }
+                    .menuOrder(.fixed)
+                    .accessibilityIdentifier("device-open-files")
+                if row.open, let server = row.server {
+                    Button { writes = true } label: { BigButton(title: "Send text", symbol: "doc.on.clipboard") }
+                        .accessibilityIdentifier("device-send-text")
+                    Button { bridge.setTrustDisconnected(true, for: server) } label: { BigButton(title: "Disconnect", symbol: "power") }
+                        .accessibilityIdentifier("pc-trust-disconnect")
+                }
+            }
+            .buttonStyle(.plain)
+        } else if row.trusted {
+            VStack(alignment: .leading, spacing: 8) {
+                Button { connect(row) } label: {
+                    BigButton(title: connecting ? "Connecting…" : "Connect", symbol: "power", filled: true)
+                }
+                .buttonStyle(.plain)
+                .disabled(connecting || ways.trying != nil)
+                .accessibilityIdentifier("pc-trust-disconnect")
+                if row.record?.pcPaused != true, row.record?.disconnected != true {
+                    Text("Not found on the cable or in this Wi-Fi. Is the PC on, and is the Companion open?")
+                        .font(.footnote)
+                        .foregroundStyle(ways.no?.of.pc == row.fingerprint ? Seaglass.red : .secondary)
+                        .padding(.horizontal, 4)
+                }
+            }
+        }
+    }
+
+    private func connect(_ row: PCRow) {
+        connecting = true
+        Task { await bridge.connect(row); connecting = false }
+    }
+
+    // MARK: Trust
+
+    /// Everything about a PC that isn't trusted on both sides, or that was disconnected.
+    @ViewBuilder private func trustState(_ row: PCRow) -> some View {
+        if let server = row.server {
+            if row.fingerprint == nil {
+                Text("Add this PC again with its QR code to trust it.").font(.footnote).foregroundStyle(.secondary)
+            } else {
+                Text(caption(row, server))
+                    .font(.footnote)
+                    .foregroundStyle(row.record?.pcPaused == true ? Seaglass.orange : .secondary)
+                    .accessibilityIdentifier("usb-wifi-link-status")
+                if let code = trust.code(for: server) {
+                    Text("\(code.prefix(3)) \(code.suffix(3))")
+                        .font(.system(.title, design: .monospaced).weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .accessibilityLabel("Pairing code \(code.map(String.init).joined(separator: " "))")
+                        .accessibilityIdentifier("pc-trust-code")
+                }
+                switch row.record?.state {
+                case .trusted?:
+                    if row.record?.disconnected == true && row.here {
+                        Button("Connect") { bridge.setTrustDisconnected(false, for: server) }.accessibilityIdentifier("pc-trust-connect")
+                    }
+                case .pending?:
+                    Button("Check again") { Task { await bridge.syncTrust() } }.accessibilityIdentifier("pc-trust-check")
+                    Button(role: .destructive) { bridge.revokeTrust(server) } label: { Text("Cancel request").redWord() }
+                        .accessibilityIdentifier("pc-trust-cancel")
+                case .revokedHere? where row.record?.cancelledRequest != true:
+                    EmptyView()
+                default:
+                    Button { ask(server) } label: {
+                        HStack { Text("Trust this PC").fontWeight(.semibold); if asking { Spacer(); ProgressView() } }
+                    }
+                    .disabled(asking)
+                    .accessibilityIdentifier("pc-trust-ask")
+                }
+            }
+        } else {
+            Text("This PC is on the cable. To trust it, and to reach it over Wi-Fi, close this page and tap Add a PC. The QR code is in NewExplorer Companion, in Settings under Pair over Wi-Fi.")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
+    private func caption(_ row: PCRow, _ server: SavedWebDAVServer) -> String {
+        PCTrustCaption.text(record: row.record, pcName: server.title, onWiFi: WiFiStatus.shared.isOnWiFi,
+                            linkPC: bridge.wifiLinkActive && settings.wifiLinkServerID == server.id, linkState: bridge.inboundWiFiState)
+    }
+
+    private func ask(_ server: SavedWebDAVServer) {
+        problem = nil
+        asking = true
+        NXDiagnostics.asOne { Task {
+            defer { asking = false }
+            do { try await bridge.requestTrust(server) } catch { problem = NXProblem.text(error, doing: .trust, at: .pc(nil)) }
+        } }
+    }
+
+    // MARK: Connection
+
+    private func connection(_ row: PCRow) -> some View {
+        Section {
+            way(.usb, row, state: row.cable ? "Ready" : "Not plugged in", canSwitch: row.cable)
+            way(.wifi, row, state: wifiWords(row), canSwitch: row.here && WiFiStatus.shared.isOnWiFi)
+            HStack(spacing: 12) {
+                Image(systemName: "globe").frame(width: 28).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Away").foregroundStyle(.secondary)
+                    Text("Comes with Build 86").font(.subheadline).foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityElement(children: .combine)
+        } header: { Text("Connection") } footer: {
+            if let trying = ways.trying, trying.pc == row.fingerprint { Text(WaySwitch.tryingWords(trying)) }
+            else if let no = ways.no, no.of.pc == row.fingerprint, row.here { Text(no.words).foregroundStyle(Seaglass.red) }
+            else if let words = linkProblem(row) { Text(words).foregroundStyle(Seaglass.orange).accessibilityIdentifier("usb-wifi-link-status") }
+        }
+    }
+
+    private func wifiWords(_ row: PCRow) -> String {
+        if row.wifi { return "Ready" }
+        if !row.here, row.last.way == "wifi", let seen = row.last.seen { return "Worked last, " + DeviceWords.time(seen) }
+        return WiFiStatus.shared.isOnWiFi ? "Not connected" : "This iPhone isn’t on Wi-Fi"
+    }
+
+    /// Why the Wi-Fi link to this PC doesn't come about, when the app knows it.
+    private func linkProblem(_ row: PCRow) -> String? {
+        guard row.open, !row.wifi, let server = row.server, settings.wifiLinkServerID == server.id, case let .failed(words) = bridge.wifiLinkState else { return nil }
+        return words
+    }
+
+    private func way(_ link: CompanionLink, _ row: PCRow, state: String, canSwitch: Bool) -> some View {
+        let used = row.inUse == link && row.open, isHere = link == .usb ? row.cable : row.wifi
+        let tries = ways.trying == .init(pc: row.fingerprint ?? "", link: link, otherStays: true)
+        return HStack(spacing: 12) {
+            Image(link == .usb ? "conn-usb" : "conn-wifi").renderingMode(.template).resizable().scaledToFit().frame(width: 28, height: 24)
+                .foregroundStyle(isHere && row.open ? Seaglass.green : .secondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(link == .usb ? "Cable" : "Wi-Fi").fontWeight(used ? .semibold : .regular)
+                Text(used ? "In use now" : state).font(.subheadline).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 4)
+            if used {
+                Image(systemName: "checkmark").foregroundStyle(Seaglass.green).accessibilityHidden(true)
+            } else if tries {
+                ProgressView()
+            } else if canSwitch, row.open, let pc = row.fingerprint {
+                Button("Switch") { Task { await ways.choose(.init(pc: pc, link: link, otherStays: true)) } }
+                    .buttonStyle(.borderless)
+                    .disabled(ways.trying != nil)
+                    .accessibilityLabel(link == .usb ? "Switch to the cable" : "Switch to Wi-Fi")
+                    .accessibilityIdentifier("device-switch-" + link.rawValue)
+            }
+        }
+    }
+
+    // MARK: Storage and details
+
+    @ViewBuilder private func details(_ row: PCRow) -> some View {
+        if let details = row.last.details, row.trusted {
+            // Without a word they are of now.
+            let then = row.here ? "" : row.last.at.map { " · " + DeviceWords.time($0) } ?? ""
+            if !details.drives.isEmpty {
+                Section("Storage" + then) {
+                    ForEach(details.drives) { drive in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(drive.title)
+                            ProgressView(value: drive.used).tint(row.here ? Seaglass.accent : .secondary)
+                            Text(DeviceWords.space(drive)).font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 2)
+                        .accessibilityElement(children: .combine)
+                    }
+                }
+            }
+            Section("Details" + then) {
+                fact("Battery", details.battery?.words, "battery.75percent")
+                fact("Memory", details.memoryGB.map { "\($0) GB" }, "memorychip")
+                fact("Processor", details.processor, "cpu")
+                fact("System", details.windowsWords, "macwindow")
+                fact("Companion", details.companion, "rectangle.split.2x1")
+            }
+        } else if row.here, row.open, answer == .older {
+            Section { Text("Update NewExplorer Companion on this PC to see its storage and battery here.").font(.footnote).foregroundStyle(.secondary) }
+        }
+    }
+
+    @ViewBuilder private func fact(_ name: String, _ value: String?, _ symbol: String) -> some View {
+        if let value {
+            LabeledContent { Text(value).multilineTextAlignment(.trailing) } label: { Label(name, systemImage: symbol) }
+                .labelStyle(PlainSymbol())
+        }
+    }
+
+    /// On opening the page, and every 30 seconds while it can be seen. Never behind.
+    private func keepAsking(_ row: PCRow) async {
+        guard scenePhase == .active, row.here, row.open, let pc = row.fingerprint else { return }
+        var session: WebDAVSession?
+        defer { session?.disconnect() }
+        while !Task.isCancelled {
+            if session == nil { session = await bridge.detailsSession(row) }
+            if let open = session {
+                do {
+                    if let details = try await open.deviceDetails() {
+                        answer = .came
+                        pages.took(details, of: pc)
+                    } else { answer = .older }
+                } catch {
+                    open.disconnect()
+                    session = nil
+                }
+            }
+            try? await Task.sleep(nanoseconds: session == nil ? 10_000_000_000 : 30_000_000_000)
+        }
+    }
+
+    // MARK: Update, Revoke trust, Remove
+
+    @ViewBuilder private var update: some View {
+        if bridge.pcCompanionUpdateAvailable, let bundled = CompanionBundle.bundled {
+            Section {
+                if bridge.peerCanSelfUpdate {
+                    Button { Task { await bridge.updatePCCompanion() } } label: {
+                        HStack {
+                            Label("Update PC Companion from \(bridge.peerCompanionName ?? "") to \(bundled.buildName)", systemImage: "arrow.down.circle")
+                            if bridge.companionUpdateBusy { Spacer(); ProgressView() }
+                        }
+                    }
+                    .disabled(bridge.companionUpdateBusy)
+                    .accessibilityIdentifier("usb-update-companion")
+                } else {
+                    Text("NewExplorer Companion \(bridge.peerCompanionVersion ?? "") on this PC is older than \(bundled.buildName). Replace it once with \(bundled.buildName) from GitHub; after that, NewExplorer updates it over USB.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+        }
+        if let message = bridge.companionUpdateMessage {
+            Section { Text(message).font(.footnote).foregroundStyle(.secondary).accessibilityIdentifier("usb-update-companion-message") }
+        }
+    }
+
+    @ViewBuilder private func ending(_ row: PCRow) -> some View {
+        if let server = row.server {
+            if row.trusted && row.here {
+                Button(role: .destructive) { asksToRevoke = true } label: { Text("Revoke trust").redWord().frame(maxWidth: .infinity) }
+                    .accessibilityIdentifier("pc-trust-revoke")
+                    // At the button, because since iOS 26 a question points to the view it belongs to.
+                    .confirmationDialog("Revoke trust for \(server.title)?", isPresented: $asksToRevoke, titleVisibility: .visible) {
+                        Button("Revoke trust", role: .destructive) { bridge.revokeTrust(server) }.accessibilityIdentifier("pc-trust-revoke-confirm")
+                        Button("Cancel", role: .cancel) {}
+                    } message: { Text(revokeWords(server, forgets: false)) }
+            } else if row.record?.state != .pending {
+                Button(role: .destructive) { asksToRemove = true } label: { Text("Remove this PC").redWord().frame(maxWidth: .infinity) }
+                    .accessibilityIdentifier("pc-trust-forget")
+                    .confirmationDialog("Remove \(server.title)?", isPresented: $asksToRemove, titleVisibility: .visible) {
+                        Button("Remove", role: .destructive) { remove(server) }.accessibilityIdentifier("pc-trust-forget-confirm")
+                        Button("Cancel", role: .cancel) {}
+                    } message: { Text(row.trusted ? revokeWords(server, forgets: true) : "To add it again, scan its QR code.") }
+            }
+        }
+    }
+
+    private func revokeWords(_ server: SavedWebDAVServer, forgets: Bool) -> String {
+        var text = "\(server.title) can no longer reach this iPhone without the PIN, and the Wi-Fi link to it stops. The PC is told as soon as it can be reached."
+        if bridge.holdsWakeToken { text += " A transfer is running now: if the PC is copying to or from this iPhone, it stops." }
+        return text + (forgets ? " To add it again, scan its QR code." : " The PC's shared folder stays saved here until you remove the PC.")
+    }
+
+    private func remove(_ server: SavedWebDAVServer) {
+        if trust.isTrusted(server) { bridge.revokeTrust(server) }
+        trust.forget(server)
+        if settings.wifiLinkServerID == server.id, settings.wifiLink {
+            settings.wifiLink = false
+            bridge.refreshWiFiLink()
+        }
+        servers.forget(server)
+        pages.keep(Set(servers.all.compactMap(PCRow.fingerprint(of:))))
+        dismiss()
+    }
+}
+
+/// A symbol in the colour of the words, as on the drawing.
+private struct PlainSymbol: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 12) {
+            configuration.icon.foregroundStyle(.primary).frame(width: 28).accessibilityHidden(true)
+            configuration.title.foregroundStyle(.primary)
+        }
+    }
+}
+
+/// The three buttons below the name.
+private struct BigButton: View {
+    let title: String
+    let symbol: String
+    var filled = false
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
+        VStack(spacing: 6) {
+            Image(systemName: symbol).font(.title3)
+            Text(title).font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.7)
+        }
+        .foregroundStyle(filled ? Seaglass.onAccent : Seaglass.accent)
+        .frame(maxWidth: .infinity, minHeight: 62)
+        .padding(.horizontal, 4)
+        .background(filled ? Seaglass.accent : Seaglass.panel, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .opacity(isEnabled ? 1 : 0.5)
+        .contentShape(Rectangle())
+    }
+}
+
+// MARK: - Text
+
+/// "Text from your PC", with Copy. After Copy it is gone here and nobody else has it.
+struct TextFromPC: View {
+    let item: TextsFromPCs.Item
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text(String(item.text.prefix(300))).lineLimit(3).font(.callout)
+            Spacer(minLength: 4)
+            Button("Copy") {
+                UIPasteboard.general.string = item.text
+                TextsFromPCs.shared.taken(item.id)
+            }
+            .buttonStyle(.bordered)
+            .onPaleWords()
+            .accessibilityIdentifier("text-from-pc-copy")
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("text-from-pc")
+    }
+}
+
+/// The same as a bar on the main screen, where the person is when the PC sends something.
+struct TextFromPCBar: View {
+    @ObservedObject private var texts = TextsFromPCs.shared
+
+    var body: some View {
+        if let item = texts.items.values.max(by: { $0.at < $1.at }) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Label("Text from your PC", systemImage: "doc.on.clipboard").font(.caption.weight(.semibold))
+                    Spacer()
+                    Button { texts.taken(item.id) } label: { Image(systemName: "xmark").frame(minWidth: 32, minHeight: 28).contentShape(Rectangle()) }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Throw the text away")
+                }
+                TextFromPC(item: item)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .seaglassSurface()
+        }
+    }
+}
+
+/// Text or a link for the PC, typed or with Apple's own paste button. Nothing goes before a tap on Send.
+struct SendTextSheet: View {
+    let row: PCRow
+    @Environment(\.dismiss) private var dismiss
+    @State private var text = ""
+    @State private var number = PassedText.newNumber()
+    @State private var sending = false
+    @State private var problem: String?
+    @State private var sent = 0
+    @FocusState private var writes: Bool
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Text or a link", text: $text, axis: .vertical)
+                        .lineLimit(4...12)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .focused($writes)
+                        .accessibilityIdentifier("send-text-field")
+                    PasteButton(supportedContentTypes: [.utf8PlainText, .plainText, .url]) { providers in
+                        Task { @MainActor in if let pasted = await Self.words(of: providers) { text = pasted } }
+                    }
+                } footer: {
+                    Text("It shows on \(row.title) with a Copy button, for ten minutes at most. Up to 100,000 characters.")
+                }
+                if let problem { Section { Text(problem).foregroundStyle(Seaglass.red).font(.callout) } }
+            }
+            .navigationTitle("Send text")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    if sending { ProgressView() } else {
+                        Button("Send") { send() }
+                            .disabled(PassedText.check(text) == .empty)
+                            .accessibilityIdentifier("send-text-send")
+                    }
+                }
+            }
+            .onChange(of: text) { _, _ in number = PassedText.newNumber(); problem = nil }
+        }
+        .presentationDetents([.medium, .large])
+        .sensoryFeedback(.success, trigger: sent)
+    }
+
+    private func send() {
+        guard !sending else { return }
+        if PassedText.check(text) == .tooLong {
+            problem = NXProblem.hint(PassedText.words(status: 413, error: nil, pc: row.title) ?? "", doing: .clipboard, at: .pc(row.inUse), why: .tooLarge)
+            return
+        }
+        sending = true
+        problem = nil
+        let (words, number) = (text, number)
+        NXDiagnostics.asOne { Task {
+            defer { sending = false }
+            let place = NXPlace.pc(row.inUse)
+            guard let session = await USBBridgeService.shared.detailsSession(row) else {
+                problem = NXProblem.hint("\(row.title) can’t be reached now. Try again.", doing: .clipboard, at: place, why: .cantConnect)
+                return
+            }
+            defer { session.disconnect() }
+            do {
+                let (status, error) = try await session.sendText(words, number: number)
+                guard let no = PassedText.words(status: status, error: error, pc: row.title) else {
+                    NXStep.did(.clipboard, at: place)
+                    sent += 1
+                    dismiss()
+                    return
+                }
+                problem = NXProblem.hint(no, doing: .clipboard, at: place, why: status == 403 ? .refused : nil)
+            } catch {
+                problem = NXProblem.text(error, doing: .clipboard, at: place)
+            }
+        } }
+    }
+
+    /// What Apple's button brings: a text, or the address of a link.
+    @MainActor static func words(of providers: [NSItemProvider]) async -> String? {
+        for provider in providers {
+            if provider.canLoadObject(ofClass: NSString.self) {
+                let words: String? = await withCheckedContinuation { found in
+                    _ = provider.loadObject(ofClass: NSString.self) { value, _ in found.resume(returning: (value as? NSString).map { $0 as String }) }
+                }
+                if let words { return words }
+            }
+            if provider.canLoadObject(ofClass: NSURL.self) {
+                let words: String? = await withCheckedContinuation { found in
+                    _ = provider.loadObject(ofClass: NSURL.self) { value, _ in found.resume(returning: (value as? NSURL)?.absoluteString) }
+                }
+                if let words { return words }
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - What PCs may see, the cable and the PIN
+
+/// The same for every PC: which places of this iPhone they may see, how the cable starts, and the PIN for other programs.
+struct SharedPlacesPage: View {
+    @ObservedObject private var bridge = USBBridgeService.shared
+    @ObservedObject private var settings = USBSettings.shared
+    @State private var problem: String?
+    @State private var copied = false
+
+    /// "Photos, App files and 1 more".
+    static func words(_ settings: USBSettings) -> String {
+        words([settings.sharePhotos ? "Photos" : nil, settings.shareAppFiles ? "App files" : nil, settings.shareOnMyIPhone ? "On My iPhone" : nil,
+               settings.shareICloudDrive ? "iCloud Drive" : nil].compactMap { $0 })
+    }
+    static func words(_ places: [String]) -> String {
+        switch places.count {
+        case 0: return "Nothing"
+        case 1, 2: return places.joined(separator: " and ")
+        default: return places.prefix(2).joined(separator: ", ") + " and \(places.count - 2) more"
+        }
+    }
+
+    var body: some View {
+        List {
+            Section {
+                Toggle("Photos & Albums", isOn: $settings.sharePhotos)
+                Toggle("App files", isOn: $settings.shareAppFiles)
+                Toggle("On My iPhone (granted folders)", isOn: $settings.shareOnMyIPhone)
+                Toggle("iCloud Drive (granted folders)", isOn: $settings.shareICloudDrive)
+            } header: { Text("Places PCs may see") } footer: {
+                Text("The same for every PC. Through the USB cable, and over Wi-Fi only for a trusted PC, through an encrypted connection this iPhone makes to it. Nothing listens on Wi-Fi. Keep NewExplorer open during transfers.")
+            }
+            Section {
+                HStack(spacing: 12) {
+                    let icon = USBBridgeStatusText.icon(usbConnected: bridge.usbLinkReady, wifiReady: bridge.wifiLinkReady)
+                    Group {
+                        if icon.hasPrefix("conn-") { Image(icon).renderingMode(.template).resizable().scaledToFit().frame(width: 28, height: 28) }
+                        else { Image(systemName: icon).font(.title2) }
+                    }
+                    .foregroundStyle(bridge.usbLinkReady || bridge.wifiLinkReady ? Seaglass.green : .secondary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(USBBridgeStatusText.headline(usbPeer: bridge.usbLinkReady ? bridge.connectedPeer?.pcName : nil, usbOn: bridge.isRunning,
+                                                          wifiOn: bridge.wifiLinkActive, wifiReady: bridge.wifiLinkReady, wifiPC: bridge.wifiLinkPCName)).font(.headline)
+                        Text(status).font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 4)
+                Toggle("Start USB automatically for trusted PCs", isOn: $settings.automaticUSB)
+                    .accessibilityIdentifier("usb-automatic")
+                    .onChange(of: settings.automaticUSB) { _, on in if on { bridge.startTrustedLinkIfPossible(settings: settings) } }
+                if bridge.isRunning {
+                    Button(role: .destructive) {
+                        settings.automaticUSB = false
+                        bridge.stop()
+                    } label: { Text("Stop USB Cable Mode").redWord() }
+                    .accessibilityIdentifier("usb-stop-button")
+                } else {
+                    Button { start() } label: { Text("Start USB Cable Mode").fontWeight(.semibold) }
+                        .accessibilityIdentifier("usb-start-button")
+                }
+                if let problem = problem ?? bridge.lastError { Text(problem).foregroundStyle(Seaglass.red).font(.callout) }
+            } header: { Text("Cable") }
+            if bridge.isServing { pin }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("Cable, PIN and shared places")
+        .navigationBarTitleDisplayMode(.inline)
+        .accessibilityIdentifier("shared-places-page")
+    }
+
+    private var pin: some View {
+        Section {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Pairing PIN").font(.caption).foregroundStyle(.secondary)
+                    Text(bridge.formattedPin)
+                        .font(.system(size: 30, weight: .bold, design: .monospaced))
+                        .accessibilityIdentifier("usb-pairing-pin")
+                }
+                Spacer()
+                Button {
+                    UIPasteboard.general.string = bridge.pairingPin
+                    copied = true
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_800_000_000)
+                        copied = false
+                    }
+                } label: { Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc") }
+                .buttonStyle(.bordered)
+                .onPaleWords()
+                Button { bridge.regeneratePin() } label: { Image(systemName: "arrow.clockwise") }
+                    .buttonStyle(.bordered)
+                    .onPaleWords()
+                    .accessibilityLabel("Generate new PIN")
+            }
+            .padding(.vertical, 4)
+            if bridge.pinRotatedAfterWrongTries {
+                Label("Too many wrong PINs were tried, so iPhone made a new PIN.", systemImage: "exclamationmark.shield")
+                    .font(.footnote)
+                    .foregroundStyle(Seaglass.orange)
+                    .accessibilityIdentifier("usb-pin-rotated-notice")
+            }
+        } header: { Text("PIN for other PC apps") } footer: {
+            Text("A trusted PC needs no PIN. This PIN is only for a PC you don't trust, or for other PC apps such as WinSCP or rclone.")
+        }
+    }
+
+    private var status: String {
+        if (bridge.isRunning && (!bridge.isServing || !bridge.reverseReady)) || (bridge.wifiLinkActive && !bridge.isServing) { return "Reconnecting to Companion…" }
+        if bridge.usbLinkReady { return "Wired USB-C active · Wi-Fi not required · Screen stays awake while copying" }
+        if bridge.isRunning { return "Listening on USB (loopback only) · Screen stays awake while copying" }
+        if bridge.wifiLinkActive { return "Wi-Fi only · USB is off · Screen stays awake while copying" }
+        return "Connect your iPhone and Windows PC with a USB-C cable."
+    }
+
+    private func start() {
+        problem = nil
+        do { try bridge.start() } catch { problem = NXProblem.text(error, doing: .cable, at: .iphone) }
+    }
+}
