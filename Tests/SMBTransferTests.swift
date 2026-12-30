@@ -286,6 +286,67 @@ final class SMBTransferTests: XCTestCase {
         XCTAssertNil(mock.storedBytes(at: "/clip.bin"))
     }
 
+    /// Build 85 (2.12): a file that is larger than the free space on the iPhone isn't begun, and the message says both sizes.
+    func testAFileThatDoesNotFitOnTheIPhoneIsNotBegun() async throws {
+        let workspace = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: workspace) }
+        let from = workspace.appendingPathComponent("From", isDirectory: true), to = workspace.appendingPathComponent("To", isDirectory: true)
+        for folder in [from, to] { try Files.fm.createDirectory(at: folder, withIntermediateDirectories: true) }
+        try Data(count: 128_000).write(to: from.appendingPathComponent("film.bin"))
+        let mock = MockSMBBackend()
+        let share = try Share(host: "mock-pc-\(UUID().uuidString)", share: "Media", user: "reader", password: "secret", backend: mock)
+        let film = Entry(id: "film.bin", name: "film.bin", isFolder: false, bytes: 128_000, date: nil)
+        _ = try await Transfer.run(film, from: .local(from), to: .share(share, "/"), move: false, hooks: TransferHooks())
+
+        await Transfer.$freeSpace.withValue({ _ in 127_999 }) {
+            do {
+                _ = try await Transfer.run(film, from: .share(share, "/"), to: .local(to), move: false, hooks: TransferHooks())
+                XCTFail("the copy has begun")
+            } catch {
+                XCTAssertEqual((error as? ExplorerError)?.why, .phoneFull, "\(error)")
+                XCTAssertTrue(error.localizedDescription.contains("not enough free space on this iPhone for “film.bin”"), error.localizedDescription)
+            }
+        }
+        XCTAssertEqual(mock.observedReadCaps.count, 0, "nothing was read")
+        XCTAssertEqual(try Files.fm.contentsOfDirectory(atPath: to.path).filter { !$0.hasPrefix(".") }, [])
+
+        // Exactly as much as is free fits. When iOS doesn't say what is free, the copy goes on as before.
+        let arrived = try await Transfer.$freeSpace.withValue({ _ in 128_000 }) {
+            try await Transfer.run(film, from: .share(share, "/"), to: .local(to), move: false, hooks: TransferHooks())
+        }
+        XCTAssertTrue(arrived)
+        try Files.fm.removeItem(at: to.appendingPathComponent("film.bin"))
+        let unknown = try await Transfer.$freeSpace.withValue({ _ in nil }) {
+            try await Transfer.run(film, from: .share(share, "/"), to: .local(to), move: false, hooks: TransferHooks())
+        }
+        XCTAssertTrue(unknown)
+    }
+
+    /// A folder whose size is known stops at the next file as soon as the rest can't fit. iOS is asked for a small file only now and then.
+    func testAFolderThatCannotFitStopsEarly() throws {
+        let output = Files.fm.temporaryDirectory.appendingPathComponent("a.jpg")
+        let photo = Entry(id: "a.jpg", name: "a.jpg", isFolder: false, bytes: 1_000, date: nil)
+        try Transfer.$freeSpace.withValue({ _ in 5_000 }) {
+            let meter = TransferMeter()
+            meter.setItemEnd(9_000)
+            XCTAssertThrowsError(try Transfer.needsSpace(photo, at: output, meter: meter)) { error in
+                XCTAssertTrue(error.localizedDescription.contains("this copy still needs"), error.localizedDescription)
+            }
+            let later = TransferMeter()
+            later.setItemEnd(9_000)
+            later.add(4_000)
+            XCTAssertNoThrow(try Transfer.needsSpace(photo, at: output, meter: later), "5,000 are left to come, and as many are free")
+            let unknown = TransferMeter()
+            XCTAssertNoThrow(try Transfer.needsSpace(photo, at: output, meter: unknown))
+        }
+        let meter = TransferMeter()
+        XCTAssertTrue(meter.looksAtSpace(for: 1_000, now: 100))
+        XCTAssertFalse(meter.looksAtSpace(for: 1_000, now: 101))
+        XCTAssertTrue(meter.looksAtSpace(for: 50_000_000, now: 101), "a large file is always looked at")
+        XCTAssertFalse(meter.looksAtSpace(for: 1_000, now: 103))
+        XCTAssertTrue(meter.looksAtSpace(for: 1_000, now: 104.5))
+    }
+
     func testBenchmarkAndReportAverageSpeedThroughMockSMBBackend() async throws {
         let mock = MockSMBBackend(engine: .pipelined)
         let share = try Share(host: "bench-pc-\(UUID().uuidString)", share: "Media", user: "amine", password: "secret", backend: mock)

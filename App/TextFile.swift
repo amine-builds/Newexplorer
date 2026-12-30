@@ -687,6 +687,38 @@ private final class LineNumberTextView: UITextView {
         }
     }
 
+    /// Build 85: the word that the search has found gets a yellow ground. iOS shows a selection only in the field that is being typed in,
+    /// and during a search that is the search field.
+    var found: NSRange? { didSet { if found != oldValue { markFound() } } }
+    private var marks: [UIView] = []
+    private static let markColor = UIColor { traits in
+        UIColor.systemYellow.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.40 : 0.55)
+    }
+
+    private func markFound() {
+        var places: [CGRect] = []
+        if let found, found.length > 0, NSMaxRange(found) <= textStorage.length {
+            let glyphs = layoutManager.glyphRange(forCharacterRange: found, actualCharacterRange: nil), inset = textContainerInset
+            // A word that goes on in the next line has two places.
+            layoutManager.enumerateEnclosingRects(forGlyphRange: glyphs, withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
+                                                  in: textContainer) { place, stop in
+                places.append(place.offsetBy(dx: inset.left, dy: inset.top).insetBy(dx: -1, dy: 0))
+                if places.count == 40 { stop.pointee = true }
+            }
+        }
+        while marks.count > places.count { marks.removeLast().removeFromSuperview() }
+        while marks.count < places.count {
+            let mark = UIView()
+            mark.isUserInteractionEnabled = false
+            mark.backgroundColor = Self.markColor
+            mark.layer.cornerRadius = 3
+            // Behind the words.
+            insertSubview(mark, at: 0)
+            marks.append(mark)
+        }
+        for (mark, place) in zip(marks, places) where mark.frame != place { mark.frame = place }
+    }
+
     init() {
         super.init(frame: .zero, textContainer: nil)
         setupGutter()
@@ -719,6 +751,8 @@ private final class LineNumberTextView: UITextView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        // After a turn or an edit the word stands somewhere else.
+        if found != nil { markFound() }
         if showGutter {
             gutter.frame = CGRect(x: 0, y: contentOffset.y, width: gutterWidth, height: bounds.height)
             bringSubviewToFront(gutter)
@@ -740,6 +774,8 @@ private struct CodeTextEditor: UIViewRepresentable {
     let showLineNumbers: Bool
     let syntaxHighlighting: Bool
     let selectionCommand: EditorSelectionCommand?
+    /// The word that the search shows now.
+    let found: NSRange?
     let onChanged: (String) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -794,6 +830,7 @@ private struct CodeTextEditor: UIViewRepresentable {
             view.scrollRangeToVisible(clamped)
             view.gutter.setNeedsDisplay()
         }
+        view.found = found
     }
 
     @MainActor
@@ -1040,7 +1077,8 @@ struct TextEditorSheet: View {
                             monospaced: PlainTextFile.isMonospaced(name),
                             showLineNumbers: showLineNumbers,
                             syntaxHighlighting: syntaxHighlighting,
-                            selectionCommand: selectionCommand
+                            selectionCommand: selectionCommand,
+                            found: showFindBar && matches.indices.contains(matchIndex) ? matches[matchIndex] : nil
                         ) { updated in
                             scheduleStatsUpdate(updated)
                         }

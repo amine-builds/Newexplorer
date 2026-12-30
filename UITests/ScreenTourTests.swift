@@ -614,6 +614,13 @@ final class ScreenTourTests: XCTestCase {
               again: Go(menu), steps: menu)
     }
 
+    /// A half sheet becomes a full one when its title bar is pulled to the top.
+    private func pullUp(_ bar: XCUIElement, _ what: String) throws {
+        guard bar.waitForExistence(timeout: 5) else { throw NotThere(what: what) }
+        point(bar).press(forDuration: 0.05, thenDragTo: at(0.5, 0.06))
+        pause(1)
+    }
+
     private func devices() throws { try tap(app.buttons["my-devices-button"], "my devices") }
     private func device(_ name: String) throws {
         try devices()
@@ -1324,8 +1331,9 @@ final class ScreenTourTests: XCTestCase {
             try settings("logs-screen")
             try records()
         }
-        shoot("35-revoke-trust", "left=Long names;servers", until: { [unowned self] in text("can no longer reach this iPhone").exists }) { [unowned self] in
-            try pcConnection()
+        shoot("35-revoke-trust", "left=Long names;servers;connected=pc", until: { [unowned self] in text("can no longer reach this iPhone").exists }) { [unowned self] in
+            pause(2)
+            try device("Workshop PC")
             try scroll(to: named("Revoke trust"), "Revoke trust")
             try tap(named("Revoke trust"), "Revoke trust")
         }

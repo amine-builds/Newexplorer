@@ -176,6 +176,44 @@ final class Build34Tests: XCTestCase {
         XCTAssertEqual(pane.pendingScrollTarget?.highlight, false)
     }
 
+    /// Build 85 (2.9): the file at the top was deleted on the PC, and Refresh is tapped twice.
+    @MainActor func testRefreshKeepsThePlaceWhenTheTopFileIsGoneOrItIsTappedTwice() async throws {
+        let root = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: root) }
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] { try Data("a".utf8).write(to: root.appendingPathComponent(name)) }
+        let pane = Pane(label: "RefreshGoneTest.\(UUID().uuidString)")
+        await pane.open(.local(root), recordHistory: false)
+        let names = pane.listed.map(\.id)
+        XCTAssertEqual(names.count, 5)
+        func gone(_ name: String) throws { try Files.fm.removeItem(at: root.appendingPathComponent((name as NSString).lastPathComponent)) }
+
+        // The one at the top is gone: the next one takes its place.
+        for name in names[2...] { pane.rowAppeared(name, in: pane.generation) }
+        try gone(names[2])
+        await pane.refreshInPlace()
+        XCTAssertEqual(pane.pendingScrollTarget?.rowID, names[3])
+
+        // A second tap before the list has drawn itself.
+        await pane.refreshInPlace()
+        XCTAssertEqual(pane.pendingScrollTarget?.rowID, names[3])
+
+        // And one while the first is still reading.
+        if let token = pane.pendingScrollTarget?.token { pane.consumePendingScrollTarget(token) }
+        for name in names[3...] { pane.rowAppeared(name, in: pane.generation) }
+        async let first: Void = pane.refreshInPlace()
+        async let second: Void = pane.refreshInPlace()
+        _ = await (first, second)
+        XCTAssertEqual(pane.pendingScrollTarget?.rowID, names[3])
+
+        // Everything from there on is gone: the one before.
+        if let token = pane.pendingScrollTarget?.token { pane.consumePendingScrollTarget(token) }
+        for name in names[3...] { pane.rowAppeared(name, in: pane.generation) }
+        try gone(names[3])
+        try gone(names[4])
+        await pane.refreshInPlace()
+        XCTAssertEqual(pane.pendingScrollTarget?.rowID, names[1])
+    }
+
     func testFileTypeStylesAndLegacySymbols() {
         let folder = FileIcon.style(for: "Projects", isFolder: true)
         XCTAssertEqual(folder.symbol, "folder.fill")

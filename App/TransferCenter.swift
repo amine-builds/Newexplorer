@@ -477,6 +477,7 @@ final class TransferCenter: ObservableObject {
                 }
                 self.plannedSizes = planned
                 self.total = max(self.meter.bytes, expected)
+                if planned.indices.contains(self.position), let size = planned[self.position] { self.meter.setItemEnd(self.finishedBytes + size) }
             }
             let startedAt = self.startedAt
             let thermalStart = ProcessInfo.processInfo.thermalState.rawValue
@@ -505,6 +506,7 @@ final class TransferCenter: ObservableObject {
                 let before = meter.bytes
                 finishedBytes = before
                 position = index
+                meter.setItemEnd(plannedSizes?[index].map { before + $0 })
                 meter.setVerifying(false)
                 showProgress()
                 let more = index < items.count - 1

@@ -918,7 +918,8 @@ final class Pane: ObservableObject {
         }
     }
     private var retryableListing = false
-    func refresh(restoreScrollTo: ScrollRestore? = nil, doing: NXDoing = .openFolder) async {
+    /// `near`: rows to go back to, the best one first. The first one that is still there counts.
+    func refresh(restoreScrollTo: ScrollRestore? = nil, near: [String] = [], doing: NXDoing = .openFolder) async {
         retryableListing = false
         let ticket = UUID(), op = NXDiagnostics.newID(), began = ProcessInfo.processInfo.systemUptime
         generation = ticket
@@ -940,6 +941,9 @@ final class Pane: ObservableObject {
                 NXStep.ended(doing, at: .of(location), count: result.count, began: began, parts: parts, id: op)
                 if let restoreScrollTo, listed.contains(where: { $0.id == restoreScrollTo.rowID }) {
                     pendingScrollTarget = restoreScrollTo
+                } else if !near.isEmpty {
+                    let there = Set(listed.map(\.id))
+                    pendingScrollTarget = near.first(where: there.contains).map { ScrollRestore(rowID: $0, highlight: false) }
                 }
             }
             if case .photos(nil) = location, generation == ticket { countPhotoFolders(ticket) }
@@ -952,10 +956,19 @@ final class Pane: ObservableObject {
             if generation == ticket { retryableListing = Self.retryListing(error); message = "Couldn’t open \(location.title). \(NXProblem.text(error, doing: doing, at: .of(location), began: began, id: op))" }
         }
     }
-    /// The Refresh button. A refreshed folder has a new list, so this goes back to the file that was at the top.
+    /// Where the list stood at the last tap on Refresh, and in which folder.
+    private var refreshedFrom: (folder: String, near: [String])?
+    /// The Refresh button. A refreshed folder has a new list, so this goes back to the file that was at the top. Build 85: when that one is
+    /// gone, to the next one that is still there. A second tap comes while the list is empty, so the place of the first one counts.
     func refreshInPlace() async {
-        let top = visibleTopRowID().flatMap { $0 == listed.first?.id ? nil : $0 }
-        await refresh(restoreScrollTo: top.map { ScrollRestore(rowID: $0, highlight: false) }, doing: .refresh)
+        let folder = location.navigationKey, waiting = pendingScrollTarget.flatMap { $0.highlight ? nil : $0.rowID }
+        if let top = waiting ?? visibleTopRowID(), let at = listed.firstIndex(where: { $0.id == top }) {
+            let ids = listed.map(\.id)
+            refreshedFrom = at == 0 ? nil : (folder, Array(ids[at...]) + ids[..<at].reversed())
+        } else if !busy || refreshedFrom?.folder != folder {
+            refreshedFrom = nil
+        }
+        await refresh(near: refreshedFrom?.near ?? [], doing: .refresh)
     }
 }
 

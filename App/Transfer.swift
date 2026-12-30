@@ -65,6 +65,9 @@ final class TransferMeter: @unchecked Sendable {
     private var curPieceBytes: Int = 0
     private var curConnections: Int = 0
     private var operationID: String?
+    /// Build 85: what `done` will be when the item that is running has arrived, and when the free space was looked at last.
+    private var itemEnd: Int64?
+    private var spaceAt: TimeInterval?
     init(parent: TransferMeter? = nil) { self.parent = parent }
     /// Associates this meter with the active transfer operation so URLSession callbacks can mark the first byte.
     func setOperation(_ id: String?) {
@@ -234,6 +237,18 @@ final class TransferMeter: @unchecked Sendable {
     }
     // Forwards Cancel without double-counting staging bytes when the upload step reports its own progress.
     func cancellationOnly() -> TransferMeter { TransferMeter(parent: self) }
+
+    /// Build 85: how many bytes the item that is running still brings, when that is known (a folder of a PC is measured beside the copy).
+    var stillToCome: Int64? { lock.withLock { itemEnd.map { max(0, $0 - done) } } }
+    func setItemEnd(_ bytes: Int64?) { lock.withLock { itemEnd = bytes } }
+    /// iOS takes a while to say what is free, so for small files it is asked every three seconds.
+    func looksAtSpace(for bytes: Int64, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        lock.withLock {
+            guard bytes >= 20_000_000 || now - (spaceAt ?? -10) >= 3 else { return false }
+            spaceAt = now
+            return true
+        }
+    }
 }
 
 // Turns the running total a transfer callback reports into the bytes added since the last call.
@@ -1343,6 +1358,21 @@ enum Transfer {
         try await body()
     }
 
+    /// Build 85: the free space on this iPhone. Tests give their own.
+    @TaskLocal static var freeSpace: @Sendable (URL) -> Int64? = { ArchiveTools.availableBytes(at: $0) }
+
+    /// What doesn't fit on this iPhone isn't begun. Without a size, or when iOS doesn't say what is free, the copy goes on as before.
+    static func needsSpace(_ entry: Entry, at output: URL, meter: TransferMeter) throws {
+        guard let bytes = entry.bytes, bytes > 0, meter.looksAtSpace(for: bytes), let free = freeSpace(output.deletingLastPathComponent()) else { return }
+        func words(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
+        if bytes > free {
+            throw ExplorerError("There is not enough free space on this iPhone for “\(entry.name)”: it needs \(words(bytes)), and \(words(free)) are free.", why: .phoneFull)
+        }
+        if let left = meter.stillToCome, left > free {
+            throw ExplorerError("There is not enough free space on this iPhone: this copy still needs \(words(left)), and \(words(free)) are free.", why: .phoneFull)
+        }
+    }
+
     // MARK: SFTP transfers
 
     static func downloadSFTP(_ entry: Entry, session: SFTPSession, from parent: String, to output: URL, meter: TransferMeter) async throws {
@@ -1356,6 +1386,7 @@ enum Transfer {
             }
         } else {
             guard !Files.fm.fileExists(atPath: output.path) else { throw ExplorerError("Two filenames would collide locally.", why: .nameTaken) }
+            try needsSpace(entry, at: output, meter: meter)
             try await session.downloadFile(atPath: remotePath, to: output, meter: meter)
         }
     }
@@ -1486,6 +1517,7 @@ enum Transfer {
             }
         } else {
             guard !Files.fm.fileExists(atPath: output.path) else { throw ExplorerError("Two filenames would collide locally.", why: .nameTaken) }
+            try needsSpace(entry, at: output, meter: meter)
             // `revision`: the version a move of this one file removes at its end.
             let verified = try await session.downloadFile(atPath: remotePath, to: output, knownSize: entry.bytes,
                                                           meter: meter, verify: verify, version: revision)
@@ -1584,6 +1616,7 @@ enum Transfer {
             }
         } else {
             guard !Files.fm.fileExists(atPath: output.path) else { throw ExplorerError("Two filenames would collide locally.", why: .nameTaken) }
+            try needsSpace(entry, at: output, meter: meter)
             let counter = ByteCounter()
             do {
                 try await activeBackend.downloadItem(atPath: path, to: output, maximumReadSize: maximumReadSize, trace: trace, progress: { bytes, _ in
