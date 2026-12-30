@@ -134,6 +134,14 @@ enum DebugScreens {
         let trusted = [PCTrustRecord(fingerprint: pins[0], name: names[0], pairingID: "", state: .trusted),
                        PCTrustRecord(fingerprint: pins[1], name: names[1], pairingID: "", state: .trusted, disconnected: true)]
         defaults.set(try? JSONEncoder().encode(trusted), forKey: TrustedPCs.listKey)
+        let details = PCDetails(Data("""
+            {"kind": "laptop", "maker": "Example", "model": "Workbook 16 with a long model name", "os": "Windows 11 Pro", "os_version": "25H2",
+             "processor": "Example Core 7", "memory_gb": 16, "battery": {"percent": 87, "charging": true, "plugged": true}, "companion": "2.0.85",
+             "drives": [{"letter": "C", "free": 212000000000, "total": 512000000000, "windows": true, "shared": true},
+                        {"letter": "D", "free": 1400000000000, "total": 2000000000000}]}
+            """.utf8))
+        let yesterday = Date(timeIntervalSinceNow: -26 * 3600)
+        defaults.set(try? JSONEncoder().encode([pins[0]: PCPages.Page(seen: yesterday, way: "wifi", details: details, at: yesterday)]), forKey: PCPages.key)
         let shares = [SavedShare(host: "192.0.2.21", share: "Workshop", user: "reader", name: "WORKSHOP"),
                       SavedShare(host: "storage.example.com", share: "Drawings and models of the workshop", user: "reader")]
         defaults.set(try? JSONEncoder().encode(shares), forKey: SavedShares.storeKey)

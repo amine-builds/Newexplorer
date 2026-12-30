@@ -73,12 +73,12 @@ final class SlideRowTests: XCTestCase {
         try XCTUnwrap(app.buttons.matching(NSPredicate(format: "label == %@", "Delete")).allElementsBoundByIndex.last { $0.isHittable }, app.debugDescription).tap()
         swipe("folder-02", button: "Info", in: app)
         XCTAssertTrue(app.navigationBars["folder-02"].waitForExistence(timeout: 10), app.debugDescription)
-        // The gear is off while the app works.
-        let gear = app.buttons["settings-button"]
-        XCTAssertTrue(waitUntil(timeout: 25) { !gear.isEnabled }, "The deletion never began. " + app.debugDescription)
+        // The panes are off while the app works.
+        let select = app.buttons["select-mode-A"]
+        XCTAssertTrue(waitUntil(timeout: 25) { !select.isEnabled }, "The deletion never began. " + app.debugDescription)
         app.buttons["info-done"].tap()
         XCTAssertTrue(waitUntil(timeout: 2) { !app.navigationBars["folder-02"].exists }, "Done did nothing. " + app.debugDescription)
-        XCTAssertTrue(waitUntil(timeout: 15) { gear.isEnabled && !self.row("folder-01", in: app).exists }, app.debugDescription)
+        XCTAssertTrue(waitUntil(timeout: 15) { select.isEnabled && !self.row("folder-01", in: app).exists }, app.debugDescription)
         useTabs(false, in: app)
     }
 

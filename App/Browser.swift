@@ -579,7 +579,7 @@ final class Pane: ObservableObject {
     }
     nonisolated static func restoreRefusal(_ record: PCTrustRecord) -> String {
         switch record.state {
-        case .trusted: return record.pcPaused || record.disconnected ? "Reconnect this PC in PC Connection." : "PC offline or share grant unavailable."
+        case .trusted: return record.pcPaused || record.disconnected ? "Reconnect this PC in My devices." : "PC offline or share grant unavailable."
         case .revoked, .revokedHere: return "Access was revoked. Pair this PC again."
         default: return "Approve this iPhone on the PC before browsing."
         }
@@ -613,16 +613,21 @@ final class Pane: ObservableObject {
         busy = true
         defer { if generation == ticket { busy = false } }
         let session: WebDAVSession
+        // Build 85: a PC that is here only on the cable is opened over the cable. In this Wi-Fi it is opened there, as before, and
+        // moves to the cable at once: a folder that was opened over Wi-Fi can be opened again at the next start.
+        let bridge = USBBridgeService.shared
+        let overCable = saved.isCompanion && !restoring && !(bridge.wifiOutboundReady && USBSettings.shared.wifiLinkServerID == saved.id)
+            ? await bridge.cableSession(to: PCRow.fingerprint(of: saved)) : nil
         do {
             // Build 85: a PC is looked for on this Wi-Fi at the same time, because it may have a new address. An old address can now
             // belong to another PC: then the original pin says no, and that answer is shown unchanged unless the original PC is found.
-            session = saved.isCompanion ? try await PCRefinder.open(saved, auth: auth) : try await WebDAVSession.connect(
+            if let overCable { session = overCable } else { session = saved.isCompanion ? try await PCRefinder.open(saved, auth: auth) : try await WebDAVSession.connect(
                 url: saved.urlString,
                 link: .wifi,
                 auth: auth,
                 pinnedCertSHA256: saved.pinnedCertSHA256,
                 displayName: saved.title
-            )
+            ) }
         } catch {
             if error is WebDAVCertificateChallenge || (restoring && !Self.retryListing(error)) { throw error }
             // Build 58: plain reason when the iPhone is off Wi-Fi.
@@ -988,7 +993,8 @@ struct ExplorerView: View {
     @State private var showingSettings = false
     @State private var sftpAfterSettings = false
     @StateObject private var logs = NXLogsModel()
-    @State private var showingUSB = false
+    /// Build 85: the panel at the left with every PC.
+    @ObservedObject private var devices = MyDevices.shared
     @State private var diagnosticsFile: SharedFile?
     @StateObject private var transfers = TransferCenter()
     @StateObject private var bgOps = BackgroundOpCenter()
@@ -1050,7 +1056,7 @@ struct ExplorerView: View {
         try await FileActions.clearTemporaryFiles()
     }
 
-    /// The report from a pane's menu: the share sheet opens over the panes.
+    /// The report from the menu at the top: the share sheet opens over the panes.
     private func shareDiagnosticsReport() {
         Task {
             do { diagnosticsFile = SharedFile(url: try await makeDiagnosticsReport()) }
@@ -1187,7 +1193,8 @@ struct ExplorerView: View {
         let peerID = usbBridge.connectedPeer?.fingerprint
         routeSyncTask?.cancel()
         routeSyncTask = Task {
-            await WebDAVSession.syncOpenRoutes(sessions, cableReady: ready, cablePeerID: peerID)
+            // Build 85: with Wi-Fi chosen by hand, the open folders stay on it or go over to it.
+            await WebDAVSession.syncOpenRoutes(sessions, cableReady: ready && !ChosenWay.shared.wantsWiFi(peerID), cablePeerID: peerID)
             guard !Task.isCancelled else { return }
             routeRevision &+= 1
         }
@@ -1195,7 +1202,7 @@ struct ExplorerView: View {
 
     /// Build 85: for the steps in the report.
     private var openPages: [String: Bool] {
-        ["settings": showingSettings, "pc_connection": showingUSB, "sftp_transfer": showingSFTP, "compare": compareRequest != nil,
+        ["settings": showingSettings, "my_devices": devices.panel, "device": devices.page != nil, "sftp_transfer": showingSFTP, "compare": compareRequest != nil,
          "batch_rename": batchRenameRequest != nil, "text_editor": editingFile != nil]
     }
 
@@ -1231,7 +1238,14 @@ struct ExplorerView: View {
         }
         #endif
         return ConnectionIndicator.activeRoutes(routes: routes, visiblePaneRoutes: visible,
-                                                transferRoutes: activeTransfers, pcBrowsing: pcBrowsing)
+                                                transferRoutes: activeTransfers, pcBrowsing: pcBrowsing,
+                                                wantsWiFi: ChosenWay.shared.wantsWiFi(usbBridge.connectedPeer?.fingerprint))
+    }
+
+    /// Build 85: the PCs that a pane has open over Wi-Fi, by certificate.
+    private func pcsInPanes() -> Set<String> {
+        guard WiFiStatus.shared.isOnWiFi else { return [] }
+        return Set(openCompanionSessions().filter { $0.activeLink == .wifi }.compactMap { CompanionPeer.normalized($0.capabilities.peerID) })
     }
 
     /// Build 76 (NX076-08): the device each open pane reaches, for the connection details. Only reads.
@@ -1262,7 +1276,18 @@ struct ExplorerView: View {
                 let showAppTitle = ConnectionIndicator.showsTitle(barWidth: geo.size.width, routeCount: liveRoutes.count,
                                                                   working: working, titleWidth: titleWidth)
                 HStack {
-                    Image(systemName: "rectangle.split.2x1.fill").foregroundStyle(Seaglass.accent)
+                    // Build 85: the panel with the devices.
+                    Button { devices.panel = true } label: {
+                        Image(systemName: "rectangle.split.2x1.fill")
+                            .frame(width: 36, height: 36)
+                            .background(Seaglass.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("My devices")
+                    .accessibilityIdentifier("my-devices-button")
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(2)
                     if showAppTitle {
                         Text("NewExplorer")
                             .font(.headline.weight(.semibold))
@@ -1277,10 +1302,12 @@ struct ExplorerView: View {
                         let browsing = usbBridge.isServing && (usbBridge.lastActivity.map { context.date.timeIntervalSince($0) < 8 } ?? false)
                         let routes = connectionRoutes()
                         let active = activeConnectionRoutes(routes: routes, pcBrowsing: browsing)
+                        let pcs = devices.rows(bridge: usbBridge)
                         ConnectionIndicatorButton(routes: routes, activeRoutes: active, pcBrowsing: browsing,
                                                   usbPeer: usbBridge.usbOutboundReady ? usbBridge.connectedPeer?.pcName : nil, wifiPC: usbBridge.wifiLinkPCName,
                                                   cableOnly: cableInWithoutCompanion(), panePeers: connectionPanePeers(),
-                                                  openPCConnection: { showingUSB = true })
+                                                  bothWays: pcs.first { $0.cable && $0.wifi && $0.open }?.fingerprint,
+                                                  offline: PCRow.lastHere(pcs))
                     }
                     .layoutPriority(2)
                     .onAppear { syncBatteryMonitoring(usbBridge.isRunning && !usbBridge.startedAutomatically) }
@@ -1309,17 +1336,26 @@ struct ExplorerView: View {
                     .accessibilityIdentifier("view-mode")
                     .fixedSize(horizontal: true, vertical: false)
                     .layoutPriority(2)
-                    Button { showingSettings = true } label: {
-                        Image(systemName: "gearshape").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                    // Build 85: the three dashes in the gear's place.
+                    Menu {
+                        Button("Settings", systemImage: "gearshape") { showingSettings = true }
+                            .disabled(working)
+                            .accessibilityIdentifier("settings-button")
+                        Button("Send report to PC", systemImage: "paperplane") { NXReportSender.shared.ask(from: .menu) }
+                            .accessibilityIdentifier("menu-send-report")
+                        Button("Share diagnostics report…", systemImage: "stethoscope") { shareDiagnosticsReport() }
+                            .accessibilityIdentifier("menu-export-diagnostics")
+                    } label: {
+                        Image(systemName: "line.3.horizontal").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                     }
-                    .disabled(working)
-                    .accessibilityLabel("Settings")
-                    .accessibilityIdentifier("settings-button")
+                    .menuOrder(.fixed)
+                    .accessibilityLabel("Menu")
+                    .accessibilityIdentifier("app-menu")
                     .fixedSize(horizontal: true, vertical: false)
                     .layoutPriority(2)
+                    .modifier(SendReportQuestion(sender: NXReportSender.shared, place: .menu, share: { shareDiagnosticsReport() }))
                 }
-                .padding(.leading, 14)
-                .padding(.trailing, 4)
+                .padding(.horizontal, 4)
                 .seaglassSurface()
                 .overlay(alignment: .bottom) {
                     Rectangle().fill(Seaglass.hairline).frame(height: 0.5).allowsHitTesting(false)
@@ -1335,6 +1371,7 @@ struct ExplorerView: View {
                 .sensoryFeedback(.impact(flexibility: .solid, intensity: 0.8), trigger: tabMode)
                 // Bars slide up from the bottom when they appear and slide away when they finish.
                 VStack(alignment: .leading, spacing: 0) {
+                    TextFromPCBar()
                     if let snapshot = usbBridge.pcTransfer { USBPCTransferBar(snapshot: snapshot).transition(motion.bar(reduceMotion)) }
                     ForEach(usbBridge.pcSaves) { USBPCTransferBar(snapshot: $0.snapshot, save: $0).transition(motion.bar(reduceMotion)) }
                     if bgOps.running { BackgroundOpBar(center: bgOps).transition(motion.bar(reduceMotion)) }
@@ -1450,6 +1487,8 @@ struct ExplorerView: View {
         .modifier(RouteSyncHooks(bridge: usbBridge, transfersMoving: transfers.moving, panesStarted: panesStarted,
                                  sessionIDs: openCompanionSessions().map(ObjectIdentifier.init),
                                  sync: { syncOpenPCFolders() }))
+        // Build 85: the panel, the page of a PC, and which PC is here.
+        .modifier(MyDevicesHost(scenePhase: scenePhase, panes: { pcsInPanes() }, show: { if tabMode { activeTab = $0 == "B" ? 1 : 0 } }))
         // A Shortcut or Siri asked to open a favorite location: it opens in the pane in front once the panes are ready.
         .onChange(of: panesStarted) { _, _ in openShortcutRequest() }
         .onChange(of: shortcuts.favorite) { _, _ in openShortcutRequest() }
@@ -1535,13 +1574,6 @@ struct ExplorerView: View {
             }
         }
         .sheet(item: $folderAliasSession, onDismiss: { presentFolderAliases() }) { FolderAliasSheet(session: $0) }
-        .sheet(isPresented: $showingUSB) {
-            USBModeSheet { paneLabel, session in
-                let targetPane = paneLabel == "B" ? second : first
-                if tabMode { activeTab = paneLabel == "B" ? 1 : 0 }
-                Task { await targetPane.open(.webdav(session, "/")) }
-            }
-        }
         .onAppear {
             logs.connect(blocker: { testBlocker() })
             usbBridge.registerPaneProvider { [first, second] in
@@ -1662,8 +1694,6 @@ struct ExplorerView: View {
             ? allTabTargets.filter { $0.pane !== model }
             : [SendTarget(id: otherLabel, label: "Pane " + otherLabel, pane: other)]
         return PaneView(pane: model, other: other, targets: targets, transfers: transfers, label: label, off: working, canPaste: shelf != nil,
-                        openUSB: { showingUSB = true },
-                        shareDiagnostics: { shareDiagnosticsReport() },
                         renameAlias: { request in
                             pendingFolderAliases.append(request)
                             presentFolderAliases()
@@ -2341,13 +2371,23 @@ private struct CleanUpHooks: ViewModifier {
 /// Build 83 (review repair 2): keeps open Companion folders on a single route per PC without reloading lists.
 private struct RouteSyncHooks: ViewModifier {
     @ObservedObject var bridge: USBBridgeService
+    @ObservedObject private var ways = WaySwitch.shared
     let transfersMoving: Bool
     let panesStarted: Bool
     let sessionIDs: [ObjectIdentifier]
     let sync: () -> Void
 
+    init(bridge: USBBridgeService, transfersMoving: Bool, panesStarted: Bool, sessionIDs: [ObjectIdentifier], sync: @escaping () -> Void) {
+        self.bridge = bridge
+        self.transfersMoving = transfersMoving
+        self.panesStarted = panesStarted
+        self.sessionIDs = sessionIDs
+        self.sync = sync
+    }
+
     func body(content: Content) -> some View {
         content
+            .onChange(of: ways.switched) { _, _ in sync() }
             .onChange(of: bridge.usbOutboundReady) { _, _ in sync() }
             .onChange(of: bridge.connectedPeer?.fingerprint) { _, _ in sync() }
             .onChange(of: panesStarted) { _, ready in if ready { sync() } }
@@ -2373,7 +2413,7 @@ private struct SendReportHooks: ViewModifier {
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active, bridge.usbLinkReady || bridge.wifiLinkReady { NXReportSender.shared.linkReady() }
             }
-            .modifier(SendReportNotice(sender: NXReportSender.shared) { if case .pane = $0 { return true }; return false })
+            .modifier(SendReportNotice(sender: NXReportSender.shared) { $0 == .menu })
     }
 }
 
@@ -2443,9 +2483,6 @@ struct PaneView: View {
     /// The app works on something: the pane takes no taps. The pages that lie over it still do.
     let off: Bool
     let canPaste: Bool
-    let openUSB: () -> Void
-    /// Build 75 (NX075-11): the same diagnostics report as the gear menu, from this pane's 3-dot menu.
-    let shareDiagnostics: () -> Void
     let renameAlias: (FolderAliasRequest) -> Void
     let pick: (FilesPickerMode) -> Void
     // true for Cut, false for Copy.
@@ -2677,6 +2714,20 @@ struct PaneView: View {
         } }
     }
 
+    /// Build 85: what was chosen on My devices for this pane.
+    private func opens(_ what: MyDevices.Opening.What) {
+        switch what {
+        case let .pc(item), let .webdav(item): connectSavedWebDAV(item)
+        case let .share(item): connectSaved(item)
+        case let .sftp(item): connectSavedSFTP(item)
+        case .cable:
+            NXDiagnostics.asOne { Task {
+                do { await pane.open(.webdav(try await USBBridgeService.shared.makeUSBWebDAVSession(), "/")) }
+                catch { pane.info = NXProblem.text(error, doing: .connect, at: .pc(.usb)) }
+            } }
+        }
+    }
+
     @ViewBuilder private var locationChoices: some View {
         ForEach(Place.allCases, id: \.self) { place in
             Button(place.title, systemImage: place.symbol) { open(.place(place)) }
@@ -2722,7 +2773,7 @@ struct PaneView: View {
             Button(item.title, systemImage: "laptopcomputer") { connectSavedWebDAV(item) }
                 .accessibilityIdentifier("saved-pc-" + label)
         }
-        Button("PC Connection", systemImage: "cable.connector") { openUSB() }
+        Button("My devices", systemImage: "laptopcomputer.and.iphone") { MyDevices.shared.panel = true }
             .accessibilityIdentifier("connect-usb-" + label)
         Button("Add a PC", systemImage: "qrcode.viewfinder") { addPC() }
             .accessibilityIdentifier("add-pc-" + label)
@@ -2957,17 +3008,10 @@ struct PaneView: View {
                     if local || currentPlace != nil {
                         Button("Find duplicates and empty folders", systemImage: "magnifyingglass") { scan() }
                     }
-                    Divider()
-                    // Build 80 (NX080-05): the report into the PC's report folder.
-                    Button("Send report to PC", systemImage: "paperplane") { NXReportSender.shared.ask(from: .pane(label)) }
-                        .accessibilityIdentifier("pane-send-report-" + label)
-                    Button("Share diagnostics report…", systemImage: "stethoscope") { shareDiagnostics() }
-                        .accessibilityIdentifier("pane-export-diagnostics-" + label)
                 } label: { Image(systemName: "ellipsis.circle") }.accessibilityLabel("Pane options")
                     // Build 75 review (MED-01): the menu button itself carries the pane, for UI tests.
                     .accessibilityIdentifier("pane-options-" + label)
                     .background { deleteQuestion(at: nil) }
-                    .modifier(SendReportQuestion(sender: NXReportSender.shared, place: .pane(label), share: shareDiagnostics))
             }.padding(.horizontal, 10).padding(.vertical, 8)
             .background(Seaglass.accent.opacity(0.055))
             Divider()
@@ -3733,7 +3777,11 @@ extension ExplorerView {
                 bridge.showForScreens(kind)
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 bridge.showForScreens(kind)
+                if kind == "failed" { WaySwitch.shared.showForScreens(.init(pc: DebugScreens.fingerprint, link: .wifi, otherStays: true)) }
             }
+        }
+        if DebugScreens.has("text") {
+            TextsFromPCs.shared.receive("1", text: "https://example.com/workshop/shelf-drawing-3 and the width of the long bracket: 184 mm", from: DebugScreens.fingerprint)
         }
         if DebugScreens.has("pc-transfer") { bridge.showTransferForScreens() }
         if DebugScreens.has("transfer") { transfers.showForScreens() }

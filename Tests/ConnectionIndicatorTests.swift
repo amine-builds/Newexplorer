@@ -172,20 +172,63 @@ final class ConnectionIndicatorTests: XCTestCase {
         }
     }
 
-    /// The details list each actual route and device; only Companion routes offer PC Connection.
-    func testTheDetailsListEachRouteWithItsDeviceAndAccess() {
+    /// Build 85: with Wi-Fi chosen by hand it is marked, also while nothing is open. Without the choice the cable comes first, as before.
+    func testAChosenWiFiIsMarkedWhileTheCableIsIn() {
+        let both: [ConnectionRoute] = [.usb, .companionWiFi]
+        XCTAssertEqual(ConnectionIndicator.activeRoutes(routes: both, visiblePaneRoutes: [nil, nil], wantsWiFi: true), [.companionWiFi])
+        XCTAssertEqual(ConnectionIndicator.activeRoutes(routes: both, visiblePaneRoutes: [nil, nil]), [.usb])
+        XCTAssertEqual(ConnectionIndicator.activeRoutes(routes: [.usb], visiblePaneRoutes: [nil, nil], wantsWiFi: true), [.usb], "without Wi-Fi the cable is used")
+        XCTAssertEqual(ConnectionIndicator.activeRoutes(routes: both, visiblePaneRoutes: [nil], transferRoutes: [.usb], wantsWiFi: true), Set(both),
+                       "a copy that is still on the cable")
+    }
+
+    /// Build 85: the bubble under the sign has a few words: the device, the way in use, and what else is ready.
+    func testTheBubbleSaysTheDeviceAndItsWays() {
+        func bubble(_ routes: [ConnectionRoute], active: Set<ConnectionRoute>, panes: [(ConnectionRoute, String)] = [], browsing: Bool = false) -> ConnectionIndicator.Bubble {
+            ConnectionIndicator.bubble(ConnectionIndicator.details(routes, active: active, usbPeer: routes.contains(.usb) ? "Living-room PC" : nil,
+                                                                   wifiPC: "Living-room PC", panePeers: panes), browsing: browsing)
+        }
+        XCTAssertEqual(bubble([.usb, .companionWiFi], active: [.usb]), .init(title: "Living-room PC", lines: ["Cable, in use now. Wi-Fi is ready."]))
+        XCTAssertEqual(bubble([.usb, .companionWiFi], active: [.companionWiFi]), .init(title: "Living-room PC", lines: ["Wi-Fi, in use now. Cable is ready."]))
+        XCTAssertEqual(bubble([.companionWiFi], active: [.companionWiFi], browsing: true),
+                       .init(title: "Living-room PC", lines: ["Wi-Fi, in use now.", "The PC is browsing this iPhone now."]))
+        XCTAssertEqual(bubble([.usb, .smb, .sftp], active: [.smb], panes: [(.smb, "NAS"), (.sftp, "pi")]),
+                       .init(title: "Connected", lines: ["Living-room PC: Cable is ready.", "NAS: SMB, in use now.", "pi: SFTP is open."]))
+    }
+
+    func testTheBubbleSaysWhatASwitchDoes() {
+        let toWiFi = WaySwitch.Try(pc: "a", link: .wifi, otherStays: true)
+        XCTAssertEqual(ConnectionIndicator.bubble([], trying: toWiFi), .init(title: "Connecting over Wi-Fi…", lines: ["The cable stays in use until it works."]))
+        XCTAssertEqual(ConnectionIndicator.bubble([], no: .init(of: toWiFi, words: "")),
+                       .init(title: "Wi-Fi didn’t answer", lines: ["The cable stays in use. Copies go on."], failed: true))
+        let alone = WaySwitch.Try(pc: "a", link: .wifi)
+        XCTAssertEqual(ConnectionIndicator.bubble([], trying: alone), .init(title: "Connecting over Wi-Fi…", lines: []))
+        XCTAssertTrue(ConnectionIndicator.bubble([], no: .init(of: alone, words: "")).failed)
+        XCTAssertEqual(ConnectionIndicator.marks(trying: toWiFi, no: nil), [.companionWiFi: .trying])
+        XCTAssertEqual(ConnectionIndicator.marks(trying: nil, no: .init(of: toWiFi, words: "")), [.companionWiFi: .failed])
+        XCTAssertEqual(ConnectionIndicator.marks(trying: nil, no: nil), [:])
+    }
+
+    /// A PC that simply isn't there is no error.
+    func testTheBubbleWithNothingConnected() {
+        let now = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        XCTAssertEqual(ConnectionIndicator.bubble([]).title, "Not connected")
+        XCTAssertEqual(ConnectionIndicator.bubble([], offline: (name: "Office laptop", seen: nil), now: now),
+                       .init(title: "Not connected", lines: ["Office laptop: not seen yet."]))
+        let seen = ConnectionIndicator.bubble([], offline: (name: "Office laptop", seen: now.addingTimeInterval(-60)), now: now)
+        XCTAssertTrue(seen.lines[0].hasPrefix("Office laptop: last seen "), seen.lines[0])
+        XCTAssertFalse(seen.failed)
+        XCTAssertEqual(ConnectionIndicator.bubble([], cableOnly: true).title, ConnectionIndicator.label([], cableOnly: true))
+    }
+
+    /// The details list each actual route with its devices.
+    func testTheDetailsListEachRouteWithItsDevices() {
         let details = ConnectionIndicator.details([.usb, .companionWiFi, .smb, .sftp], active: [.usb],
                                                   usbPeer: "MSI", wifiPC: "MSI",
-                                                  pcBrowsing: true,
                                                   panePeers: [(.smb, "NAS"), (.smb, "NAS"), (.smb, "MSI"), (.sftp, "pi"), (.usb, "MSI")])
         XCTAssertEqual(details.map(\.route), [.usb, .companionWiFi, .smb, .sftp])
         XCTAssertEqual(details.map(\.peers), [["MSI"], ["MSI"], ["NAS", "MSI"], ["pi"]])
-        XCTAssertEqual(details.map(\.offersPCConnection), [true, true, false, false])
         XCTAssertEqual(details.map(\.inUse), [true, false, false, false])
-        XCTAssertEqual(details[0].access, "The PC Companion is linked over the cable and is browsing this iPhone now.")
-        XCTAssertEqual(details[1].access, "The PC Companion is linked over Wi-Fi.")
-        XCTAssertTrue(details[2].access.contains("can't open this iPhone's files"))
-        XCTAssertTrue(details[3].access.contains("can't open this iPhone's files"))
         XCTAssertEqual(ConnectionIndicator.details([]), [])
     }
 
@@ -243,10 +286,8 @@ final class ConnectionIndicatorTests: XCTestCase {
         XCTAssertEqual(activeBoth, [.usb], "cable wins over Wi-Fi when the PC browses this iPhone")
         let labelBoth = ConnectionIndicator.label(both, active: activeBoth, usbPeer: "MSI", wifiPC: "MSI", pcBrowsing: true)
         XCTAssertEqual(labelBoth, "Connected: USB, MSI is browsing this iPhone (in use), Wi-Fi through Companion to MSI")
-        let detailsBoth = ConnectionIndicator.details(both, active: activeBoth, usbPeer: "MSI", wifiPC: "MSI", pcBrowsing: true)
+        let detailsBoth = ConnectionIndicator.details(both, active: activeBoth, usbPeer: "MSI", wifiPC: "MSI")
         XCTAssertEqual(detailsBoth.map(\.inUse), [true, false])
-        XCTAssertEqual(detailsBoth[0].access, "The PC Companion is linked over the cable and is browsing this iPhone now.")
-        XCTAssertEqual(detailsBoth[1].access, "The PC Companion is linked over Wi-Fi.")
 
         let wifiOnly: [ConnectionRoute] = [.companionWiFi]
         let activeWiFi = ConnectionIndicator.activeRoutes(routes: wifiOnly, visiblePaneRoutes: [nil], pcBrowsing: true)
@@ -254,8 +295,6 @@ final class ConnectionIndicatorTests: XCTestCase {
         XCTAssertEqual(ConnectionIndicator.glyph(wifiOnly, active: activeWiFi, pcBrowsing: true), .browsing)
         XCTAssertEqual(ConnectionIndicator.label(wifiOnly, active: activeWiFi, wifiPC: "MSI", pcBrowsing: true),
                        "Connected: Wi-Fi through Companion, MSI is browsing this iPhone")
-        let detailsWiFi = ConnectionIndicator.details(wifiOnly, active: activeWiFi, wifiPC: "MSI", pcBrowsing: true)
-        XCTAssertEqual(detailsWiFi[0].access, "The PC Companion is linked over Wi-Fi and is browsing this iPhone now.")
     }
 
     /// Build 83 (review repair 2, rules 2-3): a folder counts as over the cable only while `usbOutboundReady`,

@@ -92,7 +92,7 @@ enum CompanionPairing {
             }
         }
         // Build 76 (NX076-09): adding a PC with its QR code no longer trusts it (Build 58 did). It becomes
-        // the PC for the Wi-Fi link; "Trust this PC" in PC Connection asks, and someone approves it on the PC.
+        // the PC for the Wi-Fi link; "Trust this PC" on its page in My devices asks, and someone approves it on the PC.
         if PhoneWiFiLinkTarget.eligible(record) {
             settings.wifiLinkServerID = record.id
         }

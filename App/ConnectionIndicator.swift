@@ -163,8 +163,9 @@ enum ConnectionIndicator {
     /// transfer (origin, destination, or PC-initiated transfer), or live PC browsing counts as in use.
     /// When nothing uses the PC and nothing else is in use, marks the route the next PC copy will take:
     /// cable first, else Wi-Fi.
+    /// Build 85: `wantsWiFi`, Wi-Fi was chosen by hand while the cable is in, so the next copy takes it.
     static func activeRoutes(routes: [ConnectionRoute], visiblePaneRoutes: [ConnectionRoute?],
-                             transferRoutes: [ConnectionRoute] = [], pcBrowsing: Bool = false) -> Set<ConnectionRoute> {
+                             transferRoutes: [ConnectionRoute] = [], pcBrowsing: Bool = false, wantsWiFi: Bool = false) -> Set<ConnectionRoute> {
         let connected = Set(routes)
         var active = Set<ConnectionRoute>()
         for r in visiblePaneRoutes.compactMap({ $0 }) where connected.contains(r) {
@@ -176,6 +177,7 @@ enum ConnectionIndicator {
         if pcBrowsing, let route = browsingRoute(connected: connected) {
             active.insert(route)
         }
+        if wantsWiFi, connected.contains(.companionWiFi) { active.insert(.companionWiFi) }
         if active.isEmpty {
             if connected.contains(.usb) {
                 active.insert(.usb)
@@ -208,8 +210,8 @@ enum ConnectionIndicator {
     /// without truncating or squeezing any button. It shrinks down to `minScale` first, then disappears.
     static func showsTitle(barWidth: CGFloat, routeCount: Int, working: Bool,
                            titleWidth: CGFloat, minScale: CGFloat = 0.72) -> Bool {
-        // Left icon + leading/trailing padding + 3 fixed 44pt buttons + HStack gaps (+ ProgressView when busy).
-        let fixedWidth: CGFloat = 18 + 24 + 132 + 32 + (working ? 28 : 0) + pillWidth(routeCount: routeCount)
+        // Left button + leading/trailing padding + 3 fixed 44pt buttons + HStack gaps (+ ProgressView when busy).
+        let fixedWidth: CGFloat = 44 + 8 + 132 + 32 + (working ? 28 : 0) + pillWidth(routeCount: routeCount)
         let remaining = barWidth - fixedWidth
         return remaining >= titleWidth * minScale
     }
@@ -250,28 +252,20 @@ enum ConnectionIndicator {
         return "Connected: " + parts.joined(separator: ", ")
     }
 
-    /// Build 76 (NX076-08) & Build 83 (section 4, rule 7): one row of the details for each connected route.
+    /// Build 76 (NX076-08) & Build 83 (section 4, rule 7): which devices a connected route reaches.
     struct Detail: Equatable, Identifiable {
         let route: ConnectionRoute
         /// The devices this route reaches, each once.
         let peers: [String]
-        /// What this route lets the other side do.
-        let access: String
-        /// True when this route is currently in use (shows "In use now" in the details sheet).
+        /// True when this route is currently in use.
         let inUse: Bool
         var id: Int { route.rawValue }
-        var title: String { route.spoken }
-        /// Companion routes offer PC Connection. SMB and SFTP have no PC trust action.
-        var offersPCConnection: Bool { route == .usb || route == .companionWiFi }
     }
 
     /// The details for the routes that are up. `panePeers` holds the device each open pane reaches.
-    static func details(_ routes: [ConnectionRoute], active: Set<ConnectionRoute> = [],
-                        usbPeer: String? = nil, wifiPC: String? = nil, pcBrowsing: Bool = false,
+    static func details(_ routes: [ConnectionRoute], active: Set<ConnectionRoute> = [], usbPeer: String? = nil, wifiPC: String? = nil,
                         panePeers: [(ConnectionRoute, String)] = []) -> [Detail] {
-        let unique = Array(Set(routes)).sorted()
-        let browsingOn = pcBrowsing ? browsingRoute(connected: Set(unique)) : nil
-        return unique.map { route in
+        Array(Set(routes)).sorted().map { route in
             var names: [String] = []
             func add(_ name: String?) {
                 guard let name, !name.isEmpty, !names.contains(name) else { return }
@@ -283,30 +277,71 @@ enum ConnectionIndicator {
             default: break
             }
             for (r, name) in panePeers where r == route { add(name) }
-            let access: String
-            switch route {
-            case .usb:
-                access = browsingOn == .usb ? "The PC Companion is linked over the cable and is browsing this iPhone now."
-                                            : "The PC Companion is linked over the cable."
-            case .companionWiFi:
-                access = browsingOn == .companionWiFi ? "The PC Companion is linked over Wi-Fi and is browsing this iPhone now."
-                                                      : "The PC Companion is linked over Wi-Fi."
-            case .smb:
-                access = "A shared folder you opened. It can't open this iPhone's files."
-            case .sftp:
-                access = "An SSH server you opened. It can't open this iPhone's files."
-            }
-            return Detail(route: route, peers: names, access: access, inUse: active.contains(route))
+            return Detail(route: route, peers: names, inUse: active.contains(route))
         }
+    }
+
+    // MARK: Build 85: the bubble under the sign
+
+    /// What the bubble under the sign says: the device, then each way to it.
+    struct Bubble: Equatable {
+        let title: String
+        var lines: [String]
+        /// A way that was tapped didn't answer.
+        var failed = false
+    }
+
+    /// `offline`: a saved PC and when it was here last, for when nothing is connected.
+    static func bubble(_ details: [Detail], trying: WaySwitch.Try? = nil, no: WaySwitch.No? = nil, cableOnly: Bool = false, browsing: Bool = false,
+                       offline: (name: String, seen: Date?)? = nil, now: Date = Date()) -> Bubble {
+        if let trying { return Bubble(title: WaySwitch.tryingTitle(trying), lines: WaySwitch.stays(trying).map { [$0 + " until it works."] } ?? []) }
+        if let no { return Bubble(title: WaySwitch.noTitle(no.of), lines: [WaySwitch.stays(no.of).map { $0 + ". Copies go on." } ?? WaySwitch.isItOn], failed: true) }
+        if details.isEmpty {
+            if cableOnly {
+                return Bubble(title: "Cable in, PC Companion not linked", lines: ["Is NewExplorer Companion open on the PC? A charger alone can’t show that a PC is there."])
+            }
+            guard let offline else { return Bubble(title: "Not connected", lines: ["Your PCs are under My devices, at the top left."]) }
+            return Bubble(title: "Not connected", lines: [offline.name + (offline.seen.map { ": last seen " + DeviceWords.time($0, now: now) + "." } ?? ": not seen yet.")])
+        }
+        // Each device once, with the way in use first.
+        var names: [String] = [], ways: [String: [Detail]] = [:]
+        for detail in details {
+            for name in detail.peers.isEmpty ? ["Your PC"] : detail.peers {
+                if ways[name] == nil { names.append(name) }
+                ways[name, default: []].append(detail)
+            }
+        }
+        func words(_ name: String) -> String {
+            let all = ways[name] ?? []
+            return (all.filter(\.inUse).map { short($0.route) + ", in use now." }
+                    + all.filter { !$0.inUse }.map { short($0.route) + ($0.route == .usb || $0.route == .companionWiFi ? " is ready." : " is open.") }).joined(separator: " ")
+        }
+        var bubble = names.count == 1 ? Bubble(title: names[0], lines: [words(names[0])])
+            : Bubble(title: "Connected", lines: names.map { $0 + ": " + words($0) })
+        if browsing { bubble.lines.append("The PC is browsing this iPhone now.") }
+        return bubble
+    }
+    private static func short(_ route: ConnectionRoute) -> String { route == .usb ? "Cable" : route.tag }
+
+    /// How a way stands out while it is tried and after it failed.
+    enum Mark: Equatable { case trying, failed }
+
+    /// The sign also shows the way that is being tried and the one that failed, though it isn't connected.
+    static func marks(trying: WaySwitch.Try?, no: WaySwitch.No?) -> [ConnectionRoute: Mark] {
+        if let trying { return [route(companionLink: trying.link): .trying] }
+        if let no { return [route(companionLink: no.of.link): .failed] }
+        return [:]
     }
 }
 
 /// Build 76 (NX076-08) & Build 83 (section 4): single glyph or multi-connection pill on a soft tint.
-/// No animation, no badge, no number.
+/// No badge, no number. Build 85: a way that is being tried blinks, one that didn't answer is red and shakes once.
 struct ConnectionGlyphView: View {
     let glyph: ConnectionIndicator.Glyph
     var side: CGFloat = 36
-    var highlighted: Bool = false
+    var marks: [ConnectionRoute: ConnectionIndicator.Mark] = [:]
+    /// The last connection has just broken: the broken chain is red for a moment.
+    var broke = false
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
@@ -320,7 +355,8 @@ struct ConnectionGlyphView: View {
     }
 
     var body: some View {
-        let color = Self.color(glyph.tint)
+        let one = marks.first?.value
+        let color = one == .failed || (broke && glyph == .off) ? Seaglass.red : Self.color(glyph.tint)
         let strong = reduceTransparency || contrast == .increased
         let corner = side * 0.3
 
@@ -330,11 +366,11 @@ struct ConnectionGlyphView: View {
             let innerCorner = max(corner - g.edge, 4)
             HStack(spacing: g.spacing) {
                 ForEach(routes, id: \.self) { route in
-                    let isOn = active.contains(route)
+                    let mark = marks[route], isOn = active.contains(route) || mark != nil
                     ZStack {
                         if isOn {
                             RoundedRectangle(cornerRadius: innerCorner, style: .continuous)
-                                .fill(Seaglass.green)
+                                .fill(mark == .failed ? Seaglass.red : Seaglass.green)
                         }
                         Image(route.asset)
                             .renderingMode(.template)
@@ -344,6 +380,7 @@ struct ConnectionGlyphView: View {
                             .foregroundStyle(isOn ? Seaglass.onAccent : Seaglass.green)
                     }
                     .frame(width: g.slotWidth, height: g.slotHeight)
+                    .modifier(MarkedWay(mark: mark))
                 }
             }
             .padding(g.edge)
@@ -361,8 +398,8 @@ struct ConnectionGlyphView: View {
         default:
             ZStack {
                 RoundedRectangle(cornerRadius: corner, style: .continuous)
-                    .fill(highlighted ? color : color.opacity(strong ? 0.24 : 0.14))
-                if contrast == .increased && !highlighted {
+                    .fill(color.opacity(strong ? 0.24 : 0.14))
+                if contrast == .increased {
                     RoundedRectangle(cornerRadius: corner, style: .continuous).strokeBorder(color, lineWidth: 1)
                 }
                 if let asset = glyph.asset {
@@ -373,14 +410,51 @@ struct ConnectionGlyphView: View {
                         .frame(width: side * 0.64, height: side * 0.64)
                 }
             }
-            .foregroundStyle(highlighted ? Seaglass.onAccent : color)
+            .foregroundStyle(color)
+            .modifier(MarkedWay(mark: one))
             .frame(width: side, height: side)
         }
     }
 }
 
-/// Build 76 (NX076-08) & Build 83 (section 4): the indicator at the top of the screen.
-/// Keeps a >= 44 pt tap height and identifier "connection-status".
+/// Blinks while a way is tried, shakes once when it didn't answer. With Reduce Motion, or with the animations off, nothing moves.
+private struct MarkedWay: ViewModifier {
+    let mark: ConnectionIndicator.Mark?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(Motion.key) private var motion = Motion.standard
+    @State private var dim = false
+    @State private var shakes: CGFloat = 0
+
+    private var still: Bool { reduceMotion || motion == .disabled }
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(mark == .trying ? (still ? 0.6 : dim ? 0.35 : 1) : 1)
+            .modifier(Shake(at: shakes))
+            .onChange(of: mark, initial: true) { _, mark in
+                if mark == .trying, !still {
+                    withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) { dim = true }
+                } else {
+                    var plain = Transaction()
+                    plain.disablesAnimations = true
+                    withTransaction(plain) { dim = false }
+                }
+                if mark == .failed, !still { withAnimation(.linear(duration: 0.45)) { shakes += 1 } }
+            }
+    }
+
+    private struct Shake: GeometryEffect {
+        var animatableData: CGFloat
+        init(at place: CGFloat) { animatableData = place }
+        func effectValue(size: CGSize) -> ProjectionTransform {
+            ProjectionTransform(CGAffineTransform(translationX: 3 * sin(animatableData * .pi * 6), y: 0))
+        }
+    }
+}
+
+/// Build 76 (NX076-08) & Build 83 (section 4): the sign at the top of the screen. Keeps a >= 44 pt tap height and identifier
+/// "connection-status". Build 85: a tap opens no page any more, only a bubble with a few words. A tap on the way of the same PC that isn't in
+/// use changes over to it.
 struct ConnectionIndicatorButton: View {
     let routes: [ConnectionRoute]
     var activeRoutes: Set<ConnectionRoute> = []
@@ -389,118 +463,79 @@ struct ConnectionIndicatorButton: View {
     let wifiPC: String?
     var cableOnly = false
     var panePeers: [(ConnectionRoute, String)] = []
-    let openPCConnection: () -> Void
+    /// The certificate of the PC that is there over the cable and over Wi-Fi.
+    var bothWays: String?
+    var offline: (name: String, seen: Date?)?
 
-    @State private var showingDetails = false
-    @State private var openPCAfterDismiss = false
+    @ObservedObject private var ways = WaySwitch.shared
+    @State private var showing = false
 
-    private var glyph: ConnectionIndicator.Glyph {
-        ConnectionIndicator.glyph(routes, active: activeRoutes, pcBrowsing: pcBrowsing, cableOnly: cableOnly)
-    }
-
-    private var label: String {
-        ConnectionIndicator.label(routes, active: activeRoutes, usbPeer: usbPeer, wifiPC: wifiPC,
-                                  pcBrowsing: pcBrowsing, cableOnly: cableOnly)
+    private var marks: [ConnectionRoute: ConnectionIndicator.Mark] { ConnectionIndicator.marks(trying: ways.trying, no: ways.no) }
+    private var shown: [ConnectionRoute] { Array(Set(routes).union(marks.keys)).sorted() }
+    /// The way that a tap would change over to.
+    private var other: ConnectionRoute? {
+        guard bothWays != nil, ways.trying == nil else { return nil }
+        let unused = [ConnectionRoute.usb, .companionWiFi].filter { routes.contains($0) && !activeRoutes.contains($0) }
+        return unused.count == 1 ? unused[0] : nil
     }
 
     var body: some View {
-        Button { showingDetails = true } label: {
-            ConnectionGlyphView(glyph: glyph)
+        Button { showing = true } label: {
+            ConnectionGlyphView(glyph: ConnectionIndicator.glyph(shown, active: activeRoutes, pcBrowsing: pcBrowsing, cableOnly: cableOnly),
+                                marks: marks, broke: ways.broke)
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .fixedSize(horizontal: true, vertical: false)
-        .accessibilityLabel(label)
-        .accessibilityHint("Shows the connection details")
+        .accessibilityLabel(ConnectionIndicator.label(routes, active: activeRoutes, usbPeer: usbPeer, wifiPC: wifiPC, pcBrowsing: pcBrowsing,
+                                                      cableOnly: cableOnly))
+        .accessibilityHint("Says how your PC is connected")
         .accessibilityIdentifier("connection-status")
-        .sheet(isPresented: $showingDetails, onDismiss: {
-            // One sheet at a time: PC Connection opens once the details have closed.
-            if openPCAfterDismiss { openPCAfterDismiss = false; openPCConnection() }
-        }) {
-            ConnectionDetailsSheet(glyph: glyph, label: label, cableOnly: cableOnly,
-                                   details: ConnectionIndicator.details(routes, active: activeRoutes,
-                                                                        usbPeer: usbPeer, wifiPC: wifiPC,
-                                                                        pcBrowsing: pcBrowsing, panePeers: panePeers)) {
-                openPCAfterDismiss = true
-                showingDetails = false
-            }
+        .overlay(alignment: .leading) { if let other { change(to: other) } }
+        .popover(isPresented: $showing, arrowEdge: .top) {
+            ConnectionBubbleView(bubble: bubble).presentationCompactAdaptation(.popover)
         }
+        .onChange(of: ways.switched) { _, _ in showing = false }
+    }
+
+    private var bubble: ConnectionIndicator.Bubble {
+        ConnectionIndicator.bubble(ConnectionIndicator.details(routes, active: activeRoutes, usbPeer: usbPeer, wifiPC: wifiPC, panePeers: panePeers),
+                                   trying: ways.trying, no: ways.no, cableOnly: cableOnly, browsing: pcBrowsing, offline: offline)
+    }
+
+    /// A place of its own over the sign of that way.
+    private func change(to route: ConnectionRoute) -> some View {
+        let slot = ConnectionIndicator.multiSlotGeometry(count: shown.count)
+        let at = CGFloat(shown.firstIndex(of: route) ?? 0)
+        return Button {
+            guard let bothWays else { return }
+            showing = true
+            Task { await ways.choose(.init(pc: bothWays, link: route == .usb ? CompanionLink.usb : .wifi, otherStays: true)) }
+        } label: {
+            Color.clear.frame(width: slot.slotWidth + slot.spacing, height: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .offset(x: slot.edge + at * (slot.slotWidth + slot.spacing))
+        .accessibilityLabel(route == .usb ? "Switch to the cable" : "Switch to Wi-Fi")
+        .accessibilityIdentifier("connection-switch-" + (route == .usb ? "usb" : "wifi"))
     }
 }
 
-/// Build 76 (NX076-08) & Build 83 (section 4, rule 7): the actual device, route, access, and "In use now"
-/// for each connected route. Only shows what is already known; starts no connection.
-struct ConnectionDetailsSheet: View {
-    let glyph: ConnectionIndicator.Glyph
-    let label: String
-    let cableOnly: Bool
-    let details: [ConnectionIndicator.Detail]
-    let openPCConnection: () -> Void
-
-    @Environment(\.dismiss) private var dismiss
+/// A few words, as wide as they need.
+private struct ConnectionBubbleView: View {
+    let bubble: ConnectionIndicator.Bubble
 
     var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    HStack(spacing: 14) {
-                        ConnectionGlyphView(glyph: glyph, side: details.count > 1 ? 36 : 44).accessibilityHidden(true)
-                        Text(label).font(.body.weight(.semibold))
-                    }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityIdentifier("connection-details-summary")
-                }
-                if details.isEmpty {
-                    Section {
-                        Text(cableOnly
-                             ? "A cable is in and USB Cable Mode is waiting for the PC Companion. A charger alone can't show that a PC is there."
-                             : "Nothing is connected. Open PC Connection to link the PC Companion, or open a shared folder or SFTP server from the location menu.")
-                            .foregroundStyle(.secondary)
-                        pcButton
-                    }
-                }
-                ForEach(details) { detail in
-                    Section {
-                        HStack(spacing: 12) {
-                            ConnectionGlyphView(glyph: ConnectionIndicator.glyph(for: detail.route), side: 30,
-                                                highlighted: detail.inUse && details.count > 1)
-                                .accessibilityHidden(true)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(detail.title).font(.body.weight(.semibold))
-                                if detail.inUse && details.count > 1 {
-                                    Text("In use now")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(Seaglass.green)
-                                }
-                                if !detail.peers.isEmpty {
-                                    Text(detail.peers.joined(separator: ", ")).foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                        .accessibilityElement(children: .combine)
-                        Text(detail.access).font(.subheadline).foregroundStyle(.secondary)
-                    }
-                    .accessibilityIdentifier("connection-detail-\(detail.route.tag)")
-                }
-                // Companion routes get the PC Connection shortcut once; SMB and SFTP have no PC trust action.
-                if details.contains(where: \.offersPCConnection) {
-                    Section { pcButton }
-                }
-            }
-            .navigationTitle("Connection")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
-            }
+        VStack(alignment: .leading, spacing: 4) {
+            Text(bubble.title).font(.headline).foregroundStyle(bubble.failed ? Seaglass.red : .primary)
+            ForEach(bubble.lines, id: \.self) { Text($0).font(.subheadline).foregroundStyle(.secondary) }
         }
-        .accessibilityIdentifier("connection-details")
-        .solidInTheDark()
-        .presentationDetents([.medium, .large])
-    }
-
-    private var pcButton: some View {
-        Button("PC Connection", systemImage: "desktopcomputer") { openPCConnection() }
-            .accessibilityIdentifier("connection-details-pc")
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(minWidth: 180, maxWidth: 300, alignment: .leading)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("connection-bubble")
     }
 }

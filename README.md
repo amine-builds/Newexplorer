@@ -164,14 +164,14 @@ Open the location menu in each pane and choose a source and destination. Select 
 ### Two panes or tabs
 
 - Two independent panes, each with its own location, folder, search, sort order and selection. They stack in portrait and sit side by side in landscape.
-- **Tab mode**: the button next to the ⚙︎ gear shows one pane over the whole screen, with a Chrome-style tab for each pane at the bottom, labelled with its address. Both panes stay loaded, so each tab keeps its folder and scroll position. Tap the button again to see both panes. The app remembers the mode.
+- **Tab mode**: the button next to the ☰ menu shows one pane over the whole screen, with a Chrome-style tab for each pane at the bottom, labelled with its address. Both panes stay loaded, so each tab keeps its folder and scroll position. Tap the button again to see both panes. The app remembers the mode.
 - On first launch both panes show **App files**. While it's empty, a pane lists the places it can open. Once you added a folder to **On My iPhone**, a pane that was never used starts there.
 
 ### Address bar and location menu
 
 - Each pane shows its full address, for example `On My iPhone/Downloads/Documents`, `MSI/shared` or `Photos/Others`. Tap any part to go back to it. ↑ opens the parent folder.
 - The bordered icon before the address opens the location menu:
-  - At the top: **On My iPhone**, **iCloud Drive** and **Open Photos**. From 1.0.58 a **PC** section follows with your saved PCs, **PC Connection** and **Add a PC**, then **Other connections** with **Network share (SMB)**, **SFTP / SSH**, **WebDAV server** and their saved items.
+  - At the top: **On My iPhone**, **iCloud Drive** and **Open Photos**. From 1.0.58 a **PC** section follows with your saved PCs, **My devices** (before Build 85: PC Connection) and **Add a PC**, then **Other connections** with **Network share (SMB)**, **SFTP / SSH**, **WebDAV server** and their saved items.
   - Below a divider: **App files**, **Reopen** *(the pane's last Files folder)*, **Open a folder in this pane** and **Browse Files locations**.
   - Then your saved Windows shares, saved SFTP servers and saved WebDAV / Companion servers.
 
@@ -322,10 +322,10 @@ What you can do in each:
 
 1. **On the PC**, open Companion, switch **Share over Wi-Fi** on under **Home** and choose the shared folder in **Settings**. The QR code is there too, under **Pair over Wi-Fi**.
 2. **On the iPhone**, choose **Add a PC** and scan the code. Without the camera, type the address and the pairing token that stand beside it. When the iPhone asks about the certificate, compare it with the one on the PC. Add only a computer you control.
-3. **Trust it on both sides.** Adding a PC doesn't trust it yet. Open **PC Connection**, choose **Trust this PC** and compare the six digits on both screens. Choose **Approve** on the PC only if they match.
+3. **Trust it on both sides.** Adding a PC doesn't trust it yet. Its page in **My devices** opens. Choose **Trust this PC** there and compare the six digits on both screens. Choose **Approve** on the PC only if they match.
 
 - **Wi-Fi** — Companion uses HTTPS with certificate pinning. If an existing connection reports a certificate change, verify the PC before pairing it again. Connect both devices to the same trusted local network. Allow local network access on iPhone. Keep the app open.
-- **USB** — Use a data cable and the Apple device driver supplied by Apple Devices or iTunes on Windows. Unlock the phone and complete any iOS trust prompt. Open **PC Connection**. Once the cable is ready, idle open folders of that PC switch to USB automatically (without reloading lists) and return to Wi-Fi when the cable is unplugged; running copies and video streams switch at piece boundaries.
+- **USB** — Use a data cable and the Apple device driver supplied by Apple Devices or iTunes on Windows. Unlock the phone and complete any iOS trust prompt. Turn on **Start USB automatically for trusted PCs** or choose **Start USB Cable Mode**: both are in **My devices**, under **Cable, PIN and shared places**. Once the cable is ready, idle open folders of that PC switch to USB automatically (without reloading lists) and return to Wi-Fi when the cable is unplugged; running copies and video streams switch at piece boundaries.
 - **On the PC** — **This PC** works without a phone. Use **iPhone Files** or **Photos** for paired browsing. The iPhone sees the folder shared by Companion.
 
 Use the short device ID to distinguish identical names. Confirm trust again if an older pairing requires it. **Disconnect** keeps the pairing. **Revoke trust** removes that device’s grant. Check any warning about a change that could not be saved.
@@ -334,11 +334,11 @@ Use the short device ID to distinguish identical names. Confirm trust again if a
 
 In **This PC**, choose **Two panes** or **Tabs** and use the address bar to open a drive or folder. Right-click a file for actions including **Info**, **Create ZIP** and **Send to iPhone**. Check the destination in **iPhone Files** before sending. Ctrl+C, Ctrl+X, Ctrl+V, F2 and F5 work in the file list.
 
-For a full Windows update, run the matching installer over the installed version. If **PC Connection** offers **Update PC Companion** over USB, check the version on both screens and approve the Windows administrator prompt on the PC. Choosing **Quit** in the Windows tray menu closes the Companion window as well; a self-update leaves the window open while the new Companion starts.
+For a full Windows update, run the matching installer over the installed version. If the PC's page in **My devices** offers **Update PC Companion** over USB, check the version on both screens and approve the Windows administrator prompt on the PC. Choosing **Quit** in the Windows tray menu closes the Companion window as well; a self-update leaves the window open while the new Companion starts.
 
 ### Diagnostic reports and logs
 
-- On the iPhone, open **Settings → Logs** to inspect recent transfers, send a combined report to the PC (**Send report to PC**), share a local diagnostics report, clear the displayed list, or delete saved diagnostic records.
+- On the iPhone, the **☰** menu at the top right has **Send report to PC** and **Share diagnostics report…**. Open **Settings → Logs** from there to inspect recent transfers, send a combined report to the PC, share a local diagnostics report, clear the displayed list, or delete saved diagnostic records.
 - On the PC, choose **Report folder** and **Send report** under **Settings → About** in Companion. The first page of the report summarizes the latest troubled or newest transfer using sanitized numbers and never includes file names, folder paths, IP addresses, or credentials.
 - Copies between two folders on the same PC stay directly on the PC (**On the PC**), and copies or moves from Companion to the iPhone verify the file's SHA-256 checksum against the original before publishing.
 

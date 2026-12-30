@@ -407,7 +407,7 @@ function swapText(el, txt) {
 const CONN_T = { wifi: ["Connected · Wi-Fi", "Connected over Wi-Fi"], usb: ["Connected · USB", "Connected over USB"], off: ["Not connected", "Not connected"], warn: ["Reconnecting…", "Reconnecting…"], lock: ["Waiting for PIN", "Enter the PIN"], share: ["Using shared folder · Wi-Fi", "Using shared folder · Wi-Fi"] };
 // Build 57: the iPhone is using this PC's shared folder over Wi-Fi, but it hasn't connected so the
 // PC can browse it (this PC isn't trusted on the iPhone, or the link isn't up). Photos and iPhone Files stay locked.
-const SHARE_NOTE = "To see its photos and files here, turn on Trust this PC in PC Connection on the iPhone.";
+const SHARE_NOTE = "To see its photos and files here, choose Trust this PC in NewExplorer on the iPhone.";
 const WIFI_SHUT = "Windows has this network as Private, and its firewall lets NewExplorer Companion in only in Public ones. So a phone finds this PC here but can't connect over Wi-Fi. In Windows Security, open Firewall & network protection, then Allow an app through firewall, and tick Private for newexplorer-companion.";
 const offLike = s => s === "off" || s === "share";
 const sharing = st => !!(st && st.wifi_visitors && st.wifi_visitors.length);
@@ -483,7 +483,7 @@ function lockPanels() {
     l.hidden = ok;
     $("[data-lock-pin]", l).hidden = conn !== "lock";
     $("[data-lock-t]", l).textContent = reconnecting ? "Reconnecting…" : conn === "lock" ? "Enter the PIN from your iPhone" : "Connect your iPhone";
-    $("[data-lock-p]", l).textContent = conn === "lock" ? "NewExplorer on your iPhone shows the PIN in PC Connection. Turn on Trust this PC there and no PIN is needed." : reconnecting ? "The iPhone stopped answering. Waiting for it to come back." : conn === "share" ? SHARE_NOTE : "Open NewExplorer on your iPhone and connect it by cable or over Wi-Fi.";
+    $("[data-lock-p]", l).textContent = conn === "lock" ? "NewExplorer on your iPhone shows the PIN. Choose Trust this PC there and no PIN is needed." : reconnecting ? "The iPhone stopped answering. Waiting for it to come back." : conn === "share" ? SHARE_NOTE : "Open NewExplorer on your iPhone and connect it by cable or over Wi-Fi.";
   });
   $("#phTools").classList.toggle("dis", !ok); $("#fiTools").classList.toggle("dis", !ok);
   $("#phScroll").hidden = !ok; $("[data-files]").hidden = !ok;

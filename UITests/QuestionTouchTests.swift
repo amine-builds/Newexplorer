@@ -65,9 +65,7 @@ final class QuestionTouchTests: XCTestCase {
         try openFixtureAndSend(asksAfter: 20)
         let asks = Date().addingTimeInterval(20)
         step("Open Settings")
-        let gear = app.buttons["settings-button"]
-        XCTAssertTrue(waitUntil { gear.exists && gear.isHittable }, app.debugDescription)
-        gear.tap()
+        app.openSettings()
         let done = app.buttons["settings-done"]
         XCTAssertTrue(done.waitForExistence(timeout: 6), app.debugDescription)
         let question = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "already exists in")).firstMatch

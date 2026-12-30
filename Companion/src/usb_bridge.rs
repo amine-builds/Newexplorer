@@ -849,7 +849,7 @@ fn usb_watcher_loop(
                     UsbStatusSnapshot {
                         browse_reachable: false,
                         state: "waiting_for_app".to_string(),
-                        detail: "Open PC Connection in NewExplorer on your iPhone and tap Start USB Cable Mode.".to_string(),
+                        detail: "Open NewExplorer on your iPhone and choose Start USB Cable Mode there.".to_string(),
                         device_id: Some(devices[0].device_id),
                         device_serial: Some(devices[0].serial.clone()),
                         iphone_version: None,

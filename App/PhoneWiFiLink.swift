@@ -365,7 +365,7 @@ final class PhoneWiFiLink: @unchecked Sendable {
                     self.drop(id: id)
                     self.queue.async {
                         if self.openCount == 0 {
-                            self.settle(.failed("Disconnected on the PC. Choose Connect for this iPhone in NewExplorer Companion, then open PC Connection here."))
+                            self.settle(.failed("Disconnected on the PC. Choose Connect for this iPhone in NewExplorer Companion, then open My devices here."))
                         }
                     }
                     return

@@ -1,0 +1,119 @@
+import Combine
+import XCTest
+@testable import Newexplorer
+
+/// Build 85, My devices: which PCs stand in the list, whether each one is here now and how, or when it was here last.
+final class MyDevicesTests: XCTestCase {
+    private let a = String(repeating: "A1", count: 32), b = String(repeating: "B2", count: 32), c = String(repeating: "C3", count: 32)
+    private let now = Date(timeIntervalSinceReferenceDate: 800_000_000)
+
+    private func pc(_ name: String, _ pin: String?, host: String = "192.0.2.10") -> SavedWebDAVServer {
+        SavedWebDAVServer(urlString: "https://\(host):8443", authKind: .token, username: "", displayName: name, pinnedCertSHA256: pin, isCompanion: true)
+    }
+    private func trusted(_ pin: String, disconnected: Bool = false, state: PCTrustState = .trusted) -> PCTrustRecord {
+        PCTrustRecord(fingerprint: pin, name: "", pairingID: "1", state: state, disconnected: disconnected)
+    }
+    private func list(_ servers: [SavedWebDAVServer], records: [PCTrustRecord] = [], cable: (fingerprint: String?, name: String)? = nil, link: String? = nil,
+                      panes: Set<String> = [], pages: [String: PCPages.Page] = [:], onWiFi: String? = nil) -> [PCRow] {
+        PCRow.list(servers: servers, records: Dictionary(uniqueKeysWithValues: records.map { ($0.fingerprint, $0) }), cable: cable, link: link, panes: panes,
+                   pages: pages, wantsWiFi: { $0 != nil && $0 == onWiFi })
+    }
+
+    func testThePCOnTheCableIsKnownByItsCertificateAndNotByItsName() {
+        let rows = list([pc("Living-room PC", a), pc("Office laptop", b, host: "192.0.2.11")], records: [trusted(a), trusted(b)], cable: (a, "Another name"))
+        XCTAssertEqual(rows.map(\.title), ["Living-room PC", "Office laptop"])
+        XCTAssertEqual(rows.map(\.cable), [true, false])
+        XCTAssertEqual(rows[0].inUse, .usb)
+        XCTAssertEqual(rows[0].line(now: now), "Cable")
+        XCTAssertEqual(rows[1].line(now: now), "Not seen yet")
+        XCTAssertNil(rows[1].inUse)
+    }
+
+    func testBothWaysAndAChosenWiFi() {
+        let server = pc("Living-room PC", a)
+        let cable = list([server], records: [trusted(a)], cable: (a, "PC"), link: server.id)
+        XCTAssertEqual(cable[0].line(now: now), "Cable, Wi-Fi ready")
+        XCTAssertEqual(cable[0].inUse, .usb)
+        let chosen = list([server], records: [trusted(a)], cable: (a, "PC"), link: server.id, onWiFi: a)
+        XCTAssertEqual(chosen[0].line(now: now), "Wi-Fi, cable ready")
+        XCTAssertEqual(chosen[0].inUse, .wifi)
+        XCTAssertEqual(list([server], records: [trusted(a)], cable: (a, "PC"), onWiFi: a)[0].inUse, .usb, "without Wi-Fi the choice holds nothing up")
+        XCTAssertEqual(list([server], records: [trusted(a)], panes: [a])[0].inUse, .wifi, "a folder that is open over Wi-Fi")
+    }
+
+    func testAPCThatIsAwayHasItsLastValues() {
+        let seen = now.addingTimeInterval(-300)
+        let rows = list([pc("Living-room PC", a)], records: [trusted(a)], pages: [a: .init(seen: seen, way: "wifi")])
+        XCTAssertFalse(rows[0].here)
+        XCTAssertEqual(rows[0].line(now: now), "Last seen " + DeviceWords.time(seen, now: now))
+        XCTAssertNil(rows[0].free, "free space only of one that is here")
+        XCTAssertEqual(PCRow.lastHere(rows)?.name, "Living-room PC")
+        XCTAssertNil(PCRow.lastHere(list([pc("Living-room PC", a)])), "one that isn't trusted isn't waited for")
+    }
+
+    func testTrustIsSaidInTheList() {
+        let server = pc("Living-room PC", a)
+        XCTAssertEqual(list([server])[0].line(now: now), "Not trusted")
+        XCTAssertEqual(list([server], cable: (a, "PC"))[0].line(now: now), "Cable · not trusted")
+        XCTAssertEqual(list([server], records: [trusted(a, state: .pending)])[0].line(now: now), "Waits for Approve on the PC")
+        let off = list([server], records: [trusted(a, disconnected: true)], cable: (a, "PC"))[0]
+        XCTAssertEqual(off.line(now: now), "Disconnected here")
+        XCTAssertFalse(off.open)
+        XCTAssertTrue(off.trusted)
+    }
+
+    func testAPCOnTheCableThatIsNotSavedHasItsRow() {
+        let rows = list([pc("Office laptop", b)], records: [trusted(b)], cable: (a, "New PC"))
+        XCTAssertEqual(rows.map(\.title), ["New PC", "Office laptop"])
+        XCTAssertNil(rows[0].server)
+        XCTAssertEqual(rows[0].line(now: now), "Cable · not added yet")
+        // An older Companion doesn't say which PC it is: then only its page for the cable has a name of its own.
+        XCTAssertEqual(list([], cable: (nil, "Old PC"))[0].id, PCRow.onlyCable)
+    }
+
+    func testAnOlderCompanionOnTheCableIsTheOnlyTrustedPCOrTheOneWithItsName() {
+        let two = [pc("Living-room PC", a), pc("Office laptop", b, host: "192.0.2.11")]
+        XCTAssertEqual(list(two, records: [trusted(a), trusted(b)], cable: (nil, "Office laptop")).map(\.cable), [false, true])
+        XCTAssertEqual(list([two[0]], records: [trusted(a)], cable: (nil, "Whatever")).map(\.cable), [true])
+        let unknown = list(two, records: [trusted(a), trusted(b)], cable: (nil, "Whatever"))
+        XCTAssertEqual(unknown.count, 3, "not one of the two, so it has a row of its own")
+    }
+
+    func testOnePCWithTwoAddressesIsOneRowAndTwoPCsWithOneNameAreTwo() {
+        let old = pc("Living-room PC", a), new = pc("Living-room PC", a, host: "192.0.2.77")
+        let one = list([old, new], records: [trusted(a)], link: new.id)
+        XCTAssertEqual(one.count, 1)
+        XCTAssertEqual(one[0].server, new, "the address that works")
+        let two = list([old, pc("Living-room PC", c, host: "192.0.2.12")], records: [trusted(a), trusted(c)])
+        XCTAssertEqual(two.count, 2)
+        XCTAssertEqual(Set(two.map(\.titleWithTag)).count, 2, "the ID tells them apart")
+        XCTAssertEqual(Set(two.map(\.id)).count, 2)
+    }
+
+    func testOtherServersAreNoDevices() {
+        let web = SavedWebDAVServer(urlString: "https://files.example.com", authKind: .basic, username: "reader", displayName: "Files")
+        XCTAssertEqual(list([web, pc("Living-room PC", a)]).map(\.title), ["Living-room PC"])
+    }
+
+    func testWhatPCsMaySeeInAFewWords() {
+        XCTAssertEqual(SharedPlacesPage.words([]), "Nothing")
+        XCTAssertEqual(SharedPlacesPage.words(["Photos"]), "Photos")
+        XCTAssertEqual(SharedPlacesPage.words(["Photos", "App files"]), "Photos and App files")
+        XCTAssertEqual(SharedPlacesPage.words(["Photos", "App files", "On My iPhone", "iCloud Drive"]), "Photos, App files and 2 more")
+    }
+
+    /// What is chosen on a page goes to the pane that was chosen, once.
+    @MainActor
+    func testAnOpeningGoesToItsPane() async {
+        let devices = MyDevices()
+        devices.panel = true
+        var got: [MyDevices.Opening] = []
+        let came = expectation(description: "the pane hears it")
+        let listener = devices.openings.sink { got.append($0); came.fulfill() }
+        devices.open(.cable, in: "B")
+        XCTAssertFalse(devices.panel, "the panel makes room")
+        await fulfillment(of: [came], timeout: 5)
+        XCTAssertEqual(got, [.init(pane: "B", what: .cable)])
+        listener.cancel()
+    }
+}

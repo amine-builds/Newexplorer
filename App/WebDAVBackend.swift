@@ -1718,8 +1718,8 @@ final class WebDAVSession: @unchecked Sendable {
 
     /// Build 76 review (B76-03): how the PC says why it refused the share.
     static let shareHeader = "X-NX-Share"
-    static let sharePairMessage = "This PC opens its shared folder only for iPhones it approved. Open PC Connection, tap Trust this PC and approve it in NewExplorer Companion on the PC."
-    static let shareCheckMessage = "This PC no longer accepts this iPhone. Open PC Connection to see whether the PC revoked or disconnected it."
+    static let sharePairMessage = "This PC opens its shared folder only for iPhones it approved. Open My devices, tap the PC, then Trust this PC, and approve it in NewExplorer Companion on the PC."
+    static let shareCheckMessage = "This PC no longer accepts this iPhone. Open My devices to see whether the PC revoked or disconnected it."
 
     static let sharedFolderChangedMessage = "Shared folder changed. Reconnect to the PC."
     static let restartStoppedCopyMessage = "NewExplorer Companion was closed or restarted on the PC, so the copy stopped. Start it again."
@@ -4561,7 +4561,7 @@ struct WebDAVConnectionSheet: View {
                         .disabled(busy)
                         .accessibilityIdentifier("webdav-scan-qr")
                     } footer: {
-                        Text("The QR code is in NewExplorer Companion on the PC, in Settings under Pair over Wi-Fi. Scanning it fills in everything. Then tap Trust this PC in PC Connection and approve it on the PC.")
+                        Text("The QR code is in NewExplorer Companion on the PC, in Settings under Pair over Wi-Fi. Scanning it fills in everything. Then tap Trust this PC on its page in My devices and approve it on the PC.")
                     }
                 }
 
@@ -4835,7 +4835,7 @@ struct WebDAVConnectionSheet: View {
                     )
                     saved.rememberConnection(record, auth: auth)
                     // Build 76 (NX076-09): a PC added here is not trusted by that alone (Build 58 trusted it);
-                    // "Trust this PC" in PC Connection asks, and someone approves it on the PC.
+                    // "Trust this PC" on its page in My devices asks, and someone approves it on the PC.
                     if PhoneWiFiLinkTarget.eligible(record) {
                         USBSettings.shared.wifiLinkServerID = record.id
                     }

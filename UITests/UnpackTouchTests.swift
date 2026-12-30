@@ -215,14 +215,14 @@ final class UnpackTouchTests: XCTestCase {
     /// at once, if it didn't wait.
     private func tapWhileTheAppDeletes(_ button: XCUIElement, makes name: String) {
         XCTAssertTrue(button.waitForExistence(timeout: 5), app.debugDescription)
-        // The gear is off while the app works.
-        let gear = app.buttons["settings-button"]
-        XCTAssertTrue(gear.isEnabled, "this test was too slow to be in time")
+        // The panes are off while the app works.
+        let select = app.buttons["select-mode-A"]
+        XCTAssertTrue(select.isEnabled, "this test was too slow to be in time")
         // The deletion begins after this moment and takes 5 seconds, however long a look at the screen takes.
         var before = Date()
         XCTAssertTrue(waitUntil(timeout: timeForTheTaps + 30) {
             let now = Date()
-            if gear.isEnabled { before = now }
+            if select.isEnabled { before = now }
             return before != now
         }, "The deletion never began. " + app.debugDescription)
         button.tap()

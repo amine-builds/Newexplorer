@@ -1154,7 +1154,7 @@ struct TransferBar: View {
 // Asks once per name that already exists; the "all" choices answer the rest of the transfer.
 // Build 81: it belongs to the bar of its transfer, because since iOS 26 a question points to the view it belongs to. While a
 // viewer is open, only the viewer's own bar asks: the main screen can't show a question under it.
-// A page that lies over the bar (Settings, PC Connection, Info, a share sheet …) stays open. The transfer waits, and the
+// A page that lies over the bar (Settings, the page of a PC, Info, a share sheet …) stays open. The transfer waits, and the
 // question comes when the page is closed. The same goes for a menu, another question, and an app that isn't in front. Only a
 // question that was on the screen counts as Stop when it is closed. A question that goes away together with its viewer isn't
 // Stop: the main screen asks it again.

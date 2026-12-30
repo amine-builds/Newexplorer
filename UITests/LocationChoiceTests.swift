@@ -40,9 +40,9 @@ final class LocationChoiceTests: XCTestCase {
         XCTAssertTrue(waitUntilHittable(app.buttons["connection-status"]), app.debugDescription)
     }
 
-    /// Build 76 (NX076-08): the status icon is a button. A tap shows the details for what is really connected
-    /// (nothing, on a test device with no PC) and PC Connection, which opens the PC Connection sheet.
-    func testConnectionStatusOpensTheDetailsAndPCConnection() {
+    /// Build 85: a tap on the sign opens no page, only a bubble with a few words about what is connected (nothing, on a test device with no PC).
+    /// A tap beside it closes it.
+    func testConnectionStatusSaysAFewWords() {
         let app = XCUIApplication()
         app.launch()
         let status = app.buttons["connection-status"]
@@ -53,41 +53,60 @@ final class LocationChoiceTests: XCTestCase {
         XCTAssertFalse(status.label.isEmpty, "spoken label")
         let spoken = status.label
         status.tap()
-
-        let summary = app.descendants(matching: .any)["connection-details-summary"]
-        XCTAssertTrue(summary.waitForExistence(timeout: 5), app.debugDescription)
-        XCTAssertTrue(summary.label.contains(spoken), "the details open on the same state the icon shows: \(summary.label)")
-        XCTAssertTrue(app.navigationBars["Connection"].exists, app.debugDescription)
-        if spoken.hasPrefix("Connected") {
-            XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "connection-detail-")).firstMatch.exists,
-                          app.debugDescription)
-        }
-        let pc = app.buttons["connection-details-pc"]
-        if spoken.contains("SMB") || spoken.contains("SFTP"), !spoken.contains("USB"), !spoken.contains("Companion") {
-            XCTAssertFalse(pc.exists, "SMB and SFTP have no PC trust action")
-            return
-        }
-        XCTAssertTrue(waitUntilHittable(pc), app.debugDescription)
-        pc.tap()
-        let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: summary)
-        XCTAssertEqual(XCTWaiter().wait(for: [gone], timeout: 5), .completed, app.debugDescription)
-        XCTAssertTrue(app.navigationBars["PC Connection"].waitForExistence(timeout: 5), app.debugDescription)
+        let bubble = app.descendants(matching: .any).matching(identifier: "connection-bubble").firstMatch
+        XCTAssertTrue(bubble.waitForExistence(timeout: 5), app.debugDescription)
+        if !spoken.hasPrefix("Connected") { XCTAssertTrue(bubble.label.contains(spoken), "the bubble says what the sign shows: \(bubble.label)") }
+        XCTAssertLessThan(bubble.frame.height, app.frame.height / 3, "a few words, no page")
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8)).tap()
+        XCTAssertTrue(bubble.waitForNonExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(waitUntilHittable(status), app.debugDescription)
     }
 
-    /// Build 75 (NX075-11): the diagnostics report can be shared from each pane's 3-dot menu.
-    func testPaneMenuOffersTheDiagnosticsReport() {
+    /// Build 85: the button at the top left opens the panel with the devices, and so does "My devices" in a pane's menu. The panel has what
+    /// "PC Connection" had: Add a PC, the PIN and the shared places.
+    func testThePanelWithTheDevicesOpensAndCloses() {
         let app = XCUIApplication()
         app.launch()
-        // Build 75 review (MED-01): pane A's own menu button, tapped once it can take the tap. The item is
-        // matched by its label, since a SwiftUI Menu doesn't always pass its items' identifiers on.
+        let button = app.buttons["my-devices-button"]
+        XCTAssertTrue(button.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(waitUntilHittable(button), app.debugDescription)
+        XCTAssertGreaterThanOrEqual(button.frame.width, 44, "tap target")
+        XCTAssertGreaterThanOrEqual(button.frame.height, 44, "tap target")
+        button.tap()
+        let scan = app.buttons["usb-wifi-link-scan"], close = app.buttons["devices-close"]
+        XCTAssertTrue(scan.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(waitUntilHittable(close), app.debugDescription)
+        app.buttons["devices-shared"].tap()
+        XCTAssertTrue(app.switches["usb-automatic"].waitForExistence(timeout: 5), app.debugDescription)
+        app.buttons["Done"].tap()
+        XCTAssertTrue(waitUntilHittable(close, timeout: 10), app.debugDescription)
+        close.tap()
+        XCTAssertTrue(scan.waitForNonExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(waitUntilHittable(button), app.debugDescription)
+        button.tap()
+        XCTAssertTrue(scan.waitForExistence(timeout: 5), app.debugDescription)
+        // Beside the panel.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.96, dy: 0.6)).tap()
+        XCTAssertTrue(scan.waitForNonExistence(timeout: 5), app.debugDescription)
+    }
+
+    /// Build 85: the report stands behind the three dashes at the top right, two taps from the main screen, and no more in a pane's menu.
+    func testTheMenuAtTheTopOffersTheReport() {
+        let app = XCUIApplication()
+        app.launch()
+        app.openTopMenu()
+        for words in ["Settings", "Send report to PC", "Share diagnostics report…"] {
+            XCTAssertTrue(app.menuItem(words).waitForExistence(timeout: 5), words + app.debugDescription)
+        }
+        app.menuItem("Send report to PC").tap()
+        XCTAssertTrue(app.staticTexts["What is the report about?"].waitForExistence(timeout: 5), app.debugDescription)
+        app.buttons.matching(NSPredicate(format: "label == %@", "Cancel")).allElementsBoundByIndex.last { $0.isHittable }?.tap()
+        XCTAssertTrue(app.staticTexts["What is the report about?"].waitForNonExistence(timeout: 5), app.debugDescription)
         let options = app.buttons["pane-options-A"]
         XCTAssertTrue(options.waitForExistence(timeout: 15), app.debugDescription)
-        // Build 75 CI fix: the menu's label sits inside the button, so XCTest calls the button not hittable and
-        // its scroll-to-visible fails, though it is on screen. Tapping its centre on the screen opens the menu.
-        let frame = options.frame
-        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()
-        let export = app.buttons.matching(NSPredicate(format: "label == %@", "Share diagnostics report…")).firstMatch
-        XCTAssertTrue(export.waitForExistence(timeout: 5), app.debugDescription)
+        app.tapMiddle(of: options)
+        XCTAssertTrue(app.menuItem("New folder").waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertFalse(app.menuItem("Share diagnostics report…").exists, app.debugDescription)
     }
 
     /// Build 81: the place where the tests here tap beside a menu closes the menu, also on the iPhone 17 Pro, which is smaller
@@ -95,11 +114,8 @@ final class LocationChoiceTests: XCTestCase {
     func testATapBelowTheDynamicIslandClosesAMenu() {
         let app = XCUIApplication()
         app.launch()
-        let options = app.buttons["pane-options-A"]
-        XCTAssertTrue(options.waitForExistence(timeout: 15), app.debugDescription)
-        let frame = options.frame
-        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()
-        let item = app.buttons.matching(NSPredicate(format: "label == %@", "Share diagnostics report…")).firstMatch
+        app.openTopMenu()
+        let item = app.menuItem("Share diagnostics report…")
         XCTAssertTrue(item.waitForExistence(timeout: 5), app.debugDescription)
         besideAMenu(in: app).tap()
         XCTAssertTrue(item.waitForNonExistence(timeout: 5), app.debugDescription)
@@ -109,19 +125,16 @@ final class LocationChoiceTests: XCTestCase {
     /// doesn't close a menu of iOS 27.
     private func besideAMenu(in app: XCUIApplication) -> XCUICoordinate { app.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.09)) }
 
-    /// Build 79 (NX079-09, 10): the gear opens Settings as a page, with Testing and Logs below it. Going through them
+    /// Build 79 (NX079-09, 10): Settings opens as a page (since Build 85 from the menu at the top right), with Testing and Logs below it. Going through them
     /// starts and clears nothing, and the main screen is as it was afterwards. Without a PC no test can be started here.
     func testSettingsOpensTestingAndLogsAndComesBack() {
         let app = XCUIApplication()
         app.launch()
-        let gear = app.buttons["settings-button"]
-        XCTAssertTrue(gear.waitForExistence(timeout: 15), app.debugDescription)
-        XCTAssertTrue(waitUntilHittable(gear), app.debugDescription)
         // Keep screen awake is a button of its own, off at the start.
         let awake = app.buttons["keep-awake-now"]
-        XCTAssertTrue(awake.exists, app.debugDescription)
+        XCTAssertTrue(awake.waitForExistence(timeout: 15), app.debugDescription)
         XCTAssertEqual(awake.value as? String, "Off")
-        gear.tap()
+        app.openSettings()
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 10), app.debugDescription)
         func item(_ id: String) -> XCUIElement { app.descendants(matching: .any).matching(identifier: id).firstMatch }
         for id in ["heic-to-jpeg-toggle", "keep-screen-awake-toggle", "choose-background-photo"] {
@@ -146,7 +159,7 @@ final class LocationChoiceTests: XCTestCase {
             XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 10), app.debugDescription)
         }
         app.buttons["settings-done"].tap()
-        XCTAssertTrue(waitUntilHittable(gear, timeout: 10), app.debugDescription)
+        XCTAssertTrue(waitUntilHittable(awake, timeout: 10), app.debugDescription)
     }
 
     private func waitUntilHittable(_ element: XCUIElement, timeout: TimeInterval = 5) -> Bool {
@@ -821,5 +834,28 @@ final class LocationChoiceTests: XCTestCase {
         }
         XCTFail("The menu never showed \(label). " + app.debugDescription)
         return item
+    }
+}
+
+/// Build 85: the menu at the top right, for every test that needs one of its entries.
+extension XCUIApplication {
+    /// The menu's label sits inside the button, so XCTest calls the button not hittable, though it is on the screen. A tap on its middle opens it.
+    func tapMiddle(of element: XCUIElement) {
+        let frame = element.frame
+        coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()
+    }
+    /// By its words, since a SwiftUI menu doesn't always pass its entries' identifiers on.
+    func menuItem(_ words: String) -> XCUIElement { buttons.matching(NSPredicate(format: "label == %@", words)).firstMatch }
+
+    func openTopMenu(file: StaticString = #filePath, line: UInt = #line) {
+        let menu = buttons["app-menu"]
+        XCTAssertTrue(menu.waitForExistence(timeout: 15), debugDescription, file: file, line: line)
+        tapMiddle(of: menu)
+    }
+    func openSettings(file: StaticString = #filePath, line: UInt = #line) {
+        openTopMenu(file: file, line: line)
+        let item = menuItem("Settings")
+        XCTAssertTrue(item.waitForExistence(timeout: 5), debugDescription, file: file, line: line)
+        item.tap()
     }
 }

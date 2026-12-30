@@ -374,7 +374,8 @@ final class ScreenTourTests: XCTestCase {
         for name in names { try tap(row(name, pane), name) }
     }
     private func settings(_ page: String? = nil) throws {
-        try tap(app.buttons["settings-button"], "settings")
+        try tap(app.buttons["app-menu"], "the menu")
+        try choose("Settings")
         if let page {
             try scroll(to: item(page), page)
             try tap(item(page), page)
@@ -511,9 +512,9 @@ final class ScreenTourTests: XCTestCase {
             (Go { [unowned self] in beside(); try steps() }, Go(steps), steps)
         }
         let first = menu { [unowned self] in try places() }
-        shoot("07-menu-places", two, until: { [unowned self] in button("PC Connection").exists }, again: first.again, steps: first.steps)
+        shoot("07-menu-places", two, until: { [unowned self] in button("Add a PC").exists }, again: first.again, steps: first.steps)
         let second = menu { [unowned self] in try places("B") }
-        shoot("07-menu-places-b", two, until: { [unowned self] in button("PC Connection").exists }, going: second.going, again: second.again, steps: second.steps)
+        shoot("07-menu-places-b", two, until: { [unowned self] in button("Add a PC").exists }, going: second.going, again: second.again, steps: second.steps)
         let other = menu { [unowned self] in
             try places()
             try choose("Other connections")
@@ -588,67 +589,77 @@ final class ScreenTourTests: XCTestCase {
     }
 
     func test12Connection() {
-        let open: () throws -> Void = { [unowned self] in try tap(app.buttons["connection-status"], "the connection's icon") }
-        let up: () throws -> Void = { [unowned self] in try pullUp(app.navigationBars["Connection"], "Connection") }
-        let full: () throws -> Void = {
-            try open()
-            try up()
-        }
-        shoot("12-connection-none-half", "left=Long names", until: bar("Connection"), steps: open)
-        shoot("12-connection-none-full", "left=Long names", until: bar("Connection"), going: Go(up), steps: full)
-        shoot("12-connection-pc-half", "left=Long names;connected=pc", until: { [unowned self] in text("Workshop PC").exists }) { [unowned self] in
+        let bubble: () -> Bool = { [unowned self] in item("connection-bubble").exists }
+        let open: () throws -> Void = { [unowned self] in try tap(app.buttons["connection-status"], "the connection's sign") }
+        /// A bubble closes when the iPhone is turned.
+        let again = Go { [unowned self] in if !bubble() { try open() } }
+        shoot("12-connection-none", "left=Long names", until: bubble, again: again, steps: open)
+        shoot("12-connection-pc", "left=Long names;servers;connected=pc", until: bubble, again: again) { [unowned self] in
             pause(2)
             try open()
-        }
-        shoot("12-connection-pc-full", "left=Long names;connected=pc", until: { [unowned self] in text("Workshop PC").exists }, going: Go(up)) { [unowned self] in
-            pause(2)
-            try full()
         }
         shoot("12-connection-multi-bar", "left=Long names;connected=all", until: { [unowned self] in app.buttons["connection-status"].exists }) { [unowned self] in
             pause(2)
         }
-        shoot("12-connection-multi-sheet", "left=Long names;connected=all", until: { [unowned self] in text("In use now").exists }) { [unowned self] in
+        shoot("12-connection-multi", "left=Long names;servers;connected=all", until: bubble, again: again) { [unowned self] in
             pause(2)
-            try full()
+            try open()
         }
+        shoot("12-connection-failed", "left=Long names;servers;connected=failed", until: bubble, again: again) { [unowned self] in
+            pause(2)
+            try open()
+        }
+        let menu: () throws -> Void = { [unowned self] in try tap(app.buttons["app-menu"], "the menu") }
+        shoot("12-menu", "left=Long names;background=bright", until: { [unowned self] in button("Send report to PC").exists },
+              again: Go(menu), steps: menu)
     }
 
-    /// A half sheet becomes a full one when its title bar is pulled to the top.
-    private func pullUp(_ bar: XCUIElement, _ what: String) throws {
-        guard bar.waitForExistence(timeout: 5) else { throw NotThere(what: what) }
-        point(bar).press(forDuration: 0.05, thenDragTo: at(0.5, 0.06))
-        pause(1)
+    private func devices() throws { try tap(app.buttons["my-devices-button"], "my devices") }
+    private func device(_ name: String) throws {
+        try devices()
+        try tap(button(containing: name), name)
+        pause(0.8)
     }
-
-    private func pcConnection() throws {
-        try places()
-        try choose("PC Connection")
+    private func button(containing part: String) -> XCUIElement {
+        app.buttons.matching(NSPredicate(format: "identifier == %@ AND label CONTAINS %@", "device-row", part)).firstMatch
     }
-    func test13PCConnection() {
-        shoot("13-pc-off", "left=Long names;background=bright", until: { [unowned self] in app.buttons["usb-start-button"].exists }) { [unowned self] in try pcConnection() }
-        shoot("13-pc-off-bottom", "left=Long names;servers", until: bar("PC Connection")) { [unowned self] in
-            try pcConnection()
-            scroll(times: 3)
+    func test13MyDevices() {
+        let connected = "left=Long names;right=Questions;servers;connected=pc", page: () -> Bool = { [unowned self] in item("device-header").exists }
+        shoot("13-devices-none", "left=Long names;background=bright", until: { [unowned self] in app.buttons["usb-wifi-link-scan"].exists }) { [unowned self] in try devices() }
+        shoot("13-devices", connected, until: { [unowned self] in text("Other servers").exists || named("Other servers").exists }) { [unowned self] in
+            pause(2)
+            try devices()
         }
-        shoot("13-pc-on", "left=Long names", until: { [unowned self] in item("usb-pairing-pin").exists }) { [unowned self] in
-            try pcConnection()
+        shoot("13-device-here", connected + ";text", until: page) { [unowned self] in
+            pause(2)
+            try device("Workshop PC")
+        }
+        let end: () throws -> Void = { [unowned self] in try scroll(to: named("Revoke trust"), "Revoke trust") }
+        shoot("13-device-here-end", connected + ";pc-transfer", until: { [unowned self] in named("Revoke trust").exists }, going: Go(end)) { [unowned self] in
+            pause(2)
+            try device("Workshop PC")
+            try end()
+        }
+        shoot("13-device-away", "left=Long names;servers", until: page) { [unowned self] in try device("Workshop PC") }
+        shoot("13-device-untrusted", "left=Long names;servers", until: page) { [unowned self] in try device("Living room") }
+        shoot("13-send-text", connected, until: bar("Send text")) { [unowned self] in
+            pause(2)
+            try device("Workshop PC")
+            try tap(app.buttons["device-send-text"], "Send text")
+        }
+        shoot("13-text-from-pc", connected + ";text", until: { [unowned self] in item("text-from-pc").exists }) { [unowned self] in pause(2) }
+        func shared() throws {
+            try devices()
+            try tap(app.buttons["devices-shared"], "Cable, PIN and shared places")
+        }
+        shoot("13-shared-off", "left=Long names", until: { [unowned self] in app.buttons["usb-start-button"].exists }) { try shared() }
+        shoot("13-shared-on", "left=Long names", until: { [unowned self] in item("usb-pairing-pin").exists }) { [unowned self] in
+            try shared()
             try tap(app.buttons["usb-start-button"], "Start USB Cable Mode")
         }
-        let connected = "left=Long names;servers;connected=pc;pc-transfer"
-        shoot("13-pc-connected", connected, until: { [unowned self] in app.buttons["usb-stop-button"].exists }) { [unowned self] in
+        shoot("13-shared-error", "left=Long names;connected=error", until: { [unowned self] in text("another app uses its port").exists }) { [unowned self] in
             pause(2)
-            try pcConnection()
-        }
-        let saved: () throws -> Void = { [unowned self] in try scroll(to: named("Revoke trust"), "Revoke trust") }
-        shoot("13-pc-connected-saved", connected, until: { [unowned self] in named("Revoke trust").exists }, going: Go(saved)) { [unowned self] in
-            pause(2)
-            try pcConnection()
-            try saved()
-        }
-        shoot("13-pc-error", "left=Long names;connected=error", until: { [unowned self] in text("another app uses its port").exists }) { [unowned self] in
-            pause(2)
-            try pcConnection()
-            scroll(times: 4)
+            try shared()
         }
     }
 

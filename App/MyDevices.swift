@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 
@@ -85,6 +86,11 @@ struct PCRow: Identifiable, Equatable {
         return rows.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
     }
 
+    /// The trusted PC that was here last, for the sign when nothing is connected.
+    static func lastHere(_ rows: [PCRow]) -> (name: String, seen: Date?)? {
+        rows.filter(\.open).max { ($0.last.seen ?? .distantPast) < ($1.last.seen ?? .distantPast) }.map { ($0.title, $0.last.seen) }
+    }
+
     static func fingerprint(of server: SavedWebDAVServer) -> String? { CompanionPeer.normalized(server.pinnedCertSHA256) }
 }
 
@@ -97,14 +103,14 @@ final class MyDevices: ObservableObject {
         /// "A" or "B".
         let pane: String
         let what: What
-        let number = UUID()
     }
     static let shared = MyDevices()
 
     /// The panel at the left.
     @Published var panel = false
     @Published var page: Page?
-    @Published private(set) var opening: Opening?
+    /// The pane with that label listens.
+    let openings = PassthroughSubject<Opening, Never>()
     /// The PCs that a pane has open over Wi-Fi, by certificate. The main screen says it.
     var panes: () -> Set<String> = { [] }
 
@@ -116,15 +122,19 @@ final class MyDevices: ObservableObject {
         Task {
             // A page that is still going away would swallow the pane's own one.
             if hadPage { try? await Task.sleep(nanoseconds: 600_000_000) }
-            opening = Opening(pane: pane, what: what)
+            openings.send(Opening(pane: pane, what: what))
         }
     }
 
     func rows(bridge: USBBridgeService = .shared) -> [PCRow] {
-        PCRow.list(servers: SavedWebDAVServers.shared.all, records: TrustedPCs.shared.records,
+        var open = panes()
+        // The link knows better than a folder that was opened a while ago.
+        if case .failed = bridge.wifiLinkState, let server = SavedWebDAVServers.shared.all.first(where: { $0.id == USBSettings.shared.wifiLinkServerID }),
+           let pc = PCRow.fingerprint(of: server) { open.remove(pc) }
+        return PCRow.list(servers: SavedWebDAVServers.shared.all, records: TrustedPCs.shared.records,
                    cable: bridge.usbOutboundReady ? bridge.connectedPeer.map { ($0.fingerprint, $0.pcName) } : nil,
                    link: bridge.wifiOutboundReady ? USBSettings.shared.wifiLinkServerID : nil,
-                   panes: panes(), pages: PCPages.shared.pages, wantsWiFi: { ChosenWay.shared.wantsWiFi($0) })
+                   panes: open, pages: PCPages.shared.pages, wantsWiFi: { ChosenWay.shared.wantsWiFi($0) })
     }
 
     /// Writes down who is here. Called when something about the connections changes, and every 15 seconds while the app is in front.

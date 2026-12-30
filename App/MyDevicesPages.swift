@@ -55,6 +55,7 @@ struct MyDevicesHost: ViewModifier {
     @ObservedObject private var ways = WaySwitch.shared
     @AppStorage(Motion.key) private var motion = Motion.standard
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var frontSince = ProcessInfo.processInfo.systemUptime
     let scenePhase: ScenePhase
     /// The PCs that a pane has open over Wi-Fi.
     let panes: () -> Set<String>
@@ -70,9 +71,19 @@ struct MyDevicesHost: ViewModifier {
                 DevicePage(id: page.id, sendsText: page.sendsText).accentOnEveryPage()
             }
             .onAppear { devices.panes = panes }
-            .onChange(of: devices.opening) { _, opening in if let opening { show(opening.pane) } }
-            .onChange(of: bridge.usbOutboundReady, initial: true) { _, _ in devices.note() }
-            .onChange(of: bridge.wifiOutboundReady) { _, _ in devices.note() }
+            .onReceive(devices.openings) { show($0.pane) }
+            .onChange(of: bridge.usbOutboundReady || bridge.wifiOutboundReady, initial: true) { was, ready in
+                devices.note()
+                if was, !ready, scenePhase == .active, ProcessInfo.processInfo.systemUptime - frontSince > 10, bridge.isRunning || bridge.wifiLinkActive {
+                    ways.lastOneBroke()
+                }
+            }
+            // The next cable that comes in counts first again.
+            .onChange(of: bridge.usbOutboundReady) { _, ready in
+                if !ready { ChosenWay.shared.cableIsOut() }
+                devices.note()
+            }
+            .onChange(of: scenePhase, initial: true) { _, phase in if phase == .active { frontSince = ProcessInfo.processInfo.systemUptime } }
             .onChange(of: ways.switched) { _, _ in devices.note() }
             .sensoryFeedback(.error, trigger: ways.failures)
             .sensoryFeedback(.success, trigger: ways.switched)
@@ -264,10 +275,11 @@ struct MyDevicesPanel: View {
         NXDiagnostics.asOne { Task {
             defer { adding = false }
             do {
-                let saved = try await CompanionPairing.pair(code)
+                let session = try await CompanionPairing.pair(code)
+                session.disconnect()
                 bridge.refreshWiFiLink()
                 bridge.startTrustedLinkIfPossible()
-                devices.page = .init(id: PCRow.fingerprint(of: saved) ?? saved.id)
+                if let pc = CompanionPeer.normalized(code.fingerprint) { devices.page = .init(id: pc) }
             } catch {
                 problem = NXProblem.text(error, doing: .pair, at: .pc(nil))
             }
@@ -549,7 +561,7 @@ struct DevicePage: View {
     @ViewBuilder private func details(_ row: PCRow) -> some View {
         if let details = row.last.details, row.trusted {
             // Without a word they are of now.
-            let then = row.here ? "" : row.last.at.map { " · " + DeviceWords.time($0) } ?? ""
+            let then = row.last.at.flatMap { row.here && Date().timeIntervalSince($0) < 120 ? nil : " · " + DeviceWords.time($0) } ?? ""
             if !details.drives.isEmpty {
                 Section("Storage" + then) {
                     ForEach(details.drives) { drive in

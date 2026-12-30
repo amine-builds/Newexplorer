@@ -238,14 +238,14 @@ final class NXReportSender: ObservableObject {
     static let shared = NXReportSender()
 
     /// Where the tap was, so the answer shows on that page.
-    /// A pane's menu, with the pane's label, or one of the pages in Settings.
-    enum Place: Equatable { case pane(String), settings, logs }
+    /// The menu at the top of the main screen, or one of the pages in Settings.
+    enum Place: Equatable { case menu, settings, logs }
 
     @Published private(set) var sending = false
     @Published var notice: String?
     /// No PC in reach: offer "Send when the PC connects" or "Share…".
     @Published var offerLater = false
-    @Published private(set) var place: Place = .pane("A")
+    @Published private(set) var place: Place = .menu
     /// Build 85: "What is it about?" is asked at the button that was tapped.
     @Published var asking = false
     private var about = NXReportAbout.nothing
@@ -300,7 +300,7 @@ final class NXReportSender: ObservableObject {
         guard !sending else { return }
         guard NXSendReport.markWaits(defaults) else { waiting = false; return }
         sending = true
-        place = .pane("A")
+        place = .menu
         about = NXSendReport.markAbout(defaults)
         Task { await run(marked: true) }
     }
