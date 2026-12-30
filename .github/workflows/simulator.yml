@@ -121,6 +121,7 @@ jobs:
           node Scripts/test_pairing_token81.cjs
           node Scripts/test_window_delete84.cjs
           node Scripts/test_window_problem85.cjs
+          node Scripts/test_my_devices85.cjs
           python3 Scripts/check_problem.py
       - name: Test and start loopback WebDAV Companion
         if: env.TRIAL != 'true'

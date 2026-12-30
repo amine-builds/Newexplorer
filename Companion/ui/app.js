@@ -36,7 +36,7 @@ const DOING = {
   "/_nx_ui/pc/export-logs": "export_log", "/_nx_ui/pc/open-logs": "export_log", "/_nx_ui/pc/log-path": "export_log",
   "/_nx_ui/pc": "viewer", "/_nx_ui/jobs": "transfer", "/_nx_ui/transfer": "transfer", "/_nx_ui/phone-transfers": "transfer",
   "/_nx_ui/save-from-iphone": "copy", "/_nx_ui/zip-from-iphone": "zip", "/_nx_ui/send-to-iphone": "copy",
-  "/_nx_ui/pin": "connect", "/_nx_ui/trust": "trust", "/_nx_ui/config": "settings", "/_nx_ui/ui-settings": "settings",
+  "/_nx_ui/pin": "connect", "/_nx_ui/trust": "trust", "/_nx_ui/trust/details": "device", "/_nx_ui/way": "connect", "/_nx_ui/clipboard": "clipboard", "/_nx_ui/config": "settings", "/_nx_ui/ui-settings": "settings",
   "/_nx_ui/report": "send_report", "/_nx_ui/leftovers": "clean_up", "/_nx_ui/open-repo": "open_page", "/_nx_ui/status": "status",
   "/api/iphone/_nx_usb/files/item": "delete", "/api/iphone/_nx_usb/files/upload": "copy", "/api/iphone/_nx_usb/files/download": "open_file",
   "/api/iphone/_nx_usb/files/mkdir": "new_folder", "/api/iphone/_nx_usb/files/rename": "rename", "/api/iphone/_nx_usb/files/search": "search",
@@ -262,7 +262,7 @@ window.nxNative = n => { NATIVE = { ...NATIVE, ...(n || {}) }; applyA(); if (typ
 const ws = $(".workspace");
 const aside = $("aside", ws), navind = $("#navind");
 const pages = {}; $$(".pg", ws).forEach(p => pages[p.dataset.pg] = p);
-const ORDER = ["home", "thispc", "photos", "files", "settings"];
+const ORDER = ["home", "devices", "thispc", "photos", "files", "settings"];
 let cur = "home";
 
 /* ================= WINDOW (the native Windows frame: snap, resize, shadow, 8px corners) ================= */
@@ -368,14 +368,11 @@ const CONN_ICON = {
   lock: CONN_SVG('<rect x="4.8" y="10" width="14.4" height="11" rx="2.8"/><path d="M7.6 10V7a4.4 4.4 0 1 1 8.8 0v3m-4.4 4v3"/>'),
   share: CONN_SVG('<path d="M2.3 9V5.4a2 2 0 0 1 2-2h4.2L11.2 6h8.4a2 2 0 0 1 2 2v3m-19.3-2v9a2 2 0 0 0 2 2h7M14 17h8m-3.5-3.5L22 17l-3.5 3.5"/>'),
 };
-const chip = $("h2 + span", devCard); chip.classList.add("cchip");
+const chip = $("#devChip", devCard); chip.classList.add("cchip");
 const chipIcon = document.createElement("span"); chipIcon.className = "cic"; chipIcon.innerHTML = CONN_ICON.wifi;
 const chipTxt = document.createElement("span"); chipTxt.className = "swap"; chipTxt.textContent = chip.textContent.trim();
 chip.replaceChildren(chipIcon, chipTxt);
-const btnTrust = $("#btnTrust", devCard);
-// Build 76 (NX076-08): Manage trust opens Settings → Connections, where the trusted devices are listed.
-btnTrust.addEventListener("click", () => { go("settings"); settingsTab("conn", true); const t = $("#trustCard", pages.settings); if (t) t.scrollIntoView({ block: "nearest", behavior: "smooth" }); });
-const [btnUsb, btnDisc] = $$(".btn", devCard).filter(b => b.id !== "pinGo" && b.id !== "btnTrust");
+const [btnUsb, btnDisc] = $$(".btn", devCard).filter(b => b.id !== "pinGo");
 [btnUsb, btnDisc].forEach(b => { const t = [...b.childNodes].find(n => n.nodeType === 3 && n.textContent.trim()); const s = document.createElement("span"); s.className = "swap"; s.textContent = t.textContent.trim(); t.replaceWith(s); });
 const pill = aside.lastElementChild; const pillTxt = (() => { const t = [...pill.childNodes].find(n => n.nodeType === 3 && n.textContent.trim()); const s = document.createElement("span"); s.className = "swap"; s.textContent = t.textContent.trim(); t.replaceWith(s); return s; })();
 // Build 70: Compact shows only the dot, so the words show on hover.
@@ -411,6 +408,7 @@ const CONN_T = { wifi: ["Connected · Wi-Fi", "Connected over Wi-Fi"], usb: ["Co
 // Build 57: the iPhone is using this PC's shared folder over Wi-Fi, but it hasn't connected so the
 // PC can browse it (this PC isn't trusted on the iPhone, or the link isn't up). Photos and iPhone Files stay locked.
 const SHARE_NOTE = "To see its photos and files here, turn on Trust this PC in PC Connection on the iPhone.";
+const WIFI_SHUT = "Windows has this network as Private, and its firewall lets NewExplorer Companion in only in Public ones. So a phone finds this PC here but can't connect over Wi-Fi. In Windows Security, open Firewall & network protection, then Allow an app through firewall, and tick Private for newexplorer-companion.";
 const offLike = s => s === "off" || s === "share";
 const sharing = st => !!(st && st.wifi_visitors && st.wifi_visitors.length);
 function visibleConnection() {
@@ -435,6 +433,7 @@ function displayConn(state, was) {
   btnUsb.disabled = !(state === "wifi" || state === "usb");
   btnDisc.disabled = offLike(state) || state === "warn";
   devNote.textContent = state === "share" ? SHARE_NOTE : state === "off" ? "Open NewExplorer on your iPhone, then connect it with a cable or over Wi-Fi." : state === "lock" ? "Enter the PIN to see your photos and files here, or trust this PC on the iPhone and no PIN is needed." : state === "warn" ? "The iPhone stopped answering. Waiting for it to come back." : DEV_NOTE;
+  setTimeout(homeAgain); // Build 85: the details of the phone in use, once this page is ready
   const showPin = state === "lock";
   if (showPin && pinRow.hidden) { pinRow.hidden = false; anim(pinRow, [{ opacity: 0, transform: "translateY(-6px)" }, { opacity: 1, transform: "none" }], 260); }
   if (!showPin) pinRow.hidden = true;
@@ -442,6 +441,10 @@ function displayConn(state, was) {
   if ((state === "wifi" || state === "usb") && was !== state) { dev.classList.remove("bounce", "ring"); dev.offsetWidth; dev.classList.add("bounce", "ring"); }
 }
 btnUsb.addEventListener("click", () => {
+  // Build 85: when both ways are there, a tap changes to the other one. Else the words say what is missing.
+  const d = DV.devs.find(x => x.active);
+  if (d && conn === "usb" && d.wifi) { dvSwitch("wifi"); return; }
+  if (d && conn === "wifi" && d.cable) { dvSwitch("usb"); return; }
   toast("warn", conn === "usb" ? "To use Wi-Fi, unplug the cable and choose Wi-Fi in NewExplorer on your iPhone." : "To use USB, plug the iPhone into this PC and choose USB in NewExplorer on your iPhone.");
 });
 btnDisc.addEventListener("click", async () => {
@@ -548,6 +551,8 @@ async function pollStatus() {
   if (first || prev.autostart !== st.autostart) swAuto.checked = !!st.autostart;
   if (first || prev.allow_shared_webdav !== st.allow_shared_webdav) swShared.checked = !!st.allow_shared_webdav;
   if (first || prev.shared_root !== st.shared_root || prev.lan_url !== st.lan_url || prev.lan_enabled !== st.lan_enabled) connInfo();
+  // Build 85: the iPhone finds this PC and doesn't get in.
+  $$("[data-shut]").forEach(n => { n.hidden = !(st.wifi_shut && st.lan_enabled); n.textContent = n.hidden ? "" : WIFI_SHUT; });
   if (first && !present) { setConn(sharing(st) ? "share" : "off"); return; }
   if (present) {
     clearTimeout(lostT); lostT = 0;
@@ -2468,72 +2473,272 @@ $("#cRootBtn", sp).addEventListener("click", async () => {
   catch (e) { fail(e, "Couldn't change the folder"); }
 });
 
-/* Build 76 (NX076-09): trusted devices. An iPhone asks from its PC Connection sheet; it shows a code,
-   you check the same code here and approve. Revoke ends the trust on both sides. Never shows a key. */
-const trustList = $("#trustList", sp), trustNote = $("#trustNote", sp);
-let trustBusy = false, trustSig = "";
-const TRUST_STATE = {
-  pending: d => `Asks to be trusted · check that the iPhone shows ${d.code || "the same code"}`,
-  approved: d => d.paused ? "Trusted · disconnected until you connect it again" : "Trusted",
+/* ================= MY DEVICES ================= */
+/* Build 85: every phone this PC trusts, in a list with its page beside it. It takes the place of "Trusted devices" in
+   Settings (Build 76, NX076-09): a phone asks from its app and shows a code, you check the same code here and approve.
+   Revoke ends the trust on both sides. Never shows a key. */
+const dvMain = pages.devices, dvList = $("#dvList", dvMain), dvPage = $("#dvPage", dvMain), trustNote = $("#trustNote", dvMain);
+const DV = { devs: [], sel: "", sig: "", asked: {}, busy: false, write: "", parts: [], told: new Set() };
+
+/* The drawings are ours: the shape comes from the table of models in the engine (phone_model.rs). */
+const PHONE_SHAPE = {
+  island: [9, '<rect x="16" y="6.5" width="12" height="3.6" rx="1.8" fill="#0b1524"/>'],
+  notch: [8, '<path d="M14 4h16v1.5a3 3 0 0 1-3 3H17a3 3 0 0 1-3-3z" fill="#0b1524"/>'],
+  home: [6, '<rect x="4" y="4" width="36" height="8" fill="#0b1524"/><rect x="4" y="60" width="36" height="8" fill="#0b1524"/><circle cx="22" cy="64" r="2.8" fill="none" stroke="#cfd8e6" stroke-width="1.2"/>'],
+  plain: [6, ""]
+};
+let phoneSeq = 0;
+function phoneSvg(shape, height, off) {
+  const [r, extra] = PHONE_SHAPE[shape] || PHONE_SHAPE.plain, id = "ph" + ++phoneSeq;
+  return `<svg viewBox="0 0 44 72" width="${Math.round(height * 44 / 72)}" height="${height}" aria-hidden="true"><defs><linearGradient id="${id}" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="${off ? "#c3cad5" : "#7cc0ff"}"/><stop offset="1" stop-color="${off ? "#98a2b1" : "#1257d6"}"/></linearGradient><clipPath id="c${id}"><rect x="4" y="4" width="36" height="64" rx="${r - 2}"/></clipPath></defs><rect x="1.5" y="1.5" width="41" height="69" rx="${r}" fill="${off ? "#7f8998" : "#0b1524"}"/><rect x="4" y="4" width="36" height="64" rx="${r - 2}" fill="url(#${id})"/><g clip-path="url(#c${id})">${extra}</g></svg>`;
+}
+
+/* Words. They take the kind of the phone from the phone itself, so none of them assumes an iPhone. */
+function dvKind(d) { return d.system === "ios" ? "iPhone" : "phone"; }
+function dvName(d) { return d.name || (d.system === "ios" ? "iPhone" : "Phone"); }
+function dvHere(d) { return d.state === "approved" && !d.paused && !!d.connected; }
+// Box sizes and free space as the phone itself counts them: 1000 to a step.
+function dvGB(n) { const gb = (+n || 0) / 1e9; return gb >= 1000 ? (gb / 1000).toFixed(gb % 1000 < 50 ? 0 : 1) + " TB" : gb >= 10 ? Math.round(gb) + " GB" : gb.toFixed(1) + " GB"; }
+function dvBox(d) { return d.box_gb ? dvGB(d.box_gb * 1e9) : dvGB(d.last.total); }
+function dvWhen(sec, now = new Date()) {
+  const t = new Date(sec * 1000), day = x => new Date(x.getFullYear(), x.getMonth(), x.getDate());
+  const ago = Math.round((day(now) - day(t)) / 864e5), clock = t.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  if (ago === 0) return "today, " + clock; if (ago === 1) return "yesterday, " + clock;
+  return t.toLocaleDateString([], t.getFullYear() === now.getFullYear() ? { day: "numeric", month: "long" } : { day: "numeric", month: "long", year: "numeric" });
+}
+function dvWay(d) { return d.way === "usb" ? (d.wifi ? "Cable, Wi-Fi ready" : "Cable") : d.cable ? "Wi-Fi, cable ready" : "Wi-Fi"; }
+const DV_PLACE = { photos: "Photos", app_files: "App files", on_my_iphone: "On My iPhone", icloud_drive: "iCloud Drive" };
+function dvPlaces(d) {
+  const l = d.last || {}, out = (l.shares || []).map(p => DV_PLACE[p]).filter(Boolean);
+  if (l.folders) out.push(l.folders === 1 ? "1 folder" : `${l.folders} folders`);
+  return out;
+}
+function dvAnd(list) { return list.length < 2 ? list.join("") : list.slice(0, -1).join(", ") + " and " + list[list.length - 1]; }
+const DV_STATE = {
+  pending: () => "Asks to be trusted",
   legacy: () => "Saved by an earlier version · pair again from the iPhone",
-  revoked: d => d.revoked_by === "phone" ? "Revoked on the iPhone" : d.peer_confirmed ? "Revoked here" : "Revoked here · confirmation pending"
+  revoked: d => d.revoked_by === "phone" ? `Revoked on the ${dvKind(d)}` : d.peer_confirmed ? "Revoked here" : "Revoked here · confirmation pending"
 };
-const TRUST_BTNS = {
-  pending: () => [["approve", "Approve", ""], ["decline", "Decline", "gray"]],
-  approved: d => [[d.paused ? "connect" : "disconnect", d.paused ? "Connect" : "Disconnect", "gray"], ["revoke", "Revoke", "gray"]],
-  legacy: () => [["forget", "Forget", "gray"]],
-  revoked: () => [["forget", "Forget", "gray"]]
+function dvLine(d) {
+  if (d.state !== "approved") return (DV_STATE[d.state] || (() => d.state))(d);
+  if (d.paused) return "Disconnected here";
+  if (dvHere(d)) return dvWay(d);
+  return d.seen ? "Last seen " + dvWhen(d.seen) : "Not seen yet";
+}
+
+/* The list. */
+function dvRow(d, all, sel) {
+  const here = dvHere(d), l = d.last || {}, more = [];
+  if (here && l.free) more.push(dvGB(l.free) + " free"); if (here && l.battery != null) more.push(l.battery + " %");
+  // Build 76 review (B76-17): two phones with the same name each show their ID, which the phone shows too.
+  const twin = d.short_id && all.filter(x => dvName(x).toLowerCase() === dvName(d).toLowerCase()).length > 1;
+  return `<button type="button" class="dvrow${d.pairing_id === sel ? " on" : ""}" data-pid="${esc(d.pairing_id)}"${d.pairing_id === sel ? ' aria-current="true"' : ""}><span class="dvpic${here || d.state === "pending" ? "" : " off"}">${phoneSvg(d.shape, 32, !here && d.state !== "pending")}</span><span class="dvtx"><b>${esc(dvName(d))}${twin ? ` <span class="tid">· ID ${esc(d.short_id)}</span>` : ""}</b><small><i class="dvdot${here ? " here" : ""}"></i>${esc(dvLine(d))}</small>${more.length ? `<small>${esc(more.join(", "))}</small>` : ""}</span>${d.text ? '<span class="dvnew" title="A text waits here"></span>' : ""}</button>`;
+}
+function dvListHtml(devs, sel, ours) {
+  const groups = [["Asks for trust", d => d.state === "pending"], ["Connected", dvHere], ["Offline", d => d.state === "approved" && !dvHere(d)], ["No longer trusted", d => d.state !== "pending" && d.state !== "approved"]];
+  let html = groups.map(([title, is]) => { const g = devs.filter(is); return g.length ? `<div class="dvlab">${title}</div><div class="card dvcard">${g.map(d => dvRow(d, devs, sel)).join("")}</div>` : ""; }).join("");
+  html += `<p class="dvhint">${devs.length ? "A new phone asks for trust here too, with its code." : "No phone is trusted yet. In NewExplorer on the iPhone, open My devices and choose Add a PC."}</p>`;
+  // This PC's own ID, which the phone shows beside a PC name that two PCs share.
+  if (ours) html += `<p class="dvhint">This PC's ID: ${esc(ours)}. A phone shows it beside this PC's name when two PCs have the same name.</p>`;
+  return html;
+}
+
+/* The page of one device, in parts, so that only what has changed is drawn again and a text that is being typed stays. */
+const dvLn = (a, b, cls = "", icon = "") => `<div class="dvln">${icon}<span>${a}</span><span class="${cls}">${b}</span></div>`;
+function dvStorage(d, off) {
+  const l = d.last || {}; if (!l.total) return "";
+  const used = Math.min(100, Math.max(0, (1 - (l.free || 0) / l.total) * 100));
+  return `<b class="dvbig">${dvBox(d)}</b><div class="dvtrack"><i style="width:${used.toFixed(1)}%"${off ? ' class="off"' : ""}></i></div><small>${dvGB(l.free)} free</small>`;
+}
+function dvDetails(d) {
+  const l = d.last || {}, rows = [];
+  if (l.battery != null) rows.push(dvLn("Battery", `${l.battery} %${l.charging ? ", charging" : ""}`));
+  if (d.memory_gb) rows.push(dvLn("Memory", `${d.memory_gb} GB`));
+  if (l.os) rows.push(dvLn(d.system === "ios" ? "iOS" : d.system === "android" ? "Android" : "System", esc(l.os)));
+  if (d.app) rows.push(dvLn("NewExplorer", esc(d.app)));
+  if (l.hot) rows.push(dvLn("Temperature", "Hot", "warn"));
+  return rows.join("");
+}
+const DV_SVG = {
+  folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  text: '<rect x="5" y="4.5" width="14" height="16" rx="2.5"/><path d="M9 3h6v3H9zM8.5 11h7M8.5 15h5"/>',
+  off: '<path d="M12 3v8M6.5 6.5a8 8 0 1 0 11 0"/>',
+  away: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3.5 6 3.5 9s-.5 6-3.5 9c-3-3-3.5-6-3.5-9s.5-6 3.5-9z"/>'
 };
+const dvIcon = n => `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${DV_SVG[n]}</svg>`;
+const dvBtn = (act, label, cls = "gray", icon = "", why = "") => `<button type="button" class="btn ${cls}" data-act="${act}"${why ? ` disabled title="${esc(why)}"` : ""}>${icon}${label}</button>`;
+function dvParts(d, asked, write) {
+  const kind = dvKind(d), name = esc(dvName(d)), here = dvHere(d), l = d.last || {}, off = !here && d.state !== "pending", at = l.at ? " · " + dvWhen(l.at) : "";
+  const chip = d.state === "pending" ? "Asks to be trusted" : here ? (d.way === "usb" ? "Connected · Cable" : "Connected · Wi-Fi")
+    : d.state !== "approved" ? DV_STATE[d.state](d) : d.paused ? "Disconnected here" : d.seen ? `Last seen ${dvWhen(d.seen)}${d.last_way ? (d.last_way === "usb" ? ", over the cable" : ", over Wi-Fi") : ""}` : "Not seen yet";
+  const parts = [["hero", `<div class="dvhero"><span class="dvpic big${off ? " off" : ""}">${phoneSvg(d.shape, 56, off)}</span><div><h2>${name}</h2><div class="dvsub">${esc(d.title || "")}</div><span class="dvchip${here ? " here" : ""}">${esc(chip)}</span></div></div>`]];
+  if (d.state === "pending") {
+    parts.push(["ask", `<p class="dvp">Is this code on the ${kind} too?</p><b class="tcode">${esc(d.code || "")}</b><div class="dvbtns">${dvBtn("approve", "Approve", "blue")}${dvBtn("decline", "Decline")}</div>`]);
+    return parts;
+  }
+  if (d.state !== "approved") {
+    parts.push(["end", `<p class="dvp">${d.state === "legacy" ? `To use this ${kind} again, ask from it and approve here.` : `This ${kind} can't reach this PC with its key any more.`}</p><div class="dvbtns">${dvBtn("forget", "Forget")}</div>`]);
+    return parts;
+  }
+  const may = (d.allow || []).includes("clipboard");
+  if (here) {
+    parts.push(["buttons", `<div class="dvbtns">${dvBtn("open", "Open files", "blue", dvIcon("folder"), d.active ? "" : "This window shows the files of one phone at a time.")}${dvBtn("write", "Send text", "gray", dvIcon("text"), may ? "" : `Turn on Text in both directions first.`)}${dvBtn("disconnect", "Disconnect", "gray", dvIcon("off"))}</div>`]);
+    if (write && may) parts.push(["write", `<div class="dvbox dvwrite"><textarea id="dvText" rows="3" maxlength="100000" placeholder="Text or a link for ${name}" aria-label="Text for ${name}"></textarea><div class="dvbtns">${dvBtn("send", `Send to ${kind}`, "blue")}${dvBtn("cancel", "Cancel")}</div></div>`]);
+  } else if (d.paused) parts.push(["buttons", `<p class="dvp">It stays trusted, but it can't reach this PC until you choose Connect.</p><div class="dvbtns">${dvBtn("connect", "Connect", "blue")}</div>`]);
+  else parts.push(["buttons", `<p class="dvp">Open NewExplorer on this ${kind}, then it connects by itself.</p>`]);
+  if (d.text) parts.push(["text", `<div class="dvbox"><span class="dvi">${dvIcon("text")}</span><div class="dvgrow"><b>Text from your ${kind}</b><small class="dvcut">${esc(d.text.begins)}${d.text.chars > d.text.begins.length ? "…" : ""}</small></div><button type="button" class="dvlink" data-act="copy" data-id="${esc(d.text.id)}">Copy</button></div>`]);
+  const sw = (act, label) => `<button type="button" class="dvlink" data-act="${act}">${label}</button>`;
+  const cable = d.way === "usb" ? ["In use", "ok"] : d.cable ? [sw("way-usb", "Switch"), ""] : ["Not plugged in", ""];
+  const wifi = d.way === "wifi" ? ["In use", "ok"] : d.wifi ? [sw("way-wifi", "Switch"), ""] : ["Not ready", ""];
+  const ways = here ? `<div><h3>Connection</h3>${dvLn(d.way === "usb" ? "<b>Cable</b>" : "Cable", ...cable, CONN_ICON.usb)}${dvLn(d.way === "wifi" ? "<b>Wi-Fi</b>" : "Wi-Fi", ...wifi, CONN_ICON.wifi)}${dvLn("Away", "Build 86", "", dvIcon("away"))}</div>` : "";
+  const storage = dvStorage(d, off), details = dvDetails(d), places = dvPlaces(d);
+  const none = here && !l.at ? `<p class="dvp">${asked === "older" ? `Update NewExplorer on this ${kind} to see its storage and battery here.` : asked === "not_here" ? `This ${kind} didn't answer. It's asked again in a moment.` : `Asking the ${kind}…`}</p>` : "";
+  const shares = here && l.shares ? `<div><h3>Shares with this PC</h3><div>${esc(dvAnd(places) || "Nothing")}</div><small>You change it on the ${kind}.</small></div>` : "";
+  parts.push(["facts", `${none}<div class="dvtwo">${ways}${details ? `<div><h3>Details${off ? at : ""}</h3>${details}</div>` : ""}${storage ? `<div><h3>Storage${off ? at : ""}</h3>${storage}</div>` : ""}${shares}</div>`]);
+  parts.push(["may", `<label class="dvln dvmay"><span>Text in both directions<small>Off: no text can go between this PC and this ${kind}. On: only what somebody sends with a tap.</small></span><span class="sw"><input type="checkbox" data-word="clipboard"${may ? " checked" : ""} aria-label="Text in both directions"><span></span></span></label>`]);
+  parts.push(["last", `<div class="dvend">${here || d.paused ? '<button type="button" class="dvred" data-act="revoke">Revoke trust</button>' : `<button type="button" class="dvred" data-act="remove">Remove this ${kind}</button>`}</div>`]);
+  return parts;
+}
+function dvDraw() {
+  const devs = DV.devs;
+  if (!devs.some(d => d.pairing_id === DV.sel)) { DV.sel = (devs.find(d => d.state === "pending") || devs.find(dvHere) || devs[0] || {}).pairing_id || ""; DV.write = ""; }
+  const list = dvListHtml(devs, DV.sel, shortId((ST && ST.lan_fingerprint) || ""));
+  if (list.replace(/ph\d+/g, "") !== DV.list) { DV.list = list.replace(/ph\d+/g, ""); const f = document.activeElement?.closest?.(".dvrow")?.dataset.pid; dvList.innerHTML = list; if (f) dvList.querySelector(`[data-pid="${CSS.escape(f)}"]`)?.focus(); }
+  const d = devs.find(x => x.pairing_id === DV.sel);
+  dvPage.hidden = !d; if (!d) { dvPage.replaceChildren(); DV.parts = []; return; }
+  const parts = dvParts(d, DV.asked[d.pairing_id]?.said, DV.write === d.pairing_id).map(([k, html]) => [d.pairing_id + k, html, html.replace(/ph\d+/g, "")]);
+  // The same parts in the same order: only the ones with other words are drawn again.
+  if (parts.length === DV.parts.length && parts.every((p, i) => p[0] === DV.parts[i][0])) parts.forEach((p, i) => { if (p[2] !== DV.parts[i][1]) { dvPage.children[i].innerHTML = p[1]; } });
+  else { const typed = $("#dvText", dvPage)?.value; dvPage.innerHTML = parts.map(p => `<div>${p[1]}</div>`).join(""); const t = $("#dvText", dvPage); if (t) { if (typed) t.value = typed; t.focus(); } }
+  DV.parts = parts.map(p => [p[0], p[2]]);
+}
 function trustRender(j) {
-  const sig = JSON.stringify(j); if (sig === trustSig) return; trustSig = sig;
+  DV.devs = j.devices || [];
   trustNote.hidden = !j.notice; trustNote.textContent = j.notice || "";
-  const devs = j.devices || [];
-  // Build 76 review (B76-17): this PC's own ID, which the iPhone shows beside a PC name that two PCs share.
-  const ours = shortId((ST && ST.lan_fingerprint) || "");
-  const own = ours ? `<div class="mrow"><div class="nm"><small>This PC's ID: ${esc(ours)}. An iPhone shows it beside this PC's name when two PCs have the same name.</small></div><span></span></div>` : "";
-  if (!devs.length) { trustList.innerHTML = `<div class="mrow"><div class="nm"><small>No iPhone is trusted yet. On the iPhone, open PC Connection and choose Trust this PC.</small></div><span></span></div>` + own; return; }
-  const named = n => devs.filter(x => (x.name || "iPhone").toLowerCase() === n.toLowerCase()).length;
-  trustList.innerHTML = devs.map(d => {
-    const st = (TRUST_STATE[d.state] || (() => d.state))(d), btns = (TRUST_BTNS[d.state] || (() => []))(d);
-    const code = d.state === "pending" && d.code ? `<b class="tcode">${esc(d.code)}</b>` : "";
-    // Two iPhones with the same name each show their ID, which the iPhone shows in its PC Connection.
-    const tag = d.short_id && named(d.name || "iPhone") > 1 ? ` <span class="tid">· ID ${esc(d.short_id)}</span>` : "";
-    return `<div class="mrow"><div class="nm">${esc(d.name || "iPhone")}${tag}${d.connected ? ' <span class="tlive">connected</span>' : ""}<small>${esc(st)}</small>${code}</div><div class="logacts">${btns.map(([a, l, c]) => `<button class="btn ${c}" data-act="${a}" data-pid="${esc(d.pairing_id)}" style="height: 38px">${esc(l)}</button>`).join("")}</div></div>`;
-  }).join("") + own;
+  const asks = DV.devs.filter(d => d.state === "pending" || d.text);
+  navs.find(n => n.dataset.nav === "devices").classList.toggle("navnew", asks.length > 0);
+  // Somebody asks, or a text has come, while another page is open: said once.
+  for (const d of asks) {
+    const key = d.pairing_id + (d.text ? d.text.id : d.code);
+    if (DV.told.has(key)) continue; DV.told.add(key);
+    if (cur !== "devices") toast("warn", d.text ? `Text from ${dvName(d)} waits in My devices` : `${dvName(d)} asks to be trusted, in My devices`);
+  }
+  dvDraw(); homeDevices();
 }
 // Build 76 review (B76-17): the same short ID as the Companion's `trust::short_id`.
 function shortId(stable) { return String(stable).replace(/[^A-Za-z0-9]/g, "").slice(0, 4).toUpperCase(); }
 async function trustLoad() {
-  if (trustBusy) return;
+  if (DV.busy) return;
   try { trustRender(await api("/_nx_ui/trust")); } catch (e) {}
 }
+// A phone is asked for its details when its page or the card on Home opens, and every 30 seconds while it can be seen.
+async function dvAsk() {
+  if (document.hidden || DV.busy) return;
+  const d = cur === "devices" ? DV.devs.find(x => x.pairing_id === DV.sel) : cur === "home" ? DV.devs.find(x => x.active && dvHere(x)) : null;
+  if (!d || !dvHere(d)) return;
+  const was = DV.asked[d.pairing_id], now = Date.now();
+  if (was && (was.on || now - was.at < (was.said === "not_here" ? 6000 : 30000))) return;
+  const mine = DV.asked[d.pairing_id] = { at: now, on: true, said: was?.said };
+  try { const j = await api("/_nx_ui/trust/details", { method: "POST", json: { pairing_id: d.pairing_id } }); mine.said = j.details; mine.on = false; if (!DV.busy) trustRender(j); }
+  catch (e) { mine.on = false; }
+}
+function dvOpen(pid) { if (pid && DV.sel !== pid) { DV.sel = pid; DV.write = ""; } dvDraw(); dvAsk(); }
 function trustRunning() { return [...TRM.values()].some(r => !r.gone && ACTIVE.has(r.t.state)); }
-trustList.addEventListener("click", async e => {
-  const b = e.target.closest("button[data-act]"); if (!b || trustBusy) return;
-  const act = b.dataset.act, pid = b.dataset.pid;
-  const d = (JSON.parse(trustSig || "{}").devices || []).find(x => x.pairing_id === pid) || {};
-  const name = d.name || "this iPhone";
+dvList.addEventListener("click", e => { const r = e.target.closest(".dvrow"); if (r) { sfx("sel"); dvOpen(r.dataset.pid); } });
+dvPage.addEventListener("click", async e => {
+  const b = e.target.closest("[data-act]"); if (!b || DV.busy) return;
+  const act = b.dataset.act, d = DV.devs.find(x => x.pairing_id === DV.sel); if (!d) return;
+  const pid = d.pairing_id, name = dvName(d), kind = dvKind(d);
+  if (act === "open") { go("files"); return; }
+  if (act === "write") { DV.write = DV.write === pid ? "" : pid; dvDraw(); return; }
+  if (act === "cancel") { DV.write = ""; dvDraw(); return; }
+  if (act === "way-usb" || act === "way-wifi") { dvSwitch(act.slice(4)); return; }
+  if (act === "copy") { dvCopy(d, b.dataset.id); return; }
+  if (act === "send") { dvSend(d); return; }
   const running = d.connected && trustRunning() ? `\nA transfer is running now and will stop.` : "";
-  if (act === "revoke" && !(await confirmDlg(`Revoke trust for ${name}?`,
-    `${name} can no longer reach this PC with its key, and its links end now. The iPhone is told the next time it connects.${running}\nIt can still open this PC's shared folder with the Wi-Fi pairing code or a cable until you change the shared password.`, "Revoke"))) return;
+  if ((act === "revoke" || act === "remove") && !(await confirmDlg(act === "revoke" ? `Revoke trust for ${name}?` : `Remove ${name}?`,
+    `${name} can no longer reach this PC with its key, and its links end now. The ${kind} is told the next time it connects.${running}\nIt can still open this PC's shared folder with the Wi-Fi pairing code or a cable until you change the shared password.`, act === "revoke" ? "Revoke" : "Remove"))) return;
   if (act === "disconnect" && !(await confirmDlg(`Disconnect ${name}?`, `${name} stays trusted, but it can't reach this PC until you choose Connect.${running}`, "Disconnect"))) return;
-  if (act === "forget" && !(await confirmDlg(`Forget ${name}?`, "It leaves this list. To trust it again, ask from the iPhone and approve here.", "Forget"))) return;
-  trustBusy = true; b.disabled = true;
+  if (act === "forget" && !(await confirmDlg(`Forget ${name}?`, `It leaves this list. To trust it again, ask from the ${kind} and approve here.`, "Forget"))) return;
+  DV.busy = true; b.disabled = true;
   try {
-    const j = await api("/_nx_ui/trust", { method: "POST", json: { action: act, pairing_id: pid } });
-    trustSig = ""; trustRender(j);
-    const said = { approve: `${name} is trusted`, decline: "Request declined", revoke: `Trust for ${name} revoked`, disconnect: `${name} disconnected`, connect: `${name} can connect again`, forget: `${name} forgotten` }[act];
+    let j;
+    for (const action of act === "remove" ? ["revoke", "forget"] : [act]) j = await api("/_nx_ui/trust", { method: "POST", json: { action, pairing_id: pid } });
+    trustRender(j);
+    const said = { approve: `${name} is trusted`, decline: "Request declined", revoke: `Trust for ${name} revoked`, remove: `${name} removed`, disconnect: `${name} disconnected`, connect: `${name} can connect again`, forget: `${name} forgotten` }[act];
     if (said) toast("ok", said);
-  } catch (err) { fail(err, "Couldn't change trust"); trustSig = ""; }
+  } catch (err) { fail(err, "Couldn't change trust"); }
   finally {
-    trustBusy = false; b.disabled = false; trustLoad();
+    DV.busy = false; b.disabled = false; trustLoad();
     // Build 76 review (B76-17): revoking or disconnecting the iPhone in use closes a picture of it in the
     // viewer, also when the change holds but couldn't be saved.
-    if ((act === "revoke" || act === "disconnect") && d.connected && (vItem || vFiles)) closeViewer();
+    if (["revoke", "remove", "disconnect"].includes(act) && d.connected && (vItem || vFiles)) closeViewer();
   }
 });
-setInterval(() => { if (cur === "settings" && $("#paneConn", sp).classList.contains("cur") && !document.hidden) trustLoad(); }, 3000);
-onShow.settings = () => { if ($("#paneConn", sp).classList.contains("cur")) { connInfo(); trustLoad(); } if ($("#paneAbout", sp).classList.contains("cur")) { repLoad(); } };
+dvPage.addEventListener("change", async e => {
+  const w = e.target.dataset.word; if (!w || DV.busy) return;
+  const pid = DV.sel; DV.busy = true;
+  try { const j = await api("/_nx_ui/trust", { method: "POST", json: { action: e.target.checked ? "allow" : "deny", pairing_id: pid, word: w } }); DV.parts = DV.parts.map(p => p[0] === pid + "may" ? [p[0], ""] : p); trustRender(j); }
+  catch (err) { e.target.checked = !e.target.checked; fail(err, "Couldn't change that"); }
+  finally { DV.busy = false; }
+});
+/* Text: Copy takes it only once Windows has it, so a Copy that fails loses nothing. */
+async function dvCopy(d, id) {
+  try {
+    const { text } = await api("/_nx_ui/clipboard/copy", { method: "POST", json: { pairing_id: d.pairing_id, id } });
+    await navigator.clipboard.writeText(text);
+    await api("/_nx_ui/clipboard/taken", { method: "POST", json: { pairing_id: d.pairing_id, id } });
+    toast("ok", "Copied"); sfx("copy");
+  } catch (e) { fail(e, "Couldn't copy the text"); }
+  trustLoad();
+}
+let dvItem = null;
+async function dvSend(d) {
+  const box = $("#dvText", dvPage), text = box ? box.value : ""; if (!text.trim()) { box?.focus(); return; }
+  // The same text keeps its number until it has arrived, so a second try never shows it twice.
+  if (!dvItem || dvItem.text !== text || dvItem.pid !== d.pairing_id) dvItem = { text, pid: d.pairing_id, id: [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, "0")).join("") };
+  const b = dvPage.querySelector('[data-act="send"]'); if (b) b.disabled = true;
+  try { await api("/_nx_ui/clipboard/send", { method: "POST", json: { pairing_id: d.pairing_id, id: dvItem.id, text } }); dvItem = null; DV.write = ""; if (box) box.value = ""; dvDraw(); toast("ok", `Sent to ${dvName(d)}`); }
+  catch (e) { fail(e, "Couldn't send the text"); }
+  finally { if (b) b.disabled = false; }
+}
+/* The other way. The old one stays in use until the new one works. */
+async function dvSwitch(way) {
+  try { await api("/_nx_ui/way", { method: "POST", json: { way } }); toast("warn", way === "wifi" ? "Connecting over Wi-Fi…" : "Going back to the cable…"); setTimeout(() => { pollStatus(); trustLoad(); }, 1500); }
+  catch (e) { fail(e); }
+}
+
+/* Home: the card of the phone in use shows its details, and every other one that is here gets a small card. */
+function homeFacts(d) {
+  const l = d.last || {}, places = dvPlaces(d);
+  const bar = (pct, cls) => `<div class="dvtrack"><i class="${cls}" style="width:${pct.toFixed(1)}%"></i></div>`;
+  return [
+    l.total ? `<div><h3>Storage</h3><b class="dvmid">${dvGB(l.free)} free</b>${bar(Math.min(100, Math.max(0, (1 - (l.free || 0) / l.total) * 100)), "")}<small>of ${dvBox(d)}</small></div>` : "",
+    l.battery != null ? `<div><h3>Battery</h3><b class="dvmid">${l.battery} %</b>${bar(l.battery, "good")}<small>${l.charging ? "Charging" : "On battery"}</small></div>` : "",
+    l.shares ? `<div><h3>Shares with this PC</h3><b class="dvmid">${places.length === 1 ? "1 place" : places.length + " places"}</b><small>${esc(places.join(", "))}</small></div>` : ""
+  ].join("");
+}
+const devName = $("#devName"), devFacts = $("#devFacts"), devPic = $(".device", devCard), DEV_PIC = devPic.innerHTML, homeOthers = $("#homeOthers");
+let homeSig = "";
+function homeAgain() { homeSig = ""; homeDevices(); }
+function homeDevices() {
+  const here = DV.devs.filter(dvHere), d = here.find(x => x.active), linked = conn === "wifi" || conn === "usb";
+  const sig = JSON.stringify([here, conn]); if (sig === homeSig) return; homeSig = sig;
+  devName.textContent = d ? dvName(d) : "iPhone";
+  const facts = d && linked ? homeFacts(d) : "";
+  devFacts.hidden = !(d && linked); devFacts.innerHTML = d && linked ? `${facts}<div class="dvall"><button type="button" class="dvlink" data-pid="${esc(d.pairing_id)}">All details ›</button></div>` : "";
+  if (d && d.last && d.last.at) { devPic.innerHTML = phoneSvg(d.shape, 62, !linked); if (linked) devNote.textContent = dvModel(d); } else { devPic.innerHTML = DEV_PIC; }
+  homeOthers.innerHTML = here.filter(x => x !== d).map(x => `<section class="card dvmini"><span class="dvpic">${phoneSvg(x.shape, 40)}</span><div class="dvgrow"><b>${esc(dvName(x))}</b><small>${esc(dvModel(x))}</small><small><i class="dvdot here"></i>${esc(dvWay(x))}</small></div><button type="button" class="dvlink" data-pid="${esc(x.pairing_id)}">All details ›</button></section>`).join("");
+}
+function dvModel(d) { const os = d.last && d.last.os; return [d.title, os ? (d.system === "ios" ? "iOS " : "") + os : ""].filter(Boolean).join(" · "); }
+homeMain.addEventListener("click", e => { const b = e.target.closest(".dvlink[data-pid]"); if (b) { go("devices"); dvOpen(b.dataset.pid); } });
+
+setInterval(() => { if (!document.hidden) { trustLoad(); dvAsk(); } }, 3000);
+onShow.devices = () => { trustLoad(); dvDraw(); dvAsk(); };
+onShow.home = () => { trustLoad(); dvAsk(); };
+trustLoad().then(dvAsk);
+
+onShow.settings = () => { if ($("#paneConn", sp).classList.contains("cur")) connInfo(); if ($("#paneAbout", sp).classList.contains("cur")) { repLoad(); } };
 
 // Build 60: Connections first, then Appearance, Sounds and About.
 const SEG = { conn: "#paneConn", appear: "#paneAppear", sounds: "#paneSounds", about: "#paneAbout" };
@@ -2542,7 +2747,6 @@ function settingsTab(which, quiet) {
   $("#segSounds", sp).checked = which === "sounds"; $("#segAbout", sp).checked = which === "about";
   for (const k in SEG) $(SEG[k], sp).classList.toggle("cur", k === which);
   if (which === "conn" || which === "about") connInfo();
-  if (which === "conn") trustLoad();
   if (which === "about") logInfo();
   if (which === "about") { repLoad(); }
   if (!quiet) sfx("tabSwitch");

@@ -25,6 +25,7 @@ node Scripts/test_file_batches.cjs
 node Scripts/test_transfer_rows79.cjs
 node Scripts/test_window_delete84.cjs
 node Scripts/test_window_problem85.cjs
+node Scripts/test_my_devices85.cjs
 python3 Scripts/check_problem.py
 RUSTFLAGS="-D warnings" cargo test --locked --manifest-path Companion/Cargo.toml
 RUSTFLAGS="-D warnings" cargo check --release --locked --manifest-path Companion/Cargo.toml

@@ -523,10 +523,77 @@ html.noanim *,html.noanim *::before,html.noanim *::after{transition:none!importa
 /* Build 75 (NX075-11): the Log file row's two buttons sit together beside the path and wrap below it when narrow. */
 .logacts{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
 /* Build 76 (NX076-09): trusted devices */
-#trustList .tcode{display:inline-block;margin-top:6px;font:600 20px/1.2 ui-monospace,Consolas,monospace;letter-spacing:.12em}
-#trustList .tlive{font-size:11px;font-weight:500;color:#1f8f3a;margin-left:6px}
-#trustList .tid{font-size:11px;font-weight:500;opacity:.7;margin-left:4px}
-#trustCard .mrow+#trustList .mrow,#trustList .mrow+.mrow{border-top:1px solid rgba(18,34,59,.06)}
+/* Build 85: My devices, the list with the page of one device beside it, and the details on Home. */
+.dvcols{display:grid;grid-template-columns:minmax(230px,300px) minmax(0,1fr);gap:22px;align-items:start}
+.dvlab{font-size:13px;font-weight:600;color:#485c76;padding:0 8px 6px}
+.dvcard{padding:0!important;margin-bottom:16px;border-radius:20px!important;overflow:hidden}
+.dvrow{display:flex;align-items:center;gap:13px;width:100%;box-sizing:border-box;padding:12px 14px;border:0;background:transparent;color:#1D1D1F;font:inherit;text-align:left;cursor:pointer;position:relative}
+.dvrow+.dvrow{border-top:1px solid rgba(18,34,59,.07)}
+.dvrow:hover{background:rgba(255,255,255,.55)}
+.dvrow.on{background:rgba(0,122,255,.10);box-shadow:inset 0 0 0 1.5px rgba(0,122,255,.45);border-radius:20px}
+.dvrow:focus-visible,.dvlink:focus-visible,.dvred:focus-visible{outline:2px solid #0065dc;outline-offset:-2px;border-radius:12px}
+.dvpic{width:44px;height:44px;border-radius:13px;background:rgba(0,122,255,.16);display:flex;align-items:center;justify-content:center;flex-shrink:0}
+.dvpic.big{width:78px;height:78px;border-radius:21px}
+.dvpic.off{background:rgba(18,34,59,.09)}
+.dvtx{min-width:0;display:flex;flex-direction:column;gap:2px;font-size:14px}
+.dvtx b{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dvtx small,.dvmini small{font-size:12.5px;color:#485c76}
+.dvdot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#98a2b1;margin-right:7px}
+.dvdot.here{background:#1f9d45}
+.dvnew{width:9px;height:9px;border-radius:50%;background:#0065dc;margin-left:auto;flex-shrink:0}
+.nav.navnew::after{content:"";width:8px;height:8px;border-radius:50%;background:#0065dc;margin-left:auto;flex-shrink:0}
+html.compact .nav.navnew{position:relative}
+html.compact .nav.navnew::after{position:absolute;right:5px;top:5px}
+.tid{font-size:11px;font-weight:500;opacity:.7}
+.tcode{display:block;margin:4px 0 14px;font:600 26px/1.2 ui-monospace,Consolas,monospace;letter-spacing:.12em}
+.dvhint{margin:0 8px 8px;font-size:12.5px;line-height:1.45;color:#485c76}
+.dvwarn{padding:11px 14px;border-radius:14px;background:rgba(255,149,0,.14);color:#7a4100;font-size:13px;line-height:1.45}
+.dvpage{padding:24px 26px!important;display:flex;flex-direction:column;gap:18px}
+.dvpage[hidden]{display:none}
+.dvhero{display:flex;align-items:center;gap:18px}
+.dvhero h2{margin:0;font-size:22px;font-weight:650;letter-spacing:-.01em;overflow-wrap:anywhere}
+.dvsub{font-size:15px;color:#485c76}
+.dvchip{display:inline-block;margin-top:6px;padding:4px 12px;border-radius:999px;font-size:12.5px;font-weight:600;background:rgba(18,34,59,.09);color:#485c76}
+.dvchip.here{background:rgba(52,199,89,.17);color:#1E7B34}
+.dvbtns{display:flex;gap:10px;flex-wrap:wrap}
+.btn.blue{background:linear-gradient(180deg,#1a80ef,#0065dc);color:#fff;border:none;box-shadow:inset 0 1px 0 rgba(255,255,255,.35),0 6px 16px rgba(0,101,220,.28)}
+.dvp{margin:0 0 12px;font-size:14px;line-height:1.5;color:#485c76}
+.dvtwo{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px 30px;font-size:14px}
+.dvpage h3,.dvfacts h3{margin:0 0 6px;font-size:13px;font-weight:600;color:#485c76}
+.dvpage small,.dvfacts small{font-size:12.5px;color:#485c76}
+.dvln{display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid rgba(18,34,59,.09)}
+.dvln>span:first-of-type{flex:1;min-width:0}
+.dvln>span:last-child{color:#485c76;text-align:right}
+.dvln>span.ok{color:#1E7B34}.dvln>span.warn{color:#a84f00;font-weight:600}
+.dvmay{cursor:pointer;border-bottom:1px solid rgba(18,34,59,.09);gap:18px;font-size:14px}
+.dvmay small{display:block;margin-top:2px}
+.dvmay>span.sw:last-child{text-align:left}
+.dvbig{display:block;font-size:15px;font-weight:650}
+.dvmid{display:block;font-size:16px;font-weight:650}
+.dvtrack{height:8px;margin:7px 0 5px;border-radius:4px;background:rgba(18,34,59,.10);overflow:hidden}
+.dvtrack i{display:block;height:100%;border-radius:4px;background:#007aff}
+.dvtrack i.good{background:#1f9d45}.dvtrack i.off{background:#98a2b1}
+.dvbox{display:flex;align-items:center;gap:14px;padding:13px 16px;border-radius:16px;background:rgba(18,34,59,.045);border:1px solid rgba(18,34,59,.09);font-size:14px}
+.dvbox .dvi{display:flex}
+.dvgrow{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.dvcut{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dvwrite{flex-direction:column;align-items:stretch}
+.dvwrite textarea{width:100%;box-sizing:border-box;min-height:74px;resize:vertical;padding:10px 12px;border-radius:12px;border:1px solid rgba(18,34,59,.22);background:rgba(255,255,255,.85);color:#1D1D1F;font:14px/1.45 Inter,sans-serif}
+.dvlink{border:0;background:transparent;padding:4px 2px;color:#0065dc;font:600 14px Inter,sans-serif;cursor:pointer}
+.dvred{border:0;background:transparent;padding:4px 2px;color:#c5001a;font:600 14px Inter,sans-serif;cursor:pointer}
+.dvfacts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px 26px;padding-top:16px;border-top:1px solid rgba(18,34,59,.09);font-size:14px}
+.dvfacts[hidden]{display:none}
+.dvfacts .dvall{grid-column:1/-1}
+.dvothers{display:grid;gap:14px}
+.dvothers:empty{display:none}
+.dvmini{display:flex;align-items:center;gap:16px;padding:16px 20px!important}
+/* The window is at least 980 wide, and the side bar takes 236 of it. */
+@media (max-width:1220px){.dvcols{grid-template-columns:230px minmax(0,1fr);gap:16px}.dvtwo{grid-template-columns:minmax(0,1fr)}}
+@media (max-width:760px){.dvcols,.dvfacts{grid-template-columns:minmax(0,1fr)}}
+html.compact .dvpage{padding:14px 16px!important;gap:12px}
+html.compact .dvcols{gap:8px;grid-template-columns:minmax(210px,260px) minmax(0,1fr)}
+@media (min-width:1000px){html.compact .dvtwo{grid-template-columns:repeat(2,minmax(0,1fr))}}
+html.compact .dvrow{padding:8px 10px}
 .logacts .btn{height:38px;white-space:nowrap}
 html.compact .logacts .btn{height:30px}
 @media (max-width:720px){.mrow:has(.logacts){grid-template-columns:minmax(0,1fr)}.logacts{justify-content:flex-start}}
