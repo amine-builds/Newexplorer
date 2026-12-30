@@ -913,7 +913,7 @@ final class TransferCenter: ObservableObject {
             if case let .webdav(session, _) = place, session.capabilities.isCompanion {
                 switch link {
                 case .usb: return .usb
-                case .wifi: return .wifi
+                case .wifi, .away: return .wifi
                 case nil: return ConnectionIndicator.route(for: place) == .usb ? .usb : .wifi
                 }
             }
@@ -987,7 +987,7 @@ final class TransferCenter: ObservableObject {
     }
 
     /// Build 83 (section 4, rule 3): live connection routes for both origin and destination of a running copy.
-    /// Reads only what is already open (`activeHost` / `activeLink`), so a copy from SMB to PC over cable marks both.
+    /// Reads only what is already open (`activeLink`), so a copy from SMB to PC over cable marks both.
     static func activeRoutes(origin: Location, destination: Location) -> @MainActor () -> [ConnectionRoute] {
         var staticRoutes: [ConnectionRoute] = []
         var sessions: [WebDAVSession] = []
@@ -1008,7 +1008,7 @@ final class TransferCenter: ObservableObject {
         return { [sessions] in
             var out = staticRoutes
             for s in sessions {
-                let r = ConnectionIndicator.route(companionHost: s.activeHost)
+                let r = ConnectionIndicator.route(companionLink: s.activeLink)
                 if !out.contains(r) { out.append(r) }
             }
             return out.sorted()

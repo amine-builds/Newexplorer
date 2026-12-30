@@ -58,6 +58,7 @@ enum CompanionPairing {
         let auth = WebDAVAuth.token(code.token)
         let session = try await WebDAVSession.connect(
             url: code.url,
+            link: .wifi,
             auth: auth,
             pinnedCertSHA256: code.fingerprint,
             displayName: code.pcName.isEmpty ? nil : code.pcName

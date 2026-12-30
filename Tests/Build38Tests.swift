@@ -4,7 +4,7 @@ import Foundation
 import XCTest
 @testable import Newexplorer
 
-final class Build38Tests: XCTestCase {
+final class Build38Tests: MadeUpCableTestCase {
     private func makeRandomData(bytes: Int, seed: UInt64 = 0xD1B5_4A32_D192_ED03) -> Data {
         var data = Data(count: bytes)
         data.withUnsafeMutableBytes { raw in
@@ -887,7 +887,7 @@ final class Build38Tests: XCTestCase {
         try server.start()
         defer { server.stop() }
 
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(server.port)", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(server.port)", link: .usb, auth: .none)
         defer { session.disconnect() }
         XCTAssertTrue(session.capabilities.isCompanion)
 
@@ -920,9 +920,8 @@ final class Build38Tests: XCTestCase {
         try server.start()
         defer { server.stop() }
 
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(server.port)", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(server.port)", link: .wifi, auth: .none)
         defer { session.disconnect() }
-        session.piecesFitLoopbackForTests = true
         let meter = TransferMeter()
         try await session.uploadFile(at: source, toPath: "/slow-up.bin", replacing: true, meter: meter, mode: .auto)
 

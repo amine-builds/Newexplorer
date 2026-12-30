@@ -612,6 +612,7 @@ final class Pane: ObservableObject {
         do {
             session = try await WebDAVSession.connect(
                 url: saved.urlString,
+                link: .wifi,
                 auth: auth,
                 pinnedCertSHA256: saved.pinnedCertSHA256,
                 displayName: saved.title
@@ -1065,8 +1066,8 @@ struct ExplorerView: View {
             for pane in panes {
                 if case let .webdav(session, _) = pane.location, session.capabilities.isCompanion { sessions.append(session) }
             }
-            sessions = sessions.filter { WebDAVSession.isLoopbackHost($0.baseURL.host) }
-                + sessions.filter { !WebDAVSession.isLoopbackHost($0.baseURL.host) }
+            sessions = sessions.filter { $0.link == .usb }
+                + sessions.filter { $0.link != .usb }
             if let session = sessions.first { return NXReportTarget(session: session, fromPane: true, made: false) }
         }
         if usbBridge.usbOutboundReady, let made = try? await usbBridge.makeUSBWebDAVSession() {
@@ -1107,8 +1108,8 @@ struct ExplorerView: View {
             if case let .webdav(session, _) = pane.location, session.capabilities.isCompanion { sessions.append(session) }
         }
         // The USB cable first, since it is the steadier route.
-        sessions = sessions.filter { WebDAVSession.isLoopbackHost($0.baseURL.host) }
-            + sessions.filter { !WebDAVSession.isLoopbackHost($0.baseURL.host) }
+        sessions = sessions.filter { $0.link == .usb }
+            + sessions.filter { $0.link != .usb }
         let browsing = usbBridge.isServing && (usbBridge.lastActivity.map { Date().timeIntervalSince($0) < 8 } ?? false)
         let routes = connectionRoutes()
         let usbConnected = usbBridge.usbOutboundReady
@@ -3653,7 +3654,7 @@ extension ExplorerView {
         if DebugScreens.has("companion"), let url = environment["NX_SCREEN_PC"], let token = environment["NX_SCREEN_TOKEN"] {
             let pane = second
             Task {
-                if let session = try? await WebDAVSession.connect(url: url, auth: .token(token)) {
+                if let session = try? await WebDAVSession.connect(url: url, link: .wifi, auth: .token(token)) {
                     await pane.open(.webdav(session, "/"))
                 }
             }

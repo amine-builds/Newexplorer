@@ -115,8 +115,8 @@ final class ConnectionIndicatorTests: XCTestCase {
         let cableAndWifi = ConnectionIndicator.routes(usbConnected: true, wifiLinkReady: true, paneRoutes: [])
         XCTAssertEqual(ConnectionIndicator.activeRoutes(routes: cableAndWifi, visiblePaneRoutes: [nil, nil]), [.usb])
 
-        // 2. Open PC folder over Wi-Fi (activeHost LAN IP) with cable plugged in -> Wi-Fi is marked.
-        let wifiFolderRoute = ConnectionIndicator.route(companionHost: "192.168.1.20")
+        // 2. Open PC folder over Wi-Fi (activeLink) with cable plugged in -> Wi-Fi is marked.
+        let wifiFolderRoute = ConnectionIndicator.route(companionLink: .wifi)
         XCTAssertEqual(wifiFolderRoute, .companionWiFi)
         XCTAssertEqual(ConnectionIndicator.activeRoutes(routes: cableAndWifi, visiblePaneRoutes: [wifiFolderRoute, nil]),
                        [.companionWiFi])
@@ -220,13 +220,6 @@ final class ConnectionIndicatorTests: XCTestCase {
                        "Connected: USB to MSI (in use), Wi-Fi through Companion to MSI, Wi-Fi through SMB, SFTP over SSH")
     }
 
-    func testACompanionSessionOnLoopbackIsTheCable() {
-        XCTAssertEqual(ConnectionIndicator.route(companionHost: "127.0.0.1"), .usb)
-        XCTAssertEqual(ConnectionIndicator.route(companionHost: "localhost"), .usb)
-        XCTAssertEqual(ConnectionIndicator.route(companionHost: "192.168.1.20"), .companionWiFi)
-        XCTAssertEqual(ConnectionIndicator.route(companionHost: nil), .companionWiFi)
-    }
-
     func testLocalPlacesAreNotARoute() {
         XCTAssertNil(ConnectionIndicator.route(for: .appFiles))
         XCTAssertNil(ConnectionIndicator.route(for: .photos(nil)))
@@ -326,13 +319,13 @@ final class ConnectionIndicatorTests: XCTestCase {
             }
         }
 
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port)", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port)", link: .usb, auth: .none)
         defer { session.disconnect() }
         let loc = Location.webdav(session, "/")
 
         XCTAssertEqual(ConnectionIndicator.route(for: loc, usbConnected: true), .usb)
         XCTAssertNil(ConnectionIndicator.route(for: loc, usbConnected: false),
-                     "a stale loopback Companion folder must not report .usb after the cable is out")
+                     "a stale cable folder must not report .usb after the cable is out")
 
         let routesAfterUnplug = ConnectionIndicator.routes(
             usbConnected: false, wifiLinkReady: true,

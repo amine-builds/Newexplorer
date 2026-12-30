@@ -5,15 +5,19 @@ import Foundation
 // same PC, the same run of NewExplorer Companion and the same shared folder; anything else stops it with
 // nothing replaced.
 
-/// The link a Companion session's requests go over.
+/// The way to a server. Build 84: whoever opens a session says which one it is, and nothing works it out from the address
+/// (`Scripts/check_link.py` looks after that). `away` is for a later build: no session has it yet.
 enum CompanionLink: String, Sendable {
-    case usb, wifi
-
-    /// A Companion session on a loopback address runs through the USB cable; any other is Wi-Fi.
-    static func of(_ url: URL) -> CompanionLink { WebDAVSession.isLoopbackHost(url.host) ? .usb : .wifi }
+    case usb, wifi, away
 
     /// The number written to the diagnostics record (`item` and `code` of the route events).
-    var recordNumber: Int { self == .usb ? 1 : 2 }
+    var recordNumber: Int {
+        switch self {
+        case .usb: return 1
+        case .wifi: return 2
+        case .away: return 3
+        }
+    }
 }
 
 /// What the router compares before it moves a transfer to another route.
@@ -43,7 +47,7 @@ struct CompanionRouteFacts: Sendable, Equatable {
     }
 
     init(_ session: WebDAVSession, trustedWithToken: Bool, rootStamp: String? = nil) {
-        self.init(link: session.ownLink, supportsResumableSwitch: session.capabilities.supportsResumableSwitch,
+        self.init(link: session.link, supportsResumableSwitch: session.capabilities.supportsResumableSwitch,
                   peerID: session.capabilities.peerID, rootID: session.capabilities.rootID,
                   rootStamp: rootStamp ?? session.activeRootStamp, basePath: session.basePath,
                   pinnedCertSHA256: session.pinnedCertSHA256,
@@ -257,7 +261,6 @@ actor CompanionTransportRouter {
         let peerID: String?
         let isBusy: @Sendable () -> Bool
         let activeLink: @Sendable () -> CompanionLink
-        let activeThroughCable: @Sendable () -> Bool
         let makeTarget: @Sendable () async -> CompanionRouteTarget
     }
 
@@ -277,7 +280,7 @@ actor CompanionTransportRouter {
                         await item.router.preferCable(await item.makeTarget())
                     }
                 } else {
-                    guard item.activeThroughCable() || item.activeLink() == .usb else { continue }
+                    guard item.activeLink() == .usb else { continue }
                     group.addTask {
                         guard !item.isBusy() else { return }
                         _ = await item.router.preferWiFi(await item.makeTarget())
@@ -328,7 +331,7 @@ actor CompanionTransportRouter {
 extension WebDAVSession {
     /// The steps the router uses on this session, with the routes from `source`.
     func routeTarget(source: CompanionRouteSource, expectedStamp: String? = nil, sameRun: Bool = true) async -> CompanionRouteTarget {
-        let trusted = ownLink == .wifi ? await source.trustedOverWiFi(self) : false
+        let trusted = link == .wifi ? await source.trustedOverWiFi(self) : false
         let facts = CompanionRouteFacts(self, trustedWithToken: trusted, rootStamp: expectedStamp)
         return CompanionRouteTarget(
             facts: facts,
@@ -337,7 +340,7 @@ extension WebDAVSession {
             answers: { [weak self] in
                 guard let self else { return false }
                 // Nothing comes back over a cable that is out; asking would only wait.
-                if self.activeThroughCable, source.cableIsOut(for: facts.peerID) { return false }
+                if self.activeLink == .usb, source.cableIsOut(for: facts.peerID) { return false }
                 return await self.activeRouteAnswers()
             },
             candidate: { [weak self] link in
@@ -375,7 +378,7 @@ extension WebDAVSession {
     /// without reloading its folder list or waiting on a dead cable.
     @discardableResult
     func preferWiFiRoute(newRun: Bool = false) async -> Bool {
-        guard let router, activeThroughCable || activeLink == .usb,
+        guard let router, activeLink == .usb,
               let source = CompanionTransportRouter.source else { return false }
         return await router.preferWiFi(await routeTarget(source: source, sameRun: !newRun))
     }
@@ -395,7 +398,6 @@ extension WebDAVSession {
                 peerID: s.capabilities.peerID,
                 isBusy: { !s.isIdleForRouteSwitch },
                 activeLink: { s.activeLink },
-                activeThroughCable: { s.activeThroughCable },
                 makeTarget: { await s.routeTarget(source: source, sameRun: false) }
             ))
         }
@@ -406,7 +408,7 @@ extension WebDAVSession {
     /// A request over a cable that is out waits 8 seconds, and iOS sends it three times. The folder goes over to
     /// Wi-Fi first instead.
     func leaveDeadCable(meter: TransferMeter? = nil) async throws {
-        guard router != nil, activeThroughCable,
+        guard router != nil, activeLink == .usb,
               CompanionTransportRouter.source?.cableIsOut(for: capabilities.peerID) == true else { return }
         _ = try await settleRoute(meter: meter, newRun: true)
     }

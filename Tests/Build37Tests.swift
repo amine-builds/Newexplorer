@@ -3,7 +3,7 @@ import Foundation
 import XCTest
 @testable import Newexplorer
 
-final class Build37Tests: XCTestCase {
+final class Build37Tests: MadeUpCableTestCase {
     private func sha256Hex(of url: URL) throws -> String {
         let data = try Data(contentsOf: url)
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
@@ -201,7 +201,7 @@ final class Build37Tests: XCTestCase {
 
         // 1. Wrong token MUST be rejected with HTTP 401.
         do {
-            _ = try await WebDAVSession.connect(url: baseURL, auth: .token("WRONG-TOKEN"))
+            _ = try await WebDAVSession.connect(url: baseURL, link: .usb, auth: .token("WRONG-TOKEN"))
             XCTFail("Expected wrong token to fail authentication")
         } catch {
             XCTAssertTrue(error.localizedDescription.localizedCaseInsensitiveContains("auth")
@@ -209,7 +209,7 @@ final class Build37Tests: XCTestCase {
         }
 
         // 2. Connect with valid token & verify automatic Companion capability detection.
-        let session = try await WebDAVSession.connect(url: baseURL, auth: .token(token), displayName: "Loopback Companion")
+        let session = try await WebDAVSession.connect(url: baseURL, link: .usb, auth: .token(token), displayName: "Loopback Companion")
         defer { session.disconnect() }
 
         XCTAssertTrue(session.capabilities.isCompanion)

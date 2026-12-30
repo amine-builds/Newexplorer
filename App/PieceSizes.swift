@@ -36,7 +36,7 @@ final class NXPieceSizes: @unchecked Sendable {
     private var lastCut: Int
     private var recorded: (size: Int, at: TimeInterval)?
 
-    /// `top` is the plan's size and `connections` its number of connections. `key` names the PC and the direction.
+    /// `top` is the plan's size and `connections` its number of connections. `key` names the PC, the way and the direction.
     init(top: Int, connections: Int, fixed: Bool, key: String? = nil, memory: NXPieceMemory = .shared,
          now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         var steps: [Int] = []
@@ -117,17 +117,17 @@ final class NXPieceSizes: @unchecked Sendable {
     }
 }
 
-/// The last size with each PC in each direction, since the app started. A file that follows within a minute starts with it.
+/// The last size with each PC over each way in each direction, since the app started. A file that follows within a minute starts with it.
 final class NXPieceMemory: @unchecked Sendable {
     static let shared = NXPieceMemory()
     static let life: TimeInterval = 60
     private let lock = NSLock()
     private var sizes: [String: (size: Int, at: TimeInterval)] = [:]
 
-    /// Nil for a PC without an identity: its files start with the smallest size.
-    static func key(peer: String?, direction: String) -> String? {
+    /// Nil for a PC without an identity: its files start with the smallest size. Build 84: each way has a size of its own.
+    static func key(peer: String?, link: CompanionLink, direction: String) -> String? {
         guard let peer, !peer.isEmpty else { return nil }
-        return peer + "|" + direction
+        return peer + "|" + link.rawValue + "|" + direction
     }
 
     func keep(_ size: Int, for key: String?, now: TimeInterval) {

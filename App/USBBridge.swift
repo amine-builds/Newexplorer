@@ -3651,13 +3651,12 @@ final class USBBridgeService: ObservableObject {
         guard reverseReady, let peer = connectedPeer else {
             throw ExplorerError("Waiting for NewExplorer Companion on your Windows PC over USB.")
         }
-        let session = try await WebDAVSession.connect(
+        return try await WebDAVSession.connect(
             url: "http://127.0.0.1:\(localProxyPort)",
+            link: .usb,
             auth: .token(pairing ? peer.token : peer.shareToken),
             displayName: "\(peer.pcName) (USB)"
         )
-        session.throughCable = true
-        return session
     }
 
     /// Build 75 (B74-7): a session to the PC the Wi-Fi link goes to, so a diagnostics report shared with
@@ -3669,7 +3668,7 @@ final class USBBridgeService: ObservableObject {
               let auth = SavedWebDAVServers.shared.auth(for: server) else {
             throw ExplorerError("The PC for the Wi-Fi link is not saved on this iPhone.")
         }
-        return try await WebDAVSession.connect(url: server.urlString, auth: auth,
+        return try await WebDAVSession.connect(url: server.urlString, link: .wifi, auth: auth,
                                                pinnedCertSHA256: server.pinnedCertSHA256, displayName: server.title)
     }
 
@@ -3701,7 +3700,7 @@ final class USBBridgeService: ObservableObject {
               let auth = SavedWebDAVServers.shared.savedAuth(for: server) else { return nil }
         // B76-10: a PC that is off or away is given up on after a few seconds, so the link waits no longer.
         guard let session = await Self.connectWithin(Self.trustConnectSeconds, {
-            try await WebDAVSession.connect(url: server.urlString, auth: auth,
+            try await WebDAVSession.connect(url: server.urlString, link: .wifi, auth: auth,
                                             pinnedCertSHA256: server.pinnedCertSHA256, displayName: server.title)
         }) else { return nil }
         guard CompanionPeer.same(session.capabilities.peerID, pinned: fingerprint) else {
@@ -3914,8 +3913,10 @@ struct USBCompanionRouteSource: CompanionRouteSource {
                 return (server, auth)
             }
             guard let found else { return nil }
-            return try? await WebDAVSession.connect(url: found.0.urlString, auth: found.1,
+            return try? await WebDAVSession.connect(url: found.0.urlString, link: .wifi, auth: found.1,
                                                     pinnedCertSHA256: found.0.pinnedCertSHA256, displayName: found.0.title)
+        case .away:
+            return nil
         }
     }
 

@@ -362,7 +362,7 @@ private final class RestartingCompanion: @unchecked Sendable {
 
 /// Build 83: the size of a copy's pieces over Wi-Fi (NX083-01) and the transfer bar (NX083-02). The real copy functions are tested in
 /// Build38Tests (upload on a slow link) and Build58Tests (download with a piece that gets no answer).
-final class Build83Tests: XCTestCase {
+final class Build83Tests: MadeUpCableTestCase {
     private let kib = 1024
     private let mib = 1024 * 1024
 
@@ -453,7 +453,7 @@ final class Build83Tests: XCTestCase {
 
     func testAFileThatFollowsWithinAMinuteStartsWithTheLastSizeUpTo1MiB() {
         let memory = NXPieceMemory()
-        let key = NXPieceMemory.key(peer: "pc-a", direction: "to_pc")
+        let key = NXPieceMemory.key(peer: "pc-a", link: .wifi, direction: "to_pc")
         let first = sizes(key: key, memory: memory, now: 100)
         XCTAssertEqual(first.cut(onWiFi: true).size, 128 * kib)
         for _ in 0..<8 { answer(first, 0.5) }
@@ -472,15 +472,18 @@ final class Build83Tests: XCTestCase {
 
     func testAnotherPCAndTheOtherDirectionHaveTheirOwnSize() {
         let memory = NXPieceMemory()
-        let first = sizes(key: NXPieceMemory.key(peer: "pc-a", direction: "to_pc"), memory: memory)
+        let first = sizes(key: NXPieceMemory.key(peer: "pc-a", link: .wifi, direction: "to_pc"), memory: memory)
         for _ in 0..<4 { answer(first, 0.5) }
         first.finish(now: 10)
-        func start(_ peer: String?, _ direction: String) -> Int {
-            sizes(key: NXPieceMemory.key(peer: peer, direction: direction), memory: memory, now: 11).cut(onWiFi: true).size
+        func start(_ peer: String?, _ direction: String, _ link: CompanionLink = .wifi) -> Int {
+            sizes(key: NXPieceMemory.key(peer: peer, link: link, direction: direction), memory: memory, now: 11).cut(onWiFi: true).size
         }
         XCTAssertEqual(start("pc-a", "to_pc"), 256 * kib)
         XCTAssertEqual(start("pc-a", "to_iphone"), 128 * kib)
         XCTAssertEqual(start("pc-b", "to_pc"), 128 * kib)
+        // Build 84: another way to the same PC knows nothing of it.
+        XCTAssertEqual(start("pc-a", "to_pc", .usb), 128 * kib)
+        XCTAssertEqual(start("pc-a", "to_pc", .away), 128 * kib)
         XCTAssertEqual(start(nil, "to_pc"), 128 * kib)
     }
 
@@ -488,7 +491,7 @@ final class Build83Tests: XCTestCase {
 
     func testOverTheCableEveryPieceKeepsThePlansSize() {
         let memory = NXPieceMemory()
-        let key = NXPieceMemory.key(peer: "pc-a", direction: "to_pc")
+        let key = NXPieceMemory.key(peer: "pc-a", link: .wifi, direction: "to_pc")
         let cable = sizes(key: key, memory: memory)
         for _ in 0..<3 {
             let cut = cable.cut(onWiFi: false)
@@ -601,14 +604,14 @@ final class Build83Tests: XCTestCase {
     @MainActor func testTheDestinationCountsFirstThenTheSource() async throws {
         let companion = try QuietServer(companion: true), other = try QuietServer(companion: false)
         defer { companion.stop(); other.stop() }
-        let pc = try await WebDAVSession.connect(url: "http://127.0.0.1:\(companion.start())", auth: .none)
-        let web = try await WebDAVSession.connect(url: "http://127.0.0.1:\(other.start())", auth: .none)
+        let pc = try await WebDAVSession.connect(url: "http://127.0.0.1:\(companion.start())", link: .usb, auth: .none)
+        let web = try await WebDAVSession.connect(url: "http://127.0.0.1:\(other.start())", link: .usb, auth: .none)
         defer { pc.disconnect(); web.disconnect() }
         let share = Location.share(try Share(host: "nas", share: "work", user: "amin", password: "pw"), "/")
         func way(_ origin: Location, _ destination: Location) -> TransferWay? {
             TransferCenter.way(origin: origin, destination: destination)()
         }
-        XCTAssertEqual(way(.appFiles, .webdav(pc, "/")), .usb, "127.0.0.1 is the cable")
+        XCTAssertEqual(way(.appFiles, .webdav(pc, "/")), .usb, "opened as the cable")
         XCTAssertEqual(way(.webdav(pc, "/"), .appFiles), .usb)
         XCTAssertEqual(way(.appFiles, .webdav(web, "/")), .webdav)
         XCTAssertEqual(way(.webdav(pc, "/"), .webdav(web, "/")), .webdav)
@@ -638,7 +641,7 @@ final class Build83Tests: XCTestCase {
         let port = try server.start()
         defer { server.stop() }
         let url = "http://127.0.0.1:\(port)"
-        let session = try await WebDAVSession.connect(url: url, auth: .none)
+        let session = try await WebDAVSession.connect(url: url, link: .usb, auth: .none)
         defer { session.disconnect() }
         XCTAssertEqual(session.activeRootStamp, "STAMP-1")
         let sessionNames = try await session.entries("/").map(\.name)
@@ -664,7 +667,7 @@ final class Build83Tests: XCTestCase {
 
         // A freshly connected session to the same restarted folder counts as sameServer.
         server.delayOptionsSeconds = 0
-        let fresh = try await WebDAVSession.connect(url: url, auth: .none)
+        let fresh = try await WebDAVSession.connect(url: url, link: .usb, auth: .none)
         defer { fresh.disconnect() }
         XCTAssertTrue(session.sameServer(as: fresh))
 
@@ -690,7 +693,7 @@ final class Build83Tests: XCTestCase {
         let otherFolder = try RestartingCompanion()
         let port1 = try otherFolder.start()
         defer { otherFolder.stop() }
-        let s1 = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port1)", auth: .none)
+        let s1 = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port1)", link: .usb, auth: .none)
         defer { s1.disconnect() }
         otherFolder.restart(newStamp: "STAMP-2", rootID: .some(String(repeating: "CC", count: 32)))
         do {
@@ -700,7 +703,7 @@ final class Build83Tests: XCTestCase {
             XCTAssertEqual(error.localizedDescription, "Shared folder changed. Reconnect to the PC.")
         }
         XCTAssertEqual(s1.activeRootStamp, "STAMP-1")
-        let s1Other = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port1)", auth: .none)
+        let s1Other = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port1)", link: .usb, auth: .none)
         defer { s1Other.disconnect() }
         XCTAssertFalse(s1.sameServer(as: s1Other))
 
@@ -708,7 +711,7 @@ final class Build83Tests: XCTestCase {
         let otherPC = try RestartingCompanion()
         let port2 = try otherPC.start()
         defer { otherPC.stop() }
-        let s2 = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port2)", auth: .none)
+        let s2 = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port2)", link: .usb, auth: .none)
         defer { s2.disconnect() }
         otherPC.restart(newStamp: "STAMP-2", peerID: .some(String(repeating: "DD", count: 32)))
         do {
@@ -722,7 +725,7 @@ final class Build83Tests: XCTestCase {
         let noRoot = try RestartingCompanion(rootID: nil)
         let port3 = try noRoot.start()
         defer { noRoot.stop() }
-        let s3 = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port3)", auth: .none)
+        let s3 = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port3)", link: .usb, auth: .none)
         defer { s3.disconnect() }
         noRoot.restart(newStamp: "STAMP-2")
         do {
@@ -741,7 +744,7 @@ final class Build83Tests: XCTestCase {
         dlServer.restartAfterFirstRange = true
         let dlPort = try dlServer.start()
         defer { dlServer.stop() }
-        let dlSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(dlPort)", auth: .none)
+        let dlSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(dlPort)", link: .usb, auth: .none)
         defer { dlSession.disconnect() }
         let dlOut = tmp.appendingPathComponent("b83-mid-dl-\(UUID().uuidString).bin")
         defer { try? FileManager.default.removeItem(at: dlOut) }
@@ -763,7 +766,7 @@ final class Build83Tests: XCTestCase {
         ulServer.restartOnFirstUploadChunk = true
         let ulPort = try ulServer.start()
         defer { ulServer.stop() }
-        let ulSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(ulPort)", auth: .none)
+        let ulSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(ulPort)", link: .usb, auth: .none)
         defer { ulSession.disconnect() }
         let ulSrc = tmp.appendingPathComponent("b83-mid-ul-\(UUID().uuidString).bin")
         defer { try? FileManager.default.removeItem(at: ulSrc) }
@@ -785,7 +788,7 @@ final class Build83Tests: XCTestCase {
         let diffServer = try RestartingCompanion()
         let diffPort = try diffServer.start()
         defer { diffServer.stop() }
-        let diffSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(diffPort)", auth: .none)
+        let diffSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(diffPort)", link: .usb, auth: .none)
         defer { diffSession.disconnect() }
         let oldStamp = diffSession.activeRootStamp
         diffServer.restart(newStamp: "STAMP-DIFF", rootID: .some(String(repeating: "EE", count: 32)))
@@ -806,7 +809,7 @@ final class Build83Tests: XCTestCase {
         let port = try server.start()
         defer { server.stop() }
 
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port)", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port)", link: .usb, auth: .none)
         defer { session.disconnect() }
 
         let entries = [
@@ -837,7 +840,7 @@ final class Build83Tests: XCTestCase {
         let server = try RestartingCompanion()
         let port = try server.start()
         defer { server.stop() }
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port)", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port)", link: .usb, auth: .none)
         defer { session.disconnect() }
         let suite = "nx.b83.delete." + UUID().uuidString
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
@@ -870,7 +873,7 @@ final class Build83Tests: XCTestCase {
         let server = try RestartingCompanion()
         let port = try server.start()
         defer { server.stop() }
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port)", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port)", link: .usb, auth: .none)
         defer { session.disconnect() }
         let suite = "nx.b83.slow." + UUID().uuidString
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
@@ -906,9 +909,8 @@ final class Build83Tests: XCTestCase {
         let server = try RestartingCompanion()
         let port = try server.start()
         defer { server.stop() }
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port)", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port)", link: .usb, auth: .none)
         defer { session.disconnect() }
-        session.throughCable = true
         let cable = Cable()
         let previous = CompanionTransportRouter.source
         CompanionTransportRouter.source = cable
@@ -1421,15 +1423,15 @@ private final class FakeCopyCompanion: @unchecked Sendable {
 }
 
 /// Build 83, part 3 (section 2): PC-side folder-to-folder copy tests.
-final class Build83ServerCopyTests: XCTestCase {
+final class Build83ServerCopyTests: MadeUpCableTestCase {
     @MainActor func testServerCopyUsesOnPCWayAndTimingKind() async throws {
         XCTAssertEqual(TransferPhase.of(bytes: 5, reconnecting: false, verifying: false, link: .onPC).text, "On the PC")
 
         let withCopy = try FakeCopyCompanion(offerCopyV1: true)
         let withoutCopy = try FakeCopyCompanion(offerCopyV1: false)
         defer { withCopy.stop(); withoutCopy.stop() }
-        let pcNew = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try withCopy.start())", auth: .none)
-        let pcOld = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try withoutCopy.start())", auth: .none)
+        let pcNew = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try withCopy.start())", link: .usb, auth: .none)
+        let pcOld = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try withoutCopy.start())", link: .usb, auth: .none)
         defer { pcNew.disconnect(); pcOld.disconnect() }
 
         XCTAssertTrue(pcNew.capabilities.supportsServerCopy)
@@ -1453,7 +1455,7 @@ final class Build83ServerCopyTests: XCTestCase {
         let payload = Data("legacy-fallback-body".utf8)
         server.addFile("/src/note.txt", data: payload)
         defer { server.stop() }
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", link: .usb, auth: .none)
         defer { session.disconnect() }
 
         let entry = Entry(id: "note.txt", name: "note.txt", isFolder: false, bytes: Int64(payload.count), date: nil)
@@ -1471,7 +1473,7 @@ final class Build83ServerCopyTests: XCTestCase {
         let payload = Data("fallback-on-404".utf8)
         server.addFile("/src/doc.txt", data: payload)
         defer { server.stop() }
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", link: .usb, auth: .none)
         defer { session.disconnect() }
 
         let meter = TransferMeter()
@@ -1491,7 +1493,7 @@ final class Build83ServerCopyTests: XCTestCase {
         let payload = Data("idempotent-start".utf8)
         server.addFile("/src/a.bin", data: payload)
         defer { server.stop() }
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", link: .usb, auth: .none)
         defer { session.disconnect() }
 
         let entry = Entry(id: "a.bin", name: "a.bin", isFolder: false, bytes: Int64(payload.count), date: nil)
@@ -1512,7 +1514,7 @@ final class Build83ServerCopyTests: XCTestCase {
         let payload = Data("reconnect-poll".utf8)
         server.addFile("/src/big.bin", data: payload)
         defer { server.stop() }
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", link: .usb, auth: .none)
         defer { session.disconnect() }
 
         let entry = Entry(id: "big.bin", name: "big.bin", isFolder: false, bytes: Int64(payload.count), date: nil)
@@ -1528,7 +1530,7 @@ final class Build83ServerCopyTests: XCTestCase {
         lostServer.addFolder("/dst")
         lostServer.addFile("/src/gone.bin", data: payload)
         defer { lostServer.stop() }
-        let lostSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try lostServer.start())", auth: .none)
+        let lostSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try lostServer.start())", link: .usb, auth: .none)
         defer { lostSession.disconnect() }
 
         do {
@@ -1547,7 +1549,7 @@ final class Build83ServerCopyTests: XCTestCase {
         server.addFile("/Album/one.txt", data: Data("111".utf8))
         server.addFile("/Album/Sub/two.txt", data: Data("222".utf8))
         defer { server.stop() }
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", link: .usb, auth: .none)
         defer { session.disconnect() }
 
         let folderEntry = Entry(id: "Album", name: "Album", isFolder: true, bytes: nil, date: nil)
@@ -1569,7 +1571,7 @@ final class Build83ServerCopyTests: XCTestCase {
         server.addFolder("/dst")
         server.addVirtualFile("/src/movie.mp4", size: size)
         defer { server.stop() }
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", link: .usb, auth: .none)
         defer { session.disconnect() }
 
         let meter = TransferMeter()
@@ -1594,7 +1596,7 @@ final class Build83ServerCopyTests: XCTestCase {
         server.addFile("/src/doc.txt", data: payload)
         server.failFirstCopyWithNameTakenAndInsert = (folder: "/dst", name: "doc.txt", data: Data("other".utf8))
         defer { server.stop() }
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", link: .usb, auth: .none)
         defer { session.disconnect() }
 
         var asked: [String] = []
@@ -1619,7 +1621,7 @@ final class Build83ServerCopyTests: XCTestCase {
         doneServer.addFolder("/dst")
         doneServer.addFile("/src/race.txt", data: payload)
         defer { doneServer.stop() }
-        let doneSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try doneServer.start())", auth: .none)
+        let doneSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try doneServer.start())", link: .usb, auth: .none)
         defer { doneSession.disconnect() }
 
         let cancelMeter = TransferMeter()
@@ -1649,7 +1651,7 @@ final class Build83ServerCopyTests: XCTestCase {
         cancServer.addFolder("/dst")
         cancServer.addFile("/src/canc.txt", data: payload)
         defer { cancServer.stop() }
-        let cancSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try cancServer.start())", auth: .none)
+        let cancSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try cancServer.start())", link: .usb, auth: .none)
         defer { cancSession.disconnect() }
 
         let cancMeter = TransferMeter()
@@ -1682,7 +1684,7 @@ final class Build83ServerCopyTests: XCTestCase {
         hangServer.addFolder("/dst")
         hangServer.addFile("/src/hang.txt", data: payload)
         defer { hangServer.stop() }
-        let hangSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try hangServer.start())", auth: .none)
+        let hangSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try hangServer.start())", link: .usb, auth: .none)
         defer { hangSession.disconnect() }
 
         let hangMeter = TransferMeter()
@@ -1717,7 +1719,7 @@ final class Build83ServerCopyTests: XCTestCase {
         lateServer.addFolder("/dst")
         lateServer.addFile("/src/late.txt", data: payload)
         defer { lateServer.stop() }
-        let lateSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try lateServer.start())", auth: .none)
+        let lateSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try lateServer.start())", link: .usb, auth: .none)
         defer { lateSession.disconnect() }
 
         let lateMeter = TransferMeter()
@@ -1748,7 +1750,7 @@ final class Build83ServerCopyTests: XCTestCase {
         earlyServer.addFolder("/dst")
         earlyServer.addFile("/src/early.txt", data: payload)
         defer { earlyServer.stop() }
-        let earlySession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try earlyServer.start())", auth: .none)
+        let earlySession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try earlyServer.start())", link: .usb, auth: .none)
         defer { earlySession.disconnect() }
 
         let earlyMeter = TransferMeter()
@@ -1789,7 +1791,7 @@ final class Build83ServerCopyTests: XCTestCase {
         server.addFile("/src/stuck.bin", data: Data("payload".utf8))
         defer { server.stop() }
 
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", link: .usb, auth: .none)
         defer { session.disconnect() }
 
         // Install a route source so settleRoute actually runs and sees /_nx/v1/caps answering 200 OK.
@@ -2128,7 +2130,7 @@ private final class FakeVerifyCompanion: @unchecked Sendable {
 }
 
 /// Build 83, part 3 (section 3): SHA-256 verification for copies/moves from Companion to iPhone.
-final class Build83DownloadVerifyTests: XCTestCase {
+final class Build83DownloadVerifyTests: MadeUpCableTestCase {
     private func makeTempDir(_ tag: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("nx-b83-s3-\(tag)-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -2142,7 +2144,7 @@ final class Build83DownloadVerifyTests: XCTestCase {
         smallServer.addFile("/small.bin", data: smallData)
         smallServer.corruptByteAtOffset = 64_000
         defer { smallServer.stop() }
-        let smallSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try smallServer.start())", auth: .none)
+        let smallSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try smallServer.start())", link: .usb, auth: .none)
         defer { smallSession.disconnect() }
 
         let dst1 = try makeTempDir("small-bad")
@@ -2163,7 +2165,7 @@ final class Build83DownloadVerifyTests: XCTestCase {
         largeServer.addFile("/large.bin", data: largeData)
         largeServer.corruptByteAtOffset = 2 * 1024 * 1024
         defer { largeServer.stop() }
-        let largeSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try largeServer.start())", auth: .none)
+        let largeSession = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try largeServer.start())", link: .usb, auth: .none)
         defer { largeSession.disconnect() }
 
         let dst2 = try makeTempDir("large-bad")
@@ -2185,7 +2187,7 @@ final class Build83DownloadVerifyTests: XCTestCase {
         server.addFile("/changing.bin", data: largeData)
         server.changeSourceOnStat = true
         defer { server.stop() }
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", link: .usb, auth: .none)
         defer { session.disconnect() }
 
         let dst = try makeTempDir("src-chg")
@@ -2213,7 +2215,7 @@ final class Build83DownloadVerifyTests: XCTestCase {
             server.otherWhileDownloading = Data(repeating: 0xB2, count: size)
             server.comparesVersionOfGet = compares
             defer { server.stop() }
-            let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+            let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", link: .usb, auth: .none)
             defer { session.disconnect() }
             let dst = try makeTempDir("other-\(size)-\(compares)")
             defer { try? FileManager.default.removeItem(at: dst) }
@@ -2243,7 +2245,7 @@ final class Build83DownloadVerifyTests: XCTestCase {
         let server = try FakeVerifyCompanion(offerSHA256: false, offerInlineSHA256: false)
         server.addFile("/old.txt", data: payload)
         defer { server.stop() }
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", link: .usb, auth: .none)
         defer { session.disconnect() }
 
         let dst = try makeTempDir("no-sha")
@@ -2267,7 +2269,7 @@ final class Build83DownloadVerifyTests: XCTestCase {
         server.addFile("/C++/A B.bin", data: spaceBytes)
         defer { server.stop() }
 
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", link: .usb, auth: .none)
         defer { session.disconnect() }
 
         // 1. Open folder `C++` over `/_nx/v1/list?path=/C%2B%2B`.
@@ -2312,7 +2314,7 @@ final class Build83DownloadVerifyTests: XCTestCase {
         server.addFile("/small.bin", data: smallBytes)
         defer { server.stop() }
 
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", link: .usb, auth: .none)
         defer { session.disconnect() }
 
         let dstDir = FileManager.default.temporaryDirectory.appendingPathComponent("nx-b83-r7-\(UUID().uuidString)")
@@ -2354,7 +2356,7 @@ final class Build83DownloadVerifyTests: XCTestCase {
         server.addFile("/doc.txt", data: payload)
         server.failStatWithNoAnswer = true
         defer { server.stop() }
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", link: .usb, auth: .none)
         defer { session.disconnect() }
 
         // 1. Copy succeeds with complete file, retried stat once, and records verified: false.
@@ -2391,7 +2393,7 @@ final class Build83DownloadVerifyTests: XCTestCase {
         server.addFile("/move.bin", data: payload)
         server.corruptByteAtOffset = 12_345
         defer { server.stop() }
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", link: .usb, auth: .none)
         defer { session.disconnect() }
 
         let dst = try makeTempDir("move-bad")
@@ -2414,7 +2416,7 @@ final class Build83DownloadVerifyTests: XCTestCase {
         server.addFile("/slowhash.bin", data: largeData)
         server.delayStatSeconds = 5
         defer { server.stop() }
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", link: .usb, auth: .none)
         defer { session.disconnect() }
 
         let dst = try makeTempDir("cancel-hash")
@@ -2447,7 +2449,7 @@ final class Build83DownloadVerifyTests: XCTestCase {
             server.addFile("/Notes/f\(i).txt", data: Data("note-body-\(i)".utf8))
         }
         defer { server.stop() }
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", link: .usb, auth: .none)
         defer { session.disconnect() }
 
         let dst = try makeTempDir("small-folder")
@@ -2588,7 +2590,7 @@ final class Build83CableEstimateTests: XCTestCase {
 
 
 /// Build 83, part 3 (section 5): iPhone diagnostic metrics, ring-buffer incidents, and privacy checks.
-final class Build83DiagnosticsTests: XCTestCase {
+final class Build83DiagnosticsTests: MadeUpCableTestCase {
     func testIncidentsSaveSeparatelyCapAt20And16KBAndDeleteWithHistory() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("nx-b83-s5-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -3014,7 +3016,7 @@ final class Build83DiagnosticsTests: XCTestCase {
         let port = try srv.start()
         defer { srv.stop() }
         let base = URL(string: "http://127.0.0.1:\(port)")!
-        let session = try await WebDAVSession.connect(url: base.absoluteString, auth: .none)
+        let session = try await WebDAVSession.connect(url: base.absoluteString, link: .usb, auth: .none)
         defer { session.disconnect() }
 
         // 1. Upload failure omits `received`.
@@ -3143,7 +3145,7 @@ final class Build83DiagnosticsTests: XCTestCase {
         server.addFolder("/dst")
         server.addFile("/src/a.bin", data: Data(repeating: 9, count: 100))
         defer { server.stop() }
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", link: .usb, auth: .none)
         defer { session.disconnect() }
 
         let meter = TransferMeter()
@@ -3175,7 +3177,7 @@ final class Build83DiagnosticsTests: XCTestCase {
         server.failStatWithNoAnswer = true
         server.changeRevisionOnSecondHead = true
         defer { server.stop() }
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try server.start())", link: .usb, auth: .none)
         defer { session.disconnect() }
 
         let dst = try FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: FileManager.default.temporaryDirectory, create: true)

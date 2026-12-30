@@ -917,17 +917,17 @@ final class WebDAVSession: @unchecked Sendable {
     /// Build 75 (NX075-05): moves this session's transfers between the cable and Wi-Fi. Nil for a plain
     /// WebDAV server or a Companion that can't carry a transfer over to the other route.
     let router: CompanionTransportRouter?
-    /// Build 83 (NX083-01): 127.0.0.1 counts as the cable, where pieces keep the plan's size. Tests turn the rule for Wi-Fi
-    /// on there.
-    var piecesFitLoopbackForTests = false
+    /// Build 84: the way that this session itself was opened on, said by whoever opened it.
+    let link: CompanionLink
 
-    private init(baseURL: URL, baseURLString: String, auth: WebDAVAuth,
+    private init(baseURL: URL, baseURLString: String, link: CompanionLink, auth: WebDAVAuth,
                  pinnedCertSHA256: String?, displayName: String,
                  capabilities: WebDAVCapabilities, urlSession: URLSession,
                  delegate: WebDAVSessionDelegate) {
         self.baseURL = baseURL
         self.baseURLString = baseURLString
         self.basePath = Self.normalizePath(baseURL.path)
+        self.link = link
         self.auth = auth
         self.pinnedCertSHA256 = pinnedCertSHA256
         self.displayName = displayName
@@ -1073,8 +1073,8 @@ final class WebDAVSession: @unchecked Sendable {
     /// Over Wi-Fi: a small request that tells NewExplorer Companion this iPhone still shows the PC,
     /// so the PC's "Your iPhone is browsing this PC" stays steady. Not sent over the USB cable.
     func companionPing() async {
-        guard capabilities.isCompanion, !Self.isLoopbackHost(baseURL.host) else { return }
-        let req = makeRequest(url: companionAPIURL("caps"), method: "GET", timeout: 5)
+        guard capabilities.isCompanion, link != .usb else { return }
+        let req = makeRequest(url: companionAPIURL("caps"), method: "GET", timeout: 5, withMark: false)
         _ = try? await sendData(req, refreshRoot: false)
     }
 
@@ -1107,13 +1107,6 @@ final class WebDAVSession: @unchecked Sendable {
 
     // MARK: Build 75 (NX075-05): the route requests go over
 
-    /// The link this session itself was opened on: the cable (a loopback address) or Wi-Fi.
-    var ownLink: CompanionLink { CompanionLink.of(baseURL) }
-
-    /// Set by USB Cable Mode for sessions that go through its own entrance. Other loopback addresses (a PC made up
-    /// by a test) are not a cable.
-    var throughCable = false
-
     /// Active transfers and media streams holding this session; while > 0, route switches happen only at piece boundaries.
     private var activeUseCount = 0
 
@@ -1130,17 +1123,11 @@ final class WebDAVSession: @unchecked Sendable {
         sessionLock.withLock { activeUseCount == 0 && !isDisconnected }
     }
 
-    /// Requests go through the cable's entrance now.
-    var activeThroughCable: Bool { sessionLock.withLock { (detour ?? self).throughCable } }
-
-    /// The link requests go over now.
-    var activeLink: CompanionLink { sessionLock.withLock { (detour ?? self).ownLink } }
+    /// The way requests go over now.
+    var activeLink: CompanionLink { sessionLock.withLock { (detour ?? self).link } }
 
     /// Build 83 (NX083-01): the next piece goes to a Companion over Wi-Fi, so its size fits the Wi-Fi.
-    private var piecesFitWiFi: Bool { capabilities.isCompanion && (activeLink == .wifi || piecesFitLoopbackForTests) }
-
-    /// The address requests go to now; the connection indicator shows its route.
-    var activeHost: String? { sessionLock.withLock { (detour ?? self).baseURL.host } }
+    private var piecesFitWiFi: Bool { capabilities.isCompanion && activeLink != .usb }
 
     /// Sends requests over `other` from now on. The router checks first that `other` is the same PC, the
     /// same run of NewExplorer Companion and the same shared folder. A session on this session's own
@@ -1198,14 +1185,16 @@ final class WebDAVSession: @unchecked Sendable {
 
     func publishTransferStatus(_ query: [URLQueryItem]) async {
         guard supportsTransferStatus else { return }
-        let req = makeRequest(url: companionAPIURL("transfer/status", queryItems: query), method: "POST", timeout: 2)
+        let req = makeRequest(url: companionAPIURL("transfer/status", queryItems: query), method: "POST", timeout: 2, withMark: false)
         _ = try? await sendData(req, refreshRoot: false)
     }
 
-    private func makeRequest(url: URL, method: String, timeout: TimeInterval = 30, rootStamp: String? = nil) -> URLRequest {
+    /// `withMark` is false only for the two small calls that touch no file ("still here" and the window's progress): with the
+    /// mark from before a restart the PC would refuse each of them.
+    private func makeRequest(url: URL, method: String, timeout: TimeInterval = 30, rootStamp: String? = nil, withMark: Bool = true) -> URLRequest {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.httpMethod = method
-        if let root = rootStamp ?? activeRootStamp { req.setValue(root, forHTTPHeaderField: "X-NX-Root") }
+        if withMark, let root = rootStamp ?? activeRootStamp { req.setValue(root, forHTTPHeaderField: "X-NX-Root") }
         if capabilities.isCompanion, !NXDiagnostics.operation.isEmpty {
             req.setValue(NXDiagnostics.operation, forHTTPHeaderField: "X-NX-Operation")
         }
@@ -1255,12 +1244,15 @@ final class WebDAVSession: @unchecked Sendable {
             let targetAuth = via?.auth ?? auth
             let targetPin = via?.pinnedCertSHA256 ?? pinnedCertSHA256
             let targetTitle = displayName
+            // The way of the session that asks, not a new guess.
+            let targetLink = (via ?? self).link
             let expectedCaps = capabilities
             nextRootRefreshID &+= 1
             let refreshID = nextRootRefreshID
             let task = Task<String?, Never> { [weak self] in
                 guard let probe = try? await WebDAVSession.connect(
                     url: targetURL,
+                    link: targetLink,
                     auth: targetAuth,
                     pinnedCertSHA256: targetPin,
                     displayName: targetTitle
@@ -1326,7 +1318,7 @@ final class WebDAVSession: @unchecked Sendable {
 
     /// No request goes into a cable that has no live connection (Rule 3 of Build 83 review repair 1).
     private func ensureActiveCableIsAlive() throws {
-        if activeThroughCable, CompanionTransportRouter.source?.cableIsOut(for: capabilities.peerID) == true {
+        if activeLink == .usb, CompanionTransportRouter.source?.cableIsOut(for: capabilities.peerID) == true {
             throw URLError(.networkConnectionLost)
         }
     }
@@ -1744,7 +1736,7 @@ final class WebDAVSession: @unchecked Sendable {
 
     // MARK: Connect & Capability Detection
 
-    static func connect(url rawURL: String, auth: WebDAVAuth,
+    static func connect(url rawURL: String, link: CompanionLink, auth: WebDAVAuth,
                         pinnedCertSHA256: String? = nil,
                         displayName: String? = nil) async throws -> WebDAVSession {
         let (canonicalURL, canonicalString) = try canonicalBaseURL(rawURL)
@@ -1794,7 +1786,7 @@ final class WebDAVSession: @unchecked Sendable {
             urlSession.invalidateAndCancel()
             secure.scheme = "https"
             guard let secureURL = secure.url else { throw ExplorerError("Enter a valid WebDAV URL.") }
-            return try await connect(url: secureURL.absoluteString, auth: auth,
+            return try await connect(url: secureURL.absoluteString, link: link, auth: auth,
                                      pinnedCertSHA256: pinnedCertSHA256, displayName: displayName)
         }
 
@@ -1903,6 +1895,7 @@ final class WebDAVSession: @unchecked Sendable {
         return WebDAVSession(
             baseURL: canonicalURL,
             baseURLString: canonicalString,
+            link: link,
             auth: auth,
             pinnedCertSHA256: pinnedCertSHA256,
             displayName: resolvedTitle,
@@ -3869,7 +3862,7 @@ final class WebDAVSession: @unchecked Sendable {
     /// Build 83 (NX083-01): the size of this copy's pieces, up to the plan's.
     private func pieceSizes(_ plan: NXTransferPlan, direction: String) -> NXPieceSizes {
         NXPieceSizes(top: plan.chunk, connections: plan.workers, fixed: false,
-                     key: NXPieceMemory.key(peer: capabilities.peerID, direction: direction))
+                     key: NXPieceMemory.key(peer: capabilities.peerID, link: activeLink, direction: direction))
     }
 
     /// Build 83 (NX083-01): the size of the next piece. NX083-03: the log gets it for the first piece and after a change.
@@ -4561,6 +4554,7 @@ struct WebDAVConnectionSheet: View {
             do {
                 let session = try await WebDAVSession.connect(
                     url: currentURL,
+                    link: .wifi,
                     auth: connectAuth,
                     pinnedCertSHA256: pin,
                     displayName: customName.isEmpty ? nil : customName

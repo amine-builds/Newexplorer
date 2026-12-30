@@ -8,7 +8,7 @@ Run checks from the repository root. Include the exact base and candidate, comma
 
 | Change | Minimum relevant checks |
 | --- | --- |
-| Every candidate | `git diff --check` against the approved base, inspect staged and untracked files, then `python3 Scripts/check_version.py`. Confirm only intended files changed. |
+| Every candidate | `git diff --check` against the approved base, inspect staged and untracked files, then `python3 Scripts/check_version.py` and `python3 Scripts/check_link.py`. Confirm only intended files changed. |
 | Documentation or site | Resolve edited links, anchors, assets and release URLs. Compare product claims with source and release metadata. Run `node --check docs/site.js` when touching the site. |
 | Transfers or Companion | Run the batch checks and locked Rust tests below. Exercise cancel, conflict, interrupted reply, partial data and recovery on both sides. Check the release build without test-only code. |
 | Testing, tuning or timing records | Also run the timing and dashboard checks below. Inspect the effective settings in an exported run from each initiator. |

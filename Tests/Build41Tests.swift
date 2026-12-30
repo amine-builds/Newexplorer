@@ -15,7 +15,7 @@ private actor PeakCounter {
     func leave() { now -= 1 }
 }
 
-final class Build41Tests: XCTestCase {
+final class Build41Tests: MadeUpCableTestCase {
     // MARK: - Fixtures
 
     /// The smallest file NewExplorer Companion accepts as an update: an x86-64 PE header and the version marker.
@@ -487,7 +487,7 @@ final class Build41Tests: XCTestCase {
         }
     }
 
-    @MainActor func testLiveCompanionTakesOnlyNewerWindowsProgramsAndHasNoThumbnailsOffWindows() async throws {
+    @MainActor func testLiveCompanionTakesNoProgramWithoutTheCableAndHasNoThumbnailsOffWindows() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let port = env["NX_WEBDAV_PORT"].flatMap(Int.init),
               let token = env["NX_WEBDAV_TOKEN"], !token.isEmpty else {
@@ -496,7 +496,7 @@ final class Build41Tests: XCTestCase {
         let savedMode = WebDAVSettings.shared.mode
         defer { WebDAVSettings.shared.mode = savedMode }
         WebDAVSettings.shared.mode = .auto
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port)", auth: .token(token))
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port)", link: .usb, auth: .token(token))
         defer { session.disconnect() }
 
         // The CI Companion (macOS) can be updated, into a test file; Windows thumbnails exist only on Windows.
@@ -505,28 +505,21 @@ final class Build41Tests: XCTestCase {
         let thumbnail = try await session.thumbnail(atPath: "/", pixels: 96)
         XCTAssertNil(thumbnail)
 
-        // An older version is refused.
-        do {
-            _ = try await session.installCompanionUpdate(Self.fakeCompanionExe(version: "0.0.1"), version: "0.0.1")
-            XCTFail("An older Companion must be refused")
-        } catch {
-            XCTAssertTrue(error is NameTakenOnServer, "Expected the Companion's conflict response")
-            XCTAssertTrue(error.localizedDescription.contains("Choose a higher version or a different build of this version."), error.localizedDescription)
+        // Build 84: a new Companion comes only over the cable, through the Companion's own cable part. This connection starts on
+        // the same computer without it, so the PC takes none, not even a newer one. What it takes over the cable stands in the
+        // Companion's own tests.
+        let target = env["NX_COMPANION_UPDATE_TARGET"].map { URL(fileURLWithPath: $0) }
+        let before = target.flatMap { try? Data(contentsOf: $0) }
+        for (exe, version) in [(Self.fakeCompanionExe(version: "0.0.1"), "0.0.1"), (Data("not a program".utf8), "9.9.98"),
+                               (Self.fakeCompanionExe(version: "9.9.99"), "9.9.99")] {
+            do {
+                _ = try await session.installCompanionUpdate(exe, version: version)
+                XCTFail("A Companion that didn't come over the cable must be refused")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("USB cable"), error.localizedDescription)
+            }
         }
-        // A file that isn't a Windows program is refused.
-        do {
-            _ = try await session.installCompanionUpdate(Data("not a program".utf8), version: "9.9.98")
-            XCTFail("A file that isn't a Windows program must be refused")
-        } catch {
-            XCTAssertFalse(error.localizedDescription.isEmpty)
-        }
-        // A newer Windows program with its version inside is taken; the test target doesn't restart anything.
-        let exe = Self.fakeCompanionExe(version: "9.9.99")
-        let restarting = try await session.installCompanionUpdate(exe, version: "9.9.99")
-        XCTAssertFalse(restarting)
-        if let target = env["NX_COMPANION_UPDATE_TARGET"], FileManager.default.isReadableFile(atPath: target) {
-            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: target)), exe)
-        }
+        XCTAssertEqual(target.flatMap { try? Data(contentsOf: $0) }, before)
     }
 }
 

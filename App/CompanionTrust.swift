@@ -543,7 +543,7 @@ enum PCRefinder {
                 return resolved
             },
             connect: { url, auth, pin, title in
-                guard let session = try? await WebDAVSession.connect(url: url, auth: auth, pinnedCertSHA256: pin, displayName: title) else {
+                guard let session = try? await WebDAVSession.connect(url: url, link: .wifi, auth: auth, pinnedCertSHA256: pin, displayName: title) else {
                     return nil
                 }
                 return (session, session.baseURLString)

@@ -16,10 +16,12 @@ final class Build75RouteTests: XCTestCase {
                             trustedWithToken: link == .wifi ? trusted : false)
     }
 
-    func testLinkFollowsTheAddress() {
-        XCTAssertEqual(CompanionLink.of(URL(string: "http://127.0.0.1:52001")!), .usb)
-        XCTAssertEqual(CompanionLink.of(URL(string: "https://192.168.1.20:8443")!), .wifi)
-        XCTAssertEqual(ConnectionIndicator.route(companionHost: "127.0.0.1"), .usb)
+    /// Build 84: the way is what the session was opened with, and each one has its number in the record.
+    func testEachWayHasItsIconAndItsNumber() {
+        XCTAssertEqual(ConnectionIndicator.route(companionLink: .usb), .usb)
+        XCTAssertEqual(ConnectionIndicator.route(companionLink: .wifi), .companionWiFi)
+        XCTAssertEqual([CompanionLink.usb, .wifi, .away].map(\.recordNumber), [1, 2, 3])
+        XCTAssertEqual([CompanionLink.usb, .wifi].map(\.rawValue), ["usb", "wifi"], "the words in saved data stay")
     }
 
     func testOnlyTheSamePCRunAndFolderMayCarryOn() {
@@ -293,7 +295,7 @@ final class Build75RouteTests: XCTestCase {
             func cableIsOut() -> Bool { cableOut }
             func session(_ link: CompanionLink, peerID: String) async -> WebDAVSession? {
                 guard link == .wifi else { return nil }
-                return try? await WebDAVSession.connect(url: liveURL, auth: .none)
+                return try? await WebDAVSession.connect(url: liveURL, link: .wifi, auth: .token("KEY"), pinnedCertSHA256: peerID)
             }
             func trustedOverWiFi(_ session: WebDAVSession) async -> Bool { true }
         }
@@ -308,13 +310,13 @@ final class Build75RouteTests: XCTestCase {
         defer { cablePC.stop() }
         let cableURL = "http://127.0.0.1:\(cablePort)"
 
-        // Connect own session to livePC, then detour it onto a distinct cable session on cablePC.
-        let session = try await WebDAVSession.connect(url: liveURL, auth: .none)
+        // Connect own session to livePC over Wi-Fi (with a key and the PC's certificate, as a saved PC has them), then detour
+        // it onto a distinct cable session on cablePC.
+        let session = try await WebDAVSession.connect(url: liveURL, link: .wifi, auth: .token("KEY"), pinnedCertSHA256: livePC.peerID)
         defer { session.disconnect() }
-        let cableDetour = try await WebDAVSession.connect(url: cableURL, auth: .none)
-        cableDetour.throughCable = true
+        let cableDetour = try await WebDAVSession.connect(url: cableURL, link: .usb, auth: .none)
         session.adoptRoute(cableDetour)
-        XCTAssertTrue(session.activeThroughCable, "detour must point at the cable session")
+        XCTAssertEqual(session.activeLink, .usb, "detour must point at the cable session")
         XCTAssertEqual(session.activeRootStamp, "STAMP-1")
 
         // Pull the cable (cablePC hangs all traffic) and restart the PC on livePC with STAMP-2.
@@ -332,7 +334,7 @@ final class Build75RouteTests: XCTestCase {
         XCTAssertEqual(names, ["existing.bin"])
         XCTAssertLessThan(elapsed, 5.0, "dead cable recovery must finish in under 5 s")
         XCTAssertEqual(session.activeRootStamp, "STAMP-2")
-        XCTAssertFalse(session.activeThroughCable)
+        XCTAssertEqual(session.activeLink, .wifi)
         XCTAssertEqual(cablePC.requestsWhileHung(), 0, "no request may enter a dead cable")
 
         // 2. Same restart in the middle of an upload stops and leaves the PC's file intact. Before that: this PC takes a whole
@@ -461,7 +463,6 @@ final class Build75RouteTests: XCTestCase {
                     peerID: peer,
                     isBusy: { self.isBusy() },
                     activeLink: { self.currentLink() },
-                    activeThroughCable: { self.currentLink() == .usb },
                     makeTarget: {
                         let (curLink, curStamp) = self.lock.withLock { (self.link, self.stamp) }
                         let f = CompanionRouteFacts(link: curLink, supportsResumableSwitch: true,

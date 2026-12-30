@@ -120,17 +120,17 @@ enum ConnectionIndicator {
         case .sftp: return .sftp
         case let .webdav(session, _):
             guard session.capabilities.isCompanion else { return nil }
-            let current = route(companionHost: session.activeHost)
+            let current = route(companionLink: session.activeLink)
             if current == .usb && !usbConnected {
-                return session.ownLink == .wifi ? .companionWiFi : nil
+                return session.link == .wifi ? .companionWiFi : nil
             }
             return current
         default: return nil
         }
     }
 
-    static func route(companionHost host: String?) -> ConnectionRoute {
-        WebDAVSession.isLoopbackHost(host) ? .usb : .companionWiFi
+    static func route(companionLink link: CompanionLink) -> ConnectionRoute {
+        link == .usb ? .usb : .companionWiFi
     }
 
     /// Build 76 (NX076-08): the device a pane's route reaches, for the details. Only reads what is already open.

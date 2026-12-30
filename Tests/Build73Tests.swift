@@ -519,7 +519,7 @@ private final class Seen {
     var report: TransferCenter.Report?
 }
 
-final class Build73Tests: XCTestCase {
+final class Build73Tests: MadeUpCableTestCase {
     // Both sides of the 2 MiB line: staged PUT then MOVE below it, chunked init then commit from it.
     private static let sizes = [1_024, 2_097_151, 2_097_152, 8_388_608]
     private static let route = 2_097_152
@@ -549,7 +549,7 @@ final class Build73Tests: XCTestCase {
     private func makeRig(_ mode: ReplaceCompanion.Mode = .current) async throws -> Rig {
         let server = try ReplaceCompanion(mode)
         try server.start()
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(server.port)", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(server.port)", link: .usb, auth: .none)
         return Rig(server: server, session: session, local: try Files.workspace())
     }
 

@@ -135,7 +135,7 @@ private final class FreezingCompanion: @unchecked Sendable {
     }
 }
 
-final class Build58Tests: XCTestCase {
+final class Build58Tests: MadeUpCableTestCase {
 
     // MARK: Trust this PC
 
@@ -300,7 +300,7 @@ final class Build58Tests: XCTestCase {
 
         func connectMoved(_ url: String, _ auth: WebDAVAuth, _ pin: String, _ title: String) async -> (session: WebDAVSession, baseURL: String)? {
             guard url == newURL, pin == fp else { return nil }
-            guard let session = try? await WebDAVSession.connect(url: "http://127.0.0.1:\(port)", auth: .none, displayName: title) else { return nil }
+            guard let session = try? await WebDAVSession.connect(url: "http://127.0.0.1:\(port)", link: .wifi, auth: .none, displayName: title) else { return nil }
             return (session, newURL)
         }
 
@@ -381,7 +381,7 @@ final class Build58Tests: XCTestCase {
         let server = try FreezingCompanion(body: Data(), freezeStart: -1)
         try server.start()
         defer { server.stop() }
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(server.port)", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(server.port)", link: .usb, auth: .none)
         defer { session.disconnect() }
         let origin = Location.webdav(session, "/work")
         let folder = Entry(id: "a", name: "Folder A", isFolder: true, bytes: nil, date: nil)
@@ -399,7 +399,7 @@ final class Build58Tests: XCTestCase {
         let server = try FreezingCompanion(body: Data(), freezeStart: -1)
         try server.start()
         defer { server.stop() }
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(server.port)", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(server.port)", link: .usb, auth: .none)
         defer { session.disconnect() }
         let origin = Location.webdav(session, "/work")
         let partial = Entry(id: "p", name: "Partial", isFolder: true, bytes: nil, date: nil)
@@ -430,7 +430,7 @@ final class Build58Tests: XCTestCase {
         try server.start()
         defer { server.stop() }
 
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(server.port)", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(server.port)", link: .usb, auth: .none)
         defer { session.disconnect() }
         XCTAssertTrue(session.capabilities.isCompanion)
         XCTAssertTrue(session.capabilities.supportsRangeDownload)
@@ -457,9 +457,8 @@ final class Build58Tests: XCTestCase {
         try server.start()
         defer { server.stop() }
 
-        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(server.port)", auth: .none)
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(server.port)", link: .wifi, auth: .none)
         defer { session.disconnect() }
-        session.piecesFitLoopbackForTests = true
 
         let out = FileManager.default.temporaryDirectory.appendingPathComponent("frozen-\(UUID().uuidString).bin")
         defer { try? FileManager.default.removeItem(at: out) }

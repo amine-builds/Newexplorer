@@ -55,7 +55,7 @@ final class CompanionHTTPSTests: XCTestCase {
 
         var challenge: WebDAVCertificateChallenge?
         do {
-            _ = try await WebDAVSession.connect(url: url, auth: .token(token))
+            _ = try await WebDAVSession.connect(url: url, link: .wifi, auth: .token(token))
             XCTFail("A self-signed Companion certificate must be confirmed first")
         } catch let cert as WebDAVCertificateChallenge {
             challenge = cert
@@ -64,13 +64,13 @@ final class CompanionHTTPSTests: XCTestCase {
         XCTAssertEqual(fingerprint.count, 95, "32 bytes as upper-case hex pairs joined by colons")
         XCTAssertFalse(challenge?.isMismatch ?? true)
 
-        let session = try await WebDAVSession.connect(url: url, auth: .token(token), pinnedCertSHA256: fingerprint)
+        let session = try await WebDAVSession.connect(url: url, link: .wifi, auth: .token(token), pinnedCertSHA256: fingerprint)
         defer { session.disconnect() }
         XCTAssertTrue(session.capabilities.isCompanion)
         XCTAssertTrue(session.baseURLString.lowercased().hasPrefix("https://"))
 
         do {
-            _ = try await WebDAVSession.connect(url: url, auth: .token(token),
+            _ = try await WebDAVSession.connect(url: url, link: .wifi, auth: .token(token),
                                                 pinnedCertSHA256: String(repeating: "00:", count: 31) + "00")
             XCTFail("A different pinned fingerprint must be refused")
         } catch let cert as WebDAVCertificateChallenge {
