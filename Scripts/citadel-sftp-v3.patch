@@ -1,3 +1,68 @@
+diff --git a/Sources/Citadel/SFTP/Client/SFTPClient.swift b/Sources/Citadel/SFTP/Client/SFTPClient.swift
+index b029a30..123645b 100644
+--- a/Sources/Citadel/SFTP/Client/SFTPClient.swift
++++ b/Sources/Citadel/SFTP/Client/SFTPClient.swift
+@@ -225,6 +225,22 @@ public final class SFTPClient: Sendable {
+         return attributes.attributes
+     }
+     
++    /// Get the attributes of a name itself. A link is told as a link, not as what it leads to, also when it leads nowhere.
++    public func getLinkAttributes(
++        at filePath: String
++    ) async throws -> SFTPFileAttributes {
++        let response = try await sendRequest(.lstat(.init(
++            requestId: allocateRequestId(),
++            path: filePath
++        )))
++        
++        guard case .attributes(let attributes) = response else {
++            throw SFTPError.invalidResponse
++        }
++        
++        return attributes.attributes
++    }
++    
+     /// Open a file at the specified path on the SFTP server.
+     ///
+     /// - Parameters:
+diff --git a/Sources/Citadel/SFTP/SFTPMessage.swift b/Sources/Citadel/SFTP/SFTPMessage.swift
+index 97c80f8..a637724 100644
+--- a/Sources/Citadel/SFTP/SFTPMessage.swift
++++ b/Sources/Citadel/SFTP/SFTPMessage.swift
+@@ -28,6 +28,7 @@ enum SFTPRequest: CustomDebugStringConvertible, Sendable {
+     case write(SFTPMessage.WriteFile)
+     case mkdir(SFTPMessage.MkDir)
+     case stat(SFTPMessage.Stat)
++    case lstat(SFTPMessage.LStat)
+     case fstat(SFTPMessage.FileStat)
+     case readdir(SFTPMessage.ReadDir)
+     case opendir(SFTPMessage.OpenDir)
+@@ -55,6 +56,8 @@ enum SFTPRequest: CustomDebugStringConvertible, Sendable {
+                 return message.requestId
+             case .stat(let message):
+                 return message.requestId
++            case .lstat(let message):
++                return message.requestId
+             case .fstat(let message):
+                 return message.requestId
+             case .readdir(let message):
+@@ -91,6 +94,8 @@ enum SFTPRequest: CustomDebugStringConvertible, Sendable {
+             return .mkdir(message)
+         case .stat(let message):
+             return .stat(message)
++        case .lstat(let message):
++            return .lstat(message)
+         case .fstat(let message):
+             return .fstat(message)
+         case .readdir(let message):
+@@ -118,6 +123,7 @@ enum SFTPRequest: CustomDebugStringConvertible, Sendable {
+         case .write(let message): return message.debugDescription
+         case .mkdir(let message): return message.debugDescription
+         case .stat(let message): return message.debugDescription
++        case .lstat(let message): return message.debugDescription
+         case .fstat(let message): return message.debugDescription
+         case .readdir(let message): return message.debugDescription
+         case .opendir(let message): return message.debugDescription
 diff --git a/Sources/Citadel/SFTP/SFTPSerializer.swift b/Sources/Citadel/SFTP/SFTPSerializer.swift
 index 9c88b01..4c3ef0a 100644
 --- a/Sources/Citadel/SFTP/SFTPSerializer.swift

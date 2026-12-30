@@ -4,9 +4,14 @@ use std::io::{Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-use smb2::{ClientConfig, Error, ErrorKind, NegotiatedParams, ReadAhead, SmbClient, Tree};
+mod one_name;
+#[cfg(test)]
+mod one_name_tests;
+
+use one_name::{Answer, Kind, Look};
+use smb2::{ClientConfig, Error, ErrorKind, ListOptions, NegotiatedParams, ReadAhead, SmbClient, Tree};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Mutex;
 
@@ -343,6 +348,8 @@ impl NxSmbClient {
 
     async fn list_dir(&self, path: &str) -> Result<String, (i32, String)> {
         let rel = normalize_smb_path(path);
+        // Build 84: the server's number of each file comes along in the same answer.
+        let options = ListOptions::new().index_numbers(true);
         let mut state = self.state.lock().await;
         self.ensure_connected_share(&mut state).await?;
         let first = {
@@ -350,7 +357,7 @@ impl NxSmbClient {
             client
                 .as_mut()
                 .unwrap()
-                .list_directory(tree.as_mut().unwrap(), &rel)
+                .list_directory_with(tree.as_mut().unwrap(), &rel, options)
                 .await
         };
         let entries = match first {
@@ -361,7 +368,7 @@ impl NxSmbClient {
                 client
                     .as_mut()
                     .unwrap()
-                    .list_directory(tree.as_mut().unwrap(), &rel)
+                    .list_directory_with(tree.as_mut().unwrap(), &rel, options)
                     .await
                     .map_err(|e| (error_to_errno(&e), e.to_string()))?
             }
@@ -378,21 +385,20 @@ impl NxSmbClient {
                 json.push(',');
             }
             first_item = false;
-            let mtime = entry
-                .modified
-                .to_system_time()
-                .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
-                .map(|d| format!("{:.3}", d.as_secs_f64()))
+            let mtime = one_name::seconds(entry.modified).unwrap_or_else(|| "null".to_string());
+            let number = one_name::real_number(entry.index_number)
+                .map(|n| n.to_string())
                 .unwrap_or_else(|| "null".to_string());
             let size = entry.size.min(i64::MAX as u64) as i64;
             use std::fmt::Write as _;
             let _ = write!(
                 json,
-                "{{\"name\":{},\"is_dir\":{},\"size\":{},\"mtime\":{}}}",
+                "{{\"name\":{},\"is_dir\":{},\"size\":{},\"mtime\":{},\"number\":{}}}",
                 json_escape(&entry.name),
                 if entry.is_directory { "true" } else { "false" },
                 size,
-                mtime
+                mtime,
+                number
             );
         }
         json.push(']');
@@ -541,6 +547,73 @@ impl NxSmbClient {
                     .map_err(|e| (error_to_errno(&e), e.to_string()))
             }
             Err(err) => Err((error_to_errno(&err), err.to_string())),
+        }
+    }
+
+    /// Build 84: a look at one name. It may be asked again, because it changes nothing.
+    async fn look(&self, path: &str) -> Result<Option<Look>, (i32, String)> {
+        let rel = normalize_smb_path(path);
+        let mut state = self.state.lock().await;
+        self.ensure_connected_share(&mut state).await?;
+        let first = Self::look_once(&mut state, &rel).await;
+        let answer = match first {
+            Err(err) if is_connection_error(&err) => {
+                self.force_reconnect_share(&mut state).await?;
+                Self::look_once(&mut state, &rel).await
+            }
+            other => other,
+        };
+        answer.map_err(|e| (error_to_errno(&e), e.to_string()))
+    }
+
+    async fn look_once(state: &mut SessionState, rel: &str) -> Result<Option<Look>, Error> {
+        let SessionState { client, tree, .. } = state;
+        let (conn, tree, path, _) =
+            one_name::place(client.as_mut().unwrap(), tree.as_ref().unwrap(), rel).await?;
+        one_name::look(&conn, &tree, &path).await
+    }
+
+    /// Build 84: sent once, also when the connection breaks. Before anything has gone out it may connect again.
+    async fn rename_once(&self, source: &str, destination: &str) -> (Answer, String) {
+        let (from, to) = (normalize_smb_path(source), normalize_smb_path(destination));
+        if from.is_empty() || to.is_empty() {
+            return (Answer::Refused, "Cannot rename the share root.".to_string());
+        }
+        let mut state = self.state.lock().await;
+        if let Err((_, message)) = self.ensure_connected_share(&mut state).await {
+            return (Answer::Unclear, message);
+        }
+        let SessionState { client, tree, .. } = &mut *state;
+        let (client, tree) = (client.as_mut().unwrap(), tree.as_ref().unwrap());
+        let (mut conn, on, from, folder) = match one_name::place(client, tree, &from).await {
+            Ok(place) => place,
+            Err(err) => return (Answer::Unclear, err.to_string()),
+        };
+        let (_, _, to, other) = match one_name::place(client, tree, &to).await {
+            Ok(place) => place,
+            Err(err) => return (Answer::Unclear, err.to_string()),
+        };
+        if folder != other {
+            return (Answer::Refused, "Both names have to be on the same share.".to_string());
+        }
+        one_name::rename(&mut conn, &on, &from, &to).await
+    }
+
+    /// Build 84: exactly one file, through its open handle. Sent once.
+    async fn delete_file_like(&self, path: &str, seen: &Look) -> (Answer, String) {
+        let rel = normalize_smb_path(path);
+        if rel.is_empty() {
+            return (Answer::Refused, "Cannot remove share root.".to_string());
+        }
+        let mut state = self.state.lock().await;
+        // Nothing has been asked of the server yet, so nothing can have happened.
+        if let Err((_, message)) = self.ensure_connected_share(&mut state).await {
+            return (Answer::Refused, message);
+        }
+        let SessionState { client, tree, .. } = &mut *state;
+        match one_name::place(client.as_mut().unwrap(), tree.as_ref().unwrap(), &rel).await {
+            Ok((conn, tree, path, _)) => one_name::delete(&conn, &tree, &path, seen).await,
+            Err(err) => (Answer::Refused, err.to_string()),
         }
     }
 
@@ -850,6 +923,17 @@ where
     }
 }
 
+/// Build 84: the answer itself goes back, and the words to a no or to a missing answer.
+fn run_answer<F>(err_buf: *mut c_char, err_len: usize, f: F) -> i32
+where
+    F: FnOnce() -> (Answer, String),
+{
+    let (answer, message) = catch_unwind(AssertUnwindSafe(f))
+        .unwrap_or_else(|_| (Answer::Unclear, "Internal Rust SMB engine error.".to_string()));
+    write_error(err_buf, err_len, &message);
+    answer as i32
+}
+
 #[no_mangle]
 pub extern "C" fn nx_smb_version() -> *const c_char {
     ENGINE_VERSION.as_ptr() as *const c_char
@@ -1122,6 +1206,79 @@ pub extern "C" fn nx_smb_remove_item(
     })
 }
 
+/// Build 84: a look at one name. `out_json` is `null` when nothing has it, else
+/// {"kind":"file"|"folder"|"link","size":int64,"mtime":double|null,"number":uint64|null}.
+#[no_mangle]
+pub extern "C" fn nx_smb_look(
+    client: *mut NxSmbClient,
+    path: *const c_char,
+    out_json: *mut *mut c_char,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    run_ffi(err_buf, err_len, || {
+        if client.is_null() || out_json.is_null() {
+            return Err((libc::EINVAL, "Invalid arguments to look.".to_string()));
+        }
+        unsafe { *out_json = std::ptr::null_mut() };
+        let path_str = unsafe { read_cstr(path) }
+            .ok_or_else(|| (libc::EINVAL, "Missing path.".to_string()))?;
+        let handle = unsafe { &*client };
+        let look = runtime().block_on(handle.look(path_str))?;
+        let json = look.map_or_else(|| "null".to_string(), |l| l.json());
+        let cstr = CString::new(json).map_err(|_| (libc::EIO, "Invalid look.".to_string()))?;
+        unsafe { *out_json = cstr.into_raw() };
+        Ok(())
+    })
+}
+
+/// Build 84: a rename that is sent once. 0 done, 2 refused, 4 no answer.
+#[no_mangle]
+pub extern "C" fn nx_smb_rename_once(
+    client: *mut NxSmbClient,
+    source: *const c_char,
+    destination: *const c_char,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    run_answer(err_buf, err_len, || {
+        let (src, dst) = unsafe { (read_cstr(source), read_cstr(destination)) };
+        let (false, Some(src), Some(dst)) = (client.is_null(), src, dst) else {
+            return (Answer::Refused, "Invalid arguments to rename.".to_string());
+        };
+        let handle = unsafe { &*client };
+        runtime().block_on(handle.rename_once(src, dst))
+    })
+}
+
+/// Build 84: deletes one file, and only the one that the look has told (`number` 0: it told none).
+/// 0 deleted, 1 changed, 2 refused, 3 gone, 4 not clear.
+#[no_mangle]
+pub extern "C" fn nx_smb_delete_file_like(
+    client: *mut NxSmbClient,
+    path: *const c_char,
+    size: i64,
+    mtime: f64,
+    number: u64,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    run_answer(err_buf, err_len, || {
+        let path_str = unsafe { read_cstr(path) };
+        let (false, Some(path_str), Ok(size)) = (client.is_null(), path_str, u64::try_from(size)) else {
+            return (Answer::Refused, "Invalid arguments to delete.".to_string());
+        };
+        let seen = Look {
+            kind: Kind::File,
+            size,
+            modified: Some(mtime).filter(|m| m.is_finite()),
+            number: one_name::real_number(Some(number)),
+        };
+        let handle = unsafe { &*client };
+        runtime().block_on(handle.delete_file_like(path_str, &seen))
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn nx_smb_download_file(
     client: *mut NxSmbClient,
@@ -1275,5 +1432,17 @@ mod tests {
         nx_smb_client_free(good);
         nx_smb_client_free(std::ptr::null_mut());
         nx_smb_free_string(std::ptr::null_mut());
+    }
+
+    #[test]
+    fn the_new_exports_refuse_what_they_cannot_use() {
+        let mut err = vec![0 as c_char; 128];
+        let path = CString::new("a").unwrap();
+        let null = std::ptr::null_mut();
+        let mut json = std::ptr::null_mut();
+        assert_eq!(nx_smb_look(null, path.as_ptr(), &mut json, err.as_mut_ptr(), err.len()), libc::EINVAL);
+        assert!(json.is_null());
+        assert_eq!(nx_smb_rename_once(null, path.as_ptr(), path.as_ptr(), err.as_mut_ptr(), err.len()), Answer::Refused as i32);
+        assert_eq!(nx_smb_delete_file_like(null, path.as_ptr(), 1, 1.0, 1, err.as_mut_ptr(), err.len()), Answer::Refused as i32);
     }
 }

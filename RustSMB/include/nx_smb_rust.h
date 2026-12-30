@@ -48,7 +48,8 @@ int32_t nx_smb_list_shares(NxSmbClient *client,
                            size_t err_len);
 
 /// Lists a directory inside the connected share. On success, *out_json holds a JSON array of
-/// objects {"name":..., "is_dir":bool, "size":int64, "mtime":double|null}.
+/// objects {"name":..., "is_dir":bool, "size":int64, "mtime":double|null, "number":uint64|null}.
+/// Build 84: "number" is the server's own number of the file.
 int32_t nx_smb_list_dir(NxSmbClient *client,
                         const char *path,
                         char **out_json,
@@ -95,6 +96,46 @@ int32_t nx_smb_remove_item(NxSmbClient *client,
                            const char *path,
                            char *err_buf,
                            size_t err_len);
+
+/// Build 84: a look at one name itself, not at what a link leads to. On success *out_json holds "null" when nothing
+/// has the name, else {"kind":"file"|"folder"|"link", "size":int64, "mtime":double|null, "number":uint64|null}, with
+/// the date in the same digits as in the list. Free it with nx_smb_free_string().
+int32_t nx_smb_look(NxSmbClient *client,
+                    const char *path,
+                    char **out_json,
+                    char *err_buf,
+                    size_t err_len);
+
+/// Build 84: what the server says to nx_smb_rename_once and nx_smb_delete_file_like.
+enum {
+    NX_SMB_DONE = 0,
+    /// Another file, or changed since the look. Nothing has happened.
+    NX_SMB_CHANGED = 1,
+    /// A clear no. Nothing has happened.
+    NX_SMB_REFUSED = 2,
+    /// Nothing has this name.
+    NX_SMB_GONE = 3,
+    /// No answer, or none that is clear: the server may have done it, or may still do it.
+    NX_SMB_NOT_CLEAR = 4
+};
+
+/// Build 84: renames without overwriting anything. Sent once, also when the connection breaks.
+/// Returns NX_SMB_DONE, NX_SMB_REFUSED or NX_SMB_NOT_CLEAR.
+int32_t nx_smb_rename_once(NxSmbClient *client,
+                           const char *source,
+                           const char *destination,
+                           char *err_buf,
+                           size_t err_len);
+
+/// Build 84: deletes one file through its open handle, and only the one with this size, date and number (0: the server
+/// has told none). Never a folder or a link. Sent once. Returns one of the five answers.
+int32_t nx_smb_delete_file_like(NxSmbClient *client,
+                                const char *path,
+                                int64_t size,
+                                double mtime,
+                                uint64_t number,
+                                char *err_buf,
+                                size_t err_len);
 
 /// Streams a remote file to local_path using pipelined reads.
 /// When max_read_size > 0, caps each SMB READ chunk to min(max_read_size, negotiated).
