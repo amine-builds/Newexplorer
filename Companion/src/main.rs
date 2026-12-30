@@ -47,6 +47,7 @@ mod usb_bridge;
 mod usbmux;
 mod window_delete;
 mod windows_tray;
+mod wrong;
 #[cfg(windows)]
 mod discovery;
 #[cfg(windows)]

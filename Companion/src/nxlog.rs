@@ -319,6 +319,14 @@ fn clean_line(line: &str) -> Option<String> {
     Some(Value::Object(out).to_string())
 }
 
+/// `Newexplorer+123456`: the name of a program or library, a plus and a number.
+fn frame(t: &str) -> bool {
+    t.rsplit_once('+').is_some_and(|(name, offset)| {
+        (1..=48).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'+'))
+            && (1..=20).contains(&offset.len()) && offset.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
 fn word(t: &str) -> bool {
     t.len() <= 32 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
@@ -351,6 +359,8 @@ pub fn clean_phone_line(line: &str) -> Option<String> {
             k => token(k, 32) && match value {
                 Value::Null | Value::Bool(_) | Value::Number(_) => true,
                 Value::String(t) => (WORD_FIELDS.contains(&k) || k == "peer_build") && word(t),
+                // Build 85: the places of a crash as iOS gives them, a program's name and an offset.
+                Value::Array(a) if key == "frames" => a.len() <= 12 && a.iter().all(|f| f.as_str().is_some_and(frame)),
                 Value::Array(a) if key == "samples" => a.len() <= 64 && a.iter().all(|row| row.as_array().is_some_and(|cols| cols.len() <= 10 && cols.iter().all(Value::is_number))),
                 _ => false,
             },

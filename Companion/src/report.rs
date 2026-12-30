@@ -255,14 +255,16 @@ pub fn clean_phone_summary(v: &Value) -> Option<Map<String, Value>> {
         let keep = match key.as_str() {
             "kind" => true,
             "schema" | "created_utc_ms" | "free_bytes" | "total_bytes" | "memory_bytes" | "system_uptime_s" | "records"
-            | "records_left_out" | "crash_reports" | "saved_settings" | "dropped" => value.is_u64() || value.is_i64(),
+            | "records_left_out" | "crash_reports" | "saved_settings" | "dropped" | "running_copies" => value.is_u64() || value.is_i64(),
             "battery_percent" | "utc_offset_min" => value.is_i64(),
-            "low_power" | "usb_cable" | "wifi_link" | "pc_browsing" | "advanced" | "network_expensive" | "network_constrained" => value.is_boolean(),
+            "low_power" | "usb_cable" | "wifi_link" | "pc_browsing" | "advanced" | "network_expensive" | "network_constrained" | "same_pc" => value.is_boolean(),
             "app_version" => value.as_str().is_some_and(app_text),
             "app_build" => value.as_str().is_some_and(version_text),
             "system" => value.as_str().is_some_and(system_text),
             "model" => value.as_str().is_some_and(model_text),
             "battery_state" | "thermal_state" | "network_status" => value.as_str().is_some_and(fixed_word),
+            // Build 85: why the report was sent, and with "Looks wrong" what both panes showed.
+            "sent_for" | "pane_a_place" | "pane_a_way" | "pane_a_icon" | "pane_b_place" | "pane_b_way" | "pane_b_icon" => value.as_str().is_some_and(fixed_word),
             "network_interfaces" | "routes" => value.as_array().is_some_and(|a| a.len() <= 8 && a.iter().all(|w| w.as_str().is_some_and(fixed_word))),
             "companion_versions" => value.as_array().is_some_and(|a| a.len() <= 8 && a.iter().all(|w| w.as_str().is_some_and(app_text))),
             _ => false,
@@ -420,7 +422,7 @@ fn clock(utc_ms: u64, offset_min: i32) -> String {
     format!("{h:02}:{m:02}:{s:02}.{ms:03}")
 }
 
-fn date_time(utc_ms: u64, offset_min: i32) -> String {
+pub(crate) fn date_time(utc_ms: u64, offset_min: i32) -> String {
     let (y, mo, d, h, m, s, _) = local(utc_ms, offset_min);
     format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s:02}")
 }
@@ -437,11 +439,11 @@ pub fn stem(utc_ms: u64, offset_min: i32) -> String {
     format!("NewExplorer-report-{y:04}{mo:02}{d:02}-{h:02}{m:02}{s:02}")
 }
 
-fn utc(r: &Value) -> u64 {
+pub(crate) fn utc(r: &Value) -> u64 {
     r.get("utc_ms").and_then(Value::as_u64).unwrap_or(0)
 }
 
-fn is_phone(r: &Value) -> bool {
+pub(crate) fn is_phone(r: &Value) -> bool {
     r.get("component").and_then(Value::as_str) == Some("iphone")
 }
 
@@ -449,20 +451,20 @@ fn side(r: &Value) -> &'static str {
     if is_phone(r) { "iPhone" } else { "PC" }
 }
 
-fn stage(r: &Value) -> &str {
+pub(crate) fn stage(r: &Value) -> &str {
     r.get("stage").and_then(Value::as_str).unwrap_or("")
 }
 
 /// A record's own field: under `data` on the PC, at the top level on the iPhone.
-fn field<'a>(r: &'a Value, k: &str) -> Option<&'a Value> {
+pub(crate) fn field<'a>(r: &'a Value, k: &str) -> Option<&'a Value> {
     if is_phone(r) { r.get(k) } else { r.get("data").and_then(|d| d.get(k)) }
 }
 
-fn num(r: &Value, k: &str) -> Option<f64> {
+pub(crate) fn num(r: &Value, k: &str) -> Option<f64> {
     field(r, k).and_then(Value::as_f64)
 }
 
-fn text<'a>(r: &'a Value, k: &str) -> Option<&'a str> {
+pub(crate) fn text<'a>(r: &'a Value, k: &str) -> Option<&'a str> {
     field(r, k).and_then(Value::as_str)
 }
 
@@ -531,7 +533,8 @@ fn problems(rows: &[&Value]) -> Vec<(Value, String, String)> {
         let detail = r.get("detail").or_else(|| field(r, "detail")).and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
         let lower = st.to_ascii_lowercase();
         if st == "panic" {
-            let line = num(r, "source_line").map(|n| format!("line {n}")).unwrap_or_default();
+            // Build 85: with the file; an older record has only the line.
+            let line = num(r, "src_line").or_else(|| num(r, "source_line")).map(|n| format!("{}line {n}", text(r, "src_file").map(|f| format!("{f}.rs ")).unwrap_or_default())).unwrap_or_default();
             out.push(((*r).clone(), "panic".into(), line));
         } else if text(r, "outcome") == Some("failed") {
             out.push(((*r).clone(), format!("{st} failed"), code));
@@ -599,7 +602,7 @@ fn brief_duration(secs: f64) -> String {
     }
 }
 
-fn op_id_of(r: &Value) -> Option<&str> {
+pub(crate) fn op_id_of(r: &Value) -> Option<&str> {
     r.get("operation").and_then(Value::as_str).filter(|o| !o.is_empty())
 }
 
@@ -1089,24 +1092,27 @@ struct ProblemGroup {
     first_utc: u64,
     last_utc: u64,
     side: String,
+    /// Build 85: each version for itself.
+    build: String,
     what: String,
     code: String,
 }
 
 fn grouped_problems(rows: &[&Value]) -> Vec<ProblemGroup> {
     let raw = problems(rows);
-    let mut map: std::collections::HashMap<(String, String, String), ProblemGroup> = std::collections::HashMap::new();
+    let mut map: std::collections::HashMap<(String, String, String, String), ProblemGroup> = std::collections::HashMap::new();
     for (r, what, code) in raw {
         let t = utc(&r);
         let s = side(&r).to_string();
-        let key = (s.clone(), what.clone(), code.clone());
+        let build = r.get("build").and_then(Value::as_str).unwrap_or("-").to_string();
+        let key = (s.clone(), build.clone(), what.clone(), code.clone());
         map.entry(key)
             .and_modify(|g| {
                 g.count += 1;
                 if t < g.first_utc { g.first_utc = t; }
                 if t > g.last_utc { g.last_utc = t; }
             })
-            .or_insert(ProblemGroup { count: 1, first_utc: t, last_utc: t, side: s, what, code });
+            .or_insert(ProblemGroup { count: 1, first_utc: t, last_utc: t, side: s, build, what, code });
     }
     let mut groups: Vec<ProblemGroup> = map.into_values().collect();
     groups.sort_by(|a, b| b.last_utc.cmp(&a.last_utc).then_with(|| b.count.cmp(&a.count)));
@@ -1133,7 +1139,10 @@ pub fn compose(input: &Input) -> (String, String) {
         offset_text(off),
         match input.asker { Asker::Pc => "in NewExplorer Companion on the PC", Asker::Iphone => "in NewExplorer on the iPhone" }
     ));
-    // 1b. Build 83 (section 5): first section is about one copy + Evidence line.
+    // 1a. Build 85: what went wrong comes first.
+    head.push_str(&crate::wrong::section(input, &all));
+    // 1b. Build 83 (section 5): then one copy + Evidence line.
+    head.push_str("\n## The last copy\n");
     head.push_str(&compose_first_page(input, &all));
 
     // 2. The table.
@@ -1271,14 +1280,15 @@ pub fn compose(input: &Input) -> (String, String) {
         if groups.len() > PROBLEMS { format!(", the newest {PROBLEMS} shown") } else { String::new() }
     ));
     if !groups.is_empty() {
-        head.push_str("\n| Count | First | Last | Side | What | Code or reason |\n| --- | --- | --- | --- | --- | --- |\n");
+        head.push_str("\n| Count | First | Last | Side | Version | What | Code or reason |\n| --- | --- | --- | --- | --- | --- | --- |\n");
         for g in groups.iter().take(PROBLEMS) {
             head.push_str(&format!(
-                "| {} | {} | {} | {} | {} | {} |\n",
+                "| {} | {} | {} | {} | {} | {} | {} |\n",
                 g.count,
-                clock(g.first_utc, off),
-                clock(g.last_utc, off),
+                date_time(g.first_utc, off),
+                date_time(g.last_utc, off),
                 g.side,
+                g.build,
                 cell(&g.what),
                 cell(&g.code)
             ));
@@ -1794,9 +1804,9 @@ mod tests {
         let times: Vec<u64> = records.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["utc_ms"].as_u64().unwrap()).collect();
         assert_eq!(times.len(), 6000);
         assert!(times.windows(2).all(|w| w[0] <= w[1]));
-        // The order of the sections (Build 83, section 5 rule 3): first page -> versions -> Copies -> Tests -> Older problems -> Last records -> For the model.
+        // The order of the sections (Build 85: What went wrong comes first; Build 83, section 5 rule 3): first page -> versions -> Copies -> Tests -> Older problems -> Last records -> For the model.
         let at = |t: &str| md.find(t).unwrap_or_else(|| panic!("{t}"));
-        assert!(at("# NewExplorer report") < at("**Evidence:**") && at("**Evidence:**") < at("| App version |")
+        assert!(at("# NewExplorer report") < at("## What went wrong") && at("## What went wrong") < at("**Evidence:**") && at("**Evidence:**") < at("| App version |")
             && at("| App version |") < at("## Copies") && at("## Copies") < at("## Tests")
             && at("## Tests") < at("## Older problems") && at("## Older problems") < at("## Last records")
             && at("## Last records") < at("## For the model"));
@@ -1816,9 +1826,11 @@ mod tests {
         let (md, _) = compose(&Input { now_ms: 5000, offset_min: 0, asker: Asker::Pc, pc: &pc(), pc_rows: &rows, phone: None, phone_missing: Some("not connected"), records_file: Some("x-records.txt") });
         assert!(md.contains("**Evidence:** iPhone no, PC yes (iPhone: not connected)."), "{md}");
         assert!(md.contains("| 00:00:01.000 | pc | to_iphone | done | 64.0 MB | 8.0 | 8.00 | usb_wifi | 2 | 1 | 0 | default · 4 MiB × 4 | - |"), "{md}");
-        assert!(md.contains("| PC | transfer_timing failed |"));
-        assert!(md.contains("| PC | panic | line 42 |"));
-        assert!(md.contains("| PC | records lost | dropped +3 |"));
+        assert!(md.contains("| PC | 2.0.80 | transfer_timing failed |"));
+        assert!(md.contains("| PC | 2.0.80 | panic | line 42 |"));
+        assert!(md.contains("| PC | 2.0.80 | records lost | dropped +3 |"));
+        // Build 85: the day stands beside the time.
+        assert!(md.contains("| 1 | 1970-01-01 00:00:03 | 1970-01-01 00:00:03 | PC | 2.0.80 | panic |"), "{md}");
         assert!(md.contains("No search for the best setting ended"));
         assert!(md.contains("| App version | - | 2.0.80 |"));
     }
