@@ -254,11 +254,15 @@ struct TransferHooks {
     // Asked instead of `resolve` for a file clash on a PC running NewExplorer, so the question can leave
     // Replace out and say why. Without it `resolve` is asked, and a Replace that can't be done stops.
     var resolveClash: (@MainActor (ClashQuestion) async -> ConflictChoice)?
+    /// Build 84: asked instead of `resolve` on a network drive. The list that the question is based on goes along with it.
+    var resolveListed: (@MainActor (ListedClash) async -> ConflictChoice)?
     // Replace all: the revision this final name had when Replace all was chosen, or nil when the name
     // wasn't approved then. Never refreshed after the choice.
     var approvedRevision: (@MainActor (String) -> String?)?
     // Build 75 (NX075-02, F-09): one listing of each Companion destination folder per transfer.
     var listings: DestinationListings?
+    /// Build 84: the names that this copy has written on a network drive itself.
+    var written: WrittenNames?
     /// Build 84: a Replace on a server has left names that the person has to know. Without it the app's own notice says them.
     var replaced: (@Sendable (String, ReplaceEnd) -> Void)?
 
@@ -273,6 +277,38 @@ struct ListedName: Sendable, Equatable {
     let isFolder: Bool
     /// Build 84: everything that the server has told about it.
     var look: ServerLook? = nil
+}
+extension ListedName {
+    init(_ entry: Entry) { self.init(name: entry.name, isFolder: entry.isFolder, look: entry.look ?? ServerLook(entry)) }
+}
+
+/// Build 84: a name that is taken in a folder on a network drive (SMB, SFTP, another WebDAV server than the PC).
+struct ListedClash: Sendable {
+    let name: String
+    /// What the copy brings: a file or a folder.
+    let isFolder: Bool
+    /// The folder as it was right before the question, without the names that this copy has written itself.
+    let rows: [ListedName]
+    /// On SMB `Letter.pdf` and `letter.pdf` are the same name.
+    let ignoresCase: Bool
+
+    private func row(_ name: String) -> ListedName? {
+        rows.first { ignoresCase ? $0.name.caseInsensitiveCompare(name) == .orderedSame : $0.name == name }
+    }
+    /// "Replace all" was tapped on `earlier`. It goes on for this name only when the very same thing already stood in that list.
+    func isCovered(by earlier: ListedClash) -> Bool {
+        guard let now = row(name), let then = earlier.row(name), now.isFolder == isFolder, let look = now.look, let old = then.look else { return false }
+        return look.isCertainlySame(as: old)
+    }
+}
+
+/// Build 84: another item with a name that this copy has just written itself always gets a question of its own.
+final class WrittenNames: @unchecked Sendable {
+    private let lock = NSLock()
+    private var names: Set<String> = []
+    private static func key(_ name: String, _ ignoresCase: Bool) -> String { ignoresCase ? name.lowercased() : name }
+    func add(_ name: String, ignoresCase: Bool) { _ = lock.withLock { names.insert(Self.key(name, ignoresCase)) } }
+    func contains(_ name: String, ignoresCase: Bool) -> Bool { lock.withLock { names.contains(Self.key(name, ignoresCase)) } }
 }
 
 /// Build 75 (NX075-02, F-09): the destination folders a transfer has listed. A batch of 500 files into
@@ -665,7 +701,7 @@ enum Transfer {
         // What the question is about.
         let there = existingRows.first { $0.name.caseInsensitiveCompare(wanted) == .orderedSame }
         if let there {
-            switch try await ask(hooks, wanted) {
+            switch try await ask(hooks, wanted, for: entry, among: existingRows.map(ListedName.init), in: folder) {
             case .replace:
                 if there.isFolder != entry.isFolder { throw ExplorerError("A file and folder cannot replace one another.") }
                 replacing = true
@@ -681,6 +717,7 @@ enum Transfer {
             if Share.samePath(item, final) { return false }
             if Share.isInside(item, final) { throw ExplorerError("“\(name)” can’t be replaced by an item that is inside it.") }
         }
+        hooks.written?.add(name, ignoresCase: true)
         // On the same share a move is a rename on the computer: no download and upload.
         if move, let item {
             try hooks.meter.check()
@@ -743,7 +780,7 @@ enum Transfer {
         // What the question is about.
         let there = existingRows.first { $0.name == wanted }
         if there != nil {
-            switch try await ask(hooks, wanted) {
+            switch try await ask(hooks, wanted, for: entry, among: existingRows.map(ListedName.init), in: folder) {
             case .replace:
                 if existingRows.contains(where: { $0.name.caseInsensitiveCompare(wanted) == .orderedSame && $0.isFolder != entry.isFolder }) {
                     throw ExplorerError("A file and folder cannot replace one another.")
@@ -762,6 +799,7 @@ enum Transfer {
                 throw ExplorerError("“\(name)” can’t be replaced by an item that is inside it.")
             }
         }
+        hooks.written?.add(name, ignoresCase: false)
         if move, let sameServerItem {
             try hooks.meter.check()
             if replacing {
@@ -790,7 +828,7 @@ enum Transfer {
 
     private static func toWebDAV(_ entry: Entry, from origin: Location, session: WebDAVSession, path: String, move: Bool, hooks: TransferHooks) async throws -> Bool {
         guard session.capabilities.isCompanion else {
-            let rows = try await session.entries(path).map { ListedName(name: $0.name, isFolder: $0.isFolder, look: $0.look ?? ServerLook($0)) }
+            let rows = try await session.entries(path).map(ListedName.init)
             return try await toWebDAVOnce(entry, from: origin, session: session, path: path, move: move, hooks: hooks,
                                           existingRows: rows, mark: WriteMark()).done
         }
@@ -798,7 +836,7 @@ enum Transfer {
         let key = listings.map { _ in DestinationListings.key(session, path) }
         func listed(fresh: Bool) async throws -> [ListedName] {
             if !fresh, let listings, let key, let rows = await listings.rows(key) { return rows }
-            let rows = try await session.entries(path).map { ListedName(name: $0.name, isFolder: $0.isFolder, look: $0.look ?? ServerLook($0)) }
+            let rows = try await session.entries(path).map(ListedName.init)
             if let listings, let key { await listings.store(key, rows) }
             return rows
         }
@@ -917,7 +955,9 @@ enum Transfer {
             }
             if !bound { asked = try await folder.whatIsThere(wanted, asked: existingRows.first { $0.name == wanted }?.look) }
             try hooks.meter.check()
-            switch try await ask(hooks, wanted) {
+            let choice = session.capabilities.isCompanion ? try await ask(hooks, wanted)
+                : try await ask(hooks, wanted, for: entry, among: existingRows, in: folder)
+            switch choice {
             case .replace:
                 if existingRows.contains(where: { $0.name.caseInsensitiveCompare(wanted) == .orderedSame && $0.isFolder != entry.isFolder }) {
                     throw ExplorerError("A file and folder cannot replace one another.")
@@ -940,6 +980,7 @@ enum Transfer {
                 throw ExplorerError("“\(name)” can’t be replaced by an item that is inside it.")
             }
         }
+        hooks.written?.add(name, ignoresCase: folder.ignoresCase)
         if move, let sameServerItem {
             try hooks.meter.check()
             mark.mark()
@@ -1249,6 +1290,16 @@ enum Transfer {
     private static func ask(_ hooks: TransferHooks, _ name: String) async throws -> ConflictChoice {
         guard let resolve = hooks.resolve else { throw ExplorerError("“\(name)” already exists. Choose a different folder.") }
         return await resolve(name)
+    }
+
+    /// Build 84: on a network drive.
+    private static func ask(_ hooks: TransferHooks, _ name: String, for entry: Entry, among rows: [ListedName],
+                            in folder: any ServerFolder) async throws -> ConflictChoice {
+        guard let resolve = hooks.resolveListed else { return try await ask(hooks, name) }
+        let ignoresCase = folder.ignoresCase
+        return await resolve(ListedClash(name: name, isFolder: entry.isFolder, rows: rows.filter {
+            hooks.written?.contains($0.name, ignoresCase: ignoresCase) != true
+        }, ignoresCase: ignoresCase))
     }
 
     private static func clash(_ hooks: TransferHooks, _ question: ClashQuestion) async throws -> ConflictChoice {

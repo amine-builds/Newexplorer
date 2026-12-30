@@ -49,6 +49,13 @@ struct ServerLook: Codable, Equatable, Sendable {
 
     /// Without a real size and a real date nobody can say that a file is unchanged.
     var isTold: Bool { kind == .file && size != nil && date != nil }
+
+    /// For "Replace all": completely the same as at the tap, and the server has told enough to say so. A folder has no size of its own.
+    /// The number doesn't count, see above.
+    func isCertainlySame(as then: ServerLook) -> Bool {
+        guard date != nil, isTold || kind == .folder else { return false }
+        return kind == then.kind && size == then.size && date == then.date && version == then.version
+    }
 }
 
 /// "No answer" is a case of its own and never becomes a "no": the server may have done it, or may still do it.

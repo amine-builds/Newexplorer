@@ -297,6 +297,9 @@ final class TransferCenter: ObservableObject {
     private var replaceAllBaseline: [String: ReplaceBaselineState]?
     // Recorded just before a question that offers Replace all; kept only if Replace all is chosen.
     private var pendingBaseline: [String: ReplaceBaselineState]?
+    /// Build 84: Replace all on a network drive counts only for what stood in the list of its question.
+    private var replaceAllList: ListedClash?
+    private var pendingList: ListedClash?
     // The listing and revision checks made for earlier questions in this transfer, so later questions
     // don't repeat them. Never used to change a Replace all that was already chosen.
     private var baselineMemo = ReplaceBaselineMemo()
@@ -398,6 +401,8 @@ final class TransferCenter: ObservableObject {
         always = nil
         replaceAllBaseline = nil
         pendingBaseline = nil
+        replaceAllList = nil
+        pendingList = nil
         baselineMemo = ReplaceBaselineMemo()
         promptStartedAt = nil
         pauses = []
@@ -439,7 +444,7 @@ final class TransferCenter: ObservableObject {
             // of small files starts at once. The total appears when every size is known.
             plannedSizes = nil
             finishedBytes = 0
-            let listings = DestinationListings()
+            let listings = DestinationListings(), written = WrittenNames()
             let planning = Task { [items, homes, origin] () -> [Int64?] in
                 var planned: [Int64?] = []
                 for item in items {
@@ -494,9 +499,11 @@ final class TransferCenter: ObservableObject {
                     await self?.ask(name, place: place, more: more, companion: companion) ?? .stop
                 }, resolveClash: { [weak self] question in
                     await self?.askClash(question, place: place, more: more, remaining: remaining, destination: destination) ?? .stop
+                }, resolveListed: { [weak self] clash in
+                    await self?.ask(clash.name, place: place, more: more, companion: false, listed: clash) ?? .stop
                 }, approvedRevision: { [weak self] name in
                     self?.approvedRevision(for: name)
-                }, listings: listings)
+                }, listings: listings, written: written)
                 do {
                     let moved = try await NXDiagnostics.$operation.withValue(operation) {
                         try await Transfer.run(item, from: homes[item.id] ?? origin, to: destination, move: move, hooks: hooks)
@@ -691,8 +698,10 @@ final class TransferCenter: ObservableObject {
             always = choice
             // Replace all covers only the files recorded before this question, at those revisions.
             replaceAllBaseline = choice == .replace ? pendingBaseline : nil
+            replaceAllList = choice == .replace ? pendingList : nil
         }
         pendingBaseline = nil
+        pendingList = nil
         endPromptPause()
         meter.pauseWaitClock()
         prompt = nil
@@ -717,15 +726,20 @@ final class TransferCenter: ObservableObject {
     }
     #endif
 
-    private func ask(_ name: String, place: String, more: Bool, companion: Bool) async -> ConflictChoice {
-        // On a PC running NewExplorer, Replace all never answers a folder or a move within the PC, whichever
-        // question it was chosen on: each of these is replaced only after its own Replace.
-        if let always, !(always == .replace && (companion || replaceAllBaseline != nil)) { return always }
+    private func ask(_ name: String, place: String, more: Bool, companion: Bool, listed: ListedClash? = nil) async -> ConflictChoice {
+        if let always {
+            // On a PC running NewExplorer, Replace all never answers a folder or a move within the PC, whichever
+            // question it was chosen on: each of these is replaced only after its own Replace.
+            // Build 84: on a network drive it answers for what was there at the tap and is completely the same.
+            let isCovered = listed.map { now in replaceAllList.map(now.isCovered) == true } ?? !(companion || replaceAllBaseline != nil)
+            if always != .replace || isCovered { return always }
+        }
         #if DEBUG
         await Self.timeToOpenAPage()
         #endif
         if meter.isCancelled { return .stop }
         pendingBaseline = nil
+        pendingList = listed
         return await withCheckedContinuation { continuation in
             answer = continuation
             meter.pauseWaitClock()
@@ -744,6 +758,7 @@ final class TransferCenter: ObservableObject {
         #endif
         if meter.isCancelled { return .stop }
         pendingBaseline = nil
+        pendingList = nil
         if more && question.replaceUnavailable == nil {
             var memo = baselineMemo
             var baseline = await Transfer.replaceBaseline(remaining(), to: destination, meter: meter, memo: &memo, excluding: question.name)

@@ -483,6 +483,10 @@ final class FATDisk: SMBBackend, @unchecked Sendable {
         for path in folders { things[path.lowercased()] = Thing(name: path, data: nil, date: 50) }
     }
     var contents: [String: Data] { lock.withLock { Dictionary(uniqueKeysWithValues: things.values.compactMap { thing in thing.data.map { (thing.name, $0) } }) } }
+    /// Somebody else's change. Without `text` it is a folder, and with a date below zero the server doesn't name one.
+    func write(_ path: String, _ text: String?, date: Double = 500) {
+        lock.withLock { things[path.lowercased()] = Thing(name: path, data: text.map { Data($0.utf8) }, date: date) }
+    }
     /// Every request that changes something.
     var changes: [String] { lock.withLock { log } }
 
@@ -496,7 +500,7 @@ final class FATDisk: SMBBackend, @unchecked Sendable {
         return lock.withLock {
             things.filter { $0.key.hasPrefix(inside) && !$0.key.dropFirst(inside.count).contains("/") }.values.sorted { $0.name < $1.name }.map {
                 SMBRemoteEntry(name: ($0.name as NSString).lastPathComponent, isDirectory: $0.data == nil, size: $0.data.map { Int64($0.count) },
-                               modified: Date(timeIntervalSince1970: $0.date))
+                               modified: $0.date < 0 ? nil : Date(timeIntervalSince1970: $0.date))
             }
         }
     }
@@ -532,7 +536,8 @@ final class FATDisk: SMBBackend, @unchecked Sendable {
         lock.withLock {
             number += 1
             guard let thing = things[path.lowercased()] else { return .nothing }
-            return .thing(ServerLook(kind: thing.data == nil ? .folder : .file, size: thing.data.map { Int64($0.count) }, date: thing.date, number: number))
+            return .thing(ServerLook(kind: thing.data == nil ? .folder : .file, size: thing.data.map { Int64($0.count) },
+                                     date: thing.date < 0 ? nil : thing.date, number: number))
         }
     }
     func renameOnce(atPath source: String, toPath destination: String) async -> ServerReply {
@@ -555,7 +560,7 @@ final class FATDisk: SMBBackend, @unchecked Sendable {
             log.append("delete \(path)")
             deletions.append(seen.number)
             guard let thing = things[path.lowercased()] else { return .gone }
-            guard let data = thing.data, seen.number == number, seen.size == Int64(data.count), seen.date == thing.date else { return .changed }
+            guard let data = thing.data, seen.number == number, seen.size == Int64(data.count), seen.date == (thing.date < 0 ? nil : thing.date) else { return .changed }
             things[path.lowercased()] = nil
             return .deleted
         }
@@ -673,7 +678,7 @@ final class PlainWebDAVServer: @unchecked Sendable {
                 date.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
                 return "<D:response><D:href>\(name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)!)</D:href><D:propstat><D:prop>"
                     + (item.data == nil ? "<D:resourcetype><D:collection/></D:resourcetype>" : "<D:resourcetype/><D:getcontentlength>\(item.data!.count)</D:getcontentlength>")
-                    + "<D:getlastmodified>\(date.string(from: Date(timeIntervalSince1970: item.date)))</D:getlastmodified>"
+                    + (item.date < 0 ? "" : "<D:getlastmodified>\(date.string(from: Date(timeIntervalSince1970: item.date)))</D:getlastmodified>")
                     + (version.isEmpty ? "" : "<D:getetag>\(version.replacingOccurrences(of: "\"", with: "&quot;"))</D:getetag>")
                     + "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
             }.joined()
