@@ -19,7 +19,7 @@ enum ReplaceWords {
     static func names(_ end: ReplaceEnd, of name: String) -> [String] {
         var lines: [String] = []
         if end.parts.count > 1 {
-            lines.append("The server has moved only a part of “\(name)”. Its contents are in “\(end.parts[0])” and in “\(end.parts[1])”. Check both before you delete either.")
+            lines.append(inPart(name, end.parts[0], end.parts[1]))
         }
         if let old = end.old { lines.append("The old one is “\(old)”.") }
         if let new = end.new { lines.append("The new one is “\(new)”.") }
@@ -40,6 +40,76 @@ enum ReplaceWords {
         "Replace is off because NewExplorer on the PC needs an update before it can check that “\(name)” hasn’t changed."
     }
 
+    // MARK: The question
+
+    /// An old folder on a server always stays. `name`: the wanted name.
+    static func folderQuestion(_ name: String) -> String {
+        // Its visible name has no dot at the start (`ServerNames.visible`).
+        let own = String(name.drop { $0 == "." || $0 == " " })
+        return "Replace puts the new folder in its place. The old one stays beside it as “\(own.isEmpty ? "Old folder" : own) (replaced …)” until you delete it."
+    }
+
+    // MARK: The end of a copy
+
+    /// For the line at the end: the old folders that have stayed, as the question has said it.
+    static func oldFolders(_ ends: [ReplaceEnd]) -> String? {
+        let names = ends.filter { $0.how == .done && $0.oldStays == .folder }.compactMap(\.old)
+        return names.count > 1 ? "\(names.count) old folders kept" : names.first.map { "old folder kept as “\($0)”" }
+    }
+
+    /// What else the person has to know then. Nil when the line at the end says it all.
+    static func atTheEnd(_ name: String, _ end: ReplaceEnd) -> String? {
+        if end.how == .done { return end.oldStays == .folder ? nil : end.old.map { oldFile(name, $0, end.oldStays) } }
+        // The upload has failed, or somebody has stopped it. Its own words don't know the name.
+        return end.new.map { "“\(name)” may not be complete. What has arrived is “\($0)”." }
+    }
+
+    /// A single old file that had to stay.
+    private static func oldFile(_ name: String, _ old: String, _ why: ReplaceEnd.Why?) -> String {
+        switch why {
+        case .changed: return "“\(name)” was changed on the server meanwhile. The old one is kept as “\(old)”."
+        case .untold: return "The server can’t show whether the old “\(name)” is unchanged, so it is kept as “\(old)”."
+        case .refused: return "The server didn’t let the old “\(name)” be deleted, so it is kept as “\(old)”."
+        case .folder, nil: return "The old “\(name)” is kept as “\(old)”."
+        }
+    }
+
+    /// Several of them in one message: the first three in full.
+    static func together(_ words: [String]) -> String? {
+        guard !words.isEmpty else { return nil }
+        let more = words.count - 3
+        return (words.prefix(3) + (more > 0 ? ["That happened to \(more) more. Their names in the folder say it."] : [])).joined(separator: "\n")
+    }
+
+    // MARK: The notice after a clean-up
+
+    /// `folder`: nil at the top of a server.
+    static func cleanedUp(_ notice: ReplaceNotice, in folder: String?) -> String {
+        if notice.parts.count > 1 { return inPart(notice.name, notice.parts[0], notice.parts[1]) }
+        // Nobody was there any more to hear how it has ended.
+        if notice.isDone == true, let old = notice.old, notice.new.isEmpty { return oldFile(notice.name, old, notice.oldStays) }
+        let place = folder.map { " “\($0)”" }
+        let first = notice.old == nil ? "A copy\(place.map { " into" + $0 } ?? "") was interrupted."
+            : "A Replace\(place.map { " in" + $0 } ?? "") was interrupted."
+        let new = notice.new.map { "“\($0)”" }.joined(separator: " and ")
+        let isOne = notice.new.count == 1
+        switch (notice.old, notice.new.isEmpty) {
+        case let (old?, true): return "\(first) The old one is “\(old)”."
+        case let (old?, false): return "\(first) The old one is “\(old)”, the new \(isOne ? "one is" : "ones are") \(new)."
+        case (nil, true): return first
+        case (nil, false): return "\(first) The new \(isOne ? "one is" : "ones are") \(new)."
+        }
+    }
+
+    /// What a record of an older version has left hidden.
+    static func recovered(_ name: String, as visible: String) -> String {
+        "A change to “\(name)” was interrupted. One version of it is kept as “\(visible)”."
+    }
+
+    private static func inPart(_ name: String, _ first: String, _ second: String) -> String {
+        "The server has moved only a part of “\(name)”. Its contents are in “\(first)” and in “\(second)”. Check both before you delete either."
+    }
+
     // MARK: Names
 
     static let hiddenName = "Names that begin with “.NX-” belong to NewExplorer. Please choose another one."
@@ -53,9 +123,7 @@ enum ReplaceWords {
     static func renameNotDone(_ name: String) -> String {
         "The server didn’t confirm the new name of “\(name)”. At the moment it still has the old one."
     }
-    static func renameInPart(_ old: String, _ new: String) -> String {
-        "The server has moved only a part of “\(old)”. Its contents are in “\(old)” and in “\(new)”. Check both before you delete either."
-    }
+    static func renameInPart(_ old: String, _ new: String) -> String { inPart(old, old, new) }
     static func renameShowsNeither(_ old: String, _ new: String) -> String {
         "The server didn’t confirm the new name of “\(old)”. At the moment it shows neither “\(old)” nor “\(new)”. Open the folder again in a moment."
     }

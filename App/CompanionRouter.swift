@@ -78,6 +78,14 @@ extension CompanionRouteSource {
     func cableIsOut(for peerID: String?, entrance: Int?) -> Bool { cableIsOut(for: peerID) }
 }
 
+/// Build 84: the mark that the PC has refused in its last answer.
+final class RefusedMark: @unchecked Sendable {
+    private let lock = NSLock()
+    private var mark: String?
+    func set(_ new: String?) { lock.withLock { mark = new } }
+    func take() -> String? { lock.withLock { defer { mark = nil }; return mark } }
+}
+
 /// The session the router works on, as plain steps, so the decisions can be tested without a PC.
 struct CompanionRouteTarget: Sendable {
     /// The session's own identity: the PC, the run and the folder it was opened to.
@@ -87,6 +95,8 @@ struct CompanionRouteTarget: Sendable {
     var sameRun = true
     var activeLink: @Sendable () -> CompanionLink
     var answers: @Sendable () async -> Bool
+    /// Build 84: the last answer came from the same PC with the same shared folder, but from another run of NewExplorer Companion.
+    var wasRestarted: @Sendable () async -> Bool = { false }
     /// A new route over `link`: its facts, the step that sends requests over it and the step that drops it.
     var candidate: @Sendable (CompanionLink) async -> CompanionRouteCandidate?
 }
@@ -302,6 +312,7 @@ actor CompanionTransportRouter {
             try Task.checkCancellation()
             let waited = ProcessInfo.processInfo.systemUptime - started
             if await target.answers() { return }
+            if target.sameRun, await target.wasRestarted() { throw ExplorerError(WebDAVSession.restartStoppedCopyMessage) }
             // The cable first, then Wi-Fi once the cable has had its grace.
             var links: [CompanionLink] = [.usb]
             if from == .wifi || waited >= grace { links.append(.wifi) }
@@ -310,7 +321,9 @@ actor CompanionTransportRouter {
                 guard Self.check(target.facts, next.facts, sameRun: target.sameRun) == .same else {
                     next.drop()
                     NXDiagnostics.shared.event("route_refused", item: link.recordNumber, code: from.recordNumber)
-                    throw ExplorerError(Self.refusedMessage)
+                    // Build 84: the same PC with the same folder, in another run of NewExplorer Companion.
+                    let isRestart = Self.check(target.facts, next.facts, sameRun: false) == .same
+                    throw ExplorerError(isRestart ? WebDAVSession.restartStoppedCopyMessage : Self.refusedMessage)
                 }
                 next.adopt()
                 NXDiagnostics.shared.event("route_switched", item: link.recordNumber, code: from.recordNumber,
@@ -336,6 +349,7 @@ extension WebDAVSession {
     func routeTarget(source: CompanionRouteSource, expectedStamp: String? = nil, sameRun: Bool = true) async -> CompanionRouteTarget {
         let trusted = link == .wifi ? await source.trustedOverWiFi(self) : false
         let facts = CompanionRouteFacts(self, trustedWithToken: trusted, rootStamp: expectedStamp)
+        let refused = RefusedMark()
         return CompanionRouteTarget(
             facts: facts,
             sameRun: sameRun,
@@ -344,7 +358,11 @@ extension WebDAVSession {
                 guard let self else { return false }
                 // Nothing comes back over a cable that is out; asking would only wait.
                 if self.activeLink == .usb, source.cableIsOut(for: facts.peerID, entrance: self.cableEntrance) { return false }
-                return await self.activeRouteAnswers()
+                return await self.activeRouteAnswers(refused)
+            },
+            wasRestarted: { [weak self] in
+                guard let self, let mark = refused.take() else { return false }
+                return await self.wasStartedAgain(since: mark)
             },
             candidate: { [weak self] link in
                 guard let self, let peer = facts.peerID, let next = await source.session(link, peerID: peer) else { return nil }

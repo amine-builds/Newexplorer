@@ -56,6 +56,17 @@ private final class RestartingCompanion: @unchecked Sendable {
     var restartAfterFirstRange = false
     var restartOnFirstUploadChunk = false
     var restartAfterFirstDelete = false
+    /// Build 84: it is closed at the first piece of an upload and answers nothing for so long. Then a new run is there, or the same one.
+    /// `onlyPieces`: everything else gets an answer at once.
+    struct Closing {
+        var seconds: TimeInterval
+        var stamp: String?
+        var rootID: String?
+        var onlyPieces = false
+    }
+    var closeOnFirstUploadChunk: Closing?
+    private var closedUntil: TimeInterval = 0
+    private var closedForPieces = false
     private var deleteHits = 0
     var delayOptionsSeconds: TimeInterval = 0
 
@@ -156,6 +167,19 @@ private final class RestartingCompanion: @unchecked Sendable {
                 conn.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, _, _ in conn.cancel() }
             })
         }
+
+        let isClosed = lock.withLock { () -> Bool in
+            let now = ProcessInfo.processInfo.systemUptime
+            if method == "PUT", path.hasPrefix("/_nx/v1/upload/"), let close = closeOnFirstUploadChunk {
+                closeOnFirstUploadChunk = nil
+                closedUntil = now + close.seconds
+                closedForPieces = close.onlyPieces
+                if let new = close.stamp { stamp = new; uploads.removeAll() }
+                if let root = close.rootID { rootID = root }
+            }
+            return now < closedUntil && (method == "PUT" || !closedForPieces)
+        }
+        if isClosed { return conn.forceCancel() }
 
         if method == "OPTIONS" {
             let (s, r, p, delay) = lock.withLock { () -> (String, String?, String?, TimeInterval) in
@@ -794,6 +818,56 @@ final class Build83Tests: MadeUpCableTestCase {
         diffServer.restart(newStamp: "STAMP-DIFF", rootID: .some(String(repeating: "EE", count: 32)))
         let diffErr = await diffSession.rootChangedError(after: oldStamp)
         XCTAssertEqual(diffErr.localizedDescription, "Shared folder changed. Reconnect to the PC.")
+    }
+
+    /// Build 84: the connection breaks because the PC's Companion is started again. The app says that only after the PC has answered.
+    func testAConnectionThatBreaksWithTheRestart() async throws {
+        let base = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: base) }
+        try Data(repeating: 0x33, count: 3 * 1024 * 1024).write(to: base.appendingPathComponent("new.bin"))
+        let item = Entry(id: "new.bin", name: "new.bin", isFolder: false, bytes: 3 * 1024 * 1024, date: nil)
+        let restart = "NewExplorer Companion was closed or restarted on the PC, so the copy stopped. Start it again."
+        /// No other way to the PC.
+        struct NoWay: CompanionRouteSource {
+            func session(_ link: CompanionLink, peerID: String) async -> WebDAVSession? { nil }
+            func trustedOverWiFi(_ session: WebDAVSession) async -> Bool { false }
+        }
+        let source = CompanionTransportRouter.source
+        defer { CompanionTransportRouter.source = source }
+        func copy(_ close: RestartingCompanion.Closing) async throws -> Error? {
+            let server = try RestartingCompanion()
+            let port = try server.start()
+            defer { server.stop() }
+            let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port)", link: .wifi, auth: .none)
+            defer { session.disconnect() }
+            server.closeOnFirstUploadChunk = close
+            do {
+                _ = try await Transfer.run(item, from: .local(base), to: .webdav(session, "/"), move: false, hooks: TransferHooks())
+                return nil
+            } catch {
+                XCTAssertEqual(server.publishedPaths, ["/existing.bin"])
+                return error
+            }
+        }
+        // The app waits for the PC on either way, and hears then that it is another run.
+        CompanionTransportRouter.source = NoWay()
+        let waited = try await copy(.init(seconds: 3.5, stamp: "STAMP-2"))
+        XCTAssertEqual(waited?.localizedDescription, restart)
+        // Without that waiting. The tries for one piece take two and a half seconds, and after them the PC isn't there yet.
+        CompanionTransportRouter.source = nil
+        let started = try await copy(.init(seconds: 3.5, stamp: "STAMP-2"))
+        XCTAssertEqual(started?.localizedDescription, restart)
+        // No piece has got an answer, and then the question what has arrived hears of the new run.
+        let quick = try await copy(.init(seconds: 60, stamp: "STAMP-2", onlyPieces: true))
+        XCTAssertEqual(quick?.localizedDescription, restart)
+        // It stays away, or another folder is shared now: then the error keeps its own words.
+        let away = try await copy(.init(seconds: 60, stamp: "STAMP-2"))
+        XCTAssertTrue(away is URLError, "\(String(describing: away))")
+        let other = try await copy(.init(seconds: 3.5, stamp: "STAMP-2", rootID: String(repeating: "EE", count: 32)))
+        XCTAssertTrue(other is URLError, "\(String(describing: other))")
+        // The same run answers again: only the connection was lost.
+        let same = try await copy(.init(seconds: 3.5))
+        XCTAssertTrue(same is URLError, "\(String(describing: same))")
     }
 
     /// Build 83 (review repair 8): deleting several files keeps the list's run mark, refuses the second DELETE

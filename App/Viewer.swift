@@ -717,7 +717,7 @@ struct ViewerView: View {
         transfers.start([source.entry], from: source.from, to: target.location, move: false) { report in
             pendingSends.remove(current.id)
             if report.done > 0 { sent.insert(current.id) }
-            if let failure = report.failure { problem = failure }
+            if let words = report.message { problem = words }
             Task { await target.reload() }
         }
     }

@@ -272,6 +272,14 @@ struct TransferHooks {
     }
 }
 
+/// Build 84: collects what `TransferHooks.replaced` tells.
+final class ReplacedNames: @unchecked Sendable {
+    private let lock = NSLock()
+    private var names: [(name: String, end: ReplaceEnd)] = []
+    func add(_ name: String, _ end: ReplaceEnd) { lock.withLock { names.append((name, end)) } }
+    var all: [(name: String, end: ReplaceEnd)] { lock.withLock { names } }
+}
+
 /// A name in a destination folder, as the transfer needs it.
 struct ListedName: Sendable, Equatable {
     let name: String
@@ -466,16 +474,31 @@ enum Transfer {
         if move, !entry.isFolder, case let .webdav(session, parent) = origin {
             version = try await session.revision(at: session.child(parent, try safeName(entry.name)))
         }
-        let seen = move ? try await lookBefore(entry, origin) : nil
-        return try await $original.withValue(snapshot) {
-            try await $revision.withValue(version) {
-                try await $before.withValue(seen) {
-                    try await $downloadChecks.withValue(DownloadVerificationState()) {
-                        try await perform(entry, from: origin, to: destination, move: move, hooks: hooks)
+        let seen = move ? try await lookBefore(entry, origin) : nil, began = ProcessInfo.processInfo.systemUptime
+        do {
+            return try await $original.withValue(snapshot) {
+                try await $revision.withValue(version) {
+                    try await $before.withValue(seen) {
+                        try await $downloadChecks.withValue(DownloadVerificationState()) {
+                            try await perform(entry, from: origin, to: destination, move: move, hooks: hooks)
+                        }
                     }
                 }
             }
+        } catch {
+            guard await isRestart(error, since: began, [origin, destination], hooks.meter) else { throw error }
+            throw ExplorerError(WebDAVSession.restartStoppedCopyMessage)
         }
+    }
+
+    /// Build 84: did the connection break because NewExplorer Companion was started again on the PC?
+    private static func isRestart(_ error: Error, since began: TimeInterval, _ places: [Location], _ meter: TransferMeter) async -> Bool {
+        guard let code = (error as? URLError)?.code, code != .cancelled, !meter.isCancelled, !Task.isCancelled else { return false }
+        for case let .webdav(session, _) in places {
+            if session.foundRestart(since: began) { return true }
+            if await session.wasStartedAgain() { return true }
+        }
+        return false
     }
 
     /// The folder of a location on a server where a file is deleted by what a look has told. A PC compares its own version.

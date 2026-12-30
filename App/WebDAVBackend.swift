@@ -941,6 +941,7 @@ final class WebDAVSession: @unchecked Sendable {
     private var rootRefresh: (id: UInt64, from: String, task: Task<String?, Never>)?
     private var nextRootRefreshID: UInt64 = 0
     var activeRootStamp: String? { sessionLock.withLock { currentRootStamp } }
+    private var restartFoundAt: TimeInterval?
     /// Build 75 (NX075-05): another session to the same PC and the same shared folder that requests go over
     /// now, on the cable or on Wi-Fi. Nil: this session's own route. This session's address and key still
     /// name the PC and the folder; only the way there changes.
@@ -1216,9 +1217,10 @@ final class WebDAVSession: @unchecked Sendable {
     }
 
     /// A short check that the route requests go over now still answers.
-    func activeRouteAnswers() async -> Bool {
+    func activeRouteAnswers(_ refused: RefusedMark? = nil) async -> Bool {
         let req = makeRequest(url: companionAPIURL("caps"), method: "GET", timeout: 3)
         guard let (_, http) = try? await sendData(req, refreshRoot: false) else { return false }
+        if Self.refusal(of: http) == "root-changed" { refused?.set(req.value(forHTTPHeaderField: "X-NX-Root")) }
         return (200...299).contains(http.statusCode)
     }
 
@@ -1713,9 +1715,33 @@ final class WebDAVSession: @unchecked Sendable {
     /// was closed or restarted; everything else keeps the shared-folder wording. The operation still stops.
     func rootChangedError(after staleStamp: String?, restarted: String = restartStoppedCopyMessage, status: Int = 409) async -> Error {
         if let staleStamp, !staleStamp.isEmpty, await refreshRootStamp(after: staleStamp) != nil {
+            sessionLock.withLock { restartFoundAt = ProcessInfo.processInfo.systemUptime }
             return ExplorerError(restarted, status: status)
         }
         return ExplorerError(Self.sharedFolderChangedMessage, status: status)
+    }
+
+    /// Build 84: the PC has refused a request that belonged to an earlier run, and it is the same PC with the same shared folder. The
+    /// copy may still end with the words of the broken connection that came first.
+    func foundRestart(since time: TimeInterval) -> Bool { sessionLock.withLock { restartFoundAt.map { $0 >= time } ?? false } }
+
+    /// Build 84: the PC has refused this mark. Is it the same PC with the same shared folder, in a new run of NewExplorer Companion?
+    func wasStartedAgain(since mark: String) async -> Bool { await refreshRootStamp(after: mark) != nil }
+
+    /// Build 84: a copy broke off without an answer. True only when the PC has answered since, in a new run of NewExplorer Companion
+    /// and with the same shared folder. It may just be starting, so it is asked again for a few seconds.
+    func wasStartedAgain(within limit: TimeInterval = 5) async -> Bool {
+        guard capabilities.isCompanion, let stamp = activeRootStamp, !stamp.isEmpty else { return false }
+        let end = ProcessInfo.processInfo.systemUptime + limit
+        repeat {
+            let ask = makeRequest(url: companionAPIURL("caps"), method: "GET", timeout: 2, rootStamp: stamp)
+            if let (_, answer) = try? await sendDataOnce(ask) {
+                // Any other answer comes from the same run.
+                return Self.refusal(of: answer) == "root-changed" ? await wasStartedAgain(since: stamp) : false
+            }
+            guard (try? await Task.sleep(nanoseconds: 500_000_000)) != nil else { return false }
+        } while ProcessInfo.processInfo.systemUptime < end
+        return false
     }
 
     private func checkHTTPForCopy(_ response: HTTPURLResponse, data: Data? = nil,

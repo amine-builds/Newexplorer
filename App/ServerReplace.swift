@@ -212,6 +212,9 @@ struct ReplaceNotice: Codable, Equatable, Sendable {
     var new: [String] = []
     /// The server has moved only a part of a folder.
     var parts: [String] = []
+    /// The Replace itself has worked, and only the words at its end have reached nobody.
+    var isDone: Bool?
+    var oldStays: ReplaceEnd.Why?
 }
 
 /// How a Replace has ended, for the words at the end of the copy.
@@ -227,7 +230,7 @@ struct ReplaceEnd: Equatable, Sendable {
         /// An answer is missing.
         case notSure
     }
-    enum Why: Equatable, Sendable {
+    enum Why: String, Codable, Sendable {
         /// An old folder always stays.
         case folder
         case changed

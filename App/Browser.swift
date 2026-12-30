@@ -995,6 +995,7 @@ struct ExplorerView: View {
     @State private var shelf: Shelf?
     @State private var transferStatus: String?
     @State private var notice: String?
+    @State private var cleanUps = CleanUpNotice()
     @State private var reportSession: ReportSession?
     @State private var reportOtherPane: Pane?
     @State private var working = false
@@ -1491,9 +1492,13 @@ struct ExplorerView: View {
         }
         .accentOnEveryPage()
         .alert("NewExplorer", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
-            Button("OK") { notice = nil }
+            Button("OK") {
+                cleanUps.tappedOK(notice)
+                notice = nil
+            }
         } message: { Text(notice ?? "") }
         .questionWords()
+        .modifier(CleanUpHooks(cleanUps: cleanUps, notice: $notice, isReady: panesStarted))
         .sheet(item: $diagnosticsFile) { file in ActivityView(items: [file.url]) }
         .sheet(item: $reportSession) { session in
             ReportView(session: session, otherPane: reportOtherPane ?? second, transfers: transfers) {
@@ -1764,7 +1769,7 @@ struct ExplorerView: View {
             // iOS's own copies in the Inbox go once saved; a file opened from Files stays where it is.
             if report.failure == nil && !report.cancelled && !report.stopped { Incoming.discard(urls) }
             transferStatus = summary(report, move: false, to: destination)
-            if let failure = report.failure { notice = failure }
+            if let words = report.message { notice = words }
             Task { await reloadPanes(showing: [destination, .appFiles]) }
         }
     }
@@ -1796,6 +1801,7 @@ struct ExplorerView: View {
         if report.skipped > 0 { parts.append("skipped \(report.skipped)") }
         if report.cancelled { parts.append("cancelled") }
         if report.stopped { parts.append("stopped") }
+        if let kept = report.oldFolders { parts.append(kept) }
         return parts.joined(separator: " · ")
     }
     private func transfer(into pane: Pane) {
@@ -1811,7 +1817,7 @@ struct ExplorerView: View {
                 else { shelf = selection.remaining(after: report.finished) }
             }
             transferStatus = summary(report, move: selection.move, to: destination)
-            if let failure = report.failure { notice = failure }
+            if let words = report.message { notice = words }
             Task { await reloadPanes(showing: selection.move ? [destination, selection.from] + selection.homes.values : [destination]) }
         }
     }
@@ -1821,7 +1827,7 @@ struct ExplorerView: View {
             transferStatus = nil
             transfers.start(plan.items, from: plan.origin, homes: plan.homes, to: plan.destination, move: false) { report in
                 transferStatus = summary(report, move: false, to: plan.destination)
-                if let failure = report.failure { notice = failure }
+                if let words = report.message { notice = words }
                 Task { await reloadPanes(showing: [plan.destination]) }
             }
         }
@@ -2251,6 +2257,56 @@ struct EmptyStateLabel: View {
 private struct SharedSelection: Identifiable {
     let id = UUID()
     let urls: [URL]
+}
+
+/// Build 84: what a clean-up on a server has left, in the app's own notice.
+@MainActor private final class CleanUpNotice {
+    private var shown: [OperationRecovery.Unseen] = []
+    private var words: String?
+
+    func say(_ unseen: [OperationRecovery.Unseen]) -> String? {
+        shown = unseen
+        words = ReplaceWords.together(unseen.map(\.words))
+        return words
+    }
+    /// Only a tap on OK under exactly these words counts.
+    func tappedOK(_ notice: String?) {
+        guard let words, notice == words else { return }
+        // Of more than three, the others are said next.
+        OperationRecovery.shared.saw(shown)
+        shown = []
+        self.words = nil
+    }
+}
+
+/// Says it when the panes are there, no other message is open and no page lies over them. A Replace that was interrupted has its names in
+/// its record, so they come after a restart of the app too.
+private struct CleanUpHooks: ViewModifier {
+    let cleanUps: CleanUpNotice
+    @Binding var notice: String?
+    let isReady: Bool
+    @State private var place = QuestionPlace()
+    @State private var round = 0
+
+    func body(content: Content) -> some View {
+        content
+            .background { QuestionPlace.Marker(place: place).accessibilityHidden(true).allowsHitTesting(false) }
+            .onReceive(NotificationCenter.default.publisher(for: OperationRecovery.itemsKept).receive(on: DispatchQueue.main)) { _ in round += 1 }
+            .onChange(of: notice) { _, now in if now == nil { round += 1 } }
+            .task(id: isReady ? round : -1) { await say() }
+    }
+    private func say() async {
+        guard isReady else { return }
+        let unseen = await Task.detached(priority: .utility) { OperationRecovery.shared.unseen() }.value
+        guard !unseen.isEmpty else { return }
+        while !Task.isCancelled {
+            if notice == nil, QuestionPlace.isAppActive, place.over == .nothing {
+                notice = cleanUps.say(Array(unseen.prefix(3)))
+                return
+            }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+        }
+    }
 }
 
 /// Build 80 (NX080-05): how Send report finds the PC and makes its body (also for the PC's GET /_nx_usb/diagnostics),

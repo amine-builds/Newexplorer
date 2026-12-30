@@ -247,7 +247,7 @@ final class TransferCenter: ObservableObject {
         let more: Bool
         // False when the PC can't check the file, so only Keep both, Skip and Stop are offered.
         var canReplace = true
-        // Why Replace isn't offered.
+        // Why Replace isn't offered, or what it does here with an old folder.
         var note: String?
         // False on a PC running NewExplorer for a folder or a move within the PC: Replace is chosen one at a time.
         var canReplaceAll = true
@@ -264,6 +264,15 @@ final class TransferCenter: ObservableObject {
         var uncertain = false
         var bytes: Int64 = 0
         var elapsed: TimeInterval = 0
+        /// Build 84: where a Replace on a server has left names that the person has to know.
+        var replaced: [(name: String, end: ReplaceEnd)] = []
+        /// For the line at the end.
+        var oldFolders: String? { ReplaceWords.oldFolders(replaced.map(\.end)) }
+        /// For the message at the end: the failure, and what has stayed under another name.
+        var message: String? {
+            let words = [failure, ReplaceWords.together(replaced.compactMap { ReplaceWords.atTheEnd($0.name, $0.end) })].compactMap { $0 }
+            return words.isEmpty ? nil : words.joined(separator: "\n")
+        }
 
         var averageBytesPerSecond: Double? {
             guard bytes > 0, elapsed >= 0.25 else { return nil }
@@ -449,7 +458,7 @@ final class TransferCenter: ObservableObject {
             // of small files starts at once. The total appears when every size is known.
             plannedSizes = nil
             finishedBytes = 0
-            let listings = DestinationListings(), written = WrittenNames()
+            let listings = DestinationListings(), written = WrittenNames(), replaced = ReplacedNames()
             let planning = Task { [items, homes, origin] () -> [Int64?] in
                 var planned: [Int64?] = []
                 for item in items {
@@ -488,6 +497,8 @@ final class TransferCenter: ObservableObject {
             }
             let companion: Bool
             if case let .webdav(session, _) = destination { companion = session.capabilities.isCompanion } else { companion = false }
+            let isOnServer: Bool
+            switch destination { case .share, .sftp, .webdav: isOnServer = true; default: isOnServer = false }
             for (index, item) in items.enumerated() {
                 if index > 0, batchPause == .asked { await hold(wake, finished: index) }
                 if meter.isCancelled { report.cancelled = true; break }
@@ -498,17 +509,19 @@ final class TransferCenter: ObservableObject {
                 showProgress()
                 let more = index < items.count - 1
                 let place = destination.title
+                // Build 84: what the question says about an old folder, which stays on every server.
+                let note = isOnServer && item.isFolder ? ReplaceWords.folderQuestion : nil
                 // Built only when a question needs it, never for a transfer without clashes.
                 let remaining = { items[(index + 1)...].map { ($0, homes[$0.id] ?? origin) } }
                 let hooks = TransferHooks(meter: meter, resolve: { [weak self] name in
-                    await self?.ask(name, place: place, more: more, companion: companion) ?? .stop
+                    await self?.ask(name, place: place, more: more, companion: companion, note: note) ?? .stop
                 }, resolveClash: { [weak self] question in
                     await self?.askClash(question, place: place, more: more, remaining: remaining, destination: destination) ?? .stop
                 }, resolveListed: { [weak self] clash in
-                    await self?.ask(clash.name, place: place, more: more, companion: false, listed: clash) ?? .stop
+                    await self?.ask(clash.name, place: place, more: more, companion: false, listed: clash, note: note) ?? .stop
                 }, approvedRevision: { [weak self] name in
                     self?.approvedRevision(for: name)
-                }, listings: listings, written: written)
+                }, listings: listings, written: written, replaced: { replaced.add($0, $1) })
                 do {
                     let moved = try await NXDiagnostics.$operation.withValue(operation) {
                         try await Transfer.run(item, from: homes[item.id] ?? origin, to: destination, move: move, hooks: hooks)
@@ -556,6 +569,7 @@ final class TransferCenter: ObservableObject {
             planning.cancel()
             planWatcher.cancel()
             endPromptPause()
+            report.replaced = replaced.all
             report.bytes = meter.transferredBytes
             report.elapsed = max(ProcessInfo.processInfo.systemUptime - startedAt - pausedDuration, 0)
             prompt = nil
@@ -731,7 +745,8 @@ final class TransferCenter: ObservableObject {
     }
     #endif
 
-    private func ask(_ name: String, place: String, more: Bool, companion: Bool, listed: ListedClash? = nil) async -> ConflictChoice {
+    private func ask(_ name: String, place: String, more: Bool, companion: Bool, listed: ListedClash? = nil,
+                     note: ((String) -> String)? = nil) async -> ConflictChoice {
         if let always {
             // On a PC running NewExplorer, Replace all never answers a folder or a move within the PC, whichever
             // question it was chosen on: each of these is replaced only after its own Replace.
@@ -749,7 +764,7 @@ final class TransferCenter: ObservableObject {
             answer = continuation
             meter.pauseWaitClock()
             promptStartedAt = ProcessInfo.processInfo.systemUptime
-            prompt = Prompt(name: name, place: place, more: more, canReplaceAll: !companion)
+            prompt = Prompt(name: name, place: place, more: more, note: note?(name), canReplaceAll: !companion)
         }
     }
 

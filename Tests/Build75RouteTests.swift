@@ -641,6 +641,26 @@ final class Build75RouteTests: XCTestCase {
         XCTAssertFalse(WebDAVSession.cableIsOut(hasRouter: true, link: .usb, error: CancellationError(), standbyLive: { false }))
     }
 
+    /// Build 84: the PC answers on the way that broke, as another run. The app says so at once, not after 60 seconds. When nothing
+    /// depends on the run, it goes on looking for a way.
+    func testTheSamePCInAnotherRunIsSaidAtOnce() async {
+        var target = FakeRoute(facts(.wifi)).target
+        target.wasRestarted = { true }
+        do {
+            try await quickRouter().settle(target, meter: nil)
+            XCTFail("the copy went on")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, WebDAVSession.restartStoppedCopyMessage)
+        }
+        target.sameRun = false
+        do {
+            try await quickRouter().settle(target, meter: nil)
+            XCTFail("no way answers")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, CompanionTransportRouter.lostMessage)
+        }
+    }
+
     func testAnotherPCOrARestartedCompanionStopsTheTransfer() async {
         for other in [facts(.wifi, stamp: "RUN-2"), facts(.wifi, peer: String(repeating: "EF", count: 32), pin: String(repeating: "EF", count: 32))] {
             let fake = FakeRoute(facts(.usb))
@@ -649,7 +669,9 @@ final class Build75RouteTests: XCTestCase {
                 try await quickRouter().settle(fake.target, meter: nil)
                 XCTFail("moved to \(other)")
             } catch {
-                XCTAssertEqual(error.localizedDescription, CompanionTransportRouter.refusedMessage)
+                // Build 84: for the same PC in another run it says what has happened.
+                XCTAssertEqual(error.localizedDescription, other.rootStamp == "RUN-2" ? WebDAVSession.restartStoppedCopyMessage
+                    : CompanionTransportRouter.refusedMessage)
             }
             XCTAssertEqual(fake.adopted, [])
             XCTAssertEqual(fake.dropped, [.wifi])

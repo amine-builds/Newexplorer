@@ -153,6 +153,53 @@ final class ServerPlacesTests: XCTestCase {
         XCTAssertEqual(notice.old.flatMap { folder.texts[$0] }, "old")
     }
 
+    /// The app's own notice says them until OK was tapped, also after a restart of the app.
+    func testTheNoticeIsSaidUntilItWasSeen() async throws {
+        let folder = MadeUpFolder(.smb, ["Photos": MadeUpFolder.folder("old")], at: "/Backup")
+        let posted = expectation(description: "the page hears of it"), recovery = recovery!
+        let token = NotificationCenter.default.addObserver(forName: OperationRecovery.itemsKept, object: nil, queue: nil) { note in
+            if note.object as? OperationRecovery === recovery { posted.fulfill() }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+        try await recovery.arrive("Photos", replacing: folder.thing("Photos")!.look, in: folder) { hidden, _ in
+            folder.put(hidden, MadeUpFolder.folder("new"))
+        }
+        await fulfillment(of: [posted], timeout: 5)
+        let old = try XCTUnwrap(folder.texts.first { $0.value == "old" }?.key), words = "The old “Photos” is kept as “\(old)”."
+        XCTAssertEqual(recovery.unseen().map(\.words), [words])
+        let next = OperationRecovery(directory: journal)
+        XCTAssertEqual(next.unseen().map(\.words), [words])
+        next.saw(next.unseen())
+        XCTAssertEqual(next.unseen(), [])
+        XCTAssertEqual(next.records(), [], "nothing else keeps the record")
+        XCTAssertEqual(OperationRecovery(directory: journal).unseen(), [])
+    }
+
+    /// OK while the folder is being looked at: the look saves its record at the end, and the notice must not come back with it.
+    func testOKDuringALook() async throws {
+        let folder = MadeUpFolder(.smb, ["a.txt": MadeUpFolder.file("old")])
+        // The app ends right after the old one has made room.
+        folder.onRequest = { $0.hasPrefix("rename .NX-") ? .ends : nil }
+        try? await copy("a.txt", over: folder.thing("a.txt")!.look, to: folder)
+        folder.onRequest = nil
+        folder.put("a.txt", MadeUpFolder.file("theirs", 700))
+        let next = OperationRecovery(directory: journal)
+        try await next.recover(in: folder.scope, directory: folder)
+        let first = next.unseen()
+        XCTAssertEqual(first.count, 1)
+        XCTAssertTrue(first.first?.words.contains("was interrupted. The old one is “a (replaced ") == true, first.first?.words ?? "")
+        folder.onRequest = { [next] request in
+            if request.hasPrefix("look .NX-") { next.saw(first) }
+            return nil
+        }
+        try await next.recover(in: folder.scope, directory: folder)
+        XCTAssertEqual(next.unseen(), [])
+        XCTAssertEqual(OperationRecovery(directory: journal).unseen(), [], "also after a restart")
+        let record = try XCTUnwrap(next.records().first?.server)
+        XCTAssertNil(record.notice)
+        XCTAssertFalse(record.hiddenNames.isEmpty, "the app still looks for its hidden names")
+    }
+
     func testWhatChangedAfterTheQuestionIsNotReplaced() async throws {
         let folder = MadeUpFolder(.sftp, ["a.txt": MadeUpFolder.file("old")])
         let asked = folder.thing("a.txt")!.look

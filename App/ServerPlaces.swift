@@ -276,10 +276,12 @@ extension OperationRecovery {
         guard let save = work.save else { return }
         var record = record
         if !isTold, end.leavesNames {
-            record.notice = ReplaceNotice(name: record.name, old: end.old, new: [end.new].compactMap { $0 }, parts: end.parts)
+            record.notice = ReplaceNotice(name: record.name, old: end.old, new: [end.new].compactMap { $0 }, parts: end.parts,
+                                          isDone: end.how == .done ? true : nil, oldStays: end.oldStays)
             try? save(record)
         }
         if record.isOver(at: Date()) { finish(work.id) } else { release(work.id) }
+        if record.notice != nil { NotificationCenter.default.post(name: Self.itemsKept, object: self, userInfo: ["count": 1]) }
     }
 }
 

@@ -179,6 +179,12 @@ struct OperationScope: Codable, Hashable {
         return OperationScope(kind: "webdav", host: baseURLString.lowercased(), port: 0,
                               user: caps.isCompanion ? (caps.rootStamp ?? "") : "", path: folder)
     }
+    /// The folder's own name, for a notice. Nil at the top of a server.
+    var folderName: String? {
+        let folder = path.split(separator: "/", omittingEmptySubsequences: true).last.map(String.init)
+        // SMB: the shared folder stands in front, `photos:2026/december`.
+        return kind == "smb" ? folder.map { $0.split(separator: ":").last.map(String.init) ?? $0 } : folder
+    }
     var localURL: URL? {
         guard kind == "local" else { return nil }
         let full = path.hasPrefix("~") ? NSHomeDirectory() + String(path.dropFirst()) : path
@@ -407,6 +413,9 @@ final class OperationRecovery: @unchecked Sendable {
     /// Build 84: the names that copies to servers are working on now.
     private var held: [UUID: (scope: OperationScope, name: String)] = [:]
     private var keptNames: [String] = []
+    /// Build 84: what the app's own notice still has to say about records of older versions, and what the person has seen.
+    private var keptOlder: [Unseen] = []
+    private var seenNotices: [UUID: ReplaceNotice] = [:]
     private var sweptLocal = false
     /// Writes a record. Replaced by tests to simulate a full disk.
     var writer: (Data, URL) throws -> Void = { data, url in try data.write(to: url, options: .atomic) }
@@ -495,20 +504,78 @@ final class OperationRecovery: @unchecked Sendable {
 
     private func report(_ outcomes: [RecoveryOutcome]) {
         var restored = 0, completed = 0
-        var kept: [String] = []
+        var kept: [String] = [], older: [Unseen] = []
         for outcome in outcomes {
             switch outcome {
             case .restored: restored += 1
             case .completed, .discardedStage: completed += 1
-            case let .kept(_, recovered): kept.append(recovered)
+            case let .kept(name, recovered):
+                kept.append(recovered)
+                older.append(Unseen(words: ReplaceWords.recovered(name, as: recovered)))
             }
         }
         if restored > 0 { NXDiagnostics.shared.event("recovery_restored", item: restored) }
         if completed > 0 { NXDiagnostics.shared.event("recovery_completed", item: completed) }
         guard !kept.isEmpty else { return }
         NXDiagnostics.shared.event("recovery_kept", item: kept.count)
-        lock.withLock { keptNames.append(contentsOf: kept) }
+        lock.withLock {
+            keptNames.append(contentsOf: kept)
+            keptOlder.append(contentsOf: older)
+        }
         NotificationCenter.default.post(name: Self.itemsKept, object: self, userInfo: ["count": kept.count])
+    }
+
+    // MARK: Build 84: the app's own notice
+
+    /// Something that a clean-up has left, for the app's own notice. It is said until the person has seen it.
+    struct Unseen: Equatable, Sendable {
+        fileprivate var id: UUID?
+        fileprivate var notice: ReplaceNotice?
+        let words: String
+        fileprivate init(words: String) { self.words = words }
+        fileprivate init(_ record: OperationRecord, _ notice: ReplaceNotice) {
+            id = record.id
+            self.notice = notice
+            words = ReplaceWords.cleanedUp(notice, in: record.scope.folderName)
+        }
+    }
+
+    /// The names of a Replace stand in its record, so they are here after a restart of the app too.
+    func unseen() -> [Unseen] {
+        let (older, seen) = lock.withLock { (keptOlder, seenNotices) }
+        return older + records().compactMap { record in
+            guard let notice = record.server?.notice, seen[record.id] != notice else { return nil }
+            return Unseen(record, notice)
+        }
+    }
+
+    /// The person has tapped OK on exactly these.
+    func saw(_ all: [Unseen]) {
+        lock.withLock {
+            keptOlder.removeAll { all.contains($0) }
+            for one in all { if let id = one.id { seenNotices[id] = one.notice } }
+        }
+        for one in all { if let id = one.id { putAway(id) } }
+    }
+
+    /// Not while somebody is at work with the record: then it comes when the work is over.
+    private func putAway(_ id: UUID) {
+        guard let seen = lock.withLock({ () -> ReplaceNotice? in
+            guard let notice = seenNotices[id], active.insert(id).inserted else { return nil }
+            return notice
+        }) else { return }
+        defer { release(id) }
+        // A newer notice hasn't been seen yet.
+        guard let record = records().first(where: { $0.id == id }), var replace = record.server, replace.notice == seen else { return }
+        replace.seen()
+        do {
+            if replace.isOver(at: Date()) {
+                try FileManager.default.removeItem(at: file(id))
+            } else {
+                try write(OperationRecord(id: id, scope: record.scope, launch: record.launch, created: record.created, replace: replace))
+            }
+            lock.withLock { seenNotices[id] = nil }
+        } catch {} // It isn't said again before the next start of the app.
     }
 
     // MARK: Recovery
@@ -556,7 +623,10 @@ final class OperationRecovery: @unchecked Sendable {
     func recover(in scope: OperationScope, directory remote: any OperationDirectory) async throws -> [RecoveryOutcome] {
         let claimed = claim(scope, older: (remote as? any ServerFolder)?.olderScope)
         guard !claimed.isEmpty else { return [] }
-        defer { lock.withLock { for record in claimed { active.remove(record.id) } } }
+        defer {
+            lock.withLock { for record in claimed { active.remove(record.id) } }
+            for record in claimed where record.server?.notice != nil { putAway(record.id) }
+        }
         var outcomes: [RecoveryOutcome] = []
         for record in claimed {
             if let replace = record.server {
