@@ -1159,6 +1159,12 @@ final class WebDAVSession: @unchecked Sendable {
     /// The way requests go over now.
     var activeLink: CompanionLink { sessionLock.withLock { (detour ?? self).link } }
 
+    /// Build 84: over the cable each PC has its own entrance, a port on this iPhone.
+    var cableEntrance: Int? {
+        let way = sessionLock.withLock { detour ?? self }
+        return way.link == .usb ? way.baseURL.port : nil
+    }
+
     /// Build 83 (NX083-01): the next piece goes to a Companion over Wi-Fi, so its size fits the Wi-Fi.
     private var piecesFitWiFi: Bool { capabilities.isCompanion && activeLink != .usb }
 
@@ -1351,7 +1357,7 @@ final class WebDAVSession: @unchecked Sendable {
 
     /// No request goes into a cable that has no live connection (Rule 3 of Build 83 review repair 1).
     private func ensureActiveCableIsAlive() throws {
-        if activeLink == .usb, CompanionTransportRouter.source?.cableIsOut(for: capabilities.peerID) == true {
+        if activeLink == .usb, CompanionTransportRouter.source?.cableIsOut(for: capabilities.peerID, entrance: cableEntrance) == true {
             throw URLError(.networkConnectionLost)
         }
     }
@@ -1651,7 +1657,7 @@ final class WebDAVSession: @unchecked Sendable {
                 // Build 75 review (FIX-01): the cable is out (the PC has no live connection waiting on it),
                 // so the piece goes straight to the route settle instead of three tries on a dead cable.
                 if Self.cableIsOut(hasRouter: router != nil, link: activeLink, error: error,
-                                   standbyLive: { USBBridgeService.cableStandbyLive() }) {
+                                   standbyLive: { USBBridgeService.cableStandbyLive(entrance: self.cableEntrance) }) {
                     throw error
                 }
                 if (error as? URLError)?.code == .timedOut {

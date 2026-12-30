@@ -409,7 +409,7 @@ final class Build75RouteTests: XCTestCase {
         defer { Darwin.close(request) }
         say("GET / HTTP/1.1\r\n\r\n", request)
         try await Task.sleep(nanoseconds: 300_000_000)
-        // Now it goes into the second PC. This is everything that PC gets until its connection ends.
+        // Now it goes into the second PC. This is everything that PC gets until its connection ends, or for five seconds.
         let second = try plugIn(pcB)
         defer { Darwin.close(second) }
         let got: Data = await Task.detached {
@@ -420,7 +420,8 @@ final class Build75RouteTests: XCTestCase {
                 all.append(contentsOf: buf[0..<n])
             }
         }.value
-        XCTAssertLessThanOrEqual(got.count, 1, "only the start byte may come, no request for the first PC")
+        // Build 84: each PC has its own entrance, so its connection stays, and the app asks it for its version there.
+        XCTAssertFalse(String(decoding: got, as: UTF8.self).contains("GET / "), "no request for the first PC")
 
         let third = try plugIn(pcB)
         defer { Darwin.close(third) }

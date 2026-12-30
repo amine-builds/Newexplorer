@@ -450,33 +450,72 @@ struct USBPeerInfo: Sendable, Equatable {
     }
 }
 
-private final class USBReverseTunnel: @unchecked Sendable {
+final class USBReverseTunnel: @unchecked Sendable {
+    /// Build 84: each PC has its own entrance on this iPhone, with a port of its own.
+    private final class Entrance {
+        /// The PC's certificate, or its name when it has none.
+        let pc: String
+        let hasCertificate: Bool
+        var peer: USBPeerInfo
+        var listener: USBHTTPListener?
+        var idle: [Int32] = []
+        var active: Set<Int32> = []
+        /// Requests that wait for a connection.
+        var waiting = 0
+        var usedAt = ProcessInfo.processInfo.systemUptime
+        /// It makes room for another PC.
+        var isGoing = false
+        init(_ peer: USBPeerInfo) {
+            self.peer = peer
+            hasCertificate = peer.fingerprint != nil
+            pc = Self.pc(peer)
+        }
+        static func pc(_ peer: USBPeerInfo) -> String { peer.fingerprint.map { "certificate " + $0 } ?? "name " + peer.pcName }
+        var port: UInt16 { listener?.port ?? 0 }
+        var isInUse: Bool { !idle.isEmpty || !active.isEmpty }
+    }
+    /// So many PCs with a certificate, and one without.
+    static let mostPCs = 4
+    /// The PC of each entrance there has been since the start of the app. Its port never becomes the entrance of another one.
+    final class Ports: @unchecked Sendable {
+        private let lock = NSLock()
+        private var pcs: [UInt16: String] = [:]
+        func give(_ port: UInt16, to pc: String) -> Bool {
+            lock.withLock {
+                if pcs[port] == nil { pcs[port] = pc }
+                return pcs[port] == pc
+            }
+        }
+    }
+    private static let ports = Ports()
+
     private let condition = NSCondition()
     private var running = false
     private var reverse: USBHTTPListener?
-    private var proxy: USBHTTPListener?
+    private var entrances: [Entrance] = []
+    /// The PC on the cable now. Its entrance stays when the cable comes out.
+    private var onCable: Entrance?
     private let onChange: @Sendable () -> Void
+    /// The PC on the cable, how many of its connections wait, and the port of its entrance.
+    private let onPeerChange: @Sendable (USBPeerInfo?, Int, UInt16) -> Void
 
-    var listening: Bool { reverse?.generation != nil && proxy?.generation != nil }
+    private(set) var reversePort: UInt16 = 0
+
+    init(onChange: @escaping @Sendable () -> Void = {},
+         onPeerChange: @escaping @Sendable (USBPeerInfo?, Int, UInt16) -> Void) {
+        self.onChange = onChange
+        self.onPeerChange = onPeerChange
+    }
+
+    var listening: Bool {
+        guard reverse?.generation != nil else { return false }
+        guard let entrance = condition.withLock({ onCable?.listener }) else { return true }
+        return entrance.generation != nil
+    }
 
     func checkListeners() {
         reverse?.checkSocket()
-        proxy?.checkSocket()
-    }
-    private var idlePool: [Int32] = []
-    private var activeFDs: Set<Int32> = []
-    private var peerInfo: USBPeerInfo?
-    /// The PC that was on the cable last. It stays when the cable comes out.
-    private var lastPC: String?
-    private let onPeerChange: @Sendable (USBPeerInfo?, Int) -> Void
-
-    private(set) var reversePort: UInt16 = 0
-    private(set) var localProxyPort: UInt16 = 0
-
-    init(onChange: @escaping @Sendable () -> Void = {},
-         onPeerChange: @escaping @Sendable (USBPeerInfo?, Int) -> Void) {
-        self.onChange = onChange
-        self.onPeerChange = onPeerChange
+        for listener in condition.withLock({ entrances.compactMap(\.listener) }) { listener.checkSocket() }
     }
 
     func start(reversePort requestedPort: UInt16) throws {
@@ -488,12 +527,6 @@ private final class USBReverseTunnel: @unchecked Sendable {
             }
             reverse = rev
             reversePort = rev.port
-            let prx = try USBHTTPListener(port: 0, role: .proxy, onChange: onChange) { [weak self] fd in
-                guard let self else { Darwin.close(fd); return }
-                self.handleLocalProxy(fd)
-            }
-            proxy = prx
-            localProxyPort = prx.port
         } catch {
             stop()
             throw error
@@ -501,51 +534,84 @@ private final class USBReverseTunnel: @unchecked Sendable {
     }
 
     /// The certificate of the PC on the cable now; nil when there is none, or it has none.
-    var peerFingerprint: String? { condition.withLock { peerInfo?.fingerprint } }
+    var peerFingerprint: String? { condition.withLock { onCable?.peer.fingerprint } }
 
-    /// True when the PC has no live connection on the cable, neither waiting nor in use.
-    func isOut() -> Bool {
-        guard liveStandby() == 0 else { return false }
-        condition.lock()
-        defer { condition.unlock() }
-        return idlePool.isEmpty && activeFDs.isEmpty
+    /// True when the PC has no live connection on the cable, neither waiting nor in use. `entrance`: the PC behind this port.
+    /// Nil: the one on the cable now.
+    func isOut(entrance port: UInt16? = nil) -> Bool {
+        guard liveStandby(entrance: port) == 0 else { return false }
+        return condition.withLock { find(port)?.isInUse != true }
+    }
+
+    /// Called with the lock held.
+    private func find(_ port: UInt16?) -> Entrance? {
+        guard let port else { return onCable }
+        return entrances.first { $0.port == port && !$0.isGoing }
     }
 
     /// Build 75 review (FIX-01): how many waiting connections from the PC are still alive. Dead ones
     /// (the cable came out) are closed; with none left and none in use, the PC counts as gone.
-    func liveStandby() -> Int {
-        var dead: [Int32] = []
+    func liveStandby(entrance port: UInt16? = nil) -> Int {
         condition.lock()
-        idlePool.removeAll { fd in
-            if LoopbackSocket.isAlive(fd) { return false }
-            dead.append(fd)
-            return true
-        }
-        let count = idlePool.count
-        let gone = running && count == 0 && activeFDs.isEmpty && peerInfo != nil
-        if gone { peerInfo = nil }
-        let peer = peerInfo
+        let dead = closeDead()
+        let isGone = running && settleOnCable()
+        let count = find(port)?.idle.count ?? 0
+        let now = state()
         condition.unlock()
         for fd in dead { Darwin.close(fd) }
-        if gone || !dead.isEmpty { onPeerChange(peer, count) }
+        if isGone || !dead.isEmpty { onPeerChange(now.peer, now.count, now.port) }
         return count
+    }
+
+    /// Takes the dead connections out of every entrance. Called with the lock held; the caller closes them.
+    private func closeDead() -> [Int32] {
+        var dead: [Int32] = []
+        for entrance in entrances {
+            entrance.idle.removeAll { fd in
+                if LoopbackSocket.isAlive(fd) { return false }
+                dead.append(fd)
+                return true
+            }
+        }
+        return dead
+    }
+
+    /// When the PC on the cable has no connection left, another one that still has some takes its place. Called with the lock held.
+    /// True when that has changed something.
+    private func settleOnCable() -> Bool {
+        guard let before = onCable, !before.isInUse || before.isGoing else { return false }
+        onCable = entrances.filter { $0.isInUse && !$0.isGoing }.max { $0.usedAt < $1.usedAt }
+        return true
+    }
+
+    /// Called with the lock held.
+    private func state() -> (peer: USBPeerInfo?, count: Int, port: UInt16) {
+        (onCable?.peer, onCable?.idle.count ?? 0, onCable?.port ?? 0)
     }
 
     func stop() {
         condition.lock()
         running = false
-        let pooled = idlePool
-        idlePool.removeAll()
-        let active = Array(activeFDs)
-        peerInfo = nil
+        let all = entrances
+        entrances = []
+        onCable = nil
         condition.broadcast()
         condition.unlock()
 
-        for fd in active { Darwin.shutdown(fd, SHUT_RDWR) }
-        for fd in pooled { Darwin.close(fd) }
+        for entrance in all { close(entrance) }
         reverse?.stop()
-        proxy?.stop()
-        onPeerChange(nil, 0)
+        onPeerChange(nil, 0, 0)
+    }
+
+    /// Only after it is out of `entrances`, so nobody else takes a connection from it.
+    private func close(_ entrance: Entrance) {
+        let (idle, active) = condition.withLock { () -> ([Int32], Set<Int32>) in
+            defer { entrance.idle = [] }
+            return (entrance.idle, entrance.active)
+        }
+        for fd in active { Darwin.shutdown(fd, SHUT_RDWR) }
+        for fd in idle { Darwin.close(fd) }
+        entrance.listener?.stop()
     }
 
     private func handleIncomingReverse(_ fd: Int32) {
@@ -573,79 +639,91 @@ private final class USBReverseTunnel: @unchecked Sendable {
         // Clear handshake timeout while sitting idle in standby pool; active timeout is applied on splice.
         LoopbackSocket.configureAccepted(fd, timeoutSeconds: 0)
 
-        var dropped: [Int32] = []
         condition.lock()
-        let count: Int
-        if !running {
-            dropped.append(fd)
-            count = 0
+        var left: [Entrance] = []
+        var dropped: [Int32] = []
+        var now = (peer: USBPeerInfo?.none, count: 0, port: UInt16(0))
+        if let entrance = entrance(for: info, left: &left), running {
+            dropped = closeDead()
+            while entrance.idle.count >= 12 { dropped.append(entrance.idle.removeFirst()) }
+            entrance.idle.append(fd)
+            entrance.peer = info
+            entrance.usedAt = ProcessInfo.processInfo.systemUptime
+            onCable = entrance
+            now = state()
+            // Requests can wait at more than one entrance.
+            condition.broadcast()
         } else {
-            idlePool.removeAll { existing in
-                if LoopbackSocket.isAlive(existing) { return false }
-                dropped.append(existing)
-                return true
-            }
-            while idlePool.count >= 12 {
-                dropped.append(idlePool.removeFirst())
-            }
-            idlePool.append(fd)
-            peerInfo = info
-            lastPC = info.fingerprint ?? info.pcName
-            count = idlePool.count
-            condition.signal()
+            dropped.append(fd)
         }
         condition.unlock()
 
         for d in dropped { Darwin.close(d) }
-        if count > 0 {
-            onPeerChange(info, count)
-        }
+        for entrance in left { close(entrance) }
+        if now.count > 0 { onPeerChange(now.peer, now.count, now.port) }
     }
 
-    private func popReverseConnection(waitSeconds: TimeInterval = 8.0) -> Int32? {
+    /// The entrance of this PC, a new one the first time. For a PC too many the one goes that was unused the longest, after the requests
+    /// that wait there have ended (`left`; the caller closes it). Called with the lock held, which it gives up while it waits for them.
+    private func entrance(for info: USBPeerInfo, left: inout [Entrance]) -> Entrance? {
+        let pc = Entrance.pc(info), hasCertificate = info.fingerprint != nil
+        func there() -> Entrance? { entrances.first { $0.pc == pc && !$0.isGoing } }
+        while true {
+            // Another connection of the same PC may have come while this one waited.
+            if let entrance = there() { return entrance }
+            let others = entrances.filter { $0.hasCertificate == hasCertificate && !$0.isGoing }
+            guard others.count >= (hasCertificate ? Self.mostPCs : 1),
+                  let old = others.min(by: { ($0.isInUse ? 1 : 0, $0.usedAt) < ($1.isInUse ? 1 : 0, $1.usedAt) }) else { break }
+            old.isGoing = true
+            condition.broadcast()
+            while old.waiting > 0 { condition.wait() }
+            entrances.removeAll { $0 === old }
+            if onCable === old { onCable = nil }
+            left.append(old)
+        }
+        guard running else { return nil }
+        let new = Entrance(info)
+        for _ in 0..<5 where new.listener == nil {
+            new.listener = try? USBHTTPListener(port: 0, role: .proxy, mayUse: { Self.ports.give($0, to: pc) }, onChange: onChange) { [weak self, weak new] fd in
+                guard let self, let new else { Darwin.close(fd); return }
+                self.handleLocalProxy(fd, at: new)
+            }
+        }
+        guard new.listener != nil else { return nil }
+        entrances.append(new)
+        return new
+    }
+
+    private func popReverseConnection(at entrance: Entrance, waitSeconds: TimeInterval = 8.0) -> Int32? {
         let deadline = Date().addingTimeInterval(waitSeconds)
         while true {
             var candidate: Int32?
-            var remaining = 0
-            var currentPeer: USBPeerInfo?
             var dead: [Int32] = []
             var shouldExit = false
-            var cleared = false
 
             condition.lock()
-            if !running {
+            var isGone = false
+            if !running || entrance.isGoing {
                 shouldExit = true
             } else {
-                while !idlePool.isEmpty {
-                    let fd = idlePool.removeFirst()
-                    if LoopbackSocket.isAlive(fd) {
-                        candidate = fd
-                        break
-                    } else {
-                        dead.append(fd)
-                    }
-                }
-                remaining = idlePool.count
+                dead = closeDead()
+                if !entrance.idle.isEmpty { candidate = entrance.idle.removeFirst() }
                 // Build 75 review (FIX-01): every waiting connection died and none is in use: the cable is out.
-                if candidate == nil, !dead.isEmpty, idlePool.isEmpty, activeFDs.isEmpty, peerInfo != nil {
-                    peerInfo = nil
-                    cleared = true
-                }
-                currentPeer = peerInfo
+                if candidate == nil, !dead.isEmpty { isGone = settleOnCable() }
                 if candidate == nil {
                     if Date() >= deadline {
                         shouldExit = true
-                    } else {
+                    } else if !isGone {
                         condition.wait(until: deadline)
                     }
                 }
             }
+            let now = state()
             condition.unlock()
 
             for d in dead { Darwin.close(d) }
-            if cleared { onPeerChange(nil, 0) }
+            if isGone || candidate != nil { onPeerChange(now.peer, now.count, now.port) }
             if let fd = candidate {
-                onPeerChange(currentPeer, remaining)
                 var goByte: UInt8 = 0x01
                 if LoopbackSocket.writeAll(fd: fd, bytes: &goByte, count: 1) {
                     return fd
@@ -657,33 +735,32 @@ private final class USBReverseTunnel: @unchecked Sendable {
         }
     }
 
-    private func handleLocalProxy(_ localClient: Int32) {
+    private func handleLocalProxy(_ localClient: Int32, at entrance: Entrance) {
         LoopbackSocket.configureAccepted(localClient, timeoutSeconds: 300)
-        // Build 83 (second review): a request can wait here while the cable goes from one PC to another. It is meant for
-        // the first one, so it ends here.
-        let pc = condition.withLock { lastPC }
-        guard let usbFD = self.popReverseConnection(waitSeconds: 8.0) else {
+        condition.withLock { entrance.waiting += 1 }
+        let connection = popReverseConnection(at: entrance)
+        if let connection { LoopbackSocket.configureAccepted(connection, timeoutSeconds: 300) }
+        condition.lock()
+        entrance.waiting -= 1
+        let isServed = connection != nil && running && !entrance.isGoing
+        if isServed, let connection {
+            entrance.active.formUnion([localClient, connection])
+            entrance.usedAt = ProcessInfo.processInfo.systemUptime
+        }
+        condition.broadcast()
+        condition.unlock()
+        guard isServed, let connection else {
             Darwin.close(localClient)
+            if let connection { Darwin.close(connection) }
             return
         }
-        LoopbackSocket.configureAccepted(usbFD, timeoutSeconds: 300)
-        self.condition.lock()
-        if !self.running || (pc != nil && pc != self.lastPC) {
-            self.condition.unlock()
-            Darwin.close(localClient)
-            Darwin.close(usbFD)
-            return
-        }
-        self.activeFDs.insert(localClient)
-        self.activeFDs.insert(usbFD)
-        self.condition.unlock()
 
-        LoopbackSocket.spliceBidirectional(localClient, usbFD) { [weak self] in
+        LoopbackSocket.spliceBidirectional(localClient, connection) { [weak self] in
             guard let self else { return }
-            self.condition.lock()
-            self.activeFDs.remove(localClient)
-            self.activeFDs.remove(usbFD)
-            self.condition.unlock()
+            self.condition.withLock {
+                entrance.active.subtract([localClient, connection])
+                entrance.usedAt = ProcessInfo.processInfo.systemUptime
+            }
         }
     }
 }
@@ -934,11 +1011,15 @@ final class USBHTTPListener: @unchecked Sendable {
 
     var generation: Int? { lock.withLock { running && listening ? serial : nil } }
 
-    init(port: UInt16, role: Role = .http, onChange: @escaping @Sendable () -> Void = {},
+    init(port: UInt16, role: Role = .http, mayUse: (UInt16) -> Bool = { _ in true }, onChange: @escaping @Sendable () -> Void = {},
          serve: @escaping @Sendable (Int32) -> Void) throws {
         self.role = role
         self.onChange = onChange
         let socket = try LoopbackSocket.bindAndListen(port: port)
+        guard mayUse(socket.actualPort) else {
+            Darwin.close(socket.fd)
+            throw ExplorerError("Port \(socket.actualPort) is in use.")
+        }
         self.port = socket.actualPort
         self.serve = serve
         Thread.detachNewThread { [self] in supervise(socket.fd) }
@@ -3107,6 +3188,7 @@ final class USBBridgeService: ObservableObject {
     @Published private(set) var pinRotatedAfterWrongTries = false
     @Published private(set) var iphonePort: UInt16 = 0
     @Published private(set) var reversePort: UInt16 = 0
+    /// The entrance of the PC on the cable now (`USBReverseTunnel`), 0 without one.
     @Published private(set) var localProxyPort: UInt16 = 0
     @Published private(set) var connectedPeer: USBPeerInfo?
     @Published private(set) var standbyStreams = 0
@@ -3118,16 +3200,17 @@ final class USBBridgeService: ObservableObject {
     private nonisolated static let liveTunnel = TunnelBox()
 
     /// True when the PC has at least one live connection waiting on the cable. Cheap, off the main actor.
-    nonisolated static func cableStandbyLive() -> Bool {
+    /// `entrance`: the PC behind this port. Nil: the one on the cable now.
+    nonisolated static func cableStandbyLive(entrance: Int? = nil) -> Bool {
         guard let tunnel = liveTunnel.lock.withLock({ liveTunnel.tunnel }) else { return false }
-        return tunnel.liveStandby() > 0
+        return tunnel.liveStandby(entrance: entrance.map(UInt16.init(truncatingIfNeeded:))) > 0
     }
 
     /// True when the PC has no live connection on the cable, neither waiting nor in use. While the cable is in, all
     /// of them can be in use for a moment.
-    nonisolated static func cableIsOut() -> Bool {
+    nonisolated static func cableIsOut(entrance: Int? = nil) -> Bool {
         guard let tunnel = liveTunnel.lock.withLock({ liveTunnel.tunnel }) else { return true }
-        return tunnel.isOut()
+        return tunnel.isOut(entrance: entrance.map(UInt16.init(truncatingIfNeeded:)))
     }
 
     /// True when the PC on the cable shows another certificate than the PC with this peer id. False when either is unknown.
@@ -3336,10 +3419,12 @@ final class USBBridgeService: ObservableObject {
                 guard let self, self.generation == gen else { return }
                 self.reverseReady = self.reverseTunnel?.listening == true
             }
-        }) { [weak self] peer, count in
+        }) { [weak self] peer, count, entrance in
             Task { @MainActor [weak self] in
                 guard let self, self.generation == gen else { return }
                 let changed = self.connectedPeer != peer
+                self.localProxyPort = entrance
+                self.reverseReady = self.reverseTunnel?.listening == true
                 self.connectedPeer = peer
                 self.standbyStreams = count
                 if changed {
@@ -3367,7 +3452,6 @@ final class USBBridgeService: ObservableObject {
         reverseReady = rev.listening
         Self.liveTunnel.lock.withLock { Self.liveTunnel.tunnel = rev }
         reversePort = rev.reversePort
-        localProxyPort = rev.localProxyPort
         isRunning = true
         refreshWiFiLink()
     }
@@ -3645,10 +3729,10 @@ final class USBBridgeService: ObservableObject {
     /// Build 76 review (B76-03): with this iPhone's own grant or the cable session; `pairing` uses the
     /// PC's shared password, which the PC takes for pairing calls.
     func makeUSBWebDAVSession(pairing: Bool = false) async throws -> WebDAVSession {
-        guard isRunning, localProxyPort > 0 else {
+        guard isRunning else {
             throw ExplorerError("Start USB Cable Mode first.")
         }
-        guard reverseReady, let peer = connectedPeer else {
+        guard reverseReady, let peer = connectedPeer, localProxyPort > 0 else {
             throw ExplorerError("Waiting for NewExplorer Companion on your Windows PC over USB.")
         }
         return try await WebDAVSession.connect(
@@ -3921,6 +4005,10 @@ struct USBCompanionRouteSource: CompanionRouteSource {
     }
 
     func cableIsOut() -> Bool { USBBridgeService.cableIsOut() }
+    func cableIsOut(for peerID: String?, entrance: Int?) -> Bool {
+        guard let entrance else { return cableIsOut(for: peerID) }
+        return USBBridgeService.cableIsOut(entrance: entrance)
+    }
     func cableGoesToAnotherPC(than peerID: String?) -> Bool { USBBridgeService.cableGoesToAnotherPC(than: peerID) }
 
     func trustedOverWiFi(_ session: WebDAVSession) async -> Bool {

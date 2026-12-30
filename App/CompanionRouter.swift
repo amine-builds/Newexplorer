@@ -65,6 +65,8 @@ protocol CompanionRouteSource: Sendable {
     func cableIsOut() -> Bool
     /// The cable goes to another PC than the one with this peer id.
     func cableGoesToAnotherPC(than peerID: String?) -> Bool
+    /// Build 84: each PC has its own entrance (a port on this iPhone), and the PC of this one has no live connection.
+    func cableIsOut(for peerID: String?, entrance: Int?) -> Bool
 }
 
 extension CompanionRouteSource {
@@ -73,6 +75,7 @@ extension CompanionRouteSource {
     /// Build 83 (second review): for this PC the cable is out, also while another PC is on it. A folder's requests only
     /// go to its own PC.
     func cableIsOut(for peerID: String?) -> Bool { cableIsOut() || cableGoesToAnotherPC(than: peerID) }
+    func cableIsOut(for peerID: String?, entrance: Int?) -> Bool { cableIsOut(for: peerID) }
 }
 
 /// The session the router works on, as plain steps, so the decisions can be tested without a PC.
@@ -340,7 +343,7 @@ extension WebDAVSession {
             answers: { [weak self] in
                 guard let self else { return false }
                 // Nothing comes back over a cable that is out; asking would only wait.
-                if self.activeLink == .usb, source.cableIsOut(for: facts.peerID) { return false }
+                if self.activeLink == .usb, source.cableIsOut(for: facts.peerID, entrance: self.cableEntrance) { return false }
                 return await self.activeRouteAnswers()
             },
             candidate: { [weak self] link in
@@ -420,7 +423,7 @@ extension WebDAVSession {
     /// Wi-Fi first instead.
     func leaveDeadCable(meter: TransferMeter? = nil) async throws {
         guard router != nil, activeLink == .usb,
-              CompanionTransportRouter.source?.cableIsOut(for: capabilities.peerID) == true else { return }
+              CompanionTransportRouter.source?.cableIsOut(for: capabilities.peerID, entrance: cableEntrance) == true else { return }
         _ = try await settleRoute(meter: meter, newRun: true)
     }
 }
