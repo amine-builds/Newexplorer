@@ -602,6 +602,14 @@ final class WebDAVXMLParser: NSObject, XMLParserDelegate {
         var contentLength: Int64? = nil
         var modified: Date? = nil
         var displayName: String? = nil
+        /// Build 84: a strong version, and the server's word about this one thing when it isn't about single properties.
+        var version: String? = nil
+        var status = ""
+
+        var look: ServerLook {
+            ServerLook(kind: isCollection ? .folder : .file, size: isCollection ? nil : contentLength,
+                       date: modified?.timeIntervalSince1970, version: isCollection ? nil : version)
+        }
     }
 
     private var responses: [RawResponse] = []
@@ -612,6 +620,7 @@ final class WebDAVXMLParser: NSObject, XMLParserDelegate {
     private var propstatContentLength: Int64?
     private var propstatModified: Date?
     private var propstatDisplayName: String?
+    private var propstatVersion: String?
     private var inResourceType = false
     private var textBuffer = ""
 
@@ -655,10 +664,17 @@ final class WebDAVXMLParser: NSObject, XMLParserDelegate {
                 name: name,
                 isFolder: row.isCollection,
                 bytes: row.isCollection ? nil : row.contentLength,
-                date: row.modified
+                date: row.modified,
+                look: row.look
             ))
         }
         return entries
+    }
+
+    /// Build 84: only a strong version (`"…"`) tells one state of a file from every other one. A weak one (`W/"…"`) counts as none.
+    static func strongVersion(_ raw: String) -> String? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.count > 2 && text.hasPrefix("\"") && text.hasSuffix("\"") ? text : nil
     }
 
     /// The single item a Depth 0 lookup answers for, under the name that was asked for.
@@ -668,9 +684,22 @@ final class WebDAVXMLParser: NSObject, XMLParserDelegate {
         parser.shouldProcessNamespaces = true
         parser.delegate = delegate
         guard parser.parse() else { throw ExplorerError("Could not read the WebDAV answer.") }
-        guard delegate.responses.count == 1, let row = delegate.responses.first, !row.href.isEmpty else { return nil }
+        // Build 84: an answer that can't be read isn't the answer that nothing is there. Some servers name what is inside a folder too.
+        let rows = delegate.responses.filter { !$0.href.isEmpty }
+        func isAsked(_ row: RawResponse) -> Bool {
+            let path = URL(string: row.href).flatMap { $0.scheme == nil ? nil : $0.path } ?? row.href.removingPercentEncoding ?? row.href
+            return (WebDAVSession.normalizePath(path) as NSString).lastPathComponent == name
+        }
+        guard let row = rows.count == 1 ? rows.first : rows.filter(isAsked).min(by: { $0.href.count < $1.href.count }) else {
+            throw ExplorerError("Could not read the WebDAV answer.")
+        }
+        // "This one isn't there", said inside an answer about several things.
+        guard row.status.isEmpty || row.status.contains(" 200") else {
+            if row.status.contains(" 404") { return nil }
+            throw ExplorerError("Could not read the WebDAV answer.")
+        }
         return Entry(id: name, name: name, isFolder: row.isCollection,
-                     bytes: row.isCollection ? nil : row.contentLength, date: row.modified)
+                     bytes: row.isCollection ? nil : row.contentLength, date: row.modified, look: row.look)
     }
 
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
@@ -687,6 +716,7 @@ final class WebDAVXMLParser: NSObject, XMLParserDelegate {
             propstatContentLength = nil
             propstatModified = nil
             propstatDisplayName = nil
+            propstatVersion = nil
         case "resourcetype":
             inResourceType = true
         case "collection":
@@ -709,13 +739,15 @@ final class WebDAVXMLParser: NSObject, XMLParserDelegate {
                 currentResponse?.href = text
             }
         case "status":
-            if inPropstat { propstatStatus = text }
+            if inPropstat { propstatStatus = text } else { currentResponse?.status = text }
         case "getcontentlength":
             if inPropstat, let n = Int64(text) { propstatContentLength = n }
         case "getlastmodified":
             if inPropstat, let d = Self.parseDate(text) { propstatModified = d }
         case "displayname":
             if inPropstat, !text.isEmpty { propstatDisplayName = text }
+        case "getetag":
+            if inPropstat { propstatVersion = Self.strongVersion(text) }
         case "resourcetype":
             inResourceType = false
         case "propstat":
@@ -725,6 +757,7 @@ final class WebDAVXMLParser: NSObject, XMLParserDelegate {
                 if let len = propstatContentLength { currentResponse?.contentLength = len }
                 if let mod = propstatModified { currentResponse?.modified = mod }
                 if let dn = propstatDisplayName { currentResponse?.displayName = dn }
+                if let version = propstatVersion { currentResponse?.version = version }
             }
             inPropstat = false
         case "response":
@@ -1968,6 +2001,7 @@ final class WebDAVSession: @unchecked Sendable {
             <D:displayname/>
             <D:getcontentlength/>
             <D:getlastmodified/>
+            <D:getetag/>
             <D:resourcetype/>
           </D:prop>
         </D:propfind>
@@ -2000,6 +2034,7 @@ final class WebDAVSession: @unchecked Sendable {
           <D:prop>
             <D:getcontentlength/>
             <D:getlastmodified/>
+            <D:getetag/>
             <D:resourcetype/>
           </D:prop>
         </D:propfind>
@@ -2579,6 +2614,50 @@ final class WebDAVSession: @unchecked Sendable {
         } else {
             try await checkHTTPForCopy(http, data: data, copyStamp: rootStamp ?? activeRootStamp)
         }
+    }
+
+    // MARK: Build 84: one name, one request
+
+    /// A look at one name. 404 is the only way to say that nothing is there.
+    func look(atPath path: String) async -> ServerSight {
+        try? await leaveDeadCable()
+        do {
+            guard let entry = try await item(atPath: path) else { return .nothing }
+            return .thing(entry.look ?? ServerLook(entry))
+        } catch { return .noAnswer }
+    }
+
+    /// Only a clear yes is a yes. "Will be done later" (202), "done in part" (207), every other 2xx and every 5xx count like a lost
+    /// answer, and a 4xx is a clear no.
+    static func answer(_ status: Int, yes: Set<Int>) -> ServerAnswer {
+        if yes.contains(status) { return .done }
+        return (400...499).contains(status) ? .refused : .noAnswer(inPart: status == 207)
+    }
+
+    /// One request, sent once. `mark`: the run of the PC in which the work has begun. A PC that was restarted since refuses it, and
+    /// it isn't sent again for the new run.
+    private func once(_ request: URLRequest, yes: Set<Int>) async -> (reply: ServerReply, status: Int) {
+        guard let (data, http) = try? await sendData(request, refreshRoot: false) else { return (ServerReply(.noAnswer(inPart: false)), 0) }
+        let answer = Self.answer(http.statusCode, yes: yes)
+        return (ServerReply(answer, answer == .refused ? Self.httpError(for: http, data: data).localizedDescription : nil), http.statusCode)
+    }
+
+    /// Without overwriting anything, and without a condition: servers don't treat one the same way, and the look after it shows
+    /// what has moved.
+    func moveOnce(from source: String, to destination: String, mark: String?) async -> ServerReply {
+        try? await leaveDeadCable()
+        var req = makeRequest(url: itemURL(forPath: source), method: "MOVE", rootStamp: mark)
+        req.setValue(itemURL(forPath: destination).absoluteString, forHTTPHeaderField: "Destination")
+        req.setValue("F", forHTTPHeaderField: "Overwrite")
+        return await once(req, yes: [200, 201, 204]).reply
+    }
+
+    /// One file. `version`: only as long as it is this very version, on a server that checks it.
+    func deleteOnce(atPath path: String, version: String?, mark: String?) async -> (reply: ServerReply, status: Int) {
+        try? await leaveDeadCable()
+        var req = makeRequest(url: itemURL(forPath: path), method: "DELETE", rootStamp: mark)
+        if let version { req.setValue(version, forHTTPHeaderField: "If-Match") }
+        return await once(req, yes: [200, 204])
     }
 
     /// Build 83 (second review): moves a file onto another one on the same PC. The PC compares the file there with the
@@ -3352,12 +3431,16 @@ final class WebDAVSession: @unchecked Sendable {
 
     /// `expectedRevision` is the destination revision the person approved for Replace. The PC
     /// refuses the upload if that file changed since; nil keeps the earlier behaviour.
+    /// Build 84, for another WebDAV server than the PC. `asked`: what the question about Replace was about. `inNewFolder`: the copy
+    /// has just made the folder itself. `tell` takes the names that are left at the end. Without it the app's own notice says them.
     func uploadFile(at localURL: URL, toPath remotePath: String, replacing: Bool,
                     meter: TransferMeter? = nil,
                     mode: WebDAVTransportMode? = nil,
                     trace: (@Sendable (String) -> Void)? = nil,
                     expectedRevision: String? = nil,
-                    reportsUnknownMove: Bool = false) async throws {
+                    reportsUnknownMove: Bool = false,
+                    asked: ServerLook? = nil, inNewFolder: Bool = false,
+                    tell: ((ReplaceEnd) -> Void)? = nil) async throws {
         beginActiveUse()
         defer { endActiveUse() }
         try meter?.check()
@@ -3373,7 +3456,12 @@ final class WebDAVSession: @unchecked Sendable {
         let effective = mode ?? WebDAVSettings.currentMode()
         let parallelThreshold: Int64 = 2 * 1024 * 1024
 
-        if effective == .auto,
+        if !capabilities.isCompanion {
+            NXRunFacts.shared.engine(.uploadSingle, chunk: 0, workers: 1)
+            try await uploadToOtherServer(at: localURL, toPath: remotePath, fileSize: fileSize, replacing: replacing,
+                                          asked: asked, inNewFolder: inNewFolder, meter: meter, trace: trace, tell: tell)
+            NXRunFacts.shared.fileDone(checked: false)
+        } else if effective == .auto,
            capabilities.supportsChunkedUpload,
            fileSize >= parallelThreshold {
             try await uploadChunkedParallel(at: localURL, toPath: remotePath, fileSize: fileSize, replacing: replacing,
@@ -3403,6 +3491,50 @@ final class WebDAVSession: @unchecked Sendable {
     private static func named(_ error: Error, _ remotePath: String) -> Error {
         guard let refused = error as? ReplaceRefused, refused.name == nil else { return error }
         return ReplaceRefused(name: (normalizePath(remotePath) as NSString).lastPathComponent)
+    }
+
+    /// Build 84: on another WebDAV server than the PC a file arrives under a hidden name, and the five steps of `ServerReplace` give
+    /// it its own.
+    private func uploadToOtherServer(at localURL: URL, toPath remotePath: String, fileSize: Int64, replacing: Bool,
+                                     asked: ServerLook?, inNewFolder: Bool, meter: TransferMeter?,
+                                     trace: (@Sendable (String) -> Void)?, tell: ((ReplaceEnd) -> Void)?) async throws {
+        let started = ProcessInfo.processInfo.systemUptime
+        let norm = Self.normalizePath(remotePath)
+        let name = (norm as NSString).lastPathComponent
+        let folder = WebDAVOperationDirectory(session: self, path: (norm as NSString).deletingLastPathComponent)
+        // Without a question of its own the look right before the upload is the question.
+        let approved = replacing ? try await folder.whatIsThere(name, asked: asked) : nil
+        try await OperationRecovery.shared.arrive(name, replacing: approved, in: folder, prefix: ".NX-put-",
+                                                  inNewFolder: inNewFolder, tell: tell) { hidden, sent in
+            try await self.put(localURL, toPath: self.child(folder.path, hidden), size: fileSize, sent: sent, meter: meter)
+        }
+        let elapsed = max(ProcessInfo.processInfo.systemUptime - started, 0.0001)
+        trace?(String(format: "engine=webdav-standard (1 stream), bytes=%lld, total=%.3fs", fileSize, elapsed))
+    }
+
+    private func put(_ localURL: URL, toPath path: String, size: Int64, sent: SentBytes, meter: TransferMeter?) async throws {
+        var req = makeRequest(url: itemURL(forPath: path), method: "PUT", timeout: 300)
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        req.setValue(String(size), forHTTPHeaderField: "Content-Length")
+        sent.set(0, all: size == 0)
+        let counter = ByteCounter()
+        let data: Data, http: HTTPURLResponse
+        do {
+            (data, http) = try await uploadFileStream(req, fromFile: localURL, meter: meter,
+                                                      stopped: { sent.set($0 ?? size, all: ($0 ?? size) >= size) }) { count in
+                meter?.add(counter.delta(to: count))
+            }
+        } catch {
+            if let challenge = delegate.consumeCertificateChallenge() { throw challenge }
+            if meter?.isCancelled == true { throw CancellationError() }
+            throw error
+        }
+        let answer = Self.answer(http.statusCode, yes: [200, 201, 204])
+        sent.set(size, all: true, refused: answer == .refused)
+        guard answer == .done else {
+            if (200...299).contains(http.statusCode) { throw TransferUncertain() }
+            throw Self.httpError(for: http, data: data)
+        }
     }
 
     private func uploadStandardStreaming(at localURL: URL, toPath remotePath: String,
@@ -3486,6 +3618,7 @@ final class WebDAVSession: @unchecked Sendable {
 
     private func uploadFileStream(_ request: URLRequest, fromFile fileURL: URL,
                                   meter: TransferMeter?,
+                                  stopped: (@Sendable (Int64?) -> Void)? = nil,
                                   onSent: @escaping @Sendable (Int64) -> Void) async throws -> (Data, HTTPURLResponse) {
         try ensureActiveCableIsAlive()
         let taskHolder = TaskBox<URLSessionUploadTask>()
@@ -3502,6 +3635,8 @@ final class WebDAVSession: @unchecked Sendable {
                             wireDelegate.unregisterUploadProgress(taskID: tid)
                         }
                         if let error {
+                            // How many bytes have gone out before it broke off.
+                            stopped?(taskHolder.get()?.countOfBytesSent)
                             continuation.resume(throwing: error)
                             return
                         }

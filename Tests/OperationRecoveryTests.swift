@@ -516,7 +516,8 @@ final class OperationRecoveryTests: XCTestCase {
         XCTAssertEqual(again, [])
     }
 
-    func testRemoteReplaceCommittedBeforeTheBackupWasRemovedIsFinished() async throws {
+    /// Build 84: a later look deletes nothing on a server any more. The old one gets a visible name.
+    func testRemoteReplaceCommittedBeforeTheBackupWasRemovedKeepsTheOldOne() async throws {
         let journal = try folder()
         let old = ItemIdentity(isFolder: false, size: 3, modified: 100), new = ItemIdentity(isFolder: false, size: 4, modified: 200)
         var record = OperationRecord.replace(in: scope, name: "report.txt", backupPrefix: ".NX-bak-",
@@ -525,8 +526,11 @@ final class OperationRecoveryTests: XCTestCase {
         try pending(journal, record)
         let remote = FakeFolder([record.backup: (old, "old"), "report.txt": (new, "new!")])
         let outcomes = try await relaunch(journal).recover(in: scope, directory: remote)
-        XCTAssertEqual(outcomes, [.completed("report.txt")])
-        XCTAssertEqual(remote.texts, ["new!"])
+        guard case let .kept(name, recovered)? = outcomes.first, outcomes.count == 1 else { return XCTFail("\(outcomes)") }
+        XCTAssertEqual(name, "report.txt")
+        XCTAssertEqual(remote.files[recovered]?.text, "old")
+        XCTAssertEqual(remote.files["report.txt"]?.text, "new!")
+        XCTAssertEqual(remote.files.count, 2)
     }
 
     func testAnUnavailableFolderKeepsTheRecordForTheNextTry() async throws {

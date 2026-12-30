@@ -48,6 +48,14 @@ private struct RustDirEntryJSON: Decodable {
     let mtime: Double?
 }
 
+/// Build 84: what `nx_smb_look` tells about one name.
+private struct RustLookJSON: Decodable {
+    let kind: ServerLook.Kind
+    let size: Int64
+    let mtime: Double?
+    let number: UInt64?
+}
+
 final class RustSMB2Backend: SMBBackend, @unchecked Sendable {
     private static let queue = DispatchQueue(label: "Newexplorer.RustSMB", qos: .userInitiated, attributes: .concurrent)
 
@@ -241,6 +249,67 @@ final class RustSMB2Backend: SMBBackend, @unchecked Sendable {
         }
     }
 
+    // MARK: Build 84: one name, one request
+
+    var deletesOnlyFiles: Bool { true }
+
+    func look(atPath path: String) async -> ServerSight {
+        let box = handle
+        let sight = try? await Self.runBlocking { () -> ServerSight in
+            var outPtr: UnsafeMutablePointer<CChar>?
+            var errBuf = [CChar](repeating: 0, count: 512)
+            let code = path.withCString { nx_smb_look(box.raw, $0, &outPtr, &errBuf, errBuf.count) }
+            guard code == 0, let outPtr else { return .noAnswer }
+            defer { nx_smb_free_string(outPtr) }
+            return try Self.sight(Data(String(cString: outPtr).utf8))
+        }
+        return sight ?? .noAnswer
+    }
+
+    static func sight(_ json: Data) throws -> ServerSight {
+        guard let row = try JSONDecoder().decode(RustLookJSON?.self, from: json) else { return .nothing }
+        // The date takes the same way as in the list, so that both have the same last digit.
+        return .thing(ServerLook(kind: row.kind, size: row.kind == .folder ? nil : row.size,
+                                 date: row.mtime.map { Date(timeIntervalSince1970: $0).timeIntervalSince1970 }, number: row.number))
+    }
+
+    func renameOnce(atPath source: String, toPath destination: String) async -> ServerReply {
+        let box = handle
+        let reply = try? await Self.runBlocking { () -> ServerReply in
+            var errBuf = [CChar](repeating: 0, count: 512)
+            let code = source.withCString { s in
+                destination.withCString { d in nx_smb_rename_once(box.raw, s, d, &errBuf, errBuf.count) }
+            }
+            switch code {
+            case 0: return ServerReply(.done)
+            case 2: return ServerReply(.refused, String(cString: errBuf))
+            default: return ServerReply(.noAnswer(inPart: false))
+            }
+        }
+        return reply ?? ServerReply(.noAnswer(inPart: false))
+    }
+
+    func deleteFile(atPath path: String, exactly seen: ServerLook) async -> ServerDeletion {
+        guard seen.kind == .file, let size = seen.size, let told = seen.date else { return .changed }
+        // Back to the digits that the server's engine has written: it compares them once more.
+        let date = (told * 1000).rounded() / 1000
+        let box = handle
+        let answer = try? await Self.runBlocking { () -> ServerDeletion in
+            var errBuf = [CChar](repeating: 0, count: 512)
+            let code = path.withCString {
+                nx_smb_delete_file_like(box.raw, $0, size, date, seen.number ?? 0, &errBuf, errBuf.count)
+            }
+            switch code {
+            case 0: return .deleted
+            case 1: return .changed
+            case 2: return .refused
+            case 3: return .gone
+            default: return .noAnswer
+            }
+        }
+        return answer ?? .noAnswer
+    }
+
     func downloadItem(atPath path: String, to localURL: URL,
                       maximumReadSize: Int? = nil,
                       trace: (@Sendable (String) -> Void)? = nil,
@@ -299,7 +368,14 @@ final class RustSMB2Backend: SMBBackend, @unchecked Sendable {
                     }
                 }
             }
-            guard code == 0 else { throw Self.mapError(code: code, buffer: errBuf) }
+            guard code == 0 else {
+                let error = Self.mapError(code: code, buffer: errBuf)
+                // The server itself says no, and the connection is fine.
+                if [ENOSPC, EBUSY, ENOENT, EEXIST, EISDIR, ENOTDIR].contains(code) {
+                    throw SMBUploadRefused(errorDescription: error.localizedDescription)
+                }
+                throw error
+            }
         }
     }
 }

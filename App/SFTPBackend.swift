@@ -385,6 +385,69 @@ final class SFTPSession: @unchecked Sendable {
         }
     }
 
+    /// Build 84: a status is the server's own answer. Everything else means that nobody knows what has happened.
+    static func isAnswer(_ error: Error) -> Bool {
+        let status: SFTPMessage.Status
+        if let own = error as? SFTPMessage.Status { status = own }
+        else if case let SFTPError.errorStatus(inner) = error { status = inner }
+        else { return false }
+        return status.errorCode != .noConnection && status.errorCode != .connectionLost
+    }
+
+    /// Build 84: one request, sent once, for a Replace. `withClient` sends it again after a new connection. Here only the next
+    /// request gets the new connection.
+    private func once(_ body: (SFTPClient) async throws -> Void) async -> ServerReply {
+        let client: SFTPClient
+        if let existing = currentSFTP() {
+            client = existing
+        } else {
+            // Nothing is sent without a connection, but only a look can say what is there.
+            guard let fresh = try? await reconnect() else { return ServerReply(.noAnswer(inPart: false)) }
+            client = fresh
+        }
+        do {
+            try await body(client)
+            return ServerReply(.done)
+        } catch {
+            if Self.isAnswer(error) { return ServerReply(.refused) }
+            stateLock.withLock { if sftp === client { sftp = nil } }
+            return ServerReply(.noAnswer(inPart: false))
+        }
+    }
+
+    /// A look at the name itself. A link is told as a link, also when it leads nowhere.
+    func look(atPath path: String) async -> ServerSight {
+        do {
+            return .thing(Self.look(of: try await withClient { try await $0.getLinkAttributes(at: path) }))
+        } catch {
+            let code = (error as? SFTPMessage.Status)?.errorCode
+            return code == .noSuchFile ? .nothing : .noAnswer
+        }
+    }
+
+    static func look(of attributes: SFTPFileAttributes) -> ServerLook {
+        let kind: ServerLook.Kind
+        switch (attributes.permissions ?? 0) & 0o170000 {
+        case 0o040000: kind = .folder
+        // A server that doesn't tell the kind has files here, as in the list.
+        case 0, 0o100000: kind = .file
+        // Neither a file nor a folder: nothing here touches it.
+        default: kind = .link
+        }
+        return ServerLook(kind: kind, size: kind == .folder ? nil : attributes.size.map { Int64(min($0, UInt64(Int64.max))) },
+                          date: attributes.accessModificationTime?.modificationTime.timeIntervalSince1970)
+    }
+
+    /// Without overwriting anything.
+    func renameOnce(at oldPath: String, to newPath: String) async -> ServerReply {
+        await once { try await $0.rename(at: oldPath, to: newPath) }
+    }
+
+    /// SFTP's own deletion of a file. It leaves a folder alone.
+    func removeFileOnce(at path: String) async -> ServerReply {
+        await once { try await $0.remove(at: path) }
+    }
+
     func disconnect() async {
         let client: SSHClient? = stateLock.withLock {
             let previous = ssh
@@ -427,7 +490,8 @@ final class SFTPSession: @unchecked Sendable {
                 guard isFolder || kind == 0 || kind == 0o100000 else { return nil }
                 let bytes = isFolder ? nil : item.attributes.size.map { Int64(min($0, UInt64(Int64.max))) }
                 let modified = item.attributes.accessModificationTime?.modificationTime
-                return Entry(id: item.filename, name: item.filename, isFolder: isFolder, bytes: bytes, date: modified)
+                return Entry(id: item.filename, name: item.filename, isFolder: isFolder, bytes: bytes, date: modified,
+                             look: Self.look(of: item.attributes))
             }
         }
     }
@@ -507,11 +571,15 @@ final class SFTPSession: @unchecked Sendable {
         }
     }
 
-    func uploadFile(at localURL: URL, toPath remotePath: String, replacing: Bool, meter: TransferMeter = TransferMeter()) async throws {
+    /// `asked`: what the question about Replace was about. `inNewFolder`: the copy has just made the folder itself.
+    /// `tell` takes the names that are left at the end. Without it the app's own notice says them.
+    func uploadFile(at localURL: URL, toPath remotePath: String, replacing: Bool, meter: TransferMeter = TransferMeter(),
+                    asked: ServerLook? = nil, inNewFolder: Bool = false, tell: ((ReplaceEnd) -> Void)? = nil) async throws {
         let clean = Self.normalizedPath(remotePath)
         let directory = (clean as NSString).deletingLastPathComponent
         let name = (clean as NSString).lastPathComponent
-        try await uploadSingleFile(localURL, toDirectory: directory.isEmpty ? "/" : directory, as: name, replacing: replacing, meter: meter)
+        try await uploadSingleFile(localURL, toDirectory: directory.isEmpty ? "/" : directory, as: name, replacing: replacing,
+                                   meter: meter, asked: asked, inNewFolder: inNewFolder, tell: tell)
     }
 
     func download(_ entry: Entry, from parent: String, to output: URL, meter: TransferMeter) async throws {
@@ -553,74 +621,41 @@ final class SFTPSession: @unchecked Sendable {
         try await uploadSingleFile(localURL, toDirectory: directory, as: name, replacing: replacing, meter: meter)
     }
 
-    func uploadSingleFile(_ localURL: URL, toDirectory directory: String, as name: String, replacing: Bool, meter: TransferMeter) async throws {
-        let target = child(directory, try safeName(name))
-        let temporaryName = ".NX-" + UUID().uuidString
-        let temporary = child(directory, temporaryName)
-        // Build 74 review: a replace is recorded before the original moves aside, like a folder replace, so a
-        // termination between the two renames is finished or undone later instead of stranding a hidden copy.
-        let recovery = OperationRecovery.shared
-        let place = SFTPOperationDirectory(session: self, path: directory)
-        var record: OperationRecord?
-        if replacing {
-            try await recovery.recover(in: .sftp(self, directory), directory: place)
-            if let original = try await place.items().first(where: { $0.name == name }) {
-                let made = OperationRecord.replace(in: .sftp(self, directory), name: name, backupPrefix: ".NX-bak-",
-                                                   stage: temporaryName, original: original.identity, incoming: nil,
-                                                   launch: recovery.launch)
-                try recovery.begin(made)
-                record = made
-            }
+    /// Build 84: the file arrives under a hidden name, and the five steps of `ServerReplace` give it its own.
+    func uploadSingleFile(_ localURL: URL, toDirectory directory: String, as name: String, replacing: Bool, meter: TransferMeter,
+                          asked: ServerLook? = nil, inNewFolder: Bool = false, tell: ((ReplaceEnd) -> Void)? = nil) async throws {
+        let name = try safeName(name)
+        let folder = SFTPOperationDirectory(session: self, path: directory)
+        // Without a question of its own the look right before the upload is the question.
+        let approved = replacing ? try await folder.whatIsThere(name, asked: asked) : nil
+        try await OperationRecovery.shared.arrive(name, replacing: approved, in: folder, inNewFolder: inNewFolder, tell: tell) { hidden, sent in
+            try await self.send(localURL, to: self.child(directory, hidden), sent: sent, meter: meter)
         }
-        var movedAside = false
+    }
+
+    /// Writes a file under a name that belongs to this copy alone, so after a new connection it may begin again.
+    private func send(_ localURL: URL, to path: String, sent: SentBytes, meter: TransferMeter) async throws {
+        let size = Int64(try localURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
         try await withClient { client in
-            // A reconnect retries this body; once the original may have moved, only recovery decides.
-            if movedAside { throw ExplorerError("The connection was lost while “\(name)” was replaced. Reopen the folder to check it.") }
-            let remote = try await client.openFile(filePath: temporary, flags: [.write, .create, .forceCreate])
+            sent.set(0, all: size == 0)
+            let remote = try await client.openFile(filePath: path, flags: [.write, .create, .forceCreate])
             do {
                 let reader = try FileHandle(forReadingFrom: localURL)
                 defer { try? reader.close() }
-                try await SFTPPipeline.upload(from: reader, to: remote, before: { try meter.check() }) { count in
-                    meter.add(Int64(count))
+                do {
+                    try await SFTPPipeline.upload(from: reader, to: remote, before: { try meter.check() }) { count in
+                        meter.add(Int64(count))
+                    }
+                } catch {
+                    // What was read may have gone out, no more than that.
+                    let read = Int64((try? reader.offset()) ?? UInt64(size))
+                    sent.set(read, all: read >= size, refused: Self.isAnswer(error))
+                    throw error
                 }
+                sent.set(size, all: true)
                 try await remote.close()
-                try meter.check()
-                if replacing, var current = record {
-                    current.incoming = try await place.items().first { $0.name == temporaryName }?.identity
-                    try recovery.update(current)
-                    record = current
-                    let backup = child(directory, current.backup)
-                    movedAside = true
-                    try await client.rename(at: target, to: backup)
-                    do {
-                        try await client.rename(at: temporary, to: target)
-                    } catch {
-                        // The rename may have happened with its reply lost; recovery keeps what it can't prove.
-                        try? await client.rename(at: backup, to: target)
-                        throw error
-                    }
-                    recovery.commit(&current)
-                    if (try? await client.remove(at: backup)) != nil {
-                        recovery.finish(current.id)
-                    } else {
-                        recovery.release(current.id)
-                    }
-                } else if replacing {
-                    // Nothing to replace was there when the record would have been made.
-                    try await client.rename(at: temporary, to: target)
-                } else {
-                    try await client.rename(at: temporary, to: target)
-                }
             } catch {
                 try? await remote.close()
-                if let record, movedAside {
-                    // Recovery restores the original or keeps both copies when it can't prove which is which.
-                    if recovery.isPending(record.id) { _ = await recovery.settle(record, directory: place) }
-                } else {
-                    // Nothing moved: the partial upload is ours and is removed.
-                    try? await client.remove(at: temporary)
-                    if let record { recovery.finish(record.id) }
-                }
                 throw error
             }
         }

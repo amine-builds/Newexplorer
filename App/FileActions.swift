@@ -218,7 +218,18 @@ enum FileActions {
                                         remote: SMBDirectory(server: server, path: path), in: ShareFolder(server, path))
             case let .delete(entries):
                 try checkRemoteDelete(entries, against: await server.entries(path))
-                for entry in entries { try await server.backend.removeItem(atPath: server.child(path, try safeName(entry.name))) }
+                for entry in entries {
+                    let name = try safeName(entry.name)
+                    // Build 84: a deletion that takes only this very file. The other one would go on into a folder that has got its name.
+                    if !entry.isFolder, let look = entry.look, look.isTold, server.backend.deletesOnlyFiles {
+                        let end = try await Task.detached {
+                            try await SMBOperationDirectory(server: server, path: path).delete(name, like: look)
+                        }.value
+                        if end != .deleted, end != .gone { throw ExplorerError(ReplaceWords.deleteStopped(name, end)) }
+                    } else {
+                        try await server.backend.removeItem(atPath: server.child(path, name))
+                    }
+                }
             }
             return nil
         case let .sftp(session, path):

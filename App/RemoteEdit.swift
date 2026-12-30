@@ -11,17 +11,35 @@ enum RemoteFileStamp: Equatable {
     case revision(String)
     /// Size and modification date from a folder listing (SFTP and plain WebDAV).
     case listed(bytes: Int64?, date: Date?)
+    /// Build 84: everything that a look at this one name has told (SFTP and plain WebDAV).
+    case seen(ServerLook)
     /// Nothing with that name is there.
     case missing
 }
 
+extension RemoteFileStamp {
+    /// Some servers name a strong version only a second after the last change. As long as one of the two has none, the rest decides.
+    func isStill(_ then: RemoteFileStamp) -> Bool {
+        if case let .seen(now) = self, case let .seen(then) = then {
+            return now.isSame(as: then, renamed: now.version == nil || then.version == nil)
+        }
+        return self == then
+    }
+}
+
 struct RemoteFileChanged: LocalizedError, Equatable {
-    enum Reason: Equatable { case changed, deleted, unknown }
+    enum Reason: Equatable { case changed, deleted, unknown, needsUpdate }
     var name: String
     var reason: Reason
+    /// Build 84: where the edits, and the file they were to replace, lie on the server now.
+    var names: [String] = []
 
-    var errorDescription: String? {
+    var errorDescription: String? { ([text] + names).joined(separator: " ") }
+
+    private var text: String {
         switch reason {
+        case .needsUpdate:
+            return ReplaceWords.needsUpdate(name) + " Your edits are still here."
         case .changed:
             return "“\(name)” changed on the server after you opened it. It wasn’t replaced, and your edits are still here."
         case .deleted:
@@ -46,6 +64,9 @@ enum RemoteEdit {
             guard let bytes1, let date1 else { throw RemoteFileChanged(name: name, reason: .unknown) }
             guard let bytes2, let date2 else { throw RemoteFileChanged(name: name, reason: .unknown) }
             guard bytes1 == bytes2, second(date1) == second(date2) else { throw RemoteFileChanged(name: name, reason: .changed) }
+        case let (.seen(look1)?, .seen(look2)):
+            guard look1.isTold, look2.isTold else { throw RemoteFileChanged(name: name, reason: .unknown) }
+            guard now.isStill(.seen(look1)) else { throw RemoteFileChanged(name: name, reason: .changed) }
         default:
             throw RemoteFileChanged(name: name, reason: .unknown)
         }
@@ -126,14 +147,19 @@ actor RemoteTextTarget {
         openedDigest = try? RemoteEdit.digest(of: url)
         guard let opened else { return }
         let after = try? await probe()
-        if after != opened { self.opened = nil }
+        if after?.isStill(opened) != true { self.opened = nil }
     }
 
     /// Replaces the remote file with `url` only if it is still the file that was opened.
     func save(_ url: URL) async throws {
-        let now = try await probe()
+        var now = try await probe()
         try RemoteEdit.check(name: name, opened: opened, now: now)
-        if case .listed = now {
+        var isToldByLook = false
+        switch now {
+        case .listed, .seen: isToldByLook = true
+        default: break
+        }
+        if isToldByLook {
             // Same size and second: confirm with the contents, since that is all a listing can tell.
             guard let fetch, let openedDigest else { throw RemoteFileChanged(name: name, reason: .unknown) }
             let folder = try Files.workspace()
@@ -142,12 +168,15 @@ actor RemoteTextTarget {
             do { try await fetch(current) } catch { throw RemoteFileChanged(name: name, reason: .unknown) }
             guard (try? RemoteEdit.digest(of: current)) == openedDigest else { throw RemoteFileChanged(name: name, reason: .changed) }
             // The size and date must still be the ones checked, or something wrote while it was compared.
-            guard (try? await probe()) == now else { throw RemoteFileChanged(name: name, reason: .changed) }
+            guard let last = try? await probe(), last.isStill(now) else { throw RemoteFileChanged(name: name, reason: .changed) }
+            now = last
         }
         do {
             try await replace(url, now)
         } catch is ReplaceRefused {
             throw RemoteFileChanged(name: name, reason: .changed)
+        } catch let stopped as ReplaceStopped where stopped.end.how == .changedMeanwhile {
+            throw RemoteFileChanged(name: name, reason: .changed, names: ReplaceWords.names(stopped.end, of: name))
         }
         opened = try? await probe()
         if opened == .missing { opened = nil }
@@ -161,9 +190,20 @@ actor RemoteTextTarget {
         return copy
     }
 
+    /// Build 84: the question of a Save is its own look right before it.
+    private static func look(at name: String, in place: any ServerFolder) async throws -> RemoteFileStamp {
+        switch try await place.look(at: .here(name)) {
+        case .nothing: return .missing
+        case let .thing(look): return .seen(look)
+        case .noAnswer: throw ExplorerError(ReplaceWords.cantLook(name))
+        }
+    }
+
     static func webDAV(session: WebDAVSession, folder: String, name: String) -> RemoteTextTarget {
         let path = session.child(folder, name)
-        let exact = session.capabilities.isCompanion && session.capabilities.supportsDestRevision
+        let isPC = session.capabilities.isCompanion
+        let exact = isPC && session.capabilities.supportsDestRevision
+        let place = WebDAVOperationDirectory(session: session, path: folder)
         return RemoteTextTarget(
             name: name, folder: folder,
             probe: {
@@ -173,14 +213,18 @@ actor RemoteTextTarget {
                     case .missing: return .missing
                     }
                 }
-                return RemoteEdit.stamp(of: name, in: try await session.entries(folder))
+                return try await look(at: name, in: place)
             },
             replace: { url, now in
-                if case let .revision(revision) = now {
+                switch now {
+                case let .revision(revision):
                     // The PC refuses the replace if the file changed after this check.
                     try await session.uploadFile(at: url, toPath: path, replacing: true, expectedRevision: revision)
-                } else {
-                    try await session.uploadFile(at: url, toPath: path, replacing: true)
+                case let .seen(look) where !isPC:
+                    try await session.uploadFile(at: url, toPath: path, replacing: true, asked: look)
+                default:
+                    // A PC that can't check a version: the same as Replace there.
+                    throw RemoteFileChanged(name: name, reason: .needsUpdate)
                 }
             },
             listNames: { Set(try await session.entries(folder).map(\.name)) },
@@ -192,10 +236,14 @@ actor RemoteTextTarget {
 
     static func sftp(session: SFTPSession, folder: String, name: String) -> RemoteTextTarget {
         let path = session.child(folder, name)
+        let place = SFTPOperationDirectory(session: session, path: folder)
         return RemoteTextTarget(
             name: name, folder: folder,
-            probe: { RemoteEdit.stamp(of: name, in: try await session.entries(folder)) },
-            replace: { url, _ in try await session.uploadFile(at: url, toPath: path, replacing: true) },
+            probe: { try await look(at: name, in: place) },
+            replace: { url, now in
+                guard case let .seen(look) = now else { throw RemoteFileChanged(name: name, reason: .unknown) }
+                try await session.uploadFile(at: url, toPath: path, replacing: true, asked: look)
+            },
             listNames: { Set(try await session.entries(folder).map(\.name)) },
             uploadNew: { url, copy in
                 try await session.uploadFile(at: url, toPath: session.child(folder, copy), replacing: false)

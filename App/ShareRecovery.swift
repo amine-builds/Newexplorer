@@ -29,14 +29,22 @@ struct SMBDirectory: RecoveryDirectory {
     func names() async throws -> [String] {
         try await server.backend.contentsOfDirectory(atPath: path).map(\.name)
     }
+    /// Build 84: sent once, also when the connection breaks.
     func rename(_ from: String, to: String) async throws {
-        try await server.backend.moveItem(atPath: server.child(path, from), toPath: server.child(path, to))
+        let reply = await server.backend.renameOnce(atPath: server.child(path, from), toPath: server.child(path, to))
+        switch reply.answer {
+        case .done: return
+        case .refused: throw ExplorerError(reply.words.flatMap { $0.isEmpty ? nil : $0 } ?? ReplaceWords.renameRefused(from))
+        case .noAnswer: throw ExplorerError(ReplaceWords.renameNotSure(from))
+        }
     }
     func remove(_ name: String) async throws {
         try await server.backend.removeItem(atPath: server.child(path, name))
     }
 }
 
+/// Build 84: only for renames that change nothing but capital letters, for the speed test, and for what Build 83 has left. A Replace on
+/// a network drive has the same record as on every other server (`OperationRecovery`).
 actor ShareRecovery {
     static let shared = ShareRecovery(directory: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("SMBRecovery", isDirectory: true))
@@ -51,8 +59,8 @@ actor ShareRecovery {
         var published = false
         var stage: String { ".NX-" + id.uuidString }
         var backup: String { ".NX-old-" + id.uuidString }
-        // When the server applied a rename but the reply was lost, keep both versions.
-        var recovered: String { "Recovered-" + id.uuidString }
+        /// The speed test's own file. Nothing else is ever deleted here.
+        var isBenchmark: Bool { name == "Benchmark-" + id.uuidString }
     }
 
     private let directory: URL
@@ -70,40 +78,6 @@ actor ShareRecovery {
         return files.filter { $0.pathExtension == "json" }.compactMap { url in
             try? JSONDecoder().decode(Record.self, from: Data(contentsOf: url))
         }
-    }
-
-    func perform(in folder: ShareFolder, remote: RecoveryDirectory, name: String, upload: Bool, replacing: Bool,
-                 prepare: (String) async throws -> Void, publish: (String) async throws -> Void) async throws {
-        // A pending record can also belong to another pane or a previous app session.
-        try await recover(in: folder, remote: remote)
-        let final = try safeName(name)
-        if try records().contains(where: { $0.folder == folder && $0.name.caseInsensitiveCompare(final) == .orderedSame }) {
-            throw ExplorerError("Another transfer is updating “\(final)”.")
-        }
-        var record = Record(id: UUID(), folder: folder, name: final, upload: upload, replacing: replacing)
-        try save(record)
-        active.insert(record.id)
-        defer { active.remove(record.id) }
-        do {
-            try await prepare(record.stage)
-            if replacing { try await remote.rename(final, to: record.backup) }
-            try await publish(record.stage)
-        } catch {
-            let transferError = error
-            do { try await reconcile(record, remote) }
-            catch {
-                throw ExplorerError("Transfer interrupted for “\(final)”. Reopen this shared folder to recover it. " + transferError.localizedDescription)
-            }
-            throw transferError
-        }
-        // Publication was acknowledged. If housekeeping fails it can be retried
-        // independently, without copying again or losing the move source.
-        record.published = true
-        do {
-            try save(record)
-            if replacing { try await remote.remove(record.backup) }
-            try FileManager.default.removeItem(at: file(record.id))
-        } catch { /* The durable record is reconciled on the next successful listing. */ }
     }
 
     // A benchmark only ever owns its unique staging file; nothing is published or replaced.
@@ -170,19 +144,28 @@ actor ShareRecovery {
         }
     }
 
+    /// Build 84: a record of Build 83 doesn't say whether the new one is complete, nor whether the old one was a file or a folder. So what
+    /// it has hidden gets its name back, or becomes visible. Nothing of it is deleted, except the speed test's own file.
     private func reconcile(_ record: Record, _ remote: RecoveryDirectory) async throws {
-        let names = try await remote.names()
+        var names = try await remote.names()
         func present(_ name: String) -> Bool { names.contains { $0.caseInsensitiveCompare(name) == .orderedSame } }
+        func show(_ hidden: String) async throws {
+            var number = 1
+            while present(ServerNames.recovered(record.name, isFolder: false, id: record.id, number: number)) { number += 1 }
+            let name = ServerNames.recovered(record.name, isFolder: false, id: record.id, number: number)
+            try await remote.rename(hidden, to: name)
+            names.append(name)
+        }
         if record.replacing && present(record.backup) {
             if !present(record.name) {
                 try await remote.rename(record.backup, to: record.original ?? record.name)
-            } else if record.published {
-                try await remote.remove(record.backup)
             } else {
-                try await remote.rename(record.backup, to: record.recovered)
+                try await show(record.backup)
             }
         }
-        if record.upload && present(record.stage) { try await remote.remove(record.stage) }
+        if record.upload && present(record.stage) {
+            if record.isBenchmark { try await remote.remove(record.stage) } else { try await show(record.stage) }
+        }
         try FileManager.default.removeItem(at: file(record.id))
     }
 }

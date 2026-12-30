@@ -259,12 +259,20 @@ struct TransferHooks {
     var approvedRevision: (@MainActor (String) -> String?)?
     // Build 75 (NX075-02, F-09): one listing of each Companion destination folder per transfer.
     var listings: DestinationListings?
+    /// Build 84: a Replace on a server has left names that the person has to know. Without it the app's own notice says them.
+    var replaced: (@Sendable (String, ReplaceEnd) -> Void)?
+
+    func tell(_ name: String) -> ((ReplaceEnd) -> Void)? {
+        replaced.map { replaced in { replaced(name, $0) } }
+    }
 }
 
 /// A name in a destination folder, as the transfer needs it.
 struct ListedName: Sendable, Equatable {
     let name: String
     let isFolder: Bool
+    /// Build 84: everything that the server has told about it.
+    var look: ServerLook? = nil
 }
 
 /// Build 75 (NX075-02, F-09): the destination folders a transfer has listed. A batch of 500 files into
@@ -343,7 +351,10 @@ struct ReplaceBaselineMemo {
 }
 
 struct TransferUncertain: LocalizedError {
-    var errorDescription: String? { "The server did not confirm the final result. Check both locations before retrying." }
+    var text = "The server did not confirm the final result. Check both locations before retrying."
+    /// Build 84: where things are now, as far as the app has seen it.
+    var names: [String] = []
+    var errorDescription: String? { ([text] + names).joined(separator: " ") }
 }
 
 enum Transfer {
@@ -363,6 +374,8 @@ enum Transfer {
         var allVerified: Bool { lock.withLock { verifiedCount > 0 && unverifiedCount == 0 } }
     }
     @TaskLocal private static var downloadChecks: DownloadVerificationState?
+    /// Build 84: the original of a move on a server as it was before the copy. Only that one may go at the end.
+    @TaskLocal private static var before: ServerLook?
 
     private static func track(_ location: Location, source: Bool) {
         let log = NXDiagnostics.shared
@@ -416,13 +429,35 @@ enum Transfer {
         if move, !entry.isFolder, case let .webdav(session, parent) = origin {
             version = try await session.revision(at: session.child(parent, try safeName(entry.name)))
         }
+        let seen = move ? try await lookBefore(entry, origin) : nil
         return try await $original.withValue(snapshot) {
             try await $revision.withValue(version) {
-                try await $downloadChecks.withValue(DownloadVerificationState()) {
-                    try await perform(entry, from: origin, to: destination, move: move, hooks: hooks)
+                try await $before.withValue(seen) {
+                    try await $downloadChecks.withValue(DownloadVerificationState()) {
+                        try await perform(entry, from: origin, to: destination, move: move, hooks: hooks)
+                    }
                 }
             }
         }
+    }
+
+    /// The folder of a location on a server where a file is deleted by what a look has told. A PC compares its own version.
+    private static func serverFolder(_ location: Location) -> (any ServerFolder)? {
+        switch location {
+        case let .share(server, path): return SMBOperationDirectory(server: server, path: path)
+        case let .sftp(session, path): return SFTPOperationDirectory(session: session, path: path)
+        case let .webdav(session, path) where !session.capabilities.isCompanion: return WebDAVOperationDirectory(session: session, path: path)
+        default: return nil
+        }
+    }
+
+    /// The list that the person has chosen from has told it already.
+    private static func lookBefore(_ entry: Entry, _ origin: Location) async throws -> ServerLook? {
+        guard !entry.isFolder, let folder = serverFolder(origin) else { return nil }
+        if let look = entry.look { return look }
+        guard case let .thing(look) = try await folder.look(at: .here(try safeName(entry.name))),
+              look.size == entry.bytes, look.date == entry.date?.timeIntervalSince1970 else { return nil }
+        return look
     }
 
     private static func perform(_ entry: Entry, from origin: Location, to destination: Location, move: Bool, hooks: TransferHooks) async throws -> Bool {
@@ -620,21 +655,25 @@ enum Transfer {
         }
         let existingRows = try await server.entries(path)
         let existing = existingRows.map(\.name)
-        func taken(_ name: String) -> Bool { existing.contains { $0.caseInsensitiveCompare(name) == .orderedSame } }
+        let folder = SMBOperationDirectory(server: server, path: path)
+        func taken(_ name: String) -> Bool {
+            existing.contains { $0.caseInsensitiveCompare(name) == .orderedSame } || OperationRecovery.shared.isPromised(name, in: folder)
+        }
         var name = wanted
         var replacing = false
-        if taken(wanted) {
+        // What the question is about.
+        let there = existingRows.first { $0.name.caseInsensitiveCompare(wanted) == .orderedSame }
+        if let there {
             switch try await ask(hooks, wanted) {
             case .replace:
-                if existingRows.contains(where: { $0.name.caseInsensitiveCompare(wanted) == .orderedSame && $0.isFolder != entry.isFolder }) {
-                    throw ExplorerError("A file and folder cannot replace one another.")
-                }
+                if there.isFolder != entry.isFolder { throw ExplorerError("A file and folder cannot replace one another.") }
                 replacing = true
             case .keepBoth: name = Files.uniqueName(wanted, isFolder: entry.isFolder, taken: taken)
             case .skip: return false
             case .stop: throw TransferStopped()
             }
         }
+        let asked = replacing ? there?.look : nil, tell = hooks.tell(name)
         let final = server.child(path, name)
         if replacing, let item {
             // Replacing an item with itself changes nothing; replacing a folder that holds the item would lose it.
@@ -642,13 +681,9 @@ enum Transfer {
             if Share.isInside(item, final) { throw ExplorerError("“\(name)” can’t be replaced by an item that is inside it.") }
         }
         // On the same share a move is a rename on the computer: no download and upload.
-        let remote = SMBDirectory(server: server, path: path)
-        let folder = ShareFolder(server, path)
         if move, let item {
-            try await ShareRecovery.shared.perform(in: folder, remote: remote, name: name, upload: false,
-                                                   replacing: replacing, prepare: { _ in try hooks.meter.check() }) { _ in
-                try await server.backend.moveItem(atPath: item, toPath: final)
-            }
+            try hooks.meter.check()
+            try await OperationRecovery.shared.move(item, to: name, replacing: asked, listedAs: replacing ? there?.name : nil, in: folder, tell: tell)
             hooks.meter.add(entry.bytes ?? 0, transferred: false)
             return true
         }
@@ -673,13 +708,10 @@ enum Transfer {
         // Open a dedicated SMB transfer connection when available so browsing the share stays responsive during bulk uploads.
         let (txBackend, ownedSession) = (try? await server.backend.openTransferSession()) ?? (server.backend, false)
         defer { if ownedSession { Task { try? await txBackend.disconnect() } } }
-        try await ShareRecovery.shared.perform(in: folder, remote: remote, name: name, upload: true, replacing: replacing) { stage in
+        try await OperationRecovery.shared.arrive(name, replacing: asked, listedAs: replacing ? there?.name : nil, in: folder, tell: tell) { stage, sent in
             try await withExtendedLifetimeAsync(origin) {
-                try await upload(local, server: server, path: server.child(path, stage), meter: hooks.meter, backend: txBackend)
+                try await upload(local, server: server, path: server.child(path, stage), meter: hooks.meter, backend: txBackend, sent: sent)
             }
-            try hooks.meter.check()
-        } publish: { stage in
-            try await remote.rename(stage, to: name)
         }
         if move { try await removeSource(entry, origin, meter: hooks.meter) }
         return true
@@ -702,10 +734,13 @@ enum Transfer {
         }
         let existingRows = try await session.entries(path)
         let existing = existingRows.map(\.name)
-        func taken(_ candidate: String) -> Bool { existing.contains(candidate) }
+        let folder = SFTPOperationDirectory(session: session, path: path)
+        func taken(_ candidate: String) -> Bool { existing.contains(candidate) || OperationRecovery.shared.isPromised(candidate, in: folder) }
         var name = wanted
         var replacing = false
-        if taken(wanted) {
+        // What the question is about.
+        let there = existingRows.first { $0.name == wanted }
+        if there != nil {
             switch try await ask(hooks, wanted) {
             case .replace:
                 if existingRows.contains(where: { $0.name.caseInsensitiveCompare(wanted) == .orderedSame && $0.isFolder != entry.isFolder }) {
@@ -717,6 +752,7 @@ enum Transfer {
             case .stop: throw TransferStopped()
             }
         }
+        let asked = replacing ? there?.look : nil, tell = hooks.tell(name)
         let finalPath = session.child(path, name)
         if replacing, let sameServerItem {
             if SFTPSession.samePath(sameServerItem, finalPath) { return false }
@@ -727,36 +763,7 @@ enum Transfer {
         if move, let sameServerItem {
             try hooks.meter.check()
             if replacing {
-                // Build 74: the replacement is recorded before the original moves aside.
-                let recovery = OperationRecovery.shared
-                let directory = SFTPOperationDirectory(session: session, path: path)
-                try await recovery.recover(in: .sftp(session, path), directory: directory)
-                var record = OperationRecord.replace(
-                    in: .sftp(session, path), name: name, backupPrefix: ".NX-bak-",
-                    original: existingRows.first { $0.name == name }.map { ItemIdentity(entry: $0) },
-                    incoming: ItemIdentity(entry: entry), launch: recovery.launch)
-                try recovery.begin(record)
-                let backup = session.child(path, record.backup)
-                do { try await session.rename(at: finalPath, to: backup) } catch {
-                    // The server may have moved the original even though its reply was lost. The record is
-                    // settled from a fresh listing, and kept for the next listing if that can't be read.
-                    _ = await recovery.settle(record, directory: directory)
-                    throw error
-                }
-                do {
-                    try await session.rename(at: sameServerItem, to: finalPath)
-                } catch {
-                    try? await session.rename(at: backup, to: finalPath)
-                    _ = await recovery.settle(record, directory: directory)
-                    throw error
-                }
-                recovery.commit(&record)
-                if (try? await session.removeRecursive(atPath: backup, isFolder: entry.isFolder)) != nil {
-                    recovery.finish(record.id)
-                } else {
-                    // The next recovery in this folder removes the identified backup.
-                    recovery.release(record.id)
-                }
+                try await OperationRecovery.shared.move(sameServerItem, to: name, replacing: asked, in: folder, tell: tell)
             } else {
                 try await session.rename(at: sameServerItem, to: finalPath)
             }
@@ -773,7 +780,7 @@ enum Transfer {
             local = try await produce(entry, from: origin, into: temporary, as: name, meter: hooks.meter.cancellationOnly(), verify: true)
         }
         try await withExtendedLifetimeAsync(origin) {
-            try await uploadSFTP(local, session: session, path: finalPath, replacing: replacing, meter: hooks.meter)
+            try await uploadSFTP(local, session: session, path: finalPath, replacing: replacing, meter: hooks.meter, asked: asked, tell: tell)
         }
         if move { try await removeSource(entry, origin, meter: hooks.meter) }
         return true
@@ -781,7 +788,7 @@ enum Transfer {
 
     private static func toWebDAV(_ entry: Entry, from origin: Location, session: WebDAVSession, path: String, move: Bool, hooks: TransferHooks) async throws -> Bool {
         guard session.capabilities.isCompanion else {
-            let rows = try await session.entries(path).map { ListedName(name: $0.name, isFolder: $0.isFolder) }
+            let rows = try await session.entries(path).map { ListedName(name: $0.name, isFolder: $0.isFolder, look: $0.look ?? ServerLook($0)) }
             return try await toWebDAVOnce(entry, from: origin, session: session, path: path, move: move, hooks: hooks,
                                           existingRows: rows, mark: WriteMark()).done
         }
@@ -789,7 +796,7 @@ enum Transfer {
         let key = listings.map { _ in DestinationListings.key(session, path) }
         func listed(fresh: Bool) async throws -> [ListedName] {
             if !fresh, let listings, let key, let rows = await listings.rows(key) { return rows }
-            let rows = try await session.entries(path).map { ListedName(name: $0.name, isFolder: $0.isFolder) }
+            let rows = try await session.entries(path).map { ListedName(name: $0.name, isFolder: $0.isFolder, look: $0.look ?? ServerLook($0)) }
             if let listings, let key { await listings.store(key, rows) }
             return rows
         }
@@ -838,10 +845,14 @@ enum Transfer {
             sameServerItem = here
         }
         let existing = Set(existingRows.map(\.name))
+        let folder = WebDAVOperationDirectory.forCopy(session, path)
         func taken(_ candidate: String) -> Bool { existing.contains(candidate) }
+        func free(_ candidate: String) -> Bool { !existing.contains(candidate) && !OperationRecovery.shared.isPromised(candidate, in: folder) }
         var name = wanted
         var replacing = false
         var approved: String?
+        // Build 84: what the question is about, for a folder and for a file on another server than the PC.
+        var asked: ServerLook?
         // A file going to a PC running NewExplorer: Replace is bound to the file the person saw.
         // A file moved within the PC is bound to it too, below. Folders keep their own backup renames.
         let guarded = !entry.isFolder && !(move && sameServerItem != nil) && session.capabilities.isCompanion
@@ -851,8 +862,7 @@ enum Transfer {
             var current: String?
             if !session.capabilities.supportsDestRevision {
                 if taken(wanted) {
-                    question = ClashQuestion(name: wanted, replaceUnavailable:
-                        "Replace is off because NewExplorer on the PC needs an update before it can check that “\(wanted)” hasn’t changed.")
+                    question = ClashQuestion(name: wanted, replaceUnavailable: ReplaceWords.needsUpdate(wanted))
                 }
             } else if taken(wanted) || pinned != nil {
                 try hooks.meter.check()
@@ -887,7 +897,7 @@ enum Transfer {
                 case .replace:
                     replacing = true
                     approved = current
-                case .keepBoth: name = Files.uniqueName(wanted, isFolder: entry.isFolder, taken: taken)
+                case .keepBoth: name = Files.uniqueName(wanted, isFolder: entry.isFolder) { !free($0) }
                 case .skip: return (false, nil)
                 case .stop: throw TransferStopped()
                 }
@@ -902,6 +912,7 @@ enum Transfer {
             if bound, case let .file(revision)? = try? await session.destinationRevision(at: session.child(path, wanted)) {
                 approved = revision
             }
+            if !bound { asked = try await folder.whatIsThere(wanted, asked: existingRows.first { $0.name == wanted }?.look) }
             try hooks.meter.check()
             switch try await ask(hooks, wanted) {
             case .replace:
@@ -910,13 +921,15 @@ enum Transfer {
                 }
                 if bound && approved == nil { throw ExplorerError("Could not verify the file on the PC.") }
                 replacing = true
-            case .keepBoth: name = Files.uniqueName(wanted, isFolder: entry.isFolder, taken: taken)
+            case .keepBoth: name = Files.uniqueName(wanted, isFolder: entry.isFolder) { !free($0) }
             case .skip: return (false, nil)
             case .stop: throw TransferStopped()
             }
         }
         // Fixed from here: the name and the revision the person approved are never refreshed.
         let approvedRevision = replacing ? approved : nil
+        if !replacing { asked = nil }
+        let tell = hooks.tell(name)
         let finalPath = session.child(path, name)
         if replacing, let sameServerItem {
             if WebDAVSession.samePath(sameServerItem, finalPath) { return (false, nil) }
@@ -931,47 +944,8 @@ enum Transfer {
                 try await session.moveReplacing(from: sameServerItem, to: finalPath, expectedRevision: approvedRevision,
                                                 sourceRevision: revision)
             } else if replacing {
-                // Build 74 review: recorded before the original moves aside, so a termination between the two
-                // MOVEs is settled later, and a backup that can't be proven the original is kept visible.
-                let recovery = OperationRecovery.shared
-                let directory = WebDAVOperationDirectory(session: session, path: path)
-                let scope = OperationScope.webDAV(session, path)
-                try await recovery.recover(in: scope, directory: directory)
-                let before = try await directory.items()
-                let sourceParent = (WebDAVSession.normalizePath(sameServerItem) as NSString).deletingLastPathComponent
-                let sourceName = (WebDAVSession.normalizePath(sameServerItem) as NSString).lastPathComponent
-                let incoming = try? await WebDAVOperationDirectory(session: session, path: sourceParent.isEmpty ? "/" : sourceParent)
-                    .items().first { $0.name == sourceName }?.identity
-                var record = OperationRecord.replace(in: scope, name: name, backupPrefix: ".NX-bak-",
-                                                     original: before.first { $0.name == name }?.identity,
-                                                     incoming: incoming, launch: recovery.launch)
-                try recovery.begin(record)
-                let backup = session.child(path, record.backup)
                 mark.mark()
-                do {
-                    try await session.rename(at: finalPath, to: backup, overwrite: false)
-                } catch {
-                    _ = await recovery.settle(record, directory: directory)
-                    throw error
-                }
-                do {
-                    try await session.rename(at: sameServerItem, to: finalPath, overwrite: false)
-                } catch {
-                    // The MOVE might have committed before its acknowledgement was lost.
-                    if (try? await session.rename(at: backup, to: finalPath, overwrite: false)) == nil {
-                        NXDiagnostics.shared.event("move_unknown_backup_kept")
-                        if !(await recovery.settle(record, directory: directory)) { recovery.release(record.id) }
-                        throw TransferUncertain()
-                    }
-                    recovery.finish(record.id)
-                    throw error
-                }
-                recovery.commit(&record)
-                if (try? await session.remove(atPath: backup)) != nil {
-                    recovery.finish(record.id)
-                } else {
-                    recovery.release(record.id)
-                }
+                try await OperationRecovery.shared.move(sameServerItem, to: name, replacing: asked, in: folder, tell: tell)
             } else {
                 mark.mark()
                 try await session.rename(at: sameServerItem, to: finalPath, overwrite: false)
@@ -1022,7 +996,7 @@ enum Transfer {
         if entry.isFolder { mark.mark() }
         try await withExtendedLifetimeAsync(origin) {
             try await uploadWebDAV(local, session: session, path: finalPath, replacing: replacing, meter: hooks.meter,
-                                   expectedRevision: approvedRevision)
+                                   expectedRevision: approvedRevision, asked: asked, tell: tell)
         }
         mark.mark()
         if move { try await removeSource(entry, origin, meter: hooks.meter) }
@@ -1231,13 +1205,23 @@ enum Transfer {
                 throw ExplorerError("Copied, but could not verify every source item. The original was kept. Verify both locations.")
             }
         }
+        if let folder = serverFolder(origin) {
+            // Build 84: only a file, only the one from before the copy, and once. Another WebDAV server has to name a strong version for
+            // that. After an unclear answer nothing more is sent.
+            let name = try safeName(entry.name)
+            var end = ServerReplace.SourceEnd.kept
+            if !entry.isFolder, let before {
+                end = try await Task.detached { try await ServerReplace.removeSource(name, like: before, at: folder) }.value
+            }
+            switch end {
+            case .gone: return
+            case .notSure: throw TransferUncertain(text: ReplaceWords.originalMayStay(name))
+            case .kept:
+                NXDiagnostics.shared.event("source_kept")
+                throw ExplorerError("Copied, but could not verify every source item. The original was kept. Verify both locations.")
+            }
+        }
         switch origin {
-        case let .share(server, path):
-            try verify(try await server.entries(path))
-            try await server.backend.removeItem(atPath: server.child(path, try safeName(entry.name)))
-        case let .sftp(session, path):
-            try verify(try await session.entries(path))
-            try await session.removeRecursive(atPath: session.child(path, try safeName(entry.name)), isFolder: entry.isFolder)
         case let .webdav(session, path):
             if session.capabilities.isCompanion && session.capabilities.supportsSHA256 && !(downloadChecks?.allVerified ?? false) {
                 NXDiagnostics.shared.event("source_kept")
@@ -1296,7 +1280,8 @@ enum Transfer {
         }
     }
 
-    private static func uploadSFTP(_ url: URL, session: SFTPSession, path: String, replacing: Bool, meter: TransferMeter, isRoot: Bool = true) async throws {
+    private static func uploadSFTP(_ url: URL, session: SFTPSession, path: String, replacing: Bool, meter: TransferMeter, isRoot: Bool = true,
+                                   asked: ServerLook? = nil, tell: ((ReplaceEnd) -> Void)? = nil) async throws {
         try meter.check()
         let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey, .ubiquitousItemDownloadingStatusKey]
         let rawName = url.lastPathComponent
@@ -1306,7 +1291,7 @@ enum Transfer {
                 try? Files.fm.startDownloadingUbiquitousItem(at: realURL)
                 try Files.read(realURL) { _ in }
             }.value
-            try await uploadSFTP(realURL, session: session, path: path, replacing: replacing, meter: meter, isRoot: isRoot)
+            try await uploadSFTP(realURL, session: session, path: path, replacing: replacing, meter: meter, isRoot: isRoot, asked: asked, tell: tell)
             return
         }
         let info = try url.resourceValues(forKeys: keys)
@@ -1318,44 +1303,10 @@ enum Transfer {
             if replacing && isRoot {
                 let parent = (SFTPSession.normalizePath(path) as NSString).deletingLastPathComponent
                 let name = (SFTPSession.normalizePath(path) as NSString).lastPathComponent
-                let stageName = ".NX-dir-" + UUID().uuidString
-                let stage = session.child(parent, stageName)
-                // Build 74: recorded before the upload, so an interrupted stage or backup is settled after a relaunch.
-                let recovery = OperationRecovery.shared
-                let directory = SFTPOperationDirectory(session: session, path: parent)
-                try await recovery.recover(in: .sftp(session, parent), directory: directory)
-                let before = try await directory.items()
-                var record = OperationRecord.replace(in: .sftp(session, parent), name: name, backupPrefix: ".NX-bak-",
-                                                     stage: stageName,
-                                                     original: before.first { $0.name == name }?.identity,
-                                                     incoming: nil, launch: recovery.launch)
-                try recovery.begin(record)
-                let backup = session.child(parent, record.backup)
-                do {
-                    try await uploadSFTP(url, session: session, path: stage, replacing: false, meter: meter, isRoot: false)
-                    record.incoming = try await directory.items().first { $0.name == stageName }?.identity
-                    try recovery.update(record)
-                    try await session.rename(at: path, to: backup)
-                } catch {
-                    // The stage is not deleted here: after an uncertain failure nothing proves what it holds.
-                    // Recovery restores the original if it was moved and keeps the stage under a visible name.
-                    _ = await recovery.settle(record, directory: directory)
-                    throw error
-                }
-                do {
-                    try await session.rename(at: stage, to: path)
-                } catch {
-                    // The rename may have happened with its reply lost. Only renames are tried here; recovery
-                    // keeps whatever it can't prove under a visible name.
-                    try? await session.rename(at: backup, to: path)
-                    _ = await recovery.settle(record, directory: directory)
-                    throw error
-                }
-                recovery.commit(&record)
-                if (try? await session.removeRecursive(atPath: backup, isFolder: true)) != nil {
-                    recovery.finish(record.id)
-                } else {
-                    recovery.release(record.id)
+                let folder = SFTPOperationDirectory(session: session, path: parent)
+                let approved = try await folder.whatIsThere(name, asked: asked)
+                try await OperationRecovery.shared.arrive(name, replacing: approved, in: folder, prefix: ".NX-dir-", tell: tell) { stage, _ in
+                    try await uploadSFTP(url, session: session, path: session.child(parent, stage), replacing: false, meter: meter, isRoot: false)
                 }
                 return
             }
@@ -1379,7 +1330,7 @@ enum Transfer {
                     try Files.read(url) { _ in }
                 }.value
             }
-            try await session.uploadFile(at: url, toPath: path, replacing: replacing, meter: meter)
+            try await session.uploadFile(at: url, toPath: path, replacing: replacing, meter: meter, asked: asked, inNewFolder: !isRoot, tell: tell)
         } else if isRoot {
             throw ExplorerError("Unsupported file type.")
         }
@@ -1465,7 +1416,8 @@ enum Transfer {
     }
 
     private static func uploadWebDAV(_ url: URL, session: WebDAVSession, path: String, replacing: Bool, meter: TransferMeter, isRoot: Bool = true,
-                                     expectedRevision: String? = nil) async throws {
+                                     expectedRevision: String? = nil,
+                                     asked: ServerLook? = nil, tell: ((ReplaceEnd) -> Void)? = nil) async throws {
         try meter.check()
         let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey, .ubiquitousItemDownloadingStatusKey]
         let rawName = url.lastPathComponent
@@ -1476,7 +1428,7 @@ enum Transfer {
                 try Files.read(realURL) { _ in }
             }.value
             try await uploadWebDAV(realURL, session: session, path: path, replacing: replacing, meter: meter, isRoot: isRoot,
-                                   expectedRevision: expectedRevision)
+                                   expectedRevision: expectedRevision, asked: asked, tell: tell)
             return
         }
         let info = try url.resourceValues(forKeys: keys)
@@ -1490,43 +1442,10 @@ enum Transfer {
                 let rawParent = (WebDAVSession.normalizePath(path) as NSString).deletingLastPathComponent
                 let parent = rawParent.isEmpty ? "/" : rawParent
                 let name = (WebDAVSession.normalizePath(path) as NSString).lastPathComponent
-                let stageName = ".NX-dir-" + UUID().uuidString
-                let stage = session.child(parent, stageName)
-                // Build 74 review: recorded before the upload, like SFTP, so an interrupted stage or backup is
-                // settled after a relaunch. A folder there has only a date, so recovery keeps what it can't prove.
-                let recovery = OperationRecovery.shared
-                let directory = WebDAVOperationDirectory(session: session, path: parent)
-                let scope = OperationScope.webDAV(session, parent)
-                try await recovery.recover(in: scope, directory: directory)
-                let before = try await directory.items()
-                var record = OperationRecord.replace(in: scope, name: name, backupPrefix: ".NX-bak-", stage: stageName,
-                                                     original: before.first { $0.name == name }?.identity,
-                                                     incoming: nil, launch: recovery.launch)
-                try recovery.begin(record)
-                let backup = session.child(parent, record.backup)
-                do {
-                    try await uploadWebDAV(url, session: session, path: stage, replacing: false, meter: meter, isRoot: false)
-                    try await session.rename(at: path, to: backup, overwrite: false)
-                } catch {
-                    _ = await recovery.settle(record, directory: directory)
-                    throw error
-                }
-                do {
-                    try await session.rename(at: stage, to: path, overwrite: false)
-                } catch {
-                    if (try? await session.rename(at: backup, to: path, overwrite: false)) == nil {
-                        NXDiagnostics.shared.event("folder_unknown_backup_kept")
-                        if !(await recovery.settle(record, directory: directory)) { recovery.release(record.id) }
-                        throw TransferUncertain()
-                    }
-                    _ = await recovery.settle(record, directory: directory)
-                    throw error
-                }
-                recovery.commit(&record)
-                if (try? await session.remove(atPath: backup)) != nil {
-                    recovery.finish(record.id)
-                } else {
-                    recovery.release(record.id)
+                let folder = WebDAVOperationDirectory.forCopy(session, parent)
+                let approved = try await folder.whatIsThere(name, asked: asked)
+                try await OperationRecovery.shared.arrive(name, replacing: approved, in: folder, prefix: ".NX-dir-", tell: tell) { stage, _ in
+                    try await uploadWebDAV(url, session: session, path: session.child(parent, stage), replacing: false, meter: meter, isRoot: false)
                 }
                 return
             }
@@ -1552,7 +1471,8 @@ enum Transfer {
             }
             // A Companion transfer reports a lost final reply as unknown and keeps the source.
             try await session.uploadFile(at: url, toPath: path, replacing: replacing, meter: meter,
-                                         expectedRevision: isRoot ? expectedRevision : nil, reportsUnknownMove: true)
+                                         expectedRevision: isRoot ? expectedRevision : nil, reportsUnknownMove: true,
+                                         asked: asked, inNewFolder: !isRoot, tell: tell)
         } else if isRoot {
             throw ExplorerError("Unsupported file type.")
         }
@@ -1715,7 +1635,7 @@ enum Transfer {
         }
     }
 
-    private static func upload(_ url: URL, server: Share, path: String, meter: TransferMeter, trace: (@Sendable (String) -> Void)? = nil, isRoot: Bool = true, backend: (any SMBBackend)? = nil) async throws {
+    private static func upload(_ url: URL, server: Share, path: String, meter: TransferMeter, trace: (@Sendable (String) -> Void)? = nil, isRoot: Bool = true, backend: (any SMBBackend)? = nil, sent: SentBytes? = nil) async throws {
         try meter.check()
         let activeBackend = backend ?? server.backend
         let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey, .fileSizeKey, .ubiquitousItemDownloadingStatusKey]
@@ -1726,7 +1646,7 @@ enum Transfer {
                 try? Files.fm.startDownloadingUbiquitousItem(at: realURL)
                 try Files.read(realURL) { _ in }
             }.value
-            try await upload(realURL, server: server, path: path, meter: meter, trace: trace, isRoot: isRoot, backend: activeBackend)
+            try await upload(realURL, server: server, path: path, meter: meter, trace: trace, isRoot: isRoot, backend: activeBackend, sent: sent)
             return
         }
         let info = try url.resourceValues(forKeys: keys)
@@ -1755,18 +1675,29 @@ enum Transfer {
                 }.value
             }
             let refreshedSize = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? info.fileSize
+            let size = Int64(refreshedSize ?? -1)
             let counter = ByteCounter()
+            let last = SentBytes()
+            // The engine tells what has gone out. One more piece of at most 4 MiB can be on its way when the connection breaks.
+            let onItsWay: Int64 = 4 * 1024 * 1024
+            sent?.set(0, all: size <= onItsWay)
             do {
                 try await activeBackend.uploadItem(at: url, toPath: path, trace: trace, progress: { bytes in
                     meter.add(counter.delta(to: bytes))
-                    return !meter.isCancelled
+                    let goesOn = !meter.isCancelled
+                    last.set(bytes, all: bytes >= size)
+                    sent?.set(bytes, all: bytes + (goesOn ? onItsWay : 0) >= size)
+                    return goesOn
                 })
             } catch {
+                // A clear no before the last piece was through: the server certainly hasn't got everything.
+                if error is SMBUploadRefused, last.now.count < size { sent?.set(last.now.count, all: true, refused: true) }
                 if meter.isCancelled { throw CancellationError() }
                 throw error
             }
-            try meter.check()
-            guard let count = try await activeBackend.fileSize(atPath: path), count == Int64(refreshedSize ?? -1) else {
+            // Once everything is there, Stop comes too late, and the size is looked at as always.
+            if last.now.count < size { try meter.check() }
+            guard let count = try await activeBackend.fileSize(atPath: path), count == size else {
                 throw ExplorerError("The uploaded file size could not be verified.")
             }
         } else if isRoot {

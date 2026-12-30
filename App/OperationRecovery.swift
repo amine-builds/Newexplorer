@@ -159,9 +159,22 @@ struct OperationScope: Codable, Hashable {
     /// made over the cable is found over Wi-Fi, after a restart or on a new port, and never on another PC
     /// or folder. Plain WebDAV keeps its address; an older Companion keeps Build 74's address and root stamp.
     static func webDAV(baseURLString: String, capabilities caps: WebDAVCapabilities, path: String) -> OperationScope {
-        let folder = WebDAVSession.normalizePath(path)
+        webDAV(baseURLString: baseURLString, capabilities: caps, folder: WebDAVSession.normalizePath(path),
+               base: URL(string: baseURLString)?.path ?? "/")
+    }
+
+    /// Build 84: until Build 83 the base path wasn't in front, so the same path on two of them looked the same. Nil when there is none.
+    static func olderWebDAV(_ session: WebDAVSession, _ path: String) -> OperationScope? {
+        let older = webDAV(baseURLString: session.baseURLString, capabilities: session.capabilities,
+                           folder: WebDAVSession.normalizePath(path), base: "/")
+        return older == webDAV(session, path) ? nil : older
+    }
+
+    private static func webDAV(baseURLString: String, capabilities caps: WebDAVCapabilities, folder: String, base: String) -> OperationScope {
         if caps.isCompanion, let peer = CompanionPeer.normalized(caps.peerID), let root = CompanionPeer.normalized(caps.rootID) {
-            return OperationScope(kind: "webdav", host: "nx-peer:" + peer, port: 0, user: root, path: folder)
+            // The address with its port isn't in here, so the base path has to be.
+            return OperationScope(kind: "webdav", host: "nx-peer:" + peer, port: 0, user: root,
+                                  path: WebDAVSession.normalizePath(base + folder))
         }
         return OperationScope(kind: "webdav", host: baseURLString.lowercased(), port: 0,
                               user: caps.isCompanion ? (caps.rootStamp ?? "") : "", path: folder)
@@ -198,17 +211,23 @@ struct OperationRecord: Codable, Equatable {
     var incoming: ItemIdentity?
     // Rename: each original went to its hidden name, then to its target.
     var steps: [RenameStep]
+    /// Build 84. Nil in a record of an older version.
+    var version: Int? = nil
+    /// Build 84: a Replace on a server, or something new that arrives there (`ServerReplace.swift`). `backup` and `stage` hold the
+    /// same names again, so that an older version of the app finds them too.
+    var server: ReplaceRecord? = nil
+    static let version = 84
 
     static func replace(in scope: OperationScope, name: String, backupPrefix: String, stage: String? = nil,
                         original: ItemIdentity?, incoming: ItemIdentity?, launch: UUID) -> OperationRecord {
         let id = UUID()
         return OperationRecord(id: id, kind: .replace, scope: scope, launch: launch, created: Date(), committed: false,
                                name: name, backup: backupPrefix + id.uuidString, stage: stage,
-                               original: original, incoming: incoming, steps: [])
+                               original: original, incoming: incoming, steps: [], version: Self.version)
     }
     static func rename(in scope: OperationScope, steps: [RenameStep], launch: UUID) -> OperationRecord {
         OperationRecord(id: UUID(), kind: .rename, scope: scope, launch: launch, created: Date(), committed: false,
-                        name: "", backup: "", stage: nil, original: nil, incoming: nil, steps: steps)
+                        name: "", backup: "", stage: nil, original: nil, incoming: nil, steps: steps, version: Self.version)
     }
     /// Every name the record is about: its hidden names and the names they stand for.
     var namedItems: Set<String> {
@@ -223,6 +242,14 @@ struct OperationRecord: Codable, Equatable {
         case .replace: return [backup] + (stage.map { [$0] } ?? [])
         case .rename: return steps.map(\.hidden)
         }
+    }
+}
+
+extension OperationRecord {
+    init(id: UUID, scope: OperationScope, launch: UUID, created: Date, replace: ReplaceRecord) {
+        self.init(id: id, kind: .replace, scope: scope, launch: launch, created: created, committed: false, name: replace.name,
+                  backup: replace.aside ?? "", stage: replace.hidden, original: nil, incoming: nil, steps: [],
+                  version: Self.version, server: replace)
     }
 }
 
@@ -272,6 +299,12 @@ extension OperationDirectory {
 struct WebDAVOperationDirectory: OperationDirectory {
     let session: WebDAVSession
     let path: String
+    /// Build 84: a copy notes the run of the PC before its first change.
+    var run = CompanionRun(nil)
+    let words = ServerWords()
+    static func forCopy(_ session: WebDAVSession, _ path: String) -> WebDAVOperationDirectory {
+        WebDAVOperationDirectory(session: session, path: path, run: CompanionRun(session.activeRootStamp))
+    }
     var caseSensitive: Bool { true }
     func items() async throws -> [OperationItem] { try await items(naming: []) }
     func items(naming names: Set<String>) async throws -> [OperationItem] {
@@ -325,6 +358,7 @@ struct LocalOperationDirectory: OperationDirectory {
 struct SFTPOperationDirectory: OperationDirectory {
     let session: SFTPSession
     let path: String
+    let words = ServerWords()
     var caseSensitive: Bool { true }
     func items() async throws -> [OperationItem] {
         try await session.entries(path).map { OperationItem(name: $0.name, identity: ItemIdentity(entry: $0)) }
@@ -340,6 +374,7 @@ struct SFTPOperationDirectory: OperationDirectory {
 struct SMBOperationDirectory: OperationDirectory {
     let server: Share
     let path: String
+    let words = ServerWords()
     var caseSensitive: Bool { false }
     func items() async throws -> [OperationItem] {
         try await server.backend.contentsOfDirectory(atPath: path).map {
@@ -369,6 +404,8 @@ final class OperationRecovery: @unchecked Sendable {
     let launch = UUID()
     private let lock = NSLock()
     private var active = Set<UUID>()
+    /// Build 84: the names that copies to servers are working on now.
+    private var held: [UUID: (scope: OperationScope, name: String)] = [:]
     private var keptNames: [String] = []
     private var sweptLocal = false
     /// Writes a record. Replaced by tests to simulate a full disk.
@@ -423,9 +460,26 @@ final class OperationRecovery: @unchecked Sendable {
         }.sorted { $0.created < $1.created }
     }
 
-    /// Records for this folder that no live operation owns, claimed for this caller.
-    private func claim(_ scope: OperationScope) -> [OperationRecord] {
-        let candidates = records().filter { $0.scope == scope }
+    // MARK: Build 84: a Replace on a server
+
+    func hold(_ name: String, in scope: OperationScope, ignoresCase: Bool, by id: UUID) throws {
+        try lock.withLock {
+            guard !held.values.contains(where: {
+                $0.scope == scope && (ignoresCase ? $0.name.caseInsensitiveCompare(name) == .orderedSame : $0.name == name)
+            }) else { throw ExplorerError("Another transfer is updating “\(name)”.") }
+            held[id] = (scope, name)
+        }
+    }
+    func letGo(_ id: UUID) { lock.withLock { held[id] = nil } }
+
+    /// Every Replace on servers in this folder that isn't forgotten yet.
+    func openReplaces(in scope: OperationScope, except id: UUID? = nil) -> [ReplaceRecord] {
+        records().filter { $0.scope == scope && $0.id != id }.compactMap(\.server)
+    }
+
+    /// Records for this folder that no live operation owns, claimed for this caller. `older`: how older versions named it.
+    private func claim(_ scope: OperationScope, older: OperationScope? = nil) -> [OperationRecord] {
+        let candidates = records().filter { $0.scope == scope || $0.version == nil && $0.scope == older }
         let claimed = lock.withLock {
             candidates.filter { active.insert($0.id).inserted }
         }
@@ -500,23 +554,63 @@ final class OperationRecovery: @unchecked Sendable {
 
     @discardableResult
     func recover(in scope: OperationScope, directory remote: any OperationDirectory) async throws -> [RecoveryOutcome] {
-        let claimed = claim(scope)
+        let claimed = claim(scope, older: (remote as? any ServerFolder)?.olderScope)
         guard !claimed.isEmpty else { return [] }
         defer { lock.withLock { for record in claimed { active.remove(record.id) } } }
         var outcomes: [RecoveryOutcome] = []
         for record in claimed {
-            let plan = Self.plan(record, items: try await remote.items(naming: record.namedItems), caseSensitive: remote.caseSensitive)
-            for action in plan.actions {
-                switch action {
-                case let .rename(from, to): try await remote.rename(from, to: to)
-                case let .remove(name, isFolder): try await remote.remove(name, isFolder: isFolder)
-                }
+            if let replace = record.server {
+                if let folder = remote as? any ServerFolder { try await lookAgain(record, replace, in: folder) }
+                continue
             }
+            let items = try await remote.items(naming: record.namedItems)
+            // Build 84: a record of an older version doesn't say which base path it belongs to. As long as nothing that it has hidden
+            // turns up here, it may belong to another place.
+            if record.version == nil, scope.kind != "local", !Self.holds(record, items, caseSensitive: remote.caseSensitive) { continue }
+            let plan = Self.plan(record, items: items, caseSensitive: remote.caseSensitive, deletes: scope.kind == "local")
+            for action in plan.actions { try await Self.perform(action, in: remote) }
             try? FileManager.default.removeItem(at: file(record.id))
             outcomes += plan.outcomes
         }
         report(outcomes)
         return outcomes
+    }
+
+    /// Build 84: on a server a rename is sent once. Without a clear yes the record stays, and the next look goes on.
+    private static func perform(_ action: RecoveryAction, in remote: any OperationDirectory) async throws {
+        switch action {
+        case let .rename(from, to):
+            guard let folder = remote as? any ServerFolder else { return try await remote.rename(from, to: to) }
+            guard try await folder.rename(.here(from), to: to) == .done else { throw ExplorerError(ReplaceWords.renameNotSure(from)) }
+        case let .remove(name, isFolder): try await remote.remove(name, isFolder: isFolder)
+        }
+    }
+
+    private static func holds(_ record: OperationRecord, _ items: [OperationItem], caseSensitive: Bool) -> Bool {
+        record.hiddenNames.contains { hidden in
+            items.contains { caseSensitive ? $0.name == hidden : $0.name.caseInsensitiveCompare(hidden) == .orderedSame }
+        }
+    }
+
+    /// Build 84: each time the folder is opened. It deletes nothing. On a task of its own, because leaving the folder must not cut it
+    /// off between a rename and its answer.
+    private func lookAgain(_ record: OperationRecord, _ replace: ReplaceRecord, in folder: any ServerFolder) async throws {
+        let hadNotice = replace.notice != nil, ignoresCase = folder.ignoresCase
+        let work = ServerReplace(replace, at: folder, taken: { [self] name in
+            ReplaceRecord.isTaken(name, in: openReplaces(in: record.scope, except: record.id), ignoresCase: ignoresCase)
+        }, save: { [self] now in
+            try update(OperationRecord(id: record.id, scope: record.scope, launch: record.launch, created: record.created, replace: now))
+        })
+        let now = try await Task.detached { () -> ReplaceRecord in
+            var work = work
+            try await work.lookAgain()
+            return work.record
+        }.value
+        if now.isOver(at: Date()) { try? FileManager.default.removeItem(at: file(record.id)) }
+        if now.notice != nil, !hadNotice || now.notice != replace.notice {
+            NXDiagnostics.shared.event("recovery_kept", item: 1)
+            NotificationCenter.default.post(name: Self.itemsKept, object: self, userInfo: ["count": 1])
+        }
     }
 
     /// Settles one record that its own operation owns, after that operation failed.
@@ -536,13 +630,9 @@ final class OperationRecovery: @unchecked Sendable {
     }
     func settle(_ record: OperationRecord, directory remote: any OperationDirectory) async -> Bool {
         do {
-            let plan = Self.plan(record, items: try await remote.items(naming: record.namedItems), caseSensitive: remote.caseSensitive)
-            for action in plan.actions {
-                switch action {
-                case let .rename(from, to): try await remote.rename(from, to: to)
-                case let .remove(name, isFolder): try await remote.remove(name, isFolder: isFolder)
-                }
-            }
+            let plan = Self.plan(record, items: try await remote.items(naming: record.namedItems), caseSensitive: remote.caseSensitive,
+                                 deletes: record.scope.kind == "local")
+            for action in plan.actions { try await Self.perform(action, in: remote) }
             report(plan.outcomes)
             finish(record.id)
             return true
@@ -576,12 +666,17 @@ final class OperationRecovery: @unchecked Sendable {
 
     /// What to do with one record, given the folder as it is now. Running the plan again after it
     /// was interrupted gives a plan for what is left.
-    static func plan(_ record: OperationRecord, items: [OperationItem], caseSensitive: Bool) -> RecoveryPlan {
+    /// Build 84, `deletes`: only in the iPhone's own folders, where the app can compare numbers and contents. On a server what a record
+    /// of an older version has hidden gets its name back or a visible one, whatever it is.
+    static func plan(_ record: OperationRecord, items: [OperationItem], caseSensitive: Bool, deletes: Bool = true) -> RecoveryPlan {
         var listing = Listing(items: Dictionary(items.map { ($0.name, $0.identity) }, uniquingKeysWith: { first, _ in first }),
                               caseSensitive: caseSensitive)
         var plan = RecoveryPlan()
         func keep(_ hidden: String, as name: String) {
-            let recovered = recoveredName(for: name, id: record.id) { listing.find($0) != nil }
+            let isFolder = listing.find(hidden)?.identity.isFolder == true
+            let recovered = deletes ? recoveredName(for: name, id: record.id) { listing.find($0) != nil }
+                : (1...).lazy.map { ServerNames.recovered(name, isFolder: isFolder, id: record.id, number: $0) }
+                    .first { listing.find($0) == nil }!
             plan.actions.append(.rename(hidden, recovered))
             plan.outcomes.append(.kept(name: name, recovered: recovered))
             listing.rename(hidden, recovered)
@@ -589,7 +684,7 @@ final class OperationRecovery: @unchecked Sendable {
         switch record.kind {
         case .replace:
             if let stage = record.stage, let staged = listing.find(stage) {
-                if !record.committed, let incoming = record.incoming, staged.identity.proves(incoming) {
+                if deletes, !record.committed, let incoming = record.incoming, staged.identity.proves(incoming) {
                     // The staged copy is provably the one this operation made; it was never published,
                     // and its source was kept.
                     plan.actions.append(.remove(staged.name, isFolder: staged.identity.isFolder))
@@ -617,7 +712,7 @@ final class OperationRecovery: @unchecked Sendable {
                     (original.backupMetadata == nil || original.backupMetadata == backup.identity.backupMetadata)
             } ?? false
             let published = record.committed || (finalIsIncoming && finalIsNotOriginal)
-            if published && backupIsOriginal {
+            if deletes && published && backupIsOriginal {
                 plan.actions.append(.remove(backup.name, isFolder: backup.identity.isFolder))
                 plan.outcomes.append(.completed(record.name))
                 listing.remove(backup.name)

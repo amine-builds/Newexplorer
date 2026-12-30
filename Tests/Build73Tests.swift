@@ -1355,8 +1355,8 @@ final class Build73Tests: MadeUpCableTestCase {
         XCTAssertEqual(rig.server.listings - listingsBefore, 2)
     }
 
-    @MainActor func testN4LostFinalReplyIsUncertainOnlyForCompanionTransfers() async throws {
-        // Third-party WebDAV keeps its own error for a lost reply.
+    @MainActor func testN4LostFinalReplyIsUncertainForTransfersButNotForTheEditor() async throws {
+        // Build 84: on other WebDAV servers a lost reply is uncertain too, and the source stays.
         do {
             let rig = try await makeRig(.thirdParty)
             defer { rig.close() }
@@ -1366,8 +1366,9 @@ final class Build73Tests: MadeUpCableTestCase {
                 _ = try await send(rig, "x.txt", 3, move: true) { _ in .stop }
                 XCTFail("third-party: a lost reply was reported as done")
             } catch is TransferUncertain {
-                XCTFail("third-party: a lost reply is reported as before, not as uncertain")
-            } catch {}
+            } catch {
+                XCTFail("third-party: \(error)")
+            }
             XCTAssertEqual(rig.server.pinnedMoves, 0)
             XCTAssertTrue(Files.fm.fileExists(atPath: rig.source("x.txt").path))
         }

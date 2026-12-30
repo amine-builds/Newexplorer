@@ -66,7 +66,25 @@ struct SMBRemoteEntry: Sendable, Equatable {
     let isDirectory: Bool
     let size: Int64?
     let modified: Date?
+
+    /// Build 84: what the list tells about it, for a Replace.
+    var look: ServerLook {
+        ServerLook(kind: isDirectory ? .folder : .file, size: isDirectory ? nil : size, date: modified?.timeIntervalSince1970)
+    }
 }
+
+/// What a server says to a single request, and its own words when it was a no.
+struct ServerReply: Sendable {
+    var answer: ServerAnswer
+    var words: String?
+    init(_ answer: ServerAnswer, _ words: String? = nil) {
+        self.answer = answer
+        self.words = words
+    }
+}
+
+/// Build 84: a clear no in the middle of an upload.
+struct SMBUploadRefused: LocalizedError { let errorDescription: String? }
 
 protocol SMBBackend: AnyObject, Sendable {
     var activeEngine: SMBEngine { get }
@@ -88,6 +106,47 @@ protocol SMBBackend: AnyObject, Sendable {
     func openTransferSession() async throws -> (backend: any SMBBackend, owned: Bool)
     /// Build 75 NX075-06: one byte range for the media player, without downloading the whole file.
     func readRange(atPath path: String, offset: Int64, length: Int) async throws -> RemoteChunk
+
+    /// Build 84: the three requests of a Replace. None of them is sent again by itself when the connection breaks.
+    /// A look at one name.
+    func look(atPath path: String) async -> ServerSight
+    /// Without overwriting anything.
+    func renameOnce(atPath source: String, toPath destination: String) async -> ServerReply
+    /// One file, and only the one that `seen` describes with its number. `seen` is a look right before.
+    func deleteFile(atPath path: String, exactly seen: ServerLook) async -> ServerDeletion
+    /// Can this engine delete a file in a way that leaves a folder alone?
+    var deletesOnlyFiles: Bool { get }
+}
+
+/// Build 84: for an engine without these requests.
+extension SMBBackend {
+    var deletesOnlyFiles: Bool { false }
+    func look(atPath path: String) async -> ServerSight {
+        let name = (path as NSString).lastPathComponent, folder = (path as NSString).deletingLastPathComponent
+        guard let rows = try? await contentsOfDirectory(atPath: folder.isEmpty ? "/" : folder) else { return .noAnswer }
+        return rows.first { $0.name.caseInsensitiveCompare(name) == .orderedSame }.map { .thing($0.look) } ?? .nothing
+    }
+    /// It can't tell a no from a lost answer.
+    func renameOnce(atPath source: String, toPath destination: String) async -> ServerReply {
+        do {
+            try await moveItem(atPath: source, toPath: destination)
+            return ServerReply(.done)
+        } catch { return ServerReply(.noAnswer(inPart: false)) }
+    }
+    /// Its deletion could take an empty folder too. So the file stays, and gets a visible name.
+    func deleteFile(atPath path: String, exactly seen: ServerLook) async -> ServerDeletion { .refused }
+
+    /// Each deletion begins with a look of its own: the server's number of a file isn't for ever on every disk, so it counts only
+    /// from here to the deletion.
+    func deleteFile(atPath path: String, like seen: ServerLook) async -> ServerDeletion {
+        switch await look(atPath: path) {
+        case .noAnswer: return .noAnswer
+        case .nothing: return .gone
+        case let .thing(now):
+            guard now.kind == .file, now.isSame(as: seen) else { return .changed }
+            return await deleteFile(atPath: path, exactly: now)
+        }
+    }
 }
 
 extension SMBBackend {
@@ -246,6 +305,18 @@ final class AMSMB2Backend: SMBBackend, @unchecked Sendable {
     func moveItem(atPath source: String, toPath destination: String) async throws {
         try await withReconnect {
             try await manager.moveItem(atPath: source, toPath: destination)
+        }
+    }
+
+    /// Build 84: without `withReconnect`, which sends it a second time.
+    func renameOnce(atPath source: String, toPath destination: String) async -> ServerReply {
+        do {
+            try await ensureConnected()
+            try await manager.moveItem(atPath: source, toPath: destination)
+            return ServerReply(.done)
+        } catch {
+            if Self.isNotConnected(error) { markReconnectNeeded() }
+            return ServerReply(.noAnswer(inPart: false))
         }
     }
 
@@ -467,5 +538,22 @@ final class SwitchableSMBBackend: SMBBackend, @unchecked Sendable {
 
     func openTransferSession() async throws -> (backend: any SMBBackend, owned: Bool) {
         try await activeBackend().openTransferSession()
+    }
+
+    var deletesOnlyFiles: Bool { currentTarget().backend.deletesOnlyFiles }
+
+    func look(atPath path: String) async -> ServerSight {
+        guard let backend = try? await activeBackend() else { return .noAnswer }
+        return await backend.look(atPath: path)
+    }
+
+    func renameOnce(atPath source: String, toPath destination: String) async -> ServerReply {
+        guard let backend = try? await activeBackend() else { return ServerReply(.noAnswer(inPart: false)) }
+        return await backend.renameOnce(atPath: source, toPath: destination)
+    }
+
+    func deleteFile(atPath path: String, exactly seen: ServerLook) async -> ServerDeletion {
+        guard let backend = try? await activeBackend() else { return .noAnswer }
+        return await backend.deleteFile(atPath: path, exactly: seen)
     }
 }

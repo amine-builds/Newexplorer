@@ -123,7 +123,7 @@ final class Share {
         _ = try? await OperationRecovery.shared.recover(in: .share(self, path), directory: SMBOperationDirectory(server: self, path: path))
         return try await backend.contentsOfDirectory(atPath: path).compactMap { row in
             guard (try? safeName(row.name)) != nil else { return nil }
-            return Entry(id: row.name, name: row.name, isFolder: row.isDirectory, bytes: row.size, date: row.modified)
+            return Entry(id: row.name, name: row.name, isFolder: row.isDirectory, bytes: row.size, date: row.modified, look: row.look)
         }
     }
     func child(_ base: String, _ name: String) -> String { base == "/" ? "/" + name : base + "/" + name }
@@ -382,6 +382,8 @@ struct Entry: Identifiable {
     var note: String? = nil
     var inCloud = false
     var placeRole: PlaceRole? = nil
+    /// Build 84: everything that a server has told about it, for a Replace and for the original of a move.
+    var look: ServerLook? = nil
 }
 
 enum Directory {

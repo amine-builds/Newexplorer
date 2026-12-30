@@ -248,6 +248,8 @@ struct ServerReplace: Sendable {
     var clock: @Sendable () -> Date = { Date() }
     /// Names in the other open records.
     var taken: @Sendable (String) -> Bool = { _ in false }
+    /// The copy has just made this folder itself. So nothing can have the name yet, and nobody has to look.
+    var inNewFolder = false
     var save: @Sendable (ReplaceRecord) throws -> Void
 
     /// For so long the server can still carry out a request whose answer got lost.
@@ -260,11 +262,13 @@ struct ServerReplace: Sendable {
     }
 
     init(_ record: ReplaceRecord, at place: any ServerPlace, clock: @escaping @Sendable () -> Date = { Date() },
-         taken: @escaping @Sendable (String) -> Bool = { _ in false }, save: @escaping @Sendable (ReplaceRecord) throws -> Void) {
+         taken: @escaping @Sendable (String) -> Bool = { _ in false }, inNewFolder: Bool = false,
+         save: @escaping @Sendable (ReplaceRecord) throws -> Void) {
         self.record = record
         self.place = place
         self.clock = clock
         self.taken = taken
+        self.inNewFolder = inNewFolder
         self.save = save
     }
 
@@ -285,7 +289,7 @@ struct ServerReplace: Sendable {
             try saved()
             guard let asked = record.asked else {
                 // Nothing was there, and nothing may be there now.
-                guard try await look(record.name) == nil else { throw Stop.changed }
+                if !inNewFolder { guard try await look(record.name) == nil else { throw Stop.changed } }
                 try await rename(newOne, to: record.name)
                 return finished(ReplaceEnd(how: .done))
             }

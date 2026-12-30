@@ -105,6 +105,17 @@ final class SMBTransferTests: XCTestCase {
             }
         }
 
+        /// Build 84: as the app's own engine does it, one file and never a folder.
+        func deleteFile(atPath path: String, exactly seen: ServerLook) async -> ServerDeletion {
+            let key = norm(path)
+            return lock.withLock {
+                guard let data = files[key] else { return .gone }
+                guard seen.kind == .file, seen.size == Int64(data.count) else { return .changed }
+                files[key] = nil
+                return .deleted
+            }
+        }
+
         func downloadItem(atPath path: String, to localURL: URL,
                           maximumReadSize: Int?,
                           trace: (@Sendable (String) -> Void)?,
