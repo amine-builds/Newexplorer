@@ -43,6 +43,7 @@ pub fn incidents_path() -> PathBuf {
 use std::sync::{OnceLock, atomic::{AtomicU64, Ordering}, mpsc};
 use std::time::{Duration, Instant};
 use serde_json::{json,Value};
+use crate::road::Road;
 
 static LOST: AtomicU64 = AtomicU64::new(0);
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -476,18 +477,21 @@ pub fn clean_incident_line(line: &str) -> Option<String> {
 
 /// Build 83 (section 5, rule 7): PC network kind ("wifi", "cable", "usb", "other") and link speed in Mbit/s,
 /// queried on Windows via GetBestInterfaceEx + GetIfEntry2 (NEVER Wlan*, NEVER WinRT Wi-Fi, NEVER writes IP).
-pub fn pc_network_info(local_addr: Option<std::net::SocketAddr>) -> (&'static str, Option<u64>) {
-    let Some(addr) = local_addr else { return ("other", None) };
-    if addr.ip().is_loopback() {
-        return ("usb", None);
+/// Build 84: the cable is known from the connection itself. Windows is asked only about a connection from the network.
+pub fn pc_network_info(road: Road, local_addr: Option<std::net::SocketAddr>) -> (&'static str, Option<u64>) {
+    match road {
+        Road::Cable => return ("usb", None),
+        Road::Network => {}
+        Road::ThisPc | Road::Away => return ("other", None),
     }
+    #[cfg(not(windows))]
+    let _ = local_addr;
     #[cfg(windows)]
     {
-        if let Some((if_type, tx_bps, rx_bps)) = query_windows_interface(addr.ip()) {
+        if let Some((if_type, tx_bps, rx_bps)) = local_addr.and_then(|a| query_windows_interface(a.ip())) {
             let kind = match if_type {
                 71 => "wifi",   // IF_TYPE_IEEE80211
                 6 => "cable",   // IF_TYPE_ETHERNET_CSMACD
-                24 => "usb",    // IF_TYPE_SOFTWARE_LOOPBACK
                 _ => "other",
             };
             let bps = if tx_bps > 0 && tx_bps < u64::MAX {
@@ -787,8 +791,14 @@ mod tests {
 
     #[test]
     fn b83_pc_network_info_and_no_wlan_or_winrt_wifi_calls() {
+        use crate::road::Road;
         let loop_addr: std::net::SocketAddr = "127.0.0.1:8088".parse().unwrap();
-        assert_eq!(super::pc_network_info(Some(loop_addr)), ("usb", None));
+        // Build 84: the way decides, never the address. Something else on this PC has the same address as the cable.
+        assert_eq!(super::pc_network_info(Road::Cable, Some(loop_addr)), ("usb", None));
+        assert_eq!(super::pc_network_info(Road::Cable, None), ("usb", None));
+        assert_eq!(super::pc_network_info(Road::ThisPc, Some(loop_addr)), ("other", None));
+        assert_eq!(super::pc_network_info(Road::Network, Some(loop_addr)).0, "other");
+        assert_eq!(super::pc_network_info(Road::Network, None), ("other", None));
         #[cfg(windows)]
         {
             assert_eq!(std::mem::size_of::<super::MibIfRow2>(), 1352);

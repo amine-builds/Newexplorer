@@ -1403,7 +1403,7 @@ fn handle_fast_api(
             write_simple_response(writer, 413, "Payload Too Large", "application/json", b"{\"error\":\"too_large\"}", false, &[])?;
             return Ok((false, 0));
         };
-        let (code, answer) = crate::report::from_phone(&body, config.road == Road::Cable);
+        let (code, answer) = crate::report::from_phone(&body, config.road);
         let reason = match code { 200 => "OK", 400 => "Bad Request", 409 => "Conflict", 429 => "Too Many Requests", 507 => "Insufficient Storage", _ => "Error" };
         write_simple_response(writer, code, reason, "application/json; charset=utf-8", answer.to_string().as_bytes(), keep_alive, &[])?;
         return Ok((keep_alive, 0));
@@ -1864,8 +1864,8 @@ fn handle_fast_api(
                 let op = head.header("x-nx-operation").unwrap_or("");
                 uploads.set_operation(&id, op);
                 let local_addr = writer.with_socket(|s| s.local_addr().ok());
-                let (net_kind, link_mbps) = crate::nxlog::pc_network_info(local_addr);
-                uploads.set_network(&id, net_kind, link_mbps, local_addr);
+                let (net_kind, link_mbps) = crate::nxlog::pc_network_info(config.road, local_addr);
+                uploads.set_network(&id, net_kind, link_mbps, config.road, local_addr);
                 crate::nxlog::event("pc_network", op, serde_json::json!({"kind": net_kind, "link_mbps": link_mbps}));
                 let json = format!(
                     "{{\"id\":{},\"chunk_size\":{},\"max_streams\":{}}}",
@@ -1971,7 +1971,7 @@ fn handle_fast_api(
                 writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
                 writer.flush()?;
             }
-            uploads.note_connection(id, writer.with_socket(|s| s.local_addr().ok()));
+            uploads.note_connection(id, config.road, writer.with_socket(|s| s.local_addr().ok()));
             let write_res = uploads.write_chunk(id, offset, chunk_len, |write_slice| {
                 stream_request_body(reader, head, Some(chunk_len), |bytes| write_slice(bytes))
             });
@@ -2442,7 +2442,7 @@ fn handle_get_or_head(
     if range.is_some() && start == 0 && head.method == "GET" {
         let op = head.header("x-nx-operation").unwrap_or("");
         if !op.is_empty() {
-            let (net_kind, link_mbps) = crate::nxlog::pc_network_info(writer.with_socket(|s| s.local_addr().ok()));
+            let (net_kind, link_mbps) = crate::nxlog::pc_network_info(config.road, writer.with_socket(|s| s.local_addr().ok()));
             crate::nxlog::event("pc_network", op, serde_json::json!({"kind": net_kind, "link_mbps": link_mbps}));
         }
     }

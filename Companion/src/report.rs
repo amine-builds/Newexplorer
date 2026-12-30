@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::road::Road;
+
 pub const FILE_NAME: &str = "report-folder.json";
 pub const SUBFOLDER: &str = "Reports";
 pub const LATEST: &str = "LATEST-REPORT.md";
@@ -1018,7 +1020,8 @@ fn compose_first_page(input: &Input, all: &[&Value]) -> String {
     }
 
     // Slow Wi-Fi path is only named when disk wasn't slow and measured Wi-Fi speed is low (< 5 MB/s) with fast disk or faster cable history.
-    if causes.is_empty() && outcome == "done" && transport == Some("wifi") && !slow_disk {
+    // Build 84: below 1 MB the time is mostly questions and answers, so it says nothing about the way.
+    if causes.is_empty() && outcome == "done" && transport == Some("wifi") && !slow_disk && bytes.is_some_and(|b| b >= 1_000_000.0) {
         if let Some(r) = speed_mbs {
             if r < 5.0 && (fast_disk || cable_fast) {
                 causes.push(format!("slow Wi-Fi path ({r:.2} MB/s)"));
@@ -1519,15 +1522,25 @@ fn make_at(asker: Asker, pc: &PcFacts, pc_rows: &[Value], phone: Result<PhonePar
     }
 }
 
+/// The words of the report, as before Build 84. What starts on this PC itself is no iPhone's connection.
+fn connection_word(road: Road) -> &'static str {
+    match road {
+        Road::Cable => "usb",
+        Road::Network => "wifi",
+        Road::ThisPc | Road::Away => "none",
+    }
+}
+
 /// `POST /_nx/v1/diagnostics/report`, from the iPhone: its records and summary, then this PC's own.
-pub fn from_phone(body: &[u8], from_cable: bool) -> (u16, Value) {
+/// `road` is the way that it came: the report names the iPhone's connection by it.
+pub fn from_phone(body: &[u8], road: Road) -> (u16, Value) {
     let Some(_turn) = take_turn() else {
         return (429, json!({ "error": "too_soon" }));
     };
     let Some(phone) = parse_phone_body(body) else {
         return (400, json!({ "error": "bad_report" }));
     };
-    make(Asker::Iphone, if from_cable { "usb" } else { "wifi" }, Ok(phone), store())
+    make(Asker::Iphone, connection_word(road), Ok(phone), store())
 }
 
 #[cfg(test)]
@@ -1668,6 +1681,13 @@ mod tests {
         let none = Store::in_memory();
         assert_eq!(make_at(Asker::Iphone, &pc(), &[], Err("x"), &none, 1, 0).1["error"], "no_folder");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn b84_the_report_names_the_way_of_the_connection() {
+        let words = [Road::Cable, Road::Network, Road::ThisPc].map(connection_word);
+        assert_eq!(words, ["usb", "wifi", "none"]);
+        assert_eq!(words.map(|w| pc_facts(w).connection), ["usb", "wifi", "none"]);
     }
 
     /// A text that starts like a report, as every report does.
@@ -1962,6 +1982,18 @@ mod tests {
             assert!(md.contains("slow disk on the PC (65.0 s of writing)"), "{md}");
             assert!(!md.contains("**Not a cause:** the PC's disk"), "{md}");
             assert!(!md.contains("slow Wi-Fi path"), "{md}");
+        }
+
+        // Build 84: after a tiny file there is no word about a slow way, from 1 MB on there is.
+        for (bytes, slow) in [(40_000u64, false), (999_999, false), (1_000_000, true)] {
+            let phone = make_phone(vec![
+                summary().to_string(),
+                p_row("transfer_timing", 100_000, 1, json!({"kind":"to_pc","outcome":"done","transport":"wifi","bytes":bytes,"prep_ms":100,"xfer_ms":900,"final_ms":100,"total_ms":1_100})),
+                p_row("transfer_timing", 10_000, 0, json!({"kind":"to_pc","outcome":"done","transport":"usb","bytes":340_000_000,"total_ms":10_000})),
+            ]);
+            let (md, _) = compose(&Input { now_ms: 110_000, offset_min: 0, asker: Asker::Iphone, pc: &pc(), pc_rows: &[], phone: Some(&phone), phone_missing: None, records_file: None });
+            assert_eq!(md.contains("slow Wi-Fi path"), slow, "{bytes}: {md}");
+            assert_eq!(md.contains("which half of the Wi-Fi was slow"), slow, "{bytes}: {md}");
         }
 
         // Build 83 (review, 9): ten files, one after the other, each with one second of writing.

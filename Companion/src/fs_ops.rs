@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::crypto::{generate_hex_id, Sha256};
+use crate::road::Road;
 
 pub const DEFAULT_UPLOAD_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 pub const MAX_UPLOAD_SESSIONS: usize = 64;
@@ -855,7 +856,7 @@ struct ReceiveMetrics {
     last_read: Option<Instant>,
     last_emit: Instant,
     /// Build 83 (repair 2.7): network kind & link speed for incidents on this upload session.
-    last_local_addr: Option<std::net::SocketAddr>,
+    last_way: Option<(Road, std::net::SocketAddr)>,
     net_kind: Option<&'static str>,
     link_mbps: Option<u64>,
 }
@@ -871,7 +872,7 @@ impl ReceiveMetrics {
             open_chunks: 0,
             last_read: None,
             last_emit: Instant::now(),
-            last_local_addr: None,
+            last_way: None,
             net_kind: None,
             link_mbps: None,
         }
@@ -1261,27 +1262,27 @@ impl UploadManager {
     }
 
     /// Build 83 (repair 2.7): records the local connection's network kind & speed for incidents on this session
-    /// without re-querying Windows when the local socket address hasn't changed.
-    pub fn note_connection(&self, id: &str, local_addr: Option<std::net::SocketAddr>) {
+    /// without re-querying Windows when the way and the local socket address haven't changed.
+    pub fn note_connection(&self, id: &str, road: Road, local_addr: Option<std::net::SocketAddr>) {
         if let Some(session) = self.sessions.lock().unwrap_or_else(|p| p.into_inner()).get(id) {
             let needs_lookup = {
                 let m = session.metrics.lock().unwrap_or_else(|p| p.into_inner());
-                m.net_kind.is_none() || (local_addr.is_some() && m.last_local_addr != local_addr)
+                m.net_kind.is_none() || (local_addr.is_some() && m.last_way != local_addr.map(|a| (road, a)))
             };
             if needs_lookup {
-                let (kind, mbps) = crate::nxlog::pc_network_info(local_addr);
+                let (kind, mbps) = crate::nxlog::pc_network_info(road, local_addr);
                 let mut m = session.metrics.lock().unwrap_or_else(|p| p.into_inner());
-                m.last_local_addr = local_addr;
+                m.last_way = local_addr.map(|a| (road, a));
                 m.net_kind = Some(kind);
                 m.link_mbps = mbps;
             }
         }
     }
 
-    pub fn set_network(&self, id: &str, kind: &'static str, link_mbps: Option<u64>, local_addr: Option<std::net::SocketAddr>) {
+    pub fn set_network(&self, id: &str, kind: &'static str, link_mbps: Option<u64>, road: Road, local_addr: Option<std::net::SocketAddr>) {
         if let Some(session) = self.sessions.lock().unwrap_or_else(|p| p.into_inner()).get(id) {
             let mut m = session.metrics.lock().unwrap_or_else(|p| p.into_inner());
-            m.last_local_addr = local_addr;
+            m.last_way = local_addr.map(|a| (road, a));
             m.net_kind = Some(kind);
             m.link_mbps = link_mbps;
         }
@@ -2221,7 +2222,7 @@ mod tests {
         let id = mgr.init_upload(&dir, "/netinc.bin", 65_536, true).unwrap();
         let op = crate::crypto::generate_hex_id().unwrap();
         mgr.set_operation(&id, &op);
-        mgr.set_network(&id, "wifi", Some(866), None);
+        mgr.set_network(&id, "wifi", Some(866), Road::Network, None);
 
         let err = mgr.write_chunk(&id, 0, 65_536, |sink| {
             sink(&[1u8; 4096])?;
