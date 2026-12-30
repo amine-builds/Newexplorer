@@ -17,6 +17,7 @@ mod config;
 mod crypto;
 mod device;
 mod file_id;
+mod firewall;
 mod fs_ops;
 mod jobs;
 mod launch;
@@ -460,7 +461,8 @@ fn main() {
     // Only the desktop's HTTPS listener participates. Headless tests and USB stay private.
     #[cfg(windows)]
     if gui_tray_mode && tls.is_some() && actual_dav_addr.ip().is_unspecified() {
-        discovery::start(hostname.clone(), actual_dav_addr.port(), lan_enabled.clone(), dav_shutdown.clone());
+        let hint = tls.as_ref().map(|t| trust::found_hint(t.fingerprint())).unwrap_or_default();
+        discovery::start(hostname.clone(), hint, actual_dav_addr.port(), lan_enabled.clone(), dav_shutdown.clone());
     }
     let display_ip = if actual_dav_addr.ip().is_unspecified() {
         detect_local_ip().unwrap_or_else(|| "127.0.0.1".to_string())

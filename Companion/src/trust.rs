@@ -294,6 +294,16 @@ pub fn short_id(stable: &str) -> String {
     stable.chars().filter(char::is_ascii_alphanumeric).take(4).collect::<String>().to_ascii_uppercase()
 }
 
+/// Build 85: what the announcement in the Wi-Fi says beside the name, so an iPhone doesn't try every PC there: 16 hex
+/// digits made from this PC's certificate. It is no secret and proves nothing, only the certificate itself does.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn found_hint(fingerprint: &str) -> String {
+    let fp: String = fingerprint.chars().filter(|c| *c != ':').collect::<String>().to_ascii_uppercase();
+    let mut h = Sha256::new();
+    h.update(format!("NX85-found|{fp}").as_bytes());
+    to_hex(&h.finalize())[..16].to_string()
+}
+
 /// Build 76 review (B76-17): the most unreadable key blobs kept from earlier starts.
 const MAX_HELD: usize = 4;
 
@@ -1666,6 +1676,14 @@ mod tests {
         s.save().unwrap();
         assert!(row(&saved(&dir), PID_A).get("allow").is_none() && row(&saved(&dir), PID_A).get("away").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Build 85: the same hint as in the app (`CompanionPeer.foundHint`), whatever way the fingerprint is written.
+    #[test]
+    fn b85_the_hint_is_the_same_on_both_sides() {
+        assert_eq!(found_hint("ABCD"), "7584b40d66ea300a");
+        assert_eq!(found_hint("ab:cd"), "7584b40d66ea300a");
+        assert_ne!(found_hint("ABCE"), "7584b40d66ea300a");
     }
 
     /// Build 85: what runs on a device is kept, a new system is no reason to refuse it, and one that was saved before is

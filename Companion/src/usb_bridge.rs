@@ -58,6 +58,8 @@ pub struct UsbStatusSnapshot {
     pub iphone_version: Option<String>,
     /// How the dashboard reaches the iPhone when connected: "usb" or "wifi".
     pub link: &'static str,
+    /// Build 85: its app answers over the cable too, while the window uses Wi-Fi because someone chose it.
+    pub cable_too: bool,
     /// Build 75 (NX075-03): who the iPhone app is and what it offers, from `/_nx_usb/ping`.
     pub phone: PhoneCaps,
 }
@@ -114,6 +116,7 @@ impl Default for UsbStatusSnapshot {
             device_serial: None,
             iphone_version: None,
             link: "usb",
+            cable_too: false,
             phone: PhoneCaps::default(),
         }
     }
@@ -156,6 +159,8 @@ struct UiSession {
     pin: RwLock<Option<WindowPin>>,
     trust_revision: AtomicUsize,
     wifi_refresh: AtomicBool,
+    /// Build 85: the iPhone that the window shall use over Wi-Fi although its cable is in.
+    wifi_wish: Mutex<Option<String>>,
     save: Mutex<Option<Arc<SaveJob>>>,
     jobs: crate::jobs::SharedJobs,
     /// Build 85: when each trusted iPhone was here last, and what it said of itself.
@@ -561,6 +566,7 @@ impl UsbBridge {
             port: ui_addr.port(),
             trust_revision: AtomicUsize::new(0),
             wifi_refresh: AtomicBool::new(false),
+            wifi_wish: Mutex::new(None),
             pin: RwLock::new(None),
             save: Mutex::new(None),
             jobs: crate::pc_files::new_jobs(),
@@ -775,6 +781,7 @@ fn usb_watcher_loop(
                     device_serial: None,
                     iphone_version: None,
                     link: "usb",
+                    cable_too: false,
                     phone: PhoneCaps::default(),
                 }
             }
@@ -788,6 +795,7 @@ fn usb_watcher_loop(
                     device_serial: None,
                     iphone_version: None,
                     link: "usb",
+                    cable_too: false,
                     phone: PhoneCaps::default(),
                 }
             }
@@ -801,6 +809,7 @@ fn usb_watcher_loop(
                     device_serial: None,
                     iphone_version: None,
                     link: "usb",
+                    cable_too: false,
                     phone: PhoneCaps::default(),
                 }
             }
@@ -817,6 +826,7 @@ fn usb_watcher_loop(
                             device_serial: Some(dev.serial.clone()),
                             iphone_version: Some(ver),
                             link: "usb",
+                            cable_too: false,
                             phone,
                         });
                         break;
@@ -844,19 +854,34 @@ fn usb_watcher_loop(
                         device_serial: Some(devices[0].serial.clone()),
                         iphone_version: None,
                         link: "usb",
+                        cable_too: false,
                         phone: PhoneCaps::default(),
                     }
                 }
             }
         };
+        // Build 85: Wi-Fi was chosen in the window with the cable in. It stays until the cable is chosen or pulled out, or
+        // until this iPhone isn't here over Wi-Fi any more.
+        let chosen = {
+            let mut wish = ui.wifi_wish.lock().unwrap_or_else(|p| p.into_inner());
+            let keep = wish.as_ref().is_some_and(|id| next.state == "connected" && next.phone.phone_id.as_ref() == Some(id) && cfg.phone_tunnels.is_present(id));
+            if !keep { *wish = None; }
+            keep.then(|| next.clone())
+        };
+        let over_wifi = match &chosen {
+            Some(cable) => cfg.phone_tunnels.present_as(cable.phone.phone_id.as_deref().unwrap_or("")),
+            None => cfg.phone_tunnels.present_phone(),
+        };
         // No iPhone answering over the cable: use one that left connections here over Wi-Fi.
-        let next = if next.state != "connected" {
-            match cfg.phone_tunnels.present_phone() {
+        let next = if next.state != "connected" || chosen.is_some() {
+            match over_wifi {
                 Some(phone) => UsbStatusSnapshot {
                     state: "connected".to_string(),
                     detail: format!("NewExplorer {} on {} over Wi-Fi", phone.version, phone.name),
-                    device_id: None,
-                    device_serial: None,
+                    // The cable stays known, because the iPhone may still use it for its own way to this PC.
+                    device_id: chosen.as_ref().and_then(|c| c.device_id),
+                    device_serial: chosen.as_ref().and_then(|c| c.device_serial.clone()),
+                    cable_too: chosen.is_some(),
                     iphone_version: Some(phone.version),
                     link: "wifi",
                     // Build 75 review (FIX-04): what this iPhone offers, asked over Wi-Fi too, so photo
@@ -902,7 +927,7 @@ fn note_devices(ui: &UiSession, cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbSt
     let approved: Vec<(String, String)> = cfg.phone_tunnels.trusted_devices().0.into_iter()
         .filter(|d| d.state == crate::trust::PairState::Approved).map(|d| (d.pairing_id, d.phone_id)).collect();
     let here: Vec<crate::my_devices::Here> = approved.iter().filter_map(|(pairing, phone)| {
-        if on_cable.as_deref() == Some(phone) {
+        if on_cable.as_deref() == Some(phone) && !st.cable_too {
             return Some(crate::my_devices::Here { pairing, way: "usb", app: st.iphone_version.clone() });
         }
         cfg.phone_tunnels.is_present(phone).then(|| crate::my_devices::Here { pairing, way: "wifi", app: cfg.phone_tunnels.version_of(phone) })
@@ -913,7 +938,7 @@ fn note_devices(ui: &UiSession, cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbSt
 
 /// The iPhone whose app answers over the cable, by its id.
 fn phone_on_cable(st: &UsbStatusSnapshot) -> Option<String> {
-    (st.state == "connected" && st.link == "usb").then(|| st.phone.phone_id.clone()).flatten()
+    (st.state == "connected" && (st.link == "usb" || st.cable_too)).then(|| st.phone.phone_id.clone()).flatten()
 }
 
 fn reverse_worker_loop(
@@ -1375,7 +1400,7 @@ fn handle_ui_connection(
             let rev = reverse_ready.load(Ordering::Relaxed);
             let binding = browse_snapshot(&ui, &cfg, &st);
             let body = format!(
-                "{{\"version\":{},\"build_name\":{},\"iphone_version\":{},\"hostname\":{},\"usb_state\":{},\"usb_detail\":{},\"device_serial\":{},\"reverse_ready\":{},\"shared_root\":{},\"autostart\":{},\"lan_url\":{},\"lan_token\":{},\"lan_fingerprint\":{},\"lan_enabled\":{},\"allow_shared_webdav\":{},\"pin_set\":{},\"browse_id\":{},\"browse_reachable\":{},\"link\":{},\"wifi_phones\":{},\"wifi_visitors\":[{}]}}",
+                "{{\"version\":{},\"build_name\":{},\"iphone_version\":{},\"hostname\":{},\"usb_state\":{},\"usb_detail\":{},\"device_serial\":{},\"reverse_ready\":{},\"shared_root\":{},\"autostart\":{},\"lan_url\":{},\"lan_token\":{},\"lan_fingerprint\":{},\"lan_enabled\":{},\"allow_shared_webdav\":{},\"pin_set\":{},\"browse_id\":{},\"browse_reachable\":{},\"link\":{},\"wifi_phones\":{},\"wifi_shut\":{},\"wifi_visitors\":[{}]}}",
                 json_escape(COMPANION_VERSION),
                 json_escape(crate::self_update::build_name()),
                 st.iphone_version
@@ -1402,6 +1427,7 @@ fn handle_ui_connection(
                 st.browse_reachable,
                 json_escape(st.link),
                 cfg.phone_tunnels.present_count(),
+                crate::firewall::private_is_shut(),
                 cfg.phone_tunnels
                     .recent_visitors()
                     .iter()
@@ -1659,6 +1685,29 @@ fn handle_ui_connection(
                     let body = serde_json::json!({ "ok": false, "error": e.message() }).to_string();
                     write_resp(&mut writer, 409, "Conflict", "application/json; charset=utf-8", body.as_bytes(), &[])
                 }
+            }
+        }
+        // Build 85: a tap on the other way, in My devices or on Home. The old way stays when the new one isn't there.
+        ("POST", "/_nx_ui/way") => {
+            let body = read_small_body(&mut reader, &head)?;
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let st = status.read().unwrap_or_else(|p| p.into_inner()).clone();
+            let there = phone_on_cable(&st);
+            let words = match (v["way"].as_str(), there) {
+                (Some("usb"), Some(_)) => {
+                    *ui.wifi_wish.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                    None
+                }
+                (Some("wifi"), Some(phone)) if cfg.phone_tunnels.is_present(&phone) => {
+                    *ui.wifi_wish.lock().unwrap_or_else(|p| p.into_inner()) = Some(phone);
+                    None
+                }
+                (Some("wifi"), Some(_)) => Some("Wi-Fi isn't ready. Open NewExplorer on the iPhone, in the same Wi-Fi as this PC. The cable stays in use."),
+                _ => Some("The cable isn't plugged in, or NewExplorer isn't open on the iPhone."),
+            };
+            match words {
+                None => write_resp(&mut writer, 200, "OK", "application/json; charset=utf-8", b"{\"ok\":true}", &[]),
+                Some(words) => write_resp(&mut writer, 409, "Conflict", "application/json; charset=utf-8", serde_json::json!({ "error": words }).to_string().as_bytes(), &[]),
             }
         }
         // Build 85: the page of an iPhone in My devices asks for its details, when it opens and while it can be seen.
@@ -2024,7 +2073,7 @@ fn trust_list_json(ui: &UiSession, cfg: &UsbBridgeConfig, status: &Arc<RwLock<Us
                 "kind": d.kind,
                 // This window shows the files of this one, and over which way.
                 "active": usb_id.as_deref() == Some(d.phone_id.as_str()),
-                "way": if cable { "usb" } else if wifi { "wifi" } else { "" },
+                "way": if cable && !st.cable_too { "usb" } else if wifi { "wifi" } else { "" },
                 "cable": cable,
                 "wifi": wifi,
                 "text": cfg.phone_tunnels.text_waiting(&d.phone_id).map(|t| serde_json::json!({ "id": t.id, "begins": t.begins, "chars": t.chars })),
@@ -6885,6 +6934,7 @@ mod tests {
             secret: "test".into(), port: local.local_addr().unwrap().port(),
             trust_revision: AtomicUsize::new(0),
             wifi_refresh: AtomicBool::new(false),
+            wifi_wish: Mutex::new(None),
             pin: RwLock::new(Some(WindowPin {value: "fixture".into(), phone: Some("A".into()), serial: None})),
             save: Mutex::new(None), jobs: crate::pc_files::new_jobs(), book: Default::default(),
         });
@@ -7084,6 +7134,50 @@ mod tests {
         // Its page stays, and its details can't be asked for any more.
         assert_eq!(ask("POST", "/_nx_ui/trust/details", serde_json::json!({ "pairing_id": pair })).1["details"].as_str(), Some("not_here"));
         assert!(!crate::nxlog::rows().unwrap_or_default().join("\n").contains("private-words"), "never in the log");
+    }
+
+    /// Build 85: a tap on Wi-Fi with the cable in. It stays until the cable is chosen, or Wi-Fi goes, and the cable is
+    /// known all the time. When Wi-Fi isn't there the tap changes nothing.
+    #[test]
+    fn b85_wifi_stays_chosen_while_the_cable_is_in() {
+        let (cfg, st, ui, local, phone) = ir_fixture();
+        let a = crate::phone_tunnel::PhoneInfo { id: "A".into(), name: "Phone".into(), version: "2.0.85".into(), key: Some("k".repeat(43)), ..Default::default() };
+        let addr = local.local_addr().unwrap();
+        // The app on the cable answers each ping.
+        thread::spawn(move || while let Ok((mut s, _)) = phone.accept() {
+            let _ = read_request_head(&mut BufReader::new(s.try_clone().unwrap()));
+            let _ = write_resp(&mut s, 200, "OK", "application/json", br#"{"version":"2.0.85","phone_id":"A","server_epoch":"one"}"#, &[]);
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let watcher = { let (c, s, x, u) = (cfg.clone(), st.clone(), stop.clone(), ui.clone()); thread::spawn(move || usb_watcher_loop(c, s, x, u)) };
+        let way = |want: &str| {
+            let (c, s, u) = (cfg.clone(), st.clone(), ui.clone());
+            thread::scope(|scope| {
+                scope.spawn(|| handle_ui_connection(local.accept().unwrap().0, c, s, Default::default(), u).unwrap());
+                http_call(addr, "POST", "/_nx_ui/way", &[("Cookie", "nx_ui=test")], serde_json::json!({ "way": want }).to_string().as_bytes()).0
+            })
+        };
+        let wait = |link: &str| (0..100).any(|_| { thread::sleep(Duration::from_millis(50)); st.read().unwrap().link == link });
+        assert!(wait("usb"));
+        assert_eq!(way("wifi"), 409, "not here over Wi-Fi");
+        cfg.phone_tunnels.seen_for_tests(&a, true);
+        assert_eq!(way("wifi"), 200);
+        assert!(wait("wifi"));
+        thread::sleep(Duration::from_millis(400));
+        let now = st.read().unwrap().clone();
+        assert_eq!((now.link, now.cable_too, now.device_id, phone_on_cable(&now).as_deref()), ("wifi", true, Some(1), Some("A")), "it doesn't go back by itself");
+        assert_eq!(way("usb"), 200);
+        assert!(wait("usb"));
+        assert_eq!(way("wifi"), 200);
+        assert!(wait("wifi"));
+        // Wi-Fi goes: the cable is used again, and stays in use when Wi-Fi comes back.
+        cfg.phone_tunnels.seen_for_tests(&a, false);
+        assert!(wait("usb"));
+        cfg.phone_tunnels.seen_for_tests(&a, true);
+        thread::sleep(Duration::from_millis(400));
+        assert_eq!(st.read().unwrap().link, "usb");
+        stop.store(true, Ordering::Release);
+        watcher.join().unwrap();
     }
 
     #[test]

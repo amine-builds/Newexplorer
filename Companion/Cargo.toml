@@ -37,7 +37,8 @@ tao = "0.30"
 wry = "0.47"
 # Build 61: Windows' own text recognition for "Text in pictures" search.
 # Build 84: Windows' own way into the Recycle Bin for the window's Delete (Win32_UI_Shell and what it needs).
-windows = { version = "0.58", features = ["Data_Pdf", "Foundation", "Graphics_Imaging", "Media_Ocr", "Storage", "Storage_Streams", "Win32_System_WinRT", "Win32_NetworkManagement_Dns", "Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
+# Build 85: whether a network is Public or Private (Win32_Networking_NetworkListManager and what it needs).
+windows = { version = "0.58", features = ["Data_Pdf", "Foundation", "Graphics_Imaging", "Media_Ocr", "Storage", "Storage_Streams", "Win32_System_WinRT", "Win32_NetworkManagement_Dns", "Win32_Networking_NetworkListManager", "Win32_System_Ole", "Win32_System_Variant", "Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
 
 [profile.release]
 opt-level = 3

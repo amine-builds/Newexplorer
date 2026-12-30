@@ -488,10 +488,23 @@ impl PhoneTunnels {
             .map(|(id, p)| PresentPhone { id: id.clone(), name: p.name.clone(), version: p.version.clone() })
     }
 
+    /// For tests: this iPhone was here over Wi-Fi a moment ago, or left long ago.
+    #[cfg(test)]
+    pub fn seen_for_tests(&self, phone: &PhoneInfo, here: bool) {
+        let last_seen = if here { Instant::now() } else { Instant::now().checked_sub(PRESENT_GRACE * 2).unwrap() };
+        self.inner.lock().unwrap().phones.insert(phone.id.clone(), Phone { name: phone.name.clone(), version: phone.version.clone(), idle: 0, busy: 0, last_seen });
+    }
+
+    /// Build 85: this iPhone, while it is here over Wi-Fi.
+    pub fn present_as(&self, phone_id: &str) -> Option<PresentPhone> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.phones.get(phone_id).filter(|p| p.idle > 0 || p.busy > 0 || p.last_seen.elapsed() < PRESENT_GRACE)
+            .map(|p| PresentPhone { id: phone_id.to_string(), name: p.name.clone(), version: p.version.clone() })
+    }
+
     /// Build 85: the version of the app of this iPhone, while it is here over Wi-Fi.
     pub fn version_of(&self, phone_id: &str) -> Option<String> {
-        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.phones.get(phone_id).filter(|p| p.idle > 0 || p.busy > 0 || p.last_seen.elapsed() < PRESENT_GRACE).map(|p| p.version.clone())
+        self.present_as(phone_id).map(|p| p.version)
     }
 
     /// How many iPhones are connected over Wi-Fi.
