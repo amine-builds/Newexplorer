@@ -14,7 +14,7 @@ const engine = { folder: null, present: false, last: null, sends: 0, picks: 0, s
 const toasts = [];
 const ctx = {
   tEl: el, toast: (kind, text) => toasts.push([kind, text]), console, Date,
-  fail: (e, what) => toasts.push(["error", `${what}: ${e.message}`]),
+  fail: (e, what, words) => toasts.push(["error", `${what}: ${words || e.message}`]),
   TAURI: { dialog: {} },
   pickFolder: async () => { engine.picks++; return engine.pickAnswer; },
   api: async (path, opt = {}) => {

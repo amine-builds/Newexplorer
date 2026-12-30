@@ -61,6 +61,8 @@ pub fn open_repo_page() -> Reply {
     Reply::json(json!({ "ok": true, "url": REPO_URL }))
 }
 
+/// Build 85: with the line that met the error, and Windows' number.
+#[track_caller]
 pub(crate) fn io_reply(e: io::Error, what: &str) -> Reply {
     let msg = match e.kind() {
         io::ErrorKind::NotFound => format!("{what}: it isn't there any more."),
@@ -74,6 +76,9 @@ pub(crate) fn io_reply(e: io::Error, what: &str) -> Reply {
         io::ErrorKind::AlreadyExists => 409,
         _ => 500,
     };
+    let reason = match code { 404 => "not_found", 403 => "refused_by_system", 409 => "conflict", _ => "io" };
+    crate::nxlog::failed_at("filesystem_error", "", std::panic::Location::caller(),
+        json!({ "status": code, "os": e.raw_os_error(), "reason": reason, "kind": "window" }));
     Reply::err(code, msg)
 }
 

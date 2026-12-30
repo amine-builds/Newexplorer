@@ -178,6 +178,59 @@ pub fn panic_at(file: &str, line: u32, thread: Option<&str>) {
     save(&panic_row(file, line, thread), true);
 }
 
+/// Build 85: what the window may say that it was doing, and what kind of error it met. Anything else becomes "window" or "error".
+const WINDOW_DOING: &[&str] = &[
+    "open_folder", "search", "info", "checksum", "new_folder", "rename", "delete", "open_file", "copy", "compare", "duplicates",
+    "zip", "unpack", "thumbnail", "export_log", "viewer", "transfer", "connect", "trust", "settings", "send_report", "clean_up",
+    "status", "photos", "iphone", "open_page", "script", "window", "device", "clipboard",
+];
+const WINDOW_ERRORS: &[&str] = &["answer", "type_error", "range_error", "reference_error", "syntax_error", "browser", "message", "error"];
+
+/// Build 85: at most one a second and 200 a day, whatever the page does.
+struct Limit { last: Option<u64>, day: u64, count: u32 }
+impl Limit {
+    fn take(&mut self, now_ms: u64) -> bool {
+        let day = now_ms / 86_400_000;
+        if self.day != day { self.day = day; self.count = 0; }
+        if self.count >= 200 || self.last.is_some_and(|t| now_ms.saturating_sub(t) < 1000) { return false; }
+        self.last = Some(now_ms);
+        self.count += 1;
+        true
+    }
+}
+static WINDOW_LIMIT: Mutex<Limit> = Mutex::new(Limit { last: None, day: 0, count: 0 });
+
+/// Build 85: `POST /_nx_ui/problem`, an error in the page of the window. Only numbers and words of the lists above are kept.
+/// False when there were too many.
+pub fn window_problem(body: &Value) -> bool {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    if !WINDOW_LIMIT.lock().unwrap_or_else(|p| p.into_inner()).take(now) { return false; }
+    send(entry("problem", "", window_fields(body)), true);
+    true
+}
+
+fn window_fields(body: &Value) -> Value {
+    let known = |key: &str, list: &[&'static str], other: &'static str| {
+        body.get(key).and_then(Value::as_str).and_then(|w| list.iter().find(|x| **x == w).copied()).unwrap_or(other)
+    };
+    let number = |key: &str, most: u64| body.get(key).and_then(Value::as_u64).filter(|n| *n <= most);
+    let mut data = json!({
+        "kind": "window",
+        "doing": known("doing", WINDOW_DOING, "window"),
+        "place": known("place", &["pc", "iphone", "window"], "window"),
+        "error": known("error", WINDOW_ERRORS, "error"),
+    });
+    if let Some(status) = number("status", 999) { data["status"] = json!(status); }
+    for (key, file) in [("src_line", "src_file"), ("msg_line", "msg_file")] {
+        if let Some(line) = number(key, 100_000).filter(|n| *n > 0) {
+            data[key] = json!(line);
+            data[file] = json!("app_js");
+        }
+    }
+    if let Some(late) = number("late_ms", 120_000).filter(|n| *n > 1000) { data["late_ms"] = json!(late); }
+    data
+}
+
 fn panic_row(file: &str, line: u32, thread: Option<&str>) -> Vec<u8> {
     entry("panic", "", json!({ "src_file": source_name(file), "src_line": line, "thread": word_of(thread.unwrap_or("unnamed")) }))
 }
@@ -761,6 +814,25 @@ mod tests {
         for part in [r#""stage":"panic""#, r#""src_file":"server_copy""#, r#""src_line":612"#, r#""thread":"nx_copy""#] {
             assert!(clean.contains(part), "{part} missing from {clean}");
         }
+    }
+
+    /// Build 85: the window sends words of a fixed list and numbers. Whatever else a page would send stays out.
+    #[test]
+    fn b85_the_window_writes_numbers_and_known_words_only() {
+        let row = super::export_line("problem", "", super::window_fields(&serde_json::json!({
+            "doing": "rename", "place": "pc", "error": "answer", "status": 409, "src_line": 1460, "msg_line": 1461, "late_ms": 3 }))).unwrap();
+        for part in [r#""doing":"rename""#, r#""status":409"#, r#""src_line":1460"#, r#""src_file":"app_js""#, r#""msg_line":1461"#, r#""kind":"window""#] {
+            assert!(row.contains(part), "{part} missing from {row}");
+        }
+        assert!(!row.contains("late_ms"));
+        let row = super::export_line("problem", "", super::window_fields(&serde_json::json!({
+            "doing": "Holiday_photos", "place": "Somebody", "error": "Cannot_open_Holiday", "status": "Holiday", "src_line": -3,
+            "message": "Holiday.jpg", "msg_line": 999_999 }))).unwrap();
+        assert!(!row.contains("oliday") && !row.contains("Somebody") && !row.contains("999"), "{row}");
+        assert!(row.contains(r#""doing":"window""#) && row.contains(r#""error":"error""#), "{row}");
+        let mut limit = super::Limit { last: None, day: 0, count: 0 };
+        assert_eq!((0..400_000u64).step_by(500).filter(|ms| limit.take(*ms)).count(), 200, "every second one in time, and 200 a day");
+        assert!(!limit.take(500_000) && limit.take(86_400_000), "a new day begins again");
     }
 
     /// Build 85: a thousand lines of a copy, or a folder of refused files, leave room for the other problems.

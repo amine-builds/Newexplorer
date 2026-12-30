@@ -24,12 +24,70 @@ const SVG = {
 };
 
 
+/* ================= PROBLEMS (Build 85) ================= */
+// An error on the screen, and one that nobody caught, leaves one line in the engine's log: what the window was doing, the number
+// of the answer and the lines of this file. Never a text, a name or a path. At most one a second and 200 a day.
+const DOING = {
+  "/_nx_ui/pc/list": "open_folder", "/_nx_ui/pc/roots": "open_folder", "/_nx_ui/pc/search": "search", "/_nx_ui/pc/info": "info",
+  "/_nx_ui/pc/hash": "checksum", "/_nx_ui/pc/mkdir": "new_folder", "/_nx_ui/pc/rename": "rename", "/_nx_ui/pc/delete": "delete",
+  "/_nx_ui/pc/open": "open_file", "/_nx_ui/pc/file": "open_file", "/_nx_ui/pc/write": "copy", "/_nx_ui/pc/compare": "compare",
+  "/_nx_ui/pc/duplicates": "duplicates", "/_nx_ui/pc/transfer": "copy", "/_nx_ui/pc/zip": "zip", "/_nx_ui/pc/extract": "unpack",
+  "/_nx_ui/pc/archive": "unpack", "/_nx_ui/pc/iso": "unpack", "/_nx_ui/pc/thumb": "thumbnail",
+  "/_nx_ui/pc/export-logs": "export_log", "/_nx_ui/pc/open-logs": "export_log", "/_nx_ui/pc/log-path": "export_log",
+  "/_nx_ui/pc": "viewer", "/_nx_ui/jobs": "transfer", "/_nx_ui/transfer": "transfer", "/_nx_ui/phone-transfers": "transfer",
+  "/_nx_ui/save-from-iphone": "copy", "/_nx_ui/zip-from-iphone": "zip", "/_nx_ui/send-to-iphone": "copy",
+  "/_nx_ui/pin": "connect", "/_nx_ui/trust": "trust", "/_nx_ui/config": "settings", "/_nx_ui/ui-settings": "settings",
+  "/_nx_ui/report": "send_report", "/_nx_ui/leftovers": "clean_up", "/_nx_ui/open-repo": "open_page", "/_nx_ui/status": "status",
+  "/api/iphone/_nx_usb/files/item": "delete", "/api/iphone/_nx_usb/files/upload": "copy", "/api/iphone/_nx_usb/files/download": "open_file",
+  "/api/iphone/_nx_usb/files/mkdir": "new_folder", "/api/iphone/_nx_usb/files/rename": "rename", "/api/iphone/_nx_usb/files/search": "search",
+  "/api/iphone/_nx_usb/files": "open_folder", "/api/iphone/_nx_usb/photos": "photos", "/api/iphone": "iphone"
+};
+// The longest beginning of the address that the table knows: whole parts only, so nothing of a name comes along.
+function doingOf(path) {
+  for (let p = String(path || "").split("?")[0]; p; p = p.slice(0, p.lastIndexOf("/"))) if (DOING[p]) return { doing: DOING[p], place: p.startsWith("/api/iphone") ? "iphone" : p.startsWith("/_nx_ui/pc") ? "pc" : "window" };
+  return { doing: "window", place: "window" };
+}
+const JS_ERRORS = { ApiError: "answer", TypeError: "type_error", RangeError: "range_error", ReferenceError: "reference_error", SyntaxError: "syntax_error", DOMException: "browser" };
+const QUIET = new Set(["api", "new ApiError", "ApiError", "problem", "why", "fail", "toast", "phoneFail", "repFail", "linesOf"]);
+// The first line of this file in an error's own trail that isn't one of the helpers that every error goes through.
+function linesOf(stack) {
+  for (const row of String(stack || "").split("\n")) {
+    const m = /^\s*at (?:async )?(?:(.+?) \()?\S*\/app\.js[^\s:]*:(\d+):\d+\)?$/.exec(row);
+    if (m && !QUIET.has((m[1] || "").replace(/^(?:Object|Array|window)\./, ""))) return +m[2];
+  }
+  return 0;
+}
+const PROB = { last: 0, day: 0, n: 0 };
+function problem(e, doing, line) {
+  if (e && e.name === "AbortError") return;
+  const at = e && e.doing || { doing: "window", place: "window" };
+  // A PIN or a password that is typed again is no error.
+  if (e && e.status === 401 && (at.doing === "connect" || at.doing === "unpack")) return;
+  const now = Date.now(), day = Math.floor(now / 864e5);
+  if (PROB.day !== day) { PROB.day = day; PROB.n = 0; }
+  if (now - PROB.last < 1000 || PROB.n >= 200) return;
+  PROB.last = now; PROB.n++;
+  sendProblem({
+    doing: doing || at.doing, place: at.place, error: e instanceof Error ? JS_ERRORS[e.constructor && e.constructor.name] || "error" : "message",
+    status: e && Number.isInteger(e.status) ? e.status : null, src_line: linesOf(e && e.stack) || line || 0, msg_line: linesOf(new Error().stack)
+  }, now, 0);
+}
+// The engine may be the one that is gone: it gets the line when it is back, for a minute.
+function sendProblem(row, when, tries) {
+  fetch("/_nx_ui/problem", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...row, late_ms: Date.now() - when }) })
+    .catch(() => { if (tries < 12) setTimeout(() => sendProblem(row, when, tries + 1), 5000); });
+}
+// The words of an error that goes on the screen some other way than fail(): they are the same, and the line is written.
+function why(e, doing) { problem(e, doing); return (e && e.message) || String(e); }
+addEventListener("error", ev => { if (!/ResizeObserver loop/.test(ev.message || "")) problem(ev.error || ev, "script", ev.lineno); });
+addEventListener("unhandledrejection", ev => problem(ev.reason, "script"));
+
 /* ================= ENGINE ================= */
 // The window is served by the Companion engine on 127.0.0.1; every call goes back to it with the session cookie.
 const TAURI = window.__TAURI__ || null;
 let NATIVE = window.__NX_NATIVE__ || { acrylic: false, build: "" };
 if (!TAURI) H.classList.add("web");
-class ApiError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
+class ApiError extends Error { constructor(status, msg, path) { super(msg); this.status = status; this.doing = doingOf(path); } }
 async function api(path, opt = {}) {
   const init = { method: opt.method || "GET", credentials: "same-origin", headers: {} };
   if (opt.json !== undefined) { init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(opt.json); }
@@ -39,8 +97,8 @@ async function api(path, opt = {}) {
   if ((path.startsWith("/api/iphone/") || path.startsWith("/_nx_ui/iphone-") || path.startsWith("/_nx_ui/save-from-iphone") || path === "/_nx_ui/zip-from-iphone") && ST?.browse_id)
     init.headers["X-NX-Browse"] = ST.browse_id;
   let r;
-  try { r = await fetch(path, init); } catch (e) { if (e.name === "AbortError") throw e; throw new ApiError(0, "The Companion engine isn't answering."); }
-  if (!r.ok) { let t = ""; try { t = (await r.text()).trim(); } catch (e) {} if (t.startsWith("{")) { try { t = JSON.parse(t).error || t; } catch (e) {} } throw new ApiError(r.status, t || "Something went wrong (" + r.status + ")."); }
+  try { r = await fetch(path, init); } catch (e) { if (e.name === "AbortError") throw e; throw new ApiError(0, "The Companion engine isn't answering.", path); }
+  if (!r.ok) { let t = ""; try { t = (await r.text()).trim(); } catch (e) {} if (t.startsWith("{")) { try { t = JSON.parse(t).error || t; } catch (e) {} } throw new ApiError(r.status, t || "Something went wrong (" + r.status + ").", path); }
   if (opt.raw) return r;
   const ct = r.headers.get("content-type") || "";
   return ct.includes("json") ? r.json() : r.text();
@@ -225,6 +283,7 @@ addEventListener("resize", () => requestAnimationFrame(() => { layoutPanes(false
 
 /* ================= TOAST & DIALOG ================= */
 const toastEl = $("#toast", ws); let toastT = 0;
+// A red message comes only from fail(), so that each one leaves its line in the log.
 function toast(kind, text) {
   const c = { warn: ["#ff9f0a", "!"], error: ["#ff3b30", "×"], ok: ["#34c759", "✓"] }[kind];
   const i = toastEl.querySelector("i"); i.style.background = c[0]; i.textContent = c[1]; toastEl.querySelector("span").textContent = text;
@@ -252,7 +311,8 @@ function confirmDlg(title, text, yes, no, careful) {
   });
 }
 
-function fail(e, what) { if (e && e.name === "AbortError") return; const m = (e && e.message) || String(e); toast("error", what ? `${what}: ${m}` : m); sfx("error"); }
+// words: what the screen says instead of the error's own words.
+function fail(e, what, words) { if (e && e.name === "AbortError") return; const m = words || why(e); if (words) problem(e); toast("error", what ? `${what}: ${m}` : m); sfx("error"); }
 
 /* ================= SIDEBAR & SECTIONS ================= */
 const navs = $$(".nav", aside); navs.forEach((a, i) => { a.dataset.nav = ORDER[i]; a.setAttribute("href", "#"); });
@@ -404,9 +464,9 @@ async function unlock(input, msgEl) {
     // A successful unlock changes the binding. Never start a listing with the old one.
     deniedBrowse = null; await pollStatus();
   } catch (e) {
-    const t = e.status === 401 ? "That PIN didn't work. Check the PIN in NewExplorer on your iPhone." : e.message;
-    if (msgEl) msgEl.textContent = t; else toast("error", t);
-    sfx("error"); anim(input, [{ transform: "translateX(-5px)" }, { transform: "translateX(5px)" }, { transform: "translateX(-3px)" }, { transform: "none" }], 300); input.select();
+    const t = e.status === 401 ? "That PIN didn't work. Check the PIN in NewExplorer on your iPhone." : msgEl ? why(e) : e.message;
+    if (msgEl) { msgEl.textContent = t; sfx("error"); } else fail(e, "", t);
+    anim(input, [{ transform: "translateX(-5px)" }, { transform: "translateX(5px)" }, { transform: "translateX(-3px)" }, { transform: "none" }], 300); input.select();
   } finally { clearTimeout(timer); checkingPin = false; }
 }
 $("#pinGo").onclick = () => unlock(pinIn, pinMsg);
@@ -1844,7 +1904,7 @@ async function showWholePhoto(it, ab) {
   } catch (err) {
     if (err.name === "AbortError" || vItem !== it || vAbort !== ab) return;
     if (err.message === "bad picture") viewerNote("This photo arrived but can't be shown here. Save it to the PC to open it.");
-    else viewerNote(err.message || "This photo couldn't be loaded.");
+    else viewerNote(why(err) || "This photo couldn't be loaded.");
   }
 }
 vFull.onclick = async () => {
@@ -1857,7 +1917,7 @@ vFull.onclick = async () => {
   } catch (err) {
     if (err.name === "AbortError" || vItem !== it || vAbort !== ab) return;
     vFull.disabled = false; vFull.textContent = "Load original";
-    toast("warn", err.message === "bad picture" ? "The original can't be shown here. Save it to the PC to open it." : (err.message || "The original couldn't be loaded."));
+    toast("warn", err.message === "bad picture" ? "The original can't be shown here. Save it to the PC to open it." : (why(err) || "The original couldn't be loaded."));
   }
 };
 async function showFilePicture(fileItem) {
@@ -1869,7 +1929,7 @@ async function showFilePicture(fileItem) {
     await swapPicture(fileItem, b, ab);
   } catch (err) {
     if (err.name === "AbortError" || vFiles !== fileItem) return;
-    viewerNote(err.message === "bad picture" ? "This picture can't be shown here. Save it to the PC to open it." : (err.message || "This picture couldn't be loaded."));
+    viewerNote(err.message === "bad picture" ? "This picture can't be shown here. Save it to the PC to open it." : (why(err) || "This picture couldn't be loaded."));
   }
 }
 // Build 75 review (MED-08): closing forgets the item, so a picture still decoding is dropped, not kept.
@@ -2526,7 +2586,7 @@ function repShow(r) {
   tEl("tRepLast").textContent = l ? `Last report: ${new Date(l.utc_ms).toLocaleString()}, from the ${l.from === "iphone" ? "iPhone" : "PC"}, ${REP_RESULT[l.result] || l.result}.` : "No report sent yet.";
 }
 async function repLoad() { try { repShow(await api("/_nx_ui/report")); } catch (e) {} }
-const repFail = (e, what) => fail(REP_ERROR[e && e.message] ? new Error(REP_ERROR[e.message]) : e, what);
+const repFail = (e, what) => fail(e, what, REP_ERROR[e && e.message]);
 async function repPick() {
   if (!(TAURI && TAURI.dialog)) { toast("warn", "Choose the report folder in the NewExplorer Companion window."); return false; }
   const dir = await pickFolder("Choose the report folder"); if (!dir) return false;
@@ -2762,7 +2822,7 @@ async function showPv() {
   $$("video,audio", pvBody).forEach(m => m.pause()); stop3d();
   pvBody.className = "vbody"; pvBody.innerHTML = '<div class="empty">Loading…</div>';
   let path = it.path;
-  try { if (it.arc) path = await arcFile(it); } catch (e) { if (my === PV.seq) pvMsg(e.message); return; }
+  try { if (it.arc) path = await arcFile(it); } catch (e) { if (my === PV.seq) pvMsg(why(e)); return; }
   if (my !== PV.seq) return;
   if (!path) { pvMsg("This item is protected. Open it again and type the password."); return; }
   const url = fileUrl(path);
@@ -2826,7 +2886,7 @@ async function showText(url, kind, my, size) {
   try {
     const r = await api(url, { raw: true, headers: { Range: `bytes=0-${TEXT_MAX - 1}` } });
     text = decodeText(await r.arrayBuffer());
-  } catch (e) { if (my === PV.seq) pvMsg(e.message); return; }
+  } catch (e) { if (my === PV.seq) pvMsg(why(e)); return; }
   if (my !== PV.seq) return;
   const cut = size > TEXT_MAX ? `<div class="pvcut">Showing the first 2 MB of ${esc(fmtSize(size))}. Use Open with Windows for the rest.</div>` : "";
   if (kind === "md") { pvBody.className = "vbody pvdoc scroll-y"; pvBody.innerHTML = cut + `<article class="md">${mdHTML(text)}</article>`; return; }
@@ -2916,7 +2976,7 @@ async function compareFolders(p, o) {
   if (!realPath(p) || !realPath(o)) return;
   const A = paneLabel(p), B = paneLabel(o);
   openTool(`Compare ${A} and ${B}`);
-  let r; try { r = await api(`/_nx_ui/pc/compare?a=${q(p.path)}&b=${q(o.path)}`); } catch (e) { tlBody.innerHTML = ""; const d = document.createElement("div"); d.className = "empty"; d.textContent = e.message; tlBody.appendChild(d); return; }
+  let r; try { r = await api(`/_nx_ui/pc/compare?a=${q(p.path)}&b=${q(o.path)}`); } catch (e) { tlBody.innerHTML = ""; const d = document.createElement("div"); d.className = "empty"; d.textContent = why(e); tlBody.appendChild(d); return; }
   const ic = it => it.dir ? SVG.folder : badgeHTML(ext(it.rel));
   const why = d => d.why === "kind" ? "A folder on one side, a file on the other" : d.why === "size" ? `${fmtSize(d.a_size)} in ${A}, ${fmtSize(d.b_size)} in ${B}` : `Modified ${fmtDate(d.a_mtime)} in ${A}, ${fmtDate(d.b_mtime)} in ${B}`;
   const sec = (title, n, rows) => `<section class="tsec"><h4>${esc(title)} <span>${n}</span></h4>${rows || '<div class="meta tnone">None</div>'}</section>`;
@@ -3504,7 +3564,7 @@ async function show3d(path, it, my) {
   pvMsg(slow ? "Reading the model… STEP and IGES files can take a while." : "Reading the model…");
   let buf;
   try { buf = await (await api(`/_nx_ui/pc/model?path=${q(path)}`, { raw: true, signal: ab.signal })).arrayBuffer(); }
-  catch (e) { if (my === PV.seq && e.name !== "AbortError") { PV.g3 = null; pvMsg(e.message); } return; }
+  catch (e) { if (my === PV.seq && e.name !== "AbortError") { PV.g3 = null; pvMsg(why(e)); } return; }
   if (my !== PV.seq) return;
   let m;
   try { m = parseModel(buf); } catch (e) { PV.g3 = null; pvMsg("The model couldn't be read."); return; }
@@ -3537,7 +3597,7 @@ async function printPanel3mf(wrap, v3, path, my) {
   const panel = $(".m3print", wrap), body = panel && $(".m3pbody", panel); if (!body) return;
   let info;
   try { info = await api(`/_nx_ui/pc/3mf-info?path=${q(path)}`); }
-  catch (e) { if (my === PV.seq) body.innerHTML = `<div class="m3pnote">${esc(e.message)}</div>`; return; }
+  catch (e) { if (my === PV.seq) body.innerHTML = `<div class="m3pnote">${esc(why(e))}</div>`; return; }
   if (my !== PV.seq || PV.g3 !== v3) return;
   const pr = info.printer || {}, own = pr.bed, plates = info.plates || [];
   const st = { plate: 0, bed: own ? "file" : (BEDS.find(b => (pr.model || "").includes(b.name.replace("Bambu Lab ", "")))?.id || "a1"), show: true, grid: true };
@@ -4406,12 +4466,12 @@ async function scadDraw(S) {
   try { buf = await (await api(`/_nx_ui/pc/model?path=${q(S.path)}&set=${q(JSON.stringify(S.values))}`, { raw: true, signal: ab.signal })).arrayBuffer(); }
   catch (e) {
     if (S.dead || ab !== S.ab || e.name === "AbortError") return;
-    if (S.first) { PV.g3 = null; pvMsg(e.message); } else { scadBusy(S, ""); toast("error", e.message); }
+    if (S.first) { PV.g3 = null; pvMsg(why(e)); } else { scadBusy(S, ""); fail(e); }
     return;
   }
   if (S.dead || ab !== S.ab || S.my !== PV.seq) return;
   let m;
-  try { m = parseModel(buf); } catch (e) { if (S.first) { PV.g3 = null; pvMsg("The model couldn't be read."); } else { scadBusy(S, ""); toast("error", "The model couldn't be read."); } return; }
+  try { m = parseModel(buf); } catch (e) { if (S.first) { PV.g3 = null; problem(e, "viewer"); pvMsg("The model couldn't be read."); } else { scadBusy(S, ""); fail(e, "", "The model couldn't be read."); } return; }
   const info = m.info || {};
   S.params = Array.isArray(info.params) ? info.params : [];
   S.console = Array.isArray(info.console) ? info.console : [];
@@ -4507,7 +4567,7 @@ async function scadShowCode(S) {
   const pre = $(".m3src", S.ui.code);
   if (S.code === null) {
     pre.textContent = "Loading…";
-    try { S.code = await (await api(fileUrl(S.path), { raw: true })).text(); } catch (e) { pre.textContent = e.message; return; }
+    try { S.code = await (await api(fileUrl(S.path), { raw: true })).text(); } catch (e) { pre.textContent = why(e); return; }
   }
   // The line an error names is marked.
   const bad = /line (\d+)/.exec(S.error || ""), n = bad ? +bad[1] : 0;
@@ -4737,7 +4797,7 @@ async function showGcode(path, it, my, plate) {
   pvMsg("Reading the toolpath…");
   let buf;
   try { buf = await (await api(`/_nx_ui/pc/gcode?path=${q(path)}${plate ? "&plate=" + plate : ""}`, { raw: true, signal: ab.signal })).arrayBuffer(); }
-  catch (e) { if (my === PV.seq && e.name !== "AbortError") { PV.g3 = null; pvMsg(e.message); } return; }
+  catch (e) { if (my === PV.seq && e.name !== "AbortError") { PV.g3 = null; pvMsg(why(e)); } return; }
   if (my !== PV.seq) return;
   let g;
   try {
@@ -4802,7 +4862,7 @@ async function showGcode(path, it, my, plate) {
       if (sliced) { const r = await api(`/_nx_ui/pc/gcode-code?path=${q(path)}&plate=${h.plate || 1}`, { raw: true }); cut = r.headers.get("X-NX-Cut") === "1"; text = decodeText(await r.arrayBuffer()); }
       else { const r = await api(fileUrl(path), { raw: true, headers: { Range: `bytes=0-${TEXT_MAX - 1}` } }); text = decodeText(await r.arrayBuffer()); cut = (it.size || 0) > TEXT_MAX; if (cut) text = text.slice(0, text.lastIndexOf("\n") + 1); }
       code.textContent = (cut ? "; The Code tab shows the first 2 MB of this file.\n" : "") + text;
-    } catch (e) { codeOk = false; code.textContent = e.message; }
+    } catch (e) { codeOk = false; code.textContent = why(e); }
   };
   $$(".plmode button", wrap).forEach(b => b.addEventListener("click", () => mode(b.dataset.mode)));
   if (!L.length) mode("c");
@@ -4925,7 +4985,7 @@ async function showDxf(path, it, my) {
   pvMsg("Reading the drawing…");
   let D;
   try { D = await api(`/_nx_ui/pc/dxf?path=${q(path)}`, { signal: ab.signal }); }
-  catch (e) { if (my === PV.seq && e.name !== "AbortError") { PV.g3 = null; pvMsg(e.message); } return; }
+  catch (e) { if (my === PV.seq && e.name !== "AbortError") { PV.g3 = null; pvMsg(why(e)); } return; }
   if (my !== PV.seq) return;
   if (!D || !Array.isArray(D.sheets) || !D.sheets.length) { PV.g3 = null; pvMsg("This DXF file can't be read."); return; }
   // Pictures come from the drawing's own folder, as on the iPhone; files inside an archive have none.

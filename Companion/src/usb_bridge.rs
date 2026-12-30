@@ -1276,6 +1276,15 @@ fn handle_ui_connection(
         let r = start_send_to_iphone(&body, &cfg, &status, pin, &ui.jobs);
         return write_reply(&mut writer, r);
     }
+    // Build 85: an error in this window's page. Numbers and known words only.
+    if head.method == "POST" && head.path == "/_nx_ui/problem" {
+        let body = read_small_body(&mut reader, &head)?;
+        let r = match serde_json::from_slice::<serde_json::Value>(&body) {
+            Ok(v) if v.is_object() => { crate::nxlog::window_problem(&v); crate::pc_files::Reply::json(serde_json::json!({ "ok": true })) }
+            _ => crate::pc_files::Reply::err(400, "Not a problem."),
+        };
+        return write_reply(&mut writer, r);
+    }
     // Build 80 (NX080-05): Send report, from this window. Only the window (its cookie) sets the folder.
     if head.path == "/_nx_ui/report" || head.path.starts_with("/_nx_ui/report/") {
         let body = read_small_body(&mut reader, &head)?;
