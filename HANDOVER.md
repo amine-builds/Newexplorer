@@ -38,9 +38,9 @@ Branch `dev/build84`, on top of `e41e6cf` (Build 83). Version 2.0.84 in both app
 5. A rename that the server carries out late can leave the original name empty. The app looks for its hidden names for 30 days, each time the folder is opened.
 6. When a WebDAV server moves only a part of a folder (207), its contents lie in two places. The app names both.
 
-Three more need several unusual things at once. No test plays them:
+Three more. The last two need several unusual things at once, and no test plays them:
 
-7. Somebody changes something in a folder while the new one is being uploaded: the old folder still makes room. Both stay, the change is in the old one, and the app names it. For a folder the last look compares only the kind, because its date and version say little about what is inside.
+7. Somebody changes something in a folder while the new one is being uploaded, on a server that names no strong version for folders (SMB, SFTP, the Companion, some WebDAV servers), or in the moment between the last look and the rename: the old folder still makes room. Both stay, the change is in the old one, and the app names it. A server that names another strong version than at the question keeps its folder in place (step 84.7d).
 8. After a lost answer, somebody moves the new folder away and gives the old one's dated name to another thing, all before the parent folder is opened again: the app can give that thing the wanted name. Nothing is deleted.
 9. On the PC a program puts a folder in the place of a file in the very moment of the file's deletion, and something in it is open: the answer says "in use", although a part of that folder can be gone.
 
@@ -91,6 +91,23 @@ On top of `bc8c1ef`, one commit.
 Each repair has a test that was red before it. Tested on Linux, as above, and the Companion's window with its web test. Not tested on an iPhone, with a real server, a real PC or the real bin. The steps of Replace were played again with bad answers, changes by somebody else and ends of the app in between.
 
 **Check first on devices.** Replace a folder and a file on each kind of server, and once with the connection cut in the middle. Delete something too large for the bin in the Companion's window. A copy between two panes of one PC, one over the cable and one over Wi-Fi. The Companion closed and opened during a copy. The cable from one PC to another and back.
+
+### Step 84.7d: two folder repairs
+
+On top of `e63be43`, one commit.
+
+| # | Problem | Cause | Repair |
+| --- | --- | --- | --- |
+| 1 | A folder copy broke off after a file had arrived, and the second try replaced the folder before anybody had opened it. The file of the first try stayed hidden in the old folder, without a word. | The old folder got its dated name, but the open records of the files in it still named the old place. | `App/ServerReplace.swift` (`filesGoAlong`, `filesAreAside`), `App/ServerPlaces.swift` (`moveRecords`): the records go along with the old folder, also from further down, before those of the new folder get the wanted name, and back again when the old folder gets its own name back. `filesAreAside` is saved in between, so an end of the app or a lost answer at any point doesn't mix them up. The old folder also waits for the last answer about a file in it, as the new one does since step 84.7. |
+| 2 | A WebDAV folder that somebody had changed during the upload was replaced, although the server named another strong version for it. | The last look before the first rename compared only the kind of a folder. | `App/ServerReplace.swift` (`run`, step 2, `hasAnotherVersion`): when the question and the last look both name a version and it isn't the same, the old folder stays in its place, and the new one gets a free name, as with a changed file. Without a version it works as before. After a rename the version isn't compared, because some servers name a new one then. |
+
+Each repair has tests that were red before it. The big trial of Replace (`Tests/ServerReplaceTests.swift`) now also gives folders a version, plays where the records of the files in a folder are, and ends the app in the middle of moving them. Tested on Linux, as above. Not tested on an iPhone or with a real server.
+
+**For Build 85.** Three small points about a Replace. No file is lost or hidden in any of them:
+
+1. Stop during the rename of the old file, and the server refuses that rename within two seconds: the complete new file gets a name of its own (`a 2.txt`), and the app says only "cancelled", without that name. After more than two seconds the app's own notice says it. The words are there, in the `ReplaceStopped` error, but `TransferCenter` drops them when Stop was tapped.
+2. Stop during the last answer about a file in a folder that arrives under a hidden name, on a slow server: the notice about the file can come before the folder has its visible name, so it doesn't name the folder. And an OK in the same instant in which the records move can bring that notice back once: `moveRecords` doesn't claim a record (`active`) before it writes it.
+3. Stop before the first change, on a slow server, and somebody deletes the old file in the moment before the clean-up: the new one gets the wanted name although the app has said "cancelled", and no notice says so. `close` should leave a late notice whenever nobody waits any more and the end is `.done`.
 
 ## Build 83, local development
 

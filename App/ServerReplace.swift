@@ -47,6 +47,9 @@ struct ServerLook: Codable, Equatable, Sendable {
         return size == then.size && date == then.date && (renamed || version == then.version)
     }
 
+    /// Both looks name a version, and it isn't the same one. For a folder at its own place: after a rename a version proves nothing.
+    func hasAnotherVersion(than then: ServerLook) -> Bool { version != nil && then.version != nil && version != then.version }
+
     /// Without a real size and a real date nobody can say that a file is unchanged.
     var isTold: Bool { kind == .file && size != nil && date != nil }
 
@@ -132,6 +135,8 @@ struct ReplaceRecord: Codable, Equatable, Sendable {
     var complete: Bool
     /// Where step 3 has put the old one.
     var aside: String?
+    /// The open records of the files in an old folder have moved to `aside`. What stands under the wanted name now belongs to the new one.
+    var filesAreAside: Bool?
     /// Every visible name that a later look has given to the old one, and to the new one.
     var shown: [String] = []
     var given: [String] = []
@@ -169,6 +174,9 @@ struct ReplaceRecord: Codable, Equatable, Sendable {
     }
 
     static func isHidden(_ name: String) -> Bool { name.hasPrefix(".NX-") }
+
+    /// The visible name of what has arrived, as far as the app knows it.
+    var visibleNew: String? { saidNew.last ?? (state == .done ? name : nil) }
 
     /// The hidden names that may still turn up.
     var hiddenNames: [String] { [hidden, aside].compactMap { $0 }.filter(Self.isHidden) }
@@ -267,6 +275,8 @@ struct ServerReplace: Sendable {
     /// Asked once, before the first request that changes something. False: the transfer was stopped, so nothing begins any more.
     /// With `true` it goes on in any case.
     var mayBegin: @Sendable (_ inAnyCase: Bool) -> Bool = { _ in true }
+    /// The open records of the files in a folder go along with it, from one name here to another. Doing it twice changes nothing.
+    var follow: @Sendable (_ from: String, _ to: String) -> Void = { _, _ in }
     var save: @Sendable (ReplaceRecord) throws -> Void
 
     /// For so long the server can still carry out a request whose answer got lost.
@@ -281,12 +291,14 @@ struct ServerReplace: Sendable {
 
     init(_ record: ReplaceRecord, at place: any ServerPlace, clock: @escaping @Sendable () -> Date = { Date() },
          taken: @escaping @Sendable (String) -> Bool = { _ in false }, inNewFolder: Bool = false,
+         follow: @escaping @Sendable (String, String) -> Void = { _, _ in },
          save: @escaping @Sendable (ReplaceRecord) throws -> Void) {
         self.record = record
         self.place = place
         self.clock = clock
         self.taken = taken
         self.inNewFolder = inNewFolder
+        self.follow = follow
         self.save = save
     }
 
@@ -316,7 +328,7 @@ struct ServerReplace: Sendable {
                 return finished(ReplaceEnd(how: .done))
             }
             // 2  Is the old one still the one from the question?
-            guard try await look(record.oldName)?.isSame(as: asked) == true else { throw Stop.changed }
+            guard let now = try await look(record.oldName), now.isSame(as: asked), !now.hasAnotherVersion(than: asked) else { throw Stop.changed }
             // 3  It makes room. The record knows the name before.
             let aside = asked.kind == .folder
                 ? try await freeName { ServerNames.visible(record.oldName, isFolder: true, .replaced, at: clock(), number: $0) }
@@ -333,7 +345,11 @@ struct ServerReplace: Sendable {
             }
             //    What has made room? Only when it is the one from the question, the new one gets the name.
             guard let seen = try await look(aside), seen.isSame(as: asked, renamed: place.kind == .webdav) else { throw Stop.changed }
-            // 4  The new one gets the name.
+            // 4  The new one gets the name. Before that the records of the files in the old folder leave it.
+            if asked.kind == .folder {
+                filesGoAlong(to: aside)
+                try saved()
+            }
             try await rename(newOne, to: record.name)
             replaced = true
             // 5  A folder stays. A single file goes only when it is certainly the one from the question. A version that is new after
@@ -442,7 +458,12 @@ struct ServerReplace: Sendable {
     private mutating func cleanUp(atOnce: Bool) async throws -> Found {
         var found = Found(), trouble = false, watching = false
         if case .watching = record.state { watching = true }
-        do { try await askForTheOldOne(watching: watching, &found) } catch let stop as Stop { trouble = true; note(stop) }
+        do {
+            try await askForTheOldOne(watching: watching, &found)
+            // The answer to its way back got lost, and now nothing has the other name any more: it is back.
+            if found.old == nil, record.filesAreAside == true, !watching, try await look(record.oldName)?.kind == .folder { filesGoAlong(to: record.oldName) }
+        } catch let stop as Stop { trouble = true; note(stop) }
+        if let old = found.old { filesGoAlong(to: old) }
         do { try await askForTheNewOne(atOnce: atOnce, &found) } catch let stop as Stop { trouble = true; note(stop) }
         if trouble {
             // The next look tries again. What turns up while the app only watches opens the record again.
@@ -457,6 +478,19 @@ struct ServerReplace: Sendable {
             }
         }
         return found
+    }
+
+    /// The old folder has this name now, and the open records of the files in it follow. It is asked after each look, so it can be cut
+    /// off anywhere: `filesAreAside` is saved only when all of them have moved, and before the new folder has the wanted name.
+    private mutating func filesGoAlong(to name: String) {
+        guard record.asked?.kind == .folder, let aside = record.aside else { return }
+        if name == record.oldName {
+            follow(aside, name)
+            record.filesAreAside = nil
+        } else if record.filesAreAside != true {
+            follow(record.oldName, name)
+            record.filesAreAside = true
+        }
     }
 
     private mutating func note(_ stop: Stop) {

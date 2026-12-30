@@ -77,7 +77,7 @@ private final class Thing {
     }
 
     func look(_ server: Server) -> ServerLook {
-        kind == .folder ? ServerLook(kind: .folder, number: server == .smb ? number : nil)
+        kind == .folder ? ServerLook(kind: .folder, number: server == .smb ? number : nil, version: server == .webdav ? "\(version)" : nil)
             : ServerLook(kind: kind, size: size, date: date, number: server == .smb ? number : nil, version: server == .webdav ? "\(version)" : nil)
     }
 }
@@ -501,8 +501,12 @@ private final class Place: ServerPlace, @unchecked Sendable {
     var mine: Words = 0
     var isAfterRestart = false
     var hadTrouble = false
+    /// The app has ended between two requests: nothing is saved any more, and the next request never goes out.
+    var isEnded = false
     private enum Step { case none, madeRoom(String), looked }
     private var step = Step.none
+    /// The version that a folder with the wanted name had at the last look.
+    private var folderVersion: String?
     private var lastLook: [String: ServerLook.Kind] = [:], unclear: Set<String> = []
     private var translated: [String: String] = [:]
     private var skipsTheRest = false
@@ -521,6 +525,7 @@ private final class Place: ServerPlace, @unchecked Sendable {
 
     private func ask(_ request: Request) async throws -> Reply {
         await turns?.park(device)
+        if isEnded { throw Ended() }
         let reply = try world.request(request)
         if case .refused = reply { hadTrouble = true }
         if case .noAnswer = reply { hadTrouble = true }
@@ -545,6 +550,7 @@ private final class Place: ServerPlace, @unchecked Sendable {
         case let .thing(thing):
             var look = thing.look(world.server)
             lastLook[name] = look.kind
+            if name == world.wanted { folderVersion = look.kind == .folder ? look.version : nil }
             unclear = unclear.filter { !$0.hasPrefix(name + " ") }
             if isAfterRoom, let turn, let asked {
                 world.seen[turn] = (thing, thing.words, look)
@@ -565,6 +571,7 @@ private final class Place: ServerPlace, @unchecked Sendable {
             translated[name] = world.shown(1)
             name = world.shown(1)
         }
+        if turn != nil, old == world.wanted, let asked, asked.kind == .folder, folderVersion != asked.version { world.found.insert("A CHANGED FOLDER MAKES ROOM") }
         var isStep4 = false
         if case .looked = step, name == world.wanted { isStep4 = true }
         step = .none
@@ -665,12 +672,15 @@ private final class Kept: @unchecked Sendable {
 private final class Device: @unchecked Sendable {
     let world: World, number: Int, place: Place, turns: Turns?
     var records: [Kept] = []
+    /// Open records of files in a folder, and the folder's name in them. Two are in the old one from the start.
+    var files: [(folder: Thing, name: String)] = []
     private var mistake: Mistake? { world.game.mistake }
 
     init(_ world: World, _ number: Int, _ turns: Turns?) {
         (self.world, self.number, self.turns) = (world, number, turns)
         place = Place(world, device: number, turns: turns)
         place.isSaved = { [unowned self] name in records.contains { [$0.record.aside].contains(name) || $0.record.shown.contains(name) || $0.record.given.contains(name) } }
+        if world.game.isFolder, world.game.devices == 1 { files = [(world.fs[0].thing, world.wanted), (world.fs[0].thing, world.wanted)] }
         if world.game.op == .move {                                            // what this device moves is there from the start
             let mine = World.new(number * 10)
             world.must |= mine
@@ -691,12 +701,23 @@ private final class Device: @unchecked Sendable {
     private func app(_ kept: Kept) -> ServerReplace {
         let world = world, others = records.filter { $0 !== kept }, ignoresCase = place.ignoresCase
         return ServerReplace(kept.record, at: place, clock: { world.now },
-                             taken: { ReplaceRecord.isTaken($0, in: others.map(\.record), ignoresCase: ignoresCase) }, save: { kept.record = $0 })
+                             taken: { ReplaceRecord.isTaken($0, in: others.map(\.record), ignoresCase: ignoresCase) },
+                             follow: { [unowned self] in follow($0, $1) }, save: { [unowned self] in if !place.isEnded { kept.record = $0 } })
+    }
+
+    /// The records go along with their folder. The app can end in the middle of it, and after it, before the record of the Replace is saved.
+    private func follow(_ old: String, _ new: String) {
+        guard !place.isEnded, let first = files.firstIndex(where: { $0.name == old }) else { return }
+        let way = world.limits.crash > 0 ? world.choices.pick(3) : 0
+        for i in files.indices where files[i].name == old && (way != 1 || i == first) { files[i].name = new }
+        world.note("   records: \(old) > \(new)" + ["", ", in the middle the app ends", ", then the app ends"][way])
+        if way > 0 { world.limits.crash -= 1; place.isEnded = true }
     }
 
     /// The app has ended. What it has saved is all that it knows.
     private func restart(_ kept: Kept) {
         place.isAfterRestart = true
+        place.isEnded = false
         for kept in records {
             // Through the file, as in the app.
             do { kept.record = try JSONDecoder().decode(ReplaceRecord.self, from: JSONEncoder().encode(kept.record)) }
@@ -731,7 +752,10 @@ private final class Device: @unchecked Sendable {
                     }
                 }
             }
+            // Something in the new one has no name yet, so the copy has failed.
+            if end != nil, world.game.isFolder, world.game.devices == 1, let new = world.uploads[hidden] { files.append((new, hidden)) }
             if end == nil { end = try await app.run() }
+            if place.isEnded { throw Ended() }
             if let end { kept.told.formUnion([end.old, end.new].compactMap { $0 } + end.parts) }
             if mistake == .folderIsDeletedToo, end?.how == .done, world.game.isFolder, let aside = kept.record.aside {
                 _ = try world.request(.deleteEverything(aside))
@@ -754,12 +778,16 @@ private final class Device: @unchecked Sendable {
         }
         place.begin()
         var app = app(kept)
-        do { try await app.lookAgain() } catch { restart(kept); return }
+        do {
+            try await app.lookAgain()
+            if place.isEnded { throw Ended() }
+        } catch { restart(kept); return }
         if let notice = kept.record.notice { kept.told.formUnion([notice.old].compactMap { $0 } + notice.new + notice.parts) }
         after(kept)
     }
 
     private func after(_ kept: Kept) {
+        if let hidden = kept.record.hidden, let name = kept.record.visibleNew { follow(hidden, name) }
         switch (mistake, kept.record.state) {
         case (.forgotten, .watching): kept.record.state = .done
         case (.triedOnce, .open) where place.hadTrouble: kept.record.state = .watching(since: world.now)
@@ -812,6 +840,10 @@ private func play(_ world: World) async {
     if world.theirs == 0, !(world.isTooLate && world.game.isFolder) {
         let told = devices.flatMap(\.records).reduce(into: Set<String>()) { $0.formUnion($1.told) }
         for (name, _) in world.fs where name != world.wanted && !name.contains("/") && !told.contains(name) { world.found.insert("NOT TOLD") }
+        // Whoever opens a folder looks for the hidden files that stand in its records.
+        for (folder, name) in devices.flatMap(\.files) where world.split.isEmpty {
+            if let now = world.fs.first(where: { $0.thing === folder })?.name, now != name { world.found.insert("THE RECORDS OF ITS FILES ARE ELSEWHERE") }
+        }
     }
 }
 

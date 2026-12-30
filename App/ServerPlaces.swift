@@ -230,7 +230,7 @@ extension OperationRecovery {
         }
         return Work(id: id, replace: ServerReplace(made, at: folder, taken: { [self] name in
             ReplaceRecord.isTaken(name, in: openReplaces(in: scope, except: id), ignoresCase: ignoresCase)
-        }, inNewFolder: inNewFolder, save: save), folder: folder, save: save)
+        }, inNewFolder: inNewFolder, follow: { [self] in moveRecords(folder.scope(of: $0), to: folder.scope(of: $1)) }, save: save), folder: folder, save: save)
     }
 
     private enum Finish { case end(ReplaceEnd), stopped, goesOn }
@@ -244,9 +244,11 @@ extension OperationRecovery {
         let task = Task.detached { [self] in
             var replace = work.replace
             replace.mayBegin = { gate.begin(inAnyCase: $0) }
-            // After Stop a file in this folder may still wait for its last answer. The folder gets its name only when that is over.
-            if let hidden = work.replace.record.hidden {
-                while isAtWork(in: work.folder.scope(of: hidden)) { try? await Task.sleep(nanoseconds: 50_000_000) }
+            // After Stop a file in this folder, or in the old one, may still wait for its last answer. A folder gets another name only
+            // when that is over.
+            let record = work.replace.record, old = !isUpload && record.asked?.kind == .folder ? record.oldName : nil
+            for name in [record.hidden, old].compactMap({ $0 }) {
+                while isAtWork(in: work.folder.scope(of: name)) { try? await Task.sleep(nanoseconds: 50_000_000) }
             }
             do {
                 let end = try await steps(&replace)
@@ -306,11 +308,16 @@ extension OperationRecovery {
     /// A folder that arrives under a hidden name has its own files in it, and each of them has a record with that name in its path. Once
     /// the folder has a visible name, those that are still there go along with it.
     func follow(_ record: ReplaceRecord, in folder: any ServerFolder) {
-        guard let hidden = record.hidden, let name = record.saidNew.last ?? (record.state == .done ? record.name : nil) else { return }
-        let from = folder.scope(of: hidden), to = folder.scope(of: name)
-        for one in records() {
-            guard let replace = one.server, let scope = one.scope.moved(from, to: to) else { continue }
-            try? update(OperationRecord(id: one.id, scope: scope, launch: one.launch, created: one.created, replace: replace))
+        guard let hidden = record.hidden, let name = record.visibleNew else { return }
+        moveRecords(folder.scope(of: hidden), to: folder.scope(of: name))
+    }
+
+    /// Every open record of something in the folder `from`, also further down, belongs to the folder `to` now.
+    func moveRecords(_ from: OperationScope, to: OperationScope) {
+        for var one in records() {
+            guard let scope = one.scope.moved(from, to: to) else { continue }
+            one.scope = scope
+            try? update(one)
         }
     }
 }

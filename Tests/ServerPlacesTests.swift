@@ -31,7 +31,7 @@ private final class MadeUpFolder: ServerFolder, @unchecked Sendable {
     static func file(_ text: String, _ date: Double = 100) -> Thing {
         Thing(look: ServerLook(kind: .file, size: Int64(text.utf8.count), date: date), text: text)
     }
-    static func folder(_ text: String) -> Thing { Thing(look: ServerLook(kind: .folder, date: 100), text: text) }
+    static func folder(_ text: String, version: String? = nil) -> Thing { Thing(look: ServerLook(kind: .folder, date: 100, version: version), text: text) }
 
     var texts: [String: String] { lock.withLock { things.mapValues(\.text) } }
     var requests: [String] { lock.withLock { said } }
@@ -631,6 +631,119 @@ final class ServerPlacesTests: XCTestCase {
                                                              "A copy into “Backup” was interrupted. The new one is “\(visible)”."])
     }
 
+    /// Something has arrived in `/Backup/<path>`, and the connection breaks before its last rename.
+    private func breaksOff(in path: String) async -> OperationScope {
+        let place = MadeUpFolder(.webdav, at: "/Backup/" + path)
+        place.onRequest = { _ in .lost(done: false) }
+        try? await recovery.arrive("Child.txt", replacing: nil, in: place, inNewFolder: true, tell: { _ in }) { name, _ in place.put(name, self.new) }
+        return place.scope
+    }
+
+    /// A folder copy has broken off, and the second try replaces the folder. The records of the files in the old one go along with it,
+    /// wherever it ends, and those of the new one stay with the new one.
+    func testB84TheFilesOfAnOldFolderGoAlong() async throws {
+        enum End: CaseIterable { case ok, endsAfterRoom, endsAfterTheName, refused, wayBackIsLost, nameIsLost }
+        for end in End.allCases {
+            let folder = MadeUpFolder(.webdav, ["Photos": MadeUpFolder.folder("old")], at: "/Backup"), once = Told()
+            for path in ["Photos", "Photos/Trip"] { _ = await breaksOff(in: path) }
+            XCTAssertEqual(recovery.records().count, 2)
+            folder.onRequest = { [weak folder] request in
+                let isName = request.hasPrefix("rename .NX-dir-") && request.hasSuffix("> Photos")
+                switch end {
+                case .ok: return nil
+                case .endsAfterRoom: return isName ? .ends : nil
+                case .endsAfterTheName:
+                    guard isName, let from = request.dropFirst("rename ".count).components(separatedBy: " > ").first else { return nil }
+                    folder?.put("Photos", folder?.thing(from))                         // it is done, and the app has ended
+                    folder?.put(from, nil)
+                    return .ends
+                case .refused: return isName ? .refused : nil
+                case .wayBackIsLost:
+                    if request.hasPrefix("rename Photos (replaced"), once.all.isEmpty {
+                        once.add(ReplaceEnd(how: .notSure))
+                        return .lost(done: true)
+                    }
+                    return isName ? .refused : nil
+                case .nameIsLost: return isName ? .lost(done: true) : nil
+                }
+            }
+            try? await recovery.arrive("Photos", replacing: folder.thing("Photos")!.look, in: folder, prefix: ".NX-dir-", tell: { _ in }) { hidden, _ in
+                folder.put(hidden, MadeUpFolder.folder("new"))
+            }
+            folder.onRequest = nil
+            if end == .endsAfterRoom || end == .endsAfterTheName { recovery = OperationRecovery(directory: journal) }
+            try await recovery.recover(in: folder.scope, directory: folder)
+            func paths() -> [String] { recovery.records().map(\.scope.path).filter { $0 != "/Backup" }.sorted() }
+            let old = try XCTUnwrap(folder.texts.first { $0.value == "old" }?.key)
+            XCTAssertEqual(old == "Photos", [.endsAfterRoom, .refused, .wayBackIsLost].contains(end), "\(end)")
+            XCTAssertEqual(paths(), ["/Backup/" + old, "/Backup/" + old + "/Trip"], "\(end)")
+
+            // Later the server doesn't answer once where the old one is, and a copy into the new one breaks off too. Nothing gets mixed up.
+            folder.onRequest = { $0 == "look " + old ? .lost(done: false) : nil }
+            try await recovery.recover(in: folder.scope, directory: folder)
+            folder.onRequest = nil
+            _ = await breaksOff(in: "Photos/New")
+            for _ in 1...2 { try await recovery.recover(in: folder.scope, directory: folder) }
+            XCTAssertEqual(paths(), ["/Backup/" + old, "/Backup/" + old + "/Trip", "/Backup/Photos/New"].sorted(), "\(end)")
+            recovery.records().forEach { recovery.finish($0.id) }
+        }
+    }
+
+    /// Stop, and at once a second try that replaces the folder, while the last answer about a file in the old one is still missing.
+    func testB84AnOldFolderWaitsForItsLastFile() async throws {
+        let folder = MadeUpFolder(.webdav, ["Photos": MadeUpFolder.folder("old")], at: "/Backup"), answers = DispatchSemaphore(value: 0)
+        let child = MadeUpFolder(.webdav, at: "/Backup/Photos"), isWaiting = expectation(description: "the server doesn't answer")
+        hold("rename .NX-", in: child, isWaiting, answers)
+        let first = Task {
+            try await self.recovery.arrive("Child.txt", replacing: nil, in: child, inNewFolder: true, tell: { _ in }) { name, _ in child.put(name, self.new) }
+        }
+        await fulfillment(of: [isWaiting], timeout: 5)
+        first.cancel()
+        do { try await first.value; XCTFail("Stop was pressed") } catch { XCTAssertTrue(error is TransferUncertain, "\(error)") }
+        let second = Task {
+            try await self.recovery.arrive("Photos", replacing: folder.thing("Photos")!.look, in: folder, prefix: ".NX-dir-", tell: { _ in }) { hidden, _ in
+                folder.put(hidden, MadeUpFolder.folder("new"))
+            }
+        }
+        try await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertEqual(folder.requests, [], "a file in the old one is still on its way")
+        answers.signal()
+        try await second.value
+        let old = try XCTUnwrap(folder.texts.first { $0.value == "old" }?.key)
+        XCTAssertEqual(folder.texts, ["Photos": "new", old: "old"])
+        XCTAssertEqual(child.texts, ["Child.txt": "new!!"])
+        XCTAssertEqual(recovery.unseen().map(\.words), ["“Child.txt” was already on its way when the transfer was stopped. It has arrived in “\(old)”."])
+    }
+
+    /// The server names a strong version for the folder, and it is another one than in the question. Then the folder stays. After its
+    /// rename a version says nothing.
+    func testB84AFolderWithAnotherVersionStays() async throws {
+        for (then, now, stays) in [("\"1\"", "\"2\"", true), ("\"1\"", "\"1\"", false), (nil, "\"2\"", false), ("\"1\"", nil, false), (nil, nil, false)] as [(String?, String?, Bool)] {
+            let folder = MadeUpFolder(.webdav, ["Photos": MadeUpFolder.folder("old", version: then)]), context = "\(then ?? "none") \(now ?? "none")"
+            folder.onRequest = { [weak folder] request in
+                if request.hasPrefix("look Photos (replaced"), folder?.thing(String(request.dropFirst(5))) != nil {
+                    folder?.put(String(request.dropFirst(5)), MadeUpFolder.folder("theirs", version: "\"9\""))
+                }
+                return nil
+            }
+            do {
+                try await recovery.arrive("Photos", replacing: folder.thing("Photos")!.look, in: folder, prefix: ".NX-dir-", tell: { _ in }) { hidden, _ in
+                    folder.put(hidden, MadeUpFolder.folder("new"))
+                    folder.put("Photos", MadeUpFolder.folder("theirs", version: now))
+                }
+                XCTAssertFalse(stays, context)
+            } catch let stopped as ReplaceStopped {
+                XCTAssertTrue(stays, context)
+                XCTAssertEqual(stopped.end, ReplaceEnd(how: .changedMeanwhile, new: "Photos 2"))
+                XCTAssertEqual(stopped.localizedDescription, "“Photos” was changed on the server meanwhile, so it wasn’t replaced. The new one is “Photos 2”.")
+            }
+            XCTAssertEqual(folder.texts["Photos"], stays ? "theirs" : "new", context)
+            XCTAssertEqual(folder.requests.contains { $0.hasPrefix("rename Photos") }, !stays, context)
+            if stays { XCTAssertEqual(folder.texts, ["Photos": "theirs", "Photos 2": "new"]) }
+            XCTAssertEqual(recovery.records(), [], context)
+        }
+    }
+
     func testNothingIsReplacedWhenTheRecordCantBeSaved() async throws {
         let folder = MadeUpFolder(.smb, ["a.txt": MadeUpFolder.file("old")])
         recovery.writer = { _, _ in throw POSIXError(.ENOSPC) }
@@ -1109,6 +1222,71 @@ final class ServerPlacesWebDAVTests: XCTestCase {
                 XCTAssertEqual(server.files, ["/a.txt": "their", "/" + (stopped.end.new ?? ""): "new!!"])
             }
             XCTAssertEqual(server.sent("DELETE").count, 0)
+        }
+    }
+
+    /// A whole folder with one file two levels down, as the person copies it.
+    private func copyFolder(_ text: String, _ local: URL, to session: WebDAVSession, _ left: ReplacedNames) async throws {
+        let trip = local.appendingPathComponent("Photos/Trip")
+        try Files.fm.createDirectory(at: trip, withIntermediateDirectories: true)
+        try Data(text.utf8).write(to: trip.appendingPathComponent("Child.txt"))
+        _ = try await Transfer.run(Entry(id: "Photos", name: "Photos", isFolder: true, bytes: nil, date: nil), from: .local(local), to: .webdav(session, "/"),
+                                   move: false, hooks: TransferHooks(resolve: { _ in .replace }, replaced: { left.add($0, $1) }))
+    }
+
+    /// The connection breaks after a file has arrived, and the second try replaces the folder before anybody has opened it. Both files
+    /// can be found, each one in its own folder.
+    func testB84ASecondTryAfterABreak() async throws {
+        try await with { server, session, local in
+            let broken = Told(), left = ReplacedNames()
+            server.way = { request in
+                if request.method == "MOVE" { broken.add(ReplaceEnd(how: .notSure)) }
+                return broken.all.isEmpty ? nil : .hangsUp(applies: false)
+            }
+            do {
+                try await copyFolder("first", local, to: session, left)
+                XCTFail("the connection is broken")
+            } catch { XCTAssertTrue(error is TransferUncertain, "\(error)") }
+            XCTAssertTrue(server.files.keys.contains { $0.hasPrefix("/Photos/Trip/.NX-put-") }, "\(server.files)")
+            server.way = nil
+            try await copyFolder("second", local, to: session, left)
+            let old = try XCTUnwrap(server.files.keys.first { $0.hasPrefix("/Photos (replaced ") && !$0.dropFirst().contains("/") })
+            for folder in ["/", old, old + "/Trip", "/Photos", "/Photos/Trip"] { _ = try await Directory.list(.webdav(session, folder)) }
+            XCTAssertEqual(server.files, ["/Photos": "folder", "/Photos/Trip": "folder", "/Photos/Trip/Child.txt": "second",
+                                          old: "folder", old + "/Trip": "folder", old + "/Trip/Child.txt": "first"])
+            let said = OperationRecovery.shared.unseen().filter { $0.words.contains("Child.txt") }
+            XCTAssertEqual(said.map(\.words), ["A copy into “Trip” was interrupted. The new one is “Child.txt”."])
+            OperationRecovery.shared.saw(OperationRecovery.shared.unseen())
+        }
+    }
+
+    /// Somebody else changes something in the folder while the new one is on its way. The date stays the same.
+    func testB84SomebodyChangesAFolderDuringTheUpload() async throws {
+        for versions in [PlainWebDAVServer.Versions.strong, .weak, .none] {
+            try await with(versions) { server, session, local in
+                let left = ReplacedNames()
+                server.write("/Photos", nil)
+                server.write("/Photos/theirs.txt", "before")
+                server.way = { [weak server] in
+                    if $0.method == "PUT" {
+                        server?.write("/Photos/theirs.txt", "their edit")
+                        server?.write("/Photos", nil)
+                    }
+                    return nil
+                }
+                do {
+                    try await copyFolder("new", local, to: session, left)
+                    XCTAssertNotEqual(versions, .strong)
+                    let old = try XCTUnwrap(left.all.first?.end.old)
+                    XCTAssertEqual(server.files["/" + old + "/theirs.txt"], "their edit", "\(versions): both stay, as before")
+                    XCTAssertEqual(server.files["/Photos/Trip/Child.txt"], "new")
+                } catch let stopped as ReplaceStopped {
+                    XCTAssertEqual(versions, .strong)
+                    XCTAssertEqual(stopped.end, ReplaceEnd(how: .changedMeanwhile, new: "Photos 2"))
+                    XCTAssertEqual(server.files, ["/Photos": "folder", "/Photos/theirs.txt": "their edit",
+                                                  "/Photos 2": "folder", "/Photos 2/Trip": "folder", "/Photos 2/Trip/Child.txt": "new"])
+                }
+            }
         }
     }
 

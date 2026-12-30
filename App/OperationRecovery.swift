@@ -210,7 +210,7 @@ struct OperationRecord: Codable, Equatable {
 
     let id: UUID
     let kind: Kind
-    let scope: OperationScope
+    var scope: OperationScope
     /// The launch that started the operation. A record of this launch is skipped while it is in flight.
     let launch: UUID
     let created: Date
@@ -686,7 +686,7 @@ final class OperationRecovery: @unchecked Sendable {
         let hadNotice = replace.notice != nil, ignoresCase = folder.ignoresCase
         let work = ServerReplace(replace, at: folder, taken: { [self] name in
             ReplaceRecord.isTaken(name, in: openReplaces(in: record.scope, except: record.id), ignoresCase: ignoresCase)
-        }, save: { [self] now in
+        }, follow: { [self] in moveRecords(folder.scope(of: $0), to: folder.scope(of: $1)) }, save: { [self] now in
             try update(OperationRecord(id: record.id, scope: record.scope, launch: record.launch, created: record.created, replace: now))
         })
         let now = try await Task.detached { () -> ReplaceRecord in
