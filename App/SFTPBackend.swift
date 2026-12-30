@@ -636,15 +636,24 @@ final class SFTPSession: @unchecked Sendable {
     /// Writes a file under a name that belongs to this copy alone, so after a new connection it may begin again.
     private func send(_ localURL: URL, to path: String, sent: SentBytes, meter: TransferMeter) async throws {
         let size = Int64(try localURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+        // The first time nothing may have this name. The second time its own first part lies there.
+        var once = SFTPOpenFileFlags.forceCreate
+        var counted: Int64 = 0
+        sent.set(0, all: size == 0)
         try await withClient { client in
+            let flags: SFTPOpenFileFlags = [.write, .create, once]
+            once = .truncate
+            let remote = try await client.openFile(filePath: path, flags: flags)
             sent.set(0, all: size == 0)
-            let remote = try await client.openFile(filePath: path, flags: [.write, .create, .forceCreate])
+            meter.add(-counted, transferred: false)
+            counted = 0
             do {
                 let reader = try FileHandle(forReadingFrom: localURL)
                 defer { try? reader.close() }
                 do {
                     try await SFTPPipeline.upload(from: reader, to: remote, before: { try meter.check() }) { count in
                         meter.add(Int64(count))
+                        counted += Int64(count)
                     }
                 } catch {
                     // What was read may have gone out, no more than that.

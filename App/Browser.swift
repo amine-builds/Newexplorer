@@ -1492,10 +1492,7 @@ struct ExplorerView: View {
         }
         .accentOnEveryPage()
         .alert("NewExplorer", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
-            Button("OK") {
-                cleanUps.tappedOK(notice)
-                notice = nil
-            }
+            Button("OK") { notice = nil }
         } message: { Text(notice ?? "") }
         .questionWords()
         .modifier(CleanUpHooks(cleanUps: cleanUps, notice: $notice, isReady: panesStarted))
@@ -2269,8 +2266,8 @@ private struct SharedSelection: Identifiable {
         words = ReplaceWords.together(unseen.map(\.words))
         return words
     }
-    /// Only a tap on OK under exactly these words counts.
-    func tappedOK(_ notice: String?) {
+    /// Only an OK under exactly these words counts.
+    func closed(_ notice: String?) {
         guard let words, notice == words else { return }
         // Of more than three, the others are said next.
         OperationRecovery.shared.saw(shown)
@@ -2292,7 +2289,11 @@ private struct CleanUpHooks: ViewModifier {
         content
             .background { QuestionPlace.Marker(place: place).accessibilityHidden(true).allowsHitTesting(false) }
             .onReceive(NotificationCenter.default.publisher(for: OperationRecovery.itemsKept).receive(on: DispatchQueue.main)) { _ in round += 1 }
-            .onChange(of: notice) { _, now in if now == nil { round += 1 } }
+            .onChange(of: notice) { was, now in
+                guard now == nil else { return }
+                cleanUps.closed(was)
+                round += 1
+            }
             .task(id: isReady ? round : -1) { await say() }
     }
     private func say() async {

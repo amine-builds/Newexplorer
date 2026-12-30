@@ -1761,6 +1761,8 @@ final class WebDAVSession: @unchecked Sendable {
         case "destination-changed": return ReplaceRefused(name: nil)
         case "root-changed": return ExplorerError(sharedFolderChangedMessage, status: response.statusCode)
         case "source-changed": return ExplorerError(body.isEmpty ? "The source changed during the copy." : body, status: response.statusCode)
+        // Build 84: not a name that is taken, so a copy doesn't ask its question again.
+        case "in-use": return ExplorerError(body.isEmpty ? "A program on the PC has it open." : body, status: response.statusCode)
         default: break
         }
         let status = response.statusCode

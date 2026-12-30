@@ -42,7 +42,26 @@ A replaced folder keeps its space until it is deleted by hand. What a record of 
 
 **Tested.** The laptop compiles both apps and the app's tests after each commit, and runs the Rust tests and the web tests of the Companion's window on Windows. On Linux, with stand-ins for Apple's frameworks: the parts of the app without pages, with the unit tests that need no iPhone, against made-up servers, a made-up PC and a small SFTP server on the same machine. The steps of Replace were also played more than a million times with bad answers, changes by somebody else and ends of the app in between. Nothing but the six limits came up.
 
-**Not tested.** The app and its tests on an iPhone or on the simulator. A real SMB, SFTP or WebDAV server, a USB stick or a FAT disk on one, a real PC with a cable, two PCs in turn, the real Recycle Bin with this code. The new pages and messages were only compiled. No run on GitHub.
+On an iPhone the app's tests ran with `a99fe91`: 850 of 856 green, one red, and that one was only a test (point 6 below).
+
+**Not tested.** A real SMB, SFTP or WebDAV server, a USB stick or a FAT disk on one, a real PC with a cable, two PCs in turn, the real Recycle Bin with this code. The new pages and messages by hand. No run on GitHub.
+
+### Step 84.4b: six small repairs
+
+On top of `a99fe91`, after the first test on an iPhone.
+
+| # | Problem | Cause | Repair |
+| --- | --- | --- | --- |
+| 1 | A copy of many files to a network drive, or to an SFTP or WebDAV server, asked the server again and again for the hidden names of older, unfinished Replaces. 5 records and 500 files on a network drive made at least 5,000 requests more. | The look after every open record of the folder ran before each file arrived, on a network drive also each time a file listed the folder. | `App/OperationRecovery.swift` (`claim`, `looks`): with `duringACopy: true` a record that was looked at less than a minute ago is left alone. Only a look with an answer counts. Without an answer the next file asks again. Opening the folder always looks. |
+| 2 | An upload over SFTP whose connection broke in the middle couldn't begin again. It ended with an error, although the app had connected again. | The file is opened as "must be new", and the second time its own first part was there. | `App/SFTPBackend.swift` (`send`): the second time it empties its own first part and writes from the start. The name belongs to this copy alone, so the first time still nothing may be there. The bytes of the first try are taken back from the bar. In the log they count as sent twice, as with WebDAV. |
+| 3 | A rename or a Replace on the PC answered "maybe" when a program there had the item open. The app then looked again, although Windows had clearly said no. | Every unknown error of Windows became a 500, also 32 and 33 (sharing and lock). | `Companion/src/fs_ops.rs` (`FsError::InUse`, `of_a_rename`), `Companion/src/server.rs`: a 409 with "A program on the PC has it open.", the log says `in_use`. Only after a single rename that has changed nothing. The 409 carries `X-NX-Refusal: in-use`, and `App/WebDAVBackend.swift` (`httpError`) reads it. Without that word the app takes a 409 for a name that is taken: from the second file of a copy on, it would send the file again and ask its question again. An older app sees a plain 409 with the same words. |
+| 4 | The check for "the same PC" asked for the pinned certificate and the trust only over Wi-Fi. The way `away`, which nothing uses yet, would have passed without them. | The condition named `wifi` instead of leaving out the cable. | `App/CompanionRouter.swift` (`check`): every way but the cable needs both. |
+| 5 | Whether the OK of the app's own notice counted depended on the order in which iOS runs the button and closes the alert. The notice could come back. | The tap was noted in the button's action, which reads the notice's words, and iOS may have removed them by then. | `App/Browser.swift` (`CleanUpHooks`, `CleanUpNotice.closed`): the change of the notice to nothing is the OK, with the words that it had. Nothing else sets the notice to nothing. |
+| 6 | One screen test was red on the iPhone, `SlideTests.testTheFoundRowIsStillHighlighted`. The app was right. | Three other tests left an old name behind without a listener, so the app said it in its own notice, which lay over the main screen of the next tests. | `Tests/Build73Tests.swift`, `Tests/ServerPlacesTests.swift`: the three listen and check what they are told. `SlideTests.onMainScreen` fails with the words of whatever lies over the screen. |
+
+Tested on Linux, as above: the new tests of points 1 to 4 and all older ones that run there. For point 2 the relay in the test breaks a real SFTP connection to the small server. The new tests were no longer green when the repair of points 1, 2 and 4, or the app's half of point 3, was taken out again. The repairs were on an iPhone too, before the word `in-use` was added to point 3. Not tested: point 5 with a tap on OK, point 3 with a real program and an iPhone.
+
+For new tests: a copy or an upload in which an old name can stay always gets a listener (`TransferHooks.replaced`, or `tell`).
 
 **Check first on devices.** Replace a folder and a file on each kind of server, and once with the connection cut in the middle. Delete something too large for the bin in the Companion's window. A copy between two panes of one PC, one over the cable and one over Wi-Fi. The Companion closed and opened during a copy. The cable from one PC to another and back.
 

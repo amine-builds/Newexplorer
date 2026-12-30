@@ -29,6 +29,9 @@ final class Build75RouteTests: XCTestCase {
         XCTAssertEqual(CompanionTransportRouter.check(usb, facts(.wifi)), .same)
         XCTAssertEqual(CompanionTransportRouter.check(facts(.wifi), usb), .same)
         XCTAssertEqual(CompanionTransportRouter.check(usb, facts(.usb)), .same)
+        // Build 84: only the cable does without the pinned certificate and the trust, no other way.
+        XCTAssertEqual(CompanionTransportRouter.check(usb, facts(.away)), .other)
+        XCTAssertEqual(CompanionTransportRouter.check(facts(.away), usb), .other)
         // The pin is written with colons and lower case on some saved PCs.
         let colons = stride(from: 0, to: 64, by: 2).map { i -> String in
             let start = peer.index(peer.startIndex, offsetBy: i)

@@ -132,10 +132,12 @@ final class Share {
         return shares.filter { !$0.hasSuffix("$") && (try? safeName($0)) != nil }
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
-    func entries(_ path: String) async throws -> [Entry] {
+    /// `duringACopy`: each file of a copy lists its folder again.
+    func entries(_ path: String, duringACopy: Bool = false) async throws -> [Entry] {
         try await ShareRecovery.shared.recover(in: ShareFolder(self, path), remote: SMBDirectory(server: self, path: path))
         // Build 74: interrupted batch renames are settled too. A failure leaves the record for the next listing.
-        _ = try? await OperationRecovery.shared.recover(in: .share(self, path), directory: SMBOperationDirectory(server: self, path: path))
+        _ = try? await OperationRecovery.shared.recover(in: .share(self, path), directory: SMBOperationDirectory(server: self, path: path),
+                                                        duringACopy: duringACopy)
         return try await backend.contentsOfDirectory(atPath: path).compactMap { row in
             guard (try? safeName(row.name)) != nil else { return nil }
             return Entry(id: row.name, name: row.name, isFolder: row.isDirectory, bytes: row.size, date: row.modified, look: row.look)

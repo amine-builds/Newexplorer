@@ -54,6 +54,8 @@ private final class ReplaceCompanion: @unchecked Sendable {
     private var _ghostNames: Set<String> = []
     // Called with the path of each HEAD before it is answered.
     private var _onHead: (@Sendable (String) -> Void)?
+    // What a program on the PC has open: it can be read, but nothing may take its place.
+    private var _open: Set<String> = []
 
     var beforeFinal: (@Sendable () -> Void)? {
         get { lock.withLock { _beforeFinal } }
@@ -82,6 +84,10 @@ private final class ReplaceCompanion: @unchecked Sendable {
     var onHead: (@Sendable (String) -> Void)? {
         get { lock.withLock { _onHead } }
         set { lock.withLock { _onHead = newValue } }
+    }
+    var open: Set<String> {
+        get { lock.withLock { _open } }
+        set { lock.withLock { _open = newValue } }
     }
 
     init(_ mode: Mode) throws {
@@ -411,6 +417,9 @@ private final class ReplaceCompanion: @unchecked Sendable {
            lock.withLock({ revisionLocked(r.path) })?.caseInsensitiveCompare(own) != .orderedSame {
             return send(conn, 412, ["X-NX-Refusal: source-changed"],
                         Data("The file changed on the PC before it was moved. Nothing was moved.".utf8), then: then)
+        }
+        if mode == .current, !open.isDisjoint(with: [r.path, dest]) {
+            return send(conn, 409, ["X-NX-Refusal: in-use"], Data("A program on the PC has it open.".utf8), then: then)
         }
         let outcome: (Int, [String]) = lock.withLock {
             // Older PCs don't know X-NX-Dest-Revision and never check it.
@@ -963,10 +972,13 @@ final class Build73Tests: MadeUpCableTestCase {
 
     @MainActor func testC3ThirdPartyWebDAVKeepsItsOwnReplace() async throws {
         for size in [1_024, 3_145_728] {
-            try await scenario(size, move: false, mode: .thirdParty) { rig, name, _, new in
+            try await scenario(size, move: false, mode: .thirdParty) { rig, name, old, new in
                 XCTAssertFalse(rig.session.capabilities.isCompanion)
-                let seen = Seen()
+                let seen = Seen(), left = ReplacedNames()
                 var hooks = TransferHooks()
+                // Build 84: this server names no date, so the old file stays. Without a listener the app's own message says it, and that
+                // lies over the main screen while the next tests run.
+                hooks.replaced = { left.add($0, $1) }
                 hooks.resolve = { asked in seen.names.append(asked); return .replace }
                 hooks.resolveClash = { question in seen.questions.append(question); return .stop }
                 let done = try await Transfer.run(Self.entry(name, size), from: .local(rig.local),
@@ -976,6 +988,10 @@ final class Build73Tests: MadeUpCableTestCase {
                 XCTAssertTrue(seen.questions.isEmpty)
                 XCTAssertEqual(rig.server.read("/" + name), new)
                 XCTAssertEqual(rig.server.pinnedMoves + rig.server.pinnedInits, 0)
+                XCTAssertEqual(left.all.map { $0.name }, [name])
+                let end = try XCTUnwrap(left.all.first?.end)
+                XCTAssertEqual(end.oldStays, .untold)
+                XCTAssertEqual(rig.server.read("/" + (try XCTUnwrap(end.old))), old)
             }
         }
     }
@@ -1100,6 +1116,9 @@ final class Build73Tests: MadeUpCableTestCase {
         XCTAssertTrue(root.localizedDescription.contains("Shared folder changed"))
         let plain = WebDAVSession.httpError(for: response(409), data: Data("destination-changed".utf8))
         XCTAssertNil(plain as? ReplaceRefused, "the body text is never read as a refusal")
+        let open = WebDAVSession.httpError(for: response(409, ["X-NX-Refusal": "in-use"]), data: Data("A program on the PC has it open.".utf8))
+        XCTAssertFalse(open is NameTakenOnServer)
+        XCTAssertEqual(open.localizedDescription, "A program on the PC has it open.")
         let taken = WebDAVSession.httpError(for: response(412))
         XCTAssertNil(taken as? ReplaceRefused)
         XCTAssertEqual(taken.localizedDescription, "That name already exists on the server.")
@@ -1173,8 +1192,10 @@ final class Build73Tests: MadeUpCableTestCase {
             rig.server.makeFolder("/src")
             rig.server.write("/src/a.txt", Data("moved".utf8))
             rig.server.write("/a.txt", Data("seen".utf8))
+            let left = ReplacedNames()
             func move(_ asked: @escaping @MainActor () -> Void) async throws -> Bool {
                 var hooks = TransferHooks()
+                hooks.replaced = { left.add($0, $1) }                               // as in C3: no message over the main screen
                 hooks.resolve = { _ in asked(); return .replace }
                 return try await Transfer.run(Self.entry("a.txt", 5), from: .webdav(rig.session, "/src"),
                                               to: .webdav(rig.session, "/"), move: true, hooks: hooks)
@@ -1204,6 +1225,9 @@ final class Build73Tests: MadeUpCableTestCase {
             XCTAssertTrue(rig.server.leftovers.isEmpty, "\(rig.server.leftovers)")
             let steps = rig.server.renamesAndDeletes.count - before
             XCTAssertEqual(steps == 1, mode == .current, "\(steps) steps")
+            // This made-up PC names no date, so with the renames the old file stays, and the move tells it.
+            XCTAssertEqual(left.all.map { $0.end.oldStays }, mode == .current ? [] : [.untold])
+            for end in left.all.map({ $0.end }) { XCTAssertEqual(rig.server.read("/" + (try XCTUnwrap(end.old))), Data("seen".utf8)) }
         }
     }
 
@@ -1430,6 +1454,37 @@ extension Build73Tests {
         XCTAssertEqual(seen.report?.done, 2)
         XCTAssertEqual(seen.report?.skipped, 1)
         XCTAssertEqual(rig.server.read("/s3.txt"), Data("arrived".utf8), "the new arrival is never overwritten")
+    }
+
+    /// Build 84: that is not a name that is taken. The copy says so, and neither asks again nor sends the file again.
+    @MainActor func testB84AFileThatIsOpenOnThePCIsAskedAboutOnce() async throws {
+        let rig = try await makeRig()
+        defer { rig.close() }
+        for name in ["o1.txt", "o2.txt"] { try Data("new \(name)".utf8).write(to: rig.source(name)) }
+        rig.server.write("/o2.txt", Data("old".utf8))
+        rig.server.open = ["/o2.txt"]
+        let center = TransferCenter()
+        let seen = Seen(), asked = Recorder()
+        let finished = expectation(description: "batch finished")
+        let watch = start(center, ["o1.txt", "o2.txt"].map { Self.entry($0, 10) }, from: .local(rig.local),
+                          to: .webdav(rig.session, "/"), move: true, seen: seen, asked: asked, finished: finished)
+        defer { watch.cancel() }
+        let first = try await waitForPrompt(center)
+        center.choose(.replace, forAll: false)
+        // A second question would leave the copy waiting for ever.
+        let second = Task { @MainActor in
+            if (try? await waitForPrompt(center, after: first.id)) != nil { center.choose(.skip, forAll: false) }
+        }
+        await fulfillment(of: [finished], timeout: 60)
+        second.cancel()
+        XCTAssertEqual(asked.names, ["o2.txt"])
+        XCTAssertEqual(rig.server.uploadRequests, 2, "each file is sent once")
+        XCTAssertEqual(seen.report?.done, 1)
+        XCTAssertTrue(seen.report?.failure?.contains("A program on the PC has it open.") == true, seen.report?.failure ?? "no failure")
+        XCTAssertFalse(seen.report?.uncertain ?? true)
+        XCTAssertEqual(rig.server.read("/o2.txt"), Data("old".utf8))
+        XCTAssertTrue(Files.fm.fileExists(atPath: rig.source("o2.txt").path))
+        XCTAssertTrue(rig.server.leftovers.isEmpty)
     }
 
     @MainActor func testB75CancelStopsTheRequestInFlightQuickly() async throws {

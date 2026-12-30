@@ -278,6 +278,41 @@ final class ServerPlacesTests: XCTestCase {
         }
     }
 
+    /// One old record that isn't settled, and a copy of many files. The copy looks for its names once, not before each file. Who opens
+    /// the folder always looks.
+    func testACopyOfManyFilesLooksOnceForAnOldRecord() async throws {
+        let folder = MadeUpFolder(.smb, ["a.txt": MadeUpFolder.file("old")]), once = Told()
+        folder.onRequest = { request in
+            guard request.hasPrefix("rename a.txt"), once.all.isEmpty else { return nil }
+            once.add(ReplaceEnd(how: .notSure))
+            return .lost(done: false)
+        }
+        do {
+            try await copy("a.txt", over: folder.thing("a.txt")!.look, to: folder)
+            XCTFail("The answer is missing")
+        } catch { XCTAssertTrue(error is TransferUncertain, "\(error)") }
+        let aside = try XCTUnwrap(recovery.records().first?.server?.aside)
+        func looks() -> Int { folder.requests.filter { $0 == "look " + aside }.count }
+        var before = looks()
+        for number in 1...5 { try await copy("\(number).txt", over: nil, to: folder) }
+        XCTAssertEqual(looks() - before, 1)
+        for _ in 1...2 {
+            before = looks()
+            try await recovery.recover(in: folder.scope, directory: folder)
+            XCTAssertEqual(looks() - before, 1)
+        }
+        // Without an answer the next file asks again.
+        let next = OperationRecovery(directory: journal), silent = Told()
+        folder.onRequest = { request in
+            guard request == "look " + aside, silent.all.count < 2 else { return nil }
+            silent.add(ReplaceEnd(how: .notSure))
+            return .lost(done: false)
+        }
+        before = looks()
+        for number in 6...9 { try await next.arrive("\(number).txt", replacing: nil, in: folder) { hidden, _ in folder.put(hidden, self.new) } }
+        XCTAssertEqual(looks() - before, 3)
+    }
+
     /// The upload breaks off. Only when the server certainly hasn't got everything the unfinished file goes, at once.
     func testAnUploadThatBreaksOff() async throws {
         for (sent, all, refused) in [(Int64(5), false, false), (5, true, true), (5, true, false), (2, false, false)] {
@@ -981,6 +1016,52 @@ final class ServerPlacesWebDAVTests: XCTestCase {
     }
 }
 
+/// Passes everything on to the real server. The first connection breaks after so many bytes from the app.
+private final class BreakingRelay: @unchecked Sendable {
+    private let listener: NWListener
+    private let server: NWEndpoint
+    private let limit: Int
+    private let lock = NSLock()
+    private var count = 0
+    var connections: Int { lock.withLock { count } }
+
+    init(to port: Int, breaksAfter limit: Int) throws {
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: params)
+        server = .hostPort(host: "127.0.0.1", port: try XCTUnwrap(NWEndpoint.Port(rawValue: UInt16(port))))
+        self.limit = limit
+    }
+    func start() throws -> Int {
+        let ready = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+        listener.newConnectionHandler = { [weak self] app in
+            guard let self else { return app.cancel() }
+            let isFirst = self.lock.withLock { () -> Bool in self.count += 1; return self.count == 1 }
+            let server = NWConnection(to: self.server, using: .tcp)
+            app.start(queue: .global())
+            server.start(queue: .global())
+            self.pass(app, to: server, left: isFirst ? self.limit : .max)
+            self.pass(server, to: app, left: .max)
+        }
+        listener.start(queue: .global())
+        guard ready.wait(timeout: .now() + 5) == .success, let port = listener.port?.rawValue else { throw ExplorerError("listener did not start") }
+        return Int(port)
+    }
+    func stop() { listener.cancel() }
+
+    private func pass(_ from: NWConnection, to: NWConnection, left: Int) {
+        from.receive(minimumIncompleteLength: 1, maximumLength: 1 << 16) { data, _, _, _ in
+            guard let data, !data.isEmpty, data.count <= left else {
+                from.cancel()
+                to.cancel()
+                return
+            }
+            to.send(content: data, completion: .contentProcessed { _ in self.pass(from, to: to, left: left - data.count) })
+        }
+    }
+}
+
 /// The five steps on a real SFTP server, the one from Scripts/sftp_test_server.py.
 final class ServerPlacesSFTPTests: XCTestCase {
     private var session: SFTPSession!
@@ -1045,17 +1126,39 @@ final class ServerPlacesSFTPTests: XCTestCase {
         XCTAssertEqual(now, ["a 2.txt", "a 3.txt"])
     }
 
+    /// The connection breaks in the middle of an upload. After a new one the file begins again under its own hidden name, and no byte
+    /// counts twice.
+    func testAnUploadBeginsAgainAfterTheConnectionHasBroken() async throws {
+        let env = ProcessInfo.processInfo.environment
+        let port = try XCTUnwrap(env["NX_SFTP_PORT"].flatMap(Int.init)), key = try XCTUnwrap(env["NX_SFTP_KEY"])
+        let relay = try BreakingRelay(to: port, breaksAfter: 1_000_000)
+        defer { relay.stop() }
+        let other = try await SFTPSession.connect(host: "127.0.0.1", port: try relay.start(), user: "fixture", auth: .password("simulator-only"),
+                                                  pinnedHostKey: key)
+        let long = String(repeating: "0123456789abcdef", count: 1 << 17), meter = TransferMeter()
+        try await other.uploadFile(at: try write(long, "a.txt"), toPath: folder + "/a.txt", replacing: false, meter: meter)
+        await other.disconnect()
+        let now = try await names(), read = try await text("a.txt")
+        XCTAssertEqual(now, ["a.txt"])
+        XCTAssertTrue(read == long)
+        XCTAssertEqual(meter.bytes, Int64(long.utf8.count))
+        XCTAssertEqual(relay.connections, 2)
+    }
+
     func testAReplacedFolderStays() async throws {
         let photos = local.appendingPathComponent("Photos/inside")
         try Files.fm.createDirectory(at: photos, withIntermediateDirectories: true)
+        let left = ReplacedNames()
         for text in ["one", "two"] {
             try Data(text.utf8).write(to: photos.appendingPathComponent("p.txt"))
             _ = try await Transfer.run(Entry(id: "Photos", name: "Photos", isFolder: true, bytes: nil, date: nil), from: .local(local),
-                                       to: .sftp(session, folder), move: false, hooks: TransferHooks(resolve: { _ in .replace }))
+                                       to: .sftp(session, folder), move: false,
+                                       hooks: TransferHooks(resolve: { _ in .replace }, replaced: { left.add($0, $1) }))
         }
         let now = try await names()
         XCTAssertEqual(now.count, 2, "\(now)")
         let old = try XCTUnwrap(now.first { $0.hasPrefix("Photos (replaced ") })
+        XCTAssertEqual(left.all.map { $0.end.old }, [old], "the copy tells it, so the app's own message doesn't")
         let first = try await text(old + "/inside/p.txt"), second = try await text("Photos/inside/p.txt")
         XCTAssertEqual([first, second], ["one", "two"])
     }

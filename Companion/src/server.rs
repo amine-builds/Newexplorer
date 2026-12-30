@@ -2735,15 +2735,17 @@ fn write_fs_error(writer: &mut Conn, err: FsError, keep_alive: bool) -> io::Resu
         FsError::Conflict(_) => (409, "Conflict"),
         FsError::BadRequest(_) => (400, "Bad Request"),
         FsError::PreconditionFailed(_) => (412, "Precondition Failed"),
-        FsError::DestinationChanged(_) => (409, "Conflict"),
+        FsError::DestinationChanged(_) | FsError::InUse(_) => (409, "Conflict"),
         FsError::BodyEnded(_) | FsError::TimedOut(_) | FsError::DiskIo(_) | FsError::Io(_) => (500, "Internal Server Error"),
     };
     let refusal: &[(&str, &str)] = match &err {
         FsError::PreconditionFailed(_) | FsError::DestinationChanged(_) => &[(REFUSAL_HEADER, "destination-changed")],
+        // Without it the iPhone would take the 409 for a name that is taken.
+        FsError::InUse(_) => &[(REFUSAL_HEADER, "in-use")],
         _ => &[],
     };
     let os = match &err {
-        FsError::DiskIo(e) | FsError::Io(e) | FsError::BodyEnded(e) | FsError::TimedOut(e) => e.raw_os_error(),
+        FsError::InUse(e) | FsError::DiskIo(e) | FsError::Io(e) | FsError::BodyEnded(e) | FsError::TimedOut(e) => e.raw_os_error(),
         _ => None,
     };
     // Build 79 (NX079-03): with the copy it belongs to and why, in fixed words.
@@ -4426,6 +4428,39 @@ mod tests {
         assert_eq!(send(&revision(), Some(&head_revision(addr, auth, "/from/a.txt"))).0, 204);
         assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"moved");
         assert!(!dir.join("from/a.txt").exists());
+        drop(shutdown);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Build 84: a file or a folder that a program has open can't be renamed. The iPhone gets a clear no, not a "maybe".
+    #[cfg(windows)]
+    #[test]
+    fn b84_a_move_of_something_that_is_open_is_a_clear_no() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (dir, addr, shutdown) = start_test_server(AuthMode::Token("OPEN".to_string()), true);
+        fs::create_dir(dir.join("Photos")).unwrap();
+        for name in ["a.txt", "c.txt"] { fs::write(dir.join(name), b"old").unwrap(); }
+        let names = || {
+            let mut all: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            all.sort();
+            all
+        };
+        for (name, new) in [("a.txt", "b.txt"), ("c.txt", "C.txt"), ("Photos", "Photos 2")] {
+            let before = names();
+            let to = format!("http://{addr}/{}", new.replace(' ', "%20"));
+            let send = || raw_request(addr, "MOVE", &format!("/{name}"),
+                &[("Authorization", "Bearer OPEN"), ("Destination", &to), ("Overwrite", "F")], b"");
+            // Others may read and write it meanwhile, but not rename it. The flag is needed for a folder.
+            let open = fs::OpenOptions::new().read(true).share_mode(3).custom_flags(0x0200_0000).open(dir.join(name)).unwrap();
+            let (code, hdrs, body) = send();
+            assert_eq!(code, 409, "{name}");
+            assert_eq!(String::from_utf8(body).unwrap(), "A program on the PC has it open.");
+            assert_eq!(header_value(&hdrs, REFUSAL_HEADER).as_deref(), Some("in-use"));
+            assert_eq!(names(), before, "{name}");
+            drop(open);
+            assert!(matches!(send().0, 201 | 204), "{name}");
+            assert!(names().contains(&new.to_string()) && !names().contains(&name.to_string()), "{name}");
+        }
         drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
     }

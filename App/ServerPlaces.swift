@@ -172,7 +172,7 @@ extension OperationRecovery {
     func arrive(_ name: String, replacing asked: ServerLook?, listedAs oldName: String? = nil, in folder: any ServerFolder,
                 prefix: String = ".NX-", inNewFolder: Bool = false, tell: ((ReplaceEnd) -> Void)? = nil,
                 upload: (String, SentBytes) async throws -> Void) async throws {
-        if !inNewFolder { try await recover(in: folder.scope, directory: folder) }
+        if !inNewFolder { try await recover(in: folder.scope, directory: folder, duringACopy: true) }
         let hidden = prefix + UUID().uuidString
         let work = try start(.arriving(name, replacing: asked, listedAs: oldName, hidden: hidden), in: folder, isRecorded: !inNewFolder)
         let sent = SentBytes()
@@ -192,7 +192,7 @@ extension OperationRecovery {
     /// A move inside the server: the new one stays at `source` until the old one has made room.
     func move(_ source: String, to name: String, replacing asked: ServerLook?, listedAs oldName: String? = nil,
               in folder: any ServerFolder, tell: ((ReplaceEnd) -> Void)? = nil) async throws {
-        try await recover(in: folder.scope, directory: folder)
+        try await recover(in: folder.scope, directory: folder, duringACopy: true)
         let work = try start(.moving(name, replacing: asked, listedAs: oldName, from: source), in: folder, isRecorded: true)
         try check(try await finish(work, tell: tell) { try await $0.run() }, name, wasAsked: asked != nil, in: folder)
     }

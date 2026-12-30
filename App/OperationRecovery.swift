@@ -416,6 +416,8 @@ final class OperationRecovery: @unchecked Sendable {
     /// Build 84: what the app's own notice still has to say about records of older versions, and what the person has seen.
     private var keptOlder: [Unseen] = []
     private var seenNotices: [UUID: ReplaceNotice] = [:]
+    /// Build 84: when each record was last looked at, for copies.
+    private var looks: [UUID: TimeInterval] = [:]
     private var sweptLocal = false
     /// Writes a record. Replaced by tests to simulate a full disk.
     var writer: (Data, URL) throws -> Void = { data, url in try data.write(to: url, options: .atomic) }
@@ -487,10 +489,11 @@ final class OperationRecovery: @unchecked Sendable {
     }
 
     /// Records for this folder that no live operation owns, claimed for this caller. `older`: how older versions named it.
-    private func claim(_ scope: OperationScope, older: OperationScope? = nil) -> [OperationRecord] {
+    private func claim(_ scope: OperationScope, older: OperationScope? = nil, duringACopy: Bool = false) -> [OperationRecord] {
         let candidates = records().filter { $0.scope == scope || $0.version == nil && $0.scope == older }
+        let aMinuteAgo = ProcessInfo.processInfo.systemUptime - 60
         let claimed = lock.withLock {
-            candidates.filter { active.insert($0.id).inserted }
+            candidates.filter { !(duringACopy && looks[$0.id] ?? -.infinity > aMinuteAgo) && active.insert($0.id).inserted }
         }
         // A record that finished while the folder was read is no longer acted on.
         let pending = claimed.filter { isPending($0.id) }
@@ -619,9 +622,11 @@ final class OperationRecovery: @unchecked Sendable {
         }
     }
 
+    /// `duringACopy`: a copy asks before each of its files, so it leaves alone what was looked at less than a minute ago. Who opens the
+    /// folder always looks.
     @discardableResult
-    func recover(in scope: OperationScope, directory remote: any OperationDirectory) async throws -> [RecoveryOutcome] {
-        let claimed = claim(scope, older: (remote as? any ServerFolder)?.olderScope)
+    func recover(in scope: OperationScope, directory remote: any OperationDirectory, duringACopy: Bool = false) async throws -> [RecoveryOutcome] {
+        let claimed = claim(scope, older: (remote as? any ServerFolder)?.olderScope, duringACopy: duringACopy)
         guard !claimed.isEmpty else { return [] }
         defer {
             lock.withLock { for record in claimed { active.remove(record.id) } }
@@ -636,7 +641,10 @@ final class OperationRecovery: @unchecked Sendable {
             let items = try await remote.items(naming: record.namedItems)
             // Build 84: a record of an older version doesn't say which base path it belongs to. As long as nothing that it has hidden
             // turns up here, it may belong to another place.
-            if record.version == nil, scope.kind != "local", !Self.holds(record, items, caseSensitive: remote.caseSensitive) { continue }
+            if record.version == nil, scope.kind != "local", !Self.holds(record, items, caseSensitive: remote.caseSensitive) {
+                looked(at: record.id)
+                continue
+            }
             let plan = Self.plan(record, items: items, caseSensitive: remote.caseSensitive, deletes: scope.kind == "local")
             for action in plan.actions { try await Self.perform(action, in: remote) }
             try? FileManager.default.removeItem(at: file(record.id))
@@ -676,12 +684,16 @@ final class OperationRecovery: @unchecked Sendable {
             try await work.lookAgain()
             return work.record
         }.value
+        // Without an answer the next file of a copy asks again.
+        if now.lostAt == replace.lostAt { looked(at: record.id) }
         if now.isOver(at: Date()) { try? FileManager.default.removeItem(at: file(record.id)) }
         if now.notice != nil, !hadNotice || now.notice != replace.notice {
             NXDiagnostics.shared.event("recovery_kept", item: 1)
             NotificationCenter.default.post(name: Self.itemsKept, object: self, userInfo: ["count": 1])
         }
     }
+
+    private func looked(at id: UUID) { lock.withLock { looks[id] = ProcessInfo.processInfo.systemUptime } }
 
     /// Settles one record that its own operation owns, after that operation failed.
     /// Returns false when the record could not be settled and stays for later recovery.

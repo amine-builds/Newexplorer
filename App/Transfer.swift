@@ -714,7 +714,7 @@ enum Transfer {
             }
             item = here
         }
-        let existingRows = try await server.entries(path)
+        let existingRows = try await server.entries(path, duringACopy: true)
         let existing = existingRows.map(\.name)
         let folder = SMBOperationDirectory(server: server, path: path)
         func taken(_ name: String) -> Bool {

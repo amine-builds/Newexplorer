@@ -71,6 +71,8 @@ pub enum FsError {
     TimedOut(io::Error),
     /// Build 83 (section 5, rule 5): disk seek/write error on the PC (HTTP 500 unchanged, logged as `disk`).
     DiskIo(io::Error),
+    /// Build 84: a program on the PC has the item open, so nothing has moved. A clear no (HTTP 409), logged as `in_use`.
+    InUse(io::Error),
     Io(io::Error),
 }
 
@@ -86,6 +88,14 @@ impl From<io::Error> for FsError {
 }
 
 impl FsError {
+    /// Build 84: Windows' errors 32 and 33 after a single rename. Nothing has changed then.
+    fn of_a_rename(self) -> Self {
+        match self {
+            FsError::Io(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)) => FsError::InUse(e),
+            other => other,
+        }
+    }
+
     /// Build 79 (NX079-03): why, as one fixed word for the log. Never the message, which can come from
     /// Windows and name a file.
     pub fn reason(&self) -> &'static str {
@@ -107,6 +117,7 @@ impl FsError {
             FsError::BodyEnded(_) => "body_ended",
             FsError::TimedOut(_) => "timed_out",
             FsError::DiskIo(_) => "disk",
+            FsError::InUse(_) => "in_use",
             FsError::Io(_) => "io",
         }
     }
@@ -121,6 +132,7 @@ impl std::fmt::Display for FsError {
             | FsError::BadRequest(m)
             | FsError::PreconditionFailed(m)
             | FsError::DestinationChanged(m) => f.write_str(m),
+            FsError::InUse(_) => f.write_str("A program on the PC has it open."),
             FsError::BodyEnded(e) | FsError::TimedOut(e) | FsError::DiskIo(e) | FsError::Io(e) => write!(f, "{e}"),
         }
     }
@@ -651,7 +663,7 @@ pub fn move_item_expecting(
         }
         let id = generate_hex_id().map_err(FsError::Io)?;
         let temp = dst_parent.join(format!(".NX-case-{id}"));
-        crate::pc_files::publish_new(&src_path, &temp)?;
+        crate::pc_files::publish_new(&src_path, &temp).map_err(|e| FsError::from(e).of_a_rename())?;
         if let Err(e) = crate::pc_files::publish_new(&temp, &target_with_casing) {
             let _ = crate::pc_files::publish_new(&temp, &src_path);
             return Err(FsError::from(e));
@@ -661,14 +673,14 @@ pub fn move_item_expecting(
 
     if let Some(rev) = expected_dest {
         check_dest_revision(&dst_path, rev)?;
-        publish_file(&src_path, &target_with_casing, true)?;
+        publish_file(&src_path, &target_with_casing, true).map_err(FsError::of_a_rename)?;
         return Ok(true);
     }
     let existed = dst_path.exists();
     if existed && !overwrite {
         return Err(FsError::Conflict("Destination already exists.".to_string()));
     }
-    publish_file(&src_path, &target_with_casing, existed && overwrite)?;
+    publish_file(&src_path, &target_with_casing, existed && overwrite).map_err(FsError::of_a_rename)?;
     Ok(existed)
 }
 

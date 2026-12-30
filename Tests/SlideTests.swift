@@ -251,6 +251,9 @@ final class SlideTests: XCTestCase {
         let screen = try XCTUnwrap(check.screen, "the app's main screen is open")
         let window = try XCTUnwrap(window)
         window.makeKeyAndVisible()
+        // Build 84: it would be measured instead of the main screen, such as a message that an earlier test has left.
+        let over = window.rootViewController?.presentedViewController
+        XCTAssertNil(over, "over the main screen: \((over as? UIAlertController)?.message ?? "a page")")
         let defaults = UserDefaults.standard
         let mine: (String) -> Bool = { $0 == "tabMode" || $0 == "activeTab" || $0.hasPrefix("savedFolder.A") || $0.hasPrefix("savedFolder.B") }
         let saved = defaults.dictionaryRepresentation().filter { mine($0.key) }

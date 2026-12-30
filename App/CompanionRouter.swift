@@ -161,7 +161,7 @@ actor CompanionTransportRouter {
               let root = CompanionPeer.normalized(a.rootID), root == CompanionPeer.normalized(b.rootID),
               let stamp = a.rootStamp, !stamp.isEmpty, let other = b.rootStamp, !other.isEmpty, !sameRun || stamp == other,
               WebDAVSession.samePath(a.basePath, b.basePath) else { return .other }
-        for side in [a, b] where side.link == .wifi {
+        for side in [a, b] where side.link != .usb {
             guard side.trustedWithToken, CompanionPeer.same(peer, pinned: side.pinnedCertSHA256) else { return .other }
         }
         return .same
