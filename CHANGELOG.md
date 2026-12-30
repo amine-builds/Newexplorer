@@ -6,6 +6,15 @@
 
 The published version is [2.0.81](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.81). Builds 72–80 were development snapshots after [2.0.71](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71), and their changes are in 2.0.81. Use matching iPhone and Windows versions for paired features.
 
+### 2.0.84 (build 84)
+
+Development build. Paired device testing is pending. Both the iPhone app and the Windows Companion have changes.
+
+- A folder that you replace on a PC or a network drive is never deleted by the app any more. It gets a name with the date and stays beside the new one until you delete it.
+- A single file on a network drive is replaced only while it is still the one that the question was about. **Replace all** there covers only what was in the folder when you tapped it.
+- **Delete** in the Windows Companion puts things into the Recycle Bin or leaves them where they are, and names what has stayed. It asks before it deletes something for good.
+- The app and the Companion know which way a connection comes, over the cable or the network, and no longer work it out from an address.
+
 ### 2.0.83 (build 83)
 
 Development build. Paired device testing is pending. Both the iPhone app and the Windows Companion have changes.
