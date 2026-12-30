@@ -63,6 +63,7 @@ final class Build50Tests: XCTestCase {
         XCTAssertTrue(text.contains("\r\nAuthorization: Bearer TOKEN-1\r\n"))
         XCTAssertTrue(text.contains("\r\nX-NX-Phone-Name: Amine%E2%80%99s%20iPhone\r\n"))
         XCTAssertTrue(text.contains("\r\nX-NX-Phone-Version: 1.0.50\r\n"))
+        XCTAssertTrue(text.contains("\r\nX-NX-Phone-System: ios\r\n"))
         XCTAssertTrue(text.hasSuffix("Content-Length: 0\r\n\r\n"))
         // Header values never hold raw non-ASCII or line breaks.
         XCTAssertTrue(text.unicodeScalars.allSatisfy(\.isASCII))

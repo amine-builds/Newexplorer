@@ -614,25 +614,19 @@ final class Pane: ObservableObject {
         defer { if generation == ticket { busy = false } }
         let session: WebDAVSession
         do {
-            session = try await WebDAVSession.connect(
+            // Build 85: a PC is looked for on this Wi-Fi at the same time, because it may have a new address. An old address can now
+            // belong to another PC: then the original pin says no, and that answer is shown unchanged unless the original PC is found.
+            session = saved.isCompanion ? try await PCRefinder.open(saved, auth: auth) : try await WebDAVSession.connect(
                 url: saved.urlString,
                 link: .wifi,
                 auth: auth,
                 pinnedCertSHA256: saved.pinnedCertSHA256,
                 displayName: saved.title
             )
-        } catch let challenge as WebDAVCertificateChallenge {
-            // An old address can now belong to another PC. Keep the original pin and
-            // surface the challenge unchanged unless the original PC is found.
-            guard challenge.isMismatch, saved.isCompanion,
-                  let found = await PCRefinder.reconnect(saved, auth: auth) else { throw challenge }
-            session = found
         } catch {
-            if restoring && !Self.retryListing(error) { throw error }
-            // Build 58: plain reason when the iPhone is off Wi-Fi; else the PC may have a new address.
-            guard WiFiStatus.shared.isOnWiFi else { throw WiFiStatus.explain(error) }
-            guard saved.isCompanion, let found = await PCRefinder.reconnect(saved, auth: auth) else { throw error }
-            session = found
+            if error is WebDAVCertificateChallenge || (restoring && !Self.retryListing(error)) { throw error }
+            // Build 58: plain reason when the iPhone is off Wi-Fi.
+            throw WiFiStatus.explain(error)
         }
         guard generation == ticket else {
             session.disconnect()
@@ -1445,6 +1439,7 @@ struct ExplorerView: View {
             // Build 58: a trusted PC is reached over Wi-Fi as soon as NewExplorer opens (the Wi-Fi
             // check gets a moment to learn the network first).
             try? await Task.sleep(nanoseconds: 600_000_000)
+            usbBridge.watchNetwork()
             usbBridge.startTrustedLinkIfPossible()
         }
         // Build 80 (NX080-05): Send report's hooks, in one modifier so that the compiler can still check this body.

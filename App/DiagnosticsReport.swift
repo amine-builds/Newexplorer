@@ -233,6 +233,16 @@ struct NXDeviceFacts: Codable, Sendable, Equatable {
     }
 }
 
+extension PhoneDetails {
+    /// Build 85: the same facts as in the report, for the PC's page of this iPhone.
+    init(_ facts: NXDeviceFacts, shares: [String], folders: Int) {
+        self.init(model: facts.model, os: facts.system.replacingOccurrences(of: "iOS ", with: ""), app: facts.appVersion,
+                  free: facts.freeBytes, total: facts.totalBytes, memory: facts.memoryBytes,
+                  battery: facts.batteryPercent < 0 ? nil : facts.batteryPercent, charging: facts.batteryState == "charging",
+                  hot: ["serious", "critical"].contains(facts.thermalState), shares: shares, folders: folders)
+    }
+}
+
 /// Lets only the first of two callbacks through.
 final class NXOnce: @unchecked Sendable {
     private let lock = NSLock()

@@ -6,7 +6,7 @@ import XCTest
 /// A tiny NewExplorer Companion stand-in on loopback: answers OPTIONS like a Companion and serves
 /// byte ranges of one file. The first request for `freezeStart` gets its headers and then nothing,
 /// like the piece that hung in build 57 ("Waiting for data…").
-private final class FreezingCompanion: @unchecked Sendable {
+final class FreezingCompanion: @unchecked Sendable {
     let listener: NWListener
     let body: Data
     let freezeStart: Int
@@ -304,14 +304,21 @@ final class Build58Tests: MadeUpCableTestCase {
             return (session, newURL)
         }
 
+        func announced(_ url: String?, after wait: UInt64 = 0) -> AsyncStream<String> {
+            AsyncStream { found in
+                Task {
+                    if wait > 0 { try? await Task.sleep(nanoseconds: wait) }
+                    if let url { found.yield(url) }
+                    found.finish()
+                }
+            }
+        }
+
         // Pane 1 finishes discovery quickly and moves `old` -> `moved`; Pane 2 finishes discovery after the move.
         async let pane1 = PCRefinder.reconnect(old, auth: auth, store: store, trust: trust,
-                                               discover: { [newURL] }, connect: connectMoved)
+                                               search: { announced(newURL) }, connect: connectMoved)
         async let pane2 = PCRefinder.reconnect(old, auth: auth, store: store, trust: trust,
-                                               discover: {
-                                                   try? await Task.sleep(nanoseconds: 120_000_000)
-                                                   return [newURL]
-                                               }, connect: connectMoved)
+                                               search: { announced(newURL, after: 120_000_000) }, connect: connectMoved)
         let (s1, s2) = await (pane1, pane2)
         defer { s1?.disconnect(); s2?.disconnect() }
         XCTAssertNotNil(s1)
@@ -323,7 +330,7 @@ final class Build58Tests: MadeUpCableTestCase {
         XCTAssertEqual(store.entry(forID: old.id)?.urlString, newURL)
         var discoveredAgain = false
         let s3 = await PCRefinder.reconnect(old, auth: auth, store: store, trust: trust,
-                                            discover: { discoveredAgain = true; return [] }, connect: connectMoved)
+                                            search: { discoveredAgain = true; return announced(nil) }, connect: connectMoved)
         defer { s3?.disconnect() }
         XCTAssertNotNil(s3)
         XCTAssertFalse(discoveredAgain, "already-moved entry should be tried directly without re-discovering")

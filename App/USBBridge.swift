@@ -987,7 +987,8 @@ enum USBPhoneIdentity {
 /// (`/_nx_usb/roots`), capability probes, and transfer status are not browsing.
 enum USBBrowsingActivity {
     static let quiet: Set<String> = ["/_nx_usb/ping", "/_nx_usb/caps", "/_nx_usb/roots", "/_nx_usb/transfer-status",
-                                     "/_nx_usb/upload-status", "/_nx_usb/upload-cancel", "/_nx_usb/diagnostics"]
+                                     "/_nx_usb/upload-status", "/_nx_usb/upload-cancel", "/_nx_usb/diagnostics",
+                                     "/_nx_usb/device", "/_nx_usb/clipboard"]
     static func counts(path: String) -> Bool { !quiet.contains(path) }
 }
 
@@ -1215,7 +1216,9 @@ private final class USBHTTPServer: @unchecked Sendable {
     /// Build 79: "save-control-v1" (NX079-04): a Save to PC can be cancelled here, and its Build 79 states are known.
     /// Build 80: "report-v1" (NX080-05): `GET /_nx_usb/diagnostics` gives the PC this iPhone's part of a report, the same
     /// bytes "Send report to PC" sends.
-    static let features: [String] = ["upload-v2", "resumable-switch", "photo-preview", USBPCSaves.feature, "report-v1"]
+    /// Build 85: "device-v1": `GET /_nx_usb/device` says model, space and battery to a trusted PC. "clipboard-v1":
+    /// `POST /_nx_usb/clipboard` brings a text from it.
+    static let features: [String] = ["upload-v2", "resumable-switch", "photo-preview", USBPCSaves.feature, "report-v1", "device-v1", "clipboard-v1"]
 
     init(pin: String,
          phoneID: String = "",
@@ -1368,6 +1371,13 @@ private final class USBHTTPServer: @unchecked Sendable {
                 return
             }
             sendBytes(fd: fd, status: 200, reason: "OK", contentType: "application/x-ndjson; charset=utf-8", data: body)
+        case ("GET", "/_nx_usb/device"), ("POST", "/_nx_usb/clipboard"):
+            // Build 85: only for a PC that both sides trust. The PIN isn't enough.
+            guard let pc = TrustedPCKeys.shared.owner(of: supplied) else {
+                sendJSON(fd: fd, status: 403, object: ["error": "not_trusted"])
+                return
+            }
+            if req.method == "GET" { handleDevice(fd: fd) } else { handleText(fd: fd, req: req, from: pc) }
         case ("GET", "/_nx_usb/files/search"):
             handleFilesSearch(fd: fd, req: req)
         case ("GET", "/_nx_usb/files/download"), ("HEAD", "/_nx_usb/files/download"):
@@ -1395,6 +1405,52 @@ private final class USBHTTPServer: @unchecked Sendable {
         default:
             sendText(fd: fd, status: 404, reason: "Not Found", body: "Not Found")
         }
+    }
+
+    // MARK: Build 85: details of this iPhone, and text from a trusted PC
+
+    private func handleDevice(fd: Int32) {
+        let roots = availableRoots()
+        let shares = roots.map(\.id).filter(PhoneDetails.places.contains)
+        let details = usbRunAsyncBlocking { await PhoneDetails(NXDeviceFacts.collect(), shares: shares, folders: roots.count - shares.count) }
+        sendJSON(fd: fd, status: 200, object: details.json)
+    }
+
+    /// The text goes straight to the page that shows it. Nothing of it is written down.
+    private func handleText(fd: Int32, req: ParsedHTTPRequest, from pc: String) {
+        guard let length = req.contentLength, length >= 0, !req.isChunked else {
+            sendJSON(fd: fd, status: 400, object: ["error": "no_length"])
+            return
+        }
+        guard length <= Int64(PassedText.mostBytes) else {
+            sendJSON(fd: fd, status: 413, object: ["error": PassedText.Wrong.tooLong.rawValue])
+            return
+        }
+        guard let body = readSmallBody(fd: fd, req: req, length: Int(length)) else { return }
+        guard let id = PassedText.number(req.header(PassedText.header)) else {
+            sendJSON(fd: fd, status: 400, object: ["error": "no_number"])
+            return
+        }
+        guard let text = String(data: body, encoding: .utf8), PassedText.check(text) == nil else {
+            let wrong = String(data: body, encoding: .utf8).flatMap(PassedText.check) ?? .empty
+            sendJSON(fd: fd, status: wrong == .tooLong ? 413 : 400, object: ["error": wrong.rawValue])
+            return
+        }
+        usbRunAsyncBlocking { await MainActor.run { _ = TextsFromPCs.shared.receive(id, text: text, from: pc) } }
+        sendJSON(fd: fd, status: 200, object: ["ok": true])
+    }
+
+    /// A body that fits in memory, whole or not at all.
+    private func readSmallBody(fd: Int32, req: ParsedHTTPRequest, length: Int) -> Data? {
+        var body = Data(req.leftoverBody.prefix(length))
+        var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+        while body.count < length {
+            let n = Darwin.recv(fd, &buffer, min(buffer.count, length - body.count), 0)
+            if n < 0, errno == EINTR { continue }
+            guard n > 0 else { return nil }
+            body.append(contentsOf: buffer[0..<n])
+        }
+        return body
     }
 
     // MARK: Roots & Path Resolution
@@ -2987,7 +3043,7 @@ private final class USBHTTPServer: @unchecked Sendable {
 
     private func sendJSON(fd: Int32, status: Int, object: Any) {
         let data = (try? JSONSerialization.data(withJSONObject: object, options: [])) ?? Data("{}".utf8)
-        let reason = status == 201 ? "Created" : (status == 204 ? "No Content" : "OK")
+        let reason = [201: "Created", 204: "No Content", 400: "Bad Request", 403: "Forbidden", 409: "Conflict", 413: "Payload Too Large"][status] ?? "OK"
         sendBytes(fd: fd, status: status, reason: reason, contentType: "application/json; charset=utf-8", data: data)
     }
 
@@ -3504,6 +3560,7 @@ final class USBBridgeService: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, self.httpGeneration == gen, self.wifiLink?.target == target else { return }
                 self.wifiLinkState = state
+                if case .failed = state { self.lookForLinkPC(after: 0, broken: true) }
             }
         }
         wifiLink = link
@@ -3581,6 +3638,50 @@ final class USBBridgeService: ObservableObject {
     func startTrustedLinkIfPossible(settings given: USBSettings? = nil) {
         Task {
             await Self.afterTrustSync(sync: { await self.syncTrust() }, start: { self.startTrustedLink(settings: given) })
+        }
+        lookForLinkPC()
+    }
+
+    // MARK: Build 85: the PC of the Wi-Fi link is found again
+
+    private var looking: Task<Void, Never>?
+    private var lookedAt: TimeInterval = -.infinity
+    private var networkTold: Task<Void, Never>?
+
+    /// The link knows only the saved address. When it isn't up after a moment, the PC may have a new one, so its announcement is
+    /// looked for. Once each time the app comes to the front or the network changes, and after a broken link at most once a minute.
+    func lookForLinkPC(after wait: Double = 1.5, broken: Bool = false) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard looking == nil, !inBackground, !broken || now - lookedAt >= 60 else { return }
+        lookedAt = now
+        looking = Task { [weak self] in
+            defer { self?.looking = nil }
+            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            guard let self, !Task.isCancelled, !self.inBackground, !self.wifiOutboundReady, WiFiStatus.shared.isOnWiFi,
+                  let server = TrustedPCs.shared.preferredServer(in: self.wifiLinkCandidates, lastUsedID: USBSettings.shared.wifiLinkServerID),
+                  let auth = SavedWebDAVServers.shared.auth(for: server),
+                  // Only a PC at a new address: then the saved one has moved, and the link goes there.
+                  let session = await PCRefinder.find(server, auth: auth) else { return }
+            session.disconnect()
+            await self.syncTrust()
+            self.startTrustedLink()
+        }
+    }
+
+    /// Another Wi-Fi, or a new address in it: the link starts again by itself, as when the app comes to the front.
+    func watchNetwork() {
+        WiFiStatus.shared.onChange { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                // A change comes as several notes within a second.
+                self.networkTold?.cancel()
+                self.networkTold = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    guard let self, !Task.isCancelled, !self.inBackground else { return }
+                    self.wifiLink?.resume(refreshIdle: true)
+                    self.startTrustedLinkIfPossible()
+                }
+            }
         }
     }
 

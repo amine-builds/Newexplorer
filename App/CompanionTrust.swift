@@ -23,15 +23,20 @@ import SwiftUI
 final class TrustedPCKeys: @unchecked Sendable {
     static let shared = TrustedPCKeys()
     private let lock = NSLock()
-    private var keys: [String] = []
+    private var keys: [(key: String, pc: String)] = []
 
-    func set(_ list: [String]) { lock.withLock { keys = list } }
+    func set(_ list: [String]) { set(owned: list.map { ($0, "") }) }
+    /// Build 85: each key with the certificate of its PC.
+    func set(owned list: [(key: String, pc: String)]) { lock.withLock { keys = list } }
 
     /// True when `supplied` is one of the trusted keys (compared in constant time).
-    func matches(_ supplied: String) -> Bool {
+    func matches(_ supplied: String) -> Bool { owner(of: supplied) != nil }
+
+    /// Build 85: the certificate of the PC that this key belongs to, nil when the key isn't trusted.
+    func owner(of supplied: String) -> String? {
         let list = lock.withLock { keys }
-        var found = false
-        for key in list where Self.constantTimeEqual(supplied, key) { found = true }
+        var found: String?
+        for one in list where Self.constantTimeEqual(supplied, one.key) { found = one.pc }
         return found
     }
 
@@ -397,8 +402,10 @@ final class TrustedPCs: ObservableObject {
     }
 
     private func publishKeys() {
-        TrustedPCKeys.shared.set(records.values.filter { $0.state == .trusted && !$0.disconnected }
-            .compactMap { keys.get(account: $0.keyAccount) })
+        let open = records.values.filter { $0.state == .trusted && !$0.disconnected }
+        TrustedPCKeys.shared.set(owned: open.compactMap { r in keys.get(account: r.keyAccount).map { ($0, r.fingerprint) } })
+        // Build 85: a text of a PC that may not send any more goes.
+        TextsFromPCs.shared.keep(Set(open.map(\.fingerprint)))
         // B76-03: grants of PCs trusted on both sides. Disconnect here doesn't stop this iPhone opening
         // the PC's folder when you choose it; Disconnect on the PC does (the PC refuses the grant).
         var grants: [String: String] = [:]
@@ -455,18 +462,25 @@ final class WiFiStatus: @unchecked Sendable {
     private let lock = NSLock()
     private var onWiFi = true
     private var known = false
+    private var changed: (@Sendable () -> Void)?
 
     private init() {
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
             let wifi = path.status == .satisfied && (path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet))
-            self.lock.withLock {
+            let tell = self.lock.withLock { () -> (@Sendable () -> Void)? in
+                let first = !self.known
                 self.onWiFi = wifi
                 self.known = true
+                return first || !wifi ? nil : self.changed
             }
+            tell?()
         }
         monitor.start(queue: DispatchQueue(label: "WiFiStatus"))
     }
+
+    /// Build 85: called when the iPhone comes into a Wi-Fi, or when something changes there (another network, a new address).
+    func onChange(_ call: @escaping @Sendable () -> Void) { lock.withLock { changed = call } }
 
     /// False only when the iPhone is known to be off Wi-Fi.
     var isOnWiFi: Bool { lock.withLock { !known || onWiFi } }
@@ -480,6 +494,9 @@ final class WiFiStatus: @unchecked Sendable {
 }
 
 // MARK: - Find the PC again (build 58)
+
+/// What the two halves of `PCRefinder.first` say.
+private enum FirstAnswer<S: Sendable>: Sendable { case old(S), failed(Error), found(S), nothing, late }
 
 /// A saved PC that no longer answers at its saved address may have a new IP address. Its
 /// Companion still announces itself on Wi-Fi, so look for it there for a few seconds and try each
@@ -519,29 +536,75 @@ enum PCRefinder {
         }
     }
 
-    /// Looks for the PC on Wi-Fi and reconnects at its new address. The saved PC is moved to the
-    /// new address (trust is kept by certificate, so it stays). Nil when it isn't found.
-    static func reconnect(_ server: SavedWebDAVServer, auth: WebDAVAuth, seconds: Double = 4) async -> WebDAVSession? {
-        guard WiFiStatus.shared.isOnWiFi else { return nil }
+    /// Build 85: opens a saved PC. Its saved address and the search on this Wi-Fi begin at the same time, and the first answer with
+    /// the pinned certificate counts. Before, the search waited until the old address had been given up, up to 15 seconds.
+    static func open(_ server: SavedWebDAVServer, auth: WebDAVAuth) async throws -> WebDAVSession {
+        let entry = currentEntry(for: server, in: .shared) ?? server
+        let old: @Sendable () async throws -> WebDAVSession = {
+            try await WebDAVSession.connect(url: entry.urlString, link: .wifi, auth: auth, pinnedCertSHA256: entry.pinnedCertSHA256,
+                                            displayName: entry.title)
+        }
+        guard WiFiStatus.shared.isOnWiFi, TrustedPCs.fingerprint(of: entry) != nil else { return try await old() }
+        return try await first(old, { await find(entry, auth: auth, seconds: oldAddressSeconds) }, drop: { $0.disconnect() })
+    }
+
+    /// As long as the old address is waited for (`WebDAVSession.firstRequest`).
+    static let oldAddressSeconds: Double = 15
+    /// How long is searched at least, also when the old address says no at once.
+    static let searchSeconds: Double = 4
+    /// The PC that still is where it was answers within this time. Until then no other address is asked.
+    static let headStart: Double = 0.7
+
+    /// The first of both that has something. When the old address fails, the search gets `searchSeconds` from the beginning. When both
+    /// fail, the error of the old address is told.
+    nonisolated static func first<S: Sendable>(_ old: @escaping @Sendable () async throws -> S, _ search: @escaping @Sendable () async -> S?,
+                                               stay: Double = searchSeconds, drop: @escaping @Sendable (S) -> Void) async throws -> S {
+        let began = ProcessInfo.processInfo.systemUptime
+        let (winner, failure) = await withTaskGroup(of: FirstAnswer<S>.self) { group -> (S?, Error?) in
+            group.addTask { do { return .old(try await old()) } catch { return .failed(error) } }
+            group.addTask { if let one = await search() { return .found(one) } else { return .nothing } }
+            var winner: S?, failure: Error?, searching = true
+            look: while let answer = await group.next() {
+                switch answer {
+                case let .old(one), let .found(one):
+                    winner = one
+                    break look
+                case let .failed(error):
+                    failure = error
+                    guard searching else { break look }
+                    let left = max(0, stay - (ProcessInfo.processInfo.systemUptime - began))
+                    group.addTask { try? await Task.sleep(nanoseconds: UInt64(left * 1_000_000_000)); return .late }
+                case .nothing:
+                    searching = false
+                    if failure != nil { break look }
+                case .late:
+                    break look
+                }
+            }
+            group.cancelAll()
+            for await rest in group {
+                switch rest {
+                case let .old(one), let .found(one): drop(one)
+                default: break
+                }
+            }
+            return (winner, failure)
+        }
+        if let winner { return winner }
+        throw failure ?? CancellationError()
+    }
+
+    /// Looks for the PC on this Wi-Fi and connects at its new address. The saved PC is moved to the new address (trust is kept by
+    /// certificate, so it stays). Nil when it isn't found, or when it is still at its saved address.
+    static func find(_ server: SavedWebDAVServer, auth: WebDAVAuth, seconds: Double = searchSeconds) async -> WebDAVSession? {
+        guard WiFiStatus.shared.isOnWiFi, let fingerprint = TrustedPCs.fingerprint(of: server) else { return nil }
         return await reconnect(
             server,
             auth: auth,
             store: .shared,
             trust: .shared,
             refreshLink: { USBBridgeService.shared.refreshWiFiLink() },
-            discover: {
-                let discovery = WebDAVDiscovery()
-                discovery.start()
-                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                let found = discovery.found.filter(\.isCompanion)
-                discovery.stop()
-                var resolved: [String] = []
-                for item in found {
-                    guard !Task.isCancelled else { return [] }
-                    if let url = await WebDAVDiscovery.resolveURL(for: item) { resolved.append(url) }
-                }
-                return resolved
-            },
+            search: { addresses(of: fingerprint, seconds: seconds) },
             connect: { url, auth, pin, title in
                 guard let session = try? await WebDAVSession.connect(url: url, link: .wifi, auth: auth, pinnedCertSHA256: pin, displayName: title) else {
                     return nil
@@ -551,13 +614,40 @@ enum PCRefinder {
         )
     }
 
+    /// The addresses at which a PC announces itself that may be the one with this certificate, each as soon as it is known.
+    private static func addresses(of fingerprint: String, seconds: Double) -> AsyncStream<String> {
+        AsyncStream { found in
+            let work = Task { @MainActor in
+                let discovery = WebDAVDiscovery()
+                discovery.start()
+                defer { discovery.stop(); found.finish() }
+                let began = ProcessInfo.processInfo.systemUptime
+                var asked = Set<String>()
+                while !Task.isCancelled, ProcessInfo.processInfo.systemUptime - began < seconds {
+                    // The one that says it is this PC comes first.
+                    let news = discovery.found.filter { $0.mayBe(fingerprint) && !asked.contains($0.id) }.sorted { $0.hint != nil && $1.hint == nil }
+                    for one in news {
+                        asked.insert(one.id)
+                        let url = await WebDAVDiscovery.resolveURL(for: one)
+                        let early = headStart - (ProcessInfo.processInfo.systemUptime - began)
+                        if early > 0 { try? await Task.sleep(nanoseconds: UInt64(early * 1_000_000_000)) }
+                        guard !Task.isCancelled else { return }
+                        if let url { found.yield(url) }
+                    }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+            }
+            found.onTermination = { _ in work.cancel() }
+        }
+    }
+
     static func reconnect(
         _ server: SavedWebDAVServer,
         auth: WebDAVAuth,
         store: SavedWebDAVServers,
         trust: TrustedPCs,
         refreshLink: () -> Void = {},
-        discover: () async -> [String],
+        search: () -> AsyncStream<String>,
         connect: (_ url: String, _ auth: WebDAVAuth, _ pin: String, _ title: String) async -> (session: WebDAVSession, baseURL: String)?
     ) async -> WebDAVSession? {
         guard let pin = server.pinnedCertSHA256, TrustedPCs.fingerprint(of: server) != nil else { return nil }
@@ -578,16 +668,9 @@ enum PCRefinder {
             if current() != nil, hit.session.capabilities.isCompanion { return hit.session }
             hit.session.disconnect()
         }
-        let resolved = await discover()
-        guard let active = current() else { return nil }
-        var candidates = candidateURLs(for: active, resolved: resolved)
-        if active.id != server.id, !candidates.contains(where: { WebDAVSession.isSameAddress($0, active.urlString) }) {
-            candidates.insert(active.urlString, at: 0)
-        }
-        for url in candidates {
-            guard let entry = current() else { return nil }
-            guard let hit = await connect(url, auth, pin, entry.title) else { continue }
-            guard let entryAfter = current(), hit.session.capabilities.isCompanion else { hit.session.disconnect(); continue }
+        func attempt(_ url: String, title: String) async -> WebDAVSession? {
+            guard let hit = await connect(url, auth, pin, title) else { return nil }
+            guard let entryAfter = current(), hit.session.capabilities.isCompanion else { hit.session.disconnect(); return nil }
             let moved = SavedWebDAVServer(
                 urlString: hit.baseURL,
                 authKind: entryAfter.authKind,
@@ -604,6 +687,16 @@ enum PCRefinder {
                 refreshLink()
             }
             return hit.session
+        }
+        var tried = Set<String>()
+        for await address in search() {
+            guard let active = current() else { return nil }
+            // Moved by another pane in the meantime: that address counts too.
+            let urls = (active.id == firstEntry.id ? [] : [active.urlString]) + candidateURLs(for: active, resolved: [address])
+            for url in urls where tried.insert(url).inserted {
+                guard let entry = current() else { return nil }
+                if let session = await attempt(url, title: entry.title) { return session }
+            }
         }
         return nil
     }

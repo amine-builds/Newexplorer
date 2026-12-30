@@ -165,6 +165,10 @@ struct WebDAVCapabilities: Sendable, Equatable {
     var supportsServerCopy: Bool = false
     /// Build 83 (section 3): inline X-NX-SHA256 on < 4 MiB GETs and revision-checked stat?sha256=1.
     var supportsInlineSHA256: Bool = false
+    /// Build 85: the PC says its model, drives and battery to this iPhone (`/_nx/v1/device`).
+    var supportsDevice: Bool = false
+    /// Build 85: the PC takes a text from this iPhone (`/_nx/v1/clipboard`), once its owner has switched that on.
+    var supportsText: Bool = false
 
     var summaryText: String {
         if isCompanion {
@@ -185,6 +189,13 @@ enum CompanionPeer {
         let raw = value.replacingOccurrences(of: ":", with: "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard raw.count == 64, raw.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
         return raw
+    }
+
+    /// Build 85: the short hint in the PC's announcement (`trust::found_hint` in the Companion), so that the app doesn't knock at every
+    /// PC of a network. It is no secret and proves nothing: only the pinned certificate counts.
+    static func foundHint(_ fingerprint: String) -> String {
+        let fp = fingerprint.replacingOccurrences(of: ":", with: "").uppercased()
+        return SHA256.hash(data: Data("NX85-found|\(fp)".utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
     /// The Companion's peer id is this saved PC's pin, byte for byte once the colons are out.
@@ -1890,6 +1901,8 @@ final class WebDAVSession: @unchecked Sendable {
             caps.supportsReport = set.contains("report-v1")
             caps.supportsServerCopy = set.contains("copy-v1")
             caps.supportsInlineSHA256 = set.contains("download-sha256")
+            caps.supportsDevice = set.contains("device-v1")
+            caps.supportsText = set.contains("clipboard-v1")
             caps.peerID = CompanionPeer.normalized(optResp.value(forHTTPHeaderField: "X-NX-Peer-Id"))
             caps.rootID = CompanionPeer.normalized(optResp.value(forHTTPHeaderField: "X-NX-Root-Id"))
             caps.maxStreams = 4
@@ -1920,6 +1933,8 @@ final class WebDAVSession: @unchecked Sendable {
                         caps.supportsReport = caps.supportsReport || features.contains("report-v1")
                         caps.supportsServerCopy = caps.supportsServerCopy || features.contains("copy-v1")
                         caps.supportsInlineSHA256 = caps.supportsInlineSHA256 || features.contains("download-sha256")
+                        caps.supportsDevice = caps.supportsDevice || features.contains("device-v1")
+                        caps.supportsText = caps.supportsText || features.contains("clipboard-v1")
                     }
                     // OPTIONS and /caps must agree; when they don't, neither is trusted.
                     if let id = parsed.peer_id.flatMap(CompanionPeer.normalized) {
@@ -2156,6 +2171,7 @@ final class WebDAVSession: @unchecked Sendable {
         req.setValue(enc(identity.id), forHTTPHeaderField: "X-NX-Phone-Id")
         req.setValue(enc(identity.name), forHTTPHeaderField: "X-NX-Phone-Name")
         req.setValue(enc(identity.version), forHTTPHeaderField: "X-NX-Phone-Version")
+        req.setValue("ios", forHTTPHeaderField: "X-NX-Phone-System")
         req.setValue(pairingID, forHTTPHeaderField: "X-NX-Pairing-Id")
         req.setValue(key, forHTTPHeaderField: "X-NX-Phone-Key")
         let (data, http) = try await sendData(req)
@@ -2234,6 +2250,27 @@ final class WebDAVSession: @unchecked Sendable {
         let (data, http) = try await sendData(req)
         guard http.statusCode == 200 else { throw Self.httpError(for: http, data: data) }
         return data
+    }
+
+    /// Build 85: what the PC says of itself. Nil: an older Companion, or one that doesn't trust this iPhone (any more).
+    func deviceDetails() async throws -> PCDetails? {
+        guard capabilities.isCompanion, capabilities.supportsDevice else { return nil }
+        let (data, http) = try await sendData(makeRequest(url: companionAPIURL("device"), method: "GET", timeout: 8, withMark: false), refreshRoot: false)
+        if http.statusCode == 403 || http.statusCode == 404 { return nil }
+        guard http.statusCode == 200 else { throw Self.httpError(for: http, data: data) }
+        return PCDetails(data)
+    }
+
+    /// Build 85: gives the PC a text. The same number again brings it only once. The answer is told in words by `PassedText.words`.
+    func sendText(_ text: String, number: String) async throws -> (status: Int, error: String?) {
+        guard capabilities.isCompanion, capabilities.supportsText else { return (404, nil) }
+        var req = makeRequest(url: companionAPIURL("clipboard"), method: "POST", timeout: 15, withMark: false)
+        req.setValue("text/plain; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.setValue(number, forHTTPHeaderField: PassedText.header)
+        req.httpBody = Data(text.utf8)
+        let (data, http) = try await sendData(req, refreshRoot: false)
+        let word = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
+        return (http.statusCode, word)
     }
 
     /// Build 80 (NX080-05): hands this iPhone's report body to the PC, which writes the report into its report folder.
@@ -4329,6 +4366,11 @@ struct DiscoveredWebDAVServer: Identifiable, Hashable, Sendable {
     let serviceType: String
     let isCompanion: Bool
     let endpoint: NWEndpoint
+    /// Build 85: which PC it says it is (`CompanionPeer.foundHint`). Nil from an older Companion.
+    var hint: String? = nil
+
+    /// Worth a try for the PC with this certificate.
+    func mayBe(_ fingerprint: String) -> Bool { isCompanion && (hint == nil || hint == CompanionPeer.foundHint(fingerprint)) }
 
     var scheme: String { isCompanion || serviceType == "_webdavs._tcp" ? "https" : "http" }
 
@@ -4356,20 +4398,24 @@ final class WebDAVDiscovery: ObservableObject {
             ("_webdavs._tcp", false),
         ]
         for (type, isComp) in services {
-            let browser = NWBrowser(for: .bonjour(type: type, domain: nil), using: .tcp)
+            let browser = NWBrowser(for: isComp ? .bonjourWithTXTRecord(type: type, domain: nil) : .bonjour(type: type, domain: nil), using: .tcp)
             browser.browseResultsChangedHandler = { [weak self] results, _ in
                 Task { @MainActor [weak self] in
                     guard let self, self.scan == current else { return }
                     self.found.removeAll { $0.serviceType == type }
                     var seen = Set<String>()
                     for r in results {
-                        if case let .service(name, _, _, _) = r.endpoint, seen.insert(name.lowercased()).inserted {
+                        var hint: String?
+                        if case let .bonjour(record) = r.metadata { hint = record["id"] }
+                        // Two PCs may have the same name. Their hints tell them apart.
+                        if case let .service(name, _, _, _) = r.endpoint, seen.insert(name.lowercased() + "|" + (hint ?? "")).inserted {
                             self.found.append(DiscoveredWebDAVServer(
-                                id: "\(type)|\(name)",
+                                id: "\(type)|\(name)" + (hint.map { "|" + $0 } ?? ""),
                                 name: name,
                                 serviceType: type,
                                 isCompanion: isComp,
-                                endpoint: r.endpoint
+                                endpoint: r.endpoint,
+                                hint: hint
                             ))
                         }
                     }
@@ -4417,8 +4463,9 @@ final class WebDAVDiscovery: ObservableObject {
         #if DEBUG
         if let made = DebugScreens.address(of: server) { return made }
         #endif
-        return await withCheckedContinuation { continuation in
-            let conn = NWConnection(to: server.endpoint, using: .tcp)
+        let conn = NWConnection(to: server.endpoint, using: .tcp)
+        // Build 85: when somebody else was faster, this one ends at once.
+        return await withTaskCancellationHandler { await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
             let resolver = OnceResolver(conn: conn, continuation: continuation)
             conn.stateUpdateHandler = { state in
                 switch state {
@@ -4440,7 +4487,7 @@ final class WebDAVDiscovery: ObservableObject {
             }
             conn.start(queue: .global(qos: .userInitiated))
             DispatchQueue.global().asyncAfter(deadline: .now() + 4) { resolver.finish(nil) }
-        }
+        } } onCancel: { conn.cancel() }
     }
 }
 

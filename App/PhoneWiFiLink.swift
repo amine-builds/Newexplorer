@@ -240,6 +240,7 @@ final class PhoneWiFiLink: @unchecked Sendable {
             + "X-NX-Phone-Id: \(enc(identity.id))\r\n"
             + "X-NX-Phone-Name: \(enc(identity.name))\r\n"
             + "X-NX-Phone-Version: \(enc(identity.version))\r\n"
+            + "X-NX-Phone-System: ios\r\n"
             + "Content-Length: 0\r\n\r\n"
         return Data(text.utf8)
     }
