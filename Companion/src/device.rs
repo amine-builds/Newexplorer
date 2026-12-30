@@ -271,9 +271,20 @@ mod os {
         }).collect()
     }
 
-    /// Asks the drive on which disk it lies. A drive that a program only pretends has no answer. Opened without any
-    /// right to its content, so this needs no administrator and wakes nothing.
+    /// What Windows has behind a letter: `\Device\HarddiskVolume3` for a partition of a disk, also of a USB stick.
+    pub fn behind(letter: char) -> String {
+        #[link(name = "kernel32")]
+        extern "system" { fn QueryDosDeviceW(name: *const u16, out: *mut u16, len: u32) -> u32; }
+        let mut out = [0u16; 512];
+        let n = unsafe { QueryDosDeviceW(wide(&format!("{letter}:")).as_ptr(), out.as_mut_ptr(), out.len() as u32) };
+        if n == 0 { return String::new(); }
+        String::from_utf16_lossy(&out[..out.iter().position(|&c| c == 0).unwrap_or(0)])
+    }
+
+    /// Asks which disk the drive lies on. Google Drive's answers too, with the disk of C:, so what is behind the letter
+    /// has to be a partition as well. Opened without any right to its content, so this needs no administrator.
     pub fn on_disk(letter: char) -> bool {
+        if !behind(letter).to_ascii_lowercase().starts_with(r"\device\harddisk") { return false; }
         #[link(name = "kernel32")]
         extern "system" {
             fn CreateFileW(name: *const u16, access: u32, share: u32, security: *const c_void, how: u32, flags: u32, template: isize) -> isize;
@@ -407,7 +418,7 @@ mod tests {
         assert!(r.drives.iter().any(|d| d.letter == own && d.on_disk && d.total > 0 && d.free < d.total), "{:?}", r.drives);
         for (letter, label) in crate::pc_files::drive_labels() {
             if label == "Google Drive" {
-                assert!(!os::on_disk(letter), "{letter}: is Google Drive");
+                assert!(!os::on_disk(letter), "{letter}: is Google Drive, {}", os::behind(letter));
             }
         }
         assert!(built_in_gb(r.installed_kb, r.usable).unwrap() * (1 << 30) >= r.usable);
