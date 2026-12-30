@@ -22,7 +22,7 @@ const setTimeout=(fn,ms)=>{const t={fn};if(ms===340)fn();else timers.push(t);ret
 const timers=[],toast=(kind,text)=>{texts.textContent=text;said.push(text)},sfx=()=>{},fail=(e,what)=>errors.push(what+': '+e.message);
 const removeItem=n=>removed.push(n.it.path),realPath=p=>!!p.path,itemOf=(p,n)=>n.it,refresh=p=>refreshed.push(p.path),refreshOthers=()=>{};
 const esc=x=>x,ext=x=>x,badgeHTML=()=>'',fmtSize=x=>x,fmtDate=x=>x,paneLabel=()=>'Files',openTool=()=>{},P=[];
-async function confirmDlg(title,text,yes,no){dialogs.push({title,text,yes,no});return yes==='Delete'||yes==='Move'||(yes==='Delete for good'&&plan.yes);}
+async function confirmDlg(title,text,yes,no,careful){dialogs.push({title,text,yes,no});if(!!careful!==(yes==='Delete for good'))throw Error('Enter means No only for Delete for good');return yes==='Delete'||yes==='Move'||(yes==='Delete for good'&&plan.yes);}
 async function api(path,opt){
  assertSame(path,'/_nx_ui/pc/delete');assertSame(opt.method,'POST');
  calls.push(opt.json);timers.splice(0).forEach(t=>t.fn&&t.fn());
@@ -42,7 +42,29 @@ const at=n=>'C:\\t\\'+n;
 const pane=names=>`const p={path:'C:\\\\t',view:[],el:{},body:{}};const items=${JSON.stringify(names)}.map(thing);rows=items.map(it=>({it}));await del(p,items,PERMANENT);`;
 const del=(names,permanent=false)=>pane(names).replace('PERMANENT',String(permanent));
 const bin='Moving to the Recycle Bin. Leave the PC on.';
+// The real question with a clock of its own: the page around it is made up.
+const question=part('const scrim =','function fail(');
 const tests={
+ async 'a question that follows at once stays on the screen'(){
+  const r=await vm.runInNewContext(`
+   let now=0,timers=[],focus='';const setTimeout=(fn,ms)=>{const t={fn,at:now+ms};timers.push(t);return t},clearTimeout=t=>{timers=timers.filter(x=>x!==t)};
+   const pass=ms=>{now+=ms;const due=timers.filter(t=>t.at<=now);timers=timers.filter(t=>t.at>now);due.forEach(t=>t.fn())};
+   const requestAnimationFrame=fn=>fn(),document={addEventListener(){},removeEventListener(){}},ws={},els={};
+   const $=id=>els[id]??={id,hidden:true,textContent:'Cancel',style:{},classList:{on:false,add(){this.on=true},remove(){this.on=false}},focus(){focus=id}};
+   ${question}
+   (async()=>{
+    const out=[];
+    for(const after of [0,60,219,220,1000]){
+     const first=confirmDlg('Delete?','','Delete');$('#dlgYes').onclick();await first;pass(after);
+     let answer='none';confirmDlg('For good?','','Delete for good','Cancel',true).then(v=>answer=v);
+     pass(5000);out.push([after,!scrim.hidden&&scrim.classList.on,$('#dlgT').textContent,focus]);
+     $('#dlgYes').onclick({detail:2});await null;await null;out.at(-1).push(answer);
+     $(after?'#dlgYes':'#dlgNo').onclick({detail:1});await null;await null;out.at(-1).push(answer);pass(220);out.at(-1).push(scrim.hidden);
+    }
+    return out;
+   })()`,{});
+  assert.deepEqual(plain(r),[0,60,219,220,1000].map(after=>[after,true,'For good?','#dlgNo','none',after>0,true]));
+ },
  async 'everything goes into the bin'(){
   const r=plain(await run({},del(['a','b'])));
   assert.deepEqual(r.calls,[{paths:[at('a'),at('b')],permanent:false}]);

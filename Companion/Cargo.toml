@@ -37,9 +37,7 @@ tao = "0.30"
 wry = "0.47"
 # Build 61: Windows' own text recognition for "Text in pictures" search.
 # Build 84: Windows' own way into the Recycle Bin for the window's Delete (Win32_UI_Shell and what it needs).
-windows = { version = "0.58", features = ["Data_Pdf", "Foundation", "Graphics_Imaging", "Media_Ocr", "Storage", "Storage_Streams", "Win32_System_WinRT", "Win32_NetworkManagement_Dns", "implement", "Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem"] }
-# `implement` writes code that names this crate. Already in the lock file through windows.
-windows-core = "0.58"
+windows = { version = "0.58", features = ["Data_Pdf", "Foundation", "Graphics_Imaging", "Media_Ocr", "Storage", "Storage_Streams", "Win32_System_WinRT", "Win32_NetworkManagement_Dns", "Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
 
 [profile.release]
 opt-level = 3

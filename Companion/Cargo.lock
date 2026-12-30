@@ -1500,7 +1500,6 @@ dependencies = [
  "tar",
  "unrar",
  "windows",
- "windows-core",
  "wry",
  "zip",
 ]

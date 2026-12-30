@@ -352,29 +352,24 @@ fn look_through(path: &Path, time: Duration, look: &mut dyn FnMut(&Path, &fs::Me
 #[cfg(windows)]
 mod shell {
     use super::{after_for_good, judge, look_through, named, named_for_good, Bin, Outcome, Reason, System, Told};
-    use std::cell::{Cell, RefCell};
     use std::fs::{self, File, OpenOptions};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
-    use std::rc::Rc;
     use std::time::Duration;
-    use windows::core::{implement, Result, HRESULT, HSTRING, PCWSTR};
-    use windows::Win32::Foundation::E_ABORT;
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
+    use windows::core::{Result, HSTRING};
+    use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::Shell::{
-        FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem, SHCreateItemFromParsingName,
-        FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FOF_NO_UI, SIGDN_FILESYSPATH, TSF_DELETE_RECYCLE_IF_POSSIBLE,
+        BHID_Transfer, FOLDERID_RecycleBinFolder, IShellItem, ITransferSource, SHCreateItemFromParsingName, SHGetKnownFolderItem,
+        KF_FLAG_DEFAULT, SIGDN_FILESYSPATH, TSF_NORMAL,
     };
 
     #[link(name = "kernel32")]
     extern "system" {
         fn GetVolumePathNameW(path: *const u16, root: *mut u16, len: u32) -> i32;
-        fn GetDriveTypeW(root: *const u16) -> u32;
         fn GetVolumeInformationW(root: *const u16, name: *mut u16, name_len: u32, serial: *mut u32, max_comp: *mut u32, flags: *mut u32, fs: *mut u16, fs_len: u32) -> i32;
     }
 
-    const DRIVE_FIXED: u32 = 3;
     const ATTRIBUTES_ONLY: u32 = 0x80;
     const DELETE: u32 = 0x0001_0000;
 
@@ -404,69 +399,21 @@ mod shell {
         ok && String::from_utf16_lossy(&kind).trim_end_matches('\0') == "NTFS"
     }
 
-    #[derive(Default)]
-    struct Seen {
-        vetoed: Cell<bool>,
-        status: Cell<i32>,
-        new: RefCell<Option<PathBuf>>,
-    }
-
-    #[implement(IFileOperationProgressSink)]
-    struct Sink(Rc<Seen>);
-
-    #[allow(non_snake_case)]
-    impl IFileOperationProgressSink_Impl for Sink_Impl {
-        /// Windows says here whether the thing goes into the bin. If not, it would be deleted for good, so it is stopped.
-        fn PreDeleteItem(&self, flags: u32, _: Option<&IShellItem>) -> Result<()> {
-            if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
-                self.0.vetoed.set(true);
-                return Err(E_ABORT.into());
-            }
-            Ok(())
-        }
-        fn PostDeleteItem(&self, _: u32, _: Option<&IShellItem>, status: HRESULT, new: Option<&IShellItem>) -> Result<()> {
-            self.0.status.set(status.0);
-            if let Some(new) = new {
-                unsafe {
-                    if let Ok(name) = new.GetDisplayName(SIGDN_FILESYSPATH) {
-                        *self.0.new.borrow_mut() = name.to_string().ok().map(PathBuf::from);
-                        CoTaskMemFree(Some(name.0 as _));
-                    }
-                }
-            }
-            Ok(())
-        }
-        fn StartOperations(&self) -> Result<()> { Ok(()) }
-        fn FinishOperations(&self, _: HRESULT) -> Result<()> { Ok(()) }
-        fn PreRenameItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
-        fn PostRenameItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR, _: HRESULT, _: Option<&IShellItem>) -> Result<()> { Ok(()) }
-        fn PreMoveItem(&self, _: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
-        fn PostMoveItem(&self, _: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR, _: HRESULT, _: Option<&IShellItem>) -> Result<()> { Ok(()) }
-        fn PreCopyItem(&self, _: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
-        fn PostCopyItem(&self, _: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR, _: HRESULT, _: Option<&IShellItem>) -> Result<()> { Ok(()) }
-        fn PreNewItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
-        fn PostNewItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT, _: Option<&IShellItem>) -> Result<()> { Ok(()) }
-        fn UpdateProgress(&self, _: u32, _: u32) -> Result<()> { Ok(()) }
-        fn ResetTimer(&self) -> Result<()> { Ok(()) }
-        fn PauseTimer(&self) -> Result<()> { Ok(()) }
-        fn ResumeTimer(&self) -> Result<()> { Ok(()) }
-    }
-
-    fn ask_windows(path: &Path, seen: &Rc<Seen>) -> Result<()> {
+    /// Windows' own part that puts one thing into the bin. It has no way to delete for good: what the bin can't take stays,
+    /// and the answer says why. `IFileOperation` around it would ask the user then. Without a window it deletes a single
+    /// file that is too large for good, and says so only afterwards.
+    fn ask_windows(path: &Path) -> Result<PathBuf> {
         // The shell reads only paths with backslashes and without the \\?\ in front.
         let name = crate::config::strip_verbatim_prefix(path).replace('/', "\\");
         unsafe {
-            let work: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-            work.SetOperationFlags(FOF_NO_UI | FOFX_RECYCLEONDELETE | FOFX_EARLYFAILURE)?;
             let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(name), None)?;
-            let sink: IFileOperationProgressSink = Sink(seen.clone()).into();
-            work.DeleteItem(&item, &sink)?;
-            work.PerformOperations()?;
-            if work.GetAnyOperationsAborted()?.as_bool() {
-                return Err(E_ABORT.into());
-            }
+            let from: ITransferSource = item.GetParent()?.BindToHandler(None, &BHID_Transfer)?;
+            let bin: IShellItem = SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)?;
+            let place = from.RecycleItem(&item, &bin, TSF_NORMAL.0 as u32)?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let new = place.to_string();
+            CoTaskMemFree(Some(place.0 as _));
+            Ok(PathBuf::from(new?))
         }
-        Ok(())
     }
 
     /// Some path in it is longer than Windows' shell can take.
@@ -490,16 +437,6 @@ mod shell {
         }
     }
 
-    /// Windows would have deleted it for good.
-    fn why_not(path: &Path, root: Option<&[u16]>) -> Reason {
-        match too_long(path) {
-            Some(true) => Reason::PathTooLong,
-            None => Reason::Other,
-            Some(false) if root.is_some_and(|r| unsafe { GetDriveTypeW(r.as_ptr()) } == DRIVE_FIXED) => Reason::TooLargeOrOff,
-            Some(false) => Reason::NoBin,
-        }
-    }
-
     struct Com(bool);
 
     impl Com {
@@ -520,30 +457,18 @@ mod shell {
         fn recycle(&self, path: &Path) -> Outcome {
             let root = root(path);
             let before = number(path);
-            let seen = Rc::new(Seen::default());
-            let done = ask_windows(path, &seen);
-            let status = seen.status.get();
-            let code = match &done {
-                Err(e) => e.code().0,
-                Ok(()) => status.min(0),
-            };
-            let new = seen.new.take();
+            let done = ask_windows(path);
+            let code = done.as_ref().map_or_else(|e| e.code().0, |_| 0);
+            let new = done.ok();
             let lasting = root.as_deref().is_some_and(numbers_last);
             let told = Told {
-                success: !seen.vetoed.get() && code == 0,
+                success: code == 0,
                 found_in_bin: new.is_some_and(|p| if lasting { before.is_some() && number(&p) == before } else { fs::symlink_metadata(p).is_ok() }),
                 still_there: if lasting && before.is_some() { number(path) == before } else { fs::symlink_metadata(path).is_ok() },
             };
-            let outcome = judge(told, || {
-                if seen.vetoed.get() {
-                    why_not(path, root.as_deref())
-                } else {
-                    // The number of the thing itself says more than the one of the whole operation.
-                    named(status as u32).or_else(|| named(code as u32)).unwrap_or_else(|| unnamed(path))
-                }
-            });
+            let outcome = judge(told, || named(code as u32).unwrap_or_else(|| unnamed(path)));
             if outcome != Outcome::InBin {
-                crate::nxlog::log(&format!("Not in the Recycle Bin: {outcome:?} (Windows says {code:#x}, {status:#x}, stopped: {})", seen.vetoed.get()));
+                crate::nxlog::log(&format!("Not in the Recycle Bin: {outcome:?} (Windows says {code:#x})"));
             }
             outcome
         }

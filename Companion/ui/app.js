@@ -238,15 +238,17 @@ function toastWhile(text) {
 }
 const scrim = $("#scrim", ws);
 const dlgNo = $("#dlgNo", ws), NO_LABEL = dlgNo.textContent;
-// no: the second button's words, or null for a single-button notice.
-function confirmDlg(title, text, yes, no) {
+let dlgHide;
+// no: the second button's words, or null for a single-button notice. careful: for a question that can follow another one at once. Enter means No, and the second click of a double click counts for nothing.
+function confirmDlg(title, text, yes, no, careful) {
   return new Promise(res => {
+    clearTimeout(dlgHide); // Build 84: the end of the question before this one must not hide it.
     $("#dlgT", ws).textContent = title; $("#dlgP", ws).textContent = text; $("#dlgP", ws).style.whiteSpace = "pre-line"; $("#dlgYes", ws).textContent = yes;
     dlgNo.hidden = no === null; dlgNo.textContent = no || NO_LABEL;
-    scrim.hidden = false; requestAnimationFrame(() => scrim.classList.add("on")); $("#dlgYes", ws).focus();
-    const done = v => { scrim.classList.remove("on"); setTimeout(() => scrim.hidden = true, 220); $("#dlgYes", ws).onclick = $("#dlgNo", ws).onclick = null; document.removeEventListener("keydown", k); res(v); };
+    scrim.hidden = false; requestAnimationFrame(() => scrim.classList.add("on")); (careful ? dlgNo : $("#dlgYes", ws)).focus();
+    const done = v => { scrim.classList.remove("on"); dlgHide = setTimeout(() => scrim.hidden = true, 220); $("#dlgYes", ws).onclick = $("#dlgNo", ws).onclick = null; document.removeEventListener("keydown", k); res(v); };
     const k = e => { if (e.key === "Escape") done(false); };
-    $("#dlgYes", ws).onclick = () => done(true); $("#dlgNo", ws).onclick = () => done(false); document.addEventListener("keydown", k);
+    $("#dlgYes", ws).onclick = e => { if (!careful || e.detail < 2) done(true); }; $("#dlgNo", ws).onclick = () => done(false); document.addEventListener("keydown", k);
   });
 }
 
@@ -1419,7 +1421,7 @@ async function del(p, items, permanent) {
     // Build 84: what the Recycle Bin can't take, the window asks about once, as every file explorer does.
     const refused = permanent ? [] : first.stayed.filter(binCantTake);
     const told = [...first.stayed.filter(i => !refused.includes(i)), ...first.unclear];
-    if (refused.length && await confirmDlg(...forGoodQuestion(refused), "Delete for good", "Cancel")) {
+    if (refused.length && await confirmDlg(...forGoodQuestion(refused), "Delete for good", "Cancel", true)) {
       const second = await pcDelete(refused, { permanent: true });
       drop(second); told.push(...second.stayed, ...second.unclear);
     }
