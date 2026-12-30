@@ -10,6 +10,7 @@
 
 | Version | What changed |
 | --- | --- |
+| [2.0.85](CHANGELOG.md#2085-build-85) | Development build. The report begins with what went wrong, and why. |
 | [2.0.84](CHANGELOG.md#2084-build-84) | Development build. A replaced folder stays beside the new one, files on network drives are replaced only after a second look, and Delete in the Windows Companion says what is in the Recycle Bin and what has stayed. |
 | [2.0.83](CHANGELOG.md#2083-build-83) | Development build. Steady slow-Wi-Fi transfers, PC-side folder copies, SHA-256 verified Companion downloads, cable time estimates, clearer first-page reports, side-by-side connection icons, and automatic transfer sizing without the old Testing screen. |
 | [2.0.82](CHANGELOG.md#2082-build-82) | Development build. See which build is running on each device and choose a different Companion build of the same version over USB. Discover PCs on Wi-Fi, start USB automatically for trusted PCs, see progress for Companion folders and choose an animation style. |

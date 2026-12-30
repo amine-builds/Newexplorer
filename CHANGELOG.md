@@ -6,6 +6,12 @@
 
 The published version is [2.0.81](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.81). Builds 72–80 were development snapshots after [2.0.71](https://github.com/amine-builds/Newexplorer/releases/tag/v2.0.71), and their changes are in 2.0.81. Use matching iPhone and Windows versions for paired features.
 
+### 2.0.85 (build 85)
+
+Development build. Paired device testing is pending. Both the iPhone app and the Windows Companion have changes.
+
+- The report that you send to your PC begins with **What went wrong**. It names what was being done, why it failed and the place in the code, without any name, path or address.
+
 ### 2.0.84 (build 84)
 
 Development build. Paired device testing is pending. Both the iPhone app and the Windows Companion have changes.
