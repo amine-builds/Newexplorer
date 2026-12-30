@@ -18,7 +18,7 @@ Read [HANDOVER.md](HANDOVER.md) for current evidence and [CONTRIBUTING.md](CONTR
 - Trace the production entry point through transport, staging, verification, publication and cleanup. Preserve the source on failure, cancellation or uncertain completion, including after relaunch. Never delete the only recoverable copy. Add a regression test for each reproducible defect.
 - Capture the PC destination revision before consent and carry it to publication. Test edits and deletion during Replace and Replace All for staged MOVE and chunked commit. Cover a lost final reply racing Cancel.
 - Bind resumption to the same peer, authorized root and file revision. Check replies and content before finalizing. Retain integrity checks when optimizing reads.
-- Identify iPhones by stable ID. Require the device’s grant for its PC share access and recheck revocation during long operations. The separate shared WebDAV password works only with the explicit compatibility option. Restrict `from_loopback` to PC-local endpoints such as self-update.
+- Identify iPhones by stable ID. Require the device’s grant for its PC share access and recheck revocation during long operations. The separate shared WebDAV password works only with the explicit compatibility option. Decide the way of a connection once (`Road`), never from an address later. The cable session and self-update need `Road::Cable`.
 - Verify SFTP host keys before credentials. Keep the original destination on failure. Renaming a displayed app folder must preserve the grant, physical folder and manual aliases.
 - Keep secrets, signing material and private records out of git. Log allowlisted diagnostic fields only. Exclude arbitrary error text, paths, filenames, pairing codes, tokens and credentials.
 

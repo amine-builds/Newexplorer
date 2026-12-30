@@ -139,6 +139,8 @@ pub struct UsbBridgeConfig {
     pub shared_password: Arc<AtomicBool>,
     /// Connections the iPhone left at the Wi-Fi server ("Let my PC browse over Wi-Fi").
     pub phone_tunnels: SharedPhoneTunnels,
+    /// Build 84: proves to the Fast Companion server that a connection comes from this cable part.
+    pub cable: crate::road::CableSecret,
 }
 
 /// The dashboard's own session. Only pages served by this Companion get the secret cookie, so other
@@ -978,17 +980,21 @@ fn reverse_worker_loop(
         }
         static ACTIVE_SPLICES: AtomicUsize = AtomicUsize::new(0);
         let dav_addr = cfg.local_dav_addr;
+        let cable_line = cfg.cable.line();
         if ACTIVE_SPLICES.load(Ordering::Relaxed) < 64 {
             ACTIVE_SPLICES.fetch_add(1, Ordering::SeqCst);
             thread::spawn(move || {
                 let _guard = SpliceGuard(&ACTIVE_SPLICES);
                 let _ = usb_stream.set_read_timeout(Some(Duration::from_secs(300)));
                 let _ = usb_stream.set_write_timeout(Some(Duration::from_secs(300)));
-                if let Ok(local) = TcpStream::connect_timeout(&dav_addr, Duration::from_secs(5)) {
+                if let Ok(mut local) = TcpStream::connect_timeout(&dav_addr, Duration::from_secs(5)) {
                     let _ = local.set_nodelay(true);
                     let _ = local.set_read_timeout(Some(Duration::from_secs(300)));
                     let _ = local.set_write_timeout(Some(Duration::from_secs(300)));
-                    splice_usb_and_tcp(usb_stream, local);
+                    // Build 84: before the first byte of the iPhone, so the server knows that this is the cable.
+                    if local.write_all(&cable_line).is_ok() {
+                        splice_usb_and_tcp(usb_stream, local);
+                    }
                 }
             });
         }
@@ -6735,7 +6741,7 @@ mod tests {
             })),
             lan_url: String::new(), lan_token: String::new(), lan_fingerprint: String::new(),
             lan_enabled: Arc::new(AtomicBool::new(true)), shared_password: Default::default(),
-            phone_tunnels: Default::default(),
+            phone_tunnels: Default::default(), cable: crate::road::CableSecret::new().unwrap(),
         });
         cfg.phone_tunnels.use_trust_in_memory("AB:CD");
         let ui = Arc::new(UiSession {
@@ -6999,6 +7005,7 @@ mod tests {
         let bridge_root = shared_root.clone();
         let phone_transfers: SharedPhoneTransfers = Default::default();
         let phone_tunnels = crate::phone_tunnel::PhoneTunnels::new();
+        let cable = crate::road::CableSecret::new().unwrap();
         let dav_cfg = ServerConfig {
             phone_transfers: phone_transfers.clone(),
             root: shared_root.clone(),
@@ -7015,6 +7022,8 @@ mod tests {
             previews: None,
             shared_password: Arc::new(AtomicBool::new(true)),
             gate: crate::server::Gate::Open,
+            cable: Some(cable.clone()),
+            road: Default::default(),
         };
         let dav_srv = CompanionServer::bind("127.0.0.1:0", dav_cfg).unwrap();
         let dav_addr = dav_srv.local_addr();
@@ -7171,6 +7180,7 @@ mod tests {
                 lan_enabled: lan_switch.clone(),
                 shared_password: Arc::new(AtomicBool::new(true)),
                 phone_tunnels: phone_tunnels.clone(),
+                cable: cable.clone(),
             },
         )
         .unwrap();
@@ -7540,6 +7550,7 @@ mod tests {
         let shared_root = Arc::new(RwLock::new(dir.clone()));
         let phone_tunnels = crate::phone_tunnel::PhoneTunnels::new();
         let lan_switch = Arc::new(AtomicBool::new(true));
+        let cable = crate::road::CableSecret::new().unwrap();
         let dav_srv = CompanionServer::bind(
             "127.0.0.1:0",
             ServerConfig {
@@ -7558,6 +7569,8 @@ mod tests {
                 previews: None,
                 shared_password: Arc::new(AtomicBool::new(true)),
                 gate: crate::server::Gate::Open,
+                cable: Some(cable.clone()),
+                road: Default::default(),
             },
         )
         .unwrap();
@@ -7634,6 +7647,7 @@ mod tests {
                 lan_enabled: lan_switch,
                 shared_password: Arc::new(AtomicBool::new(true)),
                 phone_tunnels: phone_tunnels.clone(),
+                cable: cable.clone(),
             },
         )
         .unwrap();

@@ -28,6 +28,7 @@ use crate::self_update::{
     UpdateError, MAX_UPDATE_BYTES,
 };
 use crate::phone_tunnel::{self, SharedPhoneTunnels};
+use crate::road::{self, CableSecret, Road};
 use crate::thumbs::{self, ThumbError};
 use crate::tls::{CompanionTls, Conn, TLS_HANDSHAKE};
 
@@ -115,6 +116,10 @@ pub struct ServerConfig {
     pub shared_password: Arc<AtomicBool>,
     /// Build 76 review (B76-03): what the request being served may reach (set for each request).
     pub gate: Gate,
+    /// Build 84: the secret of the Companion's own cable part. None: it doesn't run, and no connection is the cable.
+    pub cable: Option<CableSecret>,
+    /// Build 84: the way of the request being served (set for each request).
+    pub road: Road,
 }
 
 /// Build 76 review (B76-03): what one request may reach, and on whose behalf.
@@ -128,7 +133,7 @@ pub enum Gate {
     /// One iPhone's own grant, given when this PC approved its pairing.
     Grant { pairing_id: String, grant: String },
     /// The cable session of an iPhone that isn't paired, while the Companion window is unlocked with
-    /// its PIN. Only over the cable (loopback).
+    /// its PIN. Only over the cable.
     UsbSession(String),
     /// The shared password while the switch is off: pairing and the Companion's description only.
     PairingOnly,
@@ -583,7 +588,7 @@ fn finish_denial(reader: &mut BufReader<HttpInput>, writer: &mut Conn, length: u
 }
 
 fn handle_connection(
-    stream: TcpStream,
+    mut stream: TcpStream,
     config: Arc<ServerConfig>,
     uploads: Arc<UploadManager>,
     copies: Arc<crate::server_copy::CopyManager>,
@@ -592,12 +597,29 @@ fn handle_connection(
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(90)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(90)));
-    // Requests through the reverse USB tunnel arrive from loopback; Wi-Fi requests don't.
     let peer = stream.peer_addr();
     #[cfg(test)]
     let peer = test_peer.map(Ok).unwrap_or(peer);
     let peer_ip = peer.map(|a| a.ip()).ok();
-    let from_loopback = peer_ip.map(|ip| ip.is_loopback()).unwrap_or(false);
+    // Build 84: the way is decided once, here. Only the Companion's own cable part knows the line that makes it the cable.
+    let road = if peer_ip.is_some_and(|ip| ip.is_loopback()) {
+        let mut first = [0u8; 1];
+        let first = matches!(stream.peek(&mut first), Ok(1)).then_some(first[0]);
+        match road::Opening::of(first) {
+            road::Opening::Other => Road::ThisPc,
+            road::Opening::CableLine => {
+                let wait = |s: &TcpStream, left| s.set_read_timeout(Some(left));
+                if !road::read_cable_line(&mut stream, config.cable.as_ref(), road::CABLE_LINE_TIME, wait) {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    return Ok(());
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(90)));
+                Road::Cable
+            }
+        }
+    } else {
+        Road::Network
+    };
 
     let conn = match &config.tls {
         Some(tls) => {
@@ -605,7 +627,7 @@ fn handle_connection(
             let hello = matches!(stream.peek(&mut first), Ok(1)) && first[0] == TLS_HANDSHAKE;
             if hello {
                 tls.accept(stream)?
-            } else if from_loopback {
+            } else if road.stays_on_this_pc() {
                 Conn::Plain(stream)
             } else {
                 // Over Wi-Fi the token and files would cross the network unencrypted.
@@ -658,7 +680,7 @@ fn handle_connection(
             && requests_served < MAX_KEEPALIVE_REQUESTS
             && bytes_transferred.saturating_add(req_body_len) < MAX_KEEPALIVE_BYTES;
 
-        let Some(gate) = authorize(&head, &config, from_loopback) else {
+        let Some(gate) = authorize(&head, &config, road) else {
             // Answer first. Never wait for an unauthenticated upload before denying it.
             let www_auth = match &config.auth {
                 AuthMode::Token(_) => "Basic realm=\"NewExplorer Companion\", charset=\"UTF-8\"",
@@ -688,7 +710,7 @@ fn handle_connection(
             return Ok(());
         };
 
-        if let Some(ip) = peer_ip.filter(|_| !from_loopback) {
+        if let Some(ip) = peer_ip.filter(|_| road == Road::Network) {
             config.phone_tunnels.visited(ip);
         }
 
@@ -790,7 +812,7 @@ fn handle_connection(
                 );
                 break;
             }
-            let Some(info) = info.filter(|_| (is_tls || from_loopback) && reader.buffer().is_empty()) else {
+            let Some(info) = info.filter(|_| (is_tls || road.stays_on_this_pc()) && reader.buffer().is_empty()) else {
                 let _ = write_simple_response(
                     &mut writer,
                     400,
@@ -825,7 +847,7 @@ fn handle_connection(
             finish_denial(&mut reader, &mut writer, fixed_len)?;
             return Ok(());
         }
-        let request_config = ServerConfig { gate, ..(*config).clone() };
+        let request_config = ServerConfig { gate, road, ..(*config).clone() };
 
         let started = std::time::Instant::now();
         let body_start = HttpInput::position(&reader);
@@ -837,7 +859,6 @@ fn handle_connection(
             &uploads,
             &copies,
             keep_alive,
-            from_loopback,
         ) {
             Ok(done) => done,
             Err(e) => {
@@ -910,7 +931,7 @@ fn presented_secrets(head: &HttpRequestHead) -> Vec<String> {
 /// Build 76 review (B76-03): what this request may reach, or None (401). An iPhone's own grant opens
 /// the share while its pairing is approved and connected; the cable session's grant only over the
 /// cable; the shared password only pairing, unless "Allow other WebDAV apps (shared password)" is on.
-fn authorize(head: &HttpRequestHead, config: &ServerConfig, from_loopback: bool) -> Option<Gate> {
+fn authorize(head: &HttpRequestHead, config: &ServerConfig, road: Road) -> Option<Gate> {
     match &config.auth {
         AuthMode::Anonymous => Some(Gate::Open),
         AuthMode::Basic { .. } => is_authorized(head, &config.auth).then_some(Gate::Open),
@@ -921,7 +942,7 @@ fn authorize(head: &HttpRequestHead, config: &ServerConfig, from_loopback: bool)
                     return Some(Gate::Grant { pairing_id: owner.pairing_id, grant: g.clone() });
                 }
             }
-            if from_loopback {
+            if road == Road::Cable {
                 if let Some(g) = given.iter().find(|g| config.phone_tunnels.usb_session_live(g)) {
                     return Some(Gate::UsbSession(g.clone()));
                 }
@@ -1026,7 +1047,6 @@ fn dispatch_request(
     uploads: &UploadManager,
     copies: &Arc<crate::server_copy::CopyManager>,
     keep_alive: bool,
-    from_loopback: bool,
 ) -> io::Result<(bool, u64)> {
     OPERATION.with(|o| *o.borrow_mut() = head.header("x-nx-operation").unwrap_or("").to_string());
     let snapshot;
@@ -1058,7 +1078,7 @@ fn dispatch_request(
             )?;
             return Ok((false, 0));
         }
-        return handle_fast_api(head, reader, writer, config, uploads, copies, keep_alive, from_loopback);
+        return handle_fast_api(head, reader, writer, config, uploads, copies, keep_alive);
     }
 
     match head.method.as_str() {
@@ -1233,7 +1253,6 @@ fn handle_fast_api(
     uploads: &UploadManager,
     copies: &Arc<crate::server_copy::CopyManager>,
     keep_alive: bool,
-    from_loopback: bool,
 ) -> io::Result<(bool, u64)> {
     let sub = &head.path["/_nx/v1/".len()..];
 
@@ -1293,7 +1312,7 @@ fn handle_fast_api(
             write_simple_response(writer, 413, "Payload Too Large", "application/json", b"{\"error\":\"too_large\"}", false, &[])?;
             return Ok((false, 0));
         };
-        let (code, answer) = crate::report::from_phone(&body, from_loopback);
+        let (code, answer) = crate::report::from_phone(&body, config.road == Road::Cable);
         let reason = match code { 200 => "OK", 400 => "Bad Request", 409 => "Conflict", 429 => "Too Many Requests", 507 => "Insufficient Storage", _ => "Error" };
         write_simple_response(writer, code, reason, "application/json; charset=utf-8", answer.to_string().as_bytes(), keep_alive, &[])?;
         return Ok((keep_alive, 0));
@@ -1578,7 +1597,7 @@ fn handle_fast_api(
     }
 
     if head.method == "POST" && sub == "companion/update" {
-        return handle_companion_update(head, reader, writer, config, from_loopback);
+        return handle_companion_update(head, reader, writer, config);
     }
 
     // Build 83 (section 2): PC-side file copy between two folders in the same share.
@@ -2078,7 +2097,6 @@ fn handle_companion_update(
     reader: &mut BufReader<HttpInput>,
     writer: &mut Conn,
     config: &ServerConfig,
-    from_loopback: bool,
 ) -> io::Result<(bool, u64)> {
     let refuse = |writer: &mut Conn, code: u16, reason: &str, msg: &str| {
         write_simple_response(
@@ -2097,7 +2115,7 @@ fn handle_companion_update(
     let Some(target) = config.self_update.clone() else {
         return refuse(writer, 404, "Not Found", "This Companion can't be updated from the phone.");
     };
-    if !from_loopback {
+    if config.road != Road::Cable {
         return refuse(
             writer,
             403,
@@ -2758,6 +2776,11 @@ mod tests {
             Self { config, stop, addr, task }
         }
 
+        /// The first line of this server's own cable part.
+        fn cable_line(&self) -> [u8; road::CABLE_LINE_LEN] {
+            self.config.cable.as_ref().expect("a server with a cable part").line()
+        }
+
         // A second real loopback socket shares the root, trust state and TLS identity.
         // Only the peer address seen by the LAN and request checks is synthetic.
         fn wifi_peer(&self) -> Self {
@@ -2820,6 +2843,8 @@ mod tests {
             previews: None,
             shared_password: Arc::new(AtomicBool::new(true)),
             gate: Gate::Open,
+            cable: None,
+            road: Road::default(),
         };
         let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap().with_connection_limit(1);
         let addr = server.local_addr();
@@ -2895,6 +2920,8 @@ mod tests {
             previews: None,
             shared_password: Arc::new(AtomicBool::new(true)),
             gate: Gate::Open,
+            cable: None,
+            road: Road::default(),
         };
         let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap();
         let addr = server.local_addr();
@@ -2939,6 +2966,8 @@ mod tests {
             previews: Some(Arc::new(PreviewCache::new(PREVIEW_CACHE_BYTES, b75_fake_preview))),
             shared_password: Arc::new(AtomicBool::new(true)),
             gate: Gate::Open,
+            cable: None,
+            road: Road::default(),
         };
         let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap();
         let addr = server.local_addr();
@@ -3123,6 +3152,8 @@ mod tests {
             previews: None,
             shared_password: Arc::new(AtomicBool::new(true)),
             gate: Gate::Open,
+            cable: Some(CableSecret::new().unwrap()),
+            road: Road::default(),
         };
         let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap();
         let addr = server.local_addr();
@@ -3178,6 +3209,10 @@ mod tests {
 
     /// One request over TLS, trusting only the certificate with `fingerprint`. Err when the handshake fails.
     fn tls_request(addr: SocketAddr, fingerprint: &str, request: &[u8]) -> io::Result<String> {
+        tls_request_over(None, addr, fingerprint, request)
+    }
+
+    fn tls_request_over(line: Option<&[u8]>, addr: SocketAddr, fingerprint: &str, request: &[u8]) -> io::Result<String> {
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -3188,8 +3223,11 @@ mod tests {
             .with_no_client_auth();
         let name = rustls::pki_types::ServerName::try_from("newexplorer-companion").unwrap();
         let conn = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
-        let sock = TcpStream::connect(addr)?;
+        let mut sock = TcpStream::connect(addr)?;
         sock.set_read_timeout(Some(Duration::from_secs(10)))?;
+        if let Some(line) = line {
+            sock.write_all(line)?;
+        }
         let mut tls = rustls::StreamOwned::new(conn, sock);
         tls.write_all(request)?;
         tls.flush()?;
@@ -3229,6 +3267,8 @@ mod tests {
                 previews: None,
                 shared_password: Arc::new(AtomicBool::new(true)),
                 gate: Gate::Open,
+                cable: None,
+                road: Road::default(),
             },
         )
         .unwrap();
@@ -3496,8 +3536,9 @@ mod tests {
             h.update(exe);
             h.finalize_hex()
         };
+        let line = shutdown.cable_line();
         let post = |name: &str, exe: &[u8]| {
-            raw_request(local, "POST", "/_nx/v1/companion/update", &[token,
+            raw_request_over(Some(&line), local, "POST", "/_nx/v1/companion/update", &[token,
                 ("X-Companion-Version", version), ("X-Companion-Build", name),
                 ("X-Content-SHA256", &sha(exe))], exe).0
         };
@@ -3549,8 +3590,10 @@ mod tests {
         };
         let newer = crate::self_update::tests::fake_companion_exe("99.0.0");
         let newer_sha = sha_of(&newer);
+        let line = shutdown.cable_line();
         let post = |version: &str, sha: &str, body: &[u8]| {
-            raw_request(
+            raw_request_over(
+                Some(&line),
                 local,
                 "POST",
                 "/_nx/v1/companion/update",
@@ -3574,7 +3617,8 @@ mod tests {
         assert_eq!(code, 400);
         let (code, _, _) = post("98.0.0", &newer_sha, &newer);
         assert_eq!(code, 400);
-        let (code, _, _) = raw_request(
+        let (code, _, _) = raw_request_over(
+            Some(&line),
             local,
             "POST",
             "/_nx/v1/companion/update",
@@ -3597,6 +3641,12 @@ mod tests {
             assert_eq!(code, 403);
             assert_eq!(fs::read(&exe_path).unwrap(), b"running build");
         }
+        // Build 84: neither from this PC without the cable's line, with the same words.
+        let (code, _, answer) = raw_request(local, "POST", "/_nx/v1/companion/update",
+            &[token, ("X-Companion-Version", "99.0.0"), ("X-Content-SHA256", &newer_sha)], &newer);
+        assert_eq!(code, 403);
+        assert_eq!(answer, b"Connect the USB cable to update NewExplorer Companion.");
+        assert_eq!(fs::read(&exe_path).unwrap(), b"running build");
 
         let (code, _, body) = post("99.0.0", &newer_sha, &newer);
         assert_eq!(code, 202, "{}", String::from_utf8_lossy(&body));
@@ -3894,6 +3944,19 @@ mod tests {
         headers: &[(&str, &str)],
         body: &[u8],
     ) -> (u16, String, Vec<u8>) {
+        raw_request_over(None, addr, method, target, headers, body)
+    }
+
+    /// Build 84: as `raw_request`, and with `line` as the Companion's own cable part opens a connection.
+    #[track_caller]
+    fn raw_request_over(
+        line: Option<&[u8]>,
+        addr: SocketAddr,
+        method: &str,
+        target: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> (u16, String, Vec<u8>) {
         static REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let ordinal = REQUEST.fetch_add(1, Ordering::Relaxed);
         let started = std::time::Instant::now();
@@ -3907,6 +3970,9 @@ mod tests {
             req.push_str(&format!("Content-Length: {}\r\n", body.len()));
         }
         req.push_str("\r\n");
+        if let Some(line) = line {
+            s.write_all(line).expect("raw request first line");
+        }
         s.write_all(req.as_bytes()).expect("raw request header write");
         if !body.is_empty() {
             s.write_all(body).expect("raw request body write");
@@ -4560,6 +4626,8 @@ mod tests {
             previews: None,
             shared_password: switch.clone(),
             gate: Gate::Open,
+            cable: Some(CableSecret::new().unwrap()),
+            road: Road::default(),
         };
         let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap();
         let addr = server.local_addr();
@@ -4591,8 +4659,12 @@ mod tests {
     }
 
     fn tls_status(addr: SocketAddr, fingerprint: &str, method: &str, path: &str, bearer: &str) -> String {
+        tls_status_over(None, addr, fingerprint, method, path, bearer)
+    }
+
+    fn tls_status_over(line: Option<&[u8]>, addr: SocketAddr, fingerprint: &str, method: &str, path: &str, bearer: &str) -> String {
         let req = format!("{method} {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {bearer}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        let answer = tls_request(addr, fingerprint, req.as_bytes()).unwrap();
+        let answer = tls_request_over(line, addr, fingerprint, req.as_bytes()).unwrap();
         answer.lines().next().unwrap_or("").to_string()
     }
 
@@ -4726,14 +4798,16 @@ mod tests {
         tunnels.set_usb_unlocked(Some("PHONE-C".to_string()));
         let session = tunnels.sync_usb_session(Some("PHONE-C")).unwrap();
         let cable = format!("Bearer {session}");
-        assert_eq!(raw_request(addr, "POST", route, &[("Authorization", cable.as_str())], body).0, 429);
+        let line = shutdown.cable_line();
+        assert_eq!(raw_request_over(Some(&line), addr, "POST", route, &[("Authorization", cable.as_str())], body).0, 429);
+        assert_eq!(raw_request(addr, "POST", route, &[("Authorization", cable.as_str())], body).0, 401, "not the cable");
         drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&tls_dir);
     }
 
     /// Build 76 review (B76-03): an iPhone that isn't paired reaches the share over the cable only while
-    /// the Companion window is unlocked with its PIN, and only from loopback (the cable).
+    /// the Companion window is unlocked with its PIN, and only over the cable.
     #[test]
     fn b76_03_cable_session_needs_the_pin_and_the_cable() {
         let (dir, addr, shutdown, tunnels, _switch, fp, tls_dir) = start_gated_server(false);
@@ -4746,27 +4820,33 @@ mod tests {
         let session = tunnels.sync_usb_session(Some("PHONE-C")).expect("session while unlocked");
         assert_eq!(tunnels.sync_usb_session(Some("PHONE-C")).as_deref(), Some(session.as_str()), "kept while true");
         let bearer = format!("Bearer {session}");
-        assert_eq!(raw_request(addr, "GET", "/doc.txt", &[("Authorization", bearer.as_str())], b"").0, 200);
+        let line = shutdown.cable_line();
+        let cable = |bearer: &str| raw_request_over(Some(&line), addr, "GET", "/doc.txt", &[("Authorization", bearer)], b"").0;
+        assert_eq!(cable(&bearer), 200);
+        // Build 84: a connection that only starts on this PC isn't the cable.
+        assert_eq!(raw_request(addr, "GET", "/doc.txt", &[("Authorization", bearer.as_str())], b"").0, 401);
         {
             let wifi = shutdown.wifi_peer();
-            // The same cable grant works over local TLS but not over Wi-Fi.
-            assert!(tls_status(addr, &fp, "GET", "/doc.txt", &session).contains(" 200 "));
+            // The same cable grant works over TLS on the cable but not over Wi-Fi or from this PC.
+            assert!(tls_status_over(Some(&line), addr, &fp, "GET", "/doc.txt", &session).contains(" 200 "));
+            assert!(tls_status(addr, &fp, "GET", "/doc.txt", &session).contains(" 401 "));
             assert!(tls_status(wifi.addr, &fp, "GET", "/doc.txt", &session).contains(" 401 "));
         }
         // Unplugged: it ends, and plugging in again makes a new one.
         assert_eq!(tunnels.sync_usb_session(None), None);
-        assert_eq!(raw_request(addr, "GET", "/doc.txt", &[("Authorization", bearer.as_str())], b"").0, 401);
+        assert_eq!(cable(&bearer), 401);
         let again = tunnels.sync_usb_session(Some("PHONE-C")).unwrap();
         assert_ne!(again, session);
         // PIN cleared: it ends at once.
         tunnels.set_usb_unlocked(None);
         let bearer = format!("Bearer {again}");
-        assert_eq!(raw_request(addr, "GET", "/doc.txt", &[("Authorization", bearer.as_str())], b"").0, 401);
+        assert_eq!(cable(&bearer), 401);
         // A paired iPhone uses its own grant, never a cable session.
         let grant = pair_and_approve(addr, &tunnels, "PHONE-C", &"c".repeat(43), "pair-c-000000000000000000000001");
         tunnels.set_usb_unlocked(Some("PHONE-C".to_string()));
         assert_eq!(tunnels.sync_usb_session(Some("PHONE-C")), None);
         let bearer = format!("Bearer {grant}");
+        assert_eq!(cable(&bearer), 200);
         assert_eq!(raw_request(addr, "GET", "/doc.txt", &[("Authorization", bearer.as_str())], b"").0, 200);
         // Revoked here: no cable session for it either.
         tunnels.change_trust("revoke", "pair-c-000000000000000000000001").unwrap();
@@ -4774,6 +4854,82 @@ mod tests {
         drop(shutdown);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&tls_dir);
+    }
+
+    /// Build 84: only the Companion's own cable part is the cable. Its first line is taken once, with TLS or a plain
+    /// request behind it; every other line that begins with its first byte closes the connection without an answer,
+    /// and a line from the network is no line at all.
+    #[test]
+    fn b84_the_cables_line_decides_the_way() {
+        fn answer(addr: SocketAddr, parts: &[&[u8]]) -> String {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            for part in parts {
+                if s.write_all(part).is_err() { break; }
+            }
+            let mut text = Vec::new();
+            let _ = s.read_to_end(&mut text);
+            String::from_utf8_lossy(&text).to_string()
+        }
+        let (dir, addr, server, tunnels, _switch, fp, tls_dir) = start_gated_server(false);
+        fs::write(dir.join("doc.txt"), b"hello").unwrap();
+        tunnels.set_usb_unlocked(Some("PHONE-C".to_string()));
+        let session = tunnels.sync_usb_session(Some("PHONE-C")).unwrap();
+        let line = server.cable_line();
+        let request = format!("GET /doc.txt HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {session}\r\nConnection: close\r\n\r\n");
+        let request = request.as_bytes();
+        let open = |reply: &str| reply.starts_with("HTTP/1.1 200") && reply.ends_with("hello");
+
+        // Right: in one piece with the request, and in two.
+        assert!(open(&answer(addr, &[&[&line[..], request].concat()])));
+        assert!(open(&answer(addr, &[&line, request])));
+        // With TLS behind it.
+        assert!(tls_status_over(Some(&line), addr, &fp, "GET", "/doc.txt", &session).contains(" 200 "));
+        // It counts for the whole connection.
+        let keep = format!("OPTIONS / HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {session}\r\n\r\n");
+        let both = answer(addr, &[&line, keep.as_bytes(), request]);
+        assert_eq!(both.matches("HTTP/1.1 200").count(), 2, "{both}");
+        // None: this PC, and no cable session.
+        assert!(answer(addr, &[request]).starts_with("HTTP/1.1 401"));
+        // Wrong, too long, of an earlier start: closed without a word.
+        let other = CableSecret::new().unwrap().line();
+        let long = [&line[..73], b"0\n"].concat();
+        for wrong in [&other[..], &long[..], b"NX-CABLE \n", b"NOTIFY / HTTP/1.1\r\nHost: x\r\n\r\n"] {
+            assert_eq!(answer(addr, &[wrong, request]), "");
+        }
+        // Twice: the second one is no request.
+        assert!(!answer(addr, &[&line, &line, request]).contains("hello"));
+        // Cut in the middle: it waits two seconds, not ninety.
+        let begun = Instant::now();
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(&line[..40]).unwrap();
+        let mut rest = Vec::new();
+        let _ = s.read_to_end(&mut rest);
+        assert!(rest.is_empty() && begun.elapsed() < Duration::from_secs(6), "{:?}", begun.elapsed());
+        // The right line from the network changes nothing: no plain answer but "use https".
+        {
+            let wifi = server.wifi_peer();
+            let reply = answer(wifi.addr, &[&line, request]);
+            assert!(!reply.contains("hello") && !reply.starts_with("HTTP/1.1 200"), "{reply}");
+        }
+        drop(server);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&tls_dir);
+    }
+
+    /// Build 84: a Companion that runs without the cable part has no secret, so no line opens anything.
+    #[test]
+    fn b84_without_the_cable_part_no_line_counts() {
+        let root = std::env::temp_dir().join(format!("nx-b84-{}", generate_hex_id().unwrap()));
+        fs::create_dir_all(&root).unwrap();
+        let (addr, stop, _) = b75_serve(&root, "");
+        assert!(b75_ask(addr, "OPTIONS / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 200"));
+        let line = String::from_utf8(CableSecret::new().unwrap().line().to_vec()).unwrap();
+        assert_eq!(b75_ask(addr, &format!("{line}OPTIONS / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")), "");
+        stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(addr);
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// Build 83 (section 2): end-to-end HTTP test for PC-side copy: advertised feature word, accents,

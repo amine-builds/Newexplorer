@@ -32,6 +32,7 @@ mod pc_files;
 mod phone_tunnel;
 mod protocol;
 mod report;
+mod road;
 mod save_job;
 mod self_update;
 mod server;
@@ -393,6 +394,18 @@ fn main() {
             None
         }
     };
+    // The USB bridge and dashboard run unless explicitly disabled (`--no-usb` or pure headless `--ready-file` without loopback USB).
+    let start_usb = !no_usb && (gui_tray_mode || loopback_host.is_some() || ui_port.is_some());
+    // Build 84: only the cable part gets this secret. Without it no connection counts as the cable.
+    let cable = match start_usb.then(road::CableSecret::new) {
+        Some(Ok(secret)) => Some(secret),
+        Some(Err(e)) => {
+            eprintln!("warning: could not start the USB part: {e}");
+            nxlog::log(&format!("no random secret for the cable: {:?}", e.kind()));
+            None
+        }
+        None => None,
+    };
     let dav_cfg = ServerConfig {
         phone_transfers: phone_transfers.clone(),
         root: shared_root.clone(),
@@ -411,6 +424,8 @@ fn main() {
             .then(|| Arc::new(server::PreviewCache::new(server::PREVIEW_CACHE_BYTES, thumbs::preview_jpeg))),
         shared_password: shared_password.clone(),
         gate: server::Gate::Open,
+        cable: cable.clone(),
+        road: Default::default(),
     };
 
     let dav_port = port.unwrap_or(app_cfg.lan_port);
@@ -470,9 +485,8 @@ fn main() {
         self_update::cleanup_after_update(target);
     }
 
-    // Start the Bidirectional USB Bridge & Dashboard unless explicitly disabled (`--no-usb` or pure headless `--ready-file` without loopback USB).
-    let start_usb = !no_usb && (gui_tray_mode || loopback_host.is_some() || ui_port.is_some());
-    let usb_bridge = if start_usb {
+    // Start the Bidirectional USB Bridge & Dashboard.
+    let usb_bridge = if let Some(cable) = cable {
         let transport = match loopback_host {
             Some(host) => UsbTransport::Loopback {
                 host,
@@ -497,6 +511,7 @@ fn main() {
             lan_enabled: lan_enabled.clone(),
             shared_password: shared_password.clone(),
             phone_tunnels: phone_tunnels.clone(),
+            cable,
         };
         match UsbBridge::start(&ui_bind, bridge_cfg) {
             Ok(b) => Some(b),

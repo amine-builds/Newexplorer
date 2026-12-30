@@ -1,8 +1,8 @@
 //! Companion self-update pushed by NewExplorer on iPhone (`POST /_nx/v1/companion/update`).
 //!
 //! The iPhone app carries the Windows Companion built in the same CI run. It may only push it over
-//! the USB cable: those requests reach the Fast Companion server from loopback through the reverse
-//! USB tunnel, while Wi-Fi requests arrive from the network and are refused. Before anything is
+//! the USB cable: those requests reach the Fast Companion server through the Companion's own cable part
+//! (`Road::Cable`), and requests on every other way are refused. Before anything is
 //! replaced the upload must be newer or another named build of this version, match its SHA-256, be a 64-bit Windows
 //! executable and carry the `NewExplorerCompanion/<version>` marker of the version it claims.
 //! The running `.exe` is renamed to `.exe.old` (Windows allows renaming a running program), the new
