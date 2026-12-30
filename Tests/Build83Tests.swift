@@ -334,7 +334,7 @@ private final class RestartingCompanion: @unchecked Sendable {
         if method == "MOVE" {
             let dest = headers["destination"].flatMap(URL.init(string:))?.path ?? ""
             let ok: Bool = lock.withLock {
-                guard let data = staged.removeValue(forKey: path), !dest.isEmpty else { return false }
+                guard let data = staged.removeValue(forKey: path) ?? published.removeValue(forKey: path), !dest.isEmpty else { return false }
                 published[dest] = data
                 return true
             }
@@ -832,6 +832,31 @@ final class Build83Tests: MadeUpCableTestCase {
         server.restart(newStamp: "STAMP-HIDDEN-CLEAN")
         try await session.remove(atPath: "/.NX-hidden-part")
         XCTAssertEqual(session.activeRootStamp, "STAMP-HIDDEN-CLEAN")
+    }
+
+    /// Build 84: a rename that was meant for the last run of the PC isn't sent again for the new one. After a look at the folder it goes on.
+    func testARenameIsNeverSentAgainForANewRun() async throws {
+        let server = try RestartingCompanion()
+        let port = try server.start()
+        defer { server.stop() }
+        let session = try await WebDAVSession.connect(url: "http://127.0.0.1:\(port)", link: .usb, auth: .none)
+        defer { session.disconnect() }
+        server.restart(newStamp: "STAMP-2")
+        do {
+            try await session.moveOnPC(from: "/existing.bin", to: "/moved.bin", expectedRevision: nil)
+            XCTFail("the PC was restarted")
+        } catch { XCTAssertEqual(error.localizedDescription, WebDAVSession.restartStoppedCopyMessage) }
+        let mark = session.activeRootStamp
+        server.restart(newStamp: "STAMP-3")
+        do {
+            try await session.moveByHand(from: "/existing.bin", to: "/moved.bin", mark: mark)
+            XCTFail("the PC was restarted")
+        } catch { XCTAssertEqual(error.localizedDescription, ReplaceWords.renameRestarted) }
+        XCTAssertEqual(server.publishedPaths, ["/existing.bin"])
+        server.restart(newStamp: "STAMP-4")
+        let row = Entry(id: "existing.bin", name: "existing.bin", isFolder: false, bytes: 8, date: nil)
+        _ = try await FileActions.perform(.rename(row, "moved.bin"), at: .webdav(session, "/"))
+        XCTAssertEqual(server.publishedPaths, ["/moved.bin"])
     }
 
     /// Build 83 (second review): a yes to Delete counts for the run of NewExplorer Companion the question was asked in.

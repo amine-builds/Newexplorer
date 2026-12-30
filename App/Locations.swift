@@ -20,6 +20,21 @@ func safeName(_ name: String) throws -> String {
     return name
 }
 
+/// Build 84: names that begin with “.NX-” belong to the app. Its own hidden names go through neither of these two.
+enum HiddenNames {
+    static let start = ".NX-"
+
+    /// For a name that somebody has typed, and for the name of a thing that is copied to a server: refused in any spelling of the
+    /// letters, because many servers take `.nx-notes.txt` and `.NX-notes.txt` for the same file.
+    static func refuse(_ name: String) throws {
+        if name.lowercased().hasPrefix(start.lowercased()) { throw ExplorerError(ReplaceWords.hiddenName) }
+    }
+
+    /// What stays out of every copy of a folder. The check before a move asks the same question, so a move never deletes what its copy
+    /// has left out. Only this exact spelling: a `.nx-notes.txt` is somebody's own file, and it arrives.
+    static func isLeftOut(_ name: String) -> Bool { name.hasPrefix(start) }
+}
+
 // Files shows On My iPhone and iCloud Drive as single locations, but returns only
 // their top-level folder; the folder name tells which location a pick was.
 enum Place: String, CaseIterable {

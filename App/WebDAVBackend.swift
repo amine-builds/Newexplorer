@@ -656,7 +656,7 @@ final class WebDAVXMLParser: NSObject, XMLParserDelegate {
             if normHref == fullReq || normHref == normReq { continue }
             // Extract immediate child name.
             let name = (normHref as NSString).lastPathComponent
-            guard !name.isEmpty, name != ".", name != "..", !name.hasPrefix(".NX-"),
+            guard !name.isEmpty, name != ".", name != "..", !HiddenNames.isLeftOut(name),
                   (try? safeName(name)) != nil else { continue }
             guard seen.insert(name).inserted else { continue }
             entries.append(Entry(
@@ -1705,19 +1705,19 @@ final class WebDAVSession: @unchecked Sendable {
     /// Build 83 (review repair 4): when the PC refuses the mark (`root-changed`) in the middle of a copy or
     /// delete, asks once who it is (`refreshRootStamp(after:)`). Same PC + same shared folder means Companion
     /// was closed or restarted; everything else keeps the shared-folder wording. The operation still stops.
-    func rootChangedError(after staleStamp: String?, forDelete: Bool = false, status: Int = 409) async -> Error {
+    func rootChangedError(after staleStamp: String?, restarted: String = restartStoppedCopyMessage, status: Int = 409) async -> Error {
         if let staleStamp, !staleStamp.isEmpty, await refreshRootStamp(after: staleStamp) != nil {
-            return ExplorerError(forDelete ? Self.restartStoppedDeleteMessage : Self.restartStoppedCopyMessage, status: status)
+            return ExplorerError(restarted, status: status)
         }
         return ExplorerError(Self.sharedFolderChangedMessage, status: status)
     }
 
     private func checkHTTPForCopy(_ response: HTTPURLResponse, data: Data? = nil,
                                   allowed: ClosedRange<Int> = 200...299,
-                                  copyStamp: String?, forDelete: Bool = false) async throws {
+                                  copyStamp: String?, restarted: String = restartStoppedCopyMessage) async throws {
         guard !allowed.contains(response.statusCode) else { return }
         if Self.refusal(of: response) == "root-changed" {
-            throw await rootChangedError(after: copyStamp, forDelete: forDelete, status: response.statusCode)
+            throw await rootChangedError(after: copyStamp, restarted: restarted, status: response.statusCode)
         }
         throw Self.httpError(for: response, data: data)
     }
@@ -1979,7 +1979,7 @@ final class WebDAVSession: @unchecked Sendable {
             try Self.checkHTTP(http, data: data)
             let decoded = try JSONDecoder().decode(CompanionListJSON.self, from: data)
             return decoded.entries.compactMap { row in
-                guard (try? safeName(row.name)) != nil, !row.name.hasPrefix(".NX-") else { return nil }
+                guard (try? safeName(row.name)) != nil, !HiddenNames.isLeftOut(row.name) else { return nil }
                 return Entry(
                     id: row.name,
                     name: row.name,
@@ -2614,6 +2614,7 @@ final class WebDAVSession: @unchecked Sendable {
         } else {
             try await checkHTTPForCopy(http, data: data, copyStamp: rootStamp ?? activeRootStamp)
         }
+        guard Self.answer(http.statusCode, yes: [200, 201, 204]) == .done else { throw TransferUncertain() }
     }
 
     // MARK: Build 84: one name, one request
@@ -2663,13 +2664,15 @@ final class WebDAVSession: @unchecked Sendable {
     /// Build 83 (second review): moves a file onto another one on the same PC. The PC compares the file there with the
     /// one the person was asked about and replaces it in the same step, so a newer one is never lost. `sourceRevision` does the
     /// same for the file that is moved (third review).
-    func moveReplacing(from source: String, to destination: String, expectedRevision: String, sourceRevision: String?) async throws {
+    ///
+    /// Build 84: without `expectedRevision` the name has to be free. In both cases it is sent once, also when the PC was restarted.
+    func moveOnPC(from source: String, to destination: String, expectedRevision: String?, sourceRevision: String? = nil) async throws {
         try await leaveDeadCable()
         let mark = activeRootStamp
         var req = makeRequest(url: itemURL(forPath: source), method: "MOVE", rootStamp: mark)
         req.setValue(itemURL(forPath: destination).absoluteString, forHTTPHeaderField: "Destination")
-        req.setValue("T", forHTTPHeaderField: "Overwrite")
-        req.setValue(expectedRevision, forHTTPHeaderField: "X-NX-Dest-Revision")
+        req.setValue(expectedRevision == nil ? "F" : "T", forHTTPHeaderField: "Overwrite")
+        if let expectedRevision { req.setValue(expectedRevision, forHTTPHeaderField: "X-NX-Dest-Revision") }
         if let sourceRevision { req.setValue(sourceRevision, forHTTPHeaderField: "X-NX-Revision") }
         let reply: (Data, HTTPURLResponse)
         // Without an answer nobody knows whether the PC has moved it.
@@ -2723,7 +2726,8 @@ final class WebDAVSession: @unchecked Sendable {
     /// `mark`: the run of the Companion the person's list came from. With it the DELETE is never sent again for
     /// another run; without it only this app's own hidden parts are removed.
     func remove(atPath path: String, revision: String? = nil, mark: String? = nil) async throws {
-        let allowRefresh = revision == nil && mark == nil
+        if revision == nil, let mark { return try await deleteByHand(atPath: path, mark: mark) }
+        let allowRefresh = revision == nil
         if allowRefresh { try await leaveDeadCable() }
         let url = itemURL(forPath: path)
         var req = makeRequest(url: url, method: "DELETE", rootStamp: mark)
@@ -2732,7 +2736,36 @@ final class WebDAVSession: @unchecked Sendable {
         if allowRefresh {
             try Self.checkHTTP(http, data: data)
         } else {
-            try await checkHTTPForCopy(http, data: data, copyStamp: mark ?? activeRootStamp, forDelete: mark != nil)
+            try await checkHTTPForCopy(http, data: data, copyStamp: mark ?? activeRootStamp)
+        }
+        guard Self.answer(http.statusCode, yes: [200, 204]) == .done else { throw NoClearAnswer(inPart: http.statusCode == 207) }
+    }
+
+    // MARK: Build 84: the person's own rename and deletion
+
+    /// Without overwriting anything. `mark`: the run of the PC that the look at the folder came from.
+    func moveByHand(from source: String, to destination: String, mark: String?) async throws {
+        var req = makeRequest(url: itemURL(forPath: source), method: "MOVE", rootStamp: mark)
+        req.setValue(itemURL(forPath: destination).absoluteString, forHTTPHeaderField: "Destination")
+        req.setValue("F", forHTTPHeaderField: "Overwrite")
+        try await byHand(req, yes: [200, 201, 204], mark: mark, restarted: ReplaceWords.renameRestarted)
+    }
+
+    /// `mark`: see `remove`.
+    func deleteByHand(atPath path: String, mark: String?) async throws {
+        try await byHand(makeRequest(url: itemURL(forPath: path), method: "DELETE", rootStamp: mark), yes: [200, 204], mark: mark,
+                         restarted: Self.restartStoppedDeleteMessage)
+    }
+
+    /// Sent once. Throws the server's own no, or the error of a connection that broke, or `NoClearAnswer`. After the last two only a
+    /// look at the folder says what has happened.
+    private func byHand(_ request: URLRequest, yes: Set<Int>, mark: String?, restarted: String) async throws {
+        let (data, http) = try await sendData(request, refreshRoot: false)
+        switch Self.answer(http.statusCode, yes: yes) {
+        case .done: return
+        case .refused: try await checkHTTPForCopy(http, data: data, copyStamp: mark, restarted: restarted)
+        case let .noAnswer(inPart):
+            throw NoClearAnswer(inPart: inPart, words: (200...299).contains(http.statusCode) ? nil : Self.httpError(for: http, data: data).localizedDescription)
         }
     }
 
@@ -3545,33 +3578,27 @@ final class WebDAVSession: @unchecked Sendable {
                                          trace: (@Sendable (String) -> Void)?) async throws {
         let started = ProcessInfo.processInfo.systemUptime
         let norm = Self.normalizePath(remotePath)
-        let leaf = (norm as NSString).lastPathComponent
         let parent = (norm as NSString).deletingLastPathComponent
-        let useStaged = !leaf.hasPrefix(".NX-")
-        let stagePath = useStaged ? child(parent.isEmpty ? "/" : parent, ".NX-put-" + UUID().uuidString) : norm
+        let stagePath = child(parent.isEmpty ? "/" : parent, ".NX-put-" + UUID().uuidString)
         let putURL = itemURL(forPath: stagePath)
 
         var req = makeRequest(url: putURL, method: "PUT", timeout: 300)
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         req.setValue(String(fileSize), forHTTPHeaderField: "Content-Length")
-        if !useStaged {
-            req.setValue(replacing ? "T" : "F", forHTTPHeaderField: "Overwrite")
-        }
 
         let counter = ByteCounter()
         let putReq = req
         do {
             let runPut: (URLRequest) async throws -> (Data, HTTPURLResponse) = { request in
-                let step = {
+                try await self.againOnNewRoute(meter: meter) {
                     try await self.uploadFileStream(request, fromFile: localURL, meter: meter) { sent in
                         meter?.add(counter.delta(to: sent))
                     }
                 }
-                return try await (useStaged ? self.againOnNewRoute(meter: meter, step) : step())
             }
             // Build 75 review (FIX-07): the PUT to the hidden staging name is safe to send again on Wi-Fi when
-            // the cable came out (the counter keeps the bar from counting it twice). A PUT straight to the
-            // final name is not, and the MOVE below never is: a lost MOVE answer stays "not sure".
+            // the cable came out (the counter keeps the bar from counting it twice). The MOVE below never is:
+            // a lost MOVE answer stays "not sure".
             var (data, http) = try await runPut(putReq)
             var copyStamp = putReq.value(forHTTPHeaderField: "X-NX-Root")
             if expectedRevision == nil,
@@ -3585,10 +3612,10 @@ final class WebDAVSession: @unchecked Sendable {
             }
             try await checkHTTPForCopy(http, data: data, copyStamp: copyStamp)
             try meter?.check()
-            if useStaged && expectedRevision == nil && !reportsUnknownMove {
+            if expectedRevision == nil && !reportsUnknownMove {
                 // Third-party servers and editor saves keep the original final MOVE.
                 try await rename(at: stagePath, to: norm, overwrite: replacing, refreshRoot: false, rootStamp: copyStamp)
-            } else if useStaged {
+            } else {
                 var move = makeRequest(url: itemURL(forPath: stagePath), method: "MOVE", rootStamp: copyStamp)
                 move.setValue(itemURL(forPath: norm).absoluteString, forHTTPHeaderField: "Destination")
                 move.setValue(replacing ? "T" : "F", forHTTPHeaderField: "Overwrite")
@@ -3605,9 +3632,7 @@ final class WebDAVSession: @unchecked Sendable {
             let elapsed = max(ProcessInfo.processInfo.systemUptime - started, 0.0001)
             trace?(String(format: "engine=webdav-standard (1 stream), bytes=%lld, total=%.3fs", fileSize, elapsed))
         } catch {
-            if useStaged {
-                await Self.cleanUp { [self] in try? await self.remove(atPath: stagePath) }
-            }
+            await Self.cleanUp { [self] in try? await self.remove(atPath: stagePath) }
             if let challenge = delegate.consumeCertificateChallenge() { throw challenge }
             // A refusal or an unknown result is reported as such, even if Cancel was pressed meanwhile.
             if error is TransferUncertain || error is ReplaceRefused { throw Self.named(error, remotePath) }

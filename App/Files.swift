@@ -142,7 +142,7 @@ enum Files {
             let stubItems = items.filter { Directory.cloudStubName($0.lastPathComponent) != nil }
             for item in realItems + stubItems {
                 let name = item.lastPathComponent
-                if name.hasPrefix(".NX-") { continue }
+                if HiddenNames.isLeftOut(name) { continue }
                 let logical = Directory.cloudStubName(name) ?? name
                 guard seen.insert(logical.lowercased()).inserted else { continue }
                 try copyTreeNode(item, to: target.appendingPathComponent(try safeName(logical)), clone: clone, meter: meter, isRoot: false)
@@ -187,7 +187,7 @@ enum Files {
                 var seen = Set<String>()
                 for child in try fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) {
                     let n = child.lastPathComponent
-                    guard !n.hasPrefix(".NX-"), Directory.cloudStubName(n) == nil, seen.insert(n.lowercased()).inserted else {
+                    guard !HiddenNames.isLeftOut(n), Directory.cloudStubName(n) == nil, seen.insert(n.lowercased()).inserted else {
                         throw ExplorerError("This folder has hidden transfer items, cloud placeholders or conflicting names. The original was kept.")
                     }
                     try visit(child, key + "/" + n, depth + 1)
@@ -491,7 +491,7 @@ enum Files {
                 for case let child as URL in walker {
                     try check()
                     let raw = child.lastPathComponent
-                    if raw.hasPrefix(".NX-") { continue }
+                    if HiddenNames.isLeftOut(raw) { continue }
                     let target: URL
                     if let realName = Directory.cloudStubName(raw) {
                         target = child.deletingLastPathComponent().appendingPathComponent(realName)
@@ -676,7 +676,7 @@ struct ScanReport {
                     for (url, found) in contents {
                         try control.check()
                         let rawName = url.lastPathComponent
-                        if rawName.hasPrefix(".NX-") || Files.samePath(url, Incoming.inbox) { continue }
+                        if HiddenNames.isLeftOut(rawName) || Files.samePath(url, Incoming.inbox) { continue }
                         if Directory.cloudStubName(rawName) != nil {
                             report.notDownloaded += 1
                             continue

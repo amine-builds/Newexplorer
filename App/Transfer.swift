@@ -640,6 +640,7 @@ enum Transfer {
             targetRawName = rawName
         }
         let wanted = try windowsName(targetRawName)
+        try HiddenNames.refuse(wanted)
         // The item's path when it is on this same computer and shared folder, even through the other pane's connection.
         var item: String?
         if case let .share(source, sourcePath) = origin, await Share.samePlace(source, server) {
@@ -719,6 +720,7 @@ enum Transfer {
 
     private static func toSFTP(_ entry: Entry, from origin: Location, session: SFTPSession, path: String, move: Bool, hooks: TransferHooks) async throws -> Bool {
         let wanted = try safeName(try await finalName(entry, from: origin))
+        try HiddenNames.refuse(wanted)
         var sameServerItem: String?
         if case let .sftp(sourceSession, sourcePath) = origin,
            (sourceSession === session || (sourceSession.host.caseInsensitiveCompare(session.host) == .orderedSame
@@ -833,6 +835,7 @@ enum Transfer {
                                      hooks: TransferHooks, existingRows: [ListedName],
                                      mark: WriteMark) async throws -> (done: Bool, written: ListedName?) {
         let wanted = try safeName(try await finalName(entry, from: origin))
+        try HiddenNames.refuse(wanted)
         var sameServerItem: String?
         if case let .webdav(sourceSession, sourcePath) = origin, sourceSession.sameServer(as: session) {
             let here = session.child(sourcePath, try safeName(entry.name))
@@ -939,16 +942,14 @@ enum Transfer {
         }
         if move, let sameServerItem {
             try hooks.meter.check()
+            mark.mark()
             if let approvedRevision {
-                mark.mark()
-                try await session.moveReplacing(from: sameServerItem, to: finalPath, expectedRevision: approvedRevision,
-                                                sourceRevision: revision)
-            } else if replacing {
-                mark.mark()
-                try await OperationRecovery.shared.move(sameServerItem, to: name, replacing: asked, in: folder, tell: tell)
+                try await session.moveOnPC(from: sameServerItem, to: finalPath, expectedRevision: approvedRevision, sourceRevision: revision)
+            } else if !replacing, session.capabilities.isCompanion {
+                try await session.moveOnPC(from: sameServerItem, to: finalPath, expectedRevision: nil)
             } else {
-                mark.mark()
-                try await session.rename(at: sameServerItem, to: finalPath, overwrite: false)
+                // Also into a free name: another server has to give a clear yes, or the app looks what has become of it.
+                try await OperationRecovery.shared.move(sameServerItem, to: name, replacing: asked, in: folder, tell: tell)
             }
             hooks.meter.add(entry.bytes ?? 0, transferred: false)
             return (true, ListedName(name: name, isFolder: entry.isFolder))
@@ -1317,7 +1318,7 @@ enum Transfer {
             let stubChildren = children.filter { Directory.cloudStubName($0.lastPathComponent) != nil }
             for child in realChildren + stubChildren {
                 let childRaw = child.lastPathComponent
-                if childRaw.hasPrefix(".NX-") { continue }
+                if HiddenNames.isLeftOut(childRaw) { continue }
                 let logicalName = Directory.cloudStubName(childRaw) ?? childRaw
                 guard seen.insert(logicalName).inserted else { continue }
                 try await uploadSFTP(child, session: session, path: session.child(path, try safeName(logicalName)),
@@ -1456,7 +1457,7 @@ enum Transfer {
             let stubChildren = children.filter { Directory.cloudStubName($0.lastPathComponent) != nil }
             for child in realChildren + stubChildren {
                 let childRaw = child.lastPathComponent
-                if childRaw.hasPrefix(".NX-") { continue }
+                if HiddenNames.isLeftOut(childRaw) { continue }
                 let logicalName = Directory.cloudStubName(childRaw) ?? childRaw
                 guard seen.insert(logicalName).inserted else { continue }
                 try await uploadWebDAV(child, session: session, path: session.child(path, try safeName(logicalName)),
@@ -1662,7 +1663,7 @@ enum Transfer {
             let stubChildren = children.filter { Directory.cloudStubName($0.lastPathComponent) != nil }
             for child in realChildren + stubChildren {
                 let childRaw = child.lastPathComponent
-                if childRaw.hasPrefix(".NX-") { continue }
+                if HiddenNames.isLeftOut(childRaw) { continue }
                 let logicalName = Directory.cloudStubName(childRaw) ?? childRaw
                 guard seen.insert(logicalName.lowercased()).inserted else { continue }
                 try await upload(child, server: server, path: server.child(path, try windowsName(logicalName)), meter: meter, isRoot: false, backend: activeBackend)

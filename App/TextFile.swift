@@ -296,6 +296,7 @@ enum PlainTextFile {
         } else {
             final = trimmed + ".txt"
         }
+        try HiddenNames.refuse(final)
         return try safeName(final)
     }
 

@@ -178,6 +178,7 @@ enum SFTPFiles {
         defer { try? Files.fm.removeItem(at: staging) }
         // Coordinate local/iCloud reads so undownloaded ubiquitous items download cleanly before streaming.
         let localCopy = staging.appendingPathComponent(try safeName(url.lastPathComponent))
+        try HiddenNames.refuse(url.lastPathComponent)
         try await Task.detached {
             try withExtendedLifetime(grant) {
                 try? Files.fm.startDownloadingUbiquitousItem(at: url)

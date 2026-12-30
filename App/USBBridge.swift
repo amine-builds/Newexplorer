@@ -1862,7 +1862,7 @@ private final class USBHTTPServer: @unchecked Sendable {
             switch target {
             case let .placeVirtualRoot(place):
                 let entries = try usbRunThrowingAsyncBlocking { try await Places.shared.entries(for: place) }
-                rows = entries.filter { !$0.name.hasPrefix(".NX-") }.compactMap { e in
+                rows = entries.filter { !HiddenNames.isLeftOut($0.name) }.compactMap { e in
                     var d: [String: Any] = [
                         "name": e.name,
                         "path": "/" + e.name,
@@ -1880,7 +1880,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                 defer { withExtendedLifetime(keep) {} }
                 scope = try stamp(url, folder: true)
                 let items = try Files.read(url) { try Directory.localEntries($0) }
-                rows = items.filter { !$0.name.hasPrefix(".NX-") }.map { e in
+                rows = items.filter { !HiddenNames.isLeftOut($0.name) }.map { e in
                     let itemPath = norm == "/" ? "/" + e.name : norm + "/" + e.name
                     var d: [String: Any] = [
                         "name": e.name,
@@ -1915,7 +1915,7 @@ private final class USBHTTPServer: @unchecked Sendable {
             switch target {
             case let .placeVirtualRoot(place):
                 let entries = try usbRunThrowingAsyncBlocking { try await Places.shared.entries(for: place) }
-                for e in entries where !e.name.hasPrefix(".NX-") {
+                for e in entries where !HiddenNames.isLeftOut(e.name) {
                     if e.name.localizedCaseInsensitiveContains(query) {
                         var d: [String: Any] = [
                             "name": e.name,
@@ -1944,7 +1944,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                 let current = queue.removeFirst()
                 visited += 1
                 guard let items = try? Files.read(current.url, { try Directory.localEntries($0) }) else { continue }
-                for item in items where !item.name.hasPrefix(".NX-") {
+                for item in items where !HiddenNames.isLeftOut(item.name) {
                     let childPath = current.rel == "/" ? "/" + item.name : current.rel + "/" + item.name
                     if item.name.localizedCaseInsensitiveContains(query) {
                         var d: [String: Any] = [
@@ -2580,7 +2580,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                     xml += Self.davResponseXML(href: links + "/dav/\(rootID)/", displayName: place.title, isDir: true, size: 0, date: Date())
                     if depth != "0" {
                         let entries = try usbRunThrowingAsyncBlocking { try await Places.shared.entries(for: place) }
-                        for e in entries where !e.name.hasPrefix(".NX-") {
+                        for e in entries where !HiddenNames.isLeftOut(e.name) {
                             let h = links + "/dav/\(rootID)/" + Self.percentEncodePath(e.name) + (e.isFolder ? "/" : "")
                             xml += Self.davResponseXML(href: h, displayName: e.name, isDir: e.isFolder, size: e.bytes ?? 0, date: e.date ?? Date())
                         }
@@ -2603,7 +2603,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                     )
                     if depth != "0" && isDir.boolValue {
                         let children = try Files.read(url) { try Directory.localEntries($0) }
-                        for c in children where !c.name.hasPrefix(".NX-") {
+                        for c in children where !HiddenNames.isLeftOut(c.name) {
                             let childLogical = norm == "/" ? "/" + c.name : norm + "/" + c.name
                             let h = links + "/dav/\(rootID)" + Self.percentEncodePath(childLogical) + (c.isFolder ? "/" : "")
                             xml += Self.davResponseXML(href: h, displayName: c.name, isDir: c.isFolder, size: c.bytes ?? 0, date: c.date ?? Date())

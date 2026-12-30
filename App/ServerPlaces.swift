@@ -126,6 +126,15 @@ extension WebDAVOperationDirectory: ServerFolder {
     }
 }
 
+/// No clear yes to the person's own rename or deletion on a WebDAV server: "will be done later" (202), "done in part" (207), every
+/// other 2xx and every 5xx.
+struct NoClearAnswer: LocalizedError {
+    let inPart: Bool
+    /// The server's own, when it has named a failure.
+    var words: String?
+    var errorDescription: String? { words ?? TransferUncertain().text }
+}
+
 /// The run of the PC in which the work has begun. After a restart of the PC no step is sent for the new run by itself: the PC refuses
 /// it, then the app looks first, and only what the look shows is worked on with the new run.
 final class CompanionRun: @unchecked Sendable {

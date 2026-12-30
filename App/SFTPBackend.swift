@@ -611,7 +611,7 @@ final class SFTPSession: @unchecked Sendable {
                 try? await createDirectory(atPath: target)
             }
             let children = try Files.fm.contentsOfDirectory(at: localURL, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey])
-            for childURL in children where !childURL.lastPathComponent.hasPrefix(".NX-") {
+            for childURL in children where !HiddenNames.isLeftOut(childURL.lastPathComponent) {
                 let cInfo = try? childURL.resourceValues(forKeys: [.isSymbolicLinkKey])
                 if cInfo?.isSymbolicLink == true { continue }
                 try await upload(childURL, toDirectory: target, as: childURL.lastPathComponent, replacing: replacing, meter: meter)

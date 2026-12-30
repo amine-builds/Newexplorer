@@ -153,8 +153,17 @@ enum FileActions {
     }
 
     // Returns a note when part of the action was skipped. `mark`: see `DeleteConfirmation.mark`.
+    // `isTyped`: false for a name that nobody has typed: the app's own hidden one, or the one an item had before.
     @discardableResult
-    static func perform(_ action: FileAction, at location: Location, pending: PendingLocalAction? = nil, mark: String? = nil) async throws -> String? {
+    static func perform(_ action: FileAction, at location: Location, pending: PendingLocalAction? = nil, mark: String? = nil,
+                        isTyped: Bool = true) async throws -> String? {
+        if isTyped, pending?.undoRename != true {
+            switch action {
+            case let .createFolder(name), let .createFile(name): try HiddenNames.refuse(name)
+            case let .rename(entry, name): if name != entry.name { try HiddenNames.refuse(name) }
+            case .delete: break
+            }
+        }
         switch location {
         case .selectedFiles: throw ExplorerError("Open the containing folder in this pane to change its contents.")
         case let .place(place):
@@ -174,7 +183,7 @@ enum FileActions {
                 guard skipped > 0 else { return nil }
                 return "Deleted \(top.count). Skipped \(skipped) app \(skipped == 1 ? "folder" : "folders"); long-press one to remove it from the list."
             }
-            return try await perform(action, at: .folder(root, root.url), pending: pending)
+            return try await perform(action, at: .folder(root, root.url), pending: pending, isTyped: isTyped)
         case let .folder(grant, folder):
             try await Task.detached {
                 try withExtendedLifetime(grant) {
@@ -285,13 +294,13 @@ enum FileActions {
                 if !caseOnly && siblings.contains(where: { $0 == cleanNew }) {
                     throw ExplorerError("That name already exists.")
                 }
-                try await session.rename(at: session.child(path, cleanOld), to: session.child(path, cleanNew), overwrite: false)
+                try await rename(cleanOld, to: cleanNew, in: WebDAVOperationDirectory(session: session, path: path))
             case let .delete(entries):
                 // Taken before the list: when the PC restarts in between, it refuses this mark and nothing is deleted.
                 let mark = mark ?? session.activeRootStamp
                 try checkRemoteDelete(entries, against: await session.entries(path))
                 for entry in entries {
-                    try await session.remove(atPath: session.child(path, try safeName(entry.name)), mark: mark)
+                    try await delete(try safeName(entry.name), in: WebDAVOperationDirectory(session: session, path: path), mark: mark)
                 }
             }
             return nil
@@ -325,6 +334,43 @@ enum FileActions {
         default:
             throw ExplorerError("Open a folder on this iPhone to create a text file.")
         }
+    }
+
+    // MARK: Build 84: which answers of a WebDAV server are a yes
+
+    /// Right after the list of the folder has shown that the new name is free. Without a clear yes the folder is read again, and
+    /// nothing is sent a second time.
+    private static func rename(_ old: String, to new: String, in folder: WebDAVOperationDirectory) async throws {
+        let session = folder.session
+        do {
+            return try await session.moveByHand(from: session.child(folder.path, old), to: session.child(folder.path, new), mark: session.activeRootStamp)
+        } catch where error is NoClearAnswer || error is URLError {
+            guard let names = try? await names(in: folder, [old, new]) else { throw ExplorerError(ReplaceWords.renameNotSure(old)) }
+            switch (names.contains(old), names.contains(new)) {
+            case (false, true): return
+            case (true, false): throw ExplorerError((error as? NoClearAnswer)?.words ?? ReplaceWords.renameNotDone(old))
+            case (true, true): throw ExplorerError(ReplaceWords.renameInPart(old, new))
+            case (false, false): throw ExplorerError(ReplaceWords.renameShowsNeither(old, new))
+            }
+        }
+    }
+
+    /// `mark`: see `DeleteConfirmation.mark`.
+    private static func delete(_ name: String, in folder: WebDAVOperationDirectory, mark: String?) async throws {
+        let session = folder.session
+        do {
+            return try await session.deleteByHand(atPath: session.child(folder.path, name), mark: mark)
+        } catch where error is NoClearAnswer || error is URLError {
+            guard let names = try? await names(in: folder, [name]) else { throw ExplorerError(ReplaceWords.deleteStopped(name, .noAnswer)) }
+            guard names.contains(name) else { return }
+            let unclear = error as? NoClearAnswer
+            throw ExplorerError(unclear?.words ?? ReplaceWords.stillThere(name, inPart: unclear?.inPart == true))
+        }
+    }
+
+    /// The list of the folder. Hidden names aren't in it, so each of those is looked at by itself.
+    private static func names(in folder: WebDAVOperationDirectory, _ wanted: [String]) async throws -> Set<String> {
+        Set(try await folder.items(naming: Set(wanted.filter(HiddenNames.isLeftOut))).map(\.name))
     }
 
     static func renameLocal(from old: URL, to new: URL, recovery: OperationRecovery = .shared) throws {

@@ -113,6 +113,8 @@ struct BatchRenamePlan {
                 conflict = "Name cannot be empty."
             } else if (try? safeName(target)) == nil {
                 conflict = "Invalid filename characters."
+            } else if target != entry.name, (try? HiddenNames.refuse(target)) == nil {
+                conflict = ReplaceWords.hiddenName
             } else if windowsSafe && (try? Transfer.windowsName(target)) == nil {
                 conflict = "Windows does not allow this name."
             } else if (counts[target.lowercased()] ?? 0) > 1 {
@@ -135,6 +137,7 @@ enum BatchRenameExecutor {
                         recovery: OperationRecovery = .shared) async throws -> Int {
         let changes = pairs.filter { $0.entry.name != $0.target }
         guard !changes.isEmpty else { return 0 }
+        for item in changes { try HiddenNames.refuse(item.target) }
 
         let folder = await OperationRecovery.directory(for: location)
         var record: OperationRecord?
@@ -159,7 +162,7 @@ enum BatchRenameExecutor {
             for (index, item) in changes.enumerated() {
                 let tempName = record?.steps[index].hidden ?? ".NX-rename-\(UUID().uuidString)"
                 try recovery.pass("rename.before-hide.\(index)")
-                try await FileActions.perform(.rename(item.entry, tempName), at: location)
+                try await FileActions.perform(.rename(item.entry, tempName), at: location, isTyped: false)
                 staged.append((original: item.entry, tempName: tempName, target: item.target))
                 try recovery.pass("rename.after-hide.\(index)")
             }
@@ -187,14 +190,14 @@ enum BatchRenameExecutor {
             for item in staged.prefix(published).reversed() {
                 let final = Entry(id: item.target, name: item.target, isFolder: item.original.isFolder,
                                   bytes: item.original.bytes, date: item.original.date, placeRole: item.original.placeRole)
-                do { try await FileActions.perform(.rename(final, item.tempName), at: location) }
+                do { try await FileActions.perform(.rename(final, item.tempName), at: location, isTyped: false) }
                 catch { incomplete = true }
             }
             for item in staged.reversed() {
                 let tempEntry = Entry(id: item.tempName, name: item.tempName, isFolder: item.original.isFolder,
                                       bytes: item.original.bytes, date: item.original.date,
                                       placeRole: item.original.placeRole)
-                do { try await FileActions.perform(.rename(tempEntry, item.original.name), at: location) }
+                do { try await FileActions.perform(.rename(tempEntry, item.original.name), at: location, isTyped: false) }
                 catch { incomplete = true }
             }
             if let record, let folder {

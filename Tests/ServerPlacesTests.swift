@@ -426,63 +426,6 @@ final class ServerPlacesTests: XCTestCase {
         XCTAssertFalse(SFTPSession.look(of: SFTPFileAttributes()).isTold, "without a size and a date nobody can say that it is unchanged")
     }
 
-    /// An SMB server on a disk with FAT: each rename and each while gives a file another number.
-    private final class FATDisk: SMBBackend, @unchecked Sendable {
-        private let lock = NSLock()
-        private var files: [String: (data: Data, date: Double)]
-        private var number = UInt64(Int64.max) + 7
-        var deletions: [UInt64?] = []
-        init(_ files: [String: (data: Data, date: Double)]) { self.files = files }
-        var contents: [String: Data] { lock.withLock { files.mapValues(\.data) } }
-
-        var activeEngine: SMBEngine { .rust }
-        var deletesOnlyFiles: Bool { true }
-        func connect(share: String) async throws {}
-        func disconnect() async throws {}
-        func listShares() async throws -> [String] { [] }
-        func contentsOfDirectory(atPath path: String) async throws -> [SMBRemoteEntry] {
-            lock.withLock { files.map { SMBRemoteEntry(name: String($0.key.dropFirst()), isDirectory: false, size: Int64($0.value.data.count), modified: Date(timeIntervalSince1970: $0.value.date)) } }
-        }
-        func fileSize(atPath path: String) async throws -> Int64? { lock.withLock { files[path].map { Int64($0.data.count) } } }
-        func createDirectory(atPath path: String) async throws { XCTFail(path) }
-        func moveItem(atPath source: String, toPath destination: String) async throws { XCTFail("Only the rename that is sent once") }
-        func removeItem(atPath path: String) async throws { XCTFail("Only the deletion of one file") }
-        func downloadItem(atPath path: String, to localURL: URL, maximumReadSize: Int?, trace: (@Sendable (String) -> Void)?,
-                          progress: @Sendable @escaping (_ bytes: Int64, _ total: Int64) -> Bool) async throws {
-            let data = try XCTUnwrap(lock.withLock { files[path]?.data })
-            try data.write(to: localURL)
-            _ = progress(Int64(data.count), Int64(data.count))
-        }
-        func uploadItem(at localURL: URL, toPath path: String, trace: (@Sendable (String) -> Void)?,
-                        progress: @Sendable @escaping (_ bytes: Int64) -> Bool) async throws {
-            let data = try Data(contentsOf: localURL)
-            lock.withLock { files[path] = (data, 900) }
-            _ = progress(Int64(data.count))
-        }
-        func look(atPath path: String) async -> ServerSight {
-            lock.withLock {
-                number += 1
-                return files[path].map { .thing(ServerLook(kind: .file, size: Int64($0.data.count), date: $0.date, number: number)) } ?? .nothing
-            }
-        }
-        func renameOnce(atPath source: String, toPath destination: String) async -> ServerReply {
-            lock.withLock {
-                guard files[destination] == nil, let file = files.removeValue(forKey: source) else { return ServerReply(.refused) }
-                files[destination] = file
-                return ServerReply(.done)
-            }
-        }
-        func deleteFile(atPath path: String, exactly seen: ServerLook) async -> ServerDeletion {
-            lock.withLock {
-                deletions.append(seen.number)
-                guard let file = files[path] else { return .gone }
-                guard seen.number == number, seen.size == Int64(file.data.count), seen.date == file.date else { return .changed }
-                files[path] = nil
-                return .deleted
-            }
-        }
-    }
-
     /// The number counts only from the look right before the deletion. It can be larger than an `Int64`.
     func testReplaceAndMoveOnADiskWithoutLastingNumbers() async throws {
         let local = try Files.workspace()
@@ -525,8 +468,102 @@ final class ServerPlacesTests: XCTestCase {
     }
 }
 
+/// An SMB server on a disk with FAT, made up: each rename and each while gives a file another number. It takes `A.TXT` and `a.txt` for
+/// the same name.
+final class FATDisk: SMBBackend, @unchecked Sendable {
+    typealias File = (data: Data, date: Double)
+    private struct Thing { var name: String; var data: Data?; var date: Double }
+    private let lock = NSLock()
+    private var things: [String: Thing] = [:]
+    private var number = UInt64(Int64.max) + 7
+    private var log: [String] = []
+    var deletions: [UInt64?] = []
+    init(_ files: [String: File], folders: [String] = []) {
+        for (path, file) in files { things[path.lowercased()] = Thing(name: path, data: file.data, date: file.date) }
+        for path in folders { things[path.lowercased()] = Thing(name: path, data: nil, date: 50) }
+    }
+    var contents: [String: Data] { lock.withLock { Dictionary(uniqueKeysWithValues: things.values.compactMap { thing in thing.data.map { (thing.name, $0) } }) } }
+    /// Every request that changes something.
+    var changes: [String] { lock.withLock { log } }
+
+    var activeEngine: SMBEngine { .rust }
+    var deletesOnlyFiles: Bool { true }
+    func connect(share: String) async throws {}
+    func disconnect() async throws {}
+    func listShares() async throws -> [String] { [] }
+    func contentsOfDirectory(atPath path: String) async throws -> [SMBRemoteEntry] {
+        let inside = (path == "/" ? "" : path.lowercased()) + "/"
+        return lock.withLock {
+            things.filter { $0.key.hasPrefix(inside) && !$0.key.dropFirst(inside.count).contains("/") }.values.sorted { $0.name < $1.name }.map {
+                SMBRemoteEntry(name: ($0.name as NSString).lastPathComponent, isDirectory: $0.data == nil, size: $0.data.map { Int64($0.count) },
+                               modified: Date(timeIntervalSince1970: $0.date))
+            }
+        }
+    }
+    func fileSize(atPath path: String) async throws -> Int64? { lock.withLock { things[path.lowercased()]?.data.map { Int64($0.count) } } }
+    func createDirectory(atPath path: String) async throws {
+        try lock.withLock {
+            log.append("new folder \(path)")
+            guard things[path.lowercased()] == nil else { throw ExplorerError("taken") }
+            things[path.lowercased()] = Thing(name: path, data: nil, date: 60)
+        }
+    }
+    func moveItem(atPath source: String, toPath destination: String) async throws {
+        let reply = await renameOnce(atPath: source, toPath: destination)
+        if reply.answer != .done { throw ExplorerError("taken") }
+    }
+    func removeItem(atPath path: String) async throws { XCTFail("Only the deletion of one file") }
+    func downloadItem(atPath path: String, to localURL: URL, maximumReadSize: Int?, trace: (@Sendable (String) -> Void)?,
+                      progress: @Sendable @escaping (_ bytes: Int64, _ total: Int64) -> Bool) async throws {
+        let data = try XCTUnwrap(lock.withLock { things[path.lowercased()]?.data })
+        try data.write(to: localURL)
+        _ = progress(Int64(data.count), Int64(data.count))
+    }
+    func uploadItem(at localURL: URL, toPath path: String, trace: (@Sendable (String) -> Void)?,
+                    progress: @Sendable @escaping (_ bytes: Int64) -> Bool) async throws {
+        let data = try Data(contentsOf: localURL)
+        lock.withLock {
+            log.append("upload \(path)")
+            things[path.lowercased()] = Thing(name: path, data: data, date: 900)
+        }
+        _ = progress(Int64(data.count))
+    }
+    func look(atPath path: String) async -> ServerSight {
+        lock.withLock {
+            number += 1
+            guard let thing = things[path.lowercased()] else { return .nothing }
+            return .thing(ServerLook(kind: thing.data == nil ? .folder : .file, size: thing.data.map { Int64($0.count) }, date: thing.date, number: number))
+        }
+    }
+    func renameOnce(atPath source: String, toPath destination: String) async -> ServerReply {
+        lock.withLock {
+            log.append("rename \(source)")
+            let from = source.lowercased(), to = destination.lowercased()
+            guard things[to] == nil || from == to, var thing = things.removeValue(forKey: from) else { return ServerReply(.refused) }
+            thing.name = destination
+            things[to] = thing
+            for (key, inside) in things where key.hasPrefix(from + "/") {
+                things[key] = nil
+                let rest = String(inside.name.dropFirst(source.count))
+                things[(destination + rest).lowercased()] = Thing(name: destination + rest, data: inside.data, date: inside.date)
+            }
+            return ServerReply(.done)
+        }
+    }
+    func deleteFile(atPath path: String, exactly seen: ServerLook) async -> ServerDeletion {
+        lock.withLock {
+            log.append("delete \(path)")
+            deletions.append(seen.number)
+            guard let thing = things[path.lowercased()] else { return .gone }
+            guard let data = thing.data, seen.number == number, seen.size == Int64(data.count), seen.date == thing.date else { return .changed }
+            things[path.lowercased()] = nil
+            return .deleted
+        }
+    }
+}
+
 /// Another WebDAV server than the PC, made up. It writes down every request and can answer one with any status, or not at all.
-private final class PlainWebDAVServer: @unchecked Sendable {
+final class PlainWebDAVServer: @unchecked Sendable {
     struct Item { var data: Data?; var date = 1_700_000_000.0; var version = 1 }
     struct Request { var method: String, path: String, headers: [String: String], body: Data }
     enum Way { case status(Int, applies: Bool), hangsUp(applies: Bool), xml(String) }
@@ -653,6 +690,14 @@ private final class PlainWebDAVServer: @unchecked Sendable {
             guard items[to] == nil || request.headers["overwrite"] == "T" else { return Self.http(412) }
             items[path] = nil
             items[to] = item
+            for (key, inside) in items where key.hasPrefix(path + "/") {
+                items[key] = nil
+                items[to + key.dropFirst(path.count)] = inside
+            }
+            return Self.http(201)
+        case "MKCOL":
+            guard items[path] == nil else { return Self.http(405) }
+            items[path] = Item()
             return Self.http(201)
         case "DELETE":
             guard let item = items[path] else { return Self.http(404) }
@@ -961,6 +1006,32 @@ final class ServerPlacesSFTPTests: XCTestCase {
         let old = try XCTUnwrap(now.first { $0.hasPrefix("Photos (replaced ") })
         let first = try await text(old + "/inside/p.txt"), second = try await text("Photos/inside/p.txt")
         XCTAssertEqual([first, second], ["one", "two"])
+    }
+
+    /// Inside a folder only the app's own spelling is left out, and then the folder doesn't move at all.
+    func testAFolderWithSomebodysNxFileArrivesAndOneWithTheAppsStays() async throws {
+        for name in ["Good/.nx-notes.txt", "Bad/.NX-notes.txt"] {
+            try Files.fm.createDirectory(at: local.appendingPathComponent(name).deletingLastPathComponent(), withIntermediateDirectories: true)
+            _ = try write(name, name)
+        }
+        func move(_ name: String) async throws {
+            _ = try await Transfer.run(Entry(id: name, name: name, isFolder: true, bytes: nil, date: nil), from: .local(local), to: .sftp(session, folder),
+                                       move: true, hooks: TransferHooks())
+        }
+        do {
+            try await move("Bad")
+            XCTFail("something would be left out")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("The original was kept"), error.localizedDescription) }
+        try await move("Good")
+        let now = try await names(), read = try await text("Good/.nx-notes.txt")
+        XCTAssertEqual(now, ["Good"])
+        XCTAssertEqual(read, "Good/.nx-notes.txt")
+        XCTAssertTrue(Files.fm.fileExists(atPath: local.appendingPathComponent("Bad/.NX-notes.txt").path))
+        XCTAssertFalse(Files.fm.fileExists(atPath: local.appendingPathComponent("Good").path))
+        do {
+            try await FileActions.perform(.createFolder(".nx-Photos"), at: .sftp(session, folder))
+            XCTFail("the name belongs to the app")
+        } catch { XCTAssertEqual(error.localizedDescription, ReplaceWords.hiddenName) }
     }
 
     func testARenameDoesntOverwriteAndADeletionLeavesAFolder() async throws {
