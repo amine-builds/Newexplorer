@@ -180,7 +180,7 @@ struct DXFDrawing {
 
     static func load(_ url: URL) throws -> DXFDrawing {
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-        if size > 150_000_000 { throw ExplorerError("This DXF file is too big to show (over 150 MB).") }
+        if size > 150_000_000 { throw ExplorerError("This DXF file is too big to show (over 150 MB).", why: .tooLarge) }
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
         let tags = try DXFReader.tags(from: data)
         guard tags.contains(where: { $0.code == 0 }) else { throw ExplorerError("This file isn’t a DXF drawing.") }

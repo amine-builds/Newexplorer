@@ -592,7 +592,7 @@ final class GCodePreviewController: UIViewController, UIScrollViewDelegate {
                 self.display(loaded, plate: plate)
             case let .failure(error):
                 self.updatePlateMenu()
-                self.summaryLabel.text = error.localizedDescription
+                self.summaryLabel.text = NXProblem.text(error, doing: .gcode)
             }
         }
     }

@@ -141,13 +141,13 @@ enum PlainTextFile {
         var info = stat()
         guard fstat(fd, &info) == 0 else { throw POSIXError(.EIO) }
         guard (info.st_mode & S_IFMT) == S_IFREG else {
-            throw ExplorerError("Only regular text files can be edited.")
+            throw ExplorerError("Only regular text files can be edited.", why: .unsupported)
         }
-        guard info.st_size <= maxBytes else { throw ExplorerError("This file exceeds the 10 MB editor limit.") }
+        guard info.st_size <= maxBytes else { throw ExplorerError("This file exceeds the 10 MB editor limit.", why: .tooLarge) }
         var bytes = Data()
         while let chunk = try handle.read(upToCount: min(256 * 1024, maxBytes + 1 - bytes.count)), !chunk.isEmpty {
             bytes.append(chunk)
-            guard bytes.count <= maxBytes else { throw ExplorerError("This file exceeds the 10 MB editor limit.") }
+            guard bytes.count <= maxBytes else { throw ExplorerError("This file exceeds the 10 MB editor limit.", why: .tooLarge) }
         }
         return (bytes, TextFileVersion(info, bytes: bytes))
     }
@@ -157,14 +157,14 @@ enum PlainTextFile {
             return PlainTextDocument(text: "", encoding: .utf8, lineEnding: .lf)
         }
         if data.starts(with: Data("bplist00".utf8)) {
-            throw ExplorerError("This file contains binary data and can’t be edited as plain text.")
+            throw ExplorerError("This file contains binary data and can’t be edited as plain text.", why: .unsupported)
         }
         let raw: String
         let encoding: PlainTextEncoding
         if data.starts(with: [0xEF, 0xBB, 0xBF]) {
             let body = data.dropFirst(3)
             guard !body.contains(0), let decoded = String(data: body, encoding: .utf8) else {
-                throw ExplorerError("This file contains binary data and can’t be edited as plain text.")
+                throw ExplorerError("This file contains binary data and can’t be edited as plain text.", why: .unsupported)
             }
             raw = decoded
             encoding = .utf8BOM
@@ -172,7 +172,7 @@ enum PlainTextFile {
             let body = Data(data.dropFirst(2))
             guard body.count.isMultiple(of: 2), let decoded = String(data: body, encoding: .utf16LittleEndian),
                   !decoded.utf16.contains(0) else {
-                throw ExplorerError("This file contains binary data and can’t be edited as plain text.")
+                throw ExplorerError("This file contains binary data and can’t be edited as plain text.", why: .unsupported)
             }
             raw = decoded
             encoding = .utf16LE
@@ -180,13 +180,13 @@ enum PlainTextFile {
             let body = Data(data.dropFirst(2))
             guard body.count.isMultiple(of: 2), let decoded = String(data: body, encoding: .utf16BigEndian),
                   !decoded.utf16.contains(0) else {
-                throw ExplorerError("This file contains binary data and can’t be edited as plain text.")
+                throw ExplorerError("This file contains binary data and can’t be edited as plain text.", why: .unsupported)
             }
             raw = decoded
             encoding = .utf16BE
         } else {
             guard !data.contains(0) else {
-                throw ExplorerError("This file contains binary data and can’t be edited as plain text.")
+                throw ExplorerError("This file contains binary data and can’t be edited as plain text.", why: .unsupported)
             }
             if let decoded = String(data: data, encoding: .utf8) {
                 raw = decoded
@@ -195,7 +195,7 @@ enum PlainTextFile {
                 raw = decoded
                 encoding = .isoLatin1
             } else {
-                throw ExplorerError("This file’s text encoding could not be read.")
+                throw ExplorerError("This file’s text encoding could not be read.", why: .damaged)
             }
         }
         let ending = detectLineEnding(in: raw)
@@ -252,7 +252,7 @@ enum PlainTextFile {
     @discardableResult
     static func save(_ text: String, to url: URL, document: PlainTextDocument) throws -> PlainTextDocument {
         let (encoded, usedEncoding) = try encode(text, for: document)
-        guard encoded.count <= maxBytes else { throw ExplorerError("The edited file exceeds the 10 MB editor limit.") }
+        guard encoded.count <= maxBytes else { throw ExplorerError("The edited file exceeds the 10 MB editor limit.", why: .tooLarge) }
         guard let expected = document.version else { throw ExplorerError("Reopen this file before saving.") }
         let version = try Files.write(url) { target in
             let staged = target.deletingLastPathComponent().appendingPathComponent(".NX-" + UUID().uuidString)
@@ -260,7 +260,7 @@ enum PlainTextFile {
             defer { try? Files.fm.removeItem(at: staged) }
             let (_, current) = try readVersion(target)
             guard current == expected else {
-                throw ExplorerError("This file changed after opening. Your edits are still here. Reopen the file before saving.")
+                throw ExplorerError("This file changed after opening. Your edits are still here. Reopen the file before saving.", why: .changed)
             }
             // Preserve original POSIX permissions and creation date across atomic replacement.
             var targetStat = stat()
@@ -305,7 +305,7 @@ enum PlainTextFile {
         return try Files.write(folder) { destination in
             let target = destination.appendingPathComponent(name)
             guard !Files.fm.fileExists(atPath: target.path) else {
-                throw ExplorerError("That name already exists.")
+                throw ExplorerError("That name already exists.", why: .nameTaken)
             }
             let staging = destination.appendingPathComponent(".NX-" + UUID().uuidString)
             try Files.fm.createDirectory(at: staging, withIntermediateDirectories: false)
@@ -965,9 +965,11 @@ struct TextEditorRequest: Identifiable {
     let remoteSave: ((URL) async throws -> Void)?
     /// Build 74: uploads the edits next to the original under a new name and returns that name.
     let remoteSaveCopy: ((URL) async throws -> String)?
+    /// Build 85: where the file belongs, for the report.
+    let place: NXPlace
     let onSaved: @MainActor () -> Void
 
-    init(url: URL, keep: AnyObject?, displayName: String? = nil,
+    init(url: URL, keep: AnyObject?, displayName: String? = nil, place: NXPlace = .iphone,
          remoteSave: ((URL) async throws -> Void)? = nil,
          remoteSaveCopy: ((URL) async throws -> String)? = nil,
          onSaved: @escaping @MainActor () -> Void) {
@@ -976,12 +978,13 @@ struct TextEditorRequest: Identifiable {
         self.displayName = displayName
         self.remoteSave = remoteSave
         self.remoteSaveCopy = remoteSaveCopy
+        self.place = place
         self.onSaved = onSaved
     }
 
     /// A text file from a PC or a server, checked before each save (Build 74).
-    init(url: URL, displayName: String, remote: RemoteTextTarget, onSaved: @escaping @MainActor () -> Void) {
-        self.init(url: url, keep: nil, displayName: displayName,
+    init(url: URL, displayName: String, remote: RemoteTextTarget, place: NXPlace = NXPlace(.server), onSaved: @escaping @MainActor () -> Void) {
+        self.init(url: url, keep: nil, displayName: displayName, place: place,
                   remoteSave: { try await remote.save($0) },
                   remoteSaveCopy: { try await remote.saveCopy($0) },
                   onSaved: onSaved)
@@ -1146,7 +1149,7 @@ struct TextEditorSheet: View {
                 lineCount = loaded.lineCount
                 charCount = loaded.text.count
             } catch {
-                loadError = error.localizedDescription
+                loadError = NXProblem.text(error, doing: .openFile, at: .iphone)
             }
         }
     }
@@ -1283,7 +1286,7 @@ struct TextEditorSheet: View {
         let url = request.url
         let keep = request.keep
         let remoteSave = request.remoteSave
-        Task {
+        NXDiagnostics.asOne { Task {
             defer { saving = false }
             do {
                 let saved = try await Task.detached {
@@ -1298,11 +1301,12 @@ struct TextEditorSheet: View {
                 request.onSaved()
                 dismiss()
             } catch let changed as RemoteFileChanged {
+                NXProblem.note(changed, doing: .save, at: request.place)
                 conflict = changed
             } catch {
-                failure = error.localizedDescription
+                failure = NXProblem.text(error, doing: .save, at: request.place)
             }
-        }
+        } }
     }
 
     /// Build 74: after a conflict, uploads the edits (already saved in the local copy) under a new name.
@@ -1312,7 +1316,7 @@ struct TextEditorSheet: View {
         let edited = text
         let url = request.url
         let keep = request.keep
-        Task {
+        NXDiagnostics.asOne { Task {
             defer { saving = false }
             do {
                 let saved = try await Task.detached {
@@ -1325,8 +1329,8 @@ struct TextEditorSheet: View {
                 request.onSaved()
                 dismiss()
             } catch {
-                failure = error.localizedDescription
+                failure = NXProblem.text(error, doing: .saveCopy, at: request.place)
             }
-        }
+        } }
     }
 }

@@ -16,6 +16,8 @@ final class BackgroundOpCenter: ObservableObject {
 
     /// `onLeave` stops work that iOS doesn't let run on once NewExplorer has left the screen.
     func start(title: String,
+               doing: NXDoing,
+               at place: NXPlace = .iphone,
                onCancel: @escaping () -> Void = {},
                reportsCommit: Bool = false,
                zipLine: ActionLine? = nil,
@@ -36,6 +38,7 @@ final class BackgroundOpCenter: ObservableObject {
         self.status = status?()
         let wake = ScreenWakeLock.shared.acquire()
         let op = NXDiagnostics.newID()
+        let began = ProcessInfo.processInfo.systemUptime
         NXDiagnostics.shared.event("background_start", id: op)
         let ticker = status.map { status in
             Task { [weak self] in
@@ -74,11 +77,11 @@ final class BackgroundOpCenter: ObservableObject {
                 NXDiagnostics.shared.event("background_cancelled", id: op)
             } catch let interrupted as ScanControl.Interrupted {
                 NXDiagnostics.shared.event("background_interrupted", id: op)
-                onFailure(interrupted.localizedDescription)
+                onFailure(NXProblem.text(interrupted, doing: doing, at: place, began: began, id: op))
             } catch {
                 NXDiagnostics.shared.event("background_error", id: op, code: (error as NSError).code)
                 if !Task.isCancelled {
-                    onFailure(error.localizedDescription)
+                    onFailure(NXProblem.text(error, doing: doing, at: place, began: began, id: op))
                 }
             }
         }
@@ -105,7 +108,7 @@ final class BackgroundOpCenter: ObservableObject {
                 onFailure: @escaping @MainActor (String) -> Void) {
         let control = ScanControl()
         var found: ScanReport?
-        start(title: title, onCancel: { control.stop(.cancelled) }, onLeave: { control.stop(.interrupted) },
+        start(title: title, doing: .duplicates, onCancel: { control.stop(.cancelled) }, onLeave: { control.stop(.interrupted) },
               status: { control.status() }, work: {
             found = try await NXDiagnostics.detached { try ScanReport.scan(roots, control: control) }.value
             #if DEBUG

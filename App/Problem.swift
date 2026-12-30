@@ -27,7 +27,7 @@ enum NXWhy: String, CaseIterable {
     case nameTaken = "name_taken", notFound = "not_found", refused, inUse = "in_use", name, link
     case phoneFull = "phone_full", pcFull = "pc_full", serverFull = "server_full"
     case changed, sourceChanged = "source_changed", otherFolder = "other_folder", notTrusted = "not_trusted"
-    case checksumMismatch = "checksum_mismatch", connectionLost = "connection_lost", noAnswer = "no_answer"
+    case checksumMismatch = "checksum_mismatch", unverified, connectionLost = "connection_lost", noAnswer = "no_answer"
     case cantConnect = "cant_connect", offline, cableOut = "cable_out", certificate, otherKey = "other_key"
     case wrongPassword = "wrong_password", damaged, noPhotoAccess = "no_photo_access", noAccess = "no_access"
     case unsupported, readOnly = "read_only", tooLarge = "too_large", stopped, backgroundStopped = "background_stopped"
@@ -72,6 +72,23 @@ struct NXPlace: Equatable, Sendable {
         if away.count == 2, away[0].kind != away[1].kind { return NXPlace(.mixed, way: away[0].way ?? away[1].way) }
         return away.first ?? ends[1]
     }
+}
+
+extension FileAction {
+    var doing: NXDoing {
+        switch self {
+        case .createFolder: return .newFolder
+        case .createFile: return .newFile
+        case .rename: return .rename
+        case .delete: return .delete
+        }
+    }
+}
+
+extension NXDiagnostics {
+    /// What `work` starts gets an id of its own: the PC writes the same id beside its lines, so the report finds both sides of one tap.
+    @discardableResult
+    static func asOne<T>(_ work: () -> T) -> T { $operation.withValue(newID()) { work() } }
 }
 
 // MARK: - Kinds of errors
@@ -190,20 +207,37 @@ extension DownloadChecksumMismatch: NXOwnError {
 enum NXProblem {
     /// The words for the screen, the same as ever, and one line in the log. What a person stopped is no error, and a password that is
     /// asked for again is none either.
-    static func text(_ error: Error, doing: NXDoing, at place: NXPlace? = nil, began: TimeInterval? = nil,
+    /// `shown`: the error whose words the person reads, where the app explains the first one in words of its own.
+    static func text(_ error: Error, as shown: Error? = nil, doing: NXDoing, at place: NXPlace? = nil, began: TimeInterval? = nil,
                      id: String = NXDiagnostics.operation, log: NXDiagnostics = .shared,
                      file: StaticString = #fileID, line: UInt = #line) -> String {
-        note(error, doing: doing, at: place, began: began, id: id, log: log, file: file, line: line)
-        return error.localizedDescription
+        note(error, doing: doing, at: place, why: (shown as? NXOwnError)?.nxWhy, began: began, id: id, log: log, file: file, line: line)
+        return (shown ?? error).localizedDescription
+    }
+
+    /// The words of an answer to the PC, when this iPhone couldn't do what the PC asked for. That something isn't there any more is no
+    /// error of this iPhone; the PC's own line says it.
+    static func served(_ error: Error, log: NXDiagnostics = .shared, file: StaticString = #fileID, line: UInt = #line) -> String {
+        isMissing(error) ? error.localizedDescription : text(error, doing: .serve, at: .iphone, log: log, file: file, line: line)
+    }
+
+    static func isMissing(_ error: Error) -> Bool {
+        let system = error as NSError
+        switch system.domain {
+        case NSCocoaErrorDomain: return system.code == CocoaError.fileNoSuchFile.rawValue || system.code == CocoaError.fileReadNoSuchFile.rawValue
+        case NSPOSIXErrorDomain: return system.code == Int(ENOENT)
+        default: return false
+        }
     }
 
     /// Only the line, for a place that shows words of its own.
-    static func note(_ error: Error, doing: NXDoing, at place: NXPlace? = nil, began: TimeInterval? = nil,
+    static func note(_ error: Error, doing: NXDoing, at place: NXPlace? = nil, why: NXWhy? = nil, began: TimeInterval? = nil,
                      id: String = NXDiagnostics.operation, log: NXDiagnostics = .shared,
                      file: StaticString = #fileID, line: UInt = #line) {
         guard !isStop(error) else { return }
         var fields = facts(error)
         fields["doing"] = doing.rawValue
+        if fields["reason"] == nil, let why { fields["reason"] = why.rawValue }
         if let place {
             fields["place"] = place.kind.rawValue
             if let way = place.way { fields["transport"] = way.rawValue }

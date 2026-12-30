@@ -135,7 +135,7 @@ struct ConnectionView: View {
     private func connect(host: String, share: String, user: String, password: String, remembering: Bool, name: String?) {
         busy = true
         error = nil
-        attempt = Task {
+        attempt = NXDiagnostics.asOne { Task {
             defer { busy = false }
             do {
                 let server = try Share(host: host, share: share, user: user, password: password)
@@ -156,16 +156,16 @@ struct ConnectionView: View {
                 connected(server)
                 dismiss()
             } catch {
-                if !Task.isCancelled { self.error = WiFiStatus.explain(error).localizedDescription }
+                if !Task.isCancelled { self.error = NXProblem.text(error, as: WiFiStatus.explain(error), doing: .connect, at: NXPlace(.smb)) }
             }
-        }
+        } }
     }
     private func listShares() {
         listTask?.cancel()
         listing = true
         error = nil
         let host = self.host.trimmingCharacters(in: .whitespacesAndNewlines), user = self.user, password = self.password
-        listTask = Task {
+        listTask = NXDiagnostics.asOne { Task {
             defer { listing = false }
             do {
                 let found = try await Share.list(host: host, user: user, password: password)
@@ -174,9 +174,9 @@ struct ConnectionView: View {
                 if shares.isEmpty { error = "No shared folders were found on \(host)." }
                 else if shares.count == 1 { share = shares[0] }
             } catch {
-                if !Task.isCancelled { self.error = error.localizedDescription }
+                if !Task.isCancelled { self.error = NXProblem.text(error, doing: .listShares, at: NXPlace(.smb)) }
             }
-        }
+        } }
     }
 }
 
@@ -648,7 +648,7 @@ struct ReportView: View {
             viewerOutcome = outcome
             viewing = ViewerRequest(items: [entry], start: 0, source: .folder(resolved.grant, parent), outcome: outcome)
         } catch {
-            self.error = error.localizedDescription
+            self.error = NXProblem.text(error, doing: .viewer, at: .iphone)
         }
     }
 

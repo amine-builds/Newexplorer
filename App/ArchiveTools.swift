@@ -192,7 +192,7 @@ final class ArchiveRef {
         let folder = try CopyCleanup.shared.scratch(for: url)
         defer { CopyCleanup.shared.discard(folder) }
         if let free = ArchiveTools.availableBytes(at: folder), item.size >= free {
-            throw ExplorerError("There is not enough free space to open “\((item.path as NSString).lastPathComponent)”.")
+            throw ExplorerError("There is not enough free space to open “\((item.path as NSString).lastPathComponent)”.", why: .phoneFull)
         }
         try withExtendedLifetime(parent) {
             try Files.read(url) {
@@ -299,7 +299,7 @@ extension ArchiveTools {
             files = inside.filter { !$0.isFolder }.map { ($0, target.appendingPathComponent(String($0.path.dropFirst(prefix.count)))) }
         } else {
             guard let item = items.first(where: { $0.rawPath == entry.id && !$0.isFolder }) else {
-                throw ExplorerError("“\(entry.name)” is no longer in the archive.")
+                throw ExplorerError("“\(entry.name)” is no longer in the archive.", why: .notFound)
             }
             files = [(item, target)]
         }
@@ -315,12 +315,12 @@ extension ArchiveTools {
         for (_, destination) in files {
             let key = destination.standardizedFileURL.path.precomposedStringWithCanonicalMapping.lowercased()
             guard seenTargets.insert(key).inserted else {
-                throw ExplorerError("The archive contains conflicting or duplicate paths.")
+                throw ExplorerError("The archive contains conflicting or duplicate paths.", why: .nameTaken)
             }
         }
         let needed = files.reduce(Int64(0)) { $0 + $1.0.size }
         if let free = availableBytes(at: folder.deletingLastPathComponent()), needed >= free {
-            throw ExplorerError("There is not enough free space to open “\(entry.name)”.")
+            throw ExplorerError("There is not enough free space to open “\(entry.name)”.", why: .phoneFull)
         }
         try withExtendedLifetime(ref.parent) {
             try Files.read(ref.url) { archiveURL in
@@ -350,7 +350,7 @@ extension ArchiveTools {
                         }
                         try Files.fm.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
                         guard !Files.fm.fileExists(atPath: output.path) else {
-                            throw ExplorerError("The archive contains conflicting or duplicate paths.")
+                            throw ExplorerError("The archive contains conflicting or duplicate paths.", why: .nameTaken)
                         }
                         try Data().write(to: output, options: .withoutOverwriting)
                         _ = try writeEntryData(from: archive, entry: header, to: output, meter: meter, limit: nil)
@@ -358,7 +358,7 @@ extension ArchiveTools {
                     }
                 }
                 if let missing = remaining.values.first {
-                    throw ExplorerError("Couldn’t unpack “\(missing.0.path)” from “\(ref.name)”.")
+                    throw ExplorerError("Couldn’t unpack “\(missing.0.path)” from “\(ref.name)”.", why: .damaged)
                 }
             }
         }
@@ -375,7 +375,7 @@ extension ArchiveTools {
             while let entry = try nextHeader(archive, name: input.lastPathComponent) {
                 let kind = archive_entry_filetype(entry) & mode_t(0o170000)
                 guard let raw = entryPath(entry) else {
-                    throw ExplorerError("This archive contains an unreadable entry path.")
+                    throw ExplorerError("This archive contains an unreadable entry path.", why: .damaged)
                 }
                 // "./" names the archive's own top folder, not an item.
                 if kind == mode_t(0o040000) && (raw == "." || raw.replacingOccurrences(of: "./", with: "").isEmpty) {
@@ -383,16 +383,16 @@ extension ArchiveTools {
                     continue
                 }
                 guard (kind == mode_t(0o100000) || kind == mode_t(0o040000)), !hasLink(entry), !isEncrypted(entry) else {
-                    throw ExplorerError("This archive contains an encrypted item, link or unsupported file type.")
+                    throw ExplorerError("This archive contains an encrypted item, link or unsupported file type.", why: .unsupported)
                 }
                 guard let path = normalized(raw),
                       seen.insert(path.precomposedStringWithCanonicalMapping.lowercased()).inserted else {
-                    throw ExplorerError("The archive contains conflicting or unsupported paths.")
+                    throw ExplorerError("The archive contains conflicting or unsupported paths.", why: .unsupported)
                 }
                 let declared = archive_entry_size_is_set(entry) != 0 ? archive_entry_size(entry) : 0
                 let sum = total.addingReportingOverflow(max(declared, 0))
                 guard declared >= 0, !sum.overflow, free.map({ sum.partialValue < $0 }) ?? true else {
-                    throw ExplorerError("There is not enough free space to extract this archive.")
+                    throw ExplorerError("There is not enough free space to extract this archive.", why: .phoneFull)
                 }
                 if kind == mode_t(0o040000) {
                     let directory = output.appendingPathComponent(path, isDirectory: true)
@@ -406,7 +406,7 @@ extension ArchiveTools {
                     try Data().write(to: destination, options: .withoutOverwriting)
                     let written = try writeEntryData(from: archive, entry: entry, to: destination, meter: nil, limit: free.map { $0 - total })
                     let used = total.addingReportingOverflow(max(declared, written))
-                    guard !used.overflow else { throw ExplorerError("There is not enough free space to extract this archive.") }
+                    guard !used.overflow else { throw ExplorerError("There is not enough free space to extract this archive.", why: .phoneFull) }
                     total = used.partialValue
                     applyModificationDate(modificationDate(entry), to: destination)
                 }
@@ -421,10 +421,10 @@ extension ArchiveTools {
         ensureUTF8Locale()
         return try url.withUnsafeFileSystemRepresentation { representation in
             guard let representation else {
-                throw ExplorerError("Couldn’t open “\(url.lastPathComponent)”.")
+                throw ExplorerError("Couldn’t open “\(url.lastPathComponent)”.", why: .damaged)
             }
             guard let archive = archive_read_new() else {
-                throw ExplorerError("Couldn’t initialize the archive reader.")
+                throw ExplorerError("Couldn’t initialize the archive reader.", why: .damaged)
             }
             defer { _ = archive_read_free(archive) }
             _ = archive_read_support_filter_none(archive)
@@ -482,13 +482,13 @@ extension ArchiveTools {
             guard status == ARCHIVE_OK || status == ARCHIVE_WARN else {
                 throw ExplorerError(errorMessage(archive, fallback: "Couldn’t unpack “\(destination.lastPathComponent)”."))
             }
-            guard offset >= 0 else { throw ExplorerError("The archive is damaged.") }
+            guard offset >= 0 else { throw ExplorerError("The archive is damaged.", why: .damaged) }
             try meter?.check()
             guard let buffer, size > 0 else { continue }
             let nextEnd = offset.addingReportingOverflow(Int64(size))
-            guard !nextEnd.overflow else { throw ExplorerError("The archive entry is too large.") }
+            guard !nextEnd.overflow else { throw ExplorerError("The archive entry is too large.", why: .tooLarge) }
             if let limit, nextEnd.partialValue >= limit {
-                throw ExplorerError("There is not enough free space to extract this archive.")
+                throw ExplorerError("There is not enough free space to extract this archive.", why: .phoneFull)
             }
             try handle.seek(toOffset: UInt64(offset))
             try handle.write(contentsOf: Data(bytes: buffer, count: size))
@@ -499,7 +499,7 @@ extension ArchiveTools {
             let declared = archive_entry_size(entry)
             if declared > endOffset {
                 if let limit, declared >= limit {
-                    throw ExplorerError("There is not enough free space to extract this archive.")
+                    throw ExplorerError("There is not enough free space to extract this archive.", why: .phoneFull)
                 }
                 try handle.truncate(atOffset: UInt64(declared))
                 endOffset = declared

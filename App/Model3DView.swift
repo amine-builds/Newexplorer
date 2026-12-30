@@ -17,7 +17,7 @@ enum Model3DFile {
 
     static func load(_ url: URL, cancellation: CADCancellation? = nil) throws -> Model3DContent {
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-        if size > 500_000_000 { throw ExplorerError("This 3D file is too big to show (over 500 MB).") }
+        if size > 500_000_000 { throw ExplorerError("This 3D file is too big to show (over 500 MB).", why: .tooLarge) }
         var model = Model3D()
         switch url.pathExtension.lowercased() {
         case "stl":
@@ -28,13 +28,13 @@ enum Model3DFile {
             model.surfaces = try ThreeMFReader.read(url)
         case "step", "stp", "iges", "igs":
             // Reading a CAD file takes several times its size in memory.
-            if size > 200_000_000 { throw ExplorerError("This CAD file is too big to show (over 200 MB).") }
+            if size > 200_000_000 { throw ExplorerError("This CAD file is too big to show (over 200 MB).", why: .tooLarge) }
             model = try CADReader.read(url, cancellation: cancellation)
         default:
             let scene = try objScene(url)
             return .scene(scene)
         }
-        guard !model.isEmpty else { throw ExplorerError("This file has no shapes to show.") }
+        guard !model.isEmpty else { throw ExplorerError("This file has no shapes to show.", why: .damaged) }
         return .mesh(model)
     }
 
@@ -56,7 +56,7 @@ enum Model3DFile {
                 stop.pointee = true
             }
         }
-        guard hasGeometry else { throw ExplorerError("This OBJ file has no shapes to show.") }
+        guard hasGeometry else { throw ExplorerError("This OBJ file has no shapes to show.", why: .damaged) }
         return scene
     }
 }

@@ -312,7 +312,7 @@ actor CompanionTransportRouter {
             try Task.checkCancellation()
             let waited = ProcessInfo.processInfo.systemUptime - started
             if await target.answers() { return }
-            if target.sameRun, await target.wasRestarted() { throw ExplorerError(WebDAVSession.restartStoppedCopyMessage) }
+            if target.sameRun, await target.wasRestarted() { throw ExplorerError(WebDAVSession.restartStoppedCopyMessage, why: .otherFolder) }
             // The cable first, then Wi-Fi once the cable has had its grace.
             var links: [CompanionLink] = [.usb]
             if from == .wifi || waited >= grace { links.append(.wifi) }
@@ -323,7 +323,7 @@ actor CompanionTransportRouter {
                     NXDiagnostics.shared.event("route_refused", item: link.recordNumber, code: from.recordNumber)
                     // Build 84: the same PC with the same folder, in another run of NewExplorer Companion.
                     let isRestart = Self.check(target.facts, next.facts, sameRun: false) == .same
-                    throw ExplorerError(isRestart ? WebDAVSession.restartStoppedCopyMessage : Self.refusedMessage)
+                    throw ExplorerError(isRestart ? WebDAVSession.restartStoppedCopyMessage : Self.refusedMessage, why: .otherFolder)
                 }
                 next.adopt()
                 NXDiagnostics.shared.event("route_switched", item: link.recordNumber, code: from.recordNumber,
@@ -338,7 +338,7 @@ actor CompanionTransportRouter {
                 for meter in waiters.values { meter?.setReconnecting(true) }
                 NXDiagnostics.shared.event("route_reconnecting", code: from.recordNumber)
             }
-            if waited >= grace + wait { throw ExplorerError(Self.lostMessage) }
+            if waited >= grace + wait { throw ExplorerError(Self.lostMessage, why: .connectionLost) }
             try await Task.sleep(nanoseconds: pause)
         }
     }

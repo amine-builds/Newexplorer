@@ -24,7 +24,7 @@ struct LocalRevision: Equatable, Sendable {
     }
 
     static var refused: ExplorerError {
-        ExplorerError("The item changed or could not be checked. Refresh the folder and try again, or choose Keep Both.")
+        ExplorerError("The item changed or could not be checked. Refresh the folder and try again, or choose Keep Both.", why: .changed)
     }
     static func check(_ url: URL, expected: String?) throws {
         guard let expected else { return }
@@ -42,7 +42,7 @@ enum Files {
             result = Result { try body(item) }
         }
         if let error { throw error }
-        guard let result else { throw ExplorerError("Could not open the selected item.") }
+        guard let result else { throw ExplorerError("Could not open the selected item.", why: .noAccess) }
         return try result.get()
     }
     /// Build 79 (NX079-01): a coordinated read for a search. Cancel ends it while it still waits for whoever holds the
@@ -69,7 +69,7 @@ enum Files {
             throw ScanControl.Interrupted()
         }
         if let error { throw error }
-        throw ExplorerError("Could not open the selected item.")
+        throw ExplorerError("Could not open the selected item.", why: .noAccess)
     }
     static func write<T>(_ url: URL, _ body: (URL) throws -> T) throws -> T {
         var error: NSError?
@@ -78,7 +78,7 @@ enum Files {
             result = Result { try body(item) }
         }
         if let error { throw error }
-        guard let result else { throw ExplorerError("Could not write to this folder.") }
+        guard let result else { throw ExplorerError("Could not write to this folder.", why: .noAccess) }
         return try result.get()
     }
 
@@ -131,7 +131,7 @@ enum Files {
         let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey, .fileSizeKey, .ubiquitousItemDownloadingStatusKey]
         let info = try source.resourceValues(forKeys: keys)
         if info.isSymbolicLink == true {
-            if isRoot { throw ExplorerError("Copying symbolic links is unsupported.") }
+            if isRoot { throw ExplorerError("Copying symbolic links is unsupported.", why: .unsupported) }
             return
         }
         if info.isDirectory == true {
@@ -166,7 +166,7 @@ enum Files {
                 try streamCopy(source, to: target, meter: meter)
             }
         } else if isRoot {
-            throw ExplorerError("Unsupported file type.")
+            throw ExplorerError("Unsupported file type.", why: .unsupported)
         }
     }
     // Before a copy-then-delete move, account for every source entry, including hidden files.
@@ -211,7 +211,7 @@ enum Files {
             try output.write(contentsOf: chunk)
             meter?.add(Int64(chunk.count))
         }
-        guard try output.offset() == expected else { throw ExplorerError("The source changed during the copy.") }
+        guard try output.offset() == expected else { throw ExplorerError("The source changed during the copy.", why: .sourceChanged) }
         try output.synchronize()
         if let date = try? source.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate {
             var values = URLResourceValues()
@@ -279,7 +279,7 @@ enum Files {
             try fm.moveItem(at: item, to: final)
             return
         }
-        guard replacing else { throw ExplorerError("“\(final.lastPathComponent)” already exists. Choose a different folder.") }
+        guard replacing else { throw ExplorerError("“\(final.lastPathComponent)” already exists. Choose a different folder.", why: .nameTaken) }
         let oldKind = try final.resourceValues(forKeys: [.isDirectoryKey]).isDirectory
         let newKind = try item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory
         guard let oldKind, let newKind, oldKind == newKind else { throw ExplorerError("A file and folder cannot replace one another.") }
@@ -394,7 +394,7 @@ enum Files {
             do {
                 if let snapshot, let meter {
                     guard try moveSnapshot(item, meter: meter) == snapshot else {
-                        throw ExplorerError("The source changed. The copy was saved and the original kept.")
+                        throw ExplorerError("The source changed. The copy was saved and the original kept.", why: .sourceChanged)
                     }
                     try meter.check()
                 }
@@ -447,7 +447,7 @@ enum Files {
     static func publish(_ source: URL, into folder: URL) throws {
         try write(folder) { destination in
             let final = destination.appendingPathComponent(try safeName(source.lastPathComponent))
-            guard !fm.fileExists(atPath: final.path) else { throw ExplorerError("“\(final.lastPathComponent)” already exists. Choose a different folder.") }
+            guard !fm.fileExists(atPath: final.path) else { throw ExplorerError("“\(final.lastPathComponent)” already exists. Choose a different folder.", why: .nameTaken) }
             let staging = destination.appendingPathComponent(".NX-" + UUID().uuidString)
             defer { try? fm.removeItem(at: staging) }
             try copyTree(source, to: staging)
@@ -815,7 +815,7 @@ struct ScanReport {
             let target = try Self.resolve(displayPath, in: roots[0].url)
             return (roots[0].grant, roots[0].url, target)
         }
-        throw ExplorerError("“\(displayPath)” is no longer in the scan results.")
+        throw ExplorerError("“\(displayPath)” is no longer in the scan results.", why: .notFound)
     }
 
     /// Build 79 (NX079-01): the item is still the file the search found, with the same size and date. Build 80 (R1-01):
@@ -870,25 +870,25 @@ struct ScanReport {
                     let resolved = try resolve(path, in: roots)
                     let info = try resolved.target.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
                     guard info.isSymbolicLink != true, info.isRegularFile == true else {
-                        throw ExplorerError("Only regular files can be deleted here.")
+                        throw ExplorerError("Only regular files can be deleted here.", why: .unsupported)
                     }
                     try Files.remove(resolved.target, check: { item in
                         guard isUnchanged(path, at: item) else {
-                            throw ExplorerError("It changed since the search, so it was kept.")
+                            throw ExplorerError("It changed since the search, so it was kept.", why: .changed)
                         }
                         if let kept = staying[path] {
                             let safe = kept.contains { other in
                                 guard let place = try? resolve(other, in: roots) else { return false }
                                 return isUnchanged(other, at: place.target)
                             }
-                            guard safe else { throw ExplorerError("The copy you wanted to keep changed or is gone, so this one was kept.") }
+                            guard safe else { throw ExplorerError("The copy you wanted to keep changed or is gone, so this one was kept.", why: .changed) }
                         }
                     })
                     outcome.deletedFiles += 1
                     outcome.deleted.insert(path)
                     outcome.deletedBytes += fileSizes[path] ?? 0
                 } catch {
-                    outcome.failures.append("\(path): \(error.localizedDescription)")
+                    outcome.failures.append("\(path): \(NXProblem.text(error, doing: .duplicates, at: .iphone))")
                 }
             }
             // Deeper empty folders go first so newly emptied parent folders also succeed when selected.
@@ -903,7 +903,7 @@ struct ScanReport {
                     outcome.deletedFolders += 1
                     outcome.deleted.insert(folder)
                 } catch {
-                    outcome.failures.append("\(folder): \(error.localizedDescription)")
+                    outcome.failures.append("\(folder): \(NXProblem.text(error, doing: .duplicates, at: .iphone))")
                 }
             }
         }
@@ -912,12 +912,12 @@ struct ScanReport {
 
     static func resolve(_ relativePath: String, in root: URL) throws -> URL {
         let parts = relativePath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
-        guard !parts.isEmpty else { throw ExplorerError("Invalid item path.") }
+        guard !parts.isEmpty else { throw ExplorerError("Invalid item path.", why: .name) }
         var current = root.standardizedFileURL
         for part in parts {
             current = current.appendingPathComponent(try safeName(part))
             let info = try current.resourceValues(forKeys: [.isSymbolicLinkKey])
-            guard info.isSymbolicLink != true else { throw ExplorerError("Symbolic links cannot be modified here.") }
+            guard info.isSymbolicLink != true else { throw ExplorerError("Symbolic links cannot be modified here.", why: .link) }
         }
         guard PaneSpot.path(from: root, to: current) == parts else {
             throw ExplorerError("Item is outside the scanned folder.")
@@ -929,7 +929,7 @@ struct ScanReport {
         let target = try resolve(relativePath, in: root)
         let info = try target.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
         guard info.isSymbolicLink != true, info.isRegularFile == true else {
-            throw ExplorerError("Only regular files can be deleted here.")
+            throw ExplorerError("Only regular files can be deleted here.", why: .unsupported)
         }
         try Files.remove(target)
     }

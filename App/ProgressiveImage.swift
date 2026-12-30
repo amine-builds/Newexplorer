@@ -77,14 +77,14 @@ enum BoundedImage {
     static func decode(data: Data, maxPixels: Int) async throws -> UIImage {
         let made = await Task.detached(priority: .userInitiated) { image(data: data, maxPixels: maxPixels) }.value
         try Task.checkCancellation()
-        guard let made else { throw ExplorerError("This picture can’t be shown.") }
+        guard let made else { throw ExplorerError("This picture can’t be shown.", why: .damaged) }
         return made
     }
 
     static func decode(url: URL, maxPixels: Int) async throws -> UIImage {
         let made = await Task.detached(priority: .userInitiated) { image(url: url, maxPixels: maxPixels) }.value
         try Task.checkCancellation()
-        guard let made else { throw ExplorerError("This picture can’t be shown.") }
+        guard let made else { throw ExplorerError("This picture can’t be shown.", why: .damaged) }
         return made
     }
 }
@@ -154,7 +154,7 @@ final class ProgressiveImageLoader {
                 // still try again.
                 if self.picture.previewReadsWholeFile {
                     self.reportBusy()
-                    self.onFailure?(error.localizedDescription, self.tier < .preview)
+                    self.onFailure?(NXProblem.text(error, doing: .viewer), self.tier < .preview)
                     return
                 }
                 self.startOriginal()
@@ -200,7 +200,7 @@ final class ProgressiveImageLoader {
                 self.originalTask = nil
                 self.reportBusy()
                 guard !(error is CancellationError) else { return }
-                self.onFailure?(error.localizedDescription, self.tier < .preview)
+                self.onFailure?(NXProblem.text(error, doing: .viewer), self.tier < .preview)
             }
         }
         reportBusy()

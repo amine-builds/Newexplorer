@@ -20,6 +20,7 @@ Read [HANDOVER.md](HANDOVER.md) for current evidence and [CONTRIBUTING.md](CONTR
 - Bind resumption to the same peer, authorized root and file revision. Check replies and content before finalizing. Retain integrity checks when optimizing reads.
 - Identify iPhones by stable ID. Require the device’s grant for its PC share access and recheck revocation during long operations. The separate shared WebDAV password works only with the explicit compatibility option. Decide the way of a connection once (`Road`), never from an address later. The cable session and self-update need `Road::Cable`.
 - Verify SFTP host keys before credentials. Keep the original destination on failure. Renaming a displayed app folder must preserve the grant, physical folder and manual aliases.
+- Every error that reaches the screen writes its line: through `NXProblem` in the app, through `fail()` or `why()` in the window's page. Each kind of error that the app makes itself has a fixed word (`NXOwnError`), and a new one gets a reason (`NXWhy`) where the code knows it. `Scripts/check_problem.py` checks all three.
 - Keep secrets, signing material and private records out of git. Log allowlisted diagnostic fields only. Exclude arbitrary error text, paths, filenames, pairing codes, tokens and credentials.
 
 ## Preserve transfer behavior

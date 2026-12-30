@@ -23,7 +23,7 @@ struct ExplorerError: LocalizedError {
 func safeName(_ name: String) throws -> String {
     guard !name.isEmpty, name != ".", name != "..",
           !name.contains("/"), !name.contains("\\"), !name.contains("\0") else {
-        throw ExplorerError("A file has a name that cannot be copied safely.")
+        throw ExplorerError("A file has a name that cannot be copied safely.", why: .name)
     }
     return name
 }
@@ -126,7 +126,7 @@ final class Share {
     // instead of after the SMB library's 60-second wait.
     static func checkAnswering(_ host: String) async throws {
         guard await LocalNetwork.isOpen(host, port: 445, timeout: 5) else {
-            throw ExplorerError("The computer isn’t answering. Check that it’s on, awake and on the same Wi-Fi, and that Local Network is allowed for NewExplorer in Settings.")
+            throw ExplorerError("The computer isn’t answering. Check that it’s on, awake and on the same Wi-Fi, and that Local Network is allowed for NewExplorer in Settings.", why: .cantConnect)
         }
     }
     // The shared folders a computer offers to this account, without the hidden ones that end in $.

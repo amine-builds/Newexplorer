@@ -70,7 +70,7 @@ enum PhotosAccess {
         let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
         NXDiagnostics.shared.event("photos_authorized", code: status.rawValue)
         guard status == .authorized || status == .limited else {
-            throw ExplorerError("Allow access to Photos in Settings to browse your library.")
+            throw ExplorerError("Allow access to Photos in Settings to browse your library.", why: .noPhotoAccess)
         }
     }
 
@@ -294,7 +294,7 @@ enum PhotosAccess {
     static func exportFileName(_ entry: Entry) throws -> String { try exportChoice(entry).1 }
     private static func exportChoice(_ entry: Entry) throws -> (PHAssetResource, String) {
         guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [entry.id], options: nil).firstObject
-        else { throw ExplorerError("This photo is no longer available.") }
+        else { throw ExplorerError("This photo is no longer available.", why: .notFound) }
         let resources = PHAssetResource.assetResources(for: asset)
         let isVideo = asset.mediaType == .video
         let originalType: PHAssetResourceType = isVideo ? .video : .photo
@@ -325,7 +325,7 @@ enum PhotosAccess {
             album = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil).firstObject
         } else {
             let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-            guard status == .authorized || status == .limited else { throw ExplorerError("Allow adding photos in Settings.") }
+            guard status == .authorized || status == .limited else { throw ExplorerError("Allow adding photos in Settings.", why: .noPhotoAccess) }
         }
         try await PHPhotoLibrary.shared().performChanges {
             let request = PHAssetCreationRequest.forAsset()

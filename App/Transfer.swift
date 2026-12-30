@@ -443,10 +443,10 @@ enum Transfer {
     @discardableResult
     static func run(_ entry: Entry, from origin: Location, to destination: Location, move: Bool, hooks: TransferHooks) async throws -> Bool {
         if move, !canMove(from: origin) {
-            throw ExplorerError("Items in Photos, archives and picked files can only be copied.")
+            throw ExplorerError("Items in Photos, archives and picked files can only be copied.", why: .readOnly)
         }
         if move, case .place = origin, (entry.placeRole ?? .rootItem) != .rootItem {
-            throw ExplorerError("App folders can only be copied, not moved.")
+            throw ExplorerError("App folders can only be copied, not moved.", why: .readOnly)
         }
         try hooks.meter.check()
         // Prefer a verified cable before the first byte, even on a one-piece copy.
@@ -487,7 +487,7 @@ enum Transfer {
             }
         } catch {
             guard await isRestart(error, since: began, [origin, destination], hooks.meter) else { throw error }
-            throw ExplorerError(WebDAVSession.restartStoppedCopyMessage)
+            throw ExplorerError(WebDAVSession.restartStoppedCopyMessage, why: .otherFolder)
         }
     }
 
@@ -523,7 +523,7 @@ enum Transfer {
     private static func perform(_ entry: Entry, from origin: Location, to destination: Location, move: Bool, hooks: TransferHooks) async throws -> Bool {
         switch destination {
         case .selectedFiles: throw ExplorerError("Choose a destination folder before pasting.")
-        case .archive: throw ExplorerError("Archives are read-only. Paste into a folder instead.")
+        case .archive: throw ExplorerError("Archives are read-only. Paste into a folder instead.", why: .readOnly)
         case let .folder(grant, folder):
             return try await toDisk(entry, from: origin, folder: folder, keep: grant, move: move, hooks: hooks)
         case let .place(place):
@@ -631,7 +631,7 @@ enum Transfer {
             }.value
             try meter.check()
             if let pinned, pinned != current { throw LocalRevision.refused }
-            let question = ClashQuestion(name: wanted, replaceUnavailable: current == nil ? LocalRevision.refused.localizedDescription : nil)
+            let question = ClashQuestion(name: wanted, replaceUnavailable: current == nil ? NXProblem.text(LocalRevision.refused, doing: .copy, at: .iphone) : nil)
             let choice: ConflictChoice
             if pinned != nil { choice = .replace }
             else { choice = try await clash(hooks, question) }
@@ -666,7 +666,7 @@ enum Transfer {
                     } else {
                         try Files.copy(source, into: folder, as: finalName, replacing: replacing, meter: meter, expected: expected, moving: move)
                         if move {
-                            guard let snapshot else { throw ExplorerError("Unable to verify the move. The source was kept.") }
+                            guard let snapshot else { throw ExplorerError("Unable to verify the move. The source was kept.", why: .unverified) }
                             try Files.remove(source, ifUnchanged: snapshot, meter: meter)
                         }
                     }
@@ -970,7 +970,7 @@ enum Transfer {
                 }
             }
             if replacing && session.capabilities.supportsDestRevision && approved == nil {
-                throw ExplorerError("Could not verify the file on the PC.")
+                throw ExplorerError("Could not verify the file on the PC.", why: .unverified)
             }
         } else if taken(wanted) {
             // Build 83 (second review): a file moved within the PC replaces only the file that was there when it was asked.
@@ -988,7 +988,7 @@ enum Transfer {
                 if existingRows.contains(where: { $0.name.caseInsensitiveCompare(wanted) == .orderedSame && $0.isFolder != entry.isFolder }) {
                     throw ExplorerError("A file and folder cannot replace one another.")
                 }
-                if bound && approved == nil { throw ExplorerError("Could not verify the file on the PC.") }
+                if bound && approved == nil { throw ExplorerError("Could not verify the file on the PC.", why: .unverified) }
                 replacing = true
             case .keepBoth: name = Files.uniqueName(wanted, isFolder: entry.isFolder) { !free($0) }
             case .skip: return (false, nil)
@@ -1221,7 +1221,7 @@ enum Transfer {
         let output = folder.appendingPathComponent(try safeName(name))
         switch origin {
         case .folder, .selectedFiles, .place:
-            guard let url = origin.fileURL(for: entry) else { throw ExplorerError("Select this file again in Files.") }
+            guard let url = origin.fileURL(for: entry) else { throw ExplorerError("Select this file again in Files.", why: .noAccess) }
             let inCloud = entry.inCloud
             try await NXDiagnostics.detached {
                 try withExtendedLifetime(origin) {
@@ -1272,7 +1272,7 @@ enum Transfer {
                   !current.isFolder, current.bytes == entry.bytes, current.date == entry.date,
                   entry.bytes != nil, entry.date != nil || revision != nil else {
                 NXDiagnostics.shared.event("source_kept")
-                throw ExplorerError("Copied, but could not verify every source item. The original was kept. Verify both locations.")
+                throw ExplorerError("Copied, but could not verify every source item. The original was kept. Verify both locations.", why: .unverified)
             }
         }
         if let folder = serverFolder(origin) {
@@ -1288,20 +1288,20 @@ enum Transfer {
             case .notSure: throw TransferUncertain(text: ReplaceWords.originalMayStay(name))
             case .kept:
                 NXDiagnostics.shared.event("source_kept")
-                throw ExplorerError("Copied, but could not verify every source item. The original was kept. Verify both locations.")
+                throw ExplorerError("Copied, but could not verify every source item. The original was kept. Verify both locations.", why: .unverified)
             }
         }
         switch origin {
         case let .webdav(session, path):
             if session.capabilities.isCompanion && session.capabilities.supportsSHA256 && !(downloadChecks?.allVerified ?? false) {
                 NXDiagnostics.shared.event("source_kept")
-                throw ExplorerError("Copied, but could not verify every source item. The original was kept. Verify both locations.")
+                throw ExplorerError("Copied, but could not verify every source item. The original was kept. Verify both locations.", why: .unverified)
             }
             try verify(try await session.entries(path))
             try await session.remove(atPath: session.child(path, try safeName(entry.name)), revision: revision)
         default:
             guard let source = diskSource(entry, origin) else { return }
-            guard let snapshot = original else { throw ExplorerError("Unable to verify the move. The original was kept.") }
+            guard let snapshot = original else { throw ExplorerError("Unable to verify the move. The original was kept.", why: .unverified) }
             try await NXDiagnostics.detached { try withExtendedLifetime(origin) { try Files.remove(source, ifUnchanged: snapshot, meter: meter) } }.value
         }
     }
@@ -1316,7 +1316,7 @@ enum Transfer {
     }
 
     private static func ask(_ hooks: TransferHooks, _ name: String) async throws -> ConflictChoice {
-        guard let resolve = hooks.resolve else { throw ExplorerError("“\(name)” already exists. Choose a different folder.") }
+        guard let resolve = hooks.resolve else { throw ExplorerError("“\(name)” already exists. Choose a different folder.", why: .nameTaken) }
         return await resolve(name)
     }
 
@@ -1355,7 +1355,7 @@ enum Transfer {
                                        to: output.appendingPathComponent(try safeName(child.name)), meter: meter)
             }
         } else {
-            guard !Files.fm.fileExists(atPath: output.path) else { throw ExplorerError("Two filenames would collide locally.") }
+            guard !Files.fm.fileExists(atPath: output.path) else { throw ExplorerError("Two filenames would collide locally.", why: .nameTaken) }
             try await session.downloadFile(atPath: remotePath, to: output, meter: meter)
         }
     }
@@ -1376,7 +1376,7 @@ enum Transfer {
         }
         let info = try url.resourceValues(forKeys: keys)
         if info.isSymbolicLink == true {
-            if isRoot { throw ExplorerError("Uploading symbolic links is unsupported.") }
+            if isRoot { throw ExplorerError("Uploading symbolic links is unsupported.", why: .unsupported) }
             return
         }
         if info.isDirectory == true {
@@ -1412,7 +1412,7 @@ enum Transfer {
             }
             try await session.uploadFile(at: url, toPath: path, replacing: replacing, meter: meter, asked: asked, inNewFolder: !isRoot, tell: tell)
         } else if isRoot {
-            throw ExplorerError("Unsupported file type.")
+            throw ExplorerError("Unsupported file type.", why: .unsupported)
         }
     }
 
@@ -1485,7 +1485,7 @@ enum Transfer {
                                          meter: meter, verify: verify)
             }
         } else {
-            guard !Files.fm.fileExists(atPath: output.path) else { throw ExplorerError("Two filenames would collide locally.") }
+            guard !Files.fm.fileExists(atPath: output.path) else { throw ExplorerError("Two filenames would collide locally.", why: .nameTaken) }
             // `revision`: the version a move of this one file removes at its end.
             let verified = try await session.downloadFile(atPath: remotePath, to: output, knownSize: entry.bytes,
                                                           meter: meter, verify: verify, version: revision)
@@ -1513,7 +1513,7 @@ enum Transfer {
         }
         let info = try url.resourceValues(forKeys: keys)
         if info.isSymbolicLink == true {
-            if isRoot { throw ExplorerError("Uploading symbolic links is unsupported.") }
+            if isRoot { throw ExplorerError("Uploading symbolic links is unsupported.", why: .unsupported) }
             return
         }
         if info.isDirectory == true {
@@ -1554,7 +1554,7 @@ enum Transfer {
                                          expectedRevision: isRoot ? expectedRevision : nil, reportsUnknownMove: true,
                                          asked: asked, inNewFolder: !isRoot, tell: tell)
         } else if isRoot {
-            throw ExplorerError("Unsupported file type.")
+            throw ExplorerError("Unsupported file type.", why: .unsupported)
         }
     }
 
@@ -1565,7 +1565,7 @@ enum Transfer {
         let reserved = ["CON", "PRN", "AUX", "NUL"] + (1...9).flatMap { ["COM\($0)", "LPT\($0)"] }
         guard name.rangeOfCharacter(from: CharacterSet(charactersIn: ":*?\"<>|").union(.controlCharacters)) == nil,
               !name.hasSuffix("."), !name.hasSuffix(" "), !reserved.contains(String(name.prefix(while: { $0 != "." })).uppercased()) else {
-            throw ExplorerError("Windows cannot store the name “\(name)”.")
+            throw ExplorerError("Windows cannot store the name “\(name)”.", why: .name)
         }
         return name
     }
@@ -1583,7 +1583,7 @@ enum Transfer {
                 try await download(child, server: server, from: path, to: output.appendingPathComponent(child.name), meter: meter, maximumReadSize: maximumReadSize, trace: trace, backend: activeBackend)
             }
         } else {
-            guard !Files.fm.fileExists(atPath: output.path) else { throw ExplorerError("Two filenames would collide locally.") }
+            guard !Files.fm.fileExists(atPath: output.path) else { throw ExplorerError("Two filenames would collide locally.", why: .nameTaken) }
             let counter = ByteCounter()
             do {
                 try await activeBackend.downloadItem(atPath: path, to: output, maximumReadSize: maximumReadSize, trace: trace, progress: { bytes, _ in
@@ -1596,7 +1596,7 @@ enum Transfer {
             }
             try meter.check()
             if let expected = entry.bytes, Int64(try output.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? -1) != expected {
-                throw ExplorerError("The remote file changed size during the transfer.")
+                throw ExplorerError("The remote file changed size during the transfer.", why: .sourceChanged)
             }
         }
     }
@@ -1671,7 +1671,7 @@ enum Transfer {
             let seconds = try await read(size, index + 1)
             try meter.check()
             let actual = try await NXDiagnostics.detached { try benchmarkDigest(at: target, meter: meter) }.value
-            guard expected == actual else { throw ExplorerError("SHA-256 verification failed on download \(index + 1) (\(size.rawValue)).") }
+            guard expected == actual else { throw ExplorerError("SHA-256 verification failed on download \(index + 1) (\(size.rawValue)).", why: .checksumMismatch) }
             try Files.fm.removeItem(at: target)
             samples.append(BenchmarkRead(size: size, seconds: seconds))
         }
@@ -1731,7 +1731,7 @@ enum Transfer {
         }
         let info = try url.resourceValues(forKeys: keys)
         if info.isSymbolicLink == true {
-            if isRoot { throw ExplorerError("Uploading symbolic links is unsupported.") }
+            if isRoot { throw ExplorerError("Uploading symbolic links is unsupported.", why: .unsupported) }
             return
         }
         if info.isDirectory == true {
@@ -1778,10 +1778,10 @@ enum Transfer {
             // Once everything is there, Stop comes too late, and the size is looked at as always.
             if last.now.count < size { try meter.check() }
             guard let count = try await activeBackend.fileSize(atPath: path), count == size else {
-                throw ExplorerError("The uploaded file size could not be verified.")
+                throw ExplorerError("The uploaded file size could not be verified.", why: .unverified)
             }
         } else if isRoot {
-            throw ExplorerError("Unsupported file type.")
+            throw ExplorerError("Unsupported file type.", why: .unsupported)
         }
     }
 }

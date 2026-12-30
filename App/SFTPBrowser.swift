@@ -97,15 +97,15 @@ struct SFTPBrowser: View {
     @MainActor private func run(_ body: @escaping @MainActor () async throws -> Void) {
         guard !busy else { return }
         busy = true
-        activeTask = Task {
+        activeTask = NXDiagnostics.asOne { Task {
             defer {
                 busy = false
                 activeTask = nil
             }
             do { try await body() }
             catch is CancellationError { }
-            catch { if !Task.isCancelled { message = error.localizedDescription } }
-        }
+            catch { if !Task.isCancelled { message = NXProblem.text(error, doing: .copy, at: NXPlace(.sftp)) } }
+        } }
     }
     @MainActor private func connect() async throws {
         let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -155,7 +155,7 @@ enum STLReader {
         let positions = try text(data)
         if !positions.isEmpty { return positions }
         if fitsBinary && declared > 0 { return try binary(data, triangles: declared) }
-        throw ExplorerError("This STL file has no triangles.")
+        throw ExplorerError("This STL file has no triangles.", why: .damaged)
     }
 
     private static func binary(_ data: Data, triangles: Int) throws -> [Float] {
@@ -215,7 +215,7 @@ enum STLReader {
         return positions
     }
 
-    private static var tooMany: ExplorerError { ExplorerError("This model has too many triangles to show here (over 6 million).") }
+    private static var tooMany: ExplorerError { ExplorerError("This model has too many triangles to show here (over 6 million).", why: .tooLarge) }
 }
 
 // STEP and IGES files (CAD), read and turned into triangles by Open CASCADE Technology (CADMesh.cpp).
@@ -223,7 +223,7 @@ enum STLReader {
 final class CADCancellation: @unchecked Sendable {
     let token: OpaquePointer
     init() throws {
-        guard let token = CADCancelCreate() else { throw ExplorerError("Insufficient memory for CAD loading.") }
+        guard let token = CADCancelCreate() else { throw ExplorerError("Insufficient memory for CAD loading.", why: .tooLarge) }
         self.token = token
     }
     func cancel() { CADCancelRequest(token) }
@@ -245,16 +245,16 @@ enum CADReader {
 
     static func decode(_ read: UnsafeMutablePointer<CADMesh>?, unreadableMessage: String) throws -> Model3D {
         guard let result = read else {
-            throw ExplorerError("There isn’t enough memory to show this model.")
+            throw ExplorerError("There isn’t enough memory to show this model.", why: .tooLarge)
         }
         defer { CADMeshFree(result) }
         let mesh = result.pointee
         switch mesh.status {
         case 0: break
-        case 2: throw ExplorerError("This file has no shapes to show.")
-        case 3: throw ExplorerError("This model has too many triangles to show here (over 6 million).")
+        case 2: throw ExplorerError("This file has no shapes to show.", why: .damaged)
+        case 3: throw ExplorerError("This model has too many triangles to show here (over 6 million).", why: .tooLarge)
         case 5: throw CancellationError()
-        case 4: throw ExplorerError("There isn’t enough memory to show this model.")
+        case 4: throw ExplorerError("There isn’t enough memory to show this model.", why: .tooLarge)
         default: throw ExplorerError(unreadableMessage)
         }
         var model = Model3D()
@@ -299,7 +299,7 @@ enum ThreeMFReader {
 
     static func read(_ url: URL) throws -> [Model3D.Surface] {
         let archive: Archive
-        do { archive = try Archive(url: url, accessMode: .read) } catch { throw ExplorerError("This 3MF file can’t be opened.") }
+        do { archive = try Archive(url: url, accessMode: .read) } catch { throw ExplorerError("This 3MF file can’t be opened.", why: .damaged) }
         var totalBytes = 0
         var sizeLimitExceeded = false
         func contents(_ path: String) -> Data? {
@@ -314,7 +314,7 @@ enum ThreeMFReader {
                 _ = try archive.extract(item, consumer: { chunk in
                     if data.count + chunk.count > maxEntryBytes || totalBytes + chunk.count > maxTotalBytes {
                         sizeLimitExceeded = true
-                        throw ExplorerError("This 3MF file is too large to preview.")
+                        throw ExplorerError("This 3MF file is too large to preview.", why: .tooLarge)
                     }
                     totalBytes += chunk.count
                     data.append(chunk)
@@ -335,9 +335,9 @@ enum ThreeMFReader {
         }
         // The relationships file names the main model file.
         let root = contents("_rels/.rels").flatMap { ThreeMFRelations($0).model } ?? "3D/3dmodel.model"
-        if sizeLimitExceeded { throw ExplorerError("This 3MF file is too large to preview.") }
+        if sizeLimitExceeded { throw ExplorerError("This 3MF file is too large to preview.", why: .tooLarge) }
         guard let model = part(root) else {
-            if sizeLimitExceeded { throw ExplorerError("This 3MF file is too large to preview.") }
+            if sizeLimitExceeded { throw ExplorerError("This 3MF file is too large to preview.", why: .tooLarge) }
             throw ExplorerError("This 3MF file has no 3D model in it.")
         }
 
@@ -376,8 +376,8 @@ enum ThreeMFReader {
             }
         }
         for item in model.items { add(item.object, in: root, item.transform, depth: 0) }
-        if sizeLimitExceeded { throw ExplorerError("This 3MF file is too large to preview.") }
-        if overflow { throw ExplorerError("This model has too many triangles to show here (over 6 million).") }
+        if sizeLimitExceeded { throw ExplorerError("This 3MF file is too large to preview.", why: .tooLarge) }
+        if overflow { throw ExplorerError("This model has too many triangles to show here (over 6 million).", why: .tooLarge) }
         return groups.map { Model3D.Surface(positions: $0.value, ink: $0.key) }
     }
 }

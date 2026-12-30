@@ -65,6 +65,51 @@ final class ProblemTests: XCTestCase {
     }
 
     /// One made-up name in every kind of error that this app makes, and in those of iOS. None of it reaches the log.
+    func testWordsThatExplainAnErrorKeepTheFirstErrorsNumber() async throws {
+        let shown = ExplorerError("This iPhone isn’t on Wi-Fi.", why: .offline)
+        XCTAssertEqual(NXProblem.text(URLError(.cannotConnectToHost), as: shown, doing: .connect, at: NXPlace(.smb), log: log), "This iPhone isn’t on Wi-Fi.")
+        XCTAssertEqual(NXProblem.text(ExplorerError("Taken", why: .nameTaken), as: shown, doing: .connect, log: log), "This iPhone isn’t on Wi-Fi.")
+        let found = try await rows("problem")
+        XCTAssertEqual(found.first?["code"] as? Int, -1004)
+        XCTAssertEqual(found.map { $0["reason"] as? String }, ["offline", "name_taken"], "an error's own reason comes first")
+    }
+
+    func testAnAnswerToThePCAboutAFileThatIsGoneIsNoProblem() async throws {
+        let gone = [CocoaError(.fileReadNoSuchFile), CocoaError(.fileNoSuchFile), POSIXError(.ENOENT)] as [Error]
+        for error in gone { XCTAssertEqual(NXProblem.served(error, log: log), error.localizedDescription) }
+        XCTAssertEqual(NXProblem.served(ExplorerError("The item changed. Refresh the folder.", why: .changed), log: log), "The item changed. Refresh the folder.")
+        let found = try await rows("problem")
+        XCTAssertEqual(found.count, 1)
+        XCTAssertEqual(found.first?["doing"] as? String, "serve")
+        XCTAssertEqual(found.first?["reason"] as? String, "changed")
+    }
+
+    /// The PC writes the id of the iPhone's request beside its own lines. So one tap has one id, also in the work that the tap starts.
+    @MainActor
+    func testOneTapHasOneIdAndTheNextOneAnother() async throws {
+        XCTAssertEqual(NXDiagnostics.operation, "")
+        var ids: [String] = []
+        for _ in 0..<2 {
+            await NXDiagnostics.asOne { Task {
+                let first = NXDiagnostics.operation
+                try? await Task.sleep(nanoseconds: 1_000_000)
+                _ = NXProblem.text(ExplorerError("No"), doing: .delete, log: log)
+                XCTAssertEqual(first, NXDiagnostics.operation)
+                ids.append(first)
+            } }.value
+        }
+        XCTAssertTrue(ids.allSatisfy(NXDiagnostics.validID))
+        XCTAssertEqual(Set(ids).count, 2)
+        let written = try await rows("problem").compactMap { $0["operation"] as? String }
+        XCTAssertEqual(written, ids)
+    }
+
+    func testAnActionOnFilesSaysWhatItIs() {
+        let row = Entry(id: "a", name: "a", isFolder: false, bytes: 1, date: nil)
+        XCTAssertEqual([FileAction.createFolder("b"), .createFile("b"), .rename(row, "b"), .delete([row])].map(\.doing),
+                       [.newFolder, .newFile, .rename, .delete])
+    }
+
     func testNoNameReachesTheLog() async throws {
         let name = "Holiday at 192.168.1.20 of Somebody a@b.example my photos DESKTOP-HOME"
         var errors: [Error] = [

@@ -150,6 +150,7 @@ fn reason_words(word: &str) -> &'static str {
         "root_changed" | "other_folder" => "the PC shares another folder now, or the Companion was started again",
         "access_withdrawn" | "not_trusted" => "this iPhone's access to the PC has ended",
         "checksum_mismatch" => "the copy wasn't the same as the original",
+        "unverified" => "the copy couldn't be compared with the original",
         "body_ended" | "connection_lost" => "the connection ended in the middle",
         "timed_out" | "no_answer" => "there was no answer in time",
         "cant_connect" => "nothing answered at that address",
@@ -224,6 +225,7 @@ fn why(r: &Value, pc: Option<&Value>) -> (String, String) {
     let words = [
         from_reason(r),
         pc.map(from_reason).unwrap_or(""),
+        if status == Some(507) && text(r, "place") == Some("pc") { reason_words("pc_full") } else { "" },
         code.map(|c| system_words(error, c)).unwrap_or(""),
         status.map(status_words).unwrap_or(""),
     ]

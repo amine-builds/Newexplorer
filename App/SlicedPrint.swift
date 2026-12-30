@@ -34,7 +34,7 @@ enum SlicedThreeMF {
     /// The plates and the first plate's G-code; nil when the file has no G-code.
     static func open(_ url: URL) throws -> Opened? {
         let archive: Archive
-        do { archive = try Archive(url: url, accessMode: .read) } catch { throw ExplorerError("This 3MF file can’t be opened.") }
+        do { archive = try Archive(url: url, accessMode: .read) } catch { throw ExplorerError("This 3MF file can’t be opened.", why: .damaged) }
         let list = Self.plates(in: archive)
         guard let first = list.first else { return nil }
         return Opened(plates: list, first: try loadPlate(archive, plate: first))
@@ -42,7 +42,7 @@ enum SlicedThreeMF {
 
     static func loadPlate(_ url: URL, plate: Int) throws -> GCodeFileLoader.Loaded {
         let archive: Archive
-        do { archive = try Archive(url: url, accessMode: .read) } catch { throw ExplorerError("This 3MF file can’t be opened.") }
+        do { archive = try Archive(url: url, accessMode: .read) } catch { throw ExplorerError("This 3MF file can’t be opened.", why: .damaged) }
         return try loadPlate(archive, plate: plate)
     }
 
@@ -55,7 +55,7 @@ enum SlicedThreeMF {
         do {
             _ = try archive.extract(entry, consumer: { chunk in stream.feed(chunk) })
         } catch {
-            throw ExplorerError("The G-code of plate \(plate) can’t be read.")
+            throw ExplorerError("The G-code of plate \(plate) can’t be read.", why: .damaged)
         }
         return try stream.finish()
     }

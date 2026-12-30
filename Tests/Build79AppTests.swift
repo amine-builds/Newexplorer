@@ -203,7 +203,7 @@ final class Build79AppTests: XCTestCase {
         XCTAssertNil(center.status)
         // Other work goes on outside the app, as before.
         var ended = false
-        center.start(title: "Zip", work: { try await Task.sleep(nanoseconds: 50_000_000) }, onSuccess: { ended = true })
+        center.start(title: "Zip", doing: .zip, work: { try await Task.sleep(nanoseconds: 50_000_000) }, onSuccess: { ended = true })
         center.leftApp()
         await until("it finished") { ended }
     }

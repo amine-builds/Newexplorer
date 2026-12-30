@@ -95,7 +95,7 @@ actor ShareRecovery {
         let existing = try await remote.names()
         guard !existing.contains(where: {
             $0.caseInsensitiveCompare(record.stage) == .orderedSame
-        }) else { throw ExplorerError("The temporary speed-test filename already exists.") }
+        }) else { throw ExplorerError("The temporary speed-test filename already exists.", why: .nameTaken) }
         try save(record)
         active.insert(record.id)
         defer { active.remove(record.id) }
@@ -105,9 +105,9 @@ actor ShareRecovery {
         do { try await reconcile(record, remote) }
         catch {
             if case let .failure(runError) = result {
-                throw ExplorerError("Speed test failed (\(runError.localizedDescription)). Cleanup is pending — reopen this shared folder to remove the temporary file. " + error.localizedDescription)
+                throw ExplorerError("Speed test failed (\(NXProblem.text(runError, doing: .copy, at: NXPlace(.smb)))). Cleanup is pending — reopen this shared folder to remove the temporary file. " + NXProblem.text(error, doing: .cleanUp, at: NXPlace(.smb)))
             }
-            throw ExplorerError("Speed-test cleanup is pending. Reopen this shared folder to recover the temporary file. " + error.localizedDescription)
+            throw ExplorerError("Speed-test cleanup is pending. Reopen this shared folder to recover the temporary file. " + NXProblem.text(error, doing: .cleanUp, at: NXPlace(.smb)))
         }
         return try result.get()
     }
@@ -130,7 +130,7 @@ actor ShareRecovery {
             let renameError = error
             do { try await reconcile(record, remote) }
             catch {
-                throw ExplorerError("Rename interrupted for “\(source)”. Reopen this shared folder to recover it. " + renameError.localizedDescription)
+                throw ExplorerError("Rename interrupted for “\(source)”. Reopen this shared folder to recover it. " + NXProblem.text(renameError, doing: .rename, at: NXPlace(.smb)))
             }
             throw renameError
         }

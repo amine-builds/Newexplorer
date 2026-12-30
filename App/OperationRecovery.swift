@@ -108,7 +108,7 @@ struct ItemIdentity: Codable, Equatable {
                 let child = url.appendingPathComponent(name)
                 let path = relative.isEmpty ? name : relative + "/" + name
                 var info = stat()
-                guard lstat(child.path, &info) == 0 else { throw ExplorerError("A file inside the folder could not be read.") }
+                guard lstat(child.path, &info) == 0 else { throw ExplorerError("A file inside the folder could not be read.", why: .damaged) }
                 let kind = info.st_mode & S_IFMT
                 let time = "\(info.st_mtimespec.tv_sec).\(info.st_mtimespec.tv_nsec)"
                 if deleting {

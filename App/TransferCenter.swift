@@ -553,10 +553,14 @@ final class TransferCenter: ObservableObject {
                     } else if !meter.isCancelled && !(error is CancellationError) {
                         NXDiagnostics.shared.recordIncident("error", id: operation)
                     }
-                    if error is TransferUncertain { report.failure = error.localizedDescription; report.uncertain = true }
-                    else if error is ReplaceRefused { report.failure = error.localizedDescription }
+                    // What Stop broke off is no error.
+                    let stopped = meter.isCancelled && !(error is TransferUncertain) && !(error is ReplaceRefused)
+                    let words = stopped ? "" : NXProblem.text(error, doing: move ? .move : .copy, at: .of(origin, destination),
+                                                              began: startedAt, id: operation)
+                    if error is TransferUncertain { report.failure = words; report.uncertain = true }
+                    else if error is ReplaceRefused { report.failure = words }
                     else if meter.isCancelled || error is CancellationError { report.cancelled = true }
-                    else { report.failure = error.localizedDescription }
+                    else { report.failure = words }
                     break
                 }
                 // A successful final item is already committed; a late Stop must not relabel it.

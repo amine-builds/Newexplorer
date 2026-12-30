@@ -65,7 +65,7 @@ struct DeleteSelection {
     }
 
     static var refused: ExplorerError {
-        ExplorerError("The selection changed or could not be verified. Refresh and select the items again.")
+        ExplorerError("The selection changed or could not be verified. Refresh and select the items again.", why: .changed)
     }
 
     var isRemote: Bool {
@@ -196,7 +196,7 @@ enum FileActions {
                         case let .createFile(name):
                             let normalized = try PlainTextFile.normalizedNewName(name)
                             let target = parent.appendingPathComponent(normalized)
-                            guard !Files.fm.fileExists(atPath: target.path) else { throw ExplorerError("That name already exists.") }
+                            guard !Files.fm.fileExists(atPath: target.path) else { throw ExplorerError("That name already exists.", why: .nameTaken) }
                             try Data().write(to: target, options: .atomic)
                         case let .rename(entry, name):
                             let old = parent.appendingPathComponent(try safeName(entry.name))
@@ -250,7 +250,7 @@ enum FileActions {
             case let .createFile(name):
                 let normalized = try PlainTextFile.normalizedNewName(name)
                 let siblings = try await session.entries(path).map(\.name)
-                guard !siblings.contains(normalized) else { throw ExplorerError("That name already exists.") }
+                guard !siblings.contains(normalized) else { throw ExplorerError("That name already exists.", why: .nameTaken) }
                 let tmp = try Files.workspace()
                 defer { try? Files.fm.removeItem(at: tmp) }
                 let empty = tmp.appendingPathComponent(normalized)
@@ -261,7 +261,7 @@ enum FileActions {
                 let cleanOld = try safeName(entry.name)
                 if cleanOld == cleanNew { return nil }
                 let siblings = try await session.entries(path).map(\.name)
-                guard !siblings.contains(cleanNew) else { throw ExplorerError("That name already exists.") }
+                guard !siblings.contains(cleanNew) else { throw ExplorerError("That name already exists.", why: .nameTaken) }
                 try await OperationRecovery.shared.takeAlong(.here(cleanOld), to: cleanNew,
                                                              in: SFTPOperationDirectory(session: session, path: path)) {
                     try await session.rename(at: session.child(path, cleanOld), to: session.child(path, cleanNew))
@@ -282,7 +282,7 @@ enum FileActions {
             case let .createFile(name):
                 let normalized = try PlainTextFile.normalizedNewName(name)
                 let siblings = try await session.entries(path).map(\.name)
-                guard !siblings.contains(normalized) else { throw ExplorerError("That name already exists.") }
+                guard !siblings.contains(normalized) else { throw ExplorerError("That name already exists.", why: .nameTaken) }
                 let tmp = try Files.workspace()
                 defer { try? Files.fm.removeItem(at: tmp) }
                 let empty = tmp.appendingPathComponent(normalized)
@@ -295,7 +295,7 @@ enum FileActions {
                 let siblings = try await session.entries(path).map(\.name)
                 let caseOnly = cleanOld.caseInsensitiveCompare(cleanNew) == .orderedSame
                 if !caseOnly && siblings.contains(where: { $0 == cleanNew }) {
-                    throw ExplorerError("That name already exists.")
+                    throw ExplorerError("That name already exists.", why: .nameTaken)
                 }
                 let folder = WebDAVOperationDirectory(session: session, path: path)
                 try await OperationRecovery.shared.takeAlong(.here(cleanOld), to: cleanNew, in: folder) {
@@ -311,10 +311,10 @@ enum FileActions {
             }
             return nil
         case .archive:
-            throw ExplorerError("Archives are read-only. Use Extract here to change their contents.")
+            throw ExplorerError("Archives are read-only. Use Extract here to change their contents.", why: .readOnly)
         case .photos:
             guard case let .delete(entries) = action, entries.allSatisfy({ !$0.isFolder }) else {
-                throw ExplorerError("This operation is unavailable in Photos.")
+                throw ExplorerError("This operation is unavailable in Photos.", why: .unsupported)
             }
             let assets = PHAsset.fetchAssets(withLocalIdentifiers: entries.map(\.id), options: nil)
             try await PHPhotoLibrary.shared().performChanges {
@@ -428,7 +428,7 @@ enum FileActions {
         }
         guard lstat(old.path, &a) == 0, a.st_ino != 0, a.st_dev == b.st_dev, a.st_ino == b.st_ino,
               a.st_mode & S_IFMT == S_IFDIR || (a.st_mode & S_IFMT == S_IFREG && a.st_nlink == 1)
-        else { throw ExplorerError("That name already exists.") }
+        else { throw ExplorerError("That name already exists.", why: .nameTaken) }
         return true
     }
 
@@ -438,7 +438,7 @@ enum FileActions {
         let current = try safeName(entry.name)
         if current == name { return }
         if siblings.contains(where: { $0 != current && $0.caseInsensitiveCompare(name) == .orderedSame }) {
-            throw ExplorerError("That name already exists.")
+            throw ExplorerError("That name already exists.", why: .nameTaken)
         }
         if current.caseInsensitiveCompare(name) == .orderedSame {
             try await recovery.renameCaseOnly(in: folder, remote: remote, from: current, to: name)

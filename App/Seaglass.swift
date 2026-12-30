@@ -349,7 +349,7 @@ final class AppBackground: ObservableObject {
             try FileManager.default.createDirectory(at: photoURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try jpeg.write(to: photoURL, options: .atomic)
         } catch {
-            NSLog("Background photo not saved: %@", error.localizedDescription)
+            NXProblem.note(error, doing: .settings, at: .iphone)
             return false
         }
         photo = scaled

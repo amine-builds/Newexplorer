@@ -420,7 +420,7 @@ final class SCADViewController: UIViewController {
                     guard let self else { return }
                     self.isBusy = false
                     self.refreshToolbar()
-                    self.showBanner(error.localizedDescription, shareURL: nil)
+                    self.showBanner(NXProblem.text(error, doing: .save), shareURL: nil)
                     return
                 }
                 guard let self, !Task.isCancelled else { return }
@@ -466,7 +466,7 @@ final class SCADViewController: UIViewController {
             } catch {
                 guard let self else { return }
                 self.currentOutput = nil
-                self.currentError = error.localizedDescription
+                self.currentError = NXProblem.text(error, doing: .scad)
                 self.isBusy = false
                 self.refreshToolbar()
                 self.refreshContent()
@@ -526,7 +526,7 @@ final class SCADViewController: UIViewController {
             } catch {
                 self.isBusy = false
                 self.refreshToolbar()
-                self.showBanner(error.localizedDescription, shareURL: nil)
+                self.showBanner(NXProblem.text(error, doing: .scad), shareURL: nil)
             }
         }
     }
@@ -792,7 +792,7 @@ struct SCADParametersSheet: View {
             presets = updated
             activePresetName = name
         } catch {
-            presetError = error.localizedDescription
+            presetError = NXProblem.text(error, doing: .save)
         }
     }
 
@@ -805,7 +805,7 @@ struct SCADParametersSheet: View {
             presets = updated
             if activePresetName == name { activePresetName = nil }
         } catch {
-            presetError = error.localizedDescription
+            presetError = NXProblem.text(error, doing: .save)
         }
     }
 

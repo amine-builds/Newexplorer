@@ -1467,7 +1467,7 @@ private final class USBHTTPServer: @unchecked Sendable {
             var isDir: ObjCBool = false
             if Files.fm.fileExists(atPath: candidate.path, isDirectory: &isDir) {
                 if let vals = try? candidate.resourceValues(forKeys: [.isSymbolicLinkKey]), vals.isSymbolicLink == true {
-                    throw ExplorerError("Symbolic links cannot be accessed over USB.")
+                    throw ExplorerError("Symbolic links cannot be accessed over USB.", why: .link)
                 }
                 let resolved = candidate.standardizedFileURL.resolvingSymlinksInPath()
                 let rootPrefix = canonRoot.path.hasSuffix("/") ? canonRoot.path : canonRoot.path + "/"
@@ -1521,7 +1521,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                 let resolved = try resolveJailedLocal(rootURL: topGrant.url, logicalPath: norm)
                 return .local(url: resolved.url, keep: topGrant, norm: resolved.norm)
             }
-            throw ExplorerError("Top-level folder of \(place.title) has not been granted in NewExplorer.")
+            throw ExplorerError("Top-level folder of \(place.title) has not been granted in NewExplorer.", why: .noAccess)
         }
     }
 
@@ -1577,7 +1577,7 @@ private final class USBHTTPServer: @unchecked Sendable {
             }
             sendJSON(fd: fd, status: 200, object: ["albums": albums])
         } catch {
-            sendText(fd: fd, status: 500, reason: "Internal Server Error", body: error.localizedDescription)
+            sendText(fd: fd, status: 500, reason: "Internal Server Error", body: NXProblem.served(error))
         }
     }
 
@@ -1663,7 +1663,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                 "items": items,
             ])
         } catch {
-            sendText(fd: fd, status: 500, reason: "Internal Server Error", body: error.localizedDescription)
+            sendText(fd: fd, status: 500, reason: "Internal Server Error", body: NXProblem.served(error))
         }
     }
 
@@ -1840,7 +1840,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                 }
                 streamLocalFile(fd: fd, url: lease.url, req: req, headOnly: headOnly, asAttachment: asAttachment, extraHeaders: headers)
             } catch {
-                sendText(fd: fd, status: 500, reason: "Internal Server Error", body: error.localizedDescription)
+                sendText(fd: fd, status: 500, reason: "Internal Server Error", body: NXProblem.served(error))
             }
             return
         }
@@ -1878,7 +1878,7 @@ private final class USBHTTPServer: @unchecked Sendable {
             }
             streamLocalFile(fd: fd, url: fileURL, req: req, headOnly: headOnly, asAttachment: asAttachment, extraHeaders: headers)
         } catch {
-            sendText(fd: fd, status: 500, reason: "Internal Server Error", body: error.localizedDescription)
+            sendText(fd: fd, status: 500, reason: "Internal Server Error", body: NXProblem.served(error))
         }
     }
 
@@ -1890,7 +1890,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         let a = try Files.fm.attributesOfItem(atPath: file.path)
         guard let device = a[.systemNumber] as? NSNumber, let inode = a[.systemFileNumber] as? NSNumber,
               let type = a[.type] as? FileAttributeType, type != .typeSymbolicLink,
-              !folder || type == .typeDirectory else { throw ExplorerError("Refresh this folder first.") }
+              !folder || type == .typeDirectory else { throw ExplorerError("Refresh this folder first.", why: .changed) }
         var data = "\(listingSalt)|\(device)|\(inode)|\(file.path)"
         if !folder {
             let time = (a[.modificationDate] as? Date)?.timeIntervalSince1970.bitPattern ?? 0
@@ -1910,7 +1910,7 @@ private final class USBHTTPServer: @unchecked Sendable {
         guard (0...128).contains(depth) else { throw ExplorerError("Invalid folder depth.") }
         for _ in 0..<depth { parent.deleteLastPathComponent() }
         guard try stamp(parent, folder: true) == scope else {
-            throw ExplorerError("The destination changed. Refresh the iPhone folder.")
+            throw ExplorerError("The destination changed. Refresh the iPhone folder.", why: .changed)
         }
     }
 
@@ -1930,7 +1930,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                 answer["sha256"] = try USBUploadDigest.sha256Hex(of: url)
             }
             sendJSON(fd: fd, status: 200, object: answer)
-        } catch { sendText(fd: fd, status: 409, reason: "Conflict", body: error.localizedDescription) }
+        } catch { sendText(fd: fd, status: 409, reason: "Conflict", body: NXProblem.served(error)) }
     }
 
     private func handleFilesList(fd: Int32, req: ParsedHTTPRequest) {
@@ -1977,7 +1977,7 @@ private final class USBHTTPServer: @unchecked Sendable {
             }
             sendJSON(fd: fd, status: 200, object: ["entries": rows, "scope": scope])
         } catch {
-            sendText(fd: fd, status: 400, reason: "Bad Request", body: error.localizedDescription)
+            sendText(fd: fd, status: 400, reason: "Bad Request", body: NXProblem.served(error))
         }
     }
 
@@ -2051,7 +2051,7 @@ private final class USBHTTPServer: @unchecked Sendable {
             }
             sendJSON(fd: fd, status: 200, object: ["results": results])
         } catch {
-            sendText(fd: fd, status: 400, reason: "Bad Request", body: error.localizedDescription)
+            sendText(fd: fd, status: 400, reason: "Bad Request", body: NXProblem.served(error))
         }
     }
 
@@ -2088,7 +2088,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                 streamLocalFile(fd: fd, url: url, req: req, headOnly: headOnly, asAttachment: asAttachment, extraHeaders: extra)
             }
         } catch {
-            sendText(fd: fd, status: 404, reason: "Not Found", body: error.localizedDescription)
+            sendText(fd: fd, status: 404, reason: "Not Found", body: NXProblem.served(error))
         }
     }
 
@@ -2223,7 +2223,7 @@ private final class USBHTTPServer: @unchecked Sendable {
             success = true
             sendJSON(fd: fd, status: existed ? 200 : 201, object: ["ok": true, "path": norm])
         } catch {
-            sendText(fd: fd, status: 400, reason: "Bad Request", body: error.localizedDescription)
+            sendText(fd: fd, status: 400, reason: "Bad Request", body: NXProblem.served(error))
         }
     }
 
@@ -2332,7 +2332,7 @@ private final class USBHTTPServer: @unchecked Sendable {
             NXDiagnostics.shared.event("receive_start", id: req.query["job"] ?? "", total: size)
             sendJSON(fd: fd, status: 201, object: ["id": id, "expected_size": size])
         } catch {
-            sendText(fd: fd, status: 409, reason: "Conflict", body: error.localizedDescription)
+            sendText(fd: fd, status: 409, reason: "Conflict", body: NXProblem.served(error))
         }
     }
 
@@ -2485,7 +2485,7 @@ private final class USBHTTPServer: @unchecked Sendable {
             sendJSON(fd: fd, status: stillExists ? 200 : 201,
                      object: ["ok": true, "path": session.path, "size": session.size, "sha256": sha])
         } catch {
-            sendText(fd: fd, status: 412, reason: "Precondition Failed", body: error.localizedDescription)
+            sendText(fd: fd, status: 412, reason: "Precondition Failed", body: NXProblem.served(error))
         }
     }
 
@@ -2521,7 +2521,7 @@ private final class USBHTTPServer: @unchecked Sendable {
             try Files.fm.createDirectory(at: url, withIntermediateDirectories: false)
             sendJSON(fd: fd, status: 201, object: ["ok": true])
         } catch {
-            sendText(fd: fd, status: 400, reason: "Bad Request", body: error.localizedDescription)
+            sendText(fd: fd, status: 400, reason: "Bad Request", body: NXProblem.served(error))
         }
     }
 
@@ -2549,7 +2549,7 @@ private final class USBHTTPServer: @unchecked Sendable {
             }
             if let version {
                 guard try stamp(srcURL) == version, srcURL.deletingLastPathComponent().standardizedFileURL.path == dstURL.deletingLastPathComponent().standardizedFileURL.path else {
-                    throw ExplorerError("The item changed. Refresh the folder.")
+                    throw ExplorerError("The item changed. Refresh the folder.", why: .changed)
                 }
             }
             if srcNorm == dstNorm {
@@ -2578,7 +2578,7 @@ private final class USBHTTPServer: @unchecked Sendable {
             }
             sendJSON(fd: fd, status: existed ? 204 : 201, object: ["ok": true])
         } catch {
-            sendText(fd: fd, status: 400, reason: "Bad Request", body: error.localizedDescription)
+            sendText(fd: fd, status: 400, reason: "Bad Request", body: NXProblem.served(error))
         }
     }
 
@@ -2597,14 +2597,14 @@ private final class USBHTTPServer: @unchecked Sendable {
                 return
             }
             if let version = req.query["version"] {
-                guard try stamp(url) == version else { throw ExplorerError("The item changed. Refresh the folder.") }
+                guard try stamp(url) == version else { throw ExplorerError("The item changed. Refresh the folder.", why: .changed) }
             } else if !req.path.hasPrefix("/dav/") {
                 throw ExplorerError("Refresh with an updated Companion before deleting.")
             }
             try Files.fm.removeItem(at: url)
             sendText(fd: fd, status: 204, reason: "No Content", body: "")
         } catch {
-            sendText(fd: fd, status: 400, reason: "Bad Request", body: error.localizedDescription)
+            sendText(fd: fd, status: 400, reason: "Bad Request", body: NXProblem.served(error))
         }
     }
 
@@ -2694,7 +2694,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                 xml += "</D:multistatus>\n"
                 sendBytes(fd: fd, status: 207, reason: "Multi-Status", contentType: "application/xml; charset=utf-8", data: Data(xml.utf8))
             } catch {
-                sendText(fd: fd, status: 404, reason: "Not Found", body: error.localizedDescription)
+                sendText(fd: fd, status: 404, reason: "Not Found", body: NXProblem.served(error))
             }
         case "GET", "HEAD":
             do {
@@ -2706,7 +2706,7 @@ private final class USBHTTPServer: @unchecked Sendable {
                 defer { withExtendedLifetime(keep) {} }
                 streamLocalFile(fd: fd, url: url, req: req, headOnly: req.method == "HEAD", asAttachment: false)
             } catch {
-                sendText(fd: fd, status: 404, reason: "Not Found", body: error.localizedDescription)
+                sendText(fd: fd, status: 404, reason: "Not Found", body: NXProblem.served(error))
             }
         case "PUT":
             let overwrite = req.header("overwrite")?.uppercased() != "F"
@@ -3057,7 +3057,7 @@ private final class USBHTTPServer: @unchecked Sendable {
 
     static func normalizeLogicalPath(_ raw: String) throws -> String {
         if raw.contains("\0") || raw.contains("\\") {
-            throw ExplorerError("Invalid path characters.")
+            throw ExplorerError("Invalid path characters.", why: .name)
         }
         var segs: [String] = []
         for s in raw.split(separator: "/") {
@@ -3375,7 +3375,7 @@ final class USBBridgeService: ObservableObject {
                 }
             }
         } catch {
-            lastError = error.localizedDescription
+            lastError = NXProblem.text(error, doing: .cable, at: .iphone)
             throw error
         }
         httpServer = http
@@ -3444,7 +3444,7 @@ final class USBBridgeService: ObservableObject {
             try rev.start(reversePort: reqReverse)
         } catch {
             if !hadServer { stopHTTPServerIfUnused() }
-            lastError = error.localizedDescription
+            lastError = NXProblem.text(error, doing: .cable, at: .iphone)
             throw error
         }
 
@@ -3489,7 +3489,7 @@ final class USBBridgeService: ObservableObject {
         do {
             try ensureHTTPServer(port: Self.defaultIPhonePort)
         } catch {
-            wifiLinkState = .failed(error.localizedDescription)
+            wifiLinkState = .failed(NXProblem.text(error, doing: .wifiLink, at: .iphone))
             return
         }
         guard iphonePort > 0, let httpServer else { return }
@@ -3646,6 +3646,7 @@ final class USBBridgeService: ObservableObject {
                 try start()
                 startedAutomatically = true
             } catch {
+                NXProblem.note(error, doing: .cable, at: .iphone)
                 lastError = "USB could not start. Try Start USB Cable Mode."
             }
             return
@@ -3746,7 +3747,7 @@ final class USBBridgeService: ObservableObject {
     /// Build 75 (B74-7): a session to the PC the Wi-Fi link goes to, so a diagnostics report shared with
     /// no PC pane open and no cable still holds the PC's sanitized log. Same pinned certificate as the link.
     func makeWiFiLinkWebDAVSession() async throws -> WebDAVSession {
-        guard wifiOutboundReady else { throw ExplorerError("The Wi-Fi link to the PC is not connected.") }
+        guard wifiOutboundReady else { throw ExplorerError("The Wi-Fi link to the PC is not connected.", why: .cantConnect) }
         let candidates = wifiLinkCandidates
         guard let server = candidates.first(where: { $0.id == USBSettings.shared.wifiLinkServerID }) ?? candidates.first,
               let auth = SavedWebDAVServers.shared.auth(for: server) else {
@@ -3867,7 +3868,7 @@ final class USBBridgeService: ObservableObject {
             throw ExplorerError("Add this PC again with its QR code to trust it.")
         }
         guard let session = await trustSession(for: fingerprint) else {
-            throw ExplorerError("\(server.title) can't be reached now. Connect the cable, or join the same Wi-Fi as the PC, and open NewExplorer Companion there.")
+            throw ExplorerError("\(server.title) can't be reached now. Connect the cable, or join the same Wi-Fi as the PC, and open NewExplorer Companion there.", why: .cantConnect)
         }
         defer { session.disconnect() }
         guard session.capabilities.supportsPairing else {
@@ -3932,7 +3933,7 @@ final class USBBridgeService: ObservableObject {
             do {
                 guard session.capabilities.companionName == peerCompanionName,
                       session.capabilities.companionVersion == peerCompanionVersion else {
-                    throw ExplorerError("The PC Companion changed. Check the builds and try again.")
+                    throw ExplorerError("The PC Companion changed. Check the builds and try again.", why: .changed)
                 }
                 restarting = try await session.installCompanionUpdate(exe, version: bundled.version, build: bundled.buildName)
                 session.disconnect()
@@ -3957,7 +3958,7 @@ final class USBBridgeService: ObservableObject {
             }
             companionUpdateMessage = "NewExplorer Companion \(bundled.buildName) is installed. If the PC doesn't reconnect, start NewExplorer Companion again on the PC."
         } catch {
-            companionUpdateMessage = error.localizedDescription
+            companionUpdateMessage = NXProblem.text(error, doing: .updatePC, at: .pc(.usb))
         }
     }
 
@@ -4380,14 +4381,14 @@ struct USBModeSheet: View {
         scannedPC = nil
         errorMessage = nil
         pairingPC = true
-        Task {
+        NXDiagnostics.asOne { Task {
             defer { pairingPC = false }
             do {
                 _ = try await CompanionPairing.pair(code)
             } catch {
-                errorMessage = error.localizedDescription
+                errorMessage = NXProblem.text(error, doing: .pair, at: .pc(nil))
             }
-        }
+        } }
     }
 
     /// Build 58: one row per saved PC. Build 76 (NX076-09): each row says how this iPhone's trust in the PC
@@ -4506,14 +4507,14 @@ struct USBModeSheet: View {
     private func ask(_ server: SavedWebDAVServer) {
         errorMessage = nil
         askingTrust = server.id
-        Task {
+        NXDiagnostics.asOne { Task {
             defer { askingTrust = nil }
             do {
                 try await bridge.requestTrust(server)
             } catch {
-                errorMessage = error.localizedDescription
+                errorMessage = NXProblem.text(error, doing: .trust, at: .pc(nil))
             }
-        }
+        } }
     }
 
     /// No longer trusted (or never): the saved PC and its entry can go.
@@ -4596,23 +4597,23 @@ struct USBModeSheet: View {
         do {
             try bridge.start()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = NXProblem.text(error, doing: .cable, at: .iphone)
         }
     }
 
     private func openUSBComputer(in paneLabel: String) {
         errorMessage = nil
         connectingPane = paneLabel
-        Task {
+        NXDiagnostics.asOne { Task {
             defer { connectingPane = nil }
             do {
                 let session = try await bridge.makeUSBWebDAVSession()
                 openInPane(paneLabel, session)
                 dismiss()
             } catch {
-                errorMessage = error.localizedDescription
+                errorMessage = NXProblem.text(error, doing: .connect, at: .pc(.usb))
             }
-        }
+        } }
     }
 }
 

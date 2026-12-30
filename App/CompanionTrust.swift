@@ -475,7 +475,7 @@ final class WiFiStatus: @unchecked Sendable {
 
     /// The plain reason when a computer on this network can't be reached because the iPhone is off Wi-Fi.
     static func explain(_ error: Error) -> Error {
-        shared.isOnWiFi ? error : ExplorerError(notOnWiFiMessage)
+        shared.isOnWiFi ? error : ExplorerError(notOnWiFiMessage, why: .offline)
     }
 }
 

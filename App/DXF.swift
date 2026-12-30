@@ -253,7 +253,7 @@ enum DXFReader {
                 }
             }
         }
-        if broken { throw ExplorerError("This DXF file is damaged, or it’s another kind of file.") }
+        if broken { throw ExplorerError("This DXF file is damaged, or it’s another kind of file.", why: .damaged) }
         return tags
     }
 
@@ -264,7 +264,7 @@ enum DXFReader {
         let shortCodes = count > index + 1 && bytes[index] == 0 && bytes[index + 1] != 0
         var tags: [DXFTag] = []
         tags.reserveCapacity(count / 10)
-        let cutShort = ExplorerError("This binary DXF file is cut short.")
+        let cutShort = ExplorerError("This binary DXF file is cut short.", why: .damaged)
         while index < count {
             var code: Int
             if shortCodes {

@@ -258,7 +258,7 @@ final class StreamingDownloadState: @unchecked Sendable {
             response = http
             guard (200...299).contains(http.statusCode) else {
                 if http.statusCode == 412 {
-                    failed = ExplorerError("The source changed during download.", status: 412)
+                    failed = ExplorerError("The source changed during download.", status: 412, why: .sourceChanged)
                 } else {
                     failed = WebDAVSession.httpError(for: http, data: nil)
                 }
@@ -630,7 +630,7 @@ final class WebDAVXMLParser: NSObject, XMLParserDelegate {
         parser.shouldProcessNamespaces = true
         parser.delegate = delegate
         guard parser.parse() else {
-            throw ExplorerError("Could not read the WebDAV folder listing.")
+            throw ExplorerError("Could not read the WebDAV folder listing.", why: .damaged)
         }
 
         let normBase = WebDAVSession.normalizePath(basePath)
@@ -683,7 +683,7 @@ final class WebDAVXMLParser: NSObject, XMLParserDelegate {
         let parser = XMLParser(data: data)
         parser.shouldProcessNamespaces = true
         parser.delegate = delegate
-        guard parser.parse() else { throw ExplorerError("Could not read the WebDAV answer.") }
+        guard parser.parse() else { throw ExplorerError("Could not read the WebDAV answer.", why: .damaged) }
         // Build 84: an answer that can't be read isn't the answer that nothing is there. Some servers name what is inside a folder too.
         let rows = delegate.responses.filter { !$0.href.isEmpty }
         func isAsked(_ row: RawResponse) -> Bool {
@@ -691,12 +691,12 @@ final class WebDAVXMLParser: NSObject, XMLParserDelegate {
             return (WebDAVSession.normalizePath(path) as NSString).lastPathComponent == name
         }
         guard let row = rows.count == 1 ? rows.first : rows.filter(isAsked).min(by: { $0.href.count < $1.href.count }) else {
-            throw ExplorerError("Could not read the WebDAV answer.")
+            throw ExplorerError("Could not read the WebDAV answer.", why: .damaged)
         }
         // "This one isn't there", said inside an answer about several things.
         guard row.status.isEmpty || row.status.contains(" 200") else {
             if row.status.contains(" 404") { return nil }
-            throw ExplorerError("Could not read the WebDAV answer.")
+            throw ExplorerError("Could not read the WebDAV answer.", why: .damaged)
         }
         return Entry(id: name, name: name, isFolder: row.isCollection,
                      bytes: row.isCollection ? nil : row.contentLength, date: row.modified, look: row.look)
@@ -1403,7 +1403,7 @@ final class WebDAVSession: @unchecked Sendable {
                     }
                 }
                 guard let task = created else {
-                    continuation.resume(throwing: ExplorerError("WebDAV session disconnected."))
+                    continuation.resume(throwing: ExplorerError("WebDAV session disconnected.", why: .connectionLost))
                     return
                 }
                 if Task.isCancelled || meter?.isCancelled == true {
@@ -1458,7 +1458,7 @@ final class WebDAVSession: @unchecked Sendable {
                     }
                 }
                 guard let task = created else {
-                    continuation.resume(throwing: ExplorerError("WebDAV session disconnected."))
+                    continuation.resume(throwing: ExplorerError("WebDAV session disconnected.", why: .connectionLost))
                     return
                 }
                 if Task.isCancelled {
@@ -1722,9 +1722,9 @@ final class WebDAVSession: @unchecked Sendable {
     func rootChangedError(after staleStamp: String?, restarted: String = restartStoppedCopyMessage, status: Int = 409) async -> Error {
         if let staleStamp, !staleStamp.isEmpty, await refreshRootStamp(after: staleStamp) != nil {
             sessionLock.withLock { restartFoundAt = ProcessInfo.processInfo.systemUptime }
-            return ExplorerError(restarted, status: status)
+            return ExplorerError(restarted, status: status, why: .otherFolder)
         }
-        return ExplorerError(Self.sharedFolderChangedMessage, status: status)
+        return ExplorerError(Self.sharedFolderChangedMessage, status: status, why: .otherFolder)
     }
 
     /// Build 84: the PC has refused a request that belonged to an earlier run, and it is the same PC with the same shared folder. The
@@ -1765,10 +1765,10 @@ final class WebDAVSession: @unchecked Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         switch refusal(of: response) {
         case "destination-changed": return ReplaceRefused(name: nil)
-        case "root-changed": return ExplorerError(sharedFolderChangedMessage, status: response.statusCode)
-        case "source-changed": return ExplorerError(body.isEmpty ? "The source changed during the copy." : body, status: response.statusCode)
+        case "root-changed": return ExplorerError(sharedFolderChangedMessage, status: response.statusCode, why: .otherFolder)
+        case "source-changed": return ExplorerError(body.isEmpty ? "The source changed during the copy." : body, status: response.statusCode, why: .sourceChanged)
         // Build 84: not a name that is taken, so a copy doesn't ask its question again.
-        case "in-use": return ExplorerError(body.isEmpty ? "A program on the PC has it open." : body, status: response.statusCode)
+        case "in-use": return ExplorerError(body.isEmpty ? "A program on the PC has it open." : body, status: response.statusCode, why: .inUse)
         default: break
         }
         let status = response.statusCode
@@ -1778,18 +1778,18 @@ final class WebDAVSession: @unchecked Sendable {
             // ask it how the pairing stands, so Trust this PC shows it.
             if response.value(forHTTPHeaderField: shareHeader)?.lowercased() == "check" {
                 Task { @MainActor in await USBBridgeService.shared.syncTrust() }
-                return ExplorerError(shareCheckMessage, status: status)
+                return ExplorerError(shareCheckMessage, status: status, why: .notTrusted)
             }
-            return ExplorerError("Authentication failed (401). Check your token or username and password.", status: status)
+            return ExplorerError("Authentication failed (401). Check your token or username and password.", status: status, why: .wrongPassword)
         case 403:
             if response.value(forHTTPHeaderField: shareHeader)?.lowercased() == "pair" {
                 // A PC paired before it gave grants: fetch this iPhone's grant if it has one now.
                 Task { @MainActor in await USBBridgeService.shared.syncTrust() }
-                return ExplorerError(sharePairMessage, status: status)
+                return ExplorerError(sharePairMessage, status: status, why: .notTrusted)
             }
-            return ExplorerError(body.isEmpty ? "Access denied by server (403)." : body, status: status)
+            return ExplorerError(body.isEmpty ? "Access denied by server (403)." : body, status: status, why: .refused)
         case 404:
-            return ExplorerError("Item not found on server (404).", status: status)
+            return ExplorerError("Item not found on server (404).", status: status, why: .notFound)
         case 409:
             return NameTakenOnServer(message: body.isEmpty ? "Conflict on server (409). That name may already exist." : body)
         case 412:
@@ -1837,12 +1837,12 @@ final class WebDAVSession: @unchecked Sendable {
             let (data, resp) = try await urlSession.data(for: optReq)
             guard let http = resp as? HTTPURLResponse else {
                 urlSession.invalidateAndCancel()
-                throw ExplorerError("The server did not return a valid HTTP response.")
+                throw ExplorerError("The server did not return a valid HTTP response.", why: .cantConnect)
             }
             // NewExplorer Companion 1.0.49 and later answers Wi-Fi requests only over HTTPS.
             upgradeToHTTPS = Self.companionWantsHTTPS(http, url: canonicalURL)
             if !upgradeToHTTPS, wouldShowItsToken(auth, to: canonicalURL) {
-                throw ExplorerError("No NewExplorer Companion with HTTPS answered at this address, so the token wasn't sent. Check the address, or update the Companion on the PC.")
+                throw ExplorerError("No NewExplorer Companion with HTTPS answered at this address, so the token wasn't sent. Check the address, or update the Companion on the PC.", why: .cantConnect)
             }
             // Some third-party WebDAV servers answer 405 to OPTIONS; verify via PROPFIND Depth: 0 if needed.
             if http.statusCode == 401 || http.statusCode == 403 {
@@ -2470,7 +2470,7 @@ final class WebDAVSession: @unchecked Sendable {
             case "root-changed":
                 return await rootChangedError(after: copyStamp, status: status)
             case "source-changed":
-                return ExplorerError(message ?? "The source changed during the copy.", status: status)
+                return ExplorerError(message ?? "The source changed during the copy.", status: status, why: .sourceChanged)
             case "name-taken":
                 return NameTakenOnServer(message: message ?? "That name already exists on the server.")
             default:
@@ -2480,9 +2480,9 @@ final class WebDAVSession: @unchecked Sendable {
             case 409 where ref == nil, 412 where ref == nil:
                 return NameTakenOnServer(message: message ?? "That name already exists on the server.")
             case 507:
-                return ExplorerError(message ?? "Not enough space on the destination drive.", status: 507)
+                return ExplorerError(message ?? "Not enough space on the destination drive.", status: 507, why: .pcFull)
             case 403:
-                return ExplorerError(message ?? "Access denied by server (403).", status: 403)
+                return ExplorerError(message ?? "Access denied by server (403).", status: 403, why: .refused)
             default:
                 return ExplorerError(message ?? "Copy failed on PC (HTTP \(status)).", status: status)
             }
@@ -2546,7 +2546,7 @@ final class WebDAVSession: @unchecked Sendable {
                 if http.statusCode == 404 || http.statusCode == 405 {
                     let ref = http.value(forHTTPHeaderField: "X-NX-Refusal")?.trimmingCharacters(in: .whitespaces).lowercased()
                     if http.statusCode == 404 && ref == "source-not-found" {
-                        throw ExplorerError("Item not found on server (404).", status: 404)
+                        throw ExplorerError("Item not found on server (404).", status: 404, why: .notFound)
                     }
                     throw ServerCopyUnavailable()
                 }
@@ -2743,7 +2743,7 @@ final class WebDAVSession: @unchecked Sendable {
             try await checkHTTPForCopy(http, data: data, copyStamp: rootStamp ?? activeRootStamp)
         }
         guard let result = http.value(forHTTPHeaderField: "X-NX-Revision"), !result.isEmpty else {
-            throw ExplorerError("Could not verify the file on the PC.")
+            throw ExplorerError("Could not verify the file on the PC.", why: .unverified)
         }
         return result
     }
@@ -2758,7 +2758,7 @@ final class WebDAVSession: @unchecked Sendable {
     /// Throws when it can't be verified (no support, a folder, another status or a bad revision).
     func destinationRevision(at path: String) async throws -> DestinationProbe {
         guard capabilities.isCompanion, capabilities.supportsDestRevision else {
-            throw ExplorerError("Could not verify the file on the PC.")
+            throw ExplorerError("Could not verify the file on the PC.", why: .unverified)
         }
         try await leaveDeadCable()
         let (data, http) = try await sendData(makeRequest(url: itemURL(forPath: path), method: "HEAD"))
@@ -2766,7 +2766,7 @@ final class WebDAVSession: @unchecked Sendable {
         try Self.checkHTTP(http, data: data)
         guard let result = http.value(forHTTPHeaderField: "X-NX-Revision")?.trimmingCharacters(in: .whitespaces),
               Self.isRevision(result) else {
-            throw ExplorerError("Could not verify the file on the PC.")
+            throw ExplorerError("Could not verify the file on the PC.", why: .unverified)
         }
         return .file(result)
     }
@@ -3031,7 +3031,7 @@ final class WebDAVSession: @unchecked Sendable {
             do {
                 return try await askOnce()
             } catch is SourceChangedDuringDownload {
-                throw ExplorerError("The source changed during download.")
+                throw ExplorerError("The source changed during download.", why: .sourceChanged)
             } catch {
                 if meter?.isCancelled == true || Task.isCancelled || error is CancellationError {
                     throw CancellationError()
@@ -3123,12 +3123,12 @@ final class WebDAVSession: @unchecked Sendable {
         let elapsed = max(ProcessInfo.processInfo.systemUptime - started, 0.0001)
         if response.expectedContentLength >= 0 && bytesWritten != response.expectedContentLength {
             try? Files.fm.removeItem(at: localURL)
-            throw ExplorerError("Incomplete download. The source has been kept.")
+            throw ExplorerError("Incomplete download. The source has been kept.", why: .connectionLost)
         }
         // The PC refuses another version itself. This is for one that doesn't compare it.
         if Self.isAnotherVersion(response.value(forHTTPHeaderField: "X-NX-Revision"), than: wanted) {
             try? Files.fm.removeItem(at: localURL)
-            throw ExplorerError("The source changed during download.", status: 412)
+            throw ExplorerError("The source changed during download.", status: 412, why: .sourceChanged)
         }
 
         var verified = false
@@ -3156,7 +3156,7 @@ final class WebDAVSession: @unchecked Sendable {
                                                                     expectedRevision: rev, meter: meter) {
                         if !remote.revisionChecked, let rev {
                             guard try await revision(at: path, refreshRoot: false, rootStamp: copyStamp) == rev else {
-                                throw ExplorerError("The source changed during download.")
+                                throw ExplorerError("The source changed during download.", why: .sourceChanged)
                             }
                         }
                         guard localHex.caseInsensitiveCompare(remote.sha256) == .orderedSame else {
@@ -3195,7 +3195,7 @@ final class WebDAVSession: @unchecked Sendable {
                     return task
                 }
                 guard let task = created else {
-                    continuation.resume(throwing: ExplorerError("WebDAV session disconnected."))
+                    continuation.resume(throwing: ExplorerError("WebDAV session disconnected.", why: .connectionLost))
                     return
                 }
                 if Task.isCancelled {
@@ -3230,7 +3230,7 @@ final class WebDAVSession: @unchecked Sendable {
         let startKey = speedKey()
         // Build 75 review (FIX-07): the first HEAD also waits for Wi-Fi when the cable came out between files.
         let version = try await againOnNewRoute(meter: meter) { try await self.revision(at: path) }
-        if Self.isAnotherVersion(version, than: wanted) { throw ExplorerError("The source changed during download.", status: 412) }
+        if Self.isAnotherVersion(version, than: wanted) { throw ExplorerError("The source changed during download.", status: 412, why: .sourceChanged) }
         let copyStamp = activeRootStamp
         NXDiagnostics.shared.event("range_begin", total: totalSize)
         let plan = Self.defaultDownloadPlan(chunkSize: capabilities.chunkSize, maxStreams: capabilities.maxStreams)
@@ -3316,13 +3316,13 @@ final class WebDAVSession: @unchecked Sendable {
                                             let (chunkData, http) = try await self.sendData(req, refreshRoot: false, meter: meter, onBytesReceived: { lastGot.set($0) })
                                             let took = ProcessInfo.processInfo.systemUptime - sent
                                             if http.statusCode == 412 {
-                                                throw ExplorerError("The source changed during download.", status: 412)
+                                                throw ExplorerError("The source changed during download.", status: 412, why: .sourceChanged)
                                             }
                                             if (200...206).contains(http.statusCode) {
                                                 guard http.statusCode == 206,
                                                       http.value(forHTTPHeaderField: "Content-Range") == "bytes \(start)-\(end)/\(totalSize)",
                                                       version == nil || http.value(forHTTPHeaderField: "X-NX-Revision") == version else {
-                                                    throw ExplorerError("The requested range or file changed. No file was published.")
+                                                    throw ExplorerError("The requested range or file changed. No file was published.", why: .sourceChanged)
                                                 }
                                             }
                                             if (200...206).contains(http.statusCode) && chunkData.count != expectedLen {
@@ -3340,7 +3340,7 @@ final class WebDAVSession: @unchecked Sendable {
                                         continue
                                     }
                                     guard data.count == expectedLen else {
-                                        throw ExplorerError("Incomplete byte range from server (got \(data.count), expected \(expectedLen)).")
+                                        throw ExplorerError("Incomplete byte range from server (got \(data.count), expected \(expectedLen)).", why: .connectionLost)
                                     }
                                     do {
                                         try Self.pwriteAll(fd: fd, data: data, offset: start)
@@ -3371,7 +3371,7 @@ final class WebDAVSession: @unchecked Sendable {
                     let rerouted = try await settleRoute(meter: meter, expectedStamp: copyStamp)
                     if !rerouted { try await Task.sleep(nanoseconds: 1_000_000_000) }
                     guard (try? await revision(at: path, refreshRoot: false, rootStamp: copyStamp)) == version else {
-                        throw ExplorerError("The source changed during download.")
+                        throw ExplorerError("The source changed during download.", why: .sourceChanged)
                     }
                 }
             }
@@ -3394,7 +3394,7 @@ final class WebDAVSession: @unchecked Sendable {
                     if let remote {
                         if !remote.revisionChecked, let version {
                             guard try await revision(at: path, refreshRoot: false, rootStamp: copyStamp) == version else {
-                                throw ExplorerError("The source changed during download.")
+                                throw ExplorerError("The source changed during download.", why: .sourceChanged)
                             }
                         }
                         guard localHex.caseInsensitiveCompare(remote.sha256) == .orderedSame else {
@@ -3403,7 +3403,7 @@ final class WebDAVSession: @unchecked Sendable {
                         verified = true
                     } else if let version {
                         guard try await revision(at: path, refreshRoot: false, rootStamp: copyStamp) == version else {
-                            throw ExplorerError("The source changed during download.")
+                            throw ExplorerError("The source changed during download.", why: .sourceChanged)
                         }
                     }
                 } catch {
@@ -3414,7 +3414,7 @@ final class WebDAVSession: @unchecked Sendable {
             } else if let version {
                 do {
                     guard try await revision(at: path, refreshRoot: false, rootStamp: copyStamp) == version else {
-                        throw ExplorerError("The source changed during download.")
+                        throw ExplorerError("The source changed during download.", why: .sourceChanged)
                     }
                 } catch {
                     try? Files.fm.removeItem(at: localURL)
@@ -3447,7 +3447,7 @@ final class WebDAVSession: @unchecked Sendable {
     /// Build 83, part 2 (3.6): safety net before fsync — a download ends only when no range is missing.
     static func verifyDownloadComplete(written: RangeLedger, size: Int64) throws {
         guard written.missing(size: size).isEmpty else {
-            throw ExplorerError("Incomplete download. The source has been kept.")
+            throw ExplorerError("Incomplete download. The source has been kept.", why: .connectionLost)
         }
     }
 
@@ -3480,7 +3480,7 @@ final class WebDAVSession: @unchecked Sendable {
             let held = try await plan.hold(toRead)
             defer { plan.release(held) }
             let data = try readPOSIXChunk(fd: fd, maxBytes: toRead)
-            guard !data.isEmpty else { throw ExplorerError("Unexpected end of local file during upload.") }
+            guard !data.isEmpty else { throw ExplorerError("Unexpected end of local file during upload.", why: .sourceChanged) }
             update(data)
             offset += Int64(data.count)
         }
@@ -3532,7 +3532,7 @@ final class WebDAVSession: @unchecked Sendable {
         if let expectedRevision {
             guard replacing, capabilities.isCompanion, capabilities.supportsDestRevision,
                   Self.isRevision(expectedRevision) else {
-                throw ExplorerError("Could not verify the file on the PC.")
+                throw ExplorerError("Could not verify the file on the PC.", why: .unverified)
             }
         }
         let attrs = try localURL.resourceValues(forKeys: [.fileSizeKey])
@@ -3746,7 +3746,7 @@ final class WebDAVSession: @unchecked Sendable {
                     return task
                 }
                 guard let task = created else {
-                    continuation.resume(throwing: ExplorerError("WebDAV session disconnected."))
+                    continuation.resume(throwing: ExplorerError("WebDAV session disconnected.", why: .connectionLost))
                     return
                 }
                 if Task.isCancelled {
@@ -3846,7 +3846,7 @@ final class WebDAVSession: @unchecked Sendable {
                         }
                         guard !chunk.isEmpty else {
                             plan.release(held)
-                            throw ExplorerError("Unexpected end of local file during upload.")
+                            throw ExplorerError("Unexpected end of local file during upload.", why: .sourceChanged)
                         }
                         hasher.update(data: chunk)
                         let chunkOffset = offset
@@ -4242,7 +4242,7 @@ final class WebDAVSession: @unchecked Sendable {
             case .kept:
                 return true
             case .stopped:
-                throw ExplorerError("The PC didn't keep the file. It is still on this iPhone.")
+                throw ExplorerError("The PC didn't keep the file. It is still on this iPhone.", why: .checksumMismatch)
             case .wait:
                 if ProcessInfo.processInfo.systemUptime - start >= wait { throw TransferUncertain() }
             case .recommit:
@@ -4272,7 +4272,7 @@ final class WebDAVSession: @unchecked Sendable {
             }
             return total
         }
-        guard got == count else { throw ExplorerError("The file on this iPhone got shorter during the upload.") }
+        guard got == count else { throw ExplorerError("The file on this iPhone got shorter during the upload.", why: .sourceChanged) }
         return data
     }
 }
@@ -4760,7 +4760,7 @@ struct WebDAVConnectionSheet: View {
         let grant = auth.kind == .token ? pin.flatMap { TrustedPCGrants.shared.grant(for: $0) } : nil
         let connectAuth: WebDAVAuth = grant.map { .token($0) } ?? auth
 
-        connectTask = Task {
+        connectTask = NXDiagnostics.asOne { Task {
             defer { busy = false }
             do {
                 let session = try await WebDAVSession.connect(
@@ -4796,13 +4796,15 @@ struct WebDAVConnectionSheet: View {
                 connected(session)
                 dismiss()
             } catch let cert as WebDAVCertificateChallenge {
+                if cert.isMismatch { NXProblem.note(cert, doing: .connect, at: .pc(.wifi)) }
                 asked = attempt
                 pendingCert = cert
             } catch {
                 if !Task.isCancelled {
-                    self.error = WiFiStatus.explain(error).localizedDescription
+                    self.error = NXProblem.text(error, as: WiFiStatus.explain(error), doing: .connect,
+                                                at: pin == nil ? NXPlace(.webdav) : .pc(.wifi))
                 }
             }
-        }
+        } }
     }
 }

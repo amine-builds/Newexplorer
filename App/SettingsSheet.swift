@@ -117,7 +117,10 @@ struct SettingsView: View {
     private func shareReport() {
         Task {
             do { reportFile = SharedFile(url: try await makeReport()) }
-            catch { logs.notice = "Could not make the diagnostics report. Check storage and try again." }
+            catch {
+                NXProblem.note(error, doing: .exportLog, at: .iphone)
+                logs.notice = "Could not make the diagnostics report. Check storage and try again."
+            }
         }
     }
 
@@ -169,7 +172,7 @@ struct SettingsView: View {
                         Task {
                             defer { clearing = false }
                             do { try await clearTemporaryFiles(); logs.notice = "Temporary transfer files cleared." }
-                            catch { logs.notice = error.localizedDescription }
+                            catch { logs.notice = NXProblem.text(error, doing: .cleanUp, at: .iphone) }
                         }
                     }
                     .disabled(busy || clearing)
@@ -225,7 +228,10 @@ struct DiagnosticsReportButton: View {
             Task {
                 defer { making = false }
                 do { file = SharedFile(url: try await makeReport()) }
-                catch { model.notice = "Could not make the diagnostics report. Check storage and try again." }
+                catch {
+                    NXProblem.note(error, doing: .exportLog, at: .iphone)
+                    model.notice = "Could not make the diagnostics report. Check storage and try again."
+                }
             }
         } label: {
             HStack {
@@ -258,7 +264,10 @@ struct NXLogsView: View {
                 SendReportButton(sender: NXReportSender.shared, place: .logs) {
                     Task {
                         do { reportFile = SharedFile(url: try await makeReport()) }
-                        catch { model.notice = "Could not make the diagnostics report. Check storage and try again." }
+                        catch {
+                            NXProblem.note(error, doing: .exportLog, at: .iphone)
+                            model.notice = "Could not make the diagnostics report. Check storage and try again."
+                        }
                     }
                 }
                     .accessibilityIdentifier("logs-send-report")

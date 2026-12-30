@@ -223,7 +223,7 @@ final class Pane: ObservableObject {
         }
         let text = query, place = location, hidden = showHidden, ticket = generation
         searching = true
-        searchTask = Task {
+        searchTask = NXDiagnostics.asOne { Task {
             try? await Task.sleep(nanoseconds: 350_000_000)
             guard !Task.isCancelled else { return }
             do {
@@ -232,11 +232,11 @@ final class Pane: ObservableObject {
                 setSearchResults(results)
             } catch {
                 guard !Task.isCancelled else { return }
-                info = "The search stopped. \(error.localizedDescription)"
+                info = "The search stopped. \(NXProblem.text(error, doing: .search, at: .of(place)))"
                 found = []
             }
             searching = false
-        }
+        } }
     }
     func setSearchResults(_ results: [Found]) {
         homes = Dictionary(results.map { ($0.entry.id, $0.home) }, uniquingKeysWith: { first, _ in first })
@@ -443,15 +443,15 @@ final class Pane: ObservableObject {
                 let (grant, _) = try FolderGrant.restore(data)
                 let url = PaneSpot.descend(grant.url, favorite.spot.path)
                 guard PaneSpot.path(from: grant.url, to: url) == favorite.spot.path else {
-                    throw ExplorerError("The saved folder is unavailable.")
+                    throw ExplorerError("The saved folder is unavailable.", why: .noAccess)
                 }
                 // Open directly without overwriting the pane's saved "Reopen" bookmark.
                 await open(.folder(grant, url))
             } else {
                 var note: String?
-                if !(await restore(favorite.spot, note: &note, recordHistory: true)) { info = note ?? "This favorite is unavailable." }
+                if !(await restore(favorite.spot, note: &note, recordHistory: true)) { info = NXProblem.hint(note ?? "This favorite is unavailable.", doing: .restore) }
             }
-        } catch { info = error.localizedDescription }
+        } catch { info = NXProblem.text(error, doing: .restore) }
     }
     private func spot(for location: Location, requireRestoreKey: Bool = true) -> PaneSpot? {
         switch location {
@@ -523,14 +523,14 @@ final class Pane: ObservableObject {
             guard let id = spot.id, let saved = SavedShares.shared.all.first(where: { $0.id == id }) else { return false }
             do {
                 if try await connect(saved, path: spot.path, recordHistory: recordHistory) { return true }
-            } catch {}
+            } catch { NXProblem.note(error, doing: .restore, at: NXPlace(.smb)) }
             note = "Couldn’t reconnect to \(saved.title). Choose it again from the location menu."
             return false
         case .sftp:
             guard let id = spot.id, let saved = SavedSFTPServers.shared.all.first(where: { $0.id == id }) else { return false }
             do {
                 if try await connectSFTP(saved, path: spot.path, recordHistory: recordHistory) { return true }
-            } catch {}
+            } catch { NXProblem.note(error, doing: .restore, at: NXPlace(.sftp)) }
             note = "Couldn’t reconnect to \(saved.title). Choose it again from the location menu."
             return false
         case .webdav:
@@ -563,8 +563,9 @@ final class Pane: ObservableObject {
                 if try await connectWebDAV(saved, path: spot.path, recordHistory: recordHistory, restoring: true) { return true }
             } catch {
                 if generation != ticket { return true }
-                if error.localizedDescription == WebDAVSession.shareCheckMessage || error.localizedDescription == WebDAVSession.sharePairMessage {
-                    note = error.localizedDescription
+                let words = NXProblem.text(error, doing: .restore, at: saved.isCompanion ? .pc(.wifi) : NXPlace(.webdav))
+                if words == WebDAVSession.shareCheckMessage || words == WebDAVSession.sharePairMessage {
+                    note = words
                     return false
                 }
             }
@@ -647,7 +648,7 @@ final class Pane: ObservableObject {
                 marked.removeAll()
                 retryableListing = false
                 location = previous
-                message = "The PC connection is no longer approved."
+                message = NXProblem.hint("The PC connection is no longer approved.", doing: .openFolder, at: .pc(.wifi), why: .notTrusted)
             }
         }
         guard stillAuthorized() else { return false }
@@ -676,7 +677,7 @@ final class Pane: ObservableObject {
                 message = nil
             } catch {
                 guard stillAuthorized() else { return false }
-                if generation == listingTicket { message = "Couldn’t open \(location.title). \(error.localizedDescription)" }
+                if generation == listingTicket { message = "Couldn’t open \(location.title). \(NXProblem.text(error, doing: .openFolder, at: .of(location)))" }
             }
         }
         return true
@@ -741,12 +742,12 @@ final class Pane: ObservableObject {
     func reopenFolder(recordHistory: Bool = true) async {
         let defaults = UserDefaults.standard
         do {
-            guard let data = defaults.data(forKey: savedFolderKey) else { throw ExplorerError("Select the folder in Files again.") }
+            guard let data = defaults.data(forKey: savedFolderKey) else { throw ExplorerError("Select the folder in Files again.", why: .noAccess) }
             let (grant, stale) = try FolderGrant.restore(data)
             await useFolder(grant, saveBookmark: stale, recordHistory: recordHistory)
         } catch {
             defaults.set(false, forKey: restoreKey)
-            message = "Choose the saved folder again in Files. \(error.localizedDescription)"
+            message = "Choose the saved folder again in Files. \(NXProblem.text(error, doing: .restore, at: .iphone))"
         }
     }
     // Acquire security-scoped grants while the picker's callback still owns the URLs.
@@ -772,7 +773,7 @@ final class Pane: ObservableObject {
             do {
                 if let place = try Places.shared.setRoot(grant.url) { await open(.place(place), recordHistory: recordHistory) }
             } catch {
-                message = "Couldn’t keep access to \(grant.url.lastPathComponent). \(error.localizedDescription)"
+                message = "Couldn’t keep access to \(grant.url.lastPathComponent). \(NXProblem.text(error, doing: .addFolder, at: .iphone))"
             }
             return
         }
@@ -785,6 +786,7 @@ final class Pane: ObservableObject {
                 savedFolderName = grant.url.lastPathComponent
                 defaults.set(savedFolderName, forKey: savedFolderKey + ".name")
             } catch {
+                NXProblem.note(error, doing: .addFolder, at: .iphone)
                 bookmarkWarning = "Folder opened for this session. Files could not save a shortcut."
                 return
             }
@@ -872,7 +874,7 @@ final class Pane: ObservableObject {
             photosComplete = limit == nil || result.count < photoLimit
             rows = result
         } catch {
-            if generation == ticket { info = "Couldn’t load more photos. \(error.localizedDescription)" }
+            if generation == ticket { info = "Couldn’t load more photos. \(NXProblem.text(error, doing: .photos, at: .photos))" }
         }
     }
     // Lists the location. Photos come in date order from Photos itself; sorting by name or kind needs them all.
@@ -888,16 +890,16 @@ final class Pane: ObservableObject {
     // Reloads in place after a change, keeping the list's position and the selection that still exists.
     func reload() async {
         guard !busy else { return }
-        let ticket = generation
+        let ticket = generation, op = NXDiagnostics.newID(), began = ProcessInfo.processInfo.systemUptime
         do {
-            let result = try await fetch()
+            let result = try await NXDiagnostics.$operation.withValue(op) { try await fetch() }
             guard generation == ticket else { return }
             message = nil
             rows = result
             if found == nil { marked.formIntersection(result.map(\.id)) } else { searchDeeply() }
             if case .photos(nil) = location { countPhotoFolders(ticket) }
         } catch {
-            if generation == ticket { message = "Couldn’t open \(location.title). \(error.localizedDescription)" }
+            if generation == ticket { message = "Couldn’t open \(location.title). \(NXProblem.text(error, doing: .refresh, at: .of(location), began: began, id: op))" }
         }
     }
     // Pictures and Others need a look at every image, so their counts arrive after the list.
@@ -916,7 +918,7 @@ final class Pane: ObservableObject {
     private var retryableListing = false
     func refresh(restoreScrollTo: ScrollRestore? = nil) async {
         retryableListing = false
-        let ticket = UUID()
+        let ticket = UUID(), op = NXDiagnostics.newID(), began = ProcessInfo.processInfo.systemUptime
         generation = ticket
         busy = true
         rows = []
@@ -926,7 +928,7 @@ final class Pane: ObservableObject {
         message = nil
         defer { if generation == ticket { busy = false } }
         do {
-            let result = try await fetch()
+            let result = try await NXDiagnostics.$operation.withValue(op) { try await fetch() }
             if case .photos = location {
                 NXDiagnostics.shared.event("photos_pane_refreshed", item: result.count, code: generation == ticket ? 1 : 0)
             }
@@ -939,11 +941,11 @@ final class Pane: ObservableObject {
             if case .photos(nil) = location, generation == ticket { countPhotoFolders(ticket) }
         } catch let pwError as ArchivePasswordError {
             if generation == ticket {
-                message = pwError.localizedDescription
-                if case let .archive(ref, _) = location { askForPassword(of: ref, message: pwError.localizedDescription) }
+                message = NXProblem.text(pwError, doing: .openFolder, at: .archive, id: op)
+                if case let .archive(ref, _) = location { askForPassword(of: ref, message: message ?? "") }
             }
         } catch {
-            if generation == ticket { retryableListing = Self.retryListing(error); message = "Couldn’t open \(location.title). \(error.localizedDescription)" }
+            if generation == ticket { retryableListing = Self.retryListing(error); message = "Couldn’t open \(location.title). \(NXProblem.text(error, doing: .openFolder, at: .of(location), began: began, id: op))" }
         }
     }
     /// The Refresh button. A refreshed folder has a new list, so this goes back to the file that was at the top.
@@ -1053,7 +1055,10 @@ struct ExplorerView: View {
     private func shareDiagnosticsReport() {
         Task {
             do { diagnosticsFile = SharedFile(url: try await makeDiagnosticsReport()) }
-            catch { notice = "Could not make the diagnostics report. Check storage and try again." }
+            catch {
+                NXProblem.note(error, doing: .exportLog, at: .iphone)
+                notice = "Could not make the diagnostics report. Check storage and try again."
+            }
         }
     }
 
@@ -1657,7 +1662,7 @@ struct ExplorerView: View {
                         copy: { move in
                             model.take(model.selectedListedRows, move: move) { selection in
                                 guard !move || selection.canCut else {
-                                    notice = "Some selected items can only be copied. Deselect them to cut."
+                                    notice = NXProblem.hint("Some selected items can only be copied. Deselect them to cut.", doing: .cut, at: .of(model.location))
                                     return
                                 }
                                 shelf = selection
@@ -1693,7 +1698,7 @@ struct ExplorerView: View {
                 transferStatus = "Renamed \(count) \(count == 1 ? "item" : "items")."
             } catch {
                 await reloadPanes(showing: [location])
-                notice = error.localizedDescription
+                notice = NXProblem.text(error, doing: .batchRename, at: .of(location))
             }
         }
     }
@@ -1732,7 +1737,7 @@ struct ExplorerView: View {
                 }
             } catch {
                 Incoming.discard([url])
-                notice = error.localizedDescription
+                notice = NXProblem.text(error, doing: .openFile, at: .iphone)
             }
         }
     }
@@ -1803,7 +1808,7 @@ struct ExplorerView: View {
     }
     private func transfer(into pane: Pane) {
         guard let selection = shelf else { return }
-        guard !selection.move || selection.canCut else { notice = "Some selected items can only be copied."; return }
+        guard !selection.move || selection.canCut else { notice = NXProblem.hint("Some selected items can only be copied.", doing: .cut, at: .of(selection.from)); return }
         shelf = nil
         let destination = pane.location
         transferStatus = nil
@@ -1828,7 +1833,10 @@ struct ExplorerView: View {
                 Task { await reloadPanes(showing: [plan.destination]) }
             }
         }
-        if !possible { notice = "Some selected items cannot be sent to this folder. Check the selection and destination." }
+        if !possible {
+            notice = NXProblem.hint("Some selected items cannot be sent to this folder. Check the selection and destination.",
+                                    doing: .copy, at: .of(source.location, target.location))
+        }
     }
     private func localFolder(_ location: Location) -> URL? {
         switch location {
@@ -1842,7 +1850,7 @@ struct ExplorerView: View {
         switch action {
         case .delete:
             // Never accept bare names from a dialog. Only confirmDelete has the original binding.
-            notice = DeleteSelection.refused.localizedDescription
+            notice = NXProblem.text(DeleteSelection.refused, doing: .delete, at: .of(location))
         case let .rename(entry, name):
             guard let folder = localFolder(location) else {
                 // Remote rename has no conditional inverse. Never offer a name-only undo.
@@ -1853,7 +1861,7 @@ struct ExplorerView: View {
             Task {
                 guard let before = try? await FileActions.renameSnapshot(entry, in: folder),
                       pane.deleteContext == context else {
-                    notice = LocalRevision.refused.localizedDescription
+                    notice = NXProblem.text(LocalRevision.refused, doing: .rename, at: .of(location))
                     await reloadPanes(showing: [location])
                     return
                 }
@@ -1875,7 +1883,7 @@ struct ExplorerView: View {
     /// Work on files that isn't a FileAction, after any action already running. A tap for it can come while the app works,
     /// because a page or a question stays open then.
     private func inLine(_ work: @escaping @MainActor () async -> Void) {
-        Task {
+        NXDiagnostics.asOne { Task {
             await actionLine.turn { working }
             working = true
             defer {
@@ -1883,7 +1891,7 @@ struct ExplorerView: View {
                 actionLine.wake()
             }
             await work()
-        }
+        } }
     }
     // Runs a file action at a fixed location, after any action already running, then reloads the panes showing it.
     private func run(_ action: FileAction, at location: Location, pending: PendingLocalAction? = nil, mark: String? = nil, requireIdle: Bool = false, then finished: (@MainActor (Bool) async -> Void)? = nil) {
@@ -1891,18 +1899,19 @@ struct ExplorerView: View {
         if requireIdle {
             do { try DeleteConfirmation.requireIdle(busy: working, waiting: actionLine.waiting) }
             catch {
-                notice = error.localizedDescription
+                notice = NXProblem.text(error, doing: action.doing, at: .of(location))
                 Task { await reloadPanes(showing: [location]) }
                 return
             }
             working = true // Reserve synchronously, before another action can take the line.
         }
-        Task {
+        NXDiagnostics.asOne { Task {
             if !requireIdle {
                 await actionLine.turn { working }
                 working = true
             }
             transferStatus = nil
+            let began = ProcessInfo.processInfo.systemUptime
             defer {
                 working = false
                 actionLine.wake()
@@ -1918,10 +1927,10 @@ struct ExplorerView: View {
                     shelf = shelf?.removing(deleted, at: location)
                 }
                 done = true
-            } catch { notice = error.localizedDescription }
+            } catch { notice = NXProblem.text(error, doing: action.doing, at: .of(location), began: began) }
             await reloadPanes(showing: [location])
             await finished?(done)
-        }
+        } }
     }
     private func confirmDelete(_ request: DeleteConfirmation, in pane: Pane) {
         if request.selection.isRemote {
@@ -1930,7 +1939,7 @@ struct ExplorerView: View {
                 guard scenePhase == .active else { throw DeleteSelection.refused }
                 run(.delete(request.selection.items), at: request.selection.location, mark: request.mark, requireIdle: true)
             } catch {
-                notice = error.localizedDescription
+                notice = NXProblem.text(error, doing: .delete, at: .of(request.selection.location))
                 Task { await reloadPanes(showing: [request.selection.location]) }
             }
             return
@@ -1941,7 +1950,8 @@ struct ExplorerView: View {
                 guard scenePhase == .active else { throw DeleteSelection.refused }
                 stageDelete(request)
             } catch {
-                notice = error is ExplorerError ? error.localizedDescription : DeleteSelection.refused.localizedDescription
+                notice = NXProblem.text(error, as: error is ExplorerError ? error : DeleteSelection.refused, doing: .delete,
+                                        at: .of(request.selection.location))
                 await reloadPanes(showing: [request.selection.location])
             }
         }
@@ -1996,7 +2006,7 @@ struct ExplorerView: View {
                 editingFile = TextEditorRequest(url: created.url, keep: created.keep) {
                     Task { await reloadPanes(showing: [location]) }
                 }
-            } catch { notice = error.localizedDescription }
+            } catch { notice = NXProblem.text(error, doing: .newFile, at: .of(location)) }
         }
     }
     private func openTextEditor(_ row: Entry, at location: Location) {
@@ -2036,11 +2046,11 @@ struct ExplorerView: View {
                     throw error
                 }
                 remoteEditWorkspace = ws
-                editingFile = TextEditorRequest(url: local, displayName: row.name, remote: remote, onSaved: {
+                editingFile = TextEditorRequest(url: local, displayName: row.name, remote: remote, place: .of(location), onSaved: {
                     Task { await reloadPanes(showing: [location]) }
                 })
             } catch {
-                notice = error.localizedDescription
+                notice = NXProblem.text(error, doing: .openFile, at: .of(location))
             }
         }
     }
@@ -2063,11 +2073,11 @@ struct ExplorerView: View {
                     throw error
                 }
                 remoteEditWorkspace = ws
-                editingFile = TextEditorRequest(url: local, displayName: row.name, remote: remote, onSaved: {
+                editingFile = TextEditorRequest(url: local, displayName: row.name, remote: remote, place: .of(location), onSaved: {
                     Task { await reloadPanes(showing: [location]) }
                 })
             } catch {
-                notice = error.localizedDescription
+                notice = NXProblem.text(error, doing: .openFile, at: .of(location))
             }
         }
     }
@@ -2112,7 +2122,7 @@ struct ExplorerView: View {
         let (folder, keep) = spot
         let progress = Progress(totalUnitCount: 0)
         inLine {
-            bgOps.start(title: (extract ? "Extracting " : "Compressing ") + row.name, onCancel: { progress.cancel() }, reportsCommit: !extract, zipLine: extract ? nil : actionLine, work: {
+            bgOps.start(title: (extract ? "Extracting " : "Compressing ") + row.name, doing: extract ? .unpack : .zip, at: .of(location), onCancel: { progress.cancel() }, reportsCommit: !extract, zipLine: extract ? nil : actionLine, work: {
                 try await Task.detached {
                     try Task.checkCancellation()
                     try withExtendedLifetime(keep) {
@@ -2133,13 +2143,13 @@ struct ExplorerView: View {
         let location = pane.location
         guard let spot = container(of: row, in: location),
               rows.allSatisfy({ $0.placeRole == nil || $0.placeRole == .rootItem }) else {
-            notice = "Only items stored in this folder can be put in a ZIP here."
+            notice = NXProblem.hint("Only items stored in this folder can be put in a ZIP here.", doing: .zip, at: .of(location))
             return
         }
         let (folder, keep) = spot
         let progress = Progress(totalUnitCount: 0)
         inLine {
-            bgOps.start(title: "Compressing \(rows.count) \(rows.count == 1 ? "item" : "items")…", onCancel: { progress.cancel() }, reportsCommit: true, zipLine: actionLine, work: {
+            bgOps.start(title: "Compressing \(rows.count) \(rows.count == 1 ? "item" : "items")…", doing: .zip, at: .of(location), onCancel: { progress.cancel() }, reportsCommit: true, zipLine: actionLine, work: {
                 try await Task.detached {
                     try Task.checkCancellation()
                     try withExtendedLifetime(keep) {
@@ -2160,7 +2170,7 @@ struct ExplorerView: View {
         let (folder, keep) = spot
         let cancel = try? CADCancellation()
         var exportedName: String?
-        bgOps.start(title: "Exporting \(row.name) as .\(format.fileExtension)…", onCancel: {
+        bgOps.start(title: "Exporting \(row.name) as .\(format.fileExtension)…", doing: .scad, at: .of(location), onCancel: {
             cancel?.cancel()
         }, work: {
             let saved = try await Task.detached(priority: .userInitiated) {
@@ -2450,7 +2460,7 @@ struct PaneView: View {
         let ticket = UUID()
         preparingDelete = ticket
         let selection = try? DeleteSelection(rows, in: pane)
-        Task {
+        NXDiagnostics.asOne { Task {
             defer { if preparingDelete == ticket { preparingDelete = nil } }
             do {
                 guard let selection else { throw DeleteSelection.refused }
@@ -2461,10 +2471,10 @@ struct PaneView: View {
                 deletion = request
             } catch {
                 guard preparingDelete == ticket else { return }
-                pane.info = DeleteSelection.refused.localizedDescription
+                pane.info = NXProblem.text(error, as: DeleteSelection.refused, doing: .delete, at: .of(pane.location))
                 await pane.reload()
             }
-        }
+        } }
     }
     /// Build 81: since iOS 26 a question points to the view it belongs to. So the row that was swiped or long-pressed
     /// carries "Delete …?", or the pane's menu, and only while it is asked: no other row has anything of it.
@@ -2586,40 +2596,40 @@ struct PaneView: View {
         home(row) == nil && (local || (currentPlace != nil && row.placeRole == .rootItem))
     }
     private func connectSaved(_ item: SavedShare) {
-        Task {
+        NXDiagnostics.asOne { Task {
             do {
                 if try await pane.connect(item) == false {
                     prefill = item
                     connecting = true
                 }
             } catch {
-                pane.info = "Couldn’t connect to \(item.title). \(error.localizedDescription)"
+                pane.info = "Couldn’t connect to \(item.title). \(NXProblem.text(error, doing: .connect, at: NXPlace(.smb)))"
             }
-        }
+        } }
     }
     private func connectSavedSFTP(_ item: SavedSFTPServer) {
-        Task {
+        NXDiagnostics.asOne { Task {
             do {
                 if try await pane.connectSFTP(item) == false {
                     sftpPrefill = item
                     connectingSFTP = true
                 }
             } catch {
-                pane.info = "Couldn’t connect to \(item.title). \(error.localizedDescription)"
+                pane.info = "Couldn’t connect to \(item.title). \(NXProblem.text(error, doing: .connect, at: NXPlace(.sftp)))"
             }
-        }
+        } }
     }
     private func connectSavedWebDAV(_ item: SavedWebDAVServer) {
-        Task {
+        NXDiagnostics.asOne { Task {
             do {
                 if try await pane.connectWebDAV(item) == false {
                     webdavPrefill = item
                     connectingWebDAV = true
                 }
             } catch {
-                pane.info = "Couldn’t connect to \(item.title). \(error.localizedDescription)"
+                pane.info = "Couldn’t connect to \(item.title). \(NXProblem.text(error, doing: .connect, at: item.isCompanion ? .pc(.wifi) : NXPlace(.webdav)))"
             }
-        }
+        } }
     }
 
     @ViewBuilder private var locationChoices: some View {
@@ -2753,7 +2763,7 @@ struct PaneView: View {
                     }
                     Menu("Favorite locations") {
                         Button("Add current location") {
-                            do { try favorites.add(from: pane) } catch { pane.info = error.localizedDescription }
+                            do { try favorites.add(from: pane) } catch { pane.info = NXProblem.text(error, doing: .settings, at: .of(pane.location)) }
                         }.disabled(pane.favoriteSpot == nil)
                         ForEach(favorites.items) { item in
                             Button(item.title) { Task { await pane.openFavorite(item) } }
@@ -3548,7 +3558,7 @@ struct PaneView: View {
         let rows = taken.items
         guard !rows.isEmpty, downloading == nil else { return }
         downloading = rows[0].id
-        Task {
+        NXDiagnostics.asOne { Task {
             defer { downloading = nil }
             var urls: [URL] = []
             var temporaries: [URL] = []
@@ -3574,9 +3584,9 @@ struct PaneView: View {
                     CopyCleanup.shared.discard(temporary)
                 }
                 let subject = rows.count == 1 ? rows[0].name : "\(rows.count) items"
-                pane.info = "Couldn’t share \(subject). \(error.localizedDescription)"
+                pane.info = "Couldn’t share \(subject). \(NXProblem.text(error, doing: .share, at: .of(taken.from)))"
             }
-        }
+        } }
     }
 }
 
@@ -3683,7 +3693,7 @@ extension ExplorerView {
         if DebugScreens.has("pc-transfer") { bridge.showTransferForScreens() }
         if DebugScreens.has("transfer") { transfers.showForScreens() }
         if DebugScreens.has("work") {
-            bgOps.start(title: "Find duplicates and empty folders in “Long names”",
+            bgOps.start(title: "Find duplicates and empty folders in “Long names”", doing: .duplicates,
                         status: { BackgroundOpStatus(line: "Comparing contents · 1,204 of 3,870 files · 6.4 GB read", fraction: 0.31) },
                         work: { try await DebugScreens.hold() })
         }
@@ -3743,7 +3753,7 @@ extension ExplorerView {
                 }, remoteSaveCopy: { _ in name }, onSaved: {})
             } else {
                 editingFile = TextEditorRequest(url: copy, keep: nil, displayName: name, remoteSave: { _ in
-                    throw ExplorerError("The connection to the server was lost while the file was sent. The file on the server wasn’t changed, and your edits are still here.")
+                    throw ExplorerError("The connection to the server was lost while the file was sent. The file on the server wasn’t changed, and your edits are still here.", why: .connectionLost)
                 }, onSaved: {})
             }
         default:

@@ -274,14 +274,14 @@ final class Build35Tests: XCTestCase {
 
         let done = expectation(description: "op completes")
         var rejectMessage: String?
-        center.start(title: "Test op") {
+        center.start(title: "Test op", doing: .zip) {
             try await Task.sleep(nanoseconds: 30_000_000)
         } onSuccess: {
             done.fulfill()
         }
         XCTAssertTrue(center.running)
         // Starting a second op while one is running reports an error without replacing the active op.
-        center.start(title: "Second op", work: {}) {
+        center.start(title: "Second op", doing: .zip, work: {}) {
             XCTFail("Second op should not run")
         } onFailure: { msg in
             rejectMessage = msg
@@ -296,7 +296,7 @@ final class Build35Tests: XCTestCase {
         // Cancellation invokes onCancel and releases wake lock.
         var cancelCalled = false
         let started = expectation(description: "cancellable op started")
-        center.start(title: "Slow op", onCancel: { cancelCalled = true }) {
+        center.start(title: "Slow op", doing: .zip, onCancel: { cancelCalled = true }) {
             started.fulfill()
             try await Task.sleep(nanoseconds: 5_000_000_000)
         }

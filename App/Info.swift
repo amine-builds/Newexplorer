@@ -173,7 +173,7 @@ struct InfoView: View {
             do {
                 sections = try await load()
                 startHashing(force: false)
-            } catch { failure = error.localizedDescription }
+            } catch { failure = NXProblem.text(error, doing: .info) }
         }
         .onDisappear {
             hashTask?.cancel()
@@ -206,7 +206,7 @@ struct InfoView: View {
                                 InfoRow(label: "MD5", value: digests.md5)]
             } catch is CancellationError {
             } catch {
-                if !Task.isCancelled { checksumError = error.localizedDescription }
+                if !Task.isCancelled { checksumError = NXProblem.text(error, doing: .checksum) }
             }
         }
     }
@@ -311,7 +311,7 @@ enum MediaInfo {
             measure = try await Task.detached { try withExtendedLifetime(grant) { try Files.measure(folder) } }.value
         case let .place(place):
             guard let target = Places.shared.location(for: row, in: place), case let .folder(grant, folder) = target else {
-                throw ExplorerError("This folder can’t be opened. Add it again.")
+                throw ExplorerError("This folder can’t be opened. Add it again.", why: .damaged)
             }
             measure = try await Task.detached { try withExtendedLifetime(grant) { try Files.measure(folder) } }.value
         case let .archive(ref, _):
@@ -324,7 +324,7 @@ enum MediaInfo {
         case let .webdav(session, path):
             measure = try await session.measure(atPath: session.child(path, try safeName(row.name)))
         case .photos(nil):
-            guard let folder = PhotoFolder(entry: row) else { throw ExplorerError("This folder is no longer available.") }
+            guard let folder = PhotoFolder(entry: row) else { throw ExplorerError("This folder is no longer available.", why: .notFound) }
             let counts = try await PhotosAccess.counts(folder)
             return [InfoSection(title: "Folder", rows: rows([
                 ("Name", row.name), ("Kind", "Photos folder"), ("Photos", counts.photos.formatted()),
@@ -434,7 +434,7 @@ enum MediaInfo {
 
     @MainActor static func photoSections(_ entry: Entry, place: String) async throws -> [InfoSection] {
         guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [entry.id], options: nil).firstObject else {
-            throw ExplorerError("This photo is no longer available.")
+            throw ExplorerError("This photo is no longer available.", why: .notFound)
         }
         var kindText = asset.mediaType == .video ? "Video" : "Photo"
         if asset.mediaSubtypes.contains(.photoScreenshot) { kindText = "Screenshot" }

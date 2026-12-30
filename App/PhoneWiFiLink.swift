@@ -525,6 +525,8 @@ final class PhoneWiFiLink: @unchecked Sendable {
         guard !stopped, connections[id] != nil, !busy.contains(id) else { return }
         drop(id: id)
         failures += 1
+        // Build 85: only the first of a row, because a PC that is off is tried again and again.
+        if let reason, failures == 1 { _ = NXProblem.hint(reason, doing: .wifiLink, at: .pc(.wifi), why: .cantConnect) }
         queue.async {
             if self.openCount == 0 {
                 self.settle(reason.map { .failed($0) } ?? .connecting)

@@ -262,6 +262,10 @@ final class NXReportSender: ObservableObject {
             }
         }
         NXDiagnostics.shared.event("report_sent", item: marked ? 1 : 0, code: outcome == .sent ? 1 : 0)
+        if case let .failed(status) = outcome {
+            NXProblem.note(ExplorerError(outcome.text, status: status == 0 ? nil : status, why: status == 0 ? .noAnswer : nil),
+                           doing: .sendReport, at: .pc(nil))
+        }
         if outcome == .sent, marked || NXSendReport.markWaits(defaults) {
             NXSendReport.clearMark(defaults)
             waiting = false

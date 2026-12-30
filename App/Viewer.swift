@@ -77,7 +77,7 @@ final class ViewerModel: ObservableObject {
             guard let self else { return .failure("") }
             do { return try await self.content(for: entry) }
             catch is CancellationError { return .failure("") }
-            catch { return .failure(error.localizedDescription) }
+            catch { return .failure(NXProblem.text(error, doing: .viewer, at: .of(self.source))) }
         }
     }
 
@@ -129,7 +129,7 @@ final class ViewerModel: ObservableObject {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                renderError = error.localizedDescription
+                renderError = NXProblem.text(error, doing: .scad, at: .of(source))
             }
             let payload = SCADPagePayload(
                 fileURL: url,
@@ -292,7 +292,7 @@ final class ViewerModel: ObservableObject {
     // Photos show as Photos shows them: the edited version, and a Live Photo as its still image.
     private func photoContent(_ entry: Entry) async throws -> PageContent {
         guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [entry.id], options: nil).firstObject else {
-            throw ExplorerError("This photo is no longer available.")
+            throw ExplorerError("This photo is no longer available.", why: .notFound)
         }
         if asset.mediaType == .video {
             let options = PHVideoRequestOptions()
@@ -391,7 +391,7 @@ final class ViewerModel: ObservableObject {
                 await remoteTargets[entry.id]?.downloaded(target)
                 url = target
             default:
-                guard let local = source.fileURL(for: entry) else { throw ExplorerError("“\(entry.name)” can’t be opened here.") }
+                guard let local = source.fileURL(for: entry) else { throw ExplorerError("“\(entry.name)” can’t be opened here.", why: .damaged) }
                 if entry.inCloud && !downloadedIDs.contains(entry.id) {
                     // A coordinated read waits for iCloud to download the file.
                     try await Task.detached {
@@ -587,7 +587,7 @@ struct ViewerView: View {
                         } else if let remote = model.remoteEditTarget(for: entry) {
                             let current = entry
                             Button {
-                                editing = TextEditorRequest(url: remote.url, displayName: current.name, remote: remote.remote) {
+                                editing = TextEditorRequest(url: remote.url, displayName: current.name, remote: remote.remote, place: .of(model.source)) {
                                     model.markEdited(current)
                                 }
                             } label: { Image(systemName: "square.and.pencil") }
@@ -703,8 +703,8 @@ struct ViewerView: View {
         // A locked file of a 7z that was swiped to: its password is asked for in the list.
         if case let .archive(ref, _) = model.source {
             switch ref.access(for: [current]) {
-            case .refresh: problem = ArchiveRef.refreshMessage; return
-            case .password: problem = ArchivePasswordError.locked(current.name).localizedDescription; return
+            case .refresh: problem = NXProblem.hint(ArchiveRef.refreshMessage, doing: .copy, at: .archive, why: .changed); return
+            case .password: problem = NXProblem.text(ArchivePasswordError.locked(current.name), doing: .copy, at: .archive); return
             case .ready: break
             }
         }
@@ -726,11 +726,11 @@ struct ViewerView: View {
         let current = entry
         preparingShare = true
         problem = nil
-        Task {
+        NXDiagnostics.asOne { Task {
             defer { preparingShare = false }
             do { sharing = SharedFile(url: try await model.file(for: current)) }
-            catch { problem = error.localizedDescription }
-        }
+            catch { problem = NXProblem.text(error, doing: .share, at: .of(model.source)) }
+        } }
     }
 }
 
@@ -1355,7 +1355,7 @@ final class PageController: UIViewController, UIGestureRecognizerDelegate, AVPla
                 self.present(UIDocumentPickerViewController(forExporting: [url], asCopy: true), animated: true)
             case let .failure(error):
                 guard !(error is CancellationError) else { return }
-                let alert = UIAlertController(title: "Couldn’t save", message: error.localizedDescription, preferredStyle: .alert)
+                let alert = UIAlertController(title: "Couldn’t save", message: NXProblem.text(error, doing: .save, at: .iphone), preferredStyle: .alert)
                 alert.addAction(UIAlertAction(title: "OK", style: .default))
                 self.present(alert, animated: true)
             }

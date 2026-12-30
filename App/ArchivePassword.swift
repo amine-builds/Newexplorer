@@ -63,7 +63,7 @@ extension Pane {
             } catch {
                 guard opening == ticket else { return }
                 waitingRow = nil
-                info = "Couldn’t download \(name). \(error.localizedDescription)"
+                info = "Couldn’t download \(name). \(NXProblem.text(error, doing: .openFile, at: .icloud))"
                 return
             }
         }
@@ -77,7 +77,7 @@ extension Pane {
                 guard opening == ticket else { return }
                 let row = waitingRow
                 waitingRow = nil
-                archiveQuestion = ArchiveQuestion(ref: ref, rows: [], spinner: row, message: locked.localizedDescription, next: open)
+                archiveQuestion = ArchiveQuestion(ref: ref, rows: [], spinner: row, message: NXProblem.text(locked, doing: .openFolder, at: .archive), next: open)
                 return
             } catch {}
         }
@@ -100,7 +100,7 @@ extension Pane {
         case .ready: next(); return
         case .refresh:
             dropOpening()
-            info = ArchiveRef.refreshMessage
+            info = NXProblem.hint(ArchiveRef.refreshMessage, doing: .openFile, at: .archive, why: .changed)
             return
         case .password: break
         }
@@ -144,7 +144,7 @@ extension Pane {
         let ticket = opening, ref = question.ref, rows = question.rows
         guard ref.access(for: rows) != .refresh else {
             waitingRow = nil
-            info = ArchiveRef.refreshMessage
+            info = NXProblem.hint(ArchiveRef.refreshMessage, doing: .openFolder, at: .archive, why: .changed)
             return
         }
         Task {
@@ -161,10 +161,10 @@ extension Pane {
             waitingRow = nil
             if problem is ArchivePasswordError {
                 archiveQuestion = ArchiveQuestion(ref: ref, rows: rows, spinner: question.spinner,
-                                                  message: ArchivePasswordError.wrong.localizedDescription, opensPage: question.opensPage,
+                                                  message: NXProblem.text(ArchivePasswordError.wrong, doing: .openFolder, at: .archive), opensPage: question.opensPage,
                                                   interrupted: question.interrupted, next: question.next)
             } else if let problem {
-                let words = "Couldn’t open \(ref.name). \(problem.localizedDescription)"
+                let words = "Couldn’t open \(ref.name). \(NXProblem.text(problem, doing: .openFolder, at: .archive))"
                 if message == nil { info = words } else { message = words }
             } else {
                 // The previews of locked pictures can come now.

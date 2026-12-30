@@ -314,11 +314,11 @@ final class SFTPSession: @unchecked Sendable {
             }
             switch error {
             case SSHClientError.allAuthenticationOptionsFailed:
-                throw ExplorerError("Authentication failed. Check your username and \(auth.kind == .password ? "password" : "SSH key").")
+                throw ExplorerError("Authentication failed. Check your username and \(auth.kind == .password ? "password" : "SSH key").", why: .wrongPassword)
             case SSHClientError.unsupportedPasswordAuthentication:
-                throw ExplorerError("This server doesn’t accept passwords. Use an SSH key.")
+                throw ExplorerError("This server doesn’t accept passwords. Use an SSH key.", why: .unsupported)
             case SSHClientError.unsupportedPrivateKeyAuthentication:
-                throw ExplorerError("This server doesn’t accept SSH keys. Use a password.")
+                throw ExplorerError("This server doesn’t accept SSH keys. Use a password.", why: .unsupported)
             default:
                 throw error
             }
@@ -604,7 +604,7 @@ final class SFTPSession: @unchecked Sendable {
         try meter.check()
         let info = try localURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey])
         if info.isSymbolicLink == true {
-            throw ExplorerError("Uploading symbolic links is unsupported.")
+            throw ExplorerError("Uploading symbolic links is unsupported.", why: .unsupported)
         }
         let target = child(directory, try safeName(name))
         if info.isDirectory == true {
@@ -724,7 +724,7 @@ final class SFTPConnector: ObservableObject {
     func connect(_ attempt: SFTPAttempt, connected: @escaping @MainActor (SFTPSession) -> Void) {
         busy = true
         error = nil
-        task = Task {
+        task = NXDiagnostics.asOne { Task {
             defer { busy = false }
             do {
                 let session = try await SFTPSession.connect(host: attempt.host, port: attempt.port, user: attempt.user,
@@ -746,11 +746,12 @@ final class SFTPConnector: ObservableObject {
                 }
                 connected(session)
             } catch let key as SFTPHostKeyChallenge {
+                if key.isMismatch { NXProblem.note(key, doing: .connect, at: NXPlace(.sftp)) }
                 question = Question(key: key, attempt: attempt)
             } catch {
-                if !Task.isCancelled { self.error = error.localizedDescription }
+                if !Task.isCancelled { self.error = NXProblem.text(error, doing: .connect, at: NXPlace(.sftp)) }
             }
-        }
+        } }
     }
 }
 

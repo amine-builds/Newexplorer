@@ -25,7 +25,7 @@ import XCTest
         let row = Entry(id: "note.txt", name: "note.txt", isFolder: false, bytes: Int64(bytes.count), date: nil)
         let line = ActionLine(), center = BackgroundOpCenter(), board = Board()
         let (gate, release) = AsyncStream<Void>.makeStream()
-        center.start(title: "Compressing", reportsCommit: true, zipLine: line, work: {
+        center.start(title: "Compressing", doing: .zip, reportsCommit: true, zipLine: line, work: {
             for await _ in gate {}
             _ = try Files.zip([folder], named: "Saved", in: base)
         }, onSuccess: { board.order.append("zip") }, onFailure: { _ in board.order.append("failed") })
