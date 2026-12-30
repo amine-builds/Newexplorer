@@ -6,9 +6,17 @@ struct ExplorerError: LocalizedError {
     let errorDescription: String?
     /// Build 79 (NX079-08): the status of the server's answer, when a refusal is what this error is about.
     let status: Int?
-    init(_ message: String, status: Int? = nil) {
+    /// Build 85: why, as one fixed word for the report, where the app knows it.
+    let why: NXWhy?
+    /// Build 85: the line of the code that made it. The places that make one don't change for it.
+    let file: StaticString
+    let line: UInt
+    init(_ message: String, status: Int? = nil, why: NXWhy? = nil, file: StaticString = #fileID, line: UInt = #line) {
         errorDescription = message
         self.status = status
+        self.why = why
+        self.file = file
+        self.line = line
     }
 }
 

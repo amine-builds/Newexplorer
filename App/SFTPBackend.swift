@@ -54,7 +54,10 @@ struct SFTPHostKeyChallenge: Error, Equatable {
     let isMismatch: Bool
 }
 
-private struct SFTPHostKeyRejectedError: Error {}
+private struct SFTPHostKeyRejectedError: NXOwnError {
+    var nxWord: String { "ssh_key" }
+    var nxWhy: NXWhy? { .otherKey }
+}
 
 enum SFTPKeyTools {
     // Computes standard OpenSSH SHA256:<base64> fingerprint matching `ssh-keygen -lf`.

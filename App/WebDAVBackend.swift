@@ -1587,8 +1587,12 @@ final class WebDAVSession: @unchecked Sendable {
         return "body_ended"
     }
 
-    private struct ChunkHTTPError: Error {
+    private struct ChunkHTTPError: NXOwnError {
         let wrapped: Error
+        var nxWord: String { "piece" }
+        var nxWhy: NXWhy? { (wrapped as? NXOwnError)?.nxWhy }
+        var nxStatus: Int? { (wrapped as? NXOwnError)?.nxStatus }
+        var nxPlace: NXCodePlace? { (wrapped as? NXOwnError)?.nxPlace }
     }
 
     /// Build 76 (NX076-01): `pieceBytes` is the piece's length, counted in the timing record each time
@@ -2943,7 +2947,10 @@ final class WebDAVSession: @unchecked Sendable {
         return verified
     }
 
-    private struct SourceChangedDuringDownload: Error {}
+    private struct SourceChangedDuringDownload: NXOwnError {
+        var nxWord: String { "source_changed" }
+        var nxWhy: NXWhy? { .sourceChanged }
+    }
 
     /// Build 83 (section 3): computes the local file's SHA-256 in 1 MiB steps, checking Cancel on every step.
     static func localSHA256(of localURL: URL, meter: TransferMeter? = nil) async throws -> String {
@@ -4271,7 +4278,7 @@ final class WebDAVSession: @unchecked Sendable {
 }
 
 /// Build 83 (NX083-01): a piece got no answer in time and is larger than the pieces cut now. Only the copy itself sees this.
-private struct PieceTooLarge: Error {}
+private struct PieceTooLarge: NXOwnError { var nxWord: String { "piece_too_large" } }
 
 /// Build 75 (NX075-04): the starts of the byte ranges a download has written.
 /// The pieces of a ranged download already in the `.part` file. B76-13: it also adds up their real

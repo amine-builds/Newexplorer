@@ -415,7 +415,7 @@ final class OperationRecovery: @unchecked Sendable {
 
     /// Tests throw this from `checkpoint` to stop an operation as if the app had been terminated:
     /// no rollback runs and the record stays.
-    struct Interrupted: Error {}
+    struct Interrupted: NXOwnError { var nxWord: String { "interrupted" } }
 
     let directory: URL
     let launch = UUID()

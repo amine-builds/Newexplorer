@@ -683,7 +683,34 @@ mod tests {
         assert!(!part.summary.contains_key("pane_a_name"));
     }
 
-    /// Every word that the app or the window can write has a sentence, and none of them is empty.
+    /// The words of a Swift enum: `case openFolder = "open_folder", refresh`.
+    fn swift_words(source: &str, head: &str) -> Vec<String> {
+        let body = source.split(head).nth(1).unwrap_or_else(|| panic!("{head}")).split("\n}").next().unwrap();
+        body.split('}').next().unwrap().lines().chain(std::iter::once("")).filter_map(|l| l.split("case ").nth(1))
+            .flat_map(|l| l.split(',').map(|c| c.trim().to_string()).collect::<Vec<_>>())
+            .map(|c| match c.split_once(" = ") { Some((_, w)) => w.trim_matches('"').to_string(), None => c })
+            .collect()
+    }
+
+    /// Every word that the app or the window can write has a sentence here.
+    #[test]
+    fn the_words_of_both_apps_are_known() {
+        let app = include_str!("../../App/Problem.swift");
+        let doing = swift_words(app, "enum NXDoing: String, CaseIterable {");
+        assert!(doing.len() > 45, "{doing:?}");
+        for w in &doing { assert_ne!(doing_words(w), capital(&w.replace('_', " ")), "{w} has no sentence"); }
+        let why = swift_words(app, "enum NXWhy: String, CaseIterable {");
+        assert!(why.len() > 25, "{why:?}");
+        for w in &why { assert!(!reason_words(w).is_empty(), "{w} has no sentence"); }
+        for w in swift_words(app, "enum Kind: String, CaseIterable, Sendable {") { assert!(!place_words(&w).is_empty(), "{w}"); }
+        for w in swift_words(app, "enum Way: String, CaseIterable, Sendable {") { assert!(!way_words(&w).is_empty(), "{w}"); }
+        let window = include_str!("nxlog.rs").split("const WINDOW_DOING: &[&str] = &[").nth(1).unwrap().split("];").next().unwrap();
+        for w in window.split('"').skip(1).step_by(2) { assert_ne!(doing_words(w), capital(&w.replace('_', " ")), "{w} has no sentence"); }
+        for w in ["conflict", "not_found", "refused_by_system", "in_use", "revision_changed", "destination_changed", "bad_request", "body_ended", "timed_out",
+            "disk", "io", "outside_root", "link", "name", "access_withdrawn", "old_open", "old_write_protected", "root_itself", "source_changed", "disk_full",
+            "root_changed", "checksum_mismatch", "shutting_down"] { assert!(!reason_words(w).is_empty(), "{w}"); }
+    }
+
     #[test]
     fn unknown_words_and_numbers_stay_readable() {
         assert_eq!(doing_words("some_new_thing"), "Some new thing");

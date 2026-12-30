@@ -2,7 +2,10 @@ import Foundation
 import PLzmaSDK
 import CArchive
 
-struct ArchivePasswordError: LocalizedError {
+struct ArchivePasswordError: LocalizedError, NXOwnError {
+    var nxWord: String { "archive_password" }
+    var nxWhy: NXWhy? { .wrongPassword }
+    var nxIsQuestion: Bool { true }
     let errorDescription: String?
     init(_ message: String) { errorDescription = message }
 

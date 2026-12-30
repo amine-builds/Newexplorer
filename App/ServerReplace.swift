@@ -290,7 +290,8 @@ struct ServerReplace: Sendable {
     /// For so long the server can still carry out a request whose answer got lost.
     static let patience: TimeInterval = 600
 
-    private enum Stop: Error {
+    private enum Stop: NXOwnError {
+        var nxWord: String { "replace" }
         case refused
         case changed
         case noAnswer

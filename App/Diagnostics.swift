@@ -34,6 +34,12 @@ final class NXDiagnostics: @unchecked Sendable {
     private var previous: URL { dir.appendingPathComponent("previous.jsonl") }
     /// Build 83 (section 5, rule 6): separate incident file (last 20, <= 16 KB each) so normal logs cannot push incidents out.
     private var incidentsURL: URL { dir.appendingPathComponent("incidents.jsonl") }
+    /// Build 85: the last problems have a file of their own, so that a long copy doesn't push them out.
+    private var problemsURL: URL { dir.appendingPathComponent("problems.jsonl") }
+    static let maxProblems = 200
+    /// One kind of problem takes at most this many of them.
+    static let maxSameProblem = 40
+    private static let problemFileBytes = 192 * 1024
     static let maxIncidents = 20
     static let maxIncidentBytes = 16 * 1024
     /// Build 83 (repair 2.3): at most one incident per copy within 60 seconds (the first one).
@@ -207,7 +213,51 @@ final class NXDiagnostics: @unchecked Sendable {
         write("transfer_timing", id: id, fields: fields)
     }
 
-    private func write(_ stage: StaticString, id: String, fields: [String: Any]) {
+    /// Build 85: a problem, a hint, a crash or a stuck screen. Its line also goes into the file of the problems, hints aside.
+    /// Text is kept only when it is a word.
+    func problem(_ stage: StaticString, fields: [String: Any], id: String = NXDiagnostics.operation) {
+        write(stage, id: id, fields: fields.filter { !($0.value is String) || ($0.value as? String).map(Self.isWord) == true },
+              keep: "\(stage)" != "hint")
+    }
+
+    /// Build 85: something that a person did, in its order between the other lines.
+    func step(fields: [String: Any], id: String = NXDiagnostics.operation) {
+        write("step", id: id, fields: fields.filter { !($0.value is String) || ($0.value as? String).map(Self.isWord) == true })
+    }
+
+    static func isWord(_ text: String) -> Bool {
+        (1...32).contains(text.utf8.count) && text.utf8.allSatisfy { (97...122).contains($0) || (65...90).contains($0) || (48...57).contains($0) || $0 == 95 }
+    }
+
+    /// The newest problems that stay, oldest first: 200, and of one kind 40.
+    private static func keptProblems(_ data: Data) -> [Data] {
+        var seen: [String: Int] = [:], kept: [Data] = []
+        for line in data.split(separator: 10).reversed() {
+            guard let row = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any] else { continue }
+            let key = ["stage", "doing", "place", "error", "code", "status", "reason", "src_file", "src_line", "msg_line"]
+                .map { row[$0].map { "\($0)" } ?? "" }.joined(separator: "|")
+            guard seen[key, default: 0] < maxSameProblem else { continue }
+            seen[key, default: 0] += 1
+            kept.append(Data(line))
+            if kept.count == maxProblems { break }
+        }
+        return kept.reversed()
+    }
+
+    private func appendProblem(_ data: Data) throws {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: problemsURL.path) { return try data.write(to: problemsURL, options: .atomic) }
+        let file = try FileHandle(forWritingTo: problemsURL)
+        _ = try file.seekToEnd()
+        try file.write(contentsOf: data)
+        try file.close()
+        guard ((try? fm.attributesOfItem(atPath: problemsURL.path)[.size] as? NSNumber)?.intValue ?? 0) > Self.problemFileBytes else { return }
+        var out = Data()
+        for line in Self.keptProblems(try Data(contentsOf: problemsURL)) { out.append(line); out.append(10) }
+        try out.write(to: problemsURL, options: .atomic)
+    }
+
+    private func write(_ stage: StaticString, id: String, fields: [String: Any], keep: Bool = false) {
         guard slots.wait(timeout: .now()) == .success else {
             lock.withLock { lost += 1 }
             return
@@ -240,6 +290,7 @@ final class NXDiagnostics: @unchecked Sendable {
                     _ = try file.seekToEnd()
                     try file.write(contentsOf: data)
                 }
+                if keep { try appendProblem(data) }
             } catch { lock.withLock { lost += 1 } }
         }
     }
@@ -250,6 +301,12 @@ final class NXDiagnostics: @unchecked Sendable {
             queue.async { [self] in
                 do {
                     var output = Data()
+                    // Build 85: the problems that the other files have lost already come first.
+                    if let own = try? Data(contentsOf: problemsURL) {
+                        var there = Set<Data>()
+                        for url in [previous, active] { if let data = try? Data(contentsOf: url) { there.formUnion(data.split(separator: 10).map { Data($0) }) } }
+                        for line in Self.keptProblems(own) where !there.contains(line) { output.append(line); output.append(10) }
+                    }
                     for url in [previous, active, incidentsURL] where FileManager.default.fileExists(atPath: url.path) {
                         let data = try Data(contentsOf: url)
                         for line in data.split(separator: 10) {
@@ -299,7 +356,7 @@ final class NXDiagnostics: @unchecked Sendable {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             queue.async { [self] in
                 lock.withLock { ring.removeAll(); lastIncidentAt.removeAll() }
-                for url in [previous, active, exported, incidentsURL] { try? FileManager.default.removeItem(at: url) }
+                for url in [previous, active, exported, incidentsURL, problemsURL] { try? FileManager.default.removeItem(at: url) }
                 continuation.resume()
             }
         }
