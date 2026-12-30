@@ -169,6 +169,7 @@ final class TransferMeter: @unchecked Sendable {
     }
     var isVerifying: Bool { lock.lock(); defer { lock.unlock() }; return checking }
     /// Build 83 (section 2): true while copying directly on the PC (shows "On the PC" and records kind `on_pc`).
+    /// Build 84: a move inside the PC too.
     private var onPCActive = false
     private var didOnPC = false
     private var didRelay = false
@@ -875,7 +876,7 @@ enum Transfer {
         let wanted = try safeName(try await finalName(entry, from: origin))
         try HiddenNames.refuse(wanted)
         var sameServerItem: String?
-        if case let .webdav(sourceSession, sourcePath) = origin, sourceSession.sameServer(as: session) {
+        if case let .webdav(sourceSession, sourcePath) = origin, await sourceSession.samePC(as: session) {
             let here = session.child(sourcePath, try safeName(entry.name))
             if move {
                 if WebDAVSession.samePath(sourcePath, path) { return (false, nil) }

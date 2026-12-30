@@ -1027,6 +1027,10 @@ private final class FakeCopyCompanion: @unchecked Sendable {
     private var getFileCount = 0
     private var putFileCount = 0
     private var heldConnections: [NWConnection] = []
+    /// Build 84: a copy belongs to the access that has started it (`client_owner` in server.rs). Another one doesn't get to see it.
+    private var owners: [String: String] = [:]
+    private var moveLog: [String] = []
+    var moves: [String] { lock.withLock { moveLog } }
 
     init(offerCopyV1: Bool = true, offerDestRevision: Bool = true) throws {
         self.offerCopyV1 = offerCopyV1
@@ -1157,6 +1161,7 @@ private final class FakeCopyCompanion: @unchecked Sendable {
         let comps = URLComponents(string: "http://127.0.0.1" + target)
         let rawPath = comps?.path ?? target
         let path = WebDAVSession.normalizePath(rawPath)
+        let access = headers["authorization"] ?? ""
 
         if method == "OPTIONS" {
             let feats = featuresList().joined(separator: ",")
@@ -1248,6 +1253,8 @@ private final class FakeCopyCompanion: @unchecked Sendable {
                     let json = "{\"id\":\"\(id)\",\"state\":\"cancelled\",\"bytes\":0,\"total\":100}"
                     return (false, "200 OK", ["Content-Type: application/json"], Data(json.utf8))
                 }
+                if let owner = owners[id], owner != access { return (false, "409 Conflict", [], Data("Copy job id already in use.".utf8)) }
+                owners[id] = access
                 if let existing = jobs[id] {
                     let json = "{\"id\":\"\(id)\",\"state\":\"\(existing.state)\",\"bytes\":\(existing.total),\"total\":\(existing.total)}"
                     let st = existing.state == "done" ? "200 OK" : "202 Accepted"
@@ -1311,7 +1318,7 @@ private final class FakeCopyCompanion: @unchecked Sendable {
                         jobs.removeValue(forKey: id)
                         return (false, "404 Not Found", [], Data("No such copy here.".utf8))
                     }
-                    guard var job = jobs[id] else {
+                    guard owners[id] == access, var job = jobs[id] else {
                         return (false, "404 Not Found", [], Data("No such copy here.".utf8))
                     }
                     if job.pollsLeft > 1 {
@@ -1425,7 +1432,8 @@ private final class FakeCopyCompanion: @unchecked Sendable {
             let destRaw = headers["destination"].flatMap(URL.init(string:))?.path ?? ""
             let dest = WebDAVSession.normalizePath(destRaw)
             let ok: Bool = lock.withLock {
-                guard let data = staged.removeValue(forKey: path), !dest.isEmpty else { return false }
+                moveLog.append("\(path) → \(dest)")
+                guard let data = staged.removeValue(forKey: path) ?? files.removeValue(forKey: path), !dest.isEmpty else { return false }
                 files[dest] = data
                 ensureParentsLocked(dest)
                 return true
@@ -1462,7 +1470,12 @@ final class Build83ServerCopyTests: MadeUpCableTestCase {
         XCTAssertTrue(pcNew.capabilities.supportsServerCopy)
         XCTAssertFalse(pcOld.capabilities.supportsServerCopy)
         XCTAssertEqual(TransferCenter.way(origin: .webdav(pcNew, "/a"), destination: .webdav(pcNew, "/b"), move: false)(), .onPC)
-        XCTAssertEqual(TransferCenter.way(origin: .webdav(pcNew, "/a"), destination: .webdav(pcNew, "/b"), move: true)(), .usb)
+        // Build 84: a move is a rename on the PC, also on an older one. Until then it was called a copy over the cable.
+        XCTAssertEqual(TransferCenter.way(origin: .webdav(pcNew, "/a"), destination: .webdav(pcNew, "/b"), move: true)(), .onPC)
+        XCTAssertEqual(TransferCenter.way(origin: .webdav(pcOld, "/a"), destination: .webdav(pcOld, "/b"), move: true)(), .onPC)
+        let moved = TransferCenter.timingRoute(origin: .webdav(pcOld, "/a"), destination: .webdav(pcOld, "/b"), link: .usb, move: true)
+        XCTAssertEqual(moved.kind, .onPC)
+        XCTAssertEqual(moved.transport, .local)
         XCTAssertEqual(TransferCenter.way(origin: .webdav(pcOld, "/a"), destination: .webdav(pcOld, "/b"), move: false)(), .usb)
 
         let routeNew = TransferCenter.timingRoute(origin: .webdav(pcNew, "/a"), destination: .webdav(pcNew, "/b"), link: .wifi, move: false)
@@ -1841,6 +1854,136 @@ final class Build83ServerCopyTests: MadeUpCableTestCase {
     }
 }
 
+
+/// Build 84: a folder of a PC over the cable and one over Wi-Fi belong to the same PC.
+final class SamePCTests: XCTestCase {
+    private final class Ways: CompanionRouteSource, @unchecked Sendable {
+        var trusts = true
+        var isOut = false
+        var other: WebDAVSession?
+        func session(_ link: CompanionLink, peerID: String) async -> WebDAVSession? { other.flatMap { $0.link == link ? $0 : nil } }
+        func trustedOverWiFi(_ session: WebDAVSession) async -> Bool { trusts }
+        func cableIsOut() -> Bool { isOut }
+    }
+    private var ways = Ways()
+    private var before: CompanionRouteSource?
+    override func setUp() {
+        before = CompanionTransportRouter.source
+        ways = Ways()
+        CompanionTransportRouter.source = ways
+    }
+    override func tearDown() { CompanionTransportRouter.source = before }
+
+    private func overBoth(_ pc: FakeCopyCompanion, path: String = "", pinned: String = String(repeating: "E2", count: 32)) async throws
+        -> (cable: WebDAVSession, wifi: WebDAVSession) {
+        let url = "http://127.0.0.1:\(try pc.start())"
+        return (try await WebDAVSession.connect(url: url, link: .usb, auth: .none),
+                try await WebDAVSession.connect(url: url + path, link: .wifi, auth: .token("AAAA-BBBB-CCCC"), pinnedCertSHA256: pinned))
+    }
+    private func made(copies: Bool = true) throws -> (FakeCopyCompanion, Entry) {
+        let pc = try FakeCopyCompanion(offerCopyV1: copies)
+        pc.addFolder("/src")
+        pc.addFolder("/dst")
+        pc.addFile("/src/a.txt", data: Data("text".utf8))
+        return (pc, Entry(id: "a.txt", name: "a.txt", isFolder: false, bytes: 4, date: nil))
+    }
+
+    func testAMoveBetweenTheCableAndWiFiIsOneRenameOnThePC() async throws {
+        for copies in [true, false] {
+            let (pc, file) = try made(copies: copies)
+            defer { pc.stop() }
+            let (cable, wifi) = try await overBoth(pc)
+            defer { cable.disconnect(); wifi.disconnect() }
+            XCTAssertFalse(cable.sameServer(as: wifi))
+            let same = await cable.samePC(as: wifi), back = await wifi.samePC(as: cable)
+            XCTAssertTrue(same && back)
+            let done = try await Transfer.run(file, from: .webdav(cable, "/src"), to: .webdav(wifi, "/dst"), move: true, hooks: TransferHooks())
+            XCTAssertTrue(done)
+            XCTAssertEqual(pc.moves, ["/src/a.txt → /dst/a.txt"])
+            XCTAssertEqual(pc.getRequests + pc.putRequests, 0, "nothing goes through the iPhone")
+            XCTAssertEqual(pc.fileData(at: "/dst/a.txt"), Data("text".utf8))
+            XCTAssertNil(pc.fileData(at: "/src/a.txt"))
+            // The same folder over both ways: a move changes nothing.
+            let again = try await Transfer.run(file, from: .webdav(wifi, "/dst"), to: .webdav(cable, "/dst"), move: true, hooks: TransferHooks())
+            XCTAssertFalse(again)
+            XCTAssertEqual(pc.moves.count, 1)
+        }
+    }
+
+    func testACopyBetweenTheCableAndWiFiStaysOnThePC() async throws {
+        let (pc, file) = try made()
+        defer { pc.stop() }
+        let (cable, wifi) = try await overBoth(pc)
+        defer { cable.disconnect(); wifi.disconnect() }
+        let from = Location.webdav(wifi, "/src"), to = Location.webdav(cable, "/dst")
+        let done = try await Transfer.run(file, from: from, to: to, move: false, hooks: TransferHooks())
+        XCTAssertTrue(done)
+        XCTAssertEqual(pc.copyPostRequests, 1)
+        XCTAssertEqual(pc.getRequests + pc.putRequests, 0)
+        XCTAssertEqual(pc.fileData(at: "/dst/a.txt"), Data("text".utf8))
+        let copy = await TransferCenter.staysOnPCOverAnyWay(origin: from, destination: to, move: false)
+        let move = await TransferCenter.staysOnPCOverAnyWay(origin: from, destination: to, move: true)
+        let home = await TransferCenter.staysOnPCOverAnyWay(origin: .appFiles, destination: to, move: true)
+        XCTAssertTrue(copy && move)
+        XCTAssertFalse(home)
+        XCTAssertNil(TransferCenter.companionTarget(origin: from, destination: to, move: true, onPC: move), "no speed of a way is worked out from it")
+    }
+
+    /// Another certificate, a PC that isn't trusted, another base path, or none of the marks: they count as two, as before.
+    func testWhatIsntCertainlyTheSamePCStaysTwo() async throws {
+        let (pc, file) = try made()
+        defer { pc.stop() }
+        let (cable, wifi) = try await overBoth(pc)
+        defer { cable.disconnect(); wifi.disconnect() }
+        ways.trusts = false
+        let untrusted = await cable.samePC(as: wifi)
+        XCTAssertFalse(untrusted)
+        _ = try await Transfer.run(file, from: .webdav(cable, "/src"), to: .webdav(wifi, "/dst"), move: false, hooks: TransferHooks())
+        XCTAssertEqual(pc.copyPostRequests, 0)
+        XCTAssertEqual(pc.fileData(at: "/dst/a.txt"), Data("text".utf8), "it runs through the iPhone, as before")
+        ways.trusts = true
+        CompanionTransportRouter.source = nil
+        let nobodyToAsk = await cable.samePC(as: wifi)
+        XCTAssertFalse(nobodyToAsk)
+        CompanionTransportRouter.source = ways
+
+        let url = cable.baseURLString
+        let otherPin = try await WebDAVSession.connect(url: url, link: .wifi, auth: .token("AAAA-BBBB-CCCC"), pinnedCertSHA256: String(repeating: "E3", count: 32))
+        let noPin = try await WebDAVSession.connect(url: url, link: .wifi, auth: .token("AAAA-BBBB-CCCC"))
+        let password = try await WebDAVSession.connect(url: url, link: .wifi, auth: .basic(username: "me", password: "x"), pinnedCertSHA256: String(repeating: "E2", count: 32))
+        let deeper = try await WebDAVSession.connect(url: url + "/src", link: .wifi, auth: .token("AAAA-BBBB-CCCC"), pinnedCertSHA256: String(repeating: "E2", count: 32))
+        for session in [otherPin, noPin, password, deeper] {
+            let same = await cable.samePC(as: session)
+            XCTAssertFalse(same, session.baseURLString)
+            session.disconnect()
+        }
+    }
+
+    /// The answer to the start is lost, and the way changes. The copy belongs to the access over the cable, so over Wi-Fi the PC doesn't
+    /// tell about it. It isn't started a second time.
+    func testACopyIsNeverStartedTwiceOverTwoWays() async throws {
+        let (pc, _) = try made()
+        pc.dropFirstStartReplyAfterExecuting = true
+        defer { pc.stop() }
+        let (cable, wifi) = try await overBoth(pc)
+        defer { cable.disconnect(); wifi.disconnect() }
+        ways.other = wifi
+        let cut = Task { [ways] in
+            // As soon as the start has arrived, the cable is out.
+            while pc.copyPostRequests == 0 { try await Task.sleep(nanoseconds: 1_000_000) }
+            ways.isOut = true
+        }
+        do {
+            try await cable.serverCopyFile(from: "/src/a.txt", to: "/dst/a.txt", replacing: false, expectedRevision: nil, knownSize: 4)
+            XCTFail("nobody knows it over the new way")
+        } catch { XCTAssertTrue(error is TransferUncertain, "\(error)") }
+        try await cut.value
+        XCTAssertEqual(cable.activeLink, .wifi)
+        XCTAssertEqual(pc.copyPostRequests, 1, "started once")
+        XCTAssertEqual(pc.copyExecutionCount, 1)
+        XCTAssertEqual(pc.fileData(at: "/dst/a.txt"), Data("text".utf8), "what is there stays")
+    }
+}
 
 /// Build 83 (section 3): made-up Companion on 127.0.0.1 for testing SHA-256 download verification.
 private final class FakeVerifyCompanion: @unchecked Sendable {

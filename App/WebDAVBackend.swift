@@ -2476,16 +2476,22 @@ final class WebDAVSession: @unchecked Sendable {
         // 1. Start the copy (or re-send the same id after a lost reply).
         var currentSnap: CompanionCopyStatusJSON
         var startAttempts = 0
-        var sentStart = false
+        // Build 84: the copy belongs to the access that has started it, and another way to the PC is another access.
+        var startedOver: CompanionLink?
         while true {
             if meter?.isCancelled == true || Task.isCancelled {
-                guard sentStart else { throw CancellationError() }
+                guard startedOver != nil else { throw CancellationError() }
                 return try await endCancelled()
             }
-            sentStart = true
+            let isOverAnotherWay = startedOver.map { $0 != activeLink } ?? false
+            startedOver = startedOver ?? activeLink
             meter?.sending()
             do {
-                let (data, http) = try await sendData(buildStartRequest(), refreshRoot: false, meter: meter)
+                // It isn't started a second time over the new way. When the PC doesn't know it there, nobody can say what became of it.
+                let request = isOverAnotherWay
+                    ? makeRequest(url: companionAPIURL("copy/\(jobID)"), method: "GET", timeout: 15, rootStamp: copyStamp) : buildStartRequest()
+                let (data, http) = try await sendData(request, refreshRoot: false, meter: meter)
+                if isOverAnotherWay, !(200...299).contains(http.statusCode) { throw TransferUncertain() }
                 if expectedRevision == nil,
                    startAttempts == 0,
                    Self.refusal(of: http) == "root-changed",

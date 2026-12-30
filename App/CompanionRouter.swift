@@ -355,6 +355,17 @@ extension WebDAVSession {
             })
     }
 
+    /// Build 84: the same PC and the same shared folder, also over two different ways to it. For those the check of a change of the way
+    /// counts, without the run: work inside the PC begins after this, and the PC compares the mark of the session that it runs on.
+    func samePC(as other: WebDAVSession) async -> Bool {
+        if sameServer(as: other) { return true }
+        guard capabilities.isCompanion, other.capabilities.isCompanion, let source = CompanionTransportRouter.source else { return false }
+        func facts(_ session: WebDAVSession) async -> CompanionRouteFacts {
+            CompanionRouteFacts(session, trustedWithToken: session.link == .wifi ? await source.trustedOverWiFi(session) : false)
+        }
+        return CompanionTransportRouter.check(await facts(self), await facts(other), sameRun: false) == .same
+    }
+
     /// Build 75 (NX075-05): after a broken connection, waits for a route to the same PC (the cable, then
     /// Wi-Fi). True when the transfer can resume; false when this session can't move (a plain WebDAV
     /// server, an older Companion or no route source). Throws when the transfer must stop.
