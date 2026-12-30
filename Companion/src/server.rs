@@ -28,9 +28,10 @@ use crate::self_update::{
     UpdateError, MAX_UPDATE_BYTES,
 };
 use crate::phone_tunnel::{self, SharedPhoneTunnels};
-use crate::road::{self, CableSecret, Road};
+use crate::road::{self, Access, CableSecret, Road};
 use crate::thumbs::{self, ThumbError};
 use crate::tls::{CompanionTls, Conn, TLS_HANDSHAKE};
+use crate::trust::Word;
 
 pub const COMPANION_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -149,6 +150,16 @@ impl Gate {
         }
     }
 
+    /// Build 84: who sends the request, for the one check (`road::may`).
+    fn access(&self) -> Access {
+        match self {
+            Gate::Open => Access::Open,
+            Gate::Shared => Access::Shared,
+            Gate::Grant { .. } => Access::Grant,
+            Gate::UsbSession(_) => Access::CableSession,
+            Gate::PairingOnly => Access::PairingOnly,
+        }
+    }
 }
 
 /// Build 76 review (B76-03): sent with a refusal so NewExplorer can say why: "pair" (pair this iPhone
@@ -255,6 +266,14 @@ impl ServerConfig {
         }
     }
 
+    /// Build 84: what the iPhone behind this request may do beside files. Only a paired iPhone's own grant has words.
+    fn words(&self, gate: &Gate) -> Vec<Word> {
+        match gate {
+            Gate::Grant { pairing_id, grant } => self.phone_tunnels.words_of(pairing_id, grant),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn current_root(&self) -> PathBuf {
         self.root.read().unwrap().clone()
     }
@@ -282,6 +301,8 @@ impl ServerConfig {
             crate::server_copy::FEATURE,
             // Build 83 (section 3): inline X-NX-SHA256 for < 4 MiB GETs and revision-checked stat?sha256=1.
             "download-sha256",
+            // Build 84: `caps` says what this iPhone may do beside files (`allowed`) and which way it came (`road`).
+            "permissions",
         ];
         if self.thumbnails {
             features.push("thumbnail");
@@ -714,7 +735,11 @@ fn handle_connection(
             config.phone_tunnels.visited(ip);
         }
 
-        if head.method == "POST" && head.path == "/_nx/v1/phone-key" {
+        // Build 84: the one check for everything (`road::may`). What it refuses gets its answer below and never reaches
+        // the code that serves it.
+        let may = road::may(road, gate.access(), &config.words(&gate), &head.method, &head.path);
+
+        if may && head.method == "POST" && head.path == "/_nx/v1/phone-key" {
             // Build 76 (NX076-09): the iPhone asks to pair, with a new pairing id and key. The PC keeps
             // the request as pending and shows the matching code; nothing is trusted until someone
             // approves it in the Companion window. An iPhone that sends no pairing id (Build 58-75)
@@ -744,7 +769,8 @@ fn handle_connection(
             continue;
         }
 
-        if (head.method == "GET" || head.method == "POST")
+        if may
+            && (head.method == "GET" || head.method == "POST")
             && (head.path == "/_nx/v1/pairing" || head.path == "/_nx/v1/pairing/revoke")
         {
             // Build 76 (NX076-09): the iPhone asks how its pairing stands, or revokes it. Either needs
@@ -784,7 +810,7 @@ fn handle_connection(
             continue;
         }
 
-        if head.method == "POST" && head.path == "/_nx/v1/phone-tunnel" {
+        if may && head.method == "POST" && head.path == "/_nx/v1/phone-tunnel" {
             // The iPhone leaves this connection here for the dashboard ("Let my PC browse over
             // Wi-Fi"). Only over HTTPS, so its traffic can't be read on the network.
             let is_tls = matches!(reader.get_ref().conn, Conn::Tls(_));
@@ -833,8 +859,8 @@ fn handle_connection(
 
         // B76-03: with the shared password and the switch off, only the Companion's description is
         // served; the share needs this iPhone's own grant (pair it first) or the switch on.
-        let described = head.method == "OPTIONS" || (head.method == "GET" && head.path == "/_nx/v1/caps");
-        if gate == Gate::PairingOnly && !described {
+        let answered_below = head.method == "OPTIONS" || (head.method == "GET" && head.path == "/_nx/v1/pairing/revoke");
+        if !may && gate == Gate::PairingOnly && !answered_below {
             write_simple_response(
                 &mut writer,
                 403,
@@ -859,6 +885,7 @@ fn handle_connection(
             &uploads,
             &copies,
             keep_alive,
+            may,
         ) {
             Ok(done) => done,
             Err(e) => {
@@ -1037,7 +1064,83 @@ thread_local! {
     static OPERATION: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
-/// Returns `Ok((can_keep_alive, payload_bytes))` for keep-alive rotation accounting.
+/// Build 84: the answer for a request that the one check has refused (`road::may`). It decides nothing itself.
+fn refuse_request(
+    head: &HttpRequestHead,
+    reader: &mut BufReader<HttpInput>,
+    writer: &mut Conn,
+    config: &ServerConfig,
+    keep_alive: bool,
+) -> io::Result<(bool, u64)> {
+    let text = "text/plain; charset=utf-8";
+    let Some(sub) = head.path.strip_prefix(road::API) else {
+        write_simple_response(writer, 405, "Method Not Allowed", text, b"Method not allowed.", false, &[])?;
+        return Ok((false, 0));
+    };
+    match (head.method.as_str(), sub) {
+        // Build 80 (NX080-05): a trusted iPhone, the cable session and an open server may send a report.
+        ("POST", "diagnostics/report") => {
+            let _ = read_small_body(reader, head);
+            write_simple_response(writer, 403, "Forbidden", "application/json", b"{\"error\":\"not_trusted\"}", keep_alive, &[])?;
+            Ok((keep_alive, 0))
+        }
+        (_, "diagnostics/report") => {
+            let _ = read_small_body(reader, head);
+            write_simple_response(writer, 405, "Method Not Allowed", "application/json", b"{\"error\":\"post\"}", keep_alive, &[])?;
+            Ok((keep_alive, 0))
+        }
+        // Before the body, and closed, so an unread body is never taken as the next request.
+        ("POST", "companion/update") => {
+            let (code, reason, words) = if config.self_update.is_none() {
+                (404, "Not Found", NO_UPDATE_HERE)
+            } else {
+                (403, "Forbidden", "Connect the USB cable to update NewExplorer Companion.")
+            };
+            write_simple_response(writer, code, reason, text, words.as_bytes(), false, &[])?;
+            Ok((false, 0))
+        }
+        ("GET", "pairing/revoke") => {
+            let _ = read_small_body(reader, head);
+            write_simple_response(writer, 400, "Bad Request", "application/json", b"{\"state\":\"invalid\"}", keep_alive, &[])?;
+            Ok((keep_alive, 0))
+        }
+        (_, "copy") => {
+            let _ = read_small_body(reader, head);
+            write_simple_response(writer, 405, "Method Not Allowed", text, b"Use POST to start a copy.", keep_alive, &[])?;
+            Ok((keep_alive, 0))
+        }
+        (_, sub) if sub.starts_with("copy/") => {
+            let _ = read_small_body(reader, head);
+            if sub["copy/".len()..].contains('/') {
+                write_simple_response(writer, 404, "Not Found", text, b"No such copy here.", keep_alive, &[])?;
+            } else {
+                write_simple_response(writer, 405, "Method Not Allowed", text, b"Use GET or DELETE.", keep_alive, &[])?;
+            }
+            Ok((keep_alive, 0))
+        }
+        _ => unknown_endpoint(head, writer, keep_alive),
+    }
+}
+
+const NO_UPDATE_HERE: &str = "This Companion can't be updated from the phone.";
+
+fn unknown_endpoint(head: &HttpRequestHead, writer: &mut Conn, keep_alive: bool) -> io::Result<(bool, u64)> {
+    // No handler consumed this body. A bodyless miss can still be reused.
+    let keep_alive = keep_alive && head.content_length().unwrap_or(0) == 0
+        && head.header("transfer-encoding").is_none();
+    write_simple_response(
+        writer,
+        404,
+        "Not Found",
+        "text/plain; charset=utf-8",
+        b"Unknown companion endpoint.",
+        keep_alive,
+        &[],
+    )?;
+    Ok((keep_alive, 0))
+}
+
+/// Returns `Ok((can_keep_alive, payload_bytes))` for keep-alive rotation accounting. `may` is the answer of the one check.
 #[allow(clippy::too_many_arguments)]
 fn dispatch_request(
     head: &HttpRequestHead,
@@ -1047,6 +1150,7 @@ fn dispatch_request(
     uploads: &UploadManager,
     copies: &Arc<crate::server_copy::CopyManager>,
     keep_alive: bool,
+    may: bool,
 ) -> io::Result<(bool, u64)> {
     OPERATION.with(|o| *o.borrow_mut() = head.header("x-nx-operation").unwrap_or("").to_string());
     let snapshot;
@@ -1078,9 +1182,15 @@ fn dispatch_request(
             )?;
             return Ok((false, 0));
         }
+        if !may {
+            return refuse_request(head, reader, writer, config, keep_alive);
+        }
         return handle_fast_api(head, reader, writer, config, uploads, copies, keep_alive);
     }
 
+    if !may {
+        return refuse_request(head, reader, writer, config, keep_alive);
+    }
     match head.method.as_str() {
         "OPTIONS" => {
             let _ = read_small_body(reader, head);
@@ -1229,18 +1339,7 @@ fn dispatch_request(
             }
             Ok((keep_alive, 0))
         }
-        _ => {
-            write_simple_response(
-                writer,
-                405,
-                "Method Not Allowed",
-                "text/plain; charset=utf-8",
-                b"Method not allowed.",
-                false,
-                &[],
-            )?;
-            Ok((false, 0))
-        }
+        _ => refuse_request(head, reader, writer, config, keep_alive),
     }
 }
 
@@ -1273,7 +1372,7 @@ fn handle_fast_api(
             .collect::<Vec<_>>()
             .join(",");
         let body = format!(
-            "{{\"protocol\":1,\"version\":{},\"hostname\":{},\"root_name\":{},\"peer_id\":{},\"root_id\":{},\"max_streams\":{},\"chunk_size\":{},\"features\":[{}]}}",
+            "{{\"protocol\":1,\"version\":{},\"hostname\":{},\"root_name\":{},\"peer_id\":{},\"root_id\":{},\"max_streams\":{},\"chunk_size\":{},\"features\":[{}],\"allowed\":[{}],\"road\":\"{}\"}}",
             json_escape(COMPANION_VERSION),
             json_escape(&config.hostname),
             json_escape(&config.current_root_name()),
@@ -1281,7 +1380,9 @@ fn handle_fast_api(
             json_escape(&stable_root_id(&config.current_root())),
             config.max_streams,
             DEFAULT_UPLOAD_CHUNK_SIZE,
-            features
+            features,
+            config.words(&config.gate).iter().map(|w| json_escape(w.word())).collect::<Vec<_>>().join(","),
+            config.road.word()
         );
         write_simple_response(
             writer,
@@ -1297,17 +1398,7 @@ fn handle_fast_api(
 
     // Build 80 (NX080-05): Send report from the iPhone. A trusted iPhone, the cable session and an open server may;
     // the shared password may not. The answer has numbers only and never the folder's path.
-    if sub == "diagnostics/report" {
-        if head.method != "POST" {
-            let _ = read_small_body(reader, head);
-            write_simple_response(writer, 405, "Method Not Allowed", "application/json", b"{\"error\":\"post\"}", keep_alive, &[])?;
-            return Ok((keep_alive, 0));
-        }
-        if matches!(config.gate, Gate::Shared | Gate::PairingOnly) {
-            let _ = read_small_body(reader, head);
-            write_simple_response(writer, 403, "Forbidden", "application/json", b"{\"error\":\"not_trusted\"}", keep_alive, &[])?;
-            return Ok((keep_alive, 0));
-        }
+    if head.method == "POST" && sub == "diagnostics/report" {
         let Ok(body) = read_small_body(reader, head) else {
             write_simple_response(writer, 413, "Payload Too Large", "application/json", b"{\"error\":\"too_large\"}", false, &[])?;
             return Ok((false, 0));
@@ -1601,13 +1692,7 @@ fn handle_fast_api(
     }
 
     // Build 83 (section 2): PC-side file copy between two folders in the same share.
-    if sub == "copy" {
-        if head.method != "POST" {
-            let _ = read_small_body(reader, head);
-            write_simple_response(writer, 405, "Method Not Allowed", "text/plain; charset=utf-8",
-                                  b"Use POST to start a copy.", keep_alive, &[])?;
-            return Ok((keep_alive, 0));
-        }
+    if head.method == "POST" && sub == "copy" {
         let body = read_small_body(reader, head)?;
         let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else {
             write_simple_response(writer, 400, "Bad Request", "text/plain; charset=utf-8",
@@ -1687,11 +1772,6 @@ fn handle_fast_api(
 
     if let Some(id) = sub.strip_prefix("copy/") {
         let _ = read_small_body(reader, head);
-        if id.contains('/') {
-            write_simple_response(writer, 404, "Not Found", "text/plain; charset=utf-8",
-                                  b"No such copy here.", keep_alive, &[])?;
-            return Ok((keep_alive, 0));
-        }
         let owner = config.gate.client_owner();
         match head.method.as_str() {
             "GET" => match copies.get_status(id, &owner) {
@@ -1713,8 +1793,7 @@ fn handle_fast_api(
                 None => write_simple_response(writer, 404, "Not Found", "text/plain; charset=utf-8",
                                               b"No such copy here.", keep_alive, &[])?,
             },
-            _ => write_simple_response(writer, 405, "Method Not Allowed", "text/plain; charset=utf-8",
-                                       b"Use GET or DELETE.", keep_alive, &[])?,
+            _ => return refuse_request(head, reader, writer, config, keep_alive),
         }
         return Ok((keep_alive, 0));
     }
@@ -1938,19 +2017,7 @@ fn handle_fast_api(
         }
     }
 
-    // No handler consumed this body. A bodyless miss can still be reused.
-    let keep_alive = keep_alive && head.content_length().unwrap_or(0) == 0
-        && head.header("transfer-encoding").is_none();
-    write_simple_response(
-        writer,
-        404,
-        "Not Found",
-        "text/plain; charset=utf-8",
-        b"Unknown companion endpoint.",
-        keep_alive,
-        &[],
-    )?;
-    Ok((keep_alive, 0))
+    unknown_endpoint(head, writer, keep_alive)
 }
 
 /// `GET /_nx/v1/thumb?path=…&px=…`: the thumbnail Windows shows for a file, as JPEG.
@@ -2113,16 +2180,8 @@ fn handle_companion_update(
     // Reject before reading, including Expect: 100-continue. The connection
     // loop bounds cleanup of any bytes already on their way.
     let Some(target) = config.self_update.clone() else {
-        return refuse(writer, 404, "Not Found", "This Companion can't be updated from the phone.");
+        return refuse(writer, 404, "Not Found", NO_UPDATE_HERE);
     };
-    if config.road != Road::Cable {
-        return refuse(
-            writer,
-            403,
-            "Forbidden",
-            "Connect the USB cable to update NewExplorer Companion.",
-        );
-    }
     let version = head.header("x-companion-version").unwrap_or("").trim().to_string();
     if parse_version(&version).is_none() {
         return refuse(writer, 400, "Bad Request", "Missing or invalid X-Companion-Version.");
@@ -4913,6 +4972,102 @@ mod tests {
             let reply = answer(wifi.addr, &[&line, request]);
             assert!(!reply.contains("hello") && !reply.starts_with("HTTP/1.1 200"), "{reply}");
         }
+        drop(server);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&tls_dir);
+    }
+
+    /// Build 84: the decision moved into one place, the answers stayed. Every refusal says what it said before.
+    #[test]
+    fn b84_refusals_keep_their_answers() {
+        let (dir, addr, server, tunnels, switch, _fp, tls_dir) = start_gated_server(false);
+        fs::write(dir.join("doc.txt"), b"hello").unwrap();
+        let grant = pair_and_approve(addr, &tunnels, "PHONE-A", &"a".repeat(43), "pair-a-000000000000000000000001");
+        let bearer = format!("Bearer {grant}");
+        let paired = ("Authorization", bearer.as_str());
+        let lan = ("Authorization", "Bearer LANPASS");
+        let line = server.cable_line();
+        let ask = |line: Option<&[u8]>, auth, method: &str, path: &str| {
+            let (code, head, body) = raw_request_over(line, addr, method, path, &[auth], b"");
+            (code, header_value(&head, "X-NX-Share"), String::from_utf8_lossy(&body).to_string())
+        };
+        let nothing_here = (404, None, "Unknown companion endpoint.".to_string());
+        for line in [None, Some(&line[..])] {
+            // "Pairing only": everything but the description and pairing itself, also what doesn't exist.
+            for (method, path) in [("GET", "/doc.txt"), ("DELETE", "/doc.txt"), ("PATCH", "/doc.txt"), ("GET", "/_nx/v1/list"), ("GET", "/_nx/v1/unknown"),
+                                   ("POST", "/_nx/v1/diagnostics/report"), ("POST", "/_nx/v1/companion/update"), ("PUT", "/_nx/v1/caps")] {
+                let (code, share, _) = ask(line, lan, method, path);
+                assert_eq!((code, share.as_deref()), (403, Some("pair")), "{method} {path}");
+            }
+            assert_eq!(ask(line, lan, "OPTIONS", "/_nx/v1/unknown"), nothing_here);
+            assert_eq!(ask(line, lan, "GET", "/_nx/v1/pairing/revoke"), (400, None, r#"{"state":"invalid"}"#.to_string()));
+            // A paired iPhone.
+            for (method, path) in [("GET", "/_nx/v1/unknown"), ("POST", "/_nx/v1/clipboard"), ("POST", "/_nx/v1/caps"), ("PUT", "/_nx/v1/upload/1/2")] {
+                assert_eq!(ask(line, paired, method, path), nothing_here, "{method} {path}");
+            }
+            for method in ["POST", "PATCH", "LOCK"] {
+                assert_eq!(ask(line, paired, method, "/doc.txt"), (405, None, "Method not allowed.".to_string()));
+            }
+            assert_eq!(ask(line, paired, "GET", "/_nx/v1/copy"), (405, None, "Use POST to start a copy.".to_string()));
+            assert_eq!(ask(line, paired, "POST", "/_nx/v1/copy/1"), (405, None, "Use GET or DELETE.".to_string()));
+            assert_eq!(ask(line, paired, "GET", "/_nx/v1/copy/1/2"), (404, None, "No such copy here.".to_string()));
+            assert_eq!(ask(line, paired, "GET", "/_nx/v1/diagnostics/report"), (405, None, r#"{"error":"post"}"#.to_string()));
+            // This server can't be updated at all, and says that first.
+            assert_eq!(ask(line, paired, "POST", "/_nx/v1/companion/update").0, 404);
+            switch.store(true, Ordering::SeqCst);
+            assert_eq!(ask(line, lan, "POST", "/_nx/v1/diagnostics/report"), (403, None, r#"{"error":"not_trusted"}"#.to_string()));
+            switch.store(false, Ordering::SeqCst);
+        }
+        assert_eq!(fs::read(dir.join("doc.txt")).unwrap(), b"hello");
+        drop(server);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&tls_dir);
+    }
+
+    /// Build 84: `caps` says what this iPhone may do beside files and which way it came. A no counts at once, also for
+    /// work that is under way.
+    #[test]
+    fn b84_caps_tell_the_words_and_the_way() {
+        let (dir, addr, server, tunnels, _switch, fp, tls_dir) = start_gated_server(false);
+        let pairing = "pair-a-000000000000000000000001";
+        let grant = pair_and_approve(addr, &tunnels, "PHONE-A", &"a".repeat(43), pairing);
+        let other = pair_and_approve(addr, &tunnels, "PHONE-B", &"b".repeat(43), "pair-b-000000000000000000000001");
+        let line = server.cable_line();
+        let caps = |line: Option<&[u8]>, secret: &str| {
+            let auth = format!("Bearer {secret}");
+            let (code, _, body) = raw_request_over(line, addr, "GET", "/_nx/v1/caps", &[("Authorization", auth.as_str())], b"");
+            assert_eq!(code, 200);
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(v["features"].as_array().unwrap().iter().any(|f| f == "permissions"));
+            (v["allowed"].clone(), v["road"].as_str().unwrap().to_string())
+        };
+        use serde_json::json;
+        assert_eq!(caps(None, &grant), (json!([]), "this_pc".into()));
+        assert_eq!(caps(Some(&line), &grant), (json!([]), "cable".into()));
+        tunnels.change_word("allow", pairing, "clipboard").unwrap();
+        assert_eq!(caps(Some(&line), &grant), (json!(["clipboard"]), "cable".into()));
+        // Nobody else has it: another iPhone, the shared password, a cable session.
+        assert_eq!(caps(Some(&line), &other).0, json!([]));
+        assert_eq!(caps(Some(&line), "LANPASS").0, json!([]));
+        tunnels.set_usb_unlocked(Some("PHONE-C".to_string()));
+        let session = tunnels.sync_usb_session(Some("PHONE-C")).unwrap();
+        assert_eq!(caps(Some(&line), &session), (json!([]), "cable".into()));
+        {
+            let wifi = server.wifi_peer();
+            let request = format!("GET /_nx/v1/caps HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {grant}\r\nConnection: close\r\n\r\n");
+            let answer = tls_request(wifi.addr, &fp, request.as_bytes()).unwrap();
+            assert!(answer.contains(r#""allowed":["clipboard"],"road":"network""#), "{answer}");
+        }
+        // A long answer asks again while it runs. The no is there before the next piece.
+        let mut sent = 0;
+        for piece in 0..10 {
+            if piece == 4 { tunnels.change_word("deny", pairing, "clipboard").unwrap(); }
+            if !tunnels.word_live(pairing, &grant, Word::Clipboard) { break; }
+            sent += 1;
+        }
+        assert_eq!(sent, 4);
+        assert!(tunnels.grant_live(pairing, &grant), "files still go");
+        assert_eq!(caps(None, &grant).0, json!([]));
         drop(server);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&tls_dir);

@@ -19,7 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::tls::Conn;
-use crate::trust::{DeviceView, PeerView, TrustError, TrustStore};
+use crate::trust::{DeviceView, PeerView, TrustError, TrustStore, Word};
 
 /// A waiting connection is closed after this long unused; the iPhone opens a fresh one.
 pub(crate) const IDLE_LIMIT: Duration = Duration::from_secs(50);
@@ -215,6 +215,33 @@ impl PhoneTunnels {
         }
         crate::nxlog::log(&format!("Trusted devices: {action} {}", if out.is_ok() { "done" } else { "failed" }));
         out
+    }
+
+    /// Build 84: `allow` or `deny` one word for one iPhone, only from the Companion window. Another word gets the
+    /// answer for an unknown action.
+    pub fn change_word(&self, action: &str, pairing_id: &str, word: &str) -> Result<(), TrustError> {
+        let out = {
+            let mut t = self.trust();
+            t.phone_of(pairing_id).ok_or(TrustError::Unknown)?;
+            match (action, Word::parse(word)) {
+                ("allow", Some(word)) => t.allow(pairing_id, word),
+                ("deny", Some(word)) => t.deny(pairing_id, word),
+                _ => Err(TrustError::Invalid),
+            }
+        };
+        crate::nxlog::log(&format!("Trusted devices: a permission {}", if out.is_ok() { "changed" } else { "couldn't be changed" }));
+        out
+    }
+
+    /// Build 84: the words of the iPhone whose share grant this is.
+    pub fn words_of(&self, pairing_id: &str, grant: &str) -> Vec<Word> {
+        self.trust().words_of(pairing_id, grant)
+    }
+
+    /// Build 84: true while this grant and this word still count, for long work. Nothing asks for a word yet.
+    #[allow(dead_code)]
+    pub fn word_live(&self, pairing_id: &str, grant: &str, word: Word) -> bool {
+        self.trust().word_live(pairing_id, grant, word)
     }
 
     /// Build 76 review (B76-03): the share grant given with "approved" (`/_nx/v1/pairing`).

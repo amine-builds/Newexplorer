@@ -1,6 +1,6 @@
-//! Build 84: the way a connection came to this PC, as a stored fact.
+//! Build 84: the way a connection came to this PC, as a stored fact, and the one check of what may be asked.
 //!
-//! It is decided once, when a connection arrives, and goes along with it. Nothing works it out from an address
+//! The way is decided once, when a connection arrives, and goes along with it. Nothing works it out from an address
 //! later. The Companion's own cable part proves itself with a first line that holds a secret, made new at every
 //! start, handed over inside the program and never saved or logged.
 //! No network code lives here, so everything can be tested alone.
@@ -9,6 +9,7 @@ use std::io::{self, Read};
 use std::time::{Duration, Instant};
 
 use crate::crypto::constant_time_eq;
+use crate::trust::Word;
 
 /// The way of a connection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -26,6 +27,16 @@ pub enum Road {
 }
 
 impl Road {
+    /// As `GET /_nx/v1/caps` tells it.
+    pub fn word(self) -> &'static str {
+        match self {
+            Road::Cable => "cable",
+            Road::Network => "network",
+            Road::ThisPc => "this_pc",
+            Road::Away => "away",
+        }
+    }
+
     /// The bytes never leave this PC and its cable, so a request may come without encryption.
     pub fn stays_on_this_pc(self) -> bool {
         matches!(self, Road::Cable | Road::ThisPc)
@@ -105,6 +116,116 @@ pub fn read_cable_line<S: Read>(
         }
     }
     secret.is_some_and(|s| constant_time_eq(&line, &s.line()))
+}
+
+/// Who sends a request, as `authorize` has found out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// No password set, or a user name and password from the command line.
+    Open,
+    /// The shared password while "Allow other WebDAV apps (shared password)" is on.
+    Shared,
+    /// A paired iPhone's own grant.
+    Grant,
+    /// An iPhone on the cable that isn't paired, while the Companion window is unlocked with its PIN.
+    CableSession,
+    /// The shared password while that switch is off.
+    PairingOnly,
+}
+
+/// The requests of one row of the table.
+enum At {
+    /// The shared files: every path outside `/_nx/v1/`.
+    Files,
+    /// Exactly this name under `/_nx/v1/`.
+    Is(&'static str),
+    /// This name and one more part, `copy/{id}`.
+    OneUnder(&'static str),
+    /// This name, anything, and this ending, `upload/{id}/status`.
+    Between(&'static str, &'static str),
+}
+
+/// Who may send them.
+enum Who {
+    /// Everybody who got through `authorize`, also with "pairing only".
+    Everybody,
+    /// Everybody but "pairing only".
+    Share,
+    /// Neither "pairing only" nor the shared password.
+    NoSharedPassword,
+    /// As `Share`, and only over the cable.
+    CableOnly,
+}
+
+struct Row {
+    methods: &'static [&'static str],
+    at: At,
+    who: Who,
+    /// The word that opens the row for a paired iPhone from outside the home network. None: closed there, as every
+    /// row is today.
+    away: Option<Word>,
+}
+
+const fn row(methods: &'static [&'static str], at: At, who: Who) -> Row {
+    Row { methods, at, who, away: None }
+}
+
+pub const API: &str = "/_nx/v1/";
+
+/// Every request that this Companion serves. What isn't here never reaches the code behind the check.
+const TABLE: &[Row] = &[
+    row(&["OPTIONS"], At::Files, Who::Everybody),
+    row(&["GET"], At::Is("caps"), Who::Everybody),
+    row(&["POST"], At::Is("phone-key"), Who::Everybody),
+    row(&["GET", "POST"], At::Is("pairing"), Who::Everybody),
+    row(&["POST"], At::Is("pairing/revoke"), Who::Everybody),
+    row(&["POST"], At::Is("phone-tunnel"), Who::Everybody),
+    row(&["PROPFIND", "GET", "HEAD", "PUT", "MKCOL", "DELETE", "MOVE", "COPY"], At::Files, Who::Share),
+    row(&["GET"], At::Is("list"), Who::Share),
+    row(&["GET"], At::Is("stat"), Who::Share),
+    row(&["GET"], At::Is("measure"), Who::Share),
+    row(&["GET"], At::Is("search"), Who::Share),
+    row(&["GET"], At::Is("thumb"), Who::Share),
+    row(&["GET"], At::Is("preview"), Who::Share),
+    row(&["GET"], At::Is("diagnostics"), Who::Share),
+    row(&["POST"], At::Is("transfer/status"), Who::Share),
+    row(&["POST"], At::Is("upload/init"), Who::Share),
+    row(&["GET"], At::Between("upload/", "/status"), Who::Share),
+    row(&["POST"], At::Between("upload/", "/commit"), Who::Share),
+    row(&["PUT", "DELETE"], At::OneUnder("upload/"), Who::Share),
+    row(&["POST"], At::Is("copy"), Who::Share),
+    row(&["GET", "DELETE"], At::OneUnder("copy/"), Who::Share),
+    row(&["POST"], At::Is("diagnostics/report"), Who::NoSharedPassword),
+    row(&["POST"], At::Is("companion/update"), Who::CableOnly),
+];
+
+impl Row {
+    fn takes(&self, method: &str, path: &str) -> bool {
+        let sub = path.strip_prefix(API);
+        self.methods.contains(&method)
+            && match (&self.at, sub) {
+                (At::Files, sub) => sub.is_none(),
+                (_, None) => false,
+                (At::Is(name), Some(sub)) => sub == *name,
+                (At::OneUnder(name), Some(sub)) => sub.strip_prefix(name).is_some_and(|rest| !rest.contains('/')),
+                (At::Between(name, end), Some(sub)) => sub.strip_prefix(name).is_some_and(|rest| rest.ends_with(end)),
+            }
+    }
+}
+
+/// The one check: may a request with this method and path be served, when it comes on this way from this sender,
+/// whose iPhone has these words? It changes nothing. A request without a row is refused on every way.
+pub fn may(road: Road, access: Access, words: &[Word], method: &str, path: &str) -> bool {
+    let Some(row) = TABLE.iter().find(|row| row.takes(method, path)) else { return false };
+    if road == Road::Away {
+        return access == Access::Grant && row.away.is_some_and(|word| words.contains(&word));
+    }
+    match row.who {
+        Who::Everybody => true,
+        Who::Share => access != Access::PairingOnly,
+        Who::NoSharedPassword => !matches!(access, Access::PairingOnly | Access::Shared),
+        Who::CableOnly => access != Access::PairingOnly && road == Road::Cable,
+    }
 }
 
 #[cfg(test)]
@@ -194,5 +315,88 @@ mod tests {
             assert_eq!(Opening::of(method.bytes().next()), Opening::Other, "{method}");
         }
         assert_eq!(Opening::of(None), Opening::Other);
+    }
+
+    const ROADS: [Road; 4] = [Road::Cable, Road::Network, Road::ThisPc, Road::Away];
+    const SENDERS: [Access; 5] = [Access::Open, Access::Shared, Access::Grant, Access::CableSession, Access::PairingOnly];
+    const WORDS: [&[Word]; 4] = [&[], &[Word::Clipboard], &[Word::Away], &[Word::Clipboard, Word::Away]];
+
+    /// Every request that exists, on every way, from every sender, with every word. The expected answers stand here
+    /// once more, written down apart from the table in the code.
+    #[test]
+    fn b84_one_check_for_every_way_sender_word_and_request() {
+        const EVERYBODY: &[(&str, &str)] = &[
+            ("OPTIONS", "/"), ("OPTIONS", "/folder/file.txt"), ("GET", "/_nx/v1/caps"), ("POST", "/_nx/v1/phone-key"),
+            ("GET", "/_nx/v1/pairing"), ("POST", "/_nx/v1/pairing"), ("POST", "/_nx/v1/pairing/revoke"), ("POST", "/_nx/v1/phone-tunnel"),
+        ];
+        const SHARE: &[(&str, &str)] = &[
+            ("PROPFIND", "/"), ("GET", "/a.txt"), ("HEAD", "/a.txt"), ("PUT", "/a.txt"), ("MKCOL", "/new"), ("DELETE", "/a.txt"),
+            ("MOVE", "/a.txt"), ("COPY", "/a.txt"), ("GET", "/_nx/v2/list"), ("GET", "/_nx/v1"),
+            ("GET", "/_nx/v1/list"), ("GET", "/_nx/v1/stat"), ("GET", "/_nx/v1/measure"), ("GET", "/_nx/v1/search"),
+            ("GET", "/_nx/v1/thumb"), ("GET", "/_nx/v1/preview"), ("GET", "/_nx/v1/diagnostics"),
+            ("POST", "/_nx/v1/transfer/status"), ("POST", "/_nx/v1/upload/init"),
+            ("GET", "/_nx/v1/upload/0123/status"), ("POST", "/_nx/v1/upload/0123/commit"), ("PUT", "/_nx/v1/upload/0123"),
+            ("DELETE", "/_nx/v1/upload/0123"), ("POST", "/_nx/v1/copy"), ("GET", "/_nx/v1/copy/0123"), ("DELETE", "/_nx/v1/copy/0123"),
+        ];
+        const REPORT: (&str, &str) = ("POST", "/_nx/v1/diagnostics/report");
+        const UPDATE: (&str, &str) = ("POST", "/_nx/v1/companion/update");
+        for road in ROADS {
+            for access in SENDERS {
+                for words in WORDS {
+                    let asks = |(method, path): (&str, &str)| may(road, access, words, method, path);
+                    let home = road != Road::Away;
+                    let share = home && access != Access::PairingOnly;
+                    for r in EVERYBODY {
+                        assert_eq!(asks(*r), home, "{r:?} {road:?} {access:?} {words:?}");
+                    }
+                    for r in SHARE {
+                        assert_eq!(asks(*r), share, "{r:?} {road:?} {access:?} {words:?}");
+                    }
+                    assert_eq!(asks(REPORT), share && access != Access::Shared, "{road:?} {access:?}");
+                    assert_eq!(asks(UPDATE), share && road == Road::Cable, "{road:?} {access:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn b84_a_request_without_a_row_is_refused_on_every_way() {
+        for (method, path) in [
+            ("GET", "/_nx/v1/"), ("GET", "/_nx/v1/unknown"), ("POST", "/_nx/v1/clipboard"), ("GET", "/_nx/v1/Caps"), ("GET", "/_nx/v1/caps/"),
+            ("HEAD", "/_nx/v1/caps"), ("OPTIONS", "/_nx/v1/caps"), ("PUT", "/_nx/v1/caps"), ("POST", "/_nx/v1/list"),
+            ("GET", "/_nx/v1/phone-key"), ("GET", "/_nx/v1/phone-tunnel"), ("GET", "/_nx/v1/pairing/revoke"), ("DELETE", "/_nx/v1/pairing"),
+            ("GET", "/_nx/v1/diagnostics/report"), ("GET", "/_nx/v1/companion/update"), ("GET", "/_nx/v1/transfer/status"),
+            ("GET", "/_nx/v1/upload/0123"), ("PUT", "/_nx/v1/upload/0123/more"), ("POST", "/_nx/v1/upload/0123/status"), ("GET", "/_nx/v1/upload/0123/commit"),
+            ("GET", "/_nx/v1/copy"), ("POST", "/_nx/v1/copy/0123"), ("GET", "/_nx/v1/copy/0123/more"),
+            ("POST", "/a.txt"), ("PATCH", "/a.txt"), ("LOCK", "/a.txt"), ("PROPPATCH", "/a.txt"), ("get", "/a.txt"), ("", "/a.txt"),
+        ] {
+            for road in ROADS {
+                for access in SENDERS {
+                    for words in WORDS {
+                        assert!(!may(road, access, words, method, path), "{method} {path} {road:?} {access:?} {words:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// No request falls under two rows, so the order of the table decides nothing.
+    #[test]
+    fn b84_every_request_has_one_row() {
+        let mut paths: Vec<String> = vec!["/".into(), "/a.txt".into()];
+        for row in TABLE {
+            match row.at {
+                At::Files => {}
+                At::Is(name) => paths.push(format!("{API}{name}")),
+                At::OneUnder(name) => paths.push(format!("{API}{name}0123")),
+                At::Between(name, end) => paths.push(format!("{API}{name}0123{end}")),
+            }
+        }
+        for path in &paths {
+            for method in ["OPTIONS", "PROPFIND", "GET", "HEAD", "PUT", "POST", "MKCOL", "DELETE", "MOVE", "COPY"] {
+                assert!(TABLE.iter().filter(|r| r.takes(method, path)).count() <= 1, "{method} {path}");
+            }
+        }
+        assert!(TABLE.iter().all(|r| r.away.is_none()), "nothing is open from outside yet");
     }
 }

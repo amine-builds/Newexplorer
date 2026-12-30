@@ -1609,7 +1609,12 @@ fn handle_ui_connection(
             if matches!(action, "revoke" | "disconnect") && cfg.phone_tunnels.phone_of_pairing(pairing).is_none() {
                 ui.withdraw(None, &cfg, &status);
             }
-            let outcome = cfg.phone_tunnels.change_trust(action, pairing);
+            // Build 84: what an iPhone may do beside files changes only here.
+            let outcome = if matches!(action, "allow" | "deny") {
+                cfg.phone_tunnels.change_word(action, pairing, v["word"].as_str().unwrap_or(""))
+            } else {
+                cfg.phone_tunnels.change_trust(action, pairing)
+            };
             if action == "forget" { ui.previews.clear(); }
             match outcome {
                 Ok(()) => {
@@ -1971,6 +1976,7 @@ fn trust_list_json(cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbStatusSnapshot>
                 "peer_confirmed": d.peer_confirmed,
                 "paused": d.paused,
                 "code": d.code,
+                "allow": d.allow.iter().map(|w| w.word()).collect::<Vec<_>>(),
                 "connected": connected,
             })
         })
@@ -6823,6 +6829,47 @@ mod tests {
                 assert_eq!(ui.pin_for(&st.read().unwrap()).is_some(), keep, "{action}: stored {owner}, attached {current}");
             }
         }
+    }
+
+    /// Build 84: only the window on this PC gives a word or takes it away, one at a time. The list always has the field.
+    #[test]
+    fn b84_the_window_allows_and_denies_one_word() {
+        let (cfg, st, ui, local, _phone) = ir_fixture();
+        let pair = "pair-a-000000000000000000000021";
+        let a = crate::phone_tunnel::PhoneInfo {id: "A".into(), name: "Phone".into(), version: "2.0.84".into(), key: Some("k".repeat(43))};
+        cfg.phone_tunnels.offer_pairing(pair, &a).unwrap();
+        cfg.phone_tunnels.change_trust("approve", pair).unwrap();
+        let addr = local.local_addr().unwrap();
+        let ask = |method: &str, cookie: &str, body: serde_json::Value| {
+            let (c, s, u) = (cfg.clone(), st.clone(), ui.clone());
+            thread::scope(|scope| {
+                let task = scope.spawn(|| handle_ui_connection(local.accept().unwrap().0, c, s, Default::default(), u).unwrap());
+                let body = if method == "GET" { String::new() } else { body.to_string() };
+                let answer = http_call(addr, method, "/_nx_ui/trust", &[("Cookie", cookie)], body.as_bytes());
+                task.join().unwrap();
+                (answer.0, serde_json::from_slice::<serde_json::Value>(&answer.1).unwrap_or_default())
+            })
+        };
+        let none = serde_json::Value::Null;
+        let (code, list) = ask("GET", "nx_ui=test", none.clone());
+        assert_eq!((code, &list["devices"][0]["allow"]), (200, &serde_json::json!([])));
+        let (code, list) = ask("POST", "nx_ui=test", serde_json::json!({"action": "allow", "pairing_id": pair, "word": "clipboard"}));
+        assert_eq!((code, &list["devices"][0]["allow"]), (200, &serde_json::json!(["clipboard"])));
+        // Another word, no word and an unknown action get the same answer.
+        let unknown = ask("POST", "nx_ui=test", serde_json::json!({"action": "unknown", "pairing_id": pair}));
+        assert_eq!(unknown.0, 409);
+        for body in [
+            serde_json::json!({"action": "allow", "pairing_id": pair, "word": "camera"}),
+            serde_json::json!({"action": "allow", "pairing_id": pair, "word": "Away"}),
+            serde_json::json!({"action": "deny", "pairing_id": pair, "word": "files"}),
+            serde_json::json!({"action": "allow", "pairing_id": pair}),
+        ] {
+            assert_eq!(ask("POST", "nx_ui=test", body.clone()), unknown, "{body}");
+        }
+        // Without the window's session nothing changes.
+        assert_ne!(ask("POST", "nx_ui=other", serde_json::json!({"action": "allow", "pairing_id": pair, "word": "away"})).0, 200);
+        let (code, list) = ask("POST", "nx_ui=test", serde_json::json!({"action": "deny", "pairing_id": pair, "word": "clipboard"}));
+        assert_eq!((code, &list["devices"][0]["allow"]), (200, &serde_json::json!([])));
     }
 
     #[test]

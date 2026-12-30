@@ -16,7 +16,7 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::crypto::{constant_time_eq, to_hex, Sha256};
 
@@ -66,6 +66,29 @@ impl PairState {
     }
 }
 
+/// Build 84: what an iPhone may do only after a yes of its own on this PC. Files and the PC's details belong to the
+/// pairing itself and have no word. Every iPhone begins with none of these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Word {
+    Clipboard,
+    Away,
+}
+
+impl Word {
+    pub const ALL: [Word; 2] = [Word::Clipboard, Word::Away];
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Word::Clipboard => "clipboard",
+            Word::Away => "away",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Word> {
+        Word::ALL.into_iter().find(|w| w.word() == s)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RevokedBy {
     ThisPc,
@@ -91,6 +114,40 @@ pub struct Device {
     /// Build 76 review (B76-17): approved on disk, but its key couldn't be read on this start. It is used
     /// as awaiting confirmation here and saved as approved, so its key works again once Windows can read it.
     unread: bool,
+    /// Build 84: the words given to this iPhone, as they are saved. A word that this version doesn't know is kept
+    /// and has no effect.
+    allow: Vec<Value>,
+    /// Build 84: fields of this iPhone that this version doesn't know. Saved again as they are.
+    other: Map<String, Value>,
+}
+
+/// Build 84: the fields of a device in `trusted-devices.json` that this version knows.
+const DEVICE_FIELDS: [&str; 8] = ["pairing_id", "phone_id", "name", "state", "revoked_by", "peer_confirmed", "paused", "allow"];
+/// Build 84: the fields of the whole file that this version knows.
+const FILE_FIELDS: [&str; 5] = ["version", "devices", "tombstones", "secrets", "secrets_held"];
+
+/// Build 84: everything in `v` but the fields in `known`.
+fn unknown_fields(v: &Value, known: &[&str]) -> Map<String, Value> {
+    v.as_object()
+        .map(|o| o.iter().filter(|(k, _)| !known.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default()
+}
+
+impl Device {
+    fn may(&self, word: Word) -> bool {
+        self.state == PairState::Approved && self.allow.iter().any(|w| w.as_str() == Some(word.word()))
+    }
+
+    /// The words that count now. One that this version doesn't know isn't among them.
+    fn words(&self) -> Vec<Word> {
+        Word::ALL.into_iter().filter(|w| self.may(*w)).collect()
+    }
+
+    /// The end of a pairing takes everything with it: the words, and all that this version doesn't know.
+    fn drop_allowances(&mut self) {
+        self.allow.clear();
+        self.other.clear();
+    }
 }
 
 /// What the window shows for one device. Never holds a key.
@@ -105,6 +162,8 @@ pub struct DeviceView {
     pub paused: bool,
     /// The matching code, only while the request waits for an answer.
     pub code: Option<String>,
+    /// Build 84: what this iPhone may do beside files.
+    pub allow: Vec<Word>,
 }
 
 /// What the iPhone is told about its own pairing.
@@ -265,6 +324,8 @@ pub struct TrustStore {
     /// and written back on every save until no entry needs them, so a passing read failure never
     /// destroys the keys.
     held: Vec<String>,
+    /// Build 84: fields of the whole file that this version doesn't know. Saved again as they are.
+    other: Map<String, Value>,
 }
 
 impl Default for TrustStore {
@@ -284,6 +345,7 @@ impl TrustStore {
             tombstones: Vec::new(),
             notice: None,
             held: Vec::new(),
+            other: Map::new(),
         }
     }
 
@@ -300,6 +362,7 @@ impl TrustStore {
             tombstones: Vec::new(),
             notice: None,
             held: Vec::new(),
+            other: Map::new(),
         };
         if let Some(v) = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
             store.read_saved(&v);
@@ -315,6 +378,7 @@ impl TrustStore {
     }
 
     fn read_saved(&mut self, v: &Value) {
+        self.other = unknown_fields(v, &FILE_FIELDS);
         // Build 76 review (B76-17): blobs held from an earlier start first, then the newest; a blob this
         // account can't read is kept as it is, never dropped.
         let mut blobs: Vec<String> = v["secrets_held"]
@@ -371,6 +435,8 @@ impl TrustStore {
                 key,
                 grant,
                 unread: false,
+                allow: d["allow"].as_array().cloned().unwrap_or_default(),
+                other: unknown_fields(&d, &DEVICE_FIELDS),
             };
             match device.state {
                 // Fail closed: an approval whose key is gone is never used. When its key is only unreadable
@@ -388,6 +454,10 @@ impl TrustStore {
                 // Without the key the iPhone can't be told; it learns when its key is turned down.
                 PairState::Revoked if device.key.is_none() => device.peer_confirmed = true,
                 _ => {}
+            }
+            // Build 84: only an approved pairing has any, also one whose key is only unreadable now.
+            if device.state != PairState::Approved && !device.unread {
+                device.drop_allowances();
             }
             if self.devices.len() < MAX_DEVICES {
                 self.devices.push(device);
@@ -415,6 +485,8 @@ impl TrustStore {
                 key: None,
                 grant: None,
                 unread: false,
+                allow: Vec::new(),
+                other: Map::new(),
             });
         }
     }
@@ -450,18 +522,26 @@ impl TrustStore {
             .map(|d| {
                 // B76-17: an approval whose key couldn't be read on this start stays approved on disk.
                 let state = if d.unread && d.state == PairState::Legacy && !held.is_empty() { PairState::Approved } else { d.state };
-                json!({
-                    "pairing_id": d.pairing_id,
-                    "phone_id": d.phone_id,
-                    "name": d.name,
-                    "state": state.word(),
-                    "revoked_by": match d.revoked_by { Some(RevokedBy::ThisPc) => "pc", Some(RevokedBy::Phone) => "phone", None => "" },
-                    "peer_confirmed": d.peer_confirmed,
-                    "paused": d.paused,
-                })
+                // Build 84: what this version doesn't know comes first, and its own fields go over it.
+                let mut saved = Value::Object(d.other.clone());
+                saved["pairing_id"] = json!(d.pairing_id);
+                saved["phone_id"] = json!(d.phone_id);
+                saved["name"] = json!(d.name);
+                saved["state"] = json!(state.word());
+                saved["revoked_by"] = json!(match d.revoked_by { Some(RevokedBy::ThisPc) => "pc", Some(RevokedBy::Phone) => "phone", None => "" });
+                saved["peer_confirmed"] = json!(d.peer_confirmed);
+                saved["paused"] = json!(d.paused);
+                if !d.allow.is_empty() {
+                    saved["allow"] = json!(d.allow);
+                }
+                saved
             })
             .collect();
-        let mut body = json!({ "version": 1, "devices": devices, "tombstones": self.tombstones, "secrets": secret_hex });
+        let mut body = Value::Object(self.other.clone());
+        body["version"] = json!(1);
+        body["devices"] = json!(devices);
+        body["tombstones"] = json!(self.tombstones);
+        body["secrets"] = json!(secret_hex);
         if !held.is_empty() {
             body["secrets_held"] = json!(held);
         }
@@ -572,6 +652,8 @@ impl TrustStore {
             key: Some(key.to_string()),
             grant: None,
             unread: false,
+            allow: Vec::new(),
+            other: Map::new(),
         };
         let code = self.code_of(&device).unwrap_or_default();
         self.devices.push(device);
@@ -604,8 +686,32 @@ impl TrustStore {
             s.devices[i].paused = false;
             // B76-03: this iPhone's own grant to the share, never another iPhone's or the shared password.
             s.devices[i].grant = Some(new_grant().ok_or(TrustError::NotSaved)?);
+            // Build 84: a new pairing begins without any word, also when it takes the place of an older one.
+            s.devices[i].drop_allowances();
             Ok(())
         })
+    }
+
+    /// Build 84: gives an approved iPhone a word. It counts only once it is saved.
+    pub fn allow(&mut self, pairing_id: &str, word: Word) -> Result<(), TrustError> {
+        let i = self.find(pairing_id).ok_or(TrustError::Unknown)?;
+        if self.devices[i].state != PairState::Approved {
+            return Err(TrustError::Invalid);
+        }
+        if self.devices[i].may(word) {
+            return Ok(());
+        }
+        self.commit(|s| {
+            s.devices[i].allow.push(json!(word.word()));
+            Ok(())
+        })
+    }
+
+    /// Build 84: takes a word away. Holds at once, whether or not it can be saved, as `revoke` does.
+    pub fn deny(&mut self, pairing_id: &str, word: Word) -> Result<(), TrustError> {
+        let i = self.find(pairing_id).ok_or(TrustError::Unknown)?;
+        self.devices[i].allow.retain(|w| w.as_str() != Some(word.word()));
+        self.save().map_err(held_not_saved)
     }
 
     /// Decline on this PC: the request and its key never pair.
@@ -634,6 +740,7 @@ impl TrustStore {
         d.revoked_by = Some(RevokedBy::ThisPc);
         d.paused = false;
         d.grant = None;
+        d.drop_allowances();
         d.peer_confirmed = d.key.is_none();
         d.unread = false;
         let key = d.key.clone();
@@ -658,6 +765,7 @@ impl TrustStore {
             d.peer_confirmed = true;
             d.key = None;
             d.grant = None;
+            d.drop_allowances();
             let pid = d.pairing_id.clone();
             self.bury(&pid, Some(key));
         }
@@ -806,6 +914,20 @@ impl TrustStore {
         self.grant_owner(grant).is_some_and(|o| o.pairing_id == pairing_id)
     }
 
+    /// Build 84: true while `grant` opens the share for this pairing and the iPhone has this word. Asked again
+    /// during long work, so a no counts in the middle of it.
+    pub fn word_live(&self, pairing_id: &str, grant: &str, word: Word) -> bool {
+        self.words_of(pairing_id, grant).contains(&word)
+    }
+
+    /// Build 84: the words of the iPhone whose grant this is.
+    pub fn words_of(&self, pairing_id: &str, grant: &str) -> Vec<Word> {
+        if !self.grant_live(pairing_id, grant) {
+            return Vec::new();
+        }
+        self.find(pairing_id).map(|i| self.devices[i].words()).unwrap_or_default()
+    }
+
     /// Build 76 review (B76-03): the iPhone with this id may use the cable to the share: its newest
     /// pairing is approved and connected here.
     pub fn approved_phone(&self, phone_id: &str) -> bool {
@@ -835,6 +957,7 @@ impl TrustStore {
                 peer_confirmed: d.peer_confirmed,
                 paused: d.paused,
                 code: if d.state == PairState::Pending { self.code_of(d) } else { None },
+                allow: d.words(),
             })
             .collect()
     }
@@ -1286,6 +1409,237 @@ mod tests {
         assert!(third.grant_owner(&ga).is_none(), "revoked stays revoked after a restart");
         assert!(third.grant_live(PID_B, &gb));
         assert!(clean_grant(&ga).is_some() && clean_grant("not-a-grant").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn saved(dir: &Path) -> Value {
+        serde_json::from_slice(&std::fs::read(dir.join(FILE_NAME)).unwrap()).unwrap()
+    }
+
+    fn write(dir: &Path, v: &Value) {
+        std::fs::write(dir.join(FILE_NAME), v.to_string()).unwrap();
+    }
+
+    fn row<'a>(v: &'a Value, pairing: &str) -> &'a Value {
+        v["devices"].as_array().unwrap().iter().find(|d| d["pairing_id"] == pairing).unwrap()
+    }
+
+    fn row_mut<'a>(v: &'a mut Value, pairing: &str) -> &'a mut Value {
+        v["devices"].as_array_mut().unwrap().iter_mut().find(|d| d["pairing_id"] == pairing).unwrap()
+    }
+
+    /// What Build 83 writes: only the fields that it knows.
+    fn saved_by_build_83(v: &Value) -> Value {
+        let keep = |v: &Value, known: &[&str]| -> Value {
+            Value::Object(v.as_object().unwrap().iter().filter(|(k, _)| known.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect())
+        };
+        let mut out = keep(v, &["version", "devices", "tombstones", "secrets", "secrets_held"]);
+        for d in out["devices"].as_array_mut().unwrap() {
+            *d = keep(d, &["pairing_id", "phone_id", "name", "state", "revoked_by", "peer_confirmed", "paused"]);
+        }
+        out
+    }
+
+    fn paired(dir: &Path, fail: &Arc<AtomicBool>) -> TrustStore {
+        let mut s = store(dir, fail);
+        s.offer(PID_A, "A", "iPhone", &key('a')).unwrap();
+        s.approve(PID_A).unwrap();
+        s.offer(PID_B, "B", "iPhone", &key('b')).unwrap();
+        s.approve(PID_B).unwrap();
+        s
+    }
+
+    /// Build 84: both words begin as no for every iPhone. A yes counts only when it is saved, a no at once.
+    #[test]
+    fn b84_a_yes_counts_when_it_is_saved_and_a_no_at_once() {
+        let dir = temp_dir("words");
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut s = store(&dir, &fail);
+        s.offer(PID_A, "A", "iPhone", &key('a')).unwrap();
+        assert_eq!(s.allow(PID_A, Word::Clipboard), Err(TrustError::Invalid), "only an approved pairing");
+        s.approve(PID_A).unwrap();
+        let grant = s.share_grant(PID_A, &key('a')).unwrap();
+        assert!(s.list()[0].allow.is_empty() && !s.word_live(PID_A, &grant, Word::Clipboard));
+        assert!(row(&saved(&dir), PID_A).get("allow").is_none(), "missing while it is empty");
+        assert_eq!(s.allow("pair-x-000000000000000000000001", Word::Away), Err(TrustError::Unknown));
+
+        // A yes that can't be saved is none.
+        fail.store(true, Ordering::SeqCst);
+        assert_eq!(s.allow(PID_A, Word::Clipboard), Err(TrustError::NotSaved));
+        assert!(!s.word_live(PID_A, &grant, Word::Clipboard));
+        fail.store(false, Ordering::SeqCst);
+        s.allow(PID_A, Word::Clipboard).unwrap();
+        s.allow(PID_A, Word::Clipboard).unwrap();
+        assert_eq!(row(&saved(&dir), PID_A)["allow"], json!(["clipboard"]));
+        assert_eq!(saved(&dir)["version"], 1);
+        assert!(s.word_live(PID_A, &grant, Word::Clipboard) && !s.word_live(PID_A, &grant, Word::Away));
+        assert!(!s.word_live(PID_A, "another grant", Word::Clipboard) && !s.word_live(PID_B, &grant, Word::Clipboard));
+        // Kept across a restart. While it is disconnected no word counts.
+        let mut s = store(&dir, &fail);
+        assert_eq!(s.list()[0].allow, [Word::Clipboard]);
+        s.set_paused(PID_A, true).unwrap();
+        assert!(!s.word_live(PID_A, &grant, Word::Clipboard));
+        s.set_paused(PID_A, false).unwrap();
+        assert!(s.word_live(PID_A, &grant, Word::Clipboard));
+        // A no that can't be saved holds, and says so.
+        s.allow(PID_A, Word::Away).unwrap();
+        fail.store(true, Ordering::SeqCst);
+        assert_eq!(s.deny(PID_A, Word::Clipboard), Err(TrustError::HeldNotSaved));
+        assert!(!s.word_live(PID_A, &grant, Word::Clipboard) && s.word_live(PID_A, &grant, Word::Away));
+        // A yes that fails afterwards doesn't bring it back.
+        assert_eq!(s.allow(PID_A, Word::Clipboard), Err(TrustError::NotSaved));
+        assert!(!s.word_live(PID_A, &grant, Word::Clipboard));
+        fail.store(false, Ordering::SeqCst);
+        s.deny(PID_A, Word::Clipboard).unwrap();
+        assert_eq!(row(&saved(&dir), PID_A)["allow"], json!(["away"]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Build 84: what this version doesn't know is saved again as it is, and has no effect.
+    #[test]
+    fn b84_unknown_words_and_fields_are_kept() {
+        let dir = temp_dir("unknown");
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut s = paired(&dir, &fail);
+        s.allow(PID_A, Word::Clipboard).unwrap();
+        let ga = s.share_grant(PID_A, &key('a')).unwrap();
+        let mut v = saved(&dir);
+        v["later"] = json!({"a": [1, 2]});
+        row_mut(&mut v, PID_A)["allow"] = json!(["camera", "clipboard", {"word": "away", "until": 5}]);
+        row_mut(&mut v, PID_A)["away"] = json!({"cert": "AB:CD"});
+        write(&dir, &v);
+
+        let mut s = store(&dir, &fail);
+        assert_eq!(s.list()[0].allow, [Word::Clipboard]);
+        assert!(!s.word_live(PID_A, &ga, Word::Away), "no effect");
+        s.allow(PID_B, Word::Away).unwrap();
+        s.deny(PID_A, Word::Clipboard).unwrap();
+        let now = saved(&dir);
+        assert_eq!(now["later"], json!({"a": [1, 2]}));
+        assert_eq!(row(&now, PID_A)["allow"], json!(["camera", {"word": "away", "until": 5}]));
+        assert_eq!(row(&now, PID_A)["away"], json!({"cert": "AB:CD"}));
+        assert_eq!(row(&now, PID_B)["allow"], json!(["away"]));
+        // Its own fields win over anything with their name, and an odd list is no list.
+        let mut v = now;
+        row_mut(&mut v, PID_B)["allow"] = json!("away");
+        write(&dir, &v);
+        let s = store(&dir, &fail);
+        assert!(s.list().iter().all(|d| d.allow.is_empty()));
+        s.save().unwrap();
+        assert!(row(&saved(&dir), PID_B).get("allow").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Build 84 → 83 → 84: if 83 has saved in between, the words are off until a new yes. If not, nothing has changed.
+    #[test]
+    fn b84_back_to_build_83_and_forth() {
+        for saved_in_83 in [false, true] {
+            let dir = temp_dir(if saved_in_83 { "to83saved" } else { "to83" });
+            let fail = Arc::new(AtomicBool::new(false));
+            let mut s = paired(&dir, &fail);
+            s.allow(PID_A, Word::Clipboard).unwrap();
+            let mut v = saved(&dir);
+            v["later"] = json!(true);
+            row_mut(&mut v, PID_A)["allow"] = json!(["clipboard", "camera"]);
+            row_mut(&mut v, PID_A)["away"] = json!({"n": 1});
+            write(&dir, &v);
+            if saved_in_83 {
+                write(&dir, &saved_by_build_83(&v));
+            }
+            let mut back = store(&dir, &fail);
+            assert_eq!(back.key_for("A"), Some(key('a')), "the pairing itself is the same");
+            assert_eq!(back.key_for("B"), Some(key('b')));
+            assert_eq!(back.list()[0].allow, if saved_in_83 { vec![] } else { vec![Word::Clipboard] });
+            back.save().unwrap();
+            assert_eq!(saved(&dir), if saved_in_83 { saved_by_build_83(&v) } else { v });
+            if saved_in_83 {
+                back.allow(PID_A, Word::Clipboard).unwrap();
+                assert_eq!(back.list()[0].allow, [Word::Clipboard]);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Build 84: an iPhone whose key Windows can't read at the moment keeps its words and what isn't known. None of it counts
+    /// until the key is back.
+    #[test]
+    fn b84_an_unread_key_keeps_the_words() {
+        let dir = temp_dir("unreadwords");
+        let ok = Arc::new(AtomicBool::new(false));
+        let mut s = paired(&dir, &ok);
+        s.allow(PID_A, Word::Clipboard).unwrap();
+        s.allow(PID_A, Word::Away).unwrap();
+        let grant = s.share_grant(PID_A, &key('a')).unwrap();
+        let mut v = saved(&dir);
+        row_mut(&mut v, PID_A)["away"] = json!({"n": 1});
+        write(&dir, &v);
+        let mut locked = store(&dir, &Arc::new(AtomicBool::new(true)));
+        assert!(locked.list().iter().all(|d| d.allow.is_empty()), "none counts now");
+        assert_eq!(locked.allow(PID_A, Word::Clipboard), Err(TrustError::Invalid));
+        // A no counts for it too.
+        assert_eq!(locked.deny(PID_A, Word::Away), Ok(()));
+        assert_eq!(row(&saved(&dir), PID_A)["allow"], json!(["clipboard"]));
+        assert_eq!(row(&saved(&dir), PID_A)["away"], json!({"n": 1}));
+        let back = store(&dir, &ok);
+        assert!(back.word_live(PID_A, &grant, Word::Clipboard) && !back.word_live(PID_A, &grant, Word::Away));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Build 84: the end of a pairing takes the words and everything unknown with it, from either side, and a new pairing
+    /// of the same iPhone begins without any.
+    #[test]
+    fn b84_the_end_of_a_pairing_takes_its_words_with_it() {
+        for ended_by in ["pc", "phone", "turned down", "new pairing"] {
+            let dir = temp_dir(&format!("ends-{}", ended_by.replace(' ', "-")));
+            let fail = Arc::new(AtomicBool::new(false));
+            let mut s = paired(&dir, &fail);
+            s.allow(PID_A, Word::Clipboard).unwrap();
+            s.allow(PID_B, Word::Away).unwrap();
+            let mut v = saved(&dir);
+            row_mut(&mut v, PID_A)["away"] = json!({"n": 1});
+            write(&dir, &v);
+            let mut s = store(&dir, &fail);
+            let grant = s.share_grant(PID_A, &key('a')).unwrap();
+            assert!(s.word_live(PID_A, &grant, Word::Clipboard));
+            match ended_by {
+                "pc" => s.revoke(PID_A).unwrap(),
+                "phone" => assert!(s.phone_revoked(PID_A, &key('a'))),
+                "turned down" => assert!(s.turned_down(&key('a'))),
+                _ => {}
+            }
+            if ended_by != "new pairing" {
+                assert!(!s.word_live(PID_A, &grant, Word::Clipboard));
+                let now = saved(&dir);
+                assert!(row(&now, PID_A).get("allow").is_none() && row(&now, PID_A).get("away").is_none(), "{ended_by}: {now}");
+                // Neither can be given to a pairing that has ended.
+                assert_eq!(s.allow(PID_A, Word::Clipboard), Err(TrustError::Invalid));
+            }
+            s.offer(PID_A2, "A", "iPhone", &key('n')).unwrap();
+            s.approve(PID_A2).unwrap();
+            let grant = s.share_grant(PID_A2, &key('n')).unwrap();
+            assert!(!s.word_live(PID_A2, &grant, Word::Clipboard));
+            let now = saved(&dir);
+            assert!(row(&now, PID_A2).get("allow").is_none() && row(&now, PID_A2).get("away").is_none());
+            assert!(!now.to_string().contains(r#""n":1"#), "{ended_by}: {now}");
+            assert_eq!(row(&now, PID_B)["allow"], json!(["away"]), "another iPhone keeps its own");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Build 84: an entry that is no approved pairing any more can't bring words back from the file.
+    #[test]
+    fn b84_words_in_an_ended_entry_are_dropped() {
+        let dir = temp_dir("endedentry");
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut s = paired(&dir, &fail);
+        s.revoke(PID_A).unwrap();
+        let mut v = saved(&dir);
+        row_mut(&mut v, PID_A)["allow"] = json!(["clipboard", "camera"]);
+        row_mut(&mut v, PID_A)["away"] = json!({"n": 1});
+        write(&dir, &v);
+        let s = store(&dir, &fail);
+        s.save().unwrap();
+        assert!(row(&saved(&dir), PID_A).get("allow").is_none() && row(&saved(&dir), PID_A).get("away").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
