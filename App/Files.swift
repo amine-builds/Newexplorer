@@ -364,7 +364,7 @@ enum Files {
                 if !moving && !useTemp { try? cleanup.finished(staging, only: item, meter: meter) }
                 try meter?.check()
                 try place(item, at: destination.appendingPathComponent(try safeName(name)), replacing: replacing, expected: expected)
-            } catch { failure = error }
+            } catch { failure = HiddenNames.asShown(error, destination.appendingPathComponent(name)) }
         }
         if let coordination { throw coordination }
         if let failure { throw failure }

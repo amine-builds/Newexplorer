@@ -256,7 +256,7 @@ enum PlainTextFile {
         guard let expected = document.version else { throw ExplorerError("Reopen this file before saving.") }
         let version = try Files.write(url) { target in
             let staged = target.deletingLastPathComponent().appendingPathComponent(".NX-" + UUID().uuidString)
-            try encoded.write(to: staged, options: .withoutOverwriting)
+            do { try encoded.write(to: staged, options: .withoutOverwriting) } catch { throw HiddenNames.asShown(error, target) }
             defer { try? Files.fm.removeItem(at: staged) }
             let (_, current) = try readVersion(target)
             guard current == expected else {
@@ -308,10 +308,10 @@ enum PlainTextFile {
                 throw ExplorerError("That name already exists.", why: .nameTaken)
             }
             let staging = destination.appendingPathComponent(".NX-" + UUID().uuidString)
-            try Files.fm.createDirectory(at: staging, withIntermediateDirectories: false)
+            do { try Files.fm.createDirectory(at: staging, withIntermediateDirectories: false) } catch { throw HiddenNames.asShown(error, target) }
             defer { try? Files.fm.removeItem(at: staging) }
             let staged = staging.appendingPathComponent(name)
-            try Data().write(to: staged, options: .atomic)
+            do { try Data().write(to: staged, options: .atomic) } catch { throw HiddenNames.asShown(error, target) }
             try Files.place(staged, at: target, replacing: false)
             return target
         }

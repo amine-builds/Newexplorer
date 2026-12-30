@@ -11,6 +11,12 @@ The published version is [2.0.81](https://github.com/amine-builds/Newexplorer/re
 Development build. Paired device testing is pending. Both the iPhone app and the Windows Companion have changes.
 
 - The report that you send to your PC begins with **What went wrong**. It names what was being done, why it failed and the place in the code, without any name, path or address.
+- **My devices** is new in both apps. It shows every PC and every iPhone that is paired, connected or not, with its model, space and battery, and what can be done with it. In the app it opens with the icon at the top left, and Settings and **Send report to PC** are behind the three dashes at the top right.
+- With the cable and Wi-Fi both there, a tap on the sign changes from one to the other. The one in use stays until the other has answered.
+- Text can be sent from the iPhone to the PC and back. It is off until you allow it on the PC.
+- After a change of the Wi-Fi the app finds the PC again by itself, and faster.
+- The word that a search in a text has found is marked. **Refresh** keeps its place. A file that doesn't fit on the iPhone isn't begun.
+- Small repairs for Replace after **Stop** and for renamed folders on network drives. The PC looks at an uploaded file and at the old one once more before the new one takes its place.
 
 ### 2.0.84 (build 84)
 

@@ -231,7 +231,7 @@ extension OperationRecovery {
         }
         return Work(id: id, replace: ServerReplace(made, at: folder, taken: { [self] name in
             ReplaceRecord.isTaken(name, in: openReplaces(in: scope, except: id), ignoresCase: ignoresCase)
-        }, inNewFolder: inNewFolder, follow: { [self] in moveRecords(folder.scope(of: .here($0)), to: folder.scope(of: .here($1))) }, save: save), folder: folder, save: save)
+        }, inNewFolder: inNewFolder, follow: { [self] in _ = moveRecords(.here($0), to: .here($1), in: folder) }, save: save), folder: folder, save: save)
     }
 
     private enum Finish { case end(ReplaceEnd), stopped, goesOn }
@@ -248,15 +248,19 @@ extension OperationRecovery {
             // After Stop a file in this folder, or in the old one, may still wait for its last answer. A folder gets another name only
             // when that is over.
             let record = work.replace.record, old = !isUpload && record.asked?.kind == .folder ? record.oldName : nil
-            let names = [record.hidden.map(ServerName.here), old.map(ServerName.here), record.source.map(ServerName.path)].compactMap { $0 }
-            while !reserve(names.map(work.folder.scope), by: work.id) { try? await Task.sleep(nanoseconds: 50_000_000) }
+            let hidden = [record.hidden].compactMap { $0 }.map(ServerName.here)
+            let names = hidden + [old.map(ServerName.here), record.source.map(ServerName.path)].compactMap { $0 }
+            // Build 85: once it is stopped, only what has arrived under a hidden name still gets a name, so only that folder has to be free.
+            // Otherwise two moves into each other's folder would wait for each other for ever.
+            while !reserve((gate.endsHere ? hidden : names).map(work.folder.scope), by: work.id) { try? await Task.sleep(nanoseconds: 50_000_000) }
             do {
                 let end = try await steps(&replace)
                 // The words of an error have the names in them. Beside a yes, and beside the words of a failed upload, somebody has
                 // to tell them. When nobody does, or nobody waits any more, they stay in the record for the app's own notice.
                 let isHeard = gate.open()
                 close(work, replace.record, end, isTold: isHeard && (hasListener || !end.needsListener && !isUpload),
-                      isLate: !isHeard && gate.hasBegun)
+                      // Build 85: also when nothing had begun and the name was free by then, so that the new one has got it after all.
+                      isLate: !isHeard && (gate.hasBegun || end.how == .done))
                 return end
             } catch {
                 // Only in tests: the app has ended here.
@@ -300,28 +304,33 @@ extension OperationRecovery {
                                           isLate: isLate ? true : nil)
             try? work.save(record)
         }
-        follow(record, in: work.folder)
-        if let source = record.source, end.how == .done { moveRecords(work.folder.scope(of: .path(source)), to: work.folder.scope(of: .here(record.name))) }
-        if record.isOver(at: Date()) { finish(work.id) } else { release(work.id) }
-        if record.notice != nil { NotificationCenter.default.post(name: Self.itemsKept, object: self, userInfo: ["count": 1]) }
+        var moved = follow(record, in: work.folder)
+        if let source = record.source, end.how == .done { moved = moveRecords(.path(source), to: .here(record.name), in: work.folder) && moved }
+        // Without space on the iPhone the records of the files stay behind. Then this one stays too, and the next look moves them.
+        if moved, record.isOver(at: Date()) { finish(work.id) } else { release(work.id) }
+        // Build 85: a notice about a file in there has waited until the folder has a name.
+        if record.notice != nil || record.asksForNotices(in: work.folder, records()) {
+            NotificationCenter.default.post(name: Self.itemsKept, object: self, userInfo: ["count": 1])
+        }
     }
 
     /// A folder that arrives under a hidden name has its own files in it, and each of them has a record with that name in its path. Once
     /// the folder has a visible name, those that are still there go along with it.
-    func follow(_ record: ReplaceRecord, in folder: any ServerFolder) {
-        guard let hidden = record.hidden, let name = record.visibleNew else { return }
-        moveRecords(folder.scope(of: .here(hidden)), to: folder.scope(of: .here(name)))
+    @discardableResult
+    func follow(_ record: ReplaceRecord, in folder: any ServerFolder) -> Bool {
+        guard let hidden = record.hidden, let name = record.visibleNew else { return true }
+        return moveRecords(.here(hidden), to: .here(name), in: folder)
     }
 
     /// The same for a move inside the server when the answer got lost, or the app has ended: is the folder from `source` here now? As long
     /// as an old folder may have the wanted name, nobody can say that. Without a record in it nobody is asked. False: no answer.
     func followSource(_ record: ReplaceRecord, in folder: any ServerFolder) async -> Bool {
         guard let source = record.source, record.asked?.kind != .folder || record.filesAreAside == true else { return true }
-        let old = folder.scope(of: .path(source)), new = folder.scope(of: .here(record.name))
+        let old = folder.scope(of: .path(source))
         guard records().contains(where: { $0.scope.isInside(old) }) else { return true }
         guard let before = try? await folder.look(at: .path(source)), let now = try? await folder.look(at: .here(record.name)),
               before != .noAnswer, now != .noAnswer else { return false }
-        if before == .nothing, case let .thing(look) = now, look.kind == .folder { moveRecords(old, to: new) }
+        if before == .nothing, case let .thing(look) = now, look.kind == .folder { return moveRecords(.path(source), to: .here(record.name), in: folder) }
         return true
     }
 
@@ -339,23 +348,33 @@ extension OperationRecovery {
         defer { letGo(id) }
         // After an error, and after an end of the app, the next look at this folder says where it is now (`followSource`).
         if records().contains(where: { $0.scope.isInside(old) }) {
-            try? begin(OperationRecord(id: id, scope: folder.scope, launch: launch, created: Date(),
-                                       replace: .moving(name, replacing: nil, from: folder.path(of: from))))
+            // Build 85: when that can't be written, nothing is renamed or moved. Otherwise nobody would find the files in there any more.
+            do {
+                try begin(OperationRecord(id: id, scope: folder.scope, launch: launch, created: Date(),
+                                          replace: .moving(name, replacing: nil, from: folder.path(of: from))))
+            } catch { throw ExplorerError(ReplaceWords.cantRemember(from.last), why: .phoneFull) }
         }
         do { try await change() } catch {
             release(id)
             throw error
         }
-        moveRecords(old, to: folder.scope(of: .here(name)))
-        finish(id)
+        // The record of this move stays when the others can't be written: the next look at this folder moves them.
+        if moveRecords(from, to: .here(name), in: folder) { finish(id) } else { release(id) }
     }
 
-    /// Every open record of something in the folder `from`, also further down, belongs to the folder `to` now.
-    func moveRecords(_ from: OperationScope, to: OperationScope) {
-        for var one in records() {
-            guard let scope = one.scope.moved(from, to: to) else { continue }
-            one.scope = scope
-            try? update(one)
+    /// Every open record of something in the folder `from`, also further down, belongs to the folder `to` now. Build 85: so does a move whose
+    /// answer got lost and that began in there. False: one of them couldn't be written, for example because the iPhone is full.
+    func moveRecords(_ from: ServerName, to: ServerName, in folder: any ServerFolder) -> Bool {
+        let old = folder.scope(of: from), new = folder.scope(of: to), before = folder.path(of: from), after = folder.path(of: to)
+        return change { one in
+            var now = one
+            if let scope = one.scope.moved(old, to: new) { now.scope = scope }
+            // Only further down: the record of the move of `from` itself keeps saying where it came from.
+            let parts = one.server?.source?.split(separator: "/").map(String.init) ?? [], above = before.split(separator: "/").count
+            if let source = one.server?.source, parts.count > above, folder.scope(of: .path(source)).isInside(old) {
+                now.server?.source = ([after] + parts.dropFirst(above)).joined(separator: "/")
+            }
+            return now == one ? nil : (record: now, alone: now.server != one.server)
         }
     }
 }
@@ -381,6 +400,8 @@ final class ReplaceGate: @unchecked Sendable {
     var isOpen: Bool { lock.withLock { state == .open } }
 
     func stop() { lock.withLock { isStopped = true } }
+    /// Stopped before the first change.
+    var endsHere: Bool { lock.withLock { isStopped && !isBegun } }
     /// Right before the first change. After Stop nothing begins any more, unless it goes on in any case.
     func begin(inAnyCase: Bool) -> Bool {
         lock.withLock {

@@ -71,6 +71,17 @@ final class FoundAgainTests: XCTestCase {
         XCTAssertNotEqual(CompanionPeer.foundHint("ABCE"), "7584b40d66ea300a")
     }
 
+    /// Two PCs with one name are both in the list, and one can tell which is which.
+    func testB85TwoPCsWithOneNameAreToldApart() {
+        let mine = String(repeating: "AB", count: 32), other = CompanionPeer.foundHint(String(repeating: "CD", count: 32))
+        let saved = [SavedWebDAVServer(urlString: "https://192.0.2.1:8443", authKind: .token, username: "", displayName: "Office", pinnedCertSHA256: mine, isCompanion: true)]
+        func title(_ hint: String?, _ names: [String]) -> String { DiscoveredWebDAVServer.title("Office", hint: hint, names: names, saved: saved) }
+        XCTAssertEqual(title(CompanionPeer.foundHint(mine), ["Office", "OFFICE"]), "Office · ID ABAB")
+        XCTAssertEqual(title(other, ["Office", "OFFICE"]), "Office · not added yet")
+        XCTAssertEqual(title(other, ["Office", "Laptop"]), "Office", "one name alone stays as it is")
+        XCTAssertEqual(title(nil, ["Office", "Office"]), "Office", "an older Companion says nothing")
+    }
+
     #if os(iOS)
     func testOnlyAPCThatMayBeTheRightOneIsAsked() {
         let mine = String(repeating: "AB", count: 32), other = String(repeating: "CD", count: 32)

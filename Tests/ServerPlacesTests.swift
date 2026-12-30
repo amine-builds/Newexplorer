@@ -932,6 +932,198 @@ final class ServerPlacesTests: XCTestCase {
         XCTAssertEqual(next.records().map(\.scope.path), ["/Backup/Photos/Trip"])
     }
 
+    // MARK: Build 85: what was left of Build 84
+
+    /// 4.25: Stop during the rename of the old file, and the server refuses it at once. Both files stay, and the new one's name is said.
+    func testB85AfterStopTheNameOfTheNewFileIsSaid() async throws {
+        let folder = MadeUpFolder(.smb, ["a.txt": MadeUpFolder.file("old")]), asked = folder.thing("a.txt")!.look
+        let isWaiting = expectation(description: "the rename is on its way"), answers = DispatchSemaphore(value: 0)
+        folder.onRequest = { request in
+            guard request.hasPrefix("rename a.txt") else { return nil }
+            isWaiting.fulfill()
+            await withCheckedContinuation { goOn in DispatchQueue.global().async { answers.wait(); goOn.resume() } }
+            return .refused
+        }
+        let work = Task { try await self.copy("a.txt", over: asked, to: folder) { _ in } }
+        await fulfillment(of: [isWaiting], timeout: 5)
+        work.cancel()
+        answers.signal()
+        do {
+            try await work.value
+            XCTFail("nothing was replaced")
+        } catch {
+            XCTAssertTrue(TransferCenter.isSaidAfterStop(error), "\(error)")
+            XCTAssertTrue(error.localizedDescription.contains("The new one is “a 2.txt”."), error.localizedDescription)
+        }
+        XCTAssertEqual(folder.texts, ["a.txt": "old", "a 2.txt": "new!!"])
+        XCTAssertFalse(TransferCenter.isSaidAfterStop(ReplaceStopped(end: ReplaceEnd(how: .refused), errorDescription: "no")), "no name is left")
+        XCTAssertFalse(TransferCenter.isSaidAfterStop(CancellationError()))
+    }
+
+    /// 4.26: a notice about a file waits until the folder that it arrives in has its own name.
+    func testB85ANoticeWaitsForTheNameOfItsFolder() async throws {
+        let folder = MadeUpFolder(.sftp, at: "/Backup"), told = Told()
+        let watch = NotificationCenter.default.addObserver(forName: OperationRecovery.itemsKept, object: nil, queue: nil) { [recovery] note in
+            if note.object as? OperationRecovery === recovery { told.add(ReplaceEnd(how: .done)) }
+        }
+        defer { NotificationCenter.default.removeObserver(watch) }
+        try await recovery.arrive("Photos", replacing: nil, in: folder, prefix: ".NX-dir-", tell: { _ in }) { hidden, _ in
+            let child = MadeUpFolder(.sftp, ["a.txt": MadeUpFolder.file("old")], at: "/Backup/" + hidden)
+            child.onRequest = { $0.hasPrefix("delete") ? .refused : nil }
+            // Nobody listens, so it stays in the record for the app's own notice.
+            try await self.copy("a.txt", over: child.thing("a.txt")!.look, to: child)
+            XCTAssertEqual(self.recovery.records().compactMap(\.server?.notice).count, 1)
+            XCTAssertEqual(self.recovery.unseen(), [], "its folder has no name yet")
+            folder.put(hidden, MadeUpFolder.folder("new"))
+        }
+        XCTAssertEqual(recovery.unseen().count, 1)
+        XCTAssertEqual(paths(), ["/Backup/Photos"])
+        XCTAssertEqual(told.all.count, 2, "the main screen looks again when the folder has its name")
+    }
+
+    /// 4.26: OK is tapped in the moment in which the records go along with their folder. The notice doesn't come back.
+    func testB85AnOKWhileAFolderIsRenamedCounts() async throws {
+        let folder = MadeUpFolder(.sftp, ["Photos": MadeUpFolder.folder("old")], at: "/Backup")
+        let child = MadeUpFolder(.sftp, ["a.txt": MadeUpFolder.file("old")], at: "/Backup/Photos")
+        child.onRequest = { $0.hasPrefix("delete") ? .refused : nil }
+        try await copy("a.txt", over: child.thing("a.txt")!.look, to: child)
+        let unseen = recovery.unseen(), once = Told(), tapped = expectation(description: "OK")
+        XCTAssertEqual(unseen.count, 1)
+        recovery.writer = { [recovery] data, url in
+            // The write that gives the file's record its new place.
+            if String(decoding: data, as: UTF8.self).contains("Photos 2026"), url.lastPathComponent.hasPrefix(self.recordOf(unseen, in: "/Backup/Photos") ?? "none"), once.all.isEmpty {
+                once.add(ReplaceEnd(how: .done))
+                Thread.detachNewThread {
+                    recovery?.saw(unseen)
+                    tapped.fulfill()
+                }
+                Thread.sleep(forTimeInterval: 0.3)
+            }
+            try data.write(to: url, options: .atomic)
+        }
+        try await recovery.takeAlong(.here("Photos"), to: "Photos 2026", in: folder) { _ = try await folder.rename(.here("Photos"), to: "Photos 2026") }
+        await fulfillment(of: [tapped], timeout: 5)
+        XCTAssertEqual(once.all.count, 1)
+        XCTAssertEqual(recovery.unseen(), [])
+        XCTAssertEqual(OperationRecovery(directory: journal).unseen(), [], "also not after a restart of the app")
+    }
+    private func recordOf(_ unseen: [OperationRecovery.Unseen], in path: String) -> String? {
+        recovery.records().first { $0.scope.path == path }?.id.uuidString
+    }
+
+    /// 4.27: stopped before the first change, and somebody deletes the old file before the clean-up. The new one gets the name after all,
+    /// and that is said.
+    func testB85WhatArrivesAfterStopIsSaid() async throws {
+        let folder = MadeUpFolder(.smb, ["a.txt": MadeUpFolder.file("old")], at: "/Backup"), asked = folder.thing("a.txt")!.look
+        let isWaiting = expectation(description: "the server doesn't answer"), answers = DispatchSemaphore(value: 0)
+        let work = Task {
+            try await self.recovery.arrive("a.txt", replacing: asked, in: folder, tell: { _ in }) { hidden, _ in
+                folder.put(hidden, self.new)
+                self.hold("look a.txt", in: folder, isWaiting, answers)
+            }
+        }
+        await fulfillment(of: [isWaiting], timeout: 5)
+        work.cancel()
+        do {
+            try await work.value
+            XCTFail("it was stopped")
+        } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+        XCTAssertEqual(recovery.unseen(), [])
+        folder.put("a.txt", nil)
+        let told = expectation(description: "the main screen hears it")
+        let watch = NotificationCenter.default.addObserver(forName: OperationRecovery.itemsKept, object: nil, queue: nil) { [recovery] note in
+            if note.object as? OperationRecovery === recovery { told.fulfill() }
+        }
+        defer { NotificationCenter.default.removeObserver(watch) }
+        answers.signal()
+        await fulfillment(of: [told], timeout: 5)
+        XCTAssertEqual(folder.texts, ["a.txt": "new!!"])
+        XCTAssertEqual(recovery.unseen().map(\.words), ["“a.txt” was already on its way when the transfer was stopped. It has arrived in “Backup”."])
+    }
+
+    /// 4.28: folder A waits for the last answer about a file. It is moved into B, stopped, and then B is moved into A.
+    func testB85TwoMovesDoNotWaitForEachOther() async throws {
+        let inA = MadeUpFolder(.sftp, ["/Backup/B": MadeUpFolder.folder("b")], at: "/Backup/A")
+        let inB = MadeUpFolder(.sftp, ["/Backup/A": MadeUpFolder.folder("a")], at: "/Backup/B")
+        let isWaiting = expectation(description: "the server doesn't answer"), answers = DispatchSemaphore(value: 0)
+        hold("rename .NX-", in: inA, isWaiting, answers)
+        let file = Task { try await self.recovery.arrive("Child.txt", replacing: nil, in: inA, inNewFolder: true, tell: { _ in }) { name, _ in inA.put(name, self.new) } }
+        await fulfillment(of: [isWaiting], timeout: 5)
+        let first = Task { try await self.recovery.move("/Backup/A", to: "A", replacing: nil, in: inB, tell: { _ in }) }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        first.cancel()
+        do {
+            try await first.value
+            XCTFail("it was stopped")
+        } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+        let ended = expectation(description: "the second move ends")
+        let second = Task {
+            defer { ended.fulfill() }
+            try await self.recovery.move("/Backup/B", to: "B", replacing: nil, in: inA, tell: { _ in })
+        }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        answers.signal()
+        try await file.value
+        await fulfillment(of: [ended], timeout: 5)
+        second.cancel()
+        try await second.value
+        XCTAssertEqual(inA.texts["B"], "b")
+        XCTAssertEqual(inB.texts, ["/Backup/A": "a"], "the first one has moved nothing")
+        XCTAssertEqual(recovery.records(), [])
+    }
+
+    /// Without the records of the folders' own moves.
+    private func placesOfFiles() -> [String] { recovery.records().filter { $0.server?.source == nil }.map(\.scope.path).sorted() }
+
+    /// 4.29: the inner folder's new name was never confirmed, and then the outer one gets a new name too.
+    func testB85TwoRenamesOneAfterTheOtherKeepTheirFiles() async throws {
+        let scope = await breaksOff(in: "Trip/Photos"), top = MadeUpFolder(.webdav, ["Trip": MadeUpFolder.folder("trip")], at: "/Backup")
+        XCTAssertEqual(scope.path, "/Backup/Trip/Photos")
+        let trip = MadeUpFolder(.webdav, ["Photos": MadeUpFolder.folder("old")], at: "/Backup/Trip")
+        trip.onRequest = { _ in .lost(done: true) }
+        do {
+            try await recovery.takeAlong(.here("Photos"), to: "Photos 2026", in: trip) {
+                guard try await trip.rename(.here("Photos"), to: "Photos 2026") == .done else { throw Broken() }
+            }
+            XCTFail("no answer has come")
+        } catch {}
+        try await recovery.takeAlong(.here("Trip"), to: "Trip to the sea", in: top) { _ = try await top.rename(.here("Trip"), to: "Trip to the sea") }
+        // The folder with its new name is opened.
+        let now = MadeUpFolder(.webdav, ["Photos 2026": MadeUpFolder.folder("old")], at: "/Backup/Trip to the sea")
+        try await recovery.recover(in: now.scope, directory: now)
+        XCTAssertEqual(placesOfFiles(), ["/Backup/Trip to the sea/Photos 2026"])
+    }
+
+    /// 4.30: the iPhone is full. Either nothing is renamed, or the next look finds the files.
+    func testB85ARenameOnAFullIPhoneLosesNothing() async throws {
+        struct Full: Error {}
+        for isFullAtOnce in [true, false] {
+            let folder = MadeUpFolder(.webdav, ["Photos": MadeUpFolder.folder("old")], at: "/Backup"), context = "at once: \(isFullAtOnce)"
+            _ = await breaksOff(in: "Photos")
+            let written = Told()
+            recovery.writer = { data, url in
+                written.add(ReplaceEnd(how: .done))
+                if isFullAtOnce || written.all.count > 1 { throw Full() }
+                try data.write(to: url, options: .atomic)
+            }
+            do {
+                try await recovery.takeAlong(.here("Photos"), to: "Photos 2026", in: folder) { _ = try await folder.rename(.here("Photos"), to: "Photos 2026") }
+                XCTAssertFalse(isFullAtOnce)
+            } catch {
+                XCTAssertTrue(isFullAtOnce, "\(error)")
+                XCTAssertEqual((error as? ExplorerError)?.why, .phoneFull)
+                XCTAssertEqual(error.localizedDescription, ReplaceWords.cantRemember("Photos"))
+            }
+            XCTAssertEqual(folder.texts, [isFullAtOnce ? "Photos" : "Photos 2026": "old"], context)
+            recovery.writer = { data, url in try data.write(to: url, options: .atomic) }
+            // The folder around it is opened again, once with a restart of the app in between.
+            if !isFullAtOnce { recovery = OperationRecovery(directory: journal) }
+            try await recovery.recover(in: folder.scope, directory: folder)
+            XCTAssertEqual(placesOfFiles(), ["/Backup/" + (isFullAtOnce ? "Photos" : "Photos 2026")], context)
+            recovery.records().forEach { recovery.finish($0.id) }
+        }
+    }
+
     /// The server names a strong version for the folder, and it is another one than in the question. Then the folder stays. After its
     /// rename a version says nothing.
     func testB84AFolderWithAnotherVersionStays() async throws {

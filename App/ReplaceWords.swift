@@ -36,6 +36,11 @@ enum ReplaceWords {
         "Copied, but the server didn’t confirm that the original “\(name)” was deleted. It may still be there."
     }
 
+    /// Parts of an unfinished copy are in that folder, and what the app knows about them has to go along.
+    static func cantRemember(_ name: String) -> String {
+        "This iPhone couldn’t save what NewExplorer has to remember about “\(name)”, so nothing was renamed or moved. Free some space, then try again."
+    }
+
     static func cantLook(_ name: String) -> String {
         "The server didn’t say what “\(name)” is now, so it wasn’t replaced."
     }

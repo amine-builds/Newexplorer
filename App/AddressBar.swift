@@ -106,7 +106,48 @@ extension Location {
 // The pane's address: tap a part to go back to it. The current folder is in bold at the end.
 struct AddressBar: View {
     let crumbs: [Crumb]
+    /// Whose address it is: the same path in the other pane is another one.
+    var owner: ObjectIdentifier?
     let open: (Location) -> Void
+
+    /// Build 85: during a copy the pane is made anew three times a second. The bar is only drawn when something in it is different.
+    var body: some View {
+        DrawnAddress(crumbs: crumbs, open: open, key: DrawnAddress.Key(owner: owner, parts: crumbs.map(\.key))).equatable()
+    }
+}
+
+extension Crumb {
+    /// What it says and what it opens.
+    struct Key: Equatable, Sendable {
+        var title: String
+        var place: ObjectIdentifier?
+        var path: String?
+    }
+    var key: Key {
+        switch target {
+        case nil: return Key(title: title)
+        case let .folder(grant, url): return Key(title: title, place: ObjectIdentifier(grant), path: url.absoluteString)
+        case let .share(server, path): return Key(title: title, place: ObjectIdentifier(server), path: path)
+        case let .sftp(session, path): return Key(title: title, place: ObjectIdentifier(session), path: path)
+        case let .webdav(session, path): return Key(title: title, place: ObjectIdentifier(session), path: path)
+        case let .archive(ref, inner): return Key(title: title, place: ObjectIdentifier(ref), path: inner)
+        case let .photos(folder): return Key(title: title, path: "photos:" + (folder?.id ?? ""))
+        case let .place(place): return Key(title: title, path: "place:" + place.rawValue)
+        case let .selectedFiles(grants): return Key(title: title, place: grants.first.map { ObjectIdentifier($0) }, path: "\(grants.count)")
+        }
+    }
+}
+
+private struct DrawnAddress: View, Equatable {
+    struct Key: Equatable, Sendable {
+        var owner: ObjectIdentifier?
+        var parts: [Crumb.Key]
+    }
+    let crumbs: [Crumb]
+    let open: (Location) -> Void
+    let key: Key
+
+    nonisolated static func == (one: DrawnAddress, other: DrawnAddress) -> Bool { one.key == other.key }
 
     var body: some View {
         Group {
@@ -172,6 +213,8 @@ final class PathScrollView: UIScrollView {
     private var pathWidth: CGFloat = 0, barWidth: CGFloat = 0
     private var goesToTheEnd = true
     private(set) var pathSize = CGSize.zero
+    /// How often a path was given to it, for a test.
+    private(set) var drawn = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -189,6 +232,7 @@ final class PathScrollView: UIScrollView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func show(_ path: AnyView, names: [String]) {
+        drawn += 1
         host.rootView = path
         pathSize = host.sizeThatFits(in: CGSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude))
         if names != self.names {

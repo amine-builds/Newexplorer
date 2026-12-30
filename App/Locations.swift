@@ -41,6 +41,23 @@ enum HiddenNames {
     /// What stays out of every copy of a folder. The check before a move asks the same question, so a move never deletes what its copy
     /// has left out. Only this exact spelling: a `.nx-notes.txt` is somebody's own file, and it arrives.
     static func isLeftOut(_ name: String) -> Bool { name.hasPrefix(start) }
+
+    /// Build 85: iOS names the file that it couldn't write, and that is a hidden one: the app writes beside `target` first. The same error,
+    /// with the name that the person knows.
+    static func asShown(_ error: Error, _ target: URL) -> Error {
+        let known = error as NSError
+        guard let path = known.userInfo[NSFilePathErrorKey] as? String ?? (known.userInfo[NSURLErrorKey] as? URL)?.path else { return error }
+        let parts = path.components(separatedBy: "/")
+        guard let hidden = parts.firstIndex(where: isLeftOut) else { return error }
+        // What lies in a hidden folder keeps its own name.
+        let inside = parts[(hidden + 1)...].filter { !$0.isEmpty }
+        let place = inside.isEmpty ? target : inside.reduce(target.deletingLastPathComponent()) { $0.appendingPathComponent($1) }
+        var info = known.userInfo
+        info[NSFilePathErrorKey] = place.path
+        info[NSURLErrorKey] = place
+        info[NSLocalizedDescriptionKey] = nil
+        return NSError(domain: known.domain, code: known.code, userInfo: info)
+    }
 }
 
 // Files shows On My iPhone and iCloud Drive as single locations, but returns only

@@ -2627,6 +2627,8 @@ fn handle_webdav_put(
         .map(|v| !v.trim().eq_ignore_ascii_case("F"))
         .unwrap_or(true);
     let existed = target_path.exists();
+    // Build 85: what is to be replaced, looked at again right before it is.
+    let original = if existed { std::fs::symlink_metadata(&target_path).ok() } else { None };
     if existed && !overwrite {
         write_simple_response(
             writer,
@@ -2648,7 +2650,7 @@ fn handle_webdav_put(
     let id = generate_hex_id()?;
     let staged = parent.join(format!(".NX-put-{id}"));
     let mut hasher = Sha256::new();
-    let stream_res = (|| -> io::Result<u64> {
+    let stream_res = (|| -> io::Result<(u64, crate::file_id::Finished)> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -2657,12 +2659,11 @@ fn handle_webdav_put(
             hasher.update(chunk);
             file.write_all(chunk)
         })?;
-        file.sync_all()?;
-        Ok(written)
+        Ok((written, crate::file_id::Finished::close(&staged, file)?))
     })();
 
-    let written = match stream_res {
-        Ok(n) => n,
+    let (written, seen) = match stream_res {
+        Ok(both) => both,
         Err(e) => {
             let _ = fs::remove_file(&staged);
             let _ = write_simple_response(
@@ -2678,8 +2679,8 @@ fn handle_webdav_put(
         }
     };
 
+    let actual_sha = hasher.finalize_hex();
     if let Some(expected_sha) = head.header("x-content-sha256") {
-        let actual_sha = hasher.finalize_hex();
         if !actual_sha.eq_ignore_ascii_case(expected_sha.trim()) {
             let _ = fs::remove_file(&staged);
             write_simple_response(
@@ -2701,7 +2702,13 @@ fn handle_webdav_put(
         write_fs_error(writer, FsError::Forbidden(said(crate::fs_ops::WITHDRAWN)), false)?;
         return Ok((false, written));
     }
-    if let Err(e) = publish_file(&staged, &target_path, overwrite && existed) {
+    // Build 85: as in an upload in pieces and in a copy inside this PC. Neither the new file nor the old one was changed meanwhile.
+    let checked = if !crate::fs_ops::is_what_was_read(&staged, &Some(seen), &actual_sha, None) {
+        Err(FsError::from(io::Error::other(crate::fs_ops::UPLOAD_TOUCHED)))
+    } else if original.is_some_and(|old| !std::fs::symlink_metadata(&target_path).is_ok_and(|now| crate::pc_files::unchanged(&old, &now))) {
+        Err(FsError::DestinationChanged(said("The destination changed during upload.")))
+    } else { Ok(()) };
+    if let Err(e) = checked.and_then(|()| publish_file(&staged, &target_path, overwrite && existed)) {
         let _ = fs::remove_file(&staged);
         write_fs_error(writer, e, keep_alive)?;
         return Ok((keep_alive, written));
@@ -3953,6 +3960,45 @@ mod tests {
             client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             assert_eq!(client.read(&mut next).unwrap(), 0, "server FIN");
         }
+    }
+
+    /// Build 85: a small upload looks a second time too, at the file it is to replace and at its own bytes.
+    #[test]
+    fn b85_a_small_upload_replaces_nothing_that_was_changed_meanwhile() {
+        let (dir, addr, stop) = start_test_server(AuthMode::Token("TOK".to_string()), true);
+        let hidden = || fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with(".NX-put-"));
+        let later = |p: &Path| OpenOptions::new().write(true).open(p).unwrap().set_modified(SystemTime::now() + Duration::from_secs(60)).unwrap();
+        // Half of the file has arrived, then another program does something, then the rest comes.
+        let upload = |touch: &dyn Fn()| -> (u16, String) {
+            fs::write(dir.join("a.txt"), b"old").unwrap();
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            write!(client, "PUT /a.txt HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer TOK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnew ").unwrap();
+            let end = Instant::now() + Duration::from_secs(5);
+            while hidden().is_none() {
+                assert!(Instant::now() < end);
+                thread::sleep(Duration::from_millis(5));
+            }
+            touch();
+            client.write_all(b"file").unwrap();
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).unwrap();
+            (answer.split(' ').nth(1).unwrap().parse().unwrap(), answer)
+        };
+        let text = || fs::read_to_string(dir.join("a.txt")).unwrap();
+
+        assert_eq!(upload(&|| {}).0, 204);
+        assert_eq!(text(), "new file");
+        let (code, answer) = upload(&|| { fs::write(dir.join("a.txt"), b"saved by a program").unwrap(); later(&dir.join("a.txt")) });
+        assert_eq!(code, 409);
+        assert!(answer.contains("X-NX-Refusal: destination-changed") && answer.ends_with("The destination changed during upload."), "{answer}");
+        assert_eq!(text(), "saved by a program");
+        let (code, _) = upload(&|| fs::remove_file(dir.join("a.txt")).unwrap());
+        assert_eq!(code, 409);
+        assert!(!dir.join("a.txt").exists() && hidden().is_none());
+
+        drop(stop);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

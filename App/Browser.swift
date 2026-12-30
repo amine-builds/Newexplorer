@@ -2911,7 +2911,7 @@ struct PaneView: View {
                 }
                 .menuOrder(.fixed)
                 .accessibilityLabel("Pane \(label) location").accessibilityValue(pane.location.title)
-                AddressBar(crumbs: pane.location.crumbs) { open($0) }
+                AddressBar(crumbs: pane.location.crumbs, owner: ObjectIdentifier(pane)) { open($0) }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Button { pane.setSelecting(!pane.selecting) } label: {
                     Image(systemName: pane.selecting ? "checkmark.circle.fill" : "checkmark.circle")

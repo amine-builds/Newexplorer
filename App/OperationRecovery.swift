@@ -189,6 +189,8 @@ struct OperationScope: Codable, Hashable {
         guard isInside(from) else { return nil }
         return OperationScope(kind: kind, host: host, port: port, user: user, path: to.path + path.dropFirst(from.path.count))
     }
+    /// Is this the name of the folder, or of one around it?
+    func hasPart(_ name: String) -> Bool { path.split(whereSeparator: { $0 == "/" || $0 == ":" }).contains { $0.caseInsensitiveCompare(name) == .orderedSame } }
     /// The folder's own name, for a notice. Nil at the top of a server, and while the folder still arrives under a hidden name.
     var folderName: String? {
         let folder = path.split(separator: "/", omittingEmptySubsequences: true).last.map(String.init)
@@ -426,6 +428,7 @@ final class OperationRecovery: @unchecked Sendable {
     /// Build 84: the folders that get another name or place now. Nobody begins anything in them.
     private var onTheMove: [UUID: [OperationScope]] = [:]
     private var keptNames: [String] = []
+    private let changing = NSLock()
     /// Build 84: what the app's own notice still has to say about records of older versions, and what the person has seen.
     private var keptOlder: [Unseen] = []
     private var seenNotices: [UUID: ReplaceNotice] = [:]
@@ -463,6 +466,32 @@ final class OperationRecovery: @unchecked Sendable {
         try? write(record)
     }
     func update(_ record: OperationRecord) throws { try write(record) }
+    /// Build 85: changes open records, one after the other with the OK under a notice (`putAway`), so that neither writes back what the
+    /// other has just changed. `new`: nil leaves a record as it is; `alone`: only when nobody is at work with it. False: one of them
+    /// couldn't be written.
+    func change(_ new: (OperationRecord) -> (record: OperationRecord, alone: Bool)?) -> Bool {
+        var mine: [UUID] = []
+        let all = changing.withLock { () -> Bool in
+            var all = true
+            for one in records() {
+                guard var now = new(one) else { continue }
+                if now.alone {
+                    guard lock.withLock({ active.insert(one.id).inserted }) else { continue }
+                    mine.append(one.id)
+                    // As it is since nobody else can change it any more.
+                    guard let fresh = records().first(where: { $0.id == one.id }).flatMap(new) else { continue }
+                    now = fresh
+                }
+                do { try write(now.record) } catch { all = false }
+            }
+            return all
+        }
+        for id in mine {
+            release(id)
+            putAway(id)
+        }
+        return all
+    }
     /// The operation and its cleanup finished.
     func finish(_ id: UUID) {
         try? FileManager.default.removeItem(at: file(id))
@@ -578,9 +607,12 @@ final class OperationRecovery: @unchecked Sendable {
 
     /// The names of a Replace stand in its record, so they are here after a restart of the app too.
     func unseen() -> [Unseen] {
-        let (older, seen) = lock.withLock { (keptOlder, seenNotices) }
-        return older + records().compactMap { record in
+        let (older, seen, busy) = lock.withLock { (keptOlder, seenNotices, active) }
+        let all = records(), arriving = all.filter { busy.contains($0.id) }.compactMap { $0.server?.hidden }
+        return older + all.compactMap { record in
             guard let notice = record.server?.notice, seen[record.id] != notice else { return nil }
+            // Build 85: its folder is still on its way under a hidden name. The notice comes when the folder has its own name.
+            guard !arriving.contains(where: record.scope.hasPart) else { return nil }
             return Unseen(record, notice)
         }
     }
@@ -601,6 +633,8 @@ final class OperationRecovery: @unchecked Sendable {
             return notice
         }) else { return }
         defer { release(id) }
+        changing.lock()
+        defer { changing.unlock() }
         // A newer notice hasn't been seen yet.
         guard let record = records().first(where: { $0.id == id }), var replace = record.server, replace.notice == seen else { return }
         replace.seen()
@@ -712,7 +746,7 @@ final class OperationRecovery: @unchecked Sendable {
         let hadNotice = replace.notice != nil, ignoresCase = folder.ignoresCase
         let work = ServerReplace(replace, at: folder, taken: { [self] name in
             ReplaceRecord.isTaken(name, in: openReplaces(in: record.scope, except: record.id), ignoresCase: ignoresCase)
-        }, follow: { [self] in moveRecords(folder.scope(of: .here($0)), to: folder.scope(of: .here($1))) }, save: { [self] now in
+        }, follow: { [self] in _ = moveRecords(.here($0), to: .here($1), in: folder) }, save: { [self] now in
             try update(OperationRecord(id: record.id, scope: record.scope, launch: record.launch, created: record.created, replace: now))
         })
         let now = try await Task.detached { () -> ReplaceRecord in
@@ -722,9 +756,9 @@ final class OperationRecovery: @unchecked Sendable {
         }.value
         // Without an answer the next file of a copy asks again.
         if now.lostAt == replace.lostAt { looked(at: record.id) }
-        follow(now, in: folder)
+        let moved = follow(now, in: folder)
         // Without an answer about the source of a move the record stays for the next look.
-        let isKnown = await followSource(now, in: folder)
+        let isKnown = await followSource(now, in: folder) && moved
         if isKnown, now.isOver(at: Date()) { try? FileManager.default.removeItem(at: file(record.id)) }
         if now.notice != nil, !hadNotice || now.notice != replace.notice {
             NXDiagnostics.shared.event("recovery_kept", item: 1)

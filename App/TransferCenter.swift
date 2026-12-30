@@ -556,11 +556,11 @@ final class TransferCenter: ObservableObject {
                         NXDiagnostics.shared.recordIncident("error", id: operation)
                     }
                     // What Stop broke off is no error.
-                    let stopped = meter.isCancelled && !(error is TransferUncertain) && !(error is ReplaceRefused)
+                    let stopped = meter.isCancelled && !Self.isSaidAfterStop(error)
                     let words = stopped ? "" : NXProblem.text(error, doing: move ? .move : .copy, at: .of(origin, destination),
                                                               began: startedAt, id: operation)
                     if error is TransferUncertain { report.failure = words; report.uncertain = true }
-                    else if error is ReplaceRefused { report.failure = words }
+                    else if Self.isSaidAfterStop(error) { report.failure = words }
                     else if meter.isCancelled || error is CancellationError { report.cancelled = true }
                     else { report.failure = words }
                     break
@@ -642,6 +642,12 @@ final class TransferCenter: ObservableObject {
                 actions.forEach { $0() }
             }
         }
+    }
+
+    /// The person has tapped Stop, and this has to be said all the same. Build 85: also when the server has refused a Replace in its last
+    /// moment and the new one has got a name of its own.
+    nonisolated static func isSaidAfterStop(_ error: Error) -> Bool {
+        error is TransferUncertain || error is ReplaceRefused || (error as? ReplaceStopped)?.end.leavesNames == true
     }
 
     /// Asks iOS to let the transfer go on outside the app. Stop in the system's progress view cancels like the Cancel button.

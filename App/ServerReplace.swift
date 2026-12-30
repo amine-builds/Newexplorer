@@ -132,8 +132,8 @@ struct ReplaceRecord: Codable, Equatable, Sendable {
     private(set) var asked: ServerLook?
     /// The new one's hidden name. Nil in a move inside the server.
     let hidden: String?
-    /// The new one's path in a move inside the server.
-    let source: String?
+    /// The new one's path in a move inside the server. Build 85: it goes along when a folder around it is renamed.
+    var source: String?
 
     /// The bytes that the upload has sent, and whether that was everything. Without a clear no to the last part the server may
     /// have got all of it, also when the answer is missing.
@@ -182,6 +182,13 @@ struct ReplaceRecord: Codable, Equatable, Sendable {
     }
 
     static func isHidden(_ name: String) -> Bool { name.hasPrefix(".NX-") }
+
+    /// Build 85: is there a notice about something in the folder that has arrived with this one?
+    func asksForNotices(in folder: any ServerFolder, _ all: [OperationRecord]) -> Bool {
+        guard let hidden else { return false }
+        let places = ([hidden] + [visibleNew].compactMap { $0 }).map { folder.scope(of: .here($0)) }
+        return all.contains { one in one.server?.notice != nil && places.contains { one.scope.isInside($0) } }
+    }
 
     /// The visible name of what has arrived, as far as the app knows it.
     var visibleNew: String? { saidNew.last ?? (state == .done ? name : nil) }

@@ -4372,6 +4372,13 @@ struct DiscoveredWebDAVServer: Identifiable, Hashable, Sendable {
     /// Worth a try for the PC with this certificate.
     func mayBe(_ fingerprint: String) -> Bool { isCompanion && (hint == nil || hint == CompanionPeer.foundHint(fingerprint)) }
 
+    /// Its name in the list. When another PC there has the same one, the short ID of a PC that is saved, or that it is new here.
+    static func title(_ name: String, hint: String?, names: [String], saved: [SavedWebDAVServer]) -> String {
+        guard names.filter({ $0.caseInsensitiveCompare(name) == .orderedSame }).count > 1, let hint else { return name }
+        let known = saved.compactMap(\.pinnedCertSHA256).first { CompanionPeer.foundHint($0) == hint }
+        return name + (known.map { " · ID " + NXShortID.of($0) } ?? " · not added yet")
+    }
+
     var scheme: String { isCompanion || serviceType == "_webdavs._tcp" ? "https" : "http" }
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
@@ -4647,7 +4654,8 @@ struct WebDAVConnectionSheet: View {
                                         if let resolved = await WebDAVDiscovery.resolveURL(for: item) { applyFound(item, at: resolved) }
                                     }
                                 } label: {
-                                    Label(item.name, systemImage: item.isCompanion ? "bolt.horizontal.circle" : "globe")
+                                    Label(DiscoveredWebDAVServer.title(item.name, hint: item.hint, names: foundHere.map(\.name), saved: saved.all),
+                                          systemImage: item.isCompanion ? "bolt.horizontal.circle" : "globe")
                                 }
                             }
                         }

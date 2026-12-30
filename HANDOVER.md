@@ -2,6 +2,62 @@
 
 Updated 30 December 2026. Read [project rules](AGENTS.md) and [verification steps](CONTRIBUTING.md) before editing. See [version history](CHANGELOG.md) for user-visible changes.
 
+## Build 85, local development
+
+Branch `dev/build85`, on top of `ce72635` (Build 84). Version 2.0.85 in both apps. The report finds errors by itself, and **My devices** takes the place of **PC Connection** and **Trusted devices**. An app of Build 84 works with this Companion, and this app with a Companion of Build 84: what the other side doesn't know stays away or keeps its old words.
+
+**Problem.**
+
+1. Most errors never reached the report. 63 places of the app and 37 of the Companion's window showed an error and wrote nothing. Where something was written, it said nothing: `ExplorerError` had one number for 345 places, and 26 of 30 errors of the PC's file system had none.
+2. The report didn't say what had been done before a problem, nor what was only slow, stuck or looked wrong. Of crashes it had a number.
+3. A PC was in the app only while it was connected, and nobody saw what it is, how much space it has or when it was there last. The page for it was three taps away.
+4. After a change of the Wi-Fi the app gave the old address 15 seconds before it looked for the PC.
+5. A handful of small points: a found word had no mark, **Refresh** lost its place, a full iPhone was only noticed at the end of a copy, and what was left of Replace from Build 84.
+
+| Part | Where | What to know before changing it |
+| --- | --- | --- |
+| Every error leaves one line | `App/Problem.swift` (`NXProblem`, `NXOwnError`, `NXStep`), `Companion/src/{fs_ops,nxlog}.rs`, `Companion/ui/app.js` (`fail`, `why`), `Scripts/check_problem.py` | The words on the screen stay as they are, `NXProblem.text` only writes a line beside them. The line has fixed words and numbers: what was being done, the kind of place, the reason, the file and the line of the code. Never a name, a path or an address. The script fails when a new place shows an error without it, or when a new kind of error has no word. |
+| The report | `Companion/src/{wrong,report}.rs`, `Tests/errors85.json` | It begins with **What went wrong**. The sentences are made from the words in `wrong.rs`. The app and the Companion both test themselves against the same 20 made-up errors, so a new word goes into both. An app before Build 85 sends less, and its report stays complete. |
+| What the PC and the iPhone are | `Companion/src/device.rs`, `App/DeviceDetails.swift` and the entry `/_nx/v1/device` | Only for a paired device. No serial number, user name, drive name or address, and nothing of it in the log. |
+| Text between the two | `/_nx/v1/clipboard`, `App/MyDevicesPages.swift` | Off for each iPhone until it is switched on at the PC. 100,000 characters, in memory only, gone after Copy, ten minutes, a restart or the end of the trust. |
+| The PC is found again | `App/CompanionTrust.swift`, `Companion/src/discovery.rs` | The old address and the search run together, and only the pinned certificate counts. The hint in the announcement is made from the certificate. It proves nothing, it only saves tries. |
+| Cable or Wi-Fi by a tap | `App/WaySwitch.swift`, `App/ConnectionIndicator.swift`, `Companion/src/usb_bridge.rs` | The way in use stays until the other one has answered. Wi-Fi chosen by hand ends when the cable is pulled out or chosen, or when Wi-Fi breaks. |
+| The pages | `App/MyDevices.swift`, `App/MyDevicesPages.swift`, the page `devices` in `Companion/ui/index.html` | A PC is known by its certificate, not by its address or name. |
+
+### The small points
+
+| Problem | Repair |
+| --- | --- |
+| The word that the search in a text has found had no mark. | `App/TextFile.swift`: a yellow ground behind it. |
+| **Refresh** lost its place when the first visible file was gone, or on a second quick tap. | `App/Browser.swift` (`refreshInPlace`): it goes to the next file that is still there. |
+| A copy to a full iPhone failed only at the end. | `App/Transfer.swift` (`needsSpace`): a file that doesn't fit isn't begun. A folder stops as soon as the rest can't fit, when the PC has told its size. |
+| Stop during a Replace, and the name of the new file wasn't said (first point of the list below). | `App/TransferCenter.swift` (`isSaidAfterStop`). |
+| A notice about a file came before its folder had a name, or came back after an OK (second point). | `App/OperationRecovery.swift` (`unseen`, `change`): it waits for the folder's name, and a tap and a move of the record go one after the other. |
+| What arrived after Stop wasn't said (third point). | `App/ServerPlaces.swift` (`close`): a notice stays whenever nobody waits any more. |
+| Two moves could wait for each other after Stop, until the app was closed. | `App/ServerPlaces.swift` (`ReplaceGate.endsHere`): a move that will change nothing any more only waits for its own hidden name. |
+| Two renames one after the other, the first without an answer: a file in the inner folder stayed hidden. | `App/ServerPlaces.swift` (`moveRecords`): the place where the inner folder came from goes along too. |
+| A rename on a full iPhone could lose sight of a hidden file. | `App/ServerPlaces.swift` (`takeAlong`): when the record can't be written, nothing is renamed and the app says so. When the full disk comes later, the record of the move stays and the next look goes on. |
+| A program could change a file on the PC in the moment when an upload got its name. | `Companion/src/fs_ops.rs` (`is_what_was_read`), `Companion/src/server.rs`: the uploaded file and the old one are looked at again right before, for a small upload too. |
+| Two messages of the text editor named the app's hidden file. | `App/Locations.swift` (`HiddenNames.asShown`): the same error of iOS with the person's own name. |
+| The address bar was drawn three times a second during a copy. | `App/AddressBar.swift`: only when something in it is different. |
+| The heading of the Companion's settings was squeezed in a small window. | `Companion/ui/app.css`: the choice goes under it. |
+| Two PCs with one name were one line in **Add a PC**. | `App/WebDAVBackend.swift` (`DiscoveredWebDAVServer.title`): both are there, with the short ID of the saved one. |
+
+**Taken the smaller way.** With nothing connected the sign stays the grey broken chain. It is red for five seconds when the last connection breaks by itself while the app is in front. The three switches of the card on the window's Home page stay there. The report isn't sent by itself, that is not decided.
+
+**Known limits.**
+
+1. The address in the window's QR code is the one from the start of the Companion. After a change of the PC's network it is right only after a restart. Not changed here.
+2. When two computers themselves have the same name in Windows, it isn't known whether Windows announces both. The app shows both when it hears of both.
+3. The question of **Send report** is one tap more than before.
+4. A PC that sleeps during a copy on battery still ends the copy. Not part of this build.
+
+**Tested.** The laptop compiled both apps and the app's tests after each commit, and ran the Rust tests and the web tests of the window on Windows. On Linux, with stand-ins for Apple's frameworks: the parts of the app without pages, against made-up servers, a made-up PC and a small SFTP server. Of the app's 17 rows in `Tests/errors85.json` 14 can be made there; the message of commit `049e534` says 17 of 18, which is wrong. Each repair of Replace, the uploads and the hidden name has a test that was red before it.
+
+**Not tested.** Anything on an iPhone or on a real PC: the pages of the app and of the window, the tests with a finger, the change between cable and Wi-Fi, a real change of the network, text between the two, two PCs with one name. The pages were not looked at as pictures either, because no simulator and no browser is there. The crash in the test is made up in the form of iOS. No run on GitHub.
+
+**Check first on devices.** The panel and the page of a PC, with the cable, over Wi-Fi and with both, and a tap on each sign. The cable out during a copy. The PC in another Wi-Fi. Text both ways. One error on purpose, such as a file that Word has open, and then the report. The Companion's window at its smallest size.
+
 ## Build 84, local development
 
 Branch `dev/build84`, on top of `e41e6cf` (Build 83). Version 2.0.84 in both apps. It is the base for the two builds after it.
@@ -106,7 +162,7 @@ Each repair has tests that were red before it. The big trial of Replace (`Tests/
 
 Left as it was: when somebody renames or moves the folder without the app, the records don't go along. The same holds for records of Build 83 and older on a network drive.
 
-**For Build 85.** Three small points about a Replace. No file is lost or hidden in any of them:
+**Done in Build 85.** Three small points about a Replace. No file is lost or hidden in any of them:
 
 1. Stop during the rename of the old file, and the server refuses that rename within two seconds: the complete new file gets a name of its own (`a 2.txt`), and the app says only "cancelled", without that name. After more than two seconds the app's own notice says it. The words are there, in the `ReplaceStopped` error, but `TransferCenter` drops them when Stop was tapped.
 2. Stop during the last answer about a file in a folder that arrives under a hidden name, on a slow server: the notice about the file can come before the folder has its visible name, so it doesn't name the folder. And an OK in the same instant in which the records move can bring that notice back once: `moveRecords` doesn't claim a record (`active`) before it writes it.

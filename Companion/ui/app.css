@@ -838,6 +838,10 @@ label.dfile input{width:16px;height:16px;accent-color:#007AFF;flex-shrink:0}
 .pcv .dxname{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .pcv .dxn{color:#8a96a8;font-variant-numeric:tabular-nums}
 
+/* Build 85: in a small window the choice of the settings goes under the heading, before the heading gets narrow. */
+html:not(.compact) .pg[data-pg="settings"]>main>.rise:first-child{flex-wrap:wrap}
+html:not(.compact) .pg[data-pg="settings"]>main>.rise:first-child>div:first-child{flex:1 1 360px}
+
 /* ===== Build 70: Layout — Normal or Compact =====
    The Layout button sits beside the window buttons in both layouts; the columns header and the row columns
    only show in Compact. Compact rules use !important because the pages keep their sizes in inline styles. */

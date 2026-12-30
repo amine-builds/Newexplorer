@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::crypto::{generate_hex_id, Sha256};
+use crate::file_id::Finished;
 use crate::road::Road;
 
 /// The bytes that arrived aren't the ones that were sent.
@@ -379,6 +380,23 @@ pub fn sha256_reader_until<F: Fn() -> bool>(f: &mut File, stop: F) -> io::Result
 pub fn sha256_file_cancellable(path: &Path, cancelled: Option<&AtomicBool>) -> io::Result<(String, u64)> {
     let mut f = File::open(path)?;
     sha256_reader_until(&mut f, || cancelled.is_some_and(|c| c.load(Ordering::Relaxed)))
+}
+
+/// Build 85: what an upload says when another program changed the file on the PC before it had its name.
+pub(crate) const UPLOAD_TOUCHED: &str = "The file was changed by another program before the upload was finished. Nothing was replaced.";
+
+/// Build 85: the SHA-256 and the size of a file that has arrived, and which file it was. The latter is noted before the first byte is read.
+fn read_and_remember(path: &Path, cancelled: Option<&AtomicBool>) -> io::Result<((String, u64), Option<Finished>)> {
+    let mut f = File::open(path)?;
+    let seen = Finished::read(path, &f).ok();
+    Ok((sha256_reader_until(&mut f, || cancelled.is_some_and(|c| c.load(Ordering::Relaxed)))?, seen))
+}
+
+/// Build 85: it lies in a folder that other programs can write to, so it is looked at again right before it gets its name, as every copy
+/// inside this PC is. When only its time was touched (a virus scanner, an indexer), its bytes are read once more and decide.
+pub(crate) fn is_what_was_read(path: &Path, seen: &Option<Finished>, sha256: &str, cancelled: Option<&AtomicBool>) -> bool {
+    if seen.as_ref().is_some_and(Finished::intact) { return true; }
+    read_and_remember(path, cancelled).is_ok_and(|((now, _), seen)| now == sha256 && seen.is_some_and(|s| s.intact()))
 }
 
 pub const MAX_MEASURE_FOLDERS: usize = 50_000;
@@ -1455,8 +1473,8 @@ impl UploadManager {
             return stopped();
         }
 
-        let (actual_sha, actual_size) = match sha256_file_cancellable(&session.staged_path, Some(cancel)) {
-            Ok(pair) => pair,
+        let ((actual_sha, actual_size), seen) = match read_and_remember(&session.staged_path, Some(cancel)) {
+            Ok(both) => both,
             Err(e) => {
                 let _ = fs::remove_file(&session.staged_path);
                 return Err(FsError::from(e));
@@ -1483,6 +1501,11 @@ impl UploadManager {
         if !allowed() {
             let _ = fs::remove_file(&session.staged_path);
             return Err(FsError::Forbidden(said(WITHDRAWN)));
+        }
+        if !is_what_was_read(&session.staged_path, &seen, &actual_sha, Some(cancel)) {
+            if cancel.load(Ordering::Relaxed) { return stopped(); }
+            let _ = fs::remove_file(&session.staged_path);
+            return Err(io::Error::other(UPLOAD_TOUCHED).into());
         }
         if let Some(rev) = &session.expected_dest {
             if let Err(e) = check_dest_revision(&session.target_path, rev) {
@@ -2061,6 +2084,43 @@ mod tests {
         fs::write(root.join("big.bin"), b"edited during upload").unwrap();
         assert!(matches!(mgr.commit_upload(&id, None), Err(FsError::DestinationChanged(_))));
         assert_eq!(fs::read(root.join("big.bin")).unwrap(), b"edited during upload");
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// Build 85: another program writes into the file, or swaps it, after its bytes were compared. It never gets the name.
+    #[test]
+    fn b85_an_upload_that_another_program_touches_gets_no_name() {
+        let (tmp, root) = replace_root();
+        let mgr = UploadManager::new();
+        let hidden = || fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with(".NX-up-"));
+        let later = |f: &File| f.set_modified(SystemTime::now() + Duration::from_secs(60)).unwrap();
+        // `allowed` is asked a second time between the reading and the publishing.
+        type Touch<'a> = &'a dyn Fn(&Path);
+        let upload = |touch: Touch| {
+            fs::write(root.join("a.bin"), b"old").unwrap();
+            let id = mgr.init_upload(&root, "/a.bin", 4, true).unwrap();
+            upload_bytes(&mgr, &id, b"new!");
+            let asked = std::cell::Cell::new(0);
+            mgr.commit_upload_if(&id, None, &|| {
+                asked.set(asked.get() + 1);
+                if asked.get() == 2 { touch(&hidden().unwrap()); }
+                true
+            })
+        };
+        let touches: [Touch; 3] = [
+            &|p| { fs::write(p, b"bad!").unwrap(); later(&OpenOptions::new().write(true).open(p).unwrap()) },
+            &|p| { fs::remove_file(p).unwrap(); fs::write(p, b"another file").unwrap() },
+            &|p| fs::remove_file(p).unwrap(),
+        ];
+        for (n, touch) in touches.iter().enumerate() {
+            let end = upload(touch);
+            assert!(matches!(&end, Err(FsError::Io(e)) if e.to_string() == UPLOAD_TOUCHED), "{n}: {end:?}");
+            assert_eq!(fs::read(root.join("a.bin")).unwrap(), b"old", "{n}");
+            assert!(hidden().is_none(), "{n}: nothing is left");
+        }
+        // Only its time: the bytes are read again and are right.
+        upload(&|p| later(&OpenOptions::new().write(true).open(p).unwrap())).unwrap();
+        assert_eq!(fs::read(root.join("a.bin")).unwrap(), b"new!");
         fs::remove_dir_all(tmp).unwrap();
     }
 

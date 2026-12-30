@@ -254,6 +254,39 @@ final class DailyPolishTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: moved), changed)
     }
 
+    /// Build 85: a folder in which nothing can be written. The message names the person's file, not the hidden one of the app.
+    func testB85AMessageNamesTheFileAndNotTheHiddenOne() throws {
+        let root = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: root) }
+        let folder = root.appendingPathComponent("Letters"), target = folder.appendingPathComponent("a.txt")
+        try Files.fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        try Data("abc".utf8).write(to: target)
+        let doc = try PlainTextFile.load(target)
+        func check(_ name: String, _ work: () throws -> Void) {
+            XCTAssertThrowsError(try work()) { error in
+                XCTAssertFalse(error.localizedDescription.contains(".NX-"), error.localizedDescription)
+                XCTAssertEqual((error as NSError).domain, NSCocoaErrorDomain)
+                XCTAssertEqual(((error as NSError).userInfo[NSFilePathErrorKey] as? String).map { ($0 as NSString).lastPathComponent }, name)
+            }
+        }
+        // An iPhone's app isn't allowed everything. This Mac or Linux may be, and there the folder goes away instead.
+        if getuid() == 0 { try Files.fm.removeItem(at: folder) } else { try Files.fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path) }
+        defer { try? Files.fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+        check("a.txt") { try PlainTextFile.save("draft", to: target, document: doc) }
+        check("b.txt") { _ = try PlainTextFile.create(named: "b", in: folder) }
+        let source = root.appendingPathComponent("c.txt")
+        try Data("c".utf8).write(to: source)
+        check("c.txt") { try Files.copy(source, into: folder, as: "c.txt", replacing: false, meter: nil, moving: true) }
+
+        // Something inside a folder that arrives keeps its own name, and every other error stays as it is.
+        let inside = CocoaError(.fileWriteOutOfSpace, userInfo: [NSFilePathErrorKey: folder.path + "/.NX-1/Photos/sea.jpg"])
+        let shown = HiddenNames.asShown(inside, folder.appendingPathComponent("Photos")) as NSError
+        XCTAssertEqual(shown.userInfo[NSFilePathErrorKey] as? String, folder.path + "/Photos/sea.jpg")
+        XCTAssertEqual(shown.code, CocoaError.Code.fileWriteOutOfSpace.rawValue)
+        XCTAssertTrue(HiddenNames.asShown(CancellationError(), target) is CancellationError)
+        XCTAssertEqual((HiddenNames.asShown(ExplorerError("no", why: .changed), target) as? ExplorerError)?.why, .changed)
+    }
+
     func testCancelledSavePreservesOriginalAndSubsequentSavesUseNewVersion() async throws {
         let root = try Files.workspace()
         defer { try? Files.fm.removeItem(at: root) }

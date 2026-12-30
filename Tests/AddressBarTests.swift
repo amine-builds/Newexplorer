@@ -10,6 +10,7 @@ final class AddressBarTests: XCTestCase {
         @Published var names: [String]
         @Published var width: CGFloat
         @Published var updates = 0
+        @Published var target = Location.photos(nil)
         init(_ names: [String], width: CGFloat) { (self.names, self.width) = (names, width) }
     }
 
@@ -20,7 +21,7 @@ final class AddressBarTests: XCTestCase {
         var body: some View {
             HStack {
                 Color.clear.frame(width: 1 + CGFloat(shown.updates % 2), height: 20)
-                AddressBar(crumbs: shown.names.enumerated().map { Crumb(id: $0.offset, title: $0.element, target: .photos(nil)) }) { _ in }
+                AddressBar(crumbs: shown.names.enumerated().map { Crumb(id: $0.offset, title: $0.element, target: shown.target) }) { _ in }
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(width: shown.width)
@@ -60,6 +61,35 @@ final class AddressBarTests: XCTestCase {
             shown.width = 390
             try await self.checkEnd(bar, shown, "another folder and another width together")
         }
+    }
+
+    /// Build 85: during a copy the pane is made anew three times a second, and the bar isn't drawn each time.
+    func testB85TheBarIsOnlyDrawnWhenSomethingInItIsDifferent() async throws {
+        guard #available(iOS 27, *) else { throw XCTSkip("Before iOS 27 the bar is the one of Build 80") }
+        let shown = Shown(folder, width: 250)
+        try await onAWindow(shown) { bar in
+            try await self.checkEnd(bar, shown, "after the start")
+            let before = bar.drawn
+            for _ in 0..<5 {
+                shown.updates += 1
+                try await Task.sleep(nanoseconds: 60_000_000)
+            }
+            XCTAssertEqual(bar.drawn, before, "nothing in it is different")
+            // The same words that open something else, such as the same folder on a new connection.
+            shown.target = .place(.onMyIPhone)
+            try await Task.sleep(nanoseconds: 300_000_000)
+            XCTAssertGreaterThan(bar.drawn, before)
+        }
+    }
+
+    func testB85TheSamePathIsAnotherOneOnAnotherConnection() {
+        let url = URL(fileURLWithPath: "/tmp/Photos"), grant = FolderGrant(url)
+        let crumb = Crumb(id: 0, title: "Photos", target: .folder(grant, url))
+        XCTAssertEqual(crumb.key, Crumb(id: 0, title: "Photos", target: .folder(grant, url)).key)
+        XCTAssertNotEqual(crumb.key, Crumb(id: 0, title: "Photos", target: .folder(FolderGrant(url), url)).key)
+        XCTAssertNotEqual(crumb.key, Crumb(id: 0, title: "Photos", target: .folder(grant, url.appendingPathComponent("a"))).key)
+        XCTAssertNotEqual(crumb.key, Crumb(id: 0, title: "Pictures", target: .folder(grant, url)).key)
+        XCTAssertNotEqual(crumb.key, Crumb(id: 0, title: "Photos", target: nil).key)
     }
 
     func testAPathMovedWithAFingerStaysUntilAnotherFolderOpens() async throws {
