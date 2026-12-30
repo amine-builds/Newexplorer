@@ -740,7 +740,8 @@ mod tests {
         fn by_hand() -> FsError { FsError::Conflict(said("Item already exists.")) }
         let first = by_question_mark().unwrap_err();
         assert_eq!(super::source_name(first.place().file()), "nxlog");
-        assert_eq!(first.os(), Some(2), "Windows' or Linux' number stays, also when the error became words");
+        // Linux says 2, Windows 3, because the folder isn't there either.
+        assert!(matches!(first.os(), Some(2 | 3)), "the system's number stays, also when the error became words: {:?}", first.os());
         assert!(first.place().line() > 0 && first.place().line() != by_hand().place().line());
         let row = super::export_line("filesystem_error", "", serde_json::json!({
             "status": 404, "os": first.os(), "reason": first.reason(),
