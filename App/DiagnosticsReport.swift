@@ -325,7 +325,10 @@ enum NXDiagnosticsReport {
     /// records (NX079-03).
     static let wordFields: Set<String> = ["kind", "outcome", "transport", "from", "to", "engine", "initiator", "route_seq",
                                           "workload", "profile", "run", "trial", "phase", "reason", "state", "control",
-                                          "preferred"]
+                                          "preferred",
+                                          // Build 85: what was being done, on what kind of place, what kind of error,
+                                          // and the files of the code.
+                                          "doing", "place", "error", "src_file", "msg_file", "thread"]
 
     static func cleanPCRecord(_ object: [String: Any]) -> [String: Any]? {
         guard (object["schema"] as? Int) == 72, wholeNumber(object["utc_ms"]), wholeNumber(object["seq"]),

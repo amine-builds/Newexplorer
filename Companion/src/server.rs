@@ -15,7 +15,7 @@ use crate::fs_ops::{
     copy_item, create_dir, is_revision, list_directory, measure_directory, move_item_expecting,
     mtime_epoch, normalize_logical_path, remove_item, publish_file, resolve_jailed_path,
     resource_stamp, search_files, stable_root_id,
-    sha256_reader_until, stat_entry, FsError, UploadManager, DEFAULT_UPLOAD_CHUNK_SIZE,
+    said, sha256_reader_until, stat_entry, FsError, UploadManager, DEFAULT_UPLOAD_CHUNK_SIZE,
 };
 use crate::protocol::{
     format_http_date, json_escape, parse_byte_range, parse_flat_json_object, percent_decode,
@@ -1489,7 +1489,7 @@ fn handle_fast_api(
                         }
                     };
                     if sym_before.file_type().is_symlink() {
-                        write_fs_error(writer, FsError::Forbidden("Symbolic links are unsupported.".into()), keep_alive)?;
+                        write_fs_error(writer, FsError::Forbidden(said("Symbolic links are unsupported.")), keep_alive)?;
                         return Ok((keep_alive, 0));
                     }
                     let mut f = match File::open(&full_path) {
@@ -1759,6 +1759,7 @@ fn handle_fast_api(
                 }
             }
             Err(err) => {
+                crate::nxlog::failed_at("pc_copy_failed", op, err.at, serde_json::json!({"status":err.status,"os":err.os,"reason":err.reason()}));
                 let mut extra: Vec<(&str, &str)> = Vec::new();
                 if let Some(r) = err.refusal {
                     extra.push((REFUSAL_HEADER, r));
@@ -2380,7 +2381,7 @@ fn handle_get_or_head(
     if meta.file_type().is_symlink() {
         write_fs_error(
             writer,
-            FsError::Forbidden("Symbolic links are unsupported.".to_string()),
+            FsError::Forbidden(said("Symbolic links are unsupported.")),
             keep_alive,
         )?;
         return Ok((keep_alive, 0));
@@ -2651,7 +2652,7 @@ fn handle_webdav_put(
     // Build 76 review (B76-03): a revocation or Disconnect during the upload leaves nothing published.
     if !config.access_live() {
         let _ = fs::remove_file(&staged);
-        write_fs_error(writer, FsError::Forbidden(crate::fs_ops::WITHDRAWN.to_string()), false)?;
+        write_fs_error(writer, FsError::Forbidden(said(crate::fs_ops::WITHDRAWN)), false)?;
         return Ok((false, written));
     }
     if let Err(e) = publish_file(&staged, &target_path, overwrite && existed) {
@@ -2744,13 +2745,9 @@ fn write_fs_error(writer: &mut Conn, err: FsError, keep_alive: bool) -> io::Resu
         FsError::InUse(_) => &[(REFUSAL_HEADER, "in-use")],
         _ => &[],
     };
-    let os = match &err {
-        FsError::InUse(e) | FsError::DiskIo(e) | FsError::Io(e) | FsError::BodyEnded(e) | FsError::TimedOut(e) => e.raw_os_error(),
-        _ => None,
-    };
-    // Build 79 (NX079-03): with the copy it belongs to and why, in fixed words.
+    // Build 79 (NX079-03): with the copy it belongs to and why, in fixed words. Build 85: and where in the code.
     let op = OPERATION.with(|o| o.borrow().clone());
-    crate::nxlog::event("filesystem_error",&op,serde_json::json!({"status":code,"os":os,"reason":err.reason()}));
+    crate::nxlog::failed_at("filesystem_error", &op, err.place(), serde_json::json!({"status":code,"os":err.os(),"reason":err.reason()}));
     let msg = err.to_string();
     write_simple_response(
         writer,

@@ -119,9 +119,11 @@ fn detect_hostname() -> String {
 
 /// Build 63: a failure on one connection's thread is written to companion.log (what failed and
 /// where), and only that thread ends. Before, the whole engine stopped without a word.
+/// Build 85: with the file and the thread too.
 fn install_panic_log() {
     std::panic::set_hook(Box::new(|info| {
-        nxlog::panic_at(info.location().map(|l| l.line()).unwrap_or(0));
+        let (file, line) = info.location().map(|l| (l.file(), l.line())).unwrap_or(("unknown", 0));
+        nxlog::panic_at(file, line, std::thread::current().name());
     }));
 }
 

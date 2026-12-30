@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use crate::crypto::{generate_hex_id, Sha256};
 use crate::file_id::{file_identity, FileIdentity, Finished};
 use crate::fs_ops::{
-    check_dest_revision, free_space, is_revision, publish_file, resolve_jailed_path, valid_id, FsError, WITHDRAWN,
+    check_dest_revision, free_space, is_revision, publish_file, resolve_jailed_path, said, valid_id, FsError, Place, WITHDRAWN,
 };
 use crate::stages::{Stages, COPY_PREFIX};
 
@@ -64,10 +64,28 @@ pub enum CopyStatus {
     Verifying,
     Done { sha256: String },
     Cancelled,
-    Failed { status: u16, refusal: Option<&'static str>, error: String },
+    /// Build 85: `at` is the line in the code that ended it, and `os` Windows' number if there is one.
+    Failed { status: u16, refusal: Option<&'static str>, error: String, at: Place, os: Option<i32> },
 }
 
 impl CopyStatus {
+    #[track_caller]
+    fn failed(status: u16, refusal: Option<&'static str>, error: impl Into<String>) -> Self {
+        CopyStatus::Failed { status, refusal, error: error.into(), at: std::panic::Location::caller(), os: None }
+    }
+
+    /// An error of the disk while copying: full, or whatever Windows says.
+    #[track_caller]
+    fn failed_io(e: &io::Error) -> Self {
+        let at = std::panic::Location::caller();
+        let (status, refusal, error) = if is_disk_full(e) {
+            (507, Some("disk-full"), "Not enough space on the destination drive.".to_string())
+        } else {
+            (500, None, e.to_string())
+        };
+        CopyStatus::Failed { status, refusal, error, at, os: e.raw_os_error() }
+    }
+
     fn is_terminal(&self) -> bool {
         matches!(self, CopyStatus::Done { .. } | CopyStatus::Cancelled | CopyStatus::Failed { .. })
     }
@@ -113,28 +131,59 @@ pub struct CopyHttpError {
     pub status: u16,
     pub refusal: Option<&'static str>,
     pub message: String,
+    /// Build 85: where in the code it began, and Windows' number if there is one.
+    pub at: Place,
+    pub os: Option<i32>,
 }
 
 impl CopyHttpError {
+    #[track_caller]
     pub fn new(status: u16, refusal: Option<&'static str>, message: impl Into<String>) -> Self {
-        Self { status, refusal, message: message.into() }
+        Self { status, refusal, message: message.into(), at: std::panic::Location::caller(), os: None }
     }
 
     fn from_fs(err: FsError) -> Self {
-        match err {
-            FsError::Forbidden(m) => Self::new(403, None, m),
-            FsError::NotFound(m) => Self::new(404, Some("source-not-found"), m),
-            FsError::Conflict(m) => Self::new(409, Some("name-taken"), m),
-            FsError::BadRequest(m) => Self::new(400, None, m),
-            FsError::PreconditionFailed(m) => Self::new(412, Some("destination-changed"), m),
-            FsError::DestinationChanged(m) => Self::new(409, Some("destination-changed"), m),
+        let (at, os) = (err.place(), err.os());
+        let made = match err {
+            FsError::Forbidden(m) => Self::new(403, None, m.text),
+            FsError::NotFound(m) => Self::new(404, Some("source-not-found"), m.text),
+            FsError::Conflict(m) => Self::new(409, Some("name-taken"), m.text),
+            FsError::BadRequest(m) => Self::new(400, None, m.text),
+            FsError::PreconditionFailed(m) => Self::new(412, Some("destination-changed"), m.text),
+            FsError::DestinationChanged(m) => Self::new(409, Some("destination-changed"), m.text),
             FsError::Io(e) | FsError::DiskIo(e) if is_disk_full(&e) => {
                 Self::new(507, Some("disk-full"), "Not enough space on the destination drive.")
             }
             FsError::Io(e) | FsError::DiskIo(e) | FsError::InUse(e) | FsError::BodyEnded(e) | FsError::TimedOut(e) => {
                 Self::new(500, None, e.to_string())
             }
-        }
+        };
+        Self { at, os, ..made }
+    }
+
+    fn into_status(self) -> CopyStatus {
+        CopyStatus::Failed { status: self.status, refusal: self.refusal, error: self.message, at: self.at, os: self.os }
+    }
+
+    /// The reason as one fixed word for the log, never the message.
+    pub fn reason(&self) -> &'static str {
+        copy_reason(self.status, self.refusal, &self.message)
+    }
+}
+
+/// Why a copy on the PC ended, as one fixed word for the log.
+fn copy_reason(status: u16, refusal: Option<&'static str>, message: &str) -> &'static str {
+    match (refusal, status) {
+        (Some("destination-changed"), _) => "destination_changed",
+        (Some("source-changed"), _) => "source_changed",
+        (Some("source-not-found"), _) => "not_found",
+        (Some("name-taken"), _) => "conflict",
+        (Some("disk-full"), _) => "disk_full",
+        (Some("root-changed"), _) => "root_changed",
+        (Some("checksum-mismatch"), _) => "checksum_mismatch",
+        (_, 403) => FsError::Forbidden(said(message)).reason(),
+        (_, 503) => "shutting_down",
+        _ => "error",
     }
 }
 
@@ -199,7 +248,7 @@ impl CopyJob {
                 refusal: None,
                 error: None,
             },
-            CopyStatus::Failed { status, refusal, error } => CopySnapshot {
+            CopyStatus::Failed { status, refusal, error, .. } => CopySnapshot {
                 id: self.id.clone(),
                 state: "failed",
                 bytes,
@@ -509,11 +558,7 @@ impl CopyManager {
             manager.run_job(worker_job, src_path, src_sym, dst_path, original_dest, op, access_live);
         });
         if let Err(e) = spawn {
-            job.set_terminal(CopyStatus::Failed {
-                status: 500,
-                refusal: None,
-                error: format!("Could not start copy worker: {e}"),
-            });
+            job.set_terminal(CopyStatus::failed(500, None, format!("Could not start copy worker: {e}")));
         }
 
         // Rule 6: wait up to 1 second so small files finish in a single round trip.
@@ -577,59 +622,41 @@ impl CopyManager {
 
         let check_live = || -> Result<(), CopyStatus> {
             if self.shutdown.load(Ordering::SeqCst) {
-                return Err(CopyStatus::Failed {
-                    status: 503,
-                    refusal: None,
-                    error: "Server is shutting down.".into(),
-                });
+                return Err(CopyStatus::failed(503, None, "Server is shutting down."));
             }
             if job.cancel.load(Ordering::SeqCst) {
                 return Err(CopyStatus::Cancelled);
             }
             if !access_live() {
-                return Err(CopyStatus::Failed {
-                    status: 403,
-                    refusal: None,
-                    error: WITHDRAWN.into(),
-                });
+                return Err(CopyStatus::failed(403, None, WITHDRAWN));
             }
             if *self.live_root.read().unwrap_or_else(|p| p.into_inner()) != job.params.root_path {
-                return Err(CopyStatus::Failed {
-                    status: 409,
-                    refusal: Some("root-changed"),
-                    error: "Shared folder changed. Reconnect to the PC.".into(),
-                });
+                return Err(CopyStatus::failed(409, Some("root-changed"), "Shared folder changed. Reconnect to the PC."));
             }
             Ok(())
         };
 
         let log_end = |status: &CopyStatus| {
-            let (stage, reason) = match status {
-                CopyStatus::Done { .. } => ("pc_copy_done", "done"),
-                CopyStatus::Cancelled => ("pc_copy_cancelled", "cancelled"),
-                CopyStatus::Failed { refusal: Some("destination-changed"), .. } => ("pc_copy_failed", "destination_changed"),
-                CopyStatus::Failed { refusal: Some("source-changed"), .. } => ("pc_copy_failed", "source_changed"),
-                CopyStatus::Failed { refusal: Some("name-taken"), .. } => ("pc_copy_failed", "conflict"),
-                CopyStatus::Failed { refusal: Some("disk-full"), .. } => ("pc_copy_failed", "disk_full"),
-                CopyStatus::Failed { refusal: Some("root-changed"), .. } => ("pc_copy_failed", "root_changed"),
-                CopyStatus::Failed { status: 403, error, .. } => ("pc_copy_failed", FsError::Forbidden(error.clone()).reason()),
-                CopyStatus::Failed { status: 503, .. } => ("pc_copy_failed", "shutting_down"),
-                _ => ("pc_copy_failed", "error"),
-            };
             let bytes = match status {
                 CopyStatus::Done { .. } => job.total,
                 _ => job.copied.load(Ordering::Relaxed),
             };
-            crate::nxlog::event(
-                stage,
-                &operation,
-                json!({
-                    "bytes": bytes,
-                    "total": job.total,
-                    "ms": started.elapsed().as_millis() as u64,
-                    "reason": reason
-                }),
-            );
+            let mut data = json!({ "bytes": bytes, "total": job.total, "ms": started.elapsed().as_millis() as u64 });
+            match status {
+                CopyStatus::Failed { status, refusal, error, at, os } => {
+                    data["reason"] = json!(copy_reason(*status, *refusal, error));
+                    data["os"] = json!(os);
+                    crate::nxlog::failed_at("pc_copy_failed", &operation, at, data);
+                }
+                CopyStatus::Cancelled => {
+                    data["reason"] = json!("cancelled");
+                    crate::nxlog::event("pc_copy_cancelled", &operation, data);
+                }
+                _ => {
+                    data["reason"] = json!("done");
+                    crate::nxlog::event("pc_copy_done", &operation, data);
+                }
+            }
         };
 
         let finish = |status: CopyStatus| {
@@ -643,23 +670,23 @@ impl CopyManager {
         }
 
         let Some(dst_parent) = dst_path.parent() else {
-            finish(CopyStatus::Failed { status: 409, refusal: None, error: "Missing destination parent.".into() });
+            finish(CopyStatus::failed(409, None, "Missing destination parent."));
             return;
         };
 
         let src_sym = match fs::symlink_metadata(&src_path) {
             Ok(m) if !m.file_type().is_symlink() && m.is_file() => m,
             Ok(m) if m.file_type().is_symlink() => {
-                finish(CopyStatus::Failed { status: 403, refusal: None, error: "Symbolic links are unsupported.".into() });
+                finish(CopyStatus::failed(403, None, "Symbolic links are unsupported."));
                 return;
             }
             Ok(_) => {
-                finish(CopyStatus::Failed { status: 400, refusal: None, error: "Server-side copy only supports files.".into() });
+                finish(CopyStatus::failed(400, None, "Server-side copy only supports files."));
                 return;
             }
             Err(e) => {
                 let err = CopyHttpError::from_fs(FsError::from(e));
-                finish(CopyStatus::Failed { status: err.status, refusal: err.refusal, error: err.message });
+                finish(err.into_status());
                 return;
             }
         };
@@ -668,7 +695,7 @@ impl CopyManager {
             Ok(f) => f,
             Err(e) => {
                 let err = CopyHttpError::from_fs(FsError::from(e));
-                finish(CopyStatus::Failed { status: err.status, refusal: err.refusal, error: err.message });
+                finish(err.into_status());
                 return;
             }
         };
@@ -676,11 +703,7 @@ impl CopyManager {
             // `src_first` is what the start looked at: its size went to the iPhone and into the space check.
             Ok(m) if crate::pc_files::unchanged(&src_first, &src_sym) && crate::pc_files::unchanged(&src_sym, &m) => m,
             _ => {
-                finish(CopyStatus::Failed {
-                    status: 409,
-                    refusal: Some("source-changed"),
-                    error: "The source changed during the copy.".into(),
-                });
+                finish(CopyStatus::failed(409, Some("source-changed"), "The source changed during the copy."));
                 return;
             }
         };
@@ -689,7 +712,7 @@ impl CopyManager {
         let stage_id = match generate_hex_id() {
             Ok(s) => s,
             Err(e) => {
-                finish(CopyStatus::Failed { status: 500, refusal: None, error: e.to_string() });
+                finish(CopyStatus::failed_io(&e));
                 return;
             }
         };
@@ -741,7 +764,7 @@ impl CopyManager {
                 Ok(f) => f,
                 Err(e) => {
                     let err = CopyHttpError::from_fs(FsError::from(e));
-                    finish(CopyStatus::Failed { status: err.status, refusal: err.refusal, error: err.message });
+                    finish(err.into_status());
                     return;
                 }
             };
@@ -768,7 +791,7 @@ impl CopyManager {
                     Err(e) => {
                         drop(out);
                         drop(guard);
-                        finish(CopyStatus::Failed { status: 500, refusal: None, error: e.to_string() });
+                        finish(CopyStatus::failed_io(&e));
                         return;
                     }
                 };
@@ -777,27 +800,14 @@ impl CopyManager {
                     if written.saturating_add(n as u64) > limit {
                         drop(out);
                         drop(guard);
-                        finish(CopyStatus::Failed {
-                            status: 507,
-                            refusal: Some("disk-full"),
-                            error: "Not enough space on the destination drive.".into(),
-                        });
+                        finish(CopyStatus::failed(507, Some("disk-full"), "Not enough space on the destination drive."));
                         return;
                     }
                 }
                 if let Err(e) = out.write_all(&buf[..n]) {
                     drop(out);
                     drop(guard);
-                    let st = if is_disk_full(&e) {
-                        CopyStatus::Failed {
-                            status: 507,
-                            refusal: Some("disk-full"),
-                            error: "Not enough space on the destination drive.".into(),
-                        }
-                    } else {
-                        CopyStatus::Failed { status: 500, refusal: None, error: e.to_string() }
-                    };
-                    finish(st);
+                    finish(CopyStatus::failed_io(&e));
                     return;
                 }
                 hasher.update(&buf[..n]);
@@ -810,7 +820,7 @@ impl CopyManager {
                     if hooks.simulate_crash_after_first_chunk {
                         drop(out);
                         std::mem::forget(guard);
-                        finish(CopyStatus::Failed { status: 500, refusal: None, error: "Simulated crash.".into() });
+                        finish(CopyStatus::failed(500, None, "Simulated crash."));
                         return;
                     }
                     if let Some(ref cb) = hooks.after_first_chunk {
@@ -822,11 +832,7 @@ impl CopyManager {
             if written != src_meta.len() {
                 drop(out);
                 drop(guard);
-                finish(CopyStatus::Failed {
-                    status: 409,
-                    refusal: Some("source-changed"),
-                    error: "The source changed during the copy.".into(),
-                });
+                finish(CopyStatus::failed(409, Some("source-changed"), "The source changed during the copy."));
                 return;
             }
             // Rule 7: preserve the original modified date, as Copier does.
@@ -845,16 +851,7 @@ impl CopyManager {
             if let Err(e) = out.sync_all() {
                 drop(out);
                 drop(guard);
-                let st = if is_disk_full(&e) {
-                    CopyStatus::Failed {
-                        status: 507,
-                        refusal: Some("disk-full"),
-                        error: "Not enough space on the destination drive.".into(),
-                    }
-                } else {
-                    CopyStatus::Failed { status: 500, refusal: None, error: e.to_string() }
-                };
-                finish(st);
+                finish(CopyStatus::failed_io(&e));
                 return;
             }
             hasher.finalize_hex()
@@ -871,7 +868,7 @@ impl CopyManager {
                 Ok(f) => f,
                 Err(e) => {
                     drop(guard);
-                    finish(CopyStatus::Failed { status: 500, refusal: None, error: e.to_string() });
+                    finish(CopyStatus::failed_io(&e));
                     return;
                 }
             };
@@ -900,7 +897,7 @@ impl CopyManager {
                     Err(e) => {
                         drop(f);
                         drop(guard);
-                        finish(CopyStatus::Failed { status: 500, refusal: None, error: e.to_string() });
+                        finish(CopyStatus::failed_io(&e));
                         return;
                     }
                 }
@@ -910,22 +907,14 @@ impl CopyManager {
 
         if staged_verify.0 != src_meta.len() || staged_verify.1 != src_sha {
             drop(guard);
-            finish(CopyStatus::Failed {
-                status: 500,
-                refusal: Some("checksum-mismatch"),
-                error: "The copied file did not match the original. Nothing was changed.".into(),
-            });
+            finish(CopyStatus::failed(500, Some("checksum-mismatch"), "The copied file did not match the original. Nothing was changed."));
             return;
         }
 
         // Step 3: verify source unchanged before publishing.
         if !source_still_same(&src_path, &input, &src_meta, src_id) {
             drop(guard);
-            finish(CopyStatus::Failed {
-                status: 409,
-                refusal: Some("source-changed"),
-                error: "The source changed during the copy.".into(),
-            });
+            finish(CopyStatus::failed(409, Some("source-changed"), "The source changed during the copy."));
             return;
         }
 
@@ -940,7 +929,7 @@ impl CopyManager {
             && !crate::pc_files::begins_like(&src_path, &staged_path, src_meta.len())
         {
             drop(guard);
-            finish(CopyStatus::Failed { status: 500, refusal: None, error: crate::pc_files::COPY_TOUCHED.into() });
+            finish(CopyStatus::failed(500, None, crate::pc_files::COPY_TOUCHED));
             return;
         }
         {
@@ -950,11 +939,7 @@ impl CopyManager {
                 st
             } else if !source_still_same(&src_path, &input, &src_meta, src_id) {
                 drop(guard);
-                CopyStatus::Failed {
-                    status: 409,
-                    refusal: Some("source-changed"),
-                    error: "The source changed during the copy.".into(),
-                }
+                CopyStatus::failed(409, Some("source-changed"), "The source changed during the copy.")
             } else {
                 let res = if let Some(ref expected_rev) = job.params.revision {
                     check_dest_revision(&dst_path, expected_rev)
@@ -963,12 +948,12 @@ impl CopyManager {
                     if fs::symlink_metadata(&dst_path).is_ok_and(|m| crate::pc_files::unchanged(old, &m)) {
                         publish_file(&staged_path, &dst_path, true)
                     } else {
-                        Err(FsError::DestinationChanged("The destination changed during copy.".into()))
+                        Err(FsError::DestinationChanged(said("The destination changed during copy.")))
                     }
                 } else {
                     crate::pc_files::publish_new(&staged_path, &dst_path).map_err(|e| {
                         if e.kind() == io::ErrorKind::AlreadyExists {
-                            FsError::Conflict("Destination already exists.".into())
+                            FsError::Conflict(said("Destination already exists."))
                         } else {
                             FsError::from(e)
                         }
@@ -992,7 +977,7 @@ impl CopyManager {
                     Err(e) => {
                         drop(guard);
                         let err = CopyHttpError::from_fs(e);
-                        CopyStatus::Failed { status: err.status, refusal: err.refusal, error: err.message }
+                        err.into_status()
                     }
                 }
             };

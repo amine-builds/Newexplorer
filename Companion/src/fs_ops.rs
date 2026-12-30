@@ -12,6 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::crypto::{generate_hex_id, Sha256};
 use crate::road::Road;
 
+/// The bytes that arrived aren't the ones that were sent.
+pub const SHA_MISMATCH: &str = "SHA-256 checksum mismatch on upload commit.";
+
 pub const DEFAULT_UPLOAD_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 pub const MAX_UPLOAD_SESSIONS: usize = 64;
 const STALE_UPLOAD_TTL: Duration = Duration::from_secs(3600);
@@ -55,34 +58,81 @@ impl Default for DirMeasure {
     }
 }
 
+/// Build 85: the line in the Companion's code that made an error. Never a path of this PC.
+pub type Place = &'static std::panic::Location<'static>;
+
+/// Build 85: the words of an error, with the place in the code that made it and Windows' number if there is one.
+#[derive(Clone, Debug)]
+pub struct Said {
+    pub text: String,
+    pub os: Option<i32>,
+    pub at: Place,
+}
+
+/// Build 85: words made by hand. Every such error goes through here, so each one knows its line.
+#[track_caller]
+pub fn said(text: impl Into<String>) -> Said {
+    Said { text: text.into(), os: None, at: std::panic::Location::caller() }
+}
+
+impl std::ops::Deref for Said {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+/// Build 85: an error that Windows or a library made, with the place in the code that met it.
+#[derive(Debug)]
+pub struct Met {
+    pub error: io::Error,
+    pub at: Place,
+}
+
+#[track_caller]
+pub fn met(error: io::Error) -> Met {
+    Met { error, at: std::panic::Location::caller() }
+}
+
+impl std::ops::Deref for Met {
+    type Target = io::Error;
+    fn deref(&self) -> &io::Error {
+        &self.error
+    }
+}
+
 #[derive(Debug)]
 pub enum FsError {
-    Forbidden(String),
-    NotFound(String),
-    Conflict(String),
-    BadRequest(String),
+    Forbidden(Said),
+    NotFound(Said),
+    Conflict(Said),
+    BadRequest(Said),
     /// A destination revision the client pinned no longer matches (HTTP 412).
-    PreconditionFailed(String),
+    PreconditionFailed(Said),
     /// The destination of a chunked upload changed before commit (HTTP 409, kept for older apps).
-    DestinationChanged(String),
+    DestinationChanged(Said),
     /// Build 83 (section 5, rule 5): request body ended early while reading from the network (HTTP 500 unchanged, logged as `body_ended`).
-    BodyEnded(io::Error),
+    BodyEnded(Met),
     /// Build 83 (section 5, rule 5): reading request body timed out (HTTP 500 unchanged, logged as `timed_out`).
-    TimedOut(io::Error),
+    TimedOut(Met),
     /// Build 83 (section 5, rule 5): disk seek/write error on the PC (HTTP 500 unchanged, logged as `disk`).
-    DiskIo(io::Error),
+    DiskIo(Met),
     /// Build 84: a program on the PC has the item open, so nothing has moved. A clear no (HTTP 409), logged as `in_use`.
-    InUse(io::Error),
-    Io(io::Error),
+    InUse(Met),
+    Io(Met),
 }
 
 impl From<io::Error> for FsError {
+    /// Build 85: `#[track_caller]`, so each `?` gives its own file and line.
+    #[track_caller]
     fn from(e: io::Error) -> Self {
+        let words = |e: &io::Error, at| Said { text: e.to_string(), os: e.raw_os_error(), at };
+        let at = std::panic::Location::caller();
         match e.kind() {
-            io::ErrorKind::NotFound => FsError::NotFound(e.to_string()),
-            io::ErrorKind::AlreadyExists => FsError::Conflict(e.to_string()),
-            io::ErrorKind::PermissionDenied => FsError::Forbidden(e.to_string()),
-            _ => FsError::Io(e),
+            io::ErrorKind::NotFound => FsError::NotFound(words(&e, at)),
+            io::ErrorKind::AlreadyExists => FsError::Conflict(words(&e, at)),
+            io::ErrorKind::PermissionDenied => FsError::Forbidden(words(&e, at)),
+            _ => FsError::Io(Met { error: e, at }),
         }
     }
 }
@@ -100,7 +150,7 @@ impl FsError {
     /// Windows and name a file.
     pub fn reason(&self) -> &'static str {
         match self {
-            FsError::Forbidden(m) => match m.as_str() {
+            FsError::Forbidden(m) => match &**m {
                 "Path escapes shared root." | "Resolved path escapes shared root." | "Path traversal is not allowed." => "outside_root",
                 "Symbolic links are not accessible over WebDAV." | "Symbolic links are unsupported." => "link",
                 "Invalid path characters." | "Control characters in path." | "Invalid Windows filename character."
@@ -113,6 +163,7 @@ impl FsError {
             },
             FsError::NotFound(_) => "not_found",
             FsError::Conflict(_) => "conflict",
+            FsError::BadRequest(m) if &**m == SHA_MISMATCH => "checksum_mismatch",
             FsError::BadRequest(_) => "bad_request",
             FsError::PreconditionFailed(_) => "revision_changed",
             FsError::DestinationChanged(_) => "destination_changed",
@@ -121,6 +172,24 @@ impl FsError {
             FsError::DiskIo(_) => "disk",
             FsError::InUse(_) => "in_use",
             FsError::Io(_) => "io",
+        }
+    }
+
+    /// Build 85: where in the code the error began.
+    pub fn place(&self) -> Place {
+        match self {
+            FsError::Forbidden(m) | FsError::NotFound(m) | FsError::Conflict(m) | FsError::BadRequest(m)
+            | FsError::PreconditionFailed(m) | FsError::DestinationChanged(m) => m.at,
+            FsError::BodyEnded(e) | FsError::TimedOut(e) | FsError::DiskIo(e) | FsError::InUse(e) | FsError::Io(e) => e.at,
+        }
+    }
+
+    /// Windows' own number, also of the errors that became words.
+    pub fn os(&self) -> Option<i32> {
+        match self {
+            FsError::Forbidden(m) | FsError::NotFound(m) | FsError::Conflict(m) | FsError::BadRequest(m)
+            | FsError::PreconditionFailed(m) | FsError::DestinationChanged(m) => m.os,
+            FsError::BodyEnded(e) | FsError::TimedOut(e) | FsError::DiskIo(e) | FsError::InUse(e) | FsError::Io(e) => e.raw_os_error(),
         }
     }
 }
@@ -135,7 +204,7 @@ impl std::fmt::Display for FsError {
             | FsError::PreconditionFailed(m)
             | FsError::DestinationChanged(m) => f.write_str(m),
             FsError::InUse(_) => f.write_str("A program on the PC has it open."),
-            FsError::BodyEnded(e) | FsError::TimedOut(e) | FsError::DiskIo(e) | FsError::Io(e) => write!(f, "{e}"),
+            FsError::BodyEnded(e) | FsError::TimedOut(e) | FsError::DiskIo(e) | FsError::Io(e) => write!(f, "{}", e.error),
         }
     }
 }
@@ -144,7 +213,7 @@ impl std::fmt::Display for FsError {
 /// Rejects path traversal (`..`), NUL bytes, backslashes, or control characters.
 pub fn normalize_logical_path(raw: &str) -> Result<String, FsError> {
     if raw.contains('\0') || raw.contains('\\') {
-        return Err(FsError::Forbidden("Invalid path characters.".to_string()));
+        return Err(FsError::Forbidden(said("Invalid path characters.")));
     }
     let mut segments: Vec<&str> = Vec::new();
     for seg in raw.split('/') {
@@ -152,10 +221,10 @@ pub fn normalize_logical_path(raw: &str) -> Result<String, FsError> {
             continue;
         }
         if seg == ".." {
-            return Err(FsError::Forbidden("Path traversal is not allowed.".to_string()));
+            return Err(FsError::Forbidden(said("Path traversal is not allowed.")));
         }
         if seg.chars().any(|c| (c as u32) < 0x20) {
-            return Err(FsError::Forbidden("Control characters in path.".to_string()));
+            return Err(FsError::Forbidden(said("Control characters in path.")));
         }
         segments.push(seg);
     }
@@ -177,19 +246,17 @@ pub fn resolve_jailed_path(canonical_root: &Path, logical: &str) -> Result<(Stri
     let parts: Vec<&str> = norm[1..].split('/').collect();
     for (idx, seg) in parts.iter().enumerate() {
         if seg.contains(':') && cfg!(windows) {
-            return Err(FsError::Forbidden("Invalid Windows filename character.".to_string()));
+            return Err(FsError::Forbidden(said("Invalid Windows filename character.")));
         }
         let candidate = current.join(seg);
         match fs::symlink_metadata(&candidate) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    return Err(FsError::Forbidden(
-                        "Symbolic links are not accessible over WebDAV.".to_string(),
-                    ));
+                    return Err(FsError::Forbidden(said("Symbolic links are not accessible over WebDAV.")));
                 }
                 let canon = fs::canonicalize(&candidate)?;
                 if !canon.starts_with(canonical_root) {
-                    return Err(FsError::Forbidden("Path escapes shared root.".to_string()));
+                    return Err(FsError::Forbidden(said("Path escapes shared root.")));
                 }
                 current = canon;
             }
@@ -198,12 +265,12 @@ pub fn resolve_jailed_path(canonical_root: &Path, logical: &str) -> Result<(Stri
                 // Ensure the existing parent is inside canonical_root and append remaining safe names.
                 for rest in &parts[idx..] {
                     if rest.contains(':') && cfg!(windows) {
-                        return Err(FsError::Forbidden("Invalid Windows filename character.".to_string()));
+                        return Err(FsError::Forbidden(said("Invalid Windows filename character.")));
                     }
                     let mut comps = Path::new(rest).components();
                     match (comps.next(), comps.next()) {
                         (Some(Component::Normal(_)), None) => current.push(rest),
-                        _ => return Err(FsError::Forbidden("Invalid path segment.".to_string())),
+                        _ => return Err(FsError::Forbidden(said("Invalid path segment."))),
                     }
                 }
                 break;
@@ -212,7 +279,7 @@ pub fn resolve_jailed_path(canonical_root: &Path, logical: &str) -> Result<(Stri
         }
     }
     if !current.starts_with(canonical_root) {
-        return Err(FsError::Forbidden("Resolved path escapes shared root.".to_string()));
+        return Err(FsError::Forbidden(said("Resolved path escapes shared root.")));
     }
     Ok((norm, current))
 }
@@ -221,7 +288,7 @@ pub fn list_directory(canonical_root: &Path, logical: &str) -> Result<Vec<FsEntr
     let (norm, dir_path) = resolve_jailed_path(canonical_root, logical)?;
     let meta = fs::symlink_metadata(&dir_path)?;
     if !meta.is_dir() {
-        return Err(FsError::BadRequest("Path is not a directory.".to_string()));
+        return Err(FsError::BadRequest(said("Path is not a directory.")));
     }
     let mut entries = Vec::new();
     for item in fs::read_dir(&dir_path)? {
@@ -266,7 +333,7 @@ pub fn stat_entry(canonical_root: &Path, logical: &str) -> Result<FsEntry, FsErr
     let (norm, path) = resolve_jailed_path(canonical_root, logical)?;
     let meta = fs::symlink_metadata(&path)?;
     if meta.file_type().is_symlink() {
-        return Err(FsError::Forbidden("Symbolic links are unsupported.".to_string()));
+        return Err(FsError::Forbidden(said("Symbolic links are unsupported.")));
     }
     let name = if norm == "/" {
         String::new()
@@ -340,7 +407,7 @@ where
     let (_norm, root_dir) = resolve_jailed_path(canonical_root, logical)?;
     let meta = stat(&root_dir)?;
     if !meta.is_dir() {
-        return Err(FsError::BadRequest("Path is not a directory.".to_string()));
+        return Err(FsError::BadRequest(said("Path is not a directory.")));
     }
     let mut measure = DirMeasure::default();
     let mut stack = vec![root_dir];
@@ -403,7 +470,7 @@ pub fn search_files(
     let (norm, start_dir) = resolve_jailed_path(canonical_root, logical)?;
     let meta = fs::symlink_metadata(&start_dir)?;
     if !meta.is_dir() {
-        return Err(FsError::BadRequest("Search root is not a directory.".to_string()));
+        return Err(FsError::BadRequest(said("Search root is not a directory.")));
     }
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
@@ -469,16 +536,16 @@ pub fn search_files(
 pub fn create_dir(canonical_root: &Path, logical: &str) -> Result<(), FsError> {
     let (norm, target) = resolve_jailed_path(canonical_root, logical)?;
     if norm == "/" {
-        return Err(FsError::Conflict("Root already exists.".to_string()));
+        return Err(FsError::Conflict(said("Root already exists.")));
     }
     let Some(parent) = target.parent() else {
-        return Err(FsError::Conflict("Missing parent directory.".to_string()));
+        return Err(FsError::Conflict(said("Missing parent directory.")));
     };
     if !parent.exists() {
-        return Err(FsError::Conflict("Parent directory does not exist.".to_string()));
+        return Err(FsError::Conflict(said("Parent directory does not exist.")));
     }
     if target.exists() {
-        return Err(FsError::Conflict("Item already exists.".to_string()));
+        return Err(FsError::Conflict(said("Item already exists.")));
     }
     fs::create_dir(&target)?;
     Ok(())
@@ -488,7 +555,7 @@ pub fn create_dir(canonical_root: &Path, logical: &str) -> Result<(), FsError> {
 pub fn remove_item(canonical_root: &Path, logical: &str) -> Result<(), FsError> {
     let (norm, target) = resolve_jailed_path(canonical_root, logical)?;
     if norm == "/" {
-        return Err(FsError::Forbidden("Cannot delete shared root.".to_string()));
+        return Err(FsError::Forbidden(said("Cannot delete shared root.")));
     }
     // Of a folder a part may be gone already, so only a single file gets the clear no.
     let single = fs::symlink_metadata(&target).is_ok_and(|m| !m.is_dir());
@@ -589,8 +656,7 @@ pub fn is_revision(value: &str) -> bool {
 /// The destination the user approved for Replace must still be the same file.
 /// A missing, replaced, edited or non-file destination is refused, never treated as new.
 pub fn check_dest_revision(path: &Path, expected: &str) -> Result<fs::Metadata, FsError> {
-    let refused = || FsError::PreconditionFailed(
-        "The destination changed after Replace was chosen. Nothing was replaced.".to_string());
+    let refused = || FsError::PreconditionFailed(said("The destination changed after Replace was chosen. Nothing was replaced."));
     let meta = fs::symlink_metadata(path).map_err(|_| refused())?;
     if !meta.is_file() || !resource_stamp(path, Some(&meta)).eq_ignore_ascii_case(expected) {
         return Err(refused());
@@ -620,39 +686,37 @@ pub fn move_item_expecting(
 ) -> Result<bool, FsError> {
     if let Some(rev) = expected_dest {
         if !is_revision(rev) {
-            return Err(FsError::BadRequest("Invalid destination revision.".to_string()));
+            return Err(FsError::BadRequest(said("Invalid destination revision.")));
         }
         if !overwrite {
-            return Err(FsError::BadRequest("A destination revision needs Overwrite: T.".to_string()));
+            return Err(FsError::BadRequest(said("A destination revision needs Overwrite: T.")));
         }
     }
     let (src_norm, src_path) = resolve_jailed_path(canonical_root, src_logical)?;
     let (dst_norm, dst_path) = resolve_jailed_path(canonical_root, dst_logical)?;
     if src_norm == "/" || dst_norm == "/" {
-        return Err(FsError::Forbidden("Cannot move the shared root.".to_string()));
+        return Err(FsError::Forbidden(said("Cannot move the shared root.")));
     }
     if !src_path.exists() {
-        return Err(FsError::NotFound("Source item not found.".to_string()));
+        return Err(FsError::NotFound(said("Source item not found.")));
     }
     if src_norm == dst_norm {
         return Ok(false);
     }
     if dst_norm.starts_with(&format!("{src_norm}/")) {
-        return Err(FsError::Conflict("Cannot move a folder into itself.".to_string()));
+        return Err(FsError::Conflict(said("Cannot move a folder into itself.")));
     }
     let Some(dst_parent) = dst_path.parent() else {
-        return Err(FsError::Conflict("Missing destination parent.".to_string()));
+        return Err(FsError::Conflict(said("Missing destination parent.")));
     };
     if !dst_parent.exists() {
-        return Err(FsError::Conflict(
-            "Destination parent directory does not exist.".to_string(),
-        ));
+        return Err(FsError::Conflict(said("Destination parent directory does not exist.")));
     }
 
     let desired_leaf = dst_norm
         .rsplit('/')
         .next()
-        .ok_or_else(|| FsError::BadRequest("Invalid destination name.".to_string()))?;
+        .ok_or_else(|| FsError::BadRequest(said("Invalid destination name.")))?;
     let target_with_casing = dst_parent.join(desired_leaf);
 
     // Case-only rename (same folder, case-insensitively equal): two-phase rename via temp name.
@@ -660,11 +724,9 @@ pub fn move_item_expecting(
     // case-insensitive filesystems (macOS APFS / Windows NTFS).
     if src_norm.eq_ignore_ascii_case(&dst_norm) {
         if expected_dest.is_some() {
-            return Err(FsError::BadRequest(
-                "A destination revision does not apply to a case-only rename.".to_string(),
-            ));
+            return Err(FsError::BadRequest(said("A destination revision does not apply to a case-only rename.")));
         }
-        let id = generate_hex_id().map_err(FsError::Io)?;
+        let id = generate_hex_id().map_err(|e| FsError::Io(met(e)))?;
         let temp = dst_parent.join(format!(".NX-case-{id}"));
         crate::pc_files::publish_new(&src_path, &temp).map_err(|e| FsError::from(e).of_one_step())?;
         if let Err(e) = crate::pc_files::publish_new(&temp, &target_with_casing) {
@@ -681,7 +743,7 @@ pub fn move_item_expecting(
     }
     let existed = dst_path.exists();
     if existed && !overwrite {
-        return Err(FsError::Conflict("Destination already exists.".to_string()));
+        return Err(FsError::Conflict(said("Destination already exists.")));
     }
     publish_file(&src_path, &target_with_casing, existed && overwrite).map_err(FsError::of_one_step)?;
     Ok(existed)
@@ -696,23 +758,23 @@ pub fn copy_item(
     let (src_norm, src_path) = resolve_jailed_path(canonical_root, src_logical)?;
     let (dst_norm, dst_path) = resolve_jailed_path(canonical_root, dst_logical)?;
     if src_norm == "/" || dst_norm == "/" {
-        return Err(FsError::Forbidden("Cannot copy the shared root.".to_string()));
+        return Err(FsError::Forbidden(said("Cannot copy the shared root.")));
     }
     let meta = fs::symlink_metadata(&src_path)?;
     if !meta.is_file() {
-        return Err(FsError::BadRequest("Server-side COPY only supports files.".to_string()));
+        return Err(FsError::BadRequest(said("Server-side COPY only supports files.")));
     }
     let Some(dst_parent) = dst_path.parent() else {
-        return Err(FsError::Conflict("Missing destination parent.".to_string()));
+        return Err(FsError::Conflict(said("Missing destination parent.")));
     };
     if !dst_parent.exists() {
-        return Err(FsError::Conflict("Destination parent does not exist.".to_string()));
+        return Err(FsError::Conflict(said("Destination parent does not exist.")));
     }
     let existed = dst_path.exists();
     if existed && !overwrite {
-        return Err(FsError::Conflict("Destination already exists.".to_string()));
+        return Err(FsError::Conflict(said("Destination already exists.")));
     }
-    let id = generate_hex_id().map_err(FsError::Io)?;
+    let id = generate_hex_id().map_err(|e| FsError::Io(met(e)))?;
     let staged = dst_parent.join(format!(".NX-copy-{id}"));
     if let Err(e) = fs::copy(&src_path, &staged) {
         let _ = fs::remove_file(&staged);
@@ -727,9 +789,9 @@ pub fn copy_item(
 
 /// Same-volume replacement must leave the old destination intact on failure.
 pub fn publish_file(staged: &Path, dst: &Path, replacing: bool) -> Result<(), FsError> {
-    if !replacing || !dst.exists() { return crate::pc_files::publish_new(staged,dst).map_err(Into::into); }
+    if !replacing || !dst.exists() { return crate::pc_files::publish_new(staged,dst).map_err(|e| e.into()); }
     if !fs::symlink_metadata(staged)?.is_file() || !fs::symlink_metadata(dst)?.is_file() {
-        return Err(FsError::Conflict("Cannot replace a folder. Choose a new name.".into()));
+        return Err(FsError::Conflict(said("Cannot replace a folder. Choose a new name.")));
     }
     fs::rename(staged,dst).map_err(|e| why_not_replaced(e, dst))
 }
@@ -743,10 +805,10 @@ pub const OLD_WRITE_PROTECTED: &str = "The old file is write-protected on the PC
 fn why_not_replaced(refused: io::Error, old: &Path) -> FsError {
     use std::os::windows::fs::OpenOptionsExt;
     if refused.raw_os_error() != Some(5) { return refused.into(); }
-    if fs::symlink_metadata(old).is_ok_and(|m| m.permissions().readonly()) { return FsError::Forbidden(OLD_WRITE_PROTECTED.into()); }
+    if fs::symlink_metadata(old).is_ok_and(|m| m.permissions().readonly()) { return FsError::Forbidden(said(OLD_WRITE_PROTECTED)); }
     // Asks only for the right to delete it, and lets others do everything. A program that has it open without allowing that: error 32.
     match OpenOptions::new().access_mode(0x0001_0000).share_mode(7).open(old) {
-        Err(e) if e.raw_os_error() == Some(32) => FsError::Forbidden(OLD_OPEN.into()),
+        Err(e) if e.raw_os_error() == Some(32) => FsError::Forbidden(said(OLD_OPEN)),
         _ => refused.into(),
     }
 }
@@ -975,20 +1037,20 @@ impl UploadManager {
     ) -> Result<String, FsError> {
         if let Some(rev) = expected_dest {
             if !is_revision(rev) {
-                return Err(FsError::BadRequest("Invalid destination revision.".to_string()));
+                return Err(FsError::BadRequest(said("Invalid destination revision.")));
             }
             if !overwrite {
-                return Err(FsError::BadRequest("A destination revision needs overwrite.".to_string()));
+                return Err(FsError::BadRequest(said("A destination revision needs overwrite.")));
             }
         }
         self.cleanup_stale();
         let (norm, target_path) = resolve_jailed_path(canonical_root, logical_path)?;
         if norm == "/" {
-            return Err(FsError::BadRequest("Cannot upload over root directory.".to_string()));
+            return Err(FsError::BadRequest(said("Cannot upload over root directory.")));
         }
         let parent = target_path
             .parent()
-            .ok_or_else(|| FsError::Conflict("Missing parent directory.".to_string()))?;
+            .ok_or_else(|| FsError::Conflict(said("Missing parent directory.")))?;
         // A pinned replace is refused as "destination changed" before any other check, so a file
         // that became a folder or went away gets the same 412 as one that was edited.
         let pinned = match expected_dest {
@@ -996,13 +1058,13 @@ impl UploadManager {
             None => None,
         };
         if !parent.exists() {
-            return Err(FsError::Conflict("Parent directory does not exist.".to_string()));
+            return Err(FsError::Conflict(said("Parent directory does not exist.")));
         }
         if target_path.exists() && !overwrite {
-            return Err(FsError::Conflict("Target file already exists.".to_string()));
+            return Err(FsError::Conflict(said("Target file already exists.")));
         }
         if target_path.is_dir() {
-            return Err(FsError::Conflict("Target path is a directory.".to_string()));
+            return Err(FsError::Conflict(said("Target path is a directory.")));
         }
 
         let original = match pinned {
@@ -1010,7 +1072,7 @@ impl UploadManager {
             None if overwrite => fs::symlink_metadata(&target_path).ok(),
             None => None,
         };
-        let id = generate_hex_id().map_err(FsError::Io)?;
+        let id = generate_hex_id().map_err(|e| FsError::Io(met(e)))?;
         let staged_path = parent.join(format!(".NX-up-{id}"));
         let file = OpenOptions::new()
             .write(true)
@@ -1041,7 +1103,7 @@ impl UploadManager {
         if map.len() >= MAX_UPLOAD_SESSIONS {
             session.close_file();
             let _ = fs::remove_file(&session.staged_path);
-            return Err(FsError::Conflict("Too many active upload sessions.".to_string()));
+            return Err(FsError::Conflict(said("Too many active upload sessions.")));
         }
         map.insert(id.clone(), session);
         Ok(id)
@@ -1058,21 +1120,21 @@ impl UploadManager {
             let map = self.sessions.lock().unwrap();
             map.get(id).cloned()
         }
-        .ok_or_else(|| FsError::NotFound("Upload session not found.".to_string()))?;
+        .ok_or_else(|| FsError::NotFound(said("Upload session not found.")))?;
 
         let end = offset
             .checked_add(chunk_len)
-            .ok_or_else(|| FsError::BadRequest("Chunk offset overflow.".to_string()))?;
+            .ok_or_else(|| FsError::BadRequest(said("Chunk offset overflow.")))?;
         if end > session.expected_size {
-            return Err(FsError::BadRequest(format!(
+            return Err(FsError::BadRequest(said(format!(
                 "Chunk range {offset}..{end} exceeds declared size {}.",
                 session.expected_size
-            )));
+            ))));
         }
 
         let active = session.io_gate.read().unwrap();
         if !*active {
-            return Err(FsError::Conflict("Upload session is already closed.".to_string()));
+            return Err(FsError::Conflict(said("Upload session is already closed.")));
         }
 
         if let Ok(mut ts) = session.last_activity.lock() {
@@ -1160,11 +1222,11 @@ impl UploadManager {
                     (m.operation.clone(), m.net_kind, m.link_mbps)
                 };
                 let (fs_err, reason) = if let Some(de) = disk_err {
-                    (FsError::DiskIo(de), "disk")
+                    (FsError::DiskIo(met(de)), "disk")
                 } else if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) {
-                    (FsError::TimedOut(e), "timed_out")
+                    (FsError::TimedOut(met(e)), "timed_out")
                 } else {
-                    (FsError::BodyEnded(e), "body_ended")
+                    (FsError::BodyEnded(met(e)), "body_ended")
                 };
                 // Build 83 (repair 2.5): omit `attempt` because the PC does not know which attempt the iPhone is on.
                 crate::nxlog::event("piece_failed", &op_copy, serde_json::json!({
@@ -1243,27 +1305,27 @@ impl UploadManager {
             return answer;
         }
         if self.committing.lock().unwrap_or_else(|p| p.into_inner()).contains_key(id) {
-            return Err(FsError::Conflict("This upload is being committed. Ask for its status.".to_string()));
+            return Err(FsError::Conflict(said("This upload is being committed. Ask for its status.")));
         }
         // Missing bytes: the upload stays open so the sender can send them and commit again.
         if let Some(session) = self.sessions.lock().unwrap_or_else(|p| p.into_inner()).get(id) {
             let got = session.received.lock().unwrap_or_else(|p| p.into_inner());
             if !got.is_complete(session.expected_size) {
-                return Err(FsError::Conflict(format!(
+                return Err(FsError::Conflict(said(format!(
                     "Upload is missing {} byte(s). Send them, then commit again.",
                     session.expected_size.saturating_sub(got.covered())
-                )));
+                ))));
             }
         }
         if !allowed() {
-            return Err(FsError::Forbidden(WITHDRAWN.to_string()));
+            return Err(FsError::Forbidden(said(WITHDRAWN)));
         }
         match self.commit_upload_once(id, expected_sha256, allowed) {
             // Another commit finished (or started) in between: answer as that one did.
             Err(FsError::NotFound(msg)) => match self.answer_from_receipt(id, expected_sha256) {
                 Some(answer) => answer,
                 None if self.committing.lock().unwrap_or_else(|p| p.into_inner()).contains_key(id) => {
-                    Err(FsError::Conflict("This upload is being committed. Ask for its status.".to_string()))
+                    Err(FsError::Conflict(said("This upload is being committed. Ask for its status.")))
                 }
                 None => Err(FsError::NotFound(msg)),
             },
@@ -1280,8 +1342,8 @@ impl UploadManager {
         let want = expected_sha256.map(str::trim).filter(|w| !w.is_empty());
         Some(match (&end.sha256, end.committed) {
             (Some(sha), true) if want.is_none_or(|w| w.eq_ignore_ascii_case(sha)) => Ok((end.size, sha.clone())),
-            (_, true) => Err(FsError::BadRequest("SHA-256 checksum mismatch on upload commit.".to_string())),
-            _ => Err(FsError::Conflict("This upload was stopped. Nothing was published.".to_string())),
+            (_, true) => Err(FsError::BadRequest(said(SHA_MISMATCH))),
+            _ => Err(FsError::Conflict(said("This upload was stopped. Nothing was published."))),
         })
     }
 
@@ -1345,7 +1407,7 @@ impl UploadManager {
         let session = {
             let mut map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
             let Some(session) = map.remove(id) else {
-                return Err(FsError::NotFound("Upload session not found.".to_string()));
+                return Err(FsError::NotFound(said("Upload session not found.")));
             };
             self.committing
                 .lock()
@@ -1403,26 +1465,24 @@ impl UploadManager {
 
         if actual_size != session.expected_size {
             let _ = fs::remove_file(&session.staged_path);
-            return Err(FsError::BadRequest(format!(
+            return Err(FsError::BadRequest(said(format!(
                 "Uploaded size {actual_size} does not match expected {}.",
                 session.expected_size
-            )));
+            ))));
         }
 
         if let Some(want) = expected_sha256 {
             let trimmed = want.trim();
             if !trimmed.is_empty() && !actual_sha.eq_ignore_ascii_case(trimmed) {
                 let _ = fs::remove_file(&session.staged_path);
-                return Err(FsError::BadRequest(
-                    "SHA-256 checksum mismatch on upload commit.".to_string(),
-                ));
+                return Err(FsError::BadRequest(said(SHA_MISMATCH)));
             }
         }
 
         // Build 76 review (B76-03): asked again after the checksum, just before anything is published.
         if !allowed() {
             let _ = fs::remove_file(&session.staged_path);
-            return Err(FsError::Forbidden(WITHDRAWN.to_string()));
+            return Err(FsError::Forbidden(said(WITHDRAWN)));
         }
         if let Some(rev) = &session.expected_dest {
             if let Err(e) = check_dest_revision(&session.target_path, rev) {
@@ -1433,7 +1493,7 @@ impl UploadManager {
         if let Some(old) = &session.original {
             if !fs::symlink_metadata(&session.target_path).is_ok_and(|m| crate::pc_files::unchanged(old,&m)) {
                 let _=fs::remove_file(&session.staged_path);
-                let msg = "The destination changed during upload.".to_string();
+                let msg = said("The destination changed during upload.");
                 return Err(if session.expected_dest.is_some() { FsError::PreconditionFailed(msg) } else { FsError::DestinationChanged(msg) });
             }
         }
@@ -2016,7 +2076,7 @@ mod tests {
 
         let id = mgr.init_upload(&root, "/before.bin", data.len() as u64, true).unwrap();
         mgr.write_chunk(&id, 0, 50_000, |sink| { sink(&data)?; Ok(50_000) }).unwrap();
-        assert!(matches!(mgr.commit_upload_if(&id, None, &|| false), Err(FsError::Forbidden(m)) if m == WITHDRAWN));
+        assert!(matches!(mgr.commit_upload_if(&id, None, &|| false), Err(FsError::Forbidden(m)) if &*m == WITHDRAWN));
         assert!(!root.join("before.bin").exists());
 
         // Allowed when the commit starts, withdrawn by the time hashing ends.

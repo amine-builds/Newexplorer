@@ -40,6 +40,11 @@ pub fn incidents_path() -> PathBuf {
     path().with_file_name("incidents.jsonl")
 }
 
+/// Build 85: the problems have a file of their own, so that a long copy doesn't push them out of the log.
+pub fn problems_path() -> PathBuf {
+    path().with_file_name("problems.jsonl")
+}
+
 use std::sync::{OnceLock, atomic::{AtomicU64, Ordering}, mpsc};
 use std::time::{Duration, Instant};
 use serde_json::{json,Value};
@@ -48,7 +53,8 @@ use crate::road::Road;
 static LOST: AtomicU64 = AtomicU64::new(0);
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static BOOT: OnceLock<Instant> = OnceLock::new();
-enum Line { Row(Vec<u8>), Flush(mpsc::Sender<()>) }
+/// A row for the log. `problem`: it also goes into the file of the problems.
+enum Line { Row { row: Vec<u8>, problem: bool }, Flush(mpsc::Sender<()>) }
 fn writer() -> &'static mpsc::SyncSender<Line> {
     static TX: OnceLock<mpsc::SyncSender<Line>> = OnceLock::new();
     TX.get_or_init(|| {
@@ -56,7 +62,7 @@ fn writer() -> &'static mpsc::SyncSender<Line> {
         let _ = std::thread::Builder::new().name("diagnostics".into()).spawn(move || {
             for line in rx {
                 match line {
-                    Line::Row(row) => save(&row),
+                    Line::Row { row, problem } => save(&row, problem),
                     Line::Flush(done) => { let _ = done.send(()); }
                 }
             }
@@ -65,9 +71,54 @@ fn writer() -> &'static mpsc::SyncSender<Line> {
     })
 }
 
-fn save(row: &[u8]) {
+fn save(row: &[u8], problem: bool) {
     let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
     if append(&path(), row).is_err() { LOST.fetch_add(1, Ordering::Relaxed); }
+    if problem { let _ = append_problem(&problems_path(), row); }
+}
+
+/// Build 85: the last problems, at most this many.
+pub const MAX_PROBLEMS: usize = 200;
+/// One kind of problem takes at most this many of them, so that a folder of a thousand refused files leaves room.
+const MAX_SAME_PROBLEM: usize = 40;
+const PROBLEM_FILE_BYTES: u64 = 192 * 1024;
+
+fn append_problem(file: &std::path::Path, row: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = file.parent() { fs::create_dir_all(dir)?; }
+    OpenOptions::new().append(true).create(true).open(file)?.write_all(row)?;
+    if fs::metadata(file)?.len() > PROBLEM_FILE_BYTES {
+        let mut text = kept_problems(&fs::read_to_string(file)?).join("\n");
+        text.push('\n');
+        let tmp = file.with_extension("jsonl.tmp");
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, file)?;
+    }
+    Ok(())
+}
+
+/// The newest problems that stay: 200, and of one kind 40. Oldest first.
+fn kept_problems(text: &str) -> Vec<String> {
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut kept: Vec<String> = Vec::new();
+    for line in text.lines().rev() {
+        let Some(clean) = clean_line(line) else { continue };
+        let key = problem_key(&clean);
+        let n = seen.entry(key).or_insert(0);
+        if *n >= MAX_SAME_PROBLEM { continue; }
+        *n += 1;
+        kept.push(clean);
+        if kept.len() == MAX_PROBLEMS { break; }
+    }
+    kept.reverse();
+    kept
+}
+
+/// What makes two problems the same: the stage and the words and numbers that say what it was and where.
+fn problem_key(line: &str) -> String {
+    let v = serde_json::from_str::<Value>(line).unwrap_or(Value::Null);
+    let data = &v["data"];
+    ["reason", "status", "os", "src_file", "src_line", "doing"].iter()
+        .fold(v["stage"].to_string(), |k, f| format!("{k}|{}", data[*f]))
 }
 
 fn append(file: &std::path::Path, row: &[u8]) -> std::io::Result<()> {
@@ -96,10 +147,40 @@ fn entry(stage: &str, id: &str, fields: Value) -> Vec<u8> {
 
 // Only fixed stages, numbers and closed enums. Never pass display strings, paths, URLs or errors.
 pub fn event(stage: &'static str, id: &str, fields: Value) {
-    if writer().try_send(Line::Row(entry(stage,id,fields))).is_err() { LOST.fetch_add(1,Ordering::Relaxed); }
+    send(entry(stage, id, fields), false);
 }
 
-pub fn panic_at(line: u32) { save(&entry("panic","",json!({"source_line":line}))); }
+fn send(row: Vec<u8>, problem: bool) {
+    if writer().try_send(Line::Row { row, problem }).is_err() { LOST.fetch_add(1,Ordering::Relaxed); }
+}
+
+/// Build 85: something that failed, with the file and the line in this program's code. It also goes into the file of
+/// the problems, except when the item just isn't there: the iPhone asks that before each copy.
+pub fn failed_at(stage: &'static str, id: &str, at: crate::fs_ops::Place, mut fields: Value) {
+    fields["src_file"] = json!(source_name(at.file()));
+    fields["src_line"] = json!(at.line());
+    let problem = fields["reason"] != "not_found";
+    send(entry(stage, id, fields), problem);
+}
+
+/// Build 85: `server` of `src/server.rs`. A path of the PC that built it never stays.
+pub fn source_name(file: &str) -> String {
+    let name = file.rsplit(['/', '\\']).next().unwrap_or("");
+    word_of(name.strip_suffix(".rs").unwrap_or(name))
+}
+
+fn word_of(text: &str) -> String {
+    text.chars().take(32).map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
+}
+
+/// Build 85: with the file and the thread. The threads' names are this program's own words.
+pub fn panic_at(file: &str, line: u32, thread: Option<&str>) {
+    save(&panic_row(file, line, thread), true);
+}
+
+fn panic_row(file: &str, line: u32, thread: Option<&str>) -> Vec<u8> {
+    entry("panic", "", json!({ "src_file": source_name(file), "src_line": line, "thread": word_of(thread.unwrap_or("unnamed")) }))
+}
 
 // Legacy lifecycle/health messages are assembled at their call sites from constants and counters.
 pub fn log(line: &str) {
@@ -140,6 +221,8 @@ fn safe_text(s: &str) -> bool {
 pub const WORD_FIELDS: &[&str] = &[
     "kind", "outcome", "transport", "from", "to", "engine", "initiator", "route_seq", "workload", "profile", "run", "trial",
     "phase", "reason", "state", "control", "preferred",
+    // Build 85: what was being done, on what kind of place, what kind of error, and the files of the code.
+    "doing", "place", "error", "src_file", "msg_file", "thread",
 ];
 
 /// Build 74 review: a record leaves the PC only as a copy rebuilt from known fields, each checked for
@@ -250,6 +333,11 @@ fn read_rows(file: &std::path::Path) -> Vec<String> {
         if let Ok(text) = fs::read_to_string(inc) {
             rows.extend(text.lines().filter_map(clean_incident_line));
         }
+    }
+    if let Ok(text) = fs::read_to_string(file.with_file_name("problems.jsonl")) {
+        // Most of them are in the log too.
+        let there: std::collections::HashSet<String> = rows.iter().cloned().collect();
+        rows.extend(kept_problems(&text).into_iter().filter(|r| !there.contains(r)));
     }
     rows.sort_by_cached_key(|r| serde_json::from_str::<Value>(r).ok().and_then(|v|v["utc_ms"].as_u64()).unwrap_or(0));
     rows
@@ -640,6 +728,63 @@ mod tests {
             }
         }
     }
+    /// Build 85: an error says the file and the line of this program's code, also after `?`, and never a path of the PC
+    /// that built it.
+    #[test]
+    fn b85_errors_say_where_in_the_code() {
+        use crate::fs_ops::{said, FsError};
+        fn by_question_mark() -> Result<(), FsError> {
+            std::fs::read("/nx-not-there/holiday.jpg")?; let line = line!();
+            unreachable!("{line}")
+        }
+        fn by_hand() -> FsError { FsError::Conflict(said("Item already exists.")) }
+        let first = by_question_mark().unwrap_err();
+        assert_eq!(super::source_name(first.place().file()), "nxlog");
+        assert_eq!(first.os(), Some(2), "Windows' or Linux' number stays, also when the error became words");
+        assert!(first.place().line() > 0 && first.place().line() != by_hand().place().line());
+        let row = super::export_line("filesystem_error", "", serde_json::json!({
+            "status": 404, "os": first.os(), "reason": first.reason(),
+            "src_file": super::source_name(first.place().file()), "src_line": first.place().line() })).unwrap();
+        assert!(row.contains(r#""src_file":"nxlog""#) && row.contains(r#""reason":"not_found""#), "{row}");
+        assert!(!row.contains("holiday"));
+        for (file, name) in [("src/server.rs", "server"), ("C:\\Users\\somebody\\.cargo\\registry\\src\\a-1.0\\src\\lib.rs", "lib"),
+                             ("/rustc/abc/library/core/src/cell.rs", "cell"), ("src/bin/my tool.rs", "my_tool"), ("", "")] {
+            assert_eq!(super::source_name(file), name);
+        }
+    }
+
+    #[test]
+    fn b85_a_panic_says_the_file_and_the_thread() {
+        let row = String::from_utf8(super::panic_row("src/server_copy.rs", 612, Some("nx-copy"))).unwrap();
+        let clean = super::clean_line(row.trim_end()).unwrap();
+        for part in [r#""stage":"panic""#, r#""src_file":"server_copy""#, r#""src_line":612"#, r#""thread":"nx_copy""#] {
+            assert!(clean.contains(part), "{part} missing from {clean}");
+        }
+    }
+
+    /// Build 85: a thousand lines of a copy, or a folder of refused files, leave room for the other problems.
+    #[test]
+    fn b85_the_problems_have_their_own_file() {
+        let dir=std::env::temp_dir().join(crate::crypto::generate_hex_id().unwrap());
+        let file=dir.join("problems.jsonl");
+        let row=|reason: &str, n: u64| super::entry("filesystem_error","",serde_json::json!({"reason":reason,"status":500,"item":n}));
+        super::append_problem(&file,&row("conflict",0)).unwrap();
+        for n in 0..300 { super::append_problem(&file,&row("io",n)).unwrap(); }
+        super::append_problem(&file,&row("disk",1)).unwrap();
+        let kept=super::kept_problems(&std::fs::read_to_string(&file).unwrap());
+        assert_eq!(kept.len(),42);
+        assert!(kept[0].contains("conflict") && kept[41].contains("disk"), "the first and the last one are still there");
+        assert!(kept[40].contains(r#""item":299"#), "of the same kind the newest stay");
+        // They are part of what the PC gives out, once each, also when the log has them.
+        std::fs::write(dir.join("companion.log"), row("name",7)).unwrap();
+        let mut both=std::fs::read(dir.join("companion.log")).unwrap();
+        both.extend(row("link",8));
+        std::fs::write(&file,both).unwrap();
+        let rows=super::read_rows(&dir.join("companion.log"));
+        assert_eq!(rows.len(),2, "{rows:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn rotation_is_bounded_twice() {
         let dir=std::env::temp_dir().join(crate::crypto::generate_hex_id().unwrap());

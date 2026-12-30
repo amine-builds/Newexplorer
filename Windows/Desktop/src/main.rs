@@ -88,6 +88,10 @@ fn engine_healthy(port: u16) -> bool {
 
 // Independent rotation avoids racing the engine writer. Both use UTC milliseconds.
 fn log(line: &str) {
+    write_row(serde_json::json!({"stage":"watchdog","detail":line}));
+}
+
+fn write_row(own: serde_json::Value) {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard=LOCK.lock().unwrap_or_else(|p|p.into_inner());
@@ -99,9 +103,27 @@ fn log(line: &str) {
         && std::fs::rename(&path,dir.join("window.old.log")).is_err() { return; }
     if let Ok(mut f)=std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let ms=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-        let _=writeln!(f,"{}", serde_json::json!({"schema":72, "component":"window","build":BUILD,
-            "seq":SEQ.fetch_add(1,Ordering::Relaxed), "utc_ms":ms,"pid":std::process::id(),"stage":"watchdog","detail":line}));
+        let mut row=serde_json::json!({"schema":72, "component":"window","build":BUILD,
+            "seq":SEQ.fetch_add(1,Ordering::Relaxed), "utc_ms":ms,"pid":std::process::id()});
+        if let (Some(row),Some(own))=(row.as_object_mut(),own.as_object()) { row.extend(own.clone()); }
+        let _=writeln!(f,"{row}");
     }
+}
+
+/// Build 85: a panic of the window's own program says the file and the line too. Only the file's name in the code, never a path.
+fn install_panic_log() {
+    let before=std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let (file,line)=info.location().map(|l|(l.file(),l.line())).unwrap_or(("unknown",0));
+        write_row(serde_json::json!({"stage":"panic","data":{"src_file":source_name(file),"src_line":line,"thread":"window"}}));
+        before(info);
+    }));
+}
+
+/// `main` of `src/main.rs`.
+fn source_name(file: &str) -> String {
+    let name=file.rsplit(['/','\\']).next().unwrap_or("");
+    name.strip_suffix(".rs").unwrap_or(name).chars().take(32).map(|c| if c.is_ascii_alphanumeric() {c} else {'_'}).collect()
 }
 
 /// Something answers on the port at all (a hung engine, or another program).
@@ -348,6 +370,7 @@ fn watch_transparency(app: AppHandle) {
 }
 
 fn main() {
+    install_panic_log();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let opts = parse_args(&args);
     tauri::Builder::default()
@@ -407,6 +430,12 @@ mod tests {
 
     fn a(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_panic_names_the_file_of_the_code_only() {
+        assert_eq!(source_name("C:\\Users\\somebody\\src\\main.rs"), "main");
+        assert_eq!(source_name("src/window shell.rs"), "window_shell");
     }
 
     #[test]
