@@ -581,6 +581,9 @@ final class TransferCenter: ObservableObject {
             companionProgress?.submit(name: items[min(position, items.count - 1)].name, index: position + 1, count: items.count, bytes: meter.bytes, total: total, speed: nil, state: terminal, force: true)
             NXDiagnostics.shared.event(terminal == "done" ? "done" : (terminal == "cancelled" ? "cancelled" : "failed"),
                                        id: operation, bytes: report.bytes, total: total ?? -1, item: report.done, elapsed: report.elapsed)
+            if terminal == "done" {
+                NXStep.ended(move ? .move : .copy, at: .of(origin, destination), count: report.done, began: startedAt, id: operation)
+            }
             // Build 75 (NX075-09): the benchmark's record of this transfer.
             let marks = meter.byteTimes
             let parts = NXTransferTiming.split(start: startedAt, first: marks.first, last: marks.last,

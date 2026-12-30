@@ -26,7 +26,10 @@ final class NXMetricCollector: NSObject, MXMetricManagerSubscriber, @unchecked S
     private let lock = NSLock()
     private var started = false
 
-    init(directory: URL? = nil) {
+    private let log: NXDiagnostics
+
+    init(directory: URL? = nil, log: NXDiagnostics = .shared) {
+        self.log = log
         self.directory = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Diagnostics", isDirectory: true)
             .appendingPathComponent("MetricKit", isDirectory: true)
@@ -40,11 +43,13 @@ final class NXMetricCollector: NSObject, MXMetricManagerSubscriber, @unchecked S
         }
         guard first else { return }
         MXMetricManager.shared.add(self)
+        // Build 85: what earlier versions saved gets its lines once, too.
+        DispatchQueue.global(qos: .utility).async { self.tellNew() }
     }
 
     func didReceive(_ payloads: [MXDiagnosticPayload]) {
         save(payloads.map { $0.jsonRepresentation() })
-        NXDiagnostics.shared.event("crash_reports_received", item: payloads.count)
+        log.event("crash_reports_received", item: payloads.count)
     }
 
     func save(_ items: [Data]) {
@@ -62,7 +67,23 @@ final class NXMetricCollector: NSObject, MXMetricManagerSubscriber, @unchecked S
                 for old in all.prefix(all.count - Self.keep) { try? fm.removeItem(at: old) }
             }
         }
+        tellNew()
     }
+
+    /// Build 85: one line for each crash in the saved reports that has none yet (`NXCrashNotes`).
+    func tellNew() {
+        let rows: [[String: Any]] = lock.withLock {
+            let told = Set((try? JSONDecoder().decode([String].self, from: Data(contentsOf: toldURL))) ?? [])
+            let all = savedLocked()
+            let new = all.filter { !told.contains($0.lastPathComponent) }
+            guard !new.isEmpty else { return [] }
+            // Before the lines are written: rather one that is missing than the same ones at each start.
+            guard let list = try? JSONEncoder().encode(all.map(\.lastPathComponent)), (try? list.write(to: toldURL, options: .atomic)) != nil else { return [] }
+            return new.flatMap { (try? Data(contentsOf: $0)).map(NXCrashNotes.rows) ?? [] }
+        }
+        for row in rows { log.problem("crash", fields: row, id: "") }
+    }
+    private var toldURL: URL { directory.appendingPathComponent("told.json") }
 
     /// Saved reports, oldest first.
     func saved() -> [URL] { lock.withLock { savedLocked() } }

@@ -1288,6 +1288,7 @@ struct TextEditorSheet: View {
         let remoteSave = request.remoteSave
         NXDiagnostics.asOne { Task {
             defer { saving = false }
+            let began = ProcessInfo.processInfo.systemUptime
             do {
                 let saved = try await Task.detached {
                     try withExtendedLifetime(keep) { try PlainTextFile.save(edited, to: url, document: current) }
@@ -1298,6 +1299,7 @@ struct TextEditorSheet: View {
                 }
                 text = saved.text
                 isDirty = false
+                NXStep.ended(.save, at: request.place, began: began)
                 request.onSaved()
                 dismiss()
             } catch let changed as RemoteFileChanged {

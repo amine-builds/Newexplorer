@@ -83,6 +83,11 @@ extension FileAction {
         case .delete: return .delete
         }
     }
+    /// How many items it is about.
+    var count: Int {
+        if case let .delete(entries) = self { return entries.count }
+        return 1
+    }
 }
 
 extension NXDiagnostics {

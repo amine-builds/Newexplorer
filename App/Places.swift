@@ -120,8 +120,9 @@ final class Places: ObservableObject {
         var rows: [Entry] = []
         if let grant = root(place) {
             let top = grant.url
+            let parts = NXParts.current
             let children = try await Task.detached {
-                try withExtendedLifetime(grant) { try Files.read(top) { try Directory.localEntries($0) } }
+                try withExtendedLifetime(grant) { try Files.read(top) { try Directory.localEntries($0, parts: parts) } }
             }.value
             rows += children.map { child in
                 let url = top.appendingPathComponent(child.name)

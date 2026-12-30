@@ -154,6 +154,11 @@ fn send(row: Vec<u8>, problem: bool) {
     if writer().try_send(Line::Row { row, problem }).is_err() { LOST.fetch_add(1,Ordering::Relaxed); }
 }
 
+/// Build 85: what was changed in the PC's window, one line in the order of the other steps: what and how many, never a name.
+pub fn window_step(doing: &'static str, count: usize) {
+    event("step", "", json!({ "kind": "window", "doing": doing, "place": "pc", "count": count }));
+}
+
 /// Build 85: something that failed, with the file and the line in this program's code. It also goes into the file of
 /// the problems, except when the item just isn't there: the iPhone asks that before each copy.
 pub fn failed_at(stage: &'static str, id: &str, at: crate::fs_ops::Place, mut fields: Value) {

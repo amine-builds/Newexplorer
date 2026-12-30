@@ -88,7 +88,7 @@ final class Build80CorrectionTests: XCTestCase {
         let defaults = UserDefaults(suiteName: "B80-r1-06-" + UUID().uuidString)!
         let sender = NXReportSender(defaults: defaults)
         var sends = 0
-        sender.makeBody = { Data("{}".utf8) }
+        sender.makeBody = { _ in Data("{}".utf8) }
         sender.configure { _ in NXReportTarget(supportsReport: true, fromPane: false, send: { _ in sends += 1; return .sent }) }
         sender.send(from: .settings)
         sender.send(from: .settings)
@@ -102,7 +102,7 @@ final class Build80CorrectionTests: XCTestCase {
     func testR106AnOpenPaneWithoutAnAnswerLeadsToOneMoreTry() async {
         let defaults = UserDefaults(suiteName: "B80-r1-06b-" + UUID().uuidString)!
         let sender = NXReportSender(defaults: defaults)
-        sender.makeBody = { Data("{}".utf8) }
+        sender.makeBody = { _ in Data("{}".utf8) }
         var asked: [Bool] = []
         var paneSends = 0, freshSends = 0
         sender.configure { fresh in

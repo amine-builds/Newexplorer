@@ -8,6 +8,43 @@ import SwiftUI
 /// and the iPhone's own event records. Nothing is sent without a tap: either "Send report to PC" now, or "Send when the
 /// PC connects", which only keeps a dated mark.
 
+// MARK: - What it is about
+
+/// Build 85: the one question before a report is sent, because what is only slow, stuck or looks wrong gives no message.
+enum NXReportAbout: String, CaseIterable, Identifiable {
+    case error, slow, stuck, looksWrong = "looks_wrong", nothing = "just_send"
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .error: return "Error"
+        case .slow: return "Slow"
+        case .stuck: return "Stuck"
+        case .looksWrong: return "Looks wrong"
+        case .nothing: return "Just send"
+        }
+    }
+}
+
+/// What one pane shows, for "Looks wrong": the kind of place, the way to it and its sign. Never which folder or which PC.
+struct NXPaneFacts {
+    let place: NXPlace
+    let icon: String
+    /// Only to see whether both panes show the same PC. It isn't sent.
+    let pc: String?
+
+    init(place: NXPlace, icon: String, pc: String? = nil) {
+        self.place = place
+        self.icon = icon
+        self.pc = pc
+    }
+
+    init(_ location: Location, usbConnected: Bool) {
+        var pc: String?
+        if case let .webdav(session, _) = location, session.capabilities.isCompanion { pc = session.capabilities.peerID }
+        self.init(place: .of(location), icon: ConnectionIndicator.route(for: location, usbConnected: usbConnected).map(NXConnectionFacts.name) ?? "none", pc: pc)
+    }
+}
+
 // MARK: - The body
 
 extension NXDiagnosticsReport {
@@ -17,8 +54,9 @@ extension NXDiagnosticsReport {
     /// The summary on the first line of a report body, field by field from `NXDeviceFacts`, `NXConnectionFacts` and the
     /// Advanced switch. The PC rebuilds it with the same list and drops anything else.
     static func reportSummary(device: NXDeviceFacts, connections: NXConnectionFacts, advanced: Bool, savedSettings: Int,
-                              crashReports: Int, now: Date = Date(), offsetSeconds: Int = TimeZone.current.secondsFromGMT()) -> [String: Any] {
-        [
+                              crashReports: Int, about: NXReportAbout? = nil, panes: [NXPaneFacts] = [], runningCopies: Int = 0,
+                              now: Date = Date(), offsetSeconds: Int = TimeZone.current.secondsFromGMT()) -> [String: Any] {
+        var summary: [String: Any] = [
             "kind": "nx_report_summary", "schema": 80, "created_utc_ms": Int64(now.timeIntervalSince1970 * 1000),
             "app_version": device.appVersion, "app_build": device.appBuild, "system": device.system, "model": device.model,
             "battery_percent": device.batteryPercent, "battery_state": device.batteryState, "thermal_state": device.thermalState,
@@ -31,6 +69,17 @@ extension NXDiagnosticsReport {
             "advanced": advanced, "saved_settings": savedSettings, "crash_reports": crashReports,
             "utc_offset_min": offsetSeconds / 60,
         ]
+        if let about, about != .nothing { summary["sent_for"] = about.rawValue }
+        if about == .looksWrong {
+            for (letter, pane) in zip(["a", "b"], panes) {
+                summary["pane_\(letter)_place"] = pane.place.kind.rawValue
+                if let way = pane.place.way { summary["pane_\(letter)_way"] = way.rawValue }
+                summary["pane_\(letter)_icon"] = NXProblem.word(pane.icon)
+            }
+            if panes.count > 1, let pc = panes[0].pc { summary["same_pc"] = pc == panes[1].pc }
+            summary["running_copies"] = runningCopies
+        }
+        return summary
     }
 
     /// One JSON object on each line: the summary first, then the newest records that fit in `limit` bytes, oldest of those
@@ -71,15 +120,16 @@ extension NXDiagnosticsReport {
 final class NXReportSource: @unchecked Sendable {
     static let shared = NXReportSource()
     private let lock = NSLock()
-    private var maker: (@MainActor () async -> Data)?
+    private var maker: (@MainActor (NXReportAbout?) async -> Data)?
 
-    func set(_ make: @escaping @MainActor () async -> Data) {
+    func set(_ make: @escaping @MainActor (NXReportAbout?) async -> Data) {
         lock.withLock { maker = make }
     }
 
-    func body() async -> Data? {
+    /// `about`: nil when the PC asks for it.
+    func body(about: NXReportAbout? = nil) async -> Data? {
         guard let make = lock.withLock({ maker }) else { return nil }
-        return await make()
+        return await make(about)
     }
 }
 
@@ -124,12 +174,21 @@ enum NXSendReport {
     /// A mark older than this is removed without sending.
     static let markLife: TimeInterval = 7 * 24 * 3600
 
-    static func setMark(_ defaults: UserDefaults = .standard, now: Date = Date()) {
+    private static let markAboutKey = "reportWhenConnected.about"
+
+    static func setMark(_ defaults: UserDefaults = .standard, about: NXReportAbout = .nothing, now: Date = Date()) {
         defaults.set(now.timeIntervalSince1970, forKey: markKey)
+        defaults.set(about.rawValue, forKey: markAboutKey)
+    }
+
+    /// Build 85: what the waiting report is about.
+    static func markAbout(_ defaults: UserDefaults = .standard) -> NXReportAbout {
+        defaults.string(forKey: markAboutKey).flatMap(NXReportAbout.init) ?? .nothing
     }
 
     static func clearMark(_ defaults: UserDefaults = .standard) {
         defaults.removeObject(forKey: markKey)
+        defaults.removeObject(forKey: markAboutKey)
     }
 
     /// Whether a mark waits. One older than 7 days is removed here.
@@ -187,13 +246,16 @@ final class NXReportSender: ObservableObject {
     /// No PC in reach: offer "Send when the PC connects" or "Share…".
     @Published var offerLater = false
     @Published private(set) var place: Place = .pane("A")
+    /// Build 85: "What is it about?" is asked at the button that was tapped.
+    @Published var asking = false
+    private var about = NXReportAbout.nothing
     /// One line of status while a mark waits.
     @Published private(set) var waiting = false
 
     /// `true`: a new session only, the cable first, then the Wi-Fi link (R1-06).
     private var findPC: (@MainActor (Bool) async -> NXReportTarget?)?
     /// How the report's body is made; the app's by default, replaced in tests.
-    var makeBody: @MainActor () async -> Data? = { await NXReportSource.shared.body() }
+    var makeBody: @MainActor (NXReportAbout) async -> Data? = { await NXReportSource.shared.body(about: $0) }
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) {
@@ -209,18 +271,26 @@ final class NXReportSender: ObservableObject {
         waiting ? "The report will be sent when the PC connects." : nil
     }
 
-    /// "Send report to PC".
-    func send(from place: Place) {
+    /// "Send report to PC": first the question what it is about.
+    func ask(from place: Place) {
+        guard !sending else { return }
+        self.place = place
+        asking = true
+    }
+
+    /// An answer to that question.
+    func send(from place: Place, about: NXReportAbout = .nothing) {
         guard !sending else { return }
         // Build 80 (R1-06): set before the task starts, so a second tap right after can't start another.
         sending = true
         self.place = place
+        self.about = about
         Task { await run(marked: false) }
     }
 
     /// "Send when the PC connects": only a dated mark.
     func sendLater() {
-        NXSendReport.setMark(defaults)
+        NXSendReport.setMark(defaults, about: about)
         waiting = true
         notice = "The report will be sent once when the PC connects."
     }
@@ -231,6 +301,7 @@ final class NXReportSender: ObservableObject {
         guard NXSendReport.markWaits(defaults) else { waiting = false; return }
         sending = true
         place = .pane("A")
+        about = NXSendReport.markAbout(defaults)
         Task { await run(marked: true) }
     }
 
@@ -247,7 +318,7 @@ final class NXReportSender: ObservableObject {
             if !marked { notice = NXSendReport.Outcome.olderCompanion.text }
             return
         }
-        guard let body = await makeBody() else { return }
+        guard let body = await makeBody(about) else { return }
         let outcome: NXSendReport.Outcome
         do {
             outcome = try await found.send(body)
@@ -283,7 +354,7 @@ struct SendReportButton: View {
 
     var body: some View {
         Button {
-            sender.send(from: place)
+            sender.ask(from: place)
         } label: {
             HStack {
                 Label("Send report to PC", systemImage: "paperplane")
@@ -317,7 +388,7 @@ struct SendReportNotice: ViewModifier {
     }
 }
 
-/// The choice when no PC is in reach. Build 81: at the button or the menu that was tapped, because since iOS 26 a
+/// Build 85: "What is it about?", then the choice when no PC is in reach. Build 81: at the button or the menu that was tapped, because since iOS 26 a
 /// question points to the view it belongs to.
 struct SendReportQuestion: ViewModifier {
     @ObservedObject var sender: NXReportSender
@@ -328,6 +399,16 @@ struct SendReportQuestion: ViewModifier {
     func body(content: Content) -> some View {
         content
             .accentOnEveryPage()
+            .confirmationDialog("What is the report about?", isPresented: Binding(get: { sender.asking && sender.place == place },
+                                                                                 set: { if !$0 { sender.asking = false } }),
+                                titleVisibility: .visible) {
+                ForEach(NXReportAbout.allCases) { about in
+                    Button(about.title) { sender.asking = false; sender.send(from: place, about: about) }
+                }
+                Button("Cancel", role: .cancel) { sender.asking = false }
+            } message: {
+                Text("Errors, slow steps and crashes are in the report either way. No names and no addresses.")
+            }
             .confirmationDialog("No PC in reach", isPresented: Binding(get: { sender.offerLater && sender.place == place },
                                                                      set: { if !$0 { sender.offerLater = false } }),
                                 titleVisibility: .visible) {

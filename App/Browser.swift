@@ -227,8 +227,10 @@ final class Pane: ObservableObject {
             try? await Task.sleep(nanoseconds: 350_000_000)
             guard !Task.isCancelled else { return }
             do {
+                let began = ProcessInfo.processInfo.systemUptime
                 let results = try await DeepSearch.run(text, in: place, hidden: hidden, contentSearch: wantsGrep)
                 guard !Task.isCancelled, generation == ticket, query == text else { return }
+                NXStep.ended(.search, at: .of(place), kind: wantsGrep ? "contents" : "names", count: results.count, began: began)
                 setSearchResults(results)
             } catch {
                 guard !Task.isCancelled else { return }
@@ -368,6 +370,7 @@ final class Pane: ObservableObject {
         sortStore.resetFolder(location)
     }
     func setSelecting(_ on: Bool) {
+        if on != selecting { NXStep.did(.select, at: .of(location), kind: on ? "begun" : "ended", count: on ? nil : marked.count) }
         selecting = on
         if !on { marked.removeAll() }
     }
@@ -916,7 +919,7 @@ final class Pane: ObservableObject {
         }
     }
     private var retryableListing = false
-    func refresh(restoreScrollTo: ScrollRestore? = nil) async {
+    func refresh(restoreScrollTo: ScrollRestore? = nil, doing: NXDoing = .openFolder) async {
         retryableListing = false
         let ticket = UUID(), op = NXDiagnostics.newID(), began = ProcessInfo.processInfo.systemUptime
         generation = ticket
@@ -928,12 +931,14 @@ final class Pane: ObservableObject {
         message = nil
         defer { if generation == ticket { busy = false } }
         do {
-            let result = try await NXDiagnostics.$operation.withValue(op) { try await fetch() }
+            let parts = NXParts()
+            let result = try await NXDiagnostics.$operation.withValue(op) { try await NXParts.$current.withValue(parts) { try await fetch() } }
             if case .photos = location {
                 NXDiagnostics.shared.event("photos_pane_refreshed", item: result.count, code: generation == ticket ? 1 : 0)
             }
             if generation == ticket {
-                rows = result
+                parts.measure(.sort) { rows = result }
+                NXStep.ended(doing, at: .of(location), count: result.count, began: began, parts: parts, id: op)
                 if let restoreScrollTo, listed.contains(where: { $0.id == restoreScrollTo.rowID }) {
                     pendingScrollTarget = restoreScrollTo
                 }
@@ -945,13 +950,13 @@ final class Pane: ObservableObject {
                 if case let .archive(ref, _) = location { askForPassword(of: ref, message: message ?? "") }
             }
         } catch {
-            if generation == ticket { retryableListing = Self.retryListing(error); message = "Couldn’t open \(location.title). \(NXProblem.text(error, doing: .openFolder, at: .of(location), began: began, id: op))" }
+            if generation == ticket { retryableListing = Self.retryListing(error); message = "Couldn’t open \(location.title). \(NXProblem.text(error, doing: doing, at: .of(location), began: began, id: op))" }
         }
     }
     /// The Refresh button. A refreshed folder has a new list, so this goes back to the file that was at the top.
     func refreshInPlace() async {
         let top = visibleTopRowID().flatMap { $0 == listed.first?.id ? nil : $0 }
-        await refresh(restoreScrollTo: top.map { ScrollRestore(rowID: $0, highlight: false) })
+        await refresh(restoreScrollTo: top.map { ScrollRestore(rowID: $0, highlight: false) }, doing: .refresh)
     }
 }
 
@@ -961,7 +966,7 @@ struct NewexplorerApp: App {
         #if DEBUG
         DebugScreens.prepare()
         #endif
-        NXDiagnostics.shared.event("launch")
+        NXStep.launched()
         NXMetricCollector.shared.start()
         // Build 81: "Delete" and the other red words on iOS's questions can be read.
         QuestionRed.start()
@@ -1087,7 +1092,9 @@ struct ExplorerView: View {
 
     /// Build 80 (NX080-05): the body that Send report sends and `GET /_nx_usb/diagnostics` gives: the summary, then the
     /// newest records that fit in 900,000 bytes. Crash reports only as a count.
-    private func makeReportBody() async -> Data {
+    private func makeReportBody(about: NXReportAbout?) async -> Data {
+        // What the panes show now, not what they show when the rest is collected.
+        let shown = visiblePanes().prefix(2).map { NXPaneFacts($0.location, usbConnected: usbBridge.usbOutboundReady) }
         let panes: [Pane] = [first, second] + tabs.entries.map(\.pane)
         let versions: [String?] = panes.compactMap { pane in
             if case let .webdav(session, _) = pane.location, session.capabilities.isCompanion { return session.capabilities.companionName }
@@ -1100,7 +1107,8 @@ struct ExplorerView: View {
         let crashes = NXMetricCollector.shared.saved().count
         let records = (try? await NXDiagnostics.shared.records()) ?? Data()
         let summary = NXDiagnosticsReport.reportSummary(device: device, connections: connections, advanced: false,
-                                                        savedSettings: 0, crashReports: crashes)
+                                                        savedSettings: 0, crashReports: crashes, about: about, panes: shown,
+                                                        runningCopies: (transfers.running ? 1 : 0) + (usbBridge.pcTransfer == nil ? 0 : 1))
         return NXDiagnosticsReport.body(summary: summary, records: records)
     }
 
@@ -1189,6 +1197,12 @@ struct ExplorerView: View {
             guard !Task.isCancelled else { return }
             routeRevision &+= 1
         }
+    }
+
+    /// Build 85: for the steps in the report.
+    private var openPages: [String: Bool] {
+        ["settings": showingSettings, "pc_connection": showingUSB, "sftp_transfer": showingSFTP, "compare": compareRequest != nil,
+         "batch_rename": batchRenameRequest != nil, "text_editor": editingFile != nil]
     }
 
     private func connectionRoutes() -> [ConnectionRoute] {
@@ -1434,8 +1448,9 @@ struct ExplorerView: View {
             usbBridge.startTrustedLinkIfPossible()
         }
         // Build 80 (NX080-05): Send report's hooks, in one modifier so that the compiler can still check this body.
-        .modifier(SendReportHooks(bridge: usbBridge, scenePhase: scenePhase, makeBody: { await makeReportBody() },
+        .modifier(SendReportHooks(bridge: usbBridge, scenePhase: scenePhase, makeBody: { await makeReportBody(about: $0) },
                                   findPC: { await findReportCompanion(fresh: $0) }))
+        .modifier(StepHooks(scenePhase: scenePhase, tab: activeTab, pages: openPages))
         // Build 83 (review repair 2): move open PC folders onto the cable as soon as it is ready, and back when out.
         .modifier(RouteSyncHooks(bridge: usbBridge, transfersMoving: transfers.moving, panesStarted: panesStarted,
                                  sessionIDs: openCompanionSessions().map(ObjectIdentifier.init),
@@ -1666,6 +1681,7 @@ struct ExplorerView: View {
                                     return
                                 }
                                 shelf = selection
+                                NXStep.did(move ? .cut : .copy, at: .of(selection.from), count: selection.items.count)
                                 transferStatus = nil
                             }
                         },
@@ -1692,7 +1708,9 @@ struct ExplorerView: View {
         inLine {
             transferStatus = nil
             do {
+                let began = ProcessInfo.processInfo.systemUptime
                 let count = try await BatchRenameExecutor.execute(changes, at: location)
+                NXStep.ended(.batchRename, at: .of(location), count: count, began: began)
                 pane?.setSelecting(false)
                 await reloadPanes(showing: [location])
                 transferStatus = "Renamed \(count) \(count == 1 ? "item" : "items")."
@@ -1811,6 +1829,7 @@ struct ExplorerView: View {
         guard !selection.move || selection.canCut else { notice = NXProblem.hint("Some selected items can only be copied.", doing: .cut, at: .of(selection.from)); return }
         shelf = nil
         let destination = pane.location
+        NXStep.did(.paste, at: .of(selection.from, destination), count: selection.items.count)
         transferStatus = nil
         transfers.start(selection.items, from: selection.from, homes: selection.homes, to: destination, move: selection.move) { report in
             if shelf == nil {
@@ -1927,6 +1946,7 @@ struct ExplorerView: View {
                     shelf = shelf?.removing(deleted, at: location)
                 }
                 done = true
+                NXStep.ended(action.doing, at: .of(location), count: action.count, began: began)
             } catch { notice = NXProblem.text(error, doing: action.doing, at: .of(location), began: began) }
             await reloadPanes(showing: [location])
             await finished?(done)
@@ -2344,7 +2364,7 @@ private struct RouteSyncHooks: ViewModifier {
 private struct SendReportHooks: ViewModifier {
     @ObservedObject var bridge: USBBridgeService
     let scenePhase: ScenePhase
-    let makeBody: @MainActor () async -> Data
+    let makeBody: @MainActor (NXReportAbout?) async -> Data
     let findPC: @MainActor (Bool) async -> NXReportTarget?
 
     func body(content: Content) -> some View {
@@ -2359,6 +2379,36 @@ private struct SendReportHooks: ViewModifier {
                 if phase == .active, bridge.usbLinkReady || bridge.wifiLinkReady { NXReportSender.shared.linkReady() }
             }
             .modifier(SendReportNotice(sender: NXReportSender.shared) { if case .pane = $0 { return true }; return false })
+    }
+}
+
+/// Build 85: the steps of the whole screen for the report: in front or behind, the tab, and the pages that open over the panes. In a
+/// modifier of its own, like the hooks above.
+struct StepHooks: ViewModifier {
+    let scenePhase: ScenePhase
+    let tab: Int
+    /// The word of each page and whether it is open.
+    let pages: [String: Bool]
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: scenePhase, initial: true) { _, phase in
+                switch phase {
+                case .active:
+                    NXStep.front()
+                    NXStuckWatch.shared.start()
+                case .background:
+                    NXStuckWatch.shared.stop()
+                    NXStep.behind()
+                default:
+                    // When iOS takes the screen away for a moment, for example for the app switcher, nothing is stuck.
+                    NXStuckWatch.shared.stop()
+                }
+            }
+            .onChange(of: tab) { _, tab in NXStep.did(.tab, kind: "tab_\(tab + 1)") }
+            .onChange(of: pages) { old, new in
+                for (word, open) in new where open && old[word] != true { NXStep.did(.sheet, kind: word) }
+            }
     }
 }
 
@@ -2601,7 +2651,7 @@ struct PaneView: View {
                 if try await pane.connect(item) == false {
                     prefill = item
                     connecting = true
-                }
+                } else { NXStep.did(.connect, at: .of(pane.location)) }
             } catch {
                 pane.info = "Couldn’t connect to \(item.title). \(NXProblem.text(error, doing: .connect, at: NXPlace(.smb)))"
             }
@@ -2613,7 +2663,7 @@ struct PaneView: View {
                 if try await pane.connectSFTP(item) == false {
                     sftpPrefill = item
                     connectingSFTP = true
-                }
+                } else { NXStep.did(.connect, at: .of(pane.location)) }
             } catch {
                 pane.info = "Couldn’t connect to \(item.title). \(NXProblem.text(error, doing: .connect, at: NXPlace(.sftp)))"
             }
@@ -2625,7 +2675,7 @@ struct PaneView: View {
                 if try await pane.connectWebDAV(item) == false {
                     webdavPrefill = item
                     connectingWebDAV = true
-                }
+                } else { NXStep.did(.connect, at: .of(pane.location)) }
             } catch {
                 pane.info = "Couldn’t connect to \(item.title). \(NXProblem.text(error, doing: .connect, at: item.isCompanion ? .pc(.wifi) : NXPlace(.webdav)))"
             }
@@ -2833,7 +2883,7 @@ struct PaneView: View {
                     Toggle("Show hidden files", isOn: $pane.showHidden)
                     Toggle("Grid view", systemImage: "square.grid.3x3", isOn: Binding(
                         get: { layouts.isGrid(label) },
-                        set: { layouts.setGrid($0, for: label) }
+                        set: { layouts.setGrid($0, for: label); NXStep.did(.view, kind: $0 ? "grid" : "list") }
                     ))
                     .accessibilityIdentifier("grid-view-" + label)
                     if grid {
@@ -2914,7 +2964,7 @@ struct PaneView: View {
                     }
                     Divider()
                     // Build 80 (NX080-05): the report into the PC's report folder.
-                    Button("Send report to PC", systemImage: "paperplane") { NXReportSender.shared.send(from: .pane(label)) }
+                    Button("Send report to PC", systemImage: "paperplane") { NXReportSender.shared.ask(from: .pane(label)) }
                         .accessibilityIdentifier("pane-send-report-" + label)
                     Button("Share diagnostics report…", systemImage: "stethoscope") { shareDiagnostics() }
                         .accessibilityIdentifier("pane-export-diagnostics-" + label)

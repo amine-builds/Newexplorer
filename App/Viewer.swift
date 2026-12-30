@@ -75,7 +75,17 @@ final class ViewerModel: ObservableObject {
         let cancelHidden = CADReader.handles(entry.name) || SCADDocument.handles(entry.name) || isRemoteOrStaged || entry.inCloud
         return PageController(index: index, cancelWhenHidden: cancelHidden) { [weak self] in
             guard let self else { return .failure("") }
-            do { return try await self.content(for: entry) }
+            // Build 85: only the page on the screen counts as a file that was opened; the ones beside it load ahead.
+            let began = ProcessInfo.processInfo.systemUptime, parts = NXParts()
+            do {
+                let content = try await NXParts.$current.withValue(parts) { try await self.content(for: entry) }
+                if case var .picture(picture) = content {
+                    picture.place = .of(self.source)
+                    return .picture(picture)
+                }
+                if self.index == index { NXStep.ended(.openFile, at: .of(self.source), kind: content.word, began: began, parts: parts) }
+                return content
+            }
             catch is CancellationError { return .failure("") }
             catch { return .failure(NXProblem.text(error, doing: .viewer, at: .of(self.source))) }
         }
@@ -88,7 +98,7 @@ final class ViewerModel: ObservableObject {
         if isPhotos { return try await photoContent(entry) }
         if let streamed = try await streamedMedia(for: entry) { return streamed }
         if let picture = progressivePicture(for: entry) { return .picture(picture) }
-        let url = try await file(for: entry)
+        let url = try await NXParts.measure(.load) { try await file(for: entry) }
         // In a folder with neighbours, use the same swipe and zoom handling as Photos.
         // A one-item preview still gets Quick Look, as do unsupported or animated images.
         if items.count > 1, case .folder = source,
@@ -890,6 +900,23 @@ enum PageContent {
     case scad(SCADPagePayload)
     case model(Model3DContent, URL?)
     case failure(String)
+
+    /// Build 85: the kind of page, for the line about a file that was opened. It stands for the kind of file, never for its name.
+    var word: String {
+        switch self {
+        case .file: return "quick_look"
+        case .text: return "text"
+        case .markdown: return "markdown"
+        case .gcode: return "gcode"
+        case .image, .picture: return "picture"
+        case .video, .stream: return "video"
+        case .unplayable: return "not_playable"
+        case .drawing: return "drawing"
+        case .scad: return "openscad"
+        case .model: return "model"
+        case .failure: return "failure"
+        }
+    }
 }
 
 /// Build 75 review (FIX-12): why a streamed file stopped. Only a format the player can't decode is

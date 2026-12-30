@@ -424,9 +424,14 @@ enum Directory {
         var item = stat()
         return lstat(url.path, &item) == 0 && item.st_flags & UInt32(SF_DATALESS) != 0
     }
-    static func localEntries(_ url: URL, state: (URL) -> URLUbiquitousItemDownloadingStatus? = downloadState) throws -> [Entry] {
-        let rows: [Entry] = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: Array(listKeys)).compactMap { child in
-            let info = try? child.resourceValues(forKeys: listKeys)
+    /// `parts`: for the report, where the time of a slow folder went.
+    static func localEntries(_ url: URL, parts: NXParts? = NXParts.current,
+                             state: (URL) -> URLUbiquitousItemDownloadingStatus? = downloadState) throws -> [Entry] {
+        let children = try NXParts.measure(parts, .list) {
+            try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: Array(listKeys))
+        }
+        let rows: [Entry] = children.compactMap { child in
+            let info = NXParts.measure(parts, .facts) { try? child.resourceValues(forKeys: listKeys) }
             guard info?.isSymbolicLink != true else { return nil }
             let raw = child.lastPathComponent
             if let name = cloudStubName(raw) {
@@ -435,7 +440,7 @@ enum Directory {
             let isFolder = info?.isDirectory ?? child.hasDirectoryPath
             if !isFolder && info?.isRegularFile == false { return nil }
             return Entry(id: raw, name: raw, isFolder: isFolder, bytes: info?.fileSize.map { Int64($0) },
-                         date: info?.contentModificationDate, inCloud: isMarkedAsAway(child) && state(child) == .notDownloaded)
+                         date: info?.contentModificationDate, inCloud: isMarkedAsAway(child) && NXParts.measure(parts, .icloud) { state(child) } == .notDownloaded)
         }
         // A file that finished downloading can briefly sit next to its stub.
         var seen = Set<String>()
@@ -454,22 +459,23 @@ enum Directory {
         Task.detached(priority: .utility) { OperationRecovery.shared.sweepLocalOnce() }
         switch location {
         case let .folder(grant, url):
+            let parts = NXParts.current
             items = try await Task.detached {
                 try withExtendedLifetime(grant) {
                     OperationRecovery.shared.recoverLocalQuietly(in: url)
-                    return try Files.read(url) { try localEntries($0) }
+                    return try Files.read(url) { try localEntries($0, parts: parts) }
                 }
             }.value
-        case let .share(server, path): items = try await server.entries(path)
+        case let .share(server, path): items = try await NXParts.measure(.wait) { try await server.entries(path) }
         case let .sftp(session, path):
             _ = try? await OperationRecovery.shared.recover(in: .sftp(session, path),
                                                             directory: SFTPOperationDirectory(session: session, path: path))
-            items = try await session.entries(path)
+            items = try await NXParts.measure(.wait) { try await session.entries(path) }
         case let .webdav(session, path):
             // Build 75: a Companion or WebDAV folder settles its interrupted replaces when it opens, like SFTP.
             _ = try? await OperationRecovery.shared.recover(in: .webDAV(session, path),
                                                             directory: WebDAVOperationDirectory(session: session, path: path))
-            items = try await session.entries(path)
+            items = try await NXParts.measure(.wait) { try await session.entries(path) }
         case let .selectedFiles(grants):
             items = grants.map { grant in
                 let info = try? grant.url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .ubiquitousItemDownloadingStatusKey])
@@ -488,10 +494,13 @@ enum Directory {
         case let .archive(ref, inner):
             items = try await Task.detached { ArchiveTools.children(of: inner, in: try ref.items()) }.value
         }
-        return items.sorted {
-            if $0.isFolder != $1.isFolder { return $0.isFolder }
-            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        func sorted() -> [Entry] {
+            items.sorted {
+                if $0.isFolder != $1.isFolder { return $0.isFolder }
+                return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+            }
         }
+        return NXParts.measure(NXParts.current, .sort, sorted)
     }
 }
 

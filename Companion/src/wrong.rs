@@ -470,7 +470,7 @@ fn sent_words(word: &str) -> &'static str {
 fn icon_words(word: &str) -> String {
     match word {
         "usb" => "the cable's sign".into(),
-        "wifi" => "the Wi-Fi sign".into(),
+        "wifi" | "companion_wifi" => "the Wi-Fi sign".into(),
         "off" | "disconnected" => "the sign for no connection".into(),
         "none" | "" => "no sign".into(),
         w => format!("the sign {}", w.replace('_', " ")),
@@ -544,6 +544,25 @@ pub fn section(input: &Input, all: &[&Value]) -> String {
     }
     let older = older(all, off, &mine);
     if !older.is_empty() { out.push_str(&format!("\n**Older versions:** {older}\n")); }
+    out
+}
+
+const CHANGES: [&str; 8] = ["delete", "rename", "batch_rename", "move", "new_folder", "new_file", "save", "save_copy"];
+const CHANGES_SHOWN: usize = 20;
+
+/// What was deleted, renamed, moved or made, the newest first. It helps when something is missing later. Never a name.
+pub fn changes(input: &Input, all: &[&Value]) -> String {
+    let found: Vec<&Value> = all.iter().rev().copied().filter(|r| stage(r) == "step" && text(r, "doing").is_some_and(|d| CHANGES.contains(&d))).collect();
+    if found.is_empty() { return String::new(); }
+    let mut out = format!("\n## Deleted, renamed and moved\n\n{} recorded{}.\n\n| When | What | Where |\n| --- | --- | --- |\n", found.len(),
+        if found.len() > CHANGES_SHOWN { format!(", the newest {CHANGES_SHOWN} shown") } else { String::new() });
+    for r in found.iter().take(CHANGES_SHOWN) {
+        let count = num(r, "count").unwrap_or(1.0);
+        let place = [text(r, "place").map(place_words), text(r, "transport").filter(|w| *w != "local").map(way_words)].into_iter().flatten().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+        let place = if is_phone(r) { place } else { format!("{place}, in the PC's window") };
+        out.push_str(&format!("| {} | {}{} | {} |\n", date_time(utc(r), input.offset_min), doing_words(text(r, "doing").unwrap_or("")),
+            if count > 1.0 { format!(", {count} items") } else { String::new() }, place));
+    }
     out
 }
 
@@ -643,6 +662,27 @@ mod tests {
         assert!(md.contains("Renaming on the PC didn't work") && md.contains("`app.js` line 1460, shown by `app.js` line 1461"), "{md}");
         assert!(!md.contains("line 99"));
         assert!(!md.contains("reason isn't known"));
+    }
+
+    #[test]
+    fn deletes_and_renames_stand_in_the_report() {
+        let phone = [
+            phone_row("2.0.85", 1000, "step", ID, json!({ "doing": "delete", "place": "pc", "transport": "usb", "count": 3, "elapsed_ms": 210 })),
+            phone_row("2.0.85", 2000, "step", "", json!({ "doing": "open_folder", "place": "pc", "count": 40 })),
+            phone_row("2.0.85", 3000, "step", "", json!({ "doing": "rename", "place": "iphone", "count": 1 })),
+        ];
+        let window = [pc_row("2.0.85", 4000, "step", "", json!({ "kind": "window", "doing": "delete", "place": "pc", "count": 1 }))];
+        let body = std::iter::once(summary(json!({}))).chain(phone).map(|v| v.to_string()).collect::<Vec<_>>().join("\n");
+        let part = parse_phone_body(body.as_bytes()).unwrap();
+        let pc = PcFacts { version: "2.0.85".into(), ..PcFacts::default() };
+        let (md, _) = compose(&Input { now_ms: BASE + 100_000, offset_min: 60, asker: Asker::Iphone, pc: &pc, pc_rows: &window, phone: Some(&part), phone_missing: None, records_file: None });
+        let part = md.split("## Deleted, renamed and moved").nth(1).unwrap().split("\n## ").next().unwrap();
+        assert!(part.starts_with("\n\n3 recorded.\n"), "{part}");
+        let rows: Vec<&str> = part.lines().filter(|l| l.starts_with("| 20")).collect();
+        assert_eq!(rows.len(), 3, "{part}");
+        assert!(rows[0].ends_with("| Deleting | on the PC, in the PC's window |"), "{part}");
+        assert!(rows[1].ends_with("| Renaming | on the iPhone |"), "{part}");
+        assert!(rows[2].ends_with("| Deleting, 3 items | on the PC over the cable |"), "{part}");
     }
 
     #[test]

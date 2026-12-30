@@ -98,6 +98,52 @@ final class Build80AppTests: XCTestCase {
         XCTAssertEqual(oldest["seq"] as? Int, 8_000 - kept, "the oldest are left out, the rest stay in order")
     }
 
+    /// Build 85, error on purpose 20: two folders of one PC on two ways, which only a person sees.
+    func testTheReportSaysWhatItIsAboutAndWhatThePanesShow() {
+        let none = NXConnectionFacts(routes: [], usbCable: false, wifiLink: false, pcBrowsing: false, companionVersions: [])
+        let panes = [NXPaneFacts(place: .pc(.usb), icon: "usb", pc: "AA:11"), NXPaneFacts(place: .pc(.wifi), icon: "companion_wifi", pc: "AA:11")]
+        func summary(_ about: NXReportAbout?) -> [String: Any] {
+            NXDiagnosticsReport.reportSummary(device: device(), connections: none, advanced: false, savedSettings: 0, crashReports: 0,
+                                              about: about, panes: panes, runningCopies: 1)
+        }
+        let wrong = summary(.looksWrong)
+        XCTAssertEqual(wrong["sent_for"] as? String, "looks_wrong")
+        XCTAssertEqual(wrong["pane_a_place"] as? String, "pc")
+        XCTAssertEqual(wrong["pane_a_way"] as? String, "usb")
+        XCTAssertEqual(wrong["pane_b_way"] as? String, "wifi")
+        XCTAssertEqual(wrong["pane_b_icon"] as? String, "companion_wifi")
+        XCTAssertEqual(wrong["same_pc"] as? Bool, true)
+        XCTAssertEqual(wrong["running_copies"] as? Int, 1)
+        XCTAssertFalse("\(wrong)".contains("AA:11"), "which PC it is stays here")
+        XCTAssertEqual(summary(.slow)["sent_for"] as? String, "slow")
+        XCTAssertNil(summary(.slow)["pane_a_place"])
+        XCTAssertNil(summary(.nothing)["sent_for"])
+        XCTAssertNil(summary(nil)["sent_for"])
+    }
+
+    @MainActor
+    func testSendReportAsksFirstAndAWaitingReportRemembersTheAnswer() async {
+        let defaults = UserDefaults(suiteName: "B85-about-" + UUID().uuidString)!
+        let sender = NXReportSender(defaults: defaults)
+        var asked: [NXReportAbout] = []
+        sender.makeBody = { asked.append($0); return Data("{}".utf8) }
+        sender.ask(from: .settings)
+        XCTAssertTrue(sender.asking)
+        XCTAssertFalse(sender.sending, "nothing goes before the answer")
+        sender.asking = false
+        sender.send(from: .settings, about: .slow)
+        for _ in 0..<50 where sender.sending { try? await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertTrue(sender.offerLater, "no PC in reach")
+        sender.sendLater()
+        XCTAssertEqual(NXSendReport.markAbout(defaults), .slow)
+        sender.configure { _ in NXReportTarget(supportsReport: true, fromPane: false, send: { _ in .sent }) }
+        sender.linkReady()
+        for _ in 0..<50 where sender.sending { try? await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertEqual(asked, [.slow])
+        XCTAssertFalse(NXSendReport.markWaits(defaults))
+        XCTAssertEqual(NXSendReport.markAbout(defaults), .nothing)
+    }
+
     func testTheMarkLivesSevenDaysAndIsRemovedAfterSuccess() {
         let defaults = UserDefaults(suiteName: "B80-mark-" + UUID().uuidString)!
         let start = Date(timeIntervalSince1970: 1_766_400_000)

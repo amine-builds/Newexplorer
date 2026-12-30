@@ -1592,11 +1592,11 @@ fn route_with(head: &HttpRequestHead, body: &[u8], jobs: &SharedJobs, bin: &dyn 
         }
         ("POST", "mkdir") => {
             let v = b();
-            ok(mkdir(&bpath(&v, "path"), v.get("name").and_then(|s| s.as_str()).unwrap_or("")))
+            ok(mkdir(&bpath(&v, "path"), v.get("name").and_then(|s| s.as_str()).unwrap_or("")).inspect(|_| crate::nxlog::window_step("new_folder", 1)))
         }
         ("POST", "rename") => {
             let v = b();
-            ok(rename(&bpath(&v, "path"), v.get("name").and_then(|s| s.as_str()).unwrap_or("")))
+            ok(rename(&bpath(&v, "path"), v.get("name").and_then(|s| s.as_str()).unwrap_or("")).inspect(|_| crate::nxlog::window_step("rename", 1)))
         }
         ("POST", "delete") => {
             let v = b();
@@ -1604,7 +1604,8 @@ fn route_with(head: &HttpRequestHead, body: &[u8], jobs: &SharedJobs, bin: &dyn 
             if paths.is_empty() {
                 return Reply::err(400, "Nothing was selected.");
             }
-            ok(delete(&paths, v.get("permanent").and_then(|x| x.as_bool()).unwrap_or(false), v.get("twins"), bin))
+            ok(delete(&paths, v.get("permanent").and_then(|x| x.as_bool()).unwrap_or(false), v.get("twins"), bin)
+                .inspect(|_| crate::nxlog::window_step("delete", paths.len())))
         }
         // Build 67: Settings > About shows where companion.log is and opens its folder.
         ("GET", "log-path") => Reply::json(json!({ "path": crate::nxlog::path().display().to_string() })),

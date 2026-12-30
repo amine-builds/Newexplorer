@@ -3,7 +3,12 @@ import Foundation
 /// A bounded, local record of transitions. Only constant labels and numeric values are accepted.
 /// User text, free-form errors, server addresses and filenames never enter the recorder.
 final class NXDiagnostics: @unchecked Sendable {
-    static let shared = NXDiagnostics()
+    /// Build 85: the tests have a folder of their own, because the errors they make on purpose don't belong in a report.
+    static let shared = NXDiagnostics(directory: isInTests
+        ? FileManager.default.temporaryDirectory.appendingPathComponent("Diagnostics-of-tests", isDirectory: true) : nil)
+    private static var isInTests: Bool {
+        NSClassFromString("XCTestCase") != nil || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    }
     @TaskLocal static var operation = ""
     /// Build 75 (B74-7): `Task.detached` drops task-local values, so events from file work done off the
     /// caller's task lost their operation ID. This starts the detached task with the caller's ID.
@@ -223,6 +228,14 @@ final class NXDiagnostics: @unchecked Sendable {
     /// Build 85: something that a person did, in its order between the other lines.
     func step(fields: [String: Any], id: String = NXDiagnostics.operation) {
         write("step", id: id, fields: fields.filter { !($0.value is String) || ($0.value as? String).map(Self.isWord) == true })
+    }
+
+    /// Build 85: the start of the app, and how the last run ended when that is known.
+    func launch(lastRun: NXDoing?) {
+        var fields: [String: Any] = ["bytes": -1, "total": -1, "item": 0, "code": 0, "elapsed_ms": 0]
+        if let lastRun { fields["state"] = lastRun.rawValue }
+        // A run that ended in front stands with the problems too.
+        write("launch", id: "", fields: fields, keep: lastRun == .front)
     }
 
     static func isWord(_ text: String) -> Bool {

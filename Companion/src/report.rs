@@ -1144,6 +1144,7 @@ pub fn compose(input: &Input) -> (String, String) {
     // 1b. Build 83 (section 5): then one copy + Evidence line.
     head.push_str("\n## The last copy\n");
     head.push_str(&compose_first_page(input, &all));
+    head.push_str(&crate::wrong::changes(input, &all));
 
     // 2. The table.
     let s = input.phone.map(|p| &p.summary);
@@ -1187,7 +1188,7 @@ pub fn compose(input: &Input) -> (String, String) {
         ("First record", if phone_present { ff } else { dash() }, pf),
         ("Last record", if phone_present { fl } else { dash() }, pl),
         ("Records", if phone_present { format!("{phone_count}{}", pn("records_left_out").filter(|n| *n > 0).map(|n| format!(" ({n} older left out)")).unwrap_or_default()) } else { dash() }, pc_count.to_string()),
-        ("Crash reports", if phone_present { pn("crash_reports").map(|n| n.to_string()).unwrap_or_else(|| "not known".into()) } else { dash() }, "-".into()),
+        ("Crash reports", if phone_present { pn("crash_reports").map(|n| if n > 0 { format!("{n} kept, of all versions") } else { "0".into() }).unwrap_or_else(|| "not known".into()) } else { dash() }, "-".into()),
     ]);
     head.push_str("\n| | iPhone | PC |\n| --- | --- | --- |\n");
     for (name, phone, pc) in table {

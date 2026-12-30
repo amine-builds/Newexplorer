@@ -72,6 +72,7 @@ final class BackgroundOpCenter: ObservableObject {
                 let cancelled = Task.isCancelled && !reportsCommit
                 NXDiagnostics.shared.event(cancelled ? "background_cancelled" : "background_done", id: op)
                 guard !cancelled else { return }
+                NXStep.ended(doing, at: place, began: began, id: op)
                 onSuccess()
             } catch is CancellationError {
                 NXDiagnostics.shared.event("background_cancelled", id: op)

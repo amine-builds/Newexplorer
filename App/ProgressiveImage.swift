@@ -16,6 +16,8 @@ struct ProgressivePicture {
     /// Build 75 review (MED-10): the screen-size step reads the whole file (a share, an SFTP server, a plain
     /// WebDAV server), so a failed step isn't followed at once by the original, which would read it again.
     var previewReadsWholeFile = false
+    /// Build 85: where the picture is, for the line about opening it.
+    var place: NXPlace?
 }
 
 /// Decodes pictures at a bounded size, off the main thread, so the full-size bitmap is never made.
@@ -119,6 +121,14 @@ final class ProgressiveImageLoader {
         originalTask?.cancel()
     }
 
+    private var began: TimeInterval?
+    /// Build 85: the first picture worth looking at is what a person waits for.
+    private func shown() {
+        guard let began else { return }
+        self.began = nil
+        NXStep.ended(.openFile, at: picture.place, kind: "picture", began: began)
+    }
+
     var isLoadingPreview: Bool { previewTask != nil }
     var isLoadingOriginal: Bool { originalTask != nil }
 
@@ -132,6 +142,7 @@ final class ProgressiveImageLoader {
             onImage?(placeholder, .placeholder)
         }
         guard tier < .preview, previewTask == nil, originalTask == nil else { return }
+        began = ProcessInfo.processInfo.systemUptime
         let side = min(BoundedImage.previewPixels, max(256, previewPixels))
         let load = picture.preview
         previewTask = Task { [weak self] in
@@ -143,6 +154,7 @@ final class ProgressiveImageLoader {
                     self.previewImage = image
                     self.tier = .preview
                     self.onImage?(image, .preview)
+                    self.shown()
                 }
                 self.reportBusy()
             } catch {
@@ -154,7 +166,7 @@ final class ProgressiveImageLoader {
                 // still try again.
                 if self.picture.previewReadsWholeFile {
                     self.reportBusy()
-                    self.onFailure?(NXProblem.text(error, doing: .viewer), self.tier < .preview)
+                    self.onFailure?(NXProblem.text(error, doing: .viewer, at: self.picture.place), self.tier < .preview)
                     return
                 }
                 self.startOriginal()
@@ -194,13 +206,14 @@ final class ProgressiveImageLoader {
                 self.previewTask = nil
                 self.tier = .original
                 self.onImage?(image, .original)
+                self.shown()
                 self.reportBusy()
             } catch {
                 guard let self, !Task.isCancelled else { return }
                 self.originalTask = nil
                 self.reportBusy()
                 guard !(error is CancellationError) else { return }
-                self.onFailure?(NXProblem.text(error, doing: .viewer), self.tier < .preview)
+                self.onFailure?(NXProblem.text(error, doing: .viewer, at: self.picture.place), self.tier < .preview)
             }
         }
         reportBusy()
