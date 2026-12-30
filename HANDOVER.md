@@ -1,6 +1,50 @@
 # NewExplorer engineering handover
 
-Updated 29 December 2026. Read [project rules](AGENTS.md) and [verification steps](CONTRIBUTING.md) before editing. See [version history](CHANGELOG.md) for user-visible changes.
+Updated 30 December 2026. Read [project rules](AGENTS.md) and [verification steps](CONTRIBUTING.md) before editing. See [version history](CHANGELOG.md) for user-visible changes.
+
+## Build 84, local development
+
+Branch `dev/build84`, on top of `e41e6cf` (Build 83). Version 2.0.84 in both apps. It is the base for the two builds after it.
+
+**Problem.**
+
+1. Replace of a folder on a server deleted the old one, and a single file was replaced without a last look at what stood there. On another WebDAV server one step could delete whatever had the name by then. When the app ended or an answer got lost in the middle, the old one or the new one could stay hidden.
+2. "Replace all" on a network drive also covered things that were new or changed after the tap.
+3. **Delete** in the Companion's window said "Recycle Bin", but Windows deleted for good what the bin can't take, without a word.
+4. Both apps guessed the way of a connection from its address: 127.0.0.1 counted as the cable. That can't tell a third way apart.
+5. A folder of one PC opened over the cable and one opened over Wi-Fi counted as two PCs, so a copy between them went through the iPhone.
+6. When the PC's Companion was started again during a copy, the app only said that the connection was lost.
+
+**Cause.** (1) The end of a Replace was written four times, once for each kind of server, and each one took a missing answer for a yes or a no. (2) The tap was kept without what the person had seen. (3) Windows was asked to delete, and the answer didn't say what had gone into the bin and what was gone for good. (4) and (5) The way was never stored, and an address over the cable and one over Wi-Fi were compared as two places. (6) The mark of the run was compared only when the PC refused a request, not after a broken connection.
+
+| Fix | Where | What to know before changing it |
+| --- | --- | --- |
+| The way of a connection is a stored fact | `Companion/src/{road,server,usb_bridge}.rs`, `App/WebDAVBackend.swift` (`CompanionLink`, `link:`), `Scripts/check_link.py` | The Companion's cable part opens each connection with a first line that holds a secret of this start. In the app whoever opens a session says `link:`, there is no default. `check_link.py` turns red when a new place asks the address. |
+| One check for every request, permissions for each iPhone | `Companion/src/{road,trust}.rs` | `road::may` has one table. A request without a row there reaches nothing. `trusted-devices.json` keeps what this version doesn't know. The words `clipboard` and `away` begin as no, and nothing asks for them yet. |
+| Delete in the window | `Companion/src/{window_delete,pc_files}.rs`, `Companion/ui/app.js` | Into the bin, or nothing. One answer for each thing. The question "for good" comes only for what the bin can't take because of its size or its drive. After an unclear end the folder is read again and nothing is sent twice. |
+| Replace on servers | `App/ServerReplace.swift` (the steps, the record, the names), `App/ServerPlaces.swift` (SMB, SFTP, WebDAV, the PC), `App/ReplaceWords.swift` (every word), `App/OperationRecovery.swift` | The steps know no server and no function there deletes a folder. "No answer" is a case of its own. Each request is sent once. The record is saved before each step. Later looks only rename. Kind, size, date and version decide whether something is still the same; SMB's number of a file is only for the deletion, because it changes on FAT and exFAT. |
+| "Replace all" on network drives | `App/Transfer.swift` (`ListedClash`, `WrittenNames`), `App/TransferCenter.swift` | The list of the question goes along with it. Without a real size and a real date there is always a new question. |
+| Hidden names, clear answers | `App/Locations.swift` (`HiddenNames`), `App/FileActions.swift`, `App/WebDAVBackend.swift` (`byHand`) | Typed names and copied things can't begin with `.NX-` in any spelling. Inside a folder only the exact spelling is left out, by one function for every copy and for the check before a move. 202 and 207 are no yes. |
+| The same PC over two ways | `App/CompanionRouter.swift` (`samePC`), `App/TransferCenter.swift` (`staysOnPC`) | It uses the check of a change of the way. A copy inside the PC is never started a second time over another way. |
+| Each PC has its own entrance on the cable | `App/USBBridge.swift` (`USBReverseTunnel`) | At most four, and one for a PC without a certificate. |
+| The words | `App/ReplaceWords.swift`, `App/Browser.swift` (`CleanUpHooks`), `App/CompanionRouter.swift`, `App/Transfer.swift` (`isRestart`) | A record keeps its notice until OK was tapped. "Closed or restarted" is said only after the PC has answered as a new run with the same shared folder. |
+
+**Known limits.** `Tests/ServerReplaceTests.swift` plays them and names them by number:
+
+1. On SFTP, or on WebDAV without an enforced version check, a save after the last look can be lost when the server carries out the deletion.
+2. When a name is used again before a pending deletion runs, the server can delete the thing that has it now.
+3. An edit that keeps the size and the date can be missed.
+4. Where a server can't identify a folder, another folder can take the place of the approved one. Both stay.
+5. A rename that the server carries out late can leave the original name empty. The app looks for its hidden names for 30 days, each time the folder is opened.
+6. When a WebDAV server moves only a part of a folder (207), its contents lie in two places. The app names both.
+
+A replaced folder keeps its space until it is deleted by hand. What a record of an older version has left as `Recovered-...` is said only until the app ends.
+
+**Tested.** The laptop compiles both apps and the app's tests after each commit, and runs the Rust tests and the web tests of the Companion's window on Windows. On Linux, with stand-ins for Apple's frameworks: the parts of the app without pages, with the unit tests that need no iPhone, against made-up servers, a made-up PC and a small SFTP server on the same machine. The steps of Replace were also played more than a million times with bad answers, changes by somebody else and ends of the app in between. Nothing but the six limits came up.
+
+**Not tested.** The app and its tests on an iPhone or on the simulator. A real SMB, SFTP or WebDAV server, a USB stick or a FAT disk on one, a real PC with a cable, two PCs in turn, the real Recycle Bin with this code. The new pages and messages were only compiled. No run on GitHub.
+
+**Check first on devices.** Replace a folder and a file on each kind of server, and once with the connection cut in the middle. Delete something too large for the bin in the Companion's window. A copy between two panes of one PC, one over the cable and one over Wi-Fi. The Companion closed and opened during a copy. The cable from one PC to another and back.
 
 ## Build 83, local development
 
