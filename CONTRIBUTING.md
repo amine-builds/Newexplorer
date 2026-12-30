@@ -23,6 +23,7 @@ Run in a POSIX shell with Node.js and Rust available.
 node --check Companion/ui/app.js
 node Scripts/test_file_batches.cjs
 node Scripts/test_transfer_rows79.cjs
+node Scripts/test_window_delete84.cjs
 RUSTFLAGS="-D warnings" cargo test --locked --manifest-path Companion/Cargo.toml
 RUSTFLAGS="-D warnings" cargo check --release --locked --manifest-path Companion/Cargo.toml
 ```

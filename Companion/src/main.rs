@@ -45,6 +45,7 @@ mod trust;
 mod preview_spool;
 mod usb_bridge;
 mod usbmux;
+mod window_delete;
 mod windows_tray;
 #[cfg(windows)]
 mod discovery;
@@ -565,11 +566,14 @@ fn main() {
             }
             let bridge_stop = b.shutdown_handle();
             windows_tray::run_tray_loop(ui_url, bridge_stop.clone());
+            // Build 84: a deletion of the window ends first, no new one starts.
+            window_delete::DELETIONS.close();
             // Build 63: tells the window that the engine stopped on purpose (Quit, or an update),
             // so it doesn't start it again.
             let _ = fs::write(nxlog::path().with_file_name("engine-quit"), b"quit");
             bridge_stop.store(true, std::sync::atomic::Ordering::SeqCst);
             dav_shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+            window_delete::DELETIONS.settle(window_delete::REST);
             return;
         }
     }

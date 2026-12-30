@@ -321,19 +321,32 @@ pub fn relaunch_arguments(current: &[String], pid: u32) -> Vec<String> {
     args
 }
 
-/// After the response went out: start the new Companion, then quit this one.
+/// After the response went out: start the new Companion, then quit this one. Build 84: a deletion of the window ends
+/// first, because the new Companion waits only 20 seconds for this one.
 pub fn schedule_restart(target: SelfUpdateTarget) {
     if !target.relaunch {
         return;
     }
+    crate::window_delete::DELETIONS.close();
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(700));
-        if spawn_new_companion(&target).is_ok() {
+        if start_after_deletions(&crate::window_delete::DELETIONS, crate::window_delete::REST, || spawn_new_companion(&target)).is_ok() {
             crate::windows_tray::request_exit();
             thread::sleep(Duration::from_secs(4));
             std::process::exit(0);
         }
     });
+}
+
+/// `deletions` are closed already. They wait for the running ones and rest, and only then `start` comes. When it fails,
+/// this Companion goes on, and so does its Delete.
+fn start_after_deletions(deletions: &crate::window_delete::Deletions, rest: Duration, start: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    deletions.settle(rest);
+    let started = start();
+    if started.is_err() {
+        deletions.open_again();
+    }
+    started
 }
 
 #[cfg(windows)]
@@ -684,6 +697,46 @@ pub(crate) mod tests {
         assert!(target.exe_path.exists());
         assert!(dir.join("unrelated.txt").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b84_the_new_companion_starts_only_after_the_running_deletion() {
+        use crate::window_delete::{delete, tests::TestBin, Deletions};
+        use std::sync::{mpsc, Mutex};
+        let d = std::env::temp_dir().join(format!("nx-upd84-{}", crate::crypto::generate_hex_id().unwrap()));
+        fs::create_dir_all(&d).unwrap();
+        let paths: Vec<String> = ["one", "two"].iter().map(|n| { fs::write(d.join(n), n).unwrap(); d.join(n).to_str().unwrap().to_string() }).collect();
+        let deletions = Deletions::new();
+        let order = Mutex::new(Vec::new());
+        let (at, reached) = mpsc::sync_channel::<()>(0);
+        let mut bin = TestBin::new(d.join("bin"));
+        bin.during = Box::new(move |_| {
+            at.send(()).unwrap();
+            thread::sleep(Duration::from_millis(200));
+        });
+        thread::scope(|s| {
+            let work = s.spawn(|| {
+                let v = delete(&paths, false, None, &bin, &deletions);
+                order.lock().unwrap().push("answered");
+                v
+            });
+            reached.recv().unwrap();
+            // The update begins in the middle of the first one.
+            deletions.close();
+            let failed = start_after_deletions(&deletions, Duration::from_millis(200), || {
+                order.lock().unwrap().push("new Companion");
+                Err(io::Error::other("it can't start"))
+            });
+            assert!(failed.is_err());
+            let v = work.join().unwrap();
+            assert_eq!(v["items"][0]["result"], "in_bin");
+            assert_eq!(v["items"][1]["reason"], "closing");
+        });
+        assert_eq!(*order.lock().unwrap(), ["answered", "new Companion"]);
+        // This Companion goes on, so its Delete does too.
+        let bin = TestBin::new(d.join("bin"));
+        assert_eq!(delete(&paths[1..], false, None, &bin, &deletions)["deleted"], 1);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

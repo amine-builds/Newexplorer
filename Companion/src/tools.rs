@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -29,7 +29,7 @@ struct Item {
     mtime: u64,
 }
 
-fn secs(m: &fs::Metadata) -> u64 {
+pub(crate) fn secs(m: &fs::Metadata) -> u64 {
     m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -152,6 +152,7 @@ fn hash_file(path: &Path, limit: Option<u64>, job: Option<&Job>) -> io::Result<S
 /// Groups of files with the same contents. `job` reports progress and can stop it.
 pub fn find_duplicates(root: &Path, job: Option<&Job>) -> io::Result<Value> {
     let stop = || job.map(|j| j.checkpoint().is_err()).unwrap_or(false);
+    let at = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let (all, cut) = walk(root, Instant::now() + Duration::from_secs(120), &stop);
     if stop() {
         return Err(crate::pc_files::stop_err());
@@ -224,7 +225,8 @@ pub fn find_duplicates(root: &Path, job: Option<&Job>) -> io::Result<Value> {
             })
         })
         .collect();
-    Ok(json!({ "root": shown(root), "groups": groups_json, "group_count": out.len(), "wasted": wasted, "checked": checked, "truncated": cut || out.len() > 1_000 }))
+    // Build 84: `at` is when the search began. A file from that moment can change again without a new date.
+    Ok(json!({ "root": shown(root), "at": at, "groups": groups_json, "group_count": out.len(), "wasted": wasted, "checked": checked, "truncated": cut || out.len() > 1_000 }))
 }
 
 pub fn start_duplicates(jobs: &SharedJobs, root: PathBuf) -> Result<Value, Reply> {
@@ -296,5 +298,6 @@ mod tests {
         assert_eq!(g0.len(), 2);
         assert!(g0.contains(&"one.bin") && g0.contains(&"two.bin"));
         assert_eq!(v["wasted"], 200_000 + 2);
+        assert!(v["at"].as_u64().unwrap() > 1_700_000_000);
     }
 }

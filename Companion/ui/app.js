@@ -230,6 +230,12 @@ function toast(kind, text) {
   const i = toastEl.querySelector("i"); i.style.background = c[0]; i.textContent = c[1]; toastEl.querySelector("span").textContent = text;
   toastEl.classList.add("on"); clearTimeout(toastT); toastT = setTimeout(() => toastEl.classList.remove("on"), 2600);
 }
+// Build 84: a line that stays as long as the work takes. Returns the function that ends it.
+function toastWhile(text) {
+  let shown = false;
+  const start = setTimeout(() => { shown = true; toast("warn", text); clearTimeout(toastT); }, 300);
+  return () => { clearTimeout(start); if (shown && toastEl.querySelector("span").textContent === text) toastEl.classList.remove("on"); };
+}
 const scrim = $("#scrim", ws);
 const dlgNo = $("#dlgNo", ws), NO_LABEL = dlgNo.textContent;
 // no: the second button's words, or null for a single-button notice.
@@ -1402,11 +1408,66 @@ async function del(p, items, permanent) {
   const ok = await confirmDlg(`Delete ${n}?`, permanent ? "It's deleted for good. You can't restore it." : "It goes to the Recycle Bin, so you can restore it later.", "Delete");
   if (!ok || view !== p.view || p.el.inert || !realPath(p)) return;
   try {
-    await api("/_nx_ui/pc/delete", { method: "POST", json: { paths: items.map(i => i.path), permanent: !!permanent } });
-    const paths = new Set(items.map(i => i.path));
-    $$(".row,.thumb", p.body).filter(n => paths.has(itemOf(p, n)?.path)).forEach(removeItem);
-    sfx("fDelete"); setTimeout(() => { refresh(p); refreshOthers(p); }, 340);
+    const drop = done => {
+      const paths = new Set(done.gone.map(i => i.path));
+      $$(".row,.thumb", p.body).filter(n => paths.has(itemOf(p, n)?.path)).forEach(removeItem);
+      if (paths.size) sfx("fDelete");
+      if (done.unclear.length) { refresh(p); refreshOthers(p); } else setTimeout(() => { refresh(p); refreshOthers(p); }, 340);
+    };
+    const first = await pcDelete(items, { permanent: !!permanent });
+    drop(first);
+    // Build 84: what the Recycle Bin can't take, the window asks about once, as every file explorer does.
+    const refused = permanent ? [] : first.stayed.filter(binCantTake);
+    const told = [...first.stayed.filter(i => !refused.includes(i)), ...first.unclear];
+    if (refused.length && await confirmDlg(...forGoodQuestion(refused), "Delete for good", "Cancel")) {
+      const second = await pcDelete(refused, { permanent: true });
+      drop(second); told.push(...second.stayed, ...second.unclear);
+    }
+    await sayWhatStayed(told, "deleted");
   } catch (e) { fail(e, "Couldn't delete"); refresh(p); }
+}
+// Build 84: one answer for each thing. Only what is really gone leaves the list, and what has stayed is named.
+async function pcDelete(items, { permanent, twins }) {
+  const end = permanent ? () => {} : toastWhile("Moving to the Recycle Bin. Leave the PC on.");
+  const out = { gone: [], stayed: [], unclear: [] };
+  try {
+    // A few hundred at a time: a request of the window holds at most 1 MB.
+    for (let at = 0; at < items.length; at += 300) {
+      const some = items.slice(at, at + 300);
+      const json = { paths: some.map(i => i.path), permanent };
+      if (twins) json.twins = Object.fromEntries(some.map(i => [i.path, twins[i.path]]));
+      let r;
+      // What was asked last may have happened, and nothing more is sent.
+      try { r = await api("/_nx_ui/pc/delete", { method: "POST", json }); }
+      catch (e) { if (!at) throw e; items.slice(at).forEach(i => out.unclear.push({ path: i.path, name: i.name })); break; }
+      some.forEach((it, i) => {
+        const a = r.items?.[i], known = a?.path === it.path ? a.result : "";
+        (known === "in_bin" || (known === "deleted" && permanent) ? out.gone : known === "stayed" ? out.stayed : out.unclear).push({ path: it.path, name: it.name, why: known ? a.reason : undefined });
+      });
+    }
+  } finally { end(); }
+  out.unclear.forEach(i => i.unsure = true);
+  return out;
+}
+const binCantTake = i => i.why === "too_large_or_off" || i.why === "no_bin";
+function forGoodQuestion(items) {
+  const n = items[0].name;
+  return items.length > 1 ? [`${items.length} items can't go to the Recycle Bin`, "Delete them for good? You can't restore them."]
+    : [items[0].why === "no_bin" ? `There is no Recycle Bin for “${n}”` : `“${n}” doesn't fit into the Recycle Bin`, "Delete it for good? You can't restore it."];
+}
+const STAYED_WHY = {
+  too_large_or_off: "It doesn't fit into the Recycle Bin.", no_bin: "There is no Recycle Bin on its drive.", in_use: "It is open in a program.",
+  path_too_long: "Its path is too long.", twin_gone: "The copy that stays is gone or has changed.", closing: "The Companion is closing.", other: "Windows couldn't do it.",
+};
+async function sayWhatStayed(items, done) {
+  if (!items.length) return;
+  sfx("error");
+  const why = i => STAYED_WHY[i.why] || STAYED_WHY.other, one = items[0];
+  const line = i => i.unsure ? `${i.why ? why(i) + " " : ""}It isn't clear what is left of it. Its folder shows what is there now.` : why(i);
+  if (items.length === 1) return confirmDlg(one.unsure ? `“${one.name}” may not be ${done}` : `“${one.name}” wasn't ${done}`, line(one), "OK", null);
+  const more = items.length - 8;
+  return confirmDlg(items.some(i => i.unsure) ? `Not everything was ${done}` : `${items.length} items weren't ${done}`,
+    items.slice(0, 8).map(i => `“${i.name}”: ${line(i)}`).join("\n") + (more > 0 ? `\nAnd ${more} more.` : ""), "OK", null);
 }
 function removeItem(it) {
   if (it.classList.contains("row")) { it.style.height = it.offsetHeight + "px"; it.offsetWidth; it.classList.add("gone"); setTimeout(() => it.remove(), 320); }
@@ -2889,9 +2950,20 @@ function showDuplicates(p, r) {
     const files = picked.map(b => r.groups[+b.dataset.g].files[+b.dataset.f]);
     if (!(await confirmDlg(`Move ${files.length === 1 ? `“${files[0].name}”` : files.length + " files"} to the Recycle Bin?`, "You can restore them from the Recycle Bin later.", "Move"))) return;
     try {
-      await api("/_nx_ui/pc/delete", { method: "POST", json: { paths: files.map(f => f.path), permanent: false } });
-      picked.forEach(b => { b.checked = false; b.disabled = true; b.closest(".trow").classList.add("gone2"); });
-      sfx("fDelete"); upd(); P.forEach(x => { if (realPath(x)) refresh(x); });
+      // Build 84: each one goes only while a copy of its set stays that is still as the search saw it. A date from the
+      // moment of the search can't show that, so the PC compares the bytes again (0).
+      const twins = {};
+      picked.forEach(b => {
+        const g = r.groups[+b.dataset.g];
+        const stay = boxes().filter(x => x.dataset.g === b.dataset.g && !x.checked && !x.disabled).slice(0, 2).map(x => g.files[+x.dataset.f]);
+        twins[g.files[+b.dataset.f].path] = stay.map(f => ({ path: f.path, size: g.size, mtime: f.mtime < r.at - 2 ? f.mtime : 0 }));
+      });
+      const done = await pcDelete(files, { permanent: false, twins });
+      const gone = new Set(done.gone.map(i => i.path));
+      picked.forEach((b, i) => { if (gone.has(files[i].path)) { b.checked = false; b.disabled = true; b.closest(".trow").classList.add("gone2"); } });
+      if (gone.size) sfx("fDelete");
+      upd(); P.forEach(x => { if (realPath(x)) refresh(x); });
+      await sayWhatStayed([...done.stayed, ...done.unclear], "moved");
     } catch (e) { fail(e, "Couldn't move them"); }
   };
 }

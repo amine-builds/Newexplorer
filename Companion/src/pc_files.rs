@@ -16,6 +16,7 @@ use crate::config::strip_verbatim_prefix;
 use crate::crypto::{Crc32, Sha256};
 use crate::jobs::{Choice, Conflict, Job, SharedJobs};
 use crate::protocol::{stream_request_body, HttpRequestHead};
+use crate::window_delete::Bin;
 
 #[derive(Debug)]
 pub struct Reply {
@@ -270,39 +271,28 @@ mod win {
         out
     }
 
-    /// Sends files and folders to the Recycle Bin (or deletes them for good).
-    pub fn delete(paths: &[std::path::PathBuf], recycle: bool) -> Result<(), String> {
-        let mut from: Vec<u16> = Vec::new();
-        for p in paths {
-            from.extend(p.as_os_str().encode_wide());
-            from.push(0);
-        }
+    /// Deletes a file or a folder for good. The error is Windows' number, or 0 when Windows stopped by itself.
+    pub fn delete_for_good(path: &Path) -> Result<(), u32> {
+        // The list of paths ends with a second zero.
+        let mut from = wide(path.as_os_str());
         from.push(0);
         const FO_DELETE: u32 = 3;
         const FOF_SILENT: u16 = 0x0004;
         const FOF_NOCONFIRMATION: u16 = 0x0010;
-        const FOF_ALLOWUNDO: u16 = 0x0040;
         const FOF_NOERRORUI: u16 = 0x0400;
-        let mut flags = FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI;
-        if recycle {
-            flags |= FOF_ALLOWUNDO;
-        }
         let mut op = ShFileOpStructW {
             hwnd: 0,
             w_func: FO_DELETE,
             p_from: from.as_ptr(),
             p_to: ptr::null(),
-            f_flags: flags,
+            f_flags: FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI,
             f_any_operations_aborted: 0,
             h_name_mappings: ptr::null_mut(),
             lpsz_progress_title: ptr::null(),
         };
         let rc = unsafe { SHFileOperationW(&mut op) };
-        if rc != 0 {
-            return Err(format!("Windows couldn't delete it (code {rc:#x})."));
-        }
-        if op.f_any_operations_aborted != 0 {
-            return Err("Deleting was stopped.".into());
+        if rc != 0 || op.f_any_operations_aborted != 0 {
+            return Err(rc as u32);
         }
         Ok(())
     }
@@ -314,6 +304,9 @@ mod win {
         rc > 32
     }
 }
+
+#[cfg(windows)]
+pub(crate) use win::{delete_for_good, wide};
 
 fn places() -> Vec<Value> {
     let mut out = Vec::new();
@@ -628,27 +621,15 @@ fn rename(path: &Path, name: &str) -> Result<Value, Reply> {
     Ok(entry_json(&target, &meta))
 }
 
-fn delete(paths: &[PathBuf], permanent: bool) -> Result<Value, Reply> {
-    for p in paths {
+/// Build 84: every thing gets an answer of its own (`window_delete.rs`).
+fn delete(paths: &[String], permanent: bool, twins: Option<&Value>, bin: &dyn Bin) -> Result<Value, Reply> {
+    for p in paths.iter().map(Path::new) {
         if p.parent().is_none() {
             return Err(Reply::err(400, "A whole drive can't be deleted."));
         }
         fs::symlink_metadata(p).map_err(|e| io_reply(e, "Couldn't delete"))?;
     }
-    #[cfg(windows)]
-    {
-        win::delete(paths, !permanent).map_err(|e| Reply::err(500, e))?;
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = permanent;
-        for p in paths {
-            let meta = fs::symlink_metadata(p).map_err(|e| io_reply(e, "Couldn't delete"))?;
-            let r = if meta.is_dir() { fs::remove_dir_all(p) } else { fs::remove_file(p) };
-            r.map_err(|e| io_reply(e, "Couldn't delete"))?;
-        }
-    }
-    Ok(json!({ "ok": true, "deleted": paths.len() }))
+    Ok(crate::window_delete::delete(paths, permanent, twins, bin, &crate::window_delete::DELETIONS))
 }
 
 fn open_item(path: &Path, reveal: bool) -> Result<Value, Reply> {
@@ -1545,6 +1526,11 @@ fn start_extract(jobs: &SharedJobs, zip_path: PathBuf, dest: Option<PathBuf>) ->
 
 /// Handles `/_nx_ui/pc/*`. `body` is the small JSON body of POST requests.
 pub fn route(head: &HttpRequestHead, body: &[u8], jobs: &SharedJobs) -> Reply {
+    route_with(head, body, jobs, &crate::window_delete::System)
+}
+
+/// `bin` is Windows' Recycle Bin, or the one of a test.
+fn route_with(head: &HttpRequestHead, body: &[u8], jobs: &SharedJobs, bin: &dyn Bin) -> Reply {
     let sub = head.path.strip_prefix("/_nx_ui/pc/").unwrap_or("");
     let path = || PathBuf::from(arg(head, "path"));
     let b = || body_json(body).unwrap_or(Value::Null);
@@ -1609,11 +1595,11 @@ pub fn route(head: &HttpRequestHead, body: &[u8], jobs: &SharedJobs) -> Reply {
         }
         ("POST", "delete") => {
             let v = b();
-            let paths: Vec<PathBuf> = str_list(&v, "paths").into_iter().map(PathBuf::from).collect();
+            let paths = str_list(&v, "paths");
             if paths.is_empty() {
                 return Reply::err(400, "Nothing was selected.");
             }
-            ok(delete(&paths, v.get("permanent").and_then(|x| x.as_bool()).unwrap_or(false)))
+            ok(delete(&paths, v.get("permanent").and_then(|x| x.as_bool()).unwrap_or(false), v.get("twins"), bin))
         }
         // Build 67: Settings > About shows where companion.log is and opens its folder.
         ("GET", "log-path") => Reply::json(json!({ "path": crate::nxlog::path().display().to_string() })),
@@ -1910,8 +1896,16 @@ mod tests {
         let sv: Value = serde_json::from_slice(&s.body).unwrap();
         assert_eq!(sv["items"].as_array().unwrap().len(), 1);
         let del = json!({ "paths": [d.join("b.txt").to_str().unwrap()], "permanent": true }).to_string();
-        assert_eq!(route(&head("POST", "/_nx_ui/pc/delete", &[]), del.as_bytes(), &jobs).code, 200);
+        // Build 84: never the real Recycle Bin.
+        let bin = crate::window_delete::tests::TestBin::new(d.join("bin"));
+        let done = route_with(&head("POST", "/_nx_ui/pc/delete", &[]), del.as_bytes(), &jobs, &bin);
+        assert_eq!(done.code, 200);
+        let done: Value = serde_json::from_slice(&done.body).unwrap();
+        assert_eq!(done, json!({ "ok": true, "deleted": 1, "items": [{ "path": d.join("b.txt").to_str().unwrap(), "result": "deleted" }] }));
         assert!(!d.join("b.txt").exists());
+        assert_eq!(route_with(&head("POST", "/_nx_ui/pc/delete", &[]), del.as_bytes(), &jobs, &bin).code, 404, "it's gone already");
+        assert_eq!(route_with(&head("POST", "/_nx_ui/pc/delete", &[]), b"{\"paths\":[]}", &jobs, &bin).code, 400);
+        assert_eq!(*bin.asked.lock().unwrap(), [("b.txt".to_string(), true)]);
 
         let sfile = d.join("ui-settings.json");
         let w = ui_settings_route(&head("POST", "/_nx_ui/ui-settings", &[]), br#"{"sound":{"master":false}}"#, Some(&sfile));
