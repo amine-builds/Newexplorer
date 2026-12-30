@@ -179,7 +179,7 @@ enum ProtectedArchives {
         defer { _ = archive_read_free(archive) }
         func check(_ code: Int32) throws {
             guard code == ARCHIVE_OK || code == ARCHIVE_WARN else {
-                throw ExplorerError(archive_error_string(archive).map { String(cString: $0) } ?? "ZIP extraction failed.")
+                throw ExplorerError(archive_error_string(archive).map { String(cString: $0) } ?? "ZIP extraction failed.", why: .damaged)
             }
         }
         try check(archive_read_support_format_zip(archive))

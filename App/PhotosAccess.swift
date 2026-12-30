@@ -69,6 +69,10 @@ enum PhotosAccess {
     static func authorize() async throws {
         let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
         NXDiagnostics.shared.event("photos_authorized", code: status.rawValue)
+        try check(status)
+    }
+
+    static func check(_ status: PHAuthorizationStatus) throws {
         guard status == .authorized || status == .limited else {
             throw ExplorerError("Allow access to Photos in Settings to browse your library.", why: .noPhotoAccess)
         }

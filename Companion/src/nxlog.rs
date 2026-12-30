@@ -214,7 +214,7 @@ pub fn window_problem(body: &Value) -> bool {
     true
 }
 
-fn window_fields(body: &Value) -> Value {
+pub(crate) fn window_fields(body: &Value) -> Value {
     let known = |key: &str, list: &[&'static str], other: &'static str| {
         body.get(key).and_then(Value::as_str).and_then(|w| list.iter().find(|x| **x == w).copied()).unwrap_or(other)
     };
@@ -236,7 +236,7 @@ fn window_fields(body: &Value) -> Value {
     data
 }
 
-fn panic_row(file: &str, line: u32, thread: Option<&str>) -> Vec<u8> {
+pub(crate) fn panic_row(file: &str, line: u32, thread: Option<&str>) -> Vec<u8> {
     entry("panic", "", json!({ "src_file": source_name(file), "src_line": line, "thread": word_of(thread.unwrap_or("unnamed")) }))
 }
 

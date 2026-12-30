@@ -245,7 +245,7 @@ extension ArchiveTools {
                 }
                 let skip = archive_read_data_skip(handle)
                 guard skip == ARCHIVE_OK || skip == ARCHIVE_WARN else {
-                    throw ExplorerError(errorMessage(handle, fallback: "Couldn’t read “\(archive.lastPathComponent)”."))
+                    throw ExplorerError(errorMessage(handle, fallback: "Couldn’t read “\(archive.lastPathComponent)”."), why: .damaged)
                 }
             }
             return result
@@ -344,7 +344,7 @@ extension ArchiveTools {
                               let (item, output) = remaining.removeValue(forKey: raw) else {
                             let skip = archive_read_data_skip(archive)
                             guard skip == ARCHIVE_OK || skip == ARCHIVE_WARN else {
-                                throw ExplorerError(errorMessage(archive, fallback: "Couldn’t read “\(ref.name)”."))
+                                throw ExplorerError(errorMessage(archive, fallback: "Couldn’t read “\(ref.name)”."), why: .damaged)
                             }
                             continue
                         }
@@ -447,7 +447,7 @@ extension ArchiveTools {
             _ = archive_read_support_format_zip(archive)
             let status = archive_read_open_filename(archive, representation, 65536)
             guard status == ARCHIVE_OK || status == ARCHIVE_WARN else {
-                throw ExplorerError(errorMessage(archive, fallback: "Couldn’t open “\(url.lastPathComponent)”."))
+                throw ExplorerError(errorMessage(archive, fallback: "Couldn’t open “\(url.lastPathComponent)”."), why: .damaged)
             }
             defer { _ = archive_read_close(archive) }
             return try body(archive)
@@ -461,7 +461,7 @@ extension ArchiveTools {
             if status == ARCHIVE_EOF { return nil }
             if status == ARCHIVE_RETRY { continue }
             guard status == ARCHIVE_OK || status == ARCHIVE_WARN else {
-                throw ExplorerError(errorMessage(archive, fallback: "Couldn’t read “\(name)”."))
+                throw ExplorerError(errorMessage(archive, fallback: "Couldn’t read “\(name)”."), why: .damaged)
             }
             if let entry { return entry }
         }
@@ -480,7 +480,7 @@ extension ArchiveTools {
             if status == ARCHIVE_EOF { break }
             if status == ARCHIVE_RETRY { continue }
             guard status == ARCHIVE_OK || status == ARCHIVE_WARN else {
-                throw ExplorerError(errorMessage(archive, fallback: "Couldn’t unpack “\(destination.lastPathComponent)”."))
+                throw ExplorerError(errorMessage(archive, fallback: "Couldn’t unpack “\(destination.lastPathComponent)”."), why: .damaged)
             }
             guard offset >= 0 else { throw ExplorerError("The archive is damaged.", why: .damaged) }
             try meter?.check()

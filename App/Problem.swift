@@ -33,6 +33,24 @@ enum NXWhy: String, CaseIterable {
     case unsupported, readOnly = "read_only", tooLarge = "too_large", stopped, backgroundStopped = "background_stopped"
 }
 
+extension NXWhy {
+    /// The number that the SMB library gives. A server that doesn't let anyone in gives the same one for a wrong password.
+    init?(serverErrno code: Int32, connecting: Bool) {
+        switch code {
+        case EACCES, EPERM: self = connecting ? .wrongPassword : .refused
+        case ENOENT, ENOTDIR: self = .notFound
+        case EEXIST: self = .nameTaken
+        case ENOSPC, EDQUOT: self = .serverFull
+        case EROFS: self = .readOnly
+        case EBUSY: self = .inUse
+        case ETIMEDOUT: self = .noAnswer
+        case ECONNREFUSED, EHOSTUNREACH, ENETUNREACH, EHOSTDOWN: self = .cantConnect
+        case ECONNRESET, ECONNABORTED, ENOTCONN, EPIPE: self = .connectionLost
+        default: return nil
+        }
+    }
+}
+
 /// The kind of place, and the way to it.
 struct NXPlace: Equatable, Sendable {
     enum Kind: String, CaseIterable, Sendable { case iphone, icloud, pc, smb, sftp, webdav, server, photos, archive, mixed }

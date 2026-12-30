@@ -91,11 +91,11 @@ final class RustSMB2Backend: SMBBackend, @unchecked Sendable {
         stateLock.withLock { connectedShare }
     }
 
-    private static func mapError(code: Int32, buffer: [CChar]) -> Error {
+    static func mapError(code: Int32, buffer: [CChar], connecting: Bool = false, line: UInt = #line) -> Error {
         if code == ECANCELED { return CancellationError() }
         let msg = String(cString: buffer).trimmingCharacters(in: .whitespacesAndNewlines)
         if !msg.isEmpty {
-            return ExplorerError(msg)
+            return ExplorerError(msg, why: NXWhy(serverErrno: code, connecting: connecting), line: line)
         }
         return POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
     }
@@ -126,7 +126,7 @@ final class RustSMB2Backend: SMBBackend, @unchecked Sendable {
             let code = share.withCString { s in
                 nx_smb_connect_share(box.raw, s, &errBuf, errBuf.count)
             }
-            guard code == 0 else { throw Self.mapError(code: code, buffer: errBuf) }
+            guard code == 0 else { throw Self.mapError(code: code, buffer: errBuf, connecting: true) }
         }
         stateLock.withLock { connectedShare = share }
     }
@@ -145,7 +145,7 @@ final class RustSMB2Backend: SMBBackend, @unchecked Sendable {
             var outPtr: UnsafeMutablePointer<CChar>?
             var errBuf = [CChar](repeating: 0, count: 512)
             let code = nx_smb_list_shares(box.raw, &outPtr, &errBuf, errBuf.count)
-            guard code == 0 else { throw Self.mapError(code: code, buffer: errBuf) }
+            guard code == 0 else { throw Self.mapError(code: code, buffer: errBuf, connecting: true) }
             guard let outPtr else { return [] }
             defer { nx_smb_free_string(outPtr) }
             let data = Data(String(cString: outPtr).utf8)

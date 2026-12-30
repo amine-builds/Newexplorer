@@ -175,7 +175,16 @@ fn reason_words(word: &str) -> &'static str {
 }
 
 /// The numbers of iOS that come often, in words.
-fn system_words(error: &str, code: i64) -> &'static str {
+fn system_words(error: &str, code: i64, place: &str, doing: &str) -> &'static str {
+    // On a server the numbers of the system come from there.
+    if error == "posix" && matches!(place, "smb" | "sftp" | "webdav" | "server") {
+        match code {
+            1 | 13 if matches!(doing, "connect" | "list_shares" | "restore") => return reason_words("wrong_password"),
+            1 | 13 => return reason_words("refused"),
+            28 | 69 => return "there isn't enough space",
+            _ => {}
+        }
+    }
     match (error, code) {
         ("url", -1001) => "there was no answer in time",
         ("url", -1003 | -1006) => "the address wasn't found",
@@ -223,10 +232,11 @@ fn why(r: &Value, pc: Option<&Value>) -> (String, String) {
     let code = whole(r, "code").filter(|c| *c != 0);
     let from_reason = |r: &Value| text(r, "reason").map(reason_words).unwrap_or("");
     let words = [
+        if matches!(error, "type_error" | "range_error" | "reference_error" | "syntax_error") { "the page of the PC's window has a mistake in its own code" } else { "" },
         from_reason(r),
         pc.map(from_reason).unwrap_or(""),
         if status == Some(507) && text(r, "place") == Some("pc") { reason_words("pc_full") } else { "" },
-        code.map(|c| system_words(error, c)).unwrap_or(""),
+        code.map(|c| system_words(error, c, text(r, "place").unwrap_or(""), text(r, "doing").unwrap_or(""))).unwrap_or(""),
         status.map(status_words).unwrap_or(""),
     ]
     .into_iter()
@@ -449,7 +459,8 @@ fn tell<'a>(r: &'a Value, all: &[&'a Value]) -> Problem<'a> {
             lines.push(("Place in the code", places(r, pc)));
             // The number of the operation joins it to the copies below.
             if let Some(id) = op_id_of(r) { lines.push(("Operation", id[..8.min(id.len())].to_string())); }
-            format!("{doing}{whereat} didn't work")
+            let window = if text(r, "kind") == Some("window") && text(r, "place") != Some("window") { ", in the PC's window" } else { "" };
+            format!("{doing}{whereat} didn't work{window}")
         }
     };
     if let Some(p) = pc { key = format!("{key}|{}", field(p, "reason").map(|v| v.to_string()).unwrap_or_default()); }
@@ -723,6 +734,71 @@ mod tests {
         assert!(md.contains("- **Lower pane:** on the PC, over Wi-Fi, with the Wi-Fi sign."), "{md}");
         assert!(md.contains("**Both panes show the same PC, on two different ways.**") && md.contains("- **Copies running:** 0."), "{md}");
         assert!(!part.summary.contains_key("pane_a_name"));
+    }
+
+    /// The 20 errors on purpose, with the rows that both apps write for them (`Tests/errors85.json`). The app's tests make the same
+    /// rows with real errors, and the next test here does it for the PC's. For each one the report names what was done, why it failed
+    /// and where, without anybody looking into the code first.
+    fn on_purpose() -> Vec<Value> {
+        serde_json::from_str(include_str!("../../Tests/errors85.json")).unwrap()
+    }
+
+    fn rows_of(error: &Value, side: &str, from: u64) -> Vec<Value> {
+        error[side].as_array().unwrap().iter().map(|r| {
+            let mut fields = r.clone();
+            let map = fields.as_object_mut().unwrap();
+            let (stage, op, ms) = (map.remove("stage").unwrap(), map.remove("operation").unwrap(), map.remove("ms").unwrap());
+            let (stage, op, ms) = (stage.as_str().unwrap(), op.as_str().unwrap(), from + ms.as_u64().unwrap());
+            if side == "phone" { phone_row("2.0.85", ms, stage, op, fields) } else { pc_row("2.0.85", ms, stage, op, fields["data"].clone()) }
+        }).collect()
+    }
+
+    #[test]
+    fn each_of_the_twenty_errors_on_purpose_is_named_with_its_place() {
+        let all = on_purpose();
+        assert_eq!(all.iter().map(|e| e["n"].as_u64().unwrap()).collect::<Vec<_>>(), (1..=20).collect::<Vec<_>>());
+        for e in &all {
+            let (md, _) = report(e["summary"].clone(), &rows_of(e, "phone", 0), &rows_of(e, "pc", 0));
+            for words in e["say"].as_array().unwrap() {
+                assert!(md.contains(words.as_str().unwrap()), "{} {}: {words} is missing in\n{md}", e["n"], e["name"]);
+            }
+            for words in e["never"].as_array().unwrap() { assert!(!md.contains(words.as_str().unwrap()), "{}: {words} in\n{md}", e["n"]); }
+            if e["place"] == true {
+                let place = md.split("- **Place in the code:** ").nth(1).and_then(|t| t.lines().next()).unwrap_or("");
+                assert!(place.contains('`') && !place.contains("not recorded"), "{}: no place in\n{md}", e["n"]);
+            }
+        }
+        // All of them in one report: each stays a problem of its own, except the password, which was none, and what only a person sees.
+        let phone: Vec<Value> = all.iter().enumerate().flat_map(|(i, e)| rows_of(e, "phone", i as u64 * 1_000_000)).collect();
+        let pc: Vec<Value> = all.iter().enumerate().flat_map(|(i, e)| rows_of(e, "pc", i as u64 * 1_000_000)).collect();
+        let (md, _) = report(json!({}), &phone, &pc);
+        assert!(md.contains("18 problems of 18 kinds"), "{md}");
+    }
+
+    /// The PC's rows of the list are the ones that its own code writes. Only numbers of lines and, on another system, of errors differ.
+    #[test]
+    fn the_pcs_rows_of_the_errors_on_purpose_are_real() {
+        let all = on_purpose();
+        let row = |n: usize| all[n - 1]["pc"][0]["data"].clone();
+        let root = std::env::temp_dir().join(format!("nx85-purpose-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        for name in ["a.txt", "b.txt"] { std::fs::write(root.join(name), b"x").unwrap(); }
+        let same = |n: usize, error: crate::fs_ops::FsError| {
+            assert_eq!(row(n)["reason"], json!(error.reason()), "{n}");
+            let file = crate::nxlog::source_name(error.place().file());
+            assert_eq!(row(n)["src_file"], json!(file), "{n}");
+            assert!(error.place().line() > 0);
+        };
+        same(1, crate::fs_ops::move_item(&root, "/a.txt", "/b.txt", false).unwrap_err());
+        same(3, crate::fs_ops::list_directory(&root, "/gone").unwrap_err());
+        std::fs::remove_dir_all(&root).unwrap();
+        // What the window's page sends is only taken from fixed lists.
+        let mut sent = row(15);
+        sent["name"] = json!("Holiday.jpg");
+        assert_eq!(crate::nxlog::window_fields(&sent), row(15));
+        let panic: Value = serde_json::from_slice(&crate::nxlog::panic_row("src/thumbs.rs", 118, Some("thumbnails"))).unwrap();
+        assert_eq!(panic["data"], row(16));
     }
 
     /// The words of a Swift enum: `case openFolder = "open_folder", refresh`.

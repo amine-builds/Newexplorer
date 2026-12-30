@@ -690,6 +690,8 @@ final class Build75RouteTests: XCTestCase {
             XCTFail("no route answered")
         } catch {
             XCTAssertEqual(error.localizedDescription, CompanionTransportRouter.lostMessage)
+            // Build 85, error on purpose 5: the cable went out at the start of a copy.
+            XCTAssertEqual((error as? ExplorerError)?.why, .cableOut)
         }
         XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(started), 0.4)
         XCTAssertFalse(meter.isReconnecting, "the Reconnecting line goes when the wait ends")
@@ -768,7 +770,7 @@ final class Build75RouteTests: XCTestCase {
 }
 
 /// A session's routes without a PC: the cable and Wi-Fi are offered and taken by the test.
-private final class FakeRoute: @unchecked Sendable {
+final class FakeRoute: @unchecked Sendable {
     private let lock = NSLock()
     private let own: CompanionRouteFacts
     private var current: CompanionLink
