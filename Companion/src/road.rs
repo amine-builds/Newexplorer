@@ -141,7 +141,7 @@ enum At {
     Is(&'static str),
     /// This name and one more part, `copy/{id}`.
     OneUnder(&'static str),
-    /// This name, anything, and this ending, `upload/{id}/status`.
+    /// This name, one more part and this ending, `upload/{id}/status`.
     Between(&'static str, &'static str),
 }
 
@@ -208,7 +208,7 @@ impl Row {
                 (_, None) => false,
                 (At::Is(name), Some(sub)) => sub == *name,
                 (At::OneUnder(name), Some(sub)) => sub.strip_prefix(name).is_some_and(|rest| !rest.contains('/')),
-                (At::Between(name, end), Some(sub)) => sub.strip_prefix(name).is_some_and(|rest| rest.ends_with(end)),
+                (At::Between(name, end), Some(sub)) => sub.strip_prefix(name).and_then(|rest| rest.strip_suffix(end)).is_some_and(|id| !id.contains('/')),
             }
     }
 }
@@ -366,7 +366,8 @@ mod tests {
             ("HEAD", "/_nx/v1/caps"), ("OPTIONS", "/_nx/v1/caps"), ("PUT", "/_nx/v1/caps"), ("POST", "/_nx/v1/list"),
             ("GET", "/_nx/v1/phone-key"), ("GET", "/_nx/v1/phone-tunnel"), ("GET", "/_nx/v1/pairing/revoke"), ("DELETE", "/_nx/v1/pairing"),
             ("GET", "/_nx/v1/diagnostics/report"), ("GET", "/_nx/v1/companion/update"), ("GET", "/_nx/v1/transfer/status"),
-            ("GET", "/_nx/v1/upload/0123"), ("PUT", "/_nx/v1/upload/0123/more"), ("POST", "/_nx/v1/upload/0123/status"), ("GET", "/_nx/v1/upload/0123/commit"),
+            ("GET", "/_nx/v1/upload/0123"), ("PUT", "/_nx/v1/upload/0123/more"), ("POST", "/_nx/v1/upload/0123/status"),
+            ("GET", "/_nx/v1/upload/0123/more/status"), ("POST", "/_nx/v1/upload/0123/more/commit"), ("GET", "/_nx/v1/upload/0123/commit"),
             ("GET", "/_nx/v1/copy"), ("POST", "/_nx/v1/copy/0123"), ("GET", "/_nx/v1/copy/0123/more"),
             ("POST", "/a.txt"), ("PATCH", "/a.txt"), ("LOCK", "/a.txt"), ("PROPPATCH", "/a.txt"), ("get", "/a.txt"), ("", "/a.txt"),
         ] {

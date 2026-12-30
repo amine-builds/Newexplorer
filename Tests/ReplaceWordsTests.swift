@@ -71,6 +71,22 @@ final class ReplaceWordsTests: XCTestCase {
         XCTAssertTrue(ReplaceWords.cleanedUp(notice, in: nil).hasSuffix("“Photos” and in “Photos (replaced 1)”. Check both before you delete either."), "known issue 6")
     }
 
+    /// Stop came when the first change was already on its way, and the end came later than two seconds after it.
+    func testB84TheNoticeAfterALateEnd() {
+        var notice = ReplaceNotice(name: "a.txt", old: nil, isDone: true, isLate: true)
+        let first = "“a.txt” was already on its way when the transfer was stopped. "
+        XCTAssertEqual(ReplaceWords.cleanedUp(notice, in: "Backup"), first + "It has arrived in “Backup”.")
+        XCTAssertEqual(ReplaceWords.cleanedUp(notice, in: nil), first + "It has arrived.")
+        notice.old = "a (replaced 1).txt"
+        notice.oldStays = .refused
+        XCTAssertEqual(ReplaceWords.cleanedUp(notice, in: nil), first + "It has arrived. The server didn’t let the old “a.txt” be deleted, so it is kept as “a (replaced 1).txt”.")
+        notice = ReplaceNotice(name: "a.txt", old: nil, new: ["a 2.txt"], isDone: false, isLate: true)
+        XCTAssertEqual(ReplaceWords.cleanedUp(notice, in: nil), first + "The server didn’t take it, and nothing was replaced. The new one is “a 2.txt”.")
+        notice.isDone = nil
+        XCTAssertEqual(ReplaceWords.cleanedUp(notice, in: nil), first + "The server didn’t confirm how it ended. Check both locations before you try again. The new one is “a 2.txt”.")
+        XCTAssertEqual(ReplaceWords.atTheEnd("a.txt", ReplaceEnd(how: .stopped, new: "a 2.txt")), "The transfer was stopped, so “a.txt” wasn’t replaced. The new one is “a 2.txt”.")
+    }
+
     /// Records of this build that were written before the two new fields.
     func testAnOlderNoticeCanStillBeRead() throws {
         let old = Data(#"{"name":"Photos","old":"Photos","new":["Photos 2"],"parts":[]}"#.utf8)
@@ -84,6 +100,7 @@ final class ReplaceWordsTests: XCTestCase {
         XCTAssertEqual(name("smb", "stick:2026/december"), "december")
         XCTAssertEqual(name("smb", "stick:december"), "december")
         XCTAssertEqual(name("smb", "stick:"), "stick")
+        XCTAssertNil(name("webdav", "/Backup/.NX-dir-1"), "a hidden name is never said")
     }
 
     // MARK: A whole copy

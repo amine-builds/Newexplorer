@@ -38,6 +38,12 @@ Branch `dev/build84`, on top of `e41e6cf` (Build 83). Version 2.0.84 in both app
 5. A rename that the server carries out late can leave the original name empty. The app looks for its hidden names for 30 days, each time the folder is opened.
 6. When a WebDAV server moves only a part of a folder (207), its contents lie in two places. The app names both.
 
+Three more need several unusual things at once. No test plays them:
+
+7. Somebody changes something in a folder while the new one is being uploaded: the old folder still makes room. Both stay, the change is in the old one, and the app names it. For a folder the last look compares only the kind, because its date and version say little about what is inside.
+8. After a lost answer, somebody moves the new folder away and gives the old one's dated name to another thing, all before the parent folder is opened again: the app can give that thing the wanted name. Nothing is deleted.
+9. On the PC a program puts a folder in the place of a file in the very moment of the file's deletion, and something in it is open: the answer says "in use", although a part of that folder can be gone.
+
 A replaced folder keeps its space until it is deleted by hand. What a record of an older version has left as `Recovered-...` is said only until the app ends.
 
 **Tested.** The laptop compiles both apps and the app's tests after each commit, and runs the Rust tests and the web tests of the Companion's window on Windows. On Linux, with stand-ins for Apple's frameworks: the parts of the app without pages, with the unit tests that need no iPhone, against made-up servers, a made-up PC and a small SFTP server on the same machine. The steps of Replace were also played more than a million times with bad answers, changes by somebody else and ends of the app in between. Nothing but the six limits came up.
@@ -65,6 +71,24 @@ Point 7 can only happen on Windows: `b84_what_keeps_an_old_file_in_its_place_is_
 Tested on Linux, as above: the new tests of points 1 to 4 and all older ones that run there. For point 2 the relay in the test breaks a real SFTP connection to the small server. The new tests were no longer green when the repair of points 1, 2 and 4, or the app's half of point 3, was taken out again. The repairs were on an iPhone too, before the word `in-use` was added to point 3. Not tested: point 5 with a tap on OK, points 3 and 7 with a real program and an iPhone.
 
 For new tests: a copy or an upload in which an old name can stay always gets a listener (`TransferHooks.replaced`, or `tell`).
+
+### Step 84.7: nine small repairs
+
+On top of `bc8c1ef`, one commit.
+
+| # | Problem | Cause | Repair |
+| --- | --- | --- | --- |
+| 1 | Stop during a move or a Replace on a slow server: the app said "cancelled" after two seconds, and the server's answer could still set off the whole move after that, without a word. | The last steps run on a task of their own, and only the copy that waited for them knew about Stop. | `App/ServerPlaces.swift` (`ReplaceGate`), `App/ServerReplace.swift` (`mayBegin`): right before the first request that changes something the steps ask whether Stop was tapped. Then nothing begins. A complete upload whose name isn't free gets a name of its own, as with Keep both, and the app says it. When the first change was already on its way, the copy doesn't say "cancelled" but that the end isn't known yet, and the app's own notice says how it ended, also when nothing is left behind. |
+| 2 | A file that had arrived completely in a new folder stayed hidden when the connection broke right before its last rename. | Files in a folder that the copy had made itself had no record, because nothing can be in their way there. | `App/ServerPlaces.swift` (`arrive`, `follow`): they have one now, still without a look more. When their folder arrives under a hidden name itself, the records go along with its visible name, and after Stop it gets that name only when its last file is through. |
+| 3 | The page for duplicates in the Companion's window could move a file into the bin that had been edited after the search, when its length was the same. | For the copy that stays, length and date were compared, for the ticked one only the length. | `Companion/ui/app.js` (`showDuplicates`), `Companion/src/window_delete.rs` (`twin_stays`): the date of the ticked one goes along too. Unless both dates are unchanged the bytes are compared again. The words say that they aren't the same any more. |
+| 4 | "The server didn't take the name", and the file had that very name. | The clean-up after a refused or an unanswered rename tries the same name again. When that worked, the first answer still counted. | `App/ServerReplace.swift` (`end`): then the copy has worked. When an old one was to make room and an answer is missing, it stays "not confirmed". |
+| 5 | The app's own notice could come back once after a restart of the app, although OK was tapped. | The notice had just come, and the look at the next record of the folder was still going on. Then the tap was only kept in memory. | `App/OperationRecovery.swift` (`recover`): at the end every record of the look is asked, not only those that had a notice before it. |
+| 6 | The name that the old one was to get stayed in the record after the server had refused it. What has that name belongs to somebody else. | Only the other names were taken out after a clear no. | `App/ServerReplace.swift` (`run`, step 3): this one too. |
+| 7 | "Replace all" also covered a folder that had the same date and another version. | The version of a folder was read and thrown away. | `App/WebDAVBackend.swift` (`RawResponse.look`): it counts for "Replace all" now, and only there. |
+| 8 | A copy inside the PC that lost its answer because the Companion was started again only said that the result isn't confirmed. | The words about the restart were replaced on the way. | `App/WebDAVBackend.swift` (`serverCopyFile`): the app says both. |
+| 9 | The PC's one check for every request let `upload/a/b/status` through to the part that then answered 404. | The rule for a name between two others took any number of parts. | `Companion/src/road.rs` (`At::Between`): exactly one. |
+
+Each repair has a test that was red before it. Tested on Linux, as above, and the Companion's window with its web test. Not tested on an iPhone, with a real server, a real PC or the real bin. The steps of Replace were played again with bad answers, changes by somebody else and ends of the app in between.
 
 **Check first on devices.** Replace a folder and a file on each kind of server, and once with the connection cut in the middle. Delete something too large for the bin in the Companion's window. A copy between two panes of one PC, one over the cable and one over Wi-Fi. The Companion closed and opened during a copy. The cable from one PC to another and back.
 

@@ -11,6 +11,9 @@ private final class MadeUpFolder: ServerFolder, @unchecked Sendable {
     let kind: ServerKind
     let scope: OperationScope
     var olderScope: OperationScope?
+    func scope(of folder: String) -> OperationScope {
+        OperationScope(kind: scope.kind, host: scope.host, port: scope.port, user: scope.user, path: scope.path + "/" + folder)
+    }
     var lastNo: String? { "Access denied." }
     var ignoresCase: Bool { kind == .smb }
     var caseSensitive: Bool { !ignoresCase }
@@ -247,6 +250,62 @@ final class ServerPlacesTests: XCTestCase {
     // MARK: No answer
 
     /// The answer to one request is missing. Nothing gets lost, nothing stays hidden, and nothing is said to be done.
+    /// The notice has come only with this very look, and OK is tapped while the look at the next record is still going on.
+    func testB84OKOnANoticeThatHasJustCome() async throws {
+        let folder = MadeUpFolder(.smb, ["a.txt": MadeUpFolder.file("old"), "b.txt": MadeUpFolder.file("old")])
+        folder.onRequest = { $0.hasPrefix("rename .NX-") ? .ends : nil }
+        // Both at the same time, so neither looks at the other one's record.
+        try? await recovery.arrive("a.txt", replacing: folder.thing("a.txt")!.look, in: folder) { hidden, _ in
+            try? await self.copy("b.txt", over: folder.thing("b.txt")!.look, to: folder)
+            folder.put(hidden, self.new)
+        }
+        for name in ["a.txt", "b.txt"] { folder.put(name, MadeUpFolder.file("theirs", 700)) }
+        let next = OperationRecovery(directory: journal)
+        XCTAssertEqual(next.records().count, 2)
+        XCTAssertEqual(next.unseen().count, 0)
+        folder.onRequest = { [next] _ in
+            let first = next.unseen()
+            if first.count == 1 { next.saw(first) }
+            return nil
+        }
+        try await next.recover(in: folder.scope, directory: folder)
+        XCTAssertEqual(next.unseen().count, 1, "the second one")
+        XCTAssertEqual(OperationRecovery(directory: journal).unseen().count, 1, "the first one doesn't come back after a restart")
+    }
+
+    /// A clear no to the first rename, and the same name works a moment later: the copy has worked, and nobody is told anything else.
+    func testB84ANameThatWorksTheSecondTime() async throws {
+        for way in [MadeUpFolder.Way.refused, .lost(done: false)] {
+            let folder = MadeUpFolder(.webdav), once = Told(), told = Told()
+            folder.onRequest = { request in
+                guard request.hasPrefix("rename"), once.all.isEmpty else { return nil }
+                once.add(ReplaceEnd(how: .refused))
+                return way
+            }
+            do { try await copy("Child.txt", over: nil, to: folder, tell: told.add) } catch { XCTFail("\(way): \(error.localizedDescription)") }
+            XCTAssertEqual(folder.texts, ["Child.txt": "new!!"], "\(way)")
+            XCTAssertEqual(told.all, [], "\(way)")
+        }
+    }
+
+    /// Somebody else takes the dated name in the very moment before the rename, and moves the old one away. Their folder keeps its name.
+    func testB84ANameThatWasRefusedBelongsToSomebodyElse() async throws {
+        let folder = MadeUpFolder(.smb, ["Photos": MadeUpFolder.folder("old")])
+        folder.onRequest = { [weak folder] request in
+            guard request.hasPrefix("rename Photos > "), let dated = request.components(separatedBy: " > ").last else { return nil }
+            folder?.put(dated, MadeUpFolder.folder("theirs"))
+            folder?.put("Photos", nil)
+            return .refused
+        }
+        try? await recovery.arrive("Photos", replacing: folder.thing("Photos")!.look, in: folder, prefix: ".NX-dir-", tell: { _ in }) { hidden, _ in
+            folder.put(hidden, MadeUpFolder.folder("new"))
+        }
+        let theirs = try XCTUnwrap(folder.texts.first { $0.value == "theirs" }?.key)
+        XCTAssertTrue(theirs.hasPrefix("Photos (replaced "), theirs)
+        XCTAssertEqual(folder.texts["Photos"], "new")
+        XCTAssertEqual(folder.texts.count, 2)
+    }
+
     func testAMissingAnswerIsNeverAYesAndNeverANo() async throws {
         for isDone in [false, true] {
             for step in ["rename a.txt", "rename .NX-", "delete .NX-"] {
@@ -361,27 +420,101 @@ final class ServerPlacesTests: XCTestCase {
         }
     }
 
-    /// Stop doesn't cut the end off between two steps, and the copy waits two seconds for it at most.
-    func testStopWaitsForTheEndTwoSecondsAtMost() async throws {
-        let folder = MadeUpFolder(.smb, ["a.txt": MadeUpFolder.file("old")]), answers = DispatchSemaphore(value: 0)
-        let isWaiting = expectation(description: "the server doesn't answer")
+    /// Holds each answer to `step` back until `letGo` is signalled, once for each.
+    private func hold(_ step: String, in folder: MadeUpFolder, _ isWaiting: XCTestExpectation, _ letGo: DispatchSemaphore) {
+        let once = Told()
         folder.onRequest = { request in
-            guard request.hasPrefix("rename a.txt") else { return nil }
+            guard request.hasPrefix(step), once.all.isEmpty else { return nil }
+            once.add(ReplaceEnd(how: .notSure))
             isWaiting.fulfill()
-            await withCheckedContinuation { goOn in DispatchQueue.global().async { answers.wait(); goOn.resume() } }
+            await withCheckedContinuation { goOn in DispatchQueue.global().async { letGo.wait(); goOn.resume() } }
             return nil
         }
-        let copy = Task { try await self.copy("a.txt", over: folder.thing("a.txt")!.look, to: folder) }
+    }
+
+    /// Stop doesn't cut the end off between two steps, and the copy waits two seconds for it at most. Then it doesn't say "cancelled",
+    /// because the first change was already on its way, and the app's own notice says how it has ended.
+    func testStopWaitsForTheEndTwoSecondsAtMost() async throws {
+        for isMove in [false, true] {
+            let folder = MadeUpFolder(.smb, ["a.txt": MadeUpFolder.file("old"), "/from/a.txt": new], at: "/Backup"), answers = DispatchSemaphore(value: 0)
+            let isWaiting = expectation(description: "the server doesn't answer")
+            hold("rename a.txt", in: folder, isWaiting, answers)
+            let asked = folder.thing("a.txt")!.look
+            let work = Task {
+                if isMove { try await self.recovery.move("/from/a.txt", to: "a.txt", replacing: asked, in: folder, tell: { _ in }) } else {
+                    folder.put("/from/a.txt", nil)
+                    try await self.copy("a.txt", over: asked, to: folder) { _ in }
+                }
+            }
+            await fulfillment(of: [isWaiting], timeout: 5)
+            let stopped = Date()
+            work.cancel()
+            do { try await work.value; XCTFail("Stop was pressed") } catch {
+                XCTAssertTrue(error is TransferUncertain, "\(error)")
+                XCTAssertTrue(error.localizedDescription.hasPrefix("“a.txt” was already on its way when the transfer was stopped."), error.localizedDescription)
+            }
+            XCTAssertLessThan(Date().timeIntervalSince(stopped), 4)
+            XCTAssertEqual(recovery.unseen(), [], "nobody knows yet")
+            // The server answers at last: the work goes on to its end, and the app says so.
+            answers.signal()
+            for _ in 0..<100 where recovery.unseen().isEmpty { try await Task.sleep(nanoseconds: 50_000_000) }
+            XCTAssertEqual(folder.texts, ["a.txt": "new!!"])
+            XCTAssertEqual(recovery.unseen().map(\.words), ["“a.txt” was already on its way when the transfer was stopped. It has arrived in “Backup”."])
+            recovery.saw(recovery.unseen())
+            XCTAssertEqual(recovery.records(), [])
+        }
+    }
+
+    /// Stop while the app still looks what is there: nothing has changed, so nothing changes any more, however late the answer comes.
+    func testB84StopBeforeTheFirstChange() async throws {
+        for (isMove, isThere) in [(true, true), (true, false), (false, true)] {
+            let context = "move: \(isMove), something is there: \(isThere)"
+            let folder = MadeUpFolder(.smb, ["/from/a.txt": new]), answers = DispatchSemaphore(value: 0), told = Told()
+            if isThere { folder.put("a.txt", MadeUpFolder.file("old")) }
+            let asked = folder.thing("a.txt")?.look, isWaiting = expectation(description: "the server doesn't answer")
+            hold("look a.txt", in: folder, isWaiting, answers)
+            let work = Task {
+                if isMove { try await self.recovery.move("/from/a.txt", to: "a.txt", replacing: asked, in: folder, tell: told.add) } else {
+                    try await self.copy("a.txt", over: asked, to: folder, tell: told.add)
+                }
+            }
+            await fulfillment(of: [isWaiting], timeout: 5)
+            work.cancel()
+            do { try await work.value; XCTFail(context) } catch { XCTAssertTrue(error is CancellationError, "\(context): \(error)") }
+            answers.signal()
+            for _ in 0..<100 where recovery.records().contains(where: { $0.server?.isRunning == true }) { try await Task.sleep(nanoseconds: 50_000_000) }
+            var expected = ["/from/a.txt": "new!!"]
+            if isThere { expected["a.txt"] = "old" }
+            if isMove {
+                XCTAssertEqual(folder.requests.filter { !$0.hasPrefix("look") }, [], context)
+                for _ in 0..<100 where !recovery.records().isEmpty { try await Task.sleep(nanoseconds: 50_000_000) }
+                XCTAssertEqual(recovery.records(), [], context)
+            } else {
+                // Everything had arrived. It gets a name of its own, and the app says it.
+                expected["a 2.txt"] = "new!!"
+                for _ in 0..<100 where recovery.unseen().isEmpty { try await Task.sleep(nanoseconds: 50_000_000) }
+                XCTAssertTrue(recovery.unseen().first?.words.hasSuffix("The new one is “a 2.txt”.") == true, "\(recovery.unseen())")
+                recovery.saw(recovery.unseen())
+            }
+            XCTAssertEqual(folder.texts, expected, context)
+            XCTAssertEqual(told.all, [], context)
+        }
+    }
+
+    /// The same, and the server answers in time: the copy itself says the name of what has arrived.
+    func testB84StopBeforeTheFirstChangeIsHeard() async throws {
+        let folder = MadeUpFolder(.smb, ["a.txt": MadeUpFolder.file("old")]), answers = DispatchSemaphore(value: 0), told = Told()
+        let asked = folder.thing("a.txt")!.look, isWaiting = expectation(description: "the server takes a moment")
+        hold("look a.txt", in: folder, isWaiting, answers)
+        let work = Task { try await self.copy("a.txt", over: asked, to: folder, tell: told.add) }
         await fulfillment(of: [isWaiting], timeout: 5)
-        let stopped = Date()
-        copy.cancel()
-        do { try await copy.value; XCTFail("Stop was pressed") } catch { XCTAssertTrue(error is CancellationError) }
-        XCTAssertLessThan(Date().timeIntervalSince(stopped), 4)
-        // The server answers at last: the work goes on to its end, and nothing is left.
+        work.cancel()
         answers.signal()
-        for _ in 0..<100 where !recovery.records().isEmpty { try await Task.sleep(nanoseconds: 50_000_000) }
+        do { try await work.value; XCTFail("Stop was pressed") } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+        XCTAssertEqual(folder.texts, ["a.txt": "old", "a 2.txt": "new!!"])
+        XCTAssertEqual(told.all.compactMap(\.new), ["a 2.txt"])
+        XCTAssertEqual(recovery.unseen(), [])
         XCTAssertEqual(recovery.records(), [])
-        XCTAssertEqual(folder.texts, ["a.txt": "new!!"])
     }
 
     // MARK: Two at once, and folders that the copy has made
@@ -411,15 +544,91 @@ final class ServerPlacesTests: XCTestCase {
         XCTAssertFalse(recovery.isPromised("else.txt", in: folder))
     }
 
-    /// Nothing can be there in a folder that the copy has just made: no look, and no record of its own.
+    /// Nothing can be there in a folder that the copy has just made: no look. The record knows the hidden name until the end.
     func testInItsOwnNewFolderACopyAsksNothing() async throws {
         let folder = MadeUpFolder(.webdav)
         try await recovery.arrive("a.txt", replacing: nil, in: folder, inNewFolder: true) { hidden, _ in
             folder.put(hidden, self.new)
-            XCTAssertEqual(self.recovery.records(), [])
+            XCTAssertEqual(self.recovery.records().first?.server?.hidden, hidden)
         }
         XCTAssertEqual(folder.requests.count, 1, "\(folder.requests)")
         XCTAssertEqual(folder.texts, ["a.txt": "new!!"])
+        XCTAssertEqual(recovery.records(), [])
+    }
+
+    /// Everything has arrived in a new folder, and the connection breaks before the last rename. The next look makes it visible.
+    func testB84AFileInANewFolderIsFoundAgain() async throws {
+        let folder = MadeUpFolder(.webdav, at: "/Backup/Photos")
+        do {
+            try await recovery.arrive("Child.txt", replacing: nil, in: folder, inNewFolder: true, tell: { _ in }) { hidden, _ in
+                folder.put(hidden, self.new)
+                folder.onRequest = { _ in .lost(done: false) }
+            }
+            XCTFail("The answer is missing")
+        } catch { XCTAssertTrue(error is TransferUncertain, "\(error)") }
+        XCTAssertEqual(hidden(folder).count, 1)
+        folder.onRequest = nil
+        let next = OperationRecovery(directory: journal)
+        try await next.recover(in: folder.scope, directory: folder)
+        XCTAssertEqual(folder.texts, ["Child.txt": "new!!"])
+        XCTAssertEqual(next.unseen().map(\.words), ["A copy into “Photos” was interrupted. The new one is “Child.txt”."])
+    }
+
+    /// The same in a folder that replaces another one. It arrives under a hidden name itself, and its file goes along with its name:
+    /// at the end of the copy, after an error, and after a restart of the app.
+    func testB84AFileGoesAlongWithItsFolder() async throws {
+        for end in ["the end", "an error", "a restart"] {
+            let folder = MadeUpFolder(.webdav, ["Photos": MadeUpFolder.folder("old")], at: "/Backup"), told = Told()
+            let inside = Told()                                                         // keeps the name of the hidden folder
+            if end == "a restart" { folder.onRequest = { $0.hasPrefix("rename Photos") ? .ends : nil } }
+            try? await recovery.arrive("Photos", replacing: folder.thing("Photos")!.look, in: folder, prefix: ".NX-dir-", tell: told.add) { hidden, _ in
+                folder.put(hidden, MadeUpFolder.folder("new"))
+                inside.add(ReplaceEnd(how: .done, new: hidden))
+                for path in ["", "/Sub"] {
+                    let child = MadeUpFolder(.webdav, at: "/Backup/" + hidden + path)
+                    child.onRequest = { _ in .lost(done: false) }
+                    try? await self.recovery.arrive("Child.txt", replacing: nil, in: child, inNewFolder: true, tell: { _ in }) { name, _ in child.put(name, self.new) }
+                }
+                if end == "an error" { throw Broken() }
+            }
+            let name = try XCTUnwrap(inside.all.first?.new)
+            if end == "a restart" {
+                XCTAssertNotNil(folder.thing(name))
+                folder.onRequest = nil
+                recovery = OperationRecovery(directory: journal)
+                try await recovery.recover(in: folder.scope, directory: folder)
+            }
+            let visible = try XCTUnwrap(folder.texts.first { $0.value == "new" }?.key)
+            XCTAssertFalse(ReplaceRecord.isHidden(visible), end)
+            XCTAssertEqual(recovery.records().map(\.scope.path).filter { $0 != "/Backup" }.sorted(), ["/Backup/" + visible, "/Backup/" + visible + "/Sub"], end)
+            recovery.records().forEach { recovery.finish($0.id) }
+        }
+    }
+
+    /// Stop while the last answer about a file in it is still missing: the folder gets its visible name only after that file has its own.
+    func testB84AFolderWaitsForItsLastFile() async throws {
+        let folder = MadeUpFolder(.webdav, ["Photos": MadeUpFolder.folder("old")], at: "/Backup"), answers = DispatchSemaphore(value: 0)
+        let isWaiting = expectation(description: "the server doesn't answer"), asked = folder.thing("Photos")!.look, inside = Told()
+        let work = Task {
+            try await self.recovery.arrive("Photos", replacing: asked, in: folder, prefix: ".NX-dir-", tell: { _ in }) { hidden, _ in
+                folder.put(hidden, MadeUpFolder.folder("new"))
+                let child = MadeUpFolder(.webdav, at: "/Backup/" + hidden)
+                self.hold("rename .NX-", in: child, isWaiting, answers)
+                defer { inside.add(ReplaceEnd(how: .notSure)) }
+                try await self.recovery.arrive("Child.txt", replacing: nil, in: child, inNewFolder: true, tell: { _ in }) { name, _ in child.put(name, self.new) }
+            }
+        }
+        await fulfillment(of: [isWaiting], timeout: 5)
+        work.cancel()
+        do { try await work.value; XCTFail("Stop was pressed") } catch { XCTAssertTrue(error is TransferUncertain, "\(error)") }
+        XCTAssertEqual(inside.all.count, 1)
+        XCTAssertEqual(folder.requests, [], "the file is still on its way")
+        answers.signal()
+        for _ in 0..<100 where recovery.unseen().count < 2 { try await Task.sleep(nanoseconds: 50_000_000) }
+        let visible = try XCTUnwrap(folder.texts.first { $0.value == "new" }?.key)
+        XCTAssertTrue(visible.hasPrefix("Photos (incomplete "), visible)
+        XCTAssertEqual(Set(recovery.unseen().map(\.words)), ["“Child.txt” was already on its way when the transfer was stopped. It has arrived in “\(visible)”.",
+                                                             "A copy into “Backup” was interrupted. The new one is “\(visible)”."])
     }
 
     func testNothingIsReplacedWhenTheRecordCantBeSaved() async throws {

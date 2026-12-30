@@ -1459,7 +1459,7 @@ function forGoodQuestion(items) {
 }
 const STAYED_WHY = {
   too_large_or_off: "It doesn't fit into the Recycle Bin.", no_bin: "There is no Recycle Bin on its drive.", in_use: "It is open in a program.",
-  path_too_long: "Its path is too long.", twin_gone: "The copy that stays is gone or has changed.", closing: "The Companion is closing.", other: "Windows couldn't do it.",
+  path_too_long: "Its path is too long.", twin_gone: "It's no longer the same as a copy that stays. Look for duplicates again.", closing: "The Companion is closing.", other: "Windows couldn't do it.",
 };
 async function sayWhatStayed(items, done) {
   if (!items.length) return;
@@ -2952,13 +2952,13 @@ function showDuplicates(p, r) {
     const files = picked.map(b => r.groups[+b.dataset.g].files[+b.dataset.f]);
     if (!(await confirmDlg(`Move ${files.length === 1 ? `“${files[0].name}”` : files.length + " files"} to the Recycle Bin?`, "You can restore them from the Recycle Bin later.", "Move"))) return;
     try {
-      // Build 84: each one goes only while a copy of its set stays that is still as the search saw it. A date from the
-      // moment of the search can't show that, so the PC compares the bytes again (0).
-      const twins = {};
+      // Build 84: each one goes only while it and a copy of its set that stays are still as the search saw them. A date from
+      // the moment of the search can't show that, so the PC compares the bytes again (0).
+      const twins = {}, seen = f => f.mtime < r.at - 2 ? f.mtime : 0;
       picked.forEach(b => {
         const g = r.groups[+b.dataset.g];
         const stay = boxes().filter(x => x.dataset.g === b.dataset.g && !x.checked && !x.disabled).slice(0, 2).map(x => g.files[+x.dataset.f]);
-        twins[g.files[+b.dataset.f].path] = stay.map(f => ({ path: f.path, size: g.size, mtime: f.mtime < r.at - 2 ? f.mtime : 0 }));
+        twins[g.files[+b.dataset.f].path] = stay.map(f => ({ path: f.path, size: g.size, mtime: seen(f), own: seen(g.files[+b.dataset.f]) }));
       });
       const done = await pcDelete(files, { permanent: false, twins });
       const gone = new Set(done.gone.map(i => i.path));

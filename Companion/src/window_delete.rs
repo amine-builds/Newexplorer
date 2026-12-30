@@ -202,22 +202,22 @@ fn one(path: &str, all: &[String], permanent: bool, twins: Option<&Value>, bin: 
     if permanent { bin.for_good(at) } else { bin.recycle(at) }
 }
 
-/// The copy that stays is a file of its own, still as the search saw it. `mtime` 0 means that its date can't show it:
-/// then the bytes are compared again.
+/// The copy that stays is a file of its own, and both are still as the search saw them. `mtime` is its date there, and `own` the
+/// date of the ticked one. 0 or none means that a date can't show it: then the bytes are compared again, as after another date.
 fn twin_stays(path: &Path, twin: &Value, all: &[String]) -> bool {
     let (Some(name), Some(size)) = (twin.get("path").and_then(Value::as_str), twin.get("size").and_then(Value::as_u64)) else {
         return false;
     };
-    let mtime = twin.get("mtime").and_then(Value::as_u64).unwrap_or(0);
+    let seen = |date: &str, now: &fs::Metadata| twin.get(date).and_then(Value::as_u64).is_some_and(|t| t != 0 && t == crate::tools::secs(now));
     if all.iter().any(|p| p.to_lowercase() == name.to_lowercase()) {
         return false;
     }
     // A link has no bytes of its own, so it is no copy that stays.
     let plain = |p: &Path| fs::symlink_metadata(p).ok().filter(|m| m.is_file() && m.len() == size);
-    let (Some(_), Some(now)) = (plain(path), plain(Path::new(name))) else {
+    let (Some(own), Some(now)) = (plain(path), plain(Path::new(name))) else {
         return false;
     };
-    (mtime != 0 && crate::tools::secs(&now) == mtime) || same_bytes(path, Path::new(name)).unwrap_or(false)
+    seen("own", &own) && seen("mtime", &now) || same_bytes(path, Path::new(name)).unwrap_or(false)
 }
 
 fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
@@ -648,10 +648,9 @@ pub(crate) mod tests {
         for p in &paths {
             fs::write(p, "same bytes").unwrap();
         }
+        let date = |name: &str| fs::metadata(d.join(name)).map(|m| crate::tools::secs(&m)).unwrap_or(1);
         let twin = |name: &str, mtime: Option<u64>| {
-            let p = d.join(name);
-            let now = fs::metadata(&p).map(|m| crate::tools::secs(&m)).unwrap_or(1);
-            json!([{ "path": p.to_str().unwrap(), "size": 10, "mtime": mtime.unwrap_or(now) }])
+            json!([{ "path": d.join(name).to_str().unwrap(), "size": 10, "mtime": mtime.unwrap_or(date(name)), "own": date("a") }])
         };
         fs::write(d.join("stays"), "same bytes").unwrap();
         fs::write(d.join("changed"), "SAME bytes").unwrap();
@@ -670,6 +669,28 @@ pub(crate) mod tests {
         let v = delete(&paths, false, Some(&twins), &bin, &Deletions::new());
         assert_eq!(words(&v), ["in_bin", "in_bin", "stayed twin_gone", "stayed twin_gone", "stayed twin_gone", "stayed twin_gone", "stayed twin_gone"]);
         assert_eq!(bin.asked.lock().unwrap().len(), 2, "Windows is never asked about the others");
+
+        // The ticked one was edited after the search, and its length is the same: it is the only one with these bytes.
+        let edited = things(&d, &["y1", "y2", "y3"]);
+        for p in &edited {
+            fs::write(p, "SAME bytes").unwrap();
+        }
+        let stays = |own: Option<u64>| {
+            let mut twin = json!([{ "path": d.join("stays").to_str().unwrap(), "size": 10, "mtime": date("stays") }]);
+            if let Some(own) = own {
+                twin[0]["own"] = own.into();
+            }
+            twin
+        };
+        // Another date than in the search, a date that can't show it, and a window without the word: the bytes decide.
+        let twins = json!({ edited[0].as_str(): stays(Some(date("y1") - 7200)), edited[1].as_str(): stays(Some(0)), edited[2].as_str(): stays(None) });
+        assert_eq!(words(&delete(&edited, false, Some(&twins), &bin, &Deletions::new())), ["stayed twin_gone"; 3]);
+        assert!(edited.iter().all(|p| Path::new(p).exists()));
+        // Only another date, the same bytes.
+        let same = things(&d, &["z"]);
+        fs::write(&same[0], "same bytes").unwrap();
+        let twins = json!({ same[0].as_str(): stays(Some(date("z") - 7200)) });
+        assert_eq!(words(&delete(&same, false, Some(&twins), &bin, &Deletions::new())), ["in_bin"]);
 
         // The twin goes in the middle, right before the second one.
         let two = things(&d, &["x1", "x2"]);

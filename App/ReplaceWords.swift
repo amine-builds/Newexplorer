@@ -26,6 +26,11 @@ enum ReplaceWords {
         return lines
     }
 
+    /// The transfer was stopped in the middle of the steps, and the end isn't known yet. The app's own notice says it (`late`).
+    static func goesOn(_ name: String) -> String {
+        "“\(name)” was already on its way when the transfer was stopped. NewExplorer tells you how it ended when the server answers. Until then, check both locations before you try again."
+    }
+
     /// The answer to the deletion of a move's original is missing.
     static func originalMayStay(_ name: String) -> String {
         "Copied, but the server didn’t confirm that the original “\(name)” was deleted. It may still be there."
@@ -60,6 +65,8 @@ enum ReplaceWords {
     /// What else the person has to know then. Nil when the line at the end says it all.
     static func atTheEnd(_ name: String, _ end: ReplaceEnd) -> String? {
         if end.how == .done { return end.oldStays == .folder ? nil : end.old.map { oldFile(name, $0, end.oldStays) } }
+        // Everything had arrived, and then the transfer was stopped.
+        if end.how == .stopped { return end.new.map { "The transfer was stopped, so “\(name)” wasn’t replaced. The new one is “\($0)”." } }
         // The upload has failed, or somebody has stopped it. Its own words don't know the name.
         return end.new.map { "“\(name)” may not be complete. What has arrived is “\($0)”." }
     }
@@ -85,6 +92,7 @@ enum ReplaceWords {
 
     /// `folder`: nil at the top of a server.
     static func cleanedUp(_ notice: ReplaceNotice, in folder: String?) -> String {
+        if notice.isLate == true { return late(notice, in: folder) }
         if notice.parts.count > 1 { return inPart(notice.name, notice.parts[0], notice.parts[1]) }
         // Nobody was there any more to hear how it has ended.
         if notice.isDone == true, let old = notice.old, notice.new.isEmpty { return oldFile(notice.name, old, notice.oldStays) }
@@ -99,6 +107,21 @@ enum ReplaceWords {
         case (nil, true): return first
         case (nil, false): return "\(first) The new \(isOne ? "one is" : "ones are") \(new)."
         }
+    }
+
+    /// What has become of something that was on its way when the transfer was stopped.
+    private static func late(_ notice: ReplaceNotice, in folder: String?) -> String {
+        let end: String
+        switch notice.isDone {
+        case true?: end = "It has arrived\(folder.map { " in “\($0)”" } ?? "")."
+        case false?: end = "The server didn’t take it, and nothing was replaced."
+        case nil: end = "The server didn’t confirm how it ended. Check both locations before you try again."
+        }
+        let left: [String]
+        if notice.isDone == true, let old = notice.old { left = [oldFile(notice.name, old, notice.oldStays)] } else {
+            left = names(ReplaceEnd(how: .notSure, old: notice.old, new: notice.new.first, parts: notice.parts), of: notice.name)
+        }
+        return (["“\(notice.name)” was already on its way when the transfer was stopped.", end] + left).joined(separator: " ")
     }
 
     /// What a record of an older version has left hidden.

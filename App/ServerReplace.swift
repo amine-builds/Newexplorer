@@ -215,6 +215,8 @@ struct ReplaceNotice: Codable, Equatable, Sendable {
     /// The Replace itself has worked, and only the words at its end have reached nobody.
     var isDone: Bool?
     var oldStays: ReplaceEnd.Why?
+    /// It was already on its way when the transfer was stopped, and only now the end is known. `isDone` is false after a clear no.
+    var isLate: Bool?
 }
 
 /// How a Replace has ended, for the words at the end of the copy.
@@ -227,6 +229,8 @@ struct ReplaceEnd: Equatable, Sendable {
         case refused
         /// The upload has failed, and nothing was replaced.
         case notArrived
+        /// The transfer was stopped before anything had changed: nothing is replaced.
+        case stopped
         /// An answer is missing.
         case notSure
     }
@@ -260,6 +264,9 @@ struct ServerReplace: Sendable {
     var taken: @Sendable (String) -> Bool = { _ in false }
     /// The copy has just made this folder itself. So nothing can have the name yet, and nobody has to look.
     var inNewFolder = false
+    /// Asked once, before the first request that changes something. False: the transfer was stopped, so nothing begins any more.
+    /// With `true` it goes on in any case.
+    var mayBegin: @Sendable (_ inAnyCase: Bool) -> Bool = { _ in true }
     var save: @Sendable (ReplaceRecord) throws -> Void
 
     /// For so long the server can still carry out a request whose answer got lost.
@@ -269,6 +276,7 @@ struct ServerReplace: Sendable {
         case refused
         case changed
         case noAnswer
+        case stopped
     }
 
     init(_ record: ReplaceRecord, at place: any ServerPlace, clock: @escaping @Sendable () -> Date = { Date() },
@@ -298,8 +306,12 @@ struct ServerReplace: Sendable {
         do {
             try saved()
             guard let asked = record.asked else {
+                // A copy has everything there already and takes nobody's place. So it gets its name, also after Stop.
+                let isCopy = record.hidden != nil
+                if isCopy { _ = mayBegin(true) }
                 // Nothing was there, and nothing may be there now.
                 if !inNewFolder { guard try await look(record.name) == nil else { throw Stop.changed } }
+                guard isCopy || mayBegin(false) else { throw Stop.stopped }
                 try await rename(newOne, to: record.name)
                 return finished(ReplaceEnd(how: .done))
             }
@@ -311,7 +323,14 @@ struct ServerReplace: Sendable {
                 : ServerNames.hiddenOld()
             record.aside = aside
             try saved()
-            try await rename(.here(record.oldName), to: aside)
+            do {
+                guard mayBegin(false) else { throw Stop.stopped }
+                try await rename(.here(record.oldName), to: aside)
+            } catch let stop as Stop where stop == .stopped || stop == .refused {
+                // Nothing has moved. What gets this name now belongs to somebody else.
+                record.aside = nil
+                throw stop
+            }
             //    What has made room? Only when it is the one from the question, the new one gets the name.
             guard let seen = try await look(aside), seen.isSame(as: asked, renamed: place.kind == .webdav) else { throw Stop.changed }
             // 4  The new one gets the name.
@@ -344,6 +363,7 @@ struct ServerReplace: Sendable {
             // Once the new one has its name, an old one that has to stay is no failure.
             case .changed: return try await end(replaced ? .done : .changedMeanwhile, stays: stays)
             case .refused: return try await end(replaced ? .done : .refused, stays: stays)
+            case .stopped: return try await end(.stopped)
             }
         }
     }
@@ -406,6 +426,13 @@ struct ServerReplace: Sendable {
         say(found.old, [found.new].compactMap { $0 })
         record.isRunning = false
         try? save(record)
+        // The clean-up has given the new one its own name after all, with a clear yes. Then it has worked. When an old one was to make
+        // room and an answer is missing, nobody can say that yet.
+        var how = how, stays = stays
+        if found.new == record.name, how != .notSure || record.asked == nil {
+            if how == .changedMeanwhile { stays = .changed }
+            how = .done
+        }
         let old = found.old == record.oldName ? nil : found.old
         return ReplaceEnd(how: how, old: old, oldStays: old == nil ? nil : record.asked?.kind == .folder ? .folder : stays,
                           new: found.new == record.name ? nil : found.new, parts: record.parts)

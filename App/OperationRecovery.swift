@@ -179,9 +179,16 @@ struct OperationScope: Codable, Hashable {
         return OperationScope(kind: "webdav", host: baseURLString.lowercased(), port: 0,
                               user: caps.isCompanion ? (caps.rootStamp ?? "") : "", path: folder)
     }
-    /// The folder's own name, for a notice. Nil at the top of a server.
+    /// The same place after the folder `from` has got the name of `to`. Nil when it isn't in there.
+    func moved(_ from: OperationScope, to: OperationScope) -> OperationScope? {
+        guard kind == from.kind, host == from.host, port == from.port, user == from.user,
+              path == from.path || path.hasPrefix(from.path + "/") else { return nil }
+        return OperationScope(kind: kind, host: host, port: port, user: user, path: to.path + path.dropFirst(from.path.count))
+    }
+    /// The folder's own name, for a notice. Nil at the top of a server, and while the folder still arrives under a hidden name.
     var folderName: String? {
         let folder = path.split(separator: "/", omittingEmptySubsequences: true).last.map(String.init)
+        if let folder, ReplaceRecord.isHidden(folder) { return nil }
         // SMB: the shared folder stands in front, `photos:2026/december`.
         return kind == "smb" ? folder.map { $0.split(separator: ":").last.map(String.init) ?? $0 } : folder
     }
@@ -482,6 +489,8 @@ final class OperationRecovery: @unchecked Sendable {
         }
     }
     func letGo(_ id: UUID) { lock.withLock { held[id] = nil } }
+    /// Is a copy still at work in this folder, or in one below it?
+    func isAtWork(in folder: OperationScope) -> Bool { lock.withLock { held.values.contains { $0.scope.moved(folder, to: folder) != nil } } }
 
     /// Every Replace on servers in this folder that isn't forgotten yet.
     func openReplaces(in scope: OperationScope, except id: UUID? = nil) -> [ReplaceRecord] {
@@ -630,7 +639,8 @@ final class OperationRecovery: @unchecked Sendable {
         guard !claimed.isEmpty else { return [] }
         defer {
             lock.withLock { for record in claimed { active.remove(record.id) } }
-            for record in claimed where record.server?.notice != nil { putAway(record.id) }
+            // Also a notice that has come only now, and was seen at once.
+            for record in claimed { putAway(record.id) }
         }
         var outcomes: [RecoveryOutcome] = []
         for record in claimed {
@@ -686,6 +696,7 @@ final class OperationRecovery: @unchecked Sendable {
         }.value
         // Without an answer the next file of a copy asks again.
         if now.lostAt == replace.lostAt { looked(at: record.id) }
+        follow(now, in: folder)
         if now.isOver(at: Date()) { try? FileManager.default.removeItem(at: file(record.id)) }
         if now.notice != nil, !hadNotice || now.notice != replace.notice {
             NXDiagnostics.shared.event("recovery_kept", item: 1)

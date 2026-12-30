@@ -602,13 +602,13 @@ final class WebDAVXMLParser: NSObject, XMLParserDelegate {
         var contentLength: Int64? = nil
         var modified: Date? = nil
         var displayName: String? = nil
-        /// Build 84: a strong version, and the server's word about this one thing when it isn't about single properties.
+        /// Build 84: a strong version (a folder's counts only for "Replace all"), and the server's word about this one thing when it isn't about single properties.
         var version: String? = nil
         var status = ""
 
         var look: ServerLook {
             ServerLook(kind: isCollection ? .folder : .file, size: isCollection ? nil : contentLength,
-                       date: modified?.timeIntervalSince1970, version: isCollection ? nil : version)
+                       date: modified?.timeIntervalSince1970, version: version)
         }
     }
 
@@ -1708,6 +1708,8 @@ final class WebDAVSession: @unchecked Sendable {
 
     static let sharedFolderChangedMessage = "Shared folder changed. Reconnect to the PC."
     static let restartStoppedCopyMessage = "NewExplorer Companion was closed or restarted on the PC, so the copy stopped. Start it again."
+    /// Build 84: the same, but the answer that got lost may have been a yes.
+    static let restartUncertainMessage = "NewExplorer Companion was closed or restarted on the PC before it confirmed the final result. Check both locations before retrying."
     static let restartStoppedDeleteMessage = "NewExplorer Companion was closed or restarted on the PC, so deleting stopped. Look at the folder before you delete the rest."
 
     /// Build 83 (review repair 4): when the PC refuses the mark (`root-changed`) in the middle of a copy or
@@ -2493,7 +2495,9 @@ final class WebDAVSession: @unchecked Sendable {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                throw TransferUncertain()
+                // Build 84: the way to the PC is found again, in a new run of NewExplorer Companion. Then the app says that too.
+                throw error.localizedDescription == Self.restartStoppedCopyMessage
+                    ? TransferUncertain(text: Self.restartUncertainMessage) : TransferUncertain()
             }
             meter?.setReconnecting(true)
             defer { meter?.setReconnecting(false) }

@@ -10,6 +10,8 @@ protocol ServerFolder: OperationDirectory, ServerPlace {
     var olderScope: OperationScope? { get }
     /// The server's own words about its last clear no.
     var lastNo: String? { get }
+    /// A folder in this one.
+    func scope(of folder: String) -> OperationScope
 }
 
 extension ServerFolder {
@@ -48,6 +50,7 @@ extension SMBOperationDirectory: ServerFolder, @unchecked Sendable {
     var kind: ServerKind { .smb }
     var ignoresCase: Bool { true }
     var scope: OperationScope { .share(server, path) }
+    func scope(of folder: String) -> OperationScope { .share(server, server.child(path, folder)) }
     var lastNo: String? { words.last }
 
     private func path(of name: ServerName) -> String {
@@ -70,6 +73,7 @@ extension SFTPOperationDirectory: ServerFolder {
     var kind: ServerKind { .sftp }
     var ignoresCase: Bool { false }
     var scope: OperationScope { .sftp(session, path) }
+    func scope(of folder: String) -> OperationScope { .sftp(session, session.child(path, folder)) }
     var lastNo: String? { words.last }
 
     private func path(of name: ServerName) -> String {
@@ -92,6 +96,7 @@ extension WebDAVOperationDirectory: ServerFolder {
     /// A PC takes `Photos` and `photos` for the same name.
     var ignoresCase: Bool { session.capabilities.isCompanion }
     var scope: OperationScope { .webDAV(session, path) }
+    func scope(of folder: String) -> OperationScope { .webDAV(session, session.child(path, folder)) }
     var olderScope: OperationScope? { .olderWebDAV(session, path) }
     var lastNo: String? { words.last }
 
@@ -167,14 +172,15 @@ struct ReplaceStopped: LocalizedError {
 extension OperationRecovery {
     /// Something new arrives in a folder on a server, and replaces the thing that the question was about, if there was one.
     ///
-    /// `inNewFolder`: the copy has just made this folder itself, so nothing can have the name, and the folder as a whole has the record.
+    /// `inNewFolder`: the copy has just made this folder itself, so nothing can have the name, and nobody looks. The record stays all the
+    /// same: when the connection breaks, it is the only one that knows the hidden name.
     /// `tell` takes the names that are left at the end. Without it the app's own notice says them.
     func arrive(_ name: String, replacing asked: ServerLook?, listedAs oldName: String? = nil, in folder: any ServerFolder,
                 prefix: String = ".NX-", inNewFolder: Bool = false, tell: ((ReplaceEnd) -> Void)? = nil,
                 upload: (String, SentBytes) async throws -> Void) async throws {
         if !inNewFolder { try await recover(in: folder.scope, directory: folder, duringACopy: true) }
         let hidden = prefix + UUID().uuidString
-        let work = try start(.arriving(name, replacing: asked, listedAs: oldName, hidden: hidden), in: folder, isRecorded: !inNewFolder)
+        let work = try start(.arriving(name, replacing: asked, listedAs: oldName, hidden: hidden), in: folder, inNewFolder: inNewFolder)
         let sent = SentBytes()
         do {
             try await upload(hidden, sent)
@@ -186,15 +192,15 @@ extension OperationRecovery {
             }
             throw error
         }
-        try check(try await finish(work, tell: tell) { try await $0.run() }, name, wasAsked: asked != nil, in: folder)
+        try check(await finish(work, tell: tell) { try await $0.run() }, name, wasAsked: asked != nil, in: folder)
     }
 
     /// A move inside the server: the new one stays at `source` until the old one has made room.
     func move(_ source: String, to name: String, replacing asked: ServerLook?, listedAs oldName: String? = nil,
               in folder: any ServerFolder, tell: ((ReplaceEnd) -> Void)? = nil) async throws {
         try await recover(in: folder.scope, directory: folder, duringACopy: true)
-        let work = try start(.moving(name, replacing: asked, listedAs: oldName, from: source), in: folder, isRecorded: true)
-        try check(try await finish(work, tell: tell) { try await $0.run() }, name, wasAsked: asked != nil, in: folder)
+        let work = try start(.moving(name, replacing: asked, listedAs: oldName, from: source), in: folder)
+        try check(await finish(work, tell: tell) { try await $0.run() }, name, wasAsked: asked != nil, in: folder)
     }
 
     /// Is this name promised to a Replace that isn't settled yet? Then a second try gets another one.
@@ -207,15 +213,12 @@ extension OperationRecovery {
     private struct Work: Sendable {
         let id: UUID
         let replace: ServerReplace
-        /// Nil inside a folder that the copy has just made itself.
-        let save: (@Sendable (ReplaceRecord) throws -> Void)?
+        let folder: any ServerFolder
+        let save: @Sendable (ReplaceRecord) throws -> Void
     }
 
-    private func start(_ made: ReplaceRecord, in folder: any ServerFolder, isRecorded: Bool) throws -> Work {
+    private func start(_ made: ReplaceRecord, in folder: any ServerFolder, inNewFolder: Bool = false) throws -> Work {
         let id = UUID(), scope = folder.scope, created = Date(), ignoresCase = folder.ignoresCase
-        guard isRecorded else {
-            return Work(id: id, replace: ServerReplace(made, at: folder, inNewFolder: true, save: { _ in }), save: nil)
-        }
         // Two copies that want the same name at the same time: the second one is refused.
         try hold(made.name, in: scope, ignoresCase: ignoresCase, by: id)
         do { try begin(OperationRecord(id: id, scope: scope, launch: launch, created: created, replace: made)) } catch {
@@ -227,22 +230,31 @@ extension OperationRecovery {
         }
         return Work(id: id, replace: ServerReplace(made, at: folder, taken: { [self] name in
             ReplaceRecord.isTaken(name, in: openReplaces(in: scope, except: id), ignoresCase: ignoresCase)
-        }, save: save), save: save)
+        }, inNewFolder: inNewFolder, save: save), folder: folder, save: save)
     }
 
-    /// The end runs on a task of its own, so Stop can't cut it off between two steps. After Stop the copy waits two seconds for it at
-    /// most. What the end still finds out after that is told in the app's own notice.
+    private enum Finish { case end(ReplaceEnd), stopped, goesOn }
+
+    /// The end runs on a task of its own, so Stop can't cut it off between two steps. Stop before the first change means that nothing
+    /// begins. After it the copy waits two seconds for the end at most. What comes later is told in the app's own notice.
     private func finish(_ work: Work, tell: ((ReplaceEnd) -> Void)?, isUpload: Bool = false,
-                        _ steps: @escaping @Sendable (inout ServerReplace) async throws -> ReplaceEnd) async throws -> ReplaceEnd? {
+                        _ steps: @escaping @Sendable (inout ServerReplace) async throws -> ReplaceEnd) async throws -> Finish {
         let gate = ReplaceGate(), hasListener = tell != nil
+        if Task.isCancelled { gate.stop() }
         let task = Task.detached { [self] in
             var replace = work.replace
+            replace.mayBegin = { gate.begin(inAnyCase: $0) }
+            // After Stop a file in this folder may still wait for its last answer. The folder gets its name only when that is over.
+            if let hidden = work.replace.record.hidden {
+                while isAtWork(in: work.folder.scope(of: hidden)) { try? await Task.sleep(nanoseconds: 50_000_000) }
+            }
             do {
                 let end = try await steps(&replace)
                 // The words of an error have the names in them. Beside a yes, and beside the words of a failed upload, somebody has
                 // to tell them. When nobody does, or nobody waits any more, they stay in the record for the app's own notice.
                 let isHeard = gate.open()
-                close(work, replace.record, end, isTold: isHeard && (hasListener || end.how != .done && !isUpload))
+                close(work, replace.record, end, isTold: isHeard && (hasListener || !end.needsListener && !isUpload),
+                      isLate: !isHeard && gate.hasBegun)
                 return end
             } catch {
                 // Only in tests: the app has ended here.
@@ -253,54 +265,86 @@ extension OperationRecovery {
             }
         }
         await gate.wait()
-        guard gate.isOpen else { return nil }
+        guard gate.isOpen else { return gate.hasBegun ? .goesOn : .stopped }
         let end = try await task.value
-        if end.leavesNames, end.how == .done || isUpload { tell?(end) }
-        return end
+        if end.leavesNames, end.needsListener || isUpload { tell?(end) }
+        return .end(end)
     }
 
-    /// Nil: Stop was pressed, and the end isn't there yet.
-    private func check(_ end: ReplaceEnd?, _ name: String, wasAsked: Bool, in folder: any ServerFolder) throws {
-        guard let end else { throw CancellationError() }
-        switch end.how {
-        case .done: return
-        case .changedMeanwhile, .refused:
-            throw ReplaceStopped(end: end, errorDescription: ReplaceWords.stopped(name, end, wasAsked: wasAsked, server: folder.lastNo))
-        case .notArrived, .notSure:
-            throw TransferUncertain(names: ReplaceWords.names(end, of: name))
+    private func check(_ finish: Finish, _ name: String, wasAsked: Bool, in folder: any ServerFolder) throws {
+        switch finish {
+        case .stopped: throw CancellationError()
+        case .goesOn: throw TransferUncertain(text: ReplaceWords.goesOn(name))
+        case let .end(end):
+            switch end.how {
+            case .done: return
+            case .stopped: throw CancellationError()
+            case .changedMeanwhile, .refused:
+                throw ReplaceStopped(end: end, errorDescription: ReplaceWords.stopped(name, end, wasAsked: wasAsked, server: folder.lastNo))
+            case .notArrived, .notSure:
+                throw TransferUncertain(names: ReplaceWords.names(end, of: name))
+            }
         }
     }
 
-    private func close(_ work: Work, _ record: ReplaceRecord, _ end: ReplaceEnd, isTold: Bool) {
+    /// `isLate`: the copy has already said that the end isn't known yet. Then the end is told, also without a name that is left.
+    private func close(_ work: Work, _ record: ReplaceRecord, _ end: ReplaceEnd, isTold: Bool, isLate: Bool) {
         defer { letGo(work.id) }
-        guard let save = work.save else { return }
         var record = record
-        if !isTold, end.leavesNames {
+        if isLate || !isTold && end.leavesNames {
+            let isNo = end.how == .refused || end.how == .changedMeanwhile
             record.notice = ReplaceNotice(name: record.name, old: end.old, new: [end.new].compactMap { $0 }, parts: end.parts,
-                                          isDone: end.how == .done ? true : nil, oldStays: end.oldStays)
-            try? save(record)
+                                          isDone: end.how == .done ? true : isLate && isNo ? false : nil, oldStays: end.oldStays,
+                                          isLate: isLate ? true : nil)
+            try? work.save(record)
         }
+        follow(record, in: work.folder)
         if record.isOver(at: Date()) { finish(work.id) } else { release(work.id) }
         if record.notice != nil { NotificationCenter.default.post(name: Self.itemsKept, object: self, userInfo: ["count": 1]) }
+    }
+
+    /// A folder that arrives under a hidden name has its own files in it, and each of them has a record with that name in its path. Once
+    /// the folder has a visible name, those that are still there go along with it.
+    func follow(_ record: ReplaceRecord, in folder: any ServerFolder) {
+        guard let hidden = record.hidden, let name = record.saidNew.last ?? (record.state == .done ? record.name : nil) else { return }
+        let from = folder.scope(of: hidden), to = folder.scope(of: name)
+        for one in records() {
+            guard let replace = one.server, let scope = one.scope.moved(from, to: to) else { continue }
+            try? update(OperationRecord(id: one.id, scope: scope, launch: one.launch, created: one.created, replace: replace))
+        }
     }
 }
 
 extension ReplaceEnd {
     /// Is there a name that the person has to know?
     var leavesNames: Bool { old != nil || new != nil || !parts.isEmpty }
+    /// Is there no error whose words have the names in them?
+    var needsListener: Bool { how == .done || how == .stopped }
 }
 
-/// Opens once: when the end is there, or two seconds after Stop.
+/// Opens once: when the end is there, or two seconds after Stop. It also knows whether anything has begun by then.
 final class ReplaceGate: @unchecked Sendable {
     static let patience: UInt64 = 2_000_000_000
     private let lock = NSLock()
     private var state = State.closed
+    private var isStopped = false, isBegun = false
     private var waiting: CheckedContinuation<Void, Never>?
     private enum State { case closed, open, left }
 
     /// The end is there. False: nobody waits for it any more.
     func open() -> Bool { settle(.open) }
     var isOpen: Bool { lock.withLock { state == .open } }
+
+    func stop() { lock.withLock { isStopped = true } }
+    /// Right before the first change. After Stop nothing begins any more, unless it goes on in any case.
+    func begin(inAnyCase: Bool) -> Bool {
+        lock.withLock {
+            guard inAnyCase || !isStopped else { return false }
+            isBegun = true
+            return true
+        }
+    }
+    var hasBegun: Bool { lock.withLock { isBegun } }
 
     func wait() async {
         await withTaskCancellationHandler {
@@ -312,6 +356,7 @@ final class ReplaceGate: @unchecked Sendable {
                 if isSettled { goOn.resume() }
             }
         } onCancel: {
+            stop()
             Task.detached { [self] in
                 try? await Task.sleep(nanoseconds: Self.patience)
                 _ = settle(.left)

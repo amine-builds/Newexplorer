@@ -1065,7 +1065,8 @@ final class Build83Tests: MadeUpCableTestCase {
 private final class FakeCopyCompanion: @unchecked Sendable {
     private let listener: NWListener
     private let lock = NSLock()
-    private let stamp = "STAMP-COPY-1"
+    /// Another run of the same PC has another one. Set it before `start`.
+    var stamp = "STAMP-COPY-1"
     private let peerID = String(repeating: "E2", count: 32)
     private let rootID = String(repeating: "DD", count: 32)
     private let offerCopyV1: Bool
@@ -2056,6 +2057,32 @@ final class SamePCTests: XCTestCase {
         XCTAssertEqual(pc.copyPostRequests, 1, "started once")
         XCTAssertEqual(pc.copyExecutionCount, 1)
         XCTAssertEqual(pc.fileData(at: "/dst/a.txt"), Data("text".utf8), "what is there stays")
+    }
+
+    /// The answer to the start is lost, and the PC is back in another run. Nobody knows how the copy has ended, and the app says why.
+    func testB84ARestartOfThePCIsNamedWhenTheEndIsUnknown() async throws {
+        let (pc, _) = try made(), later = try FakeCopyCompanion(offerCopyV1: true)
+        later.stamp = "STAMP-COPY-2"
+        pc.dropFirstStartReplyAfterExecuting = true
+        defer { pc.stop(); later.stop() }
+        let cable = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try pc.start())", link: .usb, auth: .none)
+        let wifi = try await WebDAVSession.connect(url: "http://127.0.0.1:\(try later.start())", link: .wifi, auth: .token("AAAA-BBBB-CCCC"),
+                                                   pinnedCertSHA256: String(repeating: "E2", count: 32))
+        defer { cable.disconnect(); wifi.disconnect() }
+        ways.other = wifi
+        let cut = Task { [ways] in
+            while pc.copyPostRequests == 0 { try await Task.sleep(nanoseconds: 1_000_000) }
+            ways.isOut = true
+        }
+        do {
+            try await cable.serverCopyFile(from: "/src/a.txt", to: "/dst/a.txt", replacing: false, expectedRevision: nil, knownSize: 4)
+            XCTFail("the copy belongs to the run before")
+        } catch {
+            XCTAssertTrue(error is TransferUncertain, "\(error)")
+            XCTAssertEqual(error.localizedDescription, "NewExplorer Companion was closed or restarted on the PC before it confirmed the final result. Check both locations before retrying.")
+        }
+        try await cut.value
+        XCTAssertEqual(pc.copyPostRequests + later.copyPostRequests, 1, "started once")
     }
 }
 

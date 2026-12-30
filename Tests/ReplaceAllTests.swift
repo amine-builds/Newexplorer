@@ -173,6 +173,37 @@ final class ReplaceAllTests: XCTestCase {
         XCTAssertEqual(server.files, ["/a.txt": "from 1/a.txt", "/b.txt": "from 1/b.txt", "/c.txt": "from 1/c.txt", "/d.txt": "their words"])
     }
 
+    /// A folder with the same date and another version isn't the one from the tap any more.
+    @MainActor func testB84AFolderWithAnotherVersionIsAskedAbout() async throws {
+        let server = try PlainWebDAVServer()
+        defer { server.stop() }
+        let session = try await server.start()
+        for name in ["/A", "/B", "/C"] { server.write(name, nil) }
+        let base = try Files.workspace()
+        defer { try? Files.fm.removeItem(at: base) }
+        let items = try ["A", "B", "C"].map { name -> Entry in
+            try Files.fm.createDirectory(at: base.appendingPathComponent(name), withIntermediateDirectories: true)
+            return Entry(id: name, name: name, isFolder: true, bytes: nil, date: nil)
+        }
+        let center = TransferCenter()
+        center.start(items, from: .local(base), to: .webdav(session, "/"), move: false) { _ in }
+        let first = try await nextQuestion(center, after: nil)
+        XCTAssertEqual(first?.name, "A")
+        center.choose(.replace, forAll: false)
+        let second = try await nextQuestion(center, after: first?.id)
+        XCTAssertEqual(second?.name, "B")
+        server.way = { [weak server] in
+            // Somebody changes something in C while B is copied.
+            if $0.method == "MOVE", $0.path == "/B" { server?.write("/C", nil) }
+            return nil
+        }
+        center.choose(.replace, forAll: true)
+        let third = try await nextQuestion(center, after: second?.id)
+        XCTAssertEqual(third?.name, "C")
+        center.choose(.stop, forAll: false)
+        while try await nextQuestion(center, after: third?.id) != nil {}
+    }
+
     // MARK: What is the same
 
     func testOnlyWhatIsCertainlyTheSameIsCovered() {

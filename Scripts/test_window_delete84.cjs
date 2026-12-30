@@ -138,18 +138,19 @@ const tests={
   const files=g=>['one','two','three'].map((n,i)=>({...{name:n,folder:'C:\\t'},path:at(g+n),mtime:100-i}));
   const groups=[{size:5,files:files('g')},{size:7,files:files('h')}];
   const box=(g,f,checked)=>({dataset:{g:String(g),f:String(f)},checked,disabled:false});
+  // The third one was written three seconds before the search, the others at most two.
   const list=[box(0,0,false),box(0,1,true),box(0,2,true),box(1,0,false),box(1,1,true),box(1,2,false)];
   const code=`boxes=${JSON.stringify(list)}.map(b=>({...b,closest:()=>({classList:{add(){}}})}));
    showDuplicates({},{groups:${JSON.stringify(groups)},at:101,wasted:0});await $('#dpDel').onclick();`;
   const r=plain(await run({first:{[at('gthree')]:'stayed twin_gone',[at('htwo')]:'stayed too_large_or_off'},yes:true},code));
   assert.deepEqual(r.calls,[{paths:[at('gtwo'),at('gthree'),at('htwo')],permanent:false,twins:{
-   [at('gtwo')]:[{path:at('gone'),size:5,mtime:0}],
-   [at('gthree')]:[{path:at('gone'),size:5,mtime:0}],
-   [at('htwo')]:[{path:at('hone'),size:7,mtime:0},{path:at('hthree'),size:7,mtime:98}],
+   [at('gtwo')]:[{path:at('gone'),size:5,mtime:0,own:0}],
+   [at('gthree')]:[{path:at('gone'),size:5,mtime:0,own:98}],
+   [at('htwo')]:[{path:at('hone'),size:7,mtime:0,own:0},{path:at('hthree'),size:7,mtime:98,own:0}],
   }}],'a date from the moment of the search shows nothing');
   assert.deepEqual(r.boxes.map(b=>b.disabled),[false,true,false,false,false,false],'only what is in the bin is struck out');
   assert.deepEqual(r.dialogs.map(d=>d.yes),['Move','OK'],'no question on this page');
-  assert.equal(r.dialogs[1].text,"“three”: The copy that stays is gone or has changed.\n“two”: It doesn't fit into the Recycle Bin.");
+  assert.equal(r.dialogs[1].text,"“three”: It's no longer the same as a copy that stays. Look for duplicates again.\n“two”: It doesn't fit into the Recycle Bin.");
  },
 };
 (async()=>{for(const [name,test] of Object.entries(tests)){await test();console.log('PASS',name)}})().catch(e=>{console.error(e);process.exitCode=1});
