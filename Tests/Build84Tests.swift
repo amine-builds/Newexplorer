@@ -131,4 +131,16 @@ final class Build84Tests: MadeUpCableTestCase {
         await cable.companionPing()
         XCTAssertEqual(pc.requests.count, 0)
     }
+
+    /// What a Replace has to put beside another thing is named as Keep both names it.
+    func testNumbersAreThoseOfKeepBoth() {
+        for (name, isFolder) in [("Letter.pdf", false), ("archive.tar.gz", false), (".work", false), ("Mr. Smith", false), ("a.b-c", false), ("Letter", false), ("Photos.2026", true)] {
+            var taken: Set<String> = [name]
+            for number in 2...3 {
+                let next = Files.uniqueName(name, isFolder: isFolder) { taken.contains($0) }
+                XCTAssertEqual(ServerNames.numbered(name, isFolder: isFolder, number), next)
+                taken.insert(next)
+            }
+        }
+    }
 }
