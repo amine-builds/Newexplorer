@@ -3,6 +3,17 @@ import Network
 import XCTest
 @testable import Newexplorer
 
+/// An address that shows itself in the search on Wi-Fi, then the end of the search.
+private func announced(_ url: String?, after wait: UInt64 = 0) -> AsyncStream<String> {
+    AsyncStream { found in
+        Task {
+            if wait > 0 { try? await Task.sleep(nanoseconds: wait) }
+            if let url { found.yield(url) }
+            found.finish()
+        }
+    }
+}
+
 /// A tiny NewExplorer Companion stand-in on loopback: answers OPTIONS like a Companion and serves
 /// byte ranges of one file. The first request for `freezeStart` gets its headers and then nothing,
 /// like the piece that hung in build 57 ("Waiting for data…").
@@ -302,16 +313,6 @@ final class Build58Tests: MadeUpCableTestCase {
             guard url == newURL, pin == fp else { return nil }
             guard let session = try? await WebDAVSession.connect(url: "http://127.0.0.1:\(port)", link: .wifi, auth: .none, displayName: title) else { return nil }
             return (session, newURL)
-        }
-
-        func announced(_ url: String?, after wait: UInt64 = 0) -> AsyncStream<String> {
-            AsyncStream { found in
-                Task {
-                    if wait > 0 { try? await Task.sleep(nanoseconds: wait) }
-                    if let url { found.yield(url) }
-                    found.finish()
-                }
-            }
         }
 
         // Pane 1 finishes discovery quickly and moves `old` -> `moved`; Pane 2 finishes discovery after the move.
