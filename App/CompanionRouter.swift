@@ -410,7 +410,10 @@ actor CompanionTransportRouter {
                 for meter in waiters.values { meter?.setReconnecting(true) }
                 NXDiagnostics.shared.event("route_reconnecting", code: from.recordNumber)
             }
-            if !asks, waited >= grace + wait { throw ExplorerError(Self.lostMessage, why: from == .usb ? .cableOut : .connectionLost) }
+            if !asks, waited >= grace + wait {
+                if from == .away { throw ExplorerError(AwayWords.noAnswer, why: .noAnswer) }
+                throw ExplorerError(Self.lostMessage, why: from == .usb ? .cableOut : .connectionLost)
+            }
             try await Task.sleep(nanoseconds: pause)
         }
     }

@@ -7,7 +7,7 @@ import XCTest
 final class Build86WayTests: XCTestCase {
     /// No password, no token, and not even a question without one.
     func testB86NothingGoesUnencryptedIntoTheInternet() async {
-        for auth in [WebDAVAuth.basic("name", "secret"), .token("K7JK-8BAZ-577T"), .none] {
+        for auth in [WebDAVAuth.basic(username: "name", password: "secret"), .token("K7JK-8BAZ-577T"), .none] {
             for address in ["http://203.0.113.7:8080/dav", "203.0.113.7:8080", "http://dav.example.com", "HTTP://dav.example.com/files", "http://0xCB007107"] {
                 let began = ProcessInfo.processInfo.systemUptime
                 do {

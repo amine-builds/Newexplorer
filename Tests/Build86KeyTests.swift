@@ -289,6 +289,19 @@ final class Build86KeyTests: XCTestCase {
         try await lock.open(byHand: true)
         XCTAssertTrue(lock.holds)
         XCTAssertEqual(person.asked, 3)
+
+        // iOS's own question lies over the app for a moment. When it goes, the no still counts.
+        lock.close()
+        person.answer = .no
+        await fails(AwayWords.locked) { try await lock.open() }
+        lock.cameBack()
+        await fails(AwayWords.locked) { try await lock.open() }
+        XCTAssertEqual(person.asked, 4)
+        // Away from the app and back: it may ask again.
+        lock.wentBehind()
+        lock.cameBack()
+        await fails(AwayWords.locked) { try await lock.open() }
+        XCTAssertEqual(person.asked, 5)
     }
 
     func testB86ManyAtOnceAskOnce() async throws {

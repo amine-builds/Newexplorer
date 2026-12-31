@@ -528,6 +528,8 @@ struct DevicePage: View {
     private func wordsOutside(_ row: PCRow) -> (String, isRed: Bool) {
         if isOpening(row) { return (AwayWords.seconds, false) }
         if let problem = outside.problem, problem.pc == row.fingerprint { return (problem.words, true) }
+        // "Connect" has just looked at home.
+        if ways.no?.of.pc == row.fingerprint { return (WaySwitch.isItOn, true) }
         switch row.outside() {
         case .nothing: return ("", false)
         case let .shows(until): return (AwayWords.nothingAtHome(until: until), false)
@@ -645,11 +647,11 @@ struct DevicePage: View {
     private func connection(_ row: PCRow) -> some View {
         Section {
             way(.usb, row, state: row.cable ? "Ready" : "Not plugged in", canSwitch: row.cable)
-            way(.wifi, row, state: wifiWords(row), canSwitch: row.here && WiFiStatus.shared.isOnWiFi)
+            way(.wifi, row, state: wifiWords(row), canSwitch: row.atHome && WiFiStatus.shared.isOnWiFi)
             awayLine(row)
         } header: { Text("Connection") } footer: {
             if let trying = ways.trying, trying.pc == row.fingerprint { Text(WaySwitch.tryingWords(trying)) }
-            else if let no = ways.no, no.of.pc == row.fingerprint, row.here { Text(no.words).foregroundStyle(Seaglass.red) }
+            else if let no = ways.no, no.of.pc == row.fingerprint, row.atHome { Text(no.words).foregroundStyle(Seaglass.red) }
             else if let words = linkProblem(row) { Text(words).foregroundStyle(Seaglass.orange).accessibilityIdentifier("usb-wifi-link-status") }
             else if let state = row.fingerprint.flatMap({ setUp.states[$0] }) { setUpWords(state, row) }
         }

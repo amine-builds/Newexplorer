@@ -187,8 +187,8 @@ enum AwayWords {
     static let onlyLooks = "From outside, NewExplorer only looks and copies. At home it can do this too."
     static let noAnswer = "Your PC doesn’t answer. It may be off, asleep, Away is closed, or your internet address at home has changed."
     static let notLetIn = "This PC doesn’t let this iPhone in any more. Set up Away again at home."
-    static let isOff = "Away is off for this PC on this iPhone."
-    static let locked = "Without Face ID or the code of this iPhone, nothing is opened from outside. Tap the PC in My devices to try again."
+    static let isOff = "This PC can’t be opened from outside now. Look at its page in My devices."
+    static let locked = "Face ID or the code of this iPhone is needed to open this PC from outside. Open it again on its page in My devices."
     static let noCode = "This iPhone has no code, so anybody who has it could open your PC. Set one in Settings first, then try again."
     static let noAddress = "The PC hasn’t said where it can be reached from outside. Type its address in NewExplorer on the PC, under Away, and connect once at home."
 

@@ -393,6 +393,9 @@ final class Build86Tests: XCTestCase {
         try await going.value
         XCTAssertEqual(fake.adopted, [.away])
         XCTAssertFalse(meter.away?.isWaiting == true)
+        // Nothing answers any more: the words are about outside, not about the cable.
+        do { try await router().settle(FakeRoute(facts(.away)).target, meter: meter); XCTFail("nothing answers") }
+        catch { XCTAssertEqual(error.localizedDescription, AwayWords.noAnswer) }
         // Another run of NewExplorer Companion doesn't carry it on.
         let other = FakeRoute(facts(.away))
         var restarted = facts(.away)

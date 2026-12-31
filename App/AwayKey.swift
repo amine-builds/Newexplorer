@@ -124,8 +124,10 @@ final class AwayLock: @unchecked Sendable {
     var holds: Bool { lock.withLock { isOpen && (!users.isEmpty || !isOverdue) } }
 
     func wentBehind() { lock.withLock { if left == nil { left = clock() } } }
+    /// Also called when only iOS's own question was in front of the app. That is no coming back.
     func cameBack() {
         lock.withLock {
+            guard left != nil else { return }
             if isOverdue { if users.isEmpty { isOpen = false } else { endsWithUsers = true } }
             left = nil
             saidNo = false
