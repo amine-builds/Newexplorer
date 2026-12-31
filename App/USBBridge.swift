@@ -3357,6 +3357,9 @@ final class USBBridgeService: ObservableObject {
     private var paneProvider: @MainActor () -> [USBPaneFolderSnapshot] = { [] }
     /// Build 85: this iPhone copies or works by itself. The main screen knows it.
     var isBusy: @MainActor () -> Bool = { false }
+    /// Build 85: shorter in tests.
+    var copyPatience = USBPCCopies.patience
+    private var linkCheck: Task<Void, Never>?
 
     /// Build 75 (NX075-08): tests pass their own wake lock, so the real screen is never touched.
     init(wakeLock: ScreenWakeLock? = nil) {
@@ -3446,7 +3449,8 @@ final class USBBridgeService: ObservableObject {
 
     /// Build 75 (NX075-08): for tests, takes a PC copy's progress report as the local server would. Nil: every copy is over.
     func receiveTransferStatusForTests(_ snapshot: USBPCTransferSnapshot?) {
-        if let snapshot { take(snapshot) } else { forgetCopies() }
+        guard let snapshot else { return forgetCopies() }
+        if snapshot.control, snapshot.direction == "iPhone to PC" { _ = saves.receive(snapshot); showSaves() } else { take(snapshot) }
     }
 
     var formattedPin: String {
@@ -3580,17 +3584,28 @@ final class USBBridgeService: ObservableObject {
         refreshWiFiLink()
     }
 
-    /// Whose copies with this iPhone aren't over. One stays for a moment after its end, so its PC gets the last answer. One of a PC that isn't
-    /// heard any more goes after 8 seconds, a paused save after a minute.
+    /// Whose copies with this iPhone aren't over. One stays for a moment after its end, so its PC gets the last answer. In front one of a PC that
+    /// isn't heard any more goes after 8 seconds, a paused save after a minute. In the background it has six minutes: the link is all that the PC
+    /// can go on with, and nobody is there to start it again.
     private var openCopies: [String?] {
-        pcCopies.map(\.pc) + pcSaves.filter { $0.awake || ($0.snapshot.state == "paused" && !$0.canHide) }.map(\.snapshot.pc)
+        let quiet = inBackground ? copyPatience : USBPCCopies.silence
+        return copies.open(for: quiet) + saves.open(for: quiet)
     }
 
-    /// A copy has ended: the PC that waited for it gets the link. In the background the link pauses after the last one, as it does when the app goes
-    /// there with nothing to do. One that has ended stays in the lists for a moment, so its PC gets the last answer first.
+    /// Asked when something changes in the copies of the PCs, and in the background each second until the link pauses. The PC that waits gets the link
+    /// after the last copy of the other one. In the background the link pauses when no copy is open and this iPhone itself has nothing to do.
     private func nextInLine() {
+        linkCheck?.cancel()
         if linkWaitsFor != nil, !openCopies.contains(where: { $0 == nil || $0 == linkedPC }) { refreshWiFiLink() }
-        if inBackground, openCopies.isEmpty, pcSaves.allSatisfy(\.snapshot.open), !isBusy() { wifiLink?.pause() }
+        guard inBackground, wifiLink != nil else { return }
+        if openCopies.isEmpty, !isBusy() {
+            wifiLink?.pause()
+        } else {
+            linkCheck = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if !Task.isCancelled { self?.nextInLine() }
+            }
+        }
     }
 
     /// The saved PC that the link goes to now.
@@ -3698,11 +3713,10 @@ final class USBBridgeService: ObservableObject {
         }
     }
 
-    func enterBackground(busy: Bool) {
+    func enterBackground() {
         inBackground = true
         updateCableWatch()
-        guard !busy, !pcCopying else { return }
-        wifiLink?.pause()
+        nextInLine()
     }
 
     func enterForeground() {
@@ -3713,6 +3727,7 @@ final class USBBridgeService: ObservableObject {
         _ = reverseTunnel?.liveStandby()
         updateCableWatch()
         wifiLink?.resume(refreshIdle: woke)
+        nextInLine()
         reconcileAutomaticStop()
     }
 

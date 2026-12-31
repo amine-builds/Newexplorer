@@ -154,6 +154,9 @@ struct USBPCCopies {
     static let silence: TimeInterval = 8
     /// How long one that has ended stays, as its bar does.
     static let shown: TimeInterval = 3
+    /// In the background a copy that isn't heard any more keeps its link for this long. A PC goes on by itself when Wi-Fi is back: it waits
+    /// 62 seconds for the iPhone, up to three times in a row in a save and five times in a send.
+    static let patience: TimeInterval = 6 * 60
     /// For this long an update that comes late can't start a job again that has ended.
     static let remembered: TimeInterval = 15 * 60
 
@@ -184,6 +187,11 @@ struct USBPCCopies {
     /// The jobs that run, and those that have ended a moment ago.
     func here(at now: TimeInterval = USBPCCopies.now()) -> Set<Copy> {
         Set(entries.filter { now < $0.value.ends }.map { Copy(pc: $0.key.pc, job: $0.key.id, sends: $0.key.sends, runs: $0.value.runs) })
+    }
+
+    /// Whose jobs aren't over: one that runs until nothing was heard of it for `quiet`, one that has ended for its moment.
+    func open(for quiet: TimeInterval, at now: TimeInterval = USBPCCopies.now()) -> [String?] {
+        entries.filter { now - $0.value.heard < ($0.value.runs ? quiet : Self.shown) }.map(\.key.pc)
     }
 
     /// When the next one of them goes if nothing more is heard of it.
@@ -304,6 +312,18 @@ final class USBPCSaves: @unchecked Sendable {
             return entries.values.compactMap { Self.row($0, now) }.sorted {
                 $0.snapshot.started != $1.snapshot.started ? $0.snapshot.started < $1.snapshot.started : $0.id < $1.id
             }
+        }
+    }
+
+    /// Whose saves aren't over, as in `USBPCCopies`. One that is paused waits for a person, so it has a minute at least. A bar that was put away
+    /// changes nothing: the PC may still have to hear the Cancel.
+    func open(for quiet: TimeInterval, at now: TimeInterval = USBPCSaves.now()) -> [String?] {
+        lock.withLock {
+            entries.values.filter { entry in
+                let asked = !entry.cancel.isEmpty
+                if let ended = entry.ended { return now - ended < (asked ? Self.shownAfterCancel : Self.shown) }
+                return now - entry.heard < (entry.snapshot.active || asked ? quiet : max(quiet, Self.forgotten))
+            }.map(\.snapshot.pc)
         }
     }
 

@@ -143,7 +143,7 @@ final class Build75LifecycleTests: XCTestCase {
         let originalEpoch = try await epoch()
         for busy in [false, true, false, true] {
             bridge.receiveTransferStatusForTests(busy ? snapshot("copying") : nil)
-            bridge.enterBackground(busy: busy)
+            bridge.enterBackground()
             bridge.enterForeground()
             let current = try await epoch()
             XCTAssertEqual(current, originalEpoch)

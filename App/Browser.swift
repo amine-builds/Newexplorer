@@ -1460,7 +1460,7 @@ struct ExplorerView: View {
                 // Build 79 (NX079-10): keeping the screen awake by hand ends here; the next time is a new choice.
                 wakeLock.leftScreen()
                 // Build 75 (NX075-08, F-14): with nothing copying, the idle Wi-Fi link pauses in the background.
-                usbBridge.enterBackground(busy: transfers.moving || working)
+                usbBridge.enterBackground()
             }
             if phase == .active {
                 usbBridge.enterForeground()
@@ -1471,7 +1471,7 @@ struct ExplorerView: View {
         .onChange(of: transfers.moving) { _, moving in
             // Build 75 (NX075-08): a copy that ends in the background lets the idle link pause then. Build 79
             // (NX079-06): so does a batch that pauses there.
-            if !moving, usbBridge.inBackground { usbBridge.enterBackground(busy: working) }
+            if !moving, usbBridge.inBackground { usbBridge.enterBackground() }
         }
         .onChange(of: working) { _, isWorking in
             if isWorking {

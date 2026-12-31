@@ -53,6 +53,88 @@ final class Build79PCSaveTests: XCTestCase {
         XCTAssertEqual(count(3602), 1, "it is heard again")
     }
 
+    /// What the report counts and whose copies keep the Wi-Fi link, with a clock of its own. In front a copy that isn't heard any more gives the link
+    /// to a second PC after 8 seconds. In the background it keeps it for six minutes, because the PC may go on by itself.
+    func testB85APausedAndASilentSaveCountNothingAndKeepTheLink() throws {
+        var saves = USBPCSaves()
+        func count(_ now: TimeInterval) -> Int { NXReportScreen.copies(own: false, pc: [], saves: saves.rows(at: now)) }
+        func inFront(_ now: TimeInterval) -> Bool { !saves.open(for: USBPCCopies.silence, at: now).isEmpty }
+        func inBackground(_ now: TimeInterval) -> Bool { !saves.open(for: USBPCCopies.patience, at: now).isEmpty }
+        func check(_ now: TimeInterval, _ number: Int, front: Bool, background: Bool, line: UInt = #line) {
+            XCTAssertEqual(count(now), number, "the count at \(now)", line: line)
+            XCTAssertEqual(inFront(now), front, "in front at \(now)", line: line)
+            XCTAssertEqual(inBackground(now), background, "in the background at \(now)", line: line)
+        }
+
+        // Paused on the PC, then resumed until the end.
+        _ = saves.receive(try report(1, "copying"), at: 10)
+        check(10, 1, front: true, background: true)
+        _ = saves.receive(try report(2, "paused"), at: 12)
+        check(12, 0, front: true, background: true)
+        check(71, 0, front: true, background: true)
+        _ = saves.receive(try report(3, "copying"), at: 72)
+        check(72, 1, front: true, background: true)
+        _ = saves.receive(try report(4, "done", bytes: 100), at: 75)
+        check(77.9, 0, front: true, background: true)
+        check(78, 0, front: false, background: false)
+
+        // Paused, then cancelled.
+        saves = USBPCSaves()
+        _ = saves.receive(try report(1, "paused"), at: 10)
+        _ = saves.receive(try report(2, "cancelled"), at: 20)
+        check(22.9, 0, front: true, background: true)
+        check(23, 0, front: false, background: false)
+
+        // Nothing is heard any more, and nobody presses Cancel. The bar is gone after a minute.
+        saves = USBPCSaves()
+        _ = saves.receive(try report(1, "copying"), at: 10)
+        check(17.9, 1, front: true, background: true)
+        check(18, 0, front: false, background: true)
+        XCTAssertEqual(saves.rows(at: 69).first?.line, "Waiting for the PC…")
+        check(69, 0, front: false, background: true)
+        XCTAssertTrue(saves.rows(at: 70).isEmpty)
+        check(70, 0, front: false, background: true)
+        check(369, 0, front: false, background: true)
+        check(370, 0, front: false, background: false)
+
+        // With a Cancel that got no answer: the same, before Hide and after it. The PC may still have to hear it.
+        saves = USBPCSaves()
+        _ = saves.receive(try report(1, "copying"), at: 10)
+        XCTAssertTrue(saves.cancel(job))
+        check(18, 0, front: false, background: true)
+        saves.hide(job)
+        check(20, 0, front: false, background: true)
+        check(370, 0, front: false, background: false)
+    }
+
+    func testB85ASendKeepsTheLinkUntilItIsOver() throws {
+        func send(_ id: String, _ started: Int, _ state: String, index: Int = 1, count: Int = 1) throws -> USBPCTransferSnapshot {
+            try XCTUnwrap(USBPCTransferSnapshot(query: ["id": id, "started": String(started), "index": String(index), "count": String(count), "bytes": "5",
+                                                        "total": "10", "speed": "1", "state": state, "direction": "PC to iPhone"]))
+        }
+        for end in ["done", "failed", "cancelled"] {
+            var copies = USBPCCopies()
+            copies.receive(try send("film", 1, "copying"), at: 10)
+            copies.receive(try send("photo", 2, "copying"), at: 10)
+            copies.receive(try send("film", 1, end), at: 11)
+            XCTAssertEqual(copies.open(for: USBPCCopies.patience, at: 14).count, 1, "the photo, after \(end)")
+            copies.receive(try send("photo", 2, end), at: 15)
+            XCTAssertEqual(copies.open(for: USBPCCopies.patience, at: 17.9).count, 1, "the last answer goes first, after \(end)")
+            XCTAssertTrue(copies.open(for: USBPCCopies.patience, at: 18).isEmpty, end)
+        }
+        // Not heard any more, between two files too.
+        for (state, count) in [("copying", 1), ("done", 2)] {
+            var copies = USBPCCopies()
+            copies.receive(try send("film", 1, state, count: count), at: 10)
+            XCTAssertTrue(copies.here(at: 18).isEmpty)
+            XCTAssertTrue(copies.open(for: USBPCCopies.silence, at: 18).isEmpty)
+            XCTAssertEqual(copies.open(for: USBPCCopies.patience, at: 369).count, 1)
+            XCTAssertTrue(copies.open(for: USBPCCopies.patience, at: 370).isEmpty)
+            copies.receive(try send("film", 3, "copying", index: count, count: count), at: 60)
+            XCTAssertEqual(copies.here(at: 61).filter(\.runs).count, 1, "it goes on")
+        }
+    }
+
     // MARK: Build 85: every copy that runs, beside the one bar
 
     /// What a PC sends here. Each file has a start of its own on this iPhone's clock.
