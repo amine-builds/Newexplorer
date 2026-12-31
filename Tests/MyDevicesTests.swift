@@ -252,24 +252,39 @@ final class MyDevicesTests: XCTestCase {
     private struct Page: View {
         @ObservedObject var open: Open
         var body: some View {
-            Button("Under the panel") {}
-                .frame(width: 160, height: 60)
+            // Only a picture, as the buttons at the top of the main screen.
+            Button {} label: { Image(systemName: "star").frame(width: 160, height: 60).contentShape(Rectangle()) }
+                .accessibilityLabel("Under the panel")
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .modifier(SidePanel(isOpen: $open.isOpen, animation: Motion.standard.spring(false)) {
                     Button("In the panel") {}.frame(maxWidth: .infinity, maxHeight: .infinity)
                 })
         }
     }
-    /// What VoiceOver can go to, and whether something says that nothing else counts.
-    @MainActor private func spoken(_ thing: NSObject, _ names: inout Set<String>, _ modal: inout Bool) {
+    private struct Spoken { var names: [String: CGRect] = [:], modal: Set<String>? }
+    /// What VoiceOver can go to, with its place. As soon as something is modal, only what is in it counts.
+    @MainActor private func spoken(_ thing: NSObject, _ out: inout Spoken, inModal: Bool = false) {
         if (thing as? UIView)?.isHidden == true || thing.accessibilityElementsHidden { return }
-        if thing.accessibilityViewIsModal { modal = true }
-        if let name = thing.accessibilityLabel, thing.isAccessibilityElement { names.insert(name) }
-        for case let one as NSObject in thing.accessibilityElements ?? [] { spoken(one, &names, &modal) }
-        for one in (thing as? UIView)?.subviews ?? [] { spoken(one, &names, &modal) }
+        let inModal = inModal || thing.accessibilityViewIsModal
+        if inModal, out.modal == nil { out.modal = [] }
+        if let name = thing.accessibilityLabel, thing.isAccessibilityElement {
+            out.names[name] = thing.accessibilityFrame
+            if inModal { out.modal?.insert(name) }
+        }
+        for case let one as NSObject in thing.accessibilityElements ?? [] { spoken(one, &out, inModal: inModal) }
+        for one in (thing as? UIView)?.subviews ?? [] { spoken(one, &out, inModal: inModal) }
+    }
+    /// What VoiceOver finds under a finger: the same question to iOS as in a test with a finger. Nil when iOS has no answer to it here.
+    @MainActor private func underTheFinger(_ point: CGPoint, in window: UIWindow) -> String? {
+        typealias Ask = @convention(c) (NSObject, Selector, CGPoint, UIEvent?) -> Unmanaged<AnyObject>?
+        let question = NSSelectorFromString("accessibilityHitTest:withEvent:")
+        guard window.responds(to: question), let ask = window.method(for: question) else { return nil }
+        guard let found = unsafeBitCast(ask, to: Ask.self)(window, question, point, nil)?.takeUnretainedValue() as? NSObject else { return "nothing" }
+        return (found.accessibilityLabel ?? "no name") + (found.accessibilityTraits.contains(.button) ? ", button" : "")
     }
 
-    /// While the panel is there VoiceOver knows nothing but the panel, and afterwards nothing of it.
+    /// While the panel is there VoiceOver knows nothing but the panel, and afterwards nothing of it. Then a finger finds the button again at its
+    /// place. It didn't, because the page behind the panel was hidden and came back.
     @MainActor
     func testB85NothingOfThePanelStaysBehind() async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
@@ -280,29 +295,34 @@ final class MyDevicesTests: XCTestCase {
             window.isHidden = true
             window.rootViewController = nil
         }
-        func now() async throws -> (names: Set<String>, modal: Bool) {
+        func now() async throws -> Spoken {
             try await Task.sleep(nanoseconds: 1_200_000_000)
-            var names = Set<String>(), modal = false
-            spoken(window, &names, &modal)
-            return (names, modal)
+            var out = Spoken()
+            spoken(window, &out)
+            return out
         }
         let before = try await now()
-        guard before.names == ["Under the panel"] else { throw XCTSkip("iOS makes this list only when something like VoiceOver asks for it: \(before.names)") }
+        guard Set(before.names.keys) == ["Under the panel"], let place = before.names["Under the panel"] else {
+            throw XCTSkip("iOS makes this list only when something like VoiceOver asks for it: \(before.names)")
+        }
+        let middle = CGPoint(x: place.midX, y: place.midY), found = underTheFinger(middle, in: window)
         for round in 1...2 {
             open.isOpen = true
             let during = try await now()
-            XCTAssertEqual(during.names, ["In the panel"], "round \(round)")
+            XCTAssertEqual(during.modal, ["In the panel"], "round \(round): \(during.names)")
             open.isOpen = false
             let after = try await now()
-            XCTAssertEqual(after.names, ["Under the panel"], "round \(round)")
-            XCTAssertFalse(after.modal, "round \(round)")
+            XCTAssertEqual(Set(after.names.keys), ["Under the panel"], "round \(round)")
+            XCTAssertNil(after.modal, "round \(round)")
+            XCTAssertEqual(underTheFinger(middle, in: window), found, "round \(round): what lies under the finger, before it was \(found ?? "not known")")
         }
         // Closed before it is quite open.
         open.isOpen = true
         try await Task.sleep(nanoseconds: 60_000_000)
         open.isOpen = false
         let after = try await now()
-        XCTAssertEqual(after.names, ["Under the panel"])
+        XCTAssertEqual(Set(after.names.keys), ["Under the panel"])
+        XCTAssertEqual(underTheFinger(middle, in: window), found)
     }
     #endif
 }

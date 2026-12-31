@@ -72,6 +72,12 @@ final class LocationChoiceTests: XCTestCase {
         XCTAssertTrue(waitUntilHittable(button), app.debugDescription)
         XCTAssertGreaterThanOrEqual(button.frame.width, 44, "tap target")
         XCTAssertGreaterThanOrEqual(button.frame.height, 44, "tap target")
+        // The buttons up here have only a picture. Each one that iOS finds at its place now has to be found there after the panel too: a finger
+        // of somebody who uses VoiceOver goes the same way.
+        let up = ["my-devices-button", "keep-awake-now", "view-mode"].map { app.buttons[$0] }.filter { $0.exists && $0.isHittable }
+        func allAreFoundAgain(_ when: String) {
+            for one in up { XCTAssertTrue(waitUntilHittable(one), when + ". " + whatLies(over: one, in: app)) }
+        }
         button.tap()
         let scan = app.buttons["usb-wifi-link-scan"], close = app.buttons["devices-close"]
         XCTAssertTrue(scan.waitForExistence(timeout: 5), app.debugDescription)
@@ -82,13 +88,13 @@ final class LocationChoiceTests: XCTestCase {
         XCTAssertTrue(waitUntilHittable(close, timeout: 10), app.debugDescription)
         close.tap()
         XCTAssertTrue(scan.waitForNonExistence(timeout: 5), app.debugDescription)
-        // Nothing of the panel stays behind: what lies here is what VoiceOver finds at this place.
-        XCTAssertTrue(waitUntilHittable(button), whatLies(over: button, in: app))
+        allAreFoundAgain("After Close")
         button.tap()
         XCTAssertTrue(scan.waitForExistence(timeout: 5), app.debugDescription)
         // Beside the panel.
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.96, dy: 0.6)).tap()
         XCTAssertTrue(scan.waitForNonExistence(timeout: 5), app.debugDescription)
+        allAreFoundAgain("After a tap beside the panel")
     }
 
     /// Build 85: the report stands behind the three dashes at the top right, two taps from the main screen, and no more in a pane's menu.

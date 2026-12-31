@@ -96,9 +96,11 @@ struct MyDevicesHost: ViewModifier {
 
 /// Slides something in from the left over a page. A tap beside it closes it.
 ///
-/// Build 85: the panel leaves in two steps. First it slides out, and from that moment on it takes no taps and VoiceOver doesn't know it any
-/// more. Only when it is out it is taken away. When it was taken away at once, with a transition and marked as modal, something of it stayed
-/// for VoiceOver and the finger tests: the button under it could be tapped, but not found at its place.
+/// Build 85: the panel leaves in two steps. First it slides out, and from that moment on it takes no taps. Only when it is out it is taken away.
+///
+/// The page behind it is never hidden from VoiceOver, for the reason in `placedPane`: when hidden things come back, SwiftUI can leave a button
+/// that has only a picture without its place. It is in the list of what is there, and a finger on it doesn't find it. The panel is marked as
+/// modal instead, so VoiceOver stays in it as long as it is there.
 struct SidePanel<Panel: View>: ViewModifier {
     @Binding var isOpen: Bool
     var animation: Animation?
@@ -109,8 +111,6 @@ struct SidePanel<Panel: View>: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            // This alone keeps VoiceOver in the panel.
-            .accessibilityHidden(isOpen)
             .overlay {
                 if isThere {
                     GeometryReader { area in
@@ -127,10 +127,11 @@ struct SidePanel<Panel: View>: ViewModifier {
                                 .background(Seaglass.canvas.ignoresSafeArea())
                                 .opacity(slides || isIn ? 1 : 0)
                                 .offset(x: slides && !isIn ? -(width + area.safeAreaInsets.leading + 8) : 0)
+                                .accessibilityElement(children: .contain)
+                                .accessibilityAddTraits(.isModal)
                         }
                     }
                     .allowsHitTesting(isOpen)
-                    .accessibilityHidden(!isOpen)
                     .onAppear { slide(in: isOpen) }
                 }
             }
