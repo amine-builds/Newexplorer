@@ -21,8 +21,7 @@ pub enum Road {
     Network,
     /// Everything else that starts on this PC.
     ThisPc,
-    /// From outside the home network. No connection can get this way yet.
-    #[allow(dead_code)]
+    /// From outside the home network, through the door (`away/door.rs`).
     Away,
 }
 
@@ -165,8 +164,7 @@ struct Row {
     methods: &'static [&'static str],
     at: At,
     who: Who,
-    /// The word that opens the row for a paired iPhone from outside the home network. None: closed there, as every
-    /// row is today.
+    /// The word that opens the row for a paired iPhone from outside the home network. None: closed there.
     away: Option<Word>,
 }
 
@@ -174,35 +172,46 @@ const fn row(methods: &'static [&'static str], at: At, who: Who) -> Row {
     Row { methods, at, who, away: None }
 }
 
+/// Build 86: a row that is open from outside too, for an iPhone with the word `away`. Only what looks and copies is. What such a request
+/// may do to files that are there already stands in `server.rs` (`only_looks_and_copies`).
+const fn both(methods: &'static [&'static str], at: At, who: Who) -> Row {
+    Row { methods, at, who, away: Some(Word::Away) }
+}
+
 pub const API: &str = "/_nx/v1/";
 
 /// Every request that this Companion serves. What isn't here never reaches the code behind the check.
 const TABLE: &[Row] = &[
-    row(&["OPTIONS"], At::Files, Who::Everybody),
-    row(&["GET"], At::Is("caps"), Who::Everybody),
+    both(&["OPTIONS"], At::Files, Who::Everybody),
+    both(&["GET"], At::Is("caps"), Who::Everybody),
     row(&["POST"], At::Is("phone-key"), Who::Everybody),
     row(&["GET", "POST"], At::Is("pairing"), Who::Everybody),
     row(&["POST"], At::Is("pairing/revoke"), Who::Everybody),
     row(&["POST"], At::Is("phone-tunnel"), Who::Everybody),
-    row(&["PROPFIND", "GET", "HEAD", "PUT", "MKCOL", "DELETE", "MOVE", "COPY"], At::Files, Who::Share),
-    row(&["GET"], At::Is("list"), Who::Share),
-    row(&["GET"], At::Is("stat"), Who::Share),
-    row(&["GET"], At::Is("measure"), Who::Share),
-    row(&["GET"], At::Is("search"), Who::Share),
-    row(&["GET"], At::Is("thumb"), Who::Share),
-    row(&["GET"], At::Is("preview"), Who::Share),
+    // DELETE and MOVE from outside: only for the app's own unfinished files.
+    both(&["PROPFIND", "GET", "HEAD", "PUT", "MKCOL", "DELETE", "MOVE"], At::Files, Who::Share),
+    row(&["COPY"], At::Files, Who::Share),
+    both(&["GET"], At::Is("list"), Who::Share),
+    both(&["GET"], At::Is("stat"), Who::Share),
+    both(&["GET"], At::Is("measure"), Who::Share),
+    both(&["GET"], At::Is("search"), Who::Share),
+    both(&["GET"], At::Is("thumb"), Who::Share),
+    both(&["GET"], At::Is("preview"), Who::Share),
     row(&["GET"], At::Is("diagnostics"), Who::Share),
-    row(&["POST"], At::Is("transfer/status"), Who::Share),
-    row(&["POST"], At::Is("upload/init"), Who::Share),
-    row(&["GET"], At::Between("upload/", "/status"), Who::Share),
-    row(&["POST"], At::Between("upload/", "/commit"), Who::Share),
-    row(&["PUT", "DELETE"], At::OneUnder("upload/"), Who::Share),
-    row(&["POST"], At::Is("copy"), Who::Share),
-    row(&["GET", "DELETE"], At::OneUnder("copy/"), Who::Share),
+    both(&["POST"], At::Is("transfer/status"), Who::Share),
+    both(&["POST"], At::Is("upload/init"), Who::Share),
+    both(&["GET"], At::Between("upload/", "/status"), Who::Share),
+    both(&["POST"], At::Between("upload/", "/commit"), Who::Share),
+    both(&["PUT", "DELETE"], At::OneUnder("upload/"), Who::Share),
+    both(&["POST"], At::Is("copy"), Who::Share),
+    both(&["GET", "DELETE"], At::OneUnder("copy/"), Who::Share),
     row(&["POST"], At::Is("diagnostics/report"), Who::NoSharedPassword),
     row(&["POST"], At::Is("companion/update"), Who::CableOnly),
-    row(&["GET"], At::Is("device"), Who::Paired),
+    both(&["GET"], At::Is("device"), Who::Paired),
     row(&["POST"], At::Is("clipboard"), Who::With(Word::Clipboard)),
+    // Build 86: how an iPhone gets its key for the way in from outside. Never from outside itself.
+    row(&["GET", "POST", "DELETE"], At::Is("away-key"), Who::Paired),
+    row(&["POST"], At::Is("away-key/done"), Who::Paired),
 ];
 
 impl Row {
@@ -334,18 +343,23 @@ mod tests {
     #[test]
     fn b84_one_check_for_every_way_sender_word_and_request() {
         const EVERYBODY: &[(&str, &str)] = &[
-            ("OPTIONS", "/"), ("OPTIONS", "/folder/file.txt"), ("GET", "/_nx/v1/caps"), ("POST", "/_nx/v1/phone-key"),
+            ("POST", "/_nx/v1/phone-key"),
             ("GET", "/_nx/v1/pairing"), ("POST", "/_nx/v1/pairing"), ("POST", "/_nx/v1/pairing/revoke"), ("POST", "/_nx/v1/phone-tunnel"),
         ];
         const SHARE: &[(&str, &str)] = &[
             ("PROPFIND", "/"), ("GET", "/a.txt"), ("HEAD", "/a.txt"), ("PUT", "/a.txt"), ("MKCOL", "/new"), ("DELETE", "/a.txt"),
-            ("MOVE", "/a.txt"), ("COPY", "/a.txt"), ("GET", "/_nx/v2/list"), ("GET", "/_nx/v1"),
+            ("MOVE", "/a.txt"), ("GET", "/_nx/v2/list"), ("GET", "/_nx/v1"),
             ("GET", "/_nx/v1/list"), ("GET", "/_nx/v1/stat"), ("GET", "/_nx/v1/measure"), ("GET", "/_nx/v1/search"),
-            ("GET", "/_nx/v1/thumb"), ("GET", "/_nx/v1/preview"), ("GET", "/_nx/v1/diagnostics"),
+            ("GET", "/_nx/v1/thumb"), ("GET", "/_nx/v1/preview"),
             ("POST", "/_nx/v1/transfer/status"), ("POST", "/_nx/v1/upload/init"),
             ("GET", "/_nx/v1/upload/0123/status"), ("POST", "/_nx/v1/upload/0123/commit"), ("PUT", "/_nx/v1/upload/0123"),
             ("DELETE", "/_nx/v1/upload/0123"), ("POST", "/_nx/v1/copy"), ("GET", "/_nx/v1/copy/0123"), ("DELETE", "/_nx/v1/copy/0123"),
         ];
+        /// Build 86: as `SHARE` at home, closed from outside.
+        const HOME: &[(&str, &str)] = &[("COPY", "/a.txt"), ("GET", "/_nx/v1/diagnostics")];
+        /// Build 86: open from outside too, with the word.
+        const ANYWHERE: &[(&str, &str)] = &[("OPTIONS", "/"), ("OPTIONS", "/folder/file.txt"), ("GET", "/_nx/v1/caps")];
+        const KEY: &[(&str, &str)] = &[("POST", "/_nx/v1/away-key"), ("GET", "/_nx/v1/away-key"), ("DELETE", "/_nx/v1/away-key"), ("POST", "/_nx/v1/away-key/done")];
         const REPORT: (&str, &str) = ("POST", "/_nx/v1/diagnostics/report");
         const UPDATE: (&str, &str) = ("POST", "/_nx/v1/companion/update");
         const DEVICE: (&str, &str) = ("GET", "/_nx/v1/device");
@@ -356,17 +370,17 @@ mod tests {
                     let asks = |(method, path): (&str, &str)| may(road, access, words, method, path);
                     let home = road != Road::Away;
                     let share = home && access != Access::PairingOnly;
-                    for r in EVERYBODY {
-                        assert_eq!(asks(*r), home, "{r:?} {road:?} {access:?} {words:?}");
-                    }
-                    for r in SHARE {
-                        assert_eq!(asks(*r), share, "{r:?} {road:?} {access:?} {words:?}");
+                    // From outside only a paired iPhone's own grant, and only with the word `away`.
+                    let outside = !home && access == Access::Grant && words.contains(&Word::Away);
+                    for (requests, open) in [(EVERYBODY, home), (ANYWHERE, home || outside), (SHARE, share || outside), (HOME, share),
+                                             (KEY, home && access == Access::Grant)] {
+                        for r in requests { assert_eq!(asks(*r), open, "{r:?} {road:?} {access:?} {words:?}"); }
                     }
                     assert_eq!(asks(REPORT), share && access != Access::Shared, "{road:?} {access:?}");
                     assert_eq!(asks(UPDATE), share && road == Road::Cable, "{road:?} {access:?}");
                     // Build 85: the PC's details for a paired iPhone, the clipboard for one that has the word too.
                     let paired = home && access == Access::Grant;
-                    assert_eq!(asks(DEVICE), paired, "{road:?} {access:?} {words:?}");
+                    assert_eq!(asks(DEVICE), paired || outside, "{road:?} {access:?} {words:?}");
                     assert_eq!(asks(CLIPBOARD), paired && words.contains(&Word::Clipboard), "{road:?} {access:?} {words:?}");
                 }
             }
@@ -382,7 +396,7 @@ mod tests {
             ("GET", "/_nx/v1/diagnostics/report"), ("GET", "/_nx/v1/companion/update"), ("GET", "/_nx/v1/transfer/status"),
             ("GET", "/_nx/v1/upload/0123"), ("PUT", "/_nx/v1/upload/0123/more"), ("POST", "/_nx/v1/upload/0123/status"),
             ("GET", "/_nx/v1/upload/0123/more/status"), ("POST", "/_nx/v1/upload/0123/more/commit"), ("GET", "/_nx/v1/upload/0123/commit"),
-            ("GET", "/_nx/v1/copy"), ("POST", "/_nx/v1/copy/0123"), ("GET", "/_nx/v1/copy/0123/more"),
+            ("GET", "/_nx/v1/copy"), ("PUT", "/_nx/v1/away-key"), ("GET", "/_nx/v1/away-key/done"), ("POST", "/_nx/v1/away-key/more"), ("POST", "/_nx/v1/copy/0123"), ("GET", "/_nx/v1/copy/0123/more"),
             ("POST", "/a.txt"), ("PATCH", "/a.txt"), ("LOCK", "/a.txt"), ("PROPPATCH", "/a.txt"), ("get", "/a.txt"), ("", "/a.txt"),
         ] {
             for road in ROADS {
@@ -412,6 +426,6 @@ mod tests {
                 assert!(TABLE.iter().filter(|r| r.takes(method, path)).count() <= 1, "{method} {path}");
             }
         }
-        assert!(TABLE.iter().all(|r| r.away.is_none()), "nothing is open from outside yet");
+        assert!(TABLE.iter().all(|r| r.away.is_none_or(|w| w == Word::Away)), "one word opens the way from outside");
     }
 }

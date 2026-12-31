@@ -1429,7 +1429,7 @@ fn handle_ui_connection(
                 json_escape(&binding),
                 st.browse_reachable,
                 json_escape(st.link),
-                cfg.away.window(),
+                away_window(&cfg.away, &cfg.phone_tunnels),
                 cfg.phone_tunnels.present_count(),
                 crate::firewall::private_is_shut(),
                 cfg.phone_tunnels
@@ -1695,7 +1695,7 @@ fn handle_ui_connection(
         ("POST", "/_nx_ui/away") => {
             let body = read_small_body(&mut reader, &head)?;
             let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-            write_reply(&mut writer, away_route(&v, &cfg.away))
+            write_reply(&mut writer, away_route(&v, &cfg.away, &cfg.phone_tunnels))
         }
         // Build 85: a tap on the other way, in My devices or on Home. The old way stays when the new one isn't there.
         ("POST", "/_nx_ui/way") => {
@@ -2066,7 +2066,19 @@ fn pin_is_for(revoked: Option<&str>, connected: Option<&str>, unlocked: Option<&
 /// Build 76 (NX076-09): the trusted devices as the window shows them, with which one is connected now.
 /// Build 85: with the ways that are there, when it was here last, what it said of itself, and a text that waits for Copy.
 /// Build 86: one step on the card of Away, its router help or the window for the address. The answer is how Away stands then.
-fn away_route(v: &serde_json::Value, away: &crate::away::SharedAway) -> crate::pc_files::Reply {
+/// How Away stands, for the window. With the question of an iPhone that wants to be let in, while one waits.
+fn away_window(away: &crate::away::SharedAway, phones: &crate::phone_tunnel::SharedPhoneTunnels) -> serde_json::Value {
+    let mut out = away.window();
+    if let Some((pairing, number)) = away.question(phones) {
+        let (devices, _) = phones.trusted_devices();
+        if let Some(d) = devices.iter().find(|d| d.pairing_id == pairing) {
+            out["ask"] = serde_json::json!({ "pairing_id": pairing, "number": number, "name": d.name, "system": d.system, "short_id": crate::trust::short_id(&d.phone_id) });
+        }
+    }
+    out
+}
+
+fn away_route(v: &serde_json::Value, away: &crate::away::SharedAway, phones: &crate::phone_tunnel::SharedPhoneTunnels) -> crate::pc_files::Reply {
     use crate::away::AwayError;
     use crate::pc_files::Reply;
     let text = |k: &str| v[k].as_str().unwrap_or("");
@@ -2078,6 +2090,8 @@ fn away_route(v: &serde_json::Value, away: &crate::away::SharedAway) -> crate::p
         "address" => away.set_address(text("address")),
         "name" => away.set_name(text("name"), text("password")),
         "rule_made" => away.rule_made(),
+        // "Allow" or "Don't allow". Anything but a clear yes is a no.
+        "answer" => away.answer(phones, text("pairing_id"), text("number"), v["yes"] == serde_json::json!(true)),
         // The two pages that the help can open. The window can't name another one.
         "router_page" => return match away.router() {
             Some(ip) => crate::pc_files::open_page(&format!("http://{ip}")),
@@ -2087,7 +2101,7 @@ fn away_route(v: &serde_json::Value, away: &crate::away::SharedAway) -> crate::p
         _ => return Reply::err(400, "Unknown step."),
     };
     match done {
-        Ok(()) => Reply::json(away.window()),
+        Ok(()) => Reply::json(away_window(away, phones)),
         Err(e) => Reply::err(409, e.message()),
     }
 }
@@ -2122,6 +2136,7 @@ fn trust_list_json(ui: &UiSession, cfg: &UsbBridgeConfig, status: &Arc<RwLock<Us
                 "paused": d.paused,
                 "code": d.code,
                 "allow": d.allow.iter().map(|w| w.word()).collect::<Vec<_>>(),
+                "away_key": d.away_key,
                 "connected": connected,
             });
             if let (Some(row), Some(trust)) = (row.as_object_mut(), trust.as_object()) { row.extend(trust.clone()); }
@@ -6950,11 +6965,11 @@ mod tests {
         use crate::away::{Away, AwayError, NoWay, WayIn};
         struct Way;
         impl WayIn for Way {
-            fn open(&self, _port: u16) -> Result<(), NoWay> { Ok(()) }
+            fn open(&self, _port: u16, _: &crate::away::keys::Own) -> Result<(), NoWay> { Ok(()) }
             fn close(&self) {}
         }
         let go = |away: &crate::away::SharedAway, v: serde_json::Value| {
-            let r = away_route(&v, away);
+            let r = away_route(&v, away, &Default::default());
             (r.code, serde_json::from_slice::<serde_json::Value>(&r.body).unwrap_or_default(), String::from_utf8(r.body).unwrap())
         };
         let none = Arc::new(Away::default());
@@ -6976,6 +6991,24 @@ mod tests {
         assert_eq!(go(&away, serde_json::json!({ "action": "address", "address": "100.64.1.1" })).2, AwayError::Shared.message());
         assert_eq!(go(&away, serde_json::json!({ "action": "address", "address": "203.0.113.7" })).1["address"], "203.0.113.7");
         assert_eq!(go(&away, serde_json::json!({ "action": "port", "port": 23456 })).1["port"], 23456);
+
+        // An iPhone asks to be let in. The window is told who, and only a clear yes for this question is one.
+        let phones = crate::phone_tunnel::SharedPhoneTunnels::default();
+        phones.use_trust_in_memory("");
+        let (pair, number, key) = ("pair-a-000000000000000000000001", "1".repeat(32), crate::away::keys::clean_public_key(&format!("04{}", "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")).unwrap());
+        phones.offer_pairing(pair, &crate::phone_tunnel::PhoneInfo { id: "PHONE-A".into(), name: "My phone".into(), key: Some("a".repeat(43)), ..Default::default() }).unwrap();
+        phones.change_trust("approve", pair).unwrap();
+        let window = || away_window(&away, &phones);
+        assert!(window().get("ask").is_none());
+        away.key_asked(&phones, pair, &number, &key).unwrap();
+        assert_eq!((&window()["ask"]["pairing_id"], &window()["ask"]["number"], &window()["ask"]["name"]), (&serde_json::json!(pair), &serde_json::json!(number), &serde_json::json!("My phone")));
+        let answer = |v: serde_json::Value| away_route(&v, &away, &phones).code;
+        assert_eq!(answer(serde_json::json!({ "action": "answer", "pairing_id": pair, "number": "2".repeat(32), "yes": true })), 409, "another question");
+        assert_eq!(answer(serde_json::json!({ "action": "answer", "pairing_id": pair, "number": number, "yes": "true" })), 200);
+        assert!(!phones.has_away_key(pair) && window().get("ask").is_none(), "not a clear yes: no");
+        away.key_asked(&phones, pair, &"3".repeat(32), &key).unwrap();
+        assert_eq!(answer(serde_json::json!({ "action": "answer", "pairing_id": pair, "number": "3".repeat(32), "yes": true })), 200);
+        assert!(phones.has_away_key(pair) && window().get("ask").is_none());
     }
 
     fn check_wake_listings(addr: SocketAddr, cookie: (&str, &str), binding: &str, epoch: &str) {
@@ -7569,6 +7602,7 @@ mod tests {
             gate: crate::server::Gate::Open,
             cable: Some(cable.clone()),
             road: Default::default(),
+            visit: None,
         };
         let dav_srv = CompanionServer::bind("127.0.0.1:0", dav_cfg).unwrap();
         let dav_addr = dav_srv.local_addr();
@@ -8121,6 +8155,7 @@ mod tests {
                 gate: crate::server::Gate::Open,
                 cable: Some(cable.clone()),
                 road: Default::default(),
+                visit: None,
             },
         )
         .unwrap();

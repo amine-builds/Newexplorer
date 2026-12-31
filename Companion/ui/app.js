@@ -2605,7 +2605,7 @@ function dvParts(d, asked, write) {
   const shares = here && l.shares ? `<div><h3>Shares with this PC</h3><div>${esc(dvAnd(places) || "Nothing")}</div><small>You change it on the ${kind}.</small></div>` : "";
   parts.push(["facts", `${none}<div class="dvtwo">${ways}${details ? `<div><h3>Details${at}</h3>${details}</div>` : ""}${storage ? `<div><h3>Storage${at}</h3>${storage}</div>` : ""}${shares}</div>`]);
   parts.push(["may", `<label class="dvln dvmay"><span>Text in both directions<small>Off: no text can go between this PC and this ${kind}. On: only what somebody sends with a tap.</small></span><span class="sw"><input type="checkbox" data-word="clipboard"${may ? " checked" : ""} aria-label="Text in both directions"><span></span></span></label>`]);
-  if (awBuilt()) parts.push(["from", `<label class="dvln dvmay"><span>Let in from outside<small>On: this ${kind} gets in while Away is open. Off: only at home.</small></span><span class="sw"><input type="checkbox" data-word="away"${awMay(d) ? " checked" : ""} aria-label="Let in from outside"><span></span></span></label>`]);
+  if (awBuilt()) parts.push(["from", `<label class="dvln dvmay"><span>Let in from outside<small>${awMay(d) && !d.away_key ? `Tap Set up on this ${kind} at home, then it gets in while Away is open.` : `On: this ${kind} gets in while Away is open. Off: only at home.`}</small></span><span class="sw"><input type="checkbox" data-word="away"${awMay(d) ? " checked" : ""} aria-label="Let in from outside"><span></span></span></label>`]);
   parts.push(["last", `<div class="dvend">${here || d.paused ? '<button type="button" class="dvred" data-act="revoke">Revoke trust</button>' : `<button type="button" class="dvred" data-act="remove">Remove this ${kind}</button>`}</div>`]);
   return parts;
 }
@@ -2771,8 +2771,8 @@ trustLoad().then(dvAsk);
 /* Build 86: the way in from outside is one for all phones, so it stands once: a card across the top of My devices, and one on Home.
    Which phone may come in stands on the page of that phone. The engine says `built: false` as long as this version has no way in.
    Then none of this is shown, and the page of a phone says "Build 86", as before. */
-const awTop = $("#awTop", pages.devices), awHome = $("#awHome", homeMain), awScrim = $("#awScrim", ws);
-const AW = { hours: 12, until: 0, dlg: "", back: false, by: "name", port: false, busy: false, from: null };
+const awTop = $("#awTop", pages.devices), awHome = $("#awHome", homeMain), awScrim = $("#awScrim", ws), awAsk = $("#awAsk", ws);
+const AW = { ask: "", asked: 0, hours: 12, until: 0, dlg: "", back: false, by: "name", port: false, busy: false, from: null };
 const AW_SHARED = "Your provider shares one address between many homes. Calls from outside can't come in.";
 const AW_DYNU = {
   asking: ["Asking Dynu…", ""], good: ["Up to date at Dynu", ""],
@@ -2783,7 +2783,7 @@ const AW_DYNU = {
 function awState() { return (ST && ST.away) || { built: false }; }
 function awBuilt() { return !!awState().built; }
 function awMay(d) { return d.state === "approved" && !d.paused && (d.allow || []).includes("away"); }
-function awOf(d) { return !awBuilt() ? "Build 86" : !awMay(d) ? "Not allowed" : awState().open ? "Ready" : "Closed"; }
+function awOf(d) { return !awBuilt() ? "Build 86" : !awMay(d) ? "Not allowed" : !d.away_key ? "Not set up" : awState().open ? "Ready" : "Closed"; }
 /* The same words as the engine's `shared`, said while somebody types. */
 function awShared(typed) {
   const m = /^\s*(\d{1,3})\.(\d{1,3})\./.exec(typed); if (!m) return false;
@@ -2857,7 +2857,23 @@ function awPut(box, html) {
   const f = box.contains(document.activeElement) && document.activeElement.dataset.aw, h = f && document.activeElement.dataset.h;
   box.innerHTML = html; if (f) box.querySelector(`[data-aw="${f}"]${h ? `[data-h="${h}"]` : ""}`)?.focus();
 }
-function awDraw() { const s = awState(); awPut(awTop, awCard(s, DV.devs)); awPut(awHome, awHomeCard(s, DV.devs)); }
+function awDraw() { const s = awState(); awPut(awTop, awCard(s, DV.devs)); awPut(awHome, awHomeCard(s, DV.devs)); awQuestion(s.ask); }
+/* A phone asks to be let in from outside. The question stands over everything until somebody answers it or the phone stops asking. */
+function awQuestion(ask) {
+  const id = ask ? ask.pairing_id + " " + ask.number : ""; if (id === AW.ask) return;
+  AW.ask = id; clearTimeout(AW.askHide);
+  if (!ask) { awAsk.classList.remove("on"); AW.askHide = setTimeout(() => { awAsk.hidden = true; awAsk.replaceChildren(); }, 220); return; }
+  const d = DV.devs.find(d => d.pairing_id === ask.pairing_id) || ask, twin = DV.devs.filter(x => dvName(x).toLowerCase() === dvName(ask).toLowerCase()).length > 1;
+  awAsk.innerHTML = `<div class="dlg awask" role="dialog" aria-modal="true" aria-labelledby="awQ" tabindex="-1"><span class="dvpic big">${phoneSvg(d.shape, 58)}</span><h3 id="awQ">Let ${esc(dvName(ask))}${twin ? ` (ID ${esc(ask.short_id)})` : ""} in from outside?</h3><p>It can then open this PC's shared folder from anywhere, while Away is open.</p><div class="acts"><button type="button" class="btn gray" data-ask="no" style="height:38px">Don't allow</button><button type="button" class="btn blue" data-ask="yes" style="height:38px">Allow</button></div></div>`;
+  AW.asked = Date.now(); awAsk.hidden = false; requestAnimationFrame(() => awAsk.classList.add("on")); (awAsk.querySelector(".dlg") || awAsk).focus();
+}
+async function awAnswer(yes) {
+  const [pairing_id, number] = AW.ask.split(" ");
+  // It comes up by itself. So a click that was meant for something under it doesn't count.
+  if (!number || Date.now() - AW.asked < 600) return;
+  if (!(await awDo({ action: "answer", pairing_id, number, yes }))) pollStatus();
+  trustLoad();
+}
 function awShow(kind, from) {
   const s = awState(); if (!s.built) return;
   if (from) AW.from = from;
@@ -2905,6 +2921,8 @@ async function awClick(e) {
   }
 }
 for (const box of [awTop, awHome, awScrim]) box.addEventListener("click", awClick);
+awAsk.addEventListener("click", e => { const b = e.target.closest("[data-ask]"); return b && awAnswer(b.dataset.ask === "yes"); });
+awAsk.addEventListener("keydown", e => { if (e.key === "Escape") { e.stopPropagation(); awAnswer(false); } });
 awScrim.addEventListener("input", e => { if (e.target.id === "awAddr") awSay(awShared(e.target.value) ? AW_SHARED : ""); });
 awScrim.addEventListener("keydown", e => {
   if (e.key === "Escape") { e.stopPropagation(); awHide(); }

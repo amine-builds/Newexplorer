@@ -144,6 +144,11 @@ pub(crate) enum Conn {
 }
 
 impl Conn {
+    /// Build 86: a connection whose greeting is over (`away/door.rs`).
+    pub(crate) fn greeted(connection: ServerConnection, socket: TcpStream) -> Conn {
+        Conn::Tls(Rc::new(RefCell::new(StreamOwned::new(connection, socket))))
+    }
+
     pub(crate) fn try_clone(&self) -> io::Result<Conn> {
         match self {
             Conn::Plain(s) => Ok(Conn::Plain(s.try_clone()?)),

@@ -2,7 +2,7 @@
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 
 use super::World;
-use crate::trust::{Protector, SystemProtector};
+use crate::trust::Protector;
 
 pub struct ThisPc;
 
@@ -28,7 +28,12 @@ impl World for ThisPc {
 
     fn ask_dynu(&self, name: &str, password_hash: &str) -> Option<String> { super::dynu::ask(name, password_hash) }
 
-    fn protector(&self) -> &dyn Protector { &SystemProtector }
+    #[cfg(any(windows, not(test)))]
+    fn protector(&self) -> &dyn Protector { &crate::trust::SystemProtector }
+
+    /// Off Windows there is no protection, so there Away can't be opened. The tests have a stand-in.
+    #[cfg(all(test, not(windows)))]
+    fn protector(&self) -> &dyn Protector { &super::tests::Hidden(false) }
 }
 
 #[cfg(windows)]

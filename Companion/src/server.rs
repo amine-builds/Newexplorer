@@ -127,6 +127,8 @@ pub struct ServerConfig {
     pub cable: Option<CableSecret>,
     /// Build 84: the way of the request being served (set for each request).
     pub road: Road,
+    /// Build 86: who came through the door, set for each connection from outside. None on every other way.
+    pub visit: Option<crate::away::door::Visit>,
 }
 
 /// Build 76 review (B76-03): what one request may reach, and on whose behalf.
@@ -263,6 +265,12 @@ impl ServerConfig {
     /// Build 76 review (B76-03): true while the request's access still holds. Checked again during
     /// long downloads and right before an upload or a PUT is published.
     pub(crate) fn access_live(&self) -> bool {
+        // Build 86: what was begun from outside ends with this opening of the door, and with the word. A copy inside the PC too.
+        if self.road == Road::Away {
+            let Gate::Grant { pairing_id, grant } = &self.gate else { return false };
+            return self.visit.as_ref().is_some_and(|v| v.door_is_open() && v.pairing == *pairing_id)
+                && self.phone_tunnels.word_live(pairing_id, grant, Word::Away);
+        }
         match &self.gate {
             Gate::Open => true,
             Gate::Shared => self.shared_password.load(Ordering::Relaxed),
@@ -344,6 +352,27 @@ impl ServerConfig {
     }
 }
 
+/// Build 86: what the door leads to: the same shared folder, uploads and copies as at home.
+#[derive(Clone)]
+pub struct Rooms {
+    config: Arc<ServerConfig>,
+    uploads: Arc<UploadManager>,
+    copies: Arc<crate::server_copy::CopyManager>,
+}
+
+impl Rooms {
+    pub fn phones(&self) -> &SharedPhoneTunnels { &self.config.phone_tunnels }
+
+    #[cfg(test)]
+    pub(crate) fn copies(&self) -> &crate::server_copy::CopyManager { &self.copies }
+
+    /// One connection whose certificate has opened the door. Every request on it still needs the grant of the same pairing.
+    pub fn serve(&self, connection: rustls::ServerConnection, socket: TcpStream, visit: crate::away::door::Visit) {
+        let config = Arc::new(ServerConfig { visit: Some(visit), ..(*self.config).clone() });
+        let _ = answer_requests(Conn::greeted(connection, socket), Road::Away, None, config, &self.uploads, &self.copies);
+    }
+}
+
 pub struct CompanionServer {
     config: Arc<ServerConfig>,
     uploads: Arc<UploadManager>,
@@ -395,6 +424,11 @@ impl CompanionServer {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn rooms(&self) -> Rooms {
+        Rooms { config: self.config.clone(), uploads: self.uploads.clone(), copies: self.copies.clone() }
     }
 
     pub fn shutdown_handle(&self) -> Arc<AtomicBool> {
@@ -667,6 +701,18 @@ fn handle_connection(
         }
         None => Conn::Plain(stream),
     };
+    answer_requests(conn, road, peer_ip, config, &uploads, &copies)
+}
+
+/// Everything behind the greeting, the same on every way.
+fn answer_requests(
+    conn: Conn,
+    road: Road,
+    peer_ip: Option<std::net::IpAddr>,
+    config: Arc<ServerConfig>,
+    uploads: &UploadManager,
+    copies: &Arc<crate::server_copy::CopyManager>,
+) -> io::Result<()> {
     let mut writer = conn.try_clone()?;
     let mut reader = HttpInput::reader(conn);
     let mut requests_served: u64 = 0;
@@ -892,8 +938,8 @@ fn handle_connection(
             &mut reader,
             &mut writer,
             &request_config,
-            &uploads,
-            &copies,
+            uploads,
+            copies,
             keep_alive,
             may,
         ) {
@@ -969,6 +1015,13 @@ fn presented_secrets(head: &HttpRequestHead) -> Vec<String> {
 /// the share while its pairing is approved and connected; the cable session's grant only over the
 /// cable; the shared password only pairing, unless "Allow other WebDAV apps (shared password)" is on.
 fn authorize(head: &HttpRequestHead, config: &ServerConfig, road: Road) -> Option<Gate> {
+    // Build 86: from outside only the grant of the same pairing whose certificate opened the door, whatever else this PC allows at home.
+    if road == Road::Away {
+        let visit = config.visit.as_ref()?;
+        return presented_secrets(head).into_iter()
+            .find(|g| config.phone_tunnels.grant_owner(g).is_some_and(|o| o.pairing_id == visit.pairing))
+            .map(|grant| Gate::Grant { pairing_id: visit.pairing.clone(), grant });
+    }
     match &config.auth {
         AuthMode::Anonymous => Some(Gate::Open),
         AuthMode::Basic { .. } => is_authorized(head, &config.auth).then_some(Gate::Open),
@@ -1083,6 +1136,7 @@ fn refuse_request(
     keep_alive: bool,
 ) -> io::Result<(bool, u64)> {
     let text = "text/plain; charset=utf-8";
+    if config.road == Road::Away { return refuse_outside(writer, false); }
     let Some(sub) = head.path.strip_prefix(road::API) else {
         write_simple_response(writer, 405, "Method Not Allowed", text, b"Method not allowed.", false, &[])?;
         return Ok((false, 0));
@@ -1114,7 +1168,7 @@ fn refuse_request(
             write_simple_response(writer, 403, "Forbidden", "application/json", b"{\"error\":\"not_allowed\"}", false, &[])?;
             Ok((false, 0))
         }
-        ("GET", "device") => {
+        ("GET", "device") | (_, "away-key" | "away-key/done") => {
             let _ = read_small_body(reader, head);
             write_simple_response(writer, 403, "Forbidden", "application/json", b"{\"error\":\"not_trusted\"}", keep_alive, &[])?;
             Ok((keep_alive, 0))
@@ -1140,6 +1194,43 @@ fn refuse_request(
         }
         _ => unknown_endpoint(head, writer, keep_alive),
     }
+}
+
+/// Build 86: from outside NewExplorer looks and copies. What changes or takes away something that is there already is refused here, on
+/// the PC, whatever the app shows. DELETE and MOVE serve only a copy's own unfinished file: it gets its real name, or it goes when the
+/// copy didn't work. A copy with a name that is taken is refused where it is served (`replaces`).
+fn only_looks_and_copies(head: &HttpRequestHead, config: &ServerConfig) -> bool {
+    let unfinished = |path: &str| {
+        let (norm, full) = resolve_jailed_path(&config.current_root(), path).ok()?;
+        let (folder, name) = norm.rsplit_once('/')?;
+        // What isn't there any more is no reason to refuse: the answer is then "not found", as at home.
+        (name.starts_with(UNFINISHED) && fs::symlink_metadata(full).map_or(true, |m| m.is_file())).then(|| folder.to_string())
+    };
+    match head.method.as_str() {
+        "DELETE" => unfinished(&head.path).is_some(),
+        "MOVE" => {
+            let to = extract_destination_path(head.header("destination").unwrap_or(""));
+            unfinished(&head.path).is_some_and(|folder| to.rsplit_once('/').is_some_and(|(other, _)| other == folder))
+                && !replaces(config, &to, head.header("overwrite").is_none_or(|v| !v.trim().eq_ignore_ascii_case("F")), head.header("x-nx-dest-revision"))
+        }
+        "PUT" => !replaces(config, &head.path, true, None),
+        _ => true,
+    }
+}
+
+/// This request would put something in the place of what is there.
+fn replaces(config: &ServerConfig, path: &str, overwrite: bool, revision: Option<&str>) -> bool {
+    revision.is_some() || overwrite && resolve_jailed_path(&config.current_root(), path).is_ok_and(|(_, p)| fs::symlink_metadata(p).is_ok())
+}
+
+/// The name of a file that the app hasn't finished yet begins with this.
+const UNFINISHED: &str = ".NX-put-";
+const ONLY_COPIES: &str = "From outside, NewExplorer only looks and copies. At home it can do this too.";
+
+/// `keep_alive` only when the body was read, or there is none.
+fn refuse_outside(writer: &mut Conn, keep_alive: bool) -> io::Result<(bool, u64)> {
+    write_simple_response(writer, 403, "Forbidden", "text/plain; charset=utf-8", ONLY_COPIES.as_bytes(), keep_alive, &[(REFUSAL_HEADER, "away")])?;
+    Ok((keep_alive, 0))
 }
 
 const NO_UPDATE_HERE: &str = "This Companion can't be updated from the phone.";
@@ -1211,6 +1302,8 @@ fn dispatch_request(
     if !may {
         return refuse_request(head, reader, writer, config, keep_alive);
     }
+    let from_outside = config.road == Road::Away;
+    if from_outside && !only_looks_and_copies(head, config) { return refuse_outside(writer, false); }
     match head.method.as_str() {
         "OPTIONS" => {
             let _ = read_small_body(reader, head);
@@ -1306,7 +1399,7 @@ fn dispatch_request(
                 return Ok((keep_alive, 0));
             };
             let dest_path = extract_destination_path(dest_hdr);
-            let overwrite = head
+            let overwrite = !from_outside && head
                 .header("overwrite")
                 .map(|v| !v.trim().eq_ignore_ascii_case("F"))
                 .unwrap_or(true);
@@ -1422,12 +1515,42 @@ fn handle_fast_api(
         let local = writer.with_socket(|s| s.local_addr().ok());
         // Build 86: about Away only to a paired iPhone, and the address only to one that is allowed in from outside.
         let away = match &config.gate {
-            Gate::Grant { .. } => config.away.for_phone(config.words(&config.gate).contains(&crate::trust::Word::Away)),
+            Gate::Grant { pairing_id, .. } => config.away.for_phone(config.words(&config.gate).contains(&Word::Away), config.phone_tunnels.has_away_key(pairing_id)),
             _ => None,
         };
         let body = crate::device::answer(&crate::device::this_pc(&config.current_root()), &config.hostname,
             crate::device::link(config.road, local), crate::self_update::build_name(), away);
         write_simple_response(writer, 200, "OK", "application/json; charset=utf-8", body.to_string().as_bytes(), keep_alive, &[("Cache-Control", "no-store")])?;
+        return Ok((keep_alive, 0));
+    }
+
+    // Build 86: how a paired iPhone gets its key for the way in from outside, only at home (`away/keys.rs`).
+    if sub == "away-key" || sub == "away-key/done" {
+        let _ = read_small_body(reader, head);
+        let Gate::Grant { pairing_id, .. } = &config.gate else { return refuse_request(head, reader, writer, config, keep_alive) };
+        let (away, phones) = (&config.away, &config.phone_tunnels);
+        let number = crate::clipboard::clean_id(head.header("x-nx-item"));
+        let key = head.header("x-nx-away-key").and_then(crate::away::keys::clean_public_key);
+        let answer = match (head.method.as_str(), number, key) {
+            _ if !away.built() => Err(crate::away::AwayError::NotBuilt),
+            ("DELETE", None, _) => phones.change_word("deny", pairing_id, Word::Away.word()).map_err(|_| crate::away::AwayError::NotSaved)
+                .map(|()| { away.forget_question(pairing_id); serde_json::json!({ "state": "off" }) }),
+            ("DELETE", Some(n), _) => { away.key_cancelled(phones, pairing_id, &n); Ok(serde_json::json!({ "state": "cancelled" })) }
+            ("GET", Some(n), _) => Ok(away.key_state(phones, pairing_id, &n)),
+            ("POST", Some(n), _) if sub == "away-key/done" => away.key_done(phones, pairing_id, &n),
+            ("POST", Some(n), Some(key)) => away.key_asked(phones, pairing_id, &n, &key),
+            _ => Err(crate::away::AwayError::NoQuestion),
+        };
+        let (code, body) = match answer {
+            Ok(body) => (200, body),
+            Err(e) => (match e {
+                crate::away::AwayError::NotBuilt => 404,
+                crate::away::AwayError::OtherKey => 409,
+                crate::away::AwayError::NoQuestion => 400,
+                _ => 500,
+            }, serde_json::json!({ "error": "away_key" })),
+        };
+        write_simple_response(writer, code, http_reason(code), "application/json; charset=utf-8", body.to_string().as_bytes(), keep_alive, &[("Cache-Control", "no-store")])?;
         return Ok((keep_alive, 0));
     }
 
@@ -1782,6 +1905,8 @@ fn handle_fast_api(
                 return Ok((keep_alive, 0));
             }
         };
+        if config.road == Road::Away && replaces(config, to, overwrite, revision) { return refuse_outside(writer, keep_alive); }
+        let overwrite = overwrite && config.road != Road::Away;
         let owner = config.gate.client_owner();
         let live_cfg = config.clone();
         let op = head.header("x-nx-operation").unwrap_or("");
@@ -1919,6 +2044,8 @@ fn handle_fast_api(
                 return Ok((keep_alive, 0));
             }
         };
+        if config.road == Road::Away && replaces(config, path, overwrite, revision) { return refuse_outside(writer, keep_alive); }
+        let overwrite = overwrite && config.road != Road::Away;
         crate::nxlog::event("upload_init",head.header("x-nx-operation").unwrap_or(""),serde_json::json!({"expected":size,"overwrite":overwrite,"pinned":revision.is_some()}));
         match uploads.init_upload_expecting(&config.current_root(), path, size, overwrite, revision) {
             Ok(id) => {
@@ -1973,6 +2100,8 @@ fn handle_fast_api(
                 Some(JsonVal::Str(s)) => Some(s.clone()),
                 _ => None,
             });
+            // Build 86: "Replace" was chosen at home and the copy goes on from outside. It stays open, so it can end at home.
+            if config.road == Road::Away && uploads.replaces(id) { return refuse_outside(writer, keep_alive); }
             let op = head.header("x-nx-operation").unwrap_or("");
             let timer=std::time::Instant::now();
             crate::nxlog::event("commit_hash",op,serde_json::json!({}));
@@ -2636,7 +2765,8 @@ fn handle_webdav_put(
         return Ok((false, 0));
     }
 
-    let overwrite = head
+    // Build 86: from outside a name that is taken meanwhile stays as it is.
+    let overwrite = config.road != Road::Away && head
         .header("overwrite")
         .map(|v| !v.trim().eq_ignore_ascii_case("F"))
         .unwrap_or(true);
@@ -2991,6 +3121,7 @@ mod tests {
             gate: Gate::Open,
             cable: None,
             road: Road::default(),
+            visit: None,
         };
         let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap().with_connection_limit(1);
         let addr = server.local_addr();
@@ -3069,6 +3200,7 @@ mod tests {
             gate: Gate::Open,
             cable: None,
             road: Road::default(),
+            visit: None,
         };
         let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap();
         let addr = server.local_addr();
@@ -3116,6 +3248,7 @@ mod tests {
             gate: Gate::Open,
             cable: None,
             road: Road::default(),
+            visit: None,
         };
         let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap();
         let addr = server.local_addr();
@@ -3303,6 +3436,7 @@ mod tests {
             gate: Gate::Open,
             cable: Some(CableSecret::new().unwrap()),
             road: Road::default(),
+            visit: None,
         };
         let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap();
         let addr = server.local_addr();
@@ -3419,6 +3553,7 @@ mod tests {
                 gate: Gate::Open,
                 cable: None,
                 road: Road::default(),
+            visit: None,
             },
         )
         .unwrap();
@@ -4855,6 +4990,7 @@ mod tests {
             gate: Gate::Open,
             cable: Some(CableSecret::new().unwrap()),
             road: Road::default(),
+            visit: None,
         };
         let server = CompanionServer::bind("127.0.0.1:0", cfg).unwrap();
         let addr = server.local_addr();
@@ -5250,7 +5386,7 @@ mod tests {
         use crate::away::{Away, NoWay, WayIn};
         struct Way;
         impl WayIn for Way {
-            fn open(&self, _port: u16) -> Result<(), NoWay> { Ok(()) }
+            fn open(&self, _port: u16, _: &crate::away::keys::Own) -> Result<(), NoWay> { Ok(()) }
             fn close(&self) {}
         }
         let away = Arc::new(Away::default());
@@ -5270,7 +5406,7 @@ mod tests {
         tunnels.change_word("deny", pairing, "away").unwrap();
         assert_eq!(hears(), Some(serde_json::json!({ "allowed": false })));
         tunnels.change_word("allow", pairing, "away").unwrap();
-        assert_eq!(hears(), Some(serde_json::json!({ "allowed": true, "open": false, "left": 0, "port": 23456, "address": "203.0.113.7" })));
+        assert_eq!(hears(), Some(serde_json::json!({ "allowed": true, "key": false, "open": false, "left": 0, "port": 23456, "address": "203.0.113.7", "door": away.own().unwrap().pin() })));
         away.open(12).unwrap();
         let open = hears().unwrap();
         assert!(open["open"] == true && (43_190..=43_200).contains(&open["left"].as_u64().unwrap()), "{open}");

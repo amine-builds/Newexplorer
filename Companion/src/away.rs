@@ -2,8 +2,9 @@
 //!
 //! Here stands everything around the way in: its time and the closing by itself, the port, the address or the name, and what
 //! the window and the iPhone are told. The way in is a part of its own (`WayIn`), so that a second one can come later without
-//! building the rest again. **This version has none.** So nothing listens for calls from outside, `open` refuses, the window
-//! shows no card, and the iPhone hears nothing about Away.
+//! building the rest again. Today there is one, the door (`away/door.rs`). Without a way in nothing listens for calls from
+//! outside, `open` refuses, the window shows no card, and the iPhone hears nothing about Away. How an iPhone gets its key
+//! for the door stands in `away/keys.rs`.
 //!
 //! All of it is kept in a file of its own, `away.json`, beside the settings. `config.json` doesn't change: an older Companion
 //! that finds something there it can't read throws all of it away. Nothing here knows a line, a router or a provider.
@@ -19,10 +20,15 @@ use serde_json::{json, Map, Value};
 
 use crate::trust::Protector;
 
+// Not used yet: `main.rs` gives it to Away only when all of it is tested.
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod door;
 pub mod dynu;
+pub mod keys;
 mod this_pc;
 
 use dynu::Said;
+use keys::Own;
 
 pub type SharedAway = Arc<Away>;
 
@@ -37,22 +43,23 @@ const LOOK_EVERY: Duration = Duration::from_secs(30);
 const CLOCK_MAY_BE_BACK: u64 = 5 * 60;
 /// The port is chosen once from these.
 const PORTS: std::ops::Range<u16> = 20_000..45_000;
+/// After a restart a port that is still taken is tried again this often, once a second.
+const PORT_AGAIN: usize = 8;
 const FILE: &str = "away.json";
 /// The file gets this name when "closed" couldn't be written into it. Its end counts for nothing.
 const CLOSED_FILE: &str = "away.closed.json";
 /// What couldn't be read is put aside under this name.
 const BAD_FILE: &str = "away.unreadable.json";
-const FIELDS: [&str; 10] = ["version", "port", "end", "seen", "address", "name", "name_key", "home", "last_use", "kept_out"];
+const FIELDS: [&str; 13] = ["version", "port", "end", "seen", "address", "name", "name_key", "home", "last_use", "kept_out",
+    "door_certificate", "door_key", "door_until"];
 
-/// A way in from outside. `close` comes back when nobody is in any more.
-#[cfg_attr(not(test), allow(dead_code))]
+/// A way in from outside. `own` is what it proves itself with. `close` comes back when nobody is in any more.
 pub trait WayIn: Send + Sync {
-    fn open(&self, port: u16) -> Result<(), NoWay>;
+    fn open(&self, port: u16, own: &Own) -> Result<(), NoWay>;
     fn close(&self);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub enum NoWay {
     PortTaken,
     Failed,
@@ -93,6 +100,10 @@ pub enum AwayError {
     BadName,
     NoPassword,
     NotProtected,
+    /// The window answered a question that isn't asked any more.
+    NoQuestion,
+    /// The same number came with another key.
+    OtherKey,
 }
 
 impl AwayError {
@@ -111,6 +122,8 @@ impl AwayError {
             AwayError::BadName => "Type the whole name, such as my-pc.example.net.",
             AwayError::NoPassword => "Type the update password too.",
             AwayError::NotProtected => "Windows couldn't keep the password safe, so nothing was changed.",
+            AwayError::NoQuestion => "The iPhone doesn't ask any more. Tap Set up on it again.",
+            AwayError::OtherKey => "This number belongs to another key.",
         }
     }
 }
@@ -168,6 +181,8 @@ struct Saved {
     last_use: Option<(String, u64)>,
     /// The day, and how many calls the door turned away on it. Only the number.
     kept_out: (u32, u64),
+    /// The door's own certificate, its key as only this Windows account can read it, and until when it holds.
+    door: Option<(Vec<u8>, Vec<u8>, u64)>,
     /// Fields that this version doesn't know are saved again as they are.
     other: Map<String, Value>,
 }
@@ -178,6 +193,7 @@ impl Saved {
         let o = v.as_object()?;
         let port = u16::try_from(v["port"].as_u64()?).ok().filter(|p| *p >= 1024)?;
         let words = |k: &str| v[k].as_str().unwrap_or("").to_string();
+        let bytes = |k: &str| crate::crypto::base64_decode(&words(k)).filter(|b| !b.is_empty());
         let end = match &v["end"] {
             Value::Null => None,
             end => Some(end.as_u64()?),
@@ -192,6 +208,7 @@ impl Saved {
             home: words("home"),
             last_use: v["last_use"]["pairing"].as_str().zip(v["last_use"]["at"].as_u64()).map(|(p, at)| (p.to_string(), at)),
             kept_out: (v["kept_out"]["day"].as_u64().unwrap_or(0) as u32, v["kept_out"]["count"].as_u64().unwrap_or(0)),
+            door: bytes("door_certificate").zip(bytes("door_key")).zip(v["door_until"].as_u64()).map(|((c, k), until)| (c, k, until)),
             other: o.iter().filter(|(k, _)| !FIELDS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect(),
         })
     }
@@ -209,6 +226,11 @@ impl Saved {
         put("home", json!(self.home));
         if let Some((pairing, at)) = &self.last_use { put("last_use", json!({ "pairing": pairing, "at": at })); }
         put("kept_out", json!({ "day": self.kept_out.0, "count": self.kept_out.1 }));
+        if let Some((certificate, key, until)) = &self.door {
+            put("door_certificate", json!(crate::crypto::base64_encode(certificate)));
+            put("door_key", json!(crate::crypto::base64_encode(key)));
+            put("door_until", json!(until));
+        }
         Value::Object(o).to_string()
     }
 
@@ -235,6 +257,8 @@ struct Inner {
     opening: u64,
     notice: Option<Notice>,
     dynu: dynu::Plan,
+    /// The door's own certificate with its key in the clear, once it was needed.
+    own: Option<Own>,
 }
 
 pub struct Away {
@@ -243,6 +267,8 @@ pub struct Away {
     inner: Mutex<Inner>,
     /// Opening and closing go one after the other. Always taken before `inner`.
     turn: Mutex<()>,
+    /// The iPhones that ask to be let in (`keys.rs`).
+    asks: Mutex<keys::Asks>,
     /// The time, the name or the network may be new for the two threads.
     changed: Condvar,
 }
@@ -261,8 +287,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Away {
     pub fn with(world: Box<dyn World>) -> Away {
         let saved = Saved { port: new_port(), ..Default::default() };
-        let inner = Inner { path: None, saved, open: None, opening: 0, notice: None, dynu: Default::default() };
-        Away { world, way: OnceLock::new(), inner: Mutex::new(inner), turn: Mutex::new(()), changed: Condvar::new() }
+        let inner = Inner { path: None, saved, open: None, opening: 0, notice: None, dynu: Default::default(), own: None };
+        Away { world, way: OnceLock::new(), inner: Mutex::new(inner), turn: Mutex::new(()), asks: Default::default(), changed: Condvar::new() }
     }
 
     fn inner(&self) -> MutexGuard<'_, Inner> { lock(&self.inner) }
@@ -273,6 +299,27 @@ impl Away {
     pub fn use_way(&self, way: Arc<dyn WayIn>) { let _ = self.way.set(way); }
 
     pub fn built(&self) -> bool { self.way.get().is_some() }
+
+    pub fn date(&self) -> u64 { self.world.date() }
+
+    /// The door's own certificate. It stays the same, because every iPhone knows it. A new one comes only while Away is closed, when
+    /// the old one is near its end or its key can't be read any more. The iPhones hear of it at home.
+    pub fn own(&self) -> Result<Own, AwayError> {
+        let (is_open, date) = (self.left() > 0, self.world.date());
+        let mut i = self.inner();
+        if i.own.is_none() {
+            i.own = i.saved.door.as_ref().and_then(|(certificate, key, until)| {
+                Some(Own { certificate: certificate.clone(), key: self.world.protector().unprotect(key)?, until: *until })
+            });
+        }
+        if let Some(own) = i.own.as_ref().filter(|o| is_open || o.holds(date)) { return Ok(own.clone()); }
+        let own = Own::new(date).ok_or(AwayError::Failed)?;
+        let key = self.world.protector().protect(&own.key).ok_or(AwayError::Failed)?;
+        let before = i.saved.door.replace((own.certificate.clone(), key, own.until));
+        if self.save(&mut i).is_err() { i.saved.door = before; return Err(AwayError::NotSaved); }
+        i.own = Some(own.clone());
+        Ok(own)
+    }
 
     /// Keeps it in `dir` from now on. If it was open when the Companion ended, it goes on for the rest of its time.
     pub fn use_dir(self: &Arc<Self>, dir: &Path) {
@@ -295,9 +342,24 @@ impl Away {
             if let Some(n) = self.inner().notice { step("closed", n.word(), 0); }
             return;
         }
-        if let Err(e) = self.start(rest, "restart") {
+        let until = self.world.running_ms() + rest * 1000;
+        if self.goes_on(until) != Err(AwayError::PortTaken) { return; }
+        // After an update the older Companion may still have the port for a moment.
+        let me = self.clone();
+        thread::spawn(move || {
+            for _ in 0..PORT_AGAIN {
+                thread::sleep(Duration::from_secs(1));
+                if me.inner().notice != Some(Notice::DidNotOpen(NoWay::PortTaken)) || me.goes_on(until) != Err(AwayError::PortTaken) { return; }
+            }
+        });
+    }
+
+    fn goes_on(self: &Arc<Self>, until: u64) -> Result<(), AwayError> {
+        let done = self.start(until.saturating_sub(self.world.running_ms()).div_ceil(1000), "restart");
+        if let Err(e) = done {
             self.inner().notice = Some(Notice::DidNotOpen(if e == AwayError::PortTaken { NoWay::PortTaken } else { NoWay::Failed }));
         }
+        done
     }
 
     // Opening and closing
@@ -313,6 +375,7 @@ impl Away {
         if self.left() > 0 { return Err(AwayError::IsOpen); }
         // Its time is over, and the thread that closes it hasn't looked yet.
         self.end_now(Why::Time);
+        let own = self.own()?;
         let port = {
             let mut i = self.inner();
             let now = self.world.date();
@@ -320,7 +383,7 @@ impl Away {
             if self.save(&mut i).is_err() { i.saved.end = None; return Err(AwayError::NotSaved); }
             i.saved.port
         };
-        if let Err(e) = way.open(port) {
+        if let Err(e) = way.open(port, &own) {
             let _ = self.save_closed(&mut self.inner());
             step("closed", Notice::DidNotOpen(e).word(), 0);
             return Err(if e == NoWay::PortTaken { AwayError::PortTaken } else { AwayError::Failed });
@@ -497,17 +560,15 @@ impl Away {
         }
     }
 
-    // What the door tells (after the test)
+    // What the door tells
 
     /// A phone came in from outside.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn used(&self, pairing: &str) {
         let at = self.world.date();
         self.inner().saved.last_use = Some((pairing.into(), at));
     }
 
     /// Somebody called and was turned away.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn turned_away(&self) {
         let day = self.world.day();
         let mut i = self.inner();
@@ -537,14 +598,16 @@ impl Away {
     }
 
     /// For one iPhone, in what this PC tells about itself. Seconds and not a time, so two clocks that differ do no harm. One
-    /// that isn't allowed hears only that. None: this version has no Away.
-    pub fn for_phone(&self, allowed: bool) -> Option<Value> {
+    /// that isn't allowed hears only that. `key`: this PC has a key of this iPhone. `door`: the door's own certificate, which the
+    /// iPhone compares. None: this version has no Away.
+    pub fn for_phone(&self, allowed: bool, key: bool) -> Option<Value> {
         if !self.built() { return None; }
         if !allowed { return Some(json!({ "allowed": false })); }
-        let left = self.left();
+        let (left, pin) = (self.left(), self.own().map(|o| o.pin()).ok());
         let i = self.inner();
         let address = if i.saved.name.is_empty() { &i.saved.address } else { &i.saved.name };
-        let mut out = json!({ "allowed": true, "open": left > 0, "left": left, "port": i.saved.port });
+        let mut out = json!({ "allowed": true, "key": key, "open": left > 0, "left": left, "port": i.saved.port });
+        if let Some(pin) = pin { out["door"] = json!(pin); }
         if !address.is_empty() { out["address"] = json!(address); }
         Some(out)
     }

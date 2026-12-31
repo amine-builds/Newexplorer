@@ -162,6 +162,12 @@ impl PhoneTunnels {
         *self.trust() = store;
     }
 
+    /// For tests: as `use_trust_store`, with a protection that every system has.
+    #[cfg(test)]
+    pub fn use_trust_with(&self, dir: &std::path::Path, protector: Box<dyn crate::trust::Protector>) {
+        *self.trust() = TrustStore::load(dir, "", protector);
+    }
+
     /// For tests: a store with a known certificate fingerprint, never saved.
     #[cfg(test)]
     pub fn use_trust_in_memory(&self, fingerprint: &str) {
@@ -251,6 +257,35 @@ impl PhoneTunnels {
     /// Build 84: true while this grant and this word still count, for work that takes a while. Build 85: a text that comes in slowly.
     pub fn word_live(&self, pairing_id: &str, grant: &str, word: Word) -> bool {
         self.trust().word_live(pairing_id, grant, word)
+    }
+
+    // Build 86: the key for the way in from outside (`trust.rs`)
+
+    pub fn away_allow(&self, pairing_id: &str, number: &str, certificate: Vec<u8>, date: u64) -> Result<(), TrustError> {
+        self.trust().away_allow(pairing_id, number, certificate, date)
+    }
+
+    pub fn away_certificate(&self, pairing_id: &str, number: &str) -> Option<Vec<u8>> {
+        self.trust().away_certificate(pairing_id, number)
+    }
+
+    pub fn away_done(&self, pairing_id: &str, number: &str) -> Result<bool, TrustError> {
+        self.trust().away_done(pairing_id, number)
+    }
+
+    pub fn away_cancel(&self, pairing_id: &str, number: &str) -> Result<(), TrustError> {
+        self.trust().away_cancel(pairing_id, number)
+    }
+
+    pub fn away_owner(&self, hash: &str, date: u64) -> Option<String> { self.trust().away_owner(hash, date) }
+
+    pub fn away_came(&self, pairing_id: &str, hash: &str) { self.trust().away_came(pairing_id, hash) }
+
+    pub fn has_away_key(&self, pairing_id: &str) -> bool { self.trust().list().iter().any(|d| d.pairing_id == pairing_id && d.away_key) }
+
+    /// True while this iPhone's pairing is approved and not disconnected here.
+    pub fn is_connected(&self, pairing_id: &str) -> bool {
+        self.trust().list().iter().any(|d| d.pairing_id == pairing_id && d.state == crate::trust::PairState::Approved && !d.paused)
     }
 
     fn clipboard(&self) -> std::sync::MutexGuard<'_, crate::clipboard::Clipboard> {

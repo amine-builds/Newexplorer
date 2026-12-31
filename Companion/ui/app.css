@@ -612,7 +612,8 @@ html .workspace .card.aw.open{background:linear-gradient(145deg,#e6f7ea,#f3fbf5)
 .awseg button:focus-visible,.awin:focus-visible{outline:2px solid #0065dc;outline-offset:1px}
 .awseg.wide button{flex:1}
 #awScrim{background:rgba(18,34,59,.22)}
-#awScrim .dlg{background:#fbfcff;box-sizing:border-box;max-width:calc(100% - 32px);max-height:calc(100% - 32px);overflow:auto}
+.dlg.awask{width:360px;outline:none}.awask .dvpic{margin:0 auto 14px}.awask h3{font-size:18px}
+#awScrim .dlg,#awAsk .dlg{background:#fbfcff;box-sizing:border-box;max-width:calc(100% - 32px);max-height:calc(100% - 32px);overflow:auto}
 .dlg.awhelp{width:580px;padding:20px 26px 18px}
 .dlg.awname{width:520px;padding:22px 26px 18px}
 .awhelp h3,.awname h3{font-size:20px;margin-bottom:4px}
@@ -731,7 +732,7 @@ label.dfile input{width:16px;height:16px;accent-color:#007AFF;flex-shrink:0}
 .pwin{width:100%;height:40px;margin:-6px 0 16px;padding:0 14px;border-radius:12px;border:0;outline:0;font:inherit;font-size:14px;background:#fff;box-shadow:inset 0 0 0 1px rgba(18,34,59,.12)}
 .pwin:focus{box-shadow:inset 0 0 0 2px rgba(0,122,255,.6)}
 /* the password box, the confirm box and messages stay above the viewer and the tools panel */
-#scrim,#ask,#pw{z-index:31}
+#scrim,#ask,#pw{z-index:31}#awAsk{z-index:32}
 .toast{z-index:32}
 .menu{z-index:33}
 

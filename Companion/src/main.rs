@@ -431,6 +431,7 @@ fn main() {
         gate: server::Gate::Open,
         cable: cable.clone(),
         road: Default::default(),
+        visit: None,
     };
 
     let dav_port = port.unwrap_or(app_cfg.lan_port);

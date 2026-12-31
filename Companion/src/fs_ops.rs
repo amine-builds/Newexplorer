@@ -1033,6 +1033,11 @@ impl UploadManager {
         }
     }
 
+    /// Build 86: this upload puts its file in the place of one that is there.
+    pub fn replaces(&self, id: &str) -> bool {
+        self.sessions.lock().unwrap_or_else(|p| p.into_inner()).get(id).is_some_and(|s| s.original.is_some() || s.expected_dest.is_some())
+    }
+
     #[cfg(test)]
     pub fn init_upload(
         &self,

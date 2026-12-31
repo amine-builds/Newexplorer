@@ -20,11 +20,11 @@ function box(name) {
   const act=/^\[data-aw="(\w+)"\]/.exec(q); return act&&b.innerHTML.includes(`data-aw="${act[1]}"`)?{focus(){ b.focused=act[1]; },click(){ b.clicked=act[1]; }}:null; };
  return b;
 }
-const awTop=box('top'), awHome=box('home'), awScrim=box('scrim'), pages={devices:{}}, asked=[], said=[], went=[], copied=[]; let engine;
+const awTop=box('top'), awHome=box('home'), awScrim=box('scrim'), awAsk=box('ask'), pages={devices:{}}, asked=[], said=[], went=[], copied=[]; let engine;
 const context=vm.createContext({console,Date,Math,JSON,CSS:{escape:s=>s},document:{activeElement:null},ws:{},homeMain:{},pages,
- $:(q,root)=>q==='#awTop'?awTop:q==='#awHome'?awHome:q==='#awScrim'?awScrim:root.querySelector(q),
+ $:(q,root)=>q==='#awTop'?awTop:q==='#awHome'?awHome:q==='#awScrim'?awScrim:q==='#awAsk'?awAsk:root.querySelector(q),
  api:async(path,init)=>{ asked.push(JSON.parse(JSON.stringify(init.json))); return engine(init.json); }, why:e=>'noted: '+e.message, fail:e=>said.push(e.message), toast:(k,t)=>said.push(t), sfx:()=>{},
- go:p=>went.push(p), pollStatus:()=>went.push('status'), dvDraw:()=>{}, requestAnimationFrame:f=>f(), setTimeout:f=>{ context.later=f; return 1; }, clearTimeout:()=>{},
+ go:p=>went.push(p), pollStatus:()=>went.push('status'), dvDraw:()=>{}, trustLoad:()=>went.push('trust'), requestAnimationFrame:f=>f(), setTimeout:f=>{ context.later=f; return 1; }, clearTimeout:()=>{},
  navigator:{clipboard:{writeText:async t=>copied.push(t)}}, CONN_ICON:{usb:'',wifi:''}, DV:{devs:[]}, ST:{away:{built:false}},
 });
 const run=code=>vm.runInContext(code,context);
@@ -32,7 +32,7 @@ run('function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;",
 run(part('/* The drawings are ours','function dvDraw() {')); run(part('const awTop = ','onShow.settings = () => {'));
 const call=(name,...args)=>{ context.args=args; return run(`${name}(...args)`); };
 const text=h=>h.replace(/<svg[\s\S]*?<\/svg>/g,'').replace(/<[^>]+>/g,'|').replace(/(\|\s*)+/g,'|');
-const phone=(more={})=>({pairing_id:'p1',name:'My phone',system:'ios',state:'approved',connected:true,active:true,way:'wifi',wifi:true,allow:['away'],last:{},shape:'island',...more});
+const phone=(more={})=>({pairing_id:'p1',name:'My phone',system:'ios',state:'approved',connected:true,active:true,way:'wifi',wifi:true,allow:['away'],away_key:true,last:{},shape:'island',...more});
 const closed={built:true,open:false,left:0,port:28431,address:'203.0.113.7',name:'',dynu:'',home:'192.0.2.20',home_changed:false,rule:true,router:'192.168.1.1',last_use:null,kept_out:0,notice:null};
 const open={...closed,open:true,left:12*3600,kept_out:12,last_use:{pairing:'p1',at:Math.round(Date.now()/1000)}};
 const state=s=>{ context.ST={away:{...s}}; call('awDraw'); };
@@ -75,6 +75,7 @@ const words=(b,...all)=>{ const t=text(b.innerHTML); for(const w of all) assert.
  {
   const page=d=>call('dvParts',d,'ok',false).map(x=>x[1]).join('');
   state(open); let p=page(phone()); assert.ok(text(p).includes('Away|Ready') && p.includes('data-word="away" checked') && text(p).includes('On: this iPhone gets in while Away is open. Off: only at home.'));
+  p=page(phone({away_key:false})); assert.ok(text(p).includes('Away|Not set up') && text(p).includes('Tap Set up on this iPhone at home, then it gets in while Away is open.'));
   p=page(phone({allow:[]})); assert.ok(text(p).includes('Away|Not allowed') && p.includes('data-word="away" aria-label')); state(closed); assert.ok(text(page(phone())).includes('Away|Closed'));
  }
  // 6. What needs a look stands on the card.
@@ -123,7 +124,20 @@ const words=(b,...all)=>{ const t=text(b.innerHTML); for(const w of all) assert.
  {
   const bad='<img src=x onerror=1>'; context.DV.devs=[phone({name:bad})]; const s={...open,name:bad,address:bad,notice:bad,home:bad,home_changed:true,router:bad,last_use:{pairing:'p1',at:1}};
   for(const h of [call('awCard',s,context.DV.devs),call('awCard',{...s,open:false},context.DV.devs),call('awHomeCard',s,context.DV.devs),call('awNameDlg',s,'name'),call('awNameDlg',s,'address'),call('awHelpDlg',s,true)]) assert.ok(!h.includes('<img'),h);
-  for(const id of ['awTop','awHome','awScrim']) assert.equal(html.split(`id="${id}"`).length,2,id);
+  for(const id of ['awTop','awHome','awScrim','awAsk']) assert.equal(html.split(`id="${id}"`).length,2,id);
  }
- console.log('Away in the window: 10 of 10.');
+ // 11. The question of a phone. It names the phone, waits for an answer, and goes when the phone stops asking.
+ {
+  const ask={pairing_id:'p1',number:'1'.repeat(32),name:'My phone',system:'ios',short_id:'AB34'}, tap=async v=>awAsk.on.click({target:{closest:()=>({dataset:{ask:v}})}}), later=()=>{ context.AWT=1; run('AW.asked -= 1000'); };
+  context.DV.devs=[phone({allow:[]})]; state(closed); assert.ok(awAsk.hidden); state({...closed,ask}); assert.ok(!awAsk.hidden && awAsk.cls.has('on'));
+  words(awAsk,'Let My phone in from outside?',"It can then open this PC's shared folder from anywhere, while Away is open.","Don't allow",'Allow'); assert.ok(!text(awAsk.innerHTML).includes('AB34'));
+  // It comes up by itself: a click in the first moment was meant for something else. Then exactly one answer goes to the engine, for exactly this question.
+  const n=asked.length; await tap('yes'); assert.equal(asked.length,n); later(); engine=()=>closed; await tap('yes'); assert.deepEqual(asked.at(-1),{action:'answer',pairing_id:'p1',number:'1'.repeat(32),yes:true}); assert.ok(!awAsk.cls.has('on') && went.at(-1)==='trust');
+  // Another look at the same question draws nothing new. Another question does, and Esc means no.
+  state({...closed,ask}); const drawn=awAsk.drawn; state({...closed,ask,left:1}); assert.equal(awAsk.drawn,drawn); state({...closed,ask:{...ask,number:'2'.repeat(32)}}); assert.equal(awAsk.drawn,drawn+1);
+  later(); awAsk.on.keydown({key:'Escape',stopPropagation(){}}); await 0; assert.deepEqual(asked.at(-1),{action:'answer',pairing_id:'p1',number:'2'.repeat(32),yes:false}); state(closed); assert.ok(!awAsk.cls.has('on')); context.later(); assert.ok(awAsk.hidden && awAsk.innerHTML==='');
+  // Two phones with one name are told apart, and a name can't become a part of the page.
+  context.DV.devs=[phone(),phone({pairing_id:'p2'})]; state({...closed,ask}); words(awAsk,'Let My phone (ID AB34) in from outside?'); state(closed); state({...closed,ask:{...ask,name:'<img src=x>'}}); assert.ok(!awAsk.innerHTML.includes('<img'));
+ }
+ console.log('Away in the window: 11 of 11.');
 })().catch(e=>{ console.error(e); process.exit(1); });

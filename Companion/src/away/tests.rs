@@ -7,9 +7,9 @@ const NOW: u64 = 1_800_000_000;
 const DAY: u64 = 24 * HOUR;
 
 /// A PC whose clock, network and Dynu the test turns.
-struct Pc {
+pub(super) struct Pc {
     ms: AtomicU64,
-    date: AtomicU64,
+    pub(super) date: AtomicU64,
     day: AtomicU64,
     home: Mutex<Option<Ipv4Addr>>,
     plugged: AtomicBool,
@@ -20,18 +20,18 @@ struct Pc {
 }
 
 impl Pc {
-    fn new() -> Arc<Pc> {
+    pub(super) fn new() -> Arc<Pc> {
         Arc::new(Pc { ms: AtomicU64::new(5_000), date: AtomicU64::new(NOW), day: AtomicU64::new(20270115), home: Mutex::new(Some(HOME)),
             plugged: AtomicBool::new(true), broken_protector: AtomicBool::new(false), answers: Default::default(), asked: Default::default(), asking: Mutex::new(()) })
     }
     /// Time goes by, on both clocks.
-    fn pass(&self, seconds: u64) { self.ms.fetch_add(seconds * 1000, SeqCst); self.date.fetch_add(seconds, SeqCst); }
+    pub(super) fn pass(&self, seconds: u64) { self.ms.fetch_add(seconds * 1000, SeqCst); self.date.fetch_add(seconds, SeqCst); }
     fn asked(&self) -> usize { lock(&self.asked).len() }
 }
 
 const HOME: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 20);
 
-struct Hidden(bool);
+pub(super) struct Hidden(pub(super) bool);
 impl Protector for Hidden {
     fn protect(&self, plain: &[u8]) -> Option<Vec<u8>> { (!self.0).then(|| plain.iter().map(|b| b ^ 0x5a).collect()) }
     fn unprotect(&self, blob: &[u8]) -> Option<Vec<u8>> { self.protect(blob) }
@@ -62,7 +62,7 @@ struct Way {
 }
 
 impl WayIn for Way {
-    fn open(&self, port: u16) -> Result<(), NoWay> {
+    fn open(&self, port: u16, _: &Own) -> Result<(), NoWay> {
         if let Some(no) = *lock(&self.says) { return Err(no); }
         assert_eq!(self.open.swap(port as u64, SeqCst), 0, "opened twice");
         Ok(())
@@ -72,7 +72,7 @@ impl WayIn for Way {
 
 impl Way { fn is_open(&self) -> bool { self.open.load(SeqCst) != 0 } }
 
-fn folder(name: &str) -> PathBuf {
+pub(super) fn folder(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("nx86-away-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -108,7 +108,7 @@ fn b86_this_version_has_no_way_in_so_nobody_can_open_away() {
         assert_eq!(no, Err(AwayError::NotBuilt));
     }
     assert_eq!(away.window(), json!({ "built": false }), "the window shows no card");
-    assert_eq!((away.for_phone(true), away.for_phone(false)), (None, None), "the iPhone hears nothing");
+    assert_eq!((away.for_phone(true, true), away.for_phone(false, false)), (None, None), "the iPhone hears nothing");
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "and no file is made");
     // A file of a later version that was open: closed here, and closed when that version comes back.
     fs::write(dir.join(FILE), json!({ "version": 1, "port": 28431, "end": NOW + 600, "seen": NOW, "door": "x" }).to_string()).unwrap();
@@ -141,8 +141,8 @@ fn b86_away_opens_for_12_hours_or_7_days_and_closes_by_itself() {
         pc.pass(10);
         assert_eq!((away.left(), away.window()["open"].as_bool()), (0, Some(false)), "over, before anybody looks");
         assert_eq!(look(&away), None);
-        assert!(!way.is_open());
-        assert_eq!(saved(&dir)["end"], Value::Null);
+        // Its own thread may be the one that closes it.
+        until("closed, and saved as closed", || !way.is_open() && saved(&dir)["end"] == Value::Null);
     }
     // Close now.
     away.open(12).unwrap();
@@ -345,7 +345,7 @@ fn b86_the_update_password_is_kept_as_a_hash_that_only_this_account_can_read() {
     away.set_name("My-PC.example.net", "secret words").unwrap();
     let hash = dynu::hash("secret words");
     let file = fs::read_to_string(dir.join(FILE)).unwrap();
-    for (what, text) in [("the file", &file), ("the window", &away.window().to_string()), ("the iPhone", &away.for_phone(true).unwrap().to_string())] {
+    for (what, text) in [("the file", &file), ("the window", &away.window().to_string()), ("the iPhone", &away.for_phone(true, true).unwrap().to_string())] {
         assert!(!text.contains("secret") && !text.contains(&hash), "{what}: {text}");
     }
     assert!(!away.window().to_string().contains("name_key"));
@@ -463,16 +463,17 @@ fn b86_the_card_says_when_the_rule_goes_to_an_old_address() {
 fn b86_what_the_iphone_hears_about_away() {
     let pc = Pc::new();
     let (away, _) = start(&pc, &folder("phone"));
-    assert_eq!(away.for_phone(false), Some(json!({ "allowed": false })));
+    assert_eq!(away.for_phone(false, false), Some(json!({ "allowed": false })));
     away.set_port(28_431).unwrap();
-    assert_eq!(away.for_phone(true), Some(json!({ "allowed": true, "open": false, "left": 0, "port": 28431 })));
+    let door = away.own().unwrap().pin();
+    assert_eq!(away.for_phone(true, false), Some(json!({ "allowed": true, "key": false, "open": false, "left": 0, "port": 28431, "door": door })));
     away.set_address("203.0.113.7").unwrap();
     away.open(12).unwrap();
     pc.pass(HOUR);
-    assert_eq!(away.for_phone(true), Some(json!({ "allowed": true, "open": true, "left": 11 * HOUR, "port": 28431, "address": "203.0.113.7" })));
-    assert_eq!(away.for_phone(false), Some(json!({ "allowed": false })), "one that isn't allowed hears no address");
+    assert_eq!(away.for_phone(true, true), Some(json!({ "allowed": true, "key": true, "open": true, "left": 11 * HOUR, "port": 28431, "address": "203.0.113.7", "door": door })));
+    assert_eq!(away.for_phone(false, false), Some(json!({ "allowed": false })), "one that isn't allowed hears no address");
     away.set_name("my-pc.example.net", "x").unwrap();
-    assert_eq!(away.for_phone(true).unwrap()["address"], "my-pc.example.net");
+    assert_eq!(away.for_phone(true, true).unwrap()["address"], "my-pc.example.net");
 }
 
 #[test]

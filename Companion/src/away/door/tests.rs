@@ -1,0 +1,764 @@
+//! The attacks of the plan (6.4), against the real door on 127.0.0.1, with made-up iPhones. Nothing here needs a network.
+use super::super::tests::{folder, Pc};
+use super::*;
+use crate::AuthMode;
+use crate::phone_tunnel::{PhoneInfo, SharedPhoneTunnels};
+use crate::server::{CompanionServer, ServerConfig as House};
+use ring::signature::KeyPair as _;
+use rustls::client::danger::{ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, StreamOwned, SupportedProtocolVersion};
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::RwLock;
+
+const NEW: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
+const OLD: &[&SupportedProtocolVersion] = &[&rustls::version::TLS12];
+
+/// The iPhone's side: it takes only the door whose certificate it knows.
+#[derive(Debug)]
+struct Pin(String, Arc<CryptoProvider>);
+impl ServerCertVerifier for Pin {
+    fn verify_server_cert(&self, c: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, Error> {
+        if certificate_hash(c) == self.0 { Ok(ServerCertVerified::assertion()) } else { Err(Error::General("another door".into())) }
+    }
+    fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, Error> { rustls::crypto::verify_tls12_signature(m, c, d, &self.1.signature_verification_algorithms) }
+    fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, Error> { rustls::crypto::verify_tls13_signature(m, c, d, &self.1.signature_verification_algorithms) }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> { self.1.signature_verification_algorithms.supported_schemes() }
+}
+
+#[allow(deprecated)]
+fn provider() -> Arc<CryptoProvider> { Arc::new(rustls::crypto::ring::default_provider()) }
+
+/// A certificate and the private key that is shown with it.
+type Id = (Vec<u8>, Vec<u8>);
+
+fn client(pin: &str, versions: &[&'static SupportedProtocolVersion], id: Option<&Id>) -> Arc<ClientConfig> {
+    let b = ClientConfig::builder_with_provider(provider()).with_protocol_versions(versions).unwrap()
+        .dangerous().with_custom_certificate_verifier(Arc::new(Pin(pin.into(), provider())));
+    /// Shows what it was given, also a certificate that doesn't belong to its key.
+    #[derive(Debug)]
+    struct Shows(Arc<rustls::sign::CertifiedKey>);
+    impl rustls::client::ResolvesClientCert for Shows {
+        fn resolve(&self, _: &[&[u8]], _: &[SignatureScheme]) -> Option<Arc<rustls::sign::CertifiedKey>> { Some(self.0.clone()) }
+        fn has_certs(&self) -> bool { true }
+    }
+    Arc::new(match id {
+        Some((c, k)) => {
+            let key = provider().key_provider.load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(k.clone()))).unwrap();
+            b.with_client_cert_resolver(Arc::new(Shows(Arc::new(rustls::sign::CertifiedKey::new(vec![CertificateDer::from(c.clone())], key)))))
+        }
+        None => b.with_no_client_auth(),
+    })
+}
+
+type Line = StreamOwned<ClientConnection, TcpStream>;
+
+/// One answer: its status, its head and its body.
+fn answer(t: &mut impl Read) -> io::Result<(u16, String, Vec<u8>)> {
+    let (mut head, mut one) = (Vec::new(), [0u8; 1]);
+    while !head.ends_with(b"\r\n\r\n") { if t.read(&mut one)? == 0 { return Err(io::Error::other("closed")); } head.push(one[0]); }
+    let head = String::from_utf8(head).unwrap();
+    let length = head.lines().find_map(|l| l.strip_prefix("Content-Length: ")).map_or(0, |n| n.trim().parse().unwrap());
+    let mut body = vec![0u8; length];
+    t.read_exact(&mut body)?;
+    Ok((head.split(' ').nth(1).unwrap().parse().unwrap(), head, body))
+}
+
+fn head(method: &str, path: &str, grant: &str, more: &[(&str, &str)], length: usize) -> String {
+    let mut h = format!("{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {length}\r\n");
+    if !grant.is_empty() { h += &format!("Authorization: Bearer {grant}\r\n"); }
+    for (k, v) in more { h += &format!("{k}: {v}\r\n"); }
+    h + "\r\n"
+}
+
+fn ask(t: &mut (impl Read + Write), method: &str, path: &str, grant: &str, more: &[(&str, &str)], body: &[u8]) -> io::Result<(u16, String, Vec<u8>)> {
+    t.write_all(head(method, path, grant, more, body.len()).as_bytes())?;
+    t.write_all(body)?;
+    t.flush()?;
+    answer(t)
+}
+
+fn new_key() -> (Vec<u8>, Vec<u8>) {
+    let (kind, random) = (&ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING, ring::rand::SystemRandom::new());
+    let private = ring::signature::EcdsaKeyPair::generate_pkcs8(kind, &random).unwrap().as_ref().to_vec();
+    let public = ring::signature::EcdsaKeyPair::from_pkcs8(kind, &private, &random).unwrap().public_key().as_ref().to_vec();
+    (private, public)
+}
+
+/// A PC with a shared folder, two iPhones that are trusted at home, and a door.
+struct Home {
+    pc: Arc<Pc>,
+    away: Arc<Away>,
+    phones: SharedPhoneTunnels,
+    dir: PathBuf,
+    root: PathBuf,
+    /// Where the same Companion serves at home.
+    at_home: std::net::SocketAddr,
+    stop: Arc<AtomicBool>,
+    port: u16,
+    rooms: Rooms,
+}
+
+const A: &str = "pair-a-000000000000000000000001";
+const B: &str = "pair-b-000000000000000000000001";
+const LANPASS: &str = "LANPASS";
+
+fn free_port() -> u16 { TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port() }
+
+impl Home {
+    fn new(name: &str) -> Home { Home::with(name, GREETING) }
+
+    fn with(name: &str, greeting: Duration) -> Home {
+        let dir = folder(&format!("door-{name}"));
+        fs::create_dir_all(dir.join("shared/folder")).unwrap();
+        fs::write(dir.join("shared/a.txt"), b"hello").unwrap();
+        fs::write(dir.join("secret.txt"), b"SECRET").unwrap();
+        Home::start(dir, Pc::new(), greeting)
+    }
+
+    fn start(dir: PathBuf, pc: Arc<Pc>, greeting: Duration) -> Home {
+        let root = fs::canonicalize(dir.join("shared")).unwrap();
+        let away = Arc::new(Away::with(Box::new(pc.clone())));
+        let phones = SharedPhoneTunnels::default();
+        phones.use_trust_with(&dir.join("settings"), Box::new(super::super::tests::Hidden(false)));
+        let house = House {
+            phone_transfers: Default::default(), root: Arc::new(RwLock::new(root.clone())), hostname: "My PC".into(), auth: AuthMode::Token(LANPASS.into()),
+            fast_extensions: true, max_streams: 4, lan_enabled: Arc::new(AtomicBool::new(true)), thumbnails: false, self_update: None, tls: None,
+            phone_tunnels: phones.clone(), away: away.clone(), peer_id: "AB".repeat(32), previews: None,
+            // The shared password opens everything at home, so a refusal from outside isn't because of this switch.
+            shared_password: Arc::new(AtomicBool::new(true)), gate: Default::default(), cable: None, road: Default::default(), visit: None,
+        };
+        let server = CompanionServer::bind("127.0.0.1:0", house).unwrap();
+        let rooms = server.rooms();
+        away.use_way(Arc::new(Door::for_tests(&away, rooms.clone(), greeting)));
+        away.use_dir(&dir.join("settings"));
+        let (at_home, stop) = (server.local_addr(), server.shutdown_handle());
+        thread::spawn(move || server.serve());
+        let mut home = Home { pc, away, phones, dir, root, at_home, stop, port: 0, rooms };
+        home.port = home.away.window()["port"].as_u64().unwrap() as u16;
+        home
+    }
+
+    /// Another free port for each test, then open.
+    fn open(&mut self) -> &mut Self {
+        self.port = free_port();
+        self.away.set_port(self.port as u64).unwrap();
+        self.away.open(12).unwrap();
+        self
+    }
+
+    /// Trusted at home. Its own grant.
+    fn trust(&self, pairing: &str) -> String {
+        let key = format!("{pairing:k<43}");
+        self.phones.offer_pairing(pairing, &PhoneInfo { id: format!("PHONE-{pairing}"), name: "My phone".into(), key: Some(key.clone()), ..Default::default() }).unwrap();
+        self.phones.change_trust("approve", pairing).unwrap();
+        self.phones.share_grant(pairing, &key).unwrap()
+    }
+
+    fn home(&self, method: &str, path: &str, grant: &str, more: &[(&str, &str)], body: &[u8]) -> (u16, String, Vec<u8>) {
+        let mut s = TcpStream::connect(self.at_home).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        ask(&mut s, method, path, grant, more, body).unwrap()
+    }
+
+    /// One of the three steps, at home, as the iPhone sends it.
+    fn step(&self, method: &str, path: &str, grant: &str, number: &str, key: &[u8]) -> (u16, Value) {
+        let hex = crate::crypto::to_hex(key);
+        let mut more = vec![("X-NX-Item", number)];
+        if !key.is_empty() { more.push(("X-NX-Away-Key", hex.as_str())); }
+        let (code, _, body) = self.home(method, path, grant, &more, b"");
+        (code, serde_json::from_slice(&body).unwrap())
+    }
+
+    /// The whole exchange: asked on the iPhone, allowed in the window, taken by the iPhone.
+    fn let_in(&self, pairing: &str) -> (String, Id) {
+        let (grant, (private, public), number) = (self.trust(pairing), new_key(), "1".repeat(32));
+        assert_eq!(self.step("POST", "/_nx/v1/away-key", &grant, &number, &public).1["state"], "waiting");
+        self.away.answer(&self.phones, pairing, &number, true).unwrap();
+        let (_, v) = self.step("GET", "/_nx/v1/away-key", &grant, &number, b"");
+        assert_eq!((&v["state"], &v["away"]["door"]), (&json!("yes"), &json!(self.pin())));
+        assert_eq!(self.step("POST", "/_nx/v1/away-key/done", &grant, &number, b"").1["state"], "done");
+        (grant, (crate::crypto::base64_decode(v["certificate"].as_str().unwrap()).unwrap(), private))
+    }
+
+    fn pin(&self) -> String { self.away.own().unwrap().pin() }
+
+    fn dial(&self, c: Arc<ClientConfig>) -> io::Result<Line> {
+        let s = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port))?;
+        s.set_read_timeout(Some(Duration::from_secs(20)))?;
+        s.set_write_timeout(Some(Duration::from_secs(20)))?;
+        Ok(StreamOwned::new(ClientConnection::new(c, ServerName::try_from("door.invalid").unwrap()).unwrap(), s))
+    }
+
+    fn visit(&self, id: &Id) -> io::Result<Line> { self.dial(client(&self.pin(), NEW, Some(id))) }
+
+    fn outside(&self, id: &Id, method: &str, path: &str, grant: &str, more: &[(&str, &str)], body: &[u8]) -> io::Result<(u16, String, Vec<u8>)> {
+        ask(&mut self.visit(id)?, method, path, grant, more, body)
+    }
+
+    fn gets_in(&self, id: &Id, grant: &str) -> bool { self.outside(id, "GET", "/a.txt", grant, &[], b"").is_ok_and(|a| a.0 == 200 && a.2 == b"hello") }
+
+    fn kept_out(&self) -> u64 { self.away.window()["kept_out"].as_u64().unwrap() }
+
+    /// Every name in the shared folder, sorted.
+    fn names(&self) -> Vec<String> {
+        let mut n: Vec<String> = fs::read_dir(&self.root).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        n.sort();
+        n
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = self.away.close();
+        self.stop.store(true, SeqCst);
+        let _ = TcpStream::connect(self.at_home);
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn until(what: &str, ok: impl Fn() -> bool) {
+    let t = Instant::now();
+    while !ok() { assert!(t.elapsed() < Duration::from_secs(20), "{what}"); thread::sleep(Duration::from_millis(5)); }
+}
+
+/// How long until this line is dead, whatever still lies in it.
+fn dies(line: &mut impl Read) -> Duration {
+    let (t, mut buf) = (Instant::now(), vec![0u8; 256 * 1024]);
+    while matches!(line.read(&mut buf), Ok(n) if n > 0) {}
+    t.elapsed()
+}
+
+const SOON: Duration = Duration::from_secs(2);
+
+/// 6.4, number 1 and 3: nobody without the right key gets to a line that reads a request.
+#[test]
+fn b86_only_the_key_of_an_allowed_iphone_opens_the_door() {
+    let mut h = Home::new("lock");
+    let (grant, mine) = h.let_in(A);
+    let (_, taken_away) = h.let_in(B);
+    h.phones.change_word("deny", B, "away").unwrap();
+    h.phones.change_word("allow", B, "away").unwrap();
+    h.open();
+    let pin = h.pin();
+    let own = rcgen::generate_simple_self_signed(vec!["x".to_string()]).unwrap();
+    let stranger: Id = (own.cert.der().to_vec(), own.key_pair.serialize_der());
+    // Made by this very door, and never allowed.
+    let (private, public) = new_key();
+    let never: Id = (h.away.own().unwrap().for_phone(&public).unwrap(), private);
+    let get = head("GET", "/a.txt", &grant, &[], 0);
+    for (what, c) in [
+        ("no certificate", client(&pin, NEW, None)),
+        ("one of their own", client(&pin, NEW, Some(&stranger))),
+        ("of this door, but not on its list", client(&pin, NEW, Some(&never))),
+        ("the word was taken away, and given again without a new key", client(&pin, NEW, Some(&taken_away))),
+        ("the right certificate without its key", client(&pin, NEW, Some(&(mine.0.clone(), new_key().0)))),
+        ("TLS 1.2", client(&pin, OLD, Some(&mine))),
+    ] {
+        let mut line = h.dial(c).unwrap();
+        let said = line.write_all(get.as_bytes()).and_then(|()| line.flush()).and_then(|()| answer(&mut line));
+        assert!(said.is_err(), "{what}: {said:?}");
+    }
+    // No encryption at all: not even a refusal in words.
+    let mut plain = TcpStream::connect((Ipv4Addr::LOCALHOST, h.port)).unwrap();
+    plain.write_all(get.as_bytes()).unwrap();
+    let mut said = Vec::new();
+    let _ = plain.read_to_end(&mut said);
+    assert!(!said.windows(4).any(|w| w == b"HTTP" || w == b"hell"), "{said:?}");
+    until("all seven are counted", || h.kept_out() == 7);
+    assert_eq!(h.away.window()["last_use"], Value::Null, "and none of them counts as a visit");
+    // The iPhone gets in, and a door with another certificate is not its door.
+    assert!(h.gets_in(&mine, &grant));
+    assert_eq!(h.away.window()["last_use"]["pairing"], A);
+    let mut other = h.dial(client(&"0".repeat(64), NEW, Some(&mine))).unwrap();
+    assert!(ask(&mut other, "GET", "/a.txt", &grant, &[], b"").is_err());
+}
+
+/// The door gives nothing that a second visit could use without the key, and says nothing about who it is.
+#[test]
+fn b86_the_door_remembers_no_visit_and_names_nobody() {
+    let mut h = Home::new("silent");
+    let (grant, mine) = h.let_in(A);
+    h.open();
+    // The same client config keeps tickets, if it gets one.
+    let config = client(&h.pin(), NEW, Some(&mine));
+    for _ in 0..3 {
+        let mut line = h.dial(config.clone()).unwrap();
+        assert_eq!(ask(&mut line, "GET", "/a.txt", &grant, &[], b"").unwrap().0, 200);
+        assert_eq!(line.conn.handshake_kind(), Some(rustls::HandshakeKind::Full));
+        assert_eq!(line.conn.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
+        assert_eq!(line.conn.peer_certificates().unwrap().len(), 1);
+    }
+    let own = h.away.own().unwrap();
+    for name in ["NewExplorer", "Companion", "My PC", "My phone"] {
+        for der in [&own.certificate, &mine.0] { assert!(!der.windows(name.len()).any(|w| w.eq_ignore_ascii_case(name.as_bytes())), "{name}"); }
+    }
+}
+
+/// 6.4, number 2 and 4: the key alone is not enough, and some requests are never served from outside.
+#[test]
+fn b86_the_key_needs_the_grant_of_the_same_iphone() {
+    let mut h = Home::new("grant");
+    let ((grant_a, a), (grant_b, b)) = (h.let_in(A), h.let_in(B));
+    h.phones.change_word("allow", A, "clipboard").unwrap();
+    h.open();
+    assert!(h.gets_in(&a, &grant_a) && h.gets_in(&b, &grant_b));
+    for (what, grant) in [("another iPhone's", grant_b.as_str()), ("none", ""), ("the shared password, though it is on at home", LANPASS), ("wrong", "x")] {
+        for (method, path) in [("GET", "/a.txt"), ("GET", "/_nx/v1/caps"), ("OPTIONS", "/"), ("PUT", "/new.txt")] {
+            assert_eq!(h.outside(&a, method, path, grant, &[], b"").unwrap().0, 401, "{what}: {method} {path}");
+        }
+    }
+    assert_eq!(h.home("GET", "/a.txt", LANPASS, &[], b"").0, 200);
+    let (key, number) = ("k".repeat(43), "2".repeat(32));
+    let pairing = [("X-NX-Pairing-Id", "pair-c-000000000000000000000001"), ("X-NX-Phone-Id", "PHONE-C"), ("X-NX-Phone-Name", "Mine"), ("X-NX-Phone-Key", key.as_str()), ("X-NX-Item", number.as_str())];
+    for (method, path) in [
+        ("POST", "/_nx/v1/phone-key"), ("GET", "/_nx/v1/pairing"), ("POST", "/_nx/v1/pairing"), ("POST", "/_nx/v1/pairing/revoke"), ("POST", "/_nx/v1/phone-tunnel"),
+        ("POST", "/_nx/v1/companion/update"), ("POST", "/_nx/v1/clipboard"), ("GET", "/_nx/v1/diagnostics"), ("POST", "/_nx/v1/diagnostics/report"),
+        ("POST", "/_nx/v1/away-key"), ("GET", "/_nx/v1/away-key"), ("DELETE", "/_nx/v1/away-key"), ("POST", "/_nx/v1/away-key/done"),
+        ("GET", "/_nx/v1/unknown"), ("COPY", "/a.txt"), ("PROPPATCH", "/a.txt"), ("POST", "/a.txt"),
+        // The window's own requests are no part of this server.
+        ("GET", "/_nx/v1/_nx_ui/status"), ("POST", "/_nx_ui/away"),
+    ] {
+        let (code, head, _) = h.outside(&a, method, path, &grant_a, &pairing, b"").unwrap();
+        assert_eq!((code, head.contains("X-NX-Refusal: away")), (403, true), "{method} {path}");
+    }
+    let (code, _, _) = h.outside(&a, "GET", "/_nx_ui/status", &grant_a, &[], b"").unwrap();
+    assert_eq!(code, 404, "only a file that isn't there");
+    assert_eq!(h.phones.trusted_devices().0.len(), 2, "nobody was added");
+    assert!(h.away.question(&h.phones).is_none() && h.gets_in(&a, &grant_a), "and nothing was asked or changed");
+}
+
+/// 6.4, number 5.
+#[test]
+fn b86_no_path_leads_out_of_the_shared_folder_from_outside() {
+    let mut h = Home::new("paths");
+    let (grant, mine) = h.let_in(A);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(h.dir.join("secret.txt"), h.root.join("link.txt")).unwrap();
+    h.open();
+    let mut line = h.visit(&mine).unwrap();
+    for path in ["/../secret.txt", "/%2e%2e/secret.txt", "/folder/../../secret.txt", "/..%5csecret.txt", "/%2e%2e%2fsecret.txt", "/link.txt", "/C:/Windows/win.ini", "//secret.txt", "/a.txt%00"] {
+        let (code, _, body) = ask(&mut line, "GET", path, &grant, &[], b"").unwrap_or_else(|_| { line = h.visit(&mine).unwrap(); (400, String::new(), Vec::new()) });
+        assert!((400..500).contains(&code) && !body.windows(6).any(|w| w == b"SECRET"), "{path}: {code}");
+    }
+    for query in ["/_nx/v1/list?path=/..", "/_nx/v1/stat?path=/../secret.txt&sha256=1", "/_nx/v1/search?path=/..&q=secret", "/_nx/v1/measure?path=/.."] {
+        assert_ne!(h.outside(&mine, "GET", query, &grant, &[], b"").unwrap().0, 200, "{query}");
+    }
+    let out = json!({ "id": "0123456789abcdef0123456789abcdef", "from": "/../secret.txt", "to": "/got.txt" }).to_string();
+    assert_ne!(h.outside(&mine, "POST", "/_nx/v1/copy", &grant, &[], out.as_bytes()).unwrap().0, 202);
+    assert_ne!(h.outside(&mine, "PUT", "/../new.txt", &grant, &[], b"x").unwrap().0, 201);
+    assert_ne!(h.outside(&mine, "MOVE", "/.NX-put-1", &grant, &[("Destination", "/../new.txt"), ("Overwrite", "F")], b"").unwrap().0, 201);
+    assert!(!h.dir.join("new.txt").exists() && !h.root.join("got.txt").exists());
+}
+
+/// Until it is decided otherwise, an iPhone outside looks and copies. The PC refuses the rest itself.
+#[test]
+fn b86_from_outside_nothing_that_is_there_is_replaced_moved_or_deleted() {
+    let mut h = Home::new("rights");
+    let (grant, mine) = h.let_in(A);
+    fs::create_dir(h.root.join(".NX-put-folder")).unwrap();
+    fs::write(h.root.join(".NX-put-folder/x"), b"x").unwrap();
+    h.open();
+    let go = |method: &str, path: &str, more: &[(&str, &str)], body: &[u8]| h.outside(&mine, method, path, &grant, more, body).unwrap();
+    let id = |v: &[u8]| serde_json::from_slice::<Value>(v).unwrap()["id"].as_str().unwrap().to_string();
+    let revision = go("GET", "/a.txt", &[], b"").1.lines().find_map(|l| l.strip_prefix("X-NX-Revision: ").map(str::to_string)).unwrap();
+
+    // What works: look, a new folder, a new file on each of the ways that the app uses, and a copy inside the PC.
+    assert_eq!(go("PROPFIND", "/", &[("Depth", "1")], b"").0, 207);
+    assert_eq!(go("GET", "/_nx/v1/list?path=/", &[], b"").0, 200);
+    assert_eq!(go("GET", "/_nx/v1/stat?path=/a.txt&sha256=1", &[], b"").0, 200);
+    let caps: Value = serde_json::from_slice(&go("GET", "/_nx/v1/caps", &[], b"").2).unwrap();
+    assert_eq!((&caps["road"], &caps["allowed"], &caps["peer_id"]), (&json!("away"), &json!(["away"]), &json!("AB".repeat(32))));
+    let device: Value = serde_json::from_slice(&go("GET", "/_nx/v1/device", &[], b"").2).unwrap();
+    assert_eq!((&device["away"]["open"], &device["away"]["key"]), (&json!(true), &json!(true)));
+    assert_eq!(go("MKCOL", "/new", &[], b"").0, 201);
+    assert_eq!(go("PUT", "/.NX-put-1", &[], b"small").0, 201);
+    assert_eq!(go("MOVE", "/.NX-put-1", &[("Destination", "/small.txt"), ("Overwrite", "F")], b"").0, 201);
+    let (code, _, body) = go("POST", "/_nx/v1/upload/init", &[], br#"{"path":"/new/big.bin","size":6}"#);
+    assert_eq!(code, 201);
+    let up = id(&body);
+    assert_eq!(go("PUT", &format!("/_nx/v1/upload/{up}?offset=0"), &[], b"pieces").0, 200);
+    assert_eq!(go("POST", &format!("/_nx/v1/upload/{up}/commit"), &[], b"{}").0, 200);
+    let copy = json!({ "id": "0123456789abcdef0123456789abcdef", "from": "/a.txt", "to": "/new/a.txt" }).to_string();
+    assert!(matches!(go("POST", "/_nx/v1/copy", &[], copy.as_bytes()).0, 200 | 202));
+    until("the copy inside the PC", || h.root.join("new/a.txt").exists());
+    assert_eq!((fs::read(h.root.join("small.txt")).unwrap(), fs::read(h.root.join("new/big.bin")).unwrap()), (b"small".to_vec(), b"pieces".to_vec()));
+    // An unfinished file of a copy that didn't work goes again.
+    assert_eq!(go("PUT", "/.NX-put-2", &[], b"half").0, 201);
+    assert_eq!(go("DELETE", "/.NX-put-2", &[], b"").0, 204);
+
+    // What doesn't: everything that would change what is there.
+    let (names, before) = (h.names(), fs::read(h.root.join("a.txt")).unwrap());
+    assert_eq!(go("PUT", "/.NX-put-3", &[], b"other").0, 201);
+    let refused = |what: &str, a: (u16, String, Vec<u8>)| {
+        assert_eq!((a.0, a.1.contains("X-NX-Refusal: away")), (403, true), "{what}: {}", a.1);
+        assert_eq!(String::from_utf8(a.2).unwrap(), "From outside, NewExplorer only looks and copies. At home it can do this too.", "{what}");
+    };
+    refused("delete a file", go("DELETE", "/a.txt", &[], b""));
+    refused("delete a folder", go("DELETE", "/folder", &[], b""));
+    refused("delete with its version", go("DELETE", "/a.txt", &[("X-NX-Revision", &revision)], b""));
+    refused("a folder with that name", go("DELETE", "/.NX-put-folder", &[], b""));
+    refused("a file in it", go("DELETE", "/.NX-put-folder/x", &[], b""));
+    refused("a way round", go("DELETE", "/.NX-put-3/../a.txt", &[], b""));
+    refused("rename", go("MOVE", "/a.txt", &[("Destination", "/b.txt"), ("Overwrite", "F")], b""));
+    refused("move", go("MOVE", "/a.txt", &[("Destination", "/folder/a.txt"), ("Overwrite", "F")], b""));
+    refused("into another folder", go("MOVE", "/.NX-put-3", &[("Destination", "/folder/a.txt"), ("Overwrite", "F")], b""));
+    refused("over a file", go("MOVE", "/.NX-put-3", &[("Destination", "/a.txt"), ("Overwrite", "T")], b""));
+    refused("over a file, without a word about it", go("MOVE", "/.NX-put-3", &[("Destination", "/a.txt")], b""));
+    refused("over a file, with its version", go("MOVE", "/.NX-put-3", &[("Destination", "/a.txt"), ("X-NX-Dest-Revision", &revision)], b""));
+    refused("no place named", go("MOVE", "/.NX-put-3", &[], b""));
+    refused("COPY", go("COPY", "/a.txt", &[("Destination", "/b.txt")], b""));
+    refused("PUT over a file", go("PUT", "/a.txt", &[], b"new"));
+    refused("in pieces, over a file", go("POST", "/_nx/v1/upload/init", &[], br#"{"path":"/a.txt","size":3,"overwrite":true}"#));
+    refused("in pieces, with its version", go("POST", "/_nx/v1/upload/init", &[], json!({ "path": "/a.txt", "size": 3, "overwrite": true, "revision": revision }).to_string().as_bytes()));
+    refused("a copy inside the PC, over a file", go("POST", "/_nx/v1/copy", &[], json!({ "id": "1".repeat(32), "from": "/small.txt", "to": "/a.txt", "overwrite": true }).to_string().as_bytes()));
+    // A name that is taken, without the wish to replace: the usual answer.
+    assert_eq!(go("MOVE", "/.NX-put-3", &[("Destination", "/a.txt"), ("Overwrite", "F")], b"").0, 409);
+    assert_eq!(go("POST", "/_nx/v1/upload/init", &[], br#"{"path":"/a.txt","size":3}"#).0, 409);
+    assert_eq!(go("MKCOL", "/folder", &[], b"").0, 409);
+    assert_eq!(go("DELETE", "/.NX-put-3", &[], b"").0, 204);
+    assert_eq!((h.names(), fs::read(h.root.join("a.txt")).unwrap()), (names, before), "all is as it was");
+
+    // "Replace" was chosen at home, and the copy goes on outside: its end waits for home.
+    let (code, _, body) = h.home("POST", "/_nx/v1/upload/init", &grant, &[], br#"{"path":"/a.txt","size":3,"overwrite":true}"#);
+    assert_eq!(code, 201);
+    let up = id(&body);
+    assert_eq!(go("PUT", &format!("/_nx/v1/upload/{up}?offset=0"), &[], b"new").0, 200);
+    refused("the end of a Replace", go("POST", &format!("/_nx/v1/upload/{up}/commit"), &[], b"{}"));
+    assert_eq!(fs::read(h.root.join("a.txt")).unwrap(), b"hello");
+    assert_eq!(h.home("POST", &format!("/_nx/v1/upload/{up}/commit"), &grant, &[], b"{}").0, 200);
+    assert_eq!(fs::read(h.root.join("a.txt")).unwrap(), b"new");
+}
+
+const BIG: usize = 64 * 1024 * 1024;
+
+/// 6.4, number 7: whatever ends it, everybody is out within 2 seconds, and nothing half done gets its real name.
+#[test]
+fn b86_the_end_cuts_everybody_within_two_seconds() {
+    type End = fn(&Home);
+    let ends: [(&str, End, bool); 6] = [
+        ("Close now", |h| h.away.close().unwrap(), true),
+        ("its time is over", |h| { h.pc.pass(12 * 3600); }, true),
+        ("the word is taken away", |h| h.phones.change_word("deny", A, "away").unwrap(), false),
+        ("the pairing ends", |h| h.phones.change_trust("revoke", A).unwrap(), false),
+        ("the iPhone is disconnected here", |h| h.phones.change_trust("disconnect", A).unwrap(), false),
+        ("the Companion has no way in any more", |h| { h.away.way.get().unwrap().close(); }, true),
+    ];
+    for (n, (what, end, port_free)) in ends.into_iter().enumerate() {
+        let mut h = Home::new(&format!("end{n}"));
+        let (grant, mine) = h.let_in(A);
+        let f = fs::File::create(h.root.join("big.bin")).unwrap();
+        f.set_len(BIG as u64).unwrap();
+        h.open();
+        // A download that runs, one that nobody reads, and somebody who only holds the line.
+        let get = head("GET", "/big.bin", &grant, &[], 0);
+        let mut runs = h.visit(&mine).unwrap();
+        runs.write_all(get.as_bytes()).unwrap();
+        let mut some = vec![0u8; 512 * 1024];
+        runs.read_exact(&mut some).unwrap();
+        let mut stuck = h.visit(&mine).unwrap();
+        stuck.write_all(get.as_bytes()).unwrap();
+        stuck.read_exact(&mut some[..1024]).unwrap();
+        let mut idle = h.visit(&mine).unwrap();
+        assert_eq!(ask(&mut idle, "GET", "/a.txt", &grant, &[], b"").unwrap().0, 200);
+        // An upload in one piece, and one in pieces, each with half of its bytes.
+        let mut put = h.visit(&mine).unwrap();
+        put.write_all(head("PUT", "/whole.bin", &grant, &[], 1_000_000).as_bytes()).unwrap();
+        put.write_all(&vec![7u8; 500_000]).unwrap();
+        let (_, _, body) = h.outside(&mine, "POST", "/_nx/v1/upload/init", &grant, &[], br#"{"path":"/pieces.bin","size":1000000}"#).unwrap();
+        let up = serde_json::from_slice::<Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
+        let mut piece = h.visit(&mine).unwrap();
+        piece.write_all(head("PUT", &format!("/_nx/v1/upload/{up}?offset=0"), &grant, &[], 1_000_000).as_bytes()).unwrap();
+        piece.write_all(&vec![7u8; 500_000]).unwrap();
+        // Somebody at the door, with nothing said.
+        let mut at_the_door = TcpStream::connect((Ipv4Addr::LOCALHOST, h.port)).unwrap();
+        thread::sleep(Duration::from_millis(50));
+
+        let t = Instant::now();
+        end(&h);
+        for (who, line) in [("the download", &mut runs), ("the one that nobody reads", &mut stuck), ("the quiet one", &mut idle), ("the upload", &mut put), ("the piece", &mut piece)] {
+            line.sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            dies(line);
+            assert!(t.elapsed() < SOON, "{what}: {who} after {:?}", t.elapsed());
+        }
+        if port_free {
+            dies(&mut at_the_door);
+            assert!(t.elapsed() < SOON, "{what}: at the door");
+            until("closed", || h.away.left() == 0 || n == 5);
+            until("the port answers nobody", || TcpStream::connect((Ipv4Addr::LOCALHOST, h.port)).is_err());
+            assert!(t.elapsed() < SOON, "{what}: the port after {:?}", t.elapsed());
+            drop(TcpListener::bind((Ipv4Addr::LOCALHOST, h.port)).expect("and another program may have it"));
+        }
+        assert!(!h.gets_in(&mine, &grant), "{what}");
+        until("no half file stays under a real name", || !h.root.join("whole.bin").exists() && !h.root.join("pieces.bin").exists());
+        assert!(!h.names().iter().any(|n| n.starts_with(".NX-put-")), "{what}: {:?}", h.names());
+        // What is in pieces stays unfinished, and can go on at home while the pairing holds.
+        if n != 3 && n != 4 { assert_eq!(h.home("GET", &format!("/_nx/v1/upload/{up}/status"), &grant, &[], b"").0, 200, "{what}"); }
+    }
+}
+
+/// What was begun from outside inside this PC ends with this opening, also when Away is opened again at once.
+#[test]
+fn b86_a_copy_inside_the_pc_that_was_started_from_outside_ends_too() {
+    for (n, ends) in [(|h: &Home| h.away.close().unwrap()) as fn(&Home), |h| { h.away.close().unwrap(); h.away.open(12).unwrap(); }, |h| h.phones.change_word("deny", A, "away").unwrap()].into_iter().enumerate() {
+        let mut h = Home::new(&format!("inside{n}"));
+        let (grant, mine) = h.let_in(A);
+        fs::write(h.root.join("big.bin"), vec![7u8; 4 * 1024 * 1024]).unwrap();
+        // It stands still after its first piece until the door is closed.
+        let go_on = Arc::new(AtomicBool::new(false));
+        let waits = go_on.clone();
+        h.rooms.copies().set_hooks(crate::server_copy::TestHooks {
+            after_first_chunk: Some(Arc::new(move |_| until("the end", || waits.load(SeqCst)))), ..Default::default()
+        });
+        h.open();
+        let ask = json!({ "id": "0123456789abcdef0123456789abcdef", "from": "/big.bin", "to": "/copied.bin" }).to_string();
+        assert_eq!(h.outside(&mine, "POST", "/_nx/v1/copy", &grant, &[], ask.as_bytes()).unwrap().0, 202);
+        ends(&h);
+        let t = Instant::now();
+        go_on.store(true, SeqCst);
+        until("it stops", || serde_json::from_slice::<Value>(&h.home("GET", "/_nx/v1/copy/0123456789abcdef0123456789abcdef", &grant, &[], b"").2).is_ok_and(|v| v["state"] == "failed" || v["state"] == "cancelled"));
+        assert!(t.elapsed() < SOON, "{n}: {:?}", t.elapsed());
+        assert_eq!(h.names(), ["a.txt", "big.bin", "folder"], "{n}: nothing of it stays");
+    }
+}
+
+/// Before the lock: whoever says nothing goes after its time, a crowd doesn't shut out the iPhone, and home isn't touched by it.
+#[test]
+fn b86_a_crowd_at_the_door_shuts_nobody_out() {
+    let mut h = Home::with("crowd", Duration::from_millis(1500));
+    let (grant, mine) = h.let_in(A);
+    h.open();
+    let t = Instant::now();
+    let mut crowd: Vec<TcpStream> = (0..60).map(|_| TcpStream::connect((Ipv4Addr::LOCALHOST, h.port)).unwrap()).collect();
+    for s in &crowd { s.set_read_timeout(Some(Duration::from_secs(10))).unwrap(); }
+    until("the oldest of them went at once", || h.kept_out() >= 44);
+    assert!(t.elapsed() < Duration::from_millis(1400), "before their time was over");
+    assert!(h.gets_in(&mine, &grant), "the iPhone gets in between them");
+    assert_eq!(h.home("GET", "/a.txt", &grant, &[], b"").0, 200);
+    // One that sends a byte now and then doesn't get more time.
+    let mut slow = TcpStream::connect((Ipv4Addr::LOCALHOST, h.port)).unwrap();
+    let begun = Instant::now();
+    slow.set_nonblocking(true).unwrap();
+    let gone = loop {
+        let _ = slow.write(&[0x16]);
+        match slow.read(&mut [0u8; 64]) { Ok(0) => break true, Err(e) if e.kind() == io::ErrorKind::WouldBlock => {} , Err(_) => break true, Ok(_) => {} }
+        if begun.elapsed() > Duration::from_secs(6) { break false; }
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert!(gone && begun.elapsed() < Duration::from_secs(4), "{:?}", begun.elapsed());
+    for s in &mut crowd { dies(s); }
+    assert!(t.elapsed() < Duration::from_secs(8));
+}
+
+/// 64 may wait at the door, 16 from one address. The one that has waited longest goes.
+#[test]
+fn b86_the_places_at_the_door() {
+    let h = Home::new("places");
+    let opening = Opening { away: Arc::downgrade(&h.away), rooms: h.rooms.clone(), greeting: GREETING, open: Arc::new(AtomicBool::new(true)), list: Default::default(), waiting: Default::default(), threads: AtomicUsize::new(0) };
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let socket = || TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let who = |o: &Opening| lock(&o.waiting).iter().map(|x| x.0).collect::<Vec<_>>();
+    let ip = |a: usize| IpAddr::from([203, 0, 113, a as u8]);
+    for n in 0..20 { opening.takes_a_place(n, ip(1), socket()); }
+    assert_eq!(who(&opening), (4..20).collect::<Vec<_>>(), "its own oldest goes");
+    for n in 20..68 { opening.takes_a_place(n, ip(n), socket()); }
+    assert_eq!(who(&opening), (4..68).collect::<Vec<_>>());
+    opening.takes_a_place(68, ip(200), socket());
+    assert_eq!(who(&opening), (5..69).collect::<Vec<_>>(), "the oldest of all goes, never the new one");
+    opening.leaves_the_place(5);
+    opening.leaves_the_place(99);
+    assert_eq!(who(&opening), (6..69).collect::<Vec<_>>());
+}
+
+/// Behind the lock 24 at once, and they take no place of the ones at home.
+#[test]
+fn b86_twenty_four_inside_and_home_has_its_own_places() {
+    let mut h = Home::new("inside");
+    let (grant, mine) = h.let_in(A);
+    h.open();
+    let mut lines: Vec<Line> = (0..MOST_INSIDE).map(|_| { let mut l = h.visit(&mine).unwrap(); assert_eq!(ask(&mut l, "GET", "/a.txt", &grant, &[], b"").unwrap().0, 200); l }).collect();
+    assert!(!h.gets_in(&mine, &grant), "one more doesn't fit");
+    assert_eq!(h.home("GET", "/a.txt", &grant, &[], b"").0, 200);
+    assert_eq!(ask(&mut lines[0], "GET", "/a.txt", &grant, &[], b"").unwrap().0, 200, "who is in stays");
+    drop(lines.pop());
+    until("a place is free again", || h.gets_in(&mine, &grant));
+    assert_eq!(h.kept_out(), 0, "an iPhone that finds no place is no stranger");
+}
+
+/// The three steps, each one repeated, lost or in the wrong order.
+#[test]
+fn b86_the_exchange_of_the_key() {
+    let mut h = Home::new("keys");
+    let (grant, other) = (h.trust(A), h.trust(B));
+    let (first, second) = ("1".repeat(32), "2".repeat(32));
+    let (private, public) = new_key();
+    h.open();
+    let key = "/_nx/v1/away-key";
+    let device = |h: &Home| serde_json::from_slice::<Value>(&h.home("GET", "/_nx/v1/device", &grant, &[], b"").2).unwrap()["away"].clone();
+    assert_eq!(device(&h), json!({ "allowed": false }));
+
+    // Not a key, no number, no grant, the shared password.
+    assert_eq!(h.step("POST", key, &grant, &first, &public[..64]).0, 400);
+    assert_eq!(h.step("POST", key, &grant, "x", &public).0, 400);
+    assert_eq!(h.home("POST", key, "", &[], b"").0, 401);
+    assert_eq!(h.home("POST", key, LANPASS, &[("X-NX-Item", &first), ("X-NX-Away-Key", &crate::crypto::to_hex(&public))], b"").0, 403);
+    assert!(h.away.question(&h.phones).is_none());
+
+    // Asked, and asked again: one question. The same number with another key isn't the same question.
+    assert_eq!(h.step("GET", key, &grant, &first, b"").1["state"], "unknown");
+    for _ in 0..2 { assert_eq!(h.step("POST", key, &grant, &first, &public), (200, json!({ "state": "waiting" }))); }
+    assert_eq!(h.step("POST", key, &grant, &first, &new_key().1).0, 409);
+    assert_eq!(h.away.question(&h.phones), Some((A.into(), first.clone())));
+    assert_eq!(h.step("GET", key, &other, &first, b"").1["state"], "unknown", "another iPhone hears nothing of it");
+    assert_eq!(h.step("POST", "/_nx/v1/away-key/done", &grant, &first, b"").1["state"], "unknown", "nothing to finish yet");
+    assert_eq!(device(&h), json!({ "allowed": false }), "a question gives nothing");
+
+    // "Don't allow". Then a new question, and "Allow" for the old one counts for nothing.
+    h.away.answer(&h.phones, A, &first, false).unwrap();
+    assert_eq!(h.step("GET", key, &grant, &first, b"").1["state"], "no");
+    assert_eq!(h.step("POST", key, &grant, &first, &public).1["state"], "no", "asked again with the same number");
+    assert_eq!(h.away.answer(&h.phones, A, &first, true), Err(super::super::AwayError::NoQuestion));
+    assert_eq!(h.step("POST", key, &grant, &second, &public).1["state"], "waiting");
+    assert_eq!(h.away.answer(&h.phones, A, &first, true), Err(super::super::AwayError::NoQuestion));
+    assert_eq!(h.away.answer(&h.phones, B, &second, true), Err(super::super::AwayError::NoQuestion));
+
+    // "Allow": the same answer as often as it is asked, and the certificate works at once, because the answer may get lost.
+    h.away.answer(&h.phones, A, &second, true).unwrap();
+    assert!(h.away.question(&h.phones).is_none());
+    let yes = h.step("GET", key, &grant, &second, b"").1;
+    assert_eq!((&yes["state"], &yes), (&json!("yes"), &h.step("GET", key, &grant, &second, b"").1));
+    assert_eq!(yes, h.step("POST", key, &grant, &second, &public).1);
+    let mine: Id = (crate::crypto::base64_decode(yes["certificate"].as_str().unwrap()).unwrap(), private);
+    assert!(h.gets_in(&mine, &grant));
+    for _ in 0..2 { assert_eq!(h.step("POST", "/_nx/v1/away-key/done", &grant, &second, b"").1["state"], "done"); }
+    assert_eq!(h.step("GET", key, &grant, &second, b"").1["state"], "done");
+    assert_eq!((&device(&h)["allowed"], &device(&h)["key"], &device(&h)["port"]), (&json!(true), &json!(true), &json!(h.port)));
+
+    // Another key. Until it is finished both work. A stop before the end leaves the old one.
+    let change = |h: &Home, number: &str| -> Id {
+        let (private, public) = new_key();
+        assert_eq!(h.step("POST", key, &grant, number, &public).1["state"], "waiting");
+        h.away.answer(&h.phones, A, number, true).unwrap();
+        (crate::crypto::base64_decode(h.step("GET", key, &grant, number, b"").1["certificate"].as_str().unwrap()).unwrap(), private)
+    };
+    let third = change(&h, &"3".repeat(32));
+    assert!(h.gets_in(&mine, &grant));
+    assert_eq!(h.step("DELETE", key, &grant, &"3".repeat(32), b"").1["state"], "cancelled");
+    assert!(h.gets_in(&mine, &grant) && !h.gets_in(&third, &grant));
+    // Finished: the old one is out. Its open lines are cut too.
+    let fourth = change(&h, &"4".repeat(32));
+    let mut line = h.visit(&mine).unwrap();
+    assert_eq!(ask(&mut line, "GET", "/a.txt", &grant, &[], b"").unwrap().0, 200);
+    h.step("POST", "/_nx/v1/away-key/done", &grant, &"4".repeat(32), b"");
+    assert!(dies(&mut line) < SOON);
+    assert!(!h.gets_in(&mine, &grant) && h.gets_in(&fourth, &grant));
+    assert_eq!(h.step("POST", "/_nx/v1/away-key/done", &grant, &"3".repeat(32), b"").1["state"], "unknown", "a late word about another change");
+    // "Done" got lost: the first visit with the new one ends the old one.
+    let fifth = change(&h, &"5".repeat(32));
+    assert!(h.gets_in(&fourth, &grant) && h.gets_in(&fifth, &grant) && !h.gets_in(&fourth, &grant));
+    // It never comes: 10 minutes, then only the new one.
+    let sixth = change(&h, &"6".repeat(32));
+    h.pc.pass(9 * 60);
+    assert!(h.gets_in(&fifth, &grant));
+    h.pc.pass(2 * 60);
+    assert!(!h.gets_in(&fifth, &grant) && h.gets_in(&sixth, &grant));
+
+    // "Turn off Away on this iPhone", said at home.
+    assert_eq!(h.step("DELETE", key, &grant, "", b"").1["state"], "off");
+    assert!(!h.gets_in(&sixth, &grant));
+    assert_eq!(device(&h), json!({ "allowed": false }));
+    assert_eq!(h.home("GET", "/a.txt", &grant, &[], b"").0, 200, "at home all is as before");
+}
+
+/// A question that nobody answers goes after 10 minutes. One of an iPhone that isn't trusted any more isn't shown.
+#[test]
+fn b86_a_question_waits_ten_minutes_and_ends_with_its_iphone() {
+    let h = Home::new("asks");
+    let grant = h.trust(A);
+    let (number, public) = ("1".repeat(32), new_key().1);
+    let asks = || h.step("POST", "/_nx/v1/away-key", &grant, &number, &public).1["state"].clone();
+    assert_eq!(asks(), "waiting");
+    h.pc.pass(601);
+    assert!(h.away.question(&h.phones).is_none());
+    assert_eq!(h.away.answer(&h.phones, A, &number, true), Err(super::super::AwayError::NoQuestion));
+    assert_eq!(asks(), "waiting");
+    assert_eq!(h.step("DELETE", "/_nx/v1/away-key", &grant, &number, b"").1["state"], "cancelled");
+    assert!(h.away.question(&h.phones).is_none());
+    assert_eq!(asks(), "waiting");
+    h.phones.change_trust("disconnect", A).unwrap();
+    assert!(h.away.question(&h.phones).is_none());
+    h.phones.change_trust("revoke", A).unwrap();
+    assert!(h.away.answer(&h.phones, A, &number, true).is_err(), "no key for somebody who isn't trusted");
+    assert!(!h.phones.has_away_key(A));
+}
+
+/// 6.4, number 8: what is saved comes back, and what is damaged stays closed.
+#[test]
+fn b86_door_and_keys_after_a_restart() {
+    let mut h = Home::new("restart");
+    let (grant, mine) = h.let_in(A);
+    h.open();
+    let (pin, port, dir, pc) = (h.pin(), h.port, h.dir.clone(), h.pc.clone());
+    let text = |f: &str| fs::read_to_string(dir.join("settings").join(f)).unwrap();
+    let key = h.away.own().unwrap().key;
+    for f in ["away.json", "trusted-devices.json"] { assert!(!text(f).contains(&crate::crypto::base64_encode(&key)), "the door's key never stands readable in {f}"); }
+    // The Companion ends without closing, as when the PC is switched off. Nobody is left there, and the port is free.
+    let ends = |h: Home| { h.away.way.get().unwrap().close(); h.stop.store(true, SeqCst); let _ = TcpStream::connect(h.at_home); std::mem::forget(h); };
+    ends(h);
+    let h = Home::start(dir.clone(), pc.clone(), GREETING);
+    assert_eq!((h.pin(), h.port, h.away.left()), (pin.clone(), port, 12 * 3600), "the same door, for the rest of its time");
+    assert!(h.gets_in(&mine, &grant));
+    ends(h);
+    // Another Windows account, or a file from another PC: its key can't be read. A new door, and never without a lock.
+    let mut v: Value = serde_json::from_str(&text("away.json")).unwrap();
+    v["door_key"] = json!(crate::crypto::base64_encode(b"nonsense"));
+    v["door_until"] = json!(0);
+    v["end"] = Value::Null;
+    fs::write(dir.join("settings/away.json"), v.to_string()).unwrap();
+    let mut h = Home::start(dir.clone(), pc.clone(), GREETING);
+    assert_eq!(h.away.left(), 0);
+    h.open();
+    assert_ne!(h.pin(), pin);
+    assert!(h.gets_in(&mine, &grant), "the iPhone's own key still counts, once it knows the new door");
+    ends(h);
+    // Damaged: closed.
+    fs::write(dir.join("settings/away.json"), "{").unwrap();
+    let h = Home::start(dir.clone(), pc, GREETING);
+    assert_eq!(h.away.left(), 0);
+    assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, h.port)).is_err());
+}
+
+/// The door keeps its certificate for as long as it can, and never changes it while somebody may be inside.
+#[test]
+fn b86_the_doors_certificate_changes_only_while_it_is_closed() {
+    let mut h = Home::new("own");
+    let pin = h.pin();
+    h.pc.pass(699 * 24 * 3600);
+    assert_eq!(h.pin(), pin);
+    h.open();
+    h.pc.pass(2 * 3600);
+    h.pc.date.fetch_add(3 * 24 * 3600, SeqCst);
+    assert_eq!(h.pin(), pin, "open: the same");
+    h.away.close().unwrap();
+    assert_ne!(h.pin(), pin);
+    // Two certificates never have the same number, or an iPhone would keep only one of them.
+    let (own, public) = (h.away.own().unwrap(), new_key().1);
+    let all: Vec<Vec<u8>> = (0..4).map(|_| own.for_phone(&public).unwrap()).collect();
+    for (i, a) in all.iter().enumerate() { for b in &all[i + 1..] { assert_ne!(a[15..31], b[15..31]); } }
+    assert!(all[0].windows(15).any(|w| w == b"99991231235959Z"), "without an end");
+    assert_eq!(super::super::keys::clean_public_key(&crate::crypto::to_hex(&public)), Some(public));
+    for no in ["", "04", &"05".repeat(65), &format!("04{}", "g".repeat(128)), &"04".repeat(66)] { assert_eq!(super::super::keys::clean_public_key(no), None, "{no}"); }
+}
+
+/// The port is taken by another program: nothing opens, and the reason is said.
+#[test]
+fn b86_a_port_that_is_taken_stays_closed() {
+    let h = Home::new("taken");
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    h.away.set_port(other.local_addr().unwrap().port() as u64).unwrap();
+    assert_eq!(h.away.open(12), Err(super::super::AwayError::PortTaken));
+    assert_eq!(h.away.left(), 0);
+}

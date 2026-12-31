@@ -89,6 +89,68 @@ impl Word {
     }
 }
 
+/// Build 86: the certificates with which an iPhone gets in from outside, as their SHA-256 in small hex digits. While it changes its
+/// key there are two, so that a lost answer never shuts it out. A Companion of Build 84 or 85 keeps the field and does nothing with it.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct AwayKeys {
+    now: Option<String>,
+    /// Allowed on this PC, and the iPhone hasn't said yet that it has saved it.
+    next: Option<NextKey>,
+    /// The number of the last change that is finished, so that a "done" that comes twice does no harm.
+    last: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct NextKey {
+    number: String,
+    certificate: Vec<u8>,
+    /// When it was allowed. After `OLD_KEY_STAYS` the older one doesn't count any more.
+    at: u64,
+}
+
+const OLD_KEY_STAYS: u64 = 10 * 60;
+
+/// What stands on the list of the door: the SHA-256 of a certificate in small hex digits.
+pub fn certificate_hash(der: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(der);
+    h.finalize_hex()
+}
+
+impl AwayKeys {
+    fn read(v: &Value) -> AwayKeys {
+        let next = &v["next"];
+        let certificate = next["certificate"].as_str().and_then(crate::crypto::base64_decode).filter(|c| !c.is_empty());
+        AwayKeys {
+            now: v["now"].as_str().filter(|h| h.len() == 64).map(str::to_string),
+            next: certificate.zip(next["number"].as_str()).map(|(certificate, number)| NextKey {
+                number: number.to_string(), certificate, at: next["at"].as_u64().unwrap_or(0),
+            }),
+            last: v["last"].as_str().unwrap_or("").to_string(),
+        }
+    }
+
+    fn saved(&self) -> Value {
+        json!({
+            "now": self.now, "last": self.last,
+            "next": self.next.as_ref().map(|n| json!({ "number": n.number, "certificate": crate::crypto::base64_encode(&n.certificate), "at": n.at })),
+        })
+    }
+
+    fn is_empty(&self) -> bool { self.now.is_none() && self.next.is_none() }
+
+    fn opens(&self, hash: &str, date: u64) -> bool {
+        if self.next.as_ref().is_some_and(|n| certificate_hash(&n.certificate) == hash) { return true; }
+        let old_ends = self.next.as_ref().is_some_and(|n| date.saturating_sub(n.at) >= OLD_KEY_STAYS);
+        !old_ends && self.now.as_deref() == Some(hash)
+    }
+
+    /// The new key takes the place of the old one.
+    fn finish(&mut self) {
+        if let Some(n) = self.next.take() { (self.now, self.last) = (Some(certificate_hash(&n.certificate)), n.number); }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RevokedBy {
     ThisPc,
@@ -120,12 +182,14 @@ pub struct Device {
     /// Build 85: what kind of device it is, and what runs on it. "phone" and "ios" for every one saved before.
     kind: String,
     system: String,
+    /// Build 86: its keys for the way in from outside. They end with the word `away`.
+    away: AwayKeys,
     /// Build 84: fields of this iPhone that this version doesn't know. Saved again as they are.
     other: Map<String, Value>,
 }
 
 /// Build 84: the fields of a device in `trusted-devices.json` that this version knows.
-const DEVICE_FIELDS: [&str; 10] = ["pairing_id", "phone_id", "name", "state", "revoked_by", "peer_confirmed", "paused", "allow", "kind", "system"];
+const DEVICE_FIELDS: [&str; 11] = ["pairing_id", "phone_id", "name", "state", "revoked_by", "peer_confirmed", "paused", "allow", "kind", "system", "away_keys"];
 /// Build 84: the fields of the whole file that this version knows.
 const FILE_FIELDS: [&str; 5] = ["version", "devices", "tombstones", "secrets", "secrets_held"];
 
@@ -149,6 +213,7 @@ impl Device {
     /// The end of a pairing takes everything with it: the words, and all that this version doesn't know.
     fn drop_allowances(&mut self) {
         self.allow.clear();
+        self.away = AwayKeys::default();
         self.other.clear();
     }
 }
@@ -170,6 +235,8 @@ pub struct DeviceView {
     /// Build 85: "phone", and what runs on it.
     pub kind: String,
     pub system: String,
+    /// Build 86: it has a key for the way in from outside.
+    pub away_key: bool,
 }
 
 impl DeviceView {
@@ -461,6 +528,7 @@ impl TrustStore {
                 allow: d["allow"].as_array().cloned().unwrap_or_default(),
                 kind: d["kind"].as_str().unwrap_or("phone").to_string(),
                 system: d["system"].as_str().unwrap_or("ios").to_string(),
+                away: AwayKeys::read(&d["away_keys"]),
                 other: unknown_fields(&d, &DEVICE_FIELDS),
             };
             match device.state {
@@ -513,6 +581,7 @@ impl TrustStore {
                 allow: Vec::new(),
                 kind: "phone".into(),
                 system: "ios".into(),
+                away: AwayKeys::default(),
                 other: Map::new(),
             });
         }
@@ -565,6 +634,9 @@ impl TrustStore {
                 }
                 if !d.allow.is_empty() {
                     saved["allow"] = json!(d.allow);
+                }
+                if !d.away.is_empty() {
+                    saved["away_keys"] = d.away.saved();
                 }
                 saved
             })
@@ -693,6 +765,7 @@ impl TrustStore {
             allow: Vec::new(),
             kind: "phone".into(),
             system: if system.is_empty() { "ios".into() } else { system.to_string() },
+            away: AwayKeys::default(),
             other: Map::new(),
         };
         let code = self.code_of(&device).unwrap_or_default();
@@ -751,7 +824,63 @@ impl TrustStore {
     pub fn deny(&mut self, pairing_id: &str, word: Word) -> Result<(), TrustError> {
         let i = self.find(pairing_id).ok_or(TrustError::Unknown)?;
         self.devices[i].allow.retain(|w| w.as_str() != Some(word.word()));
+        if word == Word::Away { self.devices[i].away = AwayKeys::default(); }
         self.save().map_err(held_not_saved)
+    }
+
+    // Build 86: the iPhone's key for the way in from outside
+
+    /// "Allow" in the window: the certificate counts together with the word, and only once both are saved.
+    pub fn away_allow(&mut self, pairing_id: &str, number: &str, certificate: Vec<u8>, date: u64) -> Result<(), TrustError> {
+        let i = self.find(pairing_id).ok_or(TrustError::Unknown)?;
+        if self.devices[i].state != PairState::Approved { return Err(TrustError::Invalid); }
+        self.commit(|s| {
+            let d = &mut s.devices[i];
+            d.away.next = Some(NextKey { number: number.to_string(), certificate, at: date });
+            if !d.may(Word::Away) { d.allow.push(json!(Word::Away.word())); }
+            Ok(())
+        })
+    }
+
+    /// The certificate of a change that was allowed, for the iPhone that asks how it stands. An empty one: that change is finished.
+    pub fn away_certificate(&self, pairing_id: &str, number: &str) -> Option<Vec<u8>> {
+        let d = &self.devices[self.find(pairing_id)?];
+        if !d.may(Word::Away) { return None; }
+        match &d.away.next {
+            Some(n) if n.number == number => Some(n.certificate.clone()),
+            _ if d.away.now.is_some() && d.away.last == number => Some(Vec::new()),
+            _ => None,
+        }
+    }
+
+    /// The iPhone has saved the certificate of this change. Now the older key goes. False: there is no such change.
+    pub fn away_done(&mut self, pairing_id: &str, number: &str) -> Result<bool, TrustError> {
+        let Some(i) = self.find(pairing_id) else { return Ok(false) };
+        if self.away_certificate(pairing_id, number).is_none() { return Ok(false); }
+        if self.devices[i].away.next.as_ref().is_none_or(|n| n.number != number) { return Ok(true); }
+        self.commit(|s| { s.devices[i].away.finish(); Ok(true) })
+    }
+
+    /// The iPhone has stopped the change before its end. Without another key it has none, so the word goes too.
+    pub fn away_cancel(&mut self, pairing_id: &str, number: &str) -> Result<(), TrustError> {
+        let Some(i) = self.find(pairing_id) else { return Ok(()) };
+        if self.devices[i].away.next.as_ref().is_none_or(|n| n.number != number) { return Ok(()); }
+        self.devices[i].away.next = None;
+        if self.devices[i].away.is_empty() { return self.deny(pairing_id, Word::Away); }
+        self.save().map_err(held_not_saved)
+    }
+
+    /// The pairing that this certificate opens the door for now: approved, not disconnected, with the word `away`.
+    pub fn away_owner(&self, hash: &str, date: u64) -> Option<String> {
+        self.devices.iter().find(|d| !d.paused && d.may(Word::Away) && d.away.opens(hash, date)).map(|d| d.pairing_id.clone())
+    }
+
+    /// The iPhone came in with this certificate. With the new one the older one goes, also when the word "done" got lost.
+    pub fn away_came(&mut self, pairing_id: &str, hash: &str) {
+        let Some(i) = self.find(pairing_id) else { return };
+        if self.devices[i].away.next.as_ref().is_some_and(|n| certificate_hash(&n.certificate) == hash) {
+            let _ = self.commit(|s| { s.devices[i].away.finish(); Ok(()) });
+        }
     }
 
     /// Decline on this PC: the request and its key never pair.
@@ -1000,6 +1129,7 @@ impl TrustStore {
                 allow: d.words(),
                 kind: d.kind.clone(),
                 system: d.system.clone(),
+                away_key: !d.away.is_empty(),
             })
             .collect()
     }
@@ -1569,6 +1699,49 @@ mod tests {
         assert!(s.list().iter().all(|d| d.allow.is_empty()));
         s.save().unwrap();
         assert!(row(&saved(&dir), PID_B).get("allow").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Build 86: a key for the way in from outside counts only once it is saved, and ends with the word and with the pairing.
+    #[test]
+    fn b86_keys_for_the_way_in_from_outside_are_saved_or_nothing_changes() {
+        let dir = temp_dir("awaykeys");
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut s = paired(&dir, &fail);
+        let (one, two) = (b"certificate one".to_vec(), b"certificate two".to_vec());
+        let (h1, h2) = (certificate_hash(&one), certificate_hash(&two));
+        // Nothing can be saved: nobody is let in, not even until the next restart.
+        let real = s.path.replace(dir.join("no/such\0folder"));
+        assert!(s.away_allow(PID_A, "n1", one.clone(), 1000).is_err());
+        assert!(s.away_owner(&h1, 1000).is_none() && !s.list()[0].away_key && !s.list()[0].may(Word::Away));
+        s.path = real;
+        s.away_allow(PID_A, "n1", one.clone(), 1000).unwrap();
+        assert!(s.away_done(PID_A, "n1").unwrap());
+        s.away_allow(PID_A, "n2", two.clone(), 2000).unwrap();
+        // After a restart both work until the change is finished, or for 10 minutes.
+        let mut s = store(&dir, &fail);
+        assert_eq!((s.away_owner(&h1, 2599).as_deref(), s.away_owner(&h2, 2599).as_deref()), (Some(PID_A), Some(PID_A)));
+        assert_eq!((s.away_owner(&h1, 2600), s.away_owner(&h2, 99_999).as_deref()), (None, Some(PID_A)));
+        assert_eq!(s.away_certificate(PID_A, "n2"), Some(two.clone()));
+        assert_eq!((s.away_certificate(PID_A, "n1"), s.away_certificate(PID_B, "n2")), (Some(Vec::new()), None), "finished, and nothing");
+        assert!(s.away_owner("", 0).is_none() && s.away_owner(&certificate_hash(b"x"), 0).is_none());
+        // Disconnected here: closed, and as before after "Connect".
+        s.set_paused(PID_A, true).unwrap();
+        assert!(s.away_owner(&h2, 2100).is_none());
+        s.set_paused(PID_A, false).unwrap();
+        assert!(s.away_owner(&h2, 2100).is_some());
+        // The word goes, and all keys with it. The word alone brings none back.
+        s.deny(PID_A, Word::Away).unwrap();
+        s.allow(PID_A, Word::Away).unwrap();
+        assert!(s.away_owner(&h1, 2100).is_none() && s.away_owner(&h2, 2100).is_none() && row(&saved(&dir), PID_A).get("away_keys").is_none());
+        // The pairing ends, here or on the iPhone.
+        s.away_allow(PID_A, "n3", one.clone(), 3000).unwrap();
+        s.away_allow(PID_B, "n4", two.clone(), 3000).unwrap();
+        s.revoke(PID_A).unwrap();
+        s.phone_revoked(PID_B, &key('b'));
+        for s in [&s, &store(&dir, &fail)] { assert!(s.away_owner(&h1, 3000).is_none() && s.away_owner(&h2, 3000).is_none()); }
+        assert_eq!(s.away_allow(PID_A, "n5", one, 3000), Err(TrustError::Invalid));
+        assert!(!std::fs::read_to_string(dir.join(FILE_NAME)).unwrap().contains("away_keys"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
