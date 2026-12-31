@@ -143,7 +143,7 @@ struct PCTrustRecord: Codable, Equatable, Sendable {
     var name: String
     /// Empty for a Build 58-75 entry, which has no pairing.
     var pairingID: String
-    var state: PCTrustState
+    var state: PCTrustState { didSet { if state != .trusted { away = nil } } }
     /// "phone" (revoked on this iPhone) or "pc".
     var revokedBy: String? = nil
     /// Disconnect on this iPhone: trust stays, nothing is accepted from the PC and the link doesn't
@@ -151,6 +151,9 @@ struct PCTrustRecord: Codable, Equatable, Sendable {
     var disconnected: Bool = false
     /// Disconnect on the PC: the PC doesn't use the pairing until Connect there.
     var pcPaused: Bool = false
+    /// Build 86: what the PC said about Away. An optional field: a list that an earlier version has saved can be read, and one with a
+    /// field that has to be there couldn't, so all PCs would be forgotten.
+    var away: PCAway? = nil
 
     /// Build 76 review (B76-17): "Cancel request" on a pairing the PC never approved.
     var cancelledRequest: Bool { revokedBy == "request" }
@@ -330,6 +333,19 @@ final class TrustedPCs: ObservableObject {
         return true
     }
 
+    /// Build 86: how Away stands, for the report.
+    func awayWord(inUse: Bool, now: Date = Date()) -> String? {
+        AwayRow.reportWord(records.values.filter { $0.state == .trusted }.map { AwayRow($0.away, inUse: false, now: now) } + (inUse ? [.inUse(nil)] : []))
+    }
+
+    /// Build 86: the PC has said how its Away stands. Nil: its Companion has none.
+    func heard(_ away: PCAway?, of fingerprint: String) {
+        guard var r = records[fingerprint], r.state == .trusted, r.away != away, away?.isOldNews(after: r.away) != true else { return }
+        r.away = away
+        records[fingerprint] = r
+        save()
+    }
+
     /// "Revoke trust" on this iPhone: at once, nothing more is accepted from the PC. The key is kept only
     /// to tell the PC; a pairing from an earlier version has nothing to tell and ends here.
     func revoke(_ server: SavedWebDAVServer) {
@@ -462,6 +478,10 @@ final class WiFiStatus: @unchecked Sendable {
     private let lock = NSLock()
     private var onWiFi = true
     private var known = false
+    /// Build 86: mobile data, a hotspot, or Low Data Mode.
+    private var costly = false
+    private var place: String?
+    private var placeSince: TimeInterval = 0
     private var changed: (@Sendable () -> Void)?
 
     private init() {
@@ -472,6 +492,10 @@ final class WiFiStatus: @unchecked Sendable {
                 let first = !self.known
                 self.onWiFi = wifi
                 self.known = true
+                self.costly = path.isExpensive || path.isConstrained
+                let place = Self.place(wifi: wifi, gateways: path.gateways.map { "\($0)" })
+                if place != self.place { self.placeSince = ProcessInfo.processInfo.systemUptime }
+                self.place = place
                 return first || !wifi ? nil : self.changed
             }
             tell?()
@@ -484,6 +508,23 @@ final class WiFiStatus: @unchecked Sendable {
 
     /// False only when the iPhone is known to be off Wi-Fi.
     var isOnWiFi: Bool { lock.withLock { !known || onWiFi } }
+
+    /// Build 86: false until iOS has said something.
+    var isCostly: Bool { lock.withLock { costly } }
+
+    /// Build 86: a mark for the network that the iPhone is in: the same for the same router. Only in memory, and never in the log.
+    var network: String? { lock.withLock { place } }
+    /// The iPhone came into this network in the last minute.
+    var cameJustNow: Bool { lock.withLock { ProcessInfo.processInfo.systemUptime - placeSince < 60 } }
+    static func place(wifi: Bool, gateways: [String]) -> String { (wifi ? "wifi " : "other ") + gateways.sorted().joined(separator: " ") }
+
+    /// Build 86: the iPhone isn't in the network any more in which something began. Off Wi-Fi it is in none where the PC could be.
+    static func hasLeft(_ began: String?, now: String?, onWiFi: Bool) -> Bool {
+        guard onWiFi else { return true }
+        guard let began, let now else { return false }
+        return began != now
+    }
+    func hasLeft(_ began: String?) -> Bool { Self.hasLeft(began, now: network, onWiFi: isOnWiFi) }
 
     static let notOnWiFiMessage = "This iPhone isn’t on Wi-Fi (it’s using mobile data or no network). Join the same Wi-Fi as the PC and try again."
 

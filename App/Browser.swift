@@ -1113,7 +1113,8 @@ struct ExplorerView: View {
         }
         let browsing = usbBridge.isServing && (usbBridge.lastActivity.map { Date().timeIntervalSince($0) < 8 } ?? false)
         let connections = NXConnectionFacts(routes: connectionRoutes(), usbCable: usbBridge.usbOutboundReady,
-                                            wifiLink: usbBridge.wifiOutboundReady, pcBrowsing: browsing, companionVersions: versions)
+                                            wifiLink: usbBridge.wifiOutboundReady, pcBrowsing: browsing, companionVersions: versions,
+                                            away: TrustedPCs.shared.awayWord(inUse: connectionRoutes().contains(.away)))
         let device = await NXDeviceFacts.collect()
         let crashes = NXMetricCollector.shared.saved().count
         let records = (try? await NXDiagnostics.shared.records()) ?? Data()
@@ -1158,7 +1159,8 @@ struct ExplorerView: View {
         var versions = sessions.map(\.capabilities.companionName)
         if let companion, !sessions.contains(where: { $0 === companion }) { versions.append(companion.capabilities.companionName) }
         let connections = NXConnectionFacts(routes: routes, usbCable: usbConnected, wifiLink: wifiLink,
-                                            pcBrowsing: browsing, companionVersions: versions)
+                                            pcBrowsing: browsing, companionVersions: versions,
+                                            away: TrustedPCs.shared.awayWord(inUse: routes.contains(.away)))
         let device = await NXDeviceFacts.collect()
         return try await NXDiagnosticsReport.make(device: device, connections: connections, companion: companion)
     }
@@ -1259,6 +1261,12 @@ struct ExplorerView: View {
                                                 wantsWiFi: ChosenWay.shared.wantsWiFi(usbBridge.connectedPeer?.fingerprint))
     }
 
+    /// Build 86: how long the PC that a pane has open from outside stays open.
+    private func awayUntil() -> Date? {
+        guard Away.isBuilt, let session = openCompanionSessions().first(where: { $0.activeLink == .away }) else { return nil }
+        return TrustedPCs.shared.records.values.first { CompanionPeer.same(session.capabilities.peerID, pinned: $0.fingerprint) }?.away?.until
+    }
+
     /// Build 85: the PCs that a pane has open over Wi-Fi, by certificate.
     private func pcsInPanes() -> Set<String> {
         guard WiFiStatus.shared.isOnWiFi else { return [] }
@@ -1324,7 +1332,7 @@ struct ExplorerView: View {
                                                   usbPeer: usbBridge.usbOutboundReady ? usbBridge.connectedPeer?.pcName : nil, wifiPC: usbBridge.wifiLinkPCName,
                                                   cableOnly: cableInWithoutCompanion(), panePeers: connectionPanePeers(),
                                                   bothWays: pcs.first { $0.cable && $0.wifi && $0.open }?.fingerprint,
-                                                  offline: PCRow.lastHere(pcs))
+                                                  offline: PCRow.lastHere(pcs), awayUntil: awayUntil())
                     }
                     .layoutPriority(2)
                     .onAppear { syncBatteryMonitoring(usbBridge.isRunning && !usbBridge.startedAutomatically) }

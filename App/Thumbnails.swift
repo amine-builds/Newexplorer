@@ -510,7 +510,8 @@ struct FileThumbnail: View {
         if let kept { picture = kept; return }
         picture = nil
         if let remote {
-            guard !ThumbnailCache.shared.isMissing(key) else { return }
+            guard !ThumbnailCache.shared.isMissing(key),
+                  Away.loadsPictures(over: remote.session.activeLink, costly: WiFiStatus.shared.isCostly) else { return }
             let pixels = Int((side * scale).rounded())
             let result = await RemoteThumbnailGate.shared.run {
                 do {

@@ -401,7 +401,7 @@ final class NXDiagnostics: @unchecked Sendable {
 struct NXTransferTiming: Equatable {
     enum Kind: String { case toPC = "to_pc", toIPhone = "to_iphone", local, onPC = "on_pc" }
     enum Outcome: String { case done, cancelled, failed }
-    enum Transport: String { case usb, wifi, smb, sftp, local }
+    enum Transport: String { case usb, wifi, away, smb, sftp, local }
 
     var kind: Kind
     var outcome: Outcome

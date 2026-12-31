@@ -199,7 +199,10 @@ struct MyDevicesPanel: View {
             await bridge.syncTrust()
             for row in devices.rows() where row.here && row.open {
                 guard !Task.isCancelled, let pc = row.fingerprint, let session = await bridge.detailsSession(row) else { continue }
-                if let details = try? await session.deviceDetails() { pages.took(details, of: pc) }
+                if let details = try? await session.deviceDetails() {
+                    pages.took(details, of: pc)
+                    TrustedPCs.shared.heard(details.away, of: pc)
+                }
                 session.disconnect()
             }
         }
@@ -567,14 +570,7 @@ struct DevicePage: View {
         Section {
             way(.usb, row, state: row.cable ? "Ready" : "Not plugged in", canSwitch: row.cable)
             way(.wifi, row, state: wifiWords(row), canSwitch: row.here && WiFiStatus.shared.isOnWiFi)
-            HStack(spacing: 12) {
-                Image(systemName: "globe").frame(width: 28).foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Away").foregroundStyle(.secondary)
-                    Text("Comes with Build 86").font(.subheadline).foregroundStyle(.secondary)
-                }
-            }
-            .accessibilityElement(children: .combine)
+            AwayLine(away: row.record?.away, inUse: row.inUse == .away)
         } header: { Text("Connection") } footer: {
             if let trying = ways.trying, trying.pc == row.fingerprint { Text(WaySwitch.tryingWords(trying)) }
             else if let no = ways.no, no.of.pc == row.fingerprint, row.here { Text(no.words).foregroundStyle(Seaglass.red) }
@@ -671,6 +667,7 @@ struct DevicePage: View {
                     if let details = try await open.deviceDetails() {
                         answer = .came
                         pages.took(details, of: pc)
+                        TrustedPCs.shared.heard(details.away, of: pc)
                     } else { answer = .older }
                 } catch {
                     open.disconnect()
@@ -741,6 +738,34 @@ struct DevicePage: View {
         servers.forget(server)
         pages.keep(Set(servers.all.compactMap(PCRow.fingerprint(of:))))
         dismiss()
+    }
+}
+
+/// Build 86: the row Away. It looks at the clock each minute, so it says "Closed" by itself when the time is over.
+private struct AwayLine: View {
+    let away: PCAway?
+    let inUse: Bool
+
+    var body: some View {
+        TimelineView(.everyMinute) { time in
+            let row = AwayRow(away, inUse: inUse, now: time.date), color: Color = row.isGreen ? Seaglass.green : .secondary
+            HStack(spacing: 12) {
+                Image(systemName: "globe").frame(width: 28).foregroundStyle(color).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Away").fontWeight(inUse ? .semibold : .regular).foregroundStyle(row == .comes ? .secondary : .primary)
+                    Text(row.words(now: time.date)).font(.subheadline).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                if let word = row.word {
+                    Text(word).font(.subheadline.weight(.semibold)).foregroundStyle(color)
+                        .fixedSize()
+                        .padding(.horizontal, 12).padding(.vertical, 5)
+                        .background(color.opacity(0.14), in: Capsule())
+                }
+            }
+            .accessibilityElement(children: .combine)
+        }
+        .accessibilityIdentifier("device-away")
     }
 }
 

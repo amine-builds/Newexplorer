@@ -4235,6 +4235,15 @@ struct USBCompanionRouteSource: CompanionRouteSource {
         }
     }
 
+    /// Build 86: never, as long as this version can't go there.
+    func isOpenFromOutside(_ peerID: String) async -> Bool {
+        guard Away.isBuilt else { return false }
+        return await MainActor.run {
+            guard let server = Self.trustedServer(peerID: peerID), let away = TrustedPCs.shared.record(for: server)?.away else { return false }
+            return away.allowed && away.isOpen()
+        }
+    }
+
     func cableIsOut() -> Bool { USBBridgeService.cableIsOut() }
     func cableIsOut(for peerID: String?, entrance: Int?) -> Bool {
         guard let entrance else { return cableIsOut(for: peerID) }

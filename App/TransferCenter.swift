@@ -191,15 +191,22 @@ private final class CompanionProgressReporter {
 
 /// Build 83 (NX083-02): what a copy runs through. A Companion says which link its requests go over now.
 enum TransferWay: Equatable {
-    case onPC, usb, wifi, smb, sftp, webdav
+    case onPC, usb, wifi, away, smb, sftp, webdav
 
-    init(_ link: CompanionLink) { self = link == .usb ? .usb : .wifi }
+    init(_ link: CompanionLink) {
+        switch link {
+        case .usb: self = .usb
+        case .wifi: self = .wifi
+        case .away: self = .away
+        }
+    }
 
     var text: String {
         switch self {
         case .onPC: return "On the PC"
         case .usb: return "USB · Companion"
         case .wifi: return "Wi-Fi · Companion"
+        case .away: return "Away"
         case .smb: return "SMB"
         case .sftp: return "SFTP"
         case .webdav: return "WebDAV"
@@ -251,6 +258,8 @@ final class TransferCenter: ObservableObject {
         var note: String?
         // False on a PC running NewExplorer for a folder or a move within the PC: Replace is chosen one at a time.
         var canReplaceAll = true
+        /// Build 86: this one isn't about a name. A copy that began at home asks whether it goes on from outside, with these words.
+        var away: String?
     }
     struct Report {
         // Items handled (done or skipped) before the transfer ended; the rest weren't finished.
@@ -293,12 +302,15 @@ final class TransferCenter: ObservableObject {
         didSet {
             guard !asking, let id = prompt?.id else { return }
             Task { [weak self] in
-                if let self, self.prompt?.id == id { self.choose(.stop, forAll: false) }
+                guard let self, self.prompt?.id == id else { return }
+                if self.prompt?.away != nil { self.goOnFromOutside(false) } else { self.choose(.stop, forAll: false) }
             }
         }
     }
     /// How many viewers are open. A viewer lies over the main screen, and both have a bar for the transfer.
     @Published var viewers = 0
+    /// Build 86: stays while the question closes, so its first line doesn't change meanwhile.
+    private(set) var promptTitle = ConflictQuestion.title
     private var answer: CheckedContinuation<ConflictChoice, Never>?
     private var always: ConflictChoice?
     // Replace all on a PC that checks revisions: what each remaining final name held when it was chosen.
@@ -324,10 +336,13 @@ final class TransferCenter: ObservableObject {
     @Published private(set) var batchPause = BatchPause.none
     private var held: CheckedContinuation<Void, Never>?
     /// Bytes are moving or about to; a paused batch still runs, but nothing moves.
-    var moving: Bool { running && batchPause != .paused }
+    var moving: Bool { running && batchPause != .paused && !isHeld }
+    /// Build 86: the copy began at home, nothing answers there any more, and it doesn't go on from outside without a yes.
+    @Published private(set) var isHeld = false
+    private var wake: TransferWakeHolder?
     /// The words of the pause button, or nil when there is no item after this one to wait before.
     var pauseLabel: String? {
-        guard running, batchPause == .none, items.indices.contains(position + 1), !meter.isCancelled else { return nil }
+        guard running, batchPause == .none, !isHeld, items.indices.contains(position + 1), !meter.isCancelled else { return nil }
         return items[position].isFolder ? "Pause after this folder" : "Pause after this item"
     }
 
@@ -407,6 +422,8 @@ final class TransferCenter: ObservableObject {
         NXDiagnostics.shared.event(move ? "move_prepare" : "copy_prepare", id: operation, item: items.count)
         let wake = TransferWakeHolder(lock: .shared)
         wake.update(active: true)
+        self.wake = wake
+        isHeld = false
         always = nil
         replaceAllBaseline = nil
         pendingBaseline = nil
@@ -417,6 +434,7 @@ final class TransferCenter: ObservableObject {
         pauses = []
         batchPause = .none
         meter = TransferMeter()
+        meter.away = AwayChoice(began: WiFiStatus.shared.network)
         self.items = items
         position = 0
         total = nil
@@ -437,6 +455,8 @@ final class TransferCenter: ObservableObject {
         routeLink = Self.routeLink(origin: origin, destination: destination)
         way = Self.way(origin: origin, destination: destination, move: move, meter: meter)
         activeRoutesProvider = Self.activeRoutes(origin: origin, destination: destination)
+        // Build 86: a copy that begins from outside has nothing to ask.
+        if activeRoutesProvider().contains(.away) { meter.away?.answer(goOn: true) }
         rate = TransferRate()
         cableEstimate = NXCableEstimate()
         cableHint = ""
@@ -624,6 +644,8 @@ final class TransferCenter: ObservableObject {
             companionProgress = nil
             running = false
             batchPause = .none
+            isHeld = false
+            self.wake = nil
             timing = ""
             cableHint = ""
             cableEstimate.reset()
@@ -707,7 +729,7 @@ final class TransferCenter: ObservableObject {
     func cancel(origin: CancelOrigin = .user) {
         guard running else { return }
         // iOS ran out of time for something that stands still: there is nothing to stop.
-        if origin == .system, batchPause == .paused { return }
+        if origin == .system, batchPause == .paused || isHeld { return }
         NXDiagnostics.shared.event("cancel_requested", id: diagnosticID, bytes: meter.bytes, total: total ?? -1)
         if stoppedBy == nil { stoppedBy = origin }
         if origin == .system {
@@ -779,6 +801,7 @@ final class TransferCenter: ObservableObject {
             answer = continuation
             meter.pauseWaitClock()
             promptStartedAt = ProcessInfo.processInfo.systemUptime
+            promptTitle = ConflictQuestion.title
             prompt = Prompt(name: name, place: place, more: more, note: note?(name), canReplaceAll: !companion)
         }
     }
@@ -810,9 +833,49 @@ final class TransferCenter: ObservableObject {
             answer = continuation
             meter.pauseWaitClock()
             promptStartedAt = ProcessInfo.processInfo.systemUptime
+            promptTitle = ConflictQuestion.title
             prompt = Prompt(name: question.name, place: place, more: more,
                             canReplace: question.replaceUnavailable == nil, note: question.replaceUnavailable)
         }
+    }
+
+    // MARK: Build 86: a copy that began at home
+
+    /// The router has found that nothing at home answers. Then the copy stands still like a paused batch: the screen may lock, iOS isn't
+    /// asked for time, and the time counts for no speed. The question goes away by itself when the PC answers at home again.
+    private func lookOutside() {
+        guard let away = meter.away else { return }
+        let holds = away.isWaiting && !meter.isCancelled
+        if holds != isHeld {
+            isHeld = holds
+            let now = ProcessInfo.processInfo.systemUptime
+            NXDiagnostics.shared.event(holds ? "away_waits" : "away_wait_over", id: diagnosticID, bytes: meter.bytes, total: total ?? -1, item: position + 1)
+            meter.pauseWaitClock()
+            rate.reset(bytes: meter.bytes, now: now)
+            wake?.update(active: !holds)
+            if holds {
+                promptStartedAt = now
+                BackgroundTransfer.shared.pause(title: title, subtitle: "Open NewExplorer to go on")
+            } else {
+                endPromptPause()
+                if !meter.isCancelled { askForBackgroundTime() }
+            }
+        }
+        if holds, away.isAsking, prompt == nil {
+            let left = total.map { max(0, $0 - meter.bytes) }.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
+            promptTitle = AwayWords.title
+            prompt = Prompt(name: "", place: "", more: false, away: AwayWords.question(left: left))
+        } else if prompt?.away != nil, !holds || !away.isAsking {
+            prompt = nil
+        }
+    }
+
+    /// The answer, or "Go on now" later in the bar. A question that was closed without one means waiting.
+    func goOnFromOutside(_ goOn: Bool) {
+        guard isHeld else { return }
+        meter.away?.answer(goOn: goOn)
+        if prompt?.away != nil { prompt = nil }
+        showProgress()
     }
 
     private func approvedRevision(for name: String) -> String? {
@@ -822,12 +885,13 @@ final class TransferCenter: ObservableObject {
 
     private func showProgress() {
         guard running, !items.isEmpty else { return }
+        lookOutside()
         let name = items[min(position, items.count - 1)].name
         title = items.count == 1 ? "\(verb) \(name)" : "\(verb) \(position + 1) of \(items.count) · \(name)"
         let bytes = meter.bytes
         let now = ProcessInfo.processInfo.systemUptime
         // Nothing changes while the batch is paused, and an hour of it would push older records out.
-        if batchPause != .paused {
+        if batchPause != .paused, !isHeld {
             let snap = meter.diagnosticSnapshot(now: now)
             NXDiagnostics.shared.recordTick(id: diagnosticID, bytes: bytes, handedBytes: snap.handedBytes,
                                             inFlight: snap.inFlight, oldestMs: snap.oldestMs,
@@ -847,7 +911,13 @@ final class TransferCenter: ObservableObject {
                 }
             }
         }
-        if prompt != nil {
+        if isHeld {
+            title = AwayWords.paused(finished: position, of: items.count, name: name)
+            timing = prompt != nil ? "Waiting for your choice" : AwayWords.waits
+            rate.reset(bytes: bytes, now: now)
+            cableEstimate.reset()
+            cableHint = ""
+        } else if prompt != nil {
             rate.reset(bytes: bytes, now: now)
             timing = "Waiting for your choice"
             cableEstimate.reset()
@@ -901,7 +971,7 @@ final class TransferCenter: ObservableObject {
             fraction = items.count > 1 ? Double(position) / Double(items.count) : nil
             detail = bytes > 0 ? size(bytes) : ""
         }
-        companionProgress?.submit(name: name, index: position + 1, count: items.count, bytes: bytes, total: total, speed: rate.bytesPerSecond, state: prompt != nil || batchPause == .paused ? "paused" : "copying")
+        companionProgress?.submit(name: name, index: position + 1, count: items.count, bytes: bytes, total: total, speed: rate.bytesPerSecond, state: prompt != nil || batchPause == .paused || isHeld ? "paused" : "copying")
         BackgroundTransfer.shared.update(title: title, subtitle: [detail, timing].filter { !$0.isEmpty }.joined(separator: " · "),
                                          fraction: fraction)
         TransferLiveActivity.shared.update(title: title, detail: detail, timing: timing, fraction: fraction)
@@ -970,7 +1040,8 @@ final class TransferCenter: ObservableObject {
             if case let .webdav(session, _) = place, session.capabilities.isCompanion {
                 switch link {
                 case .usb: return .usb
-                case .wifi, .away: return .wifi
+                case .wifi: return .wifi
+                case .away: return .away
                 case nil: return ConnectionIndicator.route(for: place) == .usb ? .usb : .wifi
                 }
             }
@@ -979,6 +1050,7 @@ final class TransferCenter: ObservableObject {
             case .sftp: return .sftp
             case .usb: return .usb
             case .companionWiFi: return .wifi
+            case .away: return .away
             case nil:
                 if case .webdav = place { return .wifi }
                 return nil
@@ -1138,6 +1210,8 @@ struct TransferBar: View {
                     Button("Don’t pause") { center.resumeBatch() }.accessibilityIdentifier("transfer-keep-going")
                 } else if center.batchPause == .paused {
                     Button("Resume") { center.resumeBatch() }.fontWeight(.semibold).accessibilityIdentifier("transfer-resume")
+                } else if center.isHeld, center.prompt == nil {
+                    Button(AwayWords.goOnNow) { center.goOnFromOutside(true) }.accessibilityIdentifier("transfer-go-on")
                 }
             }
             if !center.cableHint.isEmpty {
@@ -1216,21 +1290,28 @@ struct ConflictQuestion: ViewModifier {
         .task(id: center.prompt?.id) { await askUntilAnswered() }
         .accentOnEveryPage()
         .confirmationDialog(
-            Self.title,
+            center.promptTitle,
             isPresented: asking,
             titleVisibility: .visible, presenting: center.prompt
         ) { prompt in
-            if prompt.canReplace { Button("Replace") { center.choose(.replace, forAll: false) } }
-            Button(Self.keepBoth) { center.choose(.keepBoth, forAll: false) }
-            Button("Skip") { center.choose(.skip, forAll: false) }
-            if prompt.more {
-                if prompt.canReplace && prompt.canReplaceAll { Button("Replace all") { center.choose(.replace, forAll: true) } }
-                Button("Keep both for all") { center.choose(.keepBoth, forAll: true) }
-                Button("Skip all") { center.choose(.skip, forAll: true) }
+            if prompt.away != nil {
+                Button(AwayWords.goOn) { center.goOnFromOutside(true) }
+                Button(AwayWords.wait) { center.goOnFromOutside(false) }
+            } else {
+                if prompt.canReplace { Button("Replace") { center.choose(.replace, forAll: false) } }
+                Button(Self.keepBoth) { center.choose(.keepBoth, forAll: false) }
+                Button("Skip") { center.choose(.skip, forAll: false) }
+                if prompt.more {
+                    if prompt.canReplace && prompt.canReplaceAll { Button("Replace all") { center.choose(.replace, forAll: true) } }
+                    Button("Keep both for all") { center.choose(.keepBoth, forAll: true) }
+                    Button("Skip all") { center.choose(.skip, forAll: true) }
+                }
+                Button("Stop", role: Self.stop) { center.choose(.stop, forAll: false) }
             }
-            Button("Stop", role: Self.stop) { center.choose(.stop, forAll: false) }
         } message: { prompt in
-            if let note = prompt.note {
+            if let away = prompt.away {
+                Text(away)
+            } else if let note = prompt.note {
                 Text("“\(prompt.name)” already exists in \(prompt.place). \(note) Keep both adds a number to the new copy.")
             } else {
                 Text("“\(prompt.name)” already exists in \(prompt.place). Replace overwrites it; Keep both adds a number to the new copy.")
@@ -1313,7 +1394,7 @@ struct QuestionTurn {
     }
     static func isTheQuestion(_ page: UIViewController) -> Bool {
         guard let page = page as? UIAlertController else { return false }
-        return page.title == ConflictQuestion.title || page.actions.contains { $0.title == ConflictQuestion.keepBoth }
+        return [ConflictQuestion.title, AwayWords.title].contains(page.title) || page.actions.contains { [ConflictQuestion.keepBoth, AwayWords.wait].contains($0.title) }
     }
 
     /// Lies behind the view and says where it is.

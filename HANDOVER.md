@@ -4,7 +4,7 @@ Updated 31 December 2026. Read [project rules](AGENTS.md) and [verification step
 
 ## Build 86, local development, not finished
 
-Branch `dev/build86`, on top of `a590203` (Build 85). Version 2.0.86 in both apps. **Away** opens the files of a PC from outside its home network. First comes only what doesn't depend on the door: **this version has no way in from outside.** Nothing listens for calls, nobody can open Away, and both apps say "Build 86" as before.
+Branch `dev/build86`, on top of `a590203` (Build 85). Version 2.0.86 in both apps. **Away** opens the files of a PC from outside its home network. First comes only what doesn't depend on the door: **this version has no way in from outside.** Nothing listens for calls, nobody can open Away, the window says "Build 86" and the app "Comes with Build 86", as before.
 
 **Problem.** The app reaches a PC only over the cable or in the same network. Away from home nothing of it can be opened.
 
@@ -18,8 +18,20 @@ Branch `dev/build86`, on top of `a590203` (Build 85). Version 2.0.86 in both app
 | The window | `Companion/ui/app.js`, section AWAY | One card for all phones on **My devices** and one on **Home**, the switch on the page of each phone, the help for the router, the window for the address. The engine opens the router's page and dynu.com, the window can't name an address. No router and no provider stands anywhere in the code. An address that a provider shares between many homes is said while it is typed; `awShared` in the window and `shared` in the engine have the same list, and a test compares them. |
 | What an iPhone hears | `Companion/src/device.rs`, `/_nx/v1/device` | `away` is left out by a Companion without a way in. Without the word `away` it says only `allowed: false`. With it: open, the seconds that are left, port, address or name. |
 | The report | `Companion/src/report.rs` (`away_text`) | One line of the table, only where Away was used: since when it is open, or why it is closed, and what Dynu said last. Never an address or a name. |
+| **iPhone:** not in this version | `App/Away.swift` (`Away.isBuilt`) | False: the row says "Comes with Build 86", `isOpenFromOutside` is always false, so no copy asks, and `USBCompanionRouteSource` has no session for `.away`. It becomes true together with the key and the way in, never before. |
+| What the app remembers of a PC's Away | `PCAway` in `App/Away.swift`, kept in `PCTrustRecord.away` | Optional: with a field that has to be there, the list of an earlier version couldn't be read and every PC would be forgotten. It goes with the trust. The PC says the seconds that are left, so two clocks that differ do no harm. It isn't kept with the details of the PC (`PCDetails`, `CodingKeys`). Outside it can be old, because nobody tells the iPhone that Away was closed. |
+| The row Away | `AwayRow`, `AwayLine` in `App/MyDevicesPages.swift` | One list of states with their words. It looks at the clock each minute and says "Closed" by itself. |
+| A copy that began at home | `AwayChoice`, `reroute` in `App/CompanionRouter.swift`, `lookOutside` in `App/TransferCenter.swift` | It never goes on from outside without a yes. It asks after 10 seconds without an answer, only when the iPhone has left the network in which the copy began and Away was open when the PC was heard last. Meanwhile no time runs out, the screen may lock, and iOS isn't asked for time. A folder that waits beside it gives up after 60 seconds as before. With two copies both have to say yes. Closing the question means waiting. When the PC answers at home the copy goes on by itself. |
+| Back at home | `preferCable`, `mayBeHome` | From Away a copy goes to the cable, or to Wi-Fi when the iPhone came into this network in the last minute. In the Wi-Fi of another place each try would hold the copy up for seconds. |
+| Left or not | `WiFiStatus.place`, `hasLeft` | The mark of a network is the address of its router. Two homes whose routers have the same address look the same: then the copy doesn't ask and ends after 60 seconds, as in Build 85. |
+| The sign, the bar, the report | `ConnectionRoute.away`, `TransferWay.away`, `NXConnectionFacts.away` | The word is "Away". The report has one word for its state, never an address. |
+| Small pictures, size of the pieces | `Away.loadsPictures`, `NXPieceMemory.key` | Over Away on mobile data and in Low Data Mode no small picture is loaded by itself. The size of the pieces is remembered apart from Wi-Fi. |
 
-**Not tried yet.** All of it ran in tests and with made-up answers. Nobody has asked the real Dynu, no router was changed, and whether a PC stays awake has to be seen on one.
+**After the small test for the door.** On the PC: the door itself, the question of a phone with the exchange of its key, its rights from outside with the cut within 2 seconds, and attacks as tests. On the iPhone: the key with its certificate, Set up and Turn off, opening with Face ID, a change of the network outside. Then `use_way` and `Away.isBuilt`. Places that wait for it: `routeTarget` and `samePC` ask for the trust only over Wi-Fi, `PCRow.inUse` knows only cable and Wi-Fi, and `PCAway.unanswered` is read but nothing writes it.
+
+**For the review.** Is there any way to a listening port or to an open Away in this version? Can a copy go on from outside without a yes, also with two copies, or when a folder began to wait first? Can Away stay open too long: another date, a restart, a disk that is full? Can the window or an iPhone put something into the question to Dynu that doesn't belong there?
+
+**Not tried yet.** All of it ran in tests and with made-up answers. Nobody has asked the real Dynu, no router was changed, and whether a PC stays awake has to be seen on one. The parts of the app that need no iOS ran on Linux with their tests (`Tests/Build86Tests.swift`). The question, the bar and the row haven't been seen on an iPhone.
 
 ## Build 85, local development
 

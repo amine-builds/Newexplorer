@@ -645,6 +645,7 @@ fn is_copy_troubled(copy: &Value, all: &[&Value]) -> bool {
 fn route_label(word: Option<&str>) -> &'static str {
     match word {
         Some("wifi") => "Wi-Fi",
+        Some("away") => "Away",
         Some("usb") => "cable",
         Some("cable") => "cable",
         Some("smb") => "SMB",

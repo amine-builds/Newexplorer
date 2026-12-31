@@ -110,6 +110,7 @@ extension NXDiagnosticsReport {
             "advanced": advanced, "saved_settings": savedSettings, "crash_reports": crashReports,
             "utc_offset_min": offsetSeconds / 60,
         ]
+        if let away = connections.away { summary["away"] = away }
         if let about, about != .nothing { summary["sent_for"] = about.rawValue }
         // Without the screen of the tap the report says so. It never takes the one of another moment.
         if about == .looksWrong { summary.merge(screen?.fields ?? ["screen_missing": true]) { kept, _ in kept } }

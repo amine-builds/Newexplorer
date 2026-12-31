@@ -6,7 +6,7 @@ import Foundation
 // nothing replaced.
 
 /// The way to a server. Build 84: whoever opens a session says which one it is, and nothing works it out from the address
-/// (`Scripts/check_link.py` looks after that). `away` is for a later build: no session has it yet.
+/// (`Scripts/check_link.py` looks after that). `away` comes with the way in from outside: no session has it yet.
 enum CompanionLink: String, Sendable {
     case usb, wifi, away
 
@@ -67,9 +67,12 @@ protocol CompanionRouteSource: Sendable {
     func cableGoesToAnotherPC(than peerID: String?) -> Bool
     /// Build 84: each PC has its own entrance (a port on this iPhone), and the PC of this one has no live connection.
     func cableIsOut(for peerID: String?, entrance: Int?) -> Bool
+    /// Build 86: this PC lets the iPhone in from outside, and Away was open when it was heard last.
+    func isOpenFromOutside(_ peerID: String) async -> Bool
 }
 
 extension CompanionRouteSource {
+    func isOpenFromOutside(_ peerID: String) async -> Bool { false }
     func cableIsOut() -> Bool { false }
     func cableGoesToAnotherPC(than peerID: String?) -> Bool { false }
     /// Build 83 (second review): for this PC the cable is out, also while another PC is on it. A folder's requests only
@@ -116,6 +119,11 @@ struct CompanionRouteTarget: Sendable {
     var wantsWiFi: @Sendable () -> Bool = { false }
     /// Build 85: Wi-Fi has broken, so the choice ends and the cable carries on.
     var wiFiBroke: @Sendable () -> Void = {}
+    /// Build 86: the iPhone isn't any more where the copy began, and the PC can be reached from outside.
+    var canGoOutside: @Sendable (_ began: String?) async -> Bool = { _ in false }
+    /// Build 86: from outside, the Wi-Fi at home is tried only when the iPhone has come into this network just now. In the Wi-Fi of
+    /// another place each try would hold the copy up for seconds, for nothing.
+    var mayBeHome: @Sendable () -> Bool = { true }
     var activeLink: @Sendable () -> CompanionLink
     var answers: @Sendable () async -> Bool
     /// Build 84: the last answer came from the same PC with the same shared folder, but from another run of NewExplorer Companion.
@@ -156,6 +164,7 @@ actor CompanionTransportRouter {
     let grace: TimeInterval
     let wait: TimeInterval
     let pause: UInt64
+    let patience: TimeInterval
     private var settling: Task<Void, Never>?
     /// Build 75 review (FIX-08): every transfer waiting on the current settle, with its meter. One that
     /// leaves (Cancel) never stops the others; the settle stops only when none is left.
@@ -169,7 +178,8 @@ actor CompanionTransportRouter {
     private var lookingForCable = false
 
     init(grace: TimeInterval = CompanionTransportRouter.usbGrace, wait: TimeInterval = CompanionTransportRouter.bothDownWait,
-         pause: UInt64 = 250_000_000) {
+         pause: UInt64 = 250_000_000, patience: TimeInterval = AwayChoice.patience) {
+        self.patience = patience
         self.grace = grace
         self.wait = wait
         self.pause = pause
@@ -214,18 +224,29 @@ actor CompanionTransportRouter {
                 await self.finish(round, outcome)
             }
         }
-        let round = settleRound
+        let round = settleRound, since = ProcessInfo.processInfo.systemUptime
         defer { leave(id, round: round) }
         while true {
             if let outcome = outcomes[round] { return try outcome.get() }
             try meter?.check()
+            // Build 86: a copy beside this one waits for a person. A folder or a film doesn't wait along.
+            if meter?.away == nil, copies.contains(where: \.isWaiting), ProcessInfo.processInfo.systemUptime - since >= grace + wait {
+                throw ExplorerError(Self.lostMessage, why: .connectionLost)
+            }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
     }
 
     private func leave(_ id: Int, round: Int) {
-        if let meter = waiters.removeValue(forKey: id) { meter?.setReconnecting(false) }
+        letGo(id)
         if waiters.isEmpty { outcomes = outcomes.filter { $0.key > round } }
+    }
+
+    private func letGo(_ id: Int) {
+        guard let meter = waiters.removeValue(forKey: id) else { return }
+        meter?.setReconnecting(false)
+        // Build 86: a copy that was cancelled while it waited for a person.
+        if let away = meter?.away, !copies.contains(where: { $0 === away }) { away.isOver() }
     }
 
     private func finish(_ round: Int, _ outcome: Result<Void, Error>) {
@@ -237,10 +258,7 @@ actor CompanionTransportRouter {
 
     /// The transfers still waiting; a cancelled one is let go here too.
     private func stillWaiting() -> Bool {
-        for (id, meter) in waiters where meter?.isCancelled == true {
-            waiters.removeValue(forKey: id)
-            meter?.setReconnecting(false)
-        }
+        for (id, meter) in waiters where meter?.isCancelled == true { letGo(id) }
         return !waiters.isEmpty
     }
 
@@ -261,16 +279,23 @@ actor CompanionTransportRouter {
     }
 
     /// At a piece boundary, on Wi-Fi, or when the cable plugs in for an idle folder:
-    /// goes over to the cable when it is the same PC.
+    /// goes over to the cable when it is the same PC. Build 86: from Away it goes back to the cable or to Wi-Fi by itself.
     func preferCable(_ target: CompanionRouteTarget) async {
-        guard settling == nil, target.activeLink() == .wifi, !target.wantsWiFi() else { return }
-        guard let cable = await target.candidate(.usb) else { return }
-        if Self.check(target.facts, cable.facts, sameRun: target.sameRun) == .same {
-            cable.adopt()
-            NXDiagnostics.shared.event("route_switched", item: CompanionLink.usb.recordNumber, code: CompanionLink.wifi.recordNumber)
-            NXRunFacts.shared.route(CompanionLink.usb.rawValue, beforeFirstByte: !target.sameRun)
-        } else {
-            cable.drop()
+        guard settling == nil else { return }
+        let from = target.activeLink()
+        var links: [CompanionLink] = []
+        if from == .away { links = target.mayBeHome() ? [.usb, .wifi] : [.usb] }
+        else if from == .wifi, !target.wantsWiFi() { links = [.usb] }
+        for link in links {
+            guard let next = await target.candidate(link) else { continue }
+            guard Self.check(target.facts, next.facts, sameRun: target.sameRun) == .same else {
+                next.drop()
+                continue
+            }
+            next.adopt()
+            NXDiagnostics.shared.event("route_switched", item: link.recordNumber, code: from.recordNumber)
+            NXRunFacts.shared.route(link.rawValue, beforeFirstByte: !target.sameRun)
+            return
         }
     }
 
@@ -309,7 +334,7 @@ actor CompanionTransportRouter {
             for item in items {
                 guard !item.isBusy() else { continue }
                 if cableReady {
-                    guard item.activeLink() == .wifi else { continue }
+                    guard item.activeLink() != .usb else { continue }
                     if let cablePeerID, !CompanionPeer.same(item.peerID, pinned: cablePeerID) { continue }
                     group.addTask {
                         guard !item.isBusy() else { return }
@@ -326,21 +351,36 @@ actor CompanionTransportRouter {
         }
     }
 
+    /// Build 86: the copies that wait here. Several pieces of one copy have the same question.
+    private var copies: [AwayChoice] { waiters.values.compactMap { $0?.away } }
+
     private func reroute(_ target: CompanionRouteTarget) async throws {
-        let started = ProcessInfo.processInfo.systemUptime
+        defer { copies.forEach { $0.isOver() } }
+        // Build 86: while the copy waits for a person, no time runs out.
+        var started = ProcessInfo.processInfo.systemUptime, looked = started
         let from = target.activeLink()
         var told = false
         while true {
             guard stillWaiting() else { throw CancellationError() }
             try Task.checkCancellation()
-            let waited = ProcessInfo.processInfo.systemUptime - started
+            let now = ProcessInfo.processInfo.systemUptime
+            if copies.contains(where: \.isWaiting) { started += now - looked }
+            looked = now
+            let waited = now - started
             if await target.answers() { return }
             if target.sameRun, await target.wasRestarted() { throw ExplorerError(WebDAVSession.restartStoppedCopyMessage, why: .otherFolder) }
             // The cable first, then Wi-Fi once the cable has had its grace.
             // Build 85: chosen by hand, Wi-Fi is tried first and the cable at once after it, so a copy never waits because of the choice.
             var links: [CompanionLink] = [.usb]
             if target.wantsWiFi() { links = [.wifi, .usb] }
-            else if from == .wifi || waited >= grace { links.append(.wifi) }
+            else if from == .wifi || (from == .usb && waited >= grace) { links.append(.wifi) }
+            // Build 86: a copy from home asks before it goes on from outside. One that is there already needs no question.
+            var asks = false
+            if from == .away { links = target.mayBeHome() ? [.usb, .away, .wifi] : [.usb, .away] }
+            else if waited >= patience, let first = copies.first, await target.canGoOutside(first.began) {
+                // With two copies each one asks, and both have to say yes, because they go the same way.
+                if copies.map({ $0.mayGoOn() }).allSatisfy({ $0 }) { links.append(.away) } else { asks = true }
+            } else { copies.forEach { $0.isOver() } }
             for link in links {
                 guard let next = await target.candidate(link) else { continue }
                 guard Self.check(target.facts, next.facts, sameRun: target.sameRun) == .same else {
@@ -364,7 +404,7 @@ actor CompanionTransportRouter {
                 for meter in waiters.values { meter?.setReconnecting(true) }
                 NXDiagnostics.shared.event("route_reconnecting", code: from.recordNumber)
             }
-            if waited >= grace + wait { throw ExplorerError(Self.lostMessage, why: from == .usb ? .cableOut : .connectionLost) }
+            if !asks, waited >= grace + wait { throw ExplorerError(Self.lostMessage, why: from == .usb ? .cableOut : .connectionLost) }
             try await Task.sleep(nanoseconds: pause)
         }
     }
@@ -381,6 +421,11 @@ extension WebDAVSession {
             sameRun: sameRun,
             wantsWiFi: { ChosenWay.shared.wantsWiFi(facts.peerID) },
             wiFiBroke: { ChosenWay.shared.choose(.usb, for: facts.peerID) },
+            canGoOutside: { began in
+                guard let peer = facts.peerID, WiFiStatus.shared.hasLeft(began) else { return false }
+                return await source.isOpenFromOutside(peer)
+            },
+            mayBeHome: { WiFiStatus.shared.isOnWiFi && WiFiStatus.shared.cameJustNow },
             activeLink: { [weak self] in self?.activeLink ?? facts.link },
             answers: { [weak self] in
                 guard let self else { return false }
@@ -437,7 +482,7 @@ extension WebDAVSession {
             await router.cableLookDone()
             return
         }
-        guard activeLink == .wifi else { return }
+        guard activeLink != .usb else { return }
         if !force, !(await router.mayLookForCable()) { return }
         await router.preferCable(await routeTarget(source: source, sameRun: !newRun))
         await router.cableLookDone()

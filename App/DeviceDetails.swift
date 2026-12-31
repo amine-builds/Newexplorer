@@ -44,6 +44,12 @@ struct PCDetails: Codable, Equatable, Sendable {
     var link: String?
     var mbps: Int?
     var companion: String?
+    /// Build 86: goes to the trusted PC (`TrustedPCs.heard`) and isn't written down here, because an address may be in it.
+    var away: PCAway?
+
+    private enum CodingKeys: String, CodingKey {
+        case laptop, maker, model, os, osVersion, processor, memoryGB, drives, battery, link, mbps, companion
+    }
 
     /// The whole answer is small. A longer one isn't read.
     static let mostBytes = 16 * 1024
@@ -58,6 +64,7 @@ struct PCDetails: Codable, Equatable, Sendable {
         processor = Self.text(o["processor"], 60)
         memoryGB = Self.number(o["memory_gb"], 1...4096).map(Int.init)
         companion = Self.text(o["companion"], 32)
+        away = PCAway(o["away"])
         var seen = Set<String>()
         for d in (o["drives"] as? [[String: Any]] ?? []).prefix(26) {
             guard let letter = d["letter"] as? String, letter.count == 1, letter.allSatisfy({ $0.isASCII && $0.isUppercase }),

@@ -68,6 +68,12 @@ final class TransferMeter: @unchecked Sendable {
     /// Build 85: what `done` will be when the item that is running has arrived, and when the free space was looked at last.
     private var itemEnd: Int64?
     private var spaceAt: TimeInterval?
+    /// Build 86: the question of a copy that began at home, for this meter and each one below it.
+    private var choice: AwayChoice?
+    var away: AwayChoice? {
+        get { lock.withLock { choice } ?? parent?.away }
+        set { lock.withLock { choice = newValue } }
+    }
     init(parent: TransferMeter? = nil) { self.parent = parent }
     /// Associates this meter with the active transfer operation so URLSession callbacks can mark the first byte.
     func setOperation(_ id: String?) {

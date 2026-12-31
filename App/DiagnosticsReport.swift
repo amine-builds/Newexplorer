@@ -256,11 +256,14 @@ struct NXConnectionFacts: Codable, Sendable, Equatable {
     var wifiLink: Bool
     var pcBrowsing: Bool
     var companionVersions: [String]
+    /// Build 86: how Away stands on this iPhone, in one word. Never an address.
+    var away: String? = nil
 
     static func name(_ route: ConnectionRoute) -> String {
         switch route {
         case .usb: return "usb"
         case .companionWiFi: return "companion_wifi"
+        case .away: return "away"
         case .smb: return "smb"
         case .sftp: return "sftp"
         }
@@ -274,7 +277,8 @@ struct NXConnectionFacts: Codable, Sendable, Equatable {
         return kept.isEmpty ? nil : kept
     }
 
-    init(routes: [ConnectionRoute], usbCable: Bool, wifiLink: Bool, pcBrowsing: Bool, companionVersions: [String?]) {
+    init(routes: [ConnectionRoute], usbCable: Bool, wifiLink: Bool, pcBrowsing: Bool, companionVersions: [String?], away: String? = nil) {
+        self.away = away
         self.routes = routes.map(Self.name)
         self.usbCable = usbCable
         self.wifiLink = wifiLink

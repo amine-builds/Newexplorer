@@ -12,7 +12,7 @@ import UIKit
 /// - With two, three, or four connections, all their icons stand side by side in one pale-green field (no number),
 ///   highlighting every route currently in use with a filled Seaglass.green inner pill and Seaglass.onAccent glyph.
 enum ConnectionRoute: Int, CaseIterable, Comparable {
-    case usb, companionWiFi, smb, sftp
+    case usb, companionWiFi, away, smb, sftp
 
     static func < (lhs: ConnectionRoute, rhs: ConnectionRoute) -> Bool { lhs.rawValue < rhs.rawValue }
 
@@ -21,6 +21,7 @@ enum ConnectionRoute: Int, CaseIterable, Comparable {
         switch self {
         case .usb: return "USB"
         case .companionWiFi: return "Wi-Fi"
+        case .away: return "Away"
         case .smb: return "SMB"
         case .sftp: return "SFTP"
         }
@@ -31,6 +32,7 @@ enum ConnectionRoute: Int, CaseIterable, Comparable {
         switch self {
         case .usb: return "conn-usb"
         case .companionWiFi: return "conn-wifi"
+        case .away: return "conn-away"
         case .smb: return "conn-smb"
         case .sftp: return "conn-sftp"
         }
@@ -41,6 +43,7 @@ enum ConnectionRoute: Int, CaseIterable, Comparable {
         switch self {
         case .usb: return "USB"
         case .companionWiFi: return "Wi-Fi through Companion"
+        case .away: return "Away, from outside"
         case .smb: return "Wi-Fi through SMB"
         case .sftp: return "SFTP over SSH"
         }
@@ -55,7 +58,7 @@ enum ConnectionIndicator {
     /// What the toolbar shows. Zero or one route keeps its single vector glyph; two to four distinct routes
     /// show every connected route's glyph side by side with active routes highlighted (never a number).
     enum Glyph: Equatable {
-        case off, waiting, usb, wifi, browsing, smb, sftp
+        case off, waiting, usb, wifi, browsing, away, smb, sftp
         case multi(routes: [ConnectionRoute], active: Set<ConnectionRoute>)
 
         /// Asset name for single-icon states; nil for `.multi` (which draws each route's `route.asset`).
@@ -66,6 +69,7 @@ enum ConnectionIndicator {
             case .usb: return "conn-usb"
             case .wifi: return "conn-wifi"
             case .browsing: return "conn-browse"
+            case .away: return "conn-away"
             case .smb: return "conn-smb"
             case .sftp: return "conn-sftp"
             case .multi: return nil
@@ -85,6 +89,7 @@ enum ConnectionIndicator {
         switch route {
         case .usb: return .usb
         case .companionWiFi: return .wifi
+        case .away: return .away
         case .smb: return .smb
         case .sftp: return .sftp
         }
@@ -130,7 +135,11 @@ enum ConnectionIndicator {
     }
 
     static func route(companionLink link: CompanionLink) -> ConnectionRoute {
-        link == .usb ? .usb : .companionWiFi
+        switch link {
+        case .usb: return .usb
+        case .wifi: return .companionWiFi
+        case .away: return .away
+        }
     }
 
     /// Build 76 (NX076-08): the device a pane's route reaches, for the details. Only reads what is already open.
@@ -310,7 +319,7 @@ enum ConnectionIndicator {
 
     /// `offline`: a saved PC and when it was here last, for when nothing is connected.
     static func bubble(_ details: [Detail], trying: WaySwitch.Try? = nil, no: WaySwitch.No? = nil, cableOnly: Bool = false, browsing: Bool = false,
-                       offline: (name: String, seen: Date?)? = nil, now: Date = Date()) -> Bubble {
+                       offline: (name: String, seen: Date?)? = nil, awayUntil: Date? = nil, now: Date = Date()) -> Bubble {
         if let trying { return Bubble(title: WaySwitch.tryingTitle(trying), lines: WaySwitch.stays(trying).map { [$0 + " until it works."] } ?? []) }
         if let no { return Bubble(title: WaySwitch.noTitle(no.of), lines: [WaySwitch.stays(no.of).map { $0 + ". Copies go on." } ?? WaySwitch.isItOn], failed: true) }
         if details.isEmpty {
@@ -330,8 +339,10 @@ enum ConnectionIndicator {
         }
         func words(_ name: String) -> String {
             let all = ways[name] ?? []
-            return (all.filter(\.inUse).map { short($0.route) + ", in use now." }
-                    + all.filter { !$0.inUse }.map { short($0.route) + ($0.route == .usb || $0.route == .companionWiFi ? " is ready." : " is open.") }).joined(separator: " ")
+            var parts = all.filter(\.inUse).map { short($0.route) + ", in use now." }
+            parts += all.filter { !$0.inUse }.map { short($0.route) + ($0.route == .smb || $0.route == .sftp ? " is open." : " is ready.") }
+            if let awayUntil, all.contains(where: { $0.route == .away }) { parts.append("Open until " + Away.time(awayUntil, now: now) + ".") }
+            return parts.joined(separator: " ")
         }
         var bubble = names.count == 1 ? Bubble(title: names[0], lines: [words(names[0])])
             : Bubble(title: "Connected", lines: names.map { $0 + ": " + words($0) })
@@ -483,6 +494,8 @@ struct ConnectionIndicatorButton: View {
     /// The certificate of the PC that is there over the cable and over Wi-Fi.
     var bothWays: String?
     var offline: (name: String, seen: Date?)?
+    /// Build 86: how long the PC that is in use from outside stays open.
+    var awayUntil: Date?
 
     @ObservedObject private var ways = WaySwitch.shared
     @State private var showing = false
@@ -517,7 +530,7 @@ struct ConnectionIndicatorButton: View {
 
     private var bubble: ConnectionIndicator.Bubble {
         ConnectionIndicator.bubble(ConnectionIndicator.details(routes, active: activeRoutes, usbPeer: usbPeer, wifiPC: wifiPC, panePeers: panePeers),
-                                   trying: ways.trying, no: ways.no, cableOnly: cableOnly, browsing: pcBrowsing, offline: offline)
+                                   trying: ways.trying, no: ways.no, cableOnly: cableOnly, browsing: pcBrowsing, offline: offline, awayUntil: awayUntil)
     }
 
     /// A place of its own over the sign of that way.
