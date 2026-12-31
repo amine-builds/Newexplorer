@@ -2458,12 +2458,15 @@ function connInfo() {
   cRoot.textContent = ST.shared_root || "Not set";
   cVer.textContent = `Companion ${ST.build_name || ST.version || NATIVE.build || ""}${ST.iphone_version ? ` · iPhone app ${ST.iphone_version}` : ""} · ${ST.hostname || ""}`.replace(/ · $/, "");
   if (!ST.lan_enabled) { codeShown(false); qrUrl = ""; cQrNote.textContent = "Turn on Share over Wi-Fi on Home to pair over Wi-Fi."; return; }
-  cQrNote.textContent = ST.lan_url ? ST.lan_url : "";
-  const want = "/_nx_ui/pair-qr?v=" + q((ST.lan_url || "") + (ST.lan_fingerprint || ""));
+  // Build 85: the engine looks up the address each time. Empty means that this PC is in no network now.
+  if (!ST.lan_url) { codeShown(false); qrUrl = ""; cQrNote.textContent = "This PC isn't connected to a network. The code appears as soon as it is."; return; }
+  cQrNote.textContent = ST.lan_url;
+  const want = "/_nx_ui/pair-qr?v=" + q(ST.lan_url + (ST.lan_fingerprint || ""));
   if (want === qrUrl) return; qrUrl = want;
   const img = new Image();
-  img.onload = () => { cQrImg.src = img.src; codeShown(true); anim(cQrImg, [{ opacity: 0, transform: "scale(.96)" }, { opacity: 1, transform: "none" }], 260); };
-  img.onerror = () => { codeShown(false); cQrNote.textContent = "The pairing code isn't ready yet. Check that Share over Wi-Fi is on."; qrUrl = ""; };
+  // An answer for an address that is over changes nothing.
+  img.onload = () => { if (qrUrl !== want) return; cQrImg.src = img.src; codeShown(true); anim(cQrImg, [{ opacity: 0, transform: "scale(.96)" }, { opacity: 1, transform: "none" }], 260); };
+  img.onerror = () => { if (qrUrl !== want) return; codeShown(false); cQrNote.textContent = "The pairing code isn't ready yet. Check that Share over Wi-Fi is on."; qrUrl = ""; };
   img.src = want;
 }
 $("#cRootBtn", sp).addEventListener("click", async () => {

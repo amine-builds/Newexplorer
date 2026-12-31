@@ -20,6 +20,7 @@ mod file_id;
 mod firewall;
 mod fs_ops;
 mod jobs;
+mod lan;
 mod launch;
 mod my_devices;
 mod nxlog;
@@ -60,7 +61,6 @@ mod desktop_window;
 
 use std::env;
 use std::fs;
-use std::net::{IpAddr, UdpSocket};
 use std::path::PathBuf;
 use std::process;
 use std::sync::atomic::AtomicBool;
@@ -100,15 +100,6 @@ fn print_help() {
            -v, --version              Print version\n\
            -h, --help                 Print this help"
     );
-}
-
-fn detect_local_ip() -> Option<String> {
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("192.0.2.1:80").ok()?;
-    match sock.local_addr().ok()?.ip() {
-        IpAddr::V4(v4) if !v4.is_loopback() => Some(v4.to_string()),
-        _ => None,
-    }
 }
 
 fn detect_hostname() -> String {
@@ -464,13 +455,7 @@ fn main() {
         let hint = tls.as_ref().map(|t| trust::found_hint(t.fingerprint())).unwrap_or_default();
         discovery::start(hostname.clone(), hint, actual_dav_addr.port(), lan_enabled.clone(), dav_shutdown.clone());
     }
-    let display_ip = if actual_dav_addr.ip().is_unspecified() {
-        detect_local_ip().unwrap_or_else(|| "127.0.0.1".to_string())
-    } else {
-        actual_dav_addr.ip().to_string()
-    };
-    let scheme = if tls.is_some() { "https" } else { "http" };
-    let lan_url = format!("{scheme}://{display_ip}:{}", actual_dav_addr.port());
+    let lan = lan::LanAddress::new(actual_dav_addr, tls.is_some());
     let lan_fingerprint = tls.as_ref().map(|t| t.fingerprint().to_string()).unwrap_or_default();
     // Build 76 (NX076-09): the trusted iPhones, approved on both sides, with their keys protected for
     // this Windows account. A Build 58-75 list is turned into entries that wait for a new pairing.
@@ -515,7 +500,7 @@ fn main() {
             shared_root: shared_root.clone(),
             config_path: if gui_tray_mode { Some(cfg_path) } else { None },
             app_config: Arc::new(RwLock::new(app_cfg.clone())),
-            lan_url: lan_url.clone(),
+            lan: lan.clone(),
             lan_token: reverse_token.clone(),
             lan_fingerprint: lan_fingerprint.clone(),
             lan_enabled: lan_enabled.clone(),
@@ -546,7 +531,7 @@ fn main() {
             "Standard WebDAV only"
         }
     );
-    println!("  LAN:    {lan_url}");
+    println!("  LAN:    {}", lan.url().unwrap_or_else(|| "no network yet".into()));
     if !lan_fingerprint.is_empty() {
         println!("  HTTPS:  SHA-256 {lan_fingerprint}");
     }

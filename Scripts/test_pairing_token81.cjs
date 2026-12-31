@@ -44,7 +44,18 @@ assert.equal(note(), "The pairing code isn't ready yet. Check that Share over Wi
 status({ lan_url: "https://192.0.2.11:8443" }); asked.at(-1).onload(); both(true, "when the code is ready");
 // Without a token from the engine there is no empty line.
 status({ lan_url: "https://192.0.2.12:8443", lan_token: "" }); asked.at(-1).onload(); assert.equal(token(), null); assert.equal(code(), true);
+// Build 85: this PC is in no network (the Companion started before the Wi-Fi was there). The code goes, a sentence says why, and nothing is loaded.
+status(); asked.at(-1).onload(); both(true, "before the network goes");
+const before = asked.length; status({ lan_url: "" }); both(false, "without a network"); assert.equal(asked.length, before);
+assert.equal(note(), "This PC isn't connected to a network. The code appears as soon as it is.");
+// The network is there: the code comes by itself, with the new address.
+status({ lan_url: "https://198.51.100.7:8443" }); assert.equal(asked.length, before + 1); asked.at(-1).onload(); both(true, "with the network");
+assert.equal(note(), "https://198.51.100.7:8443");
+// A picture asked for with the old address comes late: it doesn't show itself, and it takes no code away.
+status({ lan_url: "https://198.51.100.8:8443" }); const late = asked.at(-1); status({ lan_url: "" }); late.onload(); both(false, "after a late picture");
+status(); asked.at(-1).onload(); late.onerror(); both(true, "after a late error"); assert.equal(note(), "https://192.0.2.10:8443");
+assert.match(src, /prev\.lan_url !== st\.lan_url \|\|/, "a change of the address in the engine's status refreshes the row");
 // The page has the line, hidden at first and selectable, and both notes name the switch as Home does.
 assert.match(html, /<div class="path" id="cQrNote"><\/div><div class="path sel-text" id="cQrToken" hidden><\/div><div class="path sel-text" id="cQrCert" hidden><\/div>/);
 assert.ok(html.includes(">Share over Wi-Fi<"), "the switch on Home has another name");
-console.log("PAIRING TOKEN OK: with the code, Wi-Fi off and on again, Settings opened later, code not ready, no token");
+console.log("PAIRING TOKEN OK: with the code, Wi-Fi off and on again, Settings opened later, code not ready, no token, no network, another address");

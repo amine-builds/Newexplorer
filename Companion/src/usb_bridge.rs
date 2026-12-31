@@ -131,7 +131,8 @@ pub struct UsbBridgeConfig {
     pub shared_root: Arc<RwLock<PathBuf>>,
     pub config_path: Option<PathBuf>,
     pub app_config: Arc<RwLock<AppConfig>>,
-    pub lan_url: String,
+    /// Build 85: this PC's address in the network, looked up each time it is shown.
+    pub lan: crate::lan::LanAddress,
     pub lan_token: String,
     /// SHA-256 of the HTTPS certificate, shown so it can be checked against the iPhone; empty without HTTPS.
     pub lan_fingerprint: String,
@@ -1417,7 +1418,7 @@ fn handle_ui_connection(
                 rev,
                 json_escape(&root),
                 if is_autostart_enabled() { "true" } else { "false" },
-                json_escape(&cfg.lan_url),
+                json_escape(&cfg.lan.url().unwrap_or_default()),
                 json_escape(&cfg.lan_token),
                 json_escape(&cfg.lan_fingerprint),
                 if cfg.lan_enabled.load(Ordering::Relaxed) { "true" } else { "false" },
@@ -1533,7 +1534,7 @@ fn handle_ui_connection(
                 }
             }
             if let Some(JsonVal::Bool(share)) = obj.get("lan_enabled") {
-                if *share && cfg.lan_url.starts_with("http://127.0.0.1:") && cfg.lan_fingerprint.is_empty() {
+                if *share && cfg.lan.only_this_pc() && cfg.lan_fingerprint.is_empty() {
                     return write_resp(&mut writer, 503,"Unavailable","text/plain",b"Wi-Fi unavailable. Check HTTPS setup and restart Companion.",&[]);
                 }
                 cfg.lan_enabled.store(*share, Ordering::SeqCst);
@@ -3662,13 +3663,14 @@ fn write_reply(writer: &mut TcpStream, r: crate::pc_files::Reply) -> io::Result<
 
 /// nxcompanion://pair?v=1&url=…&token=…&fp=…&name=…, the link NewExplorer on the iPhone scans.
 fn pairing_link(cfg: &UsbBridgeConfig) -> Option<String> {
-    if !cfg.lan_url.to_ascii_lowercase().starts_with("https://") || cfg.lan_token.is_empty() {
+    let url = cfg.lan.url().filter(|u| u.starts_with("https://"))?;
+    if cfg.lan_token.is_empty() {
         return None;
     }
     let fp: String = cfg.lan_fingerprint.chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_ascii_uppercase();
     Some(format!(
         "nxcompanion://pair?v=1&url={}&token={}&fp={}&name={}",
-        encode_query_component(&cfg.lan_url),
+        encode_query_component(&url),
         encode_query_component(&cfg.lan_token),
         fp,
         encode_query_component(&cfg.hostname)
@@ -6924,7 +6926,7 @@ mod tests {
                 shared_root: PathBuf::new(), lan_enabled: true, allow_shared_webdav: false,
                 lan_port: port, ui_port: 0, lan_token: String::new(),
             })),
-            lan_url: String::new(), lan_token: String::new(), lan_fingerprint: String::new(),
+            lan: crate::lan::LanAddress::new("127.0.0.1:1".parse().unwrap(), false), lan_token: String::new(), lan_fingerprint: String::new(),
             lan_enabled: Arc::new(AtomicBool::new(true)), shared_password: Default::default(),
             phone_tunnels: Default::default(), cable: crate::road::CableSecret::new().unwrap(),
         });
@@ -7350,6 +7352,49 @@ mod tests {
     }
 
     #[test]
+    fn b85_the_status_and_the_qr_code_follow_the_address() {
+        let now: Arc<Mutex<Option<std::net::IpAddr>>> = Default::default();
+        let config = || {
+            let (cfg, ..) = ir_fixture();
+            let mut cfg = Arc::into_inner(cfg).unwrap();
+            let seen = now.clone();
+            cfg.lan = crate::lan::LanAddress::looking("0.0.0.0:8443".parse().unwrap(), true, move || *seen.lock().unwrap());
+            cfg.lan_token = "TOKEN".into();
+            cfg.lan_fingerprint = "AB:CD".into();
+            cfg
+        };
+        let read = config();
+        let bridge = UsbBridge::start("127.0.0.1:0", config()).unwrap();
+        let ui = bridge.ui_addr();
+        let page = raw_ui_get(ui, &format!("127.0.0.1:{}", ui.port()), "/app/");
+        let cookie = page.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).map(|v| v.split(';').next().unwrap().to_string()).unwrap();
+        let session = ("Cookie", cookie.as_str());
+        let shown = || {
+            let (code, body) = http_call(ui, "GET", "/_nx_ui/status", &[session], b"");
+            assert_eq!(code, 200);
+            let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            (status["lan_url"].as_str().unwrap().to_string(), http_call(ui, "GET", "/_nx_ui/pair-qr", &[session], b""))
+        };
+
+        // The Companion starts before the Wi-Fi is there: no address and no code, instead of 127.0.0.1.
+        let (url, (code, _)) = shown();
+        assert_eq!((url.as_str(), code), ("", 404));
+        assert_eq!(pairing_link(&read), None);
+        // The Wi-Fi comes, and later the PC goes to another one. The Companion runs on all the time.
+        let mut codes = Vec::new();
+        for ip in ["192.0.2.10", "198.51.100.7", "192.0.2.10"] {
+            *now.lock().unwrap() = ip.parse().ok();
+            let (url, (code, svg)) = shown();
+            assert_eq!((url, code), (format!("https://{ip}:8443"), 200));
+            let link = pairing_link(&read).unwrap();
+            assert!(link.contains(&format!("url={}&", encode_query_component(&format!("https://{ip}:8443")))), "{link}");
+            codes.push(svg);
+        }
+        assert_ne!(codes[0], codes[1], "the code still holds the old address");
+        assert_eq!(codes[0], codes[2]);
+    }
+
+    #[test]
     fn usb_bridge_proxy_save_to_pc_zip_and_reverse_tunnel_work_end_to_end() {
         let dir = std::env::temp_dir().join(format!("nx-usb-test-{}", generate_hex_id().unwrap()));
         fs::create_dir_all(&dir).unwrap();
@@ -7529,7 +7574,7 @@ mod tests {
                 shared_root,
                 config_path: None,
                 app_config: app_cfg,
-                lan_url: format!("http://127.0.0.1:{}", dav_addr.port()),
+                lan: crate::lan::LanAddress::new(dav_addr, false),
                 lan_token: "REVTOK".to_string(),
                 lan_fingerprint: String::new(),
                 lan_enabled: lan_switch.clone(),
@@ -7996,7 +8041,7 @@ mod tests {
                     ui_port: 0,
                     lan_token: "WIFITOK".to_string(),
                 })),
-                lan_url: format!("http://127.0.0.1:{}", dav_addr.port()),
+                lan: crate::lan::LanAddress::new(dav_addr, false),
                 lan_token: "WIFITOK".to_string(),
                 lan_fingerprint: String::new(),
                 lan_enabled: lan_switch,

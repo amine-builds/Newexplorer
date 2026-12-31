@@ -1170,7 +1170,7 @@ mod tests {
             local_dav_addr: "127.0.0.1:1".parse().unwrap(), reverse_token: String::new(), hostname: "PC".into(),
             shared_root: Arc::new(RwLock::new(dir.to_path_buf())), config_path: None,
             app_config: Arc::new(RwLock::new(AppConfig { shared_root: dir.to_path_buf(), lan_enabled: false, allow_shared_webdav: false, lan_port: 0, ui_port: 0, lan_token: String::new() })),
-            lan_url: String::new(), lan_token: String::new(), lan_fingerprint: String::new(),
+            lan: crate::lan::LanAddress::new("127.0.0.1:1".parse().unwrap(), false), lan_token: String::new(), lan_fingerprint: String::new(),
             lan_enabled: Arc::new(AtomicBool::new(false)), shared_password: Arc::new(AtomicBool::new(false)),
             phone_tunnels: crate::phone_tunnel::PhoneTunnels::new(), cable: crate::road::CableSecret::new().unwrap(),
         }
