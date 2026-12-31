@@ -1,4 +1,5 @@
 import Combine
+import SwiftUI
 import XCTest
 @testable import Newexplorer
 
@@ -116,4 +117,63 @@ final class MyDevicesTests: XCTestCase {
         XCTAssertEqual(got, [.init(pane: "B", what: .cable)])
         listener.cancel()
     }
+
+    #if os(iOS)
+    private final class Open: ObservableObject { @Published var isOpen = false }
+    private struct Page: View {
+        @ObservedObject var open: Open
+        var body: some View {
+            Button("Under the panel") {}
+                .frame(width: 160, height: 60)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .modifier(SidePanel(isOpen: $open.isOpen, animation: Motion.standard.spring(false)) {
+                    Button("In the panel") {}.frame(maxWidth: .infinity, maxHeight: .infinity)
+                })
+        }
+    }
+    /// What VoiceOver can go to, and whether something says that nothing else counts.
+    @MainActor private func spoken(_ thing: NSObject, _ names: inout Set<String>, _ modal: inout Bool) {
+        if (thing as? UIView)?.isHidden == true || thing.accessibilityElementsHidden { return }
+        if thing.accessibilityViewIsModal { modal = true }
+        if let name = thing.accessibilityLabel, thing.isAccessibilityElement { names.insert(name) }
+        for case let one as NSObject in thing.accessibilityElements ?? [] { spoken(one, &names, &modal) }
+        for one in (thing as? UIView)?.subviews ?? [] { spoken(one, &names, &modal) }
+    }
+
+    /// While the panel is there VoiceOver knows nothing but the panel, and afterwards nothing of it.
+    @MainActor
+    func testB85NothingOfThePanelStaysBehind() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene), open = Open()
+        window.rootViewController = UIHostingController(rootView: Page(open: open))
+        window.isHidden = false
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        func now() async throws -> (names: Set<String>, modal: Bool) {
+            try await Task.sleep(nanoseconds: 1_200_000_000)
+            var names = Set<String>(), modal = false
+            spoken(window, &names, &modal)
+            return (names, modal)
+        }
+        let before = try await now()
+        guard before.names == ["Under the panel"] else { throw XCTSkip("iOS makes this list only when something like VoiceOver asks for it: \(before.names)") }
+        for round in 1...2 {
+            open.isOpen = true
+            let during = try await now()
+            XCTAssertEqual(during.names, ["In the panel"], "round \(round)")
+            open.isOpen = false
+            let after = try await now()
+            XCTAssertEqual(after.names, ["Under the panel"], "round \(round)")
+            XCTAssertFalse(after.modal, "round \(round)")
+        }
+        // Closed before it is quite open.
+        open.isOpen = true
+        try await Task.sleep(nanoseconds: 60_000_000)
+        open.isOpen = false
+        let after = try await now()
+        XCTAssertEqual(after.names, ["Under the panel"])
+    }
+    #endif
 }

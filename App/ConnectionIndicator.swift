@@ -210,10 +210,16 @@ enum ConnectionIndicator {
     /// without truncating or squeezing any button. It shrinks down to `minScale` first, then disappears.
     static func showsTitle(barWidth: CGFloat, routeCount: Int, working: Bool,
                            titleWidth: CGFloat, minScale: CGFloat = 0.72) -> Bool {
-        // Left button + leading/trailing padding + 3 fixed 44pt buttons + HStack gaps (+ ProgressView when busy).
-        let fixedWidth: CGFloat = 44 + 8 + 132 + 32 + (working ? 28 : 0) + pillWidth(routeCount: routeCount)
-        let remaining = barWidth - fixedWidth
-        return remaining >= titleWidth * minScale
+        titleSpace(barWidth: barWidth, routeCount: routeCount, working: working) >= titleWidth * minScale
+    }
+
+    /// Build 85: between the word and the sign, or what turns while the app works. The bar's gaps leave nothing beside a spacer.
+    static let titleGap: CGFloat = 12
+
+    /// What is left for the word: without the left button, the padding, the 3 fixed 44 pt buttons, the 4 gaps of 8 pt between them (+ the
+    /// progress view when busy), the sign, and the space before it.
+    static func titleSpace(barWidth: CGFloat, routeCount: Int, working: Bool) -> CGFloat {
+        barWidth - (44 + 8 + 132 + 32 + (working ? 28 : 0) + pillWidth(routeCount: routeCount) + titleGap)
     }
 
     /// The short words for the connected routes, without any number.
@@ -522,20 +528,47 @@ struct ConnectionIndicatorButton: View {
     }
 }
 
-/// A few words, as wide as they need.
-private struct ConnectionBubbleView: View {
+/// A few words, as wide as they need, and as high as they are at that width. With very large text on a small screen they can be scrolled.
+struct ConnectionBubbleView: View {
     let bubble: ConnectionIndicator.Bubble
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(bubble.title).font(.headline).foregroundStyle(bubble.failed ? Seaglass.red : .primary)
-            ForEach(bubble.lines, id: \.self) { Text($0).font(.subheadline).foregroundStyle(.secondary) }
+        ViewThatFits(in: .vertical) {
+            words
+            ScrollView { words }
         }
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(minWidth: 180, maxWidth: 300, alignment: .leading)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("connection-bubble")
+    }
+
+    private var words: some View {
+        AsWideAsNeeded(from: 180, to: 300) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(bubble.title).font(.headline).foregroundStyle(bubble.failed ? Seaglass.red : .primary)
+                ForEach(bubble.lines, id: \.self) { Text($0).font(.subheadline).foregroundStyle(.secondary) }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+}
+
+/// Build 85: a bubble asks once how large its words would like to be, without a width. A frame with a largest width answers with that width and
+/// with the height of the lines before they break, so the bubble was too low as soon as one did. This says the width first, and then the
+/// height at that width.
+struct AsWideAsNeeded: Layout {
+    var least: CGFloat, most: CGFloat
+    init(from least: CGFloat, to most: CGFloat) { (self.least, self.most) = (least, most) }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let words = subviews.first else { return .zero }
+        // Less room than the largest width: a narrow screen, or the bubble's own answer from before.
+        let room = min(proposal.width.map { max($0, 1) } ?? most, most)
+        let width = min(max(words.sizeThatFits(.unspecified).width.rounded(.up), least), room)
+        return CGSize(width: width, height: words.sizeThatFits(ProposedViewSize(width: width, height: nil)).height.rounded(.up))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: nil))
     }
 }

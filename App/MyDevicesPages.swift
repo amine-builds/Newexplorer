@@ -64,9 +64,7 @@ struct MyDevicesHost: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .accessibilityHidden(devices.panel)
-            .overlay { if devices.panel { panel.transition(.opacity) } }
-            .animation(motion.spring(reduceMotion), value: devices.panel)
+            .modifier(SidePanel(isOpen: $devices.panel, animation: motion.spring(reduceMotion), slides: !reduceMotion && motion != .disabled) { MyDevicesPanel() })
             .fullScreenCover(item: $devices.page) { page in
                 DevicePage(id: page.id, sendsText: page.sendsText).accentOnEveryPage()
             }
@@ -94,21 +92,61 @@ struct MyDevicesHost: ViewModifier {
                 }
             }
     }
+}
 
-    private var panel: some View {
-        GeometryReader { area in
-            ZStack(alignment: .leading) {
-                Color.black.opacity(0.32)
-                    .ignoresSafeArea()
-                    .contentShape(Rectangle())
-                    .onTapGesture { devices.panel = false }
-                    .accessibilityHidden(true)
-                MyDevicesPanel()
-                    .frame(width: min(max(area.size.width * 0.84, 280), 400))
-                    .frame(maxHeight: .infinity)
-                    .background(Seaglass.canvas.ignoresSafeArea())
-                    .transition(reduceMotion || motion == .disabled ? .opacity : .move(edge: .leading))
+/// Slides something in from the left over a page. A tap beside it closes it.
+///
+/// Build 85: the panel leaves in two steps. First it slides out, and from that moment on it takes no taps and VoiceOver doesn't know it any
+/// more. Only when it is out it is taken away. When it was taken away at once, with a transition and marked as modal, something of it stayed
+/// for VoiceOver and the finger tests: the button under it could be tapped, but not found at its place.
+struct SidePanel<Panel: View>: ViewModifier {
+    @Binding var isOpen: Bool
+    var animation: Animation?
+    var slides = true
+    @ViewBuilder let panel: () -> Panel
+    @State private var isThere = false
+    @State private var isIn = false
+
+    func body(content: Content) -> some View {
+        content
+            // This alone keeps VoiceOver in the panel.
+            .accessibilityHidden(isOpen)
+            .overlay {
+                if isThere {
+                    GeometryReader { area in
+                        let width = min(max(area.size.width * 0.84, 280), 400)
+                        ZStack(alignment: .leading) {
+                            Color.black.opacity(isIn ? 0.32 : 0)
+                                .ignoresSafeArea()
+                                .contentShape(Rectangle())
+                                .onTapGesture { isOpen = false }
+                                .accessibilityHidden(true)
+                            panel()
+                                .frame(width: width)
+                                .frame(maxHeight: .infinity)
+                                .background(Seaglass.canvas.ignoresSafeArea())
+                                .opacity(slides || isIn ? 1 : 0)
+                                .offset(x: slides && !isIn ? -(width + area.safeAreaInsets.leading + 8) : 0)
+                        }
+                    }
+                    .allowsHitTesting(isOpen)
+                    .accessibilityHidden(!isOpen)
+                    .onAppear { slide(in: isOpen) }
+                }
             }
+            .onChange(of: isOpen, initial: true) { _, open in
+                if !open { slide(in: false) } else if isThere { slide(in: true) } else { isThere = true }
+            }
+    }
+
+    private func slide(in value: Bool) {
+        guard isThere else { return }
+        withAnimation(animation) { isIn = value } completion: {
+            // Opened or closed again meanwhile: the other one's end counts.
+            guard isOpen == value else { return }
+            if !value { isThere = false }
+            // VoiceOver begins again at the top: in the panel, or at the button that has opened it.
+            UIAccessibility.post(notification: .screenChanged, argument: nil)
         }
     }
 }
@@ -147,7 +185,6 @@ struct MyDevicesPanel: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("my-devices")
-        .accessibilityAddTraits(.isModal)
         .accessibilityAction(.escape) { devices.panel = false }
         .sheet(isPresented: $scanning, onDismiss: add) { CompanionQRScanSheet { code in scanned = code } }
         .sheet(isPresented: $showsShared) {
@@ -350,7 +387,15 @@ struct DevicePage: View {
                 Section("Text from your PC") { TextFromPC(item: item) }
             }
             if !row.open { Section { trustState(row) } }
-            Section { buttons(row) }.listRowBackground(Color.clear).listRowInsets(EdgeInsets()).listRowSeparator(.hidden)
+            Group {
+                if isMissing(row) {
+                    // Build 85: the note stands under its row, not in it. The round corner of the row cut off a letter of its second line.
+                    Section { buttons(row) } footer: { notFound(row) }
+                } else {
+                    Section { buttons(row) }
+                }
+            }
+            .listRowBackground(Color.clear).listRowInsets(EdgeInsets()).listRowSeparator(.hidden)
             if bridge.pcTransfer != nil || !bridge.pcSaves.isEmpty, row.here {
                 Section("PC transfer") {
                     if let snapshot = bridge.pcTransfer { USBPCTransferBar(snapshot: snapshot) }
@@ -417,21 +462,23 @@ struct DevicePage: View {
             }
             .buttonStyle(.plain)
         } else if row.trusted {
-            VStack(alignment: .leading, spacing: 8) {
-                Button { connect(row) } label: {
-                    BigButton(title: connecting ? "Connecting…" : "Connect", symbol: "power", filled: true)
-                }
-                .buttonStyle(.plain)
-                .disabled(connecting || ways.trying != nil)
-                .accessibilityIdentifier("pc-trust-disconnect")
-                if row.record?.pcPaused != true, row.record?.disconnected != true {
-                    Text("Not found on the cable or in this Wi-Fi. Is the PC on, and is the Companion open?")
-                        .font(.footnote)
-                        .foregroundStyle(ways.no?.of.pc == row.fingerprint ? Seaglass.red : .secondary)
-                        .padding(.horizontal, 4)
-                }
+            Button { connect(row) } label: {
+                BigButton(title: connecting ? "Connecting…" : "Connect", symbol: "power", filled: true)
             }
+            .buttonStyle(.plain)
+            .disabled(connecting || ways.trying != nil)
+            .accessibilityIdentifier("pc-trust-disconnect")
         }
+    }
+
+    /// Trusted, nobody has pressed Disconnect, and it isn't here.
+    private func isMissing(_ row: PCRow) -> Bool { !row.here && row.server != nil && row.open }
+
+    private func notFound(_ row: PCRow) -> some View {
+        Text("Not found on the cable or in this Wi-Fi. Is the PC on, and is the Companion open?")
+            .font(.footnote)
+            .foregroundStyle(ways.no?.of.pc == row.fingerprint ? Seaglass.red : .secondary)
+            .accessibilityIdentifier("device-not-found")
     }
 
     private func connect(_ row: PCRow) {

@@ -1308,7 +1308,7 @@ struct ExplorerView: View {
                             .minimumScaleFactor(0.72)
                             .layoutPriority(0)
                     }
-                    Spacer(minLength: 4)
+                    Spacer(minLength: showAppTitle ? ConnectionIndicator.titleGap : 4)
                     if working { ProgressView() }
                     // Build 58/74/76/83: shows every connected route side by side and highlights those in use.
                     TimelineView(.periodic(from: .now, by: 3)) { context in

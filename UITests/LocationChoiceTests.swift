@@ -82,7 +82,8 @@ final class LocationChoiceTests: XCTestCase {
         XCTAssertTrue(waitUntilHittable(close, timeout: 10), app.debugDescription)
         close.tap()
         XCTAssertTrue(scan.waitForNonExistence(timeout: 5), app.debugDescription)
-        XCTAssertTrue(waitUntilHittable(button), app.debugDescription)
+        // Nothing of the panel stays behind: what lies here is what VoiceOver finds at this place.
+        XCTAssertTrue(waitUntilHittable(button), whatLies(over: button, in: app))
         button.tap()
         XCTAssertTrue(scan.waitForExistence(timeout: 5), app.debugDescription)
         // Beside the panel.
@@ -99,9 +100,15 @@ final class LocationChoiceTests: XCTestCase {
             XCTAssertTrue(app.menuItem(words).waitForExistence(timeout: 5), words + app.debugDescription)
         }
         app.menuItem("Send report to PC").tap()
-        XCTAssertTrue(app.staticTexts["What is the report about?"].waitForExistence(timeout: 5), app.debugDescription)
-        app.buttons.matching(NSPredicate(format: "label == %@", "Cancel")).allElementsBoundByIndex.last { $0.isHittable }?.tap()
-        XCTAssertTrue(app.staticTexts["What is the report about?"].waitForNonExistence(timeout: 5), app.debugDescription)
+        let question = app.staticTexts["What is the report about?"]
+        XCTAssertTrue(question.waitForExistence(timeout: 5), app.debugDescription)
+        // Since iOS 26 the question points to its button and has no Cancel. A tap beside it closes it.
+        if let cancel = app.buttons.matching(NSPredicate(format: "label == %@", "Cancel")).allElementsBoundByIndex.last(where: { $0.isHittable }) {
+            cancel.tap()
+        } else {
+            besideAMenu(in: app).tap()
+        }
+        XCTAssertTrue(question.waitForNonExistence(timeout: 5), app.debugDescription)
         let options = app.buttons["pane-options-A"]
         XCTAssertTrue(options.waitForExistence(timeout: 15), app.debugDescription)
         app.tapMiddle(of: options)
@@ -160,6 +167,15 @@ final class LocationChoiceTests: XCTestCase {
         }
         app.buttons["settings-done"].tap()
         XCTAssertTrue(waitUntilHittable(awake, timeout: 10), app.debugDescription)
+    }
+
+    /// For a red test: everything whose frame has the middle of the element in it, the last one on top, and then all elements.
+    private func whatLies(over element: XCUIElement, in app: XCUIApplication) -> String {
+        guard element.exists else { return "It isn't there.\n" + app.debugDescription }
+        let middle = CGPoint(x: element.frame.midX, y: element.frame.midY)
+        let over = app.descendants(matching: .any).allElementsBoundByIndex.filter { $0.exists && $0.frame.contains(middle) }
+        let lines = over.map { "type \($0.elementType.rawValue), \"\($0.identifier)\", \"\($0.label.prefix(60))\", \($0.frame), hittable \($0.isHittable)" }
+        return "At \(middle):\n" + lines.joined(separator: "\n") + "\n" + app.debugDescription
     }
 
     private func waitUntilHittable(_ element: XCUIElement, timeout: TimeInterval = 5) -> Bool {

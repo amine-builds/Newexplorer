@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import Newexplorer
 
@@ -157,6 +158,54 @@ final class ConnectionIndicatorTests: XCTestCase {
         XCTAssertFalse(ConnectionIndicator.showsTitle(barWidth: 320, routeCount: 4, working: false, titleWidth: 105))
         XCTAssertTrue(ConnectionIndicator.showsTitle(barWidth: 430, routeCount: 4, working: false, titleWidth: 105))
     }
+
+    /// Build 85: there is always some space between the word and the sign. When it gets narrow the word gets smaller, down to 0.72, and then it goes.
+    func testB85TheWordAndTheSignDoNotTouch() {
+        XCTAssertGreaterThanOrEqual(ConnectionIndicator.titleGap, 8)
+        let word: CGFloat = 99
+        for width in stride(from: CGFloat(320), through: 960, by: 1) {
+            for (count, working) in [(0, false), (1, true), (2, false), (3, true), (4, false), (4, true)] {
+                guard ConnectionIndicator.showsTitle(barWidth: width, routeCount: count, working: working, titleWidth: word) else { continue }
+                let shown = min(word, ConnectionIndicator.titleSpace(barWidth: width, routeCount: count, working: working))
+                XCTAssertGreaterThanOrEqual(shown, word * 0.72 - 0.01)
+                // The left button, the word, the space, what turns, the sign, three buttons, the gaps and the edges.
+                let all = 44 + 8 + shown + ConnectionIndicator.titleGap + (working ? 28 : 0) + ConnectionIndicator.pillWidth(routeCount: count) + 3 * (8 + 44) + 8
+                XCTAssertLessThanOrEqual(all, width + 0.01, "\(count) at \(width)")
+            }
+        }
+        XCTAssertEqual(ConnectionIndicator.titleSpace(barWidth: 440, routeCount: 4, working: false), 92, "a little less than the word has on its own")
+    }
+
+    #if os(iOS)
+    /// Build 85: a bubble asks once for the size of its words, without a width. The answer has to be as high as the words are when their lines break.
+    func testB85TheBubbleIsAsHighAsItsWords() {
+        let bubbles = [
+            ConnectionIndicator.Bubble(title: "Not connected", lines: ["Your PCs are under My devices, at the top left."]),
+            ConnectionIndicator.Bubble(title: "Connected", lines: ["Workshop PC with a long name: Cable, in use now. Wi-Fi is ready.", "WORKSHOP: SMB, in use now.",
+                                                                   "printer.example.com: SFTP is open."]),
+            ConnectionIndicator.Bubble(title: "Wi-Fi didn’t answer", lines: ["The cable stays in use. Copies go on."], failed: true),
+            ConnectionIndicator.Bubble(title: "PC", lines: []),
+        ]
+        func size(_ view: some View) -> CGSize {
+            let host = UIHostingController(rootView: view)
+            host.safeAreaRegions = []
+            return host.sizeThatFits(in: CGSize(width: 2000, height: 5000))
+        }
+        for letters in [DynamicTypeSize.xSmall, .large, .xxxLarge, .accessibility2, .accessibility5] {
+            var broke = 0
+            for bubble in bubbles {
+                let view = ConnectionBubbleView(bubble: bubble).environment(\.dynamicTypeSize, letters), when = "\(bubble.title), \(letters)"
+                let asked = size(view.fixedSize()), needed = size(view.frame(width: asked.width).fixedSize(horizontal: false, vertical: true))
+                XCTAssertEqual(asked.height, needed.height, accuracy: 1.5, when)
+                XCTAssertGreaterThanOrEqual(asked.width, 180 + 32, when)
+                XCTAssertLessThanOrEqual(asked.width, 300 + 32.5, when)
+                let oneLine = size(Text("Ag").font(.subheadline).environment(\.dynamicTypeSize, letters).fixedSize()).height
+                if asked.height > 24 + oneLine * CGFloat(bubble.lines.count + 2) { broke += 1 }
+            }
+            if letters >= .large { XCTAssertGreaterThan(broke, 0, "a line has to break here, or the test says nothing: \(letters)") }
+        }
+    }
+    #endif
 
     func testEachOfTheFourRoutesHasItsOwnGlyphAndWord() {
         let cases: [(ConnectionRoute, ConnectionIndicator.Glyph, String, String)] = [
