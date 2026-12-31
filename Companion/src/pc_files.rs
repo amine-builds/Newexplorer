@@ -51,14 +51,17 @@ impl Reply {
 /// The project's page, opened from Settings > About (build 60). The page can only open this one address.
 pub const REPO_URL: &str = "https://github.com/amine-builds/Newexplorer";
 
-pub fn open_repo_page() -> Reply {
+pub fn open_repo_page() -> Reply { open_page(REPO_URL) }
+
+/// Build 86: also for the router's own page and Dynu. The caller makes the address, never the page in the window.
+pub fn open_page(url: &str) -> Reply {
     #[cfg(windows)]
     {
-        if !win::open(Path::new(REPO_URL)) {
+        if !win::open(Path::new(url)) {
             return Reply::err(500, "Windows couldn't open your web browser.");
         }
     }
-    Reply::json(json!({ "ok": true, "url": REPO_URL }))
+    Reply::json(json!({ "ok": true, "url": url }))
 }
 
 /// Build 85: with the line that met the error, and Windows' number.

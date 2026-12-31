@@ -72,6 +72,7 @@ pub fn doing_words(word: &str) -> String {
         "wifi_link" => "Holding the Wi-Fi link",
         "device" => "Reading a device's details",
         "clipboard" => "Sending text",
+        "away" => "Changing something about Away",
         "tab" => "Changing the tab",
         "view" => "Changing the view",
         "select" => "Selecting",

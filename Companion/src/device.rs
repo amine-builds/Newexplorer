@@ -53,7 +53,7 @@ pub struct Power {
 }
 
 /// The answer, from what was read. Pure, so every kind of PC can be tested.
-pub fn answer(r: &Read, name: &str, link: (&str, Option<u64>), companion: &str) -> Value {
+pub fn answer(r: &Read, name: &str, link: (&str, Option<u64>), companion: &str, away: Option<Value>) -> Value {
     let mut out = Map::new();
     out.insert("system".into(), json!("windows"));
     // A battery makes it a laptop: the iPhone draws it that way.
@@ -80,6 +80,8 @@ pub fn answer(r: &Read, name: &str, link: (&str, Option<u64>), companion: &str) 
     if let Some(mbps) = link.1 { way.insert("mbps".into(), json!(mbps)); }
     out.insert("link".into(), Value::Object(way));
     out.insert("companion".into(), json!(companion));
+    // Build 86: how Away stands, for this one iPhone. Left out by a Companion without a way in from outside.
+    if let Some(a) = away { out.insert("away".into(), a); }
     Value::Object(out)
 }
 
@@ -178,6 +180,9 @@ pub fn this_pc(shared_root: &Path) -> Read {
     r.shared_drive = letter_of(shared_root);
     r
 }
+
+/// Build 86: the battery and the charger now. None: no battery, or Windows doesn't say.
+pub fn power() -> Option<Power> { os::power() }
 
 /// The way of this connection and its speed: "usb", "wifi", "cable" for a network cable, or "other".
 pub fn link(road: Road, local: Option<std::net::SocketAddr>) -> (&'static str, Option<u64>) {
@@ -335,7 +340,7 @@ mod tests {
 
     #[test]
     fn b85_a_laptop_tells_what_the_iphone_shows() {
-        let v = answer(&laptop(), "Office-PC", ("wifi", Some(866)), "2.0.85");
+        let v = answer(&laptop(), "Office-PC", ("wifi", Some(866)), "2.0.85", None);
         assert_eq!(v, json!({
             "system": "windows", "kind": "laptop", "name": "Office-PC", "maker": "Dell", "model": "Example 15",
             "os": "Windows 11 Pro", "os_version": "25H2", "processor": "13th Gen Intel Core i5-1340P", "memory_gb": 16,
@@ -350,7 +355,7 @@ mod tests {
     fn b85_a_self_built_pc_without_a_model_and_a_battery_has_no_line_for_them() {
         let r = Read { maker: "To Be Filled By O.E.M.".into(), product: "System Product Name".into(), build: 19_045, edition: "Core".into(),
                        usable: 33_500_000_000, ..Read::default() };
-        let v = answer(&r, "PC", ("other", None), "2.0.85");
+        let v = answer(&r, "PC", ("other", None), "2.0.85", None);
         for gone in ["maker", "model", "battery", "processor", "os_version"] { assert!(v.get(gone).is_none(), "{gone}"); }
         assert_eq!((v["kind"].as_str(), v["os"].as_str(), v["memory_gb"].as_u64()), (Some("desktop"), Some("Windows 10 Home"), Some(32)));
         assert_eq!(v["link"], json!({ "kind": "other" }));
@@ -401,7 +406,7 @@ mod tests {
     fn b85_the_answer_holds_nothing_private() {
         let root = std::env::temp_dir().join("Someone-Private").join("Secret folder");
         let local: std::net::SocketAddr = "192.168.7.20:52800".parse().unwrap();
-        let v = answer(&this_pc(&root), "PC", link(Road::Network, Some(local)), "2.0.85").to_string();
+        let v = answer(&this_pc(&root), "PC", link(Road::Network, Some(local)), "2.0.85", None).to_string();
         for private in ["Someone", "Secret", "192.168", "52800"] { assert!(!v.contains(private), "{private} in {v}"); }
         for var in ["USERNAME", "USERPROFILE"] {
             if let Ok(name) = std::env::var(var) { assert!(name.len() < 3 || !v.contains(&name), "{var} is in the answer"); }

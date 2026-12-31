@@ -110,6 +110,8 @@ pub struct ServerConfig {
     pub tls: Option<Arc<CompanionTls>>,
     /// Connections the iPhone leaves here so the dashboard can reach it over Wi-Fi.
     pub phone_tunnels: SharedPhoneTunnels,
+    /// Build 86: how Away stands, for what this PC tells an iPhone.
+    pub away: crate::away::SharedAway,
     /// Build 75 (NX075-03): who this Companion is (`tls::peer_id`). Empty: not offered.
     pub peer_id: String,
     /// Build 75 (NX075-07): screen-size pictures for the iPhone viewer at `/_nx/v1/preview`, kept in a
@@ -1418,8 +1420,13 @@ fn handle_fast_api(
     if head.method == "GET" && sub == "device" {
         let _ = read_small_body(reader, head);
         let local = writer.with_socket(|s| s.local_addr().ok());
+        // Build 86: about Away only to a paired iPhone, and the address only to one that is allowed in from outside.
+        let away = match &config.gate {
+            Gate::Grant { .. } => config.away.for_phone(config.words(&config.gate).contains(&crate::trust::Word::Away)),
+            _ => None,
+        };
         let body = crate::device::answer(&crate::device::this_pc(&config.current_root()), &config.hostname,
-            crate::device::link(config.road, local), crate::self_update::build_name());
+            crate::device::link(config.road, local), crate::self_update::build_name(), away);
         write_simple_response(writer, 200, "OK", "application/json; charset=utf-8", body.to_string().as_bytes(), keep_alive, &[("Cache-Control", "no-store")])?;
         return Ok((keep_alive, 0));
     }
@@ -2977,6 +2984,7 @@ mod tests {
             self_update: None,
             tls: None,
             phone_tunnels: Default::default(),
+            away: Default::default(),
             peer_id: String::new(),
             previews: None,
             shared_password: Arc::new(AtomicBool::new(true)),
@@ -3054,6 +3062,7 @@ mod tests {
             self_update: None,
             tls: None,
             phone_tunnels: Default::default(),
+            away: Default::default(),
             peer_id: peer_id.to_string(),
             previews: None,
             shared_password: Arc::new(AtomicBool::new(true)),
@@ -3100,6 +3109,7 @@ mod tests {
             self_update: None,
             tls: None,
             phone_tunnels: Default::default(),
+            away: Default::default(),
             peer_id: String::new(),
             previews: Some(Arc::new(PreviewCache::new(PREVIEW_CACHE_BYTES, b75_fake_preview))),
             shared_password: Arc::new(AtomicBool::new(true)),
@@ -3286,6 +3296,7 @@ mod tests {
             self_update,
             tls,
             phone_tunnels: Default::default(),
+            away: Default::default(),
             peer_id: String::new(),
             previews: None,
             shared_password: Arc::new(AtomicBool::new(true)),
@@ -3401,6 +3412,7 @@ mod tests {
                 self_update: None,
                 tls: Some(tls),
                 phone_tunnels: tunnels.clone(),
+                away: Default::default(),
                 peer_id: String::new(),
                 previews: None,
                 shared_password: Arc::new(AtomicBool::new(true)),
@@ -4812,6 +4824,10 @@ mod tests {
     /// Build 76 review (B76-03): a server with the Wi-Fi password `LANPASS`, HTTPS, the trust store in
     /// memory and "Allow other WebDAV apps (shared password)" as given.
     fn start_gated_server(shared: bool) -> (PathBuf, SocketAddr, TestListener, SharedPhoneTunnels, Arc<AtomicBool>, String, PathBuf) {
+        start_gated_server_with(shared, Default::default())
+    }
+
+    fn start_gated_server_with(shared: bool, away: crate::away::SharedAway) -> (PathBuf, SocketAddr, TestListener, SharedPhoneTunnels, Arc<AtomicBool>, String, PathBuf) {
         let dir = std::env::temp_dir().join(format!("nx-gate-{}", generate_hex_id().unwrap()));
         fs::create_dir_all(&dir).unwrap();
         let tls_dir = std::env::temp_dir().join(format!("nx-gate-tls-{}", generate_hex_id().unwrap()));
@@ -4832,6 +4848,7 @@ mod tests {
             self_update: None,
             tls: Some(tls),
             phone_tunnels: tunnels.clone(),
+            away,
             peer_id: String::new(),
             previews: None,
             shared_password: switch.clone(),
@@ -5226,6 +5243,49 @@ mod tests {
 
     /// Build 85: the details of this PC are for a paired iPhone, the clipboard for one with the word. The text waits in
     /// memory and is nowhere else.
+    /// Build 86: what an iPhone hears about Away: nothing from a version that can't open it, "not allowed" without the word, and
+    /// open or closed, how long, port and address with it. It can't change any of that.
+    #[test]
+    fn b86_the_iphone_hears_how_away_stands() {
+        use crate::away::{Away, NoWay, WayIn};
+        struct Way;
+        impl WayIn for Way {
+            fn open(&self, _port: u16) -> Result<(), NoWay> { Ok(()) }
+            fn close(&self) {}
+        }
+        let away = Arc::new(Away::default());
+        let (dir, addr, shutdown, tunnels, _switch, _fp, tls_dir) = start_gated_server_with(true, away.clone());
+        let pairing = "pair-a-000000000000000000000001";
+        let own = format!("Bearer {}", pair_and_approve(addr, &tunnels, "PHONE-A", &"a".repeat(43), pairing));
+        let hears = || {
+            let (code, _, body) = raw_request(addr, "GET", "/_nx/v1/device", &[("Authorization", &own)], b"");
+            assert_eq!(code, 200);
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap().get("away").cloned()
+        };
+        tunnels.change_word("allow", pairing, "away").unwrap();
+        assert_eq!(hears(), None, "this version has no Away");
+        away.use_way(Arc::new(Way));
+        away.set_port(23_456).unwrap();
+        away.set_address("203.0.113.7").unwrap();
+        tunnels.change_word("deny", pairing, "away").unwrap();
+        assert_eq!(hears(), Some(serde_json::json!({ "allowed": false })));
+        tunnels.change_word("allow", pairing, "away").unwrap();
+        assert_eq!(hears(), Some(serde_json::json!({ "allowed": true, "open": false, "left": 0, "port": 23456, "address": "203.0.113.7" })));
+        away.open(12).unwrap();
+        let open = hears().unwrap();
+        assert!(open["open"] == true && (43_190..=43_200).contains(&open["left"].as_u64().unwrap()), "{open}");
+        for (method, path) in [("POST", "/_nx/v1/away"), ("GET", "/_nx/v1/away"), ("POST", "/_nx_ui/away"), ("POST", "/_nx/v1/away-key")] {
+            let (code, _, _) = raw_request(addr, method, path, &[("Authorization", &own)], b"{\"action\":\"close\"}");
+            assert!((400..500).contains(&code), "{method} {path}: {code}");
+        }
+        assert!(away.left() > 0);
+        tunnels.change_trust("revoke", pairing).unwrap();
+        assert_ne!(raw_request(addr, "GET", "/_nx/v1/device", &[("Authorization", &own)], b"").0, 200);
+        away.close().unwrap();
+        drop(shutdown);
+        let _ = (fs::remove_dir_all(dir), fs::remove_dir_all(tls_dir));
+    }
+
     #[test]
     fn b85_device_and_clipboard_over_http() {
         let (dir, addr, shutdown, tunnels, _switch, _fp, tls_dir) = start_gated_server(true);

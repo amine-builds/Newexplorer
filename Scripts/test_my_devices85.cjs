@@ -16,9 +16,12 @@ const context=vm.createContext({console,Date,Math,JSON,crypto:globalThis.crypto,
  api:async(path,init)=>{ asked.push([path,init&&init.json]); const a=answers[path]; if(a instanceof Error) throw a; return a||{}; },
  toast:(kind,text)=>said.push(kind+': '+text), sfx:()=>{}, fail:(e,what)=>said.push('red: '+what), trustLoad:()=>{}, pollStatus:()=>{}, setTimeout:f=>{ later=f; return 0; }, toastT:7, clearTimeout:t=>said.push('stays '+t),
  dvPage:{querySelector:()=>null}, $:()=>box, dvDraw:()=>{}, DV:{write:'x'},
+ // Build 86: this version can't open Away. `test_away86.cjs` has the rest.
+ ST:{away:{built:false}}, awDraw:()=>{},
 });
 const run=code=>vm.runInContext(code,context);
 run(part('/* The drawings are ours','function dvDraw() {'));
+run(part('function awState() {','/* The same words as the engine'));
 run(part('/* Text: Copy takes it only once','/* Home: the card of the phone'));
 run(part('function trustRender(j) {','// Build 76 review (B76-17): the same short ID'));
 run(part('function homeFacts(d, asked) {','const devName = '));

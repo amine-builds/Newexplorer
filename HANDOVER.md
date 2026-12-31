@@ -2,6 +2,25 @@
 
 Updated 31 December 2026. Read [project rules](AGENTS.md) and [verification steps](CONTRIBUTING.md) before editing. See [version history](CHANGELOG.md) for user-visible changes.
 
+## Build 86, local development, not finished
+
+Branch `dev/build86`, on top of `a590203` (Build 85). Version 2.0.86 in both apps. **Away** opens the files of a PC from outside its home network. First comes only what doesn't depend on the door: **this version has no way in from outside.** Nothing listens for calls, nobody can open Away, and both apps say "Build 86" as before.
+
+**Problem.** The app reaches a PC only over the cable or in the same network. Away from home nothing of it can be opened.
+
+| Part | Where | What to know before changing it |
+| --- | --- | --- |
+| The state of Away | `Companion/src/away.rs` | 12 hours or 7 days, never longer. While the Companion runs, a running clock counts and not the date. The end and the present time go into `away.json` once a minute, and after a restart the rest is worked out from both. A date more than 5 minutes before the saved one, or a file that can't be read, keeps it closed. `config.json` doesn't change: an older Companion would throw all of it away. Unknown fields stay, so what the door saves later survives. |
+| The way in | `away.rs`, trait `WayIn` (`open`, `close`) and `Away::use_way` | A part of its own. The program never calls `use_way`, and a test looks for that. So `built()` is false: `open` refuses, the window gets `{"built":false}` and shows no card and no switch, and an iPhone hears nothing. The door goes in here after the small test, and a second way later in the same place. |
+| Closed is closed | `away.rs` (`end_now`, `save_closed`) | First nobody counts as let in any more, then the way in is closed, then it is saved. When nothing can be written any more, the file gets another name, so a restart doesn't open it again. |
+| The name at Dynu | `Companion/src/away/dynu.rs` | Asked only while Away is open: at the opening, after a change of the network, every 10 minutes. "911" and "dnserr" mean 10 minutes of waiting, whatever happens. After "badauth" and the like it isn't asked again until something is typed. Windows' own HTTPS (WinHTTP), no redirects, no proxy, and a certificate that Windows doesn't trust ends the call before the question. The call goes to an IPv4 address of Dynu, because Dynu notes the address that the call comes from. Only the SHA-256 of the password is kept, protected for this Windows account. |
+| The PC stays awake | `Companion/src/awake.rs` (`Kept`) | A lasting request, only with the charger in, made by the thread that watches the time. It ends with this thread. |
+| The window | `Companion/ui/app.js`, section AWAY | One card for all phones on **My devices** and one on **Home**, the switch on the page of each phone, the help for the router, the window for the address. The engine opens the router's page and dynu.com, the window can't name an address. No router and no provider stands anywhere in the code. An address that a provider shares between many homes is said while it is typed; `awShared` in the window and `shared` in the engine have the same list, and a test compares them. |
+| What an iPhone hears | `Companion/src/device.rs`, `/_nx/v1/device` | `away` is left out by a Companion without a way in. Without the word `away` it says only `allowed: false`. With it: open, the seconds that are left, port, address or name. |
+| The report | `Companion/src/report.rs` (`away_text`) | One line of the table, only where Away was used: since when it is open, or why it is closed, and what Dynu said last. Never an address or a name. |
+
+**Not tried yet.** All of it ran in tests and with made-up answers. Nobody has asked the real Dynu, no router was changed, and whether a PC stays awake has to be seen on one.
+
 ## Build 85, local development
 
 Branch `dev/build85`, on top of `ce72635` (Build 84). Version 2.0.85 in both apps. The report finds errors by itself, and **My devices** takes the place of **PC Connection** and **Trusted devices**. An app of Build 84 works with this Companion, and this app with a Companion of Build 84: what the other side doesn't know stays away or keeps its old words.

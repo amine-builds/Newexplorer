@@ -34,7 +34,7 @@ impl LanAddress {
 }
 
 /// Asks the system which of this PC's addresses a packet to another network would leave from. Nothing is sent.
-fn now_in_network() -> Option<IpAddr> {
+pub(crate) fn now_in_network() -> Option<IpAddr> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("192.0.2.1:80").ok()?;
     usable(sock.local_addr().ok()?.ip())

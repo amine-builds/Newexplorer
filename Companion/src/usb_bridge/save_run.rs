@@ -1173,7 +1173,7 @@ mod tests {
             app_config: Arc::new(RwLock::new(AppConfig { shared_root: dir.to_path_buf(), lan_enabled: false, allow_shared_webdav: false, lan_port: 0, ui_port: 0, lan_token: String::new() })),
             lan: crate::lan::LanAddress::new("127.0.0.1:1".parse().unwrap(), false), lan_token: String::new(), lan_fingerprint: String::new(),
             lan_enabled: Arc::new(AtomicBool::new(false)), shared_password: Arc::new(AtomicBool::new(false)),
-            phone_tunnels: crate::phone_tunnel::PhoneTunnels::new(), cable: crate::road::CableSecret::new().unwrap(),
+            phone_tunnels: crate::phone_tunnel::PhoneTunnels::new(), away: Default::default(), cable: crate::road::CableSecret::new().unwrap(),
         }
     }
 

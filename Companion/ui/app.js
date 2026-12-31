@@ -36,7 +36,7 @@ const DOING = {
   "/_nx_ui/pc/export-logs": "export_log", "/_nx_ui/pc/open-logs": "export_log", "/_nx_ui/pc/log-path": "export_log",
   "/_nx_ui/pc": "viewer", "/_nx_ui/jobs": "transfer", "/_nx_ui/transfer": "transfer", "/_nx_ui/phone-transfers": "transfer",
   "/_nx_ui/save-from-iphone": "copy", "/_nx_ui/zip-from-iphone": "zip", "/_nx_ui/send-to-iphone": "copy",
-  "/_nx_ui/pin": "connect", "/_nx_ui/trust": "trust", "/_nx_ui/trust/details": "device", "/_nx_ui/way": "connect", "/_nx_ui/clipboard": "clipboard", "/_nx_ui/config": "settings", "/_nx_ui/ui-settings": "settings",
+  "/_nx_ui/pin": "connect", "/_nx_ui/trust": "trust", "/_nx_ui/trust/details": "device", "/_nx_ui/way": "connect", "/_nx_ui/clipboard": "clipboard", "/_nx_ui/away": "away", "/_nx_ui/config": "settings", "/_nx_ui/ui-settings": "settings",
   "/_nx_ui/report": "send_report", "/_nx_ui/leftovers": "clean_up", "/_nx_ui/open-repo": "open_page", "/_nx_ui/status": "status",
   "/api/iphone/_nx_usb/files/item": "delete", "/api/iphone/_nx_usb/files/upload": "copy", "/api/iphone/_nx_usb/files/download": "open_file",
   "/api/iphone/_nx_usb/files/mkdir": "new_folder", "/api/iphone/_nx_usb/files/rename": "rename", "/api/iphone/_nx_usb/files/search": "search",
@@ -535,7 +535,7 @@ async function pollStatus() {
     return;
   }
   if (seq !== statusSeq) return;
-  const first = !ST; const prev = ST; ST = st;
+  const first = !ST; const prev = ST; ST = st; awDraw();
   const changed = prev && (prev.browse_id !== st.browse_id || prev.device_serial !== st.device_serial || prev.shared_root !== st.shared_root);
   // The engine may still report the same rejected PIN until it is replaced.
   if (changed && st.browse_id && st.browse_id !== deniedBrowse) deniedBrowse = null;
@@ -2599,12 +2599,13 @@ function dvParts(d, asked, write) {
   const sw = (act, label) => DV.way ? "Switching…" : `<button type="button" class="dvlink" data-act="${act}">${label}</button>`;
   const cable = d.way === "usb" ? ["In use", "ok"] : d.cable ? [sw("way-usb", "Switch"), ""] : ["Not plugged in", ""];
   const wifi = d.way === "wifi" ? ["In use", "ok"] : d.wifi ? [sw("way-wifi", "Switch"), ""] : ["Not ready", ""];
-  const ways = here ? `<div><h3>Connection</h3>${dvLn(d.way === "usb" ? "<b>Cable</b>" : "Cable", ...cable, CONN_ICON.usb)}${dvLn(d.way === "wifi" ? "<b>Wi-Fi</b>" : "Wi-Fi", ...wifi, CONN_ICON.wifi)}${dvLn("Away", "Build 86", "", dvIcon("away"))}</div>` : "";
+  const ways = here ? `<div><h3>Connection</h3>${dvLn(d.way === "usb" ? "<b>Cable</b>" : "Cable", ...cable, CONN_ICON.usb)}${dvLn(d.way === "wifi" ? "<b>Wi-Fi</b>" : "Wi-Fi", ...wifi, CONN_ICON.wifi)}${dvLn("Away", awOf(d), "", dvIcon("away"))}</div>` : "";
   const storage = dvStorage(d, off), details = dvDetails(d), places = dvPlaces(d);
   const none = here && (!l.at || then) ? `<p class="dvp">${asked === "older" ? `Update NewExplorer on this ${kind} to see its storage and battery here.` : asked === "not_here" ? `This ${kind} didn't answer. It's asked again in a moment.` : `Asking the ${kind}…`}</p>` : "";
   const shares = here && l.shares ? `<div><h3>Shares with this PC</h3><div>${esc(dvAnd(places) || "Nothing")}</div><small>You change it on the ${kind}.</small></div>` : "";
   parts.push(["facts", `${none}<div class="dvtwo">${ways}${details ? `<div><h3>Details${at}</h3>${details}</div>` : ""}${storage ? `<div><h3>Storage${at}</h3>${storage}</div>` : ""}${shares}</div>`]);
   parts.push(["may", `<label class="dvln dvmay"><span>Text in both directions<small>Off: no text can go between this PC and this ${kind}. On: only what somebody sends with a tap.</small></span><span class="sw"><input type="checkbox" data-word="clipboard"${may ? " checked" : ""} aria-label="Text in both directions"><span></span></span></label>`]);
+  if (awBuilt()) parts.push(["from", `<label class="dvln dvmay"><span>Let in from outside<small>On: this ${kind} gets in while Away is open. Off: only at home.</small></span><span class="sw"><input type="checkbox" data-word="away"${awMay(d) ? " checked" : ""} aria-label="Let in from outside"><span></span></span></label>`]);
   parts.push(["last", `<div class="dvend">${here || d.paused ? '<button type="button" class="dvred" data-act="revoke">Revoke trust</button>' : `<button type="button" class="dvred" data-act="remove">Remove this ${kind}</button>`}</div>`]);
   return parts;
 }
@@ -2633,7 +2634,7 @@ function trustRender(j) {
     if (DV.told.has(key)) continue; DV.told.add(key);
     if (cur !== "devices") toast("warn", d.text ? `Text from ${dvName(d)} waits in My devices` : `${dvName(d)} asks to be trusted, in My devices`);
   }
-  dvDraw(); homeDevices();
+  dvDraw(); homeDevices(); awDraw();
 }
 // Build 76 review (B76-17): the same short ID as the Companion's `trust::short_id`.
 function shortId(stable) { return String(stable).replace(/[^A-Za-z0-9]/g, "").slice(0, 4).toUpperCase(); }
@@ -2688,7 +2689,7 @@ dvPage.addEventListener("click", async e => {
 dvPage.addEventListener("change", async e => {
   const w = e.target.dataset.word; if (!w || DV.busy) return;
   const pid = DV.sel; DV.busy = true;
-  try { const j = await api("/_nx_ui/trust", { method: "POST", json: { action: e.target.checked ? "allow" : "deny", pairing_id: pid, word: w } }); DV.parts = DV.parts.map(p => p[0] === pid + "may" ? [p[0], ""] : p); trustRender(j); }
+  try { const j = await api("/_nx_ui/trust", { method: "POST", json: { action: e.target.checked ? "allow" : "deny", pairing_id: pid, word: w } }); DV.parts = DV.parts.map(p => p[0] === pid + "may" || p[0] === pid + "from" ? [p[0], ""] : p); trustRender(j); }
   catch (err) { e.target.checked = !e.target.checked; fail(err, "Couldn't change that"); }
   finally { DV.busy = false; }
 });
@@ -2765,6 +2766,150 @@ setInterval(() => { if (!document.hidden) { trustLoad(); dvAsk(); } }, 3000);
 onShow.devices = () => { trustLoad(); dvDraw(); dvAsk(); };
 onShow.home = () => { trustLoad(); dvAsk(); };
 trustLoad().then(dvAsk);
+
+/* ================= AWAY ================= */
+/* Build 86: the way in from outside is one for all phones, so it stands once: a card across the top of My devices, and one on Home.
+   Which phone may come in stands on the page of that phone. The engine says `built: false` as long as this version has no way in.
+   Then none of this is shown, and the page of a phone says "Build 86", as before. */
+const awTop = $("#awTop", pages.devices), awHome = $("#awHome", homeMain), awScrim = $("#awScrim", ws);
+const AW = { hours: 12, until: 0, dlg: "", back: false, by: "name", port: false, busy: false, from: null };
+const AW_SHARED = "Your provider shares one address between many homes. Calls from outside can't come in.";
+const AW_DYNU = {
+  asking: ["Asking Dynu…", ""], good: ["Up to date at Dynu", ""],
+  bad_login: ["", "Dynu didn't take the name or the password. Type them again."], no_such_name: ["", "Dynu doesn't know this name. Look at it again."],
+  blocked: ["", "Dynu takes no more updates for this name now. Your page at Dynu says why."],
+  later: ["", "Dynu can't be reached now. This PC asks again in 10 minutes."], no_answer: ["", "Dynu can't be reached now. This PC asks again in 10 minutes."]
+};
+function awState() { return (ST && ST.away) || { built: false }; }
+function awBuilt() { return !!awState().built; }
+function awMay(d) { return d.state === "approved" && !d.paused && (d.allow || []).includes("away"); }
+function awOf(d) { return !awBuilt() ? "Build 86" : !awMay(d) ? "Not allowed" : awState().open ? "Ready" : "Closed"; }
+/* The same words as the engine's `shared`, said while somebody types. */
+function awShared(typed) {
+  const m = /^\s*(\d{1,3})\.(\d{1,3})\./.exec(typed); if (!m) return false;
+  const a = +m[1], b = +m[2]; return a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 100 && b >= 64 && b <= 127);
+}
+function awClock(ms, now = new Date()) {
+  const t = new Date(ms), day = x => new Date(x.getFullYear(), x.getMonth(), x.getDate()), ahead = Math.round((day(t) - day(now)) / 864e5);
+  const clock = t.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return ahead === 0 ? "today, " + clock : ahead === 1 ? "tomorrow, " + clock : t.toLocaleDateString([], { day: "numeric", month: "long" }) + ", " + clock;
+}
+/* The engine says how long, and each answer takes a moment. So the time that is shown moves only when it is another one. */
+function awUntil(s) { const at = Date.now() + s.left * 1000; if (Math.abs(at - AW.until) > 4000) AW.until = at; return awClock(AW.until); }
+const awGlobe = n => `<svg width="${n}" height="${n}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${DV_SVG.away}</svg>`;
+const awTile = open => `<span class="awic${open ? " open" : ""}">${awGlobe(24)}</span>`;
+const awLink = (act, label) => `<button type="button" class="dvlink awl" data-aw="${act}">${label}</button>`;
+const awBtn = (act, label, cls = "blue") => `<button type="button" class="btn ${cls}" data-aw="${act}">${label}</button>`;
+const awFact = (title, value, more = "") => `<div><h3>${title}</h3><b class="dvmid${value.length > 18 ? " long" : ""}">${value}</b>${more ? `<small>${more}</small>` : ""}</div>`;
+/* What needs a look, one line each: why it stays closed, another address of this PC at home, and what Dynu didn't take. */
+function awNotes(s) {
+  const out = [];
+  if (!s.open && s.notice) out.push(esc(s.notice));
+  if (s.home_changed && s.home) out.push(`This PC has another address at home now: <b>${esc(s.home)}</b>. Change it in the router's rule. ${awLink("help", "Router help")}`);
+  const dynu = s.open && AW_DYNU[s.dynu]; if (dynu && dynu[1]) out.push(esc(dynu[1]));
+  return out.map(t => `<p class="awnote">${t}</p>`).join("");
+}
+function awCard(s, devs) {
+  if (!s.built) return "";
+  const notes = awNotes(s);
+  if (!s.open) return `<section class="card aw"><div class="awline">${awTile()}<div class="dvgrow"><b class="awh">Away is closed</b><small>Nobody gets in from outside. ${awLink("help", "Router help")}</small></div><div class="awseg" role="group" aria-label="How long">${[[12, "12 hours"], [168, "7 days"]].map(([h, t]) => `<button type="button" data-aw="hours" data-h="${h}" aria-pressed="${AW.hours === h}">${t}</button>`).join("")}</div>${awBtn("open", "Open")}</div>${notes}</section>`;
+  const may = devs.filter(awMay).map(d => esc(dvName(d))), last = s.last_use, who = last && devs.find(d => d.pairing_id === last.pairing), when = last && dvWhen(last.at);
+  const good = (AW_DYNU[s.dynu] || [""])[0], where = s.name || s.address;
+  return `<section class="card aw open"><div class="awline">${awTile(true)}<div class="dvgrow"><b class="awh">Away is open until ${esc(awUntil(s))}</b><small>Then it closes by itself.</small></div>${awBtn("close", "Close now")}</div>${notes}
+    <div class="dvfacts awfacts">${awFact("May come in", may.length ? dvAnd(may) : "Nobody yet", may.length ? "" : "You allow a phone on its page.")}${awFact("Last use", last ? when[0].toUpperCase() + when.slice(1) : "Not yet", who ? esc(dvName(who)) : "")}${awFact(s.name ? "Name and port" : "Address and port", where ? esc(where) : "Not typed yet", `Port ${+s.port} · ${awLink("name", where ? "Change" : "Type it")}${good ? `<br>${good}` : ""}`)}${awFact("Kept out today", String(+s.kept_out || 0))}</div></section>`;
+}
+function awHomeCard(s, devs) {
+  if (!s.built) return "";
+  const may = devs.filter(awMay).map(d => esc(dvName(d)));
+  return `<section class="card aw${s.open ? " open" : ""}"><div class="awline">${awTile(s.open)}<div class="dvgrow"><b class="awh">${s.open ? "Away is open until " + esc(awUntil(s)) : "Away is closed"}</b><small>${!s.open ? "Nobody gets in from outside." : may.length ? dvAnd(may) + " may come in from outside." : "No phone is allowed to come in yet."}</small></div>${s.open ? awBtn("close", "Close now") : awLink("devices", "Open ›")}</div></section>`;
+}
+/* The window for the address: a name at Dynu, or the address as the router shows it. */
+function awNameDlg(s, by) {
+  const field = (id, label, more, attrs) => `<label class="awfld"><span><b>${label}</b><small>${more}</small></span><input id="${id}" class="awin" autocomplete="off" spellcheck="false" ${attrs}></label>`;
+  return `<div class="dlg awname scroll-y" role="dialog" aria-modal="true" aria-labelledby="awT"><h3 id="awT">Address from outside</h3><p>How a phone finds this PC when it's away from home.</p>
+    <div class="awseg wide" role="group" aria-label="A name or the address">${[["name", "A name"], ["address", "The address"]].map(([k, t]) => `<button type="button" data-aw="by" data-by="${k}" aria-pressed="${by === k}">${t}</button>`).join("")}</div>
+    ${by === "name" ? `<p class="awwhy">Your internet address can change. A name from Dynu always leads to this PC, and this PC keeps it up to date by itself.</p>
+    ${field("awName", "Name", `You make it once at Dynu, for free. ${awLink("dynu_page", "Open dynu.com")}`, `value="${esc(s.name || "")}" placeholder="my-pc.example.net"`)}
+    ${field("awPass", "Update password", "At Dynu: “IP Update Password”. Not the one of your account.", `type="password" ${s.name ? 'placeholder="Saved"' : ""}`)}
+    <p class="awerr" id="awErr" role="alert"></p><p class="awsafe">Windows keeps the password safe on this PC. Dynu is asked only while Away is open.</p>`
+    : `<p class="awwhy">When your provider gives you another address, you type the new one here.</p>
+    ${field("awAddr", "Internet address", "The router shows it as “WAN IP” or “Internet IP”.", `value="${esc(s.address || "")}" placeholder="203.0.113.7"`)}
+    <p class="awerr" id="awErr" role="alert"></p>`}
+    <div class="acts"><button type="button" class="btn gray" data-aw="cancel" style="height:38px">Cancel</button><button type="button" class="btn blue" data-aw="save" style="height:38px">Save</button></div></div>`;
+}
+/* The help for the router: one rule, once. Nothing here knows a router or a provider. */
+function awHelpDlg(s, other) {
+  const copy = v => `<button type="button" class="dvlink awl" data-aw="copy" data-v="${esc(v)}">Copy</button>`;
+  const row = (a, b, c = copy(b)) => `<div class="dvln"><span>${a}</span><b>${esc(b)}</b>${c}</div>`, port = String(+s.port);
+  const svg = d => `<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
+  return `<div class="dlg awhelp scroll-y" role="dialog" aria-modal="true" aria-labelledby="awT"><h3 id="awT">One rule in your router</h3><p>You do this once. The rule says: whoever calls on this port goes to this PC.</p>
+    <div class="awway"><span>${awGlobe(26)}<small>Outside</small></span><i>→</i><span>${svg('<rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 16.500h.01M11 16.500h.01M8 13V6M16 13V6"/>')}<small>Router</small></span><i>→</i><span>${svg('<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>')}<small>This PC</small></span></div>
+    <ol class="awsteps"><li><div><b>Open your router's page and sign in</b><small>The password is often on a sticker under the router.</small></div>${s.router ? `<button type="button" class="btn gray sm" data-aw="router_page">Open ${esc(s.router)}</button>` : ""}</li>
+    <li><div><b>Look for “Port forwarding”</b><small>Some routers call it “Virtual server” or “NAT”.</small></div></li>
+    <li><div><b>Add one rule with these values</b><div class="awvals">${row("Name", "Away")}${row("Protocol", "TCP", "<i></i>")}${row("Port outside", port)}${row("Port inside", port)}${row("Goes to (this PC)", s.home || "This PC is in no network", s.home ? copy(s.home) : "<i></i>")}</div>
+    <small>Always give this PC the same address in the router, then the rule stays right.</small>${s.open ? "" : other ? `<div class="awport"><input id="awPort" class="awin" inputmode="numeric" maxlength="5" value="${port}" aria-label="Another port"><button type="button" class="btn gray sm" data-aw="port_save">Use this port</button></div>` : awLink("port", "Use another port")}</div></li>
+    <li><div>${s.name ? `<b>Save it</b><small>From outside this PC is found as ${esc(s.name)}. ${awLink("name", "Change")}</small>` : `<b>Save it, then type your internet address here</b><small>The router shows it as “WAN IP” or “Internet IP”. ${awLink("name", "Use a name")}</small><input id="awAddr" class="awin" autocomplete="off" spellcheck="false" value="${esc(s.address || "")}" placeholder="203.0.113.7" aria-label="Your internet address">`}</div></li>
+    <li><div><b>Try it</b><small>Open Away. Turn off Wi-Fi on your phone and tap this PC.</small></div></li></ol>
+    <p class="awerr" id="awErr" role="alert"></p><div class="acts"><button type="button" class="btn blue" data-aw="done" style="height:38px">Done</button></div></div>`;
+}
+function awPut(box, html) {
+  if (box.awHtml === html) return; box.awHtml = html;
+  const f = box.contains(document.activeElement) && document.activeElement.dataset.aw, h = f && document.activeElement.dataset.h;
+  box.innerHTML = html; if (f) box.querySelector(`[data-aw="${f}"]${h ? `[data-h="${h}"]` : ""}`)?.focus();
+}
+function awDraw() { const s = awState(); awPut(awTop, awCard(s, DV.devs)); awPut(awHome, awHomeCard(s, DV.devs)); }
+function awShow(kind, from) {
+  const s = awState(); if (!s.built) return;
+  if (from) AW.from = from;
+  const typed = kind === "help" && AW.dlg === "help" ? $("#awAddr", awScrim)?.value : "";
+  AW.dlg = kind; clearTimeout(AW.hide); awScrim.innerHTML = kind === "name" ? awNameDlg(s, AW.by) : awHelpDlg(s, AW.port);
+  if (typed) $("#awAddr", awScrim).value = typed;
+  awScrim.hidden = false; requestAnimationFrame(() => awScrim.classList.add("on")); (awScrim.querySelector(AW.port ? "#awPort" : kind === "name" ? "input" : '[data-aw="done"]') || awScrim).focus();
+}
+/* The window for the address goes back to the help when it was opened there. */
+function awHide() {
+  if (AW.dlg === "name" && AW.back) { AW.back = false; awShow("help"); return; }
+  AW.dlg = ""; AW.port = false; awScrim.classList.remove("on"); AW.hide = setTimeout(() => { awScrim.hidden = true; awScrim.replaceChildren(); }, 220);
+  AW.from?.isConnected && AW.from.focus(); AW.from = null;
+}
+function awSay(words) { const n = $("#awErr", awScrim); if (n) n.textContent = words; }
+/* One step in the engine. Its answer is how Away stands then, so what is shown is what is. */
+async function awDo(json) {
+  if (AW.busy) return false; AW.busy = true;
+  try { const s = await api("/_nx_ui/away", { method: "POST", json }); if (s && s.built && ST) ST.away = s; awDraw(); dvDraw(); return true; }
+  catch (e) { if (AW.dlg) awSay(e.status === 409 ? e.message : why(e)); else fail(e); return false; }
+  finally { AW.busy = false; }
+}
+async function awClick(e) {
+  const b = e.target.closest("[data-aw]"); if (!b) return;
+  const act = b.dataset.aw, val = id => ($("#" + id, awScrim)?.value || "").trim();
+  if (act === "hours") { AW.hours = +b.dataset.h; awDraw(); return; }
+  if (act === "devices") { go("devices"); return; }
+  if (act === "open") { b.disabled = true; if (!(await awDo({ action: "open", hours: AW.hours }))) { b.disabled = false; pollStatus(); } return; }
+  if (act === "close") { b.disabled = true; if (!(await awDo({ action: "close" }))) { b.disabled = false; pollStatus(); } return; }
+  if (act === "help") { awShow("help", b); return; }
+  if (act === "name") { AW.port = false; AW.back = AW.dlg === "help"; AW.by = !AW.back && awState().address && !awState().name ? "address" : "name"; awShow("name", AW.back ? null : b); return; }
+  if (act === "by") { if (AW.by !== b.dataset.by) { AW.by = b.dataset.by; awShow("name"); } return; }
+  if (act === "cancel") { awHide(); return; }
+  if (act === "router_page" || act === "dynu_page") { e.preventDefault(); try { await api("/_nx_ui/away", { method: "POST", json: { action: act } }); } catch (err) { awSay(why(err)); } return; }
+  if (act === "copy") { try { await navigator.clipboard.writeText(b.dataset.v); b.textContent = "Copied"; sfx("copy"); setTimeout(() => { b.textContent = "Copy"; }, 1500); } catch (err) { awSay("Windows didn't let the text be copied."); } return; }
+  if (act === "port") { AW.port = true; awShow("help"); return; }
+  if (act === "port_save") { if (await awDo({ action: "port", port: +val("awPort") || 0 })) { AW.port = false; awShow("help"); } return; }
+  if (act === "save") {
+    const ok = AW.by === "name" ? await awDo({ action: "name", name: val("awName"), password: $("#awPass", awScrim).value }) : await awDo({ action: "address", address: val("awAddr") });
+    if (ok) awHide(); return;
+  }
+  if (act === "done") {
+    const typed = val("awAddr"); if (typed && typed !== awState().address && !(await awDo({ action: "address", address: typed }))) return;
+    if (await awDo({ action: "rule_made" })) awHide();
+  }
+}
+for (const box of [awTop, awHome, awScrim]) box.addEventListener("click", awClick);
+awScrim.addEventListener("input", e => { if (e.target.id === "awAddr") awSay(awShared(e.target.value) ? AW_SHARED : ""); });
+awScrim.addEventListener("keydown", e => {
+  if (e.key === "Escape") { e.stopPropagation(); awHide(); }
+  if (e.key === "Enter" && e.target.tagName === "INPUT") { e.preventDefault(); awScrim.querySelector(e.target.id === "awPort" ? '[data-aw="port_save"]' : AW.dlg === "name" ? '[data-aw="save"]' : '[data-aw="done"]').click(); }
+});
 
 onShow.settings = () => { if ($("#paneConn", sp).classList.contains("cur")) connInfo(); if ($("#paneAbout", sp).classList.contains("cur")) { repLoad(); } };
 

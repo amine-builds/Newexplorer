@@ -187,7 +187,7 @@ pub fn panic_at(file: &str, line: u32, thread: Option<&str>) {
 const WINDOW_DOING: &[&str] = &[
     "open_folder", "search", "info", "checksum", "new_folder", "rename", "delete", "open_file", "copy", "compare", "duplicates",
     "zip", "unpack", "thumbnail", "export_log", "viewer", "transfer", "connect", "trust", "settings", "send_report", "clean_up",
-    "status", "photos", "iphone", "open_page", "script", "window", "device", "clipboard",
+    "status", "photos", "iphone", "open_page", "script", "window", "device", "clipboard", "away",
 ];
 const WINDOW_ERRORS: &[&str] = &["answer", "type_error", "range_error", "reference_error", "syntax_error", "browser", "message", "error"];
 

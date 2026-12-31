@@ -4,6 +4,9 @@
 //! a key press does. No lasting request is made (ES_CONTINUOUS, PowerSetRequest): with Modern Standby, Windows ends one on
 //! battery 5 minutes after the sleep time. So nothing has to be taken back either. A copy that has ended, waits or stands still
 //! moves no bytes, and from then on the PC sleeps after its own time. A closed lid and Sleep in the Start menu work as always.
+//!
+//! Build 86: while Away is open and the charger is in, this PC doesn't fall asleep (`Kept`). That is a lasting request, so
+//! nothing has to happen for it, and it is only made with the charger in.
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -36,15 +39,47 @@ pub fn bytes_moved() {
     if AWAKE.due(now) { set_idle_clock_back(); }
 }
 
+const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+const ES_CONTINUOUS: u32 = 0x8000_0000;
+
+/// Build 86: keeps this PC awake from the thread that has it, for as long as it says so. The request belongs to that thread and
+/// ends with it.
+#[derive(Default)]
+pub struct Kept {
+    on: bool,
+    /// Another thread couldn't take the request back.
+    _here: std::marker::PhantomData<*const ()>,
+}
+
+impl Kept {
+    pub fn keep(&mut self, on: bool) {
+        if self.on != on && ask_windows(ES_CONTINUOUS | if on { ES_SYSTEM_REQUIRED } else { 0 }) { self.on = on; }
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) { self.keep(false); }
+}
+
 #[cfg(windows)]
-fn set_idle_clock_back() {
+fn ask_windows(flags: u32) -> bool {
     #[link(name = "kernel32")]
     extern "system" {
         fn SetThreadExecutionState(flags: u32) -> u32;
     }
-    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    unsafe { SetThreadExecutionState(flags) != 0 }
+}
+
+#[cfg(all(not(windows), not(test)))]
+fn ask_windows(_flags: u32) -> bool { true }
+
+#[cfg(all(not(windows), test))]
+fn ask_windows(flags: u32) -> bool { ASKED.with(|a| a.borrow_mut().push(flags)); true }
+
+#[cfg(windows)]
+fn set_idle_clock_back() {
     static SAID: std::sync::Once = std::sync::Once::new();
-    if unsafe { SetThreadExecutionState(ES_SYSTEM_REQUIRED) } == 0 {
+    if !ask_windows(ES_SYSTEM_REQUIRED) {
         SAID.call_once(|| crate::nxlog::log("Windows didn't set its idle clock back during a copy"));
     }
 }
@@ -55,6 +90,8 @@ fn set_idle_clock_back() {}
 #[cfg(test)]
 thread_local! {
     static CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(not(windows))]
+    static ASKED: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// How often `work` said on this thread that bytes of a copy moved.
@@ -109,6 +146,18 @@ mod tests {
     }
 
     /// Windows takes the call. Whether the PC stays awake can only be seen on one that runs on battery.
+    #[test]
+    fn b86_a_lasting_request_is_made_once_and_taken_back() {
+        let mut kept = Kept::default();
+        // The charger comes in, stays in, goes out, comes in again, and Away closes.
+        for on in [true, true, false, false, true] { kept.keep(on); assert_eq!(kept.on, on); }
+        drop(kept);
+        // One that never asked has nothing to take back.
+        drop(Kept::default());
+        #[cfg(not(windows))]
+        assert_eq!(ASKED.with(|a| a.take()), [0x8000_0001, 0x8000_0000, 0x8000_0001, 0x8000_0000]);
+    }
+
     #[test]
     fn b85_the_call_works() {
         set_idle_clock_back();

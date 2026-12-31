@@ -13,6 +13,7 @@
 //! remain supported for headless servers and automated testing.
 
 mod awake;
+mod away;
 mod clipboard;
 mod config;
 mod crypto;
@@ -385,6 +386,8 @@ fn main() {
     };
     let phone_transfers: server::SharedPhoneTransfers = Default::default();
     let phone_tunnels = phone_tunnel::PhoneTunnels::new();
+    // Build 86: Away has no way in from outside in this version, so it can't be opened (`Away::use_way`).
+    let away = away::SharedAway::default();
     // HTTPS for Wi-Fi, with a certificate kept beside the settings so its fingerprint stays the same.
     let tls = match tls::CompanionTls::load_or_create(&tls::default_dir(&cfg_path)) {
         Ok(t) => Some(Arc::new(t)),
@@ -419,6 +422,7 @@ fn main() {
         self_update: self_update_target.clone(),
         tls: tls.clone(),
         phone_tunnels: phone_tunnels.clone(),
+        away: away.clone(),
         peer_id: tls::peer_id(tls.as_deref(), &tls::default_dir(&cfg_path)),
         // Build 75 (NX075-07): screen-size pictures for the iPhone viewer, where the Shell can make them.
         previews: thumbs::supported()
@@ -461,6 +465,8 @@ fn main() {
     // Build 76 (NX076-09): the trusted iPhones, approved on both sides, with their keys protected for
     // this Windows account. A Build 58-75 list is turned into entries that wait for a new pairing.
     phone_tunnels.use_trust_store(&tls::default_dir(&cfg_path), &lan_fingerprint);
+    // Build 86: `away.json` beside it. If Away was open, it goes on for the rest of its time.
+    away.use_dir(&tls::default_dir(&cfg_path));
     // Build 83 (section 6, rules 1-2): remove any old saved transfer-tuning settings and old bench folders once.
     stages::clear_saved_tuning(&tls::default_dir(&cfg_path));
     stages::sweep_old_bench_dirs(&tls::default_dir(&cfg_path));
@@ -507,6 +513,7 @@ fn main() {
             lan_enabled: lan_enabled.clone(),
             shared_password: shared_password.clone(),
             phone_tunnels: phone_tunnels.clone(),
+            away: away.clone(),
             cable,
         };
         match UsbBridge::start(&ui_bind, bridge_cfg) {

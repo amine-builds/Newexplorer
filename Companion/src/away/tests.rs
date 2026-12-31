@@ -1,0 +1,495 @@
+use super::*;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::time::Instant;
+
+const NOW: u64 = 1_800_000_000;
+const DAY: u64 = 24 * HOUR;
+
+/// A PC whose clock, network and Dynu the test turns.
+struct Pc {
+    ms: AtomicU64,
+    date: AtomicU64,
+    day: AtomicU64,
+    home: Mutex<Option<Ipv4Addr>>,
+    plugged: AtomicBool,
+    broken_protector: AtomicBool,
+    answers: Mutex<VecDeque<Option<&'static str>>>,
+    asked: Mutex<Vec<(String, String)>>,
+    asking: Mutex<()>,
+}
+
+impl Pc {
+    fn new() -> Arc<Pc> {
+        Arc::new(Pc { ms: AtomicU64::new(5_000), date: AtomicU64::new(NOW), day: AtomicU64::new(20270115), home: Mutex::new(Some(HOME)),
+            plugged: AtomicBool::new(true), broken_protector: AtomicBool::new(false), answers: Default::default(), asked: Default::default(), asking: Mutex::new(()) })
+    }
+    /// Time goes by, on both clocks.
+    fn pass(&self, seconds: u64) { self.ms.fetch_add(seconds * 1000, SeqCst); self.date.fetch_add(seconds, SeqCst); }
+    fn asked(&self) -> usize { lock(&self.asked).len() }
+}
+
+const HOME: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 20);
+
+struct Hidden(bool);
+impl Protector for Hidden {
+    fn protect(&self, plain: &[u8]) -> Option<Vec<u8>> { (!self.0).then(|| plain.iter().map(|b| b ^ 0x5a).collect()) }
+    fn unprotect(&self, blob: &[u8]) -> Option<Vec<u8>> { self.protect(blob) }
+}
+
+impl World for Arc<Pc> {
+    fn running_ms(&self) -> u64 { self.ms.load(SeqCst) }
+    fn date(&self) -> u64 { self.date.load(SeqCst) }
+    fn day(&self) -> u32 { self.day.load(SeqCst) as u32 }
+    fn home(&self) -> Option<Ipv4Addr> { *lock(&self.home) }
+    fn has(&self, ip: Ipv4Addr) -> bool { *lock(&self.home) == Some(ip) }
+    fn router(&self) -> Option<Ipv4Addr> { Some(Ipv4Addr::new(192, 168, 1, 1)) }
+    fn plugged(&self) -> bool { self.plugged.load(SeqCst) }
+    fn ask_dynu(&self, name: &str, hash: &str) -> Option<String> {
+        lock(&self.asked).push((name.into(), hash.into()));
+        let _wait = lock(&self.asking);
+        lock(&self.answers).pop_front().unwrap_or(Some("nochg")).map(String::from)
+    }
+    fn protector(&self) -> &dyn Protector { if self.broken_protector.load(SeqCst) { &Hidden(true) } else { &Hidden(false) } }
+}
+
+/// A way in that only counts.
+#[derive(Default)]
+struct Way {
+    open: AtomicU64,
+    closed: AtomicUsize,
+    says: Mutex<Option<NoWay>>,
+}
+
+impl WayIn for Way {
+    fn open(&self, port: u16) -> Result<(), NoWay> {
+        if let Some(no) = *lock(&self.says) { return Err(no); }
+        assert_eq!(self.open.swap(port as u64, SeqCst), 0, "opened twice");
+        Ok(())
+    }
+    fn close(&self) { self.open.store(0, SeqCst); self.closed.fetch_add(1, SeqCst); }
+}
+
+impl Way { fn is_open(&self) -> bool { self.open.load(SeqCst) != 0 } }
+
+fn folder(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("nx86-away-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A Companion that starts, with a way in.
+fn start(pc: &Arc<Pc>, dir: &Path) -> (SharedAway, Arc<Way>) {
+    let (away, way) = (Arc::new(Away::with(Box::new(pc.clone()))), Arc::new(Way::default()));
+    away.use_way(way.clone());
+    away.use_dir(dir);
+    (away, way)
+}
+
+fn saved(dir: &Path) -> Value { serde_json::from_str(&fs::read_to_string(dir.join(FILE)).unwrap()).unwrap() }
+
+/// The thread that watches the time looks now.
+fn look(away: &Away) -> Option<Duration> { let n = away.inner().opening; away.look(n) }
+
+fn until(what: &str, ok: impl Fn() -> bool) {
+    let t = Instant::now();
+    while !ok() { assert!(t.elapsed() < Duration::from_secs(20), "{what}"); thread::sleep(Duration::from_millis(5)); }
+}
+
+#[test]
+fn b86_this_version_has_no_way_in_so_nobody_can_open_away() {
+    let dir = folder("none");
+    let pc = Pc::new();
+    let away = Arc::new(Away::with(Box::new(pc.clone())));
+    away.use_dir(&dir);
+    assert_eq!(away.open(12), Err(AwayError::NotBuilt));
+    for no in [away.set_port(23_456), away.set_address("203.0.113.7"), away.set_name("my-pc.example.net", "x"), away.rule_made()] {
+        assert_eq!(no, Err(AwayError::NotBuilt));
+    }
+    assert_eq!(away.window(), json!({ "built": false }), "the window shows no card");
+    assert_eq!((away.for_phone(true), away.for_phone(false)), (None, None), "the iPhone hears nothing");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "and no file is made");
+    // A file of a later version that was open: closed here, and closed when that version comes back.
+    fs::write(dir.join(FILE), json!({ "version": 1, "port": 28431, "end": NOW + 600, "seen": NOW, "door": "x" }).to_string()).unwrap();
+    let away = Arc::new(Away::with(Box::new(pc)));
+    away.use_dir(&dir);
+    assert_eq!(away.left(), 0);
+    assert_eq!((&saved(&dir)["end"], &saved(&dir)["port"], &saved(&dir)["door"]), (&Value::Null, &json!(28431), &json!("x")));
+    // Nothing in the program gives it one.
+    for (file, source) in [("main.rs", include_str!("../main.rs")), ("usb_bridge.rs", include_str!("../usb_bridge.rs")), ("server.rs", include_str!("../server.rs"))] {
+        let code = source.split("\nmod tests {").next().unwrap();
+        assert!(!code.contains("use_way("), "{file}");
+    }
+}
+
+#[test]
+fn b86_away_opens_for_12_hours_or_7_days_and_closes_by_itself() {
+    let dir = folder("time");
+    let pc = Pc::new();
+    let (away, way) = start(&pc, &dir);
+    assert_eq!((away.left(), way.is_open()), (0, false), "closed at the first start");
+    for hours in [0, 1, 11, 13, 24, 169, u64::MAX] { assert_eq!(away.open(hours), Err(AwayError::BadTime), "{hours}"); }
+    for (hours, seconds) in [(12, 12 * HOUR), (168, 7 * DAY)] {
+        away.open(hours).unwrap();
+        assert_eq!((away.left(), way.is_open()), (seconds, true));
+        assert_eq!(away.open(hours), Err(AwayError::IsOpen));
+        assert_eq!(away.window()["open"], true);
+        pc.pass(seconds - 10);
+        assert_eq!(look(&away), Some(Duration::from_secs(10)), "the next look is at the end, not 30 seconds later");
+        assert!(way.is_open());
+        pc.pass(10);
+        assert_eq!((away.left(), away.window()["open"].as_bool()), (0, Some(false)), "over, before anybody looks");
+        assert_eq!(look(&away), None);
+        assert!(!way.is_open());
+        assert_eq!(saved(&dir)["end"], Value::Null);
+    }
+    // Close now.
+    away.open(12).unwrap();
+    pc.pass(60);
+    away.close().unwrap();
+    assert_eq!((away.left(), way.is_open(), &saved(&dir)["end"]), (0, false, &Value::Null));
+    let closed = way.closed.load(SeqCst);
+    away.close().unwrap();
+    assert_eq!(way.closed.load(SeqCst), closed, "closing twice does nothing");
+}
+
+/// With this PC's own clock and the thread that watches it.
+#[test]
+fn b86_the_end_comes_without_anybody_asking() {
+    let (away, way) = (Arc::new(Away::default()), Arc::new(Way::default()));
+    away.use_way(way.clone());
+    let t = Instant::now();
+    away.start(1, "by_hand").unwrap();
+    assert!(way.is_open());
+    until("it closes by itself", || !way.is_open());
+    assert!((Duration::from_millis(900)..Duration::from_secs(3)).contains(&t.elapsed()), "{:?}", t.elapsed());
+}
+
+#[test]
+fn b86_an_old_look_never_closes_a_new_opening() {
+    let pc = Pc::new();
+    let (away, way) = start(&pc, &folder("old"));
+    away.open(12).unwrap();
+    let first = away.inner().opening;
+    pc.pass(12 * HOUR);
+    // The time is over and nobody has looked. Opening it again closes it first.
+    away.open(168).unwrap();
+    assert_eq!((away.look(first), way.is_open(), way.closed.load(SeqCst)), (None, true, 1));
+    assert_eq!(away.left(), 7 * DAY);
+}
+
+#[test]
+fn b86_the_running_clock_counts_and_not_the_date() {
+    let dir = folder("clock");
+    let pc = Pc::new();
+    let (away, way) = start(&pc, &dir);
+    away.open(12).unwrap();
+    for date in [NOW + 30 * DAY, NOW - 300 * DAY] {
+        pc.date.store(date, SeqCst);
+        look(&away);
+        assert_eq!((away.left(), way.is_open()), (12 * HOUR, true));
+        // The end in the file goes with the date, so a restart now finds the same rest.
+        assert_eq!((&saved(&dir)["seen"], &saved(&dir)["end"]), (&json!(date), &json!(date + 12 * HOUR)));
+    }
+    // Once a minute, not at each look.
+    let (_, before) = (pc.pass(59), saved(&dir));
+    look(&away);
+    assert_eq!(saved(&dir), before);
+    pc.pass(1);
+    look(&away);
+    assert_eq!(saved(&dir)["seen"], json!(NOW - 300 * DAY + 60));
+}
+
+#[test]
+fn b86_after_a_restart_only_the_rest_of_the_time_is_left() {
+    let dir = folder("restart");
+    let pc = Pc::new();
+    let (away, _) = start(&pc, &dir);
+    let port = away.inner().saved.port;
+    assert!(PORTS.contains(&port));
+    away.open(12).unwrap();
+    pc.pass(HOUR);
+    look(&away);
+    // The Companion ends without a word, and Windows starts again two hours later: its running clock begins at 0.
+    let again = |off: i64| {
+        let pc = Pc::new();
+        pc.ms.store(0, SeqCst);
+        pc.date.store((NOW + HOUR).checked_add_signed(off).unwrap(), SeqCst);
+        let copy = folder("restart-copy");
+        fs::copy(dir.join(FILE), copy.join(FILE)).unwrap();
+        let (away, way) = start(&pc, &copy);
+        let out = (away.left(), way.open.load(SeqCst), away.window()["notice"].is_string(), saved(&copy)["end"].is_null());
+        let _ = away.close();
+        out
+    };
+    let port = port as u64;
+    assert_eq!(again(2 * HOUR as i64), (9 * HOUR, port, false, false), "the rest, at the same port");
+    assert_eq!(again(11 * HOUR as i64), (0, 0, false, true), "its time was over");
+    assert_eq!(again(400 * DAY as i64), (0, 0, false, true));
+    assert_eq!(again(-300), (11 * HOUR, port, false, false), "a clock that was put right: never more than before");
+    assert_eq!(again(-301), (0, 0, true, true), "the clock was set back: closed, and the card says why");
+}
+
+#[test]
+fn b86_a_file_that_cant_be_read_or_believed_keeps_it_closed() {
+    let whole = json!({ "version": 1, "port": 28431, "end": NOW + 600, "seen": NOW });
+    let with = |k: &str, v: Value| { let mut o = whole.clone(); o[k] = v; o.to_string() };
+    for (what, text) in [
+        ("empty", String::new()), ("half", whole.to_string()[..30].to_string()), ("a list", "[]".into()), ("zeros", "\0".repeat(80)),
+        ("no port", with("port", Value::Null)), ("a port of Windows", with("port", json!(443))), ("an end that is a text", with("end", json!("always"))),
+        ("no date beside the end", with("seen", Value::Null)), ("longer than 7 days", with("end", json!(NOW + 8 * DAY))),
+    ] {
+        let dir = folder("bad");
+        fs::write(dir.join(FILE), &text).unwrap();
+        let (away, way) = start(&Pc::new(), &dir);
+        assert_eq!((away.left(), way.is_open()), (0, false), "{what}");
+        assert!(away.window()["notice"].as_str().unwrap().contains("couldn't be read"), "{what}");
+        // It opens when somebody opens it, and then the card says nothing about it any more.
+        away.open(12).unwrap();
+        assert!(away.window()["notice"].is_null() && saved(&dir)["end"].is_u64(), "{what}");
+        away.close().unwrap();
+    }
+}
+
+#[test]
+fn b86_what_a_later_version_saved_stays() {
+    let dir = folder("later");
+    fs::write(dir.join(FILE), json!({ "version": 1, "port": 28431, "end": null, "seen": 0, "door": { "certificate": "abc" }, "last_use": { "pairing": "p1", "at": NOW } }).to_string()).unwrap();
+    let (away, _) = start(&Pc::new(), &dir);
+    away.set_address("203.0.113.7").unwrap();
+    let now = saved(&dir);
+    assert_eq!((&now["door"]["certificate"], &now["address"], &now["last_use"]["pairing"]), (&json!("abc"), &json!("203.0.113.7"), &json!("p1")));
+}
+
+#[test]
+fn b86_on_a_full_disk_nothing_opens_and_closed_stays_closed() {
+    let dir = folder("full");
+    let pc = Pc::new();
+    let (away, way) = start(&pc, &dir);
+    // Nothing can be written: the new file can't be made.
+    let block = dir.join("away.json.tmp");
+    fs::create_dir(&block).unwrap();
+    assert_eq!(away.open(12), Err(AwayError::NotSaved));
+    assert_eq!((away.left(), way.is_open()), (0, false));
+    let port = away.inner().saved.port;
+    assert_eq!((away.set_port(23_456), away.inner().saved.port), (Err(AwayError::NotSaved), port), "nothing was changed");
+    fs::remove_dir(&block).unwrap();
+    away.open(168).unwrap();
+    fs::create_dir(&block).unwrap();
+    away.close().unwrap();
+    assert!(!way.is_open());
+    assert!(!dir.join(FILE).exists(), "the file that says open is gone");
+    // The next start: closed, with the port that the router's rule was made for.
+    let (away, way) = start(&pc, &dir);
+    assert_eq!((away.left(), way.is_open(), away.inner().saved.port), (0, false, port));
+    fs::remove_dir(&block).unwrap();
+    away.open(12).unwrap();
+    assert!(dir.join(FILE).exists() && !dir.join(CLOSED_FILE).exists());
+}
+
+#[test]
+fn b86_a_port_that_another_program_has_is_said_and_can_be_changed() {
+    let dir = folder("port");
+    let pc = Pc::new();
+    let (away, way) = start(&pc, &dir);
+    away.open(12).unwrap();
+    assert_eq!(away.set_port(23_456), Err(AwayError::IsOpen));
+    *lock(&way.says) = Some(NoWay::PortTaken);
+    // While it was open the Companion ended. At the next start another program has the port.
+    let (away, way) = {
+        let (away, way) = (Arc::new(Away::with(Box::new(pc.clone()))), Arc::new(Way { says: Mutex::new(Some(NoWay::PortTaken)), ..Default::default() }));
+        away.use_way(way.clone());
+        away.use_dir(&dir);
+        (away, way)
+    };
+    assert_eq!((away.left(), &saved(&dir)["end"]), (0, &Value::Null));
+    assert_eq!(away.window()["notice"], AwayError::PortTaken.message());
+    assert_eq!(away.open(12), Err(AwayError::PortTaken));
+    for bad in [0, 80, 1023, 65_536, u64::MAX] { assert_eq!(away.set_port(bad), Err(AwayError::BadPort), "{bad}"); }
+    away.set_port(23_456).unwrap();
+    *lock(&way.says) = None;
+    away.open(12).unwrap();
+    assert_eq!(way.open.load(SeqCst), 23_456);
+}
+
+#[test]
+fn b86_an_address_that_many_homes_share_is_said_at_once() {
+    let (away, _) = start(&Pc::new(), &folder("address"));
+    for shared in ["10.0.0.1", "10.255.1.2", "192.168.1.1", "172.16.0.1", "172.31.255.1", "100.64.0.1", "100.127.255.254", " 100.100.1.1 "] {
+        assert_eq!(away.set_address(shared), Err(AwayError::Shared), "{shared}");
+    }
+    for bad in ["", "203.0.113", "203.0.113.7.8", "203.0.113.300", "127.0.0.1", "0.0.0.0", "169.254.1.1", "224.0.0.1", "255.255.255.255", "2001:db8::1", "my-pc", "http://203.0.113.7", "203.0.113.7:443", "a b.example.net", "-a.example.net"] {
+        assert_eq!(away.set_address(bad), Err(AwayError::BadAddress), "{bad}");
+    }
+    assert_eq!(away.window()["address"], "");
+    // Its neighbours are addresses of their own. A name that another service keeps up to date is good too.
+    for (typed, kept) in [(" 203.0.113.7 ", "203.0.113.7"), ("172.15.0.1", "172.15.0.1"), ("172.32.0.1", "172.32.0.1"), ("100.63.0.1", "100.63.0.1"), ("100.128.0.1", "100.128.0.1"), ("9.9.9.9", "9.9.9.9"), ("My-PC.example.net.", "my-pc.example.net")] {
+        away.set_address(typed).unwrap();
+        assert_eq!(away.window()["address"], kept);
+    }
+}
+
+#[test]
+fn b86_the_update_password_is_kept_as_a_hash_that_only_this_account_can_read() {
+    let dir = folder("password");
+    let pc = Pc::new();
+    let (away, _) = start(&pc, &dir);
+    away.set_address("203.0.113.7").unwrap();
+    assert_eq!(away.set_name("my-pc", "secret words"), Err(AwayError::BadName));
+    assert_eq!(away.set_name("my-pc.example.net", ""), Err(AwayError::NoPassword));
+    pc.broken_protector.store(true, SeqCst);
+    assert_eq!(away.set_name("my-pc.example.net", "secret words"), Err(AwayError::NotProtected));
+    assert_eq!(away.window()["name"], "", "nothing was changed");
+    pc.broken_protector.store(false, SeqCst);
+    away.set_name("My-PC.example.net", "secret words").unwrap();
+    let hash = dynu::hash("secret words");
+    let file = fs::read_to_string(dir.join(FILE)).unwrap();
+    for (what, text) in [("the file", &file), ("the window", &away.window().to_string()), ("the iPhone", &away.for_phone(true).unwrap().to_string())] {
+        assert!(!text.contains("secret") && !text.contains(&hash), "{what}: {text}");
+    }
+    assert!(!away.window().to_string().contains("name_key"));
+    // A new name with the same password: it isn't typed again. The address alone: name and password are gone.
+    away.set_name("other.example.net", "").unwrap();
+    assert_eq!(Hidden(false).unprotect(&away.inner().saved.name_key).unwrap(), hash.as_bytes());
+    away.set_address("203.0.113.8").unwrap();
+    assert_eq!((&saved(&dir)["name"], &saved(&dir)["name_key"]), (&json!(""), &json!("")));
+}
+
+#[test]
+fn b86_dynu_is_asked_only_while_away_is_open() {
+    let pc = Pc::new();
+    let (away, _) = start(&pc, &folder("dynu"));
+    away.set_name("my-pc.example.net", "secret words").unwrap();
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!((pc.asked(), away.window()["dynu"].as_str()), (0, Some("")), "closed: not asked, and nothing said about it");
+    lock(&pc.answers).extend([Some("good 203.0.113.7"), None, Some("911"), Some("badauth"), Some("good")]);
+    let word = || away.window()["dynu"].as_str().unwrap().to_string();
+    let wake = || away.changed.notify_all();
+    away.open(168).unwrap();
+    until("asked at the opening", || pc.asked() == 1 && word() == "good");
+    assert_eq!(lock(&pc.asked)[0], ("my-pc.example.net".to_string(), dynu::hash("secret words")));
+    // 10 minutes later, not before.
+    pc.pass(599);
+    wake();
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(pc.asked(), 1);
+    pc.pass(1);
+    until("asked again", || { wake(); pc.asked() == 2 && word() == "no_answer" });
+    assert!(away.left() > 0, "Away stays open without Dynu");
+    // Another network: at once.
+    *lock(&pc.home) = Some(Ipv4Addr::new(198, 51, 100, 4));
+    look(&away);
+    until("asked after a change of the network", || pc.asked() == 3 && word() == "later");
+    // It said "come back later": now a change of the network doesn't matter.
+    *lock(&pc.home) = Some(HOME);
+    look(&away);
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(pc.asked(), 3);
+    pc.pass(600);
+    until("asked 10 minutes later", || { wake(); pc.asked() == 4 && word() == "bad_login" });
+    // The same password again and again would only lock the name.
+    pc.pass(3600);
+    wake();
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(pc.asked(), 4);
+    away.set_name("my-pc.example.net", "the right one").unwrap();
+    until("asked at once with what was typed anew", || pc.asked() == 5 && word() == "good");
+    away.close().unwrap();
+    pc.pass(3600);
+    wake();
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(pc.asked(), 5, "closed: never again");
+}
+
+#[test]
+fn b86_a_late_answer_counts_for_nothing() {
+    let pc = Pc::new();
+    let (away, _) = start(&pc, &folder("late"));
+    away.set_name("old.example.net", "old").unwrap();
+    lock(&pc.answers).push_back(Some("badauth"));
+    let slow = lock(&pc.asking);
+    away.open(12).unwrap();
+    until("the first question is on its way", || pc.asked() == 1);
+    // While it waits, Away can be closed at once, and opened again with another name.
+    let t = Instant::now();
+    away.close().unwrap();
+    assert!(t.elapsed() < Duration::from_secs(1));
+    away.set_name("new.example.net", "new").unwrap();
+    away.open(12).unwrap();
+    until("the second one too", || pc.asked() == 2);
+    drop(slow);
+    until("the answer to the second one", || away.window()["dynu"] != "asking");
+    thread::sleep(Duration::from_millis(50));
+    let last = away.window()["dynu"].as_str().unwrap().to_string();
+    // One of the two questions got "badauth". It only counts when it was the second.
+    let first_got_it = lock(&pc.answers).is_empty() && last == "good";
+    assert!(first_got_it || last == "bad_login", "{last}");
+}
+
+#[test]
+fn b86_dynus_answers_and_the_question() {
+    for (answer, said) in [("good 203.0.113.7", Said::Good), ("nochg", Said::Good), ("nochg 203.0.113.7\r\n", Said::Good), ("badauth", Said::BadLogin),
+        ("nohost", Said::NoSuchName), ("notfqdn", Said::NoSuchName), ("numhost", Said::NoSuchName), ("unknown", Said::NoSuchName), ("abuse", Said::Blocked),
+        ("!donator", Said::Blocked), ("911", Said::Later), ("dnserr", Said::Later), ("servererror", Said::Later), ("", Said::Later), ("<html>good</html>", Said::Later)] {
+        assert_eq!(dynu::read(answer), said, "{answer}");
+    }
+    let q = dynu::question("my-pc.example.net", &dynu::hash("x"));
+    assert_eq!(q, "/nic/update?hostname=my-pc.example.net&myipv6=no&password=2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881");
+    // In no network nobody is asked. With the first one, at once.
+    let mut plan = dynu::Plan::new(None);
+    assert_eq!(plan.due(0), None);
+    assert!(plan.network(Some(HOME)) && plan.due(0) == Some(0) && !plan.network(Some(HOME)));
+}
+
+#[test]
+fn b86_the_card_says_when_the_rule_goes_to_an_old_address() {
+    let pc = Pc::new();
+    let (away, _) = start(&pc, &folder("moved"));
+    let says = || { let w = away.window(); (w["rule"].as_bool().unwrap(), w["home_changed"].as_bool().unwrap(), w["home"].as_str().unwrap_or("").to_string()) };
+    assert_eq!(says(), (false, false, "192.0.2.20".into()), "no rule was made yet");
+    away.rule_made().unwrap();
+    assert_eq!(says(), (true, false, "192.0.2.20".into()));
+    *lock(&pc.home) = Some(Ipv4Addr::new(192, 0, 2, 31));
+    assert_eq!(says(), (true, true, "192.0.2.31".into()), "with the new one to copy into the rule");
+    *lock(&pc.home) = None;
+    assert_eq!(says(), (true, false, "".into()), "in no network there is nothing to say");
+    *lock(&pc.home) = Some(Ipv4Addr::new(192, 0, 2, 31));
+    away.rule_made().unwrap();
+    assert_eq!(says(), (true, false, "192.0.2.31".into()));
+}
+
+#[test]
+fn b86_what_the_iphone_hears_about_away() {
+    let pc = Pc::new();
+    let (away, _) = start(&pc, &folder("phone"));
+    assert_eq!(away.for_phone(false), Some(json!({ "allowed": false })));
+    away.set_port(28_431).unwrap();
+    assert_eq!(away.for_phone(true), Some(json!({ "allowed": true, "open": false, "left": 0, "port": 28431 })));
+    away.set_address("203.0.113.7").unwrap();
+    away.open(12).unwrap();
+    pc.pass(HOUR);
+    assert_eq!(away.for_phone(true), Some(json!({ "allowed": true, "open": true, "left": 11 * HOUR, "port": 28431, "address": "203.0.113.7" })));
+    assert_eq!(away.for_phone(false), Some(json!({ "allowed": false })), "one that isn't allowed hears no address");
+    away.set_name("my-pc.example.net", "x").unwrap();
+    assert_eq!(away.for_phone(true).unwrap()["address"], "my-pc.example.net");
+}
+
+#[test]
+fn b86_kept_out_today_and_the_last_use() {
+    let dir = folder("count");
+    let pc = Pc::new();
+    let (away, _) = start(&pc, &dir);
+    assert_eq!((&away.window()["kept_out"], &away.window()["last_use"]), (&json!(0), &Value::Null));
+    away.open(168).unwrap();
+    for _ in 0..12 { away.turned_away(); }
+    away.used("pairing-1");
+    pc.pass(60);
+    look(&away);
+    let (again, _) = start(&pc, &dir);
+    assert_eq!((&again.window()["kept_out"], &again.window()["last_use"]), (&json!(12), &json!({ "pairing": "pairing-1", "at": NOW })), "after a restart too");
+    pc.day.store(20270116, SeqCst);
+    assert_eq!(again.window()["kept_out"], 0, "a new day");
+    again.turned_away();
+    assert_eq!(again.window()["kept_out"], 1);
+}

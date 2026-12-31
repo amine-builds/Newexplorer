@@ -262,7 +262,8 @@ pub fn clean_phone_summary(v: &Value) -> Option<Map<String, Value>> {
             "app_build" => value.as_str().is_some_and(version_text),
             "system" => value.as_str().is_some_and(system_text),
             "model" => value.as_str().is_some_and(model_text),
-            "battery_state" | "thermal_state" | "network_status" => value.as_str().is_some_and(fixed_word),
+            // Build 86: "away" is one word, how Away stands on the iPhone. Never an address.
+            "battery_state" | "thermal_state" | "network_status" | "away" => value.as_str().is_some_and(fixed_word),
             // Build 85: why the report was sent, and with "Looks wrong" what the screen showed at the tap, and when that was.
             "sent_for" | "pane_a_place" | "pane_a_way" | "pane_a_icon" | "pane_b_place" | "pane_b_way" | "pane_b_icon" => value.as_str().is_some_and(fixed_word),
             "network_interfaces" | "routes" | "screen_routes" => value.as_array().is_some_and(|a| a.len() <= 8 && a.iter().all(|w| w.as_str().is_some_and(fixed_word))),
@@ -1131,6 +1132,22 @@ fn grouped_problems(rows: &[&Value]) -> Vec<ProblemGroup> {
 }
 
 /// The report's text and the file with every record, from both sides, by time.
+/// Build 86: how Away stands on this PC, from its last record, and what Dynu said last. None: it was never opened.
+fn away_text(rows: &[Value], off: i32) -> Option<String> {
+    let last = |st: &str| rows.iter().rev().find(|r| stage(r) == st);
+    let r = last("away")?;
+    let at: String = clock(utc(r), off).chars().take(8).collect();
+    let mut out = match (text(r, "state"), text(r, "reason")) {
+        (Some("open"), Some("restart")) => format!("open again since a restart, {at}"),
+        (Some("open"), _) => format!("open since {at}"),
+        (_, Some("time")) => format!("closed by itself, {at}"),
+        (_, Some("by_hand") | None) => format!("closed, {at}"),
+        (_, Some(why)) => format!("stays closed, {at}: {}", why.replace('_', " ")),
+    };
+    if let Some(said) = last("away_name").and_then(|r| text(r, "outcome")) { out.push_str(&format!(" · name at Dynu: {}", said.replace('_', " "))); }
+    Some(out)
+}
+
 pub fn compose(input: &Input) -> (String, String) {
     let off = input.offset_min;
     let mut all: Vec<&Value> = input.pc_rows.iter().chain(input.phone.iter().flat_map(|p| p.rows.iter())).collect();
@@ -1187,6 +1204,11 @@ pub fn compose(input: &Input) -> (String, String) {
             c
         })), input.pc.connection.clone()),
     ];
+    // Build 86: only where Away was used.
+    let away = away_text(input.pc_rows, off);
+    if away.is_some() || pt("away").is_some() {
+        table.push(("Away", or(phone_present, pt("away").map(|w| w.replace('_', " "))), away.unwrap_or_else(|| "not used".into())));
+    }
     // Build 83 (last points, #6): Advanced switch is gone; keep the row only when an older app still reports it "on".
     if pb("advanced") == Some(true) || input.pc.advanced {
         table.push((
@@ -2266,6 +2288,28 @@ mod tests {
         assert!(!md2.contains("**Not known:**"), "healthy to_iphone copy must omit Not known:\n{md2}");
         assert!(!md2.contains("disk write time"), "to_iphone must never ask for PC disk write time:\n{md2}");
         assert!(!md2.contains("which half of the Wi-Fi was slow"), "{md2}");
+    }
+
+    #[test]
+    fn b86_the_report_says_how_away_stands_and_never_an_address() {
+        let away = |ms, seq, state: &str, reason: &str| pc_row("away", ms, seq, json!({ "state": state, "reason": reason, "left": 43200 }));
+        let line = |rows: &[Value]| {
+            let (md, _) = compose(&Input { asker: Asker::Pc, now_ms: 9_000_000, offset_min: 0, pc: &pc(), pc_rows: rows, phone: None, phone_missing: None, records_file: None });
+            md.lines().find(|l| l.starts_with("| Away |")).map(str::to_string)
+        };
+        assert_eq!(line(&[]), None, "never opened: no line about it");
+        assert_eq!(line(&[away(60_000, 1, "open", "by_hand")]).unwrap(), "| Away | - | open since 00:01:00 |");
+        assert_eq!(line(&[away(60_000, 1, "open", "by_hand"), away(120_000, 2, "closed", "time")]).unwrap(), "| Away | - | closed by itself, 00:02:00 |");
+        assert_eq!(line(&[away(60_000, 1, "closed", "clock_back")]).unwrap(), "| Away | - | stays closed, 00:01:00: clock back |");
+        let named = [away(60_000, 1, "open", "restart"), pc_row("away_name", 61_000, 2, json!({ "outcome": "bad_login" }))];
+        assert_eq!(line(&named).unwrap(), "| Away | - | open again since a restart, 00:01:00 · name at Dynu: bad login |");
+        // The records as they leave this PC: the words and the seconds stay, an address wouldn't.
+        let kept = crate::nxlog::export_line("away", "", json!({ "state": "open", "reason": "by_hand", "left": 43200, "address": "203.0.113.7" })).unwrap();
+        assert!(kept.contains("by_hand") && kept.contains("43200") && !kept.contains("203.0"), "{kept}");
+        assert!(crate::nxlog::export_line("away_name", "", json!({ "outcome": "good" })).unwrap().contains("good"));
+        let summary = clean_phone_summary(&json!({ "kind": "nx_report_summary", "away": "closed" })).unwrap();
+        assert_eq!(summary["away"], "closed");
+        assert!(clean_phone_summary(&json!({ "kind": "nx_report_summary", "away": "203.0.113.7" })).unwrap().get("away").is_none());
     }
 
     /// Build 83 (last points, #6): the Advanced row is omitted when off and shown only when an older app says "on".

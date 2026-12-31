@@ -143,6 +143,8 @@ pub struct UsbBridgeConfig {
     pub shared_password: Arc<AtomicBool>,
     /// Connections the iPhone left at the Wi-Fi server ("Let my PC browse over Wi-Fi").
     pub phone_tunnels: SharedPhoneTunnels,
+    /// Build 86: Away, for its card and its actions.
+    pub away: crate::away::SharedAway,
     /// Build 84: proves to the Fast Companion server that a connection comes from this cable part.
     pub cable: crate::road::CableSecret,
 }
@@ -1401,7 +1403,7 @@ fn handle_ui_connection(
             let rev = reverse_ready.load(Ordering::Relaxed);
             let binding = browse_snapshot(&ui, &cfg, &st);
             let body = format!(
-                "{{\"version\":{},\"build_name\":{},\"iphone_version\":{},\"hostname\":{},\"usb_state\":{},\"usb_detail\":{},\"device_serial\":{},\"reverse_ready\":{},\"shared_root\":{},\"autostart\":{},\"lan_url\":{},\"lan_token\":{},\"lan_fingerprint\":{},\"lan_enabled\":{},\"allow_shared_webdav\":{},\"pin_set\":{},\"browse_id\":{},\"browse_reachable\":{},\"link\":{},\"wifi_phones\":{},\"wifi_shut\":{},\"wifi_visitors\":[{}]}}",
+                "{{\"version\":{},\"build_name\":{},\"iphone_version\":{},\"hostname\":{},\"usb_state\":{},\"usb_detail\":{},\"device_serial\":{},\"reverse_ready\":{},\"shared_root\":{},\"autostart\":{},\"lan_url\":{},\"lan_token\":{},\"lan_fingerprint\":{},\"lan_enabled\":{},\"allow_shared_webdav\":{},\"pin_set\":{},\"browse_id\":{},\"browse_reachable\":{},\"link\":{},\"away\":{},\"wifi_phones\":{},\"wifi_shut\":{},\"wifi_visitors\":[{}]}}",
                 json_escape(COMPANION_VERSION),
                 json_escape(crate::self_update::build_name()),
                 st.iphone_version
@@ -1427,6 +1429,7 @@ fn handle_ui_connection(
                 json_escape(&binding),
                 st.browse_reachable,
                 json_escape(st.link),
+                cfg.away.window(),
                 cfg.phone_tunnels.present_count(),
                 crate::firewall::private_is_shut(),
                 cfg.phone_tunnels
@@ -1687,6 +1690,12 @@ fn handle_ui_connection(
                     write_resp(&mut writer, 409, "Conflict", "application/json; charset=utf-8", body.as_bytes(), &[])
                 }
             }
+        }
+        // Build 86: everything about Away is decided here, in the window on this PC, never by an iPhone.
+        ("POST", "/_nx_ui/away") => {
+            let body = read_small_body(&mut reader, &head)?;
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            write_reply(&mut writer, away_route(&v, &cfg.away))
         }
         // Build 85: a tap on the other way, in My devices or on Home. The old way stays when the new one isn't there.
         ("POST", "/_nx_ui/way") => {
@@ -2056,6 +2065,33 @@ fn pin_is_for(revoked: Option<&str>, connected: Option<&str>, unlocked: Option<&
 
 /// Build 76 (NX076-09): the trusted devices as the window shows them, with which one is connected now.
 /// Build 85: with the ways that are there, when it was here last, what it said of itself, and a text that waits for Copy.
+/// Build 86: one step on the card of Away, its router help or the window for the address. The answer is how Away stands then.
+fn away_route(v: &serde_json::Value, away: &crate::away::SharedAway) -> crate::pc_files::Reply {
+    use crate::away::AwayError;
+    use crate::pc_files::Reply;
+    let text = |k: &str| v[k].as_str().unwrap_or("");
+    if !away.built() { return Reply::err(409, AwayError::NotBuilt.message()); }
+    let done = match text("action") {
+        "open" => away.open(v["hours"].as_u64().unwrap_or(0)),
+        "close" => away.close(),
+        "port" => away.set_port(v["port"].as_u64().unwrap_or(0)),
+        "address" => away.set_address(text("address")),
+        "name" => away.set_name(text("name"), text("password")),
+        "rule_made" => away.rule_made(),
+        // The two pages that the help can open. The window can't name another one.
+        "router_page" => return match away.router() {
+            Some(ip) => crate::pc_files::open_page(&format!("http://{ip}")),
+            None => Reply::err(404, "The router's address couldn't be found."),
+        },
+        "dynu_page" => return crate::pc_files::open_page("https://www.dynu.com"),
+        _ => return Reply::err(400, "Unknown step."),
+    };
+    match done {
+        Ok(()) => Reply::json(away.window()),
+        Err(e) => Reply::err(409, e.message()),
+    }
+}
+
 fn trust_list_json(ui: &UiSession, cfg: &UsbBridgeConfig, status: &Arc<RwLock<UsbStatusSnapshot>>) -> String {
     let (devices, notice) = cfg.phone_tunnels.trusted_devices();
     let st = status.read().unwrap_or_else(|p| p.into_inner()).clone();
@@ -6908,6 +6944,40 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Build 86: the card's steps, and what the window's status says. Without a way in there is nothing to press.
+    #[test]
+    fn b86_the_window_opens_and_closes_away_and_this_version_cant() {
+        use crate::away::{Away, AwayError, NoWay, WayIn};
+        struct Way;
+        impl WayIn for Way {
+            fn open(&self, _port: u16) -> Result<(), NoWay> { Ok(()) }
+            fn close(&self) {}
+        }
+        let go = |away: &crate::away::SharedAway, v: serde_json::Value| {
+            let r = away_route(&v, away);
+            (r.code, serde_json::from_slice::<serde_json::Value>(&r.body).unwrap_or_default(), String::from_utf8(r.body).unwrap())
+        };
+        let none = Arc::new(Away::default());
+        for step in ["open", "close", "port", "address", "name", "rule_made", "router_page", "dynu_page", ""] {
+            assert_eq!((go(&none, serde_json::json!({ "action": step, "hours": 12 })).0, none.left()), (409, 0), "{step}");
+        }
+        let away = Arc::new(Away::default());
+        away.use_way(Arc::new(Way));
+        for v in [serde_json::json!({}), serde_json::json!([]), serde_json::json!({ "action": "always" })] { assert_eq!(go(&away, v).0, 400); }
+        for hours in [serde_json::json!(null), serde_json::json!("12"), serde_json::json!(-12), serde_json::json!(8760)] {
+            assert_eq!(go(&away, serde_json::json!({ "action": "open", "hours": hours })).0, 409, "{hours}");
+        }
+        let (code, now, _) = go(&away, serde_json::json!({ "action": "open", "hours": 168 }));
+        assert_eq!((code, &now["built"], &now["open"]), (200, &serde_json::json!(true), &serde_json::json!(true)));
+        assert!((604_790..=604_800).contains(&now["left"].as_u64().unwrap()));
+        assert_eq!(go(&away, serde_json::json!({ "action": "port", "port": 23456 })).2, AwayError::IsOpen.message());
+        let (_, now, _) = go(&away, serde_json::json!({ "action": "close" }));
+        assert_eq!((&now["open"], &now["left"]), (&serde_json::json!(false), &serde_json::json!(0)));
+        assert_eq!(go(&away, serde_json::json!({ "action": "address", "address": "100.64.1.1" })).2, AwayError::Shared.message());
+        assert_eq!(go(&away, serde_json::json!({ "action": "address", "address": "203.0.113.7" })).1["address"], "203.0.113.7");
+        assert_eq!(go(&away, serde_json::json!({ "action": "port", "port": 23456 })).1["port"], 23456);
+    }
+
     fn check_wake_listings(addr: SocketAddr, cookie: (&str, &str), binding: &str, epoch: &str) {
         for path in ["/api/iphone/_nx_usb/photos/items?offset=0", "/api/iphone/_nx_usb/files/list?root=app_files&path=/"] {
             let (code, body) = http_call(addr, "GET", path, &[cookie, ("X-NX-Browse", binding)], b"");
@@ -6935,7 +7005,7 @@ mod tests {
             })),
             lan: crate::lan::LanAddress::new("127.0.0.1:1".parse().unwrap(), false), lan_token: String::new(), lan_fingerprint: String::new(),
             lan_enabled: Arc::new(AtomicBool::new(true)), shared_password: Default::default(),
-            phone_tunnels: Default::default(), cable: crate::road::CableSecret::new().unwrap(),
+            phone_tunnels: Default::default(), away: Default::default(), cable: crate::road::CableSecret::new().unwrap(),
         });
         cfg.phone_tunnels.use_trust_in_memory("AB:CD");
         let ui = Arc::new(UiSession {
@@ -7492,6 +7562,7 @@ mod tests {
             self_update: None,
             tls: None,
             phone_tunnels: phone_tunnels.clone(),
+            away: Default::default(),
             peer_id: String::new(),
             previews: None,
             shared_password: Arc::new(AtomicBool::new(true)),
@@ -7654,6 +7725,7 @@ mod tests {
                 lan_enabled: lan_switch.clone(),
                 shared_password: Arc::new(AtomicBool::new(true)),
                 phone_tunnels: phone_tunnels.clone(),
+                away: Default::default(),
                 cable: cable.clone(),
             },
         )
@@ -7784,6 +7856,9 @@ mod tests {
         let (code, _) = http_call(ui_addr, "POST", "/_nx_ui/pin", &[session], br#"{"pin":"654 321"}"#);
         assert_eq!(code, 200);
         let (code, st_body) = http_call(ui_addr, "GET", "/_nx_ui/status", &[session], b"");
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&st_body).unwrap()["away"], serde_json::json!({ "built": false }), "Build 86: Away can't be opened");
+        assert_eq!(http_call(ui_addr, "POST", "/_nx_ui/away", &[session], b"{\"action\":\"open\",\"hours\":12}").0, 409);
+        assert_eq!(http_call(ui_addr, "POST", "/_nx_ui/away", &[], b"{\"action\":\"open\",\"hours\":12}").0, 403, "and only this window can ask");
         assert_eq!(code, 200);
         assert!(String::from_utf8_lossy(&st_body).contains("\"pin_set\":true"));
         let (code, data) = http_call(ui_addr, "GET", "/api/iphone/_nx_usb/files/download?root=app_files&path=/a.bin", &[session], b"");
@@ -8039,6 +8114,7 @@ mod tests {
                 self_update: None,
                 tls: None,
                 phone_tunnels: phone_tunnels.clone(),
+                away: Default::default(),
                 peer_id: String::new(),
                 previews: None,
                 shared_password: Arc::new(AtomicBool::new(true)),
@@ -8121,6 +8197,7 @@ mod tests {
                 lan_enabled: lan_switch,
                 shared_password: Arc::new(AtomicBool::new(true)),
                 phone_tunnels: phone_tunnels.clone(),
+                away: Default::default(),
                 cable: cable.clone(),
             },
         )
