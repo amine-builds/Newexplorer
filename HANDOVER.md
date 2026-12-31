@@ -1,6 +1,6 @@
 # NewExplorer engineering handover
 
-Updated 30 December 2026. Read [project rules](AGENTS.md) and [verification steps](CONTRIBUTING.md) before editing. See [version history](CHANGELOG.md) for user-visible changes.
+Updated 31 December 2026. Read [project rules](AGENTS.md) and [verification steps](CONTRIBUTING.md) before editing. See [version history](CHANGELOG.md) for user-visible changes.
 
 ## Build 85, local development
 
@@ -43,18 +43,34 @@ Branch `dev/build85`, on top of `ce72635` (Build 84). Version 2.0.85 in both app
 | The heading of the Companion's settings was squeezed in a small window. | `Companion/ui/app.css`: the choice goes under it. |
 | Two PCs with one name were one line in **Add a PC**. | `App/WebDAVBackend.swift` (`DiscoveredWebDAVServer.title`): both are there, with the short ID of the saved one. |
 
+### After the first try on an iPhone
+
+The app of `381afaa` ran on an iPhone with iOS 27: 951 of 959 tests of the code were green (the three red ones come from the test app), and 33 of 35 tests with a finger.
+
+| Problem | Cause | Repair |
+| --- | --- | --- |
+| The bubble of the connection sign was too small as soon as a line broke. | A popover asks its content how large it wants to be. The words answered with the height of unbroken lines, and got their width afterwards. | `App/ConnectionIndicator.swift` (`AsWideAsNeeded`): the width first, from 180 to 300 points, then the height at that width. The edge stays on all sides. Very large text scrolls. |
+| With four connections the sign touched the word **NewExplorer**. | A stack puts no space beside a `Spacer`, so only its smallest length was left, 4 points. | `App/Browser.swift`, `ConnectionIndicator.titleSpace`: at least 12 points, and the word gives way when there is less room. |
+| After the panel had closed, the button that opens it stayed "not hittable" for a test for 5 seconds. A tap worked. | Not proven, because it can't be made without an iPhone. Three things of the panel could stay behind: its mark as modal, its cover, and its own transitions inside the one of the whole. | `App/MyDevicesPages.swift` (`SidePanel`): no mark as modal and no transitions any more. It slides out, and only then is it taken away. The page behind it is hidden from VoiceOver exactly while it is open, and VoiceOver is told when that ends. The test names what lies over the button if it happens again. |
+| The test of the menu's question waited for a Cancel. | With iOS 27 this question has none on an iPhone. It closes with a tap beside it. | `UITests/LocationChoiceTests.swift`: Cancel where it is, otherwise a tap beside it. |
+| The note under **Connect** on the page of a PC that isn't there lost the first letter of its second line. | The round corner of its row cut it off. | `App/MyDevicesPages.swift`: the note stands under the row, as notes do elsewhere. |
+| The QR code and the address in the Companion's window were the ones from its start. When it started before the Wi-Fi was there, they said 127.0.0.1. | The address was looked up once. | `Companion/src/lan.rs`: it is looked up each time it is shown, for the code, the window's status and the link. Without a network there is no code, and the window says so until it is there. The check for Wi-Fi without HTTPS asks what the server listens on, no longer the text of the address. |
+| A laptop fell asleep on battery during a copy. | Nothing told Windows that somebody needs it. | `Companion/src/awake.rs`: where bytes of a copy move, `SetThreadExecutionState(ES_SYSTEM_REQUIRED)` sets the idle clock back, at most once in 30 seconds. Without `ES_CONTINUOUS`, because with Modern Standby Windows ends a lasting request on battery. A copy that has ended, waits or stands still calls nothing. |
+
+**What counts as a copy for the last one.** Uploads, copies inside the PC, everything in **Transfers** of the window that goes to or comes from the iPhone, and copies and moves in the window. A file going to the iPhone is read in the PC in the same way as one that is only looked at, so there the count that the app sends about its running copy decides. Not counted: looking at files and films, making and unpacking archives on the PC, the check of a file after its last byte, and other apps that read over WebDAV.
+
 **Taken the smaller way.** With nothing connected the sign stays the grey broken chain. It is red for five seconds when the last connection breaks by itself while the app is in front. The three switches of the card on the window's Home page stay there. The report isn't sent by itself, that is not decided.
 
 **Known limits.**
 
-1. The address in the window's QR code is the one from the start of the Companion. After a change of the PC's network it is right only after a restart. Not changed here.
-2. When two computers themselves have the same name in Windows, it isn't known whether Windows announces both. The app shows both when it hears of both.
-3. The question of **Send report** is one tap more than before.
-4. A PC that sleeps during a copy on battery still ends the copy. Not part of this build.
+1. When two computers themselves have the same name in Windows, it isn't known whether Windows announces both. The app shows both when it hears of both.
+2. The question of **Send report** is one tap more than before.
+3. A closed lid and **Sleep** still end a copy. That is on purpose.
+4. The QR code holds the address of the network that the PC uses for other networks. With a VPN that can be the VPN's.
 
-**Tested.** The laptop compiled both apps and the app's tests after each commit, and ran the Rust tests and the web tests of the window on Windows. On Linux, with stand-ins for Apple's frameworks: the parts of the app without pages, against made-up servers, a made-up PC and a small SFTP server. Of the app's 17 rows in `Tests/errors85.json` 14 can be made there; the message of commit `049e534` says 17 of 18, which is wrong. Each repair of Replace, the uploads and the hidden name has a test that was red before it.
+**Tested.** The laptop compiled both apps and the app's tests after each commit, and ran the Rust tests and the web tests of the window on Windows. On Linux, with stand-ins for Apple's frameworks: the parts of the app without pages, against made-up servers, a made-up PC and a small SFTP server. Of the app's 17 rows in `Tests/errors85.json` 14 can be made there; the message of commit `049e534` says 17 of 18, which is wrong. Each repair of Replace, the uploads and the hidden name has a test that was red before it. After the first try on an iPhone: the address, the code and the places that keep the PC awake have tests that ran, and so has the space beside the sign. The Companion's 419 tests are green on Linux, and 399 of the app's 402 that run there (the other three need Apple's own things).
 
-**Not tested.** Anything on an iPhone or on a real PC: the pages of the app and of the window, the tests with a finger, the change between cable and Wi-Fi, a real change of the network, text between the two, two PCs with one name. The pages were not looked at as pictures either, because no simulator and no browser is there. The crash in the test is made up in the form of iOS. No run on GitHub.
+**Not tested.** Whether a laptop stays awake: it needs a copy on battery that lasts longer than the sleep time, in both directions, best on a laptop with Modern Standby (S0). After the copy it has to fall asleep by itself. The bubble, the panel, the note and the changed tests with a finger were not seen on an iPhone again. Not tried on a real PC either: the pages of the app and of the window, the tests with a finger, the change between cable and Wi-Fi, a real change of the network with the code open, text between the two, two PCs with one name. The pages of `381afaa` were looked at as pictures from the iPhone, the window's not. The crash in the test is made up in the form of iOS. No run on GitHub.
 
 **Check first on devices.** The panel and the page of a PC, with the cable, over Wi-Fi and with both, and a tap on each sign. The cable out during a copy. The PC in another Wi-Fi. Text both ways. One error on purpose, such as a file that Word has open, and then the report. The Companion's window at its smallest size.
 

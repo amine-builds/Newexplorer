@@ -514,6 +514,7 @@ impl SaveCopy<'_> {
                     if stage.write(&bytes).is_err() { break Stopped::Disk; }
                     got.hash.update(&bytes);
                     got.bytes += bytes.len() as u64;
+                    crate::awake::bytes_moved();
                     self.clock.took(bytes.len() as u64);
                     self.save.lock().bytes = got.bytes;
                     if sampled.elapsed() >= Duration::from_secs(5) {

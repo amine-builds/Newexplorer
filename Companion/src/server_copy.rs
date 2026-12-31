@@ -813,6 +813,7 @@ impl CopyManager {
                 hasher.update(&buf[..n]);
                 written = written.saturating_add(n as u64);
                 job.copied.store(written, Ordering::Relaxed);
+                crate::awake::bytes_moved();
 
                 #[cfg(test)]
                 if !fired_first {

@@ -16,6 +16,8 @@ Development build. Paired device testing is pending. Both the iPhone app and the
 - Text can be sent from the iPhone to the PC and back. It is off until you allow it on the PC.
 - After a change of the Wi-Fi the app finds the PC again by itself, and faster.
 - The word that a search in a text has found is marked. **Refresh** keeps its place. A file that doesn't fit on the iPhone isn't begun.
+- A running copy keeps the PC awake, on battery too. When it has ended or stands still, the PC sleeps as usual.
+- The QR code and the address in the Companion's window are always the ones of the network that the PC is in now.
 - Small repairs for Replace after **Stop** and for renamed folders on network drives. The PC looks at an uploaded file and at the old one once more before the new one takes its place.
 
 ### 2.0.84 (build 84)

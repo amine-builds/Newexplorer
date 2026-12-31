@@ -963,6 +963,7 @@ impl<'a> Copier<'a> {
                 }
                 out.write_all(&self.buf[..n]).map_err(|e| Self::err(e, target))?;
                 written += n as u64;
+                crate::awake::bytes_moved();
                 self.job.add_bytes(n as u64);
             }
             if written != meta.len() || !unchanged(meta, &input.metadata().map_err(|e| Self::err(e,src))?) {
@@ -1963,6 +1964,31 @@ mod tests {
         assert_eq!(v2["items"].as_array().unwrap().len(), 1);
         assert_eq!(calls.get(), 1, "the second search uses the cache");
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn b85_a_copy_in_the_window_keeps_the_pc_awake_while_its_bytes_move() {
+        let dir = tmpdir("awake");
+        let (from, to) = (dir.join("from"), dir.join("to"));
+        fs::create_dir_all(&from).unwrap();
+        fs::create_dir_all(&to).unwrap();
+        fs::write(from.join("a.bin"), vec![7u8; (2 << 20) + 5]).unwrap();
+        fs::write(from.join("empty.bin"), b"").unwrap();
+        let jobs = new_jobs();
+        let run = |name: &str, moving: bool| {
+            let job = jobs.start("copy", "Copying");
+            let calls = crate::awake::calls_during(|| {
+                Copier { job: &job, moving, done_files: 0, skipped: 0, buf: vec![0u8; 1 << 20] }.item(&from.join(name), &to).unwrap();
+            });
+            job.finish_ok("{}".into());
+            calls
+        };
+        assert_eq!(run("a.bin", false), 3, "2 MB and a rest, read in parts of 1 MB");
+        assert_eq!(run("empty.bin", false), 0);
+        fs::remove_file(to.join("a.bin")).unwrap();
+        assert_eq!(run("a.bin", true), 0, "a move on the same drive only renames");
+        assert_eq!(fs::read(to.join("a.bin")).unwrap().len(), (2 << 20) + 5);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

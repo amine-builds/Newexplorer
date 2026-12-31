@@ -12,6 +12,7 @@
 //! Advanced CLI flags (`--root`, `--port`, `--token`, `--ready-file`, `--usb-loopback-host`)
 //! remain supported for headless servers and automated testing.
 
+mod awake;
 mod clipboard;
 mod config;
 mod crypto;

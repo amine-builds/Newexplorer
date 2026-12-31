@@ -51,19 +51,19 @@ pub enum AuthMode {
 /// Small, expiring registry of authenticated phone-initiated transfer snapshots.
 #[derive(Default)]
 pub struct PhoneTransfers {
-    entries: HashMap<String, (Instant, bool, String)>,
+    entries: HashMap<String, (Instant, bool, String, u64)>,
 }
 pub type SharedPhoneTransfers = Arc<Mutex<PhoneTransfers>>;
 
 impl PhoneTransfers {
     fn prune(&mut self) {
-        self.entries.retain(|_, (time, active, _)| time.elapsed() < Duration::from_secs(if *active { 10 } else { 4 }));
+        self.entries.retain(|_, (time, active, ..)| time.elapsed() < Duration::from_secs(if *active { 10 } else { 4 }));
     }
     pub fn json(&mut self) -> String {
         self.prune();
         let mut entries: Vec<_> = self.entries.values().collect();
-        entries.sort_by_key(|(time, _, _)| *time);
-        format!("[{}]", entries.iter().map(|(_, _, json)| json.as_str()).collect::<Vec<_>>().join(","))
+        entries.sort_by_key(|(time, ..)| *time);
+        format!("[{}]", entries.iter().map(|(_, _, json, _)| json.as_str()).collect::<Vec<_>>().join(","))
     }
     fn update(&mut self, query: &HashMap<String, String>) -> bool {
         let Some(id) = query.get("id").filter(|s| !s.is_empty() && s.len() <= 128) else { return false; };
@@ -78,11 +78,15 @@ impl PhoneTransfers {
         let safe_name: String = name.chars().take(512).collect();
         let active = matches!(state.as_str(), "preparing" | "copying" | "paused");
         let json = format!("{{\"id\":{},\"name\":{},\"direction\":{},\"state\":{},\"index\":{index},\"count\":{count},\"bytes\":{bytes},\"total\":{total},\"speed\":{speed}}}", json_escape(id), json_escape(&safe_name), json_escape(direction), json_escape(state));
+        let before = self.entries.get(id).map(|e| e.3);
         self.prune();
         if self.entries.len() >= 16 && !self.entries.contains_key(id) {
-            if let Some(old) = self.entries.iter().min_by_key(|(_, (time, _, _))| *time).map(|(k, _)| k.clone()) { self.entries.remove(&old); }
+            if let Some(old) = self.entries.iter().min_by_key(|(_, (time, ..))| *time).map(|(k, _)| k.clone()) { self.entries.remove(&old); }
         }
-        self.entries.insert(id.clone(), (Instant::now(), active, json));
+        // Build 85: a file going to the iPhone is read here as one that is only looked at would be. The iPhone's own count tells
+        // that a copy runs and goes on. While it waits, checks or stands still the count stays.
+        if state == "copying" && bytes > 0 && before != Some(bytes) { crate::awake::bytes_moved(); }
+        self.entries.insert(id.clone(), (Instant::now(), active, json, bytes));
         true
     }
 }
@@ -2657,7 +2661,9 @@ fn handle_webdav_put(
             .open(&staged)?;
         let written = stream_request_body(reader, head, None, |chunk| {
             hasher.update(chunk);
-            file.write_all(chunk)
+            file.write_all(chunk)?;
+            crate::awake::bytes_moved();
+            Ok(())
         })?;
         Ok((written, crate::file_id::Finished::close(&staged, file)?))
     })();
@@ -2850,6 +2856,24 @@ mod tests {
         assert!(!token_matches("k7jk8baz577", "K7JK-8BAZ-577T"));
         assert!(!token_matches("", "K7JK-8BAZ-577T"));
         assert!(!token_matches("", "---"));
+    }
+
+    #[test]
+    fn b85_a_copy_of_the_iphone_keeps_the_pc_awake_only_while_its_bytes_go_on() {
+        let mut phones = PhoneTransfers::default();
+        let mut says = |id: &str, state: &str, bytes: u64| {
+            let bytes = bytes.to_string();
+            let query = [("id", id), ("name", "film.mov"), ("direction", "PC to iPhone"), ("state", state), ("index", "1"),
+                ("count", "2"), ("bytes", bytes.as_str()), ("total", "900"), ("speed", "10")]
+                .iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            crate::awake::calls_during(|| assert!(phones.update(&query)))
+        };
+        assert_eq!([says("a", "preparing", 0), says("a", "copying", 0)], [0, 0], "nothing has moved yet");
+        assert_eq!([says("a", "copying", 100), says("a", "copying", 200)], [1, 1]);
+        assert_eq!([says("a", "copying", 200), says("a", "copying", 200)], [0, 0], "it stands still, reconnects or checks the file");
+        assert_eq!([says("a", "paused", 200), says("a", "copying", 200)], [0, 0], "nothing moved during the pause");
+        assert_eq!([says("a", "copying", 300), says("b", "copying", 300)], [1, 1], "each copy has its own count");
+        assert_eq!([says("a", "done", 900), says("b", "failed", 400), says("a", "cancelled", 950)], [0, 0, 0], "never after the end");
     }
 
     use super::*;

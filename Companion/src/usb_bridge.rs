@@ -5057,6 +5057,7 @@ fn spawn_send_to_iphone(
                     let took = |n: u64| {
                         let mut c = clock.lock().unwrap_or_else(|p| p.into_inner());
                         if n == 0 { c.sending(); return true; }
+                        crate::awake::bytes_moved();
                         job.add_bytes(n);
                         item_bytes.fetch_add(n, Ordering::Relaxed);
                         c.took(n);
@@ -5117,7 +5118,7 @@ fn spawn_send_to_iphone(
                 let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
                 let still_same = || source_stat(path) == Some((snap.len, snap.modified));
                 // Build 79 (NX079-06): never held open while paused; the iPhone would close it.
-                let mut progress = |n: u64| { job.add_bytes(n); clock.lock().unwrap_or_else(|p| p.into_inner()).took(n); !job.cancelled() };
+                let mut progress = |n: u64| { crate::awake::bytes_moved(); job.add_bytes(n); clock.lock().unwrap_or_else(|p| p.into_inner()).took(n); !job.cancelled() };
                 clock.lock().unwrap_or_else(|p| p.into_inner()).sending();
                 let streamed = stream_checked(&mut f, &mut s, &snap, &still_same, &mut progress);
                 let sent = match streamed {
@@ -5303,6 +5304,7 @@ fn start_zip_from_iphone(
                         return Err(io::Error::new(io::ErrorKind::PermissionDenied, ACCESS_ENDED));
                     }
                     received += k as u64;
+                    crate::awake::bytes_moved();
                     job.add_bytes(k as u64);
                     Ok(())
                 })?;

@@ -1208,6 +1208,7 @@ impl UploadManager {
                 .checked_add(bytes.len() as u64)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Chunk offset overflow"))?;
             bytes_in_chunk = bytes_in_chunk.saturating_add(bytes.len() as u64);
+            crate::awake::bytes_moved();
 
             // Build 83 (section 5 + repairs 2.1, 2.2, 2.7): accumulate exact durations and emit every 5 s (plus 1 s ring tick).
             let mut m = session.metrics.lock().unwrap_or_else(|p| p.into_inner());
@@ -1656,7 +1657,11 @@ mod tests {
         let sha = h.finalize_hex();
 
         let id = mgr.init_upload(&root, "/r.bin", data.len() as u64, true).unwrap();
-        mgr.write_chunk(&id, 12_000, 8_000, |sink| { sink(&data[12_000..])?; Ok(8_000) }).unwrap();
+        // Build 85: each part that comes in keeps the PC awake.
+        let parts = crate::awake::calls_during(|| {
+            mgr.write_chunk(&id, 12_000, 8_000, |sink| { sink(&data[12_000..16_000])?; sink(&data[16_000..])?; Ok(8_000) }).unwrap();
+        });
+        assert_eq!(parts, 2);
         let st = mgr.upload_status(&id).unwrap();
         assert_eq!(st.state, "open");
         assert_eq!(st.received.list(), &[(12_000, 20_000)]);
