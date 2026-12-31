@@ -186,13 +186,22 @@ final class Build80AppTests: XCTestCase {
     }
 
     func testB85TheReportCountsTheCopiesThatRun() throws {
-        func one(_ id: String, _ state: String) throws -> USBPCTransferSnapshot {
-            try XCTUnwrap(USBPCTransferSnapshot(query: ["id": id, "started": "1", "name": "film.mov", "index": "1", "count": "1", "bytes": "5", "speed": "1", "state": state]))
+        func one(_ id: String, _ state: String, started: Int = 1, send: Bool = false) throws -> USBPCTransferSnapshot {
+            try XCTUnwrap(USBPCTransferSnapshot(query: ["id": id, "started": String(started), "name": "film.mov", "index": "1", "count": "1", "bytes": "5",
+                                                        "speed": "1", "state": state, "direction": send ? "PC to iPhone" : "iPhone to PC"]))
         }
-        XCTAssertEqual(NXReportScreen.copies(own: false, pc: [try one("a", "copying")]), 1, "a save of the PC")
-        XCTAssertEqual(NXReportScreen.copies(own: true, pc: [try one("a", "copying"), try one("b", "verifying")]), 3)
-        XCTAssertEqual(NXReportScreen.copies(own: false, pc: [try one("a", "copying"), try one("a", "copying")]), 1, "each once")
-        XCTAssertEqual(NXReportScreen.copies(own: false, pc: [try one("a", "done"), try one("b", "failed"), try one("c", "paused")]), 0, "its bar is still there")
+        XCTAssertEqual(NXReportScreen.copies(own: false, pc: [], saves: [try one("a", "copying")]), 1, "a save of the PC")
+        XCTAssertEqual(NXReportScreen.copies(own: true, pc: [], saves: [try one("a", "copying"), try one("b", "verifying")]), 3)
+        XCTAssertEqual(NXReportScreen.copies(own: false, pc: [], saves: [try one("a", "copying"), try one("a", "copying")]), 1, "each once")
+        XCTAssertEqual(NXReportScreen.copies(own: false, pc: [], saves: [try one("a", "done"), try one("b", "failed"), try one("c", "paused")]), 0, "its bar is still there")
+        // A film and then a photo from the PC. The photo ends first: one still runs, and then none.
+        var sends = USBPCCopies()
+        for snapshot in [try one("film", "copying", send: true), try one("photo", "copying", started: 2, send: true)] { sends.receive(snapshot, at: 10) }
+        XCTAssertEqual(NXReportScreen.copies(own: false, pc: sends.here(at: 10), saves: [try one("a", "copying")]), 3)
+        sends.receive(try one("photo", "done", started: 2, send: true), at: 11)
+        XCTAssertEqual(NXReportScreen.copies(own: false, pc: sends.here(at: 11), saves: []), 1, "the film")
+        sends.receive(try one("film", "done", send: true), at: 12)
+        XCTAssertEqual(NXReportScreen.copies(own: false, pc: sends.here(at: 12), saves: []), 0)
     }
 
     func testTheMarkLivesSevenDaysAndIsRemovedAfterSuccess() {

@@ -34,6 +34,92 @@ final class Build79PCSaveTests: XCTestCase {
         XCTAssertEqual(old.cancelID + old.reason, "")
     }
 
+    // MARK: Build 85: every copy that runs, beside the one bar
+
+    /// What a PC sends here. Each file has a start of its own on this iPhone's clock.
+    private func send(_ id: String, _ started: Int, _ state: String, bytes: Int = 50, index: Int = 1, count: Int = 1, pc: String? = "A") throws -> USBPCTransferSnapshot {
+        var snapshot = try XCTUnwrap(USBPCTransferSnapshot(query: ["id": id, "started": String(started), "name": id, "index": String(index), "count": String(count),
+                                                                   "bytes": String(bytes), "total": "100", "speed": "9", "state": state, "direction": "PC to iPhone"]))
+        snapshot.pc = pc
+        return snapshot
+    }
+    private func running(_ copies: USBPCCopies, at now: TimeInterval) -> Set<String> { Set(copies.here(at: now).filter(\.runs).map(\.job)) }
+
+    /// A film is sent, then a photo by itself. The bar belongs to the photo from then on. Whichever ends first, the other one goes on counting.
+    func testB85AnOlderSendGoesOnWhenANewerOneEnds() throws {
+        var copies = USBPCCopies(), bar = USBPCReportOrder()
+        for one in [try send("film", 1, "copying"), try send("photo", 2, "copying")] { copies.receive(one, at: 10); XCTAssertTrue(bar.accept(one)) }
+        XCTAssertEqual(running(copies, at: 10), ["film", "photo"])
+        copies.receive(try send("photo", 2, "done", bytes: 100), at: 11)
+        XCTAssertEqual(running(copies, at: 11), ["film"])
+        XCTAssertEqual(copies.here(at: 11).count, 2, "the photo stays a moment, so the PC gets its last answer")
+        var time = 11.0
+        for step in 1...40 {
+            time += 0.35
+            let film = try send("film", 1, "copying", bytes: 50 + step)
+            XCTAssertFalse(bar.accept(film), "the bar isn't given back")
+            copies.receive(film, at: time)
+            XCTAssertEqual(running(copies, at: time), ["film"])
+        }
+        XCTAssertEqual(copies.here(at: time).map(\.job), ["film"])
+        copies.receive(try send("film", 1, "done", bytes: 100), at: time)
+        XCTAssertTrue(running(copies, at: time).isEmpty)
+        XCTAssertEqual(copies.nextEnd(after: time), time + USBPCCopies.shown)
+        XCTAssertTrue(copies.here(at: time + USBPCCopies.shown).isEmpty)
+        XCTAssertNil(copies.nextEnd(after: time + USBPCCopies.shown))
+
+        // The film ends first.
+        copies = USBPCCopies()
+        for one in [try send("film", 1, "copying"), try send("photo", 2, "copying")] { copies.receive(one, at: 10) }
+        copies.receive(try send("film", 1, "done", bytes: 100), at: 11)
+        XCTAssertEqual(running(copies, at: 12), ["photo"])
+        copies.receive(try send("photo", 2, "failed"), at: 13)
+        XCTAssertTrue(running(copies, at: 13).isEmpty)
+    }
+
+    /// Each one lives from its own updates, and nothing that comes late starts one again.
+    func testB85EachCopyRunsOutByItsOwnUpdates() throws {
+        var copies = USBPCCopies()
+        copies.receive(try send("film", 1, "copying"), at: 10)
+        copies.receive(try send("photo", 2, "copying"), at: 15)
+        XCTAssertEqual(copies.nextEnd(after: 15), 18)
+        XCTAssertEqual(running(copies, at: 18), ["photo"], "nothing was heard of the film for 8 seconds")
+        copies.receive(try send("film", 1, "copying", bytes: 60), at: 20)
+        XCTAssertEqual(running(copies, at: 20), ["film", "photo"], "it is heard again")
+        copies.receive(try send("film", 1, "cancelled"), at: 21)
+        copies.receive(try send("film", 1, "copying", bytes: 70), at: 21.1)
+        XCTAssertEqual(running(copies, at: 21.1), ["photo"], "too late")
+        // The same job of another PC, or of one that came with the PIN, is another copy.
+        copies.receive(try send("photo", 3, "copying", pc: "B"), at: 22)
+        copies.receive(try send("photo", 4, "copying", pc: nil), at: 22)
+        XCTAssertEqual(copies.here(at: 22).filter(\.runs).count, 3)
+        copies.receive(try send("photo", 3, "done", bytes: 100, pc: "B"), at: 22.5)
+        XCTAssertEqual(Set(copies.here(at: 22.5).filter(\.runs).map(\.pc)), ["A", nil])
+    }
+
+    /// Several files in one go: it runs from the first one to the last one, also between two, and also when one is tried again.
+    func testB85SeveralFilesInOneGoAreOneCopyUntilTheLastOne() throws {
+        var copies = USBPCCopies()
+        copies.receive(try send("batch", 1, "copying", count: 3), at: 10)
+        copies.receive(try send("batch", 1, "done", bytes: 100, count: 3), at: 11)
+        XCTAssertEqual(running(copies, at: 15), ["batch"], "the next one follows")
+        copies.receive(try send("batch", 2, "copying", bytes: 90, index: 2, count: 3), at: 16)
+        copies.receive(try send("batch", 3, "copying", bytes: 4, index: 2, count: 3), at: 17)
+        copies.receive(try send("batch", 2, "failed", index: 2, count: 3), at: 17.1)
+        XCTAssertEqual(running(copies, at: 24), ["batch"], "the end of the first try is not the end of the second one")
+        copies.receive(try send("batch", 4, "done", bytes: 100, index: 3, count: 3), at: 25)
+        XCTAssertTrue(running(copies, at: 25).isEmpty)
+
+        // The save of a Companion before Build 79: one start for all files, and the report's number says what is newer.
+        copies = USBPCCopies()
+        copies.receive(try report(1, "copying", count: 2, control: false), at: 10)
+        copies.receive(try report(2, "copying", index: 2, count: 2, control: false), at: 11)
+        copies.receive(try report(4, "done", bytes: 100, index: 2, count: 2, control: false), at: 12)
+        copies.receive(try report(3, "copying", bytes: 99, index: 2, count: 2, control: false), at: 12.1)
+        XCTAssertEqual(copies.here(at: 12.1).map(\.runs), [false])
+        XCTAssertEqual(copies.here(at: 12.1).map(\.sends), [false])
+    }
+
     func testAPausedCopyIsFollowedByTheSameCopy() throws {
         let copying = try report(1, "copying"), paused = try report(2, "paused", reason: "asked"), again = try report(3, "copying", bytes: 60)
         XCTAssertTrue(paused.follows(copying))

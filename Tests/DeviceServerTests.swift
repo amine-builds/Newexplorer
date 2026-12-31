@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 @testable import Newexplorer
 
@@ -195,5 +196,83 @@ final class DeviceServerTests: XCTestCase {
         bridge.receiveTransferStatusForTests(nil)
         XCTAssertEqual(bridge.linkedServerID, second.id, "the copy has ended")
         XCTAssertNil(bridge.linkWaitsFor)
+    }
+
+    /// One PC sends a film and a photo to this iPhone at the same time, each in pieces and through this iPhone's own server. Another PC waits for the
+    /// Wi-Fi link. Whichever ends first, the other one counts until its own end, and only then the link goes to the PC that waits.
+    func testB85TwoSendsEachCountUntilTheirOwnEnd() async throws {
+        let bridge = USBBridgeService.shared, settings = USBSettings.shared, saved = SavedWebDAVServers.shared
+        let before = (settings.wifiLink, settings.wifiLinkServerID, settings.shareAppFiles)
+        let mark = "two-sends-" + UUID().uuidString, client = URLSession(configuration: .ephemeral)
+        bridge.stopAll()
+        let servers = [("Fixture one", pc, 9), ("Fixture two", String(repeating: "CD", count: 32), 19)].map { name, pin, port in
+            SavedWebDAVServer(urlString: "https://127.0.0.1:\(port)", authKind: .token, username: "", displayName: name, pinnedCertSHA256: pin, isCompanion: true)
+        }
+        defer {
+            client.invalidateAndCancel()
+            bridge.receiveTransferStatusForTests(nil)
+            bridge.stopAll()
+            for one in servers { saved.forget(one) }
+            (settings.wifiLink, settings.wifiLinkServerID, settings.shareAppFiles) = before
+            for one in (try? FileManager.default.contentsOfDirectory(at: Location.documents, includingPropertiesForKeys: nil)) ?? [] where one.lastPathComponent.hasPrefix(mark) {
+                try? FileManager.default.removeItem(at: one)
+            }
+        }
+        for one in servers { XCTAssertTrue(saved.remember(one, auth: .token("fixture-token-0123456789"))) }
+        settings.shareAppFiles = true
+        let bytes = Data(repeating: 7, count: 64), sha = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+
+        @discardableResult
+        func call(_ method: String, _ route: String, _ code: Int, piece: Data? = nil) async throws -> [String: Any] {
+            var request = URLRequest(url: try XCTUnwrap(URL(string: "http://127.0.0.1:\(bridge.iphonePort)/_nx_usb/upload/" + route)))
+            request.httpMethod = method
+            request.httpBody = piece
+            request.setValue(key, forHTTPHeaderField: "X-NX-Pin")
+            if method == "POST" { request.setValue(sha, forHTTPHeaderField: USBUploadDigest.header) }
+            let (data, answer) = try await client.data(for: request)
+            XCTAssertEqual((answer as? HTTPURLResponse)?.statusCode, code, route)
+            return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        }
+        func begin(_ file: String) async throws -> String {
+            let start = try await call("POST", "init?root=app_files&path=/\(mark)-\(file).bin&size=\(bytes.count)&job=\(file)&index=1&count=1", 201)
+            return try XCTUnwrap(start["id"] as? String)
+        }
+        func until(_ what: String, _ met: () -> Bool) async throws {
+            for _ in 0..<80 where !met() { try await Task.sleep(nanoseconds: 100_000_000) }
+            XCTAssertTrue(met(), what)
+        }
+
+        for filmFirst in [false, true] {
+            let round = filmFirst ? "b" : "a"
+            settings.wifiLinkServerID = servers[0].id
+            settings.wifiLink = true
+            bridge.refreshWiFiLink()
+            XCTAssertEqual(bridge.linkedServerID, servers[0].id)
+            TrustedPCKeys.shared.set(owned: [(key, pc)])
+            let film = try await begin("film-" + round), photo = try await begin("photo-" + round)
+            try await until("both are known") { bridge.pcCopies.filter(\.runs).count == 2 }
+            XCTAssertEqual(Set(bridge.pcCopies.map(\.pc)), [pc])
+            // The other PC asks for the link.
+            settings.wifiLinkServerID = servers[1].id
+            bridge.refreshWiFiLink()
+            XCTAssertEqual(bridge.linkWaitsFor, servers[1].id)
+
+            let short = filmFirst ? film : photo, long = filmFirst ? photo : film
+            try await call("PUT", short + "?offset=0", 200, piece: bytes)
+            try await call("POST", short + "/commit", 201)
+            // The other one goes on for longer than the bar of the short one stays.
+            for step in 0..<12 {
+                try await call("PUT", "\(long)?offset=\(step)", 200, piece: bytes.prefix(1))
+                try await Task.sleep(nanoseconds: 400_000_000)
+                XCTAssertTrue(bridge.pcCopying && bridge.holdsWakeToken, "step \(step) of round \(round)")
+                XCTAssertEqual(bridge.linkedServerID, servers[0].id, "step \(step) of round \(round)")
+            }
+            XCTAssertEqual(NXReportScreen.copies(own: false, pc: bridge.pcCopies, saves: bridge.pcSaves.map(\.snapshot)), 1)
+            try await call("PUT", long + "?offset=12", 200, piece: bytes.dropFirst(12))
+            try await call("POST", long + "/commit", 201)
+            try await until("nothing runs any more") { !bridge.pcCopying }
+            try await until("the PC that waited has the link") { bridge.linkedServerID == servers[1].id }
+            XCTAssertNil(bridge.linkWaitsFor)
+        }
     }
 }

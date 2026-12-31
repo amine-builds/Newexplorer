@@ -138,6 +138,60 @@ struct USBPCReportOrder {
     }
 }
 
+/// Build 85: the copies that a PC runs with this iPhone, each by its PC and its job: what a PC sends here, and the saves of a Companion before
+/// Build 79 (a newer one's are in `USBPCSaves`). One bar shows only the newest of them (`USBPCReportOrder`), and an older one that still runs
+/// never gets it back. So whatever has to wait for the last one asks here: the Wi-Fi link, the screen, the app in the background and the
+/// number in the report. Each job lives from its own updates.
+struct USBPCCopies {
+    struct Copy: Hashable, Sendable {
+        let pc: String?
+        let job: String
+        let sends: Bool
+        /// False once it has ended. It stays for a moment, because the last answer may still be on its way to the PC.
+        let runs: Bool
+    }
+    /// Without an update for this long the PC isn't heard any more.
+    static let silence: TimeInterval = 8
+    /// How long one that has ended stays, as its bar does.
+    static let shown: TimeInterval = 3
+    /// For this long an update that comes late can't start a job again that has ended.
+    static let remembered: TimeInterval = 15 * 60
+
+    private struct Job: Hashable { let pc: String?, id: String, sends: Bool }
+    private struct Entry {
+        let last: USBPCTransferSnapshot
+        let heard: TimeInterval
+        /// A send reports each file by itself. Until the last one has arrived the job goes on.
+        var runs: Bool { last.active || (last.state == "done" && last.index < last.count) }
+        var ends: TimeInterval { heard + (runs ? USBPCCopies.silence : USBPCCopies.shown) }
+    }
+    private var entries: [Job: Entry] = [:]
+
+    static func now() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    mutating func receive(_ next: USBPCTransferSnapshot, at now: TimeInterval = USBPCCopies.now()) {
+        let job = Job(pc: next.pc, id: next.id, sends: next.direction == "PC to iPhone")
+        let last = entries[job]?.last
+        if job.sends, let last {
+            // This iPhone gives every file, and every new try of one, a start of its own. After the end of one only the next one counts.
+            guard next.started > last.started || (next.started == last.started && last.open) else { return }
+        }
+        guard job.sends || next.follows(last) else { return }
+        entries[job] = Entry(last: next, heard: now)
+        entries = entries.filter { now - $0.value.heard < Self.remembered }
+    }
+
+    /// The jobs that run, and those that have ended a moment ago.
+    func here(at now: TimeInterval = USBPCCopies.now()) -> Set<Copy> {
+        Set(entries.filter { now < $0.value.ends }.map { Copy(pc: $0.key.pc, job: $0.key.id, sends: $0.key.sends, runs: $0.value.runs) })
+    }
+
+    /// When the next one of them goes if nothing more is heard of it.
+    func nextEnd(after now: TimeInterval = USBPCCopies.now()) -> TimeInterval? {
+        entries.values.map(\.ends).filter { $0 > now }.min()
+    }
+}
+
 /// Build 79 (NX079-04): the Save to PC jobs of a PC that reads the answers to its reports, each with its own Cancel. A
 /// send to this iPhone that starts meanwhile, or a bar that goes away, never takes that Cancel with it.
 ///

@@ -13,7 +13,7 @@ final class Build75LifecycleTests: XCTestCase {
     }
 
     private func snapshot(_ state: String) -> USBPCTransferSnapshot {
-        USBPCTransferSnapshot(query: ["id": "job1", "started": "1", "index": "1", "count": "2", "bytes": "10",
+        USBPCTransferSnapshot(query: ["id": "job1", "started": "1", "index": "1", "count": "1", "bytes": "10",
                                      "speed": "5", "state": state])!
     }
 
@@ -178,6 +178,31 @@ final class Build75LifecycleTests: XCTestCase {
         bridge.receiveTransferStatusForTests(nil)
         XCTAssertEqual(lock.activeCount, 0, "released when the report expires")
         XCTAssertFalse(bridge.holdsWakeToken)
+    }
+
+    /// Two sends of a PC at the same time have one bar, and the newer one gets it. The screen stays on until both have ended, whichever ends first,
+    /// and the app may go to the background without a pause of the Wi-Fi link.
+    func testB85TheScreenStaysAwakeUntilTheLastCopyHasEnded() throws {
+        func send(_ id: String, _ started: Int, _ state: String, _ bytes: Int) throws -> USBPCTransferSnapshot {
+            try XCTUnwrap(USBPCTransferSnapshot(query: ["id": id, "started": String(started), "index": "1", "count": "1", "bytes": String(bytes),
+                                                        "total": "100", "speed": "5", "state": state, "direction": "PC to iPhone"]))
+        }
+        for (first, second) in [("film", "photo"), ("photo", "film")] {
+            let lock = wakeLock(), bridge = USBBridgeService(wakeLock: lock), starts = ["film": 1, "photo": 2]
+            func now(_ id: String, _ state: String, _ bytes: Int) throws { bridge.receiveTransferStatusForTests(try send(id, starts[id]!, state, bytes)) }
+            try now("film", "copying", 10)
+            try now("photo", "copying", 10)
+            XCTAssertEqual(lock.activeCount, 1, "one token for both")
+            try now(first, "done", 100)
+            XCTAssertTrue(bridge.pcCopying, "the \(second) still runs")
+            XCTAssertEqual(lock.activeCount, 1)
+            try now(second, "copying", 60)
+            XCTAssertTrue(bridge.pcCopying && bridge.holdsWakeToken)
+            try now(second, "done", 100)
+            XCTAssertFalse(bridge.pcCopying)
+            XCTAssertEqual(lock.activeCount, 0, "released with the last one")
+            bridge.receiveTransferStatusForTests(nil)
+        }
     }
 
     func testTheWakeHolderNeverHoldsMoreThanOneToken() {

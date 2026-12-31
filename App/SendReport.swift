@@ -80,8 +80,8 @@ struct NXReportScreen: Codable, Equatable {
     }
 
     /// How many copies run: the one of this iPhone and those that a PC runs with it. One that is paused or over doesn't count.
-    static func copies(own: Bool, pc: [USBPCTransferSnapshot]) -> Int {
-        (own ? 1 : 0) + Set(pc.filter(\.active).map(\.id)).count
+    static func copies(own: Bool, pc: Set<USBPCCopies.Copy>, saves: [USBPCTransferSnapshot]) -> Int {
+        (own ? 1 : 0) + pc.filter(\.runs).count + Set(saves.filter(\.active).map(\.id)).count
     }
 }
 

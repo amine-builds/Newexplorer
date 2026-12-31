@@ -1051,7 +1051,7 @@ struct ExplorerView: View {
     private func testBlocker() -> String? {
         if transfers.batchPause == .paused { return "A copy is paused. Resume or cancel it first." }
         if transfers.running { return "Finish or stop the transfer first." }
-        if !usbBridge.pcSaves.isEmpty || usbBridge.pcTransfer != nil { return "The PC is copying to or from this iPhone. Wait until it has finished, or cancel it first." }
+        if !usbBridge.pcSaves.isEmpty || usbBridge.pcTransfer != nil || usbBridge.pcCopying { return "The PC is copying to or from this iPhone. Wait until it has finished, or cancel it first." }
         if bgOps.running { return "Finish or cancel “\(bgOps.title)” first." }
         if working { return "NewExplorer is still busy. Try again in a moment." }
         return nil
@@ -1124,9 +1124,9 @@ struct ExplorerView: View {
 
     /// Build 85: what the screen shows now, for "Looks wrong".
     private func reportScreen() -> NXReportScreen {
-        let pcCopies = (usbBridge.pcTransfer.map { [$0] } ?? []) + usbBridge.pcSaves.map(\.snapshot)
-        return NXReportScreen(panes: visiblePanes().map { NXPaneFacts($0.location, usbConnected: usbBridge.usbOutboundReady) },
-                              routes: connectionRoutes(), copies: NXReportScreen.copies(own: transfers.running, pc: pcCopies))
+        NXReportScreen(panes: visiblePanes().map { NXPaneFacts($0.location, usbConnected: usbBridge.usbOutboundReady) },
+                       routes: connectionRoutes(),
+                       copies: NXReportScreen.copies(own: transfers.running, pc: usbBridge.pcCopies, saves: usbBridge.pcSaves.map(\.snapshot)))
     }
 
     // Build 74: every route that is open now, from the cable, the Wi-Fi link and each pane's location.
@@ -1244,7 +1244,7 @@ struct ExplorerView: View {
         let usbReady = usbBridge.usbOutboundReady
         var visible = visiblePanes().map { ConnectionIndicator.route(for: $0.location, usbConnected: usbReady) }
         var activeTransfers = transfers.activeConnectionRoutes
-        if usbBridge.pcTransfer != nil || !usbBridge.pcSaves.isEmpty {
+        if usbBridge.pcTransfer != nil || !usbBridge.pcSaves.isEmpty || usbBridge.pcCopying {
             if usbReady { activeTransfers.append(.usb) }
             else if usbBridge.wifiLinkReady { activeTransfers.append(.companionWiFi) }
         }

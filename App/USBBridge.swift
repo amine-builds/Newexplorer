@@ -3310,7 +3310,10 @@ final class USBBridgeService: ObservableObject {
     @Published private(set) var peerCanSelfUpdate = false
     @Published private(set) var companionUpdateBusy = false
     @Published private(set) var companionUpdateMessage: String?
-    @Published private(set) var pcTransfer: USBPCTransferSnapshot? {
+    /// The one bar for what a PC sends here: the newest. Whether something still runs, `pcCopies` says.
+    @Published private(set) var pcTransfer: USBPCTransferSnapshot?
+    /// Build 85: every copy of a PC that has no bar of its own, by its PC and its job.
+    @Published private(set) var pcCopies: Set<USBPCCopies.Copy> = [] {
         // Build 75 (NX075-08): the screen stays awake only while the PC is copying to or from this iPhone.
         didSet {
             transferWake.update(active: pcCopying)
@@ -3329,9 +3332,11 @@ final class USBBridgeService: ObservableObject {
     private let saves = USBPCSaves()
     private var savesClock: Task<Void, Never>?
     /// The PC copies to or from this iPhone right now. A paused save isn't that, though it is still open.
-    var pcCopying: Bool { pcTransfer?.active == true || pcSaves.contains(where: \.awake) }
+    var pcCopying: Bool { pcCopies.contains(where: \.runs) || pcSaves.contains(where: \.awake) }
     private var reportOrder = USBPCReportOrder()
     private var pcTransferExpiry: Task<Void, Never>?
+    private var copies = USBPCCopies()
+    private var copiesClock: Task<Void, Never>?
     /// The Wi-Fi link to the PC (to a trusted PC), while it runs.
     @Published private(set) var wifiLinkState: PhoneWiFiLinkState = .off
     @Published private(set) var wifiLinkPCName: String?
@@ -3396,9 +3401,50 @@ final class USBBridgeService: ObservableObject {
         pcSaves = []
     }
 
-    /// Build 75 (NX075-08): for tests, takes a PC copy's progress report as the local server would.
-    func receiveTransferStatusForTests(_ snapshot: USBPCTransferSnapshot?) {
+    /// One update of a copy that a PC runs, from the local server.
+    private func take(_ snapshot: USBPCTransferSnapshot) {
+        // First the list: an older job that still runs has lost the bar, not its place here.
+        copies.receive(snapshot)
+        showCopies()
+        // A late terminal report from the previous queue item must not replace a newer job.
+        guard reportOrder.accept(snapshot) else { return }
         pcTransfer = snapshot
+        pcTransferExpiry?.cancel()
+        pcTransferExpiry = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: snapshot.active ? 8_000_000_000 : 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.pcTransfer = nil
+        }
+    }
+
+    /// The list follows the updates, and the time when none comes.
+    private func showCopies() {
+        let now = USBPCCopies.now(), here = copies.here(at: now)
+        if here != pcCopies { pcCopies = here }
+        copiesClock?.cancel()
+        copiesClock = copies.nextEnd(after: now).map { end in
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64((end - now) * 1_000_000_000) + 20_000_000)
+                guard !Task.isCancelled else { return }
+                self?.showCopies()
+            }
+        }
+    }
+
+    private func forgetCopies() {
+        pcTransferExpiry?.cancel()
+        pcTransferExpiry = nil
+        copiesClock?.cancel()
+        copiesClock = nil
+        reportOrder = USBPCReportOrder()
+        copies = USBPCCopies()
+        pcTransfer = nil
+        pcCopies = []
+    }
+
+    /// Build 75 (NX075-08): for tests, takes a PC copy's progress report as the local server would. Nil: every copy is over.
+    func receiveTransferStatusForTests(_ snapshot: USBPCTransferSnapshot?) {
+        if let snapshot { take(snapshot) } else { forgetCopies() }
     }
 
     var formattedPin: String {
@@ -3434,15 +3480,7 @@ final class USBBridgeService: ObservableObject {
         }, onTransferStatus: { [weak self] snapshot in
             Task { @MainActor [weak self] in
                 guard let self, self.httpGeneration == gen else { return }
-                // A late terminal report from the previous queue item must not replace a newer job.
-                guard self.reportOrder.accept(snapshot) else { return }
-                self.pcTransfer = snapshot
-                self.pcTransferExpiry?.cancel()
-                self.pcTransferExpiry = Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: snapshot.active ? 8_000_000_000 : 3_000_000_000)
-                    guard !Task.isCancelled else { return }
-                    self?.pcTransfer = nil
-                }
+                self.take(snapshot)
             }
         }, onSaveReport: { [weak self, saves] snapshot in
             let reply = saves.receive(snapshot)
@@ -3471,7 +3509,7 @@ final class USBBridgeService: ObservableObject {
         pinRotatedAfterWrongTries = false
         iphonePort = http.port
         // Build 75 (NX075-08): no wake token here any more. An idle link lets the screen lock as usual;
-        // `pcTransfer` holds one only while a copy runs.
+        // `pcCopies` and `pcSaves` hold one only while a copy runs.
     }
 
     /// Stops the local server once neither the cable nor Wi-Fi needs it.
@@ -3483,10 +3521,7 @@ final class USBBridgeService: ObservableObject {
         isServing = false
         iphonePort = 0
         pinRotatedAfterWrongTries = false
-        pcTransferExpiry?.cancel()
-        pcTransferExpiry = nil
-        reportOrder = USBPCReportOrder()
-        pcTransfer = nil
+        forgetCopies()
         forgetSaves()
     }
 
@@ -3543,10 +3578,10 @@ final class USBBridgeService: ObservableObject {
         refreshWiFiLink()
     }
 
-    /// Whose copies with this iPhone aren't over. One stays for a moment after its last file, because the next file may follow. One of a PC
-    /// that isn't heard any more goes after 8 seconds, a paused save after a minute.
+    /// Whose copies with this iPhone aren't over. One stays for a moment after its end, so its PC gets the last answer. One of a PC that isn't
+    /// heard any more goes after 8 seconds, a paused save after a minute.
     private var openCopies: [String?] {
-        (pcTransfer.map { [$0.pc] } ?? []) + pcSaves.filter { $0.awake || ($0.snapshot.state == "paused" && !$0.canHide) }.map(\.snapshot.pc)
+        pcCopies.map(\.pc) + pcSaves.filter { $0.awake || ($0.snapshot.state == "paused" && !$0.canHide) }.map(\.snapshot.pc)
     }
 
     /// A copy has ended: the PC that waited for it gets the link.
@@ -4319,6 +4354,7 @@ extension USBBridgeService {
     /// A copy that was started on the PC and a save to the PC with its own Cancel, both standing still.
     func showTransferForScreens() {
         pcTransfer = DebugScreens.pcSnapshot(direction: "PC to iPhone", state: "copying")
+        pcCopies = pcTransfer.map { [USBPCCopies.Copy(pc: $0.pc, job: $0.id, sends: true, runs: true)] } ?? []
         if let save = DebugScreens.pcSnapshot(direction: "iPhone to PC", state: "verifying") {
             pcSaves = [USBPCSaves.Row(snapshot: save, line: save.phaseText, canCancel: true, cancelling: false,
                                       canHide: false, awake: true)]
